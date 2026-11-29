@@ -501,10 +501,12 @@ impl Translator<'_> {
             };
             return Ok(self.compare(predicate, a, b));
         }
-        if matches!(ty, Ty::U16) || kind.ends_with("16") {
-            return Err(Refusal::Feature("16-bit comparisons"));
-        }
         let signed = kind.starts_with('i');
+        let (a, b) = if ty == Ty::U16 || kind.ends_with("16") {
+            (self.short_integer(a, signed), self.short_integer(b, signed))
+        } else {
+            (a, b)
+        };
         let predicate = match (test, signed) {
             ("lt", true) => Predicate::SLt,
             ("le", true) => Predicate::SLe,
@@ -519,6 +521,14 @@ impl Translator<'_> {
             _ => return Err(Refusal::Opcode("an integer comparison")),
         };
         Ok(self.compare(predicate, a, b))
+    }
+
+    /// The low 16 bits of `value`, sign extended when `signed`.
+    fn short_integer(&mut self, value: Value, signed: bool) -> Value {
+        let sixteen = self.int(16);
+        let raised = self.binary(Binary::Shl, value, sixteen);
+        let shift = if signed { Binary::AShr } else { Binary::LShr };
+        self.binary(shift, raised, sixteen)
     }
 
     /// Whether the float `value` of type `ty` is of a class `classes`
@@ -1598,8 +1608,8 @@ mod tests {
     use crate::isa::Encoding;
     use crate::signature::Signatures;
     use crate::translate::run::{
-        BASE, LITERAL, addresses, compute, global, inline, opcode, results, run, sopp, store,
-        stored, v, vop1, vop2, vopc,
+        BASE, LITERAL, SDWA, addresses, compute, global, inline, opcode, results, run, sop1, sopp,
+        store, stored, v, vop1, vop2, vopc,
     };
     use crate::translate::translate;
 
@@ -1731,6 +1741,110 @@ mod tests {
             let shift = (lane & 3) * 8;
             let want = (0xAABB_CCDD & !(0xFF << shift)) | byte_value << shift;
             assert_eq!(memory[32 + lane as usize], want, "lane {lane}");
+        }
+    }
+
+    /// The value lane `lane` starts with in `v1` in the comparison tests.
+    fn first_short(lane: u32) -> u32 {
+        lane.wrapping_mul(0x0001_0307) ^ 0xA5C3_0000
+    }
+
+    /// The value lane `lane` starts with in `v5` in the comparison tests.
+    fn second_short(lane: u32) -> u32 {
+        lane.wrapping_mul(0x0002_F1D3) ^ 0x8B7E_6C5D
+    }
+
+    /// The low 16 bits of `value`, sign extended.
+    fn signed_short(value: u32) -> i32 {
+        i32::from(i16::from_le_bytes([
+            value.to_le_bytes()[0],
+            value.to_le_bytes()[1],
+        ]))
+    }
+
+    /// 16-bit integer comparisons read the low halves of their sources, or
+    /// the words SDWA names, and compare them signed or not as their names
+    /// say; literals and constants give their low halves.
+    #[test]
+    fn compares_short_integers() {
+        let user = [(first_short(5) >> 16) | 0xDEAD_0000];
+        let mut words = addresses().to_vec();
+        words.extend([
+            vop2("v_mul_u32_u24", 1, LITERAL, v(0)),
+            0x0001_0307,
+            vop2("v_xor_b32", 1, LITERAL, v(1)),
+            0xA5C3_0000,
+            vop2("v_mul_u32_u24", 5, LITERAL, v(0)),
+            0x0002_F1D3,
+            vop2("v_xor_b32", 5, LITERAL, v(5)),
+            0x8B7E_6C5D,
+            vop1("v_mov_b32", 13, inline(1)),
+            vopc("v_cmp_lt_i16", v(1), 5),
+            vop2("v_cndmask_b32", 10, inline(0), v(13)),
+            vopc("v_cmp_lt_u16", v(1), 5),
+            vop2("v_cndmask_b32", 11, inline(0), v(13)),
+            vopc("v_cmp_eq_u16", SDWA, 2),
+            1 << 31 | 6 << 24 | 5 << 16 | 1 << 15 | 20 << 8 | 1,
+        ]);
+        words.extend(vop3(
+            "v_cndmask_b32",
+            12,
+            [inline(0), inline(1), 20],
+            [0, 0, 0],
+        ));
+        words.extend(vop3("v_cmp_ge_i16", 22, [v(1), LITERAL, 0], [0, 0, 0]));
+        words.push(0x0000_FFF0);
+        words.extend(vop3(
+            "v_cndmask_b32",
+            14,
+            [inline(0), inline(1), 22],
+            [0, 0, 0],
+        ));
+        words.extend(vop3("v_cmp_gt_u16", 24, [inline(-1), v(5), 0], [0, 0, 0]));
+        words.extend(vop3(
+            "v_cndmask_b32",
+            15,
+            [inline(0), inline(1), 24],
+            [0, 0, 0],
+        ));
+        words.extend([
+            vopc("v_cmp_ne_u16", inline(0), 1),
+            vop2("v_cndmask_b32", 16, inline(0), v(13)),
+            vop1("v_mov_b32", 17, inline(0)),
+            vopc("v_cmpx_ne_u16", inline(0), 5),
+            vop1("v_mov_b32", 17, inline(1)),
+            sop1("s_mov_b32", 126, inline(-1)),
+            sop1("s_mov_b32", 127, inline(-1)),
+        ]);
+        for (slot, register) in (0..).zip([10, 11, 12, 14, 15, 16, 17]) {
+            words.extend(store(register, slot));
+        }
+        words.push(sopp("s_endpgm", 0));
+        let low = |value: u32| value & 0xFFFF;
+        let expected: [&dyn Fn(u32) -> bool; 7] = [
+            &|lane| signed_short(first_short(lane)) < signed_short(second_short(lane)),
+            &|lane| low(first_short(lane)) < low(second_short(lane)),
+            &|lane| first_short(lane) >> 16 == first_short(5) >> 16,
+            &|lane| signed_short(first_short(lane)) >= -16,
+            &|lane| low(second_short(lane)) < 0xFFFF,
+            &|lane| low(first_short(lane)) != 0,
+            &|lane| low(second_short(lane)) != 0,
+        ];
+        for wave64 in [false, true] {
+            let lanes = if wave64 { 64 } else { 32 };
+            let Some(memory) = results(&words, wave64, &user) else {
+                return;
+            };
+            for (slot, test) in expected.iter().enumerate() {
+                let want: Vec<u32> = (0..u32::try_from(lanes).unwrap())
+                    .map(|lane| u32::from(test(lane)))
+                    .collect();
+                assert_eq!(
+                    stored(&memory, slot, lanes),
+                    &want[..],
+                    "slot {slot}, wave of {lanes}"
+                );
+            }
         }
     }
 }
