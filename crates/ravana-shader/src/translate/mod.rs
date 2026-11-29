@@ -182,6 +182,9 @@ pub(crate) struct Translator<'a> {
     exports: export::Exports,
     /// A mesh program's limits and threads.
     mesh: mesh::MeshState,
+    /// The address the first half of a merged stage jumps to its second
+    /// half with, as it starts in the scalar registers.
+    next_half: Option<[Value; 2]>,
 }
 
 /// Translates `program`, whose container's signatures are `signatures`.
@@ -216,6 +219,13 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
             vertex::check_lanes(&instructions)?;
             translator.vertex_interface(signatures, stage)?;
             translator.vertex_prologue(stage)?;
+            [0; 3]
+        }
+        (StageIo::Vertex(stage), Stage::Es) => {
+            translator.kind = Kind::Vertex;
+            vertex::check_lanes(&instructions)?;
+            translator.export_interface(signatures, stage)?;
+            translator.export_prologue(stage)?;
             [0; 3]
         }
         (StageIo::Mesh(stage), Stage::Ms) => {
@@ -281,6 +291,7 @@ impl<'a> Translator<'a> {
             round16: Some(half::NEAREST),
             exports: export::Exports::default(),
             mesh: mesh::MeshState::default(),
+            next_half: None,
         }
     }
 

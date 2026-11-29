@@ -18,7 +18,7 @@ use crate::dxil::container::Kind;
 use crate::dxil::signature::{Element, Interpolation, Semantic};
 use crate::dxil::{Binary, Value};
 use crate::isa::{Encoding, Instruction, Op, bits, byte};
-use crate::native::{Output, Usage};
+use crate::native::{Output, Stage, Usage};
 use crate::signature::Signature;
 
 /// The export target of the position.
@@ -387,6 +387,19 @@ impl Translator<'_> {
         match (self.kind, instruction.encoding) {
             (Kind::Vertex, Encoding::Sop1) if op.name == "s_swappc_b64" => {
                 Some(self.fetch_call(instruction))
+            }
+            (Kind::Vertex, Encoding::Ds) if self.program.stage == Stage::Es => {
+                Some(self.record_write(instruction, op.name))
+            }
+            (Kind::Vertex, Encoding::Sopp)
+                if self.program.stage == Stage::Es && op.name == "s_barrier" =>
+            {
+                Some(Ok(()))
+            }
+            (Kind::Vertex, Encoding::Sop1)
+                if self.program.stage == Stage::Es && op.name == "s_setpc_b64" =>
+            {
+                Some(self.next_half(instruction))
             }
             (Kind::Vertex | Kind::Mesh, Encoding::Exp) => Some(self.stage_export(instruction)),
             (Kind::Mesh, Encoding::Sopp) => self.mesh_control(instruction),

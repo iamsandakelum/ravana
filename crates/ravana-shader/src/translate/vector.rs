@@ -8,6 +8,7 @@ use super::{EXEC_HI, EXEC_LO, NULL, Refusal, Translator, VCC_LO};
 use crate::dxil::op::Operation;
 use crate::dxil::{Binary, Cast, Predicate, Value};
 use crate::isa::{Encoding, Instruction, Op, Ty, bits, byte, half};
+use crate::native::Stage;
 
 /// One source of a vector instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1041,7 +1042,13 @@ impl Translator<'_> {
 
     /// `v_mbcnt_lo_u32_b32` and `v_mbcnt_hi_u32_b32`: the set bits of the
     /// mask below this lane, in the low or high 32 lanes, plus `addend`.
+    /// The halves of a merged stage run each vertex or primitive as the
+    /// first lane of its wave, which the hardware may give it as well as
+    /// any other, so no lane lies below.
     fn mask_count(&mut self, name: &str, mask: Value, addend: Value, half: u8) -> Value {
+        if matches!(self.program.stage, Stage::Es | Stage::Gs) {
+            return addend;
+        }
         let high = name == "v_mbcnt_hi_u32_b32";
         let int = self.types.int;
         let below = if high && half == 0 {

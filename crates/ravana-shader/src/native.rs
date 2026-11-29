@@ -37,6 +37,8 @@
 //!            row, slot, flags (bit 0 16-bit, 1 two 16-bit rows packed);
 //!            +0x188 u32 count; +0x18c u32 SPI_SHADER_PGM_RSRC2_VS; +0x1a0
 //!            u32 PA_CL_VS_OUT_CNTL; +0x1a8 u32 VGPR_COMP_CNT
+//! ES  as VS; an output's parameter is its row's slot in the vertex records
+//!     the program writes to the data share for the geometry program
 //! CS  +0x24  u32 COMPUTE_PGM_RSRC2, +0x28 u32 × 3 thread-group size
 //! MS  +0xc8  outputs as VS (a parameter's bit 7: per primitive), +0x188 count;
 //!            +0x194 u32 PA_CL_VS_OUT_CNTL; +0x448 u16 group lanes, u16 most
@@ -634,7 +636,7 @@ fn record(payload: &[u8], stage: Stage, at: u64) -> Result<Program, ShaderError>
     let lds_bytes = u32_at(record, 0x4c)?;
     let io = match stage {
         Stage::Ps => pixel(stage_data, code.len())?,
-        Stage::Vs => vertex(stage_data, flags)?,
+        Stage::Vs | Stage::Es => vertex(stage_data, flags)?,
         Stage::Cs => StageIo::Compute(Dispatch {
             rsrc2: u32_at(stage_data, 0x24)?,
             threads: [
@@ -644,7 +646,7 @@ fn record(payload: &[u8], stage: Stage, at: u64) -> Result<Program, ShaderError>
             ],
         }),
         Stage::Ms => mesh(stage_data)?,
-        Stage::Ls | Stage::Hs | Stage::Es | Stage::Gs => StageIo::None,
+        Stage::Ls | Stage::Hs | Stage::Gs => StageIo::None,
     };
     Ok(Program {
         stage,
