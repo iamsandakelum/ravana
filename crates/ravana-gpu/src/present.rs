@@ -1,24 +1,41 @@
 //! Frames shown in the game's window: a swap chain on the PC's graphics
 //! device, driven by the game's own presents from a thread of its own, so
-//! the game's render thread never waits on the display. Until the game's
-//! drawing is translated, each frame shown is black.
+//! the game's render thread never waits on the display. Each frame shows
+//! the PC texture behind the game's front buffer, drawn through its source
+//! rectangle into its place on the screen, scaled to fit and bordered in
+//! black.
 
 use std::mem::ManuallyDrop;
-use std::sync::{Condvar, Mutex, MutexGuard, Once, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
+use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_FENCE_FLAG_NONE,
-    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-    D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES,
-    D3D12_RESOURCE_TRANSITION_BARRIER, ID3D12CommandAllocator, ID3D12CommandList,
-    ID3D12CommandQueue, ID3D12DescriptorHeap, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList,
-    ID3D12Resource,
+    D3D_ROOT_SIGNATURE_VERSION_1, D3D12_BLEND_DESC, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD,
+    D3D12_BLEND_ZERO, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_COMPARISON_FUNC_NEVER, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CULL_MODE_NONE,
+    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_RANGE,
+    D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_FENCE_FLAG_NONE, D3D12_FILL_MODE_SOLID,
+    D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_GPU_DESCRIPTOR_HANDLE,
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+    D3D12_RASTERIZER_DESC, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_STATE_PRESENT,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER,
+    D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
+    D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
+    D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_BYTECODE, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SHADER_VISIBILITY_PIXEL,
+    D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_STATIC_SAMPLER_DESC,
+    D3D12_TEX2D_ARRAY_SRV, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_VIEWPORT,
+    D3D12SerializeRootSignature, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue,
+    ID3D12DescriptorHeap, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList,
+    ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
@@ -34,6 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::Interface;
 
 use crate::host;
+use crate::texture::HostTexture;
 
 /// Buffers the swap chain cycles through.
 const BUFFERS: u32 = 3;
@@ -44,8 +62,57 @@ const DISPLAY_WAIT_MS: u32 = 1000;
 /// The colour shown until the game's frames are.
 const BLANK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
+/// The programs that draw a frame into a buffer: a triangle covering the
+/// viewport, sampling the frame through the rectangle `region` gives in
+/// texture coordinates.
+const BLIT: &str = r"
+cbuffer Region : register(b0) { float4 region; };
+Texture2D<float4> frame : register(t0);
+SamplerState smooth : register(s0);
+struct Corner { float4 position : SV_Position; float2 uv : TEXCOORD0; };
+Corner vs(uint id : SV_VertexID) {
+    float2 at = float2((id << 1) & 2, id & 2);
+    Corner corner;
+    corner.position = float4(at * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    corner.uv = region.xy + at * (region.zw - region.xy);
+    return corner;
+}
+float4 ps(Corner corner) : SV_Target {
+    return float4(frame.SampleLevel(smooth, corner.uv, 0.0).rgb, 1.0);
+}
+";
+
+/// A frame to show: the PC texture behind the game's front buffer, the
+/// rectangle of it shown in texels, and its place on the screen as
+/// fractions of the window.
+#[derive(Debug, Clone)]
+pub(crate) struct Shown {
+    /// The front buffer's PC texture.
+    pub(crate) texture: Arc<HostTexture>,
+    /// Left, top, right and bottom of the part shown; the whole when `None`.
+    pub(crate) source: Option<[i32; 4]>,
+    /// Left, top, right and bottom of its place; the whole window when
+    /// `None`.
+    pub(crate) place: Option<[f32; 4]>,
+}
+
+/// The frames the game has finished and the last one it named.
+#[derive(Debug)]
+struct Frames {
+    /// Frames finished.
+    finished: u64,
+    /// The last frame named.
+    shown: Option<Shown>,
+}
+
 /// Frames the game has finished, and woken as each one is.
-static FRAMES: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+static FRAMES: (Mutex<Frames>, Condvar) = (
+    Mutex::new(Frames {
+        finished: 0,
+        shown: None,
+    }),
+    Condvar::new(),
+);
 
 /// A lock, whether or not a panicking thread held it.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -65,9 +132,15 @@ pub(crate) fn start(window: usize) {
     });
 }
 
-/// Tells the presenter the game has finished a frame.
-pub(crate) fn frame() {
-    *lock(&FRAMES.0) += 1;
+/// Tells the presenter the game has finished a frame showing `shown`, or
+/// the last frame it named when `None`.
+pub(crate) fn frame(shown: Option<Shown>) {
+    let mut frames = lock(&FRAMES.0);
+    frames.finished += 1;
+    if shown.is_some() {
+        frames.shown = shown;
+    }
+    drop(frames);
     FRAMES.1.notify_one();
 }
 
@@ -82,13 +155,17 @@ fn serve(window: usize) {
             return;
         }
     };
-    let mut shown = 0_u64;
+    let mut finished = 0_u64;
     loop {
-        shown = *FRAMES
-            .1
-            .wait_while(lock(&FRAMES.0), |frames| *frames == shown)
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Err(error) = presenter.present() {
+        let frame = {
+            let frames = FRAMES
+                .1
+                .wait_while(lock(&FRAMES.0), |frames| frames.finished == finished)
+                .unwrap_or_else(PoisonError::into_inner);
+            finished = frames.finished;
+            frames.shown.clone()
+        };
+        if let Err(error) = presenter.present(frame.as_ref()) {
             tracing::warn!(target: "d3d12", %error, "a frame could not be shown");
         }
     }
@@ -165,6 +242,192 @@ struct Presenter {
     size: (u32, u32),
     /// The swap chain's flags.
     flags: DXGI_SWAP_CHAIN_FLAG,
+    /// What draws frames into the buffers; `None` when it could not be
+    /// made, and frames stay black.
+    blit: Option<Blit>,
+}
+
+/// What draws a frame into a buffer.
+struct Blit {
+    /// The root signature: the rectangle's four constants, then the frame.
+    root: ID3D12RootSignature,
+    /// The pipeline.
+    pipeline: ID3D12PipelineState,
+    /// One frame view per buffer, visible to shaders.
+    views: ID3D12DescriptorHeap,
+    /// Bytes between views.
+    view_size: usize,
+}
+
+impl Blit {
+    /// The programs, root signature and views on `device`.
+    fn new(device: &ID3D12Device) -> Result<Self, String> {
+        let vertex =
+            ravana_d3d::compile_hlsl(BLIT, "vs", "vs_5_1").map_err(|error| error.to_string())?;
+        let pixel =
+            ravana_d3d::compile_hlsl(BLIT, "ps", "ps_5_1").map_err(|error| error.to_string())?;
+        let root = blit_root(device)?;
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: ManuallyDrop::new(Some(root.clone())),
+            VS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: vertex.as_ptr().cast(),
+                BytecodeLength: vertex.len(),
+            },
+            PS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: pixel.as_ptr().cast(),
+                BytecodeLength: pixel.len(),
+            },
+            BlendState: {
+                let mut blend = D3D12_BLEND_DESC::default();
+                blend.RenderTarget[0].RenderTargetWriteMask = 0xF;
+                blend.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+                blend.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO;
+                blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+                blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+                blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
+                blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                blend
+            },
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            RTVFormats: std::array::from_fn(|index| {
+                if index == 0 {
+                    DXGI_FORMAT_R8G8B8A8_UNORM
+                } else {
+                    DXGI_FORMAT_UNKNOWN
+                }
+            }),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        let pipeline = unsafe { device.CreateGraphicsPipelineState(&raw const desc) };
+        drop(ManuallyDrop::into_inner(desc.pRootSignature));
+        let pipeline = pipeline.map_err(|error| error.to_string())?;
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: BUFFERS,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        let views: ID3D12DescriptorHeap =
+            unsafe { device.CreateDescriptorHeap(&raw const heap_desc) }
+                .map_err(|error| error.to_string())?;
+        let view_size = usize::try_from(unsafe {
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        })
+        .unwrap_or(0);
+        Ok(Self {
+            root,
+            pipeline,
+            views,
+            view_size,
+        })
+    }
+}
+
+/// The blit's root signature: four constants for the vertex program, one
+/// view for the pixel program, and a bilinear sampler clamped at the edges.
+fn blit_root(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+    let range = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    };
+    let parameters = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 4,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &raw const range,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        },
+    ];
+    let sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        MaxLOD: f32::MAX,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        ..Default::default()
+    };
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: 2,
+        pParameters: parameters.as_ptr(),
+        NumStaticSamplers: 1,
+        pStaticSamplers: &raw const sampler,
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    let mut blob: Option<ID3DBlob> = None;
+    unsafe {
+        D3D12SerializeRootSignature(
+            &raw const desc,
+            D3D_ROOT_SIGNATURE_VERSION_1,
+            &raw mut blob,
+            None,
+        )
+    }
+    .map_err(|error| error.to_string())?;
+    let blob = blob.ok_or_else(|| String::from("no root signature"))?;
+    let start = unsafe { blob.GetBufferPointer() }.cast::<u8>();
+    let length = unsafe { blob.GetBufferSize() };
+    let bytes = unsafe { std::slice::from_raw_parts(start, length) };
+    unsafe { device.CreateRootSignature(0, bytes) }.map_err(|error| error.to_string())
+}
+
+/// Where a frame of `width` by `height` texels goes in a buffer of
+/// `buffer` size inside `place`: as large as fits without stretching,
+/// centred.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "window sizes are far below 2^24"
+)]
+fn fitted(width: f32, height: f32, buffer: (u32, u32), place: [f32; 4]) -> D3D12_VIEWPORT {
+    let (buffer_width, buffer_height) = (buffer.0 as f32, buffer.1 as f32);
+    let area = [
+        place[0] * buffer_width,
+        place[1] * buffer_height,
+        (place[2] - place[0]) * buffer_width,
+        (place[3] - place[1]) * buffer_height,
+    ];
+    let scale = (area[2] / width.max(1.0)).min(area[3] / height.max(1.0));
+    let (shown_width, shown_height) = (width * scale, height * scale);
+    D3D12_VIEWPORT {
+        TopLeftX: area[0] + (area[2] - shown_width) / 2.0,
+        TopLeftY: area[1] + (area[3] - shown_height) / 2.0,
+        Width: shown_width,
+        Height: shown_height,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    }
 }
 
 impl Presenter {
@@ -242,7 +505,11 @@ impl Presenter {
             event,
             size,
             flags,
+            blit: None,
         };
+        presenter.blit = Blit::new(&presenter.device)
+            .inspect_err(|error| tracing::warn!(target: "d3d12", error, "frames cannot be drawn into the window; they stay black"))
+            .ok();
         presenter.make_targets()?;
         tracing::info!(target: "d3d12", width = size.0, height = size.1, "frames are shown in the game's window");
         Ok(presenter)
@@ -291,8 +558,103 @@ impl Presenter {
         self.make_targets()
     }
 
-    /// Shows one frame.
-    fn present(&mut self) -> windows::core::Result<()> {
+    /// Draws `shown` into buffer `index`, the target the list renders to.
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "texture and window sizes are far below 2^24"
+    )]
+    fn draw(&self, shown: &Shown, index: usize) {
+        let Some(blit) = &self.blit else {
+            return;
+        };
+        let texture = shown.texture.resource();
+        let desc = unsafe { texture.GetDesc() };
+        let (width, height) = (u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height);
+        let [left, top, right, bottom] = shown
+            .source
+            .filter(|&[left, top, right, bottom]| {
+                0 <= left
+                    && left < right
+                    && u32::try_from(right).is_ok_and(|right| right <= width)
+                    && 0 <= top
+                    && top < bottom
+                    && u32::try_from(bottom).is_ok_and(|bottom| bottom <= height)
+            })
+            .unwrap_or([0, 0, width.cast_signed(), height.cast_signed()]);
+        let place = shown
+            .place
+            .filter(|&[left, top, right, bottom]| {
+                [left, top, right, bottom]
+                    .iter()
+                    .all(|value| (0.0..=1.0).contains(value))
+                    && left < right
+                    && top < bottom
+            })
+            .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        let format = shown.texture.view_format(0);
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT(format.cast_signed()),
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: 0x1688,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    FirstArraySlice: 0,
+                    ArraySize: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        let cpu = unsafe { blit.views.GetCPUDescriptorHandleForHeapStart() };
+        let gpu = unsafe { blit.views.GetGPUDescriptorHandleForHeapStart() };
+        let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu.ptr + index * blit.view_size,
+        };
+        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: gpu.ptr + (index * blit.view_size) as u64,
+        };
+        unsafe {
+            self.device
+                .CreateShaderResourceView(texture, Some(&raw const view), cpu);
+        }
+        let region = [
+            left as f32 / width as f32,
+            top as f32 / height as f32,
+            right as f32 / width as f32,
+            bottom as f32 / height as f32,
+        ]
+        .map(f32::to_bits);
+        let viewport = fitted(
+            (right - left) as f32,
+            (bottom - top) as f32,
+            self.size,
+            place,
+        );
+        let scissor = RECT {
+            left: viewport.TopLeftX as i32,
+            top: viewport.TopLeftY as i32,
+            right: (viewport.TopLeftX + viewport.Width).ceil() as i32,
+            bottom: (viewport.TopLeftY + viewport.Height).ceil() as i32,
+        };
+        let target = self.target(index);
+        let list = &self.list;
+        unsafe { list.SetGraphicsRootSignature(&blit.root) };
+        unsafe { list.SetPipelineState(&blit.pipeline) };
+        unsafe { list.SetDescriptorHeaps(&[Some(blit.views.clone())]) };
+        unsafe { list.SetGraphicsRoot32BitConstants(0, 4, region.as_ptr().cast(), 0) };
+        unsafe { list.SetGraphicsRootDescriptorTable(1, gpu) };
+        unsafe { list.RSSetViewports(&[viewport]) };
+        unsafe { list.RSSetScissorRects(&[scissor]) };
+        unsafe { list.OMSetRenderTargets(1, Some(&raw const target), false, None) };
+        unsafe { list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
+        unsafe { list.DrawInstanced(3, 1, 0, 0) };
+    }
+
+    /// Shows one frame, `shown` drawn into it when there is one.
+    fn present(&mut self, shown: Option<&Shown>) -> windows::core::Result<()> {
         let _ = unsafe { WaitForSingleObjectEx(self.waitable, DISPLAY_WAIT_MS, true) };
         let size = client_size(self.window);
         if size.0 == 0 || size.1 == 0 {
@@ -318,6 +680,9 @@ impl Presenter {
             self.list
                 .ClearRenderTargetView(self.target(index), &BLANK, None);
         };
+        if let Some(shown) = shown {
+            self.draw(shown, index);
+        }
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 buffer,
@@ -340,5 +705,23 @@ impl Drop for Presenter {
     fn drop(&mut self) {
         let _ = self.wait_for(self.signalled);
         let _ = unsafe { CloseHandle(self.event) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fitted;
+
+    /// A frame keeps its shape: centred with borders on the long sides,
+    /// inside its place.
+    #[test]
+    fn fits_frames() {
+        let wide = fitted(3840.0, 2160.0, (2560, 1600), [0.0, 0.0, 1.0, 1.0]);
+        assert!((wide.Width - 2560.0).abs() < 0.01);
+        assert!((wide.Height - 1440.0).abs() < 0.01);
+        assert!((wide.TopLeftY - 80.0).abs() < 0.01);
+        let tall = fitted(1000.0, 2000.0, (2000, 1000), [0.5, 0.0, 1.0, 1.0]);
+        assert!((tall.Width - 500.0).abs() < 0.01);
+        assert!((tall.TopLeftX - 1250.0).abs() < 0.01);
     }
 }

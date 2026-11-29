@@ -13,11 +13,12 @@ use windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue;
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::core::{GUID, Interface};
 
-use crate::fence;
 use crate::object::{
     E_INVALIDARG, Kind, Object, PAGEABLE, S_OK, SLOTS, Table, add_ref, hand_over, kind,
     missing_slots, query, release, table,
 };
+use crate::remap::{self, PageRange};
+use crate::{fence, title};
 
 /// The queue's method table.
 static TABLE: Table = Table({
@@ -276,18 +277,41 @@ unsafe extern "system" fn desc(this: *mut c_void, out: *mut QueueDesc) -> *mut Q
     out
 }
 
-/// `CopyPageMappingsBatchX`: page tables follow Ravana's books, so the
-/// batch is accepted; the books learn it with the graphics translation.
-extern "system" fn copy_page_mappings(
+/// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: the
+/// page directory's twin takes the batches' entries at the call. Its GPU
+/// copy takes them at once too, which is the queue's order while GPU work
+/// is done as soon as it is submitted.
+///
+/// # Safety
+///
+/// `batches` points to `count` batches of the game's, or is null.
+unsafe extern "system" fn copy_page_mappings(
     _this: *mut c_void,
     count: u32,
-    _batches: *const c_void,
-    _pool: u64,
-    _pool_pages: u32,
+    batches: *const remap::Batch,
+    pool: u64,
+    pool_pages: u32,
     _flags: u32,
 ) -> i32 {
+    let Some(read) = (unsafe { remap::read_batches(count, batches) }) else {
+        return E_INVALIDARG;
+    };
+    let batches: Vec<(u64, &[PageRange])> = read
+        .iter()
+        .map(|(destination, ranges)| (*destination, ranges.as_slice()))
+        .collect();
+    let title = title::title();
+    let plan = title.remap(&batches, pool, pool_pages);
+    plan.apply_now(title.directory());
     if !REMAPPED.swap(true, Ordering::Relaxed) {
-        tracing::info!(target: "d3d12", batches = count, "the game remaps GPU pages");
+        tracing::info!(
+            target: "d3d12",
+            batches = count,
+            pages = plan.pages(),
+            refused = plan.refused(),
+            registered_pool = remap::is_pool(pool),
+            "the game remaps GPU pages"
+        );
     }
     S_OK
 }
@@ -295,22 +319,77 @@ extern "system" fn copy_page_mappings(
 /// `PresentX(planes, plane parameters, parameters)`: nothing is drawn yet.
 /// Every few seconds the frames presented and their rate are logged, so a
 /// game that runs can be told from one that waits.
-extern "system" fn present(
+unsafe extern "system" fn present(
     _this: *mut c_void,
     planes: u32,
-    _plane_parameters: *const c_void,
+    plane_parameters: *const Plane,
     _parameters: *const c_void,
 ) -> i32 {
     if !PRESENTED.swap(true, Ordering::Relaxed) {
         tracing::info!(target: "d3d12", planes, "the game presented its first frame");
     }
     heartbeat();
-    crate::present::frame();
+    crate::vram::presented();
+    let shown = if planes == 0 {
+        None
+    } else {
+        unsafe { shown(plane_parameters) }
+    };
+    crate::present::frame(shown);
     S_OK
+}
+
+/// One plane of `PresentX`: what it shows and where.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Plane {
+    /// The game's own token for it.
+    token: u64,
+    /// The resources it shows.
+    count: u32,
+    /// Those resources.
+    resources: *const *mut c_void,
+    /// A source rectangle per resource, in texels: left, top, right and
+    /// bottom; null for the whole.
+    source: *const [i32; 4],
+    /// Its place on the screen as fractions of it; null for the whole.
+    place: *const [f32; 4],
+    /// Its colour space.
+    colour_space: u32,
+    /// Further options.
+    options: [u32; 7],
+}
+
+/// What the first plane at `plane` shows, if its first resource has a PC
+/// texture.
+///
+/// # Safety
+///
+/// `plane` is null or a plane whose pointers are null or valid.
+unsafe fn shown(plane: *const Plane) -> Option<crate::present::Shown> {
+    if plane.is_null() {
+        return None;
+    }
+    let plane = unsafe { plane.read_unaligned() };
+    if plane.count == 0 || plane.resources.is_null() {
+        return None;
+    }
+    let resource = unsafe { plane.resources.read_unaligned() };
+    let texture = unsafe { crate::resource::host_texture(resource) }?;
+    let source = (!plane.source.is_null()).then(|| unsafe { plane.source.read_unaligned() });
+    let screen = (!plane.place.is_null()).then(|| unsafe { plane.place.read_unaligned() });
+    Some(crate::present::Shown {
+        texture,
+        source,
+        place: screen,
+    })
 }
 
 /// Seconds between two heartbeat lines.
 const HEARTBEAT: Duration = Duration::from_secs(5);
+
+/// How many of the busiest dropped list calls a heartbeat names.
+const DROPPED_SHOWN: usize = 12;
 
 /// Frames presented so far, and when and at how many frames the last
 /// heartbeat was.
@@ -329,9 +408,61 @@ fn heartbeat() {
             frames.1 = Some((Instant::now(), count));
             drop(frames);
             tracing::info!(target: "d3d12", frames = count, fps = format_args!("{rate:.1}"), "frames presented");
+            log_dropped(presented);
+            let made = crate::texture::made();
+            if made.textures > 0 {
+                tracing::info!(
+                    target: "d3d12",
+                    textures = made.textures,
+                    ms = made.micros / 1000,
+                    slowest_ms = made.slowest / 1000,
+                    device_wait_ms = made.waited / 1000,
+                    placed = made.placed,
+                    placed_us = made.placed_micros,
+                    "PC textures made"
+                );
+            }
+            let uploaded = crate::upload::uploaded();
+            if uploaded.textures + uploaded.unreadable > 0 {
+                tracing::info!(
+                    target: "d3d12",
+                    textures = uploaded.textures,
+                    mib = uploaded.bytes >> 20,
+                    unreadable = uploaded.unreadable,
+                    ms = uploaded.micros / 1000,
+                    "textures uploaded"
+                );
+            }
         }
         Some(_) => {}
     }
+}
+
+/// Logs the list calls dropped over the last `frames` frames, per frame,
+/// the busiest first.
+fn log_dropped(frames: u32) {
+    let calls = crate::list::dropped_calls();
+    if calls.is_empty() || frames == 0 {
+        return;
+    }
+    let shown: Vec<String> = calls
+        .iter()
+        .take(DROPPED_SHOWN)
+        .map(|&(slot, count)| {
+            let per_frame = u32::try_from(count).map_or(f64::MAX, f64::from) / f64::from(frames);
+            format!(
+                "{:#x} {} {per_frame:.1}",
+                slot * 8,
+                crate::names::method(kind::LIST, slot)
+            )
+        })
+        .collect();
+    tracing::info!(
+        target: "d3d12",
+        slots = calls.len(),
+        calls = shown.join(", "),
+        "list calls per frame not translated yet"
+    );
 }
 
 #[cfg(test)]

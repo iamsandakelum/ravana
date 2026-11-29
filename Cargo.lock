@@ -457,6 +457,7 @@ dependencies = [
  "ravana-core",
  "ravana-d3d",
  "ravana-formats",
+ "ravana-hle",
  "ravana-shader",
  "ravana-sys",
  "tracing",

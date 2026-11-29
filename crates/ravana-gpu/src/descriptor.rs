@@ -222,6 +222,7 @@ pub(crate) unsafe extern "system" fn create_shader_resource_view(
     }
     let desc = unsafe { desc.read_unaligned() };
     if desc[1] != BUFFER_VIEW {
+        let _ = unsafe { resource::host_texture(resource) };
         return;
     }
     let words = unsafe { resource::buffer_address(resource) }.map_or([0; 4], |address| {
@@ -270,24 +271,6 @@ pub(crate) unsafe extern "system" fn create_unordered_access_view(
         )
     });
     unsafe { write_buffer_view(destination, words) };
-}
-
-/// `CreateRenderTargetView(resource, desc, destination)`.
-pub(crate) extern "system" fn create_render_target_view(
-    _device: *mut c_void,
-    _resource: *mut c_void,
-    _desc: *const c_void,
-    _destination: u64,
-) {
-}
-
-/// `CreateDepthStencilView(resource, desc, destination)`.
-pub(crate) extern "system" fn create_depth_stencil_view(
-    _device: *mut c_void,
-    _resource: *mut c_void,
-    _desc: *const c_void,
-    _destination: u64,
-) {
 }
 
 /// `CreatePlacedRawShaderResourceViewX` and its unordered twin.

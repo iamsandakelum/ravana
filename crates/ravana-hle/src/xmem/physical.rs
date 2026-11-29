@@ -1,6 +1,7 @@
 //! Physical pages: 64 KiB frames the game allocates by number and maps into
 //! its own reservations, at as many addresses as it likes. Each allocation
-//! is a committed page-file section and each page a 64 KiB slice of one.
+//! is one committed page-file section, or several of at most
+//! [`MAX_SECTION`] bytes, and each page a 64 KiB slice of one.
 //!
 //! Ravana's books are the authority on which page every mapped address
 //! shows and on the placeholders the game believes it has. The host
@@ -14,9 +15,12 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use ravana_core::memory::{Event, Section as Shown};
 use ravana_sys::section::{Section, View};
 use ravana_sys::vm;
 
+use super::graphics::MAX_SECTION;
+use super::{classes, events};
 use crate::{FALSE, TRUE};
 
 /// Bytes per page.
@@ -51,6 +55,8 @@ static BOOKS: Mutex<Books> = Mutex::new(Books::new());
 /// that Ravana writes streamed data through.
 #[derive(Debug)]
 struct Backing {
+    /// The section's id for the graphics layer.
+    id: u64,
     /// The section.
     section: Section,
     /// A view of the whole section, made on first use; `None` when the
@@ -65,6 +71,22 @@ impl Backing {
             .get_or_init(|| self.section.map().ok())
             .as_ref()
             .map(|view| view.as_ptr().addr())
+    }
+
+    /// The section as the graphics layer is told of it.
+    fn shown(&self) -> Shown {
+        Shown {
+            id: self.id,
+            handle: self.section.raw_handle().0.addr(),
+            bytes: self.section.size() as u64,
+        }
+    }
+}
+
+impl Drop for Backing {
+    /// Tells the graphics layer the section is gone.
+    fn drop(&mut self) {
+        events::emit(&Event::Released { section: self.id });
     }
 }
 
@@ -195,7 +217,8 @@ impl Books {
         }) {
             return true;
         }
-        if self.views.remove(&address).is_some() {
+        let replaced = self.views.remove(&address).is_some();
+        if replaced {
             if let Err(error) = unsafe { vm::unmap_view(address) } {
                 failed(address, &error.to_string());
                 return false;
@@ -210,10 +233,20 @@ impl Books {
             PAGE,
         ) {
             Ok(()) => {
+                events::emit(&Event::Mapped {
+                    va: address as u64,
+                    bytes: PAGE as u64,
+                    section: frame.section.shown(),
+                    offset: frame.offset,
+                    class: classes::class_at(address),
+                });
                 self.views.insert(address, frame);
                 true
             }
             Err(error) => {
+                if replaced {
+                    unshown(address);
+                }
                 failed(address, &error.to_string());
                 false
             }
@@ -226,7 +259,10 @@ impl Books {
             return true;
         }
         match unsafe { vm::unmap_view(address) } {
-            Ok(()) => true,
+            Ok(()) => {
+                unshown(address);
+                true
+            }
             Err(error) => {
                 failed(address, &error.to_string());
                 false
@@ -302,6 +338,14 @@ impl Books {
         let _ = unsafe { vm::coalesce_placeholders(start, size) };
         vm::query(start).is_ok_and(|region| region.allocation_base == start && region.size == size)
     }
+}
+
+/// Tells the graphics layer the page at `address` shows nothing now.
+fn unshown(address: usize) {
+    events::emit(&Event::Unmapped {
+        va: address as u64,
+        bytes: PAGE as u64,
+    });
 }
 
 /// Locks the page table.
@@ -498,35 +542,51 @@ pub(crate) fn allocated_bytes() -> usize {
     pages().allocated * PAGE
 }
 
-/// Allocates `wanted` pages as one section and returns their numbers, or
-/// nothing when the host or the page numbers run out.
+/// Allocates `wanted` pages, in sections of at most [`MAX_SECTION`] bytes
+/// that the GPU can open, and returns their numbers, or nothing when the
+/// host or the page numbers run out.
 fn allocate(wanted: usize) -> Vec<usize> {
-    let Some(size) = wanted.checked_mul(PAGE).filter(|&size| size > 0) else {
+    if wanted.checked_mul(PAGE).is_none_or(|size| size == 0) {
         return Vec::new();
-    };
-    let section = match Section::new(size) {
-        Ok(section) => Arc::new(Backing {
-            section,
-            window: OnceLock::new(),
-        }),
-        Err(error) => {
-            tracing::warn!(target: "xmem", wanted, %error, "no section for physical pages");
-            return Vec::new();
+    }
+    let per_section = MAX_SECTION / PAGE;
+    let mut sections = Vec::with_capacity(wanted.div_ceil(per_section));
+    let mut left = wanted;
+    while left > 0 {
+        let take = left.min(per_section);
+        match Section::new(take * PAGE) {
+            Ok(section) => sections.push((
+                Arc::new(Backing {
+                    id: events::section_id(),
+                    section,
+                    window: OnceLock::new(),
+                }),
+                take,
+            )),
+            Err(error) => {
+                tracing::warn!(target: "xmem", wanted, %error, "no section for physical pages");
+                return Vec::new();
+            }
         }
-    };
+        left -= take;
+    }
     let mut table = pages();
     let Some(first) = table.take(wanted) else {
         tracing::warn!(target: "xmem", wanted, "out of physical page numbers");
         return Vec::new();
     };
     let mut numbers = Vec::with_capacity(wanted);
-    for index in 0..wanted {
-        let frame = Frame {
-            section: Arc::clone(&section),
-            offset: u64::try_from(index * PAGE).unwrap_or(u64::MAX),
-        };
-        table.set(first + index, Some(frame));
-        numbers.push((first + index) * FRAMES_PER_PAGE);
+    let mut slot = first;
+    for (section, count) in sections {
+        for index in 0..count {
+            let frame = Frame {
+                section: Arc::clone(&section),
+                offset: u64::try_from(index * PAGE).unwrap_or(u64::MAX),
+            };
+            table.set(slot, Some(frame));
+            numbers.push(slot * FRAMES_PER_PAGE);
+            slot += 1;
+        }
     }
     table.allocated += wanted;
     numbers

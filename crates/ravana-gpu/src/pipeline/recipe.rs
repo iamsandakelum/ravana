@@ -20,9 +20,6 @@ pub(crate) const USER_DWORDS: usize = 32;
 /// The dwords of a whole context.
 pub(crate) const CONTEXT_DWORDS: usize = 64;
 
-/// The resource-heap index of the page directory, at context dword 32.
-pub(crate) const DIRECTORY_INDEX: u32 = 1;
-
 /// The tail's dword of the code address's low half (context dword 34).
 const CODE: usize = 2;
 
@@ -242,7 +239,7 @@ pub(crate) fn tail(
     index: impl Fn(&StaticSampler) -> u32,
 ) -> [u32; CONTEXT_DWORDS - USER_DWORDS] {
     let mut tail = [0; CONTEXT_DWORDS - USER_DWORDS];
-    tail[0] = DIRECTORY_INDEX;
+    tail[0] = crate::views::DIRECTORY_VIEW;
     for (slot, sampler) in tail
         .iter_mut()
         .skip(SAMPLERS)

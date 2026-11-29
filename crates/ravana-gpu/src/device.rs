@@ -16,7 +16,7 @@ use crate::object::{
     E_INVALIDARG, E_NOINTERFACE, E_POINTER, Object, S_FALSE, S_OK, SLOTS, Table, fixed_count, kind,
     missing_slots,
 };
-use crate::{descriptor, features, fence, frame, list, pipeline, queue, resource, sampler};
+use crate::{descriptor, features, fence, frame, list, pipeline, queue, resource, sampler, target};
 
 /// The interface version the layouts are known for: 2.4.
 const KNOWN_VERSION: u32 = 0x0002_0004;
@@ -58,8 +58,8 @@ static TABLE: Table = Table({
     slots[17] = descriptor::create_constant_buffer_view as *const ();
     slots[18] = descriptor::create_shader_resource_view as *const ();
     slots[19] = descriptor::create_unordered_access_view as *const ();
-    slots[20] = descriptor::create_render_target_view as *const ();
-    slots[21] = descriptor::create_depth_stencil_view as *const ();
+    slots[20] = target::create_render_target_view as *const ();
+    slots[21] = target::create_depth_stencil_view as *const ();
     slots[22] = sampler::create_sampler as *const ();
     slots[23] = descriptor::copy as *const ();
     slots[24] = descriptor::copy_simple as *const ();
