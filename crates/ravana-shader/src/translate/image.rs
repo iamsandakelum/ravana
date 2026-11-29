@@ -17,6 +17,10 @@
 //! buffer loads do and integers clamped; stores widen floats exactly and
 //! extend integers by the view's sign.
 //!
+//! The PC samples only with constant texel offsets: an offset register
+//! counts as constant where every lane sampling had it written. Gathers
+//! also take offsets made at run time, six bits an axis as on the console.
+//!
 //! A sampler descriptor (S#) the program builds from constants becomes a
 //! sampler of the program's own, whose heap index the context holds. Other
 //! sampler descriptors carry their sampler heap index in bits 29..12 of
@@ -960,7 +964,7 @@ impl Translator<'_> {
         let offsets = self.offsets(offset, offset_axes, half, gather)?;
         let level = level.first().map(|&bits| self.float_of(bits));
         let words = self.image_descriptor(fields.resource);
-        if sampling.has(Sampling::GATHER) {
+        if gather {
             return self.image_gather(fields, sampling, &words, coordinates, offsets);
         }
         let sampler = self.sampler_handle(fields.sampler, sampling.has(Sampling::COMPARE))?;
