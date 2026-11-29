@@ -255,7 +255,7 @@ impl Translator<'_> {
             return Ok(toward);
         }
         let back = self.widened(toward);
-        let short = self.compare(
+        let fell_short = self.compare(
             if mode == UP {
                 Predicate::Olt
             } else {
@@ -266,7 +266,7 @@ impl Translator<'_> {
         );
         let one = self.int(1);
         let stepped = self.binary(Binary::Add, toward, one);
-        Ok(self.select(short, stepped, toward))
+        Ok(self.select(fell_short, stepped, toward))
     }
 
     /// The exact sum of floats `x` and `y`, rounded to odd: the sum rounded
