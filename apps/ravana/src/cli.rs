@@ -45,6 +45,8 @@ impl PathArgs {
 /// The commands.
 #[derive(Debug, Clone, Copy, Subcommand)]
 pub(crate) enum Command {
+    /// Prepares the game and runs it with Ravana underneath.
+    Run,
     /// Checks this PC and the game dump against what Ravana needs. Read-only.
     Doctor,
     /// Shows where Ravana reads the game and where it writes its own data.

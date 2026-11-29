@@ -1,0 +1,115 @@
+//! Ravana's runtime library. The prepared game executable imports
+//! [`rv_bootstrap`] and enters through it: the runtime binds the game's
+//! original imports, runs its TLS callbacks and then calls its real entry
+//! point.
+
+mod bind;
+mod image;
+mod stubs;
+
+use std::ffi::c_void;
+use std::sync::OnceLock;
+
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::{
+    DLL_PROCESS_ATTACH, DLL_THREAD_ATTACH, DLL_THREAD_DETACH,
+};
+use windows::Win32::System::Threading::ExitProcess;
+
+use crate::image::LoadedImage;
+
+/// A TLS callback of the game's executable.
+type TlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
+
+/// The game's TLS callbacks, once bootstrap has bound its imports.
+static TLS_CALLBACKS: OnceLock<(usize, Vec<usize>)> = OnceLock::new();
+
+/// Entry of the prepared game executable: binds its imports, runs its TLS
+/// callbacks and calls its original entry point, then ends the process with
+/// the game's exit code.
+#[unsafe(no_mangle)]
+pub extern "system" fn rv_bootstrap() -> u32 {
+    let code = match bootstrap() {
+        Ok(code) => code,
+        Err(message) => {
+            tracing::error!("bootstrap failed: {message}");
+            1
+        }
+    };
+    unsafe { ExitProcess(code) }
+}
+
+/// Runs the game. Returns its exit code.
+///
+/// # Errors
+///
+/// Returns a message when the game's image cannot be read or bound.
+fn bootstrap() -> Result<u32, String> {
+    init_logging();
+    let module = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
+    let image = LoadedImage::new(module.0.cast::<u8>().cast_const());
+    let boot = image.boot_record()?;
+    tracing::info!(
+        base = format_args!("{:#x}", image.base_address()),
+        entry = format_args!("{:#x}", boot.entry),
+        "the game's executable is mapped; binding imports"
+    );
+    let report = bind::bind_imports(image, boot.imports)?;
+    tracing::info!(
+        bound = report.bound,
+        stubbed = report.stubbed,
+        "imports bound; running TLS callbacks"
+    );
+    let callbacks = image.tls_callbacks(&boot)?;
+    let _ = TLS_CALLBACKS.set((image.base_address(), callbacks.clone()));
+    run_tls_callbacks(image.base_address(), &callbacks, DLL_PROCESS_ATTACH);
+    tracing::info!("entering the game");
+    let entry = image.address(boot.entry);
+    Ok(call_entry(entry))
+}
+
+/// Starts logging to the file the launcher named, if any.
+fn init_logging() {
+    let file = std::env::var_os("RAVANA_LOG_FILE").map(std::path::PathBuf::from);
+    let _ = ravana_core::logging::init(&ravana_core::logging::LogOptions {
+        default_filter: "info",
+        file: file.as_deref(),
+    });
+}
+
+/// Calls every TLS callback at the addresses in `callbacks` with `reason`.
+///
+/// # Safety
+///
+/// The addresses must be TLS callbacks of the image at `base`, which must be
+/// fully bound.
+fn run_tls_callbacks(base: usize, callbacks: &[usize], reason: u32) {
+    for &address in callbacks {
+        let callback: TlsCallback = unsafe { std::mem::transmute::<usize, TlsCallback>(address) };
+        unsafe { callback(base as *mut c_void, reason, std::ptr::null_mut()) };
+    }
+}
+
+/// Calls the game's original entry point and returns its exit code.
+///
+/// # Safety
+///
+/// `entry` must be the bound game's entry point.
+fn call_entry(entry: usize) -> u32 {
+    let start: unsafe extern "system" fn() -> u32 =
+        unsafe { std::mem::transmute::<usize, unsafe extern "system" fn() -> u32>(entry) };
+    unsafe { start() }
+}
+
+/// Forwards thread start and end notices to the game's TLS callbacks, which
+/// the prepared image detached from the operating system's loader.
+#[unsafe(no_mangle)]
+pub extern "system" fn DllMain(_module: HMODULE, reason: u32, _reserved: *mut c_void) -> i32 {
+    if (reason == DLL_THREAD_ATTACH || reason == DLL_THREAD_DETACH)
+        && let Some((base, callbacks)) = TLS_CALLBACKS.get()
+    {
+        run_tls_callbacks(*base, callbacks, reason);
+    }
+    1
+}

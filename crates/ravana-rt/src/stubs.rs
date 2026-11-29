@@ -1,0 +1,147 @@
+//! Stand-ins for imports nobody implements yet. Each is a small generated
+//! thunk that passes its import's name to [`unimplemented_import`], which logs it
+//! the first time and returns zero to the game.
+
+use std::ffi::c_void;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use windows::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
+    VirtualAlloc, VirtualProtect,
+};
+
+use crate::bind::Symbol;
+
+/// Bytes per thunk.
+const THUNK_SIZE: usize = 32;
+
+/// Thunks per block of executable memory.
+const THUNKS_PER_BLOCK: usize = 2048;
+
+/// One import a thunk stands in for.
+#[derive(Debug)]
+struct StubInfo {
+    /// `dll!name` or `dll!#ordinal`.
+    name: String,
+    /// Whether the first call has been logged.
+    reported: AtomicBool,
+}
+
+/// The block thunks are written into, and how much of it is used.
+#[derive(Debug)]
+struct Block {
+    /// First byte of the block.
+    base: usize,
+    /// Thunks written so far.
+    used: usize,
+}
+
+/// The current block, if any.
+static BLOCK: Mutex<Option<Block>> = Mutex::new(None);
+
+/// Makes a thunk for `symbol` of `dll` and returns its address.
+///
+/// # Errors
+///
+/// Returns a message when no executable memory can be allocated or the
+/// block is full.
+pub(crate) fn make(dll: &str, symbol: &Symbol) -> Result<usize, String> {
+    let name = match symbol {
+        Symbol::Name(name) => format!("{dll}!{name}"),
+        Symbol::Ordinal(ordinal) => format!("{dll}!#{ordinal}"),
+    };
+    let info: &'static StubInfo = Box::leak(Box::new(StubInfo {
+        name,
+        reported: AtomicBool::new(false),
+    }));
+    let mut guard = BLOCK.lock().map_err(|_| "the stub block is poisoned")?;
+    let block = match guard.as_mut() {
+        Some(block) => block,
+        None => guard.insert(Block {
+            base: allocate_block()?,
+            used: 0,
+        }),
+    };
+    if block.used == THUNKS_PER_BLOCK {
+        return Err(String::from(
+            "too many unimplemented imports for one stub block",
+        ));
+    }
+    let address = block.base + block.used * THUNK_SIZE;
+    write_thunk(
+        address,
+        std::ptr::from_ref(info) as usize,
+        unimplemented_import as *const () as usize,
+    );
+    block.used += 1;
+    Ok(address)
+}
+
+/// Makes the stub block executable and read-only.
+///
+/// # Errors
+///
+/// Returns a message when the protection cannot be changed.
+pub(crate) fn seal() -> Result<(), String> {
+    let guard = BLOCK.lock().map_err(|_| "the stub block is poisoned")?;
+    let Some(block) = guard.as_ref() else {
+        return Ok(());
+    };
+    let mut previous = PAGE_PROTECTION_FLAGS(0);
+    unsafe {
+        VirtualProtect(
+            block.base as *const c_void,
+            THUNK_SIZE * THUNKS_PER_BLOCK,
+            PAGE_EXECUTE_READ,
+            &raw mut previous,
+        )
+    }
+    .map_err(|error| format!("sealing the stub block: {error}"))
+}
+
+/// Allocates a writable block for thunks.
+///
+/// # Errors
+///
+/// Returns a message when the allocation fails.
+fn allocate_block() -> Result<usize, String> {
+    let base = unsafe {
+        VirtualAlloc(
+            None,
+            THUNK_SIZE * THUNKS_PER_BLOCK,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+    };
+    if base.is_null() {
+        return Err(String::from("no memory for import stubs"));
+    }
+    Ok(base as usize)
+}
+
+/// Writes `mov rcx, info; mov rax, handler; jmp rax` at `address`.
+///
+/// # Safety
+///
+/// `address` is a free, writable thunk slot in the current block.
+fn write_thunk(address: usize, info: usize, handler: usize) {
+    let mut code = [0xCC_u8; THUNK_SIZE];
+    code[0] = 0x48;
+    code[1] = 0xB9;
+    code[2..10].copy_from_slice(&info.to_le_bytes());
+    code[10] = 0x48;
+    code[11] = 0xB8;
+    code[12..20].copy_from_slice(&handler.to_le_bytes());
+    code[20] = 0xFF;
+    code[21] = 0xE0;
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), address as *mut u8, THUNK_SIZE) };
+}
+
+/// What every stub calls: logs the import the first time and returns zero.
+extern "system" fn unimplemented_import(info: &'static StubInfo) -> u64 {
+    if !info.reported.swap(true, Ordering::Relaxed) {
+        tracing::warn!(import = info.name.as_str(), "unimplemented import called");
+    }
+    0
+}

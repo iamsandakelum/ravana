@@ -1,5 +1,6 @@
 //! Windows system API wrappers.
 
+pub mod console;
 pub mod cpu;
 mod error;
 pub mod memory;

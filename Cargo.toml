@@ -16,6 +16,7 @@ ravana-sys = { path = "crates/ravana-sys" }
 ravana-d3d = { path = "crates/ravana-d3d" }
 ravana-title = { path = "crates/ravana-title" }
 ravana-pe = { path = "crates/ravana-pe" }
+ravana-loader = { path = "crates/ravana-loader" }
 
 anyhow = "1.0.104"
 blake3 = "1.8.8"
@@ -26,6 +27,7 @@ sha2 = "0.11.2"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 toml = "1.2.3"
+tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 windows = "0.62.2"
 

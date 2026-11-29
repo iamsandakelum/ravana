@@ -1,0 +1,147 @@
+//! `ravana run`: prepares the game's executable and starts it with Ravana's
+//! runtime underneath, in this console.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use ravana_core::{Config, logging};
+use ravana_loader::{FORMAT_VERSION, RUNTIME_DLL, prepare_executable};
+use ravana_title::{identity, manifest};
+
+/// Prepares and starts the game, waits for it, and reports how it ended.
+///
+/// # Errors
+///
+/// Returns an error when the game folder is not configured, the image
+/// cannot be prepared, the runtime library is missing, or the process
+/// cannot be started.
+pub(crate) fn run(config: &Config) -> Result<ExitCode> {
+    let game_dir = config
+        .game_dir
+        .as_deref()
+        .context("no game folder configured: pass --game-dir")?;
+    let found = manifest::read(game_dir)?;
+    let executable = game_dir.join(&found.executable);
+    let hash = identity::hash_file(&executable)
+        .with_context(|| format!("reading {}", executable.display()))?;
+    let build = identity::identify(&hash).map_or_else(
+        || format!("unknown build {}", &hash[..16]),
+        |known| format!("{} {}", known.label, known.version),
+    );
+    let images = config
+        .cache_dir()
+        .join("images")
+        .join(format!("{}-v{FORMAT_VERSION}", &hash[..16]));
+    config.create_dir(&images)?;
+    let prepared = prepare(
+        &executable,
+        &images.join(&found.executable),
+        &found.executable,
+    )?;
+    install_runtime(&images)?;
+    config.create_dir(&config.logs_dir())?;
+    let log = config
+        .logs_dir()
+        .join(format!("game-{}.log", unix_seconds()));
+    ravana_sys::console::enable_colour();
+    eprint!(
+        "{}",
+        logging::banner(
+            &format!("RAVANA {}", env!("CARGO_PKG_VERSION")),
+            &[
+                ("build", build),
+                ("game", game_dir.display().to_string()),
+                ("image", prepared.display().to_string()),
+                ("log", log.display().to_string()),
+            ],
+        )
+    );
+    let status = Command::new(&prepared)
+        .current_dir(game_dir)
+        .env("RAVANA_LOG_FILE", &log)
+        .env("RAVANA_HOME", &config.home)
+        .env("RAVANA_GAME_DIR", game_dir)
+        .status()
+        .with_context(|| format!("starting {}", prepared.display()))?;
+    let code = status.code().unwrap_or(-1);
+    eprintln!("\n{}", describe_exit(code));
+    Ok(if code == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// The prepared executable at `target`, made from `original` unless it is
+/// already there.
+///
+/// # Errors
+///
+/// Returns an error when the original cannot be read or prepared, or the
+/// result cannot be written.
+fn prepare(original: &Path, target: &Path, module: &str) -> Result<PathBuf> {
+    if target.is_file() {
+        return Ok(target.to_path_buf());
+    }
+    let bytes =
+        std::fs::read(original).with_context(|| format!("reading {}", original.display()))?;
+    let (prepared, _) = prepare_executable(&bytes, module)?;
+    let partial = target.with_extension("partial");
+    std::fs::write(&partial, prepared).with_context(|| format!("writing {}", partial.display()))?;
+    std::fs::rename(&partial, target)
+        .with_context(|| format!("publishing {}", target.display()))?;
+    Ok(target.to_path_buf())
+}
+
+/// Copies the runtime library, and its symbols when present, from beside
+/// this program into `images`.
+///
+/// # Errors
+///
+/// Returns an error when the library is missing or cannot be copied.
+fn install_runtime(images: &Path) -> Result<()> {
+    let program = std::env::current_exe().context("locating ravana.exe")?;
+    let folder = program.parent().context("ravana.exe has no folder")?;
+    let library = folder.join(RUNTIME_DLL);
+    if !library.is_file() {
+        bail!(
+            "{RUNTIME_DLL} is missing beside ravana.exe; build the whole workspace with \
+             `cargo build --release`"
+        );
+    }
+    std::fs::copy(&library, images.join(RUNTIME_DLL))
+        .with_context(|| format!("copying {}", library.display()))?;
+    let symbols = library.with_extension("pdb");
+    if symbols.is_file() {
+        std::fs::copy(&symbols, images.join(RUNTIME_DLL).with_extension("pdb"))
+            .with_context(|| format!("copying {}", symbols.display()))?;
+    }
+    Ok(())
+}
+
+/// Seconds since the Unix epoch, for log file names.
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// How the game's process ended, in words.
+fn describe_exit(code: i32) -> String {
+    let raw = code.cast_unsigned();
+    match raw {
+        0 => String::from("the game exited normally"),
+        0x8000_0003 => String::from(
+            "the game stopped at a breakpoint, usually a failed assertion (0x80000003)",
+        ),
+        0xC000_0005 => String::from("the game crashed: access violation (0xC0000005)"),
+        0xC000_001D => String::from("the game crashed: illegal instruction (0xC000001D)"),
+        0xC000_0409 => String::from("the game stopped: fail-fast (0xC0000409)"),
+        0xC000_0135 => String::from("a library the game needs was not found (0xC0000135)"),
+        0xC000_007B => String::from("a library the game loaded is invalid (0xC000007B)"),
+        _ if raw >= 0xC000_0000 => format!("the game crashed: status {raw:#010X}"),
+        _ => format!("the game exited with code {code}"),
+    }
+}

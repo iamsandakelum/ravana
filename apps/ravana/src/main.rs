@@ -11,6 +11,7 @@ mod cli;
 mod doctor;
 mod paths;
 mod report;
+mod run;
 mod units;
 
 use std::process::ExitCode;
@@ -66,6 +67,7 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             print!("{}", paths::render(&config));
             Ok(ExitCode::SUCCESS)
         }
+        Command::Run => run::run(&config),
         Command::Census { list } => {
             print!("{}", census::render(&config, list)?);
             Ok(ExitCode::SUCCESS)

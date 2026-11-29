@@ -1,0 +1,31 @@
+[package]
+name = "ravana-rt"
+description = "Ravana's runtime library, loaded first into the game's process."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[lib]
+name = "ravana_rt"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ravana-core.workspace = true
+ravana-loader.workspace = true
+tracing.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+]
+
+[lints]
+workspace = true
