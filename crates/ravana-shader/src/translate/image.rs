@@ -2294,13 +2294,7 @@ mod tests {
                 _ => 7,
             })
             .collect();
-        let split = |value: u64| {
-            [
-                u32::try_from(value & 0xFFFF_FFFF).unwrap(),
-                u32::try_from(value >> 32).unwrap(),
-            ]
-        };
-        let texels: Vec<u32> = initial.iter().flat_map(|&value| split(value)).collect();
+        let texels: Vec<u32> = initial.iter().flat_map(|&value| halves_of(value)).collect();
         target.upload(&mut gpu, &bytes(&texels)).unwrap();
         let mut memory = vec![0_u32; 640];
         let mut expected = Vec::new();
@@ -2323,10 +2317,11 @@ mod tests {
             let least = if lane % 3 == 0 { 0 } else { u64::MAX };
             let start = usize::try_from(lane * 8).unwrap();
             for (offset, value) in [largest, added, swapped, compared].into_iter().enumerate() {
-                memory[start + 2 * offset..start + 2 * offset + 2].copy_from_slice(&split(value));
+                memory[start + 2 * offset..start + 2 * offset + 2]
+                    .copy_from_slice(&halves_of(value));
             }
             let start = usize::try_from(256 + lane * 2).unwrap();
-            memory[start..start + 2].copy_from_slice(&split(least));
+            memory[start..start + 2].copy_from_slice(&halves_of(least));
             let after = if sum == compared { swapped } else { sum };
             expected.push(([old, maximum, sum], after.min(least)));
         }
@@ -2377,9 +2372,13 @@ mod tests {
         for (lane, (olds, last)) in expected.iter().enumerate() {
             for (step, &old) in olds.iter().enumerate() {
                 let found = [results(2 * step)[lane], results(2 * step + 1)[lane]];
-                assert_eq!(found, split(old), "old value {step} of lane {lane}");
+                assert_eq!(found, halves_of(old), "old value {step} of lane {lane}");
             }
-            assert_eq!(texels[2 * lane..2 * lane + 2], split(*last), "texel {lane}");
+            assert_eq!(
+                texels[2 * lane..2 * lane + 2],
+                halves_of(*last),
+                "texel {lane}"
+            );
         }
     }
 
@@ -2580,5 +2579,130 @@ mod tests {
                 "lane {lane}"
             );
         }
+    }
+
+    /// The low and high dwords of `value`.
+    fn halves_of(value: u64) -> [u32; 2] {
+        [
+            u32::try_from(value & 0xFFFF_FFFF).unwrap(),
+            u32::try_from(value >> 32).unwrap(),
+        ]
+    }
+
+    /// The 64-bit texel lane `lane` of [`halves_of_a_wave_of_64`] starts
+    /// with, below or above what its atomic gives.
+    fn first_texel(lane: u64) -> u64 {
+        if lane.is_multiple_of(3) {
+            8 << 32
+        } else {
+            5 << 32 | 0xFFFF_FFFF
+        }
+    }
+
+    /// Checks what the program of [`halves_of_a_wave_of_64`] left in
+    /// `memory` and the texels `stored`, its four-channel texture holding
+    /// `colors`.
+    fn check_wave_of_64(memory: &[u32], stored: &[u32], colors: &[f32]) {
+        let results = |slot: usize| &memory[256 + 64 * slot..320 + 64 * slot];
+        for lane in 0..64 {
+            let texel = lane % 16;
+            let float = toward_zero(FLOATS[texel]);
+            assert_eq!(results(0)[lane], 0xABCD_0000 | float, "float {lane}");
+            let channel = |channel: usize| toward_zero(colors[4 * texel + channel]);
+            assert_eq!(results(1)[lane], pair(channel(0), channel(1)), "xy {lane}");
+            assert_eq!(results(2)[lane], 0x9ABC_0000 | channel(2), "z {lane}");
+            let index = u64::try_from(lane).unwrap();
+            let old = first_texel(index);
+            let found = [results(3)[lane], results(4)[lane]];
+            assert_eq!(found, halves_of(old), "old {lane}");
+            let largest = old.max(7 << 32 | index);
+            assert_eq!(
+                stored[2 * lane..2 * lane + 2],
+                halves_of(largest),
+                "texel {lane}"
+            );
+        }
+    }
+
+    /// In a wave of 64, both halves of each lane get their own 16-bit
+    /// results, an odd last one keeping its register's high half, and
+    /// their own 64-bit atomics' old values.
+    #[test]
+    fn halves_of_a_wave_of_64() {
+        let Ok(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let made = |format, size: [u32; 2], unordered| {
+            Texture::new(&gpu, format, [size[0], size[1], 1], unordered).unwrap()
+        };
+        let floats = made(TexelFormat::R32Float, [4, 4], false);
+        let quads = made(TexelFormat::Rgba32Float, [4, 4], false);
+        let target = made(TexelFormat::Rg32Uint, [8, 8], true);
+        floats
+            .upload(&mut gpu, &bytes(&FLOATS.map(f32::to_bits)))
+            .unwrap();
+        let colors: Vec<f32> = (0..64_u16)
+            .map(|at| (f32::from(at) - 30.0) / 9.0 * 1.000_7)
+            .collect();
+        let texels: Vec<u32> = colors.iter().map(|value| value.to_bits()).collect();
+        quads.upload(&mut gpu, &bytes(&texels)).unwrap();
+        let texels: Vec<u32> = (0..64)
+            .flat_map(|lane| halves_of(first_texel(lane)))
+            .collect();
+        target.upload(&mut gpu, &bytes(&texels)).unwrap();
+        let mut memory = vec![0_u32; 640];
+        for (slot, (index, variant)) in [(3, FLOAT), (4, FLOAT), (5, WRITABLE | UINT)]
+            .into_iter()
+            .enumerate()
+        {
+            memory[8 * slot..8 * slot + 8].copy_from_slice(&descriptor(index, variant));
+        }
+        let code = assemble(&[
+            &[vop2("v_and_b32", 1, inline(3), v(0))],
+            &[vop2("v_lshrrev_b32", 2, inline(2), v(0))],
+            &[vop2("v_and_b32", 2, inline(3), v(2))],
+            &[vop2("v_and_b32", 11, inline(7), v(0))],
+            &[vop2("v_lshrrev_b32", 12, inline(3), v(0))],
+            &[vop1("v_mov_b32", 13, v(0))],
+            &[vop1("v_mov_b32", 14, inline(7))],
+            &[vop1("v_mov_b32", 3, LITERAL), 0xABCD_0000],
+            &[vop1("v_mov_b32", 9, LITERAL), 0x9ABC_0000],
+            &[vop2("v_lshlrev_b32", 10, inline(2), v(0))],
+            &[vop2("v_add_nc_u32", 10, LITERAL, v(10)), 1024],
+            &load_descriptor(4, 0),
+            &load_descriptor(12, 32),
+            &load_descriptor(20, 64),
+            &[sopp("s_waitcnt", 0)],
+            &mimg16("image_load", 3, &[1, 2], [4, 0], [DIM_2D, 0x1]),
+            &mimg16("image_load", 8, &[1, 2], [12, 0], [DIM_2D, 0x7]),
+            &mimg(
+                "image_atomic_umax",
+                13,
+                &[11, 12],
+                [20, 0],
+                [DIM_2D, 0x3],
+                true,
+            ),
+            &[sopp("s_waitcnt", 0)],
+            &store_at(3, 0),
+            &store_at(8, 256),
+            &store_at(9, 512),
+            &store_at(13, 768),
+            &store_at(14, 1024),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let program = compute(&code, true, 64, 0);
+        check_valid(&program);
+        let images = [(3, &floats, false), (4, &quads, false), (5, &target, true)].map(
+            |(index, texture, writable)| Image {
+                index,
+                texture,
+                view: TextureView::Array,
+                writable,
+            },
+        );
+        let memory = execute(&mut gpu, &program, 1, &[BASE, 0], &memory, &images, &[]);
+        let stored = words(&target.download(&mut gpu).unwrap());
+        check_wave_of_64(&memory, &stored, &colors);
     }
 }
