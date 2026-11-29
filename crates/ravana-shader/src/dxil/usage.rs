@@ -90,18 +90,11 @@ impl Usage {
 }
 
 impl Module {
-    /// What the module's reached instructions use.
+    /// What the module's written instructions use.
     pub fn usage(&self) -> Usage {
         let mut usage = Usage::default();
-        let reached: std::collections::HashSet<u32> = self
-            .blocks
-            .iter()
-            .flat_map(|block| block.instructions.iter().copied())
-            .collect();
-        for (at, instruction) in (0_u32..).zip(&self.instructions) {
-            if !reached.contains(&at) {
-                continue;
-            }
+        let live = self.live();
+        for (instruction, _) in self.instructions.iter().zip(live).filter(|&(_, live)| live) {
             self.note_type(&mut usage, instruction.ty);
             if let Op::Call(Value::Function(function), arguments) = &instruction.op {
                 let name = self.functions[*function as usize].name.as_str();

@@ -2,7 +2,9 @@
 //! attributes, types, the target, globals and functions, constants,
 //! metadata, names, then the body. Values are numbered globals first, then
 //! functions, constants and the body's results in block order, and
-//! instructions name their operands relative to themselves.
+//! instructions name their operands relative to themselves. Instructions
+//! that do not matter are left out, and so are declarations nothing calls,
+//! which the validator refuses.
 
 use super::bitstream::{Bitstream, characters, signed};
 use super::module::{
@@ -78,10 +80,10 @@ const fn attribute_kinds(attributes: Attributes) -> &'static [u64] {
 /// The numbering of a module's values as it is written.
 #[derive(Debug)]
 struct Numbering {
-    /// The global variables.
-    globals: u64,
-    /// The global variables and functions.
+    /// The global variables and written functions.
     functions: u64,
+    /// Each function's id, `u64::MAX` for those left out.
+    function_ids: Vec<u64>,
     /// The global variables, functions and constants.
     constants: u64,
     /// Each instruction's id, `u64::MAX` for those without a result or left
@@ -89,6 +91,8 @@ struct Numbering {
     instructions: Vec<u64>,
     /// Each block's position in the layout, `u64::MAX` for unreachable ones.
     positions: Vec<u64>,
+    /// Per instruction, whether it is written.
+    live: Vec<bool>,
 }
 
 impl Numbering {
@@ -96,7 +100,7 @@ impl Numbering {
     fn id(&self, value: Value) -> u64 {
         match value {
             Value::Global(at) => u64::from(at),
-            Value::Function(at) => self.globals + u64::from(at),
+            Value::Function(at) => self.function_ids[at as usize],
             Value::Constant(at) => self.functions + u64::from(at),
             Value::Instruction(at) => self.instructions[at as usize],
         }
@@ -111,6 +115,11 @@ impl Numbering {
     fn position(&self, block: Block) -> u64 {
         self.positions[block.0 as usize]
     }
+
+    /// Whether function `at` is written.
+    fn keeps(&self, at: usize) -> bool {
+        self.function_ids[at] != u64::MAX
+    }
 }
 
 impl Module {
@@ -119,11 +128,11 @@ impl Module {
         let mut stream = Bitstream::new(*b"BC\xC0\xDE");
         stream.enter(MODULE_BLOCK, 3);
         stream.record(1, &[1]);
-        let attribute_sets = self.write_attributes(&mut stream);
+        let numbering = self.numbering();
+        let attribute_sets = self.write_attributes(&mut stream, &numbering);
         self.write_types(&mut stream);
         stream.record(2, &characters(TRIPLE));
         stream.record(3, &characters(DATA_LAYOUT));
-        let numbering = self.numbering();
         self.write_globals(&mut stream, &numbering, &attribute_sets);
         self.write_constants(&mut stream, &numbering);
         self.write_metadata(&mut stream, &numbering);
@@ -138,9 +147,14 @@ impl Module {
 
     /// Writes the attribute groups and lists; the attribute sets in the
     /// order they are numbered.
-    fn write_attributes(&self, stream: &mut Bitstream) -> Vec<Attributes> {
+    fn write_attributes(&self, stream: &mut Bitstream, numbering: &Numbering) -> Vec<Attributes> {
         let mut sets: Vec<Attributes> = Vec::new();
-        for function in &self.functions {
+        let kept = self
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|&(at, _)| numbering.keeps(at));
+        for (_, function) in kept {
             if function.attributes != Attributes::None && !sets.contains(&function.attributes) {
                 sets.push(function.attributes);
             }
@@ -201,7 +215,7 @@ impl Module {
 
     /// The order the body's blocks are written in: reverse postorder from
     /// the entry, so every block follows the blocks that dominate it.
-    fn layout(&self) -> Vec<usize> {
+    pub(super) fn layout(&self) -> Vec<usize> {
         if self.blocks.is_empty() {
             return Vec::new();
         }
@@ -246,7 +260,34 @@ impl Module {
     /// Numbers the module's values and lays out the body.
     fn numbering(&self) -> Numbering {
         let globals = self.globals.len() as u64;
-        let functions = globals + self.functions.len() as u64;
+        let live = self.live();
+        let mut called = vec![false; self.functions.len()];
+        let mut mark = |value: Value| {
+            if let Value::Function(at) = value {
+                called[at as usize] = true;
+            }
+        };
+        for (instruction, _) in self
+            .instructions
+            .iter()
+            .zip(&live)
+            .filter(|&(_, &live)| live)
+        {
+            instruction.op.for_each_operand(&mut mark);
+        }
+        for definition in &self.metadata {
+            if let &MetadataDef::Value(value) = definition {
+                mark(value);
+            }
+        }
+        let mut function_ids = vec![u64::MAX; self.functions.len()];
+        let mut functions = globals;
+        for (at, function) in self.functions.iter().enumerate() {
+            if function.defined || called[at] {
+                function_ids[at] = functions;
+                functions += 1;
+            }
+        }
         let constants = functions + self.constants.len() as u64;
         let mut positions = vec![u64::MAX; self.blocks.len()];
         let mut instructions = vec![u64::MAX; self.instructions.len()];
@@ -254,18 +295,19 @@ impl Module {
         for (position, block) in (0_u64..).zip(self.layout()) {
             positions[block] = position;
             for &at in &self.blocks[block].instructions {
-                if !self.is_void(self.instructions[at as usize].ty) {
+                if live[at as usize] && !self.is_void(self.instructions[at as usize].ty) {
                     instructions[at as usize] = next;
                     next += 1;
                 }
             }
         }
         Numbering {
-            globals,
             functions,
+            function_ids,
             constants,
             instructions,
             positions,
+            live,
         }
     }
 
@@ -281,7 +323,12 @@ impl Module {
                 &[u64::from(global.ty.0), flags, initializer, linkage, 3, 0],
             );
         }
-        for function in &self.functions {
+        let kept = self
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|&(at, _)| numbering.keeps(at));
+        for (_, function) in kept {
             let attributes = sets
                 .iter()
                 .position(|&set| set == function.attributes)
@@ -378,6 +425,7 @@ impl Module {
             .functions
             .iter()
             .zip(0_u32..)
+            .filter(|&(_, at)| numbering.keeps(at as usize))
             .map(|(function, at)| (Value::Function(at), &function.name));
         for (value, name) in globals.chain(functions) {
             let mut record = vec![numbering.id(value)];
@@ -396,6 +444,9 @@ impl Module {
         let mut record = Vec::new();
         for &block in &layout {
             for &at in &self.blocks[block].instructions {
+                if !numbering.live[at as usize] {
+                    continue;
+                }
                 let instruction = &self.instructions[at as usize];
                 record.clear();
                 let code = self.encode(

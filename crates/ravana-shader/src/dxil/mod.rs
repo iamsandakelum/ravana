@@ -5,6 +5,8 @@
 mod bitstream;
 pub mod container;
 mod entry;
+mod fold;
+mod live;
 mod module;
 pub mod op;
 pub mod signature;

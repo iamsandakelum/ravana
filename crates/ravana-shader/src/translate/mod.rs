@@ -184,6 +184,7 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
     };
     translator.lower_blocks(&instructions, &blocks)?;
     translator.ssa.finish(&mut translator.module);
+    translator.module.simplify();
     let kind = translator.kind;
     Ok(Translation {
         container: translator.finish(main, threads),
@@ -697,6 +698,9 @@ impl<'a> Translator<'a> {
     /// A wave-wide mask of the lanes for which `condition` holds, as the
     /// low `i32` of the PC wave's ballot.
     fn ballot(&mut self, condition: Value) -> Value {
+        if self.module.int_value(condition) == Some(0) {
+            return self.int(0);
+        }
         let types = self.types;
         let four = self.module.four_type();
         let ballot = self.call(

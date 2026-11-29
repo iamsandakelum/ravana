@@ -1,7 +1,8 @@
 //! A DXIL module being built: types, constants, global variables, function
 //! declarations, the entry function's body and metadata. Values stay
 //! symbolic until the module is written, when they are numbered the way
-//! LLVM 3.7 reads them.
+//! LLVM 3.7 reads them. Instructions whose values can be known are folded
+//! as they are added.
 
 use std::collections::HashMap;
 
@@ -309,7 +310,7 @@ pub(crate) enum Op {
 
 impl Op {
     /// Passes every value operand through `map`.
-    fn operands_mut(&mut self, map: &impl Fn(Value) -> Value) {
+    pub(super) fn operands_mut(&mut self, map: &impl Fn(Value) -> Value) {
         match self {
             Self::Binary(_, a, b)
             | Self::Compare(_, a, b)
@@ -512,7 +513,7 @@ impl Module {
     }
 
     /// The constant `contents` of type `ty`.
-    fn constant(&mut self, ty: Type, contents: Constant) -> Value {
+    pub(super) fn constant(&mut self, ty: Type, contents: Constant) -> Value {
         let key = (ty, contents);
         if let Some(&value) = self.constant_index.get(&key) {
             return value;
@@ -695,17 +696,26 @@ impl Module {
 
     /// `a op b`.
     pub fn binary(&mut self, block: Block, op: Binary, a: Value, b: Value) -> Value {
+        if let Some(folded) = self.fold_binary(op, a, b) {
+            return folded;
+        }
         let ty = self.type_of(a);
         self.push(block, ty, Op::Binary(op, a, b))
     }
 
     /// `value` converted by `op` to type `to`.
     pub fn cast(&mut self, block: Block, op: Cast, value: Value, to: Type) -> Value {
+        if let Some(folded) = self.fold_cast(op, value, to) {
+            return folded;
+        }
         self.push(block, to, Op::Cast(op, value))
     }
 
     /// Whether `a` and `b` meet `predicate`.
     pub fn compare(&mut self, block: Block, predicate: Predicate, a: Value, b: Value) -> Value {
+        if let Some(folded) = self.fold_compare(predicate, a, b) {
+            return folded;
+        }
         let ty = self.int(1);
         self.push(block, ty, Op::Compare(predicate, a, b))
     }
@@ -718,6 +728,9 @@ impl Module {
         if_true: Value,
         if_false: Value,
     ) -> Value {
+        if let Some(folded) = self.fold_select(condition, if_true, if_false) {
+            return folded;
+        }
         let ty = self.type_of(if_true);
         self.push(block, ty, Op::Select(condition, if_true, if_false))
     }
@@ -850,6 +863,9 @@ impl Module {
 
     /// Field `field` of the aggregate `value`.
     pub fn extract(&mut self, block: Block, value: Value, field: u32) -> Value {
+        if let Some(folded) = self.fold_extract(value, field) {
+            return folded;
+        }
         let ty = match self.definition(self.type_of(value)) {
             TypeDef::Struct(_, fields) => fields[field as usize],
             &TypeDef::Array(_, element) => element,
