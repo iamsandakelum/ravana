@@ -7,12 +7,14 @@ pub mod container;
 mod entry;
 mod module;
 pub mod op;
+mod usage;
 mod write;
 
 pub use entry::{Bound, Entry};
 pub use module::{
     Atomic, Attributes, Binary, Block, Cast, Metadata, Module, Predicate, Type, Value,
 };
+pub use usage::Usage;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -142,6 +144,9 @@ pub(crate) mod tests {
         assert_eq!(&program[24..28], b"BC\xC0\xDE");
         assert_eq!(parsed.part(Tag::PSV0).unwrap().len(), 104);
         assert_eq!(parsed.digest, container::hash(&bytes[20..]));
+        if let Some(verdict) = ravana_d3d::validate_dxil(&bytes) {
+            assert_eq!(verdict, Ok(()));
+        }
     }
 
     /// The runtime takes the container and the GPU runs it: every thread

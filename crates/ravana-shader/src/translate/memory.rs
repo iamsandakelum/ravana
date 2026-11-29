@@ -150,7 +150,7 @@ impl Translator<'_> {
     }
 
     /// Runs `body` only in lanes where `condition` holds, in blocks of its
-    /// own; the `ty` value it gives, undefined in other lanes.
+    /// own; the `ty` value it gives, zero in other lanes.
     fn guarded_value(
         &mut self,
         condition: Value,
@@ -172,9 +172,9 @@ impl Translator<'_> {
         self.ssa.seal(&mut self.module, rest);
         self.block = rest;
         let phi = self.module.phi(rest, ty);
-        let undef = self.module.undef(ty);
+        let zero = self.module.null(ty);
         self.module.incoming(phi, value, finished);
-        self.module.incoming(phi, undef, start);
+        self.module.incoming(phi, zero, start);
         phi
     }
 

@@ -4,7 +4,8 @@
 //! The construction is Braun et al.'s ("Simple and Efficient Construction
 //! of Static Single Assignment Form", 2013): blocks are sealed once all
 //! their predecessors are known, and phis that turn out to choose between
-//! one value only are replaced by it.
+//! one value only are replaced by it. A register read before any write
+//! holds zero, as DXIL may not read undefined values.
 
 use std::collections::HashMap;
 
@@ -103,9 +104,9 @@ impl Ssa {
             }
             match self.predecessors[index].as_slice() {
                 [] => {
-                    let undef = module.undef(self.types[variable]);
-                    self.current[index].insert(variable, undef);
-                    break undef;
+                    let zero = module.null(self.types[variable]);
+                    self.current[index].insert(variable, zero);
+                    break zero;
                 }
                 &[single] => {
                     passed.push(at);
@@ -158,7 +159,7 @@ impl Ssa {
             same = Some(operand);
         }
         let variable = self.phi_variables[&phi];
-        let same = same.unwrap_or_else(|| module.undef(self.types[variable]));
+        let same = same.unwrap_or_else(|| module.null(self.types[variable]));
         self.replaced.insert(phi, same);
         module.remove(self.phi_blocks[&phi], phi);
         for user in self.users.remove(&phi).unwrap_or_default() {

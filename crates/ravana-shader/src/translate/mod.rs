@@ -834,11 +834,7 @@ impl<'a> Translator<'a> {
             entry: "main",
         });
         let signature = output::empty_signature();
-        let features = output::features(
-            output::features::WAVE_OPS
-                | output::features::INT64_OPS
-                | output::features::RESOURCE_HEAP_INDEXING,
-        );
+        let features = output::features(self.module.usage().features());
         output::build(&[
             (Tag(*b"SFI0"), &features),
             (Tag::ISG1, &signature),

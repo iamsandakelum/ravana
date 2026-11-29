@@ -53,18 +53,6 @@ impl Kind {
     }
 }
 
-/// Features a program needs, as the `SFI0` part lists them.
-pub mod features {
-    /// Wave operations.
-    pub const WAVE_OPS: u64 = 0x4000;
-    /// 64-bit integer operations.
-    pub const INT64_OPS: u64 = 0x8000;
-    /// Resources taken from the descriptor heap by index.
-    pub const RESOURCE_HEAP_INDEXING: u64 = 0x200_0000;
-    /// Samplers taken from the descriptor heap by index.
-    pub const SAMPLER_HEAP_INDEXING: u64 = 0x400_0000;
-}
-
 /// The program part: a header, then the bitcode.
 pub fn program(kind: Kind, bitcode: &[u8]) -> Vec<u8> {
     let size = 24 + bitcode.len().next_multiple_of(4);

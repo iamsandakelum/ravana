@@ -404,7 +404,14 @@ fn check_pipelines(kept: &[(String, Vec<u8>)]) -> Result<String> {
     let gpu = ravana_d3d::Gpu::new().context("creating a Direct3D 12 device")?;
     let parameters = [ravana_d3d::RootParameter::Cbv(0)];
     let mut refused: Vec<(String, String)> = Vec::new();
+    let mut invalid: Vec<(String, String)> = Vec::new();
+    let mut validated = 0_u64;
     for (name, container) in kept {
+        match ravana_d3d::validate_dxil(container) {
+            Some(Ok(())) => validated += 1,
+            Some(Err(messages)) => invalid.push((name.clone(), messages.replace('\n', " "))),
+            None => {}
+        }
         if let Err(error) =
             ravana_d3d::ComputeProgram::from_dxil(&gpu, container, &parameters, true)
         {
@@ -412,14 +419,30 @@ fn check_pipelines(kept: &[(String, Vec<u8>)]) -> Result<String> {
         }
     }
     let accepted = kept.len() - refused.len();
-    let mut rows = vec![(
-        "pipelines",
-        format!(
-            "{} built · {} refused",
-            grouped(accepted as u64),
-            grouped(refused.len() as u64)
+    let mut rows = vec![
+        (
+            "pipelines",
+            format!(
+                "{} built · {} refused",
+                grouped(accepted as u64),
+                grouped(refused.len() as u64)
+            ),
         ),
-    )];
+        (
+            "validator",
+            format!(
+                "{} passed · {} failed",
+                grouped(validated),
+                grouped(invalid.len() as u64)
+            ),
+        ),
+    ];
+    rows.extend(
+        invalid
+            .iter()
+            .take(LISTED)
+            .map(|(name, error)| ("invalid", format!("{name}: {error}"))),
+    );
     rows.extend(
         refused
             .iter()

@@ -6,8 +6,9 @@ use super::container::{Kind, MODEL};
 use super::module::{Metadata, Module, Type, Value};
 use super::op::properties;
 
-/// The validator version the module claims: 1.6.
-const VALIDATOR: (u32, u32) = (1, 6);
+/// The validator version the module claims: 1.8, whose validation data
+/// names the entry point.
+const VALIDATOR: (u32, u32) = (1, 8);
 
 /// The tag of the shader flags property.
 const SHADER_FLAGS: u32 = 0;
@@ -30,7 +31,7 @@ pub struct Entry<'a> {
     /// The resources bound by register, as [`Module::resource_lists`]
     /// makes them.
     pub resources: Option<Metadata>,
-    /// The shader flags.
+    /// Shader flags beyond those the module's instructions show.
     pub flags: u64,
     /// The thread-group size of compute and mesh programs.
     pub threads: Option<[u32; 3]>,
@@ -141,7 +142,8 @@ impl Module {
             Some(self.md_i32(MODEL.1)),
         ];
         let model = self.md_node(&model);
-        let flags = self.i64(entry.flags);
+        let flags = entry.flags | self.usage().shader_flags();
+        let flags = self.i64(flags);
         let mut properties = vec![Some(self.md_i32(SHADER_FLAGS)), Some(self.md_value(flags))];
         if let Some(threads) = entry.threads {
             properties.push(Some(self.md_i32(THREADS)));

@@ -580,9 +580,16 @@ impl Module {
         self.constant(ty, Constant::Undef)
     }
 
-    /// The all-zero value of type `ty`.
+    /// The all-zero value of type `ty`, as the integer or float zero for
+    /// those types.
     pub fn null(&mut self, ty: Type) -> Value {
-        self.constant(ty, Constant::Null)
+        match self.definition(ty) {
+            TypeDef::Int(_) => self.int_constant(ty, 0),
+            TypeDef::Half | TypeDef::Float | TypeDef::Double => {
+                self.constant(ty, Constant::Float(0))
+            }
+            _ => self.constant(ty, Constant::Null),
+        }
     }
 
     /// The struct or array constant of type `ty` with `fields`, each a
