@@ -7,7 +7,7 @@
 //! puts the new one in place. A damaged file falls back to its backup. The
 //! asynchronous calls do their disk work on Ravana's threads.
 
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{c_char, c_void};
 use std::io::Write as _;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -19,8 +19,8 @@ use windows::core::PCWSTR;
 
 use super::calls::{self, AsyncBlock, Payload};
 use super::{
-    Handles, Interface, Methods, Object, add_ref, identity, methods, missing, put, text, title,
-    user,
+    Handles, Interface, Methods, Object, add_ref, c_string, identity, methods, missing, put, text,
+    title, user,
 };
 use crate::com::{E_INVALIDARG, E_NOT_SUFFICIENT_BUFFER, Guid, S_OK};
 use crate::vfs;
@@ -625,11 +625,6 @@ type ContainerCallback = unsafe extern "system" fn(*const ContainerInfo, *mut c_
 
 /// The game's callback for each blob: `(info, context)`, false to stop.
 type BlobCallback = unsafe extern "system" fn(*const BlobInfo, *mut c_void) -> u8;
-
-/// `text` for the game, without NULs.
-fn c_string(text: &str) -> CString {
-    CString::new(text.replace('\0', "")).unwrap_or_default()
-}
 
 /// Tells `callback` of each container under `root` that `keep` accepts,
 /// until it says stop; never under the save lock, as it may call back.

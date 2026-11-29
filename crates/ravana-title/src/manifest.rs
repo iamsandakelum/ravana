@@ -16,6 +16,16 @@ pub struct Manifest {
     pub executable: String,
     /// The display name from `ShellVisuals`.
     pub display_name: String,
+    /// The publisher's display name from `ShellVisuals`.
+    pub publisher: String,
+    /// The description from `ShellVisuals`.
+    pub description: String,
+    /// The store id, if any.
+    pub store_id: String,
+    /// The languages the game ships, as BCP-47 tags.
+    pub languages: Vec<String>,
+    /// The persistent local storage the game asks for, in MiB, if any.
+    pub local_storage_mib: Option<u64>,
 }
 
 /// Why a manifest could not be read.
@@ -53,7 +63,36 @@ pub fn parse(text: &str) -> Result<Manifest, ManifestError> {
         executable: attribute(text, "Executable", "Name")
             .ok_or(ManifestError::Missing("Executable Name"))?,
         display_name: attribute(text, "ShellVisuals", "DefaultDisplayName").unwrap_or_default(),
+        publisher: attribute(text, "ShellVisuals", "PublisherDisplayName").unwrap_or_default(),
+        description: attribute(text, "ShellVisuals", "Description").unwrap_or_default(),
+        store_id: element_text(text, "StoreId").unwrap_or_default(),
+        languages: attributes(text, "Resource", "Language"),
+        local_storage_mib: element_text(text, "SizeMB").and_then(|size| size.parse().ok()),
     })
+}
+
+/// The value of attribute `attribute` on every `<element ...>` tag.
+fn attributes(text: &str, element: &str, attribute: &str) -> Vec<String> {
+    let open = format!("<{element} ");
+    let key = format!(" {attribute}=\"");
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(&open) {
+        let Some(tail) = rest.get(start..) else {
+            break;
+        };
+        let length = tail.find('>').unwrap_or(tail.len());
+        let tag = tail.get(..length).unwrap_or_default();
+        if let Some(value) = tag
+            .find(&key)
+            .and_then(|at| tag.get(at + key.len()..))
+            .and_then(|value| value.get(..value.find('"')?))
+        {
+            found.push(value.to_owned());
+        }
+        rest = tail.get(length..).unwrap_or_default();
+    }
+    found
 }
 
 /// The trimmed text of the first `<name>...</name>` element.
@@ -86,10 +125,18 @@ mod tests {
 <Game configVersion="1">
   <TitleId>0000ABCD</TitleId>
   <Identity Name="Example.Title" Publisher="CN=Example" Version="1.2.3.4" />
-  <ShellVisuals DefaultDisplayName="Example Title" PublisherDisplayName="Example" />
+  <StoreId>9ABCDEFGHIJK</StoreId>
+  <ShellVisuals DefaultDisplayName="Example Title" PublisherDisplayName="Example" Description="A game" />
   <ExecutableList>
     <Executable Name="example_master.exe" Id="Game" TargetDeviceFamily="Scarlett" />
   </ExecutableList>
+  <PersistentLocalStorage>
+    <SizeMB>512</SizeMB>
+  </PersistentLocalStorage>
+  <Resources>
+    <Resource Language="en-US" />
+    <Resource Language="fr-FR" />
+  </Resources>
 </Game>"#;
 
     /// Every value is found.
@@ -100,6 +147,13 @@ mod tests {
         assert_eq!(manifest.version, "1.2.3.4");
         assert_eq!(manifest.executable, "example_master.exe");
         assert_eq!(manifest.display_name, "Example Title");
+        assert_eq!(
+            (manifest.publisher.as_str(), manifest.description.as_str()),
+            ("Example", "A game")
+        );
+        assert_eq!(manifest.store_id, "9ABCDEFGHIJK");
+        assert_eq!(manifest.languages, ["en-US", "fr-FR"]);
+        assert_eq!(manifest.local_storage_mib, Some(512));
     }
 
     /// A missing required value is an error, not an empty string.

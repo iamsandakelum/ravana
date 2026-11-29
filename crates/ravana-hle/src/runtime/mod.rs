@@ -7,12 +7,13 @@
 //! fails as unsupported, each logged once by its ids.
 
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use crate::com::{E_NOT_SUFFICIENT_BUFFER, E_NOTIMPL, E_POINTER, Guid, S_OK};
 
 mod calls;
+mod package;
 mod saves;
 mod system;
 mod tasks;
@@ -67,6 +68,7 @@ static AREAS: &[&[Interface]] = &[
     title::INTERFACES,
     user::INTERFACES,
     saves::INTERFACES,
+    package::INTERFACES,
 ];
 
 /// `AddRef` and `Release` of a static object.
@@ -157,6 +159,11 @@ pub(crate) unsafe fn text(text: *const c_char) -> Option<String> {
             .to_string_lossy()
             .into_owned()
     })
+}
+
+/// `text` for the game, NUL-terminated, without inner NULs.
+pub(crate) fn c_string(text: &str) -> CString {
+    CString::new(text.replace('\0', "")).unwrap_or_default()
 }
 
 /// The identity an async call of Ravana's own is begun with: the address
