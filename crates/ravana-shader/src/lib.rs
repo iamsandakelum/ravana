@@ -12,6 +12,10 @@ pub mod translate;
 
 use zlib_rs::{InflateConfig, ReturnCode, decompress_slice};
 
+/// A fingerprint of this crate's sources, in hexadecimal: translations
+/// made by builds with different fingerprints may differ.
+pub const FINGERPRINT: &str = env!("RAVANA_TRANSLATOR_FINGERPRINT");
+
 /// Why shader data could not be read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ShaderError {
