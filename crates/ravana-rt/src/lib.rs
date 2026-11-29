@@ -56,6 +56,7 @@ fn bootstrap() -> Result<u32, String> {
         .and_then(|key| key.parse::<ravana_core::Console>().ok())
         .unwrap_or_default();
     ravana_hle::configure(console);
+    ravana_hle::on_graphics_memory(ravana_gpu::memory_event);
     ravana_gpu::configure(console);
     let (alloc, free) = ravana_hle::game_allocator();
     ravana_gpu::use_allocator(alloc, free);

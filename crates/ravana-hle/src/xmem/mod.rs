@@ -4,6 +4,8 @@
 
 pub(crate) mod budget;
 pub(crate) mod classes;
+pub(crate) mod events;
+pub(crate) mod graphics;
 mod heap;
 pub(crate) mod physical;
 pub(crate) mod region;

@@ -57,6 +57,16 @@ impl Gpu {
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &raw mut device)
         })?;
         let device = device.ok_or_else(|| D3dError::new("D3D12CreateDevice", E_POINTER.into()))?;
+        Self::with_device(device)
+    }
+
+    /// One direct queue, with what runs work on it, on an existing
+    /// `device`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the device refuses the queue or its parts.
+    pub fn with_device(device: ID3D12Device) -> D3dResult<Self> {
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()

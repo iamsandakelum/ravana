@@ -13,11 +13,12 @@ use windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue;
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::core::{GUID, Interface};
 
-use crate::fence;
 use crate::object::{
     E_INVALIDARG, Kind, Object, PAGEABLE, S_OK, SLOTS, Table, add_ref, hand_over, kind,
     missing_slots, query, release, table,
 };
+use crate::remap::{self, PageRange};
+use crate::{fence, title};
 
 /// The queue's method table.
 static TABLE: Table = Table({
@@ -276,18 +277,41 @@ unsafe extern "system" fn desc(this: *mut c_void, out: *mut QueueDesc) -> *mut Q
     out
 }
 
-/// `CopyPageMappingsBatchX`: page tables follow Ravana's books, so the
-/// batch is accepted; the books learn it with the graphics translation.
-extern "system" fn copy_page_mappings(
+/// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: the
+/// page directory's twin takes the batches' entries at the call. Its GPU
+/// copy takes them at once too, which is the queue's order while GPU work
+/// is done as soon as it is submitted.
+///
+/// # Safety
+///
+/// `batches` points to `count` batches of the game's, or is null.
+unsafe extern "system" fn copy_page_mappings(
     _this: *mut c_void,
     count: u32,
-    _batches: *const c_void,
-    _pool: u64,
-    _pool_pages: u32,
+    batches: *const remap::Batch,
+    pool: u64,
+    pool_pages: u32,
     _flags: u32,
 ) -> i32 {
+    let Some(read) = (unsafe { remap::read_batches(count, batches) }) else {
+        return E_INVALIDARG;
+    };
+    let batches: Vec<(u64, &[PageRange])> = read
+        .iter()
+        .map(|(destination, ranges)| (*destination, ranges.as_slice()))
+        .collect();
+    let title = title::title();
+    let plan = title.remap(&batches, pool, pool_pages);
+    plan.apply_now(title.directory());
     if !REMAPPED.swap(true, Ordering::Relaxed) {
-        tracing::info!(target: "d3d12", batches = count, "the game remaps GPU pages");
+        tracing::info!(
+            target: "d3d12",
+            batches = count,
+            pages = plan.pages(),
+            refused = plan.refused(),
+            registered_pool = remap::is_pool(pool),
+            "the game remaps GPU pages"
+        );
     }
     S_OK
 }

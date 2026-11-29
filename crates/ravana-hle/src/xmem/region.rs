@@ -8,7 +8,8 @@ use ravana_sys::vm::{self, Placement};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQueryEx};
 
-use super::{budget, classes, physical};
+use super::classes::Class;
+use super::{budget, classes, graphics, physical};
 use crate::{FALSE, TRUE};
 
 /// `MEM_COMMIT`, also the committed state `VirtualQuery` reports.
@@ -187,8 +188,9 @@ pub(crate) unsafe extern "system" fn virtual_query(
 
 /// Reserves or commits memory for the game as the console would: page size
 /// bits become placement and alignment, 64 KiB page reservations become
-/// placeholders for physical pages, and console protection bits go.
-/// Returns the address, or 0 when the host refuses.
+/// placeholders for physical pages, commits the GPU reaches become views of
+/// sections it can open, and console protection bits go. Returns the
+/// address, or 0 when the host refuses.
 pub(crate) fn allocate(base: usize, size: usize, kind: u32, flags: u64, protect: u32) -> usize {
     report_unknown(kind);
     let asked = protect;
@@ -205,6 +207,14 @@ pub(crate) fn allocate(base: usize, size: usize, kind: u32, flags: u64, protect:
     };
     if host_kind & MEM_REPLACE_PLACEHOLDER != 0 {
         physical::prepare_replace(base, size);
+    }
+    let class = Class::of(asked);
+    if host_kind & MEM_COMMIT != 0
+        && class.is_some()
+        && let Some(address) = graphics::commit(base, size, host_kind, protect, placement, class)
+    {
+        classes::note(address, size, asked);
+        return address;
     }
     let fresh = if base != 0 && host_kind & MEM_COMMIT != 0 {
         committed_in(base, base.saturating_add(size))
@@ -399,7 +409,7 @@ mod tests {
         assert_ne!(address, 0);
         assert_eq!(address % (2 << 20), 0);
         assert!((ABOVE_4G..1 << 37).contains(&address));
-        unsafe { ravana_sys::vm::free(address, 0, 0x8000) }.unwrap();
+        assert_eq!(crate::xmem::graphics::free(address, 0, 0x8000), Some(true));
     }
 
     /// The structure is the console's 64 bytes.

@@ -821,14 +821,16 @@ pub(crate) unsafe extern "system" fn register_page_pool(
     out: *mut u64,
 ) -> i32 {
     tracing::debug!(target: "d3d12", address = format_args!("{address:#x}"), pages, "page pool registered");
+    crate::remap::register_pool(address, pages);
     if !out.is_null() {
         unsafe { out.write_unaligned(address) };
     }
     S_OK
 }
 
-/// `UnregisterPagePoolX(handle)`.
-pub(crate) extern "system" fn unregister_page_pool(_device: *mut c_void, _handle: u64) -> i32 {
+/// `UnregisterPagePoolX(handle)`: the handle is the pool's address.
+pub(crate) extern "system" fn unregister_page_pool(_device: *mut c_void, handle: u64) -> i32 {
+    crate::remap::unregister_pool(handle);
     S_OK
 }
 
