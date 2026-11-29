@@ -4,6 +4,7 @@
 //! point.
 
 mod bind;
+mod cpu;
 mod crash;
 mod image;
 mod stubs;
@@ -59,6 +60,7 @@ fn bootstrap() -> Result<u32, String> {
     tracing::info!(console = console.name(), "runtime started");
     mount_drives();
     crash::install();
+    cpu::install();
     let module = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
     let image = LoadedImage::new(module.0.cast::<u8>().cast_const());
     let boot = image.boot_record()?;

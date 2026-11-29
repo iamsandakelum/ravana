@@ -428,10 +428,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ravana-formats"
+version = "0.1.0"
+
+[[package]]
 name = "ravana-gpu"
 version = "0.1.0"
 dependencies = [
  "ravana-core",
+ "ravana-formats",
  "ravana-sys",
  "tracing",
  "windows",

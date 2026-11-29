@@ -361,7 +361,9 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 - [x] Graphics device: queues, command lists, fences, resources, root signatures and the frame clock, with memory taken from the game's own allocator as on the console
 - [x] Network kept off: the game never reaches the internet, not even its crash uploader
 - [x] Crash reports that name the game address and known causes
-- [ ] **Console texture layouts (the texture computer)** ← next
+- [x] Console texture layouts: the GPU's tiling for every mode on both consoles, and the console's texture computer
+- [x] The console processor's own instructions the PC's lacks (cache-line zeroing)
+- [ ] **Console audio hardware** ← next
 - [ ] Console game services: users, saves, offline online-features
 
 **Graphics**
@@ -421,13 +423,15 @@ flowchart TD
     game["The game's own x86-64 code<br/>(runs directly on the CPU)"]
     rt["ravana-rt<br/>binds every import the game makes"]
     hle["ravana-hle<br/>memory · drives · DirectStorage · input · services"]
-    gpu["Graphics translation<br/>console Direct3D 12 on PC Direct3D 12 (next)"]
+    gpu["ravana-gpu<br/>console Direct3D 12 and texture layouts; PC translation next"]
+    formats["ravana-formats<br/>the console GPU's texture tiling"]
     shader["Shader recompiler<br/>console GPU code to DXIL (planned)"]
     d3d["ravana-d3d<br/>PC Direct3D 12"]
     sys["ravana-sys<br/>Windows"]
     game --> rt
     rt --> hle
     rt --> gpu
+    gpu --> formats
     gpu --> shader
     gpu --> d3d
     hle --> sys
@@ -475,6 +479,8 @@ Finally it runs the game's start-up code as normal.
 | `apps/ravana` | The program: `run`, `doctor`, `get`, `paths`, `census` | Working |
 | `crates/ravana-rt` | Runtime library inside the game's process | Working |
 | `crates/ravana-hle` | Console system services | Memory, drives, storage, input started |
+| `crates/ravana-gpu` | Console Direct3D 12 and the texture layout library | Device answers; PC translation next |
+| `crates/ravana-formats` | The console GPU's texture tiling and formats | Done for textures |
 | `crates/ravana-loader` | Prepares the game's executable | Done |
 | `crates/ravana-pe` | Read-only PE32+ parsing | Done |
 | `crates/ravana-sys` | Windows: memory, sections, files, HTTPS, signatures, processor | Growing |
@@ -512,6 +518,9 @@ Ravana contains no code, data or assets from the game, the console or its
 platform, and it is not affiliated with or endorsed by the game's publisher,
 Microsoft, NVIDIA or AMD. Optional downloads come directly from their makers
 under their own licences, which are saved beside the files.
+
+The GPU tiling tables in `crates/ravana-formats` come from AMD's open-source
+address library, under the MIT licence; its notice is kept in those files.
 
 ## License
 

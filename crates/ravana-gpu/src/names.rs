@@ -16,6 +16,25 @@ const COMMON: [&str; 8] = [
     "GetDevice",
 ];
 
+/// The console texture layout library's texture computer, which has no
+/// interface query and none of the common methods.
+const TEXTURE_COMPUTER: [&str; 14] = [
+    "AddRef",
+    "Release",
+    "GetResourceLayout",
+    "GetResourceSizeBytes",
+    "GetResourceBaseAlignmentBytes",
+    "GetMipLevelOffsetBytes",
+    "GetTexelElementOffsetBytes",
+    "GetTexelCoordinate",
+    "CopyIntoSubresource",
+    "CopyFromSubresource",
+    "GetResourceTiling",
+    "GetTextureViewDescriptor",
+    "IsTiledResource",
+    "GetSwizzlePatternInfo",
+];
+
 /// The device's methods past the common ones that Ravana knows by slot.
 const DEVICE: &[(usize, &str)] = &[
     (7, "GetNodeCount"),
@@ -170,6 +189,9 @@ const ALLOCATOR: &[(usize, &str)] = &[(8, "Reset")];
 
 /// The name of method `slot` of an object of `kind`, or `"?"`.
 pub(crate) fn method(object: u8, slot: usize) -> &'static str {
+    if object == kind::TEXTURE_COMPUTER {
+        return TEXTURE_COMPUTER.get(slot).copied().unwrap_or("?");
+    }
     if let Some(&name) = COMMON
         .get(slot)
         .filter(|_| !(object == kind::DEVICE && slot == 7))
@@ -204,5 +226,10 @@ mod tests {
         assert_eq!(method(kind::DEVICE, 7), "GetNodeCount");
         assert_eq!(method(kind::DEVICE, 133), "CreatePlacedResourceX1");
         assert_eq!(method(kind::LIST, 999), "?");
+        assert_eq!(method(kind::TEXTURE_COMPUTER, 0), "AddRef");
+        assert_eq!(
+            method(kind::TEXTURE_COMPUTER, 11),
+            "GetTextureViewDescriptor"
+        );
     }
 }

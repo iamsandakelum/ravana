@@ -1,0 +1,12 @@
+[package]
+name = "ravana-formats"
+description = "Console data layouts: the GPU's texture tiling and the formats it stores."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true

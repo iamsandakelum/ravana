@@ -63,6 +63,8 @@ pub(crate) mod kind {
     pub(crate) const COMMAND_SIGNATURE: u8 = 11;
     /// A blob of bytes.
     pub(crate) const BLOB: u8 = 12;
+    /// A texture computer of the console's texture layout library.
+    pub(crate) const TEXTURE_COMPUTER: u8 = 13;
 }
 
 /// Kinds of object logged so far, one bit per slot.
@@ -342,6 +344,7 @@ fn kind_name(kind: u8) -> &'static str {
         kind::QUERY_HEAP => "query heap",
         kind::COMMAND_SIGNATURE => "command signature",
         kind::BLOB => "blob",
+        kind::TEXTURE_COMPUTER => "texture computer",
         20 => "DXGI device",
         21 => "DXGI adapter",
         22 => "DXGI factory",

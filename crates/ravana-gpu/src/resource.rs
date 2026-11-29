@@ -10,6 +10,8 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::{GUID, Interface};
 
+use ravana_formats::{Dimension, Texture, TextureDesc};
+
 use crate::memory::Block;
 use crate::object::{
     E_INVALIDARG, E_OUTOFMEMORY, Kind, Object, PAGEABLE, S_OK, SLOTS, Table, add_ref, hand_over,
@@ -280,8 +282,53 @@ fn level_shape(desc: &ResourceDesc, mip: u32) -> (u64, u64, u64) {
     }
 }
 
-/// The bytes and alignment a resource takes.
+/// The texture `desc` describes, for the console's layouts; `None` for a
+/// buffer or an unknown dimension.
+pub(crate) fn texture_desc(desc: &ResourceDesc) -> Option<TextureDesc> {
+    let dimension = match desc.dimension {
+        2 => Dimension::D1,
+        3 => Dimension::D2,
+        4 => Dimension::D3,
+        _ => return None,
+    };
+    Some(TextureDesc {
+        dimension,
+        width: u32::try_from(desc.width).ok()?,
+        height: desc.height,
+        depth_or_array: u32::from(desc.depth_or_array),
+        mips: u32::from(desc.mips),
+        format: desc.format,
+        samples: desc.samples.max(1),
+        layout: desc.layout,
+        flags: desc.flags,
+    })
+}
+
+/// The bytes and alignment a resource takes: a texture as the console
+/// lays it out, a buffer in whole 64 KiB pages.
 fn footprint(desc: &ResourceDesc) -> AllocationInfo {
+    if desc.dimension != BUFFER {
+        let laid_out = texture_desc(desc).map(|texture| Texture::new(&texture, crate::pipes()));
+        match laid_out {
+            Some(Ok(texture)) => {
+                let alignment = texture.alignment.max(desc.alignment).max(256);
+                return AllocationInfo {
+                    size: texture.size.next_multiple_of(alignment),
+                    alignment,
+                };
+            }
+            Some(Err(error)) => {
+                tracing::debug!(target: "d3d12", ?error, format = desc.format, layout = format_args!("{:#x}", desc.layout), "a texture the console layouts do not cover; sized as linear rows");
+            }
+            None => {}
+        }
+    }
+    estimate(desc)
+}
+
+/// A resource's bytes and alignment as linear rows, for buffers and for
+/// textures the console layouts do not cover.
+fn estimate(desc: &ResourceDesc) -> AllocationInfo {
     let alignment = if desc.samples > 1 {
         MSAA_ALIGNMENT
     } else {
@@ -346,7 +393,7 @@ fn game_memory(size: u64, alignment: u64, heap: HeapProperties, heap_flags: u32)
 /// # Safety
 ///
 /// `desc` is null or a description.
-unsafe fn read_desc(desc: *const ResourceDesc) -> Option<ResourceDesc> {
+pub(crate) unsafe fn read_desc(desc: *const ResourceDesc) -> Option<ResourceDesc> {
     (!desc.is_null()).then(|| unsafe { desc.read_unaligned() })
 }
 
@@ -930,17 +977,23 @@ mod tests {
     /// within the 2 MiB it checks for.
     #[test]
     fn swap_chain_buffers_fill_their_block() {
-        let buffer = footprint(&texture(3840, 2160, 1, 28));
+        let mut target = texture(3840, 2160, 1, 28);
+        target.flags = 0x30_0005;
+        let buffer = footprint(&target);
         let left = (64_u64 << 20) - 2 * buffer.size;
         assert!(left <= 0x1F_FFFF);
     }
 
-    /// Footprints cover every level and are 64 KiB-aligned.
+    /// Textures take the console's layout sizes: 4 KiB standard blocks
+    /// unless the layout field names a mode.
     #[test]
     fn footprints() {
         let rgba = footprint(&texture(256, 256, 1, 28));
-        assert_eq!(rgba.size, 256 * 1024);
+        assert_eq!((rgba.size, rgba.alignment), (256 * 1024, 4096));
         let bc1 = footprint(&texture(1024, 1024, 11, 71));
-        assert!(bc1.size >= 512 * 1024 && bc1.size.is_multiple_of(1 << 16));
+        assert!(bc1.size >= 512 * 1024 && bc1.size.is_multiple_of(4096));
+        let mut render = texture(3840, 2160, 1, 28);
+        render.flags = 1;
+        assert_eq!(footprint(&render).size, 510 << 16);
     }
 }

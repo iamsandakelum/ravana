@@ -18,10 +18,12 @@ mod pipeline;
 mod queue;
 mod resource;
 mod signature;
+mod xg;
 
 use std::sync::OnceLock;
 
 use ravana_core::Console;
+use ravana_formats::Pipes;
 
 pub use memory::{AllocRoutine, FreeRoutine, use_allocator};
 
@@ -39,6 +41,15 @@ fn console() -> Console {
     CONSOLE.get().copied().unwrap_or_default()
 }
 
+/// The pipe configuration of the console's GPU, which texture layouts
+/// depend on.
+fn pipes() -> Pipes {
+    match console() {
+        Console::SeriesX => Pipes::SeriesX,
+        Console::SeriesS => Pipes::SeriesS,
+    }
+}
+
 /// The address of Ravana's implementation of `name` imported from `dll`
 /// (lowercase, with or without `.dll`), if Ravana has one.
 pub fn find(dll: &str, name: &str) -> Option<usize> {
@@ -46,6 +57,8 @@ pub fn find(dll: &str, name: &str) -> Option<usize> {
     let function = match (module, name) {
         ("d3d12_xs", "D3D12XboxCreateDevice") => device::create as *const (),
         ("d3d12_xs", "D3D12SerializeVersionedRootSignature") => signature::serialize as *const (),
+        ("xg_xs", "XGCreateTextureComputer") => xg::create_texture_computer as *const (),
+        ("xg_xs", "XGSuggestSwizzleMode") => xg::suggest_swizzle_mode as *const (),
         _ => return None,
     };
     Some(function.addr())
