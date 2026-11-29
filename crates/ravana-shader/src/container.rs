@@ -139,6 +139,47 @@ impl<'a> Container<'a> {
             .find(|part| part.tag == tag)
             .map(|part| part.data)
     }
+
+    /// The digest its `HASH` part holds.
+    pub fn hash(&self) -> Option<[u8; 16]> {
+        hash_of(self.part(Tag::HASH)?)
+    }
+}
+
+/// The digest of a `HASH` part's data: a `u32` of flags, then 16 bytes.
+fn hash_of(part: &[u8]) -> Option<[u8; 16]> {
+    span(part, 4, 16)?.try_into().ok()
+}
+
+/// What the `HASH` part says of a container whose first bytes are
+/// `prefix`: its digest, or how many bytes of the container hold it when
+/// `prefix` is too short; `None` when the container has no such part.
+pub fn hash_in_prefix(prefix: &[u8]) -> Option<Result<[u8; 16], usize>> {
+    if !prefix.starts_with(b"DXBC") {
+        return None;
+    }
+    let count = u32_at(prefix, 0x1C).ok()? as usize;
+    if count > MOST_PARTS {
+        return None;
+    }
+    let table_end = HEADER + 4 * count;
+    if prefix.len() < table_end {
+        return Some(Err(table_end));
+    }
+    for index in 0..count {
+        let offset = u32_at(prefix, HEADER + 4 * index).ok()? as usize;
+        let Some(tag) = span(prefix, offset, 4) else {
+            return Some(Err(offset + 28));
+        };
+        if tag == Tag::HASH.0 {
+            return Some(
+                span(prefix, offset + 8, 20)
+                    .and_then(hash_of)
+                    .ok_or(offset + 28),
+            );
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -178,6 +219,24 @@ pub(crate) mod tests {
         assert_eq!(container.part(Tag::SFI0), Some(&[1_u8, 2, 3, 4][..]));
         assert_eq!(container.part(Tag::HASH).map(<[u8]>::len), Some(20));
         assert_eq!(container.part(Tag::DXIL), None);
+        assert_eq!(container.hash(), Some([9; 16]));
+    }
+
+    /// The digest is found in a prefix of the container, or the prefix
+    /// needed is named.
+    #[test]
+    fn hash_in_prefixes() {
+        let mut hash = [0_u8; 20];
+        hash[4..].copy_from_slice(&[5; 16]);
+        let bytes = build(&[(Tag::SFI0, &[0; 100]), (Tag::HASH, &hash)]);
+        let whole = super::hash_in_prefix(&bytes);
+        assert_eq!(whole, Some(Ok([5; 16])));
+        let Some(Err(needed)) = super::hash_in_prefix(&bytes[..0x30]) else {
+            panic!("a short prefix names what it needs");
+        };
+        assert_eq!(super::hash_in_prefix(&bytes[..needed]), Some(Ok([5; 16])));
+        let none = build(&[(Tag::SFI0, &[0; 8])]);
+        assert_eq!(super::hash_in_prefix(&none), None);
     }
 
     /// Cut, damaged and foreign data is refused without panicking.

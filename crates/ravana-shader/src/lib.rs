@@ -6,6 +6,7 @@ pub mod container;
 pub mod dxil;
 pub mod isa;
 pub mod native;
+pub mod pack;
 pub mod signature;
 pub mod translate;
 
