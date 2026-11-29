@@ -6,14 +6,17 @@
 //! lane carrying console lanes `l` and `l + 32` as two halves.
 
 mod cfg;
+mod export;
 mod io;
 mod memory;
+mod mesh;
 mod pixel;
 #[cfg(test)]
 mod run;
 mod scalar;
 mod ssa;
 mod vector;
+mod vertex;
 
 use std::collections::HashMap;
 
@@ -157,6 +160,10 @@ pub(crate) struct Translator<'a> {
     kind: Kind,
     /// The PC signatures of a graphics program.
     interface: io::Interface,
+    /// Where a vertex or mesh program's exports go.
+    exports: export::Exports,
+    /// A mesh program's limits and threads.
+    mesh: mesh::MeshState,
 }
 
 /// Translates `program`, whose container's signatures are `signatures`.
@@ -182,9 +189,23 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
             translator.pixel_prologue(*input_address)?;
             [0; 3]
         }
+        (StageIo::Vertex(stage), Stage::Vs) => {
+            translator.kind = Kind::Vertex;
+            vertex::check_lanes(&instructions)?;
+            translator.vertex_interface(signatures, stage)?;
+            translator.vertex_prologue(stage)?;
+            [0; 3]
+        }
+        (StageIo::Mesh(stage), Stage::Ms) => {
+            translator.kind = Kind::Mesh;
+            translator.stage_outputs(&signatures.output, &stage.outputs, stage.clip_control)?;
+            translator.drop_barriers(&instructions, &blocks);
+            translator.mesh_prologue(stage)?
+        }
         _ => return Err(Refusal::Stage(program.stage.name())),
     };
     translator.lower_blocks(&instructions, &blocks)?;
+    translator.check_distances()?;
     translator.ssa.finish(&mut translator.module);
     translator.module.simplify();
     let kind = translator.kind;
@@ -229,6 +250,8 @@ impl<'a> Translator<'a> {
             shared: None,
             kind: Kind::Compute,
             interface: io::Interface::default(),
+            exports: export::Exports::default(),
+            mesh: mesh::MeshState::default(),
         }
     }
 
@@ -390,6 +413,9 @@ impl<'a> Translator<'a> {
             && seen == exec
         {
             return active;
+        }
+        if self.module.int_value(exec) == Some(-1) {
+            return self.module.bool(true);
         }
         let shifted = self.binary(Binary::LShr, exec, self.lane);
         let one = self.int(1);
@@ -757,7 +783,7 @@ impl<'a> Translator<'a> {
                     self.connect(&hosts, &mut waiting, taken);
                     self.connect(&hosts, &mut waiting, fall);
                 }
-                Exit::End => self.module.ret(self.block),
+                Exit::End => self.end_program(),
             }
         }
         Ok(())
@@ -811,6 +837,9 @@ impl<'a> Translator<'a> {
         let op = instruction
             .op()
             .ok_or(Refusal::Opcode("an unknown opcode"))?;
+        if let Some(lowered) = self.lower_stage(instruction, op) {
+            return lowered;
+        }
         match instruction.encoding {
             Encoding::Sop2 | Encoding::Sop1 | Encoding::Sopc | Encoding::Sopk => {
                 self.lower_scalar(instruction, op)
@@ -881,12 +910,15 @@ impl<'a> Translator<'a> {
             flags: if barycentrics { BARYCENTRICS_FLAG } else { 0 },
             threads: (self.kind == Kind::Compute).then_some(threads),
             wave_size: (self.kind == Kind::Compute).then_some(HOST_LANES),
+            mesh: self.mesh_outputs(threads),
         });
         let (input_vectors, output_vectors) = (
             signature::vectors(&interface.inputs),
             signature::vectors(&interface.outputs),
         );
-        if graphics {
+        if self.kind == Kind::Mesh {
+            self.describe_mesh_view_ids();
+        } else if graphics {
             self.describe_view_ids(input_vectors, output_vectors);
         }
         let program = output::program(self.kind, &self.module.bitcode());
@@ -901,7 +933,7 @@ impl<'a> Translator<'a> {
         let sample_frequency = interface.per_sample();
         let validation = output::validation(&Validation {
             kind: self.kind,
-            threads: if self.kind == Kind::Compute {
+            threads: if matches!(self.kind, Kind::Compute | Kind::Mesh) {
                 threads
             } else {
                 [0; 3]
@@ -913,6 +945,7 @@ impl<'a> Translator<'a> {
             outputs: &interface.outputs,
             writes_special: special,
             sample_frequency,
+            mesh: self.mesh_validation(),
         });
         let (input_part, output_part) = if graphics {
             (

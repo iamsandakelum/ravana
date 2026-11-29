@@ -217,7 +217,7 @@ impl Translator<'_> {
 
     /// Runs `body` only in lanes where `condition` holds, in blocks of
     /// their own.
-    fn guarded(&mut self, condition: Value, body: impl FnOnce(&mut Self)) {
+    pub(super) fn guarded(&mut self, condition: Value, body: impl FnOnce(&mut Self)) {
         let then = self.module.block();
         let rest = self.module.block();
         self.module.branch(self.block, condition, then, rest);

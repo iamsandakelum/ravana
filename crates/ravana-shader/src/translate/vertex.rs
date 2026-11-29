@@ -1,0 +1,349 @@
+//! Vertex programs: the hardware vertex stage.
+//!
+//! The console starts a vertex wave with the user data in the first scalar
+//! registers, the vertex's index in `v0` and, when `VGPR_COMP_CNT` asks for
+//! it, the instance's in `v3`. A program with attributes then calls the
+//! fetch program the console's driver makes (`s_swappc_b64 s[4:5], s[4:5]`),
+//! which loads channel `k` of each attribute into the vector register the
+//! stage data names plus `k`; the PC's input assembler loads them instead,
+//! from the same input layout. Each PC lane is one console lane: the second
+//! half a wave of 64 would carry never runs, as in a wave the console fills
+//! only partly.
+
+use super::io;
+use super::memory::CODE_SLOT;
+use super::{EXEC_HI, EXEC_LO, Refusal, Translator, vgpr_variable};
+use crate::dxil::Binary;
+use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
+use crate::isa::{Instruction, byte, half};
+use crate::native::{StageIo, Vertex};
+use crate::signature::Signatures;
+
+/// The scalar registers of the fetch program's address, which the call
+/// leaves the return address in.
+const FETCH_ADDRESS: u8 = 4;
+
+/// The source field values of inline integers 0 to 31: lanes of the first
+/// half.
+const LOW_LANES: std::ops::RangeInclusive<u16> = 128..=159;
+
+impl Translator<'_> {
+    /// Builds the PC signatures of a vertex program from the console's,
+    /// with the vertex and instance indices its first registers need.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Refusal`] for inputs and outputs not translated yet.
+    pub(super) fn vertex_interface(
+        &mut self,
+        signatures: &Signatures,
+        vertex: &Vertex,
+    ) -> Result<(), Refusal> {
+        let mut inputs = io::input_elements(&signatures.input)?;
+        let mut wanted = vec![(Semantic::VertexId, "SV_VertexID")];
+        if vertex.vgpr_components >= 3 {
+            wanted.push((Semantic::InstanceId, "SV_InstanceID"));
+        }
+        for (semantic, name) in wanted {
+            if io::find(&inputs, semantic, 0).is_some() {
+                continue;
+            }
+            let row = io::free_row(&inputs);
+            inputs.push(Element {
+                name: String::from(name),
+                index: 0,
+                semantic,
+                component: Component::U32,
+                interpolation: Interpolation::Undefined,
+                rows: 1,
+                columns: 1,
+                start: Some((row, 0)),
+                used: 0,
+            });
+        }
+        self.interface.inputs = inputs;
+        self.stage_outputs(&signatures.output, &vertex.outputs, vertex.clip_control)
+    }
+
+    /// The prologue of a vertex program: the context, user data, the
+    /// vertex and instance indices, and every lane as the mask.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Refusal`] for starting states not translated yet.
+    pub(super) fn vertex_prologue(&mut self, vertex: &Vertex) -> Result<(), Refusal> {
+        if !vertex.fetch && !vertex.inputs.is_empty() {
+            return Err(Refusal::Feature("attributes without a fetch call"));
+        }
+        self.ssa.seal(&mut self.module, self.block);
+        self.common_prologue();
+        self.user_data(vertex.user_sgprs);
+        let mut indices = vec![(0, Semantic::VertexId)];
+        if vertex.vgpr_components >= 3 {
+            indices.push((3, Semantic::InstanceId));
+        }
+        for (register, semantic) in indices {
+            let element = io::find(&self.interface.inputs, semantic, 0)
+                .ok_or(Refusal::Feature("the vertex and instance indices"))?;
+            let value = self.load_input(element, 0);
+            for half in 0..self.halves {
+                self.write(vgpr_variable(register, half), value);
+            }
+        }
+        let yes = self.module.bool(true);
+        let every = self.ballot(yes);
+        self.set_scalar(EXEC_LO, every);
+        let zero = self.int(0);
+        self.set_scalar(EXEC_HI, zero);
+        self.exec_full = true;
+        self.active = [None, None];
+        Ok(())
+    }
+
+    /// Lowers the call of the fetch program: its attributes loaded into
+    /// their registers, and the return address in the call's pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Refusal`] for calls other than the fetch program's.
+    pub(super) fn fetch_call(&mut self, instruction: &Instruction) -> Result<(), Refusal> {
+        let word = instruction.words[0];
+        let fetch = match &self.program.io {
+            StageIo::Vertex(vertex) if vertex.fetch => Some(vertex.inputs.clone()),
+            _ => None,
+        };
+        let (Some(inputs), FETCH_ADDRESS, FETCH_ADDRESS) =
+            (fetch, byte(word, 16, 7), byte(word, 0, 8))
+        else {
+            return Err(Refusal::Opcode("s_swappc_b64"));
+        };
+        for input in inputs {
+            for channel in (0..4).filter(|&channel| input.mask >> channel & 1 != 0) {
+                let place = io::place(&self.interface.inputs, u32::from(input.row), channel)
+                    .ok_or(Refusal::Feature("an attribute the signature lacks"))?;
+                let value = self.load_input(place.element, place.column);
+                let register = input.vgpr.wrapping_add(channel);
+                for half in 0..self.halves {
+                    self.write(vgpr_variable(register, half), value);
+                }
+            }
+        }
+        let low = self.context_dword(CODE_SLOT);
+        let high = self.context_dword(CODE_SLOT + 1);
+        let base = self.join(low, high);
+        let next = self.long(instruction.next() as u64);
+        let address = self.binary(Binary::Add, base, next);
+        self.set_scalar_pair(FETCH_ADDRESS, address);
+        Ok(())
+    }
+}
+
+/// Checks that a vertex program's lanes read no lane of the half of a wave
+/// of 64 that never runs: `v_readlane_b32` takes an inline lane below 32.
+///
+/// # Errors
+///
+/// Returns a [`Refusal`] for reads of other lanes.
+pub(super) fn check_lanes(instructions: &[Instruction]) -> Result<(), Refusal> {
+    for instruction in instructions {
+        let name = instruction.name();
+        let reads_high = match name {
+            "v_readlane_b32" => !LOW_LANES.contains(&half(instruction.words[1], 9, 9)),
+            "ds_bpermute_b32" | "ds_permute_b32" => true,
+            _ => false,
+        };
+        if reads_high {
+            return Err(Refusal::Feature("reads of lanes a vertex wave of 32 lacks"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::container::{Container, Tag};
+    use crate::dxil::container::Kind;
+    use crate::native::{Output, Program, Stage, StageIo, Usage, Vertex, VertexInput};
+    use crate::signature::{Signature, SignatureElement, Signatures};
+    use crate::translate::{Refusal, translate};
+
+    /// `s_swappc_b64 s[4:5], s[4:5]`: the call of the fetch program.
+    const FETCH: u32 = 0xBE84_2104;
+
+    /// `s_endpgm`.
+    const END: u32 = 0xBF81_0000;
+
+    /// An export of `registers` to `target` with `done`.
+    fn export(target: u32, registers: [u32; 4], done: bool) -> [u32; 2] {
+        let [x, y, z, w] = registers;
+        [
+            0xF800_000F | u32::from(done) << 11 | target << 4,
+            w << 24 | z << 16 | y << 8 | x,
+        ]
+    }
+
+    /// A console element named `name` of system value `system_value` and
+    /// `component` type at `register` with `mask`.
+    fn element(
+        name: &str,
+        system_value: u32,
+        component: u32,
+        register: u32,
+        mask: u8,
+    ) -> SignatureElement {
+        SignatureElement {
+            stream: 0,
+            name: String::from(name),
+            index: 0,
+            system_value,
+            component,
+            register: Some(register),
+            mask,
+            used: mask,
+            precision: 0,
+        }
+    }
+
+    /// A vertex program of `words` loading a float4 attribute into `v4` to
+    /// `v7`, with `outputs` and `PA_CL_VS_OUT_CNTL` value `control`.
+    fn program(words: &[u32], outputs: Vec<Output>, control: u32) -> Program {
+        Program {
+            stage: Stage::Vs,
+            wave64: true,
+            vgprs: 16,
+            sgprs: 16,
+            lds_bytes: 0,
+            layout: Vec::new(),
+            bindings: Vec::new(),
+            io: StageIo::Vertex(Vertex {
+                inputs: vec![VertexInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0xF,
+                    vgpr: 4,
+                }],
+                outputs,
+                user_sgprs: 6,
+                fetch: true,
+                vgpr_components: 3,
+                clip_control: control,
+            }),
+            code: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        }
+    }
+
+    /// An output of `usage` at `row` for `parameter`, packed 16-bit with
+    /// `packed`.
+    fn output(usage: Usage, row: u8, parameter: u8, packed: bool) -> Output {
+        Output {
+            usage,
+            row,
+            parameter,
+            half: packed,
+            packed,
+        }
+    }
+
+    /// The names and masks of a container's signature part `tag`.
+    fn part(container: &[u8], tag: Tag) -> Vec<(String, u8)> {
+        let parsed = Container::parse(container).unwrap();
+        Signature::parse(parsed.part(tag).unwrap())
+            .unwrap()
+            .elements
+            .into_iter()
+            .map(|element| (element.name, element.mask))
+            .collect()
+    }
+
+    /// The attribute the fetch call loads reaches the position and a
+    /// parameter; the vertex and instance indices join the inputs, and the
+    /// runtime's validator takes the program.
+    #[test]
+    fn translates_a_vertex_program() {
+        let mut words = vec![FETCH];
+        words.extend(export(12, [4, 5, 6, 7], true));
+        words.extend(export(32, [7, 6, 5, 4], false));
+        words.push(END);
+        let signatures = Signatures {
+            input: Signature {
+                elements: vec![element("POSITION", 0, 3, 0, 0xF)],
+            },
+            output: Signature {
+                elements: vec![
+                    element("SV_Position", 1, 3, 0, 0xF),
+                    element("TEXCOORD", 0, 3, 1, 0xF),
+                ],
+            },
+            primitive: Signature::default(),
+        };
+        let outputs = vec![output(Usage::Generic, 1, 0, false)];
+        let translation = translate(&program(&words, outputs, 0), &signatures).unwrap();
+        assert_eq!(translation.kind, Kind::Vertex);
+        assert_eq!(
+            part(&translation.container, Tag::ISG1),
+            [
+                (String::from("POSITION"), 0xF),
+                (String::from("SV_VertexID"), 1),
+                (String::from("SV_InstanceID"), 1)
+            ]
+        );
+        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
+            assert_eq!(verdict, Ok(()));
+        }
+    }
+
+    /// Packed 16-bit registers take a column a dword, clip distances come
+    /// from position 1, and a parameter passing other distances is
+    /// refused.
+    #[test]
+    fn exports_halves_and_distances() {
+        let code = |clip: [u32; 4]| {
+            let mut words = vec![FETCH];
+            words.extend(export(12, [4, 5, 6, 7], false));
+            words.extend(export(13, [6, 7, 4, 5], true));
+            words.extend(export(32, [4, 5, 6, 7], false));
+            words.extend(export(33, clip, false));
+            words.push(END);
+            words
+        };
+        let signatures = Signatures {
+            input: Signature {
+                elements: vec![element("POSITION", 0, 3, 0, 0xF)],
+            },
+            output: Signature {
+                elements: vec![
+                    element("SV_Position", 1, 3, 0, 0xF),
+                    element("COLOR", 0, 6, 1, 0xF),
+                    element("TEXCOORD", 0, 6, 2, 0x7),
+                    element("SV_ClipDistance", 2, 3, 3, 0x3),
+                ],
+            },
+            primitive: Signature::default(),
+        };
+        let outputs = vec![
+            output(Usage::Generic, 1, 0, true),
+            output(Usage::ClipDistance, 3, 1, false),
+        ];
+        let same = program(&code([6, 7, 4, 5]), outputs.clone(), 0x40_0003);
+        let translation = translate(&same, &signatures).unwrap();
+        assert_eq!(
+            part(&translation.container, Tag::OSG1),
+            [
+                (String::from("SV_Position"), 0xF),
+                (String::from("COLOR"), 0x3),
+                (String::from("TEXCOORD"), 0x3),
+                (String::from("SV_ClipDistance"), 0x3)
+            ]
+        );
+        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
+            assert_eq!(verdict, Ok(()));
+        }
+        let other = program(&code([7, 6, 4, 5]), outputs, 0x40_0003);
+        assert_eq!(
+            translate(&other, &signatures),
+            Err(Refusal::Feature(
+                "distances the rasteriser and the pixel program see differently"
+            ))
+        );
+    }
+}

@@ -124,6 +124,12 @@ pub enum Operation {
     CreateHandleFromHeap = 218,
     /// Whether this lane is a helper of its quad.
     IsHelperLane = 221,
+    /// The vertices and primitives a mesh program's group writes.
+    SetMeshOutputCounts = 168,
+    /// A mesh program's primitive's vertex indices.
+    EmitIndices = 169,
+    /// A channel of a mesh program's vertex output.
+    StoreVertexOutput = 171,
 }
 
 impl Operation {
@@ -180,6 +186,9 @@ impl Operation {
             Self::AnnotateHandle => "annotateHandle",
             Self::CreateHandleFromBinding => "createHandleFromBinding",
             Self::CreateHandleFromHeap => "createHandleFromHeap",
+            Self::SetMeshOutputCounts => "setMeshOutputCounts",
+            Self::EmitIndices => "emitIndices",
+            Self::StoreVertexOutput => "storeVertexOutput",
         }
     }
 
@@ -203,6 +212,9 @@ impl Operation {
             | Self::AtomicCompareExchange
             | Self::StoreOutput
             | Self::Discard => Attributes::NoUnwind,
+            Self::SetMeshOutputCounts | Self::EmitIndices | Self::StoreVertexOutput => {
+                Attributes::NoUnwind
+            }
             _ => Attributes::ReadNone,
         }
     }
@@ -223,6 +235,8 @@ impl Operation {
                 | Self::AnnotateHandle
                 | Self::CreateHandleFromBinding
                 | Self::CreateHandleFromHeap
+                | Self::SetMeshOutputCounts
+                | Self::EmitIndices
         )
     }
 }

@@ -11,10 +11,11 @@
 //! FSSM       "FSSM", u32 version (0x101), u64 payload size, payload
 //! payload    u64 6, then u64 record offsets: LS +0x08, HS +0x10, ES +0x18, GS +0x20,
 //!            VS +0x28, PS +0x30, MS +0x48, CS +0x60; 0xDEADBEEF_DEADBEEF for none
-//! record     +0x00 u64 code offset, +0x08 u64 code size, +0x14 u32 flags (bit 5 wave32),
-//!            +0x28 u64 root layout offset, +0x30 u64 resource offset, +0x38 u32 and
-//!            +0x3c u32 their counts, +0x4c u32 LDS bytes, +0x50 u32 registers
-//!            (bits 0-9 vector, 20-27 scalar); payload offsets; 0x54 bytes
+//! record     +0x00 u64 code offset, +0x08 u64 code size, +0x14 u32 flags (bit 2
+//!            a fetch call, bit 5 wave32), +0x28 u64 root layout offset, +0x30 u64
+//!            resource offset, +0x38 u32 and +0x3c u32 their counts, +0x4c u32 LDS
+//!            bytes, +0x50 u32 registers (bits 0-9 vector, 20-27 scalar); payload
+//!            offsets; 0x54 bytes
 //! layout     20 B: u32 root type, u32 table offset (dwords), u32 user SGPRs,
 //!            u32 base register, u8 first user-data dword, u8 root slot, u16
 //! resource   20 B: u8 kind, u8 root type, u16, u32 table offset (dwords),
@@ -34,7 +35,8 @@
 //! VS  +0x24  32 inputs × 5 B: usage, row, mask, first VGPR, last channel;
 //!            +0xc4 u32 count; +0xc8 32 outputs × 6 B: usage, row, parameter,
 //!            row, slot, flags (bit 0 16-bit, 1 two 16-bit rows packed);
-//!            +0x188 u32 count
+//!            +0x188 u32 count; +0x18c u32 SPI_SHADER_PGM_RSRC2_VS; +0x1a0
+//!            u32 PA_CL_VS_OUT_CNTL; +0x1a8 u32 VGPR_COMP_CNT
 //! CS  +0x24  u32 COMPUTE_PGM_RSRC2, +0x28 u32 × 3 thread-group size
 //! MS  +0xc8  outputs as VS (a parameter's bit 7: per primitive), +0x188 count;
 //!            +0x194 u32 PA_CL_VS_OUT_CNTL; +0x448 u16 group lanes, u16 most
@@ -280,6 +282,8 @@ pub enum Usage {
     Generic,
     /// A clip distance.
     ClipDistance,
+    /// A cull distance.
+    CullDistance,
     /// One not decoded.
     Other(u8),
 }
@@ -290,6 +294,7 @@ impl Usage {
         match raw {
             6 => Self::Generic,
             7 => Self::ClipDistance,
+            8 => Self::CullDistance,
             other => Self::Other(other),
         }
     }
@@ -383,6 +388,24 @@ impl Dispatch {
     }
 }
 
+/// A vertex program's attributes, outputs and starting registers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vertex {
+    /// The attributes loaded for it.
+    pub inputs: Vec<VertexInput>,
+    /// What its parameter exports write.
+    pub outputs: Vec<Output>,
+    /// The user-data registers it starts with.
+    pub user_sgprs: u8,
+    /// Whether it calls a fetch program, which loads its attributes.
+    pub fetch: bool,
+    /// The vector registers loaded before it starts, less one: 0 for the
+    /// vertex index alone, 3 for the instance index in `v3` too.
+    pub vgpr_components: u8,
+    /// `PA_CL_VS_OUT_CNTL`: the clip and cull distances its positions carry.
+    pub clip_control: u32,
+}
+
 /// A mesh program's outputs and limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mesh {
@@ -398,6 +421,8 @@ pub struct Mesh {
     pub most_primitives: u32,
     /// The primitive topology: 1 lines, 2 triangles.
     pub topology: u8,
+    /// The user-data registers it starts with, after eight system ones.
+    pub user_sgprs: u8,
 }
 
 /// A program's inputs and outputs, where its stage data is read.
@@ -407,12 +432,7 @@ pub enum StageIo {
     #[default]
     None,
     /// A vertex program's.
-    Vertex {
-        /// The attributes loaded for it.
-        inputs: Vec<VertexInput>,
-        /// What its parameter exports write.
-        outputs: Vec<Output>,
-    },
+    Vertex(Vertex),
     /// A pixel program's.
     Pixel {
         /// What it interpolates.
@@ -572,6 +592,7 @@ fn record(payload: &[u8], stage: Stage, at: u64) -> Result<Program, ShaderError>
         ShaderError::Malformed("a program's code runs past its blob"),
     )?;
     let registers = u32_at(record, 0x50)?;
+    let flags = u32_at(record, 0x14)?;
     let table = |offset_at: usize, count_at: usize| -> Result<&[u8], ShaderError> {
         let count = u32_at(record, count_at)? as usize;
         if count == 0 {
@@ -613,10 +634,7 @@ fn record(payload: &[u8], stage: Stage, at: u64) -> Result<Program, ShaderError>
     let lds_bytes = u32_at(record, 0x4c)?;
     let io = match stage {
         Stage::Ps => pixel(stage_data, code.len())?,
-        Stage::Vs => StageIo::Vertex {
-            inputs: vertex_inputs(stage_data)?,
-            outputs: outputs(stage_data)?,
-        },
+        Stage::Vs => vertex(stage_data, flags)?,
         Stage::Cs => StageIo::Compute(Dispatch {
             rsrc2: u32_at(stage_data, 0x24)?,
             threads: [
@@ -630,7 +648,7 @@ fn record(payload: &[u8], stage: Stage, at: u64) -> Result<Program, ShaderError>
     };
     Ok(Program {
         stage,
-        wave64: u32_at(record, 0x14)? & (1 << 5) == 0,
+        wave64: flags & (1 << 5) == 0,
         vgprs: (registers & 0x3FF) as u16,
         sgprs: ((registers >> 20) & 0xFF) as u16,
         lds_bytes,
@@ -716,6 +734,19 @@ fn vertex_inputs(data: &[u8]) -> Result<Vec<VertexInput>, ShaderError> {
         .collect())
 }
 
+/// A vertex program's stage data, its record's flags `flags`.
+fn vertex(data: &[u8], flags: u32) -> Result<StageIo, ShaderError> {
+    let resources = u32_at(data, 0x18c)?;
+    Ok(StageIo::Vertex(Vertex {
+        inputs: vertex_inputs(data)?,
+        outputs: outputs(data)?,
+        user_sgprs: ((resources >> 1) & 0x1F) as u8,
+        fetch: flags & (1 << 2) != 0,
+        vgpr_components: (u32_at(data, 0x1a8)? & 3) as u8,
+        clip_control: u32_at(data, 0x1a0)?,
+    }))
+}
+
 /// A vertex or mesh program's parameter outputs.
 fn outputs(data: &[u8]) -> Result<Vec<Output>, ShaderError> {
     Ok(semantics(data, 0xc8, 6, 0x188)?
@@ -743,6 +774,9 @@ fn mesh(data: &[u8]) -> Result<StageIo, ShaderError> {
         most_primitives: half(4)?,
         topology: *data
             .get(0x44f)
+            .ok_or(ShaderError::Malformed("stage data runs past its blob"))?,
+        user_sgprs: *data
+            .get(0x44e)
             .ok_or(ShaderError::Malformed("stage data runs past its blob"))?,
     }))
 }

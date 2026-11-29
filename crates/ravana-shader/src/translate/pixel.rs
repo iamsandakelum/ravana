@@ -16,7 +16,7 @@ use crate::dxil::op::Operation;
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
 use crate::dxil::{Binary, Cast, Value};
 use crate::isa::{Instruction, Op, bits, byte};
-use crate::native::PixelInput;
+use crate::native::{PixelInput, StageIo};
 use crate::signature::Signatures;
 
 /// The input registers each `SPI_PS_INPUT_ADDR` bit enables, in order.
@@ -55,6 +55,13 @@ impl Translator<'_> {
         address: u32,
     ) -> Result<(), Refusal> {
         let mut inputs = io::elements(&signatures.input, Interpolation::Constant)?;
+        let unpacked: Vec<u32> = self
+            .pixel_inputs()
+            .iter()
+            .filter(|input| input.half && !input.packed)
+            .map(|input| u32::from(input.row))
+            .collect();
+        io::pack_halves(&mut inputs, &signatures.input, &unpacked)?;
         if address & 0xF00 != 0 && io::find(&inputs, Semantic::Position, 0).is_none() {
             let row = io::free_row(&inputs);
             inputs.push(Element {
@@ -111,7 +118,7 @@ impl Translator<'_> {
 
     /// A channel of PC input element `element` at `column`, as an `i32`,
     /// marking it read.
-    fn load_input(&mut self, element: u32, column: u8) -> Value {
+    pub(super) fn load_input(&mut self, element: u32, column: u8) -> Value {
         let types = self.types;
         let input = &mut self.interface.inputs[element as usize];
         input.used |= 1 << column;
@@ -194,22 +201,42 @@ impl Translator<'_> {
         Ok(())
     }
 
-    /// The PC place of channel `channel` of attribute `attribute`.
-    fn attribute_place(&self, attribute: u8, channel: u8) -> Result<Place, Refusal> {
-        let pixel_inputs: &[PixelInput] = match &self.program.io {
-            crate::native::StageIo::Pixel { inputs, .. } => inputs,
+    /// What the stage data says the program interpolates.
+    fn pixel_inputs(&self) -> &[PixelInput] {
+        match &self.program.io {
+            StageIo::Pixel { inputs, .. } => inputs,
             _ => &[],
-        };
-        let input = pixel_inputs
+        }
+    }
+
+    /// The stage data's input interpolating attribute `attribute`.
+    fn attribute_input(&self, attribute: u8) -> Result<PixelInput, Refusal> {
+        self.pixel_inputs()
             .iter()
             .find(|input| input.attribute == attribute)
+            .copied()
             .ok_or(Refusal::Feature(
                 "an attribute the stage data does not list",
-            ))?;
-        if input.half || input.packed {
-            return Err(Refusal::Feature("16-bit attributes"));
-        }
-        io::place(&self.interface.inputs, u32::from(input.row), channel)
+            ))
+    }
+
+    /// The PC place of dword `channel` of attribute `attribute`. A packed
+    /// pair of 16-bit registers takes the dwords of its first register,
+    /// then those of its second, each holding two values: a first register
+    /// of two values leaves the second starting at dword 1.
+    pub(super) fn attribute_place(&self, attribute: u8, channel: u8) -> Result<Place, Refusal> {
+        let input = self.attribute_input(attribute)?;
+        let (row, dword) = if input.packed && input.second_row != input.row {
+            let first = io::row_dwords(&self.interface.inputs, u32::from(input.row));
+            if channel < first {
+                (input.row, channel)
+            } else {
+                (input.second_row, channel - first)
+            }
+        } else {
+            (input.row, channel)
+        };
+        io::place(&self.interface.inputs, u32::from(row), dword)
             .ok_or(Refusal::Feature("an attribute the signature does not list"))
     }
 
@@ -250,6 +277,12 @@ impl Translator<'_> {
         let channel = byte(word, 8, 2);
         let attribute = byte(word, 10, 6);
         let place = self.attribute_place(attribute, channel)?;
+        let raw = op.name == "v_interp_mov_f32" && source == 2;
+        if !raw && self.attribute_input(attribute)?.half {
+            return Err(Refusal::Feature(
+                "16-bit attributes interpolated as 32-bit floats",
+            ));
+        }
         let value = match (op.name, source) {
             ("v_interp_mov_f32", 2) => self.attribute_at(place, 0),
             ("v_interp_mov_f32", 0 | 1) => {
@@ -404,5 +437,96 @@ impl Translator<'_> {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Translator;
+    use crate::native::{PixelInput, Program, Stage, StageIo, Usage};
+    use crate::signature::{Signature, SignatureElement, Signatures};
+    use crate::translate::io::Place;
+
+    /// A console 16-bit element named `name` at `register` with `mask`.
+    fn half(name: &str, register: u32, mask: u8) -> SignatureElement {
+        SignatureElement {
+            stream: 0,
+            name: String::from(name),
+            index: register,
+            system_value: 0,
+            component: 6,
+            register: Some(register),
+            mask,
+            used: mask,
+            precision: 0,
+        }
+    }
+
+    /// A packed input of `attribute` pairing `row` with `second_row`.
+    fn packed(attribute: u8, row: u8, second_row: u8) -> PixelInput {
+        PixelInput {
+            usage: Usage::Generic,
+            row,
+            mask: 3,
+            attribute,
+            flat: false,
+            half: true,
+            packed: true,
+            second_row,
+        }
+    }
+
+    /// A packed pair's second register starts after the dwords of its
+    /// first: dword 1 after a first register of two 16-bit values, dword 2
+    /// after one of three or four.
+    #[test]
+    fn places_packed_attributes() {
+        let program = Program {
+            stage: Stage::Ps,
+            wave64: false,
+            vgprs: 8,
+            sgprs: 8,
+            lds_bytes: 0,
+            layout: Vec::new(),
+            bindings: Vec::new(),
+            io: StageIo::Pixel {
+                inputs: vec![packed(0, 0, 1), packed(1, 2, 3)],
+                input_address: 2,
+                shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: Vec::new(),
+        };
+        let signatures = Signatures {
+            input: Signature {
+                elements: vec![
+                    half("TEXCOORD", 0, 0b0011),
+                    half("TEXCOORD", 1, 0b1111),
+                    half("TEXCOORD", 2, 0b0111),
+                    half("TEXCOORD", 3, 0b0111),
+                ],
+            },
+            output: Signature::default(),
+            primitive: Signature::default(),
+        };
+        let mut translator = Translator::new(&program);
+        translator.pixel_interface(&signatures, 2).unwrap();
+        let place = |element, column| Place { element, column };
+        let places: Vec<Place> = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (1, 3)]
+            .into_iter()
+            .map(|(attribute, dword)| translator.attribute_place(attribute, dword).unwrap())
+            .collect();
+        assert_eq!(
+            places,
+            [
+                place(0, 0),
+                place(1, 0),
+                place(1, 1),
+                place(2, 1),
+                place(3, 0),
+                place(3, 1)
+            ]
+        );
+        assert!(translator.attribute_place(0, 3).is_err());
     }
 }

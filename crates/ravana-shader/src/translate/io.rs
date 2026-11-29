@@ -149,6 +149,115 @@ pub(super) fn elements(
         .collect()
 }
 
+/// The PC elements of a vertex program's inputs: values the program defines
+/// keep the console's component type, which the input assembler converts
+/// the vertex data to.
+///
+/// # Errors
+///
+/// Returns a [`Refusal`] for elements not translated yet.
+pub(super) fn input_elements(signature: &Signature) -> Result<Vec<Element>, Refusal> {
+    signature
+        .elements
+        .iter()
+        .map(|console| {
+            let mut mapped = element(console, Interpolation::Undefined)?;
+            if mapped.semantic == Semantic::Arbitrary {
+                mapped.component = match console.component {
+                    1 => Component::U32,
+                    2 => Component::I32,
+                    3 => Component::F32,
+                    _ => return Err(Refusal::Feature("vertex inputs other than 32-bit")),
+                };
+            }
+            Ok(mapped)
+        })
+        .collect()
+}
+
+/// Whether the console element `console` holds 16-bit values.
+pub(super) const fn is_half(console: &SignatureElement) -> bool {
+    matches!(console.component, 4..=6)
+}
+
+/// Narrows the elements on registers of 16-bit values, two to a dword, to
+/// the dwords they take: channel `c` sits in dword `c / 2`. Registers in
+/// `unpacked`, one value to a dword, keep their columns. Elements sharing a
+/// dword become the first of them, as the dword carries both.
+///
+/// # Errors
+///
+/// Returns a [`Refusal`] for a register mixing 16-bit and 32-bit values.
+pub(super) fn pack_halves(
+    elements: &mut Vec<Element>,
+    console: &Signature,
+    unpacked: &[u32],
+) -> Result<(), Refusal> {
+    let mut rows: Vec<u32> = Vec::new();
+    for value in &console.elements {
+        let Some(row) = value.register else {
+            continue;
+        };
+        let mixed = console.elements.iter().any(|other| {
+            other.register == Some(row)
+                && other.system_value == 0
+                && is_half(other) != is_half(value)
+        });
+        if is_half(value) && mixed {
+            return Err(Refusal::Feature(
+                "registers mixing 16-bit and 32-bit values",
+            ));
+        }
+        if is_half(value) && !unpacked.contains(&row) && !rows.contains(&row) {
+            rows.push(row);
+        }
+    }
+    let mut kept: Vec<Element> = Vec::with_capacity(elements.len());
+    for element in elements.drain(..) {
+        let Some((row, column)) = element.start.filter(|(row, _)| rows.contains(row)) else {
+            kept.push(element);
+            continue;
+        };
+        let first = column / 2;
+        let last = (column + element.columns.max(1) - 1) / 2;
+        let sharing = kept.iter_mut().find(|earlier| {
+            earlier.start.is_some_and(|(at, start)| {
+                at == row && start <= last && first < start + earlier.columns
+            })
+        });
+        if let Some(earlier) = sharing {
+            let start = earlier.start.map_or(first, |(_, start)| start.min(first));
+            let end = earlier
+                .start
+                .map_or(last, |(_, start)| (start + earlier.columns - 1).max(last));
+            earlier.start = Some((row, start));
+            earlier.columns = end - start + 1;
+            continue;
+        }
+        kept.push(Element {
+            start: Some((row, first)),
+            columns: last - first + 1,
+            ..element
+        });
+    }
+    *elements = kept;
+    Ok(())
+}
+
+/// The dwords the elements at register `register` take, from the first.
+pub(super) fn row_dwords(elements: &[Element], register: u32) -> u8 {
+    elements
+        .iter()
+        .filter_map(|element| {
+            element
+                .start
+                .filter(|&(row, _)| row == register)
+                .map(|(_, column)| column + element.columns)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// The row after the last allocated one of `elements`.
 pub(super) fn free_row(elements: &[Element]) -> u32 {
     crate::dxil::signature::vectors(elements)
@@ -179,9 +288,65 @@ pub(super) fn find(elements: &[Element], semantic: Semantic, index: u32) -> Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{element, place};
+    use super::{element, elements, pack_halves, place, row_dwords};
     use crate::dxil::signature::{Interpolation, Semantic};
-    use crate::signature::SignatureElement;
+    use crate::signature::{Signature, SignatureElement};
+
+    /// A console element of `component` type at `register` with `mask`.
+    fn console(name: &str, component: u32, register: u32, mask: u8) -> SignatureElement {
+        SignatureElement {
+            stream: 0,
+            name: String::from(name),
+            index: 0,
+            system_value: 0,
+            component,
+            register: Some(register),
+            mask,
+            used: mask,
+            precision: 0,
+        }
+    }
+
+    /// 16-bit registers narrow to the dwords they take, elements sharing a
+    /// dword merge, and 32-bit and unpacked registers keep their columns.
+    #[test]
+    fn packs_halves() {
+        let signature = Signature {
+            elements: vec![
+                console("A", 6, 0, 0b0111),
+                console("B", 6, 0, 0b1000),
+                console("C", 6, 1, 0b0011),
+                console("D", 6, 1, 0b1100),
+                console("E", 3, 2, 0b1111),
+                console("F", 6, 3, 0b1111),
+            ],
+        };
+        let mut mapped = elements(&signature, Interpolation::Constant).unwrap();
+        pack_halves(&mut mapped, &signature, &[3]).unwrap();
+        let shapes: Vec<String> = mapped
+            .iter()
+            .map(|element| format!("{} {:?} {}", element.name, element.start, element.columns))
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                "A Some((0, 0)) 2",
+                "C Some((1, 0)) 1",
+                "D Some((1, 1)) 1",
+                "E Some((2, 0)) 4",
+                "F Some((3, 0)) 4"
+            ]
+        );
+        assert_eq!(
+            [0, 1, 2, 3].map(|row| row_dwords(&mapped, row)),
+            [2, 2, 4, 4]
+        );
+        let mixed = Signature {
+            elements: vec![console("A", 6, 0, 0b0011), console("B", 3, 0, 0b1100)],
+        };
+        let mut mapped = elements(&mixed, Interpolation::Constant).unwrap();
+        assert!(pack_halves(&mut mapped, &mixed, &[]).is_err());
+    }
 
     /// A console element's register, columns and kind carry over.
     #[test]
