@@ -6,6 +6,7 @@
 //! lane carrying console lanes `l` and `l + 32` as two halves.
 
 mod cfg;
+mod image;
 mod io;
 mod memory;
 mod pixel;
@@ -17,6 +18,8 @@ mod vector;
 
 use std::collections::HashMap;
 
+pub use image::StaticSampler;
+
 use crate::container::Tag;
 use crate::dxil::container::{self as output, BoundResource, Kind, Validation};
 use crate::dxil::op::{Operation, properties};
@@ -26,7 +29,7 @@ use crate::isa::{self, Encoding, Instruction, IsaError, Operand, Special, Ty};
 use crate::native::{Dispatch, Program, Stage, StageIo};
 use crate::signature::Signatures;
 
-use self::cfg::{BasicBlock, Exit};
+use self::cfg::{BasicBlock, Exit, PROLOGUE, Reducible};
 use self::ssa::{Ssa, Variable};
 
 /// The lanes of a PC wave.
@@ -88,6 +91,9 @@ pub struct Translation {
     pub kind: Kind,
     /// Its thread-group size, for compute programs.
     pub threads: [u32; 3],
+    /// The samplers it builds from constants, in the order of their
+    /// context slots.
+    pub samplers: Vec<StaticSampler>,
 }
 
 /// The types the translation uses.
@@ -157,6 +163,8 @@ pub(crate) struct Translator<'a> {
     kind: Kind,
     /// The PC signatures of a graphics program.
     interface: io::Interface,
+    /// The samplers the program builds from constants.
+    samplers: Vec<StaticSampler>,
 }
 
 /// Translates `program`, whose container's signatures are `signatures`.
@@ -188,10 +196,12 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
     translator.ssa.finish(&mut translator.module);
     translator.module.simplify();
     let kind = translator.kind;
+    let samplers = std::mem::take(&mut translator.samplers);
     Ok(Translation {
         container: translator.finish(main, threads),
         kind,
         threads,
+        samplers,
     })
 }
 
@@ -229,6 +239,7 @@ impl<'a> Translator<'a> {
             shared: None,
             kind: Kind::Compute,
             interface: io::Interface::default(),
+            samplers: Vec::new(),
         }
     }
 
@@ -715,61 +726,140 @@ impl<'a> Translator<'a> {
         self.module.extract(self.block, ballot, 0)
     }
 
-    /// Lowers every block, in reverse postorder.
+    /// Lowers every reached block, and the dispatchers that make the
+    /// control flow reducible, in reverse postorder.
     fn lower_blocks(
         &mut self,
         instructions: &[Instruction],
         blocks: &[BasicBlock],
     ) -> Result<(), Refusal> {
-        let hosts: Vec<Block> = blocks.iter().map(|_| self.module.block()).collect();
-        let mut waiting: Vec<usize> = blocks
-            .iter()
-            .map(|block| block.predecessors.len())
-            .collect();
-        waiting[0] += 1;
-        let entry = hosts[0];
-        self.module.jump(self.block, entry);
-        self.connect(&hosts, &mut waiting, 0);
-        for at in reverse_postorder(blocks) {
-            let block = &blocks[at];
-            self.block = hosts[at];
-            if at != 0 || !block.predecessors.is_empty() {
+        let reducible = cfg::reducible(blocks).ok_or(Refusal::Feature(
+            "loops entered at blocks of loops around them",
+        ))?;
+        let nodes = blocks.len() + reducible.dispatchers.len();
+        let int = self.types.int;
+        let mut flow = Flow {
+            hosts: (0..nodes).map(|_| self.module.block()).collect(),
+            waiting: vec![0; nodes],
+            selectors: reducible
+                .dispatchers
+                .iter()
+                .map(|_| self.ssa.variable(int))
+                .collect(),
+            reducible: &reducible,
+            blocks: blocks.len(),
+        };
+        let (root, selector) = flow.target(PROLOGUE, 0);
+        let order = flow.order(blocks, root);
+        for &node in &order {
+            for next in flow.successors(blocks, node) {
+                flow.waiting[next] += 1;
+            }
+        }
+        flow.waiting[root] += 1;
+        self.set_selector(&flow, selector);
+        self.module.jump(self.block, flow.hosts[root]);
+        self.reach(&mut flow, root);
+        for node in order {
+            self.block = flow.hosts[node];
+            self.active = [None, None];
+            let Some(block) = blocks.get(node) else {
+                self.exec_full = false;
+                self.lower_dispatcher(&mut flow, node - blocks.len());
+                continue;
+            };
+            if node != 0 || !block.predecessors.is_empty() {
                 self.exec_full = false;
             }
-            self.active = [None, None];
             for instruction in &instructions[block.start..block.end] {
                 self.lower(instruction)?;
             }
-            let last = &instructions[block.end - 1];
-            match block.exit {
-                Exit::Fall(next) | Exit::Jump(next) => {
-                    self.module.jump(self.block, hosts[next]);
-                    self.connect(&hosts, &mut waiting, next);
-                }
-                Exit::Branch { taken, fall } if taken == fall => {
-                    self.module.jump(self.block, hosts[taken]);
-                    self.connect(&hosts, &mut waiting, taken);
-                }
-                Exit::Branch { taken, fall } => {
-                    let condition = self.branch_condition(last)?;
-                    self.module
-                        .branch(self.block, condition, hosts[taken], hosts[fall]);
-                    self.connect(&hosts, &mut waiting, taken);
-                    self.connect(&hosts, &mut waiting, fall);
-                }
-                Exit::End => self.module.ret(self.block),
-            }
+            self.lower_exit(&mut flow, node, block, &instructions[block.end - 1])?;
         }
         Ok(())
     }
 
-    /// Records control going from the current block to console block
-    /// `to`, sealing it once all its predecessors are done.
-    fn connect(&mut self, hosts: &[Block], waiting: &mut [usize], to: usize) {
-        self.ssa.connect(self.block, hosts[to]);
-        waiting[to] -= 1;
-        if waiting[to] == 0 {
-            self.ssa.seal(&mut self.module, hosts[to]);
+    /// Ends console block `at`, whose last instruction is `last`.
+    fn lower_exit(
+        &mut self,
+        flow: &mut Flow<'_>,
+        at: usize,
+        block: &BasicBlock,
+        last: &Instruction,
+    ) -> Result<(), Refusal> {
+        let (taken, fall) = match block.exit {
+            Exit::Fall(next) | Exit::Jump(next) => (next, next),
+            Exit::Branch { taken, fall } => (taken, fall),
+            Exit::End => {
+                self.module.ret(self.block);
+                return Ok(());
+            }
+        };
+        let (taken_node, taken_selector) = flow.target(at, taken);
+        let (fall_node, fall_selector) = flow.target(at, fall);
+        if taken_node == fall_node {
+            if let (Some((dispatcher, first)), Some((_, second))) = (taken_selector, fall_selector)
+                && first != second
+            {
+                let condition = self.branch_condition(last)?;
+                let (first, second) = (self.int(first), self.int(second));
+                let selector = self.select(condition, first, second);
+                self.write(flow.selectors[dispatcher], selector);
+            } else {
+                self.set_selector(flow, taken_selector);
+            }
+            self.module.jump(self.block, flow.hosts[taken_node]);
+            self.reach(flow, taken_node);
+            return Ok(());
+        }
+        let condition = self.branch_condition(last)?;
+        self.set_selector(flow, taken_selector);
+        self.set_selector(flow, fall_selector);
+        self.module.branch(
+            self.block,
+            condition,
+            flow.hosts[taken_node],
+            flow.hosts[fall_node],
+        );
+        self.reach(flow, taken_node);
+        self.reach(flow, fall_node);
+        Ok(())
+    }
+
+    /// Ends a dispatcher's block by going to the entry its selector names.
+    fn lower_dispatcher(&mut self, flow: &mut Flow<'_>, dispatcher: usize) {
+        let targets = flow.reducible.dispatchers[dispatcher].targets.clone();
+        let selector = self.read(flow.selectors[dispatcher]);
+        let cases: Vec<(Value, Block)> = targets
+            .iter()
+            .zip(0_u32..)
+            .skip(1)
+            .map(|(&target, value)| (self.int(value), flow.hosts[target]))
+            .collect();
+        let default = targets
+            .first()
+            .map_or(self.block, |&first| flow.hosts[first]);
+        self.module.switch(self.block, selector, default, &cases);
+        for target in targets {
+            self.reach(flow, target);
+        }
+    }
+
+    /// Sets the selector of an edge into a dispatcher, if it is one.
+    fn set_selector(&mut self, flow: &Flow<'_>, selector: Option<(usize, u32)>) {
+        if let Some((dispatcher, value)) = selector {
+            let value = self.int(value);
+            self.write(flow.selectors[dispatcher], value);
+        }
+    }
+
+    /// Records control going from the current block to node `to`, sealing
+    /// it once all its predecessors are done.
+    fn reach(&mut self, flow: &mut Flow<'_>, to: usize) {
+        self.ssa.connect(self.block, flow.hosts[to]);
+        flow.waiting[to] -= 1;
+        if flow.waiting[to] == 0 {
+            self.ssa.seal(&mut self.module, flow.hosts[to]);
         }
     }
 
@@ -822,6 +912,7 @@ impl<'a> Translator<'a> {
             }
             Encoding::Mubuf | Encoding::Global => self.lower_vector_memory(instruction, op),
             Encoding::Ds => self.lower_data_share(instruction, op),
+            Encoding::Mimg => self.lower_image(instruction, op),
             Encoding::Vintrp if self.kind == Kind::Pixel => {
                 self.lower_interpolation(instruction, op)
             }
@@ -937,30 +1028,72 @@ impl<'a> Translator<'a> {
     }
 }
 
-/// The blocks in reverse postorder from the first.
-fn reverse_postorder(blocks: &[BasicBlock]) -> Vec<usize> {
-    let mut seen = vec![false; blocks.len()];
-    let mut order = Vec::with_capacity(blocks.len());
-    let mut stack = vec![(
-        0,
-        blocks.first().map_or_else(Vec::new, BasicBlock::successors),
-    )];
-    if let Some(first) = seen.first_mut() {
-        *first = true;
-    }
-    while let Some((block, pending)) = stack.last_mut() {
-        if let Some(next) = pending.pop() {
-            if !seen[next] {
-                seen[next] = true;
-                stack.push((next, blocks[next].successors()));
+/// The control flow being lowered: the console blocks, then dispatchers.
+#[derive(Debug)]
+struct Flow<'r> {
+    /// Each node's block.
+    hosts: Vec<Block>,
+    /// Each node's predecessors not lowered yet.
+    waiting: Vec<usize>,
+    /// Each dispatcher's selector.
+    selectors: Vec<Variable>,
+    /// The dispatchers and the edges through them.
+    reducible: &'r Reducible,
+    /// How many console blocks there are.
+    blocks: usize,
+}
+
+impl Flow<'_> {
+    /// The node the edge from block `from` to block `to` reaches, and the
+    /// selector it sets on the way.
+    fn target(&self, from: usize, to: usize) -> (usize, Option<(usize, u32)>) {
+        match self.reducible.redirected.get(&(from, to)) {
+            Some(&(dispatcher, selector)) => {
+                (self.blocks + dispatcher, Some((dispatcher, selector)))
             }
-        } else {
-            order.push(*block);
-            stack.pop();
+            None => (to, None),
         }
     }
-    order.reverse();
-    order
+
+    /// The nodes node `node` goes to, each once.
+    fn successors(&self, blocks: &[BasicBlock], node: usize) -> Vec<usize> {
+        let mut found: Vec<usize> = match blocks.get(node) {
+            Some(block) => block
+                .successors()
+                .into_iter()
+                .map(|to| self.target(node, to).0)
+                .collect(),
+            None => self
+                .reducible
+                .dispatchers
+                .get(node - self.blocks)
+                .map_or_else(Vec::new, |dispatcher| dispatcher.targets.clone()),
+        };
+        found.dedup();
+        found
+    }
+
+    /// The nodes reached from `root`, in reverse postorder.
+    fn order(&self, blocks: &[BasicBlock], root: usize) -> Vec<usize> {
+        let mut seen = vec![false; self.hosts.len()];
+        let mut order = Vec::with_capacity(self.hosts.len());
+        seen[root] = true;
+        let mut stack = vec![(root, self.successors(blocks, root))];
+        while let Some((node, pending)) = stack.last_mut() {
+            if let Some(next) = pending.pop() {
+                if !seen[next] {
+                    seen[next] = true;
+                    let successors = self.successors(blocks, next);
+                    stack.push((next, successors));
+                }
+            } else {
+                order.push(*node);
+                stack.pop();
+            }
+        }
+        order.reverse();
+        order
+    }
 }
 
 /// The bits of `value` as a 16-bit float, rounded to nearest.

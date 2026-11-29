@@ -27,7 +27,7 @@ impl Module {
     }
 
     /// What the instruction `value` does, if it is one.
-    fn op_of(&self, value: Value) -> Option<&Op> {
+    pub(super) fn op_of(&self, value: Value) -> Option<&Op> {
         match value {
             Value::Instruction(at) => self
                 .instructions

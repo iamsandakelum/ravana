@@ -188,7 +188,7 @@ impl Translator<'_> {
 
     /// Runs `body` only in lanes where `condition` holds, in blocks of its
     /// own; the `ty` value it gives, zero in other lanes.
-    fn guarded_value(
+    pub(super) fn guarded_value(
         &mut self,
         condition: Value,
         ty: Type,
@@ -217,7 +217,7 @@ impl Translator<'_> {
 
     /// Runs `body` only in lanes where `condition` holds, in blocks of
     /// their own.
-    fn guarded(&mut self, condition: Value, body: impl FnOnce(&mut Self)) {
+    pub(super) fn guarded(&mut self, condition: Value, body: impl FnOnce(&mut Self)) {
         let then = self.module.block();
         let rest = self.module.block();
         self.module.branch(self.block, condition, then, rest);
@@ -1072,7 +1072,7 @@ fn half_field(word: u32, low: u32) -> u16 {
 #[cfg(test)]
 mod tests {
     use crate::translate::run::{
-        BASE, LITERAL, compute, ds, global, inline, mubuf, run, sopp, v, vop1, vop2,
+        BASE, LITERAL, compute, ds, global, inline, mubuf, run, sop2, sopc, sopp, v, vop1, vop2,
     };
 
     /// The words of `parts`, in order.
@@ -1123,6 +1123,35 @@ mod tests {
             assert_eq!(memory[at], dword, "dword {lane}");
             assert_eq!(memory[32 + at], 0x101 * lane + 0x2010, "short {lane}");
             assert_eq!(memory[64 + at], (0xC0 + lane) | 0xFFFF_FF00, "byte {lane}");
+        }
+    }
+
+    /// A loop the program enters in the middle, from either side, runs as
+    /// the console runs it.
+    #[test]
+    fn enters_loops_in_the_middle() {
+        let words = program(&[
+            &[vop1("v_mov_b32", 1, inline(0))],
+            &[sopc("s_cmp_eq_u32", 2, inline(0))],
+            &[sopp("s_cbranch_scc0", 1)],
+            &[vop2("v_add_nc_u32", 1, inline(1), v(1))],
+            &[vop2("v_add_nc_u32", 1, inline(2), v(1))],
+            &[sop2("s_add_u32", 3, 3, inline(1))],
+            &[sopc("s_cmp_lt_u32", 3, inline(3))],
+            &[sopp("s_cbranch_scc1", 0xFFFB)],
+            &[vop2("v_lshlrev_b32", 3, inline(2), v(0))],
+            &global("global_store_dword", 3, 1, 0, 0, 0, false),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        for (side, expected) in [(0, 9), (1, 8)] {
+            let user = [BASE, 0, side, 0];
+            let Some(memory) = run(&compute(&words, false, 32, 0), 1, &user, &[0; 32]) else {
+                return;
+            };
+            assert!(
+                memory.iter().all(|&value| value == expected),
+                "{side}: {memory:?}"
+            );
         }
     }
 

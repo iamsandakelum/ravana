@@ -2,7 +2,7 @@
 //! part must declare, found from the instructions themselves so the
 //! declarations cannot drift from the code.
 
-use super::module::{Module, Op, Type, TypeDef, Value};
+use super::module::{Constant, Module, Op, Type, TypeDef, Value};
 
 /// Something a module may use that it must declare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,16 +17,22 @@ pub enum Need {
     ResourceHeap,
     /// Samplers from the heap by index.
     SamplerHeap,
+    /// Typed loads from views for writing, of more than one channel.
+    TypedUavLoad,
+    /// Samples with a level clamp.
+    TiledResources,
 }
 
 impl Need {
     /// Every need.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Int64,
         Self::Doubles,
         Self::Wave,
         Self::ResourceHeap,
         Self::SamplerHeap,
+        Self::TypedUavLoad,
+        Self::TiledResources,
     ];
 
     /// Its bit in a [`Usage`].
@@ -42,6 +48,8 @@ impl Need {
             Self::Wave => 0x8_0000,
             Self::ResourceHeap => 0x4000_0000,
             Self::SamplerHeap => 0x8000_0000,
+            Self::TypedUavLoad => 0x2000,
+            Self::TiledResources => 0x1000,
         }
     }
 
@@ -53,6 +61,8 @@ impl Need {
             Self::Wave => 0x4000,
             Self::ResourceHeap => 0x200_0000,
             Self::SamplerHeap => 0x400_0000,
+            Self::TypedUavLoad => 0x800,
+            Self::TiledResources => 0x100,
         }
     }
 }
@@ -101,6 +111,12 @@ impl Module {
                 if name.starts_with("dx.op.wave") {
                     usage.add(Need::Wave);
                 }
+                if name.starts_with("dx.op.textureLoad") && self.writable_view(arguments.get(1)) {
+                    usage.add(Need::TypedUavLoad);
+                }
+                if self.clamps(name, arguments) {
+                    usage.add(Need::TiledResources);
+                }
                 if name == "dx.op.createHandleFromHeap" {
                     let sampler = arguments.get(2).and_then(|&value| self.int_value(value));
                     usage.add(if sampler.is_some_and(|value| value != 0) {
@@ -118,6 +134,43 @@ impl Module {
             }
         }
         usage
+    }
+
+    /// Whether `handle` is annotated as a view for writing.
+    fn writable_view(&self, handle: Option<&Value>) -> bool {
+        let Some(Op::Call(_, arguments)) = handle.and_then(|&handle| self.op_of(handle)) else {
+            return false;
+        };
+        let Some(&Value::Constant(at)) = arguments.get(2) else {
+            return false;
+        };
+        let Some((_, Constant::Aggregate(fields))) = self.constants.get(at as usize) else {
+            return false;
+        };
+        fields
+            .first()
+            .and_then(|&kind| self.int_value(kind))
+            .is_some_and(|kind| kind & 0x1000 != 0)
+    }
+
+    /// Whether a call of function `name` with `arguments` samples with a
+    /// level clamp: its last argument is one, and given.
+    fn clamps(&self, name: &str, arguments: &[Value]) -> bool {
+        let with_clamp = [
+            "dx.op.sample.",
+            "dx.op.sampleBias.",
+            "dx.op.sampleGrad.",
+            "dx.op.sampleCmp.",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix));
+        with_clamp
+            && arguments.last().is_some_and(|&last| match last {
+                Value::Constant(at) => {
+                    !matches!(self.constants.get(at as usize), Some((_, Constant::Undef)))
+                }
+                _ => true,
+            })
     }
 
     /// Notes in `usage` what a value of type `ty` needs.

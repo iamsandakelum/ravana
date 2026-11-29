@@ -46,6 +46,12 @@ impl Ssa {
         }
     }
 
+    /// A new variable of type `ty`.
+    pub(crate) fn variable(&mut self, ty: Type) -> Variable {
+        self.types.push(ty);
+        self.types.len() - 1
+    }
+
     /// Makes room for `block`.
     fn reach(&mut self, block: Block) -> usize {
         let at = block_index(block);

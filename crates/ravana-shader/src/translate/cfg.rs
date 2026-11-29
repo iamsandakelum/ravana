@@ -1,8 +1,10 @@
 //! A program's basic blocks: runs of instructions entered only at their
 //! start, each ending at a branch, at the end of the program, or before an
-//! instruction a branch lands on.
+//! instruction a branch lands on; and what makes their control flow
+//! reducible, as DXIL requires, where the console's compiler entered a loop
+//! in the middle.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::isa::{Flow, Instruction};
 
@@ -122,9 +124,188 @@ pub(crate) fn blocks(instructions: &[Instruction]) -> Vec<BasicBlock> {
     found
 }
 
+/// The prologue, as the predecessor of the first block.
+pub(crate) const PROLOGUE: usize = usize::MAX;
+
+/// A block giving a loop entered at several blocks one entry: edges into
+/// those blocks come to it instead, each setting a selector it switches on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Dispatcher {
+    /// The blocks it goes to, by selector value.
+    pub(crate) targets: Vec<usize>,
+}
+
+/// The dispatchers that make a program's control flow reducible.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Reducible {
+    /// The dispatchers.
+    pub(crate) dispatchers: Vec<Dispatcher>,
+    /// The edges that go through a dispatcher, by their source and target
+    /// blocks: the dispatcher and the selector value.
+    pub(crate) redirected: HashMap<(usize, usize), (usize, u32)>,
+}
+
+/// The dispatchers that make the control flow of `blocks` reducible, one
+/// for each loop entered at more than one block; `None` when such loops
+/// share entries with loops around them.
+pub(crate) fn reducible(blocks: &[BasicBlock]) -> Option<Reducible> {
+    let mut found = Reducible::default();
+    let mut pending = vec![(0..blocks.len()).collect::<Vec<_>>()];
+    while let Some(nodes) = pending.pop() {
+        let mut inside = vec![false; blocks.len()];
+        for &node in &nodes {
+            inside[node] = true;
+        }
+        let edges: Vec<Vec<usize>> = blocks
+            .iter()
+            .enumerate()
+            .map(|(from, block)| {
+                block
+                    .successors()
+                    .into_iter()
+                    .filter(|&to| !found.redirected.contains_key(&(from, to)))
+                    .collect()
+            })
+            .collect();
+        for component in components(&inside, &edges) {
+            if component.len() < 2 {
+                continue;
+            }
+            let entries = found.entries(blocks, &component);
+            match entries.as_slice() {
+                [] => {}
+                [header] => pending.push(
+                    component
+                        .into_iter()
+                        .filter(|node| node != header)
+                        .collect(),
+                ),
+                _ => {
+                    found.dispatch(blocks, entries)?;
+                    pending.push(component);
+                }
+            }
+        }
+    }
+    Some(found)
+}
+
+impl Reducible {
+    /// The blocks of loop `component` that control enters from outside it.
+    fn entries(&self, blocks: &[BasicBlock], component: &[usize]) -> Vec<usize> {
+        let mut inside = vec![false; blocks.len()];
+        for &node in component {
+            inside[node] = true;
+        }
+        component
+            .iter()
+            .copied()
+            .filter(|&node| {
+                let first = node == 0 && !self.redirected.contains_key(&(PROLOGUE, 0));
+                let from_outside = blocks[node]
+                    .predecessors
+                    .iter()
+                    .any(|&from| !inside[from] && !self.redirected.contains_key(&(from, node)));
+                let dispatched = self
+                    .dispatchers
+                    .iter()
+                    .any(|dispatcher| dispatcher.targets.contains(&node));
+                first || from_outside || dispatched
+            })
+            .collect()
+    }
+
+    /// Adds a dispatcher for `entries` and sends every edge into them
+    /// through it; `None` when one is already a dispatcher's target.
+    fn dispatch(&mut self, blocks: &[BasicBlock], entries: Vec<usize>) -> Option<()> {
+        if self.dispatchers.iter().any(|dispatcher| {
+            dispatcher
+                .targets
+                .iter()
+                .any(|target| entries.contains(target))
+        }) {
+            return None;
+        }
+        let dispatcher = self.dispatchers.len();
+        for (&entry, selector) in entries.iter().zip(0_u32..) {
+            for &from in &blocks[entry].predecessors {
+                self.redirected
+                    .insert((from, entry), (dispatcher, selector));
+            }
+            if entry == 0 {
+                self.redirected
+                    .insert((PROLOGUE, 0), (dispatcher, selector));
+            }
+        }
+        self.dispatchers.push(Dispatcher { targets: entries });
+        Some(())
+    }
+}
+
+/// The strongly connected components of the nodes `inside` marks, along
+/// `edges` (each node's successors), by Tarjan's algorithm without
+/// recursion.
+fn components(inside: &[bool], edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let count = inside.len();
+    let mut index = vec![usize::MAX; count];
+    let mut low = vec![0; count];
+    let mut on_stack = vec![false; count];
+    let mut stack = Vec::new();
+    let mut found = Vec::new();
+    let mut next = 0;
+    for root in 0..count {
+        if !inside[root] || index[root] != usize::MAX {
+            continue;
+        }
+        let mut calls = vec![(root, 0_usize)];
+        index[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        while let Some(&(node, position)) = calls.last() {
+            if let Some(&target) = edges[node].get(position) {
+                if let Some(call) = calls.last_mut() {
+                    call.1 += 1;
+                }
+                if !inside[target] {
+                    continue;
+                }
+                if index[target] == usize::MAX {
+                    index[target] = next;
+                    low[target] = next;
+                    next += 1;
+                    stack.push(target);
+                    on_stack[target] = true;
+                    calls.push((target, 0));
+                } else if on_stack[target] {
+                    low[node] = low[node].min(index[target]);
+                }
+                continue;
+            }
+            calls.pop();
+            if let Some(&(parent, _)) = calls.last() {
+                low[parent] = low[parent].min(low[node]);
+            }
+            if low[node] == index[node] {
+                let mut component = Vec::new();
+                while let Some(member) = stack.pop() {
+                    on_stack[member] = false;
+                    component.push(member);
+                    if member == node {
+                        break;
+                    }
+                }
+                found.push(component);
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Exit, blocks};
+    use super::{Exit, PROLOGUE, blocks, reducible};
     use crate::isa::decode;
 
     /// A conditional branch splits the program into a diamond's blocks.
@@ -150,5 +331,29 @@ mod tests {
             ]
         );
         assert_eq!(found[3].predecessors, [1, 2]);
+    }
+
+    /// A loop entered at two blocks gets a dispatcher that every edge into
+    /// them goes through, the loop's own edges included.
+    #[test]
+    fn dispatches_loops_entered_twice() {
+        let words = [
+            0xBF84_0002_u32,
+            0xBF80_0000,
+            0xBF80_0000,
+            0xBF85_FFFD,
+            0xBF81_0000,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let found = blocks(&decode(&code).unwrap());
+        let reducible = reducible(&found).unwrap();
+        assert_eq!(reducible.dispatchers.len(), 1);
+        let mut targets = reducible.dispatchers[0].targets.clone();
+        targets.sort_unstable();
+        assert_eq!(targets, [1, 2]);
+        for edge in [(0, 1), (0, 2), (1, 2), (2, 1)] {
+            assert!(reducible.redirected.contains_key(&edge), "{edge:?}");
+        }
+        assert!(!reducible.redirected.contains_key(&(PROLOGUE, 0)));
     }
 }

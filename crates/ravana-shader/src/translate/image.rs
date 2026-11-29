@@ -1,0 +1,1243 @@
+//! Image instructions: sampling, gathering, loads, stores, atomics and size
+//! and level queries, through the console's image and sampler descriptors.
+//!
+//! Ravana writes every image descriptor (T#) the game's views get, and
+//! keeps the PC's view in fields the console leaves unused while metadata
+//! compression is off: dword 7 holds the resource heap index of the view's
+//! group, and bits 27..25 of dword 6 whether the view is for writing and
+//! the class of its format (float, unsigned or signed integer). A group's
+//! first view is the PC view of the console view's kind, with one- and
+//! two-dimensional views as arrays; a cube's group has an array view of
+//! its faces next, for loads.
+//!
+//! A sampler descriptor (S#) the program builds from constants becomes a
+//! sampler of the program's own, whose heap index the context holds. Other
+//! sampler descriptors carry their sampler heap index in bits 29..12 of
+//! dword 3, with the comparison form at the next index.
+
+use super::{EXEC_HI, EXEC_LO, Refusal, Translator};
+use crate::dxil::op::Operation;
+use crate::dxil::{Binary, Block, Cast, Predicate, Value};
+use crate::isa::{Instruction, Op, bits, byte};
+
+/// The context dword holding the first static sampler's heap index.
+pub(super) const SAMPLER_SLOT: u32 = 36;
+
+/// How many static samplers the context has room for.
+const SAMPLER_SLOTS: usize = 28;
+
+/// A view variant of floats.
+const FLOAT: u32 = 0;
+
+/// A view variant of unsigned integers.
+const UINT: u32 = 1;
+
+/// A view variant of signed integers.
+const SINT: u32 = 2;
+
+/// The variant flag of a view for writing.
+const WRITABLE: u32 = 4;
+
+/// Every view variant, the first standing for unknown ones.
+const ANY: [u32; 6] = [
+    FLOAT,
+    UINT,
+    SINT,
+    WRITABLE | FLOAT,
+    WRITABLE | UINT,
+    WRITABLE | SINT,
+];
+
+/// The DXIL kind of a three-dimensional texture.
+const TEXTURE_3D: u32 = 4;
+
+/// The DXIL kind of an array of one-dimensional textures.
+const TEXTURE_1D_ARRAY: u32 = 6;
+
+/// The DXIL kind of an array of two-dimensional textures.
+const TEXTURE_2D_ARRAY: u32 = 7;
+
+/// The DXIL kind of an array of cubes.
+const CUBE_ARRAY: u32 = 9;
+
+/// The DXIL kind of a sampler.
+const SAMPLER: u32 = 14;
+
+/// The property flag of a view for writing.
+const UAV: u32 = 0x1000;
+
+/// The property flag of a comparison sampler.
+const COMPARISON: u32 = 0x8000;
+
+/// The dimension of one-dimensional images.
+const DIM_1D: u32 = 0;
+
+/// The dimension of two-dimensional images.
+const DIM_2D: u32 = 1;
+
+/// The dimension of three-dimensional images.
+const DIM_3D: u32 = 2;
+
+/// The dimension of cubes.
+const DIM_CUBE: u32 = 3;
+
+/// The dimension of arrays of one-dimensional images.
+const DIM_1D_ARRAY: u32 = 4;
+
+/// The dimension of arrays of two-dimensional images.
+const DIM_2D_ARRAY: u32 = 5;
+
+/// A sampler a program builds from constants, which Ravana makes for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StaticSampler {
+    /// The console sampler descriptor.
+    pub words: [u32; 4],
+    /// Whether it compares depths.
+    pub compare: bool,
+}
+
+/// An image instruction's fields.
+#[derive(Debug, Clone)]
+struct Fields {
+    /// The dimension.
+    dimension: u32,
+    /// The channels read or written.
+    dmask: u32,
+    /// The instruction's first two dwords, for its flag bits.
+    words: [u32; 2],
+    /// The first data register.
+    data: u8,
+    /// The first register of the image descriptor.
+    resource: u8,
+    /// The first register of the sampler descriptor.
+    sampler: u8,
+    /// The address registers, in order.
+    addresses: Vec<u8>,
+}
+
+impl Fields {
+    /// The fields of `instruction`.
+    fn decode(instruction: &Instruction) -> Self {
+        let words = instruction.words;
+        let (first, second) = (words[0], words[1]);
+        let extra = bits(first, 1, 2) as usize;
+        let start = byte(second, 0, 8);
+        let addresses = if extra == 0 {
+            (0..13_u8).map(|step| start.wrapping_add(step)).collect()
+        } else {
+            std::iter::once(start)
+                .chain(
+                    words
+                        .iter()
+                        .skip(2)
+                        .take(extra)
+                        .flat_map(|word| word.to_le_bytes()),
+                )
+                .collect()
+        };
+        Self {
+            dimension: bits(first, 3, 3),
+            dmask: bits(first, 8, 4),
+            words: [first, second],
+            data: byte(second, 8, 8),
+            resource: byte(second, 16, 5) * 4,
+            sampler: byte(second, 21, 5) * 4,
+            addresses,
+        }
+    }
+
+    /// How many channels it reads or writes.
+    fn channels(&self) -> usize {
+        self.dmask.count_ones() as usize
+    }
+
+    /// Whether coordinates are texel ones rather than normalized.
+    const fn unorm(&self) -> bool {
+        bits(self.words[0], 12, 1) != 0
+    }
+
+    /// Whether atomics give back the old value.
+    const fn glc(&self) -> bool {
+        bits(self.words[0], 13, 1) != 0
+    }
+
+    /// Whether addresses are 16-bit, two to a register.
+    const fn a16(&self) -> bool {
+        bits(self.words[1], 30, 1) != 0
+    }
+
+    /// Whether data is 16-bit, two to a register.
+    const fn d16(&self) -> bool {
+        bits(self.words[1], 31, 1) != 0
+    }
+
+    /// Whether it asks for status, or takes a 128-bit descriptor.
+    const fn other(&self) -> bool {
+        bits(self.words[0], 15, 3) != 0
+    }
+}
+
+/// What a sampling or gathering instruction's name asks for, as a set of
+/// flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Sampling(u8);
+
+impl Sampling {
+    /// A gather rather than a sample.
+    const GATHER: u8 = 1;
+    /// Compares with a depth.
+    const COMPARE: u8 = 2;
+    /// Takes gradients.
+    const GRADIENTS: u8 = 4;
+    /// Takes a level.
+    const LOD: u8 = 8;
+    /// Uses the first level.
+    const ZERO_LOD: u8 = 16;
+    /// Takes a level bias.
+    const BIAS: u8 = 32;
+    /// Takes a level clamp.
+    const CLAMP: u8 = 64;
+    /// Takes texel offsets.
+    const OFFSET: u8 = 128;
+
+    /// The parts of opcode `name`, if it samples or gathers in a way
+    /// translation knows.
+    fn of(name: &str) -> Option<Self> {
+        let (gather, rest) = match name.strip_prefix("image_gather4") {
+            Some(rest) => (Self::GATHER, rest),
+            None => (0, name.strip_prefix("image_sample")?),
+        };
+        let mut flags = gather;
+        for part in rest.split('_').filter(|part| !part.is_empty()) {
+            flags |= match part {
+                "c" => Self::COMPARE,
+                "d" => Self::GRADIENTS,
+                "l" => Self::LOD,
+                "lz" => Self::ZERO_LOD,
+                "b" => Self::BIAS,
+                "cl" => Self::CLAMP,
+                "o" => Self::OFFSET,
+                _ => return None,
+            };
+        }
+        Some(Self(flags))
+    }
+
+    /// Whether it has `flag`.
+    const fn has(self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+}
+
+/// Reads an image instruction's address registers in order.
+#[derive(Debug)]
+struct Addresses<'f> {
+    /// The registers.
+    registers: &'f [u8],
+    /// The next one to read.
+    next: usize,
+    /// The half they are read for.
+    half: u8,
+}
+
+/// The coordinates an image of dimension `dimension` takes, its slice or
+/// face included; `None` for multisampled images.
+const fn coordinate_count(dimension: u32) -> Option<usize> {
+    Some(match dimension {
+        DIM_1D => 1,
+        DIM_2D | DIM_1D_ARRAY => 2,
+        DIM_3D | DIM_CUBE | DIM_2D_ARRAY => 3,
+        _ => return None,
+    })
+}
+
+/// The gradient components per direction of dimension `dimension`.
+const fn gradient_count(dimension: u32) -> usize {
+    match dimension {
+        DIM_1D | DIM_1D_ARRAY => 1,
+        DIM_3D => 3,
+        _ => 2,
+    }
+}
+
+/// The DXIL kind a sampling instruction of dimension `dimension` reads.
+const fn sampled_kind(dimension: u32) -> u32 {
+    match dimension {
+        DIM_1D | DIM_1D_ARRAY => TEXTURE_1D_ARRAY,
+        DIM_3D => TEXTURE_3D,
+        DIM_CUBE => CUBE_ARRAY,
+        _ => TEXTURE_2D_ARRAY,
+    }
+}
+
+/// The DXIL kind a load, store or atomic of dimension `dimension` uses,
+/// and how far into its view group the view is: a cube's faces follow the
+/// cube unless the view is for writing, which has no cube form.
+const fn texel_kind(dimension: u32, variant: u32) -> (u32, u32) {
+    match dimension {
+        DIM_1D | DIM_1D_ARRAY => (TEXTURE_1D_ARRAY, 0),
+        DIM_3D => (TEXTURE_3D, 0),
+        DIM_CUBE if variant & WRITABLE == 0 => (TEXTURE_2D_ARRAY, 1),
+        _ => (TEXTURE_2D_ARRAY, 0),
+    }
+}
+
+/// The values of `channels` picked by the channel mask `dmask`, in order.
+fn picked(channels: [Value; 4], dmask: u32) -> Vec<Value> {
+    channels
+        .into_iter()
+        .zip(0..)
+        .filter(|&(_, channel)| dmask >> channel & 1 != 0)
+        .map(|(value, _)| value)
+        .collect()
+}
+
+impl Translator<'_> {
+    /// Lowers an image instruction.
+    pub(super) fn lower_image(
+        &mut self,
+        instruction: &Instruction,
+        op: &Op,
+    ) -> Result<(), Refusal> {
+        let name = op.name;
+        let fields = Fields::decode(instruction);
+        if fields.other() {
+            return Err(Refusal::Feature(
+                "image status and 128-bit image descriptors",
+            ));
+        }
+        if fields.d16() {
+            return Err(Refusal::Feature("16-bit image data"));
+        }
+        if coordinate_count(fields.dimension).is_none() {
+            return Err(Refusal::Feature("multisampled images"));
+        }
+        for half in 0..self.halves {
+            let exec = self.scalar(if half == 0 { EXEC_LO } else { EXEC_HI });
+            if self.module.int_value(exec) == Some(0) {
+                continue;
+            }
+            let results = match name {
+                "image_load" | "image_load_mip" => self.image_load(&fields, name, half)?,
+                "image_store" => {
+                    self.image_store(&fields, half)?;
+                    Vec::new()
+                }
+                "image_get_resinfo" => self.image_size(&fields, half)?,
+                "image_get_lod" => self.image_level(&fields, half)?,
+                _ if name.starts_with("image_atomic_") => {
+                    self.image_atomic(&fields, name, half)?;
+                    Vec::new()
+                }
+                _ => {
+                    let sampling = Sampling::of(name).ok_or(Refusal::Opcode(name))?;
+                    self.image_sample(&fields, sampling, half)?
+                }
+            };
+            for (register, value) in (fields.data..).zip(results) {
+                self.set_vgpr(register, half, value);
+            }
+        }
+        Ok(())
+    }
+
+    /// The next address register's value.
+    fn address(&mut self, addresses: &mut Addresses<'_>) -> Result<Value, Refusal> {
+        let register = addresses
+            .registers
+            .get(addresses.next)
+            .copied()
+            .ok_or(Refusal::Feature("image addresses beyond their registers"))?;
+        addresses.next += 1;
+        Ok(self.vgpr(register, addresses.half))
+    }
+
+    /// The bits of `count` address values, two 16-bit ones to a register
+    /// when `a16`: floats widened to 32 bits when `float`, integers
+    /// zero-extended.
+    fn packed_addresses(
+        &mut self,
+        addresses: &mut Addresses<'_>,
+        count: usize,
+        a16: bool,
+        float: bool,
+    ) -> Result<Vec<Value>, Refusal> {
+        let mut values = Vec::with_capacity(count);
+        while values.len() < count {
+            let word = self.address(addresses)?;
+            if !a16 {
+                values.push(word);
+                continue;
+            }
+            values.push(self.half_value(word, false, float));
+            if values.len() < count {
+                values.push(self.half_value(word, true, float));
+            }
+        }
+        Ok(values)
+    }
+
+    /// The 16-bit value in the low or `high` half of `pair` as 32 bits: a
+    /// float widened when `float`, else zero-extended.
+    fn half_value(&mut self, pair: Value, high: bool, float: bool) -> Value {
+        let value = if high {
+            let sixteen = self.int(16);
+            self.binary(Binary::LShr, pair, sixteen)
+        } else {
+            pair
+        };
+        let mask = self.int(0xFFFF);
+        let value = self.binary(Binary::And, value, mask);
+        if !float {
+            return value;
+        }
+        let types = self.types;
+        let widened = self.call(
+            Operation::LegacyF16ToF32,
+            types.void,
+            types.float,
+            &[types.int],
+            &[value],
+        );
+        self.float_bits(widened)
+    }
+
+    /// The bits of constant `value`, if it is one.
+    fn constant_bits(&self, value: Value) -> Option<u32> {
+        self.module
+            .int_value(value)
+            .and_then(|value| u32::try_from(value & 0xFFFF_FFFF).ok())
+    }
+
+    /// A handle to heap descriptor `index`, of the sampler heap when
+    /// `sampler`, with resource properties `properties`.
+    fn heap_handle(&mut self, index: Value, sampler: bool, properties: [u32; 2]) -> Value {
+        let types = self.types;
+        let heap = self.module.bool(sampler);
+        let uniform = self.module.bool(false);
+        let handle = self.call(
+            Operation::CreateHandleFromHeap,
+            types.void,
+            types.handle,
+            &[types.int, types.bit, types.bit],
+            &[index, heap, uniform],
+        );
+        let props = self.module.properties_type();
+        let [kind, shape] = properties.map(|value| self.int(value));
+        let described = self.module.aggregate(props, &[kind, shape]);
+        self.call(
+            Operation::AnnotateHandle,
+            types.void,
+            types.handle,
+            &[types.handle, props],
+            &[handle, described],
+        )
+    }
+
+    /// The eight dwords of the image descriptor from scalar register
+    /// `register`.
+    fn image_descriptor(&mut self, register: u8) -> [Value; 8] {
+        let mut words = [self.module.undef(self.types.int); 8];
+        for (word, index) in words.iter_mut().zip(0_u8..) {
+            *word = self.scalar(register.wrapping_add(index));
+        }
+        words
+    }
+
+    /// The handle of view variant `variant` of DXIL kind `kind`, `step`
+    /// views into the group of image descriptor `words`.
+    fn view_handle(&mut self, words: &[Value; 8], variant: u32, kind: u32, step: u32) -> Value {
+        let index = if step == 0 {
+            words[7]
+        } else {
+            let step = self.int(step);
+            self.binary(Binary::Add, words[7], step)
+        };
+        let writable = if variant & WRITABLE == 0 { 0 } else { UAV };
+        let component = match variant & 3 {
+            UINT => 5,
+            SINT => 4,
+            _ => 9,
+        };
+        self.heap_handle(index, false, [kind | writable, component | 4 << 8])
+    }
+
+    /// The handle of the sampler descriptor from scalar register
+    /// `register`, in its comparison form when `compare`.
+    fn sampler_handle(&mut self, register: u8, compare: bool) -> Result<Value, Refusal> {
+        let mut words = [self.module.undef(self.types.int); 4];
+        for (word, index) in words.iter_mut().zip(0_u8..) {
+            *word = self.scalar(register.wrapping_add(index));
+        }
+        let constants = words.map(|word| self.constant_bits(word));
+        let index = if let [Some(a), Some(b), Some(c), Some(d)] = constants {
+            let sampler = StaticSampler {
+                words: [a, b, c, d],
+                compare,
+            };
+            let slot = if let Some(slot) = self.samplers.iter().position(|&known| known == sampler)
+            {
+                slot
+            } else {
+                if self.samplers.len() >= SAMPLER_SLOTS {
+                    return Err(Refusal::Feature(
+                        "more static samplers than the context holds",
+                    ));
+                }
+                self.samplers.push(sampler);
+                self.samplers.len() - 1
+            };
+            self.context_dword(SAMPLER_SLOT + u32::try_from(slot).unwrap_or(0))
+        } else {
+            let twelve = self.int(12);
+            let shifted = self.binary(Binary::LShr, words[3], twelve);
+            let mask = self.int(0x3_FFFF);
+            let index = self.binary(Binary::And, shifted, mask);
+            if compare {
+                let one = self.int(1);
+                self.binary(Binary::Or, index, one)
+            } else {
+                index
+            }
+        };
+        let kind = if compare {
+            COMPARISON | SAMPLER
+        } else {
+            SAMPLER
+        };
+        Ok(self.heap_handle(index, true, [kind, 0]))
+    }
+
+    /// Runs `body` for each of `cases`, variants of the view image
+    /// descriptor `words` names, in blocks of their own chosen by the
+    /// descriptor, and joins the `count` values each gives; the first case
+    /// also stands for variants not listed.
+    fn per_variant(
+        &mut self,
+        words: &[Value; 8],
+        cases: &[u32],
+        count: usize,
+        mut body: impl FnMut(&mut Self, u32) -> Vec<Value>,
+    ) -> Vec<Value> {
+        let [first, ..] = cases else {
+            return Vec::new();
+        };
+        if cases.len() == 1 {
+            return body(self, *first);
+        }
+        let twenty_five = self.int(25);
+        let shifted = self.binary(Binary::LShr, words[6], twenty_five);
+        let seven = self.int(7);
+        let selector = self.binary(Binary::And, shifted, seven);
+        let start = self.block;
+        let join = self.module.block();
+        let blocks: Vec<Block> = cases.iter().map(|_| self.module.block()).collect();
+        let labels: Vec<(Value, Block)> = cases
+            .iter()
+            .zip(&blocks)
+            .skip(1)
+            .map(|(&case, &block)| (self.int(case), block))
+            .collect();
+        let default = blocks.first().copied().unwrap_or(join);
+        self.module.switch(start, selector, default, &labels);
+        let mut arms = Vec::with_capacity(cases.len());
+        for (&case, &block) in cases.iter().zip(&blocks) {
+            self.ssa.connect(start, block);
+            self.ssa.seal(&mut self.module, block);
+            self.block = block;
+            let values = body(self, case);
+            let end = self.block;
+            self.module.jump(end, join);
+            self.ssa.connect(end, join);
+            arms.push((end, values));
+        }
+        self.ssa.seal(&mut self.module, join);
+        self.block = join;
+        let int = self.types.int;
+        let zero = self.int(0);
+        (0..count)
+            .map(|index| {
+                let phi = self.module.phi(join, int);
+                for (end, values) in &arms {
+                    let value = values.get(index).copied().unwrap_or(zero);
+                    self.module.incoming(phi, value, *end);
+                }
+                phi
+            })
+            .collect()
+    }
+
+    /// The float negation of `value`.
+    fn negated(&mut self, value: Value) -> Value {
+        let negative_zero = self.module.f32(0x8000_0000);
+        self.binary(Binary::FSub, negative_zero, value)
+    }
+
+    /// The one of `options` that cube face `side` picks, the last for
+    /// faces beyond five.
+    fn by_face(&mut self, side: Value, options: [Value; 6]) -> Value {
+        let mut value = options[5];
+        for (face, &option) in (0_u32..5).zip(options.iter()).rev() {
+            let face = self.int(face);
+            let here = self.compare(Predicate::Eq, side, face);
+            value = self.select(here, option, value);
+        }
+        value
+    }
+
+    /// The direction, the cube index and the face of cube coordinates `s`
+    /// and `t` (each 1 to 2, as `v_cubesc` and `v_cubetc` make them) and
+    /// `face` (eight to a cube): what `v_cubeid` and its kin undo.
+    fn cube_direction(
+        &mut self,
+        face_s: Value,
+        face_t: Value,
+        face: Value,
+    ) -> ([Value; 3], Value, Value) {
+        let types = self.types;
+        let two = self.module.f32(2.0_f32.to_bits());
+        let three = self.module.f32(3.0_f32.to_bits());
+        let one = self.module.f32(1.0_f32.to_bits());
+        let minus_one = self.module.f32((-1.0_f32).to_bits());
+        let centred = |translator: &mut Self, value: Value| {
+            let doubled = translator.binary(Binary::FMul, value, two);
+            translator.binary(Binary::FSub, doubled, three)
+        };
+        let across = centred(self, face_s);
+        let down = centred(self, face_t);
+        let (minus_across, minus_down) = (self.negated(across), self.negated(down));
+        let index = self.cast(Cast::FpToUi, face, types.int);
+        let three_bits = self.int(3);
+        let cube = self.binary(Binary::LShr, index, three_bits);
+        let seven = self.int(7);
+        let side = self.binary(Binary::And, index, seven);
+        let along_x = self.by_face(side, [one, minus_one, across, across, across, minus_across]);
+        let along_y = self.by_face(
+            side,
+            [
+                minus_down, minus_down, one, minus_one, minus_down, minus_down,
+            ],
+        );
+        let along_z = self.by_face(
+            side,
+            [minus_across, across, down, minus_down, one, minus_one],
+        );
+        let cube = self.cast(Cast::UiToFp, cube, types.float);
+        ([along_x, along_y, along_z], cube, side)
+    }
+
+    /// The gradient of a cube direction on face `side` whose face
+    /// coordinates change by `ds` and `dt`.
+    fn cube_gradient(&mut self, side: Value, ds: Value, dt: Value) -> [Value; 3] {
+        let two = self.module.f32(2.0_f32.to_bits());
+        let zero = self.module.f32(0);
+        let a = self.binary(Binary::FMul, ds, two);
+        let b = self.binary(Binary::FMul, dt, two);
+        let (minus_a, minus_b) = (self.negated(a), self.negated(b));
+        [
+            self.by_face(side, [zero, zero, a, a, a, minus_a]),
+            self.by_face(side, [minus_b, minus_b, zero, zero, minus_b, minus_b]),
+            self.by_face(side, [minus_a, a, b, minus_b, zero, zero]),
+        ]
+    }
+
+    /// The texel offsets in offset dword `offset` for `count` axes, as
+    /// DXIL takes them: constants from -8 to 7, undefined beyond.
+    fn offsets(&mut self, offset: Option<Value>, count: usize) -> Result<[Value; 3], Refusal> {
+        let undef = self.module.undef(self.types.int);
+        let mut slots = [undef; 3];
+        let Some(offset) = offset else {
+            return Ok(slots);
+        };
+        let word = self
+            .constant_bits(offset)
+            .ok_or(Refusal::Feature("image offsets made at run time"))?;
+        for (slot, axis) in slots.iter_mut().zip(0_u32..).take(count) {
+            let field = (word >> (8 * axis)) & 0x3F;
+            let value = (field << 26).cast_signed() >> 26;
+            if !(-8..=7).contains(&value) {
+                return Err(Refusal::Feature("image offsets beyond -8 to 7"));
+            }
+            *slot = self.int(value.cast_unsigned());
+        }
+        Ok(slots)
+    }
+
+    /// The PC coordinates of sampling coordinate bits `values` of
+    /// dimension `dimension`: four floats, undefined where unused; how many
+    /// axes take offsets; and for cubes, the face.
+    fn sampled_coordinates(
+        &mut self,
+        dimension: u32,
+        values: &[Value],
+    ) -> Result<([Value; 4], usize, Option<Value>), Refusal> {
+        let float = self.types.float;
+        let undef = self.module.undef(float);
+        let zero = self.module.f32(0);
+        let floats: Vec<Value> = values.iter().map(|&value| self.float_of(value)).collect();
+        Ok(match (dimension, floats.as_slice()) {
+            (DIM_1D, &[s, ..]) => ([s, zero, undef, undef], 1, None),
+            (DIM_1D_ARRAY, &[s, slice, ..]) => ([s, slice, undef, undef], 1, None),
+            (DIM_2D, &[s, t, ..]) => ([s, t, zero, undef], 2, None),
+            (DIM_2D_ARRAY, &[s, t, slice, ..]) => ([s, t, slice, undef], 2, None),
+            (DIM_3D, &[s, t, r, ..]) => ([s, t, r, undef], 3, None),
+            (DIM_CUBE, &[face_s, face_t, face, ..]) => {
+                let ([along_x, along_y, along_z], cube, side) =
+                    self.cube_direction(face_s, face_t, face);
+                ([along_x, along_y, along_z, cube], 0, Some(side))
+            }
+            _ => return Err(Refusal::Feature("multisampled images")),
+        })
+    }
+
+    /// The PC gradients of console gradient bits `values`, horizontal then
+    /// vertical, for dimension `dimension` on cube face `side`.
+    fn sampled_gradients(
+        &mut self,
+        dimension: u32,
+        values: &[Value],
+        side: Option<Value>,
+    ) -> [[Value; 3]; 2] {
+        let undef = self.module.undef(self.types.float);
+        let floats: Vec<Value> = values.iter().map(|&value| self.float_of(value)).collect();
+        let per = gradient_count(dimension);
+        let mut gradients = [[undef; 3]; 2];
+        for (gradient, direction) in gradients.iter_mut().zip(floats.chunks(per)) {
+            if let (Some(side), &[ds, dt]) = (side, direction) {
+                *gradient = self.cube_gradient(side, ds, dt);
+            } else {
+                for (slot, &value) in gradient.iter_mut().zip(direction) {
+                    *slot = value;
+                }
+            }
+        }
+        gradients
+    }
+
+    /// The four channels of a sampling result `result`, as bits.
+    fn result_bits(&mut self, result: Value, float: bool) -> [Value; 4] {
+        let mut channels = [result; 4];
+        for (channel, field) in channels.iter_mut().zip(0_u32..) {
+            let value = self.module.extract(self.block, result, field);
+            *channel = if float { self.float_bits(value) } else { value };
+        }
+        channels
+    }
+
+    /// One half's sample or gather; the data dwords.
+    fn image_sample(
+        &mut self,
+        fields: &Fields,
+        sampling: Sampling,
+        half: u8,
+    ) -> Result<Vec<Value>, Refusal> {
+        if fields.unorm() {
+            return Err(Refusal::Feature("unnormalized image coordinates"));
+        }
+        if sampling.has(Sampling::GRADIENTS) && fields.a16() {
+            return Err(Refusal::Feature("16-bit image gradients"));
+        }
+        if sampling.has(Sampling::OFFSET) && fields.dimension == DIM_CUBE {
+            return Err(Refusal::Feature("cube offsets"));
+        }
+        let mut addresses = Addresses {
+            registers: &fields.addresses,
+            next: 0,
+            half,
+        };
+        let offset = if sampling.has(Sampling::OFFSET) {
+            Some(self.address(&mut addresses)?)
+        } else {
+            None
+        };
+        let bias = if sampling.has(Sampling::BIAS) {
+            let word = self.address(&mut addresses)?;
+            Some(if fields.a16() {
+                self.half_value(word, false, true)
+            } else {
+                word
+            })
+        } else {
+            None
+        };
+        let compare = if sampling.has(Sampling::COMPARE) {
+            Some(self.address(&mut addresses)?)
+        } else {
+            None
+        };
+        let gradient_words = if sampling.has(Sampling::GRADIENTS) {
+            2 * gradient_count(fields.dimension)
+        } else {
+            0
+        };
+        let gradient_values = (0..gradient_words)
+            .map(|_| self.address(&mut addresses))
+            .collect::<Result<Vec<_>, _>>()?;
+        let count = coordinate_count(fields.dimension).unwrap_or(0);
+        let extra = usize::from(sampling.has(Sampling::LOD) || sampling.has(Sampling::CLAMP));
+        let values = self.packed_addresses(&mut addresses, count + extra, fields.a16(), true)?;
+        let (coordinates, level) = values.split_at(count);
+        let (coordinates, offset_axes, side) =
+            self.sampled_coordinates(fields.dimension, coordinates)?;
+        let offsets = self.offsets(offset, offset_axes)?;
+        let level = level.first().map(|&bits| self.float_of(bits));
+        let words = self.image_descriptor(fields.resource);
+        if sampling.has(Sampling::GATHER) {
+            return self.image_gather(fields, sampling, &words, coordinates, offsets);
+        }
+        let sampler = self.sampler_handle(fields.sampler, sampling.has(Sampling::COMPARE))?;
+        let gradients = self.sampled_gradients(fields.dimension, &gradient_values, side);
+        let bias = bias.map(|bits| self.float_of(bits));
+        let compare = compare.map(|bits| self.float_of(bits));
+        let kind = sampled_kind(fields.dimension);
+        let handle = self.view_handle(&words, FLOAT, kind, 0);
+        let result = self.sample_call(
+            sampling,
+            [handle, sampler],
+            coordinates,
+            offsets,
+            gradients,
+            [bias, compare, level],
+        )?;
+        let channels = self.result_bits(result, true);
+        Ok(picked(channels, fields.dmask))
+    }
+
+    /// The DXIL sample call `sampling` makes on view `handles[0]` with
+    /// sampler `handles[1]`; `scalars` holds the bias, the depth compared
+    /// and the level or clamp, each as given.
+    fn sample_call(
+        &mut self,
+        sampling: Sampling,
+        handles: [Value; 2],
+        coordinates: [Value; 4],
+        offsets: [Value; 3],
+        gradients: [[Value; 3]; 2],
+        scalars: [Option<Value>; 3],
+    ) -> Result<Value, Refusal> {
+        let types = self.types;
+        let undef = self.module.undef(types.float);
+        let [bias, compare, level] = scalars;
+        let clamp = if sampling.has(Sampling::CLAMP) {
+            level.unwrap_or(undef)
+        } else {
+            undef
+        };
+        let mut arguments = vec![handles[0], handles[1]];
+        arguments.extend(coordinates);
+        arguments.extend(offsets);
+        let operation = match (
+            sampling.has(Sampling::COMPARE),
+            sampling.has(Sampling::GRADIENTS),
+            sampling.has(Sampling::LOD),
+            sampling.has(Sampling::ZERO_LOD),
+            sampling.has(Sampling::BIAS),
+        ) {
+            (false, false, false, false, false) => {
+                arguments.push(clamp);
+                Operation::Sample
+            }
+            (true, false, false, false, false) => {
+                arguments.extend([compare.unwrap_or(undef), clamp]);
+                Operation::SampleCmp
+            }
+            (false, false, false, false, true) => {
+                arguments.extend([bias.unwrap_or(undef), clamp]);
+                Operation::SampleBias
+            }
+            (false, false, true, false, false) => {
+                arguments.push(level.unwrap_or(undef));
+                Operation::SampleLevel
+            }
+            (false, false, false, true, false) => {
+                let zero = self.module.f32(0);
+                arguments.push(zero);
+                Operation::SampleLevel
+            }
+            (true, false, false, true, false) => {
+                arguments.push(compare.unwrap_or(undef));
+                Operation::SampleCmpLevelZero
+            }
+            (false, true, false, false, false) => {
+                arguments.extend(gradients.into_iter().flatten());
+                arguments.push(clamp);
+                Operation::SampleGrad
+            }
+            _ => return Err(Refusal::Feature("this kind of sampling")),
+        };
+        let result = self.module.result_type(types.float);
+        let mut parameters = vec![types.handle, types.handle];
+        parameters.extend([types.float; 4]);
+        parameters.extend([types.int; 3]);
+        parameters.extend(std::iter::repeat_n(
+            types.float,
+            arguments.len() - parameters.len(),
+        ));
+        Ok(self.call(operation, types.float, result, &parameters, &arguments))
+    }
+
+    /// One half's gather of four texels at level zero, of the channel the
+    /// channel mask names; the four data dwords.
+    fn image_gather(
+        &mut self,
+        fields: &Fields,
+        sampling: Sampling,
+        words: &[Value; 8],
+        coordinates: [Value; 4],
+        offsets: [Value; 3],
+    ) -> Result<Vec<Value>, Refusal> {
+        if sampling.has(Sampling::COMPARE)
+            || sampling.has(Sampling::LOD)
+            || sampling.has(Sampling::BIAS)
+            || sampling.has(Sampling::CLAMP)
+            || !sampling.has(Sampling::ZERO_LOD)
+        {
+            return Err(Refusal::Feature("gathers other than at level zero"));
+        }
+        if fields.dmask.count_ones() != 1 {
+            return Err(Refusal::Feature("gathers of several channels"));
+        }
+        let channel = self.int(fields.dmask.trailing_zeros());
+        let sampler = self.sampler_handle(fields.sampler, false)?;
+        let kind = sampled_kind(fields.dimension);
+        let types = self.types;
+        let undef = self.module.undef(types.int);
+        let [first_offset, second_offset, _] = offsets;
+        let second_offset = if fields.dimension == DIM_1D || fields.dimension == DIM_1D_ARRAY {
+            undef
+        } else {
+            second_offset
+        };
+        Ok(
+            self.per_variant(words, &[FLOAT, UINT, SINT], 4, |translator, variant| {
+                let handle = translator.view_handle(words, variant, kind, 0);
+                let float = variant & 3 == FLOAT;
+                let overload = if float { types.float } else { types.int };
+                let result = translator.module.result_type(overload);
+                let mut arguments = vec![handle, sampler];
+                arguments.extend(coordinates);
+                arguments.extend([first_offset, second_offset, channel]);
+                let mut parameters = vec![types.handle, types.handle];
+                parameters.extend([types.float; 4]);
+                parameters.extend([types.int; 3]);
+                let gathered = translator.call(
+                    Operation::TextureGather,
+                    overload,
+                    result,
+                    &parameters,
+                    &arguments,
+                );
+                translator.result_bits(gathered, float).to_vec()
+            }),
+        )
+    }
+
+    /// One half's level query: the clamped and unclamped levels a sample
+    /// would use, as the channel mask picks them.
+    fn image_level(&mut self, fields: &Fields, half: u8) -> Result<Vec<Value>, Refusal> {
+        if fields.unorm() {
+            return Err(Refusal::Feature("unnormalized image coordinates"));
+        }
+        let mut addresses = Addresses {
+            registers: &fields.addresses,
+            next: 0,
+            half,
+        };
+        let count = coordinate_count(fields.dimension).unwrap_or(0);
+        let values = self.packed_addresses(&mut addresses, count, fields.a16(), true)?;
+        let (coordinates, _, _) = self.sampled_coordinates(fields.dimension, &values)?;
+        let types = self.types;
+        let undef = self.module.undef(types.float);
+        let [c0, c1, c2, _] = coordinates;
+        let axes = match fields.dimension {
+            DIM_1D | DIM_1D_ARRAY => [c0, undef, undef],
+            DIM_2D | DIM_2D_ARRAY => [c0, c1, undef],
+            _ => [c0, c1, c2],
+        };
+        let words = self.image_descriptor(fields.resource);
+        let sampler = self.sampler_handle(fields.sampler, false)?;
+        let handle = self.view_handle(&words, FLOAT, sampled_kind(fields.dimension), 0);
+        let zero = self.int(0);
+        let mut channels = [zero; 4];
+        for (channel, clamped) in channels.iter_mut().zip([true, false]) {
+            let flag = self.module.bool(clamped);
+            let level = self.call(
+                Operation::CalculateLod,
+                types.float,
+                types.float,
+                &[
+                    types.handle,
+                    types.handle,
+                    types.float,
+                    types.float,
+                    types.float,
+                    types.bit,
+                ],
+                &[handle, sampler, axes[0], axes[1], axes[2], flag],
+            );
+            *channel = self.float_bits(level);
+        }
+        Ok(picked(channels, fields.dmask))
+    }
+
+    /// The PC texel coordinates of integer coordinates `values` of
+    /// dimension `dimension`: three, undefined where unused.
+    fn texel_coordinates(&mut self, dimension: u32, values: &[Value]) -> [Value; 3] {
+        let undef = self.module.undef(self.types.int);
+        let zero = self.int(0);
+        match (dimension, values) {
+            (DIM_1D, &[x, ..]) => [x, zero, undef],
+            (DIM_1D_ARRAY, &[x, slice, ..]) => [x, slice, undef],
+            (DIM_2D, &[x, y, ..]) => [x, y, zero],
+            (_, &[x, y, z, ..]) => [x, y, z],
+            _ => [undef; 3],
+        }
+    }
+
+    /// One half's texel coordinates and, for `image_load_mip`, level.
+    fn texel_address(
+        &mut self,
+        fields: &Fields,
+        level: bool,
+        half: u8,
+    ) -> Result<([Value; 3], Option<Value>), Refusal> {
+        let mut addresses = Addresses {
+            registers: &fields.addresses,
+            next: 0,
+            half,
+        };
+        let count = coordinate_count(fields.dimension).unwrap_or(0);
+        let values = self.packed_addresses(
+            &mut addresses,
+            count + usize::from(level),
+            fields.a16(),
+            false,
+        )?;
+        let (coordinates, level) = values.split_at(count);
+        let coordinates = self.texel_coordinates(fields.dimension, coordinates);
+        Ok((coordinates, level.first().copied()))
+    }
+
+    /// One half's image load; the data dwords.
+    fn image_load(&mut self, fields: &Fields, name: &str, half: u8) -> Result<Vec<Value>, Refusal> {
+        let (coordinates, level) = self.texel_address(fields, name == "image_load_mip", half)?;
+        let words = self.image_descriptor(fields.resource);
+        let types = self.types;
+        let undef = self.module.undef(types.int);
+        let zero = self.int(0);
+        let dmask = fields.dmask;
+        let dimension = fields.dimension;
+        Ok(
+            self.per_variant(&words, &ANY, fields.channels(), |translator, variant| {
+                let (kind, step) = texel_kind(dimension, variant);
+                let handle = translator.view_handle(&words, variant, kind, step);
+                let float = variant & 3 == FLOAT;
+                let overload = if float { types.float } else { types.int };
+                let result = translator.module.result_type(overload);
+                let level = if variant & WRITABLE == 0 {
+                    level.unwrap_or(zero)
+                } else {
+                    undef
+                };
+                let [c0, c1, c2] = coordinates;
+                let loaded = translator.call(
+                    Operation::TextureLoad,
+                    overload,
+                    result,
+                    &[
+                        types.handle,
+                        types.int,
+                        types.int,
+                        types.int,
+                        types.int,
+                        types.int,
+                        types.int,
+                        types.int,
+                    ],
+                    &[handle, level, c0, c1, c2, undef, undef, undef],
+                );
+                let channels = translator.result_bits(loaded, float);
+                picked(channels, dmask)
+            }),
+        )
+    }
+
+    /// One half's image store of four channels.
+    fn image_store(&mut self, fields: &Fields, half: u8) -> Result<(), Refusal> {
+        if fields.dmask != 0xF {
+            return Err(Refusal::Feature("image stores of some channels"));
+        }
+        let (coordinates, _) = self.texel_address(fields, false, half)?;
+        let values: Vec<Value> = (fields.data..)
+            .take(4)
+            .map(|register| self.vgpr(register, half))
+            .collect();
+        let words = self.image_descriptor(fields.resource);
+        let types = self.types;
+        let dimension = fields.dimension;
+        let mask = self.module.i8(0xF);
+        let active = self.active(half);
+        self.guarded(active, |translator| {
+            let cases = [WRITABLE | FLOAT, WRITABLE | UINT, WRITABLE | SINT];
+            translator.per_variant(&words, &cases, 0, |translator, variant| {
+                let (kind, step) = texel_kind(dimension, variant);
+                let handle = translator.view_handle(&words, variant, kind, step);
+                let float = variant & 3 == FLOAT;
+                let overload = if float { types.float } else { types.int };
+                let mut arguments = vec![handle];
+                arguments.extend(coordinates);
+                for &value in &values {
+                    arguments.push(if float {
+                        translator.float_of(value)
+                    } else {
+                        value
+                    });
+                }
+                arguments.push(mask);
+                translator.call(
+                    Operation::TextureStore,
+                    overload,
+                    types.void,
+                    &[
+                        types.handle,
+                        types.int,
+                        types.int,
+                        types.int,
+                        overload,
+                        overload,
+                        overload,
+                        overload,
+                        types.byte,
+                    ],
+                    &arguments,
+                );
+                Vec::new()
+            });
+        });
+        Ok(())
+    }
+
+    /// One half's 32-bit image atomic, giving the old value back when
+    /// asked.
+    fn image_atomic(
+        &mut self,
+        fields: &Fields,
+        name: &'static str,
+        half: u8,
+    ) -> Result<(), Refusal> {
+        let operation = name.trim_start_matches("image_atomic_");
+        let code = match operation {
+            "add" | "sub" => Some(0),
+            "and" => Some(1),
+            "or" => Some(2),
+            "xor" => Some(3),
+            "smin" => Some(4),
+            "smax" => Some(5),
+            "umin" => Some(6),
+            "umax" => Some(7),
+            "swap" => Some(8),
+            "cmpswap" => None,
+            _ => return Err(Refusal::Opcode(name)),
+        };
+        let expected = if code.is_some() { 0x1 } else { 0x3 };
+        if fields.dmask != expected {
+            return Err(Refusal::Feature("64-bit image atomics"));
+        }
+        let (coordinates, _) = self.texel_address(fields, false, half)?;
+        let value = self.vgpr(fields.data, half);
+        let value = if operation == "sub" {
+            let zero = self.int(0);
+            self.binary(Binary::Sub, zero, value)
+        } else {
+            value
+        };
+        let compare = self.vgpr(fields.data.wrapping_add(1), half);
+        let words = self.image_descriptor(fields.resource);
+        let types = self.types;
+        let dimension = fields.dimension;
+        let active = self.active(half);
+        let old = self.guarded_value(active, types.int, |translator| {
+            let cases = [WRITABLE | UINT, WRITABLE | SINT];
+            let values = translator.per_variant(&words, &cases, 1, |translator, variant| {
+                let (kind, step) = texel_kind(dimension, variant);
+                let handle = translator.view_handle(&words, variant, kind, step);
+                let [c0, c1, c2] = coordinates;
+                let parameters = [
+                    types.handle,
+                    types.int,
+                    types.int,
+                    types.int,
+                    types.int,
+                    types.int,
+                ];
+                let old = if let Some(code) = code {
+                    let code = translator.int(code);
+                    translator.call(
+                        Operation::AtomicBinOp,
+                        types.int,
+                        types.int,
+                        &parameters,
+                        &[handle, code, c0, c1, c2, value],
+                    )
+                } else {
+                    translator.call(
+                        Operation::AtomicCompareExchange,
+                        types.int,
+                        types.int,
+                        &parameters,
+                        &[handle, c0, c1, c2, compare, value],
+                    )
+                };
+                vec![old]
+            });
+            values.first().copied().unwrap_or(value)
+        });
+        if fields.glc() {
+            self.set_vgpr(fields.data, half, old);
+        }
+        Ok(())
+    }
+
+    /// One half's size query: width, height, depth or layers, and levels
+    /// of the level the address names, as the channel mask picks them.
+    fn image_size(&mut self, fields: &Fields, half: u8) -> Result<Vec<Value>, Refusal> {
+        if !matches!(fields.dimension, DIM_2D | DIM_2D_ARRAY | DIM_3D) || fields.a16() {
+            return Err(Refusal::Feature("size queries of this kind of image"));
+        }
+        let mut addresses = Addresses {
+            registers: &fields.addresses,
+            next: 0,
+            half,
+        };
+        let level = self.address(&mut addresses)?;
+        let words = self.image_descriptor(fields.resource);
+        let types = self.types;
+        let undef = self.module.undef(types.int);
+        let one = self.int(1);
+        let dmask = fields.dmask;
+        let dimension = fields.dimension;
+        let dimensions = self.module.dimensions_type();
+        Ok(
+            self.per_variant(&words, &ANY, fields.channels(), |translator, variant| {
+                let (kind, step) = texel_kind(dimension, variant);
+                let handle = translator.view_handle(&words, variant, kind, step);
+                let writable = variant & WRITABLE != 0;
+                let size = translator.call(
+                    Operation::GetDimensions,
+                    types.void,
+                    dimensions,
+                    &[types.handle, types.int],
+                    &[handle, if writable { undef } else { level }],
+                );
+                let mut channels = [one; 4];
+                for (channel, field) in channels.iter_mut().zip(0_u32..) {
+                    *channel = translator.module.extract(translator.block, size, field);
+                }
+                if writable {
+                    channels[3] = one;
+                }
+                picked(channels, dmask)
+            }),
+        )
+    }
+}

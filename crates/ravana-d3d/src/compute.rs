@@ -15,7 +15,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV,
     D3D12_ROOT_PARAMETER1, D3D12_ROOT_PARAMETER1_0, D3D12_ROOT_SIGNATURE_DESC1,
     D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, D3D12_ROOT_SIGNATURE_FLAG_NONE,
-    D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_ALL, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+    D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED, D3D12_SHADER_BYTECODE,
+    D3D12_SHADER_VISIBILITY_ALL, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0, D3D12SerializeVersionedRootSignature,
     ID3D12PipelineState, ID3D12QueryHeap, ID3D12RootSignature,
 };
@@ -51,7 +52,7 @@ impl ComputeProgram {
 
     /// Creates the pipeline of `code`, a DXIL container, under a root
     /// signature of `parameters`; with `heap_indexed`, the program may take
-    /// resources from the descriptor heap by index.
+    /// resources and samplers from the descriptor heaps by index.
     ///
     /// # Errors
     ///
@@ -176,6 +177,7 @@ fn serialize_root_signature(
                 pStaticSamplers: std::ptr::null(),
                 Flags: if heap_indexed {
                     D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
                 } else {
                     D3D12_ROOT_SIGNATURE_FLAG_NONE
                 },

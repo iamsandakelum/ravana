@@ -442,9 +442,10 @@ NVIDIA cards run 32-wide waves, so Ravana translates each program exactly,
 running two console lanes on each PC lane where needed. `ravana shaders` reads
 all of them from the game's 393 MB archive and decodes their 26,084 programs,
 44 million instructions with not one unknown, in under a second on all cores.
-Translation has begun: 1,576 compute and pixel programs already become PC
-programs that pass Microsoft's validator, and `ravana shaders` lists what still
-holds back the rest.
+Translation has begun: 4,630 compute and pixel programs, texture sampling,
+image loads and stores and atomics included, already become PC programs that
+pass Microsoft's validator, and `ravana shaders` lists what still holds back
+the rest.
 
 ---
 

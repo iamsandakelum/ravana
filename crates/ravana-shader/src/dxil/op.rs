@@ -70,6 +70,30 @@ pub enum Operation {
     Fma = 47,
     /// A row of a constant buffer.
     CBufferLoadLegacy = 59,
+    /// A texture sampled with derivatives from the quad.
+    Sample = 60,
+    /// A texture sampled with derivatives from the quad and a level bias.
+    SampleBias = 61,
+    /// A texture sampled at a level.
+    SampleLevel = 62,
+    /// A texture sampled with given derivatives.
+    SampleGrad = 63,
+    /// A depth texture compared, with derivatives from the quad.
+    SampleCmp = 64,
+    /// A depth texture compared at its first level.
+    SampleCmpLevelZero = 65,
+    /// A texel of a texture.
+    TextureLoad = 66,
+    /// Writes a texel of a texture.
+    TextureStore = 67,
+    /// A texture's size and levels.
+    GetDimensions = 72,
+    /// One channel of the four texels a sample would filter.
+    TextureGather = 73,
+    /// The comparisons of the four texels a sample would filter.
+    TextureGatherCmp = 74,
+    /// The level a sample would use.
+    CalculateLod = 81,
     /// An atomic operation on a resource's memory; the old value.
     AtomicBinOp = 78,
     /// An atomic compare and exchange on a resource's memory; the old value.
@@ -163,6 +187,18 @@ impl Operation {
             Self::WavePrefixBitCount => "wavePrefixOp",
             Self::FMad | Self::Fma => "tertiary",
             Self::CBufferLoadLegacy => "cbufferLoadLegacy",
+            Self::Sample => "sample",
+            Self::SampleBias => "sampleBias",
+            Self::SampleLevel => "sampleLevel",
+            Self::SampleGrad => "sampleGrad",
+            Self::SampleCmp => "sampleCmp",
+            Self::SampleCmpLevelZero => "sampleCmpLevelZero",
+            Self::TextureLoad => "textureLoad",
+            Self::TextureStore => "textureStore",
+            Self::GetDimensions => "getDimensions",
+            Self::TextureGather => "textureGather",
+            Self::TextureGatherCmp => "textureGatherCmp",
+            Self::CalculateLod => "calculateLOD",
             Self::AtomicBinOp => "atomicBinOp",
             Self::AtomicCompareExchange => "atomicCompareExchange",
             Self::Barrier => "barrier",
@@ -187,6 +223,17 @@ impl Operation {
     pub const fn attributes(self) -> Attributes {
         match self {
             Self::CBufferLoadLegacy
+            | Self::Sample
+            | Self::SampleBias
+            | Self::SampleLevel
+            | Self::SampleGrad
+            | Self::SampleCmp
+            | Self::SampleCmpLevelZero
+            | Self::TextureLoad
+            | Self::GetDimensions
+            | Self::TextureGather
+            | Self::TextureGatherCmp
+            | Self::CalculateLod
             | Self::RawBufferLoad
             | Self::WaveGetLaneIndex
             | Self::IsHelperLane => Attributes::ReadOnly,
@@ -199,6 +246,7 @@ impl Operation {
             | Self::WaveAllBitCount
             | Self::WavePrefixBitCount
             | Self::RawBufferStore
+            | Self::TextureStore
             | Self::AtomicBinOp
             | Self::AtomicCompareExchange
             | Self::StoreOutput
@@ -212,6 +260,7 @@ impl Operation {
         !matches!(
             self,
             Self::Barrier
+                | Self::GetDimensions
                 | Self::WaveGetLaneIndex
                 | Self::WaveGetLaneCount
                 | Self::WaveActiveBallot
@@ -322,6 +371,12 @@ impl Module {
     pub fn row_type(&mut self, element: Type) -> Type {
         let name = format!("dx.types.CBufRet.{}", self.suffix(element));
         self.structure(Some(&name), &[element, element, element, element])
+    }
+
+    /// `%dx.types.Dimensions`: a texture's size and levels.
+    pub fn dimensions_type(&mut self) -> Type {
+        let int = self.int(32);
+        self.structure(Some("dx.types.Dimensions"), &[int, int, int, int])
     }
 
     /// `%dx.types.fouri32`: four 32-bit integers.

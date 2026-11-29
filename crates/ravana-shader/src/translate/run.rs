@@ -61,6 +61,16 @@ pub(crate) fn vop2(name: &str, destination: u32, source: u32, vector: u32) -> u3
     opcode(Encoding::Vop2, name) << 25 | destination << 17 | (vector & 0xFF) << 9 | source
 }
 
+/// A two-source scalar operation writing `destination`.
+pub(crate) fn sop2(name: &str, destination: u32, first: u32, second: u32) -> u32 {
+    0b10 << 30 | opcode(Encoding::Sop2, name) << 23 | destination << 16 | second << 8 | first
+}
+
+/// A scalar comparison setting SCC.
+pub(crate) fn sopc(name: &str, first: u32, second: u32) -> u32 {
+    0x17E << 23 | opcode(Encoding::Sopc, name) << 16 | second << 8 | first
+}
+
 /// A program-control operation with `immediate`.
 pub(crate) fn sopp(name: &str, immediate: u16) -> u32 {
     0x17F << 23 | opcode(Encoding::Sopp, name) << 16 | u32::from(immediate)

@@ -154,7 +154,7 @@ fn scalar_dwords(name: &str) -> u8 {
 /// one block, or `None` when the opcode's form is not worked out here.
 fn image_addresses(name: &str, dimension: u32) -> Option<u8> {
     const COORDINATES: [u8; 8] = [1, 2, 3, 3, 2, 3, 3, 4];
-    const GRADIENTS: [u8; 8] = [2, 4, 6, 6, 2, 4, 4, 4];
+    const GRADIENTS: [u8; 8] = [2, 4, 6, 4, 2, 4, 4, 4];
     let coordinates = *COORDINATES.get(dimension as usize)?;
     if name.starts_with("image_get_resinfo") {
         return Some(1);
