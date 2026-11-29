@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ravana_shader::container::{Container, Tag};
@@ -96,9 +97,22 @@ pub(crate) fn translated(source: &StageSource) -> Result<Arc<Translated>, Why> {
     shared.get_or_init(|| make(source).map(Arc::new)).clone()
 }
 
+/// Programs translated this run, taken from disk, and refused.
+static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Programs translated this run, taken from disk, and refused by the
+/// translator, now or before.
+pub(crate) fn counts() -> [u64; 3] {
+    COUNTS.each_ref().map(|count| count.load(Ordering::Relaxed))
+}
+
 /// Translates `source`'s program, or takes its kept translation.
 fn make(source: &StageSource) -> Result<Translated, Why> {
     if let Some(kept) = cache::load(&source.digest, source.stage) {
+        COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        if kept.is_err() {
+            COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        }
         return kept.map_err(Why::Translation);
     }
     let (program, signatures) = program_of(source)?;
@@ -120,6 +134,7 @@ fn make(source: &StageSource) -> Result<Translated, Why> {
         })
         .map_err(|refusal| refusal.to_string());
     cache::store(&source.digest, source.stage, &result);
+    COUNTS[if result.is_ok() { 0 } else { 2 }].fetch_add(1, Ordering::Relaxed);
     result.map_err(Why::Translation)
 }
 

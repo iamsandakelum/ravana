@@ -58,15 +58,14 @@ pub(crate) enum Op {
         /// The root parameter.
         slot: u8,
     },
-    /// The low half of the address of a descriptor table's range: table
-    /// `slot`'s start and `offset` dwords.
+    /// The low half of descriptor table `slot`'s start. Every range of a
+    /// table names the same user-data dword, and the program adds each
+    /// range's offset itself.
     Table {
         /// The user-data dword.
         user: u8,
         /// The root parameter.
         slot: u8,
-        /// The range's offset in the table, in dwords.
-        offset: u32,
     },
     /// The low half of the bound resource heap's start.
     ViewHeap {
@@ -117,12 +116,14 @@ pub(crate) struct Recipe {
 impl Recipe {
     /// The recipe of a program whose root parameters arrive as `layout`,
     /// and the parameters it leaves out because they cannot be placed or
-    /// are of a kind not known.
+    /// are of a kind not known. A layout lists every range of a table, each
+    /// naming the table's one user-data dword; they make one step.
     pub(crate) fn of(layout: &[RootParameter]) -> (Self, Vec<RootParameter>) {
         let mut ops = Vec::new();
         let mut skipped = Vec::new();
         for &parameter in layout {
             match Self::need(parameter) {
+                Need::Step(op) if ops.contains(&op) => {}
                 Need::Step(op) if ops.len() < MOST_OPS => ops.push(op),
                 Need::Nothing => {}
                 Need::Step(_) | Need::Unplaced => skipped.push(parameter),
@@ -157,11 +158,7 @@ impl Recipe {
                 }))
             }
             RootKind::Descriptor => fits(2).then_some(Need::Step(Op::Address { user, slot })),
-            RootKind::Table => fits(1).then_some(Need::Step(Op::Table {
-                user,
-                slot,
-                offset: parameter.table_offset,
-            })),
+            RootKind::Table => fits(1).then_some(Need::Step(Op::Table { user, slot })),
             RootKind::ResourceHeap => fits(1).then_some(Need::Step(Op::ViewHeap { user })),
             RootKind::SamplerHeap => fits(1).then_some(Need::Step(Op::SamplerHeap { user })),
             RootKind::StaticSampler => Some(Need::Nothing),
@@ -212,14 +209,7 @@ impl Recipe {
                     put(user, at, low(address));
                     put(user, at + 1, high(address));
                 }
-                Op::Table {
-                    user: at,
-                    slot,
-                    offset,
-                } => {
-                    let address = argument(slot).wrapping_add(u64::from(offset) * 4);
-                    put(user, at, low(address));
-                }
+                Op::Table { user: at, slot } => put(user, at, low(argument(slot))),
                 Op::ViewHeap { user: at } => put(user, at, low(inputs.view_heap)),
                 Op::SamplerHeap { user: at } => put(user, at, low(inputs.sampler_heap)),
             }
@@ -347,6 +337,8 @@ pub(crate) mod tests {
     #[test]
     fn recipes_from_layouts() {
         let layout = [
+            parameter(RootKind::Table, 0, 0, 1, 0),
+            parameter(RootKind::Table, 0, 0, 1, 8),
             parameter(RootKind::Table, 0, 0, 1, 16),
             parameter(RootKind::Constants, 1, 1, 2, 1),
             parameter(RootKind::Descriptor, 3, 2, 2, 0),
@@ -360,14 +352,7 @@ pub(crate) mod tests {
         let (recipe, skipped) = Recipe::of(&layout);
         assert_eq!(recipe.ops().len(), 6);
         assert_eq!(skipped.len(), 2);
-        assert_eq!(
-            recipe.ops()[0],
-            Op::Table {
-                user: 0,
-                slot: 0,
-                offset: 16
-            }
-        );
+        assert_eq!(recipe.ops()[0], Op::Table { user: 0, slot: 0 });
         let root = console_root();
         let mut arguments = [0_u64; 64];
         arguments[0] = 0x1_2345_0000;
@@ -385,7 +370,7 @@ pub(crate) mod tests {
         };
         let mut user = [0; 32];
         recipe.run(&inputs, &mut user);
-        assert_eq!(user[0], 0x2345_0040);
+        assert_eq!(user[0], 0x2345_0000);
         assert_eq!(&user[1..3], &[101, 102]);
         assert_eq!(&user[3..5], &[0xCDEF_0123, 0xAB]);
         assert_eq!(&user[5..7], &[104, 105]);

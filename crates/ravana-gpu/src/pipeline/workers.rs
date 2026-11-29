@@ -16,7 +16,7 @@ use ravana_sys::cpu::{self, Priority};
 use crate::pipeline::describe::{Description, Method};
 use crate::pipeline::make::{self, Pipeline, Timing};
 use crate::pipeline::why::Why;
-use crate::pipeline::{cache, library};
+use crate::pipeline::{cache, library, program};
 
 /// The stack each worker gets: translation recurses through the blocks.
 const STACK: usize = 64 << 20;
@@ -27,6 +27,9 @@ const MOST_WORKERS: usize = 4;
 
 /// How often progress is logged while workers are busy.
 const REPORT_EVERY: Duration = Duration::from_secs(5);
+
+/// How many reasons for missing pipelines are listed at most.
+const LISTED: usize = 16;
 
 /// Pipelines waiting for a worker.
 #[derive(Debug, Default)]
@@ -134,21 +137,24 @@ struct Stats {
     created: [AtomicU64; 6],
     /// Calls declined per method, which the game then makes another way.
     declined: [AtomicU64; 6],
-    /// Pipelines built.
-    built: AtomicU64,
-    /// Pipelines with no PC pipeline.
-    refused: AtomicU64,
+    /// Pipelines built, per method.
+    built: [AtomicU64; 6],
+    /// Pipelines with no PC pipeline, per method.
+    refused: [AtomicU64; 6],
     /// Why pipelines were refused or declined: count and an example.
     reasons: Mutex<Option<HashMap<String, (u64, String)>>>,
     /// Time spent on programs per pipeline.
     programs: Histogram,
-    /// Time spent making PC pipelines.
-    pipelines: Histogram,
+    /// Time spent making PC pipelines, per method.
+    pipelines: [Histogram; 6],
     /// Time the game's threads spent in creation calls.
     call_times: Histogram,
     /// When progress was last logged, in milliseconds from the first
     /// build.
     reported: AtomicU64,
+    /// When the reasons were last listed, in milliseconds from the first
+    /// build.
+    listed: AtomicU64,
 }
 
 /// The counts.
@@ -156,14 +162,18 @@ static STATS: Stats = Stats {
     calls: [const { AtomicU64::new(0) }; 6],
     created: [const { AtomicU64::new(0) }; 6],
     declined: [const { AtomicU64::new(0) }; 6],
-    built: AtomicU64::new(0),
-    refused: AtomicU64::new(0),
+    built: [const { AtomicU64::new(0) }; 6],
+    refused: [const { AtomicU64::new(0) }; 6],
     reasons: Mutex::new(None),
     programs: Histogram::new(),
-    pipelines: Histogram::new(),
+    pipelines: [const { Histogram::new() }; 6],
     call_times: Histogram::new(),
     reported: AtomicU64::new(0),
+    listed: AtomicU64::new(0),
 };
+
+/// How often the reasons for missing pipelines are listed.
+const LIST_EVERY: Duration = Duration::from_secs(30);
 
 /// Times a creation call on the game's thread, from its start until it
 /// is dropped.
@@ -360,17 +370,54 @@ fn run(urgent: bool, efficiency: &[u32]) {
 /// Counts a pipeline a worker finished from `description` in `timing`.
 fn finished(pipeline: &Pipeline, description: &Description, timing: Timing) {
     STATS.programs.add(timing.programs);
+    let method = pipeline.method().index();
     match pipeline.built() {
         Some(Ok(_)) => {
-            STATS.pipelines.add(timing.pipeline);
-            STATS.built.fetch_add(1, Ordering::Relaxed);
+            STATS.pipelines[method].add(timing.pipeline);
+            STATS.built[method].fetch_add(1, Ordering::Relaxed);
         }
         Some(Err(why)) => {
-            STATS.refused.fetch_add(1, Ordering::Relaxed);
+            STATS.refused[method].fetch_add(1, Ordering::Relaxed);
             note(why, &example(pipeline, description));
         }
         None => {}
     }
+}
+
+/// The sum of `counts`.
+fn total(counts: &[AtomicU64; 6]) -> u64 {
+    counts
+        .iter()
+        .map(|count| count.load(Ordering::Relaxed))
+        .sum()
+}
+
+/// What each method has made so far, those it was called for: calls, new
+/// pipelines, declined, built and refused, and build times.
+fn by_method() -> String {
+    let load = |counts: &[AtomicU64; 6], index: usize| counts[index].load(Ordering::Relaxed);
+    Method::ALL
+        .iter()
+        .filter(|method| load(&STATS.calls, method.index()) > 0)
+        .map(|method| {
+            let index = method.index();
+            let times = &STATS.pipelines[index];
+            format!(
+                "{:#x}: {} calls, {} new, {} declined, {} built, {} refused, ms p50 {:.1} p90 {:.1} p99 {:.1} max {:.1}",
+                method.slot(),
+                load(&STATS.calls, index),
+                load(&STATS.created, index),
+                load(&STATS.declined, index),
+                load(&STATS.built, index),
+                load(&STATS.refused, index),
+                times.quantile(0.5),
+                times.quantile(0.9),
+                times.quantile(0.99),
+                times.most_ms(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// A pipeline named for logs: its shader containers' names where the
@@ -408,28 +455,31 @@ fn report(pool: &Pool, idle: bool) {
     {
         return;
     }
-    let load = |counts: &[AtomicU64; 6]| -> Vec<u64> {
-        counts
-            .iter()
-            .map(|count| count.load(Ordering::Relaxed))
-            .collect()
-    };
+    let [made, kept, refused] = program::counts();
+    let memory = ravana_sys::memory::process();
     tracing::info!(
         target: "pipelines",
         pipelines = make::count(),
-        built = STATS.built.load(Ordering::Relaxed),
-        refused = STATS.refused.load(Ordering::Relaxed),
+        built = total(&STATS.built),
+        refused = total(&STATS.refused),
+        declined = total(&STATS.declined),
         queued,
-        calls = ?load(&STATS.calls),
-        new = ?load(&STATS.created),
-        declined = ?load(&STATS.declined),
-        programs_ms = format_args!("p50 {:.1} p90 {:.1} max {:.1}", STATS.programs.quantile(0.5), STATS.programs.quantile(0.9), STATS.programs.most_ms()),
-        pipeline_ms = format_args!("p50 {:.1} p90 {:.1} p99 {:.1} max {:.1}", STATS.pipelines.quantile(0.5), STATS.pipelines.quantile(0.9), STATS.pipelines.quantile(0.99), STATS.pipelines.most_ms()),
+        programs = format_args!("{made} translated, {kept} from disk, {refused} refused, ms p50 {:.1} p90 {:.1} max {:.1}", STATS.programs.quantile(0.5), STATS.programs.quantile(0.9), STATS.programs.most_ms()),
+        memory_mib = format_args!("private {} working set {}", memory.private >> 20, memory.working_set >> 20),
         call_us = format_args!("p50 {:.0} p99 {:.0} max {:.0}", STATS.call_times.quantile_us(0.5), STATS.call_times.quantile_us(0.99), STATS.call_times.most_ms() * 1000.0),
         seconds = since.as_secs(),
         "pipelines"
     );
-    if drained {
+    tracing::info!(target: "pipelines", "{}", by_method());
+    let listed = STATS.listed.load(Ordering::Relaxed);
+    let list_due =
+        now.saturating_sub(listed) >= u64::try_from(LIST_EVERY.as_millis()).unwrap_or(30_000);
+    if (drained || list_due)
+        && STATS
+            .listed
+            .compare_exchange(listed, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
         log_reasons();
     }
 }
@@ -438,16 +488,13 @@ fn report(pool: &Pool, idle: bool) {
 #[cfg(test)]
 pub(crate) fn summary() -> String {
     format!(
-        "built {} · refused {} · programs ms p50 {:.1} p90 {:.1} max {:.1} · pipelines ms p50 {:.1} p90 {:.1} p99 {:.1} max {:.1}",
-        STATS.built.load(Ordering::Relaxed),
-        STATS.refused.load(Ordering::Relaxed),
+        "built {} · refused {} · programs ms p50 {:.1} p90 {:.1} max {:.1} · {}",
+        total(&STATS.built),
+        total(&STATS.refused),
         STATS.programs.quantile(0.5),
         STATS.programs.quantile(0.9),
         STATS.programs.most_ms(),
-        STATS.pipelines.quantile(0.5),
-        STATS.pipelines.quantile(0.9),
-        STATS.pipelines.quantile(0.99),
-        STATS.pipelines.most_ms(),
+        by_method(),
     )
 }
 
@@ -460,7 +507,7 @@ fn log_reasons() {
     };
     let mut listed: Vec<_> = reasons.iter().collect();
     listed.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
-    for (reason, (count, example)) in listed {
+    for (reason, (count, example)) in listed.into_iter().take(LISTED) {
         tracing::info!(target: "pipelines", count, %reason, example, "no PC pipeline");
     }
 }

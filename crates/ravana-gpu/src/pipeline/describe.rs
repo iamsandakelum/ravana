@@ -83,7 +83,17 @@ pub(crate) enum Method {
 }
 
 impl Method {
-    /// Its place in counts: the table order.
+    /// Every method, in table order.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Graphics,
+        Self::Compute,
+        Self::DeserializeGraphics,
+        Self::ComputeX,
+        Self::DeserializeCompute,
+        Self::Stream,
+    ];
+
+    /// Its place in [`Method::ALL`].
     pub(crate) const fn index(self) -> usize {
         match self {
             Self::Graphics => 0,
