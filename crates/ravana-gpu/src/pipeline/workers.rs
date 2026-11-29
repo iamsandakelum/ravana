@@ -321,18 +321,32 @@ pub(crate) fn want(pipeline: &Arc<Pipeline>) {
 }
 
 /// The next pipeline for a worker, waiting for one; an urgent worker takes
-/// only wanted ones.
-fn next(pool: &Pool, urgent: bool) -> Arc<Pipeline> {
+/// only wanted ones, and gives up after [`REPORT_EVERY`] with none so the
+/// counts are logged while nothing is built.
+fn next(pool: &Pool, urgent: bool) -> Option<Arc<Pipeline>> {
     let mut queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
         if let Some(pipeline) = queue.wanted.pop_front() {
-            return pipeline;
+            return Some(pipeline);
         }
         if !urgent && let Some(pipeline) = queue.background.pop_front() {
-            return pipeline;
+            return Some(pipeline);
         }
-        let signal = if urgent { &pool.urgent } else { &pool.ready };
-        queue = signal.wait(queue).unwrap_or_else(PoisonError::into_inner);
+        if urgent {
+            let (waited, timeout) = pool
+                .urgent
+                .wait_timeout(queue, REPORT_EVERY)
+                .unwrap_or_else(PoisonError::into_inner);
+            if timeout.timed_out() && waited.wanted.is_empty() {
+                return None;
+            }
+            queue = waited;
+        } else {
+            queue = pool
+                .ready
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 }
 
@@ -348,7 +362,12 @@ fn run(urgent: bool, efficiency: &[u32]) {
     let _ = cpu::set_current_thread_priority(priority);
     let pool = pool();
     loop {
-        let pipeline = next(pool, urgent);
+        let Some(pipeline) = next(pool, urgent) else {
+            if STARTED.get().is_some() {
+                report(pool, false);
+            }
+            continue;
+        };
         let Some(description) = pipeline.take() else {
             continue;
         };
