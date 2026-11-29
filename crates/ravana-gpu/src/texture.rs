@@ -21,6 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
 
 use crate::host::host;
+use crate::vram;
 
 /// Resource flag: the texture is a render target.
 const RENDER_TARGET: u32 = 1;
@@ -94,14 +95,47 @@ static MAKE_MICROS: AtomicU64 = AtomicU64::new(0);
 /// The longest one took, in microseconds.
 static SLOWEST_MICROS: AtomicU64 = AtomicU64::new(0);
 
-/// The PC textures made since this was last asked, the microseconds that
-/// took and the longest single one.
-pub(crate) fn made() -> [u64; 3] {
-    [
-        MADE.swap(0, Ordering::Relaxed),
-        MAKE_MICROS.swap(0, Ordering::Relaxed),
-        SLOWEST_MICROS.swap(0, Ordering::Relaxed),
-    ]
+/// Microseconds of that spent waiting for the PC's device.
+static WAIT_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// Textures placed in blocks of video memory.
+static PLACED: AtomicU64 = AtomicU64::new(0);
+
+/// Microseconds spent making the placed ones.
+static PLACED_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// What making PC textures took since it was last counted.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Made {
+    /// Textures made.
+    pub(crate) textures: u64,
+    /// Microseconds that took in all.
+    pub(crate) micros: u64,
+    /// The longest single one.
+    pub(crate) slowest: u64,
+    /// Microseconds spent waiting for the PC's device.
+    pub(crate) waited: u64,
+    /// Textures placed in blocks of video memory.
+    pub(crate) placed: u64,
+    /// Microseconds the placed ones took.
+    pub(crate) placed_micros: u64,
+}
+
+/// What making PC textures took since this was last asked.
+pub(crate) fn made() -> Made {
+    Made {
+        textures: MADE.swap(0, Ordering::Relaxed),
+        micros: MAKE_MICROS.swap(0, Ordering::Relaxed),
+        slowest: SLOWEST_MICROS.swap(0, Ordering::Relaxed),
+        waited: WAIT_MICROS.swap(0, Ordering::Relaxed),
+        placed: PLACED.swap(0, Ordering::Relaxed),
+        placed_micros: PLACED_MICROS.swap(0, Ordering::Relaxed),
+    }
+}
+
+/// Microseconds since `started`.
+fn micros_since(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// A PC texture behind one of the game's textures.
@@ -114,6 +148,8 @@ pub(crate) struct HostTexture {
     /// The typed PC format of the texture's data, which views of no format
     /// or of the texture's own format take.
     typed: u32,
+    /// The piece of a block it is placed in; `None` when committed.
+    piece: Option<vram::Piece>,
 }
 
 impl HostTexture {
@@ -138,9 +174,13 @@ impl HostTexture {
 }
 
 impl Drop for HostTexture {
-    /// Lets the texture's render-target and depth views go.
+    /// Lets the texture's render-target and depth views go, and gives its
+    /// piece of video memory back.
     fn drop(&mut self) {
         crate::target::forget(std::ptr::from_ref(self).addr());
+        if let Some(piece) = self.piece.take() {
+            vram::give_back(piece);
+        }
     }
 }
 
@@ -278,8 +318,10 @@ pub(crate) const fn written_on_gpu(flags: u32) -> bool {
 /// cannot make it, which is logged.
 pub(crate) fn make(desc: &TextureDesc) -> Option<Arc<HostTexture>> {
     let started = std::time::Instant::now();
-    let made = create(desc);
-    let spent = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let ready = host().is_some();
+    WAIT_MICROS.fetch_add(micros_since(started), Ordering::Relaxed);
+    let made = if ready { create(desc) } else { None };
+    let spent = micros_since(started);
     MADE.fetch_add(1, Ordering::Relaxed);
     MAKE_MICROS.fetch_add(spent, Ordering::Relaxed);
     SLOWEST_MICROS.fetch_max(spent, Ordering::Relaxed);
@@ -291,6 +333,18 @@ fn create(desc: &TextureDesc) -> Option<Arc<HostTexture>> {
     let host = host()?;
     let pc = pc_desc(desc, support)?;
     let device: ID3D12Device10 = host.device().cast().ok()?;
+    let typed = typed_format(desc.format, pc_flags(desc.flags), support);
+    let placing = std::time::Instant::now();
+    if let Some((resource, piece)) = vram::place(&device, &pc) {
+        PLACED.fetch_add(1, Ordering::Relaxed);
+        PLACED_MICROS.fetch_add(micros_since(placing), Ordering::Relaxed);
+        return Some(Arc::new(HostTexture {
+            resource,
+            console: desc.format,
+            typed,
+            piece: Some(piece),
+        }));
+    }
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -312,7 +366,8 @@ fn create(desc: &TextureDesc) -> Option<Arc<HostTexture>> {
         (Ok(()), Some(resource)) => Some(Arc::new(HostTexture {
             resource,
             console: desc.format,
-            typed: typed_format(desc.format, pc_flags(desc.flags), support),
+            typed,
+            piece: None,
         })),
         (made, _) => {
             tracing::warn!(

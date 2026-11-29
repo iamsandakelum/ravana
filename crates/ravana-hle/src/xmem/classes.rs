@@ -7,54 +7,13 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// `PAGE_WRITECOMBINE`: the CPU writes and does not read.
-const WRITE_COMBINE: u32 = 0x400;
+pub(crate) use ravana_core::memory::Class;
+use ravana_core::memory::Event;
 
-/// `PAGE_GRAPHICS_NOACCESS`.
-const GRAPHICS_NOACCESS: u32 = 0x800;
-
-/// `PAGE_GRAPHICS_READONLY`, `PAGE_GRAPHICS_EXECUTE` and
-/// `PAGE_GRAPHICS_EXECUTE_READ`.
-const GRAPHICS_READ: u32 = 0x1000 | 0x4000 | 0x8000;
-
-/// `PAGE_GRAPHICS_READWRITE` and `PAGE_GRAPHICS_EXECUTE_READWRITE`.
-const GRAPHICS_WRITE: u32 = 0x2000 | 0x1_0000;
+use super::events;
 
 /// The classes of the game's memory, by range start: end and class.
 static CLASSES: Mutex<BTreeMap<usize, (usize, Class)>> = Mutex::new(BTreeMap::new());
-
-/// What shaders do with a range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Class {
-    /// Shaders read it and the CPU writes it.
-    ShaderReadOnly {
-        /// The CPU writes it write-combined and never reads it.
-        write_combined: bool,
-    },
-    /// Shaders write it.
-    ShaderWritable {
-        /// The CPU writes it write-combined and never reads it.
-        write_combined: bool,
-    },
-    /// Only the GPU reaches it; the CPU has no access.
-    DeviceOnly,
-}
-
-impl Class {
-    /// The class console protection `protect` declares, if any.
-    pub(crate) fn of(protect: u32) -> Option<Self> {
-        let write_combined = protect & WRITE_COMBINE != 0;
-        if protect & GRAPHICS_WRITE != 0 {
-            Some(Self::ShaderWritable { write_combined })
-        } else if protect & GRAPHICS_READ != 0 {
-            Some(Self::ShaderReadOnly { write_combined })
-        } else if protect & GRAPHICS_NOACCESS != 0 {
-            Some(Self::DeviceOnly)
-        } else {
-            None
-        }
-    }
-}
 
 /// Locks the classes.
 fn classes() -> MutexGuard<'static, BTreeMap<usize, (usize, Class)>> {
@@ -83,16 +42,19 @@ pub(crate) fn note(start: usize, size: usize, protect: u32) {
             classes.insert(end, (range_end, class));
         }
     }
-    if let Some(class) = Class::of(protect) {
+    let class = Class::of(protect);
+    if let Some(class) = class {
         classes.insert(start, (end, class));
     }
+    drop(classes);
+    events::emit(&Event::Classified {
+        va: start as u64,
+        bytes: size as u64,
+        class,
+    });
 }
 
 /// The class noted for `address`, if any.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the graphics layer reads classes")
-)]
 pub(crate) fn class_at(address: usize) -> Option<Class> {
     classes()
         .range(..=address)
@@ -128,12 +90,5 @@ mod tests {
         assert_eq!(class_at(base + 0x10_0000), None);
         assert!(class_at(base).is_some());
         assert!(class_at(base + 0x20_0000).is_some());
-        assert_eq!(
-            Class::of(0x2404),
-            Some(Class::ShaderWritable {
-                write_combined: true
-            })
-        );
-        assert_eq!(Class::of(0x801), Some(Class::DeviceOnly));
     }
 }

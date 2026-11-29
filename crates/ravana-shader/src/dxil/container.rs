@@ -128,6 +128,22 @@ pub struct Validation<'a> {
     pub sample_frequency: bool,
     /// For mesh programs, what the validation data says of them besides.
     pub mesh: Option<MeshValidation>,
+    /// For geometry programs, the primitives they take and make.
+    pub geometry: Option<GeometryValidation>,
+}
+
+/// What the pipeline state validation data says of a geometry program
+/// beyond other programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeometryValidation {
+    /// The primitive it reads: 1 points, 2 lines, 3 triangles.
+    pub input: u32,
+    /// The topology it makes: 1 points, 3 line strips, 5 triangle strips.
+    pub topology: u32,
+    /// The streams it emits to, as a mask.
+    pub streams: u32,
+    /// The most vertices one invocation emits.
+    pub vertices: u16,
 }
 
 /// What the pipeline state validation data says of a mesh program beyond
@@ -162,6 +178,13 @@ pub fn validation(data: &Validation<'_>) -> Vec<u8> {
     info[29] = byte(u32::try_from(data.outputs.len()).unwrap_or(0));
     info[31] = byte(input_vectors);
     info[32] = byte(output_vectors);
+    if let Some(geometry) = data.geometry {
+        info[0..4].copy_from_slice(&geometry.input.to_le_bytes());
+        info[4..8].copy_from_slice(&geometry.topology.to_le_bytes());
+        info[8..12].copy_from_slice(&geometry.streams.to_le_bytes());
+        info[12] = u8::from(data.writes_special);
+        info[26..28].copy_from_slice(&geometry.vertices.to_le_bytes());
+    }
     if let Some(mesh) = data.mesh {
         info[0..4].copy_from_slice(&mesh.group_shared.to_le_bytes());
         info[12..14].copy_from_slice(&mesh.vertices.to_le_bytes());

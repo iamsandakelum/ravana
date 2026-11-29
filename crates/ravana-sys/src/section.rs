@@ -3,11 +3,14 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
     PAGE_READWRITE, SEC_COMMIT, UnmapViewOfFile,
 };
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::PCWSTR;
 
 use crate::{SysError, SysResult};
@@ -44,6 +47,31 @@ impl Section {
         }
         .map_err(|source| SysError::new("CreateFileMappingW", source))?;
         Ok(Self { handle, size })
+    }
+
+    /// The section another handle names, `size` bytes long, through a
+    /// duplicate of that handle: it lives as long as this does, whatever
+    /// becomes of the handle it came from.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Windows cannot duplicate the handle.
+    pub fn duplicate(handle: HANDLE, size: usize) -> SysResult<Self> {
+        let process = unsafe { GetCurrentProcess() };
+        let mut copy = HANDLE::default();
+        unsafe {
+            DuplicateHandle(
+                process,
+                handle,
+                process,
+                &raw mut copy,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+        }
+        .map_err(|source| SysError::new("DuplicateHandle", source))?;
+        Ok(Self { handle: copy, size })
     }
 
     /// Size in bytes.
@@ -159,5 +187,19 @@ mod tests {
         assert!(second.read(100, &mut out));
         assert_eq!(&out, b"ravana");
         assert!(!first.write(section.size() - 2, b"abc"));
+    }
+
+    /// A duplicate names the same memory and outlives the original.
+    #[test]
+    fn duplicates_share_memory() {
+        let section = Section::new(1 << 16).unwrap();
+        let copy = Section::duplicate(section.raw_handle(), section.size()).unwrap();
+        let first = section.map().unwrap();
+        assert!(first.write(8, b"arena"));
+        drop(first);
+        drop(section);
+        let mut out = [0_u8; 5];
+        assert!(copy.map().unwrap().read(8, &mut out));
+        assert_eq!(&out, b"arena");
     }
 }

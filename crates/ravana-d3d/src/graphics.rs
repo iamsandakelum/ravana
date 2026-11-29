@@ -145,10 +145,14 @@ fn targets() -> [DXGI_FORMAT; 8] {
     })
 }
 
-/// The bytecode description of `code`.
+/// The bytecode description of `code`, none when it is empty.
 const fn bytecode(code: &[u8]) -> D3D12_SHADER_BYTECODE {
     D3D12_SHADER_BYTECODE {
-        pShaderBytecode: code.as_ptr().cast(),
+        pShaderBytecode: if code.is_empty() {
+            std::ptr::null()
+        } else {
+            code.as_ptr().cast()
+        },
         BytecodeLength: code.len(),
     }
 }
@@ -232,6 +236,45 @@ impl GraphicsProgram {
         parameters: &[RootParameter],
         heap_indexed: bool,
     ) -> D3dResult<Self> {
+        Self::stages(gpu, [vertex, &[], pixel], inputs, parameters, heap_indexed)
+    }
+
+    /// Creates the pipeline of vertex program `vertex`, geometry program
+    /// `geometry` and pixel program `pixel`, DXIL containers, as
+    /// [`GraphicsProgram::vertex`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime or driver refuses the pipeline.
+    pub fn geometry(
+        gpu: &Gpu,
+        [vertex, geometry, pixel]: [&[u8]; 3],
+        inputs: &[VertexInput],
+        parameters: &[RootParameter],
+        heap_indexed: bool,
+    ) -> D3dResult<Self> {
+        Self::stages(
+            gpu,
+            [vertex, geometry, pixel],
+            inputs,
+            parameters,
+            heap_indexed,
+        )
+    }
+
+    /// Creates the pipeline of the vertex, geometry and pixel programs
+    /// `programs`, an empty geometry program standing for none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime or driver refuses the pipeline.
+    fn stages(
+        gpu: &Gpu,
+        [vertex, geometry, pixel]: [&[u8]; 3],
+        inputs: &[VertexInput],
+        parameters: &[RootParameter],
+        heap_indexed: bool,
+    ) -> D3dResult<Self> {
         let root_signature = root_signature(
             gpu,
             parameters,
@@ -260,6 +303,7 @@ impl GraphicsProgram {
         let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: ManuallyDrop::new(Some(root_signature.clone())),
             VS: bytecode(vertex),
+            GS: bytecode(geometry),
             PS: bytecode(pixel),
             BlendState: blend(),
             SampleMask: u32::MAX,

@@ -15,13 +15,39 @@ use super::memory::CODE_SLOT;
 use super::{EXEC_HI, EXEC_LO, Refusal, Translator, vgpr_variable};
 use crate::dxil::Binary;
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
-use crate::isa::{Instruction, byte, half};
-use crate::native::{StageIo, Vertex};
+use crate::isa::{Instruction, bits, byte, half};
+use crate::native::{Stage, StageIo, Vertex};
 use crate::signature::Signatures;
 
 /// The scalar registers of the fetch program's address, which the call
 /// leaves the return address in.
 const FETCH_ADDRESS: u8 = 4;
+
+/// The fetch program's address in the first half of a merged stage.
+const MERGED_FETCH_ADDRESS: u8 = 12;
+
+/// The first user-data register of a merged stage.
+pub(super) const MERGED_USER_DATA: u8 = 8;
+
+/// The register of a merged stage's wave information: its first half's
+/// lanes in bits 7..0, its second half's in 15..8, the wave's index in its
+/// group in 27..24.
+pub(super) const MERGED_WAVE_INFO: u8 = 3;
+
+/// The registers holding the address a merged stage's first half jumps to
+/// its second half with.
+const NEXT_HALF: u8 = 6;
+
+/// The vector register of the vertex's index in a merged stage.
+const MERGED_VERTEX_INDEX: u8 = 5;
+
+/// The vector register of the instance's index in a merged stage.
+const MERGED_INSTANCE_INDEX: u8 = 8;
+
+/// The wave information a vertex of an export program runs with: a wave of
+/// 32 vertices, the first of its group. Which lane and wave a vertex gets
+/// is the hardware's choice, so no program's results hang on it.
+const EXPORT_WAVE: u32 = 32;
 
 /// The source field values of inline integers 0 to 31: lanes of the first
 /// half.
@@ -39,6 +65,42 @@ impl Translator<'_> {
         signatures: &Signatures,
         vertex: &Vertex,
     ) -> Result<(), Refusal> {
+        self.vertex_inputs(signatures, vertex)?;
+        self.stage_outputs(&signatures.output, &vertex.outputs, vertex.clip_control)
+    }
+
+    /// Builds the PC signatures of an export program, the first half of a
+    /// merged stage: its inputs as a vertex program's, and its outputs the
+    /// vertex records it writes for the geometry program.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Refusal`] for inputs and outputs not translated yet.
+    pub(super) fn export_interface(
+        &mut self,
+        signatures: &Signatures,
+        vertex: &Vertex,
+    ) -> Result<(), Refusal> {
+        self.vertex_inputs(signatures, vertex)?;
+        if signatures.output.elements.iter().any(io::is_half)
+            || vertex
+                .outputs
+                .iter()
+                .any(|output| output.half || output.packed)
+        {
+            return Err(Refusal::Feature("16-bit vertex records"));
+        }
+        self.interface.outputs = io::elements(&signatures.output, Interpolation::Constant)?;
+        Ok(())
+    }
+
+    /// Builds the PC input signature of a vertex or export program from the
+    /// console's, with the vertex and instance indices it starts with.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Refusal`] for inputs not translated yet.
+    fn vertex_inputs(&mut self, signatures: &Signatures, vertex: &Vertex) -> Result<(), Refusal> {
         let mut inputs = io::input_elements(&signatures.input)?;
         let mut wanted = vec![(Semantic::VertexId, "SV_VertexID")];
         if vertex.vgpr_components >= 3 {
@@ -62,7 +124,7 @@ impl Translator<'_> {
             });
         }
         self.interface.inputs = inputs;
-        self.stage_outputs(&signatures.output, &vertex.outputs, vertex.clip_control)
+        Ok(())
     }
 
     /// The prologue of a vertex program: the context, user data, the
@@ -100,6 +162,140 @@ impl Translator<'_> {
         Ok(())
     }
 
+    /// The prologue of an export program, the first half of a merged
+    /// stage: the context, user data from `s8`, the wave information, the
+    /// address of the second half, the vertex and instance indices, and
+    /// every lane as the mask.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Refusal`] for starting states not translated yet.
+    pub(super) fn export_prologue(&mut self, vertex: &Vertex) -> Result<(), Refusal> {
+        if !vertex.fetch && !vertex.inputs.is_empty() {
+            return Err(Refusal::Feature("attributes without a fetch call"));
+        }
+        self.ssa.seal(&mut self.module, self.block);
+        self.common_prologue();
+        let zero = self.int(0);
+        for register in 0..MERGED_USER_DATA {
+            self.set_scalar(register, zero);
+        }
+        for register in 0..vertex.user_sgprs {
+            let value = self.context_dword(u32::from(register));
+            self.set_scalar(MERGED_USER_DATA.wrapping_add(register), value);
+        }
+        let wave = self.int(EXPORT_WAVE);
+        self.set_scalar(MERGED_WAVE_INFO, wave);
+        let next = [
+            self.context_dword(CODE_SLOT),
+            self.context_dword(CODE_SLOT + 1),
+        ];
+        self.set_scalar(NEXT_HALF, next[0]);
+        self.set_scalar(NEXT_HALF + 1, next[1]);
+        self.next_half = Some(next);
+        let mut indices = vec![(MERGED_VERTEX_INDEX, Semantic::VertexId)];
+        if vertex.vgpr_components >= 3 {
+            indices.push((MERGED_INSTANCE_INDEX, Semantic::InstanceId));
+        }
+        for (register, semantic) in indices {
+            let element = io::find(&self.interface.inputs, semantic, 0)
+                .ok_or(Refusal::Feature("the vertex and instance indices"))?;
+            let value = self.load_input(element, 0);
+            for half in 0..self.halves {
+                self.write(vgpr_variable(register, half), value);
+            }
+        }
+        let yes = self.module.bool(true);
+        let every = self.ballot(yes);
+        self.set_scalar(EXEC_LO, every);
+        self.set_scalar(EXEC_HI, zero);
+        self.exec_full = true;
+        self.active = [None, None];
+        Ok(())
+    }
+
+    /// Lowers an export program's write of its vertex record to the data
+    /// share: the record of the vertex's lane starts at the lane's slots,
+    /// each 16 bytes, and each dword lands in the output whose row the
+    /// outputs table gives its slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Refusal`] for other data share operations, writes under
+    /// part of the lanes or at addresses not known, and dwords no output
+    /// takes.
+    pub(super) fn record_write(
+        &mut self,
+        instruction: &Instruction,
+        name: &'static str,
+    ) -> Result<(), Refusal> {
+        let (first, second) = (instruction.words[0], instruction.words[1]);
+        let (offset0, offset1) = (bits(first, 0, 8), bits(first, 8, 8));
+        let data = [byte(second, 8, 8), byte(second, 16, 8)];
+        let pieces: Vec<(u32, u8, u8)> = match name {
+            "ds_write_b32" => vec![(offset0 | offset1 << 8, data[0], 1)],
+            "ds_write_b64" => vec![(offset0 | offset1 << 8, data[0], 2)],
+            "ds_write_b96" => vec![(offset0 | offset1 << 8, data[0], 3)],
+            "ds_write_b128" => vec![(offset0 | offset1 << 8, data[0], 4)],
+            "ds_write2_b32" => vec![(offset0 * 4, data[0], 1), (offset1 * 4, data[1], 1)],
+            "ds_write2_b64" => vec![(offset0 * 8, data[0], 2), (offset1 * 8, data[1], 2)],
+            _ => return Err(Refusal::Opcode(name)),
+        };
+        let lanes = [self.scalar(EXEC_LO), self.scalar(EXEC_HI)];
+        if lanes.map(|mask| self.module.int_value(mask)) != [Some(-1), Some(0)] {
+            return Err(Refusal::Feature("vertex records written by part of a wave"));
+        }
+        let address = self.vgpr(byte(second, 0, 8), 0);
+        let base = self
+            .module
+            .int_value(address)
+            .and_then(|value| u32::try_from(value & 0xFFFF_FFFF).ok())
+            .ok_or(Refusal::Feature("vertex records at addresses not known"))?;
+        let slots: Vec<(u32, u8)> = match &self.program.io {
+            StageIo::Vertex(vertex) => vertex
+                .outputs
+                .iter()
+                .map(|output| (u32::from(output.parameter), output.row))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (offset, register, dwords) in pieces {
+            for step in 0..dwords {
+                let at = base.wrapping_add(offset).wrapping_add(4 * u32::from(step));
+                let row = slots
+                    .iter()
+                    .find(|&&(slot, _)| slot == at / 16)
+                    .map(|&(_, row)| row);
+                let place = row
+                    .filter(|_| at.is_multiple_of(4))
+                    .and_then(|row| {
+                        let column = u8::try_from(at % 16 / 4).unwrap_or(0);
+                        io::place(&self.interface.outputs, u32::from(row), column)
+                    })
+                    .ok_or(Refusal::Feature("vertex record dwords no output takes"))?;
+                let value = self.vgpr(register.wrapping_add(step), 0);
+                self.store_output(place.element, place.column, value);
+            }
+        }
+        Ok(())
+    }
+
+    /// Lowers an export program's jump to the geometry program that follows
+    /// it in the merged stage, which ends the PC program.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Refusal`] for jumps anywhere else.
+    pub(super) fn next_half(&mut self, instruction: &Instruction) -> Result<(), Refusal> {
+        let source = byte(instruction.words[0], 0, 8);
+        let target = [self.scalar(source), self.scalar(source.wrapping_add(1))];
+        if Some(target) == self.next_half {
+            Ok(())
+        } else {
+            Err(Refusal::Opcode("s_setpc_b64"))
+        }
+    }
+
     /// Lowers the call of the fetch program: its attributes loaded into
     /// their registers, and the return address in the call's pair.
     ///
@@ -112,8 +308,12 @@ impl Translator<'_> {
             StageIo::Vertex(vertex) if vertex.fetch => Some(vertex.inputs.clone()),
             _ => None,
         };
-        let (Some(inputs), FETCH_ADDRESS, FETCH_ADDRESS) =
-            (fetch, byte(word, 16, 7), byte(word, 0, 8))
+        let pair = if self.program.stage == Stage::Es {
+            MERGED_FETCH_ADDRESS
+        } else {
+            FETCH_ADDRESS
+        };
+        let (Some(inputs), true) = (fetch, [byte(word, 16, 7), byte(word, 0, 8)] == [pair; 2])
         else {
             return Err(Refusal::Opcode("s_swappc_b64"));
         };
@@ -133,7 +333,7 @@ impl Translator<'_> {
         let base = self.join(low, high);
         let next = self.long(instruction.next() as u64);
         let address = self.binary(Binary::Add, base, next);
-        self.set_scalar_pair(FETCH_ADDRESS, address);
+        self.set_scalar_pair(pair, address);
         Ok(())
     }
 }
@@ -167,7 +367,10 @@ mod tests {
     use crate::isa::{Encoding, decode};
     use crate::native::{Output, Program, Stage, StageIo, Usage, Vertex, VertexInput};
     use crate::signature::{Signature, SignatureElement, Signatures};
-    use crate::translate::run::plain_pixel;
+    use crate::translate::geometry::tests::{geometry_program, geometry_words};
+    use crate::translate::run::{
+        LITERAL, ds, inline, plain_pixel, sop1, sop2, sopc, sopp, v, vop3,
+    };
     use crate::translate::{Refusal, Translation, translate};
 
     /// `s_swappc_b64 s[4:5], s[4:5]`: the call of the fetch program.
@@ -398,5 +601,184 @@ mod tests {
                 "distances the rasteriser and the pixel program see differently"
             ))
         );
+    }
+
+    /// The first half of a merged stage as the console's compiler makes it:
+    /// lanes from the wave information, the fetch call, the vertex record
+    /// at the lane's slot of the data share written with `writes`, then the
+    /// barrier and the jump to the second half saved from `s[6:7]` to
+    /// `s[24:25]`.
+    fn export_words(writes: &[[u32; 2]]) -> Vec<u32> {
+        let mut words = vec![
+            sop2("s_bfe_i32", 23, 3, LITERAL),
+            0x8_0000,
+            sop2("s_bfm_b64", 126, 23, inline(0)),
+            sopc("s_cmp_eq_u32", 23, inline(64)),
+            sop2("s_cselect_b64", 126, inline(-1), 126),
+            sop1("s_swappc_b64", 12, 12),
+            sop1("s_mov_b64", 24, 6),
+            sop2("s_bfe_u32", 6, 3, LITERAL),
+            0x4_0018,
+            sop2("s_lshl_b32", 6, 6, inline(11)),
+        ];
+        words.extend(vop3("v_mbcnt_lo_u32_b32", 8, [inline(-1), inline(0), 0], 0));
+        words.extend(vop3("v_mbcnt_hi_u32_b32", 8, [inline(-1), v(8), 0], 0));
+        words.extend(vop3("v_mad_u32_u24", 15, [v(8), inline(32), 6], 0));
+        for write in writes {
+            words.extend(write);
+        }
+        words.extend([sopp("s_barrier", 0), sop1("s_setpc_b64", 0, 24)]);
+        words
+    }
+
+    /// An export program of `words` whose fetch call loads a float4 position
+    /// into `v9` to `v12` and two texture coordinates into `v13` and `v14`,
+    /// its records holding the position at slot 0 and the coordinates at 1.
+    fn export_program(words: &[u32]) -> Program {
+        let input = |row, mask, vgpr| VertexInput {
+            usage: Usage::Generic,
+            row,
+            mask,
+            vgpr,
+        };
+        let slot = |row, parameter| Output {
+            usage: Usage::Generic,
+            row,
+            parameter,
+            half: false,
+            packed: false,
+        };
+        Program {
+            stage: Stage::Es,
+            wave64: true,
+            vgprs: 16,
+            sgprs: 32,
+            lds_bytes: 0,
+            layout: Vec::new(),
+            bindings: Vec::new(),
+            io: StageIo::Vertex(Vertex {
+                inputs: vec![input(0, 0xF, 9), input(1, 0x3, 13)],
+                outputs: vec![slot(0, 0), slot(1, 1)],
+                user_sgprs: 4,
+                fetch: true,
+                vgpr_components: 0,
+                clip_control: 0,
+            }),
+            code: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        }
+    }
+
+    /// The console signatures of [`export_program`].
+    fn export_signatures() -> Signatures {
+        Signatures {
+            input: Signature {
+                elements: vec![
+                    element("POSITION", 0, 3, 0, 0xF),
+                    element("TEXCOORD", 0, 3, 1, 0x3),
+                ],
+            },
+            output: Signature {
+                elements: vec![
+                    element("SV_Position", 1, 3, 0, 0xF),
+                    element("TEXCOORD", 0, 3, 1, 0x3),
+                ],
+            },
+            ..Signatures::default()
+        }
+    }
+
+    /// An export program's vertex record becomes its outputs, the jump to
+    /// the second half ends it, and the runtime's validator and driver take
+    /// it in a pipeline; records at addresses not known and jumps elsewhere
+    /// are refused.
+    #[test]
+    fn translates_export_programs() {
+        let record = [
+            ds("ds_write2_b64", 15, [9, 11], 0, 0x0100),
+            ds("ds_write_b64", 15, [13, 0], 0, 16),
+        ];
+        let program = export_program(&export_words(&record));
+        let translation = translate(&program, &export_signatures()).unwrap();
+        assert_eq!(translation.kind, Kind::Vertex);
+        assert_eq!(
+            part(&translation.container, Tag::OSG1),
+            [
+                (String::from("SV_Position"), 0xF),
+                (String::from("TEXCOORD"), 0x3)
+            ]
+        );
+        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
+            assert_eq!(verdict, Ok(()));
+        }
+        let unknown = [ds("ds_write_b64", 5, [13, 0], 0, 16)];
+        assert_eq!(
+            translate(
+                &export_program(&export_words(&unknown)),
+                &export_signatures()
+            ),
+            Err(Refusal::Feature("vertex records at addresses not known"))
+        );
+        let mut elsewhere = export_words(&record);
+        if let Some(last) = elsewhere.last_mut() {
+            *last = sop1("s_setpc_b64", 0, 12);
+        }
+        assert_eq!(
+            translate(&export_program(&elsewhere), &export_signatures()),
+            Err(Refusal::Opcode("s_setpc_b64"))
+        );
+        let Ok(gpu) = ravana_d3d::Gpu::new() else {
+            return;
+        };
+        let inputs =
+            [("POSITION", 4), ("TEXCOORD", 2)].map(|(name, columns)| ravana_d3d::VertexInput {
+                name: String::from(name),
+                index: 0,
+                kind: ravana_d3d::InputKind::Float,
+                columns,
+            });
+        ravana_d3d::GraphicsProgram::vertex(
+            &gpu,
+            &translation.container,
+            &plain_pixel(),
+            &inputs,
+            &[ravana_d3d::RootParameter::Cbv(0)],
+            true,
+        )
+        .unwrap();
+    }
+
+    /// The halves of a merged stage make a PC pipeline of vertex, geometry
+    /// and pixel programs that the driver takes.
+    #[test]
+    fn builds_a_geometry_pipeline() {
+        let record = [
+            ds("ds_write2_b64", 15, [9, 11], 0, 0x0100),
+            ds("ds_write_b64", 15, [13, 0], 0, 16),
+        ];
+        let vertex = translate(
+            &export_program(&export_words(&record)),
+            &export_signatures(),
+        )
+        .unwrap();
+        let (program, signatures) = geometry_program(&geometry_words(&[0x12, 0x3]));
+        let geometry = translate(&program, &signatures).unwrap();
+        let Ok(gpu) = ravana_d3d::Gpu::new() else {
+            return;
+        };
+        let inputs =
+            [("POSITION", 4), ("TEXCOORD", 2)].map(|(name, columns)| ravana_d3d::VertexInput {
+                name: String::from(name),
+                index: 0,
+                kind: ravana_d3d::InputKind::Float,
+                columns,
+            });
+        ravana_d3d::GraphicsProgram::geometry(
+            &gpu,
+            [&vertex.container, &geometry.container, &plain_pixel()],
+            &inputs,
+            &[ravana_d3d::RootParameter::Cbv(0)],
+            true,
+        )
+        .unwrap();
     }
 }

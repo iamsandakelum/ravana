@@ -7,7 +7,7 @@ use std::ffi::c_void;
 
 use ravana_sys::vm;
 
-use crate::xmem::{budget, physical, region};
+use crate::xmem::{budget, graphics, physical, region};
 use crate::{FALSE, TRUE};
 
 /// `VirtualFree`'s flag that joins placeholders.
@@ -43,12 +43,24 @@ extern "system" fn virtual_alloc(
     region::allocate(base.addr(), size, kind, 0, protect) as *mut c_void
 }
 
-/// The game's `VirtualFree`. Splits and joins of its placeholders change
-/// the books alone; a release of one first takes away the pages shown in
-/// it. Everything else goes to the host, with the game's committed bytes
-/// counted down.
+/// The game's `VirtualFree`. Graphics memory Ravana mapped from sections
+/// goes through its books; splits and joins of placeholders change the
+/// physical books alone, and a release of one first takes away the pages
+/// shown in it. Everything else goes to the host, with the game's committed
+/// bytes counted down.
 extern "system" fn virtual_free(address: *mut c_void, size: usize, kind: u32) -> i32 {
     let start = address.addr();
+    if let Some(done) = graphics::free(start, size, kind) {
+        tracing::trace!(
+            target: "xmem",
+            start = format_args!("{start:#x}"),
+            size = format_args!("{size:#x}"),
+            kind = format_args!("{kind:#x}"),
+            done,
+            "the game freed graphics memory"
+        );
+        return if done { TRUE } else { FALSE };
+    }
     let outcome = match kind {
         _ if kind == MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER => physical::split(start, size),
         _ if kind == MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS => physical::join(start, size),
