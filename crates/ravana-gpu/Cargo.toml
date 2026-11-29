@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 ravana-core.workspace = true
+ravana-d3d.workspace = true
 ravana-formats.workspace = true
 ravana-sys.workspace = true
 tracing.workspace = true
