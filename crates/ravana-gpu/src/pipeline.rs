@@ -266,7 +266,7 @@ unsafe fn create(
         }
         Err(why) => {
             workers::declined(method, &why);
-            Pipeline::refused(method, describe::Kind::Vertex, why)
+            Pipeline::refused(method, method.runs(), why)
         }
     };
     unsafe { hand_out(pipeline, iid, out) }

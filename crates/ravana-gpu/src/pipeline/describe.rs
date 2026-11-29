@@ -105,6 +105,15 @@ impl Method {
         }
     }
 
+    /// What its pipelines run, as far as the method alone says: compute
+    /// for the compute methods, a vertex program otherwise.
+    pub(crate) const fn runs(self) -> Kind {
+        match self {
+            Self::Compute | Self::ComputeX | Self::DeserializeCompute => Kind::Compute,
+            Self::Graphics | Self::DeserializeGraphics | Self::Stream => Kind::Vertex,
+        }
+    }
+
     /// Its byte offset in the device's table.
     pub(crate) const fn slot(self) -> u32 {
         match self {
