@@ -18,7 +18,7 @@ use super::vector::{Destination, Form};
 use super::{Refusal, Translator};
 use crate::dxil::op::Operation;
 use crate::dxil::{Binary, Cast, Predicate, Value};
-use crate::isa::{Encoding, Instruction, Op, Ty, bits, byte, half as field};
+use crate::isa::{Encoding, Instruction, Op, Operand, Ty, bits, byte, half as field};
 
 /// The `MODE` hardware register.
 const MODE: u32 = 1;
@@ -46,9 +46,10 @@ const INVERSE_TWO_PI_WIDENED: u32 = 0x3E23_0000;
 const EXTRA_DWORD: [u32; 4] = [233, 234, 249, 250];
 
 /// Opcodes of the VOP3 encoding that take operand and destination halves.
-const SELECTS_HALVES: [&str; 6] = [
+const SELECTS_HALVES: [&str; 7] = [
     "v_pack_b32_f16",
     "v_fma_f16",
+    "v_med3_f16",
     "v_lshrrev_b16",
     "v_lshlrev_b16",
     "v_add_nc_u16",
@@ -621,6 +622,22 @@ impl Translator<'_> {
         self.narrowed_by(value, Some(NEAREST))
     }
 
+    /// The median of 16-bit floats `a`, `b` and `c` as `v_med3_f16` picks
+    /// it: the larger of the two besides the first operand that is the
+    /// largest. The ISA takes the least instead where one is a NaN, which
+    /// this gives too when no more than one operand can be a NaN, as
+    /// `check_median` makes sure.
+    fn half_median(&mut self, a: Value, b: Value, c: Value) -> Value {
+        let high = self.half_extreme(a, b, true);
+        let largest = self.half_extreme(high, c, true);
+        let beside_a = self.half_extreme(b, c, true);
+        let beside_b = self.half_extreme(a, c, true);
+        let is_a = self.compare(Predicate::Eq, largest, a);
+        let is_b = self.compare(Predicate::Eq, largest, b);
+        let median = self.select(is_b, beside_b, high);
+        self.select(is_a, beside_a, median)
+    }
+
     /// The larger, or smaller unless `larger`, of 16-bit floats `a` and `b`
     /// as the console picks them: a NaN gives the other operand, and +0 is
     /// larger than -0.
@@ -803,6 +820,10 @@ impl Translator<'_> {
                 let picked = self.half_extreme(operand(0)?, operand(1)?, name == "v_max_f16");
                 return self.clamped_word(picked, clamp);
             }
+            "v_med3_f16" => {
+                let median = self.half_median(operand(0)?, operand(1)?, operand(2)?);
+                return self.clamped_word(median, clamp);
+            }
             _ => {}
         }
         let floats: Vec<Value> = words.iter().map(|&word| self.widened(word)).collect();
@@ -853,6 +874,41 @@ impl Translator<'_> {
     }
 }
 
+/// The 16-bit float `source` reads, modified, when it is a constant;
+/// `None` for registers.
+fn constant_half(source: HalfSource, literal: u32) -> Option<u32> {
+    let raw = match Operand::source(source.field, literal) {
+        Operand::Int(value) => i32::from(value).cast_unsigned(),
+        Operand::Float(value) => u32::from(super::half_bits(value.value())),
+        Operand::Literal(value) => value,
+        Operand::Null => 0,
+        _ => return None,
+    };
+    let word = if source.high { raw >> 16 } else { raw & 0xFFFF };
+    let word = if source.absolute { word & 0x7FFF } else { word };
+    Some(if source.negate { word ^ 0x8000 } else { word })
+}
+
+/// Refuses a `v_med3_f16` whose median AMD's documents leave open: unless
+/// its operands are constants that are neither zeros nor NaNs but for one,
+/// its first or second, they may hold zeros of both signs, which the ISA's
+/// median orders by a comparison it does not define, or a signalling NaN
+/// last, which LLVM finds gives a quiet NaN rather than the ISA's minimum.
+fn check_median(sources: &[HalfSource], literal: u32) -> Result<(), Refusal> {
+    let refusal = Refusal::Feature(
+        "16-bit medians that may meet zeros of both signs or a signalling NaN last",
+    );
+    let mut varying = false;
+    for (index, &source) in sources.iter().enumerate() {
+        match constant_half(source, literal) {
+            Some(bits) if (1..=0x7C00).contains(&(bits & 0x7FFF)) => {}
+            None if !varying && index < 2 => varying = true,
+            _ => return Err(refusal),
+        }
+    }
+    Ok(())
+}
+
 /// A 16-bit operation's fields, whatever its encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HalfShape {
@@ -877,7 +933,7 @@ impl HalfShape {
             negate: false,
         };
         let count = match name {
-            "v_fma_f16" | "v_fmac_f16" => 3,
+            "v_fma_f16" | "v_fmac_f16" | "v_med3_f16" => 3,
             "v_cvt_f16_f32" | "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_exp_f16"
             | "v_log_f16" | "v_trunc_f16" | "v_floor_f16" | "v_ceil_f16" | "v_rndne_f16"
             | "v_sin_f16" | "v_cos_f16" => 1,
@@ -929,6 +985,9 @@ impl HalfShape {
                     *tied = plain(256 + u16::from(destination));
                 }
                 sources.truncate(count);
+                if name == "v_med3_f16" {
+                    check_median(&sources, instruction.literal())?;
+                }
                 Ok(Self {
                     destination,
                     sources,
@@ -2060,5 +2119,139 @@ mod tests {
         let mut ended = words.to_vec();
         ended.push(sopp("s_endpgm", 0));
         ended
+    }
+
+    /// The larger, or smaller unless `larger`, of 16-bit floats `x` and `y`
+    /// by the ISA's `v_max_f16` and `v_min_f16`: a NaN gives the other, +0
+    /// is above -0, and of two equal values the second.
+    fn extreme(x: u16, y: u16, larger: bool) -> u16 {
+        let nan = |bits: u16| bits & 0x7FFF > 0x7C00;
+        if nan(x) {
+            return y;
+        }
+        if nan(y) {
+            return x;
+        }
+        if (x | y).trailing_zeros() >= 15 {
+            return if larger { x & y } else { x | y };
+        }
+        let beyond = if larger {
+            wide(x) > wide(y)
+        } else {
+            wide(x) < wide(y)
+        };
+        if beyond { x } else { y }
+    }
+
+    /// The median of 16-bit floats `a`, `b` and `c` by the ISA's
+    /// `v_med3_f16`.
+    fn median(a: u16, b: u16, c: u16) -> u16 {
+        if [a, b, c].iter().any(|&bits| bits & 0x7FFF > 0x7C00) {
+            return extreme(extreme(a, b, false), c, false);
+        }
+        let largest = extreme(extreme(a, b, true), c, true);
+        if largest == a {
+            extreme(b, c, true)
+        } else if largest == b {
+            extreme(a, c, true)
+        } else {
+            extreme(a, b, true)
+        }
+    }
+
+    /// Medians of a register between two constants that are neither zeros
+    /// nor NaNs follow the ISA: a NaN gives the lower constant, zeros keep
+    /// their signs, and modifiers, clamping and halves apply as elsewhere.
+    #[test]
+    fn takes_medians_between_constants() {
+        let values: [u16; 16] = [
+            0x7E00, 0x7C01, 0xFC01, 0x0000, 0x8000, 0x7C00, 0xFC00, 0x0001, 0x8001, 0x3800, 0xB800,
+            0x3C00, 0xBC00, 0x4000, 0x3BFF, 0xC400,
+        ];
+        let x: [u32; SLOT] = std::array::from_fn(|lane| {
+            let low = values[lane % values.len()];
+            let high = values[(lane + 7) % values.len()];
+            u32::from(low) | u32::from(high) << 16
+        });
+        let old = filled(&[0x1234_5678, 0x8765_4321, 0xFFFF_FFFF]);
+        let modified = |words: [u32; 2], absolute: u32, negate: u32, clamp: bool| {
+            vec![
+                words[0] | absolute << 8 | u32::from(clamp) << 15,
+                words[1] | negate << 29,
+            ]
+        };
+        let operations: [Vec<u32>; 7] = [
+            vop3("v_med3_f16", 0, [v(1), 243, 242], 0).to_vec(),
+            vop3("v_med3_f16", 0, [243, v(1), 242], 0).to_vec(),
+            vop3("v_med3_f16", 0, [v(1), 244, 240], 0).to_vec(),
+            [
+                vop3("v_med3_f16", 0, [v(1), LITERAL, 242], 0).as_slice(),
+                &[0x0000_B400],
+            ]
+            .concat(),
+            modified(vop3("v_med3_f16", 0, [v(1), 243, 242], 0), 1, 1, false),
+            modified(vop3("v_med3_f16", 0, [v(1), 243, 246], 0), 0, 0, true),
+            vop3("v_med3_f16", 0, [v(1), 243, 242], 0b1001).to_vec(),
+        ];
+        let mut words = slot_prologue(2);
+        for (register, operation) in (16..).zip(&operations) {
+            words.push(vop1("v_mov_b32", register, v(2)));
+            let mut operation = operation.clone();
+            operation[0] |= register;
+            words.extend(operation);
+        }
+        for register in 16..23 {
+            words.extend(store_slot(register, register - 14));
+        }
+        let low = |lane: usize| word_of(x[lane], false);
+        let kept_high = |lane: usize| old[lane] & 0xFFFF_0000;
+        let place = |lane: usize, bits: u16| kept_high(lane) | u32::from(bits);
+        check_slots(
+            words,
+            &[x, old],
+            &[],
+            &[
+                &|lane| place(lane, median(low(lane), 0xBC00, 0x3C00)),
+                &|lane| place(lane, median(0xBC00, low(lane), 0x3C00)),
+                &|lane| place(lane, median(low(lane), 0x4000, 0x3800)),
+                &|lane| place(lane, median(low(lane), 0xB400, 0x3C00)),
+                &|lane| place(lane, median(low(lane) | 0x8000, 0xBC00, 0x3C00)),
+                &|lane| {
+                    let bits = median(low(lane), 0xBC00, 0x4400);
+                    kept_high(lane) | clamped_half(u32::from(bits))
+                },
+                &|lane| {
+                    let bits = median(word_of(x[lane], true), 0xBC00, 0x3C00);
+                    old[lane] & 0xFFFF | u32::from(bits) << 16
+                },
+            ],
+        );
+    }
+
+    /// Medians that may meet zeros of both signs, or a signalling NaN last,
+    /// are refused.
+    #[test]
+    fn refuses_open_medians() {
+        let cases: [Vec<u32>; 5] = [
+            vop3("v_med3_f16", 2, [v(1), inline(0), 242], 0).to_vec(),
+            vop3("v_med3_f16", 2, [v(1), v(3), 242], 0).to_vec(),
+            vop3("v_med3_f16", 2, [243, 242, v(1)], 0).to_vec(),
+            [
+                vop3("v_med3_f16", 2, [v(1), LITERAL, 242], 0).as_slice(),
+                &[0x0000_7E00],
+            ]
+            .concat(),
+            vop3("v_med3_f16", 2, [v(1), 2, 242], 0).to_vec(),
+        ];
+        for mut words in cases {
+            words.push(sopp("s_endpgm", 0));
+            assert_eq!(
+                translate(&compute(&words, true, 64, 0), &Signatures::default()).err(),
+                Some(Refusal::Feature(
+                    "16-bit medians that may meet zeros of both signs or a signalling NaN last"
+                )),
+                "{words:x?}"
+            );
+        }
     }
 }
