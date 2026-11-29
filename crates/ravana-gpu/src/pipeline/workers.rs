@@ -39,6 +39,10 @@ const FREE_FLOOR_MIB: u64 = 4096;
 /// How long a background worker waits before looking at free memory again.
 const MEMORY_RETRY: Duration = Duration::from_secs(1);
 
+/// How much more than the floor must be free before waiting workers go
+/// on, so they do not stop and start around it.
+const RESUME_MARGIN: u64 = 512 << 20;
+
 /// Whether background workers are waiting for memory, for the log.
 static SHORT_OF_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -54,13 +58,19 @@ fn free_floor() -> u64 {
     })
 }
 
-/// Waits while free physical memory is below [`free_floor`], logging when
-/// background building pauses and resumes.
+/// Waits while free physical memory is below [`free_floor`], and once
+/// waiting until [`RESUME_MARGIN`] more is free, logging when background
+/// building pauses and resumes.
 fn wait_for_memory() {
     loop {
         let free =
             ravana_sys::memory::status().map_or(u64::MAX, |status| status.available_physical);
-        let short = free < free_floor();
+        let floor = if SHORT_OF_MEMORY.load(Ordering::Acquire) {
+            free_floor() + RESUME_MARGIN
+        } else {
+            free_floor()
+        };
+        let short = free < floor;
         if SHORT_OF_MEMORY.swap(short, Ordering::AcqRel) != short {
             if short {
                 tracing::info!(target: "pipelines", free_mib = free >> 20, "background pipeline building waits for memory");
