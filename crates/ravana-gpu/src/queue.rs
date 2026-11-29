@@ -312,6 +312,9 @@ extern "system" fn present(
 /// Seconds between two heartbeat lines.
 const HEARTBEAT: Duration = Duration::from_secs(5);
 
+/// How many of the busiest dropped list calls a heartbeat names.
+const DROPPED_SHOWN: usize = 12;
+
 /// Frames presented so far, and when and at how many frames the last
 /// heartbeat was.
 static FRAMES: Mutex<(u64, Option<(Instant, u64)>)> = Mutex::new((0, None));
@@ -329,9 +332,37 @@ fn heartbeat() {
             frames.1 = Some((Instant::now(), count));
             drop(frames);
             tracing::info!(target: "d3d12", frames = count, fps = format_args!("{rate:.1}"), "frames presented");
+            log_dropped(presented);
         }
         Some(_) => {}
     }
+}
+
+/// Logs the list calls dropped over the last `frames` frames, per frame,
+/// the busiest first.
+fn log_dropped(frames: u32) {
+    let calls = crate::list::dropped_calls();
+    if calls.is_empty() || frames == 0 {
+        return;
+    }
+    let shown: Vec<String> = calls
+        .iter()
+        .take(DROPPED_SHOWN)
+        .map(|&(slot, count)| {
+            let per_frame = u32::try_from(count).map_or(f64::MAX, f64::from) / f64::from(frames);
+            format!(
+                "{:#x} {} {per_frame:.1}",
+                slot * 8,
+                crate::names::method(kind::LIST, slot)
+            )
+        })
+        .collect();
+    tracing::info!(
+        target: "d3d12",
+        slots = calls.len(),
+        calls = shown.join(", "),
+        "list calls per frame not translated yet"
+    );
 }
 
 #[cfg(test)]

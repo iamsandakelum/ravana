@@ -28,6 +28,22 @@ const UPLOAD_BLOCK: usize = 1 << 20;
 /// Calls taken and dropped, one bit per slot, for the log.
 static TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Calls taken and dropped per slot since they were last counted.
+static DROPPED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+
+/// The calls taken and dropped per slot since the last count, by slot,
+/// the busiest first.
+pub(crate) fn dropped_calls() -> Vec<(usize, u64)> {
+    let mut calls: Vec<(usize, u64)> = DROPPED
+        .iter()
+        .enumerate()
+        .map(|(slot, count)| (slot, count.swap(0, Ordering::Relaxed)))
+        .filter(|&(_, count)| count > 0)
+        .collect();
+    calls.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    calls
+}
+
 /// The allocator's method table.
 static ALLOCATOR_TABLE: Table = Table({
     let mut slots: [*const (); SLOTS] = table(
@@ -334,6 +350,9 @@ const fn taken_slots() -> [*const (); SLOTS] {
 /// A list call taken and dropped until the translation records it: the
 /// first of each slot is logged for the list of what the game uses.
 pub(crate) extern "system" fn taken<const SLOT: usize>(_this: *mut c_void) -> i32 {
+    if let Some(count) = DROPPED.get(SLOT) {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
     let bit = 1_u64 << (SLOT % 64);
     if let Some(word) = TAKEN.get(SLOT / 64)
         && word.fetch_or(bit, Ordering::Relaxed) & bit == 0
