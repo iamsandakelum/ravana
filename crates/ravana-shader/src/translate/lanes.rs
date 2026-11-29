@@ -349,6 +349,7 @@ impl Translator<'_> {
         let old = self.vgpr(register, half);
         let new = self.select(enable, value, old);
         self.write(vgpr_variable(register, half), new);
+        self.forget_slots(register);
     }
 
     /// The bit of `mask` this lane's `index` names.
@@ -750,7 +751,7 @@ mod tests {
     use crate::signature::Signatures;
     use crate::translate::run::{
         DPP8, DPP8_FETCH, DPP16, LITERAL, SLOT, addresses, compute, dpp8, dpp16, ds, inline,
-        results, sop1, sopp, store, stored, v, vop1, vop2, vop3, vopc,
+        results, sop1, sopc, sopp, store, stored, v, vop1, vop2, vop3, vopc,
     };
     use crate::translate::{Refusal, translate};
 
@@ -1283,6 +1284,47 @@ mod tests {
                     stored(&memory, slot, lanes),
                     &vec![values[lane]; lanes][..],
                     "read {slot}, wave of {lanes}"
+                );
+            }
+        }
+    }
+
+    /// Lanes `v_writelane_b32` fills read back what it wrote, in either
+    /// half, after another write to the lane, and where only one way of a
+    /// branch wrote it; a register written otherwise since reads its lane.
+    #[test]
+    fn reads_back_lanes_written() {
+        for wave64 in [false, true] {
+            let lanes = if wave64 { 64 } else { 32 };
+            let far = if wave64 { 40 } else { 9 };
+            let mut words = prologue();
+            words.extend(vop3("v_writelane_b32", 20, [2, inline(3), 0], 0));
+            words.extend(vop3("v_writelane_b32", 20, [3, inline(far), 0], 0));
+            words.extend(vop3("v_writelane_b32", 20, [4, inline(3), 0], 0));
+            words.extend(vop3("v_readlane_b32", 12, [v(20), inline(3), 0], 0));
+            words.extend(vop3("v_readlane_b32", 13, [v(20), inline(far), 0], 0));
+            words.extend([
+                sopc("s_cmp_eq_u32", 2, inline(0)),
+                sopp("s_cbranch_scc1", 2),
+            ]);
+            words.extend(vop3("v_writelane_b32", 21, [5, inline(7), 0], 0));
+            words.extend(vop3("v_readlane_b32", 14, [v(21), inline(7), 0], 0));
+            words.push(vop2("v_add_nc_u32", 20, inline(1), v(20)));
+            words.extend(vop3("v_readlane_b32", 15, [v(20), inline(3), 0], 0));
+            for (slot, register) in (0..).zip(12..16) {
+                words.push(vop1("v_mov_b32", 30, register));
+                words.extend(store(30, slot));
+            }
+            words.push(sopp("s_endpgm", 0));
+            let user = [0xAAAA, 0xBBBB, 0xCCCC, 0xDDDD];
+            let Some(memory) = results(&words, wave64, &user) else {
+                return;
+            };
+            for (slot, value) in [0xCCCC, 0xBBBB, 0xDDDD, 0xCCCD].into_iter().enumerate() {
+                assert_eq!(
+                    stored(&memory, slot, lanes),
+                    &vec![value; lanes][..],
+                    "slot {slot}, wave of {lanes}"
                 );
             }
         }

@@ -126,6 +126,7 @@ impl Translator<'_> {
                 for half in 0..self.halves {
                     self.write(vgpr_variable(register, half), value);
                 }
+                self.forget_slots(register);
             }
         }
         let low = self.context_dword(CODE_SLOT);

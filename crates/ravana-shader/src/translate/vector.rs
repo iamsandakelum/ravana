@@ -630,7 +630,9 @@ impl Translator<'_> {
     }
 
     /// Lowers `v_readlane_b32`: a vector register's value in a lane a
-    /// scalar names, read from the half holding that lane.
+    /// scalar names, read from the half holding that lane. A lane that
+    /// `v_writelane_b32` filled, the register written no other way since,
+    /// gives the value written, whether or not the PC runs that lane.
     fn read_lane(&mut self, form: &Form) -> Result<(), Refusal> {
         let Destination::Scalar(register) = form.destination else {
             return Err(Refusal::Opcode("v_readlane_b32"));
@@ -642,6 +644,23 @@ impl Translator<'_> {
         let selector = self.source(field, Ty::U32, 0, form.literal)?;
         let mask = self.int(if self.halves == 2 { 63 } else { 31 });
         let selector = self.binary(Binary::And, selector, mask);
+        let slot = form.sources[0]
+            .field
+            .checked_sub(256)
+            .and_then(|vector| u8::try_from(vector).ok())
+            .zip(
+                self.module
+                    .int_value(selector)
+                    .and_then(|lane| u8::try_from(lane).ok()),
+            )
+            .and_then(|key| self.slots.get(&key).copied());
+        let filled = slot.map(|(value, valid)| (self.read(value), self.read(valid)));
+        if let Some((value, valid)) = filled
+            && self.module.int_value(valid) == Some(1)
+        {
+            self.set_scalar(register, value);
+            return Ok(());
+        }
         let thirty_one = self.int(31);
         let lane = self.binary(Binary::And, selector, thirty_one);
         let low = self.modified(form.sources[0], Ty::U32, 0, form.literal)?;
@@ -654,12 +673,17 @@ impl Translator<'_> {
             low
         };
         let read = self.read_lane_at(value, lane);
+        let read = match filled {
+            Some((value, valid)) => self.select(valid, value, read),
+            None => read,
+        };
         self.set_scalar(register, read);
         Ok(())
     }
 
     /// Lowers `v_writelane_b32`: a scalar value into one lane's vector
-    /// register, whatever the execution mask.
+    /// register, whatever the execution mask, kept in the lane's slot too
+    /// when the lane is known.
     fn write_lane(&mut self, form: &Form) -> Result<(), Refusal> {
         let Destination::Vector(register) = form.destination else {
             return Err(Refusal::Opcode("v_writelane_b32"));
@@ -675,6 +699,19 @@ impl Translator<'_> {
             let old = self.vgpr(register, half);
             let new = self.select(chosen, value, old);
             self.write(super::vgpr_variable(register, half), new);
+        }
+        match self
+            .module
+            .int_value(selector)
+            .and_then(|lane| u8::try_from(lane).ok())
+        {
+            Some(lane) => {
+                let (slot, valid) = self.lane_slot(register, lane);
+                self.write(slot, value);
+                let yes = self.module.bool(true);
+                self.write(valid, yes);
+            }
+            None => self.forget_slots(register),
         }
         Ok(())
     }

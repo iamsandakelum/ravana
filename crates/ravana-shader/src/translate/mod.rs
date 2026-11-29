@@ -187,6 +187,12 @@ pub(crate) struct Translator<'a> {
     /// The offsets of the `s_setpc_b64` instructions making far jumps, whose
     /// targets the control flow already takes.
     far_jumps: HashSet<u32>,
+    /// The values `v_writelane_b32` put in a lane of a vector register, by
+    /// register and lane: the value, and whether no other write changed the
+    /// register since.
+    slots: HashMap<(u8, u8), (Variable, Variable)>,
+    /// Whether each vector register has lane slots.
+    slotted: [bool; 256],
 }
 
 /// Translates `program`, whose container's signatures are `signatures`.
@@ -294,6 +300,8 @@ impl<'a> Translator<'a> {
             exports: export::Exports::default(),
             mesh: mesh::MeshState::default(),
             far_jumps: HashSet::new(),
+            slots: HashMap::new(),
+            slotted: [false; 256],
         }
     }
 
@@ -479,6 +487,40 @@ impl<'a> Translator<'a> {
             self.select(active, value, old)
         };
         self.write(vgpr_variable(register, half), value);
+        self.forget_slots(register);
+    }
+
+    /// The slot of lane `lane` of vector register `register`: its value
+    /// variable and its validity variable, made the first time.
+    fn lane_slot(&mut self, register: u8, lane: u8) -> (Variable, Variable) {
+        if let Some(&found) = self.slots.get(&(register, lane)) {
+            return found;
+        }
+        let made = (
+            self.ssa.variable(self.types.int),
+            self.ssa.variable(self.types.bit),
+        );
+        self.slots.insert((register, lane), made);
+        self.slotted[usize::from(register)] = true;
+        made
+    }
+
+    /// Marks the lane slots of vector register `register` stale: a write
+    /// other than `v_writelane_b32` may change any of its lanes.
+    fn forget_slots(&mut self, register: u8) {
+        if !self.slotted[usize::from(register)] {
+            return;
+        }
+        let stale: Vec<Variable> = self
+            .slots
+            .iter()
+            .filter(|&(&(at, _), _)| at == register)
+            .map(|(_, &(_, valid))| valid)
+            .collect();
+        let no = self.module.bool(false);
+        for valid in stale {
+            self.write(valid, no);
+        }
     }
 
     /// Sets vector registers from `register` of `half` to the `i64`
