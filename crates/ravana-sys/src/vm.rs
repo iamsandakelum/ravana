@@ -1,0 +1,375 @@
+//! Virtual memory: allocations within an address range, placeholders, and
+//! section views mapped into placeholders.
+
+use std::ffi::c_void;
+
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Memory::{
+    MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_EXTENDED_PARAMETER_0,
+    MEM_EXTENDED_PARAMETER_1, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_UNMAP_WITH_TRANSIENT_BOOST, MEMORY_BASIC_INFORMATION,
+    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS,
+    UnmapViewOfFile2, VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE, VirtualAlloc2, VirtualFree,
+    VirtualQuery,
+};
+use windows::Win32::System::Threading::GetCurrentProcess;
+
+use crate::{SysError, SysResult};
+
+/// `VirtualFree`'s flag that joins neighbouring placeholders.
+const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
+
+/// `VirtualQuery`'s state of reserved memory.
+const MEM_RESERVE_STATE: u32 = 0x2000;
+
+/// Where an allocation may be placed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    /// Lowest acceptable start address; 0 for no lower bound.
+    pub lowest: usize,
+    /// Highest acceptable end address (inclusive); 0 for no upper bound.
+    pub highest: usize,
+    /// Required alignment of the start address; 0 for the default 64 KiB.
+    pub alignment: usize,
+}
+
+impl Placement {
+    /// No constraint at all.
+    pub const ANYWHERE: Self = Self {
+        lowest: 0,
+        highest: 0,
+        alignment: 0,
+    };
+}
+
+/// What `VirtualQuery` reports for one region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    /// Start of the region.
+    pub base: usize,
+    /// Start of the allocation the region belongs to.
+    pub allocation_base: usize,
+    /// Protection the allocation was made with.
+    pub allocation_protect: u32,
+    /// Size of the region.
+    pub size: usize,
+    /// `MEM_COMMIT`, `MEM_RESERVE` or `MEM_FREE`.
+    pub state: u32,
+    /// Current protection.
+    pub protect: u32,
+    /// `MEM_PRIVATE`, `MEM_MAPPED` or `MEM_IMAGE`.
+    pub kind: u32,
+}
+
+/// Allocates `size` bytes with Windows allocation type `kind` and
+/// protection `protect`, at `base` when given, else anywhere within
+/// `placement`. Returns the start address.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses the allocation.
+pub fn allocate(
+    base: Option<usize>,
+    size: usize,
+    kind: u32,
+    protect: u32,
+    placement: Placement,
+) -> SysResult<usize> {
+    let kind = VIRTUAL_ALLOCATION_TYPE(kind);
+    let address = match base {
+        Some(base) => unsafe {
+            VirtualAlloc2(None, Some(base as *const c_void), size, kind, protect, None)
+        },
+        None if placement == Placement::ANYWHERE => unsafe {
+            VirtualAlloc2(None, None, size, kind, protect, None)
+        },
+        None => {
+            let mut requirements = requirements(placement);
+            let mut parameters = [address_parameter(&mut requirements)];
+            unsafe { VirtualAlloc2(None, None, size, kind, protect, Some(&mut parameters)) }
+        }
+    };
+    if address.is_null() {
+        return Err(SysError::new(
+            "VirtualAlloc2",
+            windows::core::Error::from_thread(),
+        ));
+    }
+    Ok(address as usize)
+}
+
+/// Reserves a placeholder of `size` bytes within `placement`, into which
+/// section views can later be mapped. Returns its start address.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses the reservation.
+pub fn reserve_placeholder(size: usize, placement: Placement) -> SysResult<usize> {
+    allocate(
+        None,
+        size,
+        (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER).0,
+        PAGE_NOACCESS.0,
+        placement,
+    )
+}
+
+/// The region that contains `address`.
+///
+/// # Errors
+///
+/// Returns an error when Windows cannot describe the address.
+pub fn query(address: usize) -> SysResult<Region> {
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    let written = unsafe {
+        VirtualQuery(
+            Some(address as *const c_void),
+            &raw mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if written == 0 {
+        return Err(SysError::new(
+            "VirtualQuery",
+            windows::core::Error::from_thread(),
+        ));
+    }
+    Ok(Region {
+        base: info.BaseAddress as usize,
+        allocation_base: info.AllocationBase as usize,
+        allocation_protect: info.AllocationProtect.0,
+        size: info.RegionSize,
+        state: info.State.0,
+        protect: info.Protect.0,
+        kind: info.Type.0,
+    })
+}
+
+/// Frees memory with Windows free type `kind` (`MEM_RELEASE` or
+/// `MEM_DECOMMIT`).
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses.
+///
+/// # Safety
+///
+/// Nothing may use the freed range afterwards.
+pub unsafe fn free(address: usize, size: usize, kind: u32) -> SysResult<()> {
+    unsafe { VirtualFree(address as *mut c_void, size, VIRTUAL_FREE_TYPE(kind)) }
+        .map_err(|source| SysError::new("VirtualFree", source))
+}
+
+/// Splits the placeholder that contains `[address, address + size)` so that
+/// this exact range becomes a placeholder of its own.
+///
+/// # Errors
+///
+/// Returns an error when the range is not inside one placeholder.
+///
+/// # Safety
+///
+/// The range must lie inside a placeholder that nothing maps yet.
+pub unsafe fn split_placeholder(address: usize, size: usize) -> SysResult<()> {
+    let kind = VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_PRESERVE_PLACEHOLDER.0);
+    unsafe { VirtualFree(address as *mut c_void, size, kind) }
+        .map_err(|source| SysError::new("VirtualFree", source))
+}
+
+/// Joins the neighbouring placeholders that exactly cover
+/// `[address, address + size)` into one.
+///
+/// # Errors
+///
+/// Returns an error when the range holds anything but placeholders, or
+/// does not start and end on placeholder boundaries.
+///
+/// # Safety
+///
+/// The range must hold only placeholders of one original reservation.
+pub unsafe fn coalesce_placeholders(address: usize, size: usize) -> SysResult<()> {
+    let kind = VIRTUAL_FREE_TYPE(MEM_RELEASE.0 | MEM_COALESCE_PLACEHOLDERS);
+    unsafe { VirtualFree(address as *mut c_void, size, kind) }
+        .map_err(|source| SysError::new("VirtualFree", source))
+}
+
+/// Makes `address` the start of an allocation when it lies inside a
+/// reservation, by splitting the placeholder that holds it. Returns whether
+/// `address` starts an allocation afterwards.
+///
+/// # Errors
+///
+/// Returns an error when Windows cannot describe the address.
+///
+/// # Safety
+///
+/// A reservation holding `address` must be a placeholder.
+pub unsafe fn ensure_boundary(address: usize) -> SysResult<bool> {
+    let region = query(address)?;
+    if region.allocation_base == address || region.allocation_base == 0 {
+        return Ok(true);
+    }
+    if region.state != MEM_RESERVE_STATE {
+        return Ok(false);
+    }
+    Ok(unsafe { split_placeholder(address, region.size) }.is_ok())
+}
+
+/// Maps `size` bytes of `section` starting at `offset` into the placeholder
+/// that exactly covers `[address, address + size)`, read-write.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses the mapping.
+pub fn map_view(section: HANDLE, address: usize, offset: u64, size: usize) -> SysResult<()> {
+    let process = unsafe { GetCurrentProcess() };
+    let view = unsafe {
+        MapViewOfFile3(
+            section,
+            Some(process),
+            Some(address as *const c_void),
+            offset,
+            size,
+            MEM_REPLACE_PLACEHOLDER,
+            windows::Win32::System::Memory::PAGE_READWRITE.0,
+            None,
+        )
+    };
+    if view.Value.is_null() {
+        return Err(SysError::new(
+            "MapViewOfFile3",
+            windows::core::Error::from_thread(),
+        ));
+    }
+    Ok(())
+}
+
+/// Unmaps the view at `address`, leaving a placeholder in its place.
+///
+/// # Errors
+///
+/// Returns an error when no view starts at `address`.
+///
+/// # Safety
+///
+/// Nothing may use the view's memory afterwards.
+pub unsafe fn unmap_view(address: usize) -> SysResult<()> {
+    let view = windows::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+        Value: address as *mut c_void,
+    };
+    let flags = windows::Win32::System::Memory::UNMAP_VIEW_OF_FILE_FLAGS(
+        MEM_PRESERVE_PLACEHOLDER.0 | MEM_UNMAP_WITH_TRANSIENT_BOOST.0,
+    );
+    let process = unsafe { GetCurrentProcess() };
+    unsafe { UnmapViewOfFile2(process, view, flags) }
+        .map_err(|source| SysError::new("UnmapViewOfFile2", source))
+}
+
+/// Windows' allocation type for a placement.
+fn requirements(placement: Placement) -> MEM_ADDRESS_REQUIREMENTS {
+    MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: placement.lowest as *mut c_void,
+        HighestEndingAddress: placement.highest as *mut c_void,
+        Alignment: placement.alignment,
+    }
+}
+
+/// An extended parameter that points at `requirements`.
+fn address_parameter(requirements: &mut MEM_ADDRESS_REQUIREMENTS) -> MEM_EXTENDED_PARAMETER {
+    MEM_EXTENDED_PARAMETER {
+        Anonymous1: MEM_EXTENDED_PARAMETER_0 {
+            _bitfield: u64::try_from(MemExtendedParameterAddressRequirements.0).unwrap_or(1),
+        },
+        Anonymous2: MEM_EXTENDED_PARAMETER_1 {
+            Pointer: std::ptr::from_mut(requirements).cast::<c_void>(),
+        },
+    }
+}
+
+/// `PAGE_*` protection flags as Windows' type.
+pub fn protection(flags: u32) -> PAGE_PROTECTION_FLAGS {
+    PAGE_PROTECTION_FLAGS(flags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Placement, allocate, coalesce_placeholders, ensure_boundary, free, map_view, query,
+        reserve_placeholder, split_placeholder, unmap_view,
+    };
+    use crate::section::Section;
+
+    /// Commits and reserves.
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+
+    /// An allocation honours its placement below 4 GiB, and queries see it.
+    #[test]
+    fn allocates_within_placement() {
+        let placement = Placement {
+            lowest: 0x1_0000,
+            highest: 0xFFFF_FFFF,
+            alignment: 0,
+        };
+        let address = allocate(None, 1 << 20, MEM_COMMIT_RESERVE, 0x04, placement).unwrap();
+        assert!(address < 0x1_0000_0000);
+        assert_eq!(query(address).unwrap().allocation_base, address);
+        unsafe { free(address, 0, 0x8000) }.unwrap();
+    }
+
+    /// Boundaries split a placeholder, and coalescing joins it again.
+    #[test]
+    fn splits_and_joins_placeholders() {
+        const PAGE: usize = 1 << 16;
+        let base = reserve_placeholder(4 * PAGE, Placement::ANYWHERE).unwrap();
+        assert!(unsafe { ensure_boundary(base + PAGE) }.unwrap());
+        assert!(unsafe { ensure_boundary(base + 3 * PAGE) }.unwrap());
+        assert!(unsafe { ensure_boundary(base + 3 * PAGE) }.unwrap());
+        assert_eq!(query(base + PAGE).unwrap().allocation_base, base + PAGE);
+        assert_eq!(query(base + PAGE).unwrap().size, 2 * PAGE);
+        unsafe { coalesce_placeholders(base, 4 * PAGE) }.unwrap();
+        assert_eq!(query(base + 3 * PAGE).unwrap().allocation_base, base);
+        unsafe { free(base, 0, 0x8000) }.unwrap();
+    }
+
+    /// Cutting a page out of a placeholder works at its start, middle and
+    /// end, and fails harmlessly on a placeholder of exactly that page.
+    #[test]
+    fn cuts_pages_out_of_placeholders() {
+        const PAGE: usize = 1 << 16;
+        let base = reserve_placeholder(5 * PAGE, Placement::ANYWHERE).unwrap();
+        unsafe { split_placeholder(base, PAGE) }.unwrap();
+        unsafe { split_placeholder(base + 4 * PAGE, PAGE) }.unwrap();
+        unsafe { split_placeholder(base + 2 * PAGE, PAGE) }.unwrap();
+        assert!(unsafe { split_placeholder(base + 2 * PAGE, PAGE) }.is_err());
+        for page in [0, 2, 4] {
+            let region = query(base + page * PAGE).unwrap();
+            assert_eq!(
+                (region.allocation_base, region.size),
+                (base + page * PAGE, PAGE)
+            );
+        }
+        unsafe { coalesce_placeholders(base, 5 * PAGE) }.unwrap();
+        unsafe { free(base, 0, 0x8000) }.unwrap();
+    }
+
+    /// One section page mapped at two addresses shows the same bytes.
+    #[test]
+    fn maps_one_page_at_two_addresses() {
+        const PAGE: usize = 1 << 16;
+        let section = Section::new(PAGE).unwrap();
+        let placement = Placement {
+            lowest: 0x1_0000_0000,
+            highest: (1 << 40) - 1,
+            alignment: 0,
+        };
+        let base = reserve_placeholder(2 * PAGE, placement).unwrap();
+        unsafe { split_placeholder(base, PAGE) }.unwrap();
+        map_view(section.raw_handle(), base, 0, PAGE).unwrap();
+        map_view(section.raw_handle(), base + PAGE, 0, PAGE).unwrap();
+        unsafe { (base as *mut u32).write_volatile(0xA5A5_5A5A) };
+        let seen = unsafe { ((base + PAGE) as *const u32).read_volatile() };
+        assert_eq!(seen, 0xA5A5_5A5A);
+        unsafe { unmap_view(base) }.unwrap();
+        unsafe { unmap_view(base + PAGE) }.unwrap();
+    }
+}

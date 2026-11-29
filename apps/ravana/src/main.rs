@@ -9,10 +9,12 @@
 mod census;
 mod cli;
 mod doctor;
+mod get;
 mod paths;
 mod report;
 mod run;
 mod units;
+mod zip;
 
 use std::process::ExitCode;
 
@@ -70,6 +72,10 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
         Command::Run => run::run(&config),
         Command::Census { list } => {
             print!("{}", census::render(&config, list)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Get { what } => {
+            get::run(&config, what)?;
             Ok(ExitCode::SUCCESS)
         }
     }

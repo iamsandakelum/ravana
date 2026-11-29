@@ -52,6 +52,7 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
             &format!("RAVANA {}", env!("CARGO_PKG_VERSION")),
             &[
                 ("build", build),
+                ("console", config.console.name().to_owned()),
                 ("game", game_dir.display().to_string()),
                 ("image", prepared.display().to_string()),
                 ("log", log.display().to_string()),
@@ -63,6 +64,7 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
         .env("RAVANA_LOG_FILE", &log)
         .env("RAVANA_HOME", &config.home)
         .env("RAVANA_GAME_DIR", game_dir)
+        .env("RAVANA_CONSOLE", config.console.key())
         .status()
         .with_context(|| format!("starting {}", prepared.display()))?;
     let code = status.code().unwrap_or(-1);
@@ -95,13 +97,31 @@ fn prepare(original: &Path, target: &Path, module: &str) -> Result<PathBuf> {
     Ok(target.to_path_buf())
 }
 
-/// Copies the runtime library, and its symbols when present, from beside
-/// this program into `images`.
+/// The runtime library built into this program, in a single-file build.
+#[cfg(embedded_runtime)]
+const EMBEDDED_RUNTIME: Option<&[u8]> = Some(include_bytes!(env!("RAVANA_RUNTIME_PATH")));
+
+/// The runtime library built into this program, in a single-file build.
+#[cfg(not(embedded_runtime))]
+const EMBEDDED_RUNTIME: Option<&[u8]> = None;
+
+/// Puts the runtime library into `images`: the copy built into this program
+/// in a single-file build, else the library and its symbols from beside
+/// this program.
 ///
 /// # Errors
 ///
-/// Returns an error when the library is missing or cannot be copied.
+/// Returns an error when the library is missing or cannot be written.
 fn install_runtime(images: &Path) -> Result<()> {
+    if let Some(bytes) = EMBEDDED_RUNTIME {
+        let target = images.join(RUNTIME_DLL);
+        let current = std::fs::read(&target).is_ok_and(|existing| existing == bytes);
+        if !current {
+            std::fs::write(&target, bytes)
+                .with_context(|| format!("writing {}", target.display()))?;
+        }
+        return Ok(());
+    }
     let program = std::env::current_exe().context("locating ravana.exe")?;
     let folder = program.parent().context("ravana.exe has no folder")?;
     let library = folder.join(RUNTIME_DLL);

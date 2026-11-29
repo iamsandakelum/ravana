@@ -72,6 +72,10 @@ impl Section {
     }
 }
 
+unsafe impl Send for Section {}
+
+unsafe impl Sync for Section {}
+
 impl Drop for Section {
     /// Closes the section handle.
     fn drop(&mut self) {
@@ -125,6 +129,10 @@ impl View {
         fits
     }
 }
+
+unsafe impl Send for View {}
+
+unsafe impl Sync for View {}
 
 impl Drop for View {
     /// Unmaps the view.

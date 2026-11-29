@@ -5,7 +5,8 @@
 //! import slot, and `.rvdata` with the boot record, an empty TLS callback
 //! array, a one-entry import directory and a rebuilt export directory. The
 //! entry point moves to the jump, the original TLS callbacks are detached,
-//! and nothing of the original image is moved.
+//! address randomisation is turned off so the image loads at its preferred
+//! base as on the console, and nothing of the original image is moved.
 
 use ravana_pe::{ExportTarget, Image};
 
@@ -16,7 +17,7 @@ use crate::bytes::{
 use crate::{LoaderError, LoaderResult};
 
 /// Version of the prepared image layout; bump it whenever preparation changes.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// File name of Ravana's runtime library.
 pub const RUNTIME_DLL: &str = "ravana_rt.dll";
@@ -29,6 +30,13 @@ const DRIVER_HINTS: [&str; 2] = [
     "AmdPowerXpressRequestHighPerformance",
     "NvOptimusEnablement",
 ];
+
+/// Offset of `DllCharacteristics` in the optional header.
+const DLL_CHARACTERISTICS: usize = 70;
+
+/// `DllCharacteristics` bits of address randomisation: dynamic base and
+/// high-entropy addresses.
+const RANDOMISED_BASE: u16 = 0x0040 | 0x0020;
 
 /// Size of one section header.
 const SECTION_HEADER: usize = 40;
@@ -463,7 +471,7 @@ fn write_section_header(
 }
 
 /// Points the headers at the new sections: section count, entry point,
-/// image size, checksum and the data directories.
+/// image size, checksum, address randomisation and the data directories.
 fn rewrite_headers(
     out: &mut [u8],
     headers: &Headers,
@@ -484,6 +492,12 @@ fn rewrite_headers(
         align_up(data_rva + data_len, headers.section_alignment)?,
     )?;
     write_u32(out, optional + 64, 0)?;
+    let characteristics = read_u16(out, optional + DLL_CHARACTERISTICS)?;
+    write_u16(
+        out,
+        optional + DLL_CHARACTERISTICS,
+        characteristics & !RANDOMISED_BASE,
+    )?;
     write_u32(out, headers.directory(DIR_IMPORT), parts.import_descriptors)?;
     write_u32(out, headers.directory(DIR_IMPORT) + 4, 40)?;
     write_u32(out, headers.directory(DIR_IAT), parts.iat)?;
@@ -525,6 +539,7 @@ mod tests {
             .find(|section| section.name == ".rvcode")
             .unwrap();
         assert_eq!(after.headers().entry_point, code.virtual_address);
+        assert_eq!(after.headers().dll_characteristics & 0x60, 0);
         assert_eq!(boot.entry, before.headers().entry_point);
         let exports = after.exports().unwrap();
         assert!(

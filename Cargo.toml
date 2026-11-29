@@ -17,6 +17,7 @@ ravana-d3d = { path = "crates/ravana-d3d" }
 ravana-title = { path = "crates/ravana-title" }
 ravana-pe = { path = "crates/ravana-pe" }
 ravana-loader = { path = "crates/ravana-loader" }
+ravana-hle = { path = "crates/ravana-hle" }
 
 anyhow = "1.0.104"
 blake3 = "1.8.8"
@@ -30,6 +31,7 @@ toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 windows = "0.62.2"
+zlib-rs = "0.6.9"
 
 [workspace.lints.rust]
 missing_docs = "deny"

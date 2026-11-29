@@ -1,4 +1,4 @@
-//! Repository tasks: `policy`, `comments`, `ci` and `install-hooks`.
+//! Repository tasks: `policy`, `comments`, `ci`, `dist` and `install-hooks`.
 
 #![allow(
     clippy::print_stdout,
@@ -8,6 +8,7 @@
 
 mod ci;
 mod comments;
+mod dist;
 mod lexer;
 mod policy;
 mod workspace;
@@ -28,6 +29,7 @@ fn main() -> ExitCode {
         Some("policy") => policy::run(&root, flags.iter().any(|flag| flag == "--staged")),
         Some("comments") => comments::run(&root),
         Some("ci") => ci::run(&root),
+        Some("dist") => dist::run(&root),
         Some("install-hooks") => workspace::install_hooks(&root),
         _ => Err(usage()),
     };
@@ -42,5 +44,5 @@ fn main() -> ExitCode {
 
 /// The usage text shown for an unknown or missing command.
 fn usage() -> String {
-    String::from("usage: cargo xtask <policy [--staged] | comments | ci | install-hooks>")
+    String::from("usage: cargo xtask <policy [--staged] | comments | ci | dist | install-hooks>")
 }

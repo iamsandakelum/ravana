@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
-use ravana_core::ConfigOverrides;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use ravana_core::{ConfigOverrides, Console};
 
 /// Runs your own Xbox Series dump of the title natively on Windows.
 #[derive(Debug, Parser)]
@@ -29,6 +29,9 @@ pub(crate) struct PathArgs {
     /// A configuration file to read instead of `ravana.toml`.
     #[arg(long, global = true, value_name = "FILE")]
     pub(crate) config: Option<PathBuf>,
+    /// The console to imitate: series-x (default) or series-s.
+    #[arg(long, global = true, value_name = "CONSOLE")]
+    pub(crate) console: Option<Console>,
 }
 
 impl PathArgs {
@@ -38,6 +41,7 @@ impl PathArgs {
             game_dir: self.game_dir.clone(),
             home: self.home.clone(),
             config_file: self.config.clone(),
+            console: self.console,
         }
     }
 }
@@ -57,4 +61,21 @@ pub(crate) enum Command {
         #[arg(long)]
         list: bool,
     },
+    /// Downloads optional files from their makers: dlss, fsr or d3d12.
+    Get {
+        /// What to download.
+        #[arg(value_enum)]
+        what: Download,
+    },
+}
+
+/// Optional third-party files `ravana get` fetches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Download {
+    /// NVIDIA DLSS Super Resolution and Frame Generation (through Streamline).
+    Dlss,
+    /// AMD FSR 3.1 upscaling and frame generation (FidelityFX SDK).
+    Fsr,
+    /// Microsoft's Direct3D 12 Agility runtime, for older Windows builds.
+    D3d12,
 }

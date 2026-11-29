@@ -1,5 +1,6 @@
-//! Binding of the game's original imports: host functions where the PC has
-//! them, stubs everywhere else for now.
+//! Binding of the game's original imports: Ravana's own implementations
+//! first, then host functions where the PC has them, stubs everywhere else
+//! for now.
 
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
@@ -38,8 +39,10 @@ pub(crate) enum Symbol {
 /// What binding did.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct BindReport {
-    /// Imports bound to a real function.
-    pub(crate) bound: usize,
+    /// Imports bound to Ravana's own implementation.
+    pub(crate) ravana: usize,
+    /// Imports bound to a host function.
+    pub(crate) host: usize,
     /// Imports bound to a stub.
     pub(crate) stubbed: usize,
 }
@@ -73,14 +76,17 @@ pub(crate) fn bind_imports(image: LoadedImage, directory: u32) -> Result<BindRep
                 break;
             }
             let symbol = symbol_of(image, entry);
-            let address =
-                if let Some(address) = library.and_then(|module| host_function(module, &symbol)) {
-                    report.bound += 1;
-                    address
-                } else {
-                    report.stubbed += 1;
-                    stubs::make(&dll, &symbol)?
-                };
+            let address = if let Some(address) = ravana_function(&dll, &symbol) {
+                report.ravana += 1;
+                address
+            } else if let Some(address) = library.and_then(|module| host_function(module, &symbol))
+            {
+                report.host += 1;
+                address
+            } else {
+                report.stubbed += 1;
+                stubs::make(&dll, &symbol)?
+            };
             write_slot(image.address(iat + index * 8), address)?;
         }
     }
@@ -94,6 +100,14 @@ fn symbol_of(image: LoadedImage, entry: u64) -> Symbol {
         Symbol::Ordinal(u16::try_from(entry & 0xFFFF).unwrap_or(0))
     } else {
         Symbol::Name(image.c_string(u32::try_from(entry & 0x7FFF_FFFF).unwrap_or(0) + 2))
+    }
+}
+
+/// Ravana's own implementation of `symbol` from `dll`, if it has one.
+fn ravana_function(dll: &str, symbol: &Symbol) -> Option<usize> {
+    match symbol {
+        Symbol::Name(name) => ravana_hle::find(dll, name),
+        Symbol::Ordinal(ordinal) => ravana_hle::find_ordinal(dll, *ordinal),
     }
 }
 

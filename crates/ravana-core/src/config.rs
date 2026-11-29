@@ -1,10 +1,12 @@
-//! Paths: the game directory and Ravana's home with its cache, data and logs.
+//! Configuration: the game directory, Ravana's home with its cache, data and
+//! logs, and the console a run imitates.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::console::Console;
 use crate::guard;
 use crate::{CoreError, CoreResult};
 
@@ -17,6 +19,8 @@ pub struct ConfigOverrides {
     pub home: Option<PathBuf>,
     /// The configuration file, from `--config`.
     pub config_file: Option<PathBuf>,
+    /// The console to imitate, from `--console`.
+    pub console: Option<Console>,
 }
 
 /// The resolved locations.
@@ -28,6 +32,8 @@ pub struct Config {
     pub home: PathBuf,
     /// The configuration file that was read, if any.
     pub source: Option<PathBuf>,
+    /// The console the game is told it runs on.
+    pub console: Console,
 }
 
 /// The shape of `ravana.toml`.
@@ -37,6 +43,17 @@ struct FileConfig {
     /// The `[paths]` table.
     #[serde(default)]
     paths: FilePaths,
+    /// The `[game]` table.
+    #[serde(default)]
+    game: FileGame,
+}
+
+/// The `[game]` table of `ravana.toml`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileGame {
+    /// The console to imitate.
+    console: Option<Console>,
 }
 
 /// The `[paths]` table of `ravana.toml`.
@@ -85,15 +102,30 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::NoHome`] when no home directory can be determined.
+    /// Returns [`CoreError::NoHome`] when no home directory can be determined
+    /// and [`CoreError::Environment`] for an unknown `RAVANA_CONSOLE`.
     fn resolve(
         overrides: &ConfigOverrides,
         file: Option<(PathBuf, FileConfig)>,
         environment: impl Fn(&str) -> Option<OsString>,
     ) -> CoreResult<Self> {
-        let (source, paths) = file.map_or((None, FilePaths::default()), |(path, parsed)| {
-            (Some(path), parsed.paths)
-        });
+        let (source, paths, game) = file.map_or(
+            (None, FilePaths::default(), FileGame::default()),
+            |(path, parsed)| (Some(path), parsed.paths, parsed.game),
+        );
+        let console =
+            match overrides.console {
+                Some(console) => console,
+                None => match environment("RAVANA_CONSOLE").filter(|value| !value.is_empty()) {
+                    Some(value) => value.to_string_lossy().parse().map_err(|reason| {
+                        CoreError::Environment {
+                            variable: "RAVANA_CONSOLE",
+                            reason,
+                        }
+                    })?,
+                    None => game.console.unwrap_or_default(),
+                },
+            };
         let game_dir = overrides
             .game_dir
             .clone()
@@ -114,6 +146,7 @@ impl Config {
             game_dir,
             home,
             source,
+            console,
         })
     }
 
@@ -174,7 +207,8 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use super::{Config, ConfigOverrides, FileConfig, FilePaths};
+    use super::{Config, ConfigOverrides, FileConfig, FileGame, FilePaths};
+    use crate::console::Console;
 
     /// An environment with only `LOCALAPPDATA` set.
     fn local_app_data(key: &str) -> Option<OsString> {
@@ -200,6 +234,9 @@ mod tests {
                 game_dir: Some("file-game".into()),
                 home: Some("file-home".into()),
             },
+            game: FileGame {
+                console: Some(Console::SeriesS),
+            },
         };
         let environment = |key: &str| match key {
             "RAVANA_GAME_DIR" => Some(OsString::from("env-game")),
@@ -215,6 +252,21 @@ mod tests {
         assert_eq!(config.home, PathBuf::from("cli-home"));
         assert_eq!(config.game_dir, Some(PathBuf::from("env-game")));
         assert_eq!(config.source, Some(PathBuf::from("ravana.toml")));
+        assert_eq!(config.console, Console::SeriesS);
+    }
+
+    /// The console defaults to Series X, and a bad environment value is an
+    /// error rather than a silent default.
+    #[test]
+    fn console_resolution() {
+        let config = Config::resolve(&ConfigOverrides::default(), None, local_app_data).unwrap();
+        assert_eq!(config.console, Console::SeriesX);
+        let environment = |key: &str| match key {
+            "RAVANA_CONSOLE" => Some(OsString::from("series-q")),
+            other => local_app_data(other),
+        };
+        assert!(Config::resolve(&ConfigOverrides::default(), None, environment).is_err());
+        assert!(toml::from_str::<FileConfig>("[game]\nconsole = \"series-s\"\n").is_ok());
     }
 
     /// Empty environment values count as unset.

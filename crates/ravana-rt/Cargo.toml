@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ravana-core.workspace = true
+ravana-hle.workspace = true
 ravana-loader.workspace = true
 tracing.workspace = true
 

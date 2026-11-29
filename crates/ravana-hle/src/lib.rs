@@ -1,0 +1,100 @@
+//! Ravana's own implementations of the console system libraries the game
+//! imports. The runtime binds every import found here before it looks at
+//! the host's libraries, so these also replace host functions whose console
+//! behaviour differs.
+
+mod com;
+mod crt;
+mod d3d12;
+mod dstorage;
+mod files;
+mod gameinput;
+mod memory;
+mod system;
+mod vfs;
+mod xmem;
+
+use std::sync::OnceLock;
+
+use ravana_core::Console;
+
+pub use vfs::mount;
+
+/// Win32 `TRUE`.
+const TRUE: i32 = 1;
+
+/// Win32 `FALSE`.
+const FALSE: i32 = 0;
+
+/// The console the game is told it runs on, once configured.
+static CONSOLE: OnceLock<Console> = OnceLock::new();
+
+/// Sets the console the game is told it runs on. Only the first call
+/// counts; without one the game sees a Series X.
+pub fn configure(console: Console) {
+    let _ = CONSOLE.set(console);
+}
+
+/// The console the game is told it runs on.
+fn console() -> Console {
+    CONSOLE.get().copied().unwrap_or_default()
+}
+
+/// The address of Ravana's implementation of `name` imported from `dll`
+/// (lowercase, with or without `.dll`), if Ravana has one.
+pub fn find(dll: &str, name: &str) -> Option<usize> {
+    let module = dll.strip_suffix(".dll").unwrap_or(dll);
+    let function = match module {
+        "xmem" => xmem::find(name),
+        "d3d12_xs" => d3d12::find(name),
+        "xcrdapi" => dstorage::find(name),
+        "ucrtbase" => crt::find(name),
+        "kernel32" | "kernelbase" => memory::find(name)
+            .or_else(|| files::find(name))
+            .or_else(|| system::find(name)),
+        _ if module.starts_with("api-ms-win-core-memory-") => memory::find(name),
+        _ if module.starts_with("api-ms-win-core-file-") => files::find(name),
+        _ if module.starts_with("api-ms-win-core-sysinfo-") => system::find(name),
+        _ if module.starts_with("api-ms-win-crt-stdio-")
+            || module.starts_with("api-ms-win-crt-filesystem-") =>
+        {
+            crt::find(name)
+        }
+        _ => None,
+    }?;
+    Some(function.addr())
+}
+
+/// The address of Ravana's implementation of the export with `ordinal`
+/// imported from `dll`, if Ravana has one.
+pub fn find_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
+    let module = dll.strip_suffix(".dll").unwrap_or(dll);
+    let function = match module {
+        "gameinput" => gameinput::find_ordinal(ordinal),
+        _ => None,
+    }?;
+    Some(function.addr())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find, find_ordinal};
+
+    /// Console libraries and the memory API sets resolve; others do not.
+    #[test]
+    fn resolves_by_module_family() {
+        assert!(find("xmem.dll", "XMemVirtualAlloc").is_some());
+        assert!(find("xmem", "XMemAlloc").is_some());
+        assert!(find("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX").is_some());
+        assert!(find("api-ms-win-core-memory-l1-1-0.dll", "VirtualFree").is_some());
+        assert!(find("kernel32.dll", "VirtualAlloc").is_some());
+        assert!(find("kernel32.dll", "CreateFileW").is_some());
+        assert!(find("kernel32.dll", "Sleep").is_none());
+        assert!(find("user32.dll", "VirtualFree").is_none());
+        assert!(find_ordinal("gameinput.dll", 1).is_some());
+        assert!(find("api-ms-win-core-file-l1-1-0.dll", "CreateFileW").is_some());
+        assert!(find("api-ms-win-crt-stdio-l1-1-0.dll", "_wfopen").is_some());
+        assert!(find("api-ms-win-core-sysinfo-l1-1-0.dll", "GlobalMemoryStatusEx").is_some());
+        assert!(find("xcrdapi.dll", "DStorageGetFactory").is_some());
+    }
+}
