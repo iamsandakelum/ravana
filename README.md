@@ -288,9 +288,10 @@ include game files and does not help obtain them.
 
 In `%LOCALAPPDATA%\Ravana\data\saves`. Each save is one file that checks
 itself for damage. A new save is written beside the old one and swapped in
-only once it is complete, and the previous version stays as a `.bak` file, so
-a crash or a power cut never costs you a save. The game's own settings live
-in `data\storage`. Your game folder is never written to.
+only once it is complete, and the three versions before it are kept as
+`.bak`, `.bak2` and `.bak3`. A crash or a power cut never costs you a save,
+and a damaged file is read from its newest good version instead. The game's
+own settings live in `data\storage`. Your game folder is never written to.
 </details>
 
 <details>

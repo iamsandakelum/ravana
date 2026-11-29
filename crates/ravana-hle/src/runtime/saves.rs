@@ -77,6 +77,9 @@ const READABLE: usize = 64;
 /// The size of one blob in a read's result: name, size, data.
 const BLOB: usize = 24;
 
+/// How many earlier versions of a container are kept.
+const BACKUPS: usize = 3;
+
 /// How often a rename the system refuses for a moment is tried.
 const RENAME_TRIES: u32 = 20;
 
@@ -246,24 +249,35 @@ fn stem(root: &Path, name: &str) -> PathBuf {
     root.join(format!("{readable}~{:016x}", fnv(name.as_bytes())))
 }
 
-/// The container kept at `stem`: its file, or its backup when the file is
-/// damaged; `None` when there is none.
+/// Earlier version `generation` (1 the newest) of the container at `stem`.
+fn backup(stem: &Path, generation: usize) -> PathBuf {
+    if generation <= 1 {
+        stem.with_extension("bak")
+    } else {
+        stem.with_extension(format!("bak{generation}"))
+    }
+}
+
+/// The container kept at `stem`: its file, or, when that is damaged, the
+/// newest earlier version that reads; `None` when there is none.
 fn load(stem: &Path) -> Option<Saved> {
     let file = stem.with_extension("save");
     match std::fs::read(&file) {
         Ok(bytes) => match Saved::decode(&bytes) {
             Some(saved) => return Some(saved),
             None => {
-                tracing::warn!(target: "saves", file = %file.display(), "a save is damaged; its backup is read instead");
+                tracing::warn!(target: "saves", file = %file.display(), "a save is damaged; an earlier version is read instead");
             }
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
-            tracing::warn!(target: "saves", file = %file.display(), %error, "a save could not be read; its backup is read instead");
+            tracing::warn!(target: "saves", file = %file.display(), %error, "a save could not be read; an earlier version is read instead");
         }
     }
-    let backup = std::fs::read(stem.with_extension("bak")).ok()?;
-    Saved::decode(&backup)
+    (1..=BACKUPS).find_map(|generation| {
+        let bytes = std::fs::read(backup(stem, generation)).ok()?;
+        Saved::decode(&bytes)
+    })
 }
 
 /// Renames `from` to `to`, replacing it, trying again for a moment while
@@ -284,8 +298,9 @@ fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Writes the container file `bytes` at `stem`, all or nothing: written
-/// aside and flushed, the current file kept as the backup, then put in
-/// place by one rename.
+/// aside and flushed, the earlier versions moved down a generation and the
+/// current file kept as the newest of them, then the new file put in place
+/// by one rename. The current file is never touched before that rename.
 fn store(stem: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let staged = stem.with_extension("new");
     let mut file = std::fs::File::create(&staged)?;
@@ -294,10 +309,16 @@ fn store(stem: &Path, bytes: &[u8]) -> std::io::Result<()> {
     drop(file);
     let current = stem.with_extension("save");
     if current.exists() {
-        let backup = stem.with_extension("bak");
-        let _ = std::fs::remove_file(&backup);
-        if let Err(error) = std::fs::hard_link(&current, &backup) {
-            tracing::debug!(target: "saves", %error, "no backup of the previous save");
+        for generation in (1..BACKUPS).rev() {
+            let older = backup(stem, generation);
+            if older.exists() {
+                let _ = rename(&older, &backup(stem, generation + 1));
+            }
+        }
+        let newest = backup(stem, 1);
+        let _ = std::fs::remove_file(&newest);
+        if let Err(error) = std::fs::hard_link(&current, &newest) {
+            tracing::debug!(target: "saves", %error, "no earlier version kept of a save");
         }
     }
     rename(&staged, &current)
@@ -525,25 +546,32 @@ impl Update {
             return OUT_OF_LOCAL_STORAGE;
         }
         match store(&stem, &bytes) {
-            Ok(()) => S_OK,
+            Ok(()) => {
+                let blobs: Vec<&str> = self.changes.iter().map(|(blob, _)| blob.as_str()).collect();
+                tracing::info!(target: "saves", container = self.name, ?blobs, bytes = size, "the game saved");
+                S_OK
+            }
             Err(error) => failure(&stem, &error),
         }
     }
 }
 
-/// Deletes container `name` under `root` with its backup.
+/// Deletes container `name` under `root` with its earlier versions.
 fn delete(root: &Path, name: &str) -> i32 {
     let _saves = saves();
     let stem = stem(root, name);
-    for extension in ["save", "bak", "new"] {
-        let path = stem.with_extension(extension);
-        match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound && extension == "save" => {
-                return failure(&path, &error);
-            }
-            _ => {}
+    let current = stem.with_extension("save");
+    match std::fs::remove_file(&current) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return failure(&current, &error);
         }
+        _ => {}
     }
+    let _ = std::fs::remove_file(stem.with_extension("new"));
+    for generation in 1..=BACKUPS {
+        let _ = std::fs::remove_file(backup(&stem, generation));
+    }
+    tracing::info!(target: "saves", container = name, "the game deleted a save");
     S_OK
 }
 
@@ -1129,10 +1157,10 @@ mod tests {
     use super::super::calls::{self, AsyncBlock};
     use super::{
         BLOB_NOT_FOUND, BUFFER_TOO_SMALL, BlobInfo, CONTAINERS, ContainerInfo,
-        INVALID_CONTAINER_NAME, PROVIDERS, Provider, Saved, close_container, close_provider,
-        close_update, container_info, create_container, create_update, enumerate_blobs,
-        enumerate_containers, load, read_async, read_blobs, read_result, stem, store, submit_async,
-        submit_result, valid_container, write_blob,
+        INVALID_CONTAINER_NAME, PROVIDERS, Provider, Saved, backup, close_container,
+        close_provider, close_update, container_info, create_container, create_update,
+        enumerate_blobs, enumerate_containers, load, read_async, read_blobs, read_result, stem,
+        store, submit_async, submit_result, valid_container, write_blob,
     };
     use crate::com::S_OK;
 
@@ -1166,6 +1194,31 @@ mod tests {
         assert_eq!(load(&stem), Some(newer));
         std::fs::write(stem.with_extension("save"), &damaged).unwrap();
         assert_eq!(load(&stem), Some(saved));
+    }
+
+    /// Each save keeps the three before it; damaged files fall back to the
+    /// newest earlier version that reads.
+    #[test]
+    fn earlier_versions_are_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        let stem = stem(folder.path(), "slot");
+        let version = |number: u8| Saved {
+            name: "slot".into(),
+            display: String::new(),
+            blobs: vec![("data".into(), vec![number])],
+        };
+        for number in 1..=5 {
+            store(&stem, &version(number).encode()).unwrap();
+        }
+        assert_eq!(load(&stem), Some(version(5)));
+        for (generation, number) in [(1, 4), (2, 3), (3, 2)] {
+            let bytes = std::fs::read(backup(&stem, generation)).unwrap();
+            assert_eq!(Saved::decode(&bytes), Some(version(number)));
+        }
+        assert!(!backup(&stem, 4).exists());
+        std::fs::write(stem.with_extension("save"), b"broken").unwrap();
+        std::fs::write(backup(&stem, 1), b"broken").unwrap();
+        assert_eq!(load(&stem), Some(version(3)));
     }
 
     /// Container names follow the console's rules.
