@@ -14,6 +14,7 @@ use crate::object::{
     E_INVALIDARG, E_OUTOFMEMORY, Kind, Object, PAGEABLE, SLOTS, Table, add_ref, hand_over, kind,
     missing_slots, query, release, table,
 };
+use crate::{resource, view};
 
 /// Descriptor sizes by heap type: views, samplers, render targets, depth
 /// targets.
@@ -164,65 +165,112 @@ unsafe extern "system" fn start(this: *mut c_void) -> u64 {
     unsafe { Object::<HeapState>::get(this) }.start
 }
 
-/// `CreateConstantBufferView(desc, destination)`.
-pub(crate) extern "system" fn create_constant_buffer_view(
-    _device: *mut c_void,
-    _desc: *const c_void,
-    _destination: u64,
-) {
+/// The view dimension of a buffer, in both shader-resource and
+/// unordered-access descriptions.
+const BUFFER_VIEW: u32 = 1;
+
+/// The flag of a raw buffer view.
+const RAW_VIEW: u32 = 1;
+
+/// Writes the V# `words` at `destination`, zeroing the rest of its slot.
+///
+/// # Safety
+///
+/// `destination` is 0 or a 32-byte descriptor slot.
+unsafe fn write_buffer_view(destination: u64, words: [u32; 4]) {
+    if destination != 0 {
+        let slot = [words[0], words[1], words[2], words[3], 0, 0, 0, 0];
+        unsafe { std::ptr::write_unaligned(destination as *mut [u32; 8], slot) };
+    }
 }
 
-/// `CreateShaderResourceView(resource, desc, destination)`.
-pub(crate) extern "system" fn create_shader_resource_view(
+/// `CreateConstantBufferView(desc, destination)`: a V# of the buffer's
+/// title memory.
+///
+/// # Safety
+///
+/// `desc` is null or a location and size; `destination` is 0 or a slot.
+pub(crate) unsafe extern "system" fn create_constant_buffer_view(
     _device: *mut c_void,
-    _resource: *mut c_void,
-    _desc: *const c_void,
-    _destination: u64,
+    desc: *const [u32; 3],
+    destination: u64,
 ) {
+    let words = if desc.is_null() {
+        [0; 4]
+    } else {
+        let [low, high, bytes] = unsafe { desc.read_unaligned() };
+        view::constant(u64::from(low) | u64::from(high) << 32, bytes)
+    };
+    unsafe { write_buffer_view(destination, words) };
 }
 
-/// `CreateUnorderedAccessView(resource, counter, desc, destination)`.
-pub(crate) extern "system" fn create_unordered_access_view(
+/// `CreateShaderResourceView(resource, desc, destination)`: buffers become
+/// V#s; textures wait for the PC textures behind them.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's; `desc` is null or a
+/// shader-resource view description; `destination` is 0 or a slot.
+pub(crate) unsafe extern "system" fn create_shader_resource_view(
     _device: *mut c_void,
-    _resource: *mut c_void,
-    _counter: *mut c_void,
-    _desc: *const c_void,
-    _destination: u64,
+    resource: *mut c_void,
+    desc: *const [u32; 10],
+    destination: u64,
 ) {
+    if desc.is_null() {
+        return;
+    }
+    let desc = unsafe { desc.read_unaligned() };
+    if desc[1] != BUFFER_VIEW {
+        let _ = unsafe { resource::host_texture(resource) };
+        return;
+    }
+    let words = unsafe { resource::buffer_address(resource) }.map_or([0; 4], |address| {
+        view::buffer(
+            address,
+            [desc[4], desc[5], desc[6], desc[7]],
+            desc[8] & RAW_VIEW != 0,
+            desc[0],
+            desc[2],
+        )
+    });
+    unsafe { write_buffer_view(destination, words) };
 }
 
-/// `CreateRenderTargetView(resource, desc, destination)`.
-pub(crate) extern "system" fn create_render_target_view(
+/// `CreateUnorderedAccessView(resource, counter, desc, destination)`:
+/// buffers become V#s; textures wait for the PC textures behind them.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's; `desc` is null or an
+/// unordered-access view description; `destination` is 0 or a slot.
+pub(crate) unsafe extern "system" fn create_unordered_access_view(
     _device: *mut c_void,
-    _resource: *mut c_void,
-    _desc: *const c_void,
-    _destination: u64,
+    resource: *mut c_void,
+    counter: *mut c_void,
+    desc: *const [u32; 10],
+    destination: u64,
 ) {
-}
-
-/// `CreateDepthStencilView(resource, desc, destination)`.
-pub(crate) extern "system" fn create_depth_stencil_view(
-    _device: *mut c_void,
-    _resource: *mut c_void,
-    _desc: *const c_void,
-    _destination: u64,
-) {
-}
-
-/// `CreateSampler(desc, destination)`.
-pub(crate) extern "system" fn create_sampler(
-    _device: *mut c_void,
-    _desc: *const c_void,
-    _destination: u64,
-) {
-}
-
-/// `CreateSamplerX(desc, destination)`.
-pub(crate) extern "system" fn create_sampler_x(
-    _device: *mut c_void,
-    _desc: *const c_void,
-    _destination: u64,
-) {
+    if desc.is_null() {
+        return;
+    }
+    let desc = unsafe { desc.read_unaligned() };
+    if desc[1] != BUFFER_VIEW {
+        return;
+    }
+    if !counter.is_null() {
+        tracing::warn!(target: "d3d12", "a buffer view with a counter, which Ravana does not keep");
+    }
+    let words = unsafe { resource::buffer_address(resource) }.map_or([0; 4], |address| {
+        view::buffer(
+            address,
+            [desc[2], desc[3], desc[4], desc[5]],
+            desc[8] & RAW_VIEW != 0,
+            desc[0],
+            view::IDENTITY,
+        )
+    });
+    unsafe { write_buffer_view(destination, words) };
 }
 
 /// `CreatePlacedRawShaderResourceViewX` and its unordered twin.
@@ -251,8 +299,88 @@ pub(crate) unsafe extern "system" fn copy_simple(
     unsafe { std::ptr::copy(source as *const u8, destination as *mut u8, bytes) };
 }
 
+/// One side of a descriptor copy: its ranges' starts and sizes.
+#[derive(Debug, Clone, Copy)]
+struct Ranges {
+    /// The start of each range.
+    starts: *const u64,
+    /// The size of each range; null for one descriptor each.
+    sizes: *const u32,
+    /// How many ranges there are.
+    count: u32,
+}
+
+impl Ranges {
+    /// Range `index`: its start and size.
+    ///
+    /// # Safety
+    ///
+    /// `index` is below the count, and the arrays hold that many entries.
+    unsafe fn get(&self, index: u32) -> (u64, u32) {
+        let at = usize::try_from(index).unwrap_or(0);
+        let start = self.starts.wrapping_add(at);
+        let start = unsafe { start.read_unaligned() };
+        let size = if self.sizes.is_null() {
+            1
+        } else {
+            let size = self.sizes.wrapping_add(at);
+            unsafe { size.read_unaligned() }
+        };
+        (start, size)
+    }
+}
+
+/// A cursor over the descriptors of [`Ranges`], one at a time.
+#[derive(Debug)]
+struct Cursor {
+    /// The ranges walked.
+    ranges: Ranges,
+    /// The next range.
+    next: u32,
+    /// The next descriptor's address, 0 inside a null range.
+    at: u64,
+    /// Descriptors left in the current range.
+    left: u32,
+}
+
+impl Cursor {
+    /// A cursor at the first descriptor of `ranges`.
+    const fn new(ranges: Ranges) -> Self {
+        Self {
+            ranges,
+            next: 0,
+            at: 0,
+            left: 0,
+        }
+    }
+
+    /// The next descriptor's address, 0 for one in a null range, or `None`
+    /// once every range is used.
+    ///
+    /// # Safety
+    ///
+    /// The ranges' arrays hold their counts of entries.
+    unsafe fn step(&mut self, bytes: u64) -> Option<u64> {
+        while self.left == 0 {
+            if self.next >= self.ranges.count {
+                return None;
+            }
+            let (start, size) = unsafe { self.ranges.get(self.next) };
+            self.next += 1;
+            (self.at, self.left) = (start, size);
+        }
+        self.left -= 1;
+        let address = self.at;
+        if address != 0 {
+            self.at += bytes;
+        }
+        Some(address)
+    }
+}
+
 /// `CopyDescriptors(destination ranges, source ranges, type)`: walks both
-/// lists of ranges side by side.
+/// lists of ranges side by side, one descriptor at a time, skipping the
+/// descriptors of null ranges on either side.
 ///
 /// # Safety
 ///
@@ -271,39 +399,29 @@ pub(crate) unsafe extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    let ranges = |starts: *const u64, sizes: *const u32, count: u32| -> Vec<(u64, u32)> {
-        let count = usize::try_from(count).unwrap_or(0);
-        if starts.is_null() || count == 0 {
-            return Vec::new();
-        }
-        let starts = unsafe { std::slice::from_raw_parts(starts, count) };
-        starts
-            .iter()
-            .enumerate()
-            .map(|(index, &start)| {
-                let size = if sizes.is_null() {
-                    1
-                } else {
-                    let entry = sizes.wrapping_add(index);
-                    unsafe { entry.read_unaligned() }
-                };
-                (start, size)
-            })
-            .collect()
-    };
-    let destinations = ranges(destination_starts, destination_sizes, destination_count);
-    let sources = ranges(source_starts, source_sizes, source_count);
-    let mut source = sources.into_iter().flat_map(|(start, size)| {
-        (0..u64::from(size)).map(move |index| start + index * u64::from(step))
+    if destination_starts.is_null() || source_starts.is_null() {
+        return;
+    }
+    let mut destinations = Cursor::new(Ranges {
+        starts: destination_starts,
+        sizes: destination_sizes,
+        count: destination_count,
     });
-    for (start, size) in destinations {
-        for index in 0..u64::from(size) {
-            let Some(from) = source.next() else {
-                return;
-            };
-            let to = start + index * u64::from(step);
-            let bytes = usize::try_from(step).unwrap_or(0);
-            unsafe { std::ptr::copy(from as *const u8, to as *mut u8, bytes) };
+    let mut sources = Cursor::new(Ranges {
+        starts: source_starts,
+        sizes: source_sizes,
+        count: source_count,
+    });
+    let bytes = u64::from(step);
+    let length = usize::try_from(step).unwrap_or(0);
+    loop {
+        let to = unsafe { destinations.step(bytes) };
+        let from = unsafe { sources.step(bytes) };
+        let (Some(to), Some(from)) = (to, from) else {
+            return;
+        };
+        if to != 0 && from != 0 {
+            unsafe { std::ptr::copy(from as *const u8, to as *mut u8, length) };
         }
     }
 }
@@ -315,7 +433,7 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap;
     use windows::core::Interface;
 
-    use super::{HeapDesc, Placement, copy_simple, create_heap, start};
+    use super::{HeapDesc, Placement, copy, copy_simple, create_heap, start};
 
     /// A description followed by a placement, as newer games pass it.
     #[repr(C)]
@@ -358,5 +476,32 @@ mod tests {
         unsafe { (base as *mut u8).write(0x5A) };
         unsafe { copy_simple(std::ptr::null_mut(), 1, base + 64, base, 0) };
         assert_eq!(memory[64], 0x5A);
+    }
+
+    /// Copies walk both sides' ranges one sampler descriptor at a time,
+    /// and a null range takes its share without being written or read.
+    #[test]
+    fn copies_ranges_in_step() {
+        let source: Vec<[u8; 16]> = (1..=4).map(|value| [value; 16]).collect();
+        let mut first = [[0_u8; 16]; 2];
+        let mut second = [[0_u8; 16]; 1];
+        let destinations = [first.as_mut_ptr() as u64, 0, second.as_mut_ptr() as u64];
+        let destination_sizes = [2_u32, 1, 1];
+        let sources = [source.as_ptr() as u64];
+        let source_sizes = [4_u32];
+        unsafe {
+            copy(
+                std::ptr::null_mut(),
+                3,
+                destinations.as_ptr(),
+                destination_sizes.as_ptr(),
+                1,
+                sources.as_ptr(),
+                source_sizes.as_ptr(),
+                1,
+            );
+        }
+        assert_eq!(first, [[1; 16], [2; 16]]);
+        assert_eq!(second, [[4; 16]]);
     }
 }

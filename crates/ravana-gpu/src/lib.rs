@@ -19,7 +19,12 @@ mod pipeline;
 mod present;
 mod queue;
 mod resource;
+mod sampler;
 mod signature;
+mod target;
+mod texture;
+mod upload;
+mod view;
 mod xg;
 
 use std::sync::OnceLock;
@@ -38,10 +43,13 @@ pub fn use_window(window: usize) {
 /// The console the game is told it runs on, once configured.
 static CONSOLE: OnceLock<Console> = OnceLock::new();
 
-/// Sets the console whose GPU the device describes. Only the first call
-/// counts; without one it is a Series X.
+/// Sets the console whose GPU the device describes, and starts making the
+/// PC's graphics device. Only the first call counts; without one it is a
+/// Series X.
 pub fn configure(console: Console) {
-    let _ = CONSOLE.set(console);
+    if CONSOLE.set(console).is_ok() {
+        host::prepare();
+    }
 }
 
 /// The console whose GPU the device describes.

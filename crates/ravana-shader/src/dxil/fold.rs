@@ -41,7 +41,7 @@ impl Module {
     }
 
     /// What the instruction `value` does, if it is one.
-    pub(super) fn op_of(&self, value: Value) -> Option<&Op> {
+    pub(crate) fn op_of(&self, value: Value) -> Option<&Op> {
         match value {
             Value::Instruction(at) => self
                 .instructions
@@ -115,6 +115,47 @@ impl Module {
             _ => return None,
         };
         Some((low, high))
+    }
+
+    /// Whether every bit set in the low 32 bits of `narrower` is set in
+    /// those of `wider`, as their definitions show: they come from the
+    /// same value, `narrower` is zero, or it is a conjunction with a value
+    /// within `wider`.
+    pub(crate) fn bits_within(&self, narrower: Value, wider: Value) -> bool {
+        let wider = self.low_source(wider);
+        self.within(narrower, wider, DEPTH)
+    }
+
+    /// [`Module::bits_within`] of `wider` already through
+    /// [`Module::low_source`], looking `depth` definitions deep.
+    fn within(&self, narrower: Value, wider: Value, depth: u32) -> bool {
+        let narrower = self.low_source(narrower);
+        if narrower == wider || self.int_value(narrower) == Some(0) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        match self.op_of(narrower) {
+            Some(&Op::Binary(Binary::And, a, b)) => {
+                self.within(a, wider, depth - 1) || self.within(b, wider, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// The value whose low 32 bits are those of `value`, through
+    /// truncations to 32 bits and zero extensions of 32-bit values.
+    fn low_source(&self, value: Value) -> Value {
+        let mut value = value;
+        for _ in 0..DEPTH {
+            value = match self.op_of(value) {
+                Some(&Op::Cast(Cast::Trunc, inner)) if self.width_of(value) == Some(32) => inner,
+                Some(&Op::Cast(Cast::ZExt, inner)) if self.width_of(inner) == Some(32) => inner,
+                _ => break,
+            };
+        }
+        value
     }
 
     /// The integer constant `value` of `bits` bits.

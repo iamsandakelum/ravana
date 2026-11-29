@@ -8,7 +8,18 @@
 //! the class of its format (float, unsigned or signed integer). A group's
 //! first view is the PC view of the console view's kind, with one- and
 //! two-dimensional views as arrays; a cube's group has an array view of
-//! its faces next, for loads.
+//! its faces next, for loads. A 64-bit atomic takes the group's view for
+//! writing unsigned integers as one 64-bit channel, so that view of a
+//! 64-bit image must be two 32-bit unsigned channels.
+//!
+//! 16-bit data packs two channels to a register, low half first. Results
+//! narrow as the texture unit narrows them, floats toward zero as typed
+//! buffer loads do and integers clamped; stores widen floats exactly and
+//! extend integers by the view's sign.
+//!
+//! The PC samples only with constant texel offsets: an offset register
+//! counts as constant where every lane sampling had it written. Gathers
+//! also take offsets made at run time, six bits an axis as on the console.
 //!
 //! A sampler descriptor (S#) the program builds from constants becomes a
 //! sampler of the program's own, whose heap index the context holds. Other
@@ -183,9 +194,14 @@ impl Fields {
         bits(self.words[1], 31, 1) != 0
     }
 
-    /// Whether it asks for status, or takes a 128-bit descriptor.
-    const fn other(&self) -> bool {
-        bits(self.words[0], 15, 3) != 0
+    /// Whether it takes a 128-bit image descriptor.
+    const fn r128(&self) -> bool {
+        bits(self.words[0], 15, 1) != 0
+    }
+
+    /// Whether it asks for a status dword after the data.
+    const fn status(&self) -> bool {
+        bits(self.words[0], 16, 2) != 0
     }
 }
 
@@ -312,14 +328,22 @@ impl Translator<'_> {
         op: &Op,
     ) -> Result<(), Refusal> {
         let name = op.name;
-        let fields = Fields::decode(instruction);
-        if fields.other() {
-            return Err(Refusal::Feature(
-                "image status and 128-bit image descriptors",
-            ));
+        if name.starts_with("image_bvh") {
+            return Err(Refusal::Opcode(name));
         }
-        if fields.d16() {
-            return Err(Refusal::Feature("16-bit image data"));
+        let fields = Fields::decode(instruction);
+        if fields.status() {
+            return Err(Refusal::Feature("image status"));
+        }
+        if fields.r128() {
+            return Err(Refusal::Feature("128-bit image descriptors"));
+        }
+        if fields.d16()
+            && (name.starts_with("image_atomic_")
+                || name == "image_get_resinfo"
+                || name == "image_get_lod")
+        {
+            return Err(Refusal::Feature("16-bit image atomics and queries"));
         }
         if coordinate_count(fields.dimension).is_none() {
             return Err(Refusal::Feature("multisampled images"));
@@ -346,11 +370,77 @@ impl Translator<'_> {
                     self.image_sample(&fields, sampling, half)?
                 }
             };
+            let results = if fields.d16() {
+                self.paired(&results, fields.data, half)
+            } else {
+                results
+            };
             for (offset, value) in (0_u8..).zip(results) {
                 self.set_vgpr(fields.data.wrapping_add(offset), half, value);
             }
         }
         Ok(())
+    }
+
+    /// The 16-bit `values` two to a register from data register `data` of
+    /// `half`, low half first; an odd last one keeps its register's high
+    /// half.
+    fn paired(&mut self, values: &[Value], data: u8, half: u8) -> Vec<Value> {
+        let sixteen = self.int(16);
+        let high_mask = self.int(0xFFFF_0000);
+        let mut registers = Vec::with_capacity(values.len().div_ceil(2));
+        for (step, pair) in (0_u8..).zip(values.chunks(2)) {
+            let (low, upper) = match *pair {
+                [low, high] => (low, self.binary(Binary::Shl, high, sixteen)),
+                [low] => {
+                    let old = self.vgpr(data.wrapping_add(step), half);
+                    (low, self.binary(Binary::And, old, high_mask))
+                }
+                _ => continue,
+            };
+            registers.push(self.binary(Binary::Or, low, upper));
+        }
+        registers
+    }
+
+    /// The 16-bit value a 16-bit image result holds for the 32-bit `value`
+    /// a view of variant `variant` gives: float bits rounded toward zero,
+    /// integers clamped to 16 bits, signed or not as the view is.
+    fn shortened(&mut self, value: Value, variant: u32) -> Value {
+        let int = self.types.int;
+        let mask = self.int(0xFFFF);
+        match variant & 3 {
+            UINT => self.call(Operation::UMin, int, int, &[int, int], &[value, mask]),
+            SINT => {
+                let low = self.int(0xFFFF_8000);
+                let high = self.int(0x7FFF);
+                let raised = self.call(Operation::IMax, int, int, &[int, int], &[value, low]);
+                let clamped = self.call(Operation::IMin, int, int, &[int, int], &[raised, high]);
+                self.binary(Binary::And, clamped, mask)
+            }
+            _ => {
+                let float = self.float_of(value);
+                self.toward_zero_half(float)
+            }
+        }
+    }
+
+    /// The 32-bit value a view of variant `variant` takes for the 16-bit
+    /// `value` a 16-bit store gives: floats widened exactly, integers
+    /// extended by the view's sign.
+    fn lengthened(&mut self, value: Value, variant: u32) -> Value {
+        match variant & 3 {
+            UINT => value,
+            SINT => {
+                let sixteen = self.int(16);
+                let raised = self.binary(Binary::Shl, value, sixteen);
+                self.binary(Binary::AShr, raised, sixteen)
+            }
+            _ => {
+                let widened = self.widened(value);
+                self.float_bits(widened)
+            }
+        }
     }
 
     /// The next address register's value.
@@ -471,6 +561,18 @@ impl Translator<'_> {
     /// The handle of view variant `variant` of DXIL kind `kind`, `step`
     /// views into the group of image descriptor `words`.
     fn view_handle(&mut self, words: &[Value; 8], variant: u32, kind: u32, step: u32) -> Value {
+        self.view_handle_of(words, [variant, kind, step], 4)
+    }
+
+    /// The handle of view variant `variant` of DXIL kind `kind`, `step`
+    /// views into the group of image descriptor `words`, seen as having
+    /// `channels` channels.
+    fn view_handle_of(
+        &mut self,
+        words: &[Value; 8],
+        [variant, kind, step]: [u32; 3],
+        channels: u32,
+    ) -> Value {
         let index = if step == 0 {
             words[7]
         } else {
@@ -483,7 +585,7 @@ impl Translator<'_> {
             SINT => 4,
             _ => 9,
         };
-        self.heap_handle(index, false, [kind | writable, component | 4 << 8])
+        self.heap_handle(index, false, [kind | writable, component | channels << 8])
     }
 
     /// The handle of the sampler descriptor from scalar register
@@ -703,17 +805,34 @@ impl Translator<'_> {
         ]
     }
 
-    /// The texel offsets in offset dword `offset` for `count` axes, as
-    /// DXIL takes them: constants from -8 to 7, undefined beyond.
-    fn offsets(&mut self, offset: Option<Value>, count: usize) -> Result<[Value; 3], Refusal> {
+    /// The texel offsets in offset dword `offset` of `half` for `count`
+    /// axes, as DXIL takes them: constants from -8 to 7, undefined beyond.
+    /// The dword is the constant its active lanes hold; a `gather` also
+    /// takes six-bit offsets made at run time, as the console does.
+    fn offsets(
+        &mut self,
+        offset: Option<Value>,
+        count: usize,
+        half: u8,
+        gather: bool,
+    ) -> Result<[Value; 3], Refusal> {
         let undef = self.module.undef(self.types.int);
         let mut slots = [undef; 3];
         let Some(offset) = offset else {
             return Ok(slots);
         };
-        let word = self
-            .constant_bits(offset)
-            .ok_or(Refusal::Feature("image offsets made at run time"))?;
+        let Some(word) = self.active_constant(offset, half) else {
+            if !gather {
+                return Err(Refusal::Feature("image offsets made at run time"));
+            }
+            let twenty_six = self.int(26);
+            for (slot, axis) in slots.iter_mut().zip(0_u32..).take(count) {
+                let raise = self.int(26 - 8 * axis);
+                let raised = self.binary(Binary::Shl, offset, raise);
+                *slot = self.binary(Binary::AShr, raised, twenty_six);
+            }
+            return Ok(slots);
+        };
         for (slot, axis) in slots.iter_mut().zip(0_u32..).take(count) {
             let field = (word >> (8 * axis)) & 0x3F;
             let value = (field << 26).cast_signed() >> 26;
@@ -841,10 +960,11 @@ impl Translator<'_> {
         let (coordinates, level) = values.split_at(count);
         let (coordinates, offset_axes, side) =
             self.sampled_coordinates(fields.dimension, coordinates)?;
-        let offsets = self.offsets(offset, offset_axes)?;
+        let gather = sampling.has(Sampling::GATHER);
+        let offsets = self.offsets(offset, offset_axes, half, gather)?;
         let level = level.first().map(|&bits| self.float_of(bits));
         let words = self.image_descriptor(fields.resource);
-        if sampling.has(Sampling::GATHER) {
+        if gather {
             return self.image_gather(fields, sampling, &words, coordinates, offsets);
         }
         let sampler = self.sampler_handle(fields.sampler, sampling.has(Sampling::COMPARE))?;
@@ -862,7 +982,19 @@ impl Translator<'_> {
             [bias, compare, level],
         )?;
         let channels = self.result_bits(result, true);
-        Ok(picked(channels, fields.dmask))
+        Ok(self.sized(picked(channels, fields.dmask), FLOAT, fields.d16()))
+    }
+
+    /// `values` from a view of variant `variant` as an instruction returns
+    /// them: as they are, or as 16-bit values when `d16`.
+    fn sized(&mut self, values: Vec<Value>, variant: u32, d16: bool) -> Vec<Value> {
+        if !d16 {
+            return values;
+        }
+        values
+            .into_iter()
+            .map(|value| self.shortened(value, variant))
+            .collect()
     }
 
     /// The DXIL sample call `sampling` makes on view `handles[0]` with
@@ -959,17 +1091,17 @@ impl Translator<'_> {
         if fields.dmask.count_ones() != 1 {
             return Err(Refusal::Feature("gathers of several channels"));
         }
+        if matches!(fields.dimension, DIM_1D | DIM_1D_ARRAY | DIM_3D) {
+            return Err(Refusal::Feature(
+                "gathers of one- and three-dimensional images",
+            ));
+        }
         let channel = self.int(fields.dmask.trailing_zeros());
         let sampler = self.sampler_handle(fields.sampler, false)?;
         let kind = sampled_kind(fields.dimension);
         let types = self.types;
-        let undef = self.module.undef(types.int);
         let [first_offset, second_offset, _] = offsets;
-        let second_offset = if fields.dimension == DIM_1D || fields.dimension == DIM_1D_ARRAY {
-            undef
-        } else {
-            second_offset
-        };
+        let d16 = fields.d16();
         Ok(
             self.per_variant(words, &[FLOAT, UINT, SINT], 4, |translator, variant| {
                 let handle = translator.view_handle(words, variant, kind, 0);
@@ -989,7 +1121,8 @@ impl Translator<'_> {
                     &parameters,
                     &arguments,
                 );
-                translator.result_bits(gathered, float).to_vec()
+                let texels = translator.result_bits(gathered, float).to_vec();
+                translator.sized(texels, variant, d16)
             }),
         )
     }
@@ -1089,6 +1222,7 @@ impl Translator<'_> {
         let zero = self.int(0);
         let dmask = fields.dmask;
         let dimension = fields.dimension;
+        let d16 = fields.d16();
         Ok(
             self.per_variant(&words, &ANY, fields.channels(), |translator, variant| {
                 let (kind, step) = texel_kind(dimension, variant);
@@ -1119,7 +1253,7 @@ impl Translator<'_> {
                     &[handle, level, c0, c1, c2, undef, undef, undef],
                 );
                 let channels = translator.result_bits(loaded, float);
-                picked(channels, dmask)
+                translator.sized(picked(channels, dmask), variant, d16)
             }),
         )
     }
@@ -1130,8 +1264,16 @@ impl Translator<'_> {
             return Err(Refusal::Feature("image stores of some channels"));
         }
         let (coordinates, _) = self.texel_address(fields, false, half)?;
+        let d16 = fields.d16();
         let values: Vec<Value> = (0_u8..4)
-            .map(|offset| self.vgpr(fields.data.wrapping_add(offset), half))
+            .map(|channel| {
+                if d16 {
+                    let register = self.vgpr(fields.data.wrapping_add(channel / 2), half);
+                    self.word(register, channel % 2 == 1)
+                } else {
+                    self.vgpr(fields.data.wrapping_add(channel), half)
+                }
+            })
             .collect();
         let words = self.image_descriptor(fields.resource);
         let types = self.types;
@@ -1148,6 +1290,11 @@ impl Translator<'_> {
                 let mut arguments = vec![handle];
                 arguments.extend(coordinates);
                 for &value in &values {
+                    let value = if d16 {
+                        translator.lengthened(value, variant)
+                    } else {
+                        value
+                    };
                     arguments.push(if float {
                         translator.float_of(value)
                     } else {
@@ -1178,8 +1325,10 @@ impl Translator<'_> {
         Ok(())
     }
 
-    /// One half's 32-bit image atomic, giving the old value back when
-    /// asked.
+    /// One half's image atomic on 32-bit values, or on 64-bit ones when the
+    /// channel mask takes two dwords a value, giving the old value back
+    /// when asked. A 64-bit one goes through the group's view of unsigned
+    /// integers, two 32-bit channels seen as one 64-bit one.
     fn image_atomic(
         &mut self,
         fields: &Fields,
@@ -1200,63 +1349,86 @@ impl Translator<'_> {
             "cmpswap" => None,
             _ => return Err(Refusal::Opcode(name)),
         };
-        let expected = if code.is_some() { 0x1 } else { 0x3 };
-        if fields.dmask != expected {
-            return Err(Refusal::Feature("64-bit image atomics"));
-        }
+        let wide = match (code.is_some(), fields.dmask) {
+            (true, 0x1) | (false, 0x3) => false,
+            (true, 0x3) | (false, 0xF) => true,
+            _ => return Err(Refusal::Feature("image atomics of other channel masks")),
+        };
         let (coordinates, _) = self.texel_address(fields, false, half)?;
-        let value = self.vgpr(fields.data, half);
+        let value = self.atomic_operand(fields.data, half, wide);
         let value = if operation == "sub" {
-            let zero = self.int(0);
+            let zero = if wide { self.long(0) } else { self.int(0) };
             self.binary(Binary::Sub, zero, value)
         } else {
             value
         };
-        let compare = self.vgpr(fields.data.wrapping_add(1), half);
+        let compare = if code.is_none() {
+            let width = if wide { 2 } else { 1 };
+            Some(self.atomic_operand(fields.data.wrapping_add(width), half, wide))
+        } else {
+            None
+        };
         let words = self.image_descriptor(fields.resource);
         let types = self.types;
+        let ty = if wide { types.long } else { types.int };
         let dimension = fields.dimension;
         let active = self.active(half);
-        let old = self.guarded_value(active, types.int, |translator| {
-            let cases = [WRITABLE | UINT, WRITABLE | SINT];
-            let values = translator.per_variant(&words, &cases, 1, |translator, variant| {
+        let old = self.guarded_value(active, ty, |translator| {
+            let cases: &[u32] = if wide {
+                &[WRITABLE | UINT]
+            } else {
+                &[WRITABLE | UINT, WRITABLE | SINT]
+            };
+            let values = translator.per_variant(&words, cases, 1, |translator, variant| {
                 let (kind, step) = texel_kind(dimension, variant);
-                let handle = translator.view_handle(&words, variant, kind, step);
+                let channels = if wide { 1 } else { 4 };
+                let handle = translator.view_handle_of(&words, [variant, kind, step], channels);
                 let [c0, c1, c2] = coordinates;
-                let parameters = [
-                    types.handle,
-                    types.int,
-                    types.int,
-                    types.int,
-                    types.int,
-                    types.int,
-                ];
-                let old = if let Some(code) = code {
-                    let code = translator.int(code);
-                    translator.call(
-                        Operation::AtomicBinOp,
-                        types.int,
-                        types.int,
-                        &parameters,
-                        &[handle, code, c0, c1, c2, value],
-                    )
-                } else {
-                    translator.call(
-                        Operation::AtomicCompareExchange,
-                        types.int,
-                        types.int,
-                        &parameters,
-                        &[handle, c0, c1, c2, compare, value],
-                    )
+                let old = match (code, compare) {
+                    (Some(code), _) => {
+                        let code = translator.int(code);
+                        translator.call(
+                            Operation::AtomicBinOp,
+                            ty,
+                            ty,
+                            &[types.handle, types.int, types.int, types.int, types.int, ty],
+                            &[handle, code, c0, c1, c2, value],
+                        )
+                    }
+                    (None, compare) => {
+                        let compare = compare.unwrap_or(value);
+                        translator.call(
+                            Operation::AtomicCompareExchange,
+                            ty,
+                            ty,
+                            &[types.handle, types.int, types.int, types.int, ty, ty],
+                            &[handle, c0, c1, c2, compare, value],
+                        )
+                    }
                 };
                 vec![old]
             });
             values.first().copied().unwrap_or(value)
         });
         if fields.glc() {
-            self.set_vgpr(fields.data, half, old);
+            if wide {
+                self.set_vgpr_pair(fields.data, half, old);
+            } else {
+                self.set_vgpr(fields.data, half, old);
+            }
         }
         Ok(())
+    }
+
+    /// An atomic's operand from data register `register` of `half`: one
+    /// dword, or two joined into a 64-bit value when `wide`.
+    fn atomic_operand(&mut self, register: u8, half: u8, wide: bool) -> Value {
+        let low = self.vgpr(register, half);
+        if !wide {
+            return low;
+        }
+        let high = self.vgpr(register.wrapping_add(1), half);
+        self.join(low, high)
     }
 
     /// One half's size query: width, height, depth or layers, and levels
@@ -1307,14 +1479,15 @@ impl Translator<'_> {
 mod tests {
     use ravana_d3d::{Gpu, SamplerState, TexelFormat, Texture, TextureView};
 
-    use super::{DIM_2D, DIM_2D_ARRAY, DIM_CUBE, FLOAT, StaticSampler, UINT, WRITABLE};
+    use super::{DIM_2D, DIM_2D_ARRAY, DIM_CUBE, FLOAT, SINT, StaticSampler, UINT, WRITABLE};
     use crate::isa::Encoding;
+    use crate::native::Program;
     use crate::signature::Signatures;
     use crate::translate::run::{
-        BASE, Image, LITERAL, compute, execute, global, inline, opcode, sop1, sop2, sopc, sopp, v,
-        vop1, vop2,
+        BASE, Image, LITERAL, compute, execute, global, inline, opcode, smem, sop1, sop2, sopc,
+        sopp, v, vop1, vop2,
     };
-    use crate::translate::translate;
+    use crate::translate::{Refusal, translate};
 
     /// An image instruction on data registers from `data`, at address
     /// registers `addresses` (several make the form that lists them),
@@ -1684,5 +1857,852 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// An image instruction as [`mimg`] makes it, giving no old values
+    /// back, its data 16 bits a channel, two to a register.
+    fn mimg16(
+        name: &str,
+        data: u32,
+        addresses: &[u32],
+        descriptors: [u32; 2],
+        shape: [u32; 2],
+    ) -> Vec<u32> {
+        let mut words = mimg(name, data, addresses, descriptors, shape, false);
+        words[1] |= 1 << 31;
+        words
+    }
+
+    /// Loads the image descriptor at byte `offset` of the test memory into
+    /// the eight scalar registers from `register`.
+    fn load_descriptor(register: u32, offset: u32) -> [u32; 2] {
+        smem("s_load_dwordx8", register, 0, 125, offset)
+    }
+
+    /// Stores vector register `register` of every lane at byte `offset` of
+    /// the test memory past the byte address in `v10`.
+    fn store_at(register: u32, offset: u32) -> [u32; 2] {
+        global("global_store_dword", 10, register, 0, 0, offset, false)
+    }
+
+    /// Asserts that the validator takes the translation of `program`, where
+    /// one is installed.
+    fn check_valid(program: &Program) {
+        let translation = translate(program, &Signatures::default()).unwrap();
+        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
+            assert_eq!(verdict, Ok(()));
+        }
+    }
+
+    /// The float a 16-bit float's bits stand for.
+    fn wide(bits: u16) -> f64 {
+        let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
+        let exponent = i32::from((bits >> 10) & 0x1F);
+        let mantissa = f64::from(bits & 0x3FF);
+        match exponent {
+            0 => sign * mantissa * 2_f64.powi(-24),
+            31 if mantissa == 0.0 => sign * f64::INFINITY,
+            31 => f64::NAN,
+            _ => sign * (1.0 + mantissa / 1024.0) * 2_f64.powi(exponent - 15),
+        }
+    }
+
+    /// The bits of the 16-bit float `value` rounds to toward zero, the
+    /// largest finite one past it; `value` is no NaN.
+    fn toward_zero(value: f32) -> u32 {
+        let sign = if value.is_sign_negative() { 0x8000 } else { 0 };
+        if value.is_infinite() {
+            return sign | 0x7C00;
+        }
+        let magnitude = f64::from(value.abs());
+        let below = (0..0x7C00_u16)
+            .rev()
+            .find(|&bits| wide(bits) <= magnitude)
+            .unwrap_or(0);
+        sign | u32::from(below)
+    }
+
+    /// The register two 16-bit values make, `low` in its low half.
+    const fn pair(low: u32, high: u32) -> u32 {
+        low | high << 16
+    }
+
+    /// Floats loads of 16-bit data narrow: exact ones, ones between two
+    /// 16-bit floats, ones past the largest finite one or below the least.
+    const FLOATS: [f32; 16] = [
+        1.0,
+        0.333_333_34,
+        1.000_732_4,
+        65519.0,
+        65520.0,
+        70000.0,
+        -70000.0,
+        1.0e-6,
+        -2.5,
+        0.7,
+        -0.123_456,
+        3.0e-5,
+        f32::INFINITY,
+        -0.0,
+        2.0e-8,
+        1234.567,
+    ];
+
+    /// Unsigned integers loads of 16-bit data clamp, some past 16 bits.
+    const UNSIGNED: [u32; 16] = [
+        0,
+        1,
+        0xFFFF,
+        0x1_0000,
+        0x1_2345,
+        u32::MAX,
+        5,
+        40000,
+        0x8000,
+        0x7FFF,
+        100,
+        65535,
+        65536,
+        3,
+        0x7FFF_FFFF,
+        0x8000_0000,
+    ];
+
+    /// Signed integers loads of 16-bit data clamp, some past 16 bits.
+    const SIGNED: [i32; 16] = [
+        0,
+        -1,
+        32767,
+        32768,
+        -32768,
+        -32769,
+        40000,
+        -40000,
+        i32::MAX,
+        i32::MIN,
+        5,
+        -5,
+        100,
+        -100,
+        0x7FFF,
+        -0x8000,
+    ];
+
+    /// The low 16 bits of `value` clamped to a 16-bit signed integer.
+    const fn short_signed(value: i32) -> u32 {
+        let clamped = if value < -0x8000 {
+            -0x8000
+        } else if value > 0x7FFF {
+            0x7FFF
+        } else {
+            value
+        };
+        clamped.cast_unsigned() & 0xFFFF
+    }
+
+    /// Checks what the program of [`loads_and_stores_16_bit_data`] loaded,
+    /// in `memory`, from four-channel texels whose 16-bit floats are
+    /// `halves`.
+    fn check_16_bit_loads(memory: &[u32], halves: &[u32]) {
+        let results = |slot: usize| &memory[128 + 32 * slot..160 + 32 * slot];
+        for lane in 0..32 {
+            let texel = lane % 16;
+            let float = toward_zero(FLOATS[texel]);
+            assert_eq!(results(0)[lane], 0xABCD_0000 | float, "float {lane}");
+            let clamped = UNSIGNED[texel].min(0xFFFF);
+            assert_eq!(results(1)[lane], 0x1234_0000 | clamped, "unsigned {lane}");
+            let short = short_signed(SIGNED[texel]);
+            assert_eq!(results(2)[lane], 0x5678_0000 | short, "signed {lane}");
+            let four = &halves[4 * texel..4 * texel + 4];
+            assert_eq!(results(3)[lane], pair(four[0], four[1]), "xy {lane}");
+            assert_eq!(results(4)[lane], pair(four[2], four[3]), "zw {lane}");
+            assert_eq!(
+                results(5)[lane],
+                pair(four[0], four[1]),
+                "xy of three {lane}"
+            );
+            assert_eq!(results(6)[lane], 0x9ABC_0000 | four[2], "z of three {lane}");
+        }
+    }
+
+    /// Checks what the program of [`loads_and_stores_16_bit_data`] stored
+    /// to `targets` on `gpu`: the 16-bit floats `halves` to a texture of
+    /// 16-bit floats and one of 32-bit floats, and the signed values it
+    /// loaded to one of signed integers.
+    fn check_16_bit_stores(gpu: &mut Gpu, targets: &[Texture; 3], halves: &[u32]) {
+        let stored = targets[0].download(gpu).unwrap();
+        let stored: Vec<u32> = stored
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|half| u32::from(u16::from_le_bytes(*half)))
+            .collect();
+        assert_eq!(stored, halves, "16-bit float stores");
+        let widened = words(&targets[1].download(gpu).unwrap());
+        for (at, (&bits, &half)) in widened.iter().zip(halves).enumerate() {
+            let half = u16::try_from(half).unwrap();
+            assert_eq!(f64::from(f32::from_bits(bits)), wide(half), "widened {at}");
+        }
+        let extended = words(&targets[2].download(gpu).unwrap());
+        for (texel, &value) in extended.iter().enumerate() {
+            let expected = SIGNED[texel].clamp(-0x8000, 0x7FFF);
+            assert_eq!(value.cast_signed(), expected, "extended {texel}");
+        }
+    }
+
+    /// Loads of 16-bit data round floats toward zero and clamp integers to
+    /// 16 bits, two to a register, an odd last one keeping its register's
+    /// high half; stores of 16-bit data widen floats exactly and extend
+    /// integers by the view's sign.
+    #[test]
+    fn loads_and_stores_16_bit_data() {
+        let Ok(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let quads: Vec<f32> = (0..64_u16)
+            .map(|at| (f32::from(at) - 20.0) / 7.0 * 1.000_3)
+            .collect();
+        let made = |format, unordered| Texture::new(&gpu, format, [4, 4, 1], unordered).unwrap();
+        let sources = [
+            made(TexelFormat::R32Float, false),
+            made(TexelFormat::R32Uint, false),
+            made(TexelFormat::R32Sint, false),
+            made(TexelFormat::Rgba32Float, false),
+        ];
+        let targets = [
+            made(TexelFormat::Rgba16Float, true),
+            made(TexelFormat::Rgba32Float, true),
+            made(TexelFormat::R32Sint, true),
+        ];
+        let contents = [
+            FLOATS.map(f32::to_bits).to_vec(),
+            UNSIGNED.to_vec(),
+            SIGNED.map(i32::cast_unsigned).to_vec(),
+            quads.iter().map(|value| value.to_bits()).collect(),
+        ];
+        for (texture, texels) in sources.iter().zip(&contents) {
+            texture.upload(&mut gpu, &bytes(texels)).unwrap();
+        }
+        for (texture, size) in targets.iter().zip([128, 256, 64]) {
+            texture.upload(&mut gpu, &vec![0; size]).unwrap();
+        }
+        let variants = [FLOAT, UINT, SINT, FLOAT, WRITABLE | FLOAT];
+        let variants = [&variants[..], &[WRITABLE | FLOAT, WRITABLE | SINT]].concat();
+        let mut memory = vec![0_u32; 512];
+        for (slot, (index, &variant)) in (3_u32..).zip(&variants).enumerate() {
+            memory[8 * slot..8 * slot + 8].copy_from_slice(&descriptor(index, variant));
+        }
+        let images: Vec<Image<'_>> = sources
+            .iter()
+            .map(|texture| (texture, false))
+            .chain(targets.iter().map(|texture| (texture, true)))
+            .zip(3_u32..)
+            .map(|((texture, writable), index)| Image {
+                index,
+                texture,
+                view: TextureView::Array,
+                writable,
+            })
+            .collect();
+        let flat = |dmask| [DIM_2D, dmask];
+        let mut code = assemble(&[
+            &[vop2("v_and_b32", 1, inline(3), v(0))],
+            &[vop2("v_lshrrev_b32", 2, inline(2), v(0))],
+            &[vop2("v_and_b32", 2, inline(3), v(2))],
+            &[vop2("v_lshlrev_b32", 10, inline(2), v(0))],
+            &[vop2("v_add_nc_u32", 10, LITERAL, v(10)), 512],
+        ]);
+        for (register, offset) in (4..60).step_by(8).zip((0..).step_by(32)) {
+            code.extend(load_descriptor(register, offset));
+        }
+        code.extend(assemble(&[
+            &[vop1("v_mov_b32", 3, LITERAL), 0xABCD_0000],
+            &[vop1("v_mov_b32", 4, LITERAL), 0x1234_0000],
+            &[vop1("v_mov_b32", 5, LITERAL), 0x5678_0000],
+            &[vop1("v_mov_b32", 9, LITERAL), 0x9ABC_0000],
+            &[sopp("s_waitcnt", 0)],
+            &mimg16("image_load", 3, &[1, 2], [4, 0], flat(0x1)),
+            &mimg16("image_load", 4, &[1, 2], [12, 0], flat(0x1)),
+            &mimg16("image_load", 5, &[1, 2], [20, 0], flat(0x1)),
+            &mimg16("image_load", 6, &[1, 2], [28, 0], flat(0xF)),
+            &mimg16("image_load", 8, &[1, 2], [28, 0], flat(0x7)),
+            &[sopp("s_waitcnt", 0)],
+        ]));
+        for (register, offset) in (3..10).zip((0..).step_by(128)) {
+            code.extend(store_at(register, offset));
+        }
+        code.extend(assemble(&[
+            &mimg16("image_store", 6, &[1, 2], [36, 0], flat(0xF)),
+            &mimg16("image_store", 6, &[1, 2], [44, 0], flat(0xF)),
+            &mimg16("image_store", 5, &[1, 2], [52, 0], flat(0xF)),
+            &[sopp("s_endpgm", 0)],
+        ]));
+        let program = compute(&code, false, 32, 0);
+        check_valid(&program);
+        let memory = execute(&mut gpu, &program, 1, &[BASE, 0], &memory, &images, &[]);
+        let halves: Vec<u32> = quads.iter().map(|&value| toward_zero(value)).collect();
+        check_16_bit_loads(&memory, &halves);
+        check_16_bit_stores(&mut gpu, &targets, &halves);
+    }
+
+    /// The float of texel (`x`, `y`) of the sampled test texture.
+    fn sampled(x: usize, y: usize) -> f32 {
+        (f32::from(u8::try_from(4 * y + x).unwrap()) + 0.1) / 3.0 * 1000.0 - 2000.0
+    }
+
+    /// The unsigned integer of texel (`x`, `y`) of the gathered test
+    /// texture, past 16 bits from the third texel on.
+    fn counted(x: usize, y: usize) -> u32 {
+        u32::try_from(25_000 * (4 * y + x)).unwrap()
+    }
+
+    /// Channel `channel` of texel (`x`, `y`) of the four-channel sampled
+    /// test texture.
+    fn colored(x: usize, y: usize, channel: usize) -> f32 {
+        sampled(x, y) / 1000.0 + f32::from(u8::try_from(channel).unwrap()) / 3.0
+    }
+
+    /// The column and row of texel `texel` of a texture four wide.
+    const fn at(texel: usize) -> (usize, usize) {
+        (texel % 4, texel / 4)
+    }
+
+    /// Checks what the program of [`samples_and_gathers_16_bit_data`]
+    /// sampled and gathered, in `memory`.
+    fn check_16_bit_samples(memory: &[u32]) {
+        let results = |slot: usize| &memory[256 + 32 * slot..288 + 32 * slot];
+        for lane in 0..32 {
+            let (x, y) = at(lane % 16);
+            let (right, below) = ((x + 1).min(3), (y + 1).min(3));
+            let short = |x: usize, y: usize| toward_zero(sampled(x, y));
+            assert_eq!(results(0)[lane], 0x5A5A_0000 | short(x, y), "sample {lane}");
+            assert_eq!(
+                [results(1)[lane], results(2)[lane]],
+                [
+                    pair(short(x, below), short(right, below)),
+                    pair(short(right, y), short(x, y))
+                ],
+                "gather {lane}"
+            );
+            let clamped = |x: usize, y: usize| counted(x, y).min(0xFFFF);
+            assert_eq!(
+                [results(3)[lane], results(4)[lane]],
+                [
+                    pair(clamped(x, below), clamped(right, below)),
+                    pair(clamped(right, y), clamped(x, y))
+                ],
+                "unsigned gather {lane}"
+            );
+            let channel = |channel: usize| toward_zero(colored(x, y, channel));
+            assert_eq!(results(5)[lane], pair(channel(0), channel(1)), "xy {lane}");
+            assert_eq!(results(6)[lane], 0x3C3C_0000 | channel(2), "z {lane}");
+        }
+    }
+
+    /// Samples and gathers of 16-bit data round the texels' floats toward
+    /// zero and clamp integers, two to a register.
+    #[test]
+    fn samples_and_gathers_16_bit_data() {
+        let Ok(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let floats = Texture::new(&gpu, TexelFormat::R32Float, [4, 4, 1], false).unwrap();
+        let counts = Texture::new(&gpu, TexelFormat::R32Uint, [4, 4, 1], false).unwrap();
+        let colors = Texture::new(&gpu, TexelFormat::Rgba32Float, [4, 4, 1], false).unwrap();
+        let texels: Vec<u32> = (0..16)
+            .map(|texel| sampled(at(texel).0, at(texel).1).to_bits())
+            .collect();
+        floats.upload(&mut gpu, &bytes(&texels)).unwrap();
+        let texels: Vec<u32> = (0..16)
+            .map(|texel| counted(at(texel).0, at(texel).1))
+            .collect();
+        counts.upload(&mut gpu, &bytes(&texels)).unwrap();
+        let texels: Vec<u32> = (0..64)
+            .map(|channel| colored(at(channel / 4).0, at(channel / 4).1, channel % 4).to_bits())
+            .collect();
+        colors.upload(&mut gpu, &bytes(&texels)).unwrap();
+        let mut memory = vec![0_u32; 512];
+        for lane in 0..32_usize {
+            let (x, y) = at(lane % 16);
+            let (x, y) = (
+                f32::from(u8::try_from(x).unwrap()),
+                f32::from(u8::try_from(y).unwrap()),
+            );
+            memory[2 * lane] = ((x + 0.5) / 4.0).to_bits();
+            memory[2 * lane + 1] = ((y + 0.5) / 4.0).to_bits();
+        }
+        for (slot, (index, variant)) in [(3, FLOAT), (4, UINT), (5, FLOAT)].iter().enumerate() {
+            let start = 64 + 8 * slot;
+            memory[start..start + 8].copy_from_slice(&descriptor(*index, *variant));
+        }
+        let flat = |dmask| [DIM_2D, dmask];
+        let code = assemble(&[
+            &[vop2("v_lshlrev_b32", 6, inline(3), v(0))],
+            &global("global_load_dword", 6, 0, 0, 1, 0, false),
+            &global("global_load_dword", 6, 0, 0, 2, 4, false),
+            &load_descriptor(4, 256),
+            &load_descriptor(12, 288),
+            &load_descriptor(28, 320),
+            &scalar_literal(24, 0x92),
+            &scalar_literal(25, 0x00C0_0000),
+            &scalar_literal(26, 0x1400_0000),
+            &scalar_literal(27, 0),
+            &[vop1("v_mov_b32", 3, LITERAL), 0x5A5A_0000],
+            &[vop1("v_mov_b32", 12, LITERAL), 0x3C3C_0000],
+            &[vop2("v_lshlrev_b32", 10, inline(2), v(0))],
+            &[vop2("v_add_nc_u32", 10, LITERAL, v(10)), 1024],
+            &[sopp("s_waitcnt", 0)],
+            &mimg16("image_sample_lz", 3, &[1, 2], [4, 24], flat(0x1)),
+            &mimg16("image_gather4_lz", 4, &[1, 2], [4, 24], flat(0x1)),
+            &mimg16("image_gather4_lz", 7, &[1, 2], [12, 24], flat(0x1)),
+            &mimg16("image_sample_lz", 11, &[1, 2], [28, 24], flat(0x7)),
+            &[sopp("s_waitcnt", 0)],
+            &store_at(3, 0),
+            &store_at(4, 128),
+            &store_at(5, 256),
+            &store_at(7, 384),
+            &store_at(8, 512),
+            &store_at(11, 640),
+            &store_at(12, 768),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let images = [(3, &floats), (4, &counts), (5, &colors)].map(|(index, texture)| Image {
+            index,
+            texture,
+            view: TextureView::Array,
+            writable: false,
+        });
+        let program = compute(&code, false, 32, 0);
+        check_valid(&program);
+        let memory = execute(&mut gpu, &program, 1, &[BASE, 0], &memory, &images, &[]);
+        check_16_bit_samples(&memory);
+    }
+
+    /// 64-bit image atomics change a texel's two channels as one value,
+    /// compare and swap included, and give its old value back when asked.
+    #[test]
+    fn atomics_on_64_bits() {
+        let Ok(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let target = Texture::new(&gpu, TexelFormat::Rg32Uint, [4, 8, 1], true).unwrap();
+        let initial: Vec<u64> = (0..32_u64)
+            .map(|lane| match lane % 4 {
+                0 => 1 << 32 | 5,
+                1 => 0xFFFF_FFFF,
+                2 => lane << 40 | 0xFFFF_FFF0,
+                _ => 7,
+            })
+            .collect();
+        let texels: Vec<u32> = initial.iter().flat_map(|&value| halves_of(value)).collect();
+        target.upload(&mut gpu, &bytes(&texels)).unwrap();
+        let mut memory = vec![0_u32; 640];
+        let mut expected = Vec::new();
+        for (lane, &old) in (0..32_u64).zip(&initial) {
+            let largest = match lane % 4 {
+                0 => 0xFFFF_FFFF,
+                1 => 1 << 32,
+                2 => lane << 40 | 3,
+                _ => u64::MAX,
+            };
+            let added = match lane % 4 {
+                0 => 0xFFFF_FFFF,
+                3 => 0x10,
+                _ => 1,
+            };
+            let maximum = old.max(largest);
+            let sum = maximum.wrapping_add(added);
+            let compared = if lane % 2 == 0 { sum } else { sum ^ 1 };
+            let swapped = lane * 0x1_0000_0001 + 0x1234;
+            let least = if lane % 3 == 0 { 0 } else { u64::MAX };
+            let start = usize::try_from(lane * 8).unwrap();
+            for (offset, value) in [largest, added, swapped, compared].into_iter().enumerate() {
+                memory[start + 2 * offset..start + 2 * offset + 2]
+                    .copy_from_slice(&halves_of(value));
+            }
+            let start = usize::try_from(256 + lane * 2).unwrap();
+            memory[start..start + 2].copy_from_slice(&halves_of(least));
+            let after = if sum == compared { swapped } else { sum };
+            expected.push(([old, maximum, sum], after.min(least)));
+        }
+        let flat = [DIM_2D, 0x3];
+        let code = assemble(&[
+            &[vop2("v_lshlrev_b32", 11, inline(5), v(0))],
+            &global("global_load_dwordx4", 11, 0, 0, 3, 0, false),
+            &global("global_load_dwordx4", 11, 0, 0, 7, 16, false),
+            &[vop2("v_lshlrev_b32", 12, inline(3), v(0))],
+            &global("global_load_dwordx2", 12, 0, 0, 13, 1024, false),
+            &[vop2("v_and_b32", 1, inline(3), v(0))],
+            &[vop2("v_lshrrev_b32", 2, inline(2), v(0))],
+            &[sopp("s_waitcnt", 0)],
+            &mimg("image_atomic_umax", 3, &[1, 2], [4, 0], flat, true),
+            &mimg("image_atomic_add", 5, &[1, 2], [4, 0], flat, true),
+            &mimg(
+                "image_atomic_cmpswap",
+                7,
+                &[1, 2],
+                [4, 0],
+                [DIM_2D, 0xF],
+                true,
+            ),
+            &mimg("image_atomic_umin", 13, &[1, 2], [4, 0], flat, false),
+            &[sopp("s_waitcnt", 0)],
+            &[vop2("v_lshlrev_b32", 10, inline(2), v(0))],
+            &[vop2("v_add_nc_u32", 10, LITERAL, v(10)), 1536],
+            &store_at(3, 0),
+            &store_at(4, 128),
+            &store_at(5, 256),
+            &store_at(6, 384),
+            &store_at(7, 512),
+            &store_at(8, 640),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let user = assemble(&[&[BASE, 0, 0, 0], &descriptor(3, WRITABLE | UINT)]);
+        let images = [Image {
+            index: 3,
+            texture: &target,
+            view: TextureView::Array,
+            writable: true,
+        }];
+        let program = compute(&code, false, 32, 0);
+        check_valid(&program);
+        let memory = execute(&mut gpu, &program, 1, &user, &memory, &images, &[]);
+        let results = |slot: usize| &memory[384 + 32 * slot..416 + 32 * slot];
+        let texels = words(&target.download(&mut gpu).unwrap());
+        for (lane, (olds, last)) in expected.iter().enumerate() {
+            for (step, &old) in olds.iter().enumerate() {
+                let found = [results(2 * step)[lane], results(2 * step + 1)[lane]];
+                assert_eq!(found, halves_of(old), "old value {step} of lane {lane}");
+            }
+            assert_eq!(
+                texels[2 * lane..2 * lane + 2],
+                halves_of(*last),
+                "texel {lane}"
+            );
+        }
+    }
+
+    /// Texel coordinates at the centres of a 4 by 4 texture for each lane
+    /// of a wave of 32, two dwords a lane, lanes 16 on as lanes 0 on.
+    fn centres() -> Vec<u32> {
+        let mut memory = vec![0_u32; 64];
+        for lane in 0..32_usize {
+            let (x, y) = at(lane % 16);
+            let (x, y) = (
+                f32::from(u8::try_from(x).unwrap()),
+                f32::from(u8::try_from(y).unwrap()),
+            );
+            memory[2 * lane] = ((x + 0.5) / 4.0).to_bits();
+            memory[2 * lane + 1] = ((y + 0.5) / 4.0).to_bits();
+        }
+        memory
+    }
+
+    /// The words loading each lane's coordinates from [`centres`] into
+    /// `v1` and `v2`, and building a clamping point sampler in `s[16:19]`.
+    fn centre_prologue() -> Vec<u32> {
+        assemble(&[
+            &[vop2("v_lshlrev_b32", 6, inline(3), v(0))],
+            &global("global_load_dword", 6, 0, 0, 1, 0, false),
+            &global("global_load_dword", 6, 0, 0, 2, 4, false),
+            &scalar_literal(16, 0x92),
+            &scalar_literal(17, 0x00C0_0000),
+            &scalar_literal(18, 0x1400_0000),
+            &scalar_literal(19, 0),
+            &[sopp("s_waitcnt", 0)],
+        ])
+    }
+
+    /// A program sampling with an offset register written under the lanes
+    /// `s20` keeps, after which `change` changes the lanes by `s21`.
+    fn offset_program(change: u32) -> Vec<u32> {
+        assemble(&[
+            &centre_prologue(),
+            &[vop1("v_mov_b32", 7, LITERAL), 0xDEAD],
+            &[sop1("s_and_saveexec_b32", 22, 20)],
+            &[vop1("v_mov_b32", 3, LITERAL), 0x0101],
+            &[change],
+            &mimg(
+                "image_sample_lz_o",
+                7,
+                &[3, 1, 2],
+                [4, 16],
+                [DIM_2D, 1],
+                false,
+            ),
+            &[sopp("s_waitcnt", 0)],
+            &[sop1("s_mov_b32", 126, 22)],
+            &[vop2("v_lshlrev_b32", 10, inline(2), v(0))],
+            &store_at(7, 256),
+            &[sopp("s_endpgm", 0)],
+        ])
+    }
+
+    /// An offset register written under some lanes is the constant it was
+    /// given in every lane that samples with it while those lanes only
+    /// shrink; once they may grow, its value is not known.
+    #[test]
+    fn takes_offsets_the_sampling_lanes_hold() {
+        let narrowed = compute(
+            &offset_program(sop2("s_and_b32", 126, 126, 21)),
+            false,
+            32,
+            0,
+        );
+        check_valid(&narrowed);
+        let saved = sop1("s_and_saveexec_b32", 23, 21);
+        let narrowed_again = compute(&offset_program(saved), false, 32, 0);
+        check_valid(&narrowed_again);
+        let widened = compute(
+            &offset_program(sop2("s_or_b32", 126, 126, 21)),
+            false,
+            32,
+            0,
+        );
+        assert_eq!(
+            translate(&widened, &Signatures::default()).map(|_| ()),
+            Err(Refusal::Feature("image offsets made at run time"))
+        );
+        let Ok(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let texture = Texture::new(&gpu, TexelFormat::R32Float, [4, 4, 1], false).unwrap();
+        let texels: Vec<u32> = (0..16)
+            .map(|texel| sampled(at(texel).0, at(texel).1).to_bits())
+            .collect();
+        texture.upload(&mut gpu, &bytes(&texels)).unwrap();
+        let (kept, narrowing) = (0x00FF_FF0F_u32, 0x0F0F_0F0F_u32);
+        let user = assemble(&[
+            &[BASE, 0, 0, 0],
+            &descriptor(3, FLOAT),
+            &[0; 4],
+            &[0; 4],
+            &[kept, narrowing],
+        ]);
+        let images = [Image {
+            index: 3,
+            texture: &texture,
+            view: TextureView::Array,
+            writable: false,
+        }];
+        let memory = [centres(), vec![0; 64]].concat();
+        for program in [&narrowed, &narrowed_again] {
+            let memory = execute(&mut gpu, program, 1, &user, &memory, &images, &[]);
+            for lane in 0..32 {
+                let (x, y) = at(lane % 16);
+                let expected = if (kept & narrowing) >> lane & 1 == 0 {
+                    0xDEAD
+                } else {
+                    sampled((x + 1).min(3), (y + 1).min(3)).to_bits()
+                };
+                assert_eq!(memory[64 + lane], expected, "lane {lane}");
+            }
+        }
+    }
+
+    /// Gathers take offsets made at run time, six bits signed an axis, the
+    /// other bits of the offset dword ignored; a texture 64 texels wide
+    /// shows the whole range.
+    #[test]
+    fn gathers_with_offsets_made_at_run_time() {
+        let shifts: [i32; 11] = [-2, -1, 0, 1, 2, 7, -8, 20, -20, 31, -32];
+        let offset = |lane: usize| (shifts[lane % 11], shifts[(lane * 3 + 1) % 11] / 8);
+        let place = |lane: usize| (16 + lane % 32, lane % 4);
+        let field = |value: i32| value.cast_unsigned() & 0x3F;
+        let mut memory = vec![0_u32; 352];
+        for lane in 0..32 {
+            let (x, y) = place(lane);
+            let (x, y) = (
+                f32::from(u8::try_from(x).unwrap()),
+                f32::from(u8::try_from(y).unwrap()),
+            );
+            memory[2 * lane] = ((x + 0.5) / 64.0).to_bits();
+            memory[2 * lane + 1] = ((y + 0.5) / 4.0).to_bits();
+            let (dx, dy) = offset(lane);
+            memory[64 + lane] = 0xFF00_C0C0 | field(dx) | field(dy) << 8;
+        }
+        let code = assemble(&[
+            &centre_prologue(),
+            &[vop2("v_lshlrev_b32", 9, inline(2), v(0))],
+            &global("global_load_dword", 9, 0, 0, 3, 256, false),
+            &[sopp("s_waitcnt", 0)],
+            &mimg(
+                "image_gather4_lz_o",
+                10,
+                &[3, 1, 2],
+                [4, 16],
+                [DIM_2D, 1],
+                false,
+            ),
+            &[sopp("s_waitcnt", 0)],
+            &[vop2("v_lshlrev_b32", 14, inline(4), v(0))],
+            &global("global_store_dwordx4", 14, 10, 0, 0, 512, false),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let program = compute(&code, false, 32, 0);
+        check_valid(&program);
+        let Ok(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let wide = |x: usize, y: usize| f32::from(u16::try_from(64 * y + x).unwrap()) + 0.5;
+        let texture = Texture::new(&gpu, TexelFormat::R32Float, [64, 4, 1], false).unwrap();
+        let texels: Vec<u32> = (0..256)
+            .map(|texel| wide(texel % 64, texel / 64).to_bits())
+            .collect();
+        texture.upload(&mut gpu, &bytes(&texels)).unwrap();
+        let user = assemble(&[&[BASE, 0, 0, 0], &descriptor(3, FLOAT)]);
+        let images = [Image {
+            index: 3,
+            texture: &texture,
+            view: TextureView::Array,
+            writable: false,
+        }];
+        let memory = execute(&mut gpu, &program, 1, &user, &memory, &images, &[]);
+        for lane in 0..32 {
+            let (x, y) = place(lane);
+            let (dx, dy) = offset(lane);
+            let left = i32::try_from(x).unwrap() + dx;
+            let top = i32::try_from(y).unwrap() + dy;
+            let texel = |x: i32, y: i32| {
+                let x = usize::try_from(x.clamp(0, 63)).unwrap();
+                wide(x, usize::try_from(y.clamp(0, 3)).unwrap()).to_bits()
+            };
+            let expected = [
+                texel(left, top + 1),
+                texel(left + 1, top + 1),
+                texel(left + 1, top),
+                texel(left, top),
+            ];
+            assert_eq!(
+                memory[128 + 4 * lane..132 + 4 * lane],
+                expected,
+                "lane {lane}"
+            );
+        }
+    }
+
+    /// The low and high dwords of `value`.
+    fn halves_of(value: u64) -> [u32; 2] {
+        [
+            u32::try_from(value & 0xFFFF_FFFF).unwrap(),
+            u32::try_from(value >> 32).unwrap(),
+        ]
+    }
+
+    /// The 64-bit texel lane `lane` of [`halves_of_a_wave_of_64`] starts
+    /// with, below or above what its atomic gives.
+    fn first_texel(lane: u64) -> u64 {
+        if lane.is_multiple_of(3) {
+            8 << 32
+        } else {
+            5 << 32 | 0xFFFF_FFFF
+        }
+    }
+
+    /// Checks what the program of [`halves_of_a_wave_of_64`] left in
+    /// `memory` and the texels `stored`, its four-channel texture holding
+    /// `colors`.
+    fn check_wave_of_64(memory: &[u32], stored: &[u32], colors: &[f32]) {
+        let results = |slot: usize| &memory[256 + 64 * slot..320 + 64 * slot];
+        for lane in 0..64 {
+            let texel = lane % 16;
+            let float = toward_zero(FLOATS[texel]);
+            assert_eq!(results(0)[lane], 0xABCD_0000 | float, "float {lane}");
+            let channel = |channel: usize| toward_zero(colors[4 * texel + channel]);
+            assert_eq!(results(1)[lane], pair(channel(0), channel(1)), "xy {lane}");
+            assert_eq!(results(2)[lane], 0x9ABC_0000 | channel(2), "z {lane}");
+            let index = u64::try_from(lane).unwrap();
+            let old = first_texel(index);
+            let found = [results(3)[lane], results(4)[lane]];
+            assert_eq!(found, halves_of(old), "old {lane}");
+            let largest = old.max(7 << 32 | index);
+            assert_eq!(
+                stored[2 * lane..2 * lane + 2],
+                halves_of(largest),
+                "texel {lane}"
+            );
+        }
+    }
+
+    /// In a wave of 64, both halves of each lane get their own 16-bit
+    /// results, an odd last one keeping its register's high half, and
+    /// their own 64-bit atomics' old values.
+    #[test]
+    fn halves_of_a_wave_of_64() {
+        let Ok(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let made = |format, size: [u32; 2], unordered| {
+            Texture::new(&gpu, format, [size[0], size[1], 1], unordered).unwrap()
+        };
+        let floats = made(TexelFormat::R32Float, [4, 4], false);
+        let quads = made(TexelFormat::Rgba32Float, [4, 4], false);
+        let target = made(TexelFormat::Rg32Uint, [8, 8], true);
+        floats
+            .upload(&mut gpu, &bytes(&FLOATS.map(f32::to_bits)))
+            .unwrap();
+        let colors: Vec<f32> = (0..64_u16)
+            .map(|at| (f32::from(at) - 30.0) / 9.0 * 1.000_7)
+            .collect();
+        let texels: Vec<u32> = colors.iter().map(|value| value.to_bits()).collect();
+        quads.upload(&mut gpu, &bytes(&texels)).unwrap();
+        let texels: Vec<u32> = (0..64)
+            .flat_map(|lane| halves_of(first_texel(lane)))
+            .collect();
+        target.upload(&mut gpu, &bytes(&texels)).unwrap();
+        let mut memory = vec![0_u32; 640];
+        for (slot, (index, variant)) in [(3, FLOAT), (4, FLOAT), (5, WRITABLE | UINT)]
+            .into_iter()
+            .enumerate()
+        {
+            memory[8 * slot..8 * slot + 8].copy_from_slice(&descriptor(index, variant));
+        }
+        let code = assemble(&[
+            &[vop2("v_and_b32", 1, inline(3), v(0))],
+            &[vop2("v_lshrrev_b32", 2, inline(2), v(0))],
+            &[vop2("v_and_b32", 2, inline(3), v(2))],
+            &[vop2("v_and_b32", 11, inline(7), v(0))],
+            &[vop2("v_lshrrev_b32", 12, inline(3), v(0))],
+            &[vop1("v_mov_b32", 13, v(0))],
+            &[vop1("v_mov_b32", 14, inline(7))],
+            &[vop1("v_mov_b32", 3, LITERAL), 0xABCD_0000],
+            &[vop1("v_mov_b32", 9, LITERAL), 0x9ABC_0000],
+            &[vop2("v_lshlrev_b32", 10, inline(2), v(0))],
+            &[vop2("v_add_nc_u32", 10, LITERAL, v(10)), 1024],
+            &load_descriptor(4, 0),
+            &load_descriptor(12, 32),
+            &load_descriptor(20, 64),
+            &[sopp("s_waitcnt", 0)],
+            &mimg16("image_load", 3, &[1, 2], [4, 0], [DIM_2D, 0x1]),
+            &mimg16("image_load", 8, &[1, 2], [12, 0], [DIM_2D, 0x7]),
+            &mimg(
+                "image_atomic_umax",
+                13,
+                &[11, 12],
+                [20, 0],
+                [DIM_2D, 0x3],
+                true,
+            ),
+            &[sopp("s_waitcnt", 0)],
+            &store_at(3, 0),
+            &store_at(8, 256),
+            &store_at(9, 512),
+            &store_at(13, 768),
+            &store_at(14, 1024),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let program = compute(&code, true, 64, 0);
+        check_valid(&program);
+        let images = [(3, &floats, false), (4, &quads, false), (5, &target, true)].map(
+            |(index, texture, writable)| Image {
+                index,
+                texture,
+                view: TextureView::Array,
+                writable,
+            },
+        );
+        let memory = execute(&mut gpu, &program, 1, &[BASE, 0], &memory, &images, &[]);
+        let stored = words(&target.download(&mut gpu).unwrap());
+        check_wave_of_64(&memory, &stored, &colors);
     }
 }

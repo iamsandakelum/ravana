@@ -61,6 +61,32 @@ pub struct Region {
     pub kind: u32,
 }
 
+/// Whether every byte of the `bytes` bytes at `address` is committed and
+/// readable, so a read cannot fault.
+pub fn readable(address: usize, bytes: usize) -> bool {
+    const COMMITTED: u32 = 0x1000;
+    const NO_ACCESS: u32 = 0x01;
+    const GUARD: u32 = 0x100;
+    const READABLE: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+    let Some(end) = address.checked_add(bytes) else {
+        return false;
+    };
+    let mut at = address;
+    while at < end {
+        let Ok(region) = query(at) else {
+            return false;
+        };
+        let usable = region.state == COMMITTED
+            && region.protect & (NO_ACCESS | GUARD) == 0
+            && region.protect & READABLE != 0;
+        if !usable || region.size == 0 {
+            return false;
+        }
+        at = region.base.saturating_add(region.size);
+    }
+    true
+}
+
 /// Allocates `size` bytes with Windows allocation type `kind` and
 /// protection `protect`, at `base` when given, else anywhere within
 /// `placement`. Returns the start address.

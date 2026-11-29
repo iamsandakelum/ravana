@@ -454,6 +454,7 @@ name = "ravana-gpu"
 version = "0.1.0"
 dependencies = [
  "ravana-core",
+ "ravana-d3d",
  "ravana-formats",
  "ravana-sys",
  "tracing",
