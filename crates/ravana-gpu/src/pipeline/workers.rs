@@ -31,6 +31,50 @@ const REPORT_EVERY: Duration = Duration::from_secs(5);
 /// How many reasons for missing pipelines are listed at most.
 const LISTED: usize = 16;
 
+/// The free physical memory below which background workers wait, in MiB
+/// unless `RAVANA_PIPELINE_FREE_MIB` says otherwise: the game's own needs
+/// come first.
+const FREE_FLOOR_MIB: u64 = 4096;
+
+/// How long a background worker waits before looking at free memory again.
+const MEMORY_RETRY: Duration = Duration::from_secs(1);
+
+/// Whether background workers are waiting for memory, for the log.
+static SHORT_OF_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The free physical memory background workers leave, in bytes.
+fn free_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("RAVANA_PIPELINE_FREE_MIB")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(FREE_FLOOR_MIB)
+            << 20
+    })
+}
+
+/// Waits while free physical memory is below [`free_floor`], logging when
+/// background building pauses and resumes.
+fn wait_for_memory() {
+    loop {
+        let free =
+            ravana_sys::memory::status().map_or(u64::MAX, |status| status.available_physical);
+        let short = free < free_floor();
+        if SHORT_OF_MEMORY.swap(short, Ordering::AcqRel) != short {
+            if short {
+                tracing::info!(target: "pipelines", free_mib = free >> 20, "background pipeline building waits for memory");
+            } else {
+                tracing::info!(target: "pipelines", free_mib = free >> 20, "background pipeline building goes on");
+            }
+        }
+        if !short {
+            return;
+        }
+        std::thread::sleep(MEMORY_RETRY);
+    }
+}
+
 /// Pipelines waiting for a worker.
 #[derive(Debug, Default)]
 struct Queue {
@@ -362,6 +406,9 @@ fn run(urgent: bool, efficiency: &[u32]) {
     let _ = cpu::set_current_thread_priority(priority);
     let pool = pool();
     loop {
+        if !urgent {
+            wait_for_memory();
+        }
         let Some(pipeline) = next(pool, urgent) else {
             if STARTED.get().is_some() {
                 report(pool, false);
