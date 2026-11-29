@@ -22,7 +22,7 @@ use ravana_core::memory::{Class, Event, Section as Shown};
 use ravana_sys::section::{Section, View};
 use ravana_sys::vm::{self, Placement};
 
-use super::{budget, events, physical};
+use super::{budget, events, physical, region};
 
 /// Bytes of a chunk that small commits share.
 pub(crate) const CHUNK: usize = 64 << 20;
@@ -116,7 +116,11 @@ impl Chunk {
     /// Zeroes `[offset, offset + bytes)` of the chunk. Returns false when
     /// the chunk has no view or the range runs past it.
     fn zero(&self, offset: usize, bytes: usize) -> bool {
-        let Some(window) = self.window.get_or_init(|| self.section.map().ok()).as_ref() else {
+        let Some(window) = self
+            .window
+            .get_or_init(|| self.section.map_within(region::HOST_VIEWS).ok())
+            .as_ref()
+        else {
             return false;
         };
         if offset
@@ -752,6 +756,7 @@ mod tests {
         lowest: 1 << 32,
         highest: (1 << 37) - 1,
         alignment: 0,
+        top_down: false,
     };
 
     /// The class tests declare.
@@ -873,6 +878,7 @@ mod tests {
             lowest: 0x1_0000,
             highest: 0xFFFF_FFFF,
             alignment: 2 << 20,
+            top_down: false,
         };
         let at = block(100_000, low, Class::DeviceOnly).unwrap();
         assert!(at < 1 << 32 && at.is_multiple_of(2 << 20));

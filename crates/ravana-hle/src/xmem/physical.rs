@@ -20,7 +20,7 @@ use ravana_sys::section::{Section, View};
 use ravana_sys::vm;
 
 use super::graphics::MAX_SECTION;
-use super::{classes, events};
+use super::{classes, events, region};
 use crate::{FALSE, TRUE};
 
 /// Bytes per page.
@@ -68,7 +68,7 @@ impl Backing {
     /// The first byte of the whole-section view.
     fn window(&self) -> Option<usize> {
         self.window
-            .get_or_init(|| self.section.map().ok())
+            .get_or_init(|| self.section.map_within(region::HOST_VIEWS).ok())
             .as_ref()
             .map(|view| view.as_ptr().addr())
     }
@@ -748,6 +748,7 @@ mod tests {
             lowest: 1 << 32,
             highest: (1 << 37) - 1,
             alignment: 0,
+            top_down: false,
         };
         let base = vm::reserve_placeholder(4 * PAGE, placement).unwrap();
         note_placeholder(base, 4 * PAGE);
@@ -780,6 +781,7 @@ mod tests {
             lowest: 1 << 32,
             highest: (1 << 40) - 1,
             alignment: 0,
+            top_down: false,
         };
         let base = vm::reserve_placeholder(8 * PAGE, placement).unwrap();
         note_placeholder(base, 8 * PAGE);
