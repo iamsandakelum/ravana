@@ -18,6 +18,7 @@ ravana-title = { path = "crates/ravana-title" }
 ravana-pe = { path = "crates/ravana-pe" }
 ravana-loader = { path = "crates/ravana-loader" }
 ravana-hle = { path = "crates/ravana-hle" }
+ravana-gpu = { path = "crates/ravana-gpu" }
 
 anyhow = "1.0.104"
 blake3 = "1.8.8"

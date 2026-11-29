@@ -8,6 +8,14 @@ mod heap;
 pub(crate) mod physical;
 pub(crate) mod region;
 
+/// `XMemAlloc` and `XMemFree`.
+pub(crate) fn allocator() -> (
+    unsafe extern "system" fn(usize, u64) -> *mut std::ffi::c_void,
+    unsafe extern "system" fn(*mut std::ffi::c_void, u64),
+) {
+    (heap::alloc, heap::free)
+}
+
 /// Ravana's implementation of the `xmem.dll` export `name`, if any.
 pub(crate) fn find(name: &str) -> Option<*const ()> {
     let function = match name {

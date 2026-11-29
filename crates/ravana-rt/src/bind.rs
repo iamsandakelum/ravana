@@ -106,7 +106,7 @@ fn symbol_of(image: LoadedImage, entry: u64) -> Symbol {
 /// Ravana's own implementation of `symbol` from `dll`, if it has one.
 fn ravana_function(dll: &str, symbol: &Symbol) -> Option<usize> {
     match symbol {
-        Symbol::Name(name) => ravana_hle::find(dll, name),
+        Symbol::Name(name) => ravana_hle::find(dll, name).or_else(|| ravana_gpu::find(dll, name)),
         Symbol::Ordinal(ordinal) => ravana_hle::find_ordinal(dll, *ordinal),
     }
 }

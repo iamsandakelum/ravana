@@ -4,6 +4,7 @@
 //! point.
 
 mod bind;
+mod crash;
 mod image;
 mod stubs;
 
@@ -52,8 +53,12 @@ fn bootstrap() -> Result<u32, String> {
         .and_then(|key| key.parse::<ravana_core::Console>().ok())
         .unwrap_or_default();
     ravana_hle::configure(console);
+    ravana_gpu::configure(console);
+    let (alloc, free) = ravana_hle::game_allocator();
+    ravana_gpu::use_allocator(alloc, free);
     tracing::info!(console = console.name(), "runtime started");
     mount_drives();
+    crash::install();
     let module = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
     let image = LoadedImage::new(module.0.cast::<u8>().cast_const());
     let boot = image.boot_record()?;

@@ -1,6 +1,7 @@
 //! Stand-ins for imports nobody implements yet. Each is a small generated
-//! thunk that passes its import's name to [`unimplemented_import`], which logs it
-//! the first time and returns zero to the game.
+//! thunk that passes its import's name to a handler, which logs it the first
+//! time and returns zero to the game, or the object for a C++ constructor,
+//! as constructors return it.
 
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -18,6 +19,12 @@ const THUNK_SIZE: usize = 32;
 
 /// Thunks per block of executable memory.
 const THUNKS_PER_BLOCK: usize = 2048;
+
+/// The `mov` opcode byte that loads `rcx`, the first argument.
+const LOAD_RCX: u8 = 0xB9;
+
+/// The `mov` opcode byte that loads `rdx`, the second argument.
+const LOAD_RDX: u8 = 0xBA;
 
 /// One import a thunk stands in for.
 #[derive(Debug)]
@@ -69,10 +76,17 @@ pub(crate) fn make(dll: &str, symbol: &Symbol) -> Result<usize, String> {
         ));
     }
     let address = block.base + block.used * THUNK_SIZE;
+    let constructor = matches!(symbol, Symbol::Name(name) if name.starts_with("??0"));
+    let (register, handler) = if constructor {
+        (LOAD_RDX, unimplemented_constructor as *const () as usize)
+    } else {
+        (LOAD_RCX, unimplemented_import as *const () as usize)
+    };
     write_thunk(
         address,
+        register,
         std::ptr::from_ref(info) as usize,
-        unimplemented_import as *const () as usize,
+        handler,
     );
     block.used += 1;
     Ok(address)
@@ -120,15 +134,16 @@ fn allocate_block() -> Result<usize, String> {
     Ok(base as usize)
 }
 
-/// Writes `mov rcx, info; mov rax, handler; jmp rax` at `address`.
+/// Writes `mov <register>, info; mov rax, handler; jmp rax` at `address`,
+/// `register` being the `mov` opcode byte of the register to load.
 ///
 /// # Safety
 ///
 /// `address` is a free, writable thunk slot in the current block.
-fn write_thunk(address: usize, info: usize, handler: usize) {
+fn write_thunk(address: usize, register: u8, info: usize, handler: usize) {
     let mut code = [0xCC_u8; THUNK_SIZE];
     code[0] = 0x48;
-    code[1] = 0xB9;
+    code[1] = register;
     code[2..10].copy_from_slice(&info.to_le_bytes());
     code[10] = 0x48;
     code[11] = 0xB8;
@@ -138,10 +153,23 @@ fn write_thunk(address: usize, info: usize, handler: usize) {
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), address as *mut u8, THUNK_SIZE) };
 }
 
-/// What every stub calls: logs the import the first time and returns zero.
+/// What every stub but a constructor's calls: logs the import the first
+/// time and returns zero.
 extern "system" fn unimplemented_import(info: &'static StubInfo) -> u64 {
+    report(info);
+    0
+}
+
+/// What a constructor's stub calls: logs the import the first time and
+/// returns the object it was given.
+extern "system" fn unimplemented_constructor(this: usize, info: &'static StubInfo) -> usize {
+    report(info);
+    this
+}
+
+/// Logs an unimplemented import the first time it is called.
+fn report(info: &StubInfo) {
     if !info.reported.swap(true, Ordering::Relaxed) {
         tracing::warn!(import = info.name.as_str(), "unimplemented import called");
     }
-    0
 }

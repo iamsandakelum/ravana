@@ -1,0 +1,398 @@
+//! Command allocators and command lists. The game's inlined code writes GPU
+//! packets into a list only while the list's put pointer is below a limit,
+//! and calls the list's method otherwise; Ravana keeps the pointer and
+//! every limit at zero, so every command arrives as a call. Until the
+//! graphics translation records them, calls are taken and dropped.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12CommandAllocator, ID3D12CommandList, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList1, ID3D12GraphicsCommandList2, ID3D12GraphicsCommandList3,
+    ID3D12GraphicsCommandList4, ID3D12GraphicsCommandList5, ID3D12GraphicsCommandList6,
+    ID3D12GraphicsCommandList7, ID3D12GraphicsCommandList8,
+};
+use windows::core::{GUID, Interface};
+
+use crate::memory::Block;
+use crate::object::{
+    E_INVALIDARG, Kind, Object, PAGEABLE, S_OK, SLOTS, Table, add_ref, hand_over, kind,
+    missing_slots, query, release, table,
+};
+
+/// Bytes of each block upload allocations come from.
+const UPLOAD_BLOCK: usize = 1 << 20;
+
+/// Calls taken and dropped, one bit per slot, for the log.
+static TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The allocator's method table.
+static ALLOCATOR_TABLE: Table = Table({
+    let mut slots: [*const (); SLOTS] = table(
+        missing_slots!(kind::ALLOCATOR),
+        query::<AllocatorState> as *const (),
+        add_ref::<AllocatorState> as *const (),
+        release::<AllocatorState> as *const (),
+    );
+    slots[8] = allocator_reset as *const ();
+    slots[9] = allocator_reset as *const ();
+    slots
+});
+
+/// The list's method table: the calls Ravana answers, the rest taken.
+static LIST_TABLE: Table = Table({
+    let mut slots: [*const (); SLOTS] = table(
+        taken_slots(),
+        query::<ListState> as *const (),
+        add_ref::<ListState> as *const (),
+        release::<ListState> as *const (),
+    );
+    slots[8] = list_type as *const ();
+    slots[9] = close as *const ();
+    slots[10] = reset as *const ();
+    slots[139] = reset_x as *const ();
+    slots[148] = allocate_upload as *const ();
+    slots
+});
+
+/// A command allocator.
+#[repr(C)]
+#[derive(Debug)]
+pub(crate) struct AllocatorState {
+    /// The list type.
+    kind: u32,
+}
+
+impl Kind for AllocatorState {
+    const IIDS: &'static [GUID] = &[
+        PAGEABLE[0],
+        PAGEABLE[1],
+        PAGEABLE[2],
+        PAGEABLE[3],
+        ID3D12CommandAllocator::IID,
+    ];
+}
+
+/// A command list, laid out as the game's inlined code reads it.
+#[repr(C)]
+#[derive(Debug)]
+pub(crate) struct ListState {
+    /// The list type.
+    kind: u32,
+    /// The put pointer, then the plain, draw, API and unbiased API limits,
+    /// at offset 0x18: all zero, so every inline check fails.
+    put: [u64; 5],
+    /// Reserved by the console.
+    reserved: [u32; 64],
+    /// Root argument state the inline code keeps for graphics.
+    graphics_root: [u32; 128],
+    /// Root argument state the inline code keeps for compute.
+    compute_root: [u32; 128],
+    /// A pipeline's 32 bytes the game's state flush copies in, ending at
+    /// offset 0x560.
+    pipeline_shadow: [u32; 8],
+    /// Room the newer layout uses past 0x560.
+    newer: [u32; 256],
+    /// Memory handed out for uploads, kept until the list is reset.
+    uploads: Mutex<Uploads>,
+}
+
+/// Upload memory a list has handed out.
+#[derive(Debug, Default)]
+struct Uploads {
+    /// Blocks in use; the last one is being filled.
+    blocks: Vec<Block>,
+    /// Bytes used of the last block.
+    used: usize,
+}
+
+impl Kind for ListState {
+    const IIDS: &'static [GUID] = &[
+        PAGEABLE[0],
+        PAGEABLE[1],
+        PAGEABLE[2],
+        PAGEABLE[3],
+        ID3D12CommandList::IID,
+        ID3D12GraphicsCommandList::IID,
+        ID3D12GraphicsCommandList1::IID,
+        ID3D12GraphicsCommandList2::IID,
+        ID3D12GraphicsCommandList3::IID,
+        ID3D12GraphicsCommandList4::IID,
+        ID3D12GraphicsCommandList5::IID,
+        ID3D12GraphicsCommandList6::IID,
+        ID3D12GraphicsCommandList7::IID,
+        ID3D12GraphicsCommandList8::IID,
+        CONSOLE_LIST5,
+        CONSOLE_LIST6,
+    ];
+}
+
+/// The console's own `ID3D12GraphicsCommandList5`, whose id differs from
+/// the PC's.
+const CONSOLE_LIST5: GUID = GUID::from_u128(0x5505_0859_4024_474c_98cf_645b_51dc_4874);
+
+/// The console's own `ID3D12GraphicsCommandList6`, which the game asks
+/// for.
+const CONSOLE_LIST6: GUID = GUID::from_u128(0xc382_7890_4024_474c_98cf_645b_51dc_4874);
+
+/// The console's list description for `CreateCommandListX`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ListDesc {
+    /// The list type.
+    kind: u32,
+    /// Flags.
+    flags: u32,
+    /// Node mask.
+    nodes: u32,
+    /// Barrier batching.
+    barrier_batch: u32,
+}
+
+/// `CreateCommandAllocator(type, iid, out)`.
+///
+/// # Safety
+///
+/// `iid` is null or an interface id; `out` is null or room for a pointer.
+pub(crate) unsafe extern "system" fn create_allocator(
+    _device: *mut c_void,
+    kind: u32,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    let allocator = Object::create(&ALLOCATOR_TABLE, AllocatorState { kind });
+    unsafe { hand_over::<AllocatorState>(allocator, iid, out) }
+}
+
+/// Makes an open list of `kind`.
+///
+/// # Safety
+///
+/// `iid` is null or an interface id; `out` is null or room for a pointer.
+unsafe fn make(kind: u32, iid: *const GUID, out: *mut *mut c_void) -> i32 {
+    let list = Object::create(
+        &LIST_TABLE,
+        ListState {
+            kind,
+            put: [0; 5],
+            reserved: [0; 64],
+            graphics_root: [0; 128],
+            compute_root: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: Mutex::new(Uploads::default()),
+        },
+    );
+    unsafe { hand_over::<ListState>(list, iid, out) }
+}
+
+/// `CreateCommandList(nodes, type, allocator, pipeline, iid, out)`.
+///
+/// # Safety
+///
+/// `iid` is null or an interface id; `out` is null or room for a pointer.
+pub(crate) unsafe extern "system" fn create_list(
+    _device: *mut c_void,
+    _nodes: u32,
+    kind: u32,
+    _allocator: *mut c_void,
+    _pipeline: *mut c_void,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    unsafe { make(kind, iid, out) }
+}
+
+/// `CreateCommandListX(desc, allocator, pipeline, iid, out)`.
+///
+/// # Safety
+///
+/// `desc` is null or a console description; `iid` is null or an interface
+/// id; `out` is null or room for a pointer.
+pub(crate) unsafe extern "system" fn create_list_x(
+    _device: *mut c_void,
+    desc: *const ListDesc,
+    _allocator: *mut c_void,
+    _pipeline: *mut c_void,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let desc = unsafe { desc.read_unaligned() };
+    unsafe { make(desc.kind, iid, out) }
+}
+
+/// `ID3D12CommandAllocator::Reset`.
+extern "system" fn allocator_reset(_this: *mut c_void) -> i32 {
+    S_OK
+}
+
+/// `GetType`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's.
+unsafe extern "system" fn list_type(this: *mut c_void) -> u32 {
+    unsafe { Object::<ListState>::get(this) }.kind
+}
+
+/// `Close`.
+extern "system" fn close(_this: *mut c_void) -> i32 {
+    S_OK
+}
+
+/// `Reset(allocator, pipeline)`: upload memory goes back.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's.
+unsafe extern "system" fn reset(
+    this: *mut c_void,
+    _allocator: *mut c_void,
+    _pipeline: *mut c_void,
+) -> i32 {
+    let list = unsafe { Object::<ListState>::get(this) };
+    *list.uploads.lock().unwrap_or_else(PoisonError::into_inner) = Uploads::default();
+    S_OK
+}
+
+/// `ResetX(allocator, pipeline, flags)`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's.
+unsafe extern "system" fn reset_x(
+    this: *mut c_void,
+    allocator: *mut c_void,
+    pipeline: *mut c_void,
+    _flags: u32,
+) -> i32 {
+    unsafe { reset(this, allocator, pipeline) }
+}
+
+/// `AllocateFromCommandAllocatorX(size, alignment)`: memory the list owns
+/// until it is reset, written by the CPU and read by the GPU at the same
+/// address; null when there is none.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's.
+unsafe extern "system" fn allocate_upload(this: *mut c_void, size: u64, alignment: u64) -> *mut u8 {
+    let list = unsafe { Object::<ListState>::get(this) };
+    let (Ok(size), Ok(alignment)) = (usize::try_from(size), usize::try_from(alignment.max(1)))
+    else {
+        return std::ptr::null_mut();
+    };
+    if !alignment.is_power_of_two() {
+        return std::ptr::null_mut();
+    }
+    let mut uploads = list.uploads.lock().unwrap_or_else(PoisonError::into_inner);
+    let fits = uploads.blocks.last().is_some_and(|block| {
+        let start = uploads.used.next_multiple_of(alignment);
+        start + size <= block.size()
+    });
+    if !fits {
+        let Some(block) = Block::new(size.max(UPLOAD_BLOCK), alignment) else {
+            return std::ptr::null_mut();
+        };
+        uploads.blocks.push(block);
+        uploads.used = 0;
+    }
+    let start = uploads.used.next_multiple_of(alignment);
+    uploads.used = start + size;
+    let base = uploads
+        .blocks
+        .last()
+        .map_or(0, |block| usize::try_from(block.address()).unwrap_or(0));
+    (base + start) as *mut u8
+}
+
+/// The taken-call entries for the listed slots.
+macro_rules! taken_list {
+    ($($slot:literal)*) => {
+        [$(taken::<$slot> as *const ()),*]
+    };
+}
+
+/// Every list slot taken and dropped.
+const fn taken_slots() -> [*const (); SLOTS] {
+    taken_list!(
+        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29
+        30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56
+        57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83
+        84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107
+        108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127
+        128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147
+        148 149 150 151 152 153 154 155 156 157 158 159
+    )
+}
+
+/// A list call taken and dropped until the translation records it: the
+/// first of each slot is logged for the list of what the game uses.
+pub(crate) extern "system" fn taken<const SLOT: usize>(_this: *mut c_void) -> i32 {
+    let bit = 1_u64 << (SLOT % 64);
+    if let Some(word) = TAKEN.get(SLOT / 64)
+        && word.fetch_or(bit, Ordering::Relaxed) & bit == 0
+    {
+        tracing::debug!(
+            target: "d3d12",
+            slot = format_args!("{:#x}", SLOT * 8),
+            method = crate::names::method(kind::LIST, SLOT),
+            "command list call taken"
+        );
+    }
+    S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::c_void;
+
+    use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
+    use windows::core::Interface;
+
+    use super::{ListState, allocate_upload, create_list, list_type};
+
+    /// The put pointer is at 0x18 and the pipeline copy ends at 0x560.
+    #[test]
+    fn layout() {
+        assert_eq!(16 + std::mem::offset_of!(ListState, put), 0x18);
+        assert_eq!(
+            16 + std::mem::offset_of!(ListState, pipeline_shadow) + 32,
+            0x560
+        );
+    }
+
+    /// Lists report their type, start with zero limits and hand out
+    /// aligned upload memory.
+    #[test]
+    fn lists() {
+        let iid = ID3D12GraphicsCommandList::IID;
+        let mut list: *mut c_void = std::ptr::null_mut();
+        let result = unsafe {
+            create_list(
+                std::ptr::null_mut(),
+                0,
+                2,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &raw const iid,
+                &raw mut list,
+            )
+        };
+        assert_eq!(result, 0);
+        assert_eq!(unsafe { list_type(list) }, 2);
+        let mut limits = [0_u64; 5];
+        let field = list.cast::<u8>().wrapping_add(0x18);
+        unsafe { field.copy_to_nonoverlapping(limits.as_mut_ptr().cast::<u8>(), 40) };
+        assert_eq!(limits, [0; 5]);
+        let first = unsafe { allocate_upload(list, 100, 256) };
+        let second = unsafe { allocate_upload(list, 100, 256) };
+        assert!(!first.is_null() && first.addr() % 256 == 0);
+        assert_eq!(second.addr() - first.addr(), 256);
+    }
+}

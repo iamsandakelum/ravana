@@ -249,8 +249,10 @@ start the game straight into a save.
   any of Ravana's folders inside it. Another sits underneath the game itself
   and refuses every write the game tries to make there, whichever way the path
   is spelled.
-- **Offline.** Ravana never contacts online services. The only network traffic
-  is `ravana get`, when you run it.
+- **Offline.** Ravana never contacts online services, and neither can the
+  game: its network calls fail as on a console with no connection, so its
+  crash uploader never sends anything. The only network traffic is
+  `ravana get`, when you run it.
 - **Everything Ravana writes** lives in one folder, `%LOCALAPPDATA%\Ravana`:
 
   | Folder | What's in it | Safe to delete? |
@@ -356,7 +358,10 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 - [x] Console drives `G:` and `T:`, with the game folder write-protected
 - [x] Console DirectStorage: queues, priorities, zlib decompression, every core, writes straight into game memory
 - [x] Input system (no devices connected yet)
-- [ ] **Graphics device creation** ← next
+- [x] Graphics device: queues, command lists, fences, resources, root signatures and the frame clock, with memory taken from the game's own allocator as on the console
+- [x] Network kept off: the game never reaches the internet, not even its crash uploader
+- [x] Crash reports that name the game address and known causes
+- [ ] **Console texture layouts (the texture computer)** ← next
 - [ ] Console game services: users, saves, offline online-features
 
 **Graphics**

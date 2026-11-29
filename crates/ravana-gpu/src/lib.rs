@@ -1,0 +1,65 @@
+//! The console's Direct3D 12 for the game: the device and every object it
+//! makes, laid out as the game's inlined code expects. For now the objects
+//! answer as a working device whose GPU work is done as soon as it is
+//! submitted, so the game keeps booting while the translation onto the
+//! PC's Direct3D 12 is built behind the same objects.
+
+mod descriptor;
+mod device;
+mod dxgi;
+mod features;
+mod fence;
+mod frame;
+mod list;
+mod memory;
+mod names;
+mod object;
+mod pipeline;
+mod queue;
+mod resource;
+mod signature;
+
+use std::sync::OnceLock;
+
+use ravana_core::Console;
+
+pub use memory::{AllocRoutine, FreeRoutine, use_allocator};
+
+/// The console the game is told it runs on, once configured.
+static CONSOLE: OnceLock<Console> = OnceLock::new();
+
+/// Sets the console whose GPU the device describes. Only the first call
+/// counts; without one it is a Series X.
+pub fn configure(console: Console) {
+    let _ = CONSOLE.set(console);
+}
+
+/// The console whose GPU the device describes.
+fn console() -> Console {
+    CONSOLE.get().copied().unwrap_or_default()
+}
+
+/// The address of Ravana's implementation of `name` imported from `dll`
+/// (lowercase, with or without `.dll`), if Ravana has one.
+pub fn find(dll: &str, name: &str) -> Option<usize> {
+    let module = dll.strip_suffix(".dll").unwrap_or(dll);
+    let function = match (module, name) {
+        ("d3d12_xs", "D3D12XboxCreateDevice") => device::create as *const (),
+        ("d3d12_xs", "D3D12SerializeVersionedRootSignature") => signature::serialize as *const (),
+        _ => return None,
+    };
+    Some(function.addr())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find;
+
+    /// Device creation resolves; other names do not.
+    #[test]
+    fn resolves() {
+        assert!(find("d3d12_xs.dll", "D3D12XboxCreateDevice").is_some());
+        assert!(find("d3d12_xs", "D3D12XboxCreateDevice").is_some());
+        assert!(find("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX").is_none());
+    }
+}

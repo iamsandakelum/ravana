@@ -6,10 +6,12 @@
 mod com;
 mod crt;
 mod d3d12;
+mod debug;
 mod dstorage;
 mod files;
 mod gameinput;
 mod memory;
+mod net;
 mod system;
 mod vfs;
 mod xmem;
@@ -40,6 +42,15 @@ fn console() -> Console {
     CONSOLE.get().copied().unwrap_or_default()
 }
 
+/// The game's `XMemAlloc` and `XMemFree`, which go through the allocation
+/// hooks it exports. The console's own libraries take memory from them.
+pub fn game_allocator() -> (
+    unsafe extern "system" fn(usize, u64) -> *mut std::ffi::c_void,
+    unsafe extern "system" fn(*mut std::ffi::c_void, u64),
+) {
+    xmem::allocator()
+}
+
 /// The address of Ravana's implementation of `name` imported from `dll`
 /// (lowercase, with or without `.dll`), if Ravana has one.
 pub fn find(dll: &str, name: &str) -> Option<usize> {
@@ -49,9 +60,13 @@ pub fn find(dll: &str, name: &str) -> Option<usize> {
         "d3d12_xs" => d3d12::find(name),
         "xcrdapi" => dstorage::find(name),
         "ucrtbase" => crt::find(name),
+        "ws2_32" => net::find_socket(name),
+        "winhttp" => net::find_http(name),
         "kernel32" | "kernelbase" => memory::find(name)
             .or_else(|| files::find(name))
-            .or_else(|| system::find(name)),
+            .or_else(|| system::find(name))
+            .or_else(|| debug::find(name)),
+        _ if module.starts_with("api-ms-win-core-debug-") => debug::find(name),
         _ if module.starts_with("api-ms-win-core-memory-") => memory::find(name),
         _ if module.starts_with("api-ms-win-core-file-") => files::find(name),
         _ if module.starts_with("api-ms-win-core-sysinfo-") => system::find(name),
@@ -71,6 +86,7 @@ pub fn find_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
     let module = dll.strip_suffix(".dll").unwrap_or(dll);
     let function = match module {
         "gameinput" => gameinput::find_ordinal(ordinal),
+        "ws2_32" => net::find_socket_ordinal(ordinal),
         _ => None,
     }?;
     Some(function.addr())
@@ -96,5 +112,7 @@ mod tests {
         assert!(find("api-ms-win-crt-stdio-l1-1-0.dll", "_wfopen").is_some());
         assert!(find("api-ms-win-core-sysinfo-l1-1-0.dll", "GlobalMemoryStatusEx").is_some());
         assert!(find("xcrdapi.dll", "DStorageGetFactory").is_some());
+        assert!(find("winhttp.dll", "WinHttpSendRequest").is_some());
+        assert!(find_ordinal("ws2_32.dll", 4).is_some());
     }
 }
