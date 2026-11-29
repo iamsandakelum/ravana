@@ -590,6 +590,7 @@ fn remap_in_queue_order() {
         count: 1,
     }];
     let plan = memory.remap(&[(target, &range)], pool, 1);
+    crate::title::publish();
     assert_eq!(plan.pages(), 1);
     let target_page = page(usize::try_from(target).unwrap());
     assert_eq!(

@@ -625,6 +625,16 @@ pub fn memory_event(event: &Event) {
     TITLE.follow(event);
 }
 
+/// Makes every directory entry written so far reach the GPU; queues call
+/// this before each submission.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the queues publish before they submit")
+)]
+pub(crate) fn publish() {
+    directory::publish();
+}
+
 /// The game's memory on the GPU.
 pub(crate) fn title() -> &'static Title {
     &TITLE

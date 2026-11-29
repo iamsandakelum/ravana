@@ -38,6 +38,13 @@ pub(crate) fn offset_of(entry: u64) -> u32 {
     u32::try_from(entry >> 32).unwrap_or(0)
 }
 
+/// Makes every entry written so far reach the GPU's copy: the copy is
+/// write-combined, so stores may wait in the CPU until a store fence,
+/// which every 64-bit PC has. Queues call this before each submission.
+pub(crate) fn publish() {
+    unsafe { std::arch::x86_64::_mm_sfence() };
+}
+
 /// The page directory: the CPU's twin, and the GPU's copy once attached.
 #[derive(Debug)]
 pub(crate) struct Directory {
@@ -195,6 +202,7 @@ mod tests {
         let mut copy = vec![0xDEAD_u64; PAGES];
         unsafe { directory.attach(copy.as_mut_ptr()) };
         directory.set(6, entry(40, 0x20000));
+        super::publish();
         directory.set_twin(7, entry(42, 0));
         assert_eq!(copy[5], entry(40, 0x10000));
         assert_eq!(copy[6], entry(40, 0x20000));
