@@ -75,7 +75,8 @@ Where something is designed but not built yet, [Status](#status) says so.
 | PE image parsing | Done |
 | Direct3D 12 foundation: device, buffers in every memory kind, compute programs, GPU timestamps | Done |
 | Memory shared in place between CPU and GPU, verified coherent in both directions | Done, measured |
-| Loader: the game as its own process with Ravana's runtime bound underneath | In progress |
+| Loader: the game runs as its own process with Ravana's runtime bound underneath (`ravana run`) | Done: the game's own code runs and reaches its first console calls |
+| Console log view: aligned, coloured lines and a startup banner | Done |
 | Console system services (memory, files, threads, game runtime, saves) | Planned |
 | Console Direct3D 12 translated to PC Direct3D 12 | Planned |
 | Shader recompiler: console GPU code to PC shaders | Planned |
@@ -129,13 +130,22 @@ the 32-wide waves of NVIDIA GPUs.
 ```powershell
 git clone https://github.com/iamsandakelum/ravana
 cd ravana
-cargo build --release -p ravana
+cargo build --release
 .\target\release\ravana.exe --game-dir 'E:\Path\To\Your\Dump' doctor
+.\target\release\ravana.exe --game-dir 'E:\Path\To\Your\Dump' run
 ```
+
+`cargo build --release` builds the command line tool and `ravana_rt.dll`, the
+runtime library loaded into the game's process.
 
 `doctor` is read-only. It reports your Windows version, processor and
 instruction sets, memory, GPU capabilities, which GPU drives your display,
 and whether your dump is the supported build.
+
+`run` prepares a copy of the game's executable under Ravana's cache and starts
+it with the runtime underneath. Its log appears in the same console, with a
+startup banner and aligned, coloured lines, and is also written to
+`%LOCALAPPDATA%\Ravana\logs`.
 
 ## Commands
 
@@ -143,6 +153,7 @@ and whether your dump is the supported build.
 |---|---|
 | `ravana doctor` | Checks the PC and the dump against what Ravana needs. Read-only |
 | `ravana paths` | Shows where Ravana reads the game and where it keeps its own data |
+| `ravana run` | Prepares the game and starts it with Ravana's runtime underneath, logging to this console and to a file |
 | `ravana census [--list]` | Lists what the game and the libraries beside it import, by library; `--list` names every function |
 | `ravana-bench memory` | Measures GPU and CPU bandwidth for each memory kind and checks in-place coherence |
 
@@ -206,7 +217,8 @@ repository.
 | `ravana-d3d` | DXGI and Direct3D 12: probing, device, buffers, compute, timestamps | Done for current needs |
 | `ravana-pe` | Read-only parsing of PE32+ images | Done |
 | `ravana-title` | Title-specific knowledge: build identity, manifest | Started |
-| `ravana-loader` | Prepares the game's image and runs it as its own process | In progress |
+| `ravana-loader` | Prepares the game's image so it runs as its own process | Done |
+| `ravana-rt` | The runtime library loaded first into the game's process: binds imports, runs the game | Started |
 | `ravana-hle` | Console system services | Planned |
 | `ravana-gpu` | Console Direct3D 12 on PC Direct3D 12 | Planned |
 | `ravana-shader` | Console GPU code to PC shaders | Planned |
@@ -220,7 +232,8 @@ repository.
 ## Roadmap
 
 1. **Foundations.** Done.
-2. **Boot.** In progress. The loader, console memory and system services, until
+2. **Boot.** In progress. The loader works and the game's code runs; next come
+   console memory and system services, until
    the game reaches graphics device creation.
 3. **Graphics core.** Device, resources, descriptors, command lists, fullscreen
    presentation, first shaders: menus on screen at a locked 30 fps.
