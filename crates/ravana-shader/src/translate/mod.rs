@@ -5,6 +5,7 @@
 //! an instruction writes. A wave of 64 runs on a PC wave of 32, each PC
 //! lane carrying console lanes `l` and `l + 32` as two halves.
 
+mod bytes;
 mod cfg;
 mod export;
 mod half;
