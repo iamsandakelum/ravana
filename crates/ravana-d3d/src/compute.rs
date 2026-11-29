@@ -1,5 +1,6 @@
-//! Compute programs compiled from HLSL with an embedded root signature, and
-//! timestamp queries.
+//! Compute programs, compiled from HLSL with an embedded root signature or
+//! given as DXIL with a root signature of their parameters, and timestamp
+//! queries.
 
 use std::ffi::CString;
 use std::mem::ManuallyDrop;
@@ -8,8 +9,15 @@ use std::time::Duration;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-    D3D12_SHADER_BYTECODE, ID3D12PipelineState, ID3D12QueryHeap, ID3D12RootSignature,
+    D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_QUERY_HEAP_DESC,
+    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+    D3D12_ROOT_DESCRIPTOR1, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+    D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER1,
+    D3D12_ROOT_PARAMETER1_0, D3D12_ROOT_SIGNATURE_DESC1,
+    D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_ALL, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0, D3D12SerializeVersionedRootSignature,
+    ID3D12PipelineState, ID3D12QueryHeap, ID3D12RootSignature,
 };
 use windows::core::PCSTR;
 
@@ -38,6 +46,36 @@ impl ComputeProgram {
         let root_signature: ID3D12RootSignature = check("CreateRootSignature", unsafe {
             gpu.device().CreateRootSignature(0, &code)
         })?;
+        Self::create(gpu, root_signature, &code)
+    }
+
+    /// Creates the pipeline of `code`, a DXIL container, under a root
+    /// signature of `parameters`; with `heap_indexed`, the program may take
+    /// resources from the descriptor heap by index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`D3dError::Compile`] with the serializer's messages, or an
+    /// API error when the root signature or pipeline is refused.
+    pub fn from_dxil(
+        gpu: &Gpu,
+        code: &[u8],
+        parameters: &[RootParameter],
+        heap_indexed: bool,
+    ) -> D3dResult<Self> {
+        let blob = serialize_root_signature(parameters, heap_indexed)?;
+        let root_signature: ID3D12RootSignature = check("CreateRootSignature", unsafe {
+            gpu.device().CreateRootSignature(0, &blob)
+        })?;
+        Self::create(gpu, root_signature, code)
+    }
+
+    /// Creates the pipeline of `code` under `root_signature`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an API error when the pipeline is refused.
+    fn create(gpu: &Gpu, root_signature: ID3D12RootSignature, code: &[u8]) -> D3dResult<Self> {
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: ManuallyDrop::new(Some(root_signature.clone())),
             CS: D3D12_SHADER_BYTECODE {
@@ -63,6 +101,96 @@ impl ComputeProgram {
     /// The pipeline.
     pub(crate) fn pipeline(&self) -> &ID3D12PipelineState {
         &self.pipeline
+    }
+}
+
+/// A root parameter of a program given as DXIL, in register space 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootParameter {
+    /// `count` 32-bit constants at `b<register>`.
+    Constants {
+        /// The register.
+        register: u32,
+        /// How many constants.
+        count: u32,
+    },
+    /// A buffer to read at `t<register>`.
+    Srv(u32),
+    /// A buffer to read and write at `u<register>`.
+    Uav(u32),
+}
+
+/// The root parameter `parameter` as the runtime describes it.
+fn root_parameter(parameter: RootParameter) -> D3D12_ROOT_PARAMETER1 {
+    let descriptor = |register: u32| D3D12_ROOT_PARAMETER1_0 {
+        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+            ShaderRegister: register,
+            RegisterSpace: 0,
+            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+        },
+    };
+    let (kind, contents) = match parameter {
+        RootParameter::Constants { register, count } => (
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: register,
+                    RegisterSpace: 0,
+                    Num32BitValues: count,
+                },
+            },
+        ),
+        RootParameter::Srv(register) => (D3D12_ROOT_PARAMETER_TYPE_SRV, descriptor(register)),
+        RootParameter::Uav(register) => (D3D12_ROOT_PARAMETER_TYPE_UAV, descriptor(register)),
+    };
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: kind,
+        Anonymous: contents,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
+/// Serializes the root signature of `parameters`.
+///
+/// # Errors
+///
+/// Returns [`D3dError::Compile`] with the serializer's messages.
+fn serialize_root_signature(
+    parameters: &[RootParameter],
+    heap_indexed: bool,
+) -> D3dResult<Vec<u8>> {
+    let roots: Vec<D3D12_ROOT_PARAMETER1> = parameters
+        .iter()
+        .map(|&parameter| root_parameter(parameter))
+        .collect();
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: u32::try_from(roots.len()).unwrap_or(0),
+                pParameters: roots.as_ptr(),
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: if heap_indexed {
+                    D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                } else {
+                    D3D12_ROOT_SIGNATURE_FLAG_NONE
+                },
+            },
+        },
+    };
+    let mut blob: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    let result = unsafe {
+        D3D12SerializeVersionedRootSignature(&raw const desc, &raw mut blob, Some(&raw mut errors))
+    };
+    match (result, blob) {
+        (Ok(()), Some(blob)) => Ok(blob_bytes(&blob)),
+        _ => Err(D3dError::Compile(
+            errors.as_ref().map_or_else(String::new, |errors| {
+                String::from_utf8_lossy(&blob_bytes(errors)).into_owned()
+            }),
+        )),
     }
 }
 

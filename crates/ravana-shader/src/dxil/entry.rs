@@ -1,0 +1,171 @@
+//! The metadata that makes a module a program: the DXIL and validator
+//! versions, the shader model, the resources bound by register, and the
+//! entry point with its properties.
+
+use super::container::{Kind, MODEL};
+use super::module::{Metadata, Module, Type, Value};
+use super::op::properties;
+
+/// The validator version the module claims: 1.6.
+const VALIDATOR: (u32, u32) = (1, 6);
+
+/// The tag of the shader flags property.
+const SHADER_FLAGS: u32 = 0;
+
+/// The tag of the thread-group size property.
+const THREADS: u32 = 4;
+
+/// The tag of the wave size property.
+const WAVE_SIZE: u32 = 11;
+
+/// What makes a module a program.
+#[derive(Debug, Clone)]
+pub struct Entry<'a> {
+    /// The entry function.
+    pub function: Value,
+    /// Its name.
+    pub name: &'a str,
+    /// The program's kind.
+    pub kind: Kind,
+    /// The resources bound by register, as [`Module::resource_lists`]
+    /// makes them.
+    pub resources: Option<Metadata>,
+    /// The shader flags.
+    pub flags: u64,
+    /// The thread-group size of compute and mesh programs.
+    pub threads: Option<[u32; 3]>,
+    /// The wave size the program needs, if it needs one.
+    pub wave_size: Option<u32>,
+}
+
+/// A resource bound by register, as the resource lists record it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bound {
+    /// Its index among the resources of its class.
+    pub id: u32,
+    /// The named struct type of the resource, such as
+    /// `struct.RWByteAddressBuffer`.
+    pub ty: Type,
+    /// Its register.
+    pub register: u32,
+    /// Its register space.
+    pub space: u32,
+}
+
+impl Module {
+    /// The tuple of `values`, each an `i32`.
+    fn md_i32s(&mut self, values: &[u32]) -> Metadata {
+        let operands: Vec<Option<Metadata>> = values
+            .iter()
+            .map(|&value| Some(self.md_i32(value)))
+            .collect();
+        self.md_node(&operands)
+    }
+
+    /// The fields every resource record starts with: id, an undefined
+    /// pointer to its type, no name, space, register, one register.
+    fn resource_head(&mut self, resource: Bound) -> Vec<Option<Metadata>> {
+        let pointer = self.pointer(resource.ty, 0);
+        let undef = self.undef(pointer);
+        vec![
+            Some(self.md_i32(resource.id)),
+            Some(self.md_value(undef)),
+            Some(self.md_string("")),
+            Some(self.md_i32(resource.space)),
+            Some(self.md_i32(resource.register)),
+            Some(self.md_i32(1)),
+        ]
+    }
+
+    /// The record of a raw buffer the program reads.
+    pub fn raw_buffer_srv(&mut self, resource: Bound) -> Metadata {
+        let mut fields = self.resource_head(resource);
+        fields.extend([
+            Some(self.md_i32(properties::RAW_BUFFER)),
+            Some(self.md_i32(0)),
+            None,
+        ]);
+        self.md_node(&fields)
+    }
+
+    /// The record of a raw buffer the program reads and writes.
+    pub fn raw_buffer_uav(&mut self, resource: Bound) -> Metadata {
+        let mut fields = self.resource_head(resource);
+        let no = self.bool(false);
+        let no = self.md_value(no);
+        fields.extend([
+            Some(self.md_i32(properties::RAW_BUFFER)),
+            Some(no),
+            Some(no),
+            Some(no),
+            None,
+        ]);
+        self.md_node(&fields)
+    }
+
+    /// The record of a constant buffer of `bytes` bytes.
+    pub fn constant_buffer(&mut self, resource: Bound, bytes: u32) -> Metadata {
+        let mut fields = self.resource_head(resource);
+        fields.extend([Some(self.md_i32(bytes)), None]);
+        self.md_node(&fields)
+    }
+
+    /// The resource lists of a program: shader resources, unordered access
+    /// resources, constant buffers and samplers, each left out when empty.
+    pub fn resource_lists(
+        &mut self,
+        srvs: &[Metadata],
+        uavs: &[Metadata],
+        cbvs: &[Metadata],
+        samplers: &[Metadata],
+    ) -> Metadata {
+        let lists: Vec<Option<Metadata>> = [srvs, uavs, cbvs, samplers]
+            .into_iter()
+            .map(|list| {
+                (!list.is_empty()).then(|| {
+                    let items: Vec<Option<Metadata>> = list.iter().copied().map(Some).collect();
+                    self.md_node(&items)
+                })
+            })
+            .collect();
+        self.md_node(&lists)
+    }
+
+    /// Adds the named metadata that makes the module the program `entry`.
+    pub fn describe(&mut self, entry: &Entry<'_>) {
+        let version = self.md_i32s(&[1, MODEL.1]);
+        let validator = self.md_i32s(&[VALIDATOR.0, VALIDATOR.1]);
+        let model = [
+            Some(self.md_string(entry.kind.model_name())),
+            Some(self.md_i32(MODEL.0)),
+            Some(self.md_i32(MODEL.1)),
+        ];
+        let model = self.md_node(&model);
+        let flags = self.i64(entry.flags);
+        let mut properties = vec![Some(self.md_i32(SHADER_FLAGS)), Some(self.md_value(flags))];
+        if let Some(threads) = entry.threads {
+            properties.push(Some(self.md_i32(THREADS)));
+            properties.push(Some(self.md_i32s(&threads)));
+        }
+        if let Some(size) = entry.wave_size {
+            properties.push(Some(self.md_i32(WAVE_SIZE)));
+            properties.push(Some(self.md_i32s(&[size])));
+        }
+        let properties = self.md_node(&properties);
+        let point = [
+            Some(self.md_value(entry.function)),
+            Some(self.md_string(entry.name)),
+            None,
+            entry.resources,
+            Some(properties),
+        ];
+        let point = self.md_node(&point);
+        self.md_named("dx.version", &[version]);
+        self.md_named("dx.valver", &[validator]);
+        self.md_named("dx.shaderModel", &[model]);
+        if let Some(resources) = entry.resources {
+            self.md_named("dx.resources", &[resources]);
+        }
+        self.md_named("dx.entryPoints", &[point]);
+    }
+}

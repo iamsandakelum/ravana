@@ -3,6 +3,7 @@
 
 pub mod archive;
 pub mod container;
+pub mod dxil;
 pub mod isa;
 pub mod native;
 

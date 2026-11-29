@@ -395,6 +395,7 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 **Graphics**
 - [ ] **Console Direct3D 12 translated to PC Direct3D 12** ← next
 - [x] Every shader the game ships read and its console graphics code decoded, with nothing unknown (`ravana shaders`)
+- [x] PC shader programs written entirely by Ravana (no Microsoft compiler needed), accepted by Direct3D 12 and run on the graphics card
 - [ ] Shader recompiler: console GPU code to PC shaders
 - [ ] True fullscreen presentation on the discrete GPU
 
@@ -513,7 +514,7 @@ Finally it runs the game's start-up code as normal.
 | `crates/ravana-hle` | Console system services and the game runtime's services | Working for the whole boot |
 | `crates/ravana-audio` | The console's audio hardware: co-processor, compressed streams, effects | Answers the game; sound output next |
 | `crates/ravana-gpu` | Console Direct3D 12 and the texture layout library | Device answers; PC translation next |
-| `crates/ravana-shader` | The console GPU's shaders: archives, containers, native programs, machine code decoder and disassembler | Decodes every program; translation next |
+| `crates/ravana-shader` | The console GPU's shaders: archives, containers, native programs, machine code decoder and disassembler; PC programs written as DXIL | Decodes every program and writes PC programs; translation next |
 | `crates/ravana-formats` | The console GPU's texture tiling and formats | Done for textures |
 | `crates/ravana-loader` | Prepares the game's executable | Done |
 | `crates/ravana-pe` | Read-only PE32+ parsing | Done |
