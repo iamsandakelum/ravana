@@ -33,33 +33,41 @@ const NO_REGISTER: u8 = 125;
 
 /// A buffer descriptor's fields.
 #[derive(Debug, Clone, Copy)]
-struct Descriptor {
+pub(super) struct Descriptor {
     /// The base address.
     base: Value,
     /// The record stride in bytes.
     stride: Value,
     /// The number of records, or bytes for raw buffers.
     records: Value,
-    /// The range check mode: 0 structured with offset, 1 structured, 2 none,
-    /// 3 raw.
+    /// The range check mode: 0 structured with offset, 1 structured, 2 only
+    /// an empty buffer, 3 raw.
     check: Value,
     /// Whether the lane's index in the wave adds to the record index.
     add_lane: Value,
+    /// The element format; 0 marks a buffer bound to nothing.
+    pub(super) format: Value,
+    /// The source of each of the four result channels, three bits each.
+    pub(super) selects: Value,
 }
 
 /// Where one half's buffer access lands.
 #[derive(Debug, Clone, Copy)]
-struct BufferPlace {
+pub(super) struct BufferPlace {
     /// The view holding the memory.
-    handle: Value,
+    pub(super) handle: Value,
     /// The byte offset of the access in the view.
-    start: Value,
+    pub(super) start: Value,
     /// The buffer's descriptor.
-    descriptor: Descriptor,
+    pub(super) descriptor: Descriptor,
     /// The record index.
     index: Value,
     /// The byte offset within the record.
     offset: Value,
+    /// The byte offset in the buffer: the record's plus the offset in it.
+    within: Value,
+    /// The scalar register's byte offset, added to the base.
+    scalar_offset: Value,
 }
 
 /// A data share atomic, by what it makes of the old value.
@@ -133,7 +141,7 @@ impl Translator<'_> {
     }
 
     /// Loads `count` dwords, at most four, at `offset` of view `handle`.
-    fn load_dwords(&mut self, handle: Value, offset: Value, count: u32) -> Vec<Value> {
+    pub(super) fn load_dwords(&mut self, handle: Value, offset: Value, count: u32) -> Vec<Value> {
         let types = self.types;
         let result = self.module.result_type(types.int);
         let undef = self.module.undef(types.int);
@@ -154,7 +162,7 @@ impl Translator<'_> {
     }
 
     /// Stores `values`, at most four dwords, at `offset` of view `handle`.
-    fn store_dwords(&mut self, handle: Value, offset: Value, values: &[Value]) {
+    pub(super) fn store_dwords(&mut self, handle: Value, offset: Value, values: &[Value]) {
         let types = self.types;
         let undef = self.module.undef(types.int);
         let mut slots = [undef; 4];
@@ -217,7 +225,7 @@ impl Translator<'_> {
 
     /// Runs `body` only in lanes where `condition` holds, in blocks of
     /// their own.
-    fn guarded(&mut self, condition: Value, body: impl FnOnce(&mut Self)) {
+    pub(super) fn guarded(&mut self, condition: Value, body: impl FnOnce(&mut Self)) {
         let then = self.module.block();
         let rest = self.module.block();
         self.module.branch(self.block, condition, then, rest);
@@ -313,12 +321,20 @@ impl Translator<'_> {
         let add_lane = self.binary(Binary::LShr, words[3], twenty_three);
         let one = self.int(1);
         let add_lane = self.binary(Binary::And, add_lane, one);
+        let twelve = self.int(12);
+        let format = self.binary(Binary::LShr, words[3], twelve);
+        let format_mask = self.int(0x7F);
+        let format = self.binary(Binary::And, format, format_mask);
+        let select_mask = self.int(0xFFF);
+        let selects = self.binary(Binary::And, words[3], select_mask);
         Descriptor {
             base,
             stride,
             records: words[2],
             check,
             add_lane,
+            format,
+            selects,
         }
     }
 
@@ -341,6 +357,9 @@ impl Translator<'_> {
         if name.starts_with("buffer_gl") {
             return Ok(());
         }
+        if name.contains("_format_") {
+            return self.lower_typed(instruction, name);
+        }
         if name.contains("_atomic_") {
             for half in 0..self.halves {
                 self.memory_atomic(instruction, name, half)?;
@@ -362,14 +381,17 @@ impl Translator<'_> {
         Ok(())
     }
 
-    /// Where one half's buffer access lands.
-    fn buffer_place(
+    /// Where one half's buffer access lands. Bit 16 marks loads to the
+    /// data share in the untyped encoding only: the typed one keeps an
+    /// opcode bit there.
+    pub(super) fn buffer_place(
         &mut self,
         instruction: &Instruction,
         half: u8,
     ) -> Result<BufferPlace, Refusal> {
         let (first, second) = (instruction.words[0], instruction.words[1]);
-        if bits(first, 16, 1) != 0 || bits(second, 23, 1) != 0 {
+        let to_data_share = instruction.encoding == Encoding::Mubuf && bits(first, 16, 1) != 0;
+        if to_data_share || bits(second, 23, 1) != 0 {
             return Err(Refusal::Feature(
                 "buffer loads to the data share and with feedback",
             ));
@@ -400,10 +422,10 @@ impl Translator<'_> {
         let offset = self.binary(Binary::Add, vector_offset, immediate);
         let scaled = self.binary(Binary::Mul, index, descriptor.stride);
         let within = self.binary(Binary::Add, scaled, offset);
-        let within = self.binary(Binary::Add, within, scalar_offset);
+        let shifted = self.binary(Binary::Add, within, scalar_offset);
         let long = self.types.long;
-        let within = self.cast(Cast::ZExt, within, long);
-        let address = self.binary(Binary::Add, descriptor.base, within);
+        let shifted = self.cast(Cast::ZExt, shifted, long);
+        let address = self.binary(Binary::Add, descriptor.base, shifted);
         let (handle, start) = self.locate(address, true);
         Ok(BufferPlace {
             handle,
@@ -411,7 +433,16 @@ impl Translator<'_> {
             descriptor,
             index,
             offset,
+            within,
+            scalar_offset,
         })
+    }
+
+    /// Whether a buffer's descriptor binds it to nothing, so untyped
+    /// accesses neither read nor write: its format is 0.
+    fn unbound(&mut self, descriptor: &Descriptor) -> Value {
+        let zero = self.int(0);
+        self.compare(Predicate::Eq, descriptor.format, zero)
     }
 
     /// One half's buffer load or store.
@@ -423,17 +454,17 @@ impl Translator<'_> {
         half: u8,
     ) -> Result<(), Refusal> {
         let data = byte(instruction.words[1], 8, 8);
-        let BufferPlace {
-            handle,
-            start,
-            descriptor,
-            index,
-            offset,
-        } = self.buffer_place(instruction, half)?;
+        let place = self.buffer_place(instruction, half)?;
+        let (handle, start) = (place.handle, place.start);
         let zero = self.int(0);
         let count = dwords_of(name);
+        let unbound = self.unbound(&place.descriptor);
         let outside: Vec<Value> = (0..count)
-            .map(|dword| self.out_of_range(&descriptor, index, offset, dword))
+            .map(|dword| {
+                let end = self.int(dword * 4 + 4);
+                let beyond = self.out_of_range(&place, end);
+                self.binary(Binary::Or, beyond, unbound)
+            })
             .collect();
         if load {
             let loaded = self.load_dwords(handle, start, count);
@@ -458,31 +489,30 @@ impl Translator<'_> {
         Ok(())
     }
 
-    /// Whether dword `dword` of an access at record `index`, byte `offset`,
-    /// is out of the descriptor's range.
-    fn out_of_range(
-        &mut self,
-        descriptor: &Descriptor,
-        index: Value,
-        offset: Value,
-        dword: u32,
-    ) -> Value {
-        let structured = self.compare(Predicate::UGe, index, descriptor.records);
-        let beyond_stride = self.compare(Predicate::UGe, offset, descriptor.stride);
+    /// Whether an access at `place` reaching `end` bytes past its start is
+    /// out of the descriptor's range. Raw buffers count the scalar offset
+    /// against their size; a buffer checked only for being empty is out of
+    /// range when it has no records.
+    pub(super) fn out_of_range(&mut self, place: &BufferPlace, end: Value) -> Value {
+        let descriptor = &place.descriptor;
+        let structured = self.compare(Predicate::UGe, place.index, descriptor.records);
+        let beyond_stride = self.compare(Predicate::UGe, place.offset, descriptor.stride);
         let with_offset = self.binary(Binary::Or, structured, beyond_stride);
         let long = self.types.long;
-        let wide_offset = self.cast(Cast::ZExt, offset, long);
-        let end = self.long(u64::from(dword * 4 + 4));
-        let reach = self.binary(Binary::Add, wide_offset, end);
-        let records = self.cast(Cast::ZExt, descriptor.records, long);
+        let [within, scalar_offset, end, records] =
+            [place.within, place.scalar_offset, end, descriptor.records]
+                .map(|term| self.cast(Cast::ZExt, term, long));
+        let reach = self.binary(Binary::Add, within, scalar_offset);
+        let reach = self.binary(Binary::Add, reach, end);
         let raw = self.compare(Predicate::UGt, reach, records);
-        let no = self.module.bool(false);
-        let [zero, one, three] = [0, 1, 3].map(|mode| self.int(mode));
+        let zero = self.int(0);
+        let empty = self.compare(Predicate::Eq, descriptor.records, zero);
+        let [one, three] = [1, 3].map(|mode| self.int(mode));
         let is_zero = self.compare(Predicate::Eq, descriptor.check, zero);
         let is_one = self.compare(Predicate::Eq, descriptor.check, one);
         let is_three = self.compare(Predicate::Eq, descriptor.check, three);
-        let raw_or_none = self.select(is_three, raw, no);
-        let structured_or = self.select(is_one, structured, raw_or_none);
+        let raw_or_empty = self.select(is_three, raw, empty);
+        let structured_or = self.select(is_one, structured, raw_or_empty);
         self.select(is_zero, with_offset, structured_or)
     }
 
@@ -573,7 +603,10 @@ impl Translator<'_> {
             )
         } else {
             let place = self.buffer_place(instruction, half)?;
-            let outside = self.out_of_range(&place.descriptor, place.index, place.offset, 0);
+            let four = self.int(4);
+            let beyond = self.out_of_range(&place, four);
+            let unbound = self.unbound(&place.descriptor);
+            let outside = self.binary(Binary::Or, beyond, unbound);
             let inside = self.binary(Binary::Xor, outside, yes);
             (
                 place.handle,
@@ -1154,7 +1187,7 @@ mod tests {
         ]);
         let mut memory = vec![0_u32; 512];
         memory[256..260].copy_from_slice(&[0, 1, 2, 3]);
-        let descriptor = [BASE + 1024, 0, 16, 3 << 28];
+        let descriptor = [BASE + 1024, 0, 16, 3 << 28 | 20 << 12];
         let user = [
             BASE,
             0,

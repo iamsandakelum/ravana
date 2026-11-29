@@ -191,3 +191,65 @@ pub(crate) fn run(
             .collect(),
     )
 }
+
+/// The addressing flag of a buffer operation whose vector address holds a
+/// byte offset.
+pub(crate) const OFFEN: u32 = 1;
+
+/// The addressing flag of a buffer operation whose vector address holds a
+/// record index, before any byte offset.
+pub(crate) const IDXEN: u32 = 2;
+
+/// A typed buffer operation of either encoding through the descriptor in
+/// the four scalar registers from `descriptor`, the typed encoding's
+/// naming `format`; `address` holds what `addressing` flags and `offset`
+/// adds to the byte offset.
+pub(crate) fn typed_buffer(
+    name: &str,
+    format: u32,
+    addressing: u32,
+    address: u32,
+    data: u32,
+    descriptor: u32,
+    offset: u32,
+) -> [u32; 2] {
+    let second = inline(0) << 24 | (descriptor / 4) << 16 | data << 8 | address;
+    let flags = addressing << 12 | (offset & 0xFFF);
+    if name.starts_with("tbuffer") {
+        let op = opcode(Encoding::Mtbuf, name);
+        [
+            0x3A << 26 | format << 19 | (op & 7) << 16 | flags,
+            second | (op >> 3) << 21,
+        ]
+    } else {
+        let op = opcode(Encoding::Mubuf, name);
+        [
+            0x38 << 26 | (op >> 7) << 25 | (op & 0x7F) << 18 | flags,
+            second,
+        ]
+    }
+}
+
+/// A scalar memory load into scalar registers from `data`, at the scalar
+/// pair from `base` plus scalar register `register` plus `offset`.
+pub(crate) fn smem(name: &str, data: u32, base: u32, register: u32, offset: u32) -> [u32; 2] {
+    [
+        0x3D << 26 | opcode(Encoding::Smem, name) << 18 | data << 6 | (base / 2),
+        register << 25 | (offset & 0x1F_FFFF),
+    ]
+}
+
+/// A one-source scalar operation writing `destination`.
+pub(crate) fn sop1(name: &str, destination: u32, source: u32) -> u32 {
+    0x17D << 23 | destination << 16 | opcode(Encoding::Sop1, name) << 8 | source
+}
+
+/// A two-source scalar operation writing `destination`.
+pub(crate) fn sop2(name: &str, destination: u32, a: u32, b: u32) -> u32 {
+    0b10 << 30 | opcode(Encoding::Sop2, name) << 23 | destination << 16 | b << 8 | a
+}
+
+/// A scalar comparison of `a` and `b` setting the condition code.
+pub(crate) fn sopc(name: &str, a: u32, b: u32) -> u32 {
+    0x17E << 23 | opcode(Encoding::Sopc, name) << 16 | b << 8 | a
+}

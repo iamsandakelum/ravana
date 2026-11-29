@@ -13,6 +13,7 @@ mod pixel;
 mod run;
 mod scalar;
 mod ssa;
+mod typed;
 mod vector;
 
 use std::collections::HashMap;
@@ -820,7 +821,9 @@ impl<'a> Translator<'a> {
             Encoding::Vop2 | Encoding::Vop1 | Encoding::Vopc | Encoding::Vop3 => {
                 self.lower_vector(instruction, op)
             }
-            Encoding::Mubuf | Encoding::Global => self.lower_vector_memory(instruction, op),
+            Encoding::Mubuf | Encoding::Mtbuf | Encoding::Global => {
+                self.lower_vector_memory(instruction, op)
+            }
             Encoding::Ds => self.lower_data_share(instruction, op),
             Encoding::Vintrp if self.kind == Kind::Pixel => {
                 self.lower_interpolation(instruction, op)
