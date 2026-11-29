@@ -273,24 +273,6 @@ pub(crate) unsafe extern "system" fn create_unordered_access_view(
     unsafe { write_buffer_view(destination, words) };
 }
 
-/// `CreateRenderTargetView(resource, desc, destination)`.
-pub(crate) extern "system" fn create_render_target_view(
-    _device: *mut c_void,
-    _resource: *mut c_void,
-    _desc: *const c_void,
-    _destination: u64,
-) {
-}
-
-/// `CreateDepthStencilView(resource, desc, destination)`.
-pub(crate) extern "system" fn create_depth_stencil_view(
-    _device: *mut c_void,
-    _resource: *mut c_void,
-    _desc: *const c_void,
-    _destination: u64,
-) {
-}
-
 /// `CreatePlacedRawShaderResourceViewX` and its unordered twin.
 pub(crate) extern "system" fn create_placed_raw_view(_device: *mut c_void) {}
 

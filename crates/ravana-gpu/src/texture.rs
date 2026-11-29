@@ -90,12 +90,38 @@ static SUPPORT: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
 pub(crate) struct HostTexture {
     /// The PC texture.
     resource: ID3D12Resource,
+    /// The console format of the game's texture.
+    console: u32,
+    /// The typed PC format of the texture's data, which views of no format
+    /// or of the texture's own format take.
+    typed: u32,
 }
 
 impl HostTexture {
     /// The PC texture.
     pub(crate) const fn resource(&self) -> &ID3D12Resource {
         &self.resource
+    }
+
+    /// The PC format of a view of console format `format`: the texture's
+    /// own typed format for no format, its own format, or a format outside
+    /// its family; else that format's PC form.
+    pub(crate) fn view_format(&self, format: u32) -> u32 {
+        let wanted = pc_format(format);
+        if format == 0 || wanted == pc_format(self.console) {
+            return self.typed;
+        }
+        match (typeless(wanted), typeless(self.typed)) {
+            (Some(view), Some(own)) if view == own => wanted,
+            _ => self.typed,
+        }
+    }
+}
+
+impl Drop for HostTexture {
+    /// Lets the texture's render-target and depth views go.
+    fn drop(&mut self) {
+        crate::target::forget(std::ptr::from_ref(self).addr());
     }
 }
 
@@ -156,9 +182,9 @@ fn support(format: u32) -> u8 {
     code
 }
 
-/// The format a texture of console `format` and PC `flags` is made in on
-/// the PC, where `supported` tells the uses the card has of a format.
-fn creation_format(format: u32, flags: u32, supported: impl Fn(u32) -> u8) -> u32 {
+/// The typed PC format of a texture of console `format` and PC `flags`,
+/// where `supported` tells the uses the card has of a format.
+fn typed_format(format: u32, flags: u32, supported: impl Fn(u32) -> u8) -> u32 {
     let mut format = pc_format(format);
     let needs =
         u8::from(flags & RENDER_TARGET != 0) << 1 | u8::from(flags & UNORDERED_ACCESS != 0) << 3;
@@ -168,6 +194,13 @@ fn creation_format(format: u32, flags: u32, supported: impl Fn(u32) -> u8) -> u3
     {
         format = stand_in;
     }
+    format
+}
+
+/// The format a texture of console `format` and PC `flags` is made in on
+/// the PC, where `supported` tells the uses the card has of a format.
+fn creation_format(format: u32, flags: u32, supported: impl Fn(u32) -> u8) -> u32 {
+    let format = typed_format(format, flags, supported);
     if flags & DEPTH_STENCIL != 0 {
         if flags & DENY_SHADER_RESOURCE == 0
             && let Some(&(_, family)) = DEPTH_FAMILIES.iter().find(|&&(depth, _)| depth == format)
@@ -246,7 +279,11 @@ pub(crate) fn make(desc: &TextureDesc) -> Option<Arc<HostTexture>> {
         )
     };
     match (made, resource) {
-        (Ok(()), Some(resource)) => Some(Arc::new(HostTexture { resource })),
+        (Ok(()), Some(resource)) => Some(Arc::new(HostTexture {
+            resource,
+            console: desc.format,
+            typed: typed_format(desc.format, pc_flags(desc.flags), support),
+        })),
         (made, _) => {
             tracing::warn!(
                 target: "d3d12",

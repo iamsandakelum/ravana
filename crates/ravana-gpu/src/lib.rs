@@ -21,6 +21,7 @@ mod queue;
 mod resource;
 mod sampler;
 mod signature;
+mod target;
 mod texture;
 mod upload;
 mod view;
