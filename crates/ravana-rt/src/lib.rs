@@ -59,6 +59,7 @@ fn bootstrap() -> Result<u32, String> {
     ravana_gpu::configure(console);
     let (alloc, free) = ravana_hle::game_allocator();
     ravana_gpu::use_allocator(alloc, free);
+    ravana_hle::on_window(ravana_gpu::use_window);
     tracing::info!(console = console.name(), "runtime started");
     mount_drives();
     crash::install();

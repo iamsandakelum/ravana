@@ -10,11 +10,13 @@ mod dxgi;
 mod features;
 mod fence;
 mod frame;
+mod host;
 mod list;
 mod memory;
 mod names;
 mod object;
 mod pipeline;
+mod present;
 mod queue;
 mod resource;
 mod signature;
@@ -26,6 +28,12 @@ use ravana_core::Console;
 use ravana_formats::Pipes;
 
 pub use memory::{AllocRoutine, FreeRoutine, use_allocator};
+
+/// Shows the game's frames in `window`, the game's own window, as an
+/// address.
+pub fn use_window(window: usize) {
+    present::start(window);
+}
 
 /// The console the game is told it runs on, once configured.
 static CONSOLE: OnceLock<Console> = OnceLock::new();

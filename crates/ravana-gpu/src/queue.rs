@@ -305,6 +305,7 @@ extern "system" fn present(
         tracing::info!(target: "d3d12", planes, "the game presented its first frame");
     }
     heartbeat();
+    crate::present::frame();
     S_OK
 }
 
