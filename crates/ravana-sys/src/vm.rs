@@ -10,7 +10,7 @@ use windows::Win32::System::Memory::{
     MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_UNMAP_WITH_TRANSIENT_BOOST, MEMORY_BASIC_INFORMATION,
     MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS,
     UnmapViewOfFile2, VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE, VirtualAlloc2, VirtualFree,
-    VirtualQuery,
+    VirtualProtect, VirtualQuery,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 
@@ -265,10 +265,43 @@ pub unsafe fn unmap_view(address: usize) -> SysResult<()> {
         .map_err(|source| SysError::new("UnmapViewOfFile2", source))
 }
 
-/// Windows' allocation type for a placement.
+/// Changes the protection of the pages holding `[address, address + size)`
+/// to `protection` (`PAGE_*`). Returns the protection the first page had.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses the change.
+///
+/// # Safety
+///
+/// Code still using the range must expect the new protection.
+pub unsafe fn protect(address: usize, size: usize, protection: u32) -> SysResult<u32> {
+    let mut old = PAGE_PROTECTION_FLAGS(0);
+    unsafe {
+        VirtualProtect(
+            address as *const c_void,
+            size,
+            PAGE_PROTECTION_FLAGS(protection),
+            &raw mut old,
+        )
+    }
+    .map_err(|source| SysError::new("VirtualProtect", source))?;
+    Ok(old.0)
+}
+
+/// Windows' address requirements for a placement. Windows refuses a lowest
+/// address that is not a multiple of the alignment, so it is rounded up.
 fn requirements(placement: Placement) -> MEM_ADDRESS_REQUIREMENTS {
+    let lowest = if placement.alignment > 1 {
+        placement
+            .lowest
+            .checked_next_multiple_of(placement.alignment)
+            .unwrap_or(placement.lowest)
+    } else {
+        placement.lowest
+    };
     MEM_ADDRESS_REQUIREMENTS {
-        LowestStartingAddress: placement.lowest as *mut c_void,
+        LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: placement.highest as *mut c_void,
         Alignment: placement.alignment,
     }
@@ -301,6 +334,20 @@ mod tests {
 
     /// Commits and reserves.
     const MEM_COMMIT_RESERVE: u32 = 0x3000;
+
+    /// An aligned allocation below 4 GiB lands aligned even when the lowest
+    /// address is not.
+    #[test]
+    fn aligns_from_an_unaligned_lowest_address() {
+        let placement = Placement {
+            lowest: 0x1_0000,
+            highest: 0xFFFF_FFFF,
+            alignment: 2 << 20,
+        };
+        let address = allocate(None, 0x2_0000, MEM_COMMIT_RESERVE, 0x04, placement).unwrap();
+        assert!(address < 1 << 32 && address.is_multiple_of(2 << 20));
+        unsafe { free(address, 0, 0x8000) }.unwrap();
+    }
 
     /// An allocation honours its placement below 4 GiB, and queries see it.
     #[test]

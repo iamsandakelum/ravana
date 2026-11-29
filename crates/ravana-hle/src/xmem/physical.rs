@@ -14,9 +14,11 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use ravana_core::memory::{Event, Section as Shown};
 use ravana_sys::section::{Section, View};
 use ravana_sys::vm;
 
+use super::{classes, events};
 use crate::{FALSE, TRUE};
 
 /// Bytes per page.
@@ -51,6 +53,8 @@ static BOOKS: Mutex<Books> = Mutex::new(Books::new());
 /// that Ravana writes streamed data through.
 #[derive(Debug)]
 struct Backing {
+    /// The section's id for the graphics layer.
+    id: u64,
     /// The section.
     section: Section,
     /// A view of the whole section, made on first use; `None` when the
@@ -65,6 +69,22 @@ impl Backing {
             .get_or_init(|| self.section.map().ok())
             .as_ref()
             .map(|view| view.as_ptr().addr())
+    }
+
+    /// The section as the graphics layer is told of it.
+    fn shown(&self) -> Shown {
+        Shown {
+            id: self.id,
+            handle: self.section.raw_handle().0.addr(),
+            bytes: self.section.size() as u64,
+        }
+    }
+}
+
+impl Drop for Backing {
+    /// Tells the graphics layer the section is gone.
+    fn drop(&mut self) {
+        events::emit(&Event::Released { section: self.id });
     }
 }
 
@@ -195,7 +215,8 @@ impl Books {
         }) {
             return true;
         }
-        if self.views.remove(&address).is_some() {
+        let replaced = self.views.remove(&address).is_some();
+        if replaced {
             if let Err(error) = unsafe { vm::unmap_view(address) } {
                 failed(address, &error.to_string());
                 return false;
@@ -210,10 +231,20 @@ impl Books {
             PAGE,
         ) {
             Ok(()) => {
+                events::emit(&Event::Mapped {
+                    va: address as u64,
+                    bytes: PAGE as u64,
+                    section: frame.section.shown(),
+                    offset: frame.offset,
+                    class: classes::class_at(address),
+                });
                 self.views.insert(address, frame);
                 true
             }
             Err(error) => {
+                if replaced {
+                    unshown(address);
+                }
                 failed(address, &error.to_string());
                 false
             }
@@ -226,7 +257,10 @@ impl Books {
             return true;
         }
         match unsafe { vm::unmap_view(address) } {
-            Ok(()) => true,
+            Ok(()) => {
+                unshown(address);
+                true
+            }
             Err(error) => {
                 failed(address, &error.to_string());
                 false
@@ -302,6 +336,14 @@ impl Books {
         let _ = unsafe { vm::coalesce_placeholders(start, size) };
         vm::query(start).is_ok_and(|region| region.allocation_base == start && region.size == size)
     }
+}
+
+/// Tells the graphics layer the page at `address` shows nothing now.
+fn unshown(address: usize) {
+    events::emit(&Event::Unmapped {
+        va: address as u64,
+        bytes: PAGE as u64,
+    });
 }
 
 /// Locks the page table.
@@ -506,6 +548,7 @@ fn allocate(wanted: usize) -> Vec<usize> {
     };
     let section = match Section::new(size) {
         Ok(section) => Arc::new(Backing {
+            id: events::section_id(),
             section,
             window: OnceLock::new(),
         }),
