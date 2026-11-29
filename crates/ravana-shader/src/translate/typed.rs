@@ -641,11 +641,11 @@ impl Translator<'_> {
     }
 
     /// The top 25 bits of the 64-bit repeated product of `code` of `width`
-    /// bits, and its leading zeros.
+    /// bits, and its leading zeros; the widths normalized channels have.
     fn unorm_wide(&mut self, code: Value, width: Value) -> (Value, Value) {
         let (int, long) = (self.types.int, self.types.long);
         let mut factor = self.long(repeat64(16));
-        for known in [1, 2, 7, 8, 9, 10, 11, 12, 15] {
+        for known in [1, 2, 7, 8, 9, 10, 11, 15] {
             let at = self.int(known);
             let here = self.compare(Predicate::Eq, width, at);
             let constant = self.long(repeat64(known));
@@ -668,7 +668,7 @@ impl Translator<'_> {
 
     /// The 32-bit value a load gives for `field` of a normalized format of
     /// numeric type `numeric`: the float nearest the code's fraction of its
-    /// largest, signed codes below minus the largest giving minus one.
+    /// largest, signed codes at or below minus the largest giving minus one.
     fn normalized_value(&mut self, numeric: Value, field: Field) -> Value {
         let snorm = self.int(SNORM);
         let signed = self.compare(Predicate::Eq, numeric, snorm);
