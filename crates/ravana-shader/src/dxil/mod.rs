@@ -104,6 +104,7 @@ pub(crate) mod tests {
             function: main,
             name: "main",
             kind: Kind::Compute,
+            signatures: None,
             resources: Some(resources),
             flags: 16,
             threads: Some([64, 1, 1]),
@@ -126,6 +127,7 @@ pub(crate) mod tests {
             inputs: &[],
             outputs: &[],
             writes_special: false,
+            sample_frequency: false,
         });
         let signature = container::empty_signature();
         let features = container::features(0);

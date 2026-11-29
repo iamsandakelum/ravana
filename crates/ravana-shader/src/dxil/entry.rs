@@ -28,6 +28,9 @@ pub struct Entry<'a> {
     pub name: &'a str,
     /// The program's kind.
     pub kind: Kind,
+    /// Its input, output and patch constant signatures, for graphics
+    /// programs.
+    pub signatures: Option<Metadata>,
     /// The resources bound by register, as [`Module::resource_lists`]
     /// makes them.
     pub resources: Option<Metadata>,
@@ -157,7 +160,7 @@ impl Module {
         let point = [
             Some(self.md_value(entry.function)),
             Some(self.md_string(entry.name)),
-            None,
+            entry.signatures,
             entry.resources,
             Some(properties),
         ];

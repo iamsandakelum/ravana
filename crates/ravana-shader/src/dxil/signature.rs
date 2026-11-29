@@ -50,6 +50,8 @@ pub enum Semantic {
     SampleIndex = 12,
     /// Whether the primitive faces the viewer.
     IsFrontFace = 13,
+    /// The coverage mask.
+    Coverage = 14,
     /// A render target.
     Target = 16,
     /// The depth.
@@ -81,6 +83,7 @@ impl Semantic {
             Self::CullPrimitive => 25,
             Self::Target => 64,
             Self::Depth => 65,
+            Self::Coverage => 66,
             Self::StencilRef => 69,
         }
     }
@@ -219,8 +222,9 @@ impl Module {
     }
 }
 
-/// The `ISG1`, `OSG1` or `PSG1` part of `elements`; for `inputs`, the used
-/// mask is the channels read, else those never written.
+/// The `ISG1`, `OSG1` or `PSG1` part of `elements`, sorted by register
+/// (unallocated last) and then by name, as the validator writes it; for
+/// `inputs`, the used mask is the channels read, else those never written.
 pub fn part(elements: &[Element], inputs: bool) -> Vec<u8> {
     let mut names: Vec<u8> = Vec::new();
     let mut name_offsets = Vec::with_capacity(elements.len());
@@ -242,7 +246,8 @@ pub fn part(elements: &[Element], inputs: bool) -> Vec<u8> {
         let element = &elements[at];
         (
             element.start.map_or(u32::MAX, |(row, _)| row),
-            element.start.map_or(0, |(_, column)| column),
+            name_offsets[at],
+            at,
         )
     });
     let mut out = Vec::with_capacity(table + names.len());

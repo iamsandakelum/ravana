@@ -123,6 +123,8 @@ pub struct Validation<'a> {
     /// For pixel programs, whether they write depth; for vertex programs,
     /// whether they write the position.
     pub writes_special: bool,
+    /// For pixel programs, whether they run for each sample.
+    pub sample_frequency: bool,
 }
 
 /// The `PSV0` part of a program.
@@ -134,6 +136,7 @@ pub fn validation(data: &Validation<'_>) -> Vec<u8> {
     let (input_vectors, output_vectors) = (vectors(data.inputs), vectors(data.outputs));
     let mut info = [0_u8; RUNTIME_INFO];
     info[0] = u8::from(data.writes_special);
+    info[1] = u8::from(data.kind == Kind::Pixel && data.sample_frequency);
     let (least, most) = data.wave_size.map_or((0, u32::MAX), |size| (size, size));
     info[16..20].copy_from_slice(&least.to_le_bytes());
     info[20..24].copy_from_slice(&most.to_le_bytes());

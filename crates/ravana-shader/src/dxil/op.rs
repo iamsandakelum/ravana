@@ -8,6 +8,10 @@ use super::module::{Attributes, Block, Module, Type, TypeDef, Value};
 /// A DXIL operation, by its code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Operation {
+    /// A stage input's channel.
+    LoadInput = 4,
+    /// A stage output's channel.
+    StoreOutput = 5,
     /// The absolute value of a float.
     FAbs = 6,
     /// A float clamped to zero to one.
@@ -68,6 +72,10 @@ pub enum Operation {
     CBufferLoadLegacy = 59,
     /// A thread-group barrier and memory fence.
     Barrier = 80,
+    /// Discards the pixel when a condition holds.
+    Discard = 82,
+    /// The pixel's coverage mask.
+    Coverage = 91,
     /// The thread's id in the dispatch.
     ThreadId = 93,
     /// The thread group's id.
@@ -98,6 +106,8 @@ pub enum Operation {
     WaveAllBitCount = 135,
     /// The active lanes below this one for which a condition holds.
     WavePrefixBitCount = 136,
+    /// A pixel input's value at one vertex of the primitive.
+    AttributeAtVertex = 137,
     /// Loads from a raw or structured buffer.
     RawBufferLoad = 139,
     /// Stores to a raw or structured buffer.
@@ -108,6 +118,8 @@ pub enum Operation {
     CreateHandleFromBinding = 217,
     /// A handle to a descriptor in a heap.
     CreateHandleFromHeap = 218,
+    /// Whether this lane is a helper of its quad.
+    IsHelperLane = 221,
 }
 
 impl Operation {
@@ -129,6 +141,12 @@ impl Operation {
             | Self::RoundZ
             | Self::Bfrev => "unary",
             Self::IsNaN | Self::IsInf => "isSpecialFloat",
+            Self::LoadInput => "loadInput",
+            Self::StoreOutput => "storeOutput",
+            Self::Discard => "discard",
+            Self::Coverage => "coverage",
+            Self::AttributeAtVertex => "attributeAtVertex",
+            Self::IsHelperLane => "isHelperLane",
             Self::Countbits | Self::FirstbitLo | Self::FirstbitHi | Self::FirstbitSHi => {
                 "unaryBits"
             }
@@ -162,9 +180,10 @@ impl Operation {
     /// The attributes of the operation's function.
     pub const fn attributes(self) -> Attributes {
         match self {
-            Self::CBufferLoadLegacy | Self::RawBufferLoad | Self::WaveGetLaneIndex => {
-                Attributes::ReadOnly
-            }
+            Self::CBufferLoadLegacy
+            | Self::RawBufferLoad
+            | Self::WaveGetLaneIndex
+            | Self::IsHelperLane => Attributes::ReadOnly,
             Self::Barrier => Attributes::NoDuplicate,
             Self::WaveActiveBallot
             | Self::WaveReadLaneAt
@@ -173,7 +192,9 @@ impl Operation {
             | Self::QuadOp
             | Self::WaveAllBitCount
             | Self::WavePrefixBitCount
-            | Self::RawBufferStore => Attributes::NoUnwind,
+            | Self::RawBufferStore
+            | Self::StoreOutput
+            | Self::Discard => Attributes::NoUnwind,
             _ => Attributes::ReadNone,
         }
     }
@@ -190,6 +211,7 @@ impl Operation {
                 | Self::LegacyF16ToF32
                 | Self::WaveAllBitCount
                 | Self::WavePrefixBitCount
+                | Self::Discard
                 | Self::AnnotateHandle
                 | Self::CreateHandleFromBinding
                 | Self::CreateHandleFromHeap

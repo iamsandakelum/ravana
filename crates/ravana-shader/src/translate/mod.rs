@@ -6,7 +6,9 @@
 //! lane carrying console lanes `l` and `l + 32` as two halves.
 
 mod cfg;
+mod io;
 mod memory;
+mod pixel;
 mod scalar;
 mod ssa;
 mod vector;
@@ -16,9 +18,11 @@ use std::collections::HashMap;
 use crate::container::Tag;
 use crate::dxil::container::{self as output, BoundResource, Kind, Validation};
 use crate::dxil::op::{Operation, properties};
+use crate::dxil::signature::{self, Semantic};
 use crate::dxil::{Binary, Block, Bound, Cast, Entry, Module, Predicate, Type, Value};
 use crate::isa::{self, Encoding, Instruction, IsaError, Operand, Special, Ty};
 use crate::native::{Dispatch, Program, Stage, StageIo};
+use crate::signature::Signatures;
 
 use self::cfg::{BasicBlock, Exit};
 use self::ssa::{Ssa, Variable};
@@ -50,6 +54,12 @@ const VARIABLES: usize = VGPRS + 512;
 /// The context buffer's register: user data, then Ravana's own values.
 const CONTEXT_BYTES: u32 = 256;
 
+/// The shader flag of programs reading barycentrics.
+const BARYCENTRICS_FLAG: u64 = 0x40_0000;
+
+/// The feature of programs reading barycentrics.
+const BARYCENTRICS_FEATURE: u64 = 0x2_0000;
+
 /// Why a program is not translated.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
@@ -72,7 +82,9 @@ pub enum Refusal {
 pub struct Translation {
     /// The PC program's container.
     pub container: Vec<u8>,
-    /// Its thread-group size.
+    /// Its kind.
+    pub kind: Kind,
+    /// Its thread-group size, for compute programs.
     pub threads: [u32; 3],
 }
 
@@ -139,32 +151,43 @@ pub(crate) struct Translator<'a> {
     /// The group-shared array standing for the local data share, once
     /// made.
     shared: Option<Value>,
+    /// The kind of PC program being made.
+    kind: Kind,
+    /// The PC signatures of a graphics program.
+    interface: io::Interface,
 }
 
-/// Translates `program`.
+/// Translates `program`, whose container's signatures are `signatures`.
 ///
 /// # Errors
 ///
 /// Returns a [`Refusal`] for a program using something not translated yet.
-pub fn translate(program: &Program) -> Result<Translation, Refusal> {
-    let StageIo::Compute(dispatch) = program.io else {
-        return Err(Refusal::Stage(program.stage.name()));
-    };
-    if program.stage != Stage::Cs {
-        return Err(Refusal::Stage(program.stage.name()));
-    }
-    if dispatch.rsrc2 & 1 != 0 {
-        return Err(Refusal::Feature("scratch memory"));
-    }
+pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translation, Refusal> {
     let instructions = isa::decode(&program.patched_code())?;
     let blocks = cfg::blocks(&instructions);
     let mut translator = Translator::new(program);
     let main = translator.module.entry("main");
-    let threads = translator.compute_prologue(&dispatch);
+    let threads = match (&program.io, program.stage) {
+        (StageIo::Compute(dispatch), Stage::Cs) => {
+            if dispatch.rsrc2 & 1 != 0 {
+                return Err(Refusal::Feature("scratch memory"));
+            }
+            translator.compute_prologue(dispatch)
+        }
+        (StageIo::Pixel { input_address, .. }, Stage::Ps) => {
+            translator.kind = Kind::Pixel;
+            translator.pixel_interface(signatures, *input_address)?;
+            translator.pixel_prologue(*input_address)?;
+            [0; 3]
+        }
+        _ => return Err(Refusal::Stage(program.stage.name())),
+    };
     translator.lower_blocks(&instructions, &blocks)?;
     translator.ssa.finish(&mut translator.module);
+    let kind = translator.kind;
     Ok(Translation {
         container: translator.finish(main, threads),
+        kind,
         threads,
     })
 }
@@ -201,6 +224,8 @@ impl<'a> Translator<'a> {
             exec_full: false,
             active: [None, None],
             shared: None,
+            kind: Kind::Compute,
+            interface: io::Interface::default(),
         }
     }
 
@@ -791,8 +816,27 @@ impl<'a> Translator<'a> {
             }
             Encoding::Mubuf | Encoding::Global => self.lower_vector_memory(instruction, op),
             Encoding::Ds => self.lower_data_share(instruction, op),
+            Encoding::Vintrp if self.kind == Kind::Pixel => {
+                self.lower_interpolation(instruction, op)
+            }
+            Encoding::Exp if self.kind == Kind::Pixel => self.pixel_export(instruction),
             _ => Err(Refusal::Opcode(op.name)),
         }
+    }
+
+    /// Adds the view id state of a graphics program reading `inputs`
+    /// vectors and writing `outputs`: every output depends on every input,
+    /// as the validation data's table says.
+    fn describe_view_ids(&mut self, inputs: u32, outputs: u32) {
+        let mut state = vec![inputs * 4, outputs * 4];
+        state.extend(output::dependencies(inputs, outputs));
+        let elements: Vec<u64> = state.iter().copied().map(u64::from).collect();
+        let int = self.types.int;
+        let array = self.module.array(elements.len() as u64, int);
+        let data = self.module.data(array, &elements);
+        let value = self.module.md_value(data);
+        let node = self.module.md_node(&[Some(value)]);
+        self.module.md_named("dx.viewIdState", &[node]);
     }
 
     /// Writes the metadata and wraps the module in its container.
@@ -809,16 +853,37 @@ impl<'a> Translator<'a> {
             CONTEXT_BYTES,
         );
         let resources = self.module.resource_lists(&[], &[], &[context], &[]);
+        let graphics = self.kind != Kind::Compute;
+        let interface = std::mem::take(&mut self.interface);
+        let barycentrics = interface
+            .inputs
+            .iter()
+            .any(|element| element.semantic == Semantic::Barycentrics);
+        let signatures = if graphics {
+            let inputs = self.module.signature_metadata(&interface.inputs);
+            let outputs = self.module.signature_metadata(&interface.outputs);
+            Some(self.module.md_node(&[inputs, outputs, None]))
+        } else {
+            None
+        };
         self.module.describe(&Entry {
             function: main,
             name: "main",
-            kind: Kind::Compute,
+            kind: self.kind,
+            signatures,
             resources: Some(resources),
-            flags: 0,
-            threads: Some(threads),
-            wave_size: Some(HOST_LANES),
+            flags: if barycentrics { BARYCENTRICS_FLAG } else { 0 },
+            threads: (self.kind == Kind::Compute).then_some(threads),
+            wave_size: (self.kind == Kind::Compute).then_some(HOST_LANES),
         });
-        let program = output::program(Kind::Compute, &self.module.bitcode());
+        let (input_vectors, output_vectors) = (
+            signature::vectors(&interface.inputs),
+            signature::vectors(&interface.outputs),
+        );
+        if graphics {
+            self.describe_view_ids(input_vectors, output_vectors);
+        }
+        let program = output::program(self.kind, &self.module.bitcode());
         let bound = [BoundResource {
             class: 2,
             space: 0,
@@ -826,22 +891,40 @@ impl<'a> Translator<'a> {
             upper: 0,
             kind: properties::CONSTANT_BUFFER,
         }];
+        let special = interface.writes_special(self.kind);
+        let sample_frequency = interface.per_sample();
         let validation = output::validation(&Validation {
-            kind: Kind::Compute,
-            threads,
-            wave_size: Some(HOST_LANES),
+            kind: self.kind,
+            threads: if self.kind == Kind::Compute {
+                threads
+            } else {
+                [0; 3]
+            },
+            wave_size: (self.kind == Kind::Compute).then_some(HOST_LANES),
             resources: &bound,
             entry: "main",
-            inputs: &[],
-            outputs: &[],
-            writes_special: false,
+            inputs: &interface.inputs,
+            outputs: &interface.outputs,
+            writes_special: special,
+            sample_frequency,
         });
-        let signature = output::empty_signature();
-        let features = output::features(self.module.usage().features());
+        let (input_part, output_part) = if graphics {
+            (
+                signature::part(&interface.inputs, true),
+                signature::part(&interface.outputs, false),
+            )
+        } else {
+            (output::empty_signature(), output::empty_signature())
+        };
+        let mut features = self.module.usage().features();
+        if barycentrics {
+            features |= BARYCENTRICS_FEATURE;
+        }
+        let features = output::features(features);
         output::build(&[
             (Tag(*b"SFI0"), &features),
-            (Tag::ISG1, &signature),
-            (Tag::OSG1, &signature),
+            (Tag::ISG1, &input_part),
+            (Tag::OSG1, &output_part),
             (Tag::PSV0, &validation),
             (Tag::DXIL, &program),
         ])

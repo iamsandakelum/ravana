@@ -19,8 +19,10 @@ use ravana_core::logging::banner;
 use ravana_core::progress::{self, Progress, Surface, Unit, bytes, duration, grouped};
 use ravana_shader::archive::{self, Record};
 use ravana_shader::container::{Container, Tag};
+use ravana_shader::dxil::container::Kind;
 use ravana_shader::isa::{self, Encoding};
 use ravana_shader::native::{self, Program, Stage};
+use ravana_shader::signature::{Signature, Signatures};
 use ravana_shader::translate;
 
 /// The archive holding the game's shaders.
@@ -77,8 +79,9 @@ struct Tally {
     translated_bytes: u64,
     /// Why programs were not translated, how often, and one of them.
     refusals: BTreeMap<String, (u64, String)>,
-    /// The translated programs kept for checking, by name.
-    kept: Vec<(String, Vec<u8>)>,
+    /// The translated programs kept for checking: name, whether compute,
+    /// container.
+    kept: Vec<(String, bool, Vec<u8>)>,
 }
 
 impl Tally {
@@ -245,6 +248,20 @@ fn work(
     tally
 }
 
+/// The signatures a container's parts hold, empty where it has none.
+///
+/// # Errors
+///
+/// Returns an error when a signature part is damaged.
+fn signatures_of(container: &Container<'_>) -> Result<Signatures, ravana_shader::ShaderError> {
+    let read = |tag: Tag| container.part(tag).map(Signature::parse).transpose();
+    Ok(Signatures {
+        input: read(Tag::ISG1)?.unwrap_or_default(),
+        output: read(Tag::OSG1)?.unwrap_or_default(),
+        primitive: read(Tag::PSG1)?.unwrap_or_default(),
+    })
+}
+
 /// Decodes the native programs of one container; the warnings it gives.
 fn examine(
     data: &[u8],
@@ -252,7 +269,7 @@ fn examine(
     tally: &mut Tally,
     decoding: &progress::Stage,
     translating: &progress::Stage,
-    mut kept: Option<&mut Vec<(String, Vec<u8>)>>,
+    mut kept: Option<&mut Vec<(String, bool, Vec<u8>)>>,
 ) -> u64 {
     let container = match Container::parse(data) {
         Ok(container) => container,
@@ -264,6 +281,13 @@ fn examine(
     let part = [Tag::DXIL, Tag::STAT, Tag::ACCC]
         .into_iter()
         .find_map(|tag| container.part(tag));
+    let signatures = match signatures_of(&container) {
+        Ok(signatures) => signatures,
+        Err(error) => {
+            tally.fail(name, &error);
+            return 1;
+        }
+    };
     let programs = match part.map(native::programs).transpose() {
         Ok(programs) => programs.unwrap_or_default(),
         Err(error) => {
@@ -282,12 +306,13 @@ fn examine(
         warnings += decode(program, name, tally);
         decoding.advance(1);
         translating.show(name);
-        match translate::translate(program) {
+        match translate::translate(program, &signatures) {
             Ok(translation) => {
                 tally.translated += 1;
                 tally.translated_bytes += translation.container.len() as u64;
                 if let Some(kept) = kept.as_deref_mut() {
-                    kept.push((name.to_owned(), translation.container));
+                    let compute = translation.kind == Kind::Compute;
+                    kept.push((name.to_owned(), compute, translation.container));
                 }
             }
             Err(refusal) => {
@@ -400,25 +425,30 @@ pub(crate) fn census(config: &Config, check: bool) -> Result<String> {
 /// # Errors
 ///
 /// Returns an error when there is no Direct3D 12 device.
-fn check_pipelines(kept: &[(String, Vec<u8>)]) -> Result<String> {
+fn check_pipelines(kept: &[(String, bool, Vec<u8>)]) -> Result<String> {
     let gpu = ravana_d3d::Gpu::new().context("creating a Direct3D 12 device")?;
     let parameters = [ravana_d3d::RootParameter::Cbv(0)];
     let mut refused: Vec<(String, String)> = Vec::new();
     let mut invalid: Vec<(String, String)> = Vec::new();
     let mut validated = 0_u64;
-    for (name, container) in kept {
+    let mut built = 0_usize;
+    for (name, compute, container) in kept {
         match ravana_d3d::validate_dxil(container) {
             Some(Ok(())) => validated += 1,
             Some(Err(messages)) => invalid.push((name.clone(), messages.replace('\n', " "))),
             None => {}
         }
+        if !compute {
+            continue;
+        }
+        built += 1;
         if let Err(error) =
             ravana_d3d::ComputeProgram::from_dxil(&gpu, container, &parameters, true)
         {
             refused.push((name.clone(), error.to_string()));
         }
     }
-    let accepted = kept.len() - refused.len();
+    let accepted = built - refused.len();
     let mut rows = vec![
         (
             "pipelines",
@@ -661,6 +691,8 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
             .unpack()
             .with_context(|| format!("unpacking {name}"))?;
         let parsed = Container::parse(&container).with_context(|| format!("reading {name}"))?;
+        let signatures =
+            signatures_of(&parsed).with_context(|| format!("reading the signatures of {name}"))?;
         let part = [Tag::DXIL, Tag::STAT, Tag::ACCC]
             .into_iter()
             .find_map(|tag| parsed.part(tag));
@@ -682,7 +714,7 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
             let listing = isa::listing(&program.patched_code(), program.wave64)
                 .with_context(|| format!("decoding {name}"))?;
             let _ = writeln!(out, "{listing}");
-            match translate::translate(program) {
+            match translate::translate(program, &signatures) {
                 Ok(translation) => {
                     let folder = config.cache_dir().join("translated");
                     config.create_dir(&folder)?;

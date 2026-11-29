@@ -1112,6 +1112,21 @@ impl Translator<'_> {
         name: &'static str,
         arguments: &[Value],
     ) -> Result<Option<Value>, Refusal> {
+        if !matches!(
+            name,
+            "v_fmamk_f32"
+                | "v_madmk_f32"
+                | "v_fmaak_f32"
+                | "v_madak_f32"
+                | "v_sin_f32"
+                | "v_cos_f32"
+                | "v_min3_f32"
+                | "v_max3_f32"
+                | "v_med3_f32"
+                | "v_ldexp_f32"
+        ) {
+            return Ok(None);
+        }
         let float = self.types.float;
         let floats: Vec<Value> = arguments
             .iter()
