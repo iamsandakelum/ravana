@@ -1,0 +1,16 @@
+[package]
+name = "ravana-loader"
+description = "Prepares the game's executable and libraries to run under Ravana's runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[dependencies]
+ravana-pe.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
