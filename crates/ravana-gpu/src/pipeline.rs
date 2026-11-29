@@ -13,6 +13,8 @@ mod library;
     expect(dead_code, reason = "the list recorder reads built pipelines")
 )]
 mod make;
+#[cfg(test)]
+mod pack_build;
 mod program;
 mod pso;
 #[cfg_attr(
@@ -164,6 +166,7 @@ impl Kind for CommandSignatureState {
 /// game's shader containers.
 pub(crate) fn prepare() {
     library::start();
+    workers::start();
 }
 
 /// The pipeline the game's pipeline state `object` stands for.
@@ -319,6 +322,7 @@ pub(crate) unsafe extern "system" fn deserialize_graphics(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
+    let _timer = workers::CallTimer::start();
     let method = Method::DeserializeGraphics;
     if desc.is_null() {
         return unsafe { decline(method, &Why::Described("no description"), out) };
@@ -344,6 +348,7 @@ pub(crate) unsafe extern "system" fn deserialize_compute(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
+    let _timer = workers::CallTimer::start();
     let method = Method::DeserializeCompute;
     if desc.is_null() {
         return unsafe { decline(method, &Why::Described("no description"), out) };
@@ -366,6 +371,7 @@ pub(crate) unsafe extern "system" fn create_graphics(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
+    let _timer = workers::CallTimer::start();
     if desc.is_null() {
         return E_INVALIDARG;
     }
@@ -385,6 +391,7 @@ pub(crate) unsafe extern "system" fn create_compute(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
+    let _timer = workers::CallTimer::start();
     if desc.is_null() {
         return E_INVALIDARG;
     }
@@ -408,6 +415,7 @@ pub(crate) unsafe extern "system" fn create_compute_x(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
+    let _timer = workers::CallTimer::start();
     if desc.is_null() {
         return E_INVALIDARG;
     }
@@ -427,6 +435,7 @@ pub(crate) unsafe extern "system" fn create_stream(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
+    let _timer = workers::CallTimer::start();
     if desc.is_null() {
         return E_INVALIDARG;
     }

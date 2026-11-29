@@ -21,8 +21,9 @@ use crate::pipeline::{cache, library};
 /// The stack each worker gets: translation recurses through the blocks.
 const STACK: usize = 64 << 20;
 
-/// The most background workers made by default.
-const MOST_WORKERS: usize = 8;
+/// The most background workers made by default: each driver compile can
+/// take hundreds of megabytes, so a few at once.
+const MOST_WORKERS: usize = 4;
 
 /// How often progress is logged while workers are busy.
 const REPORT_EVERY: Duration = Duration::from_secs(5);
@@ -103,6 +104,12 @@ impl Histogram {
         f64_of(self.most.load(Ordering::Relaxed)) / 1000.0
     }
 
+    /// The upper bound of the bucket holding fraction `part` of the times,
+    /// in microseconds.
+    fn quantile_us(&self, part: f64) -> f64 {
+        self.quantile(part) * 1000.0
+    }
+
     /// The longest time seen, in milliseconds.
     fn most_ms(&self) -> f64 {
         f64_of(self.most.load(Ordering::Relaxed)) / 1000.0
@@ -137,6 +144,8 @@ struct Stats {
     programs: Histogram,
     /// Time spent making PC pipelines.
     pipelines: Histogram,
+    /// Time the game's threads spent in creation calls.
+    call_times: Histogram,
     /// When progress was last logged, in milliseconds from the first
     /// build.
     reported: AtomicU64,
@@ -152,8 +161,33 @@ static STATS: Stats = Stats {
     reasons: Mutex::new(None),
     programs: Histogram::new(),
     pipelines: Histogram::new(),
+    call_times: Histogram::new(),
     reported: AtomicU64::new(0),
 };
+
+/// Times a creation call on the game's thread, from its start until it
+/// is dropped.
+#[derive(Debug)]
+pub(crate) struct CallTimer(Instant);
+
+impl CallTimer {
+    /// Starts timing.
+    pub(crate) fn start() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Drop for CallTimer {
+    /// Counts the call's time.
+    fn drop(&mut self) {
+        STATS.call_times.add(self.0.elapsed());
+    }
+}
+
+/// Starts the workers before the game makes its first pipeline.
+pub(crate) fn start() {
+    let _ = pool();
+}
 
 /// When the first pipeline was made.
 static STARTED: OnceLock<Instant> = OnceLock::new();
@@ -391,12 +425,30 @@ fn report(pool: &Pool, idle: bool) {
         declined = ?load(&STATS.declined),
         programs_ms = format_args!("p50 {:.1} p90 {:.1} max {:.1}", STATS.programs.quantile(0.5), STATS.programs.quantile(0.9), STATS.programs.most_ms()),
         pipeline_ms = format_args!("p50 {:.1} p90 {:.1} p99 {:.1} max {:.1}", STATS.pipelines.quantile(0.5), STATS.pipelines.quantile(0.9), STATS.pipelines.quantile(0.99), STATS.pipelines.most_ms()),
+        call_us = format_args!("p50 {:.0} p99 {:.0} max {:.0}", STATS.call_times.quantile_us(0.5), STATS.call_times.quantile_us(0.99), STATS.call_times.most_ms() * 1000.0),
         seconds = since.as_secs(),
         "pipelines"
     );
     if drained {
         log_reasons();
     }
+}
+
+/// The counts and build times so far, as one line.
+#[cfg(test)]
+pub(crate) fn summary() -> String {
+    format!(
+        "built {} · refused {} · programs ms p50 {:.1} p90 {:.1} max {:.1} · pipelines ms p50 {:.1} p90 {:.1} p99 {:.1} max {:.1}",
+        STATS.built.load(Ordering::Relaxed),
+        STATS.refused.load(Ordering::Relaxed),
+        STATS.programs.quantile(0.5),
+        STATS.programs.quantile(0.9),
+        STATS.programs.most_ms(),
+        STATS.pipelines.quantile(0.5),
+        STATS.pipelines.quantile(0.9),
+        STATS.pipelines.quantile(0.99),
+        STATS.pipelines.most_ms(),
+    )
 }
 
 /// Logs every reason pipelines were refused or declined, most common
@@ -439,9 +491,9 @@ mod tests {
     #[test]
     fn counts_workers() {
         if std::env::var_os("RAVANA_PIPELINE_WORKERS").is_none() {
-            assert_eq!(worker_count(16), 8);
+            assert_eq!(worker_count(16), 4);
             assert_eq!(worker_count(0), 2);
-            assert_eq!(worker_count(40), 8);
+            assert_eq!(worker_count(6), 3);
         }
     }
 }
