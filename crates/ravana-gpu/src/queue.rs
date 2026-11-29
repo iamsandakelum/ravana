@@ -305,6 +305,7 @@ unsafe extern "system" fn present(
         tracing::info!(target: "d3d12", planes, "the game presented its first frame");
     }
     heartbeat();
+    crate::vram::presented();
     let shown = if planes == 0 {
         None
     } else {
@@ -384,9 +385,18 @@ fn heartbeat() {
             drop(frames);
             tracing::info!(target: "d3d12", frames = count, fps = format_args!("{rate:.1}"), "frames presented");
             log_dropped(presented);
-            let [made, make_micros, slowest] = crate::texture::made();
-            if made > 0 {
-                tracing::info!(target: "d3d12", textures = made, ms = make_micros / 1000, slowest_ms = slowest / 1000, "PC textures made");
+            let made = crate::texture::made();
+            if made.textures > 0 {
+                tracing::info!(
+                    target: "d3d12",
+                    textures = made.textures,
+                    ms = made.micros / 1000,
+                    slowest_ms = made.slowest / 1000,
+                    device_wait_ms = made.waited / 1000,
+                    placed = made.placed,
+                    placed_us = made.placed_micros,
+                    "PC textures made"
+                );
             }
             let uploaded = crate::upload::uploaded();
             if uploaded.textures + uploaded.unreadable > 0 {

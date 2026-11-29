@@ -25,6 +25,7 @@ mod target;
 mod texture;
 mod upload;
 mod view;
+mod vram;
 mod xg;
 
 use std::sync::OnceLock;
