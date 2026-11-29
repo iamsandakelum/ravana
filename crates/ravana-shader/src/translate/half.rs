@@ -69,14 +69,19 @@ fn mode_write(instruction: &Instruction, name: &str) -> Option<(u32, u32, Option
     Some((offset, size, value))
 }
 
-/// The 16-bit rounding mode after `instruction`, starting from `mode`.
+/// The 16-bit rounding mode after `instruction`, starting from `mode`; a
+/// write of both of its bits sets it whatever it was.
 fn after(instruction: &Instruction, mode: Option<u32>) -> Option<u32> {
     let name = instruction.name();
     match name {
         "s_setreg_b32" | "s_setreg_imm32_b32" => match mode_write(instruction, name) {
             Some((offset, size, value)) if offset <= 3 && offset + size > 2 => {
                 let value = value?;
-                let mut next = mode?;
+                let mut next = if offset <= 2 && offset + size >= 4 {
+                    0
+                } else {
+                    mode?
+                };
                 for bit in 2..4 {
                     if (offset..offset + size).contains(&bit) {
                         let set = (value >> (bit - offset)) & 1;
@@ -759,9 +764,11 @@ impl HalfShape {
 #[cfg(test)]
 mod tests {
     use crate::isa::Encoding;
+    use crate::signature::Signatures;
     use crate::translate::run::{
-        BASE, LITERAL, compute, global, inline, opcode, run, sopp, v, vop1, vop2,
+        BASE, LITERAL, compute, global, inline, opcode, run, sopc, sopp, v, vop1, vop2,
     };
+    use crate::translate::{Refusal, translate};
 
     /// The words of `parts`, in order.
     fn assemble(parts: &[&[u32]]) -> Vec<u32> {
@@ -803,9 +810,18 @@ mod tests {
 
     /// Sets the 16-bit rounding mode bits of `MODE` to `mode`.
     fn rounding(mode: u32) -> [u32; 2] {
+        mode_bits(2, 2, mode)
+    }
+
+    /// Sets `size` bits of `MODE` from bit `offset` to `value`.
+    fn mode_bits(offset: u32, size: u32, value: u32) -> [u32; 2] {
         [
-            0b1011 << 28 | opcode(Encoding::Sopk, "s_setreg_imm32_b32") << 23 | 0x881,
-            mode,
+            0b1011 << 28
+                | opcode(Encoding::Sopk, "s_setreg_imm32_b32") << 23
+                | (size - 1) << 11
+                | offset << 6
+                | 1,
+            value,
         ]
     }
 
@@ -915,6 +931,70 @@ mod tests {
                 set,
                 "toward zero, set in the block {value}"
             );
+        }
+    }
+
+    /// Where paths in different modes meet, writing both rounding bits
+    /// sets the mode again, and writing one leaves it unknown.
+    #[test]
+    fn sets_the_mode_where_paths_meet() {
+        let branch = [sopc("s_cmp_eq_u32", 2, 3), sopp("s_cbranch_scc1", 2)];
+        let words = assemble(&[
+            &[vop2("v_lshlrev_b32", 6, inline(2), v(0))],
+            &global("global_load_dword", 6, 0, 0, 1, 0, false),
+            &[vop1("v_mov_b32", 2, LITERAL), 0xABCD_0000],
+            &[vop1("v_mov_b32", 3, LITERAL), 0x1234_0000],
+            &[sopp("s_waitcnt", 0)],
+            &rounding(3),
+            &branch,
+            &rounding(0),
+            &rounding(3),
+            &[vop1("v_cvt_f16_f32", 2, v(1))],
+            &branch,
+            &rounding(0),
+            &rounding(0),
+            &[vop1("v_cvt_f16_f32", 3, v(1))],
+            &global("global_store_dword", 6, 2, 0, 0, 128, false),
+            &global("global_store_dword", 6, 3, 0, 0, 256, false),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let inputs: [f32; 8] = [
+            0.7,
+            1.0 / 3.0,
+            1.000_732_4,
+            65520.0,
+            -2.7,
+            3.0e-5,
+            -0.1,
+            1.0,
+        ];
+        let mut memory = vec![0_u32; 96];
+        for (slot, value) in memory.iter_mut().zip(inputs.iter().cycle()) {
+            *slot = value.to_bits();
+        }
+        let input = memory.clone();
+        let partial = assemble(&[
+            &rounding(3),
+            &branch,
+            &rounding(0),
+            &mode_bits(2, 1, 1),
+            &[vop1("v_cvt_f16_f32", 2, v(1)), sopp("s_endpgm", 0)],
+        ]);
+        assert_eq!(
+            translate(&compute(&partial, false, 32, 0), &Signatures::default()).err(),
+            Some(Refusal::Feature(
+                "16-bit rounding other than to nearest or toward zero"
+            ))
+        );
+        let Some(memory) = run(&compute(&words, false, 32, 0), 1, &[BASE, 0], &memory) else {
+            return;
+        };
+        for lane in 0..32 {
+            let value = f64::from(f32::from_bits(input[lane]));
+            let toward = 0xABCD_0000 | u32::from(narrow(value, false));
+            let nearest = 0x1234_0000 | u32::from(narrow(value, true));
+            assert_eq!(memory[32 + lane], toward, "toward zero {value}");
+            assert_eq!(memory[64 + lane], nearest, "nearest {value}");
         }
     }
 
