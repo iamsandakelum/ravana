@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::isa::{Flow, Instruction};
+use crate::isa::{Flow, Instruction, flow_in};
 
 /// How a basic block ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +63,7 @@ pub(crate) fn blocks(instructions: &[Instruction]) -> Vec<BasicBlock> {
     };
     let mut leaders = BTreeSet::from([0]);
     for (at, instruction) in instructions.iter().enumerate() {
-        match instruction.flow() {
+        match flow_in(instructions, at) {
             Flow::Jump(target) | Flow::Branch(target) => {
                 leaders.extend(index_of(target));
                 leaders.insert(at + 1);
@@ -96,7 +96,7 @@ pub(crate) fn blocks(instructions: &[Instruction]) -> Vec<BasicBlock> {
         let following = (end < instructions.len()
             && instructions[end].offset as usize == last.next())
         .then_some(number + 1);
-        let exit = match last.flow() {
+        let exit = match flow_in(instructions, end - 1) {
             Flow::Next => following.map_or(Exit::End, Exit::Fall),
             Flow::Stop => Exit::End,
             Flow::Jump(target) => index_of(target)
@@ -307,6 +307,76 @@ fn components(inside: &[bool], edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
 mod tests {
     use super::{Exit, PROLOGUE, blocks, reducible};
     use crate::isa::decode;
+    use crate::translate::run::{
+        LITERAL, addresses, compute, inline, run, sop1, sop2, sopc, sopp, store, v, vop1, vop2,
+    };
+
+    /// A program counting to three in a loop that a far jump closes, then
+    /// jumping far over code that would undo the count, storing it.
+    fn far_jumping() -> Vec<u32> {
+        let mut words = addresses().to_vec();
+        words.extend([
+            vop1("v_mov_b32", 1, inline(1)),
+            sop1("s_mov_b32", 12, inline(0)),
+            vop2("v_add_nc_u32", 1, inline(1), v(1)),
+            sop2("s_add_u32", 12, 12, inline(1)),
+            sopc("s_cmp_ge_u32", 12, inline(3)),
+            sopp("s_cbranch_scc1", 5),
+            sop1("s_getpc_b64", 10, 0),
+            sop2("s_sub_u32", 10, 10, LITERAL),
+            20,
+            sop2("s_subb_u32", 11, 11, inline(0)),
+            sop1("s_setpc_b64", 0, 10),
+            sop1("s_getpc_b64", 10, 0),
+            sop2("s_add_u32", 10, LITERAL, 10),
+            20,
+            sop2("s_addc_u32", 11, inline(0), 11),
+            sop1("s_setpc_b64", 0, 10),
+            vop1("v_mov_b32", 1, inline(0)),
+        ]);
+        words.extend(store(1, 0));
+        words.push(sopp("s_endpgm", 0));
+        words
+    }
+
+    /// Far jumps, back and forward, end their blocks as jumps to their
+    /// targets, and the code they jump over is never decoded.
+    #[test]
+    fn takes_far_jumps() {
+        let code: Vec<u8> = far_jumping()
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let instructions = decode(&code).unwrap();
+        assert!(
+            instructions
+                .iter()
+                .all(|instruction| instruction.offset != 76)
+        );
+        let found = blocks(&instructions);
+        let start = |offset: u32| {
+            found
+                .iter()
+                .position(|block| instructions[block.start].offset == offset)
+                .unwrap()
+        };
+        let exits: Vec<(u32, Exit)> = found
+            .iter()
+            .map(|block| (instructions[block.start].offset, block.exit))
+            .collect();
+        assert!(exits.contains(&(36, Exit::Jump(start(20)))), "{exits:?}");
+        assert!(exits.contains(&(56, Exit::Jump(start(80)))), "{exits:?}");
+    }
+
+    /// The far jumps run as the console runs them.
+    #[test]
+    fn runs_far_jumps() {
+        let program = compute(&far_jumping(), false, 32, 0);
+        let Some(memory) = run(&program, 1, &[crate::translate::run::BASE, 0], &[0; 32]) else {
+            return;
+        };
+        assert!(memory.iter().all(|&value| value == 4), "{memory:?}");
+    }
 
     /// A conditional branch splits the program into a diamond's blocks.
     #[test]

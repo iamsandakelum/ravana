@@ -363,6 +363,76 @@ impl Instruction {
     }
 }
 
+/// The source field value of a literal dword.
+const LITERAL_FIELD: u8 = 255;
+
+/// The source field value of the inline integer 0.
+const ZERO_FIELD: u8 = 128;
+
+/// The code offset a far jump goes to, for `sequence` ending in the
+/// `s_setpc_b64`; `None` for other sequences. Where a branch's offset cannot
+/// reach, the console's compiler jumps by `s_getpc_b64` into a pair, a
+/// literal added to it by `s_add_u32` and `s_addc_u32` of zero, or taken
+/// from it by `s_sub_u32` and `s_subb_u32` of zero, then `s_setpc_b64` of
+/// the pair, back to back. `s_getpc_b64` gives the next instruction's
+/// address, so the target is that offset plus or minus the literal.
+pub fn far_jump(sequence: &[Instruction]) -> Option<isize> {
+    let [getpc, low, high, setpc] = sequence else {
+        return None;
+    };
+    let subtract = match (low.name(), high.name()) {
+        ("s_add_u32", "s_addc_u32") => false,
+        ("s_sub_u32", "s_subb_u32") => true,
+        _ => return None,
+    };
+    let back_to_back = [(getpc, low), (low, high), (high, setpc)]
+        .iter()
+        .all(|(first, second)| first.next() == second.offset as usize);
+    if getpc.name() != "s_getpc_b64" || setpc.name() != "s_setpc_b64" || !back_to_back {
+        return None;
+    }
+    let pair = byte(getpc.words[0], 16, 7);
+    let fields = |instruction: &Instruction| {
+        let word = instruction.words[0];
+        (byte(word, 16, 7), byte(word, 0, 8), byte(word, 8, 8))
+    };
+    let (low_to, low_first, low_second) = fields(low);
+    let (high_to, high_first, high_second) = fields(high);
+    let next = pair.wrapping_add(1);
+    let low_fits = low_to == pair
+        && ((low_first, low_second) == (pair, LITERAL_FIELD)
+            || (!subtract && (low_first, low_second) == (LITERAL_FIELD, pair)));
+    let high_fits = high_to == next
+        && ((high_first, high_second) == (next, ZERO_FIELD)
+            || (!subtract && (high_first, high_second) == (ZERO_FIELD, next)));
+    if !low_fits || !high_fits || byte(setpc.words[0], 0, 8) != pair {
+        return None;
+    }
+    let start = getpc.next().cast_signed();
+    let distance = isize::try_from(low.literal()).ok()?;
+    Some(if subtract {
+        start - distance
+    } else {
+        start + distance
+    })
+}
+
+/// Where execution goes after instruction `at` of `instructions`, which are
+/// in offset order: where it says, or a far jump's target.
+pub fn flow_in(instructions: &[Instruction], at: usize) -> Flow {
+    let Some(instruction) = instructions.get(at) else {
+        return Flow::Stop;
+    };
+    let flow = instruction.flow();
+    if flow != Flow::Stop {
+        return flow;
+    }
+    at.checked_sub(3)
+        .and_then(|first| instructions.get(first..=at))
+        .and_then(far_jump)
+        .map_or(flow, Flow::Jump)
+}
+
 /// Where execution goes after an instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flow {
@@ -543,21 +613,47 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, IsaError> {
     };
     let mut found: BTreeMap<usize, Instruction> = BTreeMap::new();
     let mut pending = vec![0_usize];
-    while let Some(mut offset) = pending.pop() {
-        while offset < code.len() && !found.contains_key(&offset) {
-            let decoded = instruction(code, offset)?;
-            let next = decoded.next();
-            let flow = decoded.flow();
-            found.insert(offset, decoded);
-            match flow {
-                Flow::Next => offset = next,
-                Flow::Stop => break,
-                Flow::Jump(at) => offset = target(at, offset)?,
-                Flow::Branch(at) => {
-                    pending.push(target(at, offset)?);
-                    offset = next;
+    loop {
+        while let Some(mut offset) = pending.pop() {
+            while offset < code.len() && !found.contains_key(&offset) {
+                let decoded = instruction(code, offset)?;
+                let next = decoded.next();
+                found.insert(offset, decoded);
+                let flow = match decoded.flow() {
+                    Flow::Stop => {
+                        let mut sequence: Vec<Instruction> = found
+                            .range(..=offset)
+                            .rev()
+                            .take(4)
+                            .map(|(_, found)| *found)
+                            .collect();
+                        sequence.reverse();
+                        far_jump(&sequence).map_or(Flow::Stop, Flow::Jump)
+                    }
+                    flow => flow,
+                };
+                match flow {
+                    Flow::Next => offset = next,
+                    Flow::Stop => break,
+                    Flow::Jump(at) => offset = target(at, offset)?,
+                    Flow::Branch(at) => {
+                        pending.push(target(at, offset)?);
+                        offset = next;
+                    }
                 }
             }
+        }
+        let list: Vec<Instruction> = found.values().copied().collect();
+        for at in 0..list.len() {
+            if let (Flow::Jump(to), Flow::Stop) = (flow_in(&list, at), list[at].flow()) {
+                let to = target(to, list[at].offset as usize)?;
+                if !found.contains_key(&to) {
+                    pending.push(to);
+                }
+            }
+        }
+        if pending.is_empty() {
+            break;
         }
     }
     let list: Vec<Instruction> = found.into_values().collect();

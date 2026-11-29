@@ -24,7 +24,7 @@ mod typed;
 mod vector;
 mod vertex;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub use image::StaticSampler;
 
@@ -183,6 +183,9 @@ pub(crate) struct Translator<'a> {
     exports: export::Exports,
     /// A mesh program's limits and threads.
     mesh: mesh::MeshState,
+    /// The offsets of the `s_setpc_b64` instructions making far jumps, whose
+    /// targets the control flow already takes.
+    far_jumps: HashSet<u32>,
 }
 
 /// Translates `program`, whose container's signatures are `signatures`.
@@ -197,6 +200,13 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
     }
     let blocks = cfg::blocks(&instructions);
     let mut translator = Translator::new(program);
+    translator.far_jumps = (0..instructions.len())
+        .filter(|&at| {
+            instructions[at].flow() == isa::Flow::Stop
+                && matches!(isa::flow_in(&instructions, at), isa::Flow::Jump(_))
+        })
+        .map(|at| instructions[at].offset)
+        .collect();
     let main = translator.module.entry("main");
     let threads = match (&program.io, program.stage) {
         (StageIo::Compute(dispatch), Stage::Cs) => {
@@ -282,6 +292,7 @@ impl<'a> Translator<'a> {
             round16: Some(half::NEAREST),
             exports: export::Exports::default(),
             mesh: mesh::MeshState::default(),
+            far_jumps: HashSet::new(),
         }
     }
 
