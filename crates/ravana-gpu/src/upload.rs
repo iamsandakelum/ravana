@@ -39,6 +39,23 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 /// were last counted.
 static UNREADABLE: AtomicU64 = AtomicU64::new(0);
 
+/// Microseconds the upload thread spent on uploads since they were last
+/// counted.
+static UPLOAD_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// What uploads did since they were last counted.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Uploaded {
+    /// Textures uploaded.
+    pub(crate) textures: u64,
+    /// Bytes uploaded.
+    pub(crate) bytes: u64,
+    /// Textures skipped because their title memory cannot be read.
+    pub(crate) unreadable: u64,
+    /// Microseconds the upload thread spent.
+    pub(crate) micros: u64,
+}
+
 /// A texture waiting for its upload.
 #[derive(Debug)]
 struct Job {
@@ -91,14 +108,14 @@ pub(crate) fn enqueue(texture: Arc<HostTexture>, desc: TextureDesc, address: u64
     waiting.arrived.notify_one();
 }
 
-/// The textures and bytes uploaded since this was last asked, and the
-/// textures skipped because their title memory cannot be read.
-pub(crate) fn uploaded() -> (u64, u64, u64) {
-    (
-        UPLOADED.swap(0, Ordering::Relaxed),
-        UPLOADED_BYTES.swap(0, Ordering::Relaxed),
-        UNREADABLE.swap(0, Ordering::Relaxed),
-    )
+/// What uploads did since this was last asked.
+pub(crate) fn uploaded() -> Uploaded {
+    Uploaded {
+        textures: UPLOADED.swap(0, Ordering::Relaxed),
+        bytes: UPLOADED_BYTES.swap(0, Ordering::Relaxed),
+        unreadable: UNREADABLE.swap(0, Ordering::Relaxed),
+        micros: UPLOAD_MICROS.swap(0, Ordering::Relaxed),
+    }
 }
 
 /// The upload thread's copy queue and what it records with.
@@ -325,10 +342,13 @@ fn serve() {
                     .unwrap_or_else(PoisonError::into_inner);
             }
         };
+        let started = std::time::Instant::now();
         if let Some(bytes) = copier.upload(&job) {
             UPLOADED.fetch_add(1, Ordering::Relaxed);
             UPLOADED_BYTES.fetch_add(bytes, Ordering::Relaxed);
         }
+        let spent = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        UPLOAD_MICROS.fetch_add(spent, Ordering::Relaxed);
         PENDING.fetch_sub(1, Ordering::AcqRel);
     }
 }

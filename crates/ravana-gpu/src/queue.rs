@@ -333,9 +333,20 @@ fn heartbeat() {
             drop(frames);
             tracing::info!(target: "d3d12", frames = count, fps = format_args!("{rate:.1}"), "frames presented");
             log_dropped(presented);
-            let (textures, bytes, unreadable) = crate::upload::uploaded();
-            if textures + unreadable > 0 {
-                tracing::info!(target: "d3d12", textures, mib = bytes >> 20, unreadable, "textures uploaded");
+            let [made, make_micros, slowest] = crate::texture::made();
+            if made > 0 {
+                tracing::info!(target: "d3d12", textures = made, ms = make_micros / 1000, slowest_ms = slowest / 1000, "PC textures made");
+            }
+            let uploaded = crate::upload::uploaded();
+            if uploaded.textures + uploaded.unreadable > 0 {
+                tracing::info!(
+                    target: "d3d12",
+                    textures = uploaded.textures,
+                    mib = uploaded.bytes >> 20,
+                    unreadable = uploaded.unreadable,
+                    ms = uploaded.micros / 1000,
+                    "textures uploaded"
+                );
             }
         }
         Some(_) => {}

@@ -7,7 +7,7 @@
 //! console's views can.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use ravana_formats::{Dimension, TextureDesc};
 use windows::Win32::Graphics::Direct3D12::{
@@ -84,6 +84,25 @@ const BLUE_FIRST_SRGB: [(u32, u32); 2] = [(91, 90), (93, 92)];
 /// What the card answered about each format: 0 not asked, then 1 plus
 /// the supported uses (render target 2, depth 4, written by shaders 8).
 static SUPPORT: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+
+/// PC textures made since they were last counted.
+static MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Microseconds spent making them, on the threads that asked.
+static MAKE_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// The longest one took, in microseconds.
+static SLOWEST_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// The PC textures made since this was last asked, the microseconds that
+/// took and the longest single one.
+pub(crate) fn made() -> [u64; 3] {
+    [
+        MADE.swap(0, Ordering::Relaxed),
+        MAKE_MICROS.swap(0, Ordering::Relaxed),
+        SLOWEST_MICROS.swap(0, Ordering::Relaxed),
+    ]
+}
 
 /// A PC texture behind one of the game's textures.
 #[derive(Debug)]
@@ -258,6 +277,17 @@ pub(crate) const fn written_on_gpu(flags: u32) -> bool {
 /// Makes the PC texture of console texture `desc`; `None` when the PC
 /// cannot make it, which is logged.
 pub(crate) fn make(desc: &TextureDesc) -> Option<Arc<HostTexture>> {
+    let started = std::time::Instant::now();
+    let made = create(desc);
+    let spent = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    MADE.fetch_add(1, Ordering::Relaxed);
+    MAKE_MICROS.fetch_add(spent, Ordering::Relaxed);
+    SLOWEST_MICROS.fetch_max(spent, Ordering::Relaxed);
+    made
+}
+
+/// Makes the PC texture of console texture `desc`, as [`make`] says.
+fn create(desc: &TextureDesc) -> Option<Arc<HostTexture>> {
     let host = host()?;
     let pc = pc_desc(desc, support)?;
     let device: ID3D12Device10 = host.device().cast().ok()?;
