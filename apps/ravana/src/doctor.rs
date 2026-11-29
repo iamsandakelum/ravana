@@ -19,7 +19,7 @@ use crate::units::gib;
 const TITLE_ID: &str = "7952987A";
 
 /// The lowest shader model the translated shaders need, as `(major, minor)`.
-const MIN_SHADER_MODEL: (u8, u8) = (6, 6);
+const MIN_SHADER_MODEL: (u8, u8) = (6, 7);
 
 /// The first Windows 11 build.
 const WINDOWS_11_FIRST_BUILD: u32 = 22_000;
@@ -270,7 +270,7 @@ fn device(section: &mut Section, adapter: &Adapter, capabilities: &Capabilities)
     section.add(
         pass_or(capabilities.shader_model >= MIN_SHADER_MODEL, Status::Fail),
         "Shader model",
-        format!("{major}.{minor} (translated shaders need 6.6)"),
+        format!("{major}.{minor} (translated shaders need 6.7)"),
     );
     section.add(
         pass_or(

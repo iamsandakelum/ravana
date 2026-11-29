@@ -5,11 +5,12 @@
 use super::signature::{Element, Records, vectors};
 use crate::container::Tag;
 
-/// The shader model programs are written for: 6.6.
-pub const MODEL: (u32, u32) = (6, 6);
+/// The shader model programs are written for: 6.7, whose pixel programs
+/// can take helper lanes into wave operations.
+pub const MODEL: (u32, u32) = (6, 7);
 
-/// The DXIL version of the shader model: 1.6.
-const DXIL_VERSION: u32 = 1 << 8 | 6;
+/// The DXIL version of the shader model: 1.7.
+const DXIL_VERSION: u32 = 1 << 8 | 7;
 
 /// The size of the pipeline state validation's runtime information, as
 /// validator 1.8 and later write it.

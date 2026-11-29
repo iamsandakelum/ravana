@@ -82,7 +82,7 @@ being comfortably playable:
 | | Minimum | Recommended |
 |---|---|---|
 | **Windows** | Windows 11, 64-bit | Latest Windows 11 |
-| **Graphics** | Direct3D 12 card with shader model 6.6, mesh shaders and resource binding tier 3 | NVIDIA GeForce RTX 40 or 50 series, 8 GB or more |
+| **Graphics** | Direct3D 12 card with shader model 6.7, mesh shaders and resource binding tier 3 | NVIDIA GeForce RTX 40 or 50 series, 8 GB or more |
 | **Processor** | x86-64 with AVX2 | Recent 8-core or larger |
 | **Memory** | 16 GB | 32 GB |
 | **Storage** | Room for your dump plus a few GB for Ravana's shader cache | An NVMe SSD |

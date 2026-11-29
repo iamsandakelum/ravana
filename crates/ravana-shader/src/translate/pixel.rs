@@ -584,6 +584,7 @@ mod tests {
     use crate::native::{PixelInput, Program, Stage, StageIo, Usage};
     use crate::signature::{Signature, SignatureElement, Signatures};
     use crate::translate::io::Place;
+    use crate::translate::run::{DPP16, dpp16, vop1};
     use crate::translate::{Refusal, translate};
 
     /// A pixel program of `words` with `inputs`, `SPI_PS_INPUT_ADDR` value
@@ -617,6 +618,24 @@ mod tests {
         let late = pixel(&words, Vec::new(), 2, 0x10);
         assert_eq!(Translator::new(&late).pixel_flags(), 0);
         let translation = translate(&early, &Signatures::default()).unwrap();
+        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
+            assert_eq!(verdict, Ok(()));
+        }
+    }
+
+    /// A move from a lane of another quad reads it by a wave read, which
+    /// takes helper lanes in, and the runtime's validator takes it.
+    #[test]
+    fn reads_lanes_of_other_quads() {
+        let words = [
+            vop1("v_mov_b32", 1, DPP16),
+            dpp16(0, 0x111, true, false, [0xF, 0xF]),
+            0xF800_1890,
+            0,
+            0xBF81_0000,
+        ];
+        let program = pixel(&words, Vec::new(), 2, 0);
+        let translation = translate(&program, &Signatures::default()).unwrap();
         if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
             assert_eq!(verdict, Ok(()));
         }

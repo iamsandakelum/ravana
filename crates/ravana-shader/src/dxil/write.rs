@@ -72,6 +72,10 @@ const DENORMAL_MODE: &str = "fp32-denorm-mode";
 /// The value of [`DENORMAL_MODE`] that flushes them to zero.
 const FLUSH: &str = "ftz";
 
+/// The name of the function attribute that takes a pixel entry's helper
+/// lanes into its wave operations.
+const WAVE_HELPERS: &str = "waveops-include-helper-lanes";
+
 /// The `seq_cst` ordering of atomic instructions.
 const SEQUENTIALLY_CONSISTENT: u64 = 6;
 
@@ -81,7 +85,9 @@ const CROSS_THREAD: u64 = 1;
 /// The attribute kinds of each attribute set.
 const fn attribute_kinds(attributes: Attributes) -> &'static [u64] {
     match attributes {
-        Attributes::None | Attributes::FlushDenormals => &[],
+        Attributes::None | Attributes::FlushDenormals | Attributes::FlushDenormalsWithHelpers => {
+            &[]
+        }
         Attributes::NoUnwind => &[18],
         Attributes::ReadNone => &[18, 20],
         Attributes::ReadOnly => &[18, 21],
@@ -185,11 +191,19 @@ impl Module {
             for &kind in attribute_kinds(set) {
                 record.extend([0, kind]);
             }
-            if set == Attributes::FlushDenormals {
+            if matches!(
+                set,
+                Attributes::FlushDenormals | Attributes::FlushDenormalsWithHelpers
+            ) {
                 record.push(4);
                 record.extend(characters(DENORMAL_MODE));
                 record.push(0);
                 record.extend(characters(FLUSH));
+                record.push(0);
+            }
+            if set == Attributes::FlushDenormalsWithHelpers {
+                record.push(3);
+                record.extend(characters(WAVE_HELPERS));
                 record.push(0);
             }
             stream.record(3, &record);

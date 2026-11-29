@@ -206,6 +206,7 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
         }
         (StageIo::Pixel { input_address, .. }, Stage::Ps) => {
             translator.kind = Kind::Pixel;
+            translator.module.include_helpers(main);
             translator.pixel_interface(signatures, *input_address)?;
             translator.pixel_prologue(*input_address)?;
             [0; 3]

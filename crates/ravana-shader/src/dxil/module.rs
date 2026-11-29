@@ -80,6 +80,10 @@ pub enum Attributes {
     /// `"fp32-denorm-mode"="ftz"`: an entry whose 32-bit float denormals
     /// are flushed to zero, as the console's float mode has them.
     FlushDenormals,
+    /// `"fp32-denorm-mode"="ftz" "waveops-include-helper-lanes"`: a pixel
+    /// entry that also takes its helper lanes into wave operations, as the
+    /// console's lanes are.
+    FlushDenormalsWithHelpers,
 }
 
 /// A global variable.
@@ -671,6 +675,16 @@ impl Module {
             self.functions[at as usize].defined = true;
         }
         function
+    }
+
+    /// Makes the wave operations of the entry function `function` take
+    /// its helper lanes in.
+    pub fn include_helpers(&mut self, function: Value) {
+        if let Value::Function(at) = function
+            && let Some(defined) = self.functions.get_mut(at as usize)
+        {
+            defined.attributes = Attributes::FlushDenormalsWithHelpers;
+        }
     }
 
     /// The type of `value`.

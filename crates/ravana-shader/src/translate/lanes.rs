@@ -1,10 +1,11 @@
 //! Values moved between lanes: the DPP forms of vector instructions,
 //! `v_permlane16_b32`, `v_permlanex16_b32`, `ds_swizzle_b32` and
 //! `ds_bpermute_b32`. Every move stays within a half of 32 console lanes,
-//! which one PC wave holds, so a lane reads another PC lane: by a wave read
-//! in compute programs, and in pixel programs by quad operations, which
-//! read helper lanes as the console does. The reads stay out of branches,
-//! so every PC lane takes part in each.
+//! which one PC wave holds, so a lane reads another PC lane: by a quad
+//! operation when the move stays in a pixel program's quad, and otherwise
+//! by a wave read. Pixel programs take their helper lanes into wave
+//! operations, so helper lanes are read as the console reads them. The
+//! reads stay out of branches, so every PC lane takes part in each.
 
 use super::vector::{Form, is_float, takes_extra_dword};
 use super::{EXEC_HI, EXEC_LO, HOST_LANES, Refusal, Translator, vgpr_variable};
@@ -457,7 +458,7 @@ impl Translator<'_> {
     ///
     /// # Errors
     ///
-    /// Refuses a pattern leaving the quad outside compute programs.
+    /// Refuses moves in vertex and mesh programs.
     fn read_pattern(
         &mut self,
         value: Value,
@@ -467,13 +468,11 @@ impl Translator<'_> {
         if pattern == IDENTITY {
             return Ok(value);
         }
-        if self.kind == Kind::Compute {
-            return Ok(self.read_lane_at(value, lane));
-        }
-        match pattern.quad_plan() {
-            Some(plan) if self.kind == Kind::Pixel => Ok(self.read_quad(value, plan)),
+        match (self.kind, pattern.quad_plan()) {
+            (Kind::Pixel, Some(plan)) => Ok(self.read_quad(value, plan)),
+            (Kind::Compute, _) | (Kind::Pixel, None) => Ok(self.read_lane_at(value, lane)),
             _ => Err(Refusal::Feature(
-                "reads of lanes outside the quad in graphics programs",
+                "reads of other lanes in vertex and mesh programs",
             )),
         }
     }
@@ -555,7 +554,7 @@ impl Translator<'_> {
     /// # Errors
     ///
     /// Refuses reads of inactive lanes AMD's documents leave open, and reads
-    /// outside the quad in graphics programs.
+    /// of other lanes in vertex and mesh programs.
     pub(super) fn moved_source(
         &mut self,
         lanes: Lanes,
@@ -647,9 +646,9 @@ impl Translator<'_> {
                 let (lane, _) = self.source_lane(pattern);
                 (self.read_pattern(value, pattern, lane)?, lane)
             } else {
-                if self.kind != Kind::Compute {
+                if !matches!(self.kind, Kind::Compute | Kind::Pixel) {
                     return Err(Refusal::Feature(
-                        "lane permutes by scalar registers outside compute programs",
+                        "lane permutes by scalar registers in vertex and mesh programs",
                     ));
                 }
                 if !bound_zero && !fetch_inactive && self.known_exec(half) != Some(u32::MAX) {
@@ -713,8 +712,10 @@ impl Translator<'_> {
         if self.halves == 2 {
             return Err(Refusal::Feature("ds_bpermute_b32 in waves of 64"));
         }
-        if self.kind != Kind::Compute {
-            return Err(Refusal::Feature("ds_bpermute_b32 outside compute programs"));
+        if !matches!(self.kind, Kind::Compute | Kind::Pixel) {
+            return Err(Refusal::Feature(
+                "ds_bpermute_b32 in vertex and mesh programs",
+            ));
         }
         let [first, second, ..] = instruction.words;
         let offset = self.int(bits(first, 0, 16));
