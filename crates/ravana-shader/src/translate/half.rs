@@ -5,11 +5,13 @@
 //! A 16-bit result replaces one half of its register and keeps the other,
 //! as the console's GFX10 vector unit does, DPP forms included; SDWA forms
 //! place it as their dword says, clearing the high half when they name the
-//! whole dword. Arithmetic runs on
-//! the exact 32-bit widening of its operands and is rounded once to 16 bits,
-//! which gives the console's result for additions, subtractions and
-//! products; fused multiply-adds round twice and can differ from the
-//! console's single rounding by one unit in the last place on ties.
+//! whole dword.
+//!
+//! Sums, differences, products and fused multiply-adds of 16-bit floats
+//! are rounded once from their exact values, in every rounding mode, by way
+//! of 32-bit floats rounded to odd. Mixed-precision fused results and
+//! interpolation round twice, to nearest or toward zero only, and can
+//! differ from the console's single rounding by one unit in the last place.
 
 use super::cfg::BasicBlock;
 use super::vector::{Destination, Form};
@@ -23,6 +25,12 @@ const MODE: u32 = 1;
 
 /// The rounding mode that rounds to the nearest, ties to even.
 pub(super) const NEAREST: u32 = 0;
+
+/// The rounding mode that rounds toward positive infinity.
+const UP: u32 = 1;
+
+/// The rounding mode that rounds toward negative infinity.
+const DOWN: u32 = 2;
 
 /// The rounding mode that rounds toward zero.
 const TOWARD_ZERO: u32 = 3;
@@ -206,39 +214,138 @@ impl Translator<'_> {
         )
     }
 
-    /// The float `value` as a 16-bit float in the low bits, rounded as the
-    /// program's mode says.
+    /// The fused result `value`, already rounded to 32 bits, as a 16-bit
+    /// float in the low bits, rounded to nearest or toward zero as the
+    /// program's mode says; rounding twice, it can differ from the console's
+    /// single rounding by one unit in the last place.
     pub(super) fn narrowed(&mut self, value: Value) -> Result<Value, Refusal> {
+        if matches!(self.round16, Some(UP | DOWN)) {
+            return Err(Refusal::Feature("fused 16-bit results rounded up or down"));
+        }
         self.narrowed_by(value, self.round16)
     }
 
-    /// The float `value` as a 16-bit float in the low bits, rounded by
-    /// `mode`.
+    /// The float `value` as a 16-bit float in the low bits, rounded once by
+    /// `mode`: up and down step the rounding toward zero away from zero
+    /// where it was inexact on their side.
     pub(super) fn narrowed_by(
         &mut self,
         value: Value,
         mode: Option<u32>,
     ) -> Result<Value, Refusal> {
         let types = self.types;
-        match mode {
-            Some(NEAREST) => {
-                let half = self.module.half();
-                let short = self.module.int(16);
-                let narrowed = self.cast(Cast::FpTrunc, value, half);
-                let raw = self.cast(Cast::Bitcast, narrowed, short);
-                Ok(self.cast(Cast::ZExt, raw, types.int))
-            }
-            Some(TOWARD_ZERO) => Ok(self.call(
-                Operation::LegacyF32ToF16,
-                types.void,
-                types.int,
-                &[types.float],
-                &[value],
-            )),
-            _ => Err(Refusal::Feature(
-                "16-bit rounding other than to nearest or toward zero",
-            )),
+        let Some(mode) = mode else {
+            return Err(Refusal::Feature("16-bit rounding in a mode not known here"));
+        };
+        if mode == NEAREST {
+            let half = self.module.half();
+            let short = self.module.int(16);
+            let narrowed = self.cast(Cast::FpTrunc, value, half);
+            let raw = self.cast(Cast::Bitcast, narrowed, short);
+            return Ok(self.cast(Cast::ZExt, raw, types.int));
         }
+        let toward = self.call(
+            Operation::LegacyF32ToF16,
+            types.void,
+            types.int,
+            &[types.float],
+            &[value],
+        );
+        if mode == TOWARD_ZERO {
+            return Ok(toward);
+        }
+        let back = self.widened(toward);
+        let short = self.compare(
+            if mode == UP {
+                Predicate::Olt
+            } else {
+                Predicate::Ogt
+            },
+            back,
+            value,
+        );
+        let one = self.int(1);
+        let stepped = self.binary(Binary::Add, toward, one);
+        Ok(self.select(short, stepped, toward))
+    }
+
+    /// The exact sum of floats `x` and `y`, rounded to odd: the sum rounded
+    /// to nearest, moved a step toward zero where that rounded away from it
+    /// and made odd where it was inexact, so that rounding it to 16 bits in
+    /// any mode rounds the exact sum. Exact for the floats and products of
+    /// 16-bit floats, whose sums' errors are never denormal.
+    fn odd_sum(&mut self, x: Value, y: Value) -> Value {
+        let sum = self.binary(Binary::FAdd, x, y);
+        let y_part = self.binary(Binary::FSub, sum, x);
+        let x_part = self.binary(Binary::FSub, sum, y_part);
+        let x_error = self.binary(Binary::FSub, x, x_part);
+        let y_error = self.binary(Binary::FSub, y, y_part);
+        let error = self.binary(Binary::FAdd, x_error, y_error);
+        let zero = self.module.f32(0);
+        let inexact = self.compare(Predicate::One, error, zero);
+        let sum_bits = self.float_bits(sum);
+        let error_bits = self.float_bits(error);
+        let signs = self.binary(Binary::Xor, sum_bits, error_bits);
+        let sign = self.int(0x8000_0000);
+        let differ = self.binary(Binary::And, signs, sign);
+        let none = self.int(0);
+        let below = self.compare(Predicate::Ne, differ, none);
+        let one = self.int(1);
+        let lowered = self.binary(Binary::Sub, sum_bits, one);
+        let truncated = self.select(below, lowered, sum_bits);
+        let odd = self.binary(Binary::Or, truncated, one);
+        let bits = self.select(inexact, odd, sum_bits);
+        self.float_of(bits)
+    }
+
+    /// The 16 result bits of 16-bit float arithmetic `name`: a sum,
+    /// difference, product or fused multiply-add of `floats`, the 32-bit
+    /// floats of 16-bit ones, clamped when `clamp` and rounded once from its
+    /// exact value as the program's mode says. An exact zero sum is -0
+    /// rounding down unless both addends are +0, as IEEE 754 has it.
+    fn half_arithmetic(
+        &mut self,
+        name: &'static str,
+        floats: &[Value],
+        clamp: bool,
+    ) -> Result<Value, Refusal> {
+        let float = |index: usize| floats.get(index).copied().ok_or(Refusal::Opcode(name));
+        let mode = self.round16;
+        let (x, y, fused) = match name {
+            "v_mul_f16" | "v_pk_mul_f16" => {
+                let product = self.binary(Binary::FMul, float(0)?, float(1)?);
+                let value = self.clamped(product, clamp);
+                return self.narrowed_by(value, mode);
+            }
+            "v_add_f16" | "v_pk_add_f16" => (float(0)?, float(1)?, false),
+            "v_sub_f16" => (float(0)?, self.negative(float(1)?), false),
+            "v_subrev_f16" => (float(1)?, self.negative(float(0)?), false),
+            "v_fma_f16" | "v_fmac_f16" | "v_pk_fma_f16" => {
+                let product = self.binary(Binary::FMul, float(0)?, float(1)?);
+                (product, float(2)?, true)
+            }
+            _ => return Err(Refusal::Opcode(name)),
+        };
+        let value = if fused || mode != Some(NEAREST) {
+            self.odd_sum(x, y)
+        } else {
+            self.binary(Binary::FAdd, x, y)
+        };
+        let value = if mode == Some(DOWN) {
+            let zero = self.module.f32(0);
+            let is_zero = self.compare(Predicate::Oeq, value, zero);
+            let x_bits = self.float_bits(x);
+            let y_bits = self.float_bits(y);
+            let either = self.binary(Binary::Or, x_bits, y_bits);
+            let sign = self.int(0x8000_0000);
+            let negative = self.binary(Binary::And, either, sign);
+            let signed_zero = self.float_of(negative);
+            self.select(is_zero, signed_zero, value)
+        } else {
+            value
+        };
+        let value = self.clamped(value, clamp);
+        self.narrowed_by(value, mode)
     }
 
     /// `value` clamped to 0 to 1, NaN giving 0, when `clamp`.
@@ -308,7 +415,7 @@ impl Translator<'_> {
         let value = self.float_of(raw);
         let value = self.float_modified(value, absolute, negate);
         let value = self.clamped(value, clamp);
-        self.narrowed(value)
+        self.narrowed_by(value, self.round16)
     }
 
     /// The float of a mixed operation's operand: 32 bits, or the 16-bit
@@ -473,35 +580,25 @@ impl Translator<'_> {
             }
             "v_pk_max_f16" | "v_pk_min_f16" => {
                 let picked = self.half_extreme(a, b, name == "v_pk_max_f16");
-                if clamp {
-                    let value = self.widened(picked);
-                    let value = self.clamped(value, true);
-                    self.narrowed(value)
-                } else {
-                    Ok(picked)
-                }
+                self.clamped_word(picked, clamp)
             }
             "v_pk_fma_f16" | "v_pk_add_f16" | "v_pk_mul_f16" => {
-                let [first, second, third] = [a, b, c].map(|word| self.widened(word));
-                let value = match name {
-                    "v_pk_fma_f16" => self.fused(first, second, third),
-                    "v_pk_add_f16" => self.binary(Binary::FAdd, first, second),
-                    _ => self.binary(Binary::FMul, first, second),
-                };
-                let value = self.clamped(value, clamp);
-                self.nearest(value)
+                let floats = [a, b, c].map(|word| self.widened(word));
+                self.half_arithmetic(name, &floats, clamp)
             }
             _ => Err(Refusal::Opcode(name)),
         }
     }
 
-    /// The float `value` rounded to 16 bits, refusing modes other than to
-    /// nearest, where rounding twice would differ from the console.
-    fn nearest(&mut self, value: Value) -> Result<Value, Refusal> {
-        if self.round16 != Some(NEAREST) {
-            return Err(Refusal::Feature("16-bit arithmetic rounding toward zero"));
+    /// The 16-bit float `word` clamped to 0 to 1 when `clamp`, which rounds
+    /// nothing.
+    fn clamped_word(&mut self, word: Value, clamp: bool) -> Result<Value, Refusal> {
+        if !clamp {
+            return Ok(word);
         }
-        self.narrowed(value)
+        let value = self.widened(word);
+        let value = self.clamped(value, true);
+        self.narrowed_by(value, Some(NEAREST))
     }
 
     /// The larger, or smaller unless `larger`, of 16-bit floats `a` and `b`
@@ -684,12 +781,7 @@ impl Translator<'_> {
             "v_sub_nc_u16" => return Ok(integer(self, Binary::Sub, operand(0)?, operand(1)?)),
             "v_max_f16" | "v_min_f16" => {
                 let picked = self.half_extreme(operand(0)?, operand(1)?, name == "v_max_f16");
-                if !clamp {
-                    return Ok(picked);
-                }
-                let value = self.widened(picked);
-                let value = self.clamped(value, true);
-                return self.narrowed(value);
+                return self.clamped_word(picked, clamp);
             }
             _ => {}
         }
@@ -706,11 +798,8 @@ impl Translator<'_> {
             )
         };
         let value = match name {
-            "v_add_f16" => self.binary(Binary::FAdd, float(0)?, float(1)?),
-            "v_sub_f16" => self.binary(Binary::FSub, float(0)?, float(1)?),
-            "v_subrev_f16" => self.binary(Binary::FSub, float(1)?, float(0)?),
-            "v_mul_f16" => self.binary(Binary::FMul, float(0)?, float(1)?),
-            "v_fma_f16" | "v_fmac_f16" => self.fused(float(0)?, float(1)?, float(2)?),
+            "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16"
+            | "v_fmac_f16" => return self.half_arithmetic(name, &floats, clamp),
             "v_rcp_f16" => {
                 let one = self.module.f32(1.0_f32.to_bits());
                 self.binary(Binary::FDiv, one, float(0)?)
@@ -740,19 +829,7 @@ impl Translator<'_> {
             _ => return Err(Refusal::Opcode(name)),
         };
         let value = self.clamped(value, clamp);
-        if matches!(
-            name,
-            "v_rcp_f16"
-                | "v_sqrt_f16"
-                | "v_rsq_f16"
-                | "v_exp_f16"
-                | "v_log_f16"
-                | "v_sin_f16"
-                | "v_cos_f16"
-        ) {
-            return self.narrowed_by(value, Some(NEAREST));
-        }
-        self.nearest(value)
+        self.narrowed_by(value, Some(NEAREST))
     }
 }
 
@@ -1066,9 +1143,7 @@ mod tests {
         ]);
         assert_eq!(
             translate(&compute(&partial, false, 32, 0), &Signatures::default()).err(),
-            Some(Refusal::Feature(
-                "16-bit rounding other than to nearest or toward zero"
-            ))
+            Some(Refusal::Feature("16-bit rounding in a mode not known here"))
         );
         let Some(memory) = run(&compute(&words, false, 32, 0), 1, &[BASE, 0], &memory) else {
             return;
@@ -1609,5 +1684,376 @@ mod tests {
                 Some(Refusal::Feature("output scaling of 16-bit results"))
             );
         }
+    }
+
+    /// The 16-bit float `value`, exact in an `f64`, rounds to in rounding
+    /// mode `mode`: 0 to nearest, ties to even, 1 up, 2 down, 3 toward zero;
+    /// past the largest finite value up and to nearest give infinity, down
+    /// and toward zero that value. Zero gives +0.
+    fn directed(value: f64, mode: u32) -> u16 {
+        let sign = if value < 0.0 { 0x8000 } else { 0 };
+        let magnitude = value.abs();
+        if magnitude.is_infinite() {
+            return sign | 0x7C00;
+        }
+        let below = (0..0x7C00_u16)
+            .rev()
+            .find(|&bits| wide(bits) <= magnitude)
+            .unwrap_or(0);
+        let low = wide(below);
+        if low.total_cmp(&magnitude).is_eq() {
+            return sign | below;
+        }
+        let above = below + 1;
+        let high = if above == 0x7C00 {
+            65536.0
+        } else {
+            wide(above)
+        };
+        let away = match mode {
+            0 => match (high - magnitude).total_cmp(&(magnitude - low)) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => below & 1 == 1,
+                std::cmp::Ordering::Greater => false,
+            },
+            1 => sign == 0,
+            2 => sign != 0,
+            _ => false,
+        };
+        sign | if away { above } else { below }
+    }
+
+    /// Whether the 16-bit float `bits` is negative, zeros included.
+    fn negative_half(bits: u16) -> bool {
+        bits & 0x8000 != 0
+    }
+
+    /// The 16-bit result in mode `mode` of a sum whose exact value is
+    /// `value` and whose addends are negative as `signs` says: an exact zero
+    /// is -0 rounding down unless both addends are +0, and +0 in the other
+    /// modes unless both are -0.
+    fn rounded_sum(value: f64, [first, second]: [bool; 2], mode: u32) -> u32 {
+        if value == 0.0 {
+            let negative = if mode == 2 {
+                first || second
+            } else {
+                first && second
+            };
+            return if negative { 0x8000 } else { 0 };
+        }
+        u32::from(directed(value, mode))
+    }
+
+    /// The 16-bit result in mode `mode` of the product of 16-bit floats `x`
+    /// and `y`: a zero takes the sign of the product.
+    fn rounded_product(x: u16, y: u16, mode: u32) -> u32 {
+        let value = wide(x) * wide(y);
+        if value == 0.0 {
+            return if negative_half(x) == negative_half(y) {
+                0
+            } else {
+                0x8000
+            };
+        }
+        u32::from(directed(value, mode))
+    }
+
+    /// The 16-bit result in mode `mode` of the fused `x·y + z`.
+    fn rounded_fused(x: u16, y: u16, z: u16, mode: u32) -> u32 {
+        let signs = [negative_half(x) != negative_half(y), negative_half(z)];
+        rounded_sum(wide(x).mul_add(wide(y), wide(z)), signs, mode)
+    }
+
+    /// The 16-bit float `bits` clamped to 0 to 1, -0 giving +0.
+    fn clamped_half(bits: u32) -> u32 {
+        let bits = u16::try_from(bits).unwrap();
+        if negative_half(bits) {
+            0
+        } else if wide(bits) > 1.0 {
+            0x3C00
+        } else {
+            u32::from(bits)
+        }
+    }
+
+    /// Pairs of 16-bit floats whose sums and differences round differently
+    /// in each mode: ties, values just off them and off whole halves, sums
+    /// past the largest half, exact zeros of every sign, and denormals.
+    const SUMS: [(u16, u16); 16] = [
+        (0x3C00, 0x1000),
+        (0x3C00, 0x1001),
+        (0x3C00, 0x8001),
+        (0x6800, 0x0001),
+        (0xE800, 0x0001),
+        (0x7BFF, 0x4C00),
+        (0x7BFF, 0x4800),
+        (0xFBFF, 0xD000),
+        (0x3C00, 0xBC00),
+        (0x0000, 0x8000),
+        (0x8000, 0x8000),
+        (0x0400, 0x8001),
+        (0x7C00, 0x3C00),
+        (0x3555, 0x2E66),
+        (0xB555, 0x2E66),
+        (0x0001, 0x0001),
+    ];
+
+    /// Triples of 16-bit floats `a`, `b`, `c` whose products `a·b` and
+    /// fused `a·b + c` round differently in each mode: one that rounding
+    /// the fused result to 32 bits first puts on a tie, sums whose small
+    /// part 32-bit floats lose, exact zeros, overflows and denormal ties.
+    const PRODUCTS: [(u16, u16, u16); 16] = [
+        (0x3C01, 0x0FFE, 0x3C01),
+        (0x0400, 0x1400, 0x6800),
+        (0x3C00, 0x3C00, 0xBC00),
+        (0x0000, 0x3C00, 0x8000),
+        (0x8000, 0x3C00, 0x8000),
+        (0x5BFF, 0x5BFF, 0x3C00),
+        (0x3555, 0x4248, 0xB800),
+        (0x3C01, 0x3C01, 0xBC00),
+        (0x5C00, 0x5C00, 0x0000),
+        (0x0400, 0x1000, 0x0000),
+        (0x8400, 0x1000, 0x8000),
+        (0xBC00, 0x0000, 0x0000),
+        (0x7BFF, 0x3C01, 0xFBFF),
+        (0x3E00, 0x4200, 0x4900),
+        (0x0001, 0x3800, 0x0000),
+        (0x2E66, 0x2E66, 0x1400),
+    ];
+
+    /// The case lanes from `lane` on read in the high halves.
+    const HIGH_CASES: usize = 5;
+
+    /// A slot whose lanes hold `low(lane)` in their low halves and
+    /// `low(lane + 5)` in their high ones.
+    fn pairs(low: impl Fn(usize) -> u16) -> [u32; LANES] {
+        std::array::from_fn(|lane| u32::from(low(lane)) | u32::from(low(lane + HIGH_CASES)) << 16)
+    }
+
+    /// Code loading `inputs` slots, then running each of `operations`,
+    /// which give the words of an operation writing the destination they
+    /// are given, over a copy of `v2`, in each rounding mode in turn;
+    /// operation `k` in mode `m` is stored to slot `inputs + count·m + k`.
+    fn in_every_mode(inputs: u32, operations: &[&dyn Fn(u32) -> Vec<u32>]) -> Vec<u32> {
+        let mut words = prologue(inputs);
+        let count = u32::try_from(operations.len()).unwrap();
+        for mode in 0..4 {
+            words.extend(rounding(mode));
+            for (index, operation) in (0..).zip(operations) {
+                let register = 16 + count * mode + index;
+                words.push(vop1("v_mov_b32", register, v(2)));
+                words.extend(operation(register));
+            }
+        }
+        words.extend(rounding(0));
+        for register in 16..16 + 4 * count {
+            words.extend(keep(register, inputs + register - 16));
+        }
+        words
+    }
+
+    /// Checks `words` from `in_every_mode` over `inputs`, `expected`
+    /// giving each operation's result in a lane and mode.
+    fn check_modes(
+        words: Vec<u32>,
+        inputs: &[[u32; LANES]],
+        expected: &[&dyn Fn(usize, u32) -> u32],
+    ) {
+        let mut results: Vec<Box<dyn Fn(usize) -> u32 + '_>> = Vec::new();
+        for mode in 0..4 {
+            for &want in expected {
+                results.push(Box::new(move |lane| want(lane, mode)));
+            }
+        }
+        let results: Vec<&dyn Fn(usize) -> u32> = results.iter().map(AsRef::as_ref).collect();
+        check_lanes(words, inputs, &[], &results);
+    }
+
+    /// Sums and differences of 16-bit floats round once from their exact
+    /// values in every rounding mode, exact zeros signed as IEEE 754 says.
+    #[test]
+    fn rounds_sums_in_every_mode() {
+        let a = pairs(|lane| SUMS[lane % SUMS.len()].0);
+        let b = pairs(|lane| SUMS[lane % SUMS.len()].1);
+        let words = in_every_mode(
+            2,
+            &[
+                &|register| vec![vop2("v_add_f16", register, v(1), 2)],
+                &|register| vec![vop2("v_sub_f16", register, v(1), 2)],
+                &|register| {
+                    vop3p("v_pk_add_f16", register, [v(1), v(2), 0], [0, 7], [0, 0]).to_vec()
+                },
+            ],
+        );
+        let sum = |lane: usize, high: bool, mode: u32, negate: bool| {
+            let x = word_of(a[lane], high);
+            let y = word_of(b[lane], high);
+            let y = if negate { y ^ 0x8000 } else { y };
+            rounded_sum(
+                wide(x) + wide(y),
+                [negative_half(x), negative_half(y)],
+                mode,
+            )
+        };
+        let kept = |lane: usize| b[lane] & 0xFFFF_0000;
+        check_modes(
+            words,
+            &[a, b],
+            &[
+                &|lane, mode| kept(lane) | sum(lane, false, mode, false),
+                &|lane, mode| kept(lane) | sum(lane, false, mode, true),
+                &|lane, mode| sum(lane, false, mode, false) | sum(lane, true, mode, false) << 16,
+            ],
+        );
+    }
+
+    /// Products and fused multiply-adds of 16-bit floats round once from
+    /// their exact values in every rounding mode.
+    #[test]
+    fn rounds_products_in_every_mode() {
+        let multipliers = pairs(|lane| PRODUCTS[lane % PRODUCTS.len()].0);
+        let fused: [u32; LANES] = std::array::from_fn(|lane| {
+            let (multiplier, _, addend) = PRODUCTS[lane % PRODUCTS.len()];
+            u32::from(multiplier) | u32::from(addend) << 16
+        });
+        let multiplicands = pairs(|lane| PRODUCTS[lane % PRODUCTS.len()].1);
+        let words = in_every_mode(
+            3,
+            &[
+                &|register| vec![vop2("v_mul_f16", register, v(1), 2)],
+                &|register| vop3("v_fma_f16", register, [v(1), v(2), v(1)], 0b0100).to_vec(),
+                &|register| {
+                    vop3p("v_pk_mul_f16", register, [v(3), v(2), 0], [0, 7], [0, 0]).to_vec()
+                },
+            ],
+        );
+        let kept = |lane: usize| multiplicands[lane] & 0xFFFF_0000;
+        let case = |lane: usize| PRODUCTS[lane % PRODUCTS.len()];
+        check_modes(
+            words,
+            &[fused, multiplicands, multipliers],
+            &[
+                &|lane, mode| {
+                    let (multiplier, multiplicand, _) = case(lane);
+                    kept(lane) | rounded_product(multiplier, multiplicand, mode)
+                },
+                &|lane, mode| {
+                    let (multiplier, multiplicand, addend) = case(lane);
+                    kept(lane) | rounded_fused(multiplier, multiplicand, addend, mode)
+                },
+                &|lane, mode| {
+                    let low = rounded_product(
+                        word_of(multipliers[lane], false),
+                        word_of(multiplicands[lane], false),
+                        mode,
+                    );
+                    let high = rounded_product(
+                        word_of(multipliers[lane], true),
+                        word_of(multiplicands[lane], true),
+                        mode,
+                    );
+                    low | high << 16
+                },
+            ],
+        );
+    }
+
+    /// Packed fused multiply-adds and the 16-bit results of conversions
+    /// round once in every rounding mode; denormal 32-bit sources count as
+    /// zeros of their sign.
+    #[test]
+    fn rounds_conversions_in_every_mode() {
+        let floats: [u32; 16] = [
+            0x3F80_0001,
+            0xBF80_0001,
+            0x477F_E080,
+            70000.0_f32.to_bits(),
+            (-70000.0_f32).to_bits(),
+            1.0e-8_f32.to_bits(),
+            (-1.0e-8_f32).to_bits(),
+            0,
+            0x8000_0000,
+            f32::INFINITY.to_bits(),
+            0.5_f32.to_bits(),
+            0x3F80_0800,
+            0x0001_16C2,
+            0x8001_16C2,
+            65520.0_f32.to_bits(),
+            (-65520.0_f32).to_bits(),
+        ];
+        let x = slot(&floats);
+        let old = slot(&[0x1234_5678, 0x8765_4321, 0xFFFF_FFFF]);
+        let fa = pairs(|lane| PRODUCTS[lane % PRODUCTS.len()].0);
+        let fb = pairs(|lane| PRODUCTS[lane % PRODUCTS.len()].1);
+        let fc = pairs(|lane| PRODUCTS[lane % PRODUCTS.len()].2);
+        let words = in_every_mode(
+            5,
+            &[
+                &|register| vec![vop1("v_cvt_f16_f32", register, v(1))],
+                &|register| {
+                    vop3p("v_pk_fma_f16", register, [v(3), v(4), v(5)], [0, 7], [0, 0]).to_vec()
+                },
+            ],
+        );
+        let converted = |lane: usize, mode: u32| {
+            let bits = x[lane];
+            let sign = if bits >> 31 == 0 { 0 } else { 0x8000 };
+            if bits & 0x7F80_0000 == 0 {
+                return sign;
+            }
+            u32::from(directed(f64::from(f32::from_bits(bits)), mode))
+        };
+        let fused = |lane: usize, high: bool, mode: u32| {
+            rounded_fused(
+                word_of(fa[lane], high),
+                word_of(fb[lane], high),
+                word_of(fc[lane], high),
+                mode,
+            )
+        };
+        check_modes(
+            words,
+            &[x, old, fa, fb, fc],
+            &[
+                &|lane, mode| old[lane] & 0xFFFF_0000 | converted(lane, mode),
+                &|lane, mode| fused(lane, false, mode) | fused(lane, true, mode) << 16,
+            ],
+        );
+    }
+
+    /// Clamped 16-bit arithmetic gives +0 for results of -0, down included.
+    #[test]
+    fn clamps_negative_zeros() {
+        let a = pairs(|lane| SUMS[lane % SUMS.len()].0);
+        let b = pairs(|lane| SUMS[lane % SUMS.len()].1);
+        let clamp = |words: [u32; 2]| vec![words[0] | 1 << 15, words[1]];
+        let words = in_every_mode(
+            2,
+            &[
+                &|register| clamp(vop3("v_add_f16", register, [v(1), v(2), 0], 0)),
+                &|register| clamp(vop3("v_mul_f16", register, [v(1), v(2), 0], 0)),
+            ],
+        );
+        let kept = |lane: usize| b[lane] & 0xFFFF_0000;
+        let pair = |lane: usize| (word_of(a[lane], false), word_of(b[lane], false));
+        check_modes(
+            words,
+            &[a, b],
+            &[
+                &|lane, mode| {
+                    let (x, y) = pair(lane);
+                    let sum = rounded_sum(
+                        wide(x) + wide(y),
+                        [negative_half(x), negative_half(y)],
+                        mode,
+                    );
+                    kept(lane) | clamped_half(sum)
+                },
+                &|lane, mode| {
+                    let (x, y) = pair(lane);
+                    kept(lane) | clamped_half(rounded_product(x, y, mode))
+                },
+            ],
+        );
     }
 }
