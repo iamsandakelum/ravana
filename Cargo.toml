@@ -20,11 +20,13 @@ ravana-loader = { path = "crates/ravana-loader" }
 ravana-hle = { path = "crates/ravana-hle" }
 ravana-gpu = { path = "crates/ravana-gpu" }
 ravana-formats = { path = "crates/ravana-formats" }
+ravana-shader = { path = "crates/ravana-shader" }
 ravana-audio = { path = "crates/ravana-audio" }
 
 anyhow = "1.0.104"
 blake3 = "1.8.8"
 clap = { version = "4.6.10", features = ["derive"] }
+memchr = "2.8.3"
 opus-pure = "=0.2.3"
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }

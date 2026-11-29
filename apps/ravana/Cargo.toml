@@ -10,11 +10,13 @@ authors.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+blake3.workspace = true
 clap.workspace = true
 ravana-core.workspace = true
 ravana-d3d.workspace = true
 ravana-loader.workspace = true
 ravana-pe.workspace = true
+ravana-shader.workspace = true
 ravana-sys.workspace = true
 ravana-title.workspace = true
 sha2.workspace = true

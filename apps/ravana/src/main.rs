@@ -13,6 +13,7 @@ mod get;
 mod paths;
 mod report;
 mod run;
+mod shaders;
 mod units;
 mod zip;
 
@@ -55,7 +56,7 @@ fn main() -> ExitCode {
 /// Returns an error when the configuration cannot be resolved.
 fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
     let config = Config::load(&cli.paths.overrides())?;
-    match cli.command {
+    match &cli.command {
         Command::Doctor => {
             let report = doctor::run(&config);
             print!("{}", report.render());
@@ -71,11 +72,19 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Run => run::run(&config),
         Command::Census { list } => {
-            print!("{}", census::render(&config, list)?);
+            print!("{}", census::render(&config, *list)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Shaders { show: None } => {
+            print!("{}", shaders::census(&config)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Shaders { show: Some(name) } => {
+            print!("{}", shaders::show(&config, name)?);
             Ok(ExitCode::SUCCESS)
         }
         Command::Get { what } => {
-            get::run(&config, what)?;
+            get::run(&config, *what)?;
             Ok(ExitCode::SUCCESS)
         }
     }

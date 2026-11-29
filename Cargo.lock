@@ -393,11 +393,13 @@ name = "ravana"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "clap",
  "ravana-core",
  "ravana-d3d",
  "ravana-loader",
  "ravana-pe",
+ "ravana-shader",
  "ravana-sys",
  "ravana-title",
  "sha2",
@@ -498,6 +500,15 @@ dependencies = [
  "ravana-loader",
  "tracing",
  "windows",
+]
+
+[[package]]
+name = "ravana-shader"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "thiserror",
+ "zlib-rs",
 ]
 
 [[package]]

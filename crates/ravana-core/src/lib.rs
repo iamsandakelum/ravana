@@ -5,6 +5,7 @@ pub mod console;
 mod error;
 pub mod guard;
 pub mod logging;
+pub mod progress;
 
 pub use config::{Config, ConfigOverrides};
 pub use console::Console;

@@ -173,6 +173,7 @@ built.
 | `ravana paths` | Shows where Ravana reads the game and where it keeps its own files |
 | `ravana get dlss` · `fsr` · `d3d12` | Downloads an [optional extra](#optional-extras) from its maker |
 | `ravana census [--list]` | For the curious: lists what the game's program and libraries ask of the system |
+| `ravana shaders [--show <name>]` | Reads every shader the game ships and decodes its console graphics code, with a live progress panel. `--show` prints one shader's code. Changes nothing |
 
 Every command accepts these options:
 
@@ -372,6 +373,7 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 - [x] PC and dump check (`ravana doctor`)
 - [x] The game runs as its own process, at its console address, with Ravana's runtime inside it
 - [x] Clear, coloured live log with a start-up banner
+- [x] Live progress panel for long work: a bar, counts, speed and time left for every stage
 - [x] Single-file build (`cargo xtask dist`)
 - [x] Optional downloads with signature and hash checks (`ravana get`)
 
@@ -392,6 +394,7 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 
 **Graphics**
 - [ ] **Console Direct3D 12 translated to PC Direct3D 12** ← next
+- [x] Every shader the game ships read and its console graphics code decoded, with nothing unknown (`ravana shaders`)
 - [ ] Shader recompiler: console GPU code to PC shaders
 - [ ] True fullscreen presentation on the discrete GPU
 
@@ -435,7 +438,9 @@ where other ports lose most of their frame time, is avoided by design.
 The game's shaders: 25,889 unique programs, all shipped as native console GPU
 code with no portable form, about 89 % of them written for 64-wide waves.
 NVIDIA cards run 32-wide waves, so Ravana translates each program exactly,
-running two console lanes on each PC lane where needed.
+running two console lanes on each PC lane where needed. `ravana shaders` reads
+all of them from the game's 393 MB archive and decodes their 26,084 programs,
+44 million instructions with not one unknown, in under a second on all cores.
 
 ---
 
@@ -503,17 +508,18 @@ Finally it runs the game's start-up code as normal.
 
 | Crate | Role | State |
 |---|---|---|
-| `apps/ravana` | The program: `run`, `doctor`, `get`, `paths`, `census` | Working |
+| `apps/ravana` | The program: `run`, `doctor`, `get`, `paths`, `census`, `shaders` | Working |
 | `crates/ravana-rt` | Runtime library inside the game's process | Working |
 | `crates/ravana-hle` | Console system services and the game runtime's services | Working for the whole boot |
 | `crates/ravana-audio` | The console's audio hardware: co-processor, compressed streams, effects | Answers the game; sound output next |
 | `crates/ravana-gpu` | Console Direct3D 12 and the texture layout library | Device answers; PC translation next |
+| `crates/ravana-shader` | The console GPU's shaders: archives, containers, native programs, machine code decoder and disassembler | Decodes every program; translation next |
 | `crates/ravana-formats` | The console GPU's texture tiling and formats | Done for textures |
 | `crates/ravana-loader` | Prepares the game's executable | Done |
 | `crates/ravana-pe` | Read-only PE32+ parsing | Done |
 | `crates/ravana-sys` | Windows: memory, sections, files, HTTPS, signatures, processor | Growing |
 | `crates/ravana-d3d` | PC Direct3D 12 foundations | Done for current needs |
-| `crates/ravana-core` | Settings, write guard, errors, logging | Done |
+| `crates/ravana-core` | Settings, write guard, errors, logging, live progress | Done |
 | `crates/ravana-title` | What Ravana knows about the supported build: identity, manifest, package layout | Working |
 | `apps/ravana-bench` | Measurements on the local machine | Working |
 | `xtask` | Checks, CI gate and the single-file build | Working |

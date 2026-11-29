@@ -1,0 +1,522 @@
+//! `ravana shaders`: reads every shader program the game ships and decodes
+//! its machine code, the first step of translating it for the PC. The
+//! game's archive is only read.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{IsTerminal as _, Read as _};
+use std::num::NonZero;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use ravana_core::Config;
+use ravana_core::logging::banner;
+use ravana_core::progress::{self, Progress, Surface, Unit, bytes, duration, grouped};
+use ravana_shader::archive::{self, Record};
+use ravana_shader::container::{Container, Tag};
+use ravana_shader::isa::{self, Encoding};
+use ravana_shader::native::{self, Program, Stage};
+
+/// The archive holding the game's shaders.
+const ARCHIVE: &str = "shaders.rpf";
+
+/// How much is read at a time.
+const READ_CHUNK: u64 = 8 << 20;
+
+/// The census's stages, as the progress panel shows them.
+const STAGES: [(&str, Unit); 4] = [
+    ("Reading", Unit::Bytes),
+    ("Finding", Unit::Bytes),
+    ("Unpacking", Unit::Items),
+    ("Decoding", Unit::Items),
+];
+
+/// How many unknown opcodes and failures the report lists.
+const LISTED: usize = 12;
+
+/// How many shaders `--show` prints at most.
+const SHOWN: usize = 4;
+
+/// What the census found, per worker and then in all.
+#[derive(Debug, Default)]
+struct Tally {
+    /// Containers unpacked once.
+    containers: u64,
+    /// Records repeating a container already seen.
+    repeats: u64,
+    /// The unpacked size of the unique containers.
+    container_bytes: u64,
+    /// Unique containers carrying no native program.
+    without_native: u64,
+    /// Native programs by stage and whether they run 64 lanes to a wave.
+    programs: BTreeMap<(Stage, bool), u64>,
+    /// Bytes of machine code.
+    code_bytes: u64,
+    /// Instructions decoded, by encoding.
+    encodings: BTreeMap<Encoding, u64>,
+    /// Opcodes no table has, with how often they occur and a shader
+    /// holding one.
+    unknown: BTreeMap<(Encoding, u16), (u64, String)>,
+    /// The first records or programs that could not be read, and why.
+    failures: Vec<(String, String)>,
+    /// How many could not be read.
+    failed: u64,
+}
+
+impl Tally {
+    /// Records that `what` could not be read because of `why`.
+    fn fail(&mut self, what: &str, why: &impl ToString) {
+        self.failed += 1;
+        if self.failures.len() < LISTED {
+            self.failures.push((what.to_owned(), why.to_string()));
+        }
+    }
+
+    /// Adds another worker's findings.
+    fn merge(&mut self, other: Self) {
+        self.containers += other.containers;
+        self.repeats += other.repeats;
+        self.container_bytes += other.container_bytes;
+        self.without_native += other.without_native;
+        self.code_bytes += other.code_bytes;
+        self.failed += other.failed;
+        for (key, count) in other.programs {
+            *self.programs.entry(key).or_default() += count;
+        }
+        for (encoding, count) in other.encodings {
+            *self.encodings.entry(encoding).or_default() += count;
+        }
+        for (key, (count, example)) in other.unknown {
+            self.unknown.entry(key).or_insert((0, example)).0 += count;
+        }
+        let room = LISTED.saturating_sub(self.failures.len());
+        self.failures.extend(other.failures.into_iter().take(room));
+    }
+}
+
+/// The game's shader archive.
+///
+/// # Errors
+///
+/// Returns an error when no game folder is configured.
+fn archive_path(config: &Config) -> Result<PathBuf> {
+    let directory = config
+        .game_dir
+        .as_deref()
+        .context("no game folder configured: pass --game-dir")?;
+    Ok(directory.join(ARCHIVE))
+}
+
+/// The live panel on standard error, when it is a console.
+fn surface() -> Option<Surface> {
+    if !std::io::stderr().is_terminal() {
+        return None;
+    }
+    ravana_sys::console::enable_colour();
+    ravana_sys::console::restore_on_interrupt();
+    Some(Surface {
+        colour: std::env::var_os("NO_COLOR").is_none(),
+        width: ravana_sys::console::width,
+    })
+}
+
+/// Reads `path` whole, showing its progress on `stage`.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read.
+fn read(path: &Path, stage: &progress::Stage) -> Result<Vec<u8>> {
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let size = file
+        .metadata()
+        .with_context(|| format!("reading {}", path.display()))?
+        .len();
+    stage.begin(size);
+    let mut data = Vec::with_capacity(usize::try_from(size)?);
+    loop {
+        let read = (&mut file)
+            .take(READ_CHUNK)
+            .read_to_end(&mut data)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        stage.reach(data.len() as u64);
+    }
+    stage.finish();
+    Ok(data)
+}
+
+/// Every record in `data`, showing the scan on `stage`.
+fn find<'a>(data: &'a [u8], stage: &progress::Stage) -> Vec<Record<'a>> {
+    stage.begin(data.len() as u64);
+    let mut found = Vec::new();
+    for record in archive::records(data) {
+        if found.len() % 256 == 0 {
+            stage.reach(record.offset as u64);
+        }
+        found.push(record);
+    }
+    stage.reach(data.len() as u64);
+    stage.finish();
+    found
+}
+
+/// A record's name for reports: its own, or where it is.
+fn label(record: &Record<'_>) -> String {
+    record.name.map_or_else(
+        || format!("record at {:#x}", record.offset),
+        ToOwned::to_owned,
+    )
+}
+
+/// Unpacks and decodes the records `next` hands out until none are left.
+fn work(
+    records: &[Record<'_>],
+    next: &AtomicUsize,
+    seen: &Mutex<HashSet<[u8; 32]>>,
+    progress: &Progress,
+) -> Tally {
+    let unpacking = progress.stage(2);
+    let decoding = progress.stage(3);
+    let mut tally = Tally::default();
+    while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
+        let name = label(record);
+        unpacking.show(&name);
+        let container = record.unpack();
+        unpacking.advance(1);
+        let container = match container {
+            Ok(container) => container,
+            Err(error) => {
+                tally.fail(&name, &error);
+                progress.warn(1);
+                continue;
+            }
+        };
+        let digest = *blake3::hash(&container).as_bytes();
+        if !seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(digest)
+        {
+            tally.repeats += 1;
+            continue;
+        }
+        tally.containers += 1;
+        tally.container_bytes += container.len() as u64;
+        let warnings = examine(&container, &name, &mut tally, &decoding);
+        progress.warn(warnings);
+    }
+    tally
+}
+
+/// Decodes the native programs of one container; the warnings it gives.
+fn examine(data: &[u8], name: &str, tally: &mut Tally, decoding: &progress::Stage) -> u64 {
+    let container = match Container::parse(data) {
+        Ok(container) => container,
+        Err(error) => {
+            tally.fail(name, &error);
+            return 1;
+        }
+    };
+    let part = [Tag::DXIL, Tag::STAT, Tag::ACCC]
+        .into_iter()
+        .find_map(|tag| container.part(tag));
+    let programs = match part.map(native::programs).transpose() {
+        Ok(programs) => programs.unwrap_or_default(),
+        Err(error) => {
+            tally.fail(name, &error);
+            return 1;
+        }
+    };
+    if programs.is_empty() {
+        tally.without_native += 1;
+        return 0;
+    }
+    decoding.grow(programs.len() as u64);
+    let mut warnings = 0;
+    for program in &programs {
+        warnings += decode(program, name, tally);
+        decoding.advance(1);
+    }
+    warnings
+}
+
+/// Decodes one program into the tally; one warning when it does not decode
+/// or holds an unknown opcode.
+fn decode(program: &Program, name: &str, tally: &mut Tally) -> u64 {
+    *tally
+        .programs
+        .entry((program.stage, program.wave64))
+        .or_default() += 1;
+    tally.code_bytes += program.code.len() as u64;
+    let instructions = match isa::decode(&program.patched_code()) {
+        Ok(instructions) => instructions,
+        Err(error) => {
+            tally.fail(&format!("{name} ({})", program.stage.name()), &error);
+            return 1;
+        }
+    };
+    let mut unknown = false;
+    for instruction in &instructions {
+        *tally.encodings.entry(instruction.encoding).or_default() += 1;
+        if instruction.op().is_none() {
+            unknown = true;
+            tally
+                .unknown
+                .entry((instruction.encoding, instruction.opcode))
+                .or_insert_with(|| (0, name.to_owned()))
+                .0 += 1;
+        }
+    }
+    u64::from(unknown)
+}
+
+/// `part` of `whole` in percent with one decimal.
+fn share(part: u64, whole: u64) -> String {
+    let tenths = part * 1000 / whole.max(1);
+    format!("{}.{}%", tenths / 10, tenths % 10)
+}
+
+/// Reads and decodes every shader the game ships; the report.
+///
+/// # Errors
+///
+/// Returns an error when no game folder is configured or the archive
+/// cannot be read.
+pub(crate) fn census(config: &Config) -> Result<String> {
+    let path = archive_path(config)?;
+    let size = std::fs::metadata(&path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .len();
+    let progress = Progress::start(
+        "Shader census",
+        format!("{ARCHIVE} · {}", bytes(size)),
+        &STAGES,
+        surface(),
+    );
+    let data = read(&path, &progress.stage(0))?;
+    let records = find(&data, &progress.stage(1));
+    let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
+    let (unpacking, decoding) = (progress.stage(2), progress.stage(3));
+    unpacking.begin(records.len() as u64);
+    decoding.begin(0);
+    let next = AtomicUsize::new(0);
+    let seen = Mutex::new(HashSet::with_capacity(records.len()));
+    let tally = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| scope.spawn(|| work(&records, &next, &seen, &progress)))
+            .collect();
+        let mut tally = Tally::default();
+        for worker in workers {
+            if let Ok(found) = worker.join() {
+                tally.merge(found);
+            }
+        }
+        tally
+    });
+    unpacking.finish();
+    decoding.finish();
+    let taken = progress.finish();
+    Ok(report(&tally, records.len(), size, taken, threads))
+}
+
+/// The census as text.
+fn report(tally: &Tally, records: usize, size: u64, taken: Duration, threads: usize) -> String {
+    let mut rows = totals(tally, records, size, taken, threads);
+    for stage in Stage::ALL {
+        let count = |wave64: bool| tally.programs.get(&(stage, wave64)).copied().unwrap_or(0);
+        let (wide, narrow) = (count(true), count(false));
+        if wide + narrow > 0 {
+            rows.push((
+                stage.name(),
+                format!(
+                    "{:>7} wave64 · {:>7} wave32",
+                    grouped(wide),
+                    grouped(narrow)
+                ),
+            ));
+        }
+    }
+    rows.push(("mix", mix(tally)));
+    let mut out = banner("Shader census", &rows);
+    if !tally.unknown.is_empty() {
+        out.push_str(&unknown_opcodes(tally));
+    }
+    if !tally.failures.is_empty() {
+        let rows: Vec<(&str, String)> = tally
+            .failures
+            .iter()
+            .map(|(what, why)| (what.as_str(), why.clone()))
+            .collect();
+        out.push_str(&banner(
+            &format!("Not read ({})", grouped(tally.failed)),
+            &rows,
+        ));
+    }
+    out
+}
+
+/// The census's totals, one row each.
+fn totals(
+    tally: &Tally,
+    records: usize,
+    size: u64,
+    taken: Duration,
+    threads: usize,
+) -> Vec<(&'static str, String)> {
+    let programs: u64 = tally.programs.values().sum();
+    let wave64: u64 = tally
+        .programs
+        .iter()
+        .filter(|((_, wave64), _)| *wave64)
+        .map(|(_, count)| count)
+        .sum();
+    let instructions: u64 = tally.encodings.values().sum();
+    let unknown: u64 = tally.unknown.values().map(|(count, _)| count).sum();
+    vec![
+        (
+            "archive",
+            format!(
+                "{ARCHIVE} · {} · {} records",
+                bytes(size),
+                grouped(records as u64)
+            ),
+        ),
+        (
+            "containers",
+            format!(
+                "{} unique · {} repeated · {} unpacked",
+                grouped(tally.containers),
+                grouped(tally.repeats),
+                bytes(tally.container_bytes)
+            ),
+        ),
+        (
+            "programs",
+            format!(
+                "{} native · {} wave64 · {} of machine code",
+                grouped(programs),
+                share(wave64, programs),
+                bytes(tally.code_bytes)
+            ),
+        ),
+        (
+            "instructions",
+            format!(
+                "{} decoded · {} of unknown opcodes",
+                grouped(instructions),
+                grouped(unknown)
+            ),
+        ),
+        (
+            "unread",
+            format!(
+                "{} failed · {} without native code",
+                grouped(tally.failed),
+                grouped(tally.without_native)
+            ),
+        ),
+        ("time", format!("{} on {threads} threads", duration(taken))),
+    ]
+}
+
+/// The most common encodings and their shares of all instructions.
+fn mix(tally: &Tally) -> String {
+    let instructions: u64 = tally.encodings.values().sum();
+    let mut mix: Vec<(Encoding, u64)> = tally
+        .encodings
+        .iter()
+        .map(|(&encoding, &count)| (encoding, count))
+        .collect();
+    mix.sort_by_key(|&(_, count)| Reverse(count));
+    let shares: Vec<String> = mix
+        .iter()
+        .take(6)
+        .map(|(encoding, count)| format!("{} {}", encoding.name(), share(*count, instructions)))
+        .collect();
+    shares.join(" · ")
+}
+
+/// The opcodes no table has, most common first.
+fn unknown_opcodes(tally: &Tally) -> String {
+    let mut listed: Vec<_> = tally.unknown.iter().collect();
+    listed.sort_by_key(|&(_, &(count, _))| Reverse(count));
+    let lines: Vec<(String, String)> = listed
+        .iter()
+        .take(LISTED)
+        .map(|((encoding, opcode), (count, example))| {
+            (
+                format!("{} {opcode:#x}", encoding.name()),
+                format!("{} × · {example}", grouped(*count)),
+            )
+        })
+        .collect();
+    let rows: Vec<(&str, String)> = lines
+        .iter()
+        .map(|(label, value)| (label.as_str(), value.clone()))
+        .collect();
+    banner(
+        &format!("Unknown opcodes ({})", grouped(tally.unknown.len() as u64)),
+        &rows,
+    )
+}
+
+/// The machine code of the shaders whose name contains `wanted`, as text.
+///
+/// # Errors
+///
+/// Returns an error when the archive cannot be read, no shader's name
+/// contains `wanted`, or one of them does not unpack or decode.
+pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
+    let path = archive_path(config)?;
+    let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let wanted = wanted.to_ascii_lowercase();
+    let matching: Vec<Record<'_>> = archive::records(&data)
+        .filter(|record| {
+            record
+                .name
+                .is_some_and(|name| name.to_ascii_lowercase().contains(&wanted))
+        })
+        .take(SHOWN)
+        .collect();
+    if matching.is_empty() {
+        bail!("no shader in {ARCHIVE} has `{wanted}` in its name");
+    }
+    let mut out = String::new();
+    for record in &matching {
+        let name = label(record);
+        let container = record
+            .unpack()
+            .with_context(|| format!("unpacking {name}"))?;
+        let parsed = Container::parse(&container).with_context(|| format!("reading {name}"))?;
+        let part = [Tag::DXIL, Tag::STAT, Tag::ACCC]
+            .into_iter()
+            .find_map(|tag| parsed.part(tag));
+        let programs = part
+            .map(native::programs)
+            .transpose()
+            .with_context(|| format!("reading the programs of {name}"))?
+            .unwrap_or_default();
+        for program in &programs {
+            let _ = writeln!(
+                out,
+                "{name} · {} · wave{} · {} VGPRs · {} SGPRs · {} of code",
+                program.stage.name(),
+                if program.wave64 { 64 } else { 32 },
+                program.vgprs,
+                program.sgprs,
+                bytes(program.code.len() as u64)
+            );
+            let listing = isa::listing(&program.patched_code(), program.wave64)
+                .with_context(|| format!("decoding {name}"))?;
+            let _ = writeln!(out, "{listing}");
+        }
+    }
+    Ok(out)
+}

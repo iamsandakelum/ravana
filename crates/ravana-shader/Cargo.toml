@@ -1,0 +1,17 @@
+[package]
+name = "ravana-shader"
+description = "The console GPU's shader programs: their containers, RDNA2 machine code and translation for the PC."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[dependencies]
+memchr.workspace = true
+thiserror.workspace = true
+zlib-rs.workspace = true
+
+[lints]
+workspace = true

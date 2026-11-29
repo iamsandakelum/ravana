@@ -47,7 +47,7 @@ impl PathArgs {
 }
 
 /// The commands.
-#[derive(Debug, Clone, Copy, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub(crate) enum Command {
     /// Prepares the game and runs it with Ravana underneath.
     Run,
@@ -60,6 +60,12 @@ pub(crate) enum Command {
         /// Also list every imported function.
         #[arg(long)]
         list: bool,
+    },
+    /// Reads every shader program the game ships and decodes its machine code. Read-only.
+    Shaders {
+        /// Prints the machine code of the shaders whose name contains this text.
+        #[arg(long, value_name = "NAME")]
+        show: Option<String>,
     },
     /// Downloads optional files from their makers: dlss, fsr or d3d12.
     Get {
