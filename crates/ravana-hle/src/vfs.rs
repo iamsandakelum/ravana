@@ -20,6 +20,10 @@ const LONGEST_PATH: usize = 32_768;
 /// The mapped drives.
 static DRIVES: OnceLock<Drives> = OnceLock::new();
 
+/// The folder behind `S:`, the game's persistent local storage, as UTF-16
+/// without a trailing separator, once the game asks for it.
+static STORAGE: OnceLock<Vec<u16>> = OnceLock::new();
+
 /// The folders behind the console's drive letters.
 #[derive(Debug)]
 struct Drives {
@@ -67,6 +71,14 @@ pub fn mount(game: &Path, temp: &Path, data: &Path) {
             temp = %temp.display(),
             "drives G: and T: mapped"
         );
+    }
+}
+
+/// Maps `S:` to `folder`, the game's persistent local storage. Only the
+/// first call counts.
+pub(crate) fn mount_storage(folder: &Path) {
+    if STORAGE.set(folder_units(folder)).is_ok() {
+        tracing::info!(target: "files", storage = %folder.display(), "drive S: mapped");
     }
 }
 
@@ -128,6 +140,7 @@ fn mapped(path: &[u16]) -> Option<Vec<u16>> {
     let root = match u8::try_from(letter).ok()?.to_ascii_uppercase() {
         b'G' => &drives.game,
         b'T' => &drives.temp,
+        b'S' => STORAGE.get()?,
         _ => return None,
     };
     let mut host = root.clone();

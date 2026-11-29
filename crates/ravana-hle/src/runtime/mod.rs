@@ -13,8 +13,10 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use crate::com::{E_NOT_SUFFICIENT_BUFFER, E_NOTIMPL, E_POINTER, Guid, S_OK};
 
 mod calls;
+mod display;
 mod package;
 mod saves;
+mod storage;
 mod system;
 mod tasks;
 mod title;
@@ -69,6 +71,8 @@ static AREAS: &[&[Interface]] = &[
     user::INTERFACES,
     saves::INTERFACES,
     package::INTERFACES,
+    storage::INTERFACES,
+    display::INTERFACES,
 ];
 
 /// `AddRef` and `Release` of a static object.

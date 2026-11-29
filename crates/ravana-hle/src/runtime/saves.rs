@@ -351,7 +351,7 @@ fn used(root: &Path) -> u64 {
 }
 
 /// The free space on the disk holding `path`.
-fn disk_free(path: &Path) -> u64 {
+pub(super) fn disk_free(path: &Path) -> u64 {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0_u64;
     match unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&raw mut free), None, None) } {

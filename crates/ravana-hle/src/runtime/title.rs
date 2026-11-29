@@ -4,6 +4,8 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
 
+use ravana_title::manifest::Manifest;
+
 use super::{Interface, Methods, Object, add_ref, methods, missing};
 use crate::com::{E_FAIL, E_POINTER, Guid, S_OK};
 use crate::vfs;
@@ -46,14 +48,24 @@ const OFFERED: [u32; 20] = [
     0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
 ];
 
-/// The title id the game's manifest names, read once.
+/// The game's manifest, read once.
+pub(super) fn manifest() -> Option<&'static Manifest> {
+    static MANIFEST: OnceLock<Option<Manifest>> = OnceLock::new();
+    MANIFEST
+        .get_or_init(|| {
+            let folder = vfs::game_folder()?;
+            ravana_title::manifest::read(&folder)
+                .inspect_err(|error| tracing::warn!(target: "runtime", %error, "the game's manifest is unreadable"))
+                .ok()
+        })
+        .as_ref()
+}
+
+/// The title id the game's manifest names.
 pub(super) fn title() -> Option<u32> {
     static ID: OnceLock<Option<u32>> = OnceLock::new();
     *ID.get_or_init(|| {
-        let folder = vfs::game_folder()?;
-        let manifest = ravana_title::manifest::read(&folder)
-            .inspect_err(|error| tracing::warn!(target: "runtime", %error, "the game's title id is unknown"))
-            .ok()?;
+        let manifest = manifest()?;
         let id = u32::from_str_radix(&manifest.title_id, 16).ok();
         if id.is_none() {
             tracing::warn!(target: "runtime", id = manifest.title_id, "the manifest's title id is not hexadecimal");
