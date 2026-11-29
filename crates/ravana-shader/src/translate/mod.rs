@@ -6,6 +6,7 @@
 //! lane carrying console lanes `l` and `l + 32` as two halves.
 
 mod cfg;
+mod half;
 mod image;
 mod io;
 mod memory;
@@ -165,6 +166,8 @@ pub(crate) struct Translator<'a> {
     interface: io::Interface,
     /// The samplers the program builds from constants.
     samplers: Vec<StaticSampler>,
+    /// The 16-bit float rounding mode here, `None` where it is not known.
+    round16: Option<u32>,
 }
 
 /// Translates `program`, whose container's signatures are `signatures`.
@@ -240,6 +243,7 @@ impl<'a> Translator<'a> {
             kind: Kind::Compute,
             interface: io::Interface::default(),
             samplers: Vec::new(),
+            round16: Some(half::NEAREST),
         }
     }
 
@@ -751,6 +755,7 @@ impl<'a> Translator<'a> {
         };
         let (root, selector) = flow.target(PROLOGUE, 0);
         let order = flow.order(blocks, root);
+        let modes = half::entry_modes(instructions, blocks);
         for &node in &order {
             for next in flow.successors(blocks, node) {
                 flow.waiting[next] += 1;
@@ -771,6 +776,7 @@ impl<'a> Translator<'a> {
             if node != 0 || !block.predecessors.is_empty() {
                 self.exec_full = false;
             }
+            self.round16 = modes.get(node).copied().flatten();
             for instruction in &instructions[block.start..block.end] {
                 self.lower(instruction)?;
             }
@@ -913,6 +919,7 @@ impl<'a> Translator<'a> {
             Encoding::Mubuf | Encoding::Global => self.lower_vector_memory(instruction, op),
             Encoding::Ds => self.lower_data_share(instruction, op),
             Encoding::Mimg => self.lower_image(instruction, op),
+            Encoding::Vop3p => self.lower_packed(instruction, op),
             Encoding::Vintrp if self.kind == Kind::Pixel => {
                 self.lower_interpolation(instruction, op)
             }
@@ -1096,15 +1103,18 @@ impl Flow<'_> {
     }
 }
 
-/// The bits of `value` as a 16-bit float, rounded to nearest.
+/// The bits of `value` as a 16-bit float, rounded to nearest, ties to
+/// even; for the inline constants, which are all normal 16-bit floats.
 fn half_bits(value: f32) -> u16 {
     let bits = value.to_bits();
-    let sign = u16::try_from((bits >> 16) & 0x8000).unwrap_or(0);
-    let exponent = i32::try_from((bits >> 23) & 0xFF).unwrap_or(0) - 127 + 15;
-    let mantissa = bits & 0x7F_FFFF;
+    let sign = (bits >> 16) & 0x8000;
     if value == 0.0 {
-        return sign;
+        return u16::try_from(sign).unwrap_or(0);
     }
-    let exponent = u16::try_from(exponent.clamp(1, 30)).unwrap_or(15);
-    sign | exponent << 10 | u16::try_from(mantissa >> 13).unwrap_or(0)
+    let exponent = ((bits >> 23) & 0xFF).saturating_sub(127 - 15).clamp(1, 30);
+    let mantissa = bits & 0x7F_FFFF;
+    let kept = exponent << 10 | mantissa >> 13;
+    let remainder = mantissa & 0x1FFF;
+    let up = remainder > 0x1000 || (remainder == 0x1000 && kept & 1 != 0);
+    u16::try_from(sign | (kept + u32::from(up))).unwrap_or(0)
 }

@@ -225,6 +225,9 @@ impl Translator<'_> {
         if matches!(op.name, "v_nop" | "v_pipeflush") {
             return Ok(());
         }
+        if self.lower_half(instruction, op)? {
+            return Ok(());
+        }
         let form = Form::decode(instruction, op)?;
         match op.name {
             "v_readfirstlane_b32" => return self.read_first_lane(&form),
@@ -351,10 +354,10 @@ impl Translator<'_> {
             return Ok(self.module.bool(test != "f"));
         }
         if is_float(ty) {
-            if ty == Ty::F16 {
-                return Err(Refusal::Feature("16-bit comparisons"));
-            }
-            let (a, b) = if ty == Ty::F64 {
+            let (a, b) = if ty == Ty::F16 {
+                let (low_a, low_b) = (self.word(a, false), self.word(b, false));
+                (self.widened(low_a), self.widened(low_b))
+            } else if ty == Ty::F64 {
                 let double = self.types.double;
                 (
                     self.cast(Cast::Bitcast, a, double),

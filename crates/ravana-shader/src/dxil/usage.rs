@@ -21,11 +21,13 @@ pub enum Need {
     TypedUavLoad,
     /// Samples with a level clamp.
     TiledResources,
+    /// Native 16-bit values.
+    Native16,
 }
 
 impl Need {
     /// Every need.
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Int64,
         Self::Doubles,
         Self::Wave,
@@ -33,6 +35,7 @@ impl Need {
         Self::SamplerHeap,
         Self::TypedUavLoad,
         Self::TiledResources,
+        Self::Native16,
     ];
 
     /// Its bit in a [`Usage`].
@@ -50,6 +53,7 @@ impl Need {
             Self::SamplerHeap => 0x8000_0000,
             Self::TypedUavLoad => 0x2000,
             Self::TiledResources => 0x1000,
+            Self::Native16 => 0x80_0020,
         }
     }
 
@@ -63,6 +67,7 @@ impl Need {
             Self::SamplerHeap => 0x400_0000,
             Self::TypedUavLoad => 0x800,
             Self::TiledResources => 0x100,
+            Self::Native16 => 0x4_0000,
         }
     }
 }
@@ -178,6 +183,7 @@ impl Module {
         match self.definition(ty) {
             TypeDef::Int(64) => usage.add(Need::Int64),
             TypeDef::Double => usage.add(Need::Doubles),
+            TypeDef::Half | TypeDef::Int(16) => usage.add(Need::Native16),
             _ => {}
         }
     }

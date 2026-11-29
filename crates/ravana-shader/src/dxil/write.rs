@@ -10,6 +10,7 @@ use super::bitstream::{Bitstream, characters, signed};
 use super::module::{
     Attributes, Block, Constant, MetadataDef, Module, Op, Terminator, Type, TypeDef, Value,
 };
+use super::usage::Need;
 
 /// The module block.
 const MODULE_BLOCK: u64 = 8;
@@ -41,6 +42,10 @@ const TRIPLE: &str = "dxil-ms-dx";
 /// The data layout of DXIL without native 16-bit types.
 const DATA_LAYOUT: &str =
     "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64";
+
+/// The data layout of DXIL with native 16-bit types.
+const NATIVE_LAYOUT: &str =
+    "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64";
 
 /// The metadata kinds LLVM 3.7 declares, in their order.
 const KINDS: [&str; 14] = [
@@ -132,7 +137,12 @@ impl Module {
         let attribute_sets = self.write_attributes(&mut stream, &numbering);
         self.write_types(&mut stream);
         stream.record(2, &characters(TRIPLE));
-        stream.record(3, &characters(DATA_LAYOUT));
+        let layout = if self.usage().has(Need::Native16) {
+            NATIVE_LAYOUT
+        } else {
+            DATA_LAYOUT
+        };
+        stream.record(3, &characters(layout));
         self.write_globals(&mut stream, &numbering, &attribute_sets);
         self.write_constants(&mut stream, &numbering);
         self.write_metadata(&mut stream, &numbering);

@@ -768,6 +768,9 @@ impl Translator<'_> {
                 if !matches!(hardware, 1 | 20 | 21) {
                     return Err(Refusal::Feature("writes of hardware registers"));
                 }
+                if hardware == 1 {
+                    self.write_mode(instruction, name)?;
+                }
             }
             _ if name.starts_with("s_cmpk_") => {
                 let a = self.scalar(register);
