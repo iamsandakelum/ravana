@@ -801,17 +801,34 @@ impl Translator<'_> {
         ]
     }
 
-    /// The texel offsets in offset dword `offset` for `count` axes, as
-    /// DXIL takes them: constants from -8 to 7, undefined beyond.
-    fn offsets(&mut self, offset: Option<Value>, count: usize) -> Result<[Value; 3], Refusal> {
+    /// The texel offsets in offset dword `offset` of `half` for `count`
+    /// axes, as DXIL takes them: constants from -8 to 7, undefined beyond.
+    /// The dword is the constant its active lanes hold; a `gather` also
+    /// takes six-bit offsets made at run time, as the console does.
+    fn offsets(
+        &mut self,
+        offset: Option<Value>,
+        count: usize,
+        half: u8,
+        gather: bool,
+    ) -> Result<[Value; 3], Refusal> {
         let undef = self.module.undef(self.types.int);
         let mut slots = [undef; 3];
         let Some(offset) = offset else {
             return Ok(slots);
         };
-        let word = self
-            .constant_bits(offset)
-            .ok_or(Refusal::Feature("image offsets made at run time"))?;
+        let Some(word) = self.active_constant(offset, half) else {
+            if !gather {
+                return Err(Refusal::Feature("image offsets made at run time"));
+            }
+            let twenty_six = self.int(26);
+            for (slot, axis) in slots.iter_mut().zip(0_u32..).take(count) {
+                let raise = self.int(26 - 8 * axis);
+                let raised = self.binary(Binary::Shl, offset, raise);
+                *slot = self.binary(Binary::AShr, raised, twenty_six);
+            }
+            return Ok(slots);
+        };
         for (slot, axis) in slots.iter_mut().zip(0_u32..).take(count) {
             let field = (word >> (8 * axis)) & 0x3F;
             let value = (field << 26).cast_signed() >> 26;
@@ -939,7 +956,8 @@ impl Translator<'_> {
         let (coordinates, level) = values.split_at(count);
         let (coordinates, offset_axes, side) =
             self.sampled_coordinates(fields.dimension, coordinates)?;
-        let offsets = self.offsets(offset, offset_axes)?;
+        let gather = sampling.has(Sampling::GATHER);
+        let offsets = self.offsets(offset, offset_axes, half, gather)?;
         let level = level.first().map(|&bits| self.float_of(bits));
         let words = self.image_descriptor(fields.resource);
         if sampling.has(Sampling::GATHER) {
@@ -1069,17 +1087,16 @@ impl Translator<'_> {
         if fields.dmask.count_ones() != 1 {
             return Err(Refusal::Feature("gathers of several channels"));
         }
+        if matches!(fields.dimension, DIM_1D | DIM_1D_ARRAY | DIM_3D) {
+            return Err(Refusal::Feature(
+                "gathers of one- and three-dimensional images",
+            ));
+        }
         let channel = self.int(fields.dmask.trailing_zeros());
         let sampler = self.sampler_handle(fields.sampler, false)?;
         let kind = sampled_kind(fields.dimension);
         let types = self.types;
-        let undef = self.module.undef(types.int);
         let [first_offset, second_offset, _] = offsets;
-        let second_offset = if fields.dimension == DIM_1D || fields.dimension == DIM_1D_ARRAY {
-            undef
-        } else {
-            second_offset
-        };
         let d16 = fields.d16();
         Ok(
             self.per_variant(words, &[FLOAT, UINT, SINT], 4, |translator, variant| {
@@ -1466,7 +1483,7 @@ mod tests {
         BASE, Image, LITERAL, compute, execute, global, inline, opcode, smem, sop1, sop2, sopc,
         sopp, v, vop1, vop2,
     };
-    use crate::translate::translate;
+    use crate::translate::{Refusal, translate};
 
     /// An image instruction on data registers from `data`, at address
     /// registers `addresses` (several make the form that lists them),
@@ -2359,6 +2376,205 @@ mod tests {
                 assert_eq!(found, split(old), "old value {step} of lane {lane}");
             }
             assert_eq!(texels[2 * lane..2 * lane + 2], split(*last), "texel {lane}");
+        }
+    }
+
+    /// Texel coordinates at the centres of a 4 by 4 texture for each lane
+    /// of a wave of 32, two dwords a lane, lanes 16 on as lanes 0 on.
+    fn centres() -> Vec<u32> {
+        let mut memory = vec![0_u32; 64];
+        for lane in 0..32_usize {
+            let (x, y) = at(lane % 16);
+            let (x, y) = (
+                f32::from(u8::try_from(x).unwrap()),
+                f32::from(u8::try_from(y).unwrap()),
+            );
+            memory[2 * lane] = ((x + 0.5) / 4.0).to_bits();
+            memory[2 * lane + 1] = ((y + 0.5) / 4.0).to_bits();
+        }
+        memory
+    }
+
+    /// The words loading each lane's coordinates from [`centres`] into
+    /// `v1` and `v2`, and building a clamping point sampler in `s[16:19]`.
+    fn centre_prologue() -> Vec<u32> {
+        assemble(&[
+            &[vop2("v_lshlrev_b32", 6, inline(3), v(0))],
+            &global("global_load_dword", 6, 0, 0, 1, 0, false),
+            &global("global_load_dword", 6, 0, 0, 2, 4, false),
+            &scalar_literal(16, 0x92),
+            &scalar_literal(17, 0x00C0_0000),
+            &scalar_literal(18, 0x1400_0000),
+            &scalar_literal(19, 0),
+            &[sopp("s_waitcnt", 0)],
+        ])
+    }
+
+    /// A program sampling with an offset register written under the lanes
+    /// `s20` keeps, after which `change` changes the lanes by `s21`.
+    fn offset_program(change: u32) -> Vec<u32> {
+        assemble(&[
+            &centre_prologue(),
+            &[vop1("v_mov_b32", 7, LITERAL), 0xDEAD],
+            &[sop1("s_and_saveexec_b32", 22, 20)],
+            &[vop1("v_mov_b32", 3, LITERAL), 0x0101],
+            &[change],
+            &mimg(
+                "image_sample_lz_o",
+                7,
+                &[3, 1, 2],
+                [4, 16],
+                [DIM_2D, 1],
+                false,
+            ),
+            &[sopp("s_waitcnt", 0)],
+            &[sop1("s_mov_b32", 126, 22)],
+            &[vop2("v_lshlrev_b32", 10, inline(2), v(0))],
+            &store_at(7, 256),
+            &[sopp("s_endpgm", 0)],
+        ])
+    }
+
+    /// An offset register written under some lanes is the constant it was
+    /// given in every lane that samples with it while those lanes only
+    /// shrink; once they may grow, its value is not known.
+    #[test]
+    fn takes_offsets_the_sampling_lanes_hold() {
+        let narrowed = compute(
+            &offset_program(sop2("s_and_b32", 126, 126, 21)),
+            false,
+            32,
+            0,
+        );
+        check_valid(&narrowed);
+        let saved = sop1("s_and_saveexec_b32", 23, 21);
+        let narrowed_again = compute(&offset_program(saved), false, 32, 0);
+        check_valid(&narrowed_again);
+        let widened = compute(
+            &offset_program(sop2("s_or_b32", 126, 126, 21)),
+            false,
+            32,
+            0,
+        );
+        assert_eq!(
+            translate(&widened, &Signatures::default()).map(|_| ()),
+            Err(Refusal::Feature("image offsets made at run time"))
+        );
+        let Ok(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let texture = Texture::new(&gpu, TexelFormat::R32Float, [4, 4, 1], false).unwrap();
+        let texels: Vec<u32> = (0..16)
+            .map(|texel| sampled(at(texel).0, at(texel).1).to_bits())
+            .collect();
+        texture.upload(&mut gpu, &bytes(&texels)).unwrap();
+        let (kept, narrowing) = (0x00FF_FF0F_u32, 0x0F0F_0F0F_u32);
+        let user = assemble(&[
+            &[BASE, 0, 0, 0],
+            &descriptor(3, FLOAT),
+            &[0; 4],
+            &[0; 4],
+            &[kept, narrowing],
+        ]);
+        let images = [Image {
+            index: 3,
+            texture: &texture,
+            view: TextureView::Array,
+            writable: false,
+        }];
+        let memory = [centres(), vec![0; 64]].concat();
+        for program in [&narrowed, &narrowed_again] {
+            let memory = execute(&mut gpu, program, 1, &user, &memory, &images, &[]);
+            for lane in 0..32 {
+                let (x, y) = at(lane % 16);
+                let expected = if (kept & narrowing) >> lane & 1 == 0 {
+                    0xDEAD
+                } else {
+                    sampled((x + 1).min(3), (y + 1).min(3)).to_bits()
+                };
+                assert_eq!(memory[64 + lane], expected, "lane {lane}");
+            }
+        }
+    }
+
+    /// Gathers take offsets made at run time, six bits signed an axis, the
+    /// other bits of the offset dword ignored; a texture 64 texels wide
+    /// shows the whole range.
+    #[test]
+    fn gathers_with_offsets_made_at_run_time() {
+        let shifts: [i32; 11] = [-2, -1, 0, 1, 2, 7, -8, 20, -20, 31, -32];
+        let offset = |lane: usize| (shifts[lane % 11], shifts[(lane * 3 + 1) % 11] / 8);
+        let place = |lane: usize| (16 + lane % 32, lane % 4);
+        let field = |value: i32| value.cast_unsigned() & 0x3F;
+        let mut memory = vec![0_u32; 352];
+        for lane in 0..32 {
+            let (x, y) = place(lane);
+            let (x, y) = (
+                f32::from(u8::try_from(x).unwrap()),
+                f32::from(u8::try_from(y).unwrap()),
+            );
+            memory[2 * lane] = ((x + 0.5) / 64.0).to_bits();
+            memory[2 * lane + 1] = ((y + 0.5) / 4.0).to_bits();
+            let (dx, dy) = offset(lane);
+            memory[64 + lane] = 0xFF00_C0C0 | field(dx) | field(dy) << 8;
+        }
+        let code = assemble(&[
+            &centre_prologue(),
+            &[vop2("v_lshlrev_b32", 9, inline(2), v(0))],
+            &global("global_load_dword", 9, 0, 0, 3, 256, false),
+            &[sopp("s_waitcnt", 0)],
+            &mimg(
+                "image_gather4_lz_o",
+                10,
+                &[3, 1, 2],
+                [4, 16],
+                [DIM_2D, 1],
+                false,
+            ),
+            &[sopp("s_waitcnt", 0)],
+            &[vop2("v_lshlrev_b32", 14, inline(4), v(0))],
+            &global("global_store_dwordx4", 14, 10, 0, 0, 512, false),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let program = compute(&code, false, 32, 0);
+        check_valid(&program);
+        let Ok(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let wide = |x: usize, y: usize| f32::from(u16::try_from(64 * y + x).unwrap()) + 0.5;
+        let texture = Texture::new(&gpu, TexelFormat::R32Float, [64, 4, 1], false).unwrap();
+        let texels: Vec<u32> = (0..256)
+            .map(|texel| wide(texel % 64, texel / 64).to_bits())
+            .collect();
+        texture.upload(&mut gpu, &bytes(&texels)).unwrap();
+        let user = assemble(&[&[BASE, 0, 0, 0], &descriptor(3, FLOAT)]);
+        let images = [Image {
+            index: 3,
+            texture: &texture,
+            view: TextureView::Array,
+            writable: false,
+        }];
+        let memory = execute(&mut gpu, &program, 1, &user, &memory, &images, &[]);
+        for lane in 0..32 {
+            let (x, y) = place(lane);
+            let (dx, dy) = offset(lane);
+            let left = i32::try_from(x).unwrap() + dx;
+            let top = i32::try_from(y).unwrap() + dy;
+            let texel = |x: i32, y: i32| {
+                let x = usize::try_from(x.clamp(0, 63)).unwrap();
+                wide(x, usize::try_from(y.clamp(0, 3)).unwrap()).to_bits()
+            };
+            let expected = [
+                texel(left, top + 1),
+                texel(left + 1, top + 1),
+                texel(left + 1, top),
+                texel(left, top),
+            ];
+            assert_eq!(
+                memory[128 + 4 * lane..132 + 4 * lane],
+                expected,
+                "lane {lane}"
+            );
         }
     }
 }

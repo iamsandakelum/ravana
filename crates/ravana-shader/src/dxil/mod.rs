@@ -15,6 +15,7 @@ mod write;
 
 pub use entry::{Bound, Entry, MeshOutputs};
 pub use fold::Replaced;
+pub(crate) use module::Op;
 pub use module::{
     Atomic, Attributes, Binary, Block, Cast, Metadata, Module, Predicate, Type, Value,
 };
