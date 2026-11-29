@@ -61,6 +61,7 @@ static CONSOLE: OnceLock<Console> = OnceLock::new();
 pub fn configure(console: Console) {
     if CONSOLE.set(console).is_ok() {
         host::prepare();
+        pipeline::prepare();
     }
 }
 

@@ -8,7 +8,9 @@
 //! ```
 
 use memchr::memmem;
+use zlib_rs::{InflateConfig, ReturnCode, decompress_slice};
 
+use crate::container::hash_in_prefix;
 use crate::{ShaderError, inflate, span};
 
 /// The marker that starts a record.
@@ -52,6 +54,48 @@ impl Record<'_> {
     pub fn unpack(&self) -> Result<Vec<u8>, ShaderError> {
         inflate(self.packed, self.size, true)
     }
+
+    /// Where the packed stream starts in the file.
+    pub const fn stream_offset(&self) -> usize {
+        self.offset + 12
+    }
+
+    /// The digest in the `HASH` part of the container, unpacking only as
+    /// much of the stream as holds it.
+    pub fn hash_digest(&self) -> Option<[u8; 16]> {
+        let mut wanted = FIRST_PREFIX.min(self.size);
+        loop {
+            let prefix = inflate_prefix(self.packed, wanted)?;
+            match hash_in_prefix(&prefix)? {
+                Ok(digest) => return Some(digest),
+                Err(needed) if needed > wanted && needed <= self.size => wanted = needed,
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+/// How much of a container is unpacked first to find its digest.
+const FIRST_PREFIX: usize = 1024;
+
+/// The first `len` bytes a raw deflate stream unpacks to, `None` when the
+/// stream is damaged or shorter.
+fn inflate_prefix(stream: &[u8], len: usize) -> Option<Vec<u8>> {
+    let mut out = vec![0_u8; len];
+    let config = InflateConfig { window_bits: -15 };
+    let (written, code) = decompress_slice(&mut out, stream, config);
+    let whole = written.len() == len;
+    (whole && matches!(code, ReturnCode::Ok | ReturnCode::BufError)).then_some(out)
+}
+
+/// Unpacks a record's stream of `packed_size` bytes to its `size`-byte
+/// container, the stream read from wherever the caller keeps the file.
+///
+/// # Errors
+///
+/// Returns [`ShaderError::Unpacking`] when the stream is damaged.
+pub fn unpack_stream(stream: &[u8], size: usize) -> Result<Vec<u8>, ShaderError> {
+    inflate(stream, size, true)
 }
 
 /// Every record in `file`, in file order.
@@ -146,5 +190,26 @@ mod tests {
         assert_eq!(found[0].unpack().unwrap(), first);
         assert_eq!(found[1].name, Some("CS_two"));
         assert_eq!(found[1].unpack().unwrap(), second);
+        assert_eq!(found[0].hash_digest(), None);
+    }
+
+    /// A record's container digest is read from the start of its stream,
+    /// however far into the container its part lies.
+    #[test]
+    fn reads_digests() {
+        let mut hash = [0_u8; 20];
+        hash[4..].copy_from_slice(&[3; 16]);
+        for filler in [16, 4000] {
+            let container = crate::container::tests::build(&[
+                (crate::container::Tag::SFI0, &vec![0x11; filler]),
+                (crate::container::Tag::HASH, &hash),
+            ]);
+            let file = record("PS_digest", &container);
+            let found: Vec<_> = records(&file).collect();
+            assert_eq!(found[0].hash_digest(), Some([3; 16]));
+            let stream = &file[found[0].stream_offset()..];
+            let unpacked = super::unpack_stream(&stream[..found[0].packed_size()], found[0].size());
+            assert_eq!(unpacked.unwrap(), container);
+        }
     }
 }

@@ -5,6 +5,10 @@ use std::arch::x86_64::__cpuid;
 use windows::Win32::System::SystemInformation::{
     CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
 };
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_ABOVE_NORMAL,
+    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+};
 
 use crate::{SysError, SysResult};
 
@@ -129,7 +133,7 @@ impl CoreLayout {
 ///
 /// Returns an error when Windows cannot report the CPU sets.
 pub fn core_layout() -> SysResult<CoreLayout> {
-    let classes = efficiency_classes()?;
+    let classes: Vec<u32> = cpu_sets()?.into_iter().map(|(_, class)| class).collect();
     let fastest = classes.iter().copied().max().unwrap_or_default();
     let performance = classes.iter().filter(|&&class| class == fastest).count();
     Ok(CoreLayout {
@@ -139,12 +143,73 @@ pub fn core_layout() -> SysResult<CoreLayout> {
     })
 }
 
-/// The efficiency class of every logical processor.
+/// The CPU set ids of the logical processors on efficiency cores, slower
+/// than the fastest class; empty on a processor of one core kind.
 ///
 /// # Errors
 ///
 /// Returns an error when Windows cannot report the CPU sets.
-fn efficiency_classes() -> SysResult<Vec<u32>> {
+pub fn efficiency_sets() -> SysResult<Vec<u32>> {
+    let sets = cpu_sets()?;
+    let fastest = sets
+        .iter()
+        .map(|&(_, class)| class)
+        .max()
+        .unwrap_or_default();
+    Ok(sets
+        .into_iter()
+        .filter(|&(_, class)| class < fastest)
+        .map(|(id, _)| id)
+        .collect())
+}
+
+/// Keeps the calling thread on the CPU sets `sets`; any processor when
+/// `sets` is empty.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses the sets.
+pub fn keep_current_thread_on(sets: &[u32]) -> SysResult<()> {
+    let thread = unsafe { GetCurrentThread() };
+    let sets = (!sets.is_empty()).then_some(sets);
+    unsafe { SetThreadSelectedCpuSets(thread, sets.unwrap_or_default()) }
+        .ok()
+        .map_err(|source| SysError::new("SetThreadSelectedCpuSets", source))
+}
+
+/// How eagerly the scheduler runs a thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    /// Behind ordinary threads.
+    BelowNormal,
+    /// As ordinary threads.
+    Normal,
+    /// Ahead of ordinary threads.
+    AboveNormal,
+}
+
+/// Sets the calling thread's priority.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses it.
+pub fn set_current_thread_priority(priority: Priority) -> SysResult<()> {
+    let level = match priority {
+        Priority::BelowNormal => THREAD_PRIORITY_BELOW_NORMAL,
+        Priority::Normal => THREAD_PRIORITY_NORMAL,
+        Priority::AboveNormal => THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    let thread = unsafe { GetCurrentThread() };
+    unsafe { SetThreadPriority(thread, level) }
+        .map_err(|source| SysError::new("SetThreadPriority", source))
+}
+
+/// The id and efficiency class of every logical processor's CPU set.
+///
+/// # Errors
+///
+/// Returns an error when Windows cannot report the CPU sets.
+fn cpu_sets() -> SysResult<Vec<(u32, u32)>> {
     let buffer = cpu_set_buffer()?;
     let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
     let mut classes = Vec::new();
@@ -166,7 +231,7 @@ fn efficiency_classes() -> SysResult<Vec<u32>> {
         if let Some(record) = read_cpu_set(entry)
             && record.Type == CpuSetInformation
         {
-            classes.push(u32::from(efficiency_class_of(&record)));
+            classes.push((id_of(&record), u32::from(efficiency_class_of(&record))));
         }
         offset += size;
     }
@@ -208,9 +273,17 @@ fn efficiency_class_of(record: &SYSTEM_CPU_SET_INFORMATION) -> u8 {
     unsafe { record.Anonymous.CpuSet.EfficiencyClass }
 }
 
+/// The id of a CPU set record of type `CpuSetInformation`.
+fn id_of(record: &SYSTEM_CPU_SET_INFORMATION) -> u32 {
+    unsafe { record.Anonymous.CpuSet.Id }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Extension, brand, core_layout};
+    use super::{
+        Extension, Priority, brand, core_layout, efficiency_sets, keep_current_thread_on,
+        set_current_thread_priority,
+    };
 
     /// Every machine that builds Ravana has a brand string and the required
     /// extensions (the workspace targets x86-64-v3).
@@ -231,5 +304,20 @@ mod tests {
         assert!(layout.logical > 0);
         assert!(layout.performance > 0);
         assert_eq!(layout.performance + layout.efficiency, layout.logical);
+        assert_eq!(efficiency_sets().unwrap().len(), layout.efficiency);
+    }
+
+    /// A thread can be kept on the efficiency cores at a lower priority, and
+    /// let go again.
+    #[test]
+    fn places_threads() {
+        std::thread::spawn(|| {
+            keep_current_thread_on(&efficiency_sets().unwrap()).unwrap();
+            set_current_thread_priority(Priority::BelowNormal).unwrap();
+            set_current_thread_priority(Priority::Normal).unwrap();
+            keep_current_thread_on(&[]).unwrap();
+        })
+        .join()
+        .unwrap();
     }
 }

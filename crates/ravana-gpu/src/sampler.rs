@@ -447,10 +447,6 @@ fn create(desc: &D3D12_SAMPLER_DESC, destination: u64) {
 /// The sampler-heap index of the sampler an S#'s `words` describe, in its
 /// comparison form when `compare`, for the context of a program that
 /// builds the S# from constants.
-#[expect(
-    dead_code,
-    reason = "the contexts of programs that build samplers take it"
-)]
 pub(crate) fn static_index(words: [u32; 4], compare: bool) -> u32 {
     let Some(samplers) = samplers() else {
         return u32::from(compare);
