@@ -27,6 +27,9 @@ const READ_GROUPS: u32 = 8192;
 /// Dwords checked by the coherence test.
 const COHERENCE_DWORDS: u32 = 1 << 20;
 
+/// How long the GPU is kept busy before anything is timed.
+const WARM_UP: Duration = Duration::from_secs(2);
+
 /// Reads a buffer with 16-byte loads spread over every thread.
 const READ_SHADER: &str = r#"
 #define ROOT "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
@@ -134,6 +137,7 @@ pub(crate) fn run() -> Result<()> {
         pattern: pattern(SIZE),
         gpu,
     };
+    bench.warm_up()?;
     let rows = vec![
         bench.video()?,
         bench.mapped(MemoryKind::VideoMapped, "video, CPU-writable (BAR)")?,
@@ -147,6 +151,18 @@ pub(crate) fn run() -> Result<()> {
 }
 
 impl Bench {
+    /// Keeps the GPU reading video memory for [`WARM_UP`] so it runs at full
+    /// clocks before anything is timed.
+    fn warm_up(&mut self) -> Result<()> {
+        let size = u64::try_from(SIZE)?;
+        let video = Buffer::committed(&self.gpu, MemoryKind::Video, size, false)?;
+        let started = Instant::now();
+        while started.elapsed() < WARM_UP {
+            self.gpu_read(&video)?;
+        }
+        Ok(())
+    }
+
     /// Video memory the CPU cannot see, filled through a copy.
     fn video(&mut self) -> Result<Row> {
         let size = u64::try_from(SIZE)?;
