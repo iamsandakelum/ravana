@@ -832,6 +832,9 @@ impl<'a> Translator<'a> {
             wave_size: Some(HOST_LANES),
             resources: &bound,
             entry: "main",
+            inputs: &[],
+            outputs: &[],
+            writes_special: false,
         });
         let signature = output::empty_signature();
         let features = output::features(self.module.usage().features());

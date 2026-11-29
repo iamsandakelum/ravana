@@ -2,6 +2,7 @@
 //! feature flags, signatures and pipeline state validation data, under the
 //! hash the runtime checks.
 
+use super::signature::{Element, Records, vectors};
 use crate::container::Tag;
 
 /// The shader model programs are written for: 6.6.
@@ -102,12 +103,12 @@ pub struct BoundResource {
     pub kind: u32,
 }
 
-/// What the pipeline state validation data says of a compute program.
+/// What the pipeline state validation data says of a program.
 #[derive(Debug, Clone, Copy)]
 pub struct Validation<'a> {
     /// The program's kind.
     pub kind: Kind,
-    /// The thread-group size.
+    /// The thread-group size of compute and mesh programs.
     pub threads: [u32; 3],
     /// The wave size the program needs, if it needs one.
     pub wave_size: Option<u32>,
@@ -115,18 +116,32 @@ pub struct Validation<'a> {
     pub resources: &'a [BoundResource],
     /// The entry function's name.
     pub entry: &'a str,
+    /// Its input signature.
+    pub inputs: &'a [Element],
+    /// Its output signature.
+    pub outputs: &'a [Element],
+    /// For pixel programs, whether they write depth; for vertex programs,
+    /// whether they write the position.
+    pub writes_special: bool,
 }
 
-/// The `PSV0` part of a program without signature elements.
+/// The `PSV0` part of a program.
 pub fn validation(data: &Validation<'_>) -> Vec<u8> {
     let mut part = Vec::new();
     let push = |part: &mut Vec<u8>, value: u32| part.extend(value.to_le_bytes());
+    let byte = |value: u32| u8::try_from(value).unwrap_or(u8::MAX);
     push(&mut part, u32::try_from(RUNTIME_INFO).unwrap_or(0));
+    let (input_vectors, output_vectors) = (vectors(data.inputs), vectors(data.outputs));
     let mut info = [0_u8; RUNTIME_INFO];
+    info[0] = u8::from(data.writes_special);
     let (least, most) = data.wave_size.map_or((0, u32::MAX), |size| (size, size));
     info[16..20].copy_from_slice(&least.to_le_bytes());
     info[20..24].copy_from_slice(&most.to_le_bytes());
-    info[24] = u8::try_from(data.kind.code()).unwrap_or(0);
+    info[24] = byte(data.kind.code());
+    info[28] = byte(u32::try_from(data.inputs.len()).unwrap_or(0));
+    info[29] = byte(u32::try_from(data.outputs.len()).unwrap_or(0));
+    info[31] = byte(input_vectors);
+    info[32] = byte(output_vectors);
     for (slot, threads) in info[36..48]
         .as_chunks_mut::<4>()
         .0
@@ -135,7 +150,11 @@ pub fn validation(data: &Validation<'_>) -> Vec<u8> {
     {
         slot.copy_from_slice(&threads.to_le_bytes());
     }
-    info[48..52].copy_from_slice(&1_u32.to_le_bytes());
+    let mut records = Records::new();
+    records.add(data.inputs);
+    records.add(data.outputs);
+    let entry = records.string(data.entry);
+    info[48..52].copy_from_slice(&entry.to_le_bytes());
     part.extend(info);
     push(&mut part, u32::try_from(data.resources.len()).unwrap_or(0));
     if !data.resources.is_empty() {
@@ -153,14 +172,45 @@ pub fn validation(data: &Validation<'_>) -> Vec<u8> {
             }
         }
     }
-    let mut strings = vec![0_u8];
-    strings.extend(data.entry.bytes());
-    strings.push(0);
+    let mut strings = records.strings;
     strings.resize(strings.len().next_multiple_of(4), 0);
     push(&mut part, u32::try_from(strings.len()).unwrap_or(0));
     part.extend(strings);
-    push(&mut part, 0);
+    push(&mut part, u32::try_from(records.indices.len()).unwrap_or(0));
+    for index in &records.indices {
+        push(&mut part, *index);
+    }
+    if !records.elements.is_empty() {
+        push(&mut part, 16);
+        part.extend(&records.elements);
+    }
+    for mask in dependencies(input_vectors, output_vectors) {
+        push(&mut part, mask);
+    }
     part
+}
+
+/// The dependency table of a program reading `inputs` vectors and writing
+/// `outputs`: for every input scalar, the output scalars it affects, here
+/// all of them. Empty unless the program has both.
+pub fn dependencies(inputs: u32, outputs: u32) -> Vec<u32> {
+    if inputs == 0 || outputs == 0 {
+        return Vec::new();
+    }
+    let scalars = outputs * 4;
+    let words = scalars.div_ceil(32);
+    let mut table = Vec::new();
+    for _ in 0..inputs * 4 {
+        for word in 0..words {
+            let bits = scalars.saturating_sub(word * 32).min(32);
+            table.push(if bits == 32 {
+                u32::MAX
+            } else {
+                (1 << bits) - 1
+            });
+        }
+    }
+    table
 }
 
 /// The container of `parts`, in order, under its hash.

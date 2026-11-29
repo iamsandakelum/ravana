@@ -7,6 +7,7 @@ pub mod container;
 mod entry;
 mod module;
 pub mod op;
+pub mod signature;
 mod usage;
 mod write;
 
@@ -122,6 +123,9 @@ pub(crate) mod tests {
             wave_size: None,
             resources: &resources,
             entry: "main",
+            inputs: &[],
+            outputs: &[],
+            writes_special: false,
         });
         let signature = container::empty_signature();
         let features = container::features(0);
