@@ -228,6 +228,17 @@ struct Layout {
     offsets: [Value; 4],
 }
 
+/// Where a result channel's value lies in an element.
+#[derive(Debug, Clone, Copy)]
+struct Source {
+    /// The result channel's select.
+    select: Value,
+    /// The width of the channel it selects; 0 for none.
+    width: Value,
+    /// The first bit of the channel it selects.
+    offset: Value,
+}
+
 /// One channel of a loaded element, as a result channel selects it.
 #[derive(Debug, Clone, Copy)]
 struct Field {
@@ -235,8 +246,6 @@ struct Field {
     bits: Value,
     /// Its width.
     width: Value,
-    /// The result channel's select.
-    select: Value,
 }
 
 impl Translator<'_> {
@@ -474,26 +483,77 @@ impl Translator<'_> {
         )
     }
 
-    /// The field result channel `channel` selects from the element `words`
-    /// of `layout`.
-    fn field(&mut self, layout: &Layout, words: &[Value], channel: u32) -> Field {
+    /// Where result channel `channel` of an element of `layout` comes from.
+    fn channel_source(&mut self, layout: &Layout, channel: u32) -> Source {
         let select = self.bit_field(layout.selects, 3 * channel, 3);
         let three = self.int(3);
-        let source = self.binary(Binary::And, select, three);
-        let width = self.pick(source, &layout.widths);
-        let offset = self.pick(source, &layout.offsets);
+        let selected = self.binary(Binary::And, select, three);
+        Source {
+            select,
+            width: self.pick(selected, &layout.widths),
+            offset: self.pick(selected, &layout.offsets),
+        }
+    }
+
+    /// The dword of the element `words` holding the channel `source`
+    /// selects.
+    fn word_of(&mut self, source: Source, words: &[Value]) -> Value {
         let five = self.int(5);
-        let dword = self.binary(Binary::LShr, offset, five);
-        let word = self.pick(dword, words);
+        let dword = self.binary(Binary::LShr, source.offset, five);
+        self.pick(dword, words)
+    }
+
+    /// The field `source` selects from the element `words`.
+    fn field(&mut self, source: Source, words: &[Value]) -> Field {
+        let word = self.word_of(source, words);
         let thirty_one = self.int(31);
-        let shift = self.binary(Binary::And, offset, thirty_one);
+        let shift = self.binary(Binary::And, source.offset, thirty_one);
         let shifted = self.binary(Binary::LShr, word, shift);
-        let mask = self.low_mask(width);
+        let mask = self.low_mask(source.width);
         Field {
             bits: self.binary(Binary::And, shifted, mask),
-            width,
-            select,
+            width: source.width,
         }
+    }
+
+    /// The values a load gives for the channels `sources` select from the
+    /// element `words` of numeric type `numeric`, 16-bit for `short` loads:
+    /// normalized values by their own costly path.
+    fn converted(
+        &mut self,
+        numeric: Value,
+        sources: &[Source],
+        words: &[Value],
+        short: bool,
+    ) -> Vec<Value> {
+        let fields: Vec<Field> = sources
+            .iter()
+            .map(|&source| self.field(source, words))
+            .collect();
+        let normalized = self.normalized(numeric);
+        let values = self.either(
+            normalized,
+            |translator| {
+                fields
+                    .iter()
+                    .map(|&field| translator.normalized_value(numeric, field))
+                    .collect()
+            },
+            |translator| {
+                fields
+                    .iter()
+                    .map(|&field| translator.plain_value(numeric, field))
+                    .collect()
+            },
+        );
+        if !short {
+            return values;
+        }
+        fields
+            .iter()
+            .zip(values)
+            .map(|(&field, value)| self.shorten(numeric, field, value))
+            .collect()
     }
 
     /// The `width`-bit `bits` sign-extended.
@@ -728,7 +788,9 @@ impl Translator<'_> {
         self.select(narrow_float, passed, integer)
     }
 
-    /// One half's typed load into registers from `data`.
+    /// One half's typed load into registers from `data`. Channels of 32
+    /// bits need no conversion, so formats of only those take their values
+    /// straight from the element's dwords.
     fn typed_load(
         &mut self,
         access: Access,
@@ -744,50 +806,46 @@ impl Translator<'_> {
         } else {
             u32::from(access.channels)
         };
-        let fields: Vec<Field> = (0..count)
-            .map(|channel| self.field(layout, &words, channel))
+        let sources: Vec<Source> = (0..count)
+            .map(|channel| self.channel_source(layout, channel))
             .collect();
-        let normalized = self.normalized(layout.numeric);
         let numeric = layout.numeric;
+        let short = access.short;
+        let thirty_two = self.int(32);
+        let [first_width, ..] = layout.widths;
+        let whole = self.compare(Predicate::Eq, first_width, thirty_two);
+        let direct = if short {
+            self.module.bool(false)
+        } else {
+            whole
+        };
         let values = self.either(
-            normalized,
+            direct,
             |translator| {
-                fields
+                sources
                     .iter()
-                    .map(|&field| translator.normalized_value(numeric, field))
+                    .map(|&source| translator.word_of(source, &words))
                     .collect()
             },
-            |translator| {
-                fields
-                    .iter()
-                    .map(|&field| translator.plain_value(numeric, field))
-                    .collect()
-            },
+            |translator| translator.converted(numeric, &sources, &words, short),
         );
         let integral = self.integral(numeric);
         let [one, half_one, zero] = [1, HALF_ONE, 0].map(|value| self.int(value));
         let float_one = self.int(ONE);
-        let one_wide = self.select(integral, one, float_one);
-        let one_short = self.select(integral, one, half_one);
+        let one = self.select(integral, one, if short { half_one } else { float_one });
         let yes = self.module.bool(true);
         let inside = self.binary(Binary::Xor, outside, yes);
-        let results: Vec<Value> = fields
+        let results: Vec<Value> = sources
             .iter()
             .zip(values)
-            .map(|(&field, value)| {
-                let value = if access.short {
-                    self.shorten(numeric, field, value)
-                } else {
-                    value
-                };
+            .map(|(&source, value)| {
                 let [constant_one, four] = [1, 4].map(|select| self.int(select));
-                let is_one = self.compare(Predicate::Eq, field.select, constant_one);
-                let from_format = self.compare(Predicate::UGe, field.select, four);
-                let present = self.compare(Predicate::Ne, field.width, zero);
+                let is_one = self.compare(Predicate::Eq, source.select, constant_one);
+                let from_format = self.compare(Predicate::UGe, source.select, four);
+                let present = self.compare(Predicate::Ne, source.width, zero);
                 let present = self.binary(Binary::And, present, from_format);
                 let present = self.binary(Binary::And, present, inside);
                 let value = self.select(present, value, zero);
-                let one = if access.short { one_short } else { one_wide };
                 self.select(is_one, one, value)
             })
             .collect();
