@@ -3,10 +3,12 @@
 //! completes the call, and the block's completion routine then runs on the
 //! queue's completion port. Calls are filed by block address until they
 //! are over; a block's status and result size also live in its system
-//! words, so they can be read after that.
+//! words, so they can be read after that. Ravana's own asynchronous
+//! functions complete calls with their result's bytes the same way.
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 
@@ -132,7 +134,12 @@ enum Provider {
     Game(ProviderRoutine, Context),
     /// `XAsyncRun`'s work.
     Run(Work),
+    /// Ravana's own call: its result's bytes, until taken.
+    Own(Mutex<Payload>),
 }
+
+/// The bytes of a result of Ravana's own.
+pub(crate) type Payload = Box<[MaybeUninit<u8>]>;
 
 /// Where a call's cleanup is.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +237,17 @@ impl Call {
             }
             Provider::Run(work) if op == DO_WORK => unsafe { work(self.block()) },
             Provider::Run(_) => S_OK,
+            Provider::Own(payload) => {
+                let mut payload = lock(payload);
+                if op == GET_RESULT && !buffer.is_null() {
+                    let length = payload.len().min(buffer_size);
+                    let target = buffer.cast::<MaybeUninit<u8>>();
+                    unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), target, length) };
+                } else if op == CLEANUP {
+                    *payload = Payload::default();
+                }
+                S_OK
+            }
         }
     }
 
@@ -749,6 +767,65 @@ pub(super) unsafe extern "system" fn result(
     }
     call.release();
     outcome
+}
+
+/// The bytes of `value`, as a result of Ravana's own.
+pub(crate) fn payload<T: Copy>(value: &T) -> Payload {
+    let mut bytes = Box::new_uninit_slice(size_of::<T>());
+    let source = std::ptr::from_ref(value).cast::<MaybeUninit<u8>>();
+    unsafe { std::ptr::copy_nonoverlapping(source, bytes.as_mut_ptr(), size_of::<T>()) };
+    bytes
+}
+
+/// Ends a call of Ravana's own on `block` at once: its routine runs as
+/// usual, and [`take`] for `identity` hands out `result`'s bytes.
+pub(crate) fn finish(block: *mut AsyncBlock, identity: usize, result: Result<Payload, i32>) -> i32 {
+    let (status, payload) = match result {
+        Ok(payload) => (S_OK, payload),
+        Err(failure) => (failure, Payload::default()),
+    };
+    let size = payload.len();
+    match open(block, identity, Provider::Own(Mutex::new(payload))) {
+        Ok(call) => {
+            call.complete(status, size);
+            S_OK
+        }
+        Err(failure) => failure,
+    }
+}
+
+/// The result of a call of Ravana's own begun for `identity`, written to
+/// `out`.
+///
+/// # Safety
+///
+/// `block` is null or an async block; `out` is null or room for a `T`.
+pub(crate) unsafe fn take<T>(block: *mut AsyncBlock, identity: usize, out: *mut T) -> i32 {
+    let identity = std::ptr::without_provenance(identity);
+    let none = std::ptr::null_mut();
+    unsafe {
+        result(
+            std::ptr::null(),
+            block,
+            identity,
+            size_of::<T>(),
+            out.cast(),
+            none,
+        )
+    }
+}
+
+#[cfg(test)]
+impl AsyncBlock {
+    /// A zeroed block on the process queue, without a routine.
+    pub(crate) const fn blank() -> Self {
+        Self {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }
+    }
 }
 
 #[cfg(test)]

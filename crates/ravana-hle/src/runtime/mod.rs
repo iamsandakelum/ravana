@@ -15,6 +15,7 @@ mod calls;
 mod system;
 mod tasks;
 mod title;
+mod user;
 
 /// `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`.
 const NOT_SUPPORTED: i32 = 0x8007_0032_u32.cast_signed();
@@ -62,6 +63,7 @@ static AREAS: &[&[Interface]] = &[
     tasks::INTERFACES,
     system::INTERFACES,
     title::INTERFACES,
+    user::INTERFACES,
 ];
 
 /// `AddRef` and `Release` of a static object.
@@ -126,6 +128,26 @@ pub(crate) unsafe fn put_text(text: &str, size: usize, buffer: *mut u8, used: *m
         unsafe { used.write_unaligned(length) };
     }
     S_OK
+}
+
+/// Writes `value` through the game's `out`; `E_POINTER` when it is null.
+///
+/// # Safety
+///
+/// `out` is null or room for a `T`.
+pub(crate) unsafe fn put<T>(out: *mut T, value: T) -> i32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    unsafe { out.write_unaligned(value) };
+    S_OK
+}
+
+/// A new token for an event registration. Offline, no registered event
+/// ever fires.
+pub(crate) fn token() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Ravana's function for the runtime export `name`, if any.
