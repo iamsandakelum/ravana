@@ -26,17 +26,21 @@ pub(super) struct Interface {
 }
 
 impl Interface {
-    /// For pixel programs, whether they write depth; for vertex programs,
-    /// whether they write the position.
+    /// For pixel programs, whether they write depth, conservatively or
+    /// not; for vertex programs, whether they write the position.
     pub(super) fn writes_special(&self, kind: Kind) -> bool {
-        let wanted = match kind {
-            Kind::Pixel => Semantic::Depth,
-            Kind::Vertex => Semantic::Position,
+        let wanted: &[Semantic] = match kind {
+            Kind::Pixel => &[
+                Semantic::Depth,
+                Semantic::DepthLessEqual,
+                Semantic::DepthGreaterEqual,
+            ],
+            Kind::Vertex => &[Semantic::Position],
             _ => return false,
         };
         self.outputs
             .iter()
-            .any(|element| element.semantic == wanted)
+            .any(|element| wanted.contains(&element.semantic))
     }
 
     /// Whether a pixel program runs for each sample: it reads an input

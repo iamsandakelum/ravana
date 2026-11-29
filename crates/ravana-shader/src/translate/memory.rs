@@ -676,6 +676,12 @@ impl Translator<'_> {
         if bits(instruction.words[0], 17, 1) != 0 {
             return Err(Refusal::Feature("global data share"));
         }
+        match name {
+            "ds_swizzle_b32" => return self.swizzle(instruction),
+            "ds_bpermute_b32" => return self.backward_permute(instruction),
+            "ds_permute_b32" => return Err(Refusal::Opcode(name)),
+            _ => {}
+        }
         for half in 0..self.halves {
             self.data_share_half(instruction, name, half)?;
         }

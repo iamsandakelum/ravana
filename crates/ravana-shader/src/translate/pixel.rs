@@ -44,7 +44,9 @@ const NULL_TARGET: u32 = 9;
 
 impl Translator<'_> {
     /// Builds the PC signatures of a pixel program from the console's, with
-    /// the system values its input registers need.
+    /// the system values its input registers need. A program bounding its
+    /// depth reads its position at the centroid unless it runs per sample,
+    /// as its own compiler had to declare it.
     ///
     /// # Errors
     ///
@@ -106,6 +108,16 @@ impl Translator<'_> {
         }
         self.interface.inputs = inputs;
         self.interface.outputs = io::elements(&signatures.output, Interpolation::Undefined)?;
+        let bounded = [Semantic::DepthGreaterEqual, Semantic::DepthLessEqual]
+            .into_iter()
+            .any(|semantic| io::find(&self.interface.outputs, semantic, 0).is_some());
+        if bounded && !self.interface.per_sample() {
+            for input in &mut self.interface.inputs {
+                if input.semantic == Semantic::Position {
+                    input.interpolation = Interpolation::NoPerspectiveCentroid;
+                }
+            }
+        }
         Ok(())
     }
 

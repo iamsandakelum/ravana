@@ -9,11 +9,13 @@ mod cfg;
 mod half;
 mod image;
 mod io;
+mod lanes;
 mod memory;
 mod pixel;
 #[cfg(test)]
 mod run;
 mod scalar;
+mod sdwa;
 mod ssa;
 mod vector;
 

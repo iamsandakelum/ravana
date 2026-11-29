@@ -22,6 +22,19 @@ pub(crate) const BASE: u32 = 0x1_0000;
 /// The source field of the literal dword after an instruction.
 pub(crate) const LITERAL: u32 = 255;
 
+/// The first source field of a DPP8 instruction, its dword following.
+pub(crate) const DPP8: u32 = 233;
+
+/// The first source field of a DPP8 instruction that fetches inactive
+/// lanes.
+pub(crate) const DPP8_FETCH: u32 = 234;
+
+/// The first source field of an SDWA instruction, its dword following.
+pub(crate) const SDWA: u32 = 249;
+
+/// The first source field of a DPP16 instruction, its dword following.
+pub(crate) const DPP16: u32 = 250;
+
 /// The heap index of the page directory's view.
 const DIRECTORY_VIEW: u32 = 1;
 
@@ -64,6 +77,9 @@ fn static_state(sampler: StaticSampler) -> SamplerState {
         compare: sampler.compare,
     }
 }
+
+/// The lanes a slot of test results holds: a wave of 64.
+pub(crate) const SLOT: usize = 64;
 
 /// The source field naming vector register `register`.
 pub(crate) const fn v(register: u32) -> u32 {
@@ -108,6 +124,53 @@ pub(crate) fn sop2(name: &str, destination: u32, first: u32, second: u32) -> u32
 /// A scalar comparison setting SCC.
 pub(crate) fn sopc(name: &str, first: u32, second: u32) -> u32 {
     0x17E << 23 | opcode(Encoding::Sopc, name) << 16 | second << 8 | first
+}
+
+/// A comparison of `source` with the vector register `vector`, given as a
+/// source field or a register number.
+pub(crate) fn vopc(name: &str, source: u32, vector: u32) -> u32 {
+    0x3E << 25 | opcode(Encoding::Vopc, name) << 17 | (vector & 0xFF) << 9 | source
+}
+
+/// A long-form vector operation writing `destination` from the source
+/// fields `sources`, with the `op_sel` bits `select`.
+pub(crate) fn vop3(name: &str, destination: u32, sources: [u32; 3], select: u32) -> [u32; 2] {
+    [
+        0x35 << 26 | opcode(Encoding::Vop3, name) << 16 | select << 11 | destination,
+        sources[2] << 18 | sources[1] << 9 | sources[0],
+    ]
+}
+
+/// The DPP16 dword reading vector register `source` through `control`,
+/// reading zero where the source is missing when `bound`, fetching
+/// inactive lanes when `fetch`, and writing the rows and banks of `masks`.
+pub(crate) fn dpp16(source: u32, control: u32, bound: bool, fetch: bool, masks: [u32; 2]) -> u32 {
+    masks[0] << 28
+        | masks[1] << 24
+        | u32::from(bound) << 19
+        | u32::from(fetch) << 18
+        | control << 8
+        | source
+}
+
+/// The DPP8 dword reading vector register `source`, each lane of a group of
+/// eight reading the lane `selects` gives it.
+pub(crate) fn dpp8(source: u32, selects: [u32; 8]) -> u32 {
+    (0..).zip(selects).fold(source, |word, (lane, select)| {
+        word | select << (8 + 3 * lane)
+    })
+}
+
+/// The SDWA dword of a VOP1 or VOP2 instruction reading vector register
+/// `source`, with the source parts `parts`, writing part `part` of its
+/// destination and doing as `unused` says with the rest.
+pub(crate) fn sdwa(source: u32, parts: [u32; 2], part: u32, unused: u32) -> u32 {
+    parts[1] << 24 | parts[0] << 16 | unused << 11 | part << 8 | source
+}
+
+/// A one-source scalar operation writing `destination`.
+pub(crate) fn sop1(name: &str, destination: u32, source: u32) -> u32 {
+    0x17D << 23 | destination << 16 | opcode(Encoding::Sop1, name) << 8 | source
 }
 
 /// A program-control operation with `immediate`.
@@ -160,6 +223,51 @@ pub(crate) fn mubuf(name: &str, address: u32, data: u32, descriptor: u32, glc: b
         0x38 << 26 | (op >> 7) << 25 | (op & 0x7F) << 18 | u32::from(glc) << 14 | 1 << 12,
         inline(0) << 24 | (descriptor / 4) << 16 | data << 8 | address,
     ]
+}
+
+/// Code setting `v3` and `v4` to the addresses of a lane's test results:
+/// four times its index, and that plus 2048.
+pub(crate) fn addresses() -> [u32; 3] {
+    [
+        vop2("v_lshlrev_b32", 3, inline(2), v(0)),
+        vop2("v_add_nc_u32", 4, LITERAL, v(3)),
+        2048,
+    ]
+}
+
+/// Code storing vector register `register` of every active lane to result
+/// slot `slot`, from 0 to 15, through the addresses in `v3` and `v4`.
+pub(crate) fn store(register: u32, slot: u32) -> [u32; 2] {
+    let address = if slot < 8 { 3 } else { 4 };
+    global(
+        "global_store_dword",
+        address,
+        register,
+        0,
+        0,
+        (slot % 8) * 256,
+        false,
+    )
+}
+
+/// Lanes `0..lanes` of result slot `slot` of `memory`.
+pub(crate) fn stored(memory: &[u32], slot: usize, lanes: usize) -> &[u32] {
+    &memory[slot * SLOT..slot * SLOT + lanes]
+}
+
+/// Runs `words` as one wave of 64 lanes or 32 storing to 16 result slots,
+/// its user registers holding their address and then `user`; the slots, or
+/// `None` on a PC without a graphics card.
+pub(crate) fn results(words: &[u32], wave64: bool, user: &[u32]) -> Option<Vec<u32>> {
+    let lanes = if wave64 { 64 } else { 32 };
+    let mut registers = vec![BASE, 0];
+    registers.extend_from_slice(user);
+    run(
+        &compute(words, wave64, lanes, 0),
+        1,
+        &registers,
+        &[0; 16 * SLOT],
+    )
 }
 
 /// A compute program of `words`, with eight user registers, the thread's
