@@ -47,7 +47,7 @@ const SHADER_WRITABLE: u32 = 0x2004;
 const MEM_RELEASE: u32 = 0x8000;
 
 /// Bytes per page, as an address step.
-const STEP: usize = 1 << 16;
+pub(super) const STEP: usize = 1 << 16;
 
 /// `XMemVirtualAlloc`.
 type VirtualAlloc = unsafe extern "system" fn(*mut c_void, usize, u32, u64, u32) -> *mut c_void;
@@ -89,7 +89,7 @@ fn high(value: u64) -> u32 {
 }
 
 /// `section` as an event names it, with id `id`.
-fn shown(section: &Section, id: u64) -> Shown {
+pub(super) fn shown(section: &Section, id: u64) -> Shown {
     Shown {
         id,
         handle: section.raw_handle().0.addr(),
@@ -187,7 +187,7 @@ fn directory_follows_books() {
 
 /// A title memory of its own on this PC's graphics card, with a section of
 /// `bytes` shown at `va`; `None` without a card.
-fn arena_at(bytes: usize, va: u64) -> Option<(Gpu, Title, Section)> {
+pub(super) fn arena_at(bytes: usize, va: u64) -> Option<(Gpu, Title, Section)> {
     let gpu = Gpu::new().ok()?;
     let memory = Title::new();
     let section = Section::new(bytes).unwrap();
@@ -239,7 +239,7 @@ fn at_address(va: u64, value: u32) -> [u32; 4] {
 }
 
 /// A records buffer holding `records`.
-fn records_buffer(gpu: &Gpu, records: &[[u32; 4]]) -> Buffer {
+pub(super) fn records_buffer(gpu: &Gpu, records: &[[u32; 4]]) -> Buffer {
     let bytes: Vec<u8> = records
         .iter()
         .flatten()
@@ -539,7 +539,7 @@ fn upload_buffer(device: &ID3D12Device, bytes: u64) -> (ID3D12Resource, *mut u8)
 }
 
 /// A transition of all of `resource` from `before` to `after`.
-fn transition(
+pub(super) fn transition(
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,

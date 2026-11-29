@@ -11,6 +11,8 @@ mod directory;
 mod dxgi;
 mod features;
 mod fence;
+#[cfg(test)]
+mod fixed_tests;
 mod frame;
 mod host;
 mod list;

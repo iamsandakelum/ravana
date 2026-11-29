@@ -25,7 +25,9 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12Resource,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 
 use crate::arena::{self, Arena, Placed};
 use crate::directory::{self, Directory, PAGE, PAGE_BITS, PAGES};
@@ -114,8 +116,39 @@ struct Queue {
     /// Arenas waiting or being opened.
     waiting: usize,
     /// When the current run of openings began, its arenas and bytes so
-    /// far, and the working set before it.
-    run: Option<(Instant, usize, u64, usize)>,
+    /// far, and the memory figures before it.
+    run: Option<(Instant, usize, u64, Usage)>,
+}
+
+/// Memory figures, in MiB: the process's working set, the PC's free
+/// memory, and the PC's committed memory. The driver pins arena pages
+/// outside the working set, so the PC's figures tell what arenas cost.
+#[derive(Debug, Clone, Copy, Default)]
+struct Usage {
+    /// The process's working set.
+    working_set: u64,
+    /// Physical memory free on the PC.
+    free: u64,
+    /// Memory committed on the PC.
+    committed: u64,
+}
+
+impl Usage {
+    /// The figures now.
+    fn now() -> Self {
+        let (working_set, _) = working_set();
+        let status = ravana_sys::memory::status().unwrap_or(ravana_sys::memory::MemoryStatus {
+            total_physical: 0,
+            available_physical: 0,
+            commit_limit: 0,
+            commit_available: 0,
+        });
+        Self {
+            working_set: working_set as u64 >> 20,
+            free: status.available_physical >> 20,
+            committed: status.commit_limit.saturating_sub(status.commit_available) >> 20,
+        }
+    }
 }
 
 /// Where a range of the game's memory is for fixed-function GPU work.
@@ -199,7 +232,7 @@ impl Title {
                 let mut queue = self.queue();
                 let next = queue.arenas.pop_front();
                 if next.is_some() && queue.run.is_none() {
-                    queue.run = Some((Instant::now(), 0, 0, working_set().0));
+                    queue.run = Some((Instant::now(), 0, 0, Usage::now()));
                 }
                 next
             };
@@ -219,12 +252,15 @@ impl Title {
                 drop(queue);
                 self.idle.notify_all();
                 if let Some((started, arenas, bytes, before)) = run {
+                    let after = Usage::now();
                     tracing::info!(
                         target: "d3d12",
                         arenas,
                         mib = bytes >> 20,
                         ms = started.elapsed().as_millis(),
-                        working_set_mib = format_args!("{} -> {}", before >> 20, working_set().0 >> 20),
+                        free_ram_mib = format_args!("{} -> {}", before.free, after.free),
+                        committed_mib = format_args!("{} -> {}", before.committed, after.committed),
+                        working_set_mib = format_args!("{} -> {}", before.working_set, after.working_set),
                         "arenas are open on the GPU"
                     );
                     self.report(true);
@@ -234,8 +270,13 @@ impl Title {
         opened
     }
 
-    /// Opens arenas as they come, for ever: the opener thread's work.
+    /// Opens arenas as they come, for ever, below the game's threads'
+    /// priority: the opener thread's work.
     fn open_forever(&self) {
+        let thread = unsafe { GetCurrentThread() };
+        if let Err(error) = unsafe { SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL) } {
+            tracing::debug!(target: "d3d12", %error, "the arena opener keeps its priority");
+        }
         loop {
             let queue = self.queue();
             let queue = self
@@ -410,7 +451,7 @@ impl Title {
     /// directory.
     pub(crate) fn attach(&self, device: &ID3D12Device) -> windows::core::Result<()> {
         let started = Instant::now();
-        let before = working_set();
+        let before = Usage::now();
         let capabilities = ravana_d3d::probe::device_capabilities(device);
         let count = match capabilities.max_view_heap {
             0 => MOST_VIEWS,
@@ -443,13 +484,14 @@ impl Title {
         }
         drop(book);
         unsafe { self.directory.attach(mapping) };
-        let after = working_set();
+        let after = Usage::now();
         tracing::info!(
             target: "d3d12",
             ms = started.elapsed().as_millis(),
             views = host.views.count(),
-            working_set_mib = format_args!("{} -> {}", before.0 >> 20, after.0 >> 20),
-            commit_mib = format_args!("{} -> {}", before.1 >> 20, after.1 >> 20),
+            waiting = self.queue().waiting,
+            free_ram_mib = format_args!("{} -> {}", before.free, after.free),
+            committed_mib = format_args!("{} -> {}", before.committed, after.committed),
             "the page directory and views are on the GPU"
         );
         Ok(())

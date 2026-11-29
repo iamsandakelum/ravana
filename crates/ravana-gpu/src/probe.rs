@@ -260,35 +260,50 @@ pub(crate) fn start(device: &ID3D12Device) {
     let device = device.clone();
     let spawned = std::thread::Builder::new()
         .name(String::from("ravana memory probe"))
-        .spawn(move || run(device));
+        .spawn(move || run(&device));
     if let Err(error) = spawned {
         tracing::error!(target: "d3d12", %error, "no thread for the memory probe");
     }
 }
 
-/// Runs the passes on `device`.
-fn run(device: ID3D12Device) {
-    let mut gpu = match Gpu::with_device(device) {
-        Ok(gpu) => gpu,
-        Err(error) => {
-            tracing::error!(target: "d3d12", %error, "the memory probe has no queue");
-            return;
-        }
-    };
+/// Runs the passes on `device`, making the probe's queue once the first
+/// pass is due.
+fn run(device: &ID3D12Device) {
+    tracing::info!(target: "d3d12", passes = PASSES.len(), "the memory probe waits for the game to boot");
     let memory = title();
+    let mut gpu: Option<Gpu> = None;
     for (number, wait) in (1..).zip(PASSES) {
         std::thread::sleep(wait);
         if !memory.wait_open(OPENING) {
             tracing::warn!(target: "d3d12", pass = number, "arenas are still opening; the probe reads what is open");
         }
+        if gpu.is_none() {
+            match Gpu::with_device(device.clone()) {
+                Ok(made) => gpu = Some(made),
+                Err(error) => {
+                    tracing::error!(target: "d3d12", %error, "the memory probe has no queue");
+                    return;
+                }
+            }
+        }
+        let Some(gpu) = gpu.as_mut() else {
+            return;
+        };
         let mapped = memory.directory().mapped_pages();
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
         let seed = u64::try_from(now & u128::from(u64::MAX)).unwrap_or(0) ^ mapped.len() as u64;
         let pages = sample(&mapped, PAGES, seed);
+        tracing::info!(
+            target: "d3d12",
+            pass = number,
+            pages = pages.len(),
+            mapped = mapped.len(),
+            "the memory probe reads pages through the directory"
+        );
         let started = Instant::now();
-        match pass(&mut gpu, memory, &pages) {
+        match pass(gpu, memory, &pages) {
             Ok(outcome) if outcome.passed() => tracing::info!(
                 target: "d3d12",
                 pass = number,
