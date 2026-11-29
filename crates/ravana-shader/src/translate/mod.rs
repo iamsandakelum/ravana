@@ -14,6 +14,7 @@ mod lanes;
 mod memory;
 mod mesh;
 mod pixel;
+mod relative;
 #[cfg(test)]
 mod run;
 mod scalar;

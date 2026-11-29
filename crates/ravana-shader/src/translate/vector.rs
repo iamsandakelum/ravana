@@ -312,6 +312,9 @@ impl Translator<'_> {
         if matches!(op.name, "v_permlane16_b32" | "v_permlanex16_b32") {
             return self.permute_lanes(instruction, op);
         }
+        if let Some(lowered) = self.lower_relative(instruction, op) {
+            return lowered;
+        }
         let form = Form::decode(instruction, op)?;
         match op.name {
             "v_readfirstlane_b32" => return self.read_first_lane(&form),
