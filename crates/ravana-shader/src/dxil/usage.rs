@@ -2,99 +2,95 @@
 //! part must declare, found from the instructions themselves so the
 //! declarations cannot drift from the code.
 
-use super::module::{Module, Op, TypeDef, Value};
+use super::module::{Module, Op, Type, TypeDef, Value};
 
-/// The shader flag of 64-bit integer operations.
-const FLAG_INT64: u64 = 0x10_0000;
-
-/// The shader flag of wave operations.
-const FLAG_WAVE: u64 = 0x8_0000;
-
-/// The shader flag of double-precision floats.
-const FLAG_DOUBLES: u64 = 0x4;
-
-/// The shader flag of resources taken from the heap by index.
-const FLAG_RESOURCE_HEAP: u64 = 0x4000_0000;
-
-/// The shader flag of samplers taken from the heap by index.
-const FLAG_SAMPLER_HEAP: u64 = 0x8000_0000;
-
-/// The feature of double-precision floats.
-const FEATURE_DOUBLES: u64 = 0x1;
-
-/// The feature of wave operations.
-const FEATURE_WAVE: u64 = 0x4000;
-
-/// The feature of 64-bit integer operations.
-const FEATURE_INT64: u64 = 0x8000;
-
-/// The feature of resources taken from the heap by index.
-const FEATURE_RESOURCE_HEAP: u64 = 0x200_0000;
-
-/// The feature of samplers taken from the heap by index.
-const FEATURE_SAMPLER_HEAP: u64 = 0x400_0000;
-
-/// What a module uses.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Usage {
+/// Something a module may use that it must declare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
     /// 64-bit integers.
-    pub int64: bool,
+    Int64,
     /// Double-precision floats.
-    pub doubles: bool,
+    Doubles,
     /// Wave operations.
-    pub wave: bool,
+    Wave,
     /// Resources from the heap by index.
-    pub resource_heap: bool,
+    ResourceHeap,
     /// Samplers from the heap by index.
-    pub sampler_heap: bool,
+    SamplerHeap,
 }
 
+impl Need {
+    /// Every need.
+    const ALL: [Self; 5] = [
+        Self::Int64,
+        Self::Doubles,
+        Self::Wave,
+        Self::ResourceHeap,
+        Self::SamplerHeap,
+    ];
+
+    /// Its bit in a [`Usage`].
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+
+    /// Its shader flag.
+    const fn shader_flag(self) -> u64 {
+        match self {
+            Self::Int64 => 0x10_0000,
+            Self::Doubles => 0x4,
+            Self::Wave => 0x8_0000,
+            Self::ResourceHeap => 0x4000_0000,
+            Self::SamplerHeap => 0x8000_0000,
+        }
+    }
+
+    /// Its flag in the features part.
+    const fn feature(self) -> u64 {
+        match self {
+            Self::Int64 => 0x8000,
+            Self::Doubles => 0x1,
+            Self::Wave => 0x4000,
+            Self::ResourceHeap => 0x200_0000,
+            Self::SamplerHeap => 0x400_0000,
+        }
+    }
+}
+
+/// The set of things a module uses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage(u8);
+
 impl Usage {
+    /// Adds `need`.
+    pub const fn add(&mut self, need: Need) {
+        self.0 |= need.bit();
+    }
+
+    /// Whether it holds `need`.
+    pub const fn has(self, need: Need) -> bool {
+        self.0 & need.bit() != 0
+    }
+
     /// The shader flags these uses need.
-    pub const fn shader_flags(self) -> u64 {
-        let mut flags = 0;
-        if self.int64 {
-            flags |= FLAG_INT64;
-        }
-        if self.doubles {
-            flags |= FLAG_DOUBLES;
-        }
-        if self.wave {
-            flags |= FLAG_WAVE;
-        }
-        if self.resource_heap {
-            flags |= FLAG_RESOURCE_HEAP;
-        }
-        if self.sampler_heap {
-            flags |= FLAG_SAMPLER_HEAP;
-        }
-        flags
+    pub fn shader_flags(self) -> u64 {
+        Need::ALL
+            .into_iter()
+            .filter(|&need| self.has(need))
+            .fold(0, |flags, need| flags | need.shader_flag())
     }
 
     /// The features part's flags these uses need.
-    pub const fn features(self) -> u64 {
-        let mut flags = 0;
-        if self.int64 {
-            flags |= FEATURE_INT64;
-        }
-        if self.doubles {
-            flags |= FEATURE_DOUBLES;
-        }
-        if self.wave {
-            flags |= FEATURE_WAVE;
-        }
-        if self.resource_heap {
-            flags |= FEATURE_RESOURCE_HEAP;
-        }
-        if self.sampler_heap {
-            flags |= FEATURE_SAMPLER_HEAP;
-        }
-        flags
+    pub fn features(self) -> u64 {
+        Need::ALL
+            .into_iter()
+            .filter(|&need| self.has(need))
+            .fold(0, |flags, need| flags | need.feature())
     }
 }
 
 impl Module {
-    /// What the module's instructions use.
+    /// What the module's reached instructions use.
     pub fn usage(&self) -> Usage {
         let mut usage = Usage::default();
         let reached: std::collections::HashSet<u32> = self
@@ -110,15 +106,15 @@ impl Module {
             if let Op::Call(Value::Function(function), arguments) = &instruction.op {
                 let name = self.functions[*function as usize].name.as_str();
                 if name.starts_with("dx.op.wave") {
-                    usage.wave = true;
+                    usage.add(Need::Wave);
                 }
                 if name == "dx.op.createHandleFromHeap" {
                     let sampler = arguments.get(2).and_then(|&value| self.int_value(value));
-                    if sampler.is_some_and(|value| value != 0) {
-                        usage.sampler_heap = true;
+                    usage.add(if sampler.is_some_and(|value| value != 0) {
+                        Need::SamplerHeap
                     } else {
-                        usage.resource_heap = true;
-                    }
+                        Need::ResourceHeap
+                    });
                 }
                 for &argument in arguments {
                     self.note_type(&mut usage, self.type_of(argument));
@@ -132,10 +128,10 @@ impl Module {
     }
 
     /// Notes in `usage` what a value of type `ty` needs.
-    fn note_type(&self, usage: &mut Usage, ty: super::module::Type) {
+    fn note_type(&self, usage: &mut Usage, ty: Type) {
         match self.definition(ty) {
-            TypeDef::Int(64) => usage.int64 = true,
-            TypeDef::Double => usage.doubles = true,
+            TypeDef::Int(64) => usage.add(Need::Int64),
+            TypeDef::Double => usage.add(Need::Doubles),
             _ => {}
         }
     }

@@ -14,7 +14,7 @@ pub use entry::{Bound, Entry};
 pub use module::{
     Atomic, Attributes, Binary, Block, Cast, Metadata, Module, Predicate, Type, Value,
 };
-pub use usage::Usage;
+pub use usage::{Need, Usage};
 
 #[cfg(test)]
 pub(crate) mod tests {
