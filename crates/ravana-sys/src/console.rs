@@ -2,8 +2,15 @@
 
 use windows::Win32::System::Console::{
     CONSOLE_MODE, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle,
-    STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+    STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
 };
+
+/// Leaves Ctrl+C to the processes this one has started: this one goes on
+/// waiting for them. Processes started after this call inherit it, so call
+/// it only once they run.
+pub fn leave_interrupts() {
+    let _ = unsafe { SetConsoleCtrlHandler(None, true) };
+}
 
 /// Lets the console interpret colour codes on standard output and standard
 /// error. Handles that are not consoles are left alone.

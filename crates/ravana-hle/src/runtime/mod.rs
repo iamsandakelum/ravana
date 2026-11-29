@@ -228,6 +228,12 @@ impl<T> Handles<T> {
     }
 }
 
+/// Waits up to `deadline` for every save being written; whether all are
+/// on disk.
+pub(crate) fn settle_saves(deadline: std::time::Duration) -> bool {
+    saves::settle(deadline)
+}
+
 /// A new token for an event registration. Offline, no registered event
 /// ever fires.
 pub(crate) fn token() -> u64 {

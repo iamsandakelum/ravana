@@ -61,14 +61,18 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
             ],
         )
     );
-    let status = Command::new(&prepared)
+    let mut game = Command::new(&prepared)
         .current_dir(game_dir)
         .env("RAVANA_LOG_FILE", &log)
         .env("RAVANA_HOME", &config.home)
         .env("RAVANA_GAME_DIR", game_dir)
         .env("RAVANA_CONSOLE", config.console.key())
-        .status()
+        .spawn()
         .with_context(|| format!("starting {}", prepared.display()))?;
+    ravana_sys::console::leave_interrupts();
+    let status = game
+        .wait()
+        .with_context(|| format!("waiting for {}", prepared.display()))?;
     let code = status.code().unwrap_or(-1);
     eprintln!("\n{}", describe_exit(code));
     Ok(if code == 0 {

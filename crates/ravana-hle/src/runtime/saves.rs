@@ -11,7 +11,7 @@ use std::ffi::{c_char, c_void};
 use std::io::Write as _;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -86,6 +86,9 @@ const RENAME_TRIES: u32 = 20;
 /// Every save operation, so none sees another's half-made file.
 static SAVES: Mutex<()> = Mutex::new(());
 
+/// Saves being written, counted, and woken as each is done.
+static WRITING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
 /// The providers the game holds.
 static PROVIDERS: Handles<Provider> = Handles::new();
 
@@ -118,6 +121,38 @@ fn saves() -> MutexGuard<'static, ()> {
 /// A lock, whether or not a panicking thread held it.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A save being written, counted until dropped, so the game does not end
+/// before it is on disk.
+struct Writing;
+
+impl Writing {
+    /// Counts a write that is starting.
+    fn start() -> Self {
+        *lock(&WRITING.0) += 1;
+        Self
+    }
+}
+
+impl Drop for Writing {
+    /// Counts the write done.
+    fn drop(&mut self) {
+        let mut count = lock(&WRITING.0);
+        *count = count.saturating_sub(1);
+        WRITING.1.notify_all();
+    }
+}
+
+/// Waits up to `deadline` for every save being written; whether all are
+/// done.
+pub(super) fn settle(deadline: Duration) -> bool {
+    let count = lock(&WRITING.0);
+    let (count, _) = WRITING
+        .1
+        .wait_timeout_while(count, deadline, |count| *count > 0)
+        .unwrap_or_else(PoisonError::into_inner);
+    *count == 0
 }
 
 /// 64-bit FNV-1a of `bytes`, the same in every build.
@@ -775,7 +810,9 @@ unsafe extern "system" fn delete_async(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
+    let writing = Writing::start();
     calls::defer(block, identity(&DELETE), move || {
+        let _writing = writing;
         let status = delete(&provider.root, &name);
         if status < 0 {
             Err(status)
@@ -1091,7 +1128,9 @@ unsafe extern "system" fn submit_async(
         return E_INVALIDARG;
     };
     let update = lock(&update).clone();
+    let writing = Writing::start();
     calls::defer(block, identity(&SUBMIT), move || {
+        let _writing = writing;
         let status = update.submit();
         if status < 0 {
             Err(status)

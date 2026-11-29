@@ -11,12 +11,14 @@ mod dstorage;
 mod files;
 mod gameinput;
 mod library;
+mod lifecycle;
 mod memory;
 mod net;
 mod registry;
 mod runtime;
 mod system;
 mod vfs;
+mod window;
 mod xmem;
 
 use std::sync::OnceLock;
@@ -24,6 +26,7 @@ use std::sync::OnceLock;
 use ravana_core::Console;
 
 pub use vfs::mount;
+pub use window::on_window;
 
 /// Win32 `TRUE`.
 const TRUE: i32 = 1;
@@ -34,10 +37,12 @@ const FALSE: i32 = 0;
 /// The console the game is told it runs on, once configured.
 static CONSOLE: OnceLock<Console> = OnceLock::new();
 
-/// Sets the console the game is told it runs on. Only the first call
-/// counts; without one the game sees a Series X.
+/// Sets the console the game is told it runs on, and lets Ctrl+C end the
+/// game properly. Only the first call counts; without one the game sees a
+/// Series X.
 pub fn configure(console: Console) {
     let _ = CONSOLE.set(console);
+    lifecycle::watch_console();
 }
 
 /// The console the game is told it runs on.
@@ -71,10 +76,14 @@ pub fn find(dll: &str, name: &str) -> Option<usize> {
             .or_else(|| system::find(name))
             .or_else(|| debug::find(name))
             .or_else(|| library::find(name))
-            .or_else(|| registry::find(name)),
+            .or_else(|| registry::find(name))
+            .or_else(|| lifecycle::find(name)),
+        "user32" => window::find(name),
         _ if module.starts_with("api-ms-win-core-libraryloader-") => library::find(name),
         _ if module.starts_with("api-ms-win-core-debug-") => debug::find(name),
         _ if module.starts_with("api-ms-win-core-registry-") => registry::find(name),
+        _ if module.starts_with("api-ms-win-core-psm-appnotify-") => lifecycle::find(name),
+        _ if module.starts_with("ext-ms-win-rtcore-ntuser-window") => window::find(name),
         _ if module.starts_with("api-ms-win-core-memory-") => memory::find(name),
         _ if module.starts_with("api-ms-win-core-file-") => files::find(name),
         _ if module.starts_with("api-ms-win-core-sysinfo-") => system::find(name),
@@ -123,6 +132,20 @@ mod tests {
         assert!(find("winhttp.dll", "WinHttpSendRequest").is_some());
         assert!(find_ordinal("ws2_32.dll", 4).is_some());
         assert!(find("advapi32.dll", "RegQueryValueExW").is_some());
+        assert!(
+            find(
+                "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll",
+                "CreateWindowExA"
+            )
+            .is_some()
+        );
+        assert!(
+            find(
+                "api-ms-win-core-psm-appnotify-l1-1-1.dll",
+                "RegisterAppConstrainedChangeNotification"
+            )
+            .is_some()
+        );
         assert!(find("api-ms-win-core-registry-l1-1-0.dll", "RegOpenKeyExW").is_some());
     }
 }
