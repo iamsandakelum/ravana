@@ -27,10 +27,10 @@ const MODE: u32 = 1;
 pub(super) const NEAREST: u32 = 0;
 
 /// The rounding mode that rounds toward positive infinity.
-const UP: u32 = 1;
+pub(super) const UP: u32 = 1;
 
 /// The rounding mode that rounds toward negative infinity.
-const DOWN: u32 = 2;
+pub(super) const DOWN: u32 = 2;
 
 /// The rounding mode that rounds toward zero.
 const TOWARD_ZERO: u32 = 3;
@@ -946,8 +946,9 @@ mod tests {
     use crate::isa::Encoding;
     use crate::signature::Signatures;
     use crate::translate::run::{
-        BASE, DPP8, DPP16, LITERAL, SDWA, compute, dpp8, dpp16, global, inline, opcode, run, sdwa,
-        sopc, sopp, v, vop1, vop2,
+        BASE, DPP8, DPP16, LITERAL, SDWA, SLOT, check_slots, compute, dpp8, dpp16, filled, global,
+        inline, mode_bits, opcode, rounding, run, sdwa, slot_prologue, sopc, sopp, store_slot, v,
+        vop1, vop2,
     };
     use crate::translate::{Refusal, translate};
 
@@ -986,23 +987,6 @@ mod tests {
         [
             0x35 << 26 | opcode(Encoding::Vop3, name) << 16 | select << 11 | destination,
             sources[2] << 18 | sources[1] << 9 | sources[0],
-        ]
-    }
-
-    /// Sets the 16-bit rounding mode bits of `MODE` to `mode`.
-    fn rounding(mode: u32) -> [u32; 2] {
-        mode_bits(2, 2, mode)
-    }
-
-    /// Sets `size` bits of `MODE` from bit `offset` to `value`.
-    fn mode_bits(offset: u32, size: u32, value: u32) -> [u32; 2] {
-        [
-            0b1011 << 28
-                | opcode(Encoding::Sopk, "s_setreg_imm32_b32") << 23
-                | (size - 1) << 11
-                | offset << 6
-                | 1,
-            value,
         ]
     }
 
@@ -1281,9 +1265,6 @@ mod tests {
         assert_eq!(&memory[32..64], &[0x1234_0000; 32][..]);
     }
 
-    /// The lanes a slot of test memory holds: a wave of 64.
-    const LANES: usize = 64;
-
     /// The SDWA select field value of a register's low word.
     const WORD_0: u32 = 4;
 
@@ -1320,85 +1301,6 @@ mod tests {
     /// The SDWA bit that reads the second source from a scalar register.
     const SCALAR_SECOND: u32 = 1 << 31;
 
-    /// A slot of 64 lanes holding `values` in turn.
-    fn slot(values: &[u32]) -> [u32; LANES] {
-        std::array::from_fn(|lane| values[lane % values.len()])
-    }
-
-    /// The vector register and offset of slot `slot` of a lane's memory:
-    /// `v6` holds the lane's byte offset, `v15` that plus 2048 and `v14`
-    /// that plus 4096, as the offsets of memory operations stop short of
-    /// 2048.
-    fn place_of(slot: u32) -> (u32, u32) {
-        match slot {
-            0..8 => (6, slot * 256),
-            8..16 => (15, (slot - 8) * 256),
-            _ => (14, (slot - 16) * 256),
-        }
-    }
-
-    /// Code loading slot `slot` of each lane's memory into vector register
-    /// `register`.
-    fn load(register: u32, slot: u32) -> [u32; 2] {
-        let (address, offset) = place_of(slot);
-        global("global_load_dword", address, 0, 0, register, offset, false)
-    }
-
-    /// Code storing vector register `register` of each lane to slot `slot`.
-    fn keep(register: u32, slot: u32) -> [u32; 2] {
-        let (address, offset) = place_of(slot);
-        global("global_store_dword", address, register, 0, 0, offset, false)
-    }
-
-    /// Code setting `v6`, `v15` and `v14` to each lane's byte offsets, loading
-    /// `inputs` slots into `v1` onwards and waiting for them.
-    fn prologue(inputs: u32) -> Vec<u32> {
-        let mut words = vec![
-            vop2("v_lshlrev_b32", 6, inline(2), v(0)),
-            vop2("v_add_nc_u32", 15, LITERAL, v(6)),
-            2048,
-            vop2("v_add_nc_u32", 14, LITERAL, v(6)),
-            4096,
-        ];
-        for input in 0..inputs {
-            words.extend(load(1 + input, input));
-        }
-        words.push(sopp("s_waitcnt", 0));
-        words
-    }
-
-    /// Runs `words`, ended, in waves of 32 and of 64 over the slots
-    /// `inputs`, its user registers holding the memory's address and then
-    /// `user`, and checks each slot after the inputs against `expected`.
-    fn check_lanes(
-        mut words: Vec<u32>,
-        inputs: &[[u32; LANES]],
-        user: &[u32],
-        expected: &[&dyn Fn(usize) -> u32],
-    ) {
-        words.push(sopp("s_endpgm", 0));
-        let mut memory = inputs.concat();
-        memory.resize((inputs.len() + expected.len()) * LANES, 0);
-        let mut registers = vec![BASE, 0];
-        registers.extend_from_slice(user);
-        for lanes in [32, 64] {
-            let program = compute(&words, lanes == 64, u32::try_from(lanes).unwrap(), 0);
-            let Some(results) = run(&program, 1, &registers, &memory) else {
-                return;
-            };
-            for (slot, want) in expected.iter().enumerate() {
-                let at = (inputs.len() + slot) * LANES;
-                for lane in 0..lanes {
-                    assert_eq!(
-                        results[at + lane],
-                        want(lane),
-                        "slot {slot}, lane {lane}, wave of {lanes}"
-                    );
-                }
-            }
-        }
-    }
-
     /// The 16-bit word of `value` at `high` or the low one.
     fn word_of(value: u32, high: bool) -> u16 {
         u16::try_from(if high { value >> 16 } else { value & 0xFFFF }).unwrap()
@@ -1432,8 +1334,8 @@ mod tests {
             -0.25,
             -100.0,
         ];
-        let x = slot(&floats.map(f32::to_bits));
-        let old = slot(&[
+        let x = filled(&floats.map(f32::to_bits));
+        let old = filled(&[
             0x1234_5678,
             0x8765_4321,
             0xFFFF_FFFF,
@@ -1447,7 +1349,7 @@ mod tests {
                 extra,
             ]
         };
-        let mut words = prologue(2);
+        let mut words = slot_prologue(2);
         words.extend(convert(3, sdwa(1, [DWORD, DWORD], WORD_1, PRESERVE)));
         words.extend(convert(4, sdwa(1, [DWORD, DWORD], WORD_1, PAD)));
         words.extend(convert(5, sdwa(1, [DWORD, DWORD], DWORD, PRESERVE)));
@@ -1468,13 +1370,13 @@ mod tests {
         words.extend(convert(11, sdwa(1, [DWORD, DWORD], WORD_1, PRESERVE)));
         words.extend(rounding(0));
         for (slot, register) in (2..).zip([3, 4, 5, 7, 8, 9, 10, 11]) {
-            words.extend(keep(register, slot));
+            words.extend(store_slot(register, slot));
         }
         let float = |lane: usize| f64::from(f32::from_bits(x[lane]));
         let low = |lane: usize| old[lane] & 0xFFFF;
         let high = |lane: usize| old[lane] & 0xFFFF_0000;
         let third = 0.333_f32;
-        check_lanes(
+        check_slots(
             words,
             &[x, old],
             &[third.to_bits()],
@@ -1517,7 +1419,7 @@ mod tests {
             ]
         };
         let both = ABSOLUTE_FIRST | ABSOLUTE_SECOND;
-        let mut words = prologue(3);
+        let mut words = slot_prologue(3);
         for (name, destination, extra) in [
             ("v_add_f16", 4, sdwa(1, [DWORD, WORD_1], DWORD, PAD)),
             (
@@ -1547,7 +1449,7 @@ mod tests {
             sdwa(2, [WORD_1, DWORD], DWORD, PAD),
         ));
         for (slot, register) in (3..).zip([4, 5, 7, 8, 9, 10, 11, 12]) {
-            words.extend(keep(register, slot));
+            words.extend(store_slot(register, slot));
         }
         words
     }
@@ -1576,7 +1478,7 @@ mod tests {
     /// from vector and scalar registers, and places its result.
     #[test]
     fn computes_in_parts_of_registers() {
-        let a = slot(&[
+        let a = filled(&[
             0x4000_3555,
             0x3400_C100,
             0xC400_5640,
@@ -1586,7 +1488,7 @@ mod tests {
             0xB000_3C01,
             0x4C00_BC00,
         ]);
-        let b = slot(&[
+        let b = filled(&[
             0x4400_3C00,
             0x4080_4248,
             0x3400_0001,
@@ -1596,12 +1498,12 @@ mod tests {
             0x2C00_3E00,
             0x5640_8000,
         ]);
-        let old = slot(&[0x1234_5678, 0x8765_4321, 0xFFFF_FFFF]);
+        let old = filled(&[0x1234_5678, 0x8765_4321, 0xFFFF_FFFF]);
         let scalar = 0xC500_3E00_u32;
         let half = |value: u32, high: bool| wide(word_of(value, high));
         let low = |lane: usize| old[lane] & 0xFFFF;
         let high = |lane: usize| old[lane] & 0xFFFF_0000;
-        check_lanes(
+        check_slots(
             sdwa_arithmetic(),
             &[a, b, old],
             &[scalar],
@@ -1635,22 +1537,22 @@ mod tests {
     /// modified, and write the low half, keeping the high one.
     #[test]
     fn moves_halves_between_lanes() {
-        let a: [u32; LANES] = std::array::from_fn(|lane| {
+        let a: [u32; SLOT] = std::array::from_fn(|lane| {
             let lane = f64::from(u32::try_from(lane).unwrap());
             0xABCD_0000 | nearest_half(lane * 0.75 - 9.0)
         });
-        let b: [u32; LANES] = std::array::from_fn(|lane| {
+        let b: [u32; SLOT] = std::array::from_fn(|lane| {
             let lane = u32::try_from(lane).unwrap();
             0x5555_0000 | nearest_half(f64::from(lane * 7 % 17) * 0.25)
         });
-        let x: [u32; LANES] = std::array::from_fn(|lane| {
+        let x: [u32; SLOT] = std::array::from_fn(|lane| {
             let lane = f32::from(u16::try_from(lane).unwrap());
             (lane * 0.3 - 4.0).to_bits()
         });
-        let old = slot(&[0x1234_5678, 0x8765_4321, 0xFFFF_FFFF]);
+        let old = filled(&[0x1234_5678, 0x8765_4321, 0xFFFF_FFFF]);
         let selects = [3, 0, 7, 1, 2, 6, 4, 5];
         let mirror = 0x140;
-        let mut words = prologue(4);
+        let mut words = slot_prologue(4);
         for register in [5, 7, 8, 9] {
             words.push(vop1("v_mov_b32", register, v(4)));
         }
@@ -1665,13 +1567,13 @@ mod tests {
             dpp16(3, mirror, true, false, [0xF, 0xF]),
         ]);
         for (slot, register) in (4..).zip([5, 7, 8, 9]) {
-            words.extend(keep(register, slot));
+            words.extend(store_slot(register, slot));
         }
         let half = |value: u32| wide(word_of(value, false));
         let mirrored = |lane: usize| lane ^ 15;
         let picked = |lane: usize| (lane & !7) | usize::try_from(selects[lane & 7]).unwrap();
         let kept = |lane: usize| old[lane] & 0xFFFF_0000;
-        check_lanes(
+        check_slots(
             words,
             &[a, b, x, old],
             &[],
@@ -1849,7 +1751,7 @@ mod tests {
 
     /// A slot whose lanes hold `low(lane)` in their low halves and
     /// `low(lane + 5)` in their high ones.
-    fn pairs(low: impl Fn(usize) -> u16) -> [u32; LANES] {
+    fn pairs(low: impl Fn(usize) -> u16) -> [u32; SLOT] {
         std::array::from_fn(|lane| u32::from(low(lane)) | u32::from(low(lane + HIGH_CASES)) << 16)
     }
 
@@ -1858,7 +1760,7 @@ mod tests {
     /// are given, over a copy of `v2`, in each rounding mode in turn;
     /// operation `k` in mode `m` is stored to slot `inputs + count·m + k`.
     fn in_every_mode(inputs: u32, operations: &[&dyn Fn(u32) -> Vec<u32>]) -> Vec<u32> {
-        let mut words = prologue(inputs);
+        let mut words = slot_prologue(inputs);
         let count = u32::try_from(operations.len()).unwrap();
         for mode in 0..4 {
             words.extend(rounding(mode));
@@ -1870,7 +1772,7 @@ mod tests {
         }
         words.extend(rounding(0));
         for register in 16..16 + 4 * count {
-            words.extend(keep(register, inputs + register - 16));
+            words.extend(store_slot(register, inputs + register - 16));
         }
         words
     }
@@ -1879,7 +1781,7 @@ mod tests {
     /// giving each operation's result in a lane and mode.
     fn check_modes(
         words: Vec<u32>,
-        inputs: &[[u32; LANES]],
+        inputs: &[[u32; SLOT]],
         expected: &[&dyn Fn(usize, u32) -> u32],
     ) {
         let mut results: Vec<Box<dyn Fn(usize) -> u32 + '_>> = Vec::new();
@@ -1889,7 +1791,7 @@ mod tests {
             }
         }
         let results: Vec<&dyn Fn(usize) -> u32> = results.iter().map(AsRef::as_ref).collect();
-        check_lanes(words, inputs, &[], &results);
+        check_slots(words, inputs, &[], &results);
     }
 
     /// Sums and differences of 16-bit floats round once from their exact
@@ -1935,7 +1837,7 @@ mod tests {
     #[test]
     fn rounds_products_in_every_mode() {
         let multipliers = pairs(|lane| PRODUCTS[lane % PRODUCTS.len()].0);
-        let fused: [u32; LANES] = std::array::from_fn(|lane| {
+        let fused: [u32; SLOT] = std::array::from_fn(|lane| {
             let (multiplier, _, addend) = PRODUCTS[lane % PRODUCTS.len()];
             u32::from(multiplier) | u32::from(addend) << 16
         });
@@ -2004,8 +1906,8 @@ mod tests {
             65520.0_f32.to_bits(),
             (-65520.0_f32).to_bits(),
         ];
-        let x = slot(&floats);
-        let old = slot(&[0x1234_5678, 0x8765_4321, 0xFFFF_FFFF]);
+        let x = filled(&floats);
+        let old = filled(&[0x1234_5678, 0x8765_4321, 0xFFFF_FFFF]);
         let fa = pairs(|lane| PRODUCTS[lane % PRODUCTS.len()].0);
         let fb = pairs(|lane| PRODUCTS[lane % PRODUCTS.len()].1);
         let fc = pairs(|lane| PRODUCTS[lane % PRODUCTS.len()].2);
@@ -2090,7 +1992,7 @@ mod tests {
     /// a NaN into another value.
     #[test]
     fn keeps_nans_in_every_mode() {
-        let a = slot(&[
+        let a = filled(&[
             0x7C00_7E00,
             0x7C00_7C00,
             0x7C00_FE00,
@@ -2098,7 +2000,7 @@ mod tests {
             0x7C00_7D00,
             0x7C00_7C01,
         ]);
-        let b = slot(&[
+        let b = filled(&[
             0x7FC0_3C00,
             0xFFC0_FC00,
             0x7FFF_3C00,
@@ -2117,7 +2019,7 @@ mod tests {
             ],
         );
         let mut memory = [a, b].concat();
-        memory.resize(18 * LANES, 0);
+        memory.resize(18 * SLOT, 0);
         for lanes in [32, 64] {
             let program = compute(
                 &words_ended(&words),
@@ -2130,7 +2032,7 @@ mod tests {
             };
             for mode in 0..4 {
                 for operation in 0..4 {
-                    let at = (2 + 4 * mode + operation) * LANES;
+                    let at = (2 + 4 * mode + operation) * SLOT;
                     for lane in 0..lanes {
                         let result = results[at + lane];
                         let kept = b[lane] & 0xFFFF_0000;

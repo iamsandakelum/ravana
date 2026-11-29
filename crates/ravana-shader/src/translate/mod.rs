@@ -6,6 +6,7 @@
 //! lane carrying console lanes `l` and `l + 32` as two halves.
 
 mod cfg;
+mod double;
 mod export;
 mod half;
 mod image;
@@ -62,6 +63,10 @@ const VGPRS: Variable = 129;
 
 /// How many variables there are.
 const VARIABLES: usize = VGPRS + 512;
+
+/// The bits the inline constant 1 / (2π) gives a 64-bit operand: the
+/// double truncated, as the console has it.
+const INVERSE_TWO_PI_DOUBLE: u64 = 0x3FC4_5F30_6DC9_C882;
 
 /// The context buffer's register: user data, then Ravana's own values.
 const CONTEXT_BYTES: u32 = 256;
@@ -522,6 +527,9 @@ impl<'a> Translator<'a> {
     fn inline_float(&mut self, value: isa::InlineFloat, ty: Ty) -> Value {
         let float = value.value();
         match ty {
+            Ty::F64 | Ty::U64 if value == isa::InlineFloat::InverseTwoPi => {
+                self.long(INVERSE_TWO_PI_DOUBLE)
+            }
             Ty::F64 | Ty::U64 | Ty::PkF32 => self.long(f64::from(float).to_bits()),
             Ty::F16 | Ty::Pk16 => self.int(u32::from(half_bits(float))),
             _ => self.int(float.to_bits()),
