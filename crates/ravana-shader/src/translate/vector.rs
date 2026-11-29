@@ -612,6 +612,9 @@ impl Translator<'_> {
         } else {
             (low, low_value)
         };
+        if self.present.is_some() && self.known_exec(0) == Some(u32::MAX) {
+            return Err(super::lanes::ENABLED_READS);
+        }
         let lane = if let Some(known) = self.module.int_value(word) {
             self.int(if known == 0 {
                 0
@@ -672,7 +675,11 @@ impl Translator<'_> {
         } else {
             low
         };
-        let read = self.read_lane_at(value, lane);
+        let read = if self.present.is_some() {
+            self.present_read(value, lane)?
+        } else {
+            self.read_lane_at(value, lane)
+        };
         let read = match filled {
             Some((value, valid)) => self.select(valid, value, read),
             None => read,

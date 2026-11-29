@@ -15,6 +15,7 @@ mod lanes;
 mod memory;
 mod mesh;
 mod pixel;
+mod reduce;
 mod relative;
 #[cfg(test)]
 mod run;
@@ -193,6 +194,13 @@ pub(crate) struct Translator<'a> {
     slots: HashMap<(u8, u8), (Variable, Variable)>,
     /// Whether each vector register has lane slots.
     slotted: [bool; 256],
+    /// The lanes the PC runs, in a pixel program, whose waves may run
+    /// partly filled.
+    present: Option<Value>,
+    /// The lane reads of the compiler's reductions, by instruction offset.
+    group_reads: HashMap<u32, reduce::GroupRead>,
+    /// The offset of the instruction being lowered.
+    at: u32,
 }
 
 /// Translates `program`, whose container's signatures are `signatures`.
@@ -214,6 +222,7 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
         })
         .map(|at| instructions[at].offset)
         .collect();
+    translator.group_reads = reduce::group_reads(&instructions, program.wave64);
     let main = translator.module.entry("main");
     let threads = match (&program.io, program.stage) {
         (StageIo::Compute(dispatch), Stage::Cs) => {
@@ -244,6 +253,8 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
         }
         _ => return Err(Refusal::Stage(program.stage.name())),
     };
+    #[cfg(test)]
+    translator.absent_lanes_for_tests();
     translator.lower_blocks(&instructions, &blocks)?;
     translator.check_distances()?;
     translator.ssa.finish(&mut translator.module);
@@ -302,6 +313,9 @@ impl<'a> Translator<'a> {
             far_jumps: HashSet::new(),
             slots: HashMap::new(),
             slotted: [false; 256],
+            present: None,
+            group_reads: HashMap::new(),
+            at: 0,
         }
     }
 
@@ -999,6 +1013,7 @@ impl<'a> Translator<'a> {
 
     /// Lowers one instruction.
     fn lower(&mut self, instruction: &Instruction) -> Result<(), Refusal> {
+        self.at = instruction.offset;
         let op = instruction
             .op()
             .ok_or(Refusal::Opcode("an unknown opcode"))?;

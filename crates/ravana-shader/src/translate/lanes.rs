@@ -36,6 +36,13 @@ const VERTEX_READS: Refusal = Refusal::Feature(
     "reads of other lanes in vertex programs, whose PC waves may run partly filled",
 );
 
+/// Why a move in a pixel program is refused that reads another lane while
+/// every lane is enabled, outside the compiler's reductions: a lane the PC
+/// does not run has no value, where the console's computes one.
+pub(super) const ENABLED_READS: Refusal = Refusal::Feature(
+    "reads of other lanes with every lane enabled, outside reductions, in pixel programs",
+);
+
 /// Which lane each lane `n` of a half, from 0 to 31, reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pattern {
@@ -306,8 +313,26 @@ impl Translator<'_> {
         )
     }
 
+    /// `value` as lane `lane` of a wave the PC may run partly filled holds
+    /// it: in the compiler's reductions, by way of the lanes the PC runs;
+    /// elsewhere as the lane holds it, refused while every lane is enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ENABLED_READS`] for a read outside the reductions while
+    /// every lane is enabled.
+    pub(super) fn present_read(&mut self, value: Value, lane: Value) -> Result<Value, Refusal> {
+        if let Some(read) = self.group_reads.get(&self.at).copied() {
+            return Ok(self.group_read(value, lane, read));
+        }
+        if self.known_exec(0) == Some(u32::MAX) {
+            return Err(ENABLED_READS);
+        }
+        Ok(self.read_lane_at(value, lane))
+    }
+
     /// The execution mask of `half` when it is known while translating.
-    fn known_exec(&mut self, half: u8) -> Option<u32> {
+    pub(super) fn known_exec(&mut self, half: u8) -> Option<u32> {
         if self.exec_full {
             return Some(u32::MAX);
         }
@@ -482,10 +507,9 @@ impl Translator<'_> {
         }
         match (self.kind, pattern.quad_plan()) {
             (Kind::Pixel, Some(plan)) => Ok(self.read_quad(value, plan)),
-            (Kind::Compute | Kind::Mesh, _) | (Kind::Pixel, None) => {
-                Ok(self.read_lane_at(value, lane))
-            }
-            _ => Err(VERTEX_READS),
+            (Kind::Vertex, _) => Err(VERTEX_READS),
+            _ if self.present.is_some() => self.present_read(value, lane),
+            _ => Ok(self.read_lane_at(value, lane)),
         }
     }
 
@@ -665,7 +689,12 @@ impl Translator<'_> {
                     return Err(INACTIVE_READS);
                 }
                 let lane = self.row_lane(low, high, across);
-                (self.read_lane_at(value, lane), lane)
+                let read = if self.present.is_some() {
+                    self.present_read(value, lane)?
+                } else {
+                    self.read_lane_at(value, lane)
+                };
+                (read, lane)
             };
             let fetched = if fetch_inactive {
                 self.module.bool(true)
@@ -735,7 +764,11 @@ impl Translator<'_> {
         let index = self.binary(Binary::LShr, byte_address, two);
         let last = self.int(HOST_LANES - 1);
         let lane = self.binary(Binary::And, index, last);
-        let read = self.read_lane_at(data, lane);
+        let read = if self.present.is_some() {
+            self.present_read(data, lane)?
+        } else {
+            self.read_lane_at(data, lane)
+        };
         let valid = self.exec_bit(0, lane);
         let zero = self.int(0);
         let moved = self.select(valid, read, zero);

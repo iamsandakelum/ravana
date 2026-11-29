@@ -238,8 +238,9 @@ impl Translator<'_> {
             register += count;
         }
         let types = self.types;
-        let helper = self.call(Operation::IsHelperLane, types.bit, types.bit, &[], &[]);
         let yes = self.module.bool(true);
+        self.present = Some(self.ballot(yes));
+        let helper = self.call(Operation::IsHelperLane, types.bit, types.bit, &[], &[]);
         let live = self.binary(Binary::Xor, helper, yes);
         let mask = self.ballot(live);
         self.set_scalar(EXEC_LO, mask);
