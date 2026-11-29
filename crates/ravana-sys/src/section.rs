@@ -108,10 +108,11 @@ impl Section {
     pub fn map_within(&self, placement: Placement) -> SysResult<View> {
         let mut requirements = vm::requirements(placement);
         let mut parameters = [vm::address_parameter(&mut requirements)];
+        let process = unsafe { GetCurrentProcess() };
         let address = unsafe {
             MapViewOfFile3(
                 self.handle,
-                Some(GetCurrentProcess()),
+                Some(process),
                 None,
                 0,
                 self.size,
