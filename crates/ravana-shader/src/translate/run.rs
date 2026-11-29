@@ -173,6 +173,23 @@ pub(crate) fn sop1(name: &str, destination: u32, source: u32) -> u32 {
     0x17D << 23 | destination << 16 | opcode(Encoding::Sop1, name) << 8 | source
 }
 
+/// Code setting the 16- and 64-bit rounding mode bits of `MODE` to `mode`.
+pub(crate) fn rounding(mode: u32) -> [u32; 2] {
+    mode_bits(2, 2, mode)
+}
+
+/// Code setting `size` bits of `MODE` from bit `offset` to `value`.
+pub(crate) fn mode_bits(offset: u32, size: u32, value: u32) -> [u32; 2] {
+    [
+        0b1011 << 28
+            | opcode(Encoding::Sopk, "s_setreg_imm32_b32") << 23
+            | (size - 1) << 11
+            | offset << 6
+            | 1,
+        value,
+    ]
+}
+
 /// A program-control operation with `immediate`.
 pub(crate) fn sopp(name: &str, immediate: u16) -> u32 {
     0x17F << 23 | opcode(Encoding::Sopp, name) << 16 | u32::from(immediate)
@@ -248,6 +265,85 @@ pub(crate) fn store(register: u32, slot: u32) -> [u32; 2] {
         (slot % 8) * 256,
         false,
     )
+}
+
+/// A slot of test memory holding `values` in turn in its 64 lanes.
+pub(crate) fn filled(values: &[u32]) -> [u32; SLOT] {
+    std::array::from_fn(|lane| values[lane % values.len()])
+}
+
+/// The vector register and offset of slot `slot` of a lane's memory in
+/// the programs of [`slot_prologue`]: `v6` holds the lane's byte offset,
+/// `v15` that plus 2048 and `v14` that plus 4096, as the offsets of memory
+/// operations stop short of 2048.
+const fn slot_address(slot: u32) -> (u32, u32) {
+    match slot {
+        0..8 => (6, slot * 256),
+        8..16 => (15, (slot - 8) * 256),
+        _ => (14, (slot - 16) * 256),
+    }
+}
+
+/// Code loading slot `slot` of each lane's memory into vector register
+/// `register`.
+pub(crate) fn load_slot(register: u32, slot: u32) -> [u32; 2] {
+    let (address, offset) = slot_address(slot);
+    global("global_load_dword", address, 0, 0, register, offset, false)
+}
+
+/// Code storing vector register `register` of each lane to slot `slot`.
+pub(crate) fn store_slot(register: u32, slot: u32) -> [u32; 2] {
+    let (address, offset) = slot_address(slot);
+    global("global_store_dword", address, register, 0, 0, offset, false)
+}
+
+/// Code setting `v6`, `v15` and `v14` to each lane's byte offsets, then
+/// loading `inputs` slots into `v1` onwards and waiting for them.
+pub(crate) fn slot_prologue(inputs: u32) -> Vec<u32> {
+    let mut words = vec![
+        vop2("v_lshlrev_b32", 6, inline(2), v(0)),
+        vop2("v_add_nc_u32", 15, LITERAL, v(6)),
+        2048,
+        vop2("v_add_nc_u32", 14, LITERAL, v(6)),
+        4096,
+    ];
+    for input in 0..inputs {
+        words.extend(load_slot(1 + input, input));
+    }
+    words.push(sopp("s_waitcnt", 0));
+    words
+}
+
+/// Runs `words`, ended, in waves of 32 and of 64 over the slots `inputs`,
+/// its user registers holding the memory's address and then `user`, and
+/// checks each slot after the inputs against `expected`.
+pub(crate) fn check_slots(
+    mut words: Vec<u32>,
+    inputs: &[[u32; SLOT]],
+    user: &[u32],
+    expected: &[&dyn Fn(usize) -> u32],
+) {
+    words.push(sopp("s_endpgm", 0));
+    let mut memory = inputs.concat();
+    memory.resize((inputs.len() + expected.len()) * SLOT, 0);
+    let mut registers = vec![BASE, 0];
+    registers.extend_from_slice(user);
+    for lanes in [32, 64] {
+        let program = compute(&words, lanes == 64, u32::try_from(lanes).unwrap(), 0);
+        let Some(results) = run(&program, 1, &registers, &memory) else {
+            return;
+        };
+        for (slot, want) in expected.iter().enumerate() {
+            let at = (inputs.len() + slot) * SLOT;
+            for lane in 0..lanes {
+                assert_eq!(
+                    results[at + lane],
+                    want(lane),
+                    "slot {slot}, lane {lane}, wave of {lanes}"
+                );
+            }
+        }
+    }
 }
 
 /// Lanes `0..lanes` of result slot `slot` of `memory`.

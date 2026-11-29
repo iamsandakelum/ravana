@@ -1217,6 +1217,9 @@ impl Translator<'_> {
         arguments: &[Value],
     ) -> Result<Option<Value>, Refusal> {
         let float = self.types.float;
+        if let Some(result) = self.compute_double(name, arguments)? {
+            return Ok(Some(result));
+        }
         if let Some(result) = self.compute_conversion(name, arguments)? {
             return Ok(Some(result));
         }
