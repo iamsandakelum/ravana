@@ -77,6 +77,9 @@ pub enum Attributes {
     ReadOnly,
     /// `noduplicate nounwind`: a barrier and the like.
     NoDuplicate,
+    /// `"fp32-denorm-mode"="ftz"`: an entry whose 32-bit float denormals
+    /// are flushed to zero, as the console's float mode has them.
+    FlushDenormals,
 }
 
 /// A global variable.
@@ -663,7 +666,7 @@ impl Module {
     pub fn entry(&mut self, name: &str) -> Value {
         let void = self.void();
         let ty = self.function_type(void, &[]);
-        let function = self.declare(name, ty, Attributes::None);
+        let function = self.declare(name, ty, Attributes::FlushDenormals);
         if let Value::Function(at) = function {
             self.functions[at as usize].defined = true;
         }

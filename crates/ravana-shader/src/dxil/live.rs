@@ -71,7 +71,7 @@ impl Module {
                                 .any(|&operation| i64::from(operation as u32) == code)
                         })
                     }),
-                    Attributes::None | Attributes::NoDuplicate => true,
+                    Attributes::None | Attributes::NoDuplicate | Attributes::FlushDenormals => true,
                 }
             }
             Op::Store(..) | Op::Atomic(..) | Op::CompareExchange(..) | Op::Call(..) => true,

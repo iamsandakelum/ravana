@@ -65,6 +65,13 @@ const KINDS: [&str; 14] = [
     "dereferenceable_or_null",
 ];
 
+/// The name of the function attribute choosing what 32-bit float
+/// denormals do.
+const DENORMAL_MODE: &str = "fp32-denorm-mode";
+
+/// The value of [`DENORMAL_MODE`] that flushes them to zero.
+const FLUSH: &str = "ftz";
+
 /// The `seq_cst` ordering of atomic instructions.
 const SEQUENTIALLY_CONSISTENT: u64 = 6;
 
@@ -74,7 +81,7 @@ const CROSS_THREAD: u64 = 1;
 /// The attribute kinds of each attribute set.
 const fn attribute_kinds(attributes: Attributes) -> &'static [u64] {
     match attributes {
-        Attributes::None => &[],
+        Attributes::None | Attributes::FlushDenormals => &[],
         Attributes::NoUnwind => &[18],
         Attributes::ReadNone => &[18, 20],
         Attributes::ReadOnly => &[18, 21],
@@ -177,6 +184,13 @@ impl Module {
             let mut record = vec![group, 0xFFFF_FFFF];
             for &kind in attribute_kinds(set) {
                 record.extend([0, kind]);
+            }
+            if set == Attributes::FlushDenormals {
+                record.push(4);
+                record.extend(characters(DENORMAL_MODE));
+                record.push(0);
+                record.extend(characters(FLUSH));
+                record.push(0);
             }
             stream.record(3, &record);
         }
