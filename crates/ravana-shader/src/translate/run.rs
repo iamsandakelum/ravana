@@ -9,7 +9,7 @@ use super::memory::DIRECTORY_SLOT;
 use super::{CONTEXT_BYTES, translate};
 use crate::isa::Encoding;
 use crate::native::{Dispatch, Program, Stage, StageIo};
-use crate::signature::Signatures;
+use crate::signature::{Signature, SignatureElement, Signatures};
 
 /// The game address the test memory starts at: page 1 of the directory.
 pub(crate) const BASE: u32 = 0x1_0000;
@@ -130,6 +130,46 @@ pub(crate) fn compute(words: &[u32], wave64: bool, threads: u32, lds_bytes: u32)
         }),
         code: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
     }
+}
+
+/// A pixel program writing zero to render target 0, to draw with the
+/// vertex and mesh programs tested.
+pub(crate) fn plain_pixel() -> Vec<u8> {
+    let words = [0xF800_180F_u32, 0, sopp("s_endpgm", 0)];
+    let program = Program {
+        stage: Stage::Ps,
+        wave64: false,
+        vgprs: 4,
+        sgprs: 4,
+        lds_bytes: 0,
+        layout: Vec::new(),
+        bindings: Vec::new(),
+        io: StageIo::Pixel {
+            inputs: Vec::new(),
+            input_address: 0,
+            shader_control: 0,
+            patches: Vec::new(),
+        },
+        code: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+    };
+    let target = SignatureElement {
+        stream: 0,
+        name: String::from("SV_Target"),
+        index: 0,
+        system_value: 64,
+        component: 3,
+        register: Some(0),
+        mask: 0xF,
+        used: 0,
+        precision: 0,
+    };
+    let signatures = Signatures {
+        output: Signature {
+            elements: vec![target],
+        },
+        ..Signatures::default()
+    };
+    translate(&program, &signatures).unwrap().container
 }
 
 /// A buffer of `words` in system memory.

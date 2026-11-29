@@ -482,8 +482,8 @@ mod tests {
     use crate::native::{Mesh, Output, Program, Stage, StageIo, Usage};
     use crate::signature::{Signature, SignatureElement, Signatures};
     use crate::translate::cfg::blocks;
-    use crate::translate::run::sopp;
-    use crate::translate::translate;
+    use crate::translate::run::{plain_pixel, sopp};
+    use crate::translate::{Translation, translate};
 
     /// An export of `registers` to `target` with `done`.
     fn export(target: u32, registers: [u32; 4], done: bool) -> [u32; 2] {
@@ -515,6 +515,42 @@ mod tests {
     /// console's limits, and the runtime's validator takes it.
     #[test]
     fn translates_a_mesh_program() {
+        let translation = thread_mesh();
+        assert_eq!(
+            (translation.kind, translation.threads),
+            (Kind::Mesh, [64, 1, 1])
+        );
+        let container = Container::parse(&translation.container).unwrap();
+        let validation = container.part(Tag::PSV0).unwrap();
+        let info = &validation[4..56];
+        assert_eq!(info[12..16], [128, 0, 128, 0]);
+        assert_eq!((info[24], info[27], info[29]), (13, 2, 2));
+        assert_eq!(info[36..40], 64_u32.to_le_bytes());
+        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
+            assert_eq!(verdict, Ok(()));
+        }
+    }
+
+    /// The driver takes the program in a pipeline with a pixel program.
+    /// Skipped without a Direct3D 12 device.
+    #[test]
+    fn builds_a_pipeline() {
+        let Ok(gpu) = ravana_d3d::Gpu::new() else {
+            return;
+        };
+        ravana_d3d::GraphicsProgram::mesh(
+            &gpu,
+            &thread_mesh().container,
+            &plain_pixel(),
+            &[ravana_d3d::RootParameter::Cbv(0)],
+            true,
+        )
+        .unwrap();
+    }
+
+    /// A mesh program exporting its thread's index as its vertex's position
+    /// and parameter and as its primitive's dword.
+    fn thread_mesh() -> Translation {
         let mut words = Vec::new();
         words.extend(export(12, [5, 5, 5, 5], true));
         words.extend(export(32, [5, 5, 5, 5], false));
@@ -552,20 +588,7 @@ mod tests {
             },
             primitive: Signature::default(),
         };
-        let translation = translate(&program, &signatures).unwrap();
-        assert_eq!(
-            (translation.kind, translation.threads),
-            (Kind::Mesh, [64, 1, 1])
-        );
-        let container = Container::parse(&translation.container).unwrap();
-        let validation = container.part(Tag::PSV0).unwrap();
-        let info = &validation[4..56];
-        assert_eq!(info[12..16], [128, 0, 128, 0]);
-        assert_eq!((info[24], info[27], info[29]), (13, 2, 2));
-        assert_eq!(info[36..40], 64_u32.to_le_bytes());
-        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
-            assert_eq!(verdict, Ok(()));
-        }
+        translate(&program, &signatures).unwrap()
     }
 
     /// The barrier after the allocation, which only its wave reaches, is

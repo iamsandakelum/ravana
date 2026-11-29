@@ -161,11 +161,14 @@ pub(super) fn check_lanes(instructions: &[Instruction]) -> Result<(), Refusal> {
 
 #[cfg(test)]
 mod tests {
+    use super::check_lanes;
     use crate::container::{Container, Tag};
     use crate::dxil::container::Kind;
+    use crate::isa::{Encoding, decode};
     use crate::native::{Output, Program, Stage, StageIo, Usage, Vertex, VertexInput};
     use crate::signature::{Signature, SignatureElement, Signatures};
-    use crate::translate::{Refusal, translate};
+    use crate::translate::run::plain_pixel;
+    use crate::translate::{Refusal, Translation, translate};
 
     /// `s_swappc_b64 s[4:5], s[4:5]`: the call of the fetch program.
     const FETCH: u32 = 0xBE84_2104;
@@ -260,6 +263,68 @@ mod tests {
     /// runtime's validator takes the program.
     #[test]
     fn translates_a_vertex_program() {
+        let translation = passthrough();
+        assert_eq!(translation.kind, Kind::Vertex);
+        assert_eq!(
+            part(&translation.container, Tag::ISG1),
+            [
+                (String::from("POSITION"), 0xF),
+                (String::from("SV_VertexID"), 1),
+                (String::from("SV_InstanceID"), 1)
+            ]
+        );
+        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
+            assert_eq!(verdict, Ok(()));
+        }
+    }
+
+    /// The driver takes the program in a pipeline with a pixel program.
+    /// Skipped without a Direct3D 12 device.
+    #[test]
+    fn builds_a_pipeline() {
+        let Ok(gpu) = ravana_d3d::Gpu::new() else {
+            return;
+        };
+        let inputs = [ravana_d3d::VertexInput {
+            name: String::from("POSITION"),
+            index: 0,
+            kind: ravana_d3d::InputKind::Float,
+            columns: 4,
+        }];
+        ravana_d3d::GraphicsProgram::vertex(
+            &gpu,
+            &passthrough().container,
+            &plain_pixel(),
+            &inputs,
+            &[ravana_d3d::RootParameter::Cbv(0)],
+            true,
+        )
+        .unwrap();
+    }
+
+    /// A read of a lane of the half a vertex wave of 32 lacks is refused;
+    /// one of the half it has is not.
+    #[test]
+    fn checks_lanes_read() {
+        let opcode = Encoding::Vop3
+            .table()
+            .iter()
+            .position(|op| op.is_some_and(|op| op.name == "v_readlane_b32"))
+            .unwrap();
+        let read = |lane: u32| {
+            let words = [
+                0xD400_0002 | u32::try_from(opcode).unwrap() << 16,
+                0x101 | lane << 9,
+            ];
+            let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            check_lanes(&decode(&code).unwrap())
+        };
+        assert_eq!(read(0x80), Ok(()));
+        assert!(read(0x80 + 32).is_err());
+    }
+
+    /// A program passing its attribute to the position and a parameter.
+    fn passthrough() -> Translation {
         let mut words = vec![FETCH];
         words.extend(export(12, [4, 5, 6, 7], true));
         words.extend(export(32, [7, 6, 5, 4], false));
@@ -277,19 +342,7 @@ mod tests {
             primitive: Signature::default(),
         };
         let outputs = vec![output(Usage::Generic, 1, 0, false)];
-        let translation = translate(&program(&words, outputs, 0), &signatures).unwrap();
-        assert_eq!(translation.kind, Kind::Vertex);
-        assert_eq!(
-            part(&translation.container, Tag::ISG1),
-            [
-                (String::from("POSITION"), 0xF),
-                (String::from("SV_VertexID"), 1),
-                (String::from("SV_InstanceID"), 1)
-            ]
-        );
-        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
-            assert_eq!(verdict, Ok(()));
-        }
+        translate(&program(&words, outputs, 0), &signatures).unwrap()
     }
 
     /// Packed 16-bit registers take a column a dword, clip distances come

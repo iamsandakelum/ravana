@@ -202,11 +202,10 @@ pub(super) fn pack_halves(
         let Some(row) = value.register else {
             continue;
         };
-        let mixed = console.elements.iter().any(|other| {
-            other.register == Some(row)
-                && other.system_value == 0
-                && is_half(other) != is_half(value)
-        });
+        let mixed = console
+            .elements
+            .iter()
+            .any(|other| other.register == Some(row) && is_half(other) != is_half(value));
         if is_half(value) && mixed {
             return Err(Refusal::Feature(
                 "registers mixing 16-bit and 32-bit values",
