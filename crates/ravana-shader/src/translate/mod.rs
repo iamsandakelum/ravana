@@ -172,6 +172,10 @@ pub(crate) struct Translator<'a> {
     interface: io::Interface,
     /// The samplers the program builds from constants.
     samplers: Vec<StaticSampler>,
+    /// The samplers whose words were not known yet where they were used.
+    pending: Vec<image::PendingSampler>,
+    /// The entry block, which every other block follows.
+    entry: Block,
     /// The 16-bit float rounding mode here, `None` where it is not known.
     round16: Option<u32>,
     /// Where a vertex or mesh program's exports go.
@@ -187,6 +191,9 @@ pub(crate) struct Translator<'a> {
 /// Returns a [`Refusal`] for a program using something not translated yet.
 pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translation, Refusal> {
     let instructions = isa::decode(&program.patched_code())?;
+    if instructions.is_empty() {
+        return Err(Refusal::Feature("programs without code"));
+    }
     let blocks = cfg::blocks(&instructions);
     let mut translator = Translator::new(program);
     let main = translator.module.entry("main");
@@ -221,7 +228,8 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
     translator.lower_blocks(&instructions, &blocks)?;
     translator.check_distances()?;
     translator.ssa.finish(&mut translator.module);
-    translator.module.simplify();
+    let replaced = translator.module.simplify();
+    translator.settle_samplers(&replaced)?;
     let kind = translator.kind;
     let samplers = std::mem::take(&mut translator.samplers);
     Ok(Translation {
@@ -267,6 +275,8 @@ impl<'a> Translator<'a> {
             kind: Kind::Compute,
             interface: io::Interface::default(),
             samplers: Vec::new(),
+            pending: Vec::new(),
+            entry: block,
             round16: Some(half::NEAREST),
             exports: export::Exports::default(),
             mesh: mesh::MeshState::default(),
@@ -470,7 +480,7 @@ impl<'a> Translator<'a> {
         let float = value.value();
         match ty {
             Ty::F64 | Ty::U64 | Ty::PkF32 => self.long(f64::from(float).to_bits()),
-            Ty::F16 | Ty::U16 | Ty::Pk16 => self.int(u32::from(half_bits(float))),
+            Ty::F16 | Ty::Pk16 => self.int(u32::from(half_bits(float))),
             _ => self.int(float.to_bits()),
         }
     }

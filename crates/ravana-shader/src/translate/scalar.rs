@@ -810,7 +810,12 @@ impl Translator<'_> {
             }
             "s_endpgm" | "s_branch" | "s_nop" | "s_waitcnt" | "s_sleep" | "s_setprio"
             | "s_inst_prefetch" | "s_clause" | "s_waitcnt_depctr" | "s_code_end"
-            | "s_icache_inv" | "s_ttracedata" | "s_round_mode" | "s_denorm_mode" | "s_setkill" => {}
+            | "s_icache_inv" | "s_ttracedata" | "s_setkill" => {}
+            "s_round_mode" => self.write_mode(instruction, name)?,
+            "s_denorm_mode" if bits(instruction.words[0], 0, 4) == DENORMALS => {}
+            "s_denorm_mode" => {
+                return Err(Refusal::Feature("denormal modes other than the program's"));
+            }
             _ if name.starts_with("s_cbranch_") => {}
             "s_sendmsg" if bits(instruction.words[0], 0, 4) == 0 => {}
             _ => return Err(Refusal::Opcode(name)),
@@ -818,6 +823,10 @@ impl Translator<'_> {
         Ok(())
     }
 }
+
+/// The denormal mode programs run in: 32-bit denormals flushed, 16- and
+/// 64-bit ones kept.
+const DENORMALS: u32 = 0xC;
 
 /// The predicate of scalar comparison `name`.
 fn scalar_predicate(name: &str) -> Option<Predicate> {
@@ -844,7 +853,9 @@ fn scalar_predicate(name: &str) -> Option<Predicate> {
 
 #[cfg(test)]
 mod tests {
-    use crate::translate::run::{addresses, results, sop1, sopp, store, stored, vop1};
+    use crate::signature::Signatures;
+    use crate::translate::run::{addresses, compute, results, sop1, sopp, store, stored, vop1};
+    use crate::translate::translate;
 
     /// Every quad of `mask` with a bit set, all set.
     fn whole_quads(mask: u32) -> u32 {
@@ -877,5 +888,18 @@ mod tests {
         for (slot, want) in expected.into_iter().enumerate() {
             assert_eq!(stored(&memory, slot, 32), &[want; 32][..], "slot {slot}");
         }
+    }
+
+    /// Rounding and denormal modes other than the program's are refused.
+    #[test]
+    fn refuses_other_float_modes() {
+        let refused = |word: u32| {
+            let program = compute(&[word, sopp("s_endpgm", 0)], false, 32, 0);
+            translate(&program, &Signatures::default()).is_err()
+        };
+        assert!(refused(sopp("s_round_mode", 0x3)));
+        assert!(!refused(sopp("s_round_mode", 0xC)));
+        assert!(refused(sopp("s_denorm_mode", 0xF)));
+        assert!(!refused(sopp("s_denorm_mode", 0xC)));
     }
 }

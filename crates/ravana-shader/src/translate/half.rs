@@ -35,15 +35,24 @@ const INVERSE_TWO_PI_WIDENED: u32 = 0x3E23_0000;
 const EXTRA_DWORD: [u32; 4] = [233, 234, 249, 250];
 
 /// Opcodes of the VOP3 encoding that take operand and destination halves.
-const SELECTS_HALVES: [&str; 8] = [
+const SELECTS_HALVES: [&str; 6] = [
     "v_pack_b32_f16",
     "v_fma_f16",
     "v_lshrrev_b16",
     "v_lshlrev_b16",
     "v_add_nc_u16",
     "v_sub_nc_u16",
-    "v_max_f16",
-    "v_min_f16",
+];
+
+/// The 16-bit integer operations: float inline constants give them their
+/// 32-bit patterns, and they take no float modifiers.
+const INTEGER_HALVES: [&str; 6] = [
+    "v_lshrrev_b16",
+    "v_lshlrev_b16",
+    "v_add_nc_u16",
+    "v_sub_nc_u16",
+    "v_pk_lshlrev_b16",
+    "v_pk_lshrrev_b16",
 ];
 
 /// A `MODE` write: the bits it covers, and the value it puts there; `None`
@@ -131,13 +140,20 @@ struct HalfSource {
 
 impl Translator<'_> {
     /// Notes a write to the `MODE` register, refusing writes of anything
-    /// but the 16-bit rounding mode.
+    /// but the 16-bit rounding mode and 32-bit rounding other than to
+    /// nearest.
     pub(super) fn write_mode(
         &mut self,
         instruction: &Instruction,
         name: &str,
     ) -> Result<(), Refusal> {
-        if let Some((offset, size, _)) = mode_write(instruction, name)
+        if name == "s_round_mode" {
+            if bits(instruction.words[0], 0, 2) != NEAREST {
+                return Err(Refusal::Feature(
+                    "32-bit float rounding other than to nearest",
+                ));
+            }
+        } else if let Some((offset, size, _)) = mode_write(instruction, name)
             && (offset < 2 || offset + size > 4)
         {
             return Err(Refusal::Feature("mode bits other than the 16-bit rounding"));
@@ -190,7 +206,11 @@ impl Translator<'_> {
 
     /// The float `value` as a 16-bit float in the low bits, rounded by
     /// `mode`.
-    fn narrowed_by(&mut self, value: Value, mode: Option<u32>) -> Result<Value, Refusal> {
+    pub(super) fn narrowed_by(
+        &mut self,
+        value: Value,
+        mode: Option<u32>,
+    ) -> Result<Value, Refusal> {
         let types = self.types;
         match mode {
             Some(NEAREST) => {
@@ -237,14 +257,17 @@ impl Translator<'_> {
         self.source(field, ty, half, literal)
     }
 
-    /// The 16-bit float bits of `source`, its half picked and modified.
+    /// The 16-bit bits of `source`, its half picked and modified, for an
+    /// `integer` operation or a float one.
     fn half_operand(
         &mut self,
         source: HalfSource,
+        integer: bool,
         half: u8,
         literal: u32,
     ) -> Result<Value, Refusal> {
-        let raw = self.half_source(source.field, Ty::F16, half, literal)?;
+        let ty = if integer { Ty::U32 } else { Ty::F16 };
+        let raw = self.half_source(source.field, ty, half, literal)?;
         let word = self.word(raw, source.high);
         let word = if source.absolute {
             let mask = self.int(0x7FFF);
@@ -269,7 +292,6 @@ impl Translator<'_> {
         half: u8,
         literal: u32,
     ) -> Result<Value, Refusal> {
-        let float = self.types.float;
         let value = if small {
             let raw = self.half_source(field, Ty::F16, half, literal)?;
             let word = self.word(raw, high);
@@ -278,12 +300,19 @@ impl Translator<'_> {
             let raw = self.half_source(field, Ty::F32, half, literal)?;
             self.float_of(raw)
         };
+        Ok(self.float_modified(value, absolute, negate))
+    }
+
+    /// The float `value`, its absolute value taken when `absolute` and
+    /// then negated when `negate`.
+    pub(super) fn float_modified(&mut self, value: Value, absolute: bool, negate: bool) -> Value {
+        let float = self.types.float;
         let value = if absolute {
             self.call(Operation::FAbs, float, float, &[float], &[value])
         } else {
             value
         };
-        Ok(if negate { self.negative(value) } else { value })
+        if negate { self.negative(value) } else { value }
     }
 
     /// The float negation of `value`.
@@ -393,7 +422,7 @@ impl Translator<'_> {
             } else {
                 source
             };
-            words.push(self.half_operand(source, half, literal)?);
+            words.push(self.half_operand(source, integer, half, literal)?);
         }
         let &[a, b, c] = words.as_slice() else {
             return Err(Refusal::Opcode(name));
@@ -516,19 +545,17 @@ impl Translator<'_> {
                 .first()
                 .copied()
                 .ok_or(Refusal::Opcode(name))?;
-            let value = self.mixed_operand(
-                source.field,
-                [false, false, source.absolute, source.negate],
-                half,
-                literal,
-            )?;
+            let raw = self.source(source.field, Ty::F32, half, literal)?;
+            let value = self.float_of(raw);
+            let value = self.float_modified(value, source.absolute, source.negate);
             let value = self.clamped(value, shape.clamp);
             let narrowed = self.narrowed(value)?;
             return Ok(self.with_word(old, narrowed, shape.high_result));
         }
+        let integer = INTEGER_HALVES.contains(&name);
         let mut words = Vec::with_capacity(shape.sources.len());
         for &source in &shape.sources {
-            words.push(self.half_operand(source, half, literal)?);
+            words.push(self.half_operand(source, integer, half, literal)?);
         }
         if name == "v_pack_b32_f16" {
             let low = words.first().copied().ok_or(Refusal::Opcode(name))?;
@@ -700,6 +727,9 @@ impl HalfShape {
                 let destination = byte(first, 0, 8);
                 let absolute = bits(first, 8, 3);
                 let negate = bits(second, 29, 3);
+                if INTEGER_HALVES.contains(&name) && (absolute != 0 || negate != 0) {
+                    return Err(Refusal::Feature("float modifiers on 16-bit integers"));
+                }
                 let mut sources: Vec<HalfSource> = (0..3_u32)
                     .map(|index| HalfSource {
                         field: field(second, 9 * index, 9),
@@ -856,11 +886,16 @@ mod tests {
             &rounding(3),
             &[vop1("v_cvt_f16_f32", 3, v(1))],
             &rounding(0),
+            &[vop1("v_mov_b32", 4, LITERAL), 0x5678_0000],
+            &[sopp("s_round_mode", 0xC)],
+            &[vop1("v_cvt_f16_f32", 4, v(1))],
+            &[sopp("s_round_mode", 0)],
             &global("global_store_dword", 6, 2, 0, 0, 128, false),
             &global("global_store_dword", 6, 3, 0, 0, 256, false),
+            &global("global_store_dword", 6, 4, 0, 0, 384, false),
             &[sopp("s_endpgm", 0)],
         ]);
-        let mut memory = vec![0_u32; 96];
+        let mut memory = vec![0_u32; 128];
         for (slot, value) in memory.iter_mut().zip(inputs.iter().cycle()) {
             *slot = value.to_bits();
         }
@@ -874,6 +909,12 @@ mod tests {
             let toward = 0x1234_0000 | u32::from(narrow(value, false));
             assert_eq!(memory[32 + lane], nearest, "nearest {value}");
             assert_eq!(memory[64 + lane], toward, "toward zero {value}");
+            let set = 0x5678_0000 | u32::from(narrow(value, false));
+            assert_eq!(
+                memory[96 + lane],
+                set,
+                "toward zero, set in the block {value}"
+            );
         }
     }
 
@@ -956,5 +997,28 @@ mod tests {
                 "pack {lane}"
             );
         }
+    }
+
+    /// Float constants give 16-bit integer operations their 32-bit
+    /// patterns, whose low halves are zero for 1.0 and 0.5.
+    #[test]
+    fn gives_integers_wide_constants() {
+        let words = assemble(&[
+            &[vop2("v_lshlrev_b32", 6, inline(2), v(0))],
+            &[vop1("v_mov_b32", 5, LITERAL), 0xABCD_0000],
+            &[vop1("v_mov_b32", 7, LITERAL), 0x1234_0000],
+            &vop3("v_add_nc_u16", 5, [v(0), 242, 0], 0),
+            &vop3("v_lshlrev_b16", 7, [inline(1), 240, 0], 0),
+            &global("global_store_dword", 6, 5, 0, 0, 0, false),
+            &global("global_store_dword", 6, 7, 0, 0, 128, false),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let Some(memory) = run(&compute(&words, false, 32, 0), 1, &[BASE, 0], &[0; 64]) else {
+            return;
+        };
+        for (lane, &sum) in (0_u32..).zip(&memory[..32]) {
+            assert_eq!(sum, 0xABCD_0000 | lane, "sum {lane}");
+        }
+        assert_eq!(&memory[32..64], &[0x1234_0000; 32][..]);
     }
 }

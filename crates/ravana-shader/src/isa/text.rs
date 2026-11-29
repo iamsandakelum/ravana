@@ -26,6 +26,9 @@ const SCALAR_RESULT: [&str; 2] = ["v_readlane_b32", "v_readfirstlane_b32"];
 /// The scalar register field value that names no register.
 const NULL: u8 = 125;
 
+/// The other scalar base field value that means none: `exec_hi`.
+const EXEC_HI: u8 = 127;
+
 /// Image dimensions, by the `dim` field.
 const DIMENSIONS: [&str; 8] = [
     "1D",
@@ -848,8 +851,9 @@ impl Instruction {
             line.operand(Operand::Vgpr(byte(second, 24, 8)).sized(width));
         }
         let base = byte(second, 16, 7);
+        let off = base == NULL || base == EXEC_HI;
         let address = Operand::Vgpr(byte(second, 0, 8));
-        match (self.encoding, base == NULL) {
+        match (self.encoding, off) {
             (Encoding::Flat, _) | (Encoding::Global, true) => line.operand(address.sized(2)),
             (Encoding::Scratch, false) => line.operand("off"),
             _ => line.operand(address.sized(1)),
@@ -857,7 +861,7 @@ impl Instruction {
         if name.contains("store") || atomic {
             line.operand(Operand::Vgpr(byte(second, 8, 8)).sized(data));
         }
-        match (self.encoding, base == NULL) {
+        match (self.encoding, off) {
             (Encoding::Flat, _) => {}
             (_, true) => line.operand("off"),
             (Encoding::Global, false) => line.operand(Operand::scalar(base).sized(2)),

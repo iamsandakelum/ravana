@@ -78,7 +78,7 @@ impl Ssa {
     }
 
     /// The value a phi stands for now.
-    fn resolve(&self, mut value: Value) -> Value {
+    pub(crate) fn resolve(&self, mut value: Value) -> Value {
         while let Some(&next) = self.replaced.get(&value) {
             value = next;
         }

@@ -17,7 +17,7 @@
 
 use super::{EXEC_HI, EXEC_LO, Refusal, Translator};
 use crate::dxil::op::Operation;
-use crate::dxil::{Binary, Block, Cast, Predicate, Value};
+use crate::dxil::{Binary, Block, Cast, Predicate, Replaced, Value};
 use crate::isa::{Instruction, Op, bits, byte};
 
 /// The context dword holding the first static sampler's heap index.
@@ -94,6 +94,18 @@ pub struct StaticSampler {
     pub words: [u32; 4],
     /// Whether it compares depths.
     pub compare: bool,
+}
+
+/// A sampler whose descriptor words were not all known where it was used,
+/// as in a loop not closed yet.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PendingSampler {
+    /// The words of its descriptor.
+    words: [Value; 4],
+    /// Whether it compares depths.
+    compare: bool,
+    /// The heap handle call whose index it gives.
+    handle: Value,
 }
 
 /// An image instruction's fields.
@@ -334,8 +346,8 @@ impl Translator<'_> {
                     self.image_sample(&fields, sampling, half)?
                 }
             };
-            for (register, value) in (fields.data..).zip(results) {
-                self.set_vgpr(register, half, value);
+            for (offset, value) in (0_u8..).zip(results) {
+                self.set_vgpr(fields.data.wrapping_add(offset), half, value);
             }
         }
         Ok(())
@@ -412,16 +424,28 @@ impl Translator<'_> {
     /// A handle to heap descriptor `index`, of the sampler heap when
     /// `sampler`, with resource properties `properties`.
     fn heap_handle(&mut self, index: Value, sampler: bool, properties: [u32; 2]) -> Value {
+        let handle = self.created_handle(index, sampler);
+        self.annotated(handle, properties)
+    }
+
+    /// The handle to heap descriptor `index`, of the sampler heap when
+    /// `sampler`, before its properties are given.
+    fn created_handle(&mut self, index: Value, sampler: bool) -> Value {
         let types = self.types;
         let heap = self.module.bool(sampler);
         let uniform = self.module.bool(false);
-        let handle = self.call(
+        self.call(
             Operation::CreateHandleFromHeap,
             types.void,
             types.handle,
             &[types.int, types.bit, types.bit],
             &[index, heap, uniform],
-        );
+        )
+    }
+
+    /// `handle` with resource properties `properties`.
+    fn annotated(&mut self, handle: Value, properties: [u32; 2]) -> Value {
+        let types = self.types;
         let props = self.module.properties_type();
         let [kind, shape] = properties.map(|value| self.int(value));
         let described = self.module.aggregate(props, &[kind, shape]);
@@ -463,49 +487,87 @@ impl Translator<'_> {
     }
 
     /// The handle of the sampler descriptor from scalar register
-    /// `register`, in its comparison form when `compare`.
+    /// `register`, in its comparison form when `compare`. One whose words
+    /// are not all known yet is looked at again once every loop is closed.
     fn sampler_handle(&mut self, register: u8, compare: bool) -> Result<Value, Refusal> {
         let mut words = [self.module.undef(self.types.int); 4];
         for (word, index) in words.iter_mut().zip(0_u8..) {
             *word = self.scalar(register.wrapping_add(index));
         }
-        let constants = words.map(|word| self.constant_bits(word));
-        let index = if let [Some(a), Some(b), Some(c), Some(d)] = constants {
-            let sampler = StaticSampler {
-                words: [a, b, c, d],
-                compare,
-            };
-            let slot = if let Some(slot) = self.samplers.iter().position(|&known| known == sampler)
-            {
-                slot
-            } else {
-                if self.samplers.len() >= SAMPLER_SLOTS {
-                    return Err(Refusal::Feature(
-                        "more static samplers than the context holds",
-                    ));
-                }
-                self.samplers.push(sampler);
-                self.samplers.len() - 1
-            };
-            self.context_dword(SAMPLER_SLOT + u32::try_from(slot).unwrap_or(0))
-        } else {
-            let twelve = self.int(12);
-            let shifted = self.binary(Binary::LShr, words[3], twelve);
-            let mask = self.int(0x3_FFFF);
-            let index = self.binary(Binary::And, shifted, mask);
-            if compare {
-                let one = self.int(1);
-                self.binary(Binary::Or, index, one)
-            } else {
-                index
-            }
-        };
         let kind = if compare {
             COMPARISON | SAMPLER
         } else {
             SAMPLER
         };
-        Ok(self.heap_handle(index, true, [kind, 0]))
+        if let [Some(a), Some(b), Some(c), Some(d)] = words.map(|word| self.constant_bits(word)) {
+            let slot = self.sampler_slot(StaticSampler {
+                words: [a, b, c, d],
+                compare,
+            })?;
+            let index = self.context_dword(SAMPLER_SLOT + slot);
+            return Ok(self.heap_handle(index, true, [kind, 0]));
+        }
+        let twelve = self.int(12);
+        let shifted = self.binary(Binary::LShr, words[3], twelve);
+        let mask = self.int(0x3_FFFF);
+        let index = self.binary(Binary::And, shifted, mask);
+        let index = if compare {
+            let one = self.int(1);
+            self.binary(Binary::Or, index, one)
+        } else {
+            index
+        };
+        let handle = self.created_handle(index, true);
+        self.pending.push(PendingSampler {
+            words,
+            compare,
+            handle,
+        });
+        Ok(self.annotated(handle, [kind, 0]))
+    }
+
+    /// The context slot of static sampler `sampler`, registered first when
+    /// it is new.
+    fn sampler_slot(&mut self, sampler: StaticSampler) -> Result<u32, Refusal> {
+        let slot = if let Some(slot) = self.samplers.iter().position(|&known| known == sampler) {
+            slot
+        } else {
+            if self.samplers.len() >= SAMPLER_SLOTS {
+                return Err(Refusal::Feature(
+                    "more static samplers than the context holds",
+                ));
+            }
+            self.samplers.push(sampler);
+            self.samplers.len() - 1
+        };
+        Ok(u32::try_from(slot).unwrap_or(0))
+    }
+
+    /// Makes the samplers whose words became constants once every loop was
+    /// closed the program's own: their handles take their index from the
+    /// context, read in the entry block. `replaced` is what simplifying
+    /// the module replaced.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Refusal`] when the context runs out of sampler slots.
+    pub(super) fn settle_samplers(&mut self, replaced: &Replaced) -> Result<(), Refusal> {
+        self.block = self.entry;
+        for pending in std::mem::take(&mut self.pending) {
+            let words = pending
+                .words
+                .map(|word| self.constant_bits(replaced.get(self.ssa.resolve(word))));
+            let [Some(a), Some(b), Some(c), Some(d)] = words else {
+                continue;
+            };
+            let slot = self.sampler_slot(StaticSampler {
+                words: [a, b, c, d],
+                compare: pending.compare,
+            })?;
+            let index = self.context_dword(SAMPLER_SLOT + slot);
+            self.module.set_argument(pending.handle, 1, index);
+        }
+        Ok(())
     }
 
     /// Runs `body` for each of `cases`, variants of the view image
@@ -1068,9 +1130,8 @@ impl Translator<'_> {
             return Err(Refusal::Feature("image stores of some channels"));
         }
         let (coordinates, _) = self.texel_address(fields, false, half)?;
-        let values: Vec<Value> = (fields.data..)
-            .take(4)
-            .map(|register| self.vgpr(register, half))
+        let values: Vec<Value> = (0_u8..4)
+            .map(|offset| self.vgpr(fields.data.wrapping_add(offset), half))
             .collect();
         let words = self.image_descriptor(fields.resource);
         let types = self.types;
@@ -1246,11 +1307,14 @@ impl Translator<'_> {
 mod tests {
     use ravana_d3d::{Gpu, SamplerState, TexelFormat, Texture, TextureView};
 
-    use super::{DIM_2D, DIM_2D_ARRAY, DIM_CUBE, FLOAT, UINT, WRITABLE};
+    use super::{DIM_2D, DIM_2D_ARRAY, DIM_CUBE, FLOAT, StaticSampler, UINT, WRITABLE};
     use crate::isa::Encoding;
+    use crate::signature::Signatures;
     use crate::translate::run::{
-        BASE, Image, LITERAL, compute, execute, global, inline, opcode, sopp, v, vop1, vop2,
+        BASE, Image, LITERAL, compute, execute, global, inline, opcode, sop1, sop2, sopc, sopp, v,
+        vop1, vop2,
     };
+    use crate::translate::translate;
 
     /// An image instruction on data registers from `data`, at address
     /// registers `addresses` (several make the form that lists them),
@@ -1579,5 +1643,46 @@ mod tests {
                 "direction {lane}: {x} {y} {z}"
             );
         }
+    }
+
+    /// Samplers whose words are bit reversals of constants, or are set
+    /// before a loop that samples with them, are the program's own; ones
+    /// from user data are not.
+    #[test]
+    fn finds_static_samplers() {
+        let words = assemble(&[
+            &scalar_literal(24, 0x92),
+            &scalar_literal(25, 0x00C0_0000),
+            &[sop1("s_brev_b32", 26, inline(40))],
+            &[sop1("s_mov_b32", 27, inline(0))],
+            &scalar_literal(28, 0x30B6),
+            &scalar_literal(29, 0x00C0_0000),
+            &scalar_literal(30, 0x1850_0000),
+            &[sop1("s_brev_b32", 31, inline(1))],
+            &[sop1("s_mov_b32", 32, inline(0))],
+            &mimg("image_sample_lz", 5, &[1], [4, 24], [DIM_2D, 1], false),
+            &mimg("image_sample_lz", 6, &[1], [4, 24], [DIM_2D, 1], false),
+            &mimg("image_sample_c_lz", 7, &[1], [4, 28], [DIM_2D, 1], false),
+            &mimg("image_sample_lz", 8, &[1], [4, 12], [DIM_2D, 1], false),
+            &[sop2("s_add_u32", 32, 32, inline(1))],
+            &[sopc("s_cmp_lt_u32", 32, inline(4))],
+            &[sopp("s_cbranch_scc1", 0xFFF7)],
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let translation =
+            translate(&compute(&words, false, 32, 0), &Signatures::default()).unwrap();
+        assert_eq!(
+            translation.samplers,
+            [
+                StaticSampler {
+                    words: [0x92, 0x00C0_0000, 0x1400_0000, 0],
+                    compare: false,
+                },
+                StaticSampler {
+                    words: [0x30B6, 0x00C0_0000, 0x1850_0000, 0x8000_0000],
+                    compare: true,
+                },
+            ]
+        );
     }
 }

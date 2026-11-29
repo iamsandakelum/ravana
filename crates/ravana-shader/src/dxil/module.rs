@@ -825,6 +825,19 @@ impl Module {
         self.push(block, result, Op::Call(function, arguments.to_vec()))
     }
 
+    /// Makes `value` argument `index` of the call `call`.
+    pub fn set_argument(&mut self, call: Value, index: usize, value: Value) {
+        if let Value::Instruction(at) = call
+            && let Some(Instruction {
+                op: Op::Call(_, arguments),
+                ..
+            }) = self.instructions.get_mut(at as usize)
+            && let Some(argument) = arguments.get_mut(index)
+        {
+            *argument = value;
+        }
+    }
+
     /// A load through `pointer`; `volatile` loads again every time.
     pub fn load(&mut self, block: Block, pointer: Value, volatile: bool) -> Value {
         let (ty, _) = self.pointee(self.type_of(pointer));

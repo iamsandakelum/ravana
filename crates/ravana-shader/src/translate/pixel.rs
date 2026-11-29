@@ -13,13 +13,14 @@
 //! discarded; the program tests depth first where `DB_SHADER_CONTROL`
 //! says the console does.
 
+use super::half::NEAREST;
 use super::io::{self, Place};
 use super::{EXEC_HI, EXEC_LO, Refusal, Translator, vgpr_variable};
 use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
 use crate::dxil::{Binary, Cast, Value};
-use crate::isa::{Instruction, Op, bits, byte};
+use crate::isa::{Instruction, Op, Ty, bits, byte, half};
 use crate::native::{PixelInput, StageIo};
 use crate::signature::Signatures;
 
@@ -295,6 +296,105 @@ impl Translator<'_> {
             &[element, row, column, vertex],
         );
         if float { self.float_bits(value) } else { value }
+    }
+
+    /// The 16-bit float in the low or `high` half of the attribute at
+    /// `place` at vertex `vertex`, as a 32-bit float.
+    fn half_attribute(&mut self, place: Place, high: bool, vertex: u8) -> Value {
+        let bits = self.attribute_at(place, vertex);
+        let word = self.word(bits, high);
+        self.widened(word)
+    }
+
+    /// The float operand of source field `field` in `half`, its absolute
+    /// value taken and negated as asked.
+    fn interpolation_operand(
+        &mut self,
+        field: u16,
+        [absolute, negate]: [bool; 2],
+        half: u8,
+        literal: u32,
+    ) -> Result<Value, Refusal> {
+        let bits = self.source(field, Ty::F32, half, literal)?;
+        let value = self.float_of(bits);
+        Ok(self.float_modified(value, absolute, negate))
+    }
+
+    /// Lowers the 16-bit interpolation steps: `v_interp_p1ll_f16` gives
+    /// `P0 + i·P10` as a 32-bit float, and `v_interp_p2_f16` adds `j·P20` to
+    /// its third source and rounds to 16 bits as the program's mode says,
+    /// into one half of the destination. The vertex differences are held as
+    /// 16-bit floats, as the console's interpolator holds them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Refusal`] outside pixel programs, for `v_interp_p1lv_f16`,
+    /// and for clamped, scaled or half-selecting forms the game never uses.
+    pub(super) fn lower_half_interpolation(
+        &mut self,
+        instruction: &Instruction,
+        op: &Op,
+    ) -> Result<(), Refusal> {
+        let first_step = match op.name {
+            "v_interp_p1ll_f16" => true,
+            "v_interp_p2_f16" => false,
+            _ => return Err(Refusal::Opcode(op.name)),
+        };
+        if self.kind != Kind::Pixel {
+            return Err(Refusal::Opcode(op.name));
+        }
+        let (first, second) = (instruction.words[0], instruction.words[1]);
+        let high_result = bits(first, 14, 1) != 0;
+        if bits(first, 15, 1) != 0 || bits(second, 27, 2) != 0 || bits(first, 11, 3) != 0 {
+            return Err(Refusal::Feature(
+                "clamped, scaled or half-selecting interpolation",
+            ));
+        }
+        if first_step && high_result {
+            return Err(Refusal::Feature(
+                "a first interpolation step into a high half",
+            ));
+        }
+        let destination = byte(first, 0, 8);
+        let slot = bits(second, 0, 9);
+        let (attribute, channel, high) =
+            (byte(slot, 0, 6), byte(slot, 6, 2), bits(slot, 8, 1) != 0);
+        let weight_modifiers = [bits(first, 9, 1) != 0, bits(second, 30, 1) != 0];
+        let base_modifiers = [bits(first, 10, 1) != 0, bits(second, 31, 1) != 0];
+        let (weight_field, base_field) = (half(second, 9, 9), half(second, 18, 9));
+        let place = self.attribute_place(attribute, channel)?;
+        let start = self.half_attribute(place, high, 0);
+        let other = self.half_attribute(place, high, if first_step { 1 } else { 2 });
+        let difference = self.binary(Binary::FSub, other, start);
+        let difference = self.narrowed_by(difference, Some(NEAREST))?;
+        let difference = self.widened(difference);
+        let literal = instruction.literal();
+        let float = self.types.float;
+        for half_index in 0..self.halves {
+            let weight =
+                self.interpolation_operand(weight_field, weight_modifiers, half_index, literal)?;
+            let base = if first_step {
+                start
+            } else {
+                self.interpolation_operand(base_field, base_modifiers, half_index, literal)?
+            };
+            let value = self.call(
+                Operation::FMad,
+                float,
+                float,
+                &[float, float, float],
+                &[weight, difference, base],
+            );
+            let result = if first_step {
+                self.float_bits(value)
+            } else {
+                let narrowed = self.narrowed(value)?;
+                let old = self.vgpr(destination, half_index);
+                self.with_word(old, narrowed, high_result)
+            };
+            self.set_vgpr(destination, half_index, result);
+        }
+        Ok(())
     }
 
     /// The attribute at `place` at vertex `vertex`, as a float.

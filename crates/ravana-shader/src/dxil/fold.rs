@@ -8,9 +8,23 @@
 use std::collections::HashMap;
 
 use super::module::{Binary, Cast, Constant, Module, Op, Predicate, Type, TypeDef, Value};
+use super::op::Operation;
 
 /// How deep [`Module::high_zero`] looks through operands.
 const DEPTH: u32 = 8;
+
+/// What [`Module::simplify`] replaced: each folded value and what it
+/// became.
+#[derive(Debug, Default)]
+pub struct Replaced(HashMap<Value, Value>);
+
+impl Replaced {
+    /// What `value` stands for now.
+    #[must_use]
+    pub fn get(&self, value: Value) -> Value {
+        follow(&self.0, value)
+    }
+}
 
 impl Module {
     /// The width in bits of integer type `ty`.
@@ -392,10 +406,26 @@ impl Module {
         }
     }
 
+    /// The constant a bit reversal or a count of set bits gives when the
+    /// one argument in `arguments` is a constant.
+    pub(super) fn fold_bits(&mut self, operation: Operation, arguments: &[Value]) -> Option<Value> {
+        let &[argument] = arguments else {
+            return None;
+        };
+        let bits = self.width_of(argument)?;
+        let value = Self::unsigned(self.int_value(argument)?, bits);
+        match (operation, bits) {
+            (Operation::Bfrev, 32) => Some(self.i32(u32::try_from(value).ok()?.reverse_bits())),
+            (Operation::Bfrev, 64) => Some(self.i64(value.reverse_bits())),
+            (Operation::Countbits, _) => Some(self.i32(value.count_ones())),
+            _ => None,
+        }
+    }
+
     /// Folds the reached instructions again after phis were replaced by
     /// their values, which can make operands known, and drops phis left
-    /// choosing one value, until nothing changes.
-    pub fn simplify(&mut self) {
+    /// choosing one value, until nothing changes; gives what it replaced.
+    pub fn simplify(&mut self) -> Replaced {
         let mut replaced: HashMap<Value, Value> = HashMap::new();
         let order = self.layout();
         loop {
@@ -427,6 +457,7 @@ impl Module {
                 .instructions
                 .retain(|&at| !replaced.contains_key(&Value::Instruction(at)));
         }
+        Replaced(replaced)
     }
 }
 
@@ -440,6 +471,7 @@ fn follow(replaced: &HashMap<Value, Value>, mut value: Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use crate::dxil::op::Operation;
     use crate::dxil::{Binary, Cast, Module, Predicate};
 
     /// Constants fold, identities return their operand, and round trips
@@ -498,5 +530,23 @@ mod tests {
         let high_wide = module.cast(block, Cast::ZExt, high, long);
         let high_part = module.binary(block, Binary::Shl, high_wide, thirty_two);
         assert_eq!(module.binary(block, Binary::Or, low_part, high_part), whole);
+    }
+
+    /// Bit reversals and counts of set bits of constants are constants.
+    #[test]
+    fn folds_bit_operations() {
+        let mut module = Module::new();
+        let block = module.block();
+        let int = module.int(32);
+        let reverse = module.operation(Operation::Bfrev, int, int, &[int]);
+        let count = module.operation(Operation::Countbits, int, int, &[int]);
+        let [one, seven] = [1, 7].map(|value| module.i32(value));
+        let reversed = module.call_operation(block, reverse, Operation::Bfrev, &[one]);
+        assert_eq!(reversed, module.i32(0x8000_0000));
+        let counted = module.call_operation(block, count, Operation::Countbits, &[seven]);
+        assert_eq!(counted, module.i32(3));
+        let unknown = module.phi(block, int);
+        let kept = module.call_operation(block, reverse, Operation::Bfrev, &[unknown]);
+        assert!(module.int_value(kept).is_none());
     }
 }

@@ -167,6 +167,12 @@ impl Form {
                 }
             })
             .collect();
+        let sign_only = SIGN_MODIFIED.contains(&op.name);
+        if sources.iter().zip(uses).any(|(source, &ty)| {
+            (source.negate || source.absolute) && !is_float(ty) && !(sign_only && ty == Ty::U32)
+        }) {
+            return Err(Refusal::Feature("float modifiers on integers"));
+        }
         let destination_field = byte(first, 0, 8);
         if tied {
             sources.push(Source::plain(256 + u16::from(destination_field)));
@@ -191,6 +197,10 @@ impl Form {
         })
     }
 }
+
+/// Integer operations whose VOP3 float modifiers act on bit 31, as they
+/// would on a 32-bit float.
+const SIGN_MODIFIED: [&str; 2] = ["v_cndmask_b32", "v_mov_b32"];
 
 /// Whether `ty` is a float type.
 pub(super) const fn is_float(ty: Ty) -> bool {
@@ -293,6 +303,9 @@ impl Translator<'_> {
         if matches!(op.name, "v_nop" | "v_pipeflush") {
             return Ok(());
         }
+        if op.name.starts_with("v_interp_") {
+            return self.lower_half_interpolation(instruction, op);
+        }
         if self.lower_half(instruction, op)? {
             return Ok(());
         }
@@ -326,6 +339,11 @@ impl Translator<'_> {
                     enable = Some(writes);
                     self.float_modifiers(moved, ty, source.negate, source.absolute)
                 } else {
+                    let ty = if SIGN_MODIFIED.contains(&op.name) {
+                        Ty::F32
+                    } else {
+                        ty
+                    };
                     self.modified(*source, ty, half, form.literal)?
                 };
                 arguments.push(value);
@@ -388,6 +406,9 @@ impl Translator<'_> {
             };
             let scale = self.module.f32(scale.to_bits());
             value = self.binary(Binary::FMul, value, scale);
+            let zero = self.module.f32(0);
+            let is_zero = self.compare(Predicate::Oeq, value, zero);
+            value = self.select(is_zero, zero, value);
         }
         if form.clamp {
             let float = self.types.float;
@@ -1528,5 +1549,102 @@ impl Translator<'_> {
         let nan_bits = constant(self, 0x7E00);
         let magnitude_bits = self.select(is_nan, nan_bits, finite);
         self.binary(Binary::Or, sign, magnitude_bits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::isa::Encoding;
+    use crate::signature::Signatures;
+    use crate::translate::run::{
+        addresses, compute, inline, opcode, results, sopp, store, stored, v, vop1, vop2, vopc,
+    };
+    use crate::translate::translate;
+
+    /// The scalar register `vcc_lo`.
+    const VCC: u32 = 106;
+
+    /// The source field of the inline float 1.0.
+    const ONE: u32 = 242;
+
+    /// The source field of the inline float -1.0.
+    const MINUS_ONE: u32 = 243;
+
+    /// A VOP3 operation taking the absolute values and the negations of
+    /// the sources whose bits `absolute` and `negate` set, its result
+    /// scaled as `scale` says.
+    fn vop3(
+        name: &str,
+        destination: u32,
+        sources: [u32; 3],
+        [absolute, negate, scale]: [u32; 3],
+    ) -> [u32; 2] {
+        [
+            0x35 << 26 | opcode(Encoding::Vop3, name) << 16 | absolute << 8 | destination,
+            negate << 29 | scale << 27 | sources[2] << 18 | sources[1] << 9 | sources[0],
+        ]
+    }
+
+    /// Choices and moves negate and take absolute values as floats would,
+    /// and a halved zero is positive.
+    #[test]
+    fn modifies_signs() {
+        let mut words = addresses().to_vec();
+        words.extend([
+            vop1("v_cvt_f32_u32", 1, v(0)),
+            vop2("v_and_b32", 2, inline(1), v(0)),
+            vopc("v_cmp_ne_u32", inline(0), v(2)),
+            vop2("v_mul_f32", 7, MINUS_ONE, v(1)),
+        ]);
+        words.extend(vop3("v_cndmask_b32", 5, [v(1), v(1), VCC], [0, 0b010, 0]));
+        words.extend(vop3("v_cndmask_b32", 6, [v(7), v(1), VCC], [0b001, 0, 0]));
+        words.extend(vop3("v_mov_b32", 8, [v(1), 0, 0], [0, 0b001, 0]));
+        words.extend(vop3("v_mul_f32", 9, [v(7), ONE, 0], [0, 0, 3]));
+        for (slot, register) in [5, 6, 8, 9].into_iter().enumerate() {
+            words.extend(store(register, u32::try_from(slot).unwrap()));
+        }
+        words.push(sopp("s_endpgm", 0));
+        let Some(memory) = results(&words, false, &[]) else {
+            return;
+        };
+        let lanes = 0..32_u16;
+        let chosen: Vec<u32> = lanes
+            .clone()
+            .map(|lane| {
+                let value = f32::from(lane);
+                let chosen = if lane % 2 == 1 { -value } else { value };
+                chosen.to_bits()
+            })
+            .collect();
+        let plain: Vec<u32> = lanes
+            .clone()
+            .map(|lane| f32::from(lane).to_bits())
+            .collect();
+        let negated: Vec<u32> = lanes
+            .clone()
+            .map(|lane| (-f32::from(lane)).to_bits())
+            .collect();
+        let halved: Vec<u32> = lanes
+            .map(|lane| {
+                if lane == 0 {
+                    0
+                } else {
+                    (-f32::from(lane) * 0.5).to_bits()
+                }
+            })
+            .collect();
+        assert_eq!(stored(&memory, 0, 32), &chosen[..], "negated choice");
+        assert_eq!(stored(&memory, 1, 32), &plain[..], "absolute choice");
+        assert_eq!(stored(&memory, 2, 32), &negated[..], "negated move");
+        assert_eq!(stored(&memory, 3, 32), &halved[..], "halved product");
+    }
+
+    /// Float modifiers on other integer operands are refused.
+    #[test]
+    fn refuses_modified_integers() {
+        let mut words = vop3("v_add_nc_u32", 5, [v(1), v(2), 0], [0, 0b001, 0]).to_vec();
+        words.push(sopp("s_endpgm", 0));
+        let program = compute(&words, false, 32, 0);
+        assert!(translate(&program, &Signatures::default()).is_err());
     }
 }

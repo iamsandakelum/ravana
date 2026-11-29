@@ -339,7 +339,8 @@ impl Module {
     }
 
     /// A call in `block` of `function`, the function of `operation`, with
-    /// `arguments` after the code.
+    /// `arguments` after the code; the constant it gives instead when it
+    /// is a bit operation of a constant.
     pub fn call_operation(
         &mut self,
         block: Block,
@@ -347,6 +348,9 @@ impl Module {
         operation: Operation,
         arguments: &[Value],
     ) -> Value {
+        if let Some(folded) = self.fold_bits(operation, arguments) {
+            return folded;
+        }
         let code = self.i32(operation as u32);
         let mut all = vec![code];
         all.extend_from_slice(arguments);

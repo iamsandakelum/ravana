@@ -31,6 +31,9 @@ const PAGES: u64 = 1 << 21;
 /// The scalar field value that names no register.
 const NO_REGISTER: u8 = 125;
 
+/// The other scalar base that means none: `exec_hi`.
+const NO_BASE: u8 = 0x7F;
+
 /// A buffer descriptor's fields.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Descriptor {
@@ -357,6 +360,14 @@ impl Translator<'_> {
         if name.starts_with("buffer_gl") {
             return Ok(());
         }
+        if instruction.encoding == Encoding::Global {
+            if name.contains("addtid") {
+                return Err(Refusal::Opcode(name));
+            }
+            if bits(instruction.words[0], 13, 1) != 0 {
+                return Err(Refusal::Feature("global loads to the data share"));
+            }
+        }
         if name.contains("_format_") {
             return self.lower_typed(instruction, name);
         }
@@ -517,14 +528,15 @@ impl Translator<'_> {
     }
 
     /// Where one half's global access lands: the view and the byte offset
-    /// in it.
+    /// in it. Both `off` encodings of the scalar base give a 64-bit vector
+    /// address.
     fn global_place(&mut self, instruction: &Instruction, half: u8) -> (Value, Value) {
         let (first, second) = (instruction.words[0], instruction.words[1]);
         let address_register = byte(second, 0, 8);
         let scalar_register = byte(second, 16, 7);
         let immediate = i64::from((bits(first, 0, 12).cast_signed() << 20) >> 20);
         let long = self.types.long;
-        let (address, varying) = if scalar_register == NO_REGISTER {
+        let (address, varying) = if matches!(scalar_register, NO_REGISTER | NO_BASE) {
             let low = self.vgpr(address_register, half);
             let high = self.vgpr(address_register.wrapping_add(1), half);
             (self.join(low, high), true)
@@ -708,6 +720,9 @@ impl Translator<'_> {
         let name = op.name;
         if bits(instruction.words[0], 17, 1) != 0 {
             return Err(Refusal::Feature("global data share"));
+        }
+        if name.contains("_src2_") {
+            return Err(Refusal::Opcode(name));
         }
         match name {
             "ds_swizzle_b32" => return self.swizzle(instruction),
@@ -1110,9 +1125,11 @@ fn half_field(word: u32, low: u32) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    use crate::signature::Signatures;
     use crate::translate::run::{
         BASE, LITERAL, compute, ds, global, inline, mubuf, run, sop2, sopc, sopp, v, vop1, vop2,
     };
+    use crate::translate::translate;
 
     /// The words of `parts`, in order.
     fn program(parts: &[&[u32]]) -> Vec<u32> {
@@ -1251,5 +1268,54 @@ mod tests {
             assert_eq!(returned, old, "returned {lane}");
         }
         assert_eq!(&memory[256..260], &[0, 101, 2, 3]);
+    }
+
+    /// Global accesses by lane number or into the data share, data share
+    /// copies, and programs without code are refused.
+    #[test]
+    fn refuses_unsupported_accesses() {
+        let refused = |words: &[u32]| {
+            let mut words = words.to_vec();
+            if !words.is_empty() {
+                words.push(sopp("s_endpgm", 0));
+            }
+            translate(&compute(&words, false, 32, 0), &Signatures::default()).is_err()
+        };
+        assert!(refused(&global(
+            "global_load_dword_addtid",
+            0,
+            0,
+            0,
+            1,
+            0,
+            false
+        )));
+        let [first, second] = global("global_load_dword", 2, 0, 0, 1, 0, false);
+        assert!(refused(&[first | 1 << 13, second]));
+        assert!(!refused(&[first, second]));
+        assert!(refused(&ds("ds_write_src2_b32", 1, [0, 0], 0, 4)));
+        assert!(refused(&[]));
+    }
+
+    /// A global access whose scalar base is `exec_hi` takes its whole
+    /// address from a pair of vector registers.
+    #[test]
+    fn reads_vector_addresses_without_a_base() {
+        let words = program(&[
+            &[vop2("v_lshlrev_b32", 3, inline(2), v(0))],
+            &[vop2("v_add_nc_u32", 6, 0, v(3))],
+            &[vop1("v_mov_b32", 7, inline(0))],
+            &[sopc("s_cmp_eq_u32", inline(0), inline(0))],
+            &global("global_load_dword", 6, 0, 0x7F, 5, 0, false),
+            &[sopp("s_waitcnt", 0)],
+            &global("global_store_dword", 3, 5, 0, 0, 256, false),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let memory: Vec<u32> = (100..196).collect();
+        let Some(memory) = run(&compute(&words, false, 32, 0), 1, &[BASE, 0], &memory) else {
+            return;
+        };
+        let expected: Vec<u32> = (100..132).collect();
+        assert_eq!(&memory[64..96], &expected[..]);
     }
 }
