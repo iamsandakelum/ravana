@@ -11,6 +11,9 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::com::{E_NOTIMPL, E_POINTER, Guid, S_OK};
 
+mod calls;
+mod tasks;
+
 /// `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`.
 const NOT_SUPPORTED: i32 = 0x8007_0032_u32.cast_signed();
 
@@ -52,7 +55,7 @@ impl Object {
 type Interface = (Guid, Guid, &'static Object);
 
 /// Every implemented area's interfaces.
-static AREAS: &[&[Interface]] = &[errors::INTERFACES];
+static AREAS: &[&[Interface]] = &[errors::INTERFACES, tasks::INTERFACES];
 
 /// `AddRef` and `Release` of a static object.
 pub(crate) extern "system" fn add_ref(_this: *const Object) -> u32 {
