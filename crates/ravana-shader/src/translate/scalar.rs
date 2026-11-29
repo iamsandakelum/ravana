@@ -1,6 +1,7 @@
 //! The scalar unit's instructions: arithmetic and logic on scalar
 //! registers, the condition code, the execution mask, and program control.
 
+use super::memory::CODE_SLOT;
 use super::{EXEC_LO, Refusal, SCC, Translator};
 use crate::dxil::op::{BARRIER_GROUP_SHARED, Operation};
 use crate::dxil::{Binary, Cast, Predicate, Value};
@@ -51,6 +52,15 @@ impl Translator<'_> {
         }
         let word = instruction.words[0];
         let destination = byte(word, 16, 7);
+        if op.name == "s_getpc_b64" {
+            let low = self.context_dword(CODE_SLOT);
+            let high = self.context_dword(CODE_SLOT + 1);
+            let base = self.join(low, high);
+            let next = self.long(instruction.next() as u64);
+            let address = self.binary(Binary::Add, base, next);
+            self.set_scalar_pair(destination, address);
+            return Ok(());
+        }
         let literal = instruction.literal();
         let uses = operand_types(op);
         let wide = op.defs.first().is_some_and(|&ty| is_wide(ty));

@@ -17,6 +17,11 @@ use crate::isa::{Encoding, Instruction, Op, bits, byte, half};
 /// The context dword holding the directory's resource heap index.
 pub(super) const DIRECTORY_SLOT: u32 = 32;
 
+/// The context dwords holding the game memory address of the program's
+/// code, low half first: programs read constant tables placed after their
+/// code relative to `s_getpc_b64`.
+pub(super) const CODE_SLOT: u32 = 34;
+
 /// The bits of a directory page's offset.
 const PAGE_BITS: u64 = 16;
 

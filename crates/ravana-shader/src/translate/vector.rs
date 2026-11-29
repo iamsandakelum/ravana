@@ -802,6 +802,66 @@ impl Translator<'_> {
         }))
     }
 
+    /// A cube map helper on direction `(x, y, z)`: the face (`v_cubeid`),
+    /// the face's s and t coordinates (`v_cubesc`, `v_cubetc`) or twice the
+    /// major axis (`v_cubema`). The z axis wins ties, then y.
+    fn cube(&mut self, name: &str, x: Value, y: Value, z: Value) -> Value {
+        let float = self.types.float;
+        let magnitude = |translator: &mut Self, value: Value| {
+            translator.call(Operation::FAbs, float, float, &[float], &[value])
+        };
+        let (ax, ay, az) = (magnitude(self, x), magnitude(self, y), magnitude(self, z));
+        let z_over_x = self.compare(Predicate::Oge, az, ax);
+        let z_over_y = self.compare(Predicate::Oge, az, ay);
+        let z_major = self.binary(Binary::And, z_over_x, z_over_y);
+        let y_major = self.compare(Predicate::Oge, ay, ax);
+        let zero = self.module.f32(0);
+        let x_positive = self.compare(Predicate::Oge, x, zero);
+        let y_positive = self.compare(Predicate::Oge, y, zero);
+        let z_positive = self.compare(Predicate::Oge, z, zero);
+        let negative = |translator: &mut Self, value: Value| {
+            let negative_zero = translator.module.f32(0x8000_0000);
+            translator.binary(Binary::FSub, negative_zero, value)
+        };
+        let pick = |translator: &mut Self, z_case: Value, y_case: Value, x_case: Value| {
+            let lower = translator.select(y_major, y_case, x_case);
+            translator.select(z_major, z_case, lower)
+        };
+        match name {
+            "v_cubeid_f32" => {
+                let face = |translator: &mut Self, positive: Value, first: f32| {
+                    let plus = translator.module.f32(first.to_bits());
+                    let minus = translator.module.f32((first + 1.0).to_bits());
+                    translator.select(positive, plus, minus)
+                };
+                let z_face = face(self, z_positive, 4.0);
+                let y_face = face(self, y_positive, 2.0);
+                let x_face = face(self, x_positive, 0.0);
+                pick(self, z_face, y_face, x_face)
+            }
+            "v_cubesc_f32" => {
+                let minus_x = negative(self, x);
+                let minus_z = negative(self, z);
+                let z_case = self.select(z_positive, x, minus_x);
+                let x_case = self.select(x_positive, minus_z, z);
+                pick(self, z_case, x, x_case)
+            }
+            "v_cubetc_f32" => {
+                let minus_y = negative(self, y);
+                let minus_z = negative(self, z);
+                let y_case = self.select(y_positive, z, minus_z);
+                pick(self, minus_y, y_case, minus_y)
+            }
+            _ => {
+                let two = self.module.f32(2.0_f32.to_bits());
+                let doubled_z = self.binary(Binary::FMul, z, two);
+                let doubled_y = self.binary(Binary::FMul, y, two);
+                let doubled_x = self.binary(Binary::FMul, x, two);
+                pick(self, doubled_z, doubled_y, doubled_x)
+            }
+        }
+    }
+
     /// The low 24 bits of `value`, sign-extended when `signed`.
     fn twenty_four(&mut self, value: Value, signed: bool) -> Value {
         let eight = self.int(8);
@@ -1124,6 +1184,10 @@ impl Translator<'_> {
                 | "v_max3_f32"
                 | "v_med3_f32"
                 | "v_ldexp_f32"
+                | "v_cubeid_f32"
+                | "v_cubesc_f32"
+                | "v_cubetc_f32"
+                | "v_cubema_f32"
         ) {
             return Ok(None);
         }
@@ -1164,6 +1228,9 @@ impl Translator<'_> {
                     &[float, float, float],
                     &[argument(0)?, argument(1)?, constant],
                 )
+            }
+            "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32" => {
+                self.cube(name, argument(0)?, argument(1)?, argument(2)?)
             }
             "v_sin_f32" | "v_cos_f32" => {
                 let turn = self.module.f32(std::f32::consts::TAU.to_bits());
