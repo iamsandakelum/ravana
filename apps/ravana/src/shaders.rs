@@ -21,8 +21,8 @@ use ravana_shader::archive::{self, Record};
 use ravana_shader::container::{Container, Tag};
 use ravana_shader::dxil::container::Kind;
 use ravana_shader::isa::{self, Encoding};
-use ravana_shader::native::{self, Program, Stage};
-use ravana_shader::signature::{Signature, Signatures};
+use ravana_shader::native::{self, Program, Stage, StageIo};
+use ravana_shader::signature::{Signature, SignatureElement, Signatures};
 use ravana_shader::translate;
 
 /// The archive holding the game's shaders.
@@ -79,9 +79,8 @@ struct Tally {
     translated_bytes: u64,
     /// Why programs were not translated, how often, and one of them.
     refusals: BTreeMap<String, (u64, String)>,
-    /// The translated programs kept for checking: name, whether compute,
-    /// container.
-    kept: Vec<(String, bool, Vec<u8>)>,
+    /// The translated programs kept for checking: name, kind, container.
+    kept: Vec<(String, Kind, Vec<u8>)>,
 }
 
 impl Tally {
@@ -269,7 +268,7 @@ fn examine(
     tally: &mut Tally,
     decoding: &progress::Stage,
     translating: &progress::Stage,
-    mut kept: Option<&mut Vec<(String, bool, Vec<u8>)>>,
+    mut kept: Option<&mut Vec<(String, Kind, Vec<u8>)>>,
 ) -> u64 {
     let container = match Container::parse(data) {
         Ok(container) => container,
@@ -311,8 +310,7 @@ fn examine(
                 tally.translated += 1;
                 tally.translated_bytes += translation.container.len() as u64;
                 if let Some(kept) = kept.as_deref_mut() {
-                    let compute = translation.kind == Kind::Compute;
-                    kept.push((name.to_owned(), compute, translation.container));
+                    kept.push((name.to_owned(), translation.kind, translation.container));
                 }
             }
             Err(refusal) => {
@@ -419,35 +417,180 @@ pub(crate) fn census(config: &Config, check: bool) -> Result<String> {
     Ok(out)
 }
 
-/// Builds a pipeline of every program in `kept` on this PC's graphics
-/// card; a report of those refused.
+/// A pixel program writing zero to render target 0, translated from
+/// console code, to draw with the vertex and mesh programs checked.
+///
+/// # Errors
+///
+/// Returns an error when it does not translate.
+fn plain_pixel() -> Result<Vec<u8>> {
+    let code: Vec<u8> = [0xF800_180F_u32, 0, 0xBF81_0000]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let program = Program {
+        stage: Stage::Ps,
+        wave64: false,
+        vgprs: 4,
+        sgprs: 4,
+        lds_bytes: 0,
+        layout: Vec::new(),
+        bindings: Vec::new(),
+        io: StageIo::Pixel {
+            inputs: Vec::new(),
+            input_address: 0,
+            shader_control: 0,
+            patches: Vec::new(),
+        },
+        code,
+    };
+    let target = SignatureElement {
+        stream: 0,
+        name: String::from("SV_Target"),
+        index: 0,
+        system_value: 64,
+        component: 3,
+        register: Some(0),
+        mask: 0xF,
+        used: 0,
+        precision: 0,
+    };
+    let signatures = Signatures {
+        output: Signature {
+            elements: vec![target],
+        },
+        ..Signatures::default()
+    };
+    Ok(translate::translate(&program, &signatures)?.container)
+}
+
+/// The values the input assembler gives the vertex program `container`:
+/// its input signature's elements other than system values.
+///
+/// # Errors
+///
+/// Returns an error when its input signature does not read.
+fn vertex_inputs(container: &[u8]) -> Result<Vec<ravana_d3d::VertexInput>> {
+    let parsed = Container::parse(container)?;
+    let signature = parsed
+        .part(Tag::ISG1)
+        .map(Signature::parse)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(signature
+        .elements
+        .into_iter()
+        .filter(|element| element.system_value == 0)
+        .map(|element| ravana_d3d::VertexInput {
+            kind: match element.component {
+                1 => ravana_d3d::InputKind::Unsigned,
+                2 => ravana_d3d::InputKind::Signed,
+                _ => ravana_d3d::InputKind::Float,
+            },
+            columns: u8::try_from(8 - element.mask.leading_zeros()).unwrap_or(4),
+            name: element.name,
+            index: element.index,
+        })
+        .collect())
+}
+
+/// Builds the pipeline of the translated program `container` of `kind`,
+/// graphics programs drawing with `pixel`; whether it is one built.
+///
+/// # Errors
+///
+/// Returns why the runtime or driver refused it.
+fn build_pipeline(
+    gpu: &ravana_d3d::Gpu,
+    kind: Kind,
+    container: &[u8],
+    pixel: &[u8],
+) -> Result<bool> {
+    let parameters = [ravana_d3d::RootParameter::Cbv(0)];
+    match kind {
+        Kind::Compute => {
+            ravana_d3d::ComputeProgram::from_dxil(gpu, container, &parameters, true)?;
+        }
+        Kind::Vertex => {
+            let inputs = vertex_inputs(container)?;
+            ravana_d3d::GraphicsProgram::vertex(gpu, container, pixel, &inputs, &parameters, true)?;
+        }
+        Kind::Mesh => {
+            ravana_d3d::GraphicsProgram::mesh(gpu, container, pixel, &parameters, true)?;
+        }
+        Kind::Pixel | Kind::Geometry => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// The most threads the pipeline check uses: compiles of the largest
+/// programs take hundreds of megabytes each in the driver.
+const CHECK_WORKERS: usize = 16;
+
+/// Validates and builds a pipeline of every program in `kept` on this PC's
+/// graphics card, on several threads, vertex and mesh programs with a plain
+/// pixel program; a report of those refused.
 ///
 /// # Errors
 ///
 /// Returns an error when there is no Direct3D 12 device.
-fn check_pipelines(kept: &[(String, bool, Vec<u8>)]) -> Result<String> {
-    let gpu = ravana_d3d::Gpu::new().context("creating a Direct3D 12 device")?;
-    let parameters = [ravana_d3d::RootParameter::Cbv(0)];
-    let mut refused: Vec<(String, String)> = Vec::new();
-    let mut invalid: Vec<(String, String)> = Vec::new();
-    let mut validated = 0_u64;
-    let mut built = 0_usize;
-    for (name, compute, container) in kept {
-        match ravana_d3d::validate_dxil(container) {
-            Some(Ok(())) => validated += 1,
-            Some(Err(messages)) => invalid.push((name.clone(), messages.replace('\n', " "))),
-            None => {}
+fn check_pipelines(kept: &[(String, Kind, Vec<u8>)]) -> Result<String> {
+    let pixel = plain_pixel().context("translating the plain pixel program")?;
+    let next = AtomicUsize::new(0);
+    let refused: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    let invalid: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    let validated = AtomicUsize::new(0);
+    let built = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(4, NonZero::get)
+        .div_ceil(2)
+        .clamp(1, CHECK_WORKERS);
+    let check = || -> Result<()> {
+        let gpu = ravana_d3d::Gpu::new().context("creating a Direct3D 12 device")?;
+        while let Some((name, kind, container)) = kept.get(next.fetch_add(1, Ordering::Relaxed)) {
+            match ravana_d3d::validate_dxil(container) {
+                Some(Ok(())) => {
+                    validated.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(Err(messages)) => invalid
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((name.clone(), messages.replace('\n', " "))),
+                None => {}
+            }
+            match build_pipeline(&gpu, *kind, container, &pixel) {
+                Ok(true) => {
+                    built.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    built.fetch_add(1, Ordering::Relaxed);
+                    refused
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push((name.clone(), format!("{error:#}")));
+                }
+            }
         }
-        if !compute {
-            continue;
-        }
-        built += 1;
-        if let Err(error) =
-            ravana_d3d::ComputeProgram::from_dxil(&gpu, container, &parameters, true)
-        {
-            refused.push((name.clone(), error.to_string()));
-        }
-    }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers).map(|_| scope.spawn(check)).collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("a pipeline check thread panicked")))
+            })
+            .collect::<Result<Vec<()>>>()
+    })?;
+    let mut refused = refused.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let mut invalid = invalid.into_inner().unwrap_or_else(PoisonError::into_inner);
+    refused.sort();
+    invalid.sort();
+    let validated = validated.into_inner() as u64;
+    let built = built.into_inner();
     let accepted = built - refused.len();
     let mut rows = vec![
         (

@@ -13,7 +13,7 @@ pub mod signature;
 mod usage;
 mod write;
 
-pub use entry::{Bound, Entry};
+pub use entry::{Bound, Entry, MeshOutputs};
 pub use module::{
     Atomic, Attributes, Binary, Block, Cast, Metadata, Module, Predicate, Type, Value,
 };
@@ -111,6 +111,7 @@ pub(crate) mod tests {
             flags: 16,
             threads: Some([64, 1, 1]),
             wave_size: None,
+            mesh: None,
         });
         let program = container::program(Kind::Compute, &module.bitcode());
         let resources = [BoundResource {
@@ -130,6 +131,7 @@ pub(crate) mod tests {
             outputs: &[],
             writes_special: false,
             sample_frequency: false,
+            mesh: None,
         });
         let signature = container::empty_signature();
         let features = container::features(0);

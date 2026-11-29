@@ -19,6 +19,9 @@ const THREADS: u32 = 4;
 /// The tag of the wave size property.
 const WAVE_SIZE: u32 = 11;
 
+/// The tag of a mesh program's properties.
+const MESH: u32 = 9;
+
 /// What makes a module a program.
 #[derive(Debug, Clone)]
 pub struct Entry<'a> {
@@ -40,6 +43,22 @@ pub struct Entry<'a> {
     pub threads: Option<[u32; 3]>,
     /// The wave size the program needs, if it needs one.
     pub wave_size: Option<u32>,
+    /// A mesh program's thread-group size and output limits.
+    pub mesh: Option<MeshOutputs>,
+}
+
+/// A mesh program's thread-group size and output limits, as its entry's
+/// properties give them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshOutputs {
+    /// The thread-group size.
+    pub threads: [u32; 3],
+    /// The most vertices a group writes.
+    pub vertices: u32,
+    /// The most primitives a group writes.
+    pub primitives: u32,
+    /// The primitive topology: 1 lines, 2 triangles.
+    pub topology: u32,
 }
 
 /// A resource bound by register, as the resource lists record it.
@@ -155,6 +174,15 @@ impl Module {
         if let Some(size) = entry.wave_size {
             properties.push(Some(self.md_i32(WAVE_SIZE)));
             properties.push(Some(self.md_i32s(&[size])));
+        }
+        if let Some(mesh) = entry.mesh {
+            let threads = Some(self.md_i32s(&mesh.threads));
+            let limits = [mesh.vertices, mesh.primitives, mesh.topology, 0]
+                .map(|value| Some(self.md_i32(value)));
+            let mut shape = vec![threads];
+            shape.extend(limits);
+            properties.push(Some(self.md_i32(MESH)));
+            properties.push(Some(self.md_node(&shape)));
         }
         let properties = self.md_node(&properties);
         let point = [

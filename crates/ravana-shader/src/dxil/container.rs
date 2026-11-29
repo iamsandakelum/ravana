@@ -125,6 +125,22 @@ pub struct Validation<'a> {
     pub writes_special: bool,
     /// For pixel programs, whether they run for each sample.
     pub sample_frequency: bool,
+    /// For mesh programs, what the validation data says of them besides.
+    pub mesh: Option<MeshValidation>,
+}
+
+/// What the pipeline state validation data says of a mesh program beyond
+/// other programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshValidation {
+    /// The group-shared bytes it uses.
+    pub group_shared: u32,
+    /// The most vertices a group writes.
+    pub vertices: u16,
+    /// The most primitives a group writes.
+    pub primitives: u16,
+    /// The primitive topology: 1 lines, 2 triangles.
+    pub topology: u8,
 }
 
 /// The `PSV0` part of a program.
@@ -145,6 +161,12 @@ pub fn validation(data: &Validation<'_>) -> Vec<u8> {
     info[29] = byte(u32::try_from(data.outputs.len()).unwrap_or(0));
     info[31] = byte(input_vectors);
     info[32] = byte(output_vectors);
+    if let Some(mesh) = data.mesh {
+        info[0..4].copy_from_slice(&mesh.group_shared.to_le_bytes());
+        info[12..14].copy_from_slice(&mesh.vertices.to_le_bytes());
+        info[14..16].copy_from_slice(&mesh.primitives.to_le_bytes());
+        info[27] = mesh.topology;
+    }
     for (slot, threads) in info[36..48]
         .as_chunks_mut::<4>()
         .0

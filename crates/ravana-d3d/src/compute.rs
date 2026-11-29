@@ -15,8 +15,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV,
     D3D12_ROOT_PARAMETER1, D3D12_ROOT_PARAMETER1_0, D3D12_ROOT_SIGNATURE_DESC1,
     D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, D3D12_ROOT_SIGNATURE_FLAG_NONE,
-    D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED, D3D12_SHADER_BYTECODE,
-    D3D12_SHADER_VISIBILITY_ALL, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+    D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED, D3D12_ROOT_SIGNATURE_FLAGS,
+    D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_ALL, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0, D3D12SerializeVersionedRootSignature,
     ID3D12PipelineState, ID3D12QueryHeap, ID3D12RootSignature,
 };
@@ -64,7 +64,8 @@ impl ComputeProgram {
         parameters: &[RootParameter],
         heap_indexed: bool,
     ) -> D3dResult<Self> {
-        let blob = serialize_root_signature(parameters, heap_indexed)?;
+        let blob =
+            serialize_root_signature(parameters, heap_indexed, D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
         let root_signature: ID3D12RootSignature = check("CreateRootSignature", unsafe {
             gpu.device().CreateRootSignature(0, &blob)
         })?;
@@ -154,14 +155,15 @@ fn root_parameter(parameter: RootParameter) -> D3D12_ROOT_PARAMETER1 {
     }
 }
 
-/// Serializes the root signature of `parameters`.
+/// Serializes the root signature of `parameters`, with `flags` besides.
 ///
 /// # Errors
 ///
 /// Returns [`D3dError::Compile`] with the serializer's messages.
-fn serialize_root_signature(
+pub(crate) fn serialize_root_signature(
     parameters: &[RootParameter],
     heap_indexed: bool,
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> D3dResult<Vec<u8>> {
     let roots: Vec<D3D12_ROOT_PARAMETER1> = parameters
         .iter()
@@ -178,8 +180,9 @@ fn serialize_root_signature(
                 Flags: if heap_indexed {
                     D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                         | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+                        | flags
                 } else {
-                    D3D12_ROOT_SIGNATURE_FLAG_NONE
+                    flags
                 },
             },
         },
