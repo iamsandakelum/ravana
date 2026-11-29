@@ -17,6 +17,7 @@ mod run;
 mod scalar;
 mod sdwa;
 mod ssa;
+mod typed;
 mod vector;
 
 use std::collections::HashMap;
@@ -918,7 +919,9 @@ impl<'a> Translator<'a> {
             Encoding::Vop2 | Encoding::Vop1 | Encoding::Vopc | Encoding::Vop3 => {
                 self.lower_vector(instruction, op)
             }
-            Encoding::Mubuf | Encoding::Global => self.lower_vector_memory(instruction, op),
+            Encoding::Mubuf | Encoding::Mtbuf | Encoding::Global => {
+                self.lower_vector_memory(instruction, op)
+            }
             Encoding::Ds => self.lower_data_share(instruction, op),
             Encoding::Mimg => self.lower_image(instruction, op),
             Encoding::Vop3p => self.lower_packed(instruction, op),
