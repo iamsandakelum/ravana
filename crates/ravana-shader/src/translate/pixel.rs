@@ -213,8 +213,7 @@ impl Translator<'_> {
             .ok_or(Refusal::Feature("an attribute the signature does not list"))
     }
 
-    /// The value of the attribute at `place` at vertex `vertex`, as the
-    /// float or integer its element holds.
+    /// The bits of the attribute at `place` at vertex `vertex`, as an `i32`.
     fn attribute_at(&mut self, place: Place, vertex: u8) -> Value {
         let types = self.types;
         let float = self.interface.inputs[place.element as usize].component == Component::F32;
@@ -223,13 +222,20 @@ impl Translator<'_> {
         let row = self.int(0);
         let column = self.module.i8(place.column);
         let vertex = self.module.i8(vertex);
-        self.call(
+        let value = self.call(
             Operation::AttributeAtVertex,
             ty,
             ty,
             &[types.int, types.int, types.byte, types.byte],
             &[element, row, column, vertex],
-        )
+        );
+        if float { self.float_bits(value) } else { value }
+    }
+
+    /// The attribute at `place` at vertex `vertex`, as a float.
+    fn attribute_float(&mut self, place: Place, vertex: u8) -> Value {
+        let bits = self.attribute_at(place, vertex);
+        self.float_of(bits)
     }
 
     /// Lowers `v_interp_p1_f32`, `v_interp_p2_f32` and `v_interp_mov_f32`.
@@ -244,23 +250,16 @@ impl Translator<'_> {
         let channel = byte(word, 8, 2);
         let attribute = byte(word, 10, 6);
         let place = self.attribute_place(attribute, channel)?;
-        let float = self.interface.inputs[place.element as usize].component == Component::F32;
-        let first = self.attribute_at(place, 0);
         let value = match (op.name, source) {
-            ("v_interp_mov_f32", 2) => {
-                let value = if float { self.float_bits(first) } else { first };
-                for half in 0..self.halves {
-                    self.set_vgpr(destination, half, value);
-                }
-                return Ok(());
-            }
-            _ if !float => return Err(Refusal::Feature("interpolated integer attributes")),
+            ("v_interp_mov_f32", 2) => self.attribute_at(place, 0),
             ("v_interp_mov_f32", 0 | 1) => {
-                let other = self.attribute_at(place, source + 1);
+                let first = self.attribute_float(place, 0);
+                let other = self.attribute_float(place, source + 1);
                 let difference = self.binary(Binary::FSub, other, first);
                 self.float_bits(difference)
             }
             ("v_interp_p1_f32" | "v_interp_p2_f32", _) => {
+                let first = self.attribute_float(place, 0);
                 self.interpolate(
                     op.name == "v_interp_p1_f32",
                     place,
@@ -290,7 +289,7 @@ impl Translator<'_> {
         destination: u8,
     ) {
         let float = self.types.float;
-        let other = self.attribute_at(place, if first_step { 1 } else { 2 });
+        let other = self.attribute_float(place, if first_step { 1 } else { 2 });
         let difference = self.binary(Binary::FSub, other, start);
         for half in 0..self.halves {
             let weight_bits = self.vgpr(weight, half);
@@ -369,7 +368,15 @@ impl Translator<'_> {
                 }
             }
             DEPTH_TARGET => {
-                let semantics = [Semantic::Depth, Semantic::StencilRef, Semantic::Coverage];
+                let depth = [
+                    Semantic::Depth,
+                    Semantic::DepthLessEqual,
+                    Semantic::DepthGreaterEqual,
+                ]
+                .into_iter()
+                .find(|&semantic| io::find(&self.interface.outputs, semantic, 0).is_some())
+                .unwrap_or(Semantic::Depth);
+                let semantics = [depth, Semantic::StencilRef, Semantic::Coverage];
                 for (channel, semantic) in (0_u32..).zip(semantics) {
                     if !enabled(channel) {
                         continue;

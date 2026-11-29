@@ -508,7 +508,7 @@ impl Translator<'_> {
     fn data_share_half(
         &mut self,
         instruction: &Instruction,
-        name: &str,
+        name: &'static str,
         half: u8,
     ) -> Result<(), Refusal> {
         let (first, second) = (instruction.words[0], instruction.words[1]);
@@ -602,7 +602,7 @@ impl Translator<'_> {
     /// writing the old value to `destination` for `_rtn_` forms.
     fn data_share_atomic(
         &mut self,
-        name: &str,
+        name: &'static str,
         position: u32,
         address: Value,
         data: u8,
@@ -622,7 +622,7 @@ impl Translator<'_> {
             "min_u32" => Atomic::UMin,
             "max_u32" => Atomic::UMax,
             "wrxchg_b32" => Atomic::Exchange,
-            _ => return Err(Refusal::Opcode("this data share atomic")),
+            _ => return Err(Refusal::Opcode(name)),
         };
         let offset = self.int(position);
         let byte_address = self.binary(Binary::Add, address, offset);

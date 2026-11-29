@@ -56,6 +56,10 @@ pub enum Semantic {
     Target = 16,
     /// The depth.
     Depth = 17,
+    /// The depth, promised not to be nearer than the rasterised one.
+    DepthLessEqual = 18,
+    /// The depth, promised not to be farther than the rasterised one.
+    DepthGreaterEqual = 19,
     /// The stencil reference.
     StencilRef = 20,
     /// The pixel's barycentric coordinates.
@@ -84,6 +88,8 @@ impl Semantic {
             Self::Target => 64,
             Self::Depth => 65,
             Self::Coverage => 66,
+            Self::DepthGreaterEqual => 67,
+            Self::DepthLessEqual => 68,
             Self::StencilRef => 69,
         }
     }

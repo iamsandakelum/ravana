@@ -70,23 +70,29 @@ const fn semantic(code: u32) -> Option<Semantic> {
         64 => Semantic::Target,
         65 => Semantic::Depth,
         66 => Semantic::Coverage,
+        67 => Semantic::DepthGreaterEqual,
+        68 => Semantic::DepthLessEqual,
         69 => Semantic::StencilRef,
         _ => return None,
     })
 }
 
-/// The component type of the console's code `code`.
+/// The component type a system value of the console's code `code` gets:
+/// 16-bit types widen to their 32-bit kind.
 const fn component(code: u32) -> Option<Component> {
     Some(match code {
-        1 => Component::U32,
-        2 => Component::I32,
-        3 => Component::F32,
+        1 | 4 => Component::U32,
+        2 | 5 => Component::I32,
+        3 | 6 => Component::F32,
         _ => return None,
     })
 }
 
 /// The PC element for the console element `console`, interpolated as
-/// `interpolation`.
+/// `interpolation`. Values the programs define travel as raw 32-bit
+/// unsigned bits, whatever the console declares: pixel programs read them
+/// per vertex and never let the PC interpolate them, so packed 16-bit pairs
+/// and floats pass between stages unchanged.
 ///
 /// # Errors
 ///
@@ -97,8 +103,11 @@ pub(super) fn element(
     interpolation: Interpolation,
 ) -> Result<Element, Refusal> {
     let semantic = semantic(console.system_value).ok_or(Refusal::Feature("this system value"))?;
-    let component = component(console.component)
-        .ok_or(Refusal::Feature("16-bit and 64-bit signature elements"))?;
+    let component = if semantic == Semantic::Arbitrary {
+        Component::U32
+    } else {
+        component(console.component).ok_or(Refusal::Feature("64-bit signature elements"))?
+    };
     let mask = console.mask & 0xF;
     let first = u8::try_from(mask.trailing_zeros().min(3)).unwrap_or(0);
     let last = u8::try_from(7_u32.saturating_sub(mask.leading_zeros()).min(3)).unwrap_or(3);
