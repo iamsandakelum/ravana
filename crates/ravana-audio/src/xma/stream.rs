@@ -1,0 +1,215 @@
+//! XMA2 streams: 2 KiB packets, each opening with a 32-bit header (frames
+//! that start in it, bits that finish the previous frame, metadata, packets
+//! of other streams to skip before this stream's next one), carrying frames
+//! of 512 samples per channel. A frame starts with its length in bits and
+//! ends with a bit saying whether another frame starts after it in the same
+//! packet; a frame that runs past its packet goes on after the header of the
+//! stream's next packet.
+
+/// Bytes of a packet.
+pub(crate) const PACKET_BYTES: usize = 2048;
+
+/// Bits of a packet.
+const PACKET_BITS: usize = PACKET_BYTES * 8;
+
+/// Bits of a packet's header.
+const HEADER_BITS: usize = 32;
+
+/// Bits of a frame's length field.
+pub(crate) const LENGTH_BITS: usize = 15;
+
+/// A packet's header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Header {
+    /// Frames that start in the packet.
+    pub(crate) frames: u32,
+    /// Bits after the header that finish the previous packet's frame.
+    pub(crate) first_frame_bit: u32,
+    /// Packets of other streams before this stream's next packet.
+    pub(crate) skip: u32,
+}
+
+/// The header of packet `index` of `input`.
+pub(crate) fn header(input: &[u8], index: usize) -> Option<Header> {
+    let start = index.checked_mul(PACKET_BYTES)?;
+    let bytes: [u8; 4] = input.get(start..start + 4)?.try_into().ok()?;
+    let word = u32::from_be_bytes(bytes);
+    Some(Header {
+        frames: word >> 26,
+        first_frame_bit: (word >> 11) & 0x7FFF,
+        skip: word & 0xFF,
+    })
+}
+
+/// Where the first frame starting in packet `index` or a later packet of
+/// the stream begins, in bits from the input's start.
+pub(crate) fn first_frame(input: &[u8], mut index: usize) -> Option<usize> {
+    loop {
+        let packet = header(input, index)?;
+        if packet.frames > 0 {
+            return Some(index * PACKET_BITS + HEADER_BITS + packet.first_frame_bit as usize);
+        }
+        index = index + 1 + packet.skip as usize;
+    }
+}
+
+/// A frame read from a stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Frame {
+    /// Where it starts, in bits from the input's start.
+    pub(crate) start: usize,
+    /// Its bits from its length field on, from the top bit of the first
+    /// byte.
+    pub(crate) data: Vec<u8>,
+    /// Its length in bits.
+    pub(crate) bits: usize,
+    /// Where the next frame starts, when the input holds one.
+    pub(crate) next: Option<usize>,
+}
+
+/// A position in a stream that steps over packet headers and other
+/// streams' packets.
+#[derive(Debug)]
+struct Cursor<'a> {
+    /// The stream's packets.
+    input: &'a [u8],
+    /// The next bit, from the input's start.
+    position: usize,
+}
+
+impl Cursor<'_> {
+    /// The next bit, stepping into the stream's next packet at a packet's
+    /// end; `None` past the input.
+    fn bit(&mut self) -> Option<u8> {
+        let byte = self.input.get(self.position / 8)?;
+        let value = (byte >> (7 - self.position % 8)) & 1;
+        self.position += 1;
+        if self.position.is_multiple_of(PACKET_BITS) {
+            let packet = self.position / PACKET_BITS - 1;
+            let skip = header(self.input, packet).map_or(0, |found| found.skip as usize);
+            self.position = (packet + 1 + skip) * PACKET_BITS + HEADER_BITS;
+        }
+        Some(value)
+    }
+
+    /// The next `count` bits as a number, most significant first.
+    fn bits(&mut self, count: usize) -> Option<u32> {
+        (0..count).try_fold(0_u32, |value, _| Some(value << 1 | u32::from(self.bit()?)))
+    }
+
+    /// The packet the cursor's next bit is in.
+    const fn packet(&self) -> usize {
+        self.position / PACKET_BITS
+    }
+}
+
+/// The frame starting at bit `at` of `input`, the stream's packets.
+pub(crate) fn read_frame(input: &[u8], at: usize) -> Option<Frame> {
+    if at % PACKET_BITS < HEADER_BITS {
+        return None;
+    }
+    let start_packet = at / PACKET_BITS;
+    let mut cursor = Cursor {
+        input,
+        position: at,
+    };
+    let length = cursor.bits(LENGTH_BITS)? as usize;
+    if length <= LENGTH_BITS {
+        return None;
+    }
+    let mut cursor = Cursor {
+        input,
+        position: at,
+    };
+    let mut data = vec![0_u8; length.div_ceil(8)];
+    let mut last = 0;
+    let mut last_packet = start_packet;
+    for index in 0..length {
+        last_packet = cursor.packet();
+        last = cursor.bit()?;
+        if let Some(byte) = data.get_mut(index / 8) {
+            *byte |= last << (7 - index % 8);
+        }
+    }
+    let end = cursor.position;
+    let more_in_packet = last == 1 && last_packet == start_packet;
+    let next = if last_packet != start_packet {
+        header(input, last_packet)
+            .filter(|found| found.frames > 0)
+            .map_or_else(
+                || next_packet_first_frame(input, last_packet),
+                |_| Some(end),
+            )
+    } else if more_in_packet && end / PACKET_BITS == start_packet {
+        Some(end)
+    } else {
+        next_packet_first_frame(input, start_packet)
+    };
+    Some(Frame {
+        start: at,
+        data,
+        bits: length,
+        next: next.filter(|&position| position / 8 < input.len()),
+    })
+}
+
+/// The first frame of the stream's packets after packet `index`.
+fn next_packet_first_frame(input: &[u8], index: usize) -> Option<usize> {
+    let skip = header(input, index)?.skip as usize;
+    first_frame(input, index + 1 + skip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PACKET_BYTES, first_frame, header, read_frame};
+
+    /// Writes `value` as `count` bits at bit `at` of `bytes`.
+    fn put(bytes: &mut [u8], at: usize, count: usize, value: u32) {
+        for index in 0..count {
+            let bit = (value >> (count - 1 - index)) & 1;
+            let position = at + index;
+            bytes[position / 8] |= u8::try_from(bit).unwrap() << (7 - position % 8);
+        }
+    }
+
+    /// Two packets: three frames, the second running into the second
+    /// packet, the third starting after it.
+    fn stream() -> Vec<u8> {
+        let mut bytes = vec![0_u8; 2 * PACKET_BYTES];
+        put(&mut bytes, 0, 32, 2 << 26);
+        put(&mut bytes, 32, 15, 100);
+        put(&mut bytes, 32 + 99, 1, 1);
+        put(&mut bytes, 132, 15, 16_300);
+        put(&mut bytes, 16_384, 32, 1 << 26 | 48 << 11);
+        put(&mut bytes, 16_384 + 32 + 47, 1, 0);
+        put(&mut bytes, 16_384 + 80, 15, 200);
+        bytes
+    }
+
+    /// Packet headers read as their fields.
+    #[test]
+    fn headers() {
+        let bytes = stream();
+        assert_eq!(header(&bytes, 0).map(|found| found.frames), Some(2));
+        assert_eq!(
+            header(&bytes, 1).map(|found| found.first_frame_bit),
+            Some(48)
+        );
+        assert_eq!(first_frame(&bytes, 1), Some(16_384 + 80));
+    }
+
+    /// Frames are found one after another across the packet boundary.
+    #[test]
+    fn frames() {
+        let bytes = stream();
+        let first = read_frame(&bytes, 32).unwrap();
+        assert_eq!((first.bits, first.next), (100, Some(132)));
+        let second = read_frame(&bytes, 132).unwrap();
+        assert_eq!(second.bits, 16_300);
+        assert_eq!(second.next, Some(16_384 + 80));
+        let third = read_frame(&bytes, 16_384 + 80).unwrap();
+        assert_eq!(third.bits, 200);
+        assert_eq!(third.next, None);
+        assert_eq!(read_frame(&bytes, 8), None);
+    }
+}

@@ -1,0 +1,358 @@
+//! The XMA decoder of the audio hardware. The game describes each voice in
+//! a 64-byte context of the XMA array: up to two input buffers of packets,
+//! an output ring of 256-byte blocks of 16-bit samples, loop points and
+//! subframes to skip. Enabled voices are decoded on a thread of Ravana's
+//! into their rings as far as the game has read them, as the hardware
+//! does.
+//!
+//! The context's words, as the game writes them:
+//! 0: input 0 packets (bits 0-11), loops left (12-19, 255 for ever), valid
+//!    inputs (20-21), ring blocks (22-26), the write block (27-31);
+//! 1: input 1 packets (0-11), the loop end's subframe (12-13), loop start
+//!    subframes to skip (17-19), first subframes to skip (24-26), the
+//!    sample rate (27-28), stereo (29), output writable (31);
+//! 2: the read position in bits (0-25), the error status (26-30), error
+//!    (31);
+//! 3: the loop start in bits (0-25); 4: the loop end in bits (0-25), the
+//!    current input (31); 5 and 6: the inputs' device addresses; 7: the
+//!    ring's; 9: the read block (0-4).
+
+mod stream;
+
+use std::collections::VecDeque;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::thread::Thread;
+use std::time::Duration;
+
+use crate::heap;
+use stream::PACKET_BYTES;
+
+/// Samples per channel of a frame.
+const FRAME_SAMPLES: usize = 512;
+
+/// Samples per channel of a subframe, the unit of skips and loop ends.
+const SUBFRAME_SAMPLES: usize = 128;
+
+/// Bytes of an output block.
+const BLOCK_BYTES: usize = 256;
+
+/// Samples of an output block.
+const BLOCK_SAMPLES: usize = BLOCK_BYTES / 2;
+
+/// Bytes of a context.
+const CONTEXT_BYTES: usize = 64;
+
+/// Error status: the input ran out.
+const INPUT_INVALID: u32 = 4;
+
+/// Enable one voice.
+const ENABLE: u32 = 5;
+
+/// Enable the voices of a bit mask.
+const ENABLE_MANY: u32 = 6;
+
+/// Disable one voice.
+const DISABLE: u32 = 7;
+
+/// Disable the voices of a bit mask.
+const DISABLE_MANY: u32 = 8;
+
+/// Move a voice's read block on.
+const ADVANCE_READ: u32 = 18;
+
+/// How long the decoding thread sleeps between passes; a block lasts
+/// 2.7 ms at 48 kHz.
+const PASS: Duration = Duration::from_millis(2);
+
+/// A voice's context words in audio memory.
+#[derive(Debug, Clone, Copy)]
+struct Context(*mut u32);
+
+impl Context {
+    /// Word `index`.
+    fn get(self, index: usize) -> u32 {
+        unsafe { self.0.wrapping_add(index).read_volatile() }
+    }
+
+    /// Sets word `index`.
+    fn set(self, index: usize, value: u32) {
+        unsafe { self.0.wrapping_add(index).write_volatile(value) };
+    }
+
+    /// The `bits` bits of word `index` from bit `shift` on.
+    fn field(self, index: usize, shift: u32, bits: u32) -> u32 {
+        (self.get(index) >> shift) & ((1 << bits) - 1)
+    }
+
+    /// Sets the `bits` bits of word `index` from bit `shift` on.
+    fn set_field(self, index: usize, shift: u32, bits: u32, value: u32) {
+        let mask = ((1_u32 << bits) - 1) << shift;
+        self.set(index, (self.get(index) & !mask) | ((value << shift) & mask));
+    }
+
+    /// Channels: 1 or 2.
+    fn channels(self) -> usize {
+        1 + self.field(1, 29, 1) as usize
+    }
+}
+
+/// A voice being decoded.
+#[derive(Debug)]
+struct Voice {
+    /// Samples decoded and not yet written to the ring, interleaved.
+    pcm: VecDeque<i16>,
+    /// Samples per channel still to drop from the start of what is decoded.
+    skip: usize,
+    /// Whether both inputs ran out.
+    ended: bool,
+}
+
+/// The XMA array and its voices.
+#[derive(Debug)]
+struct Voices {
+    /// The array's host address.
+    array: usize,
+    /// Each context's voice, while it is enabled, each behind its own lock.
+    slots: Vec<Mutex<Option<Voice>>>,
+}
+
+/// The XMA array, set when the context arrays are made.
+static VOICES: RwLock<Voices> = RwLock::new(Voices {
+    array: 0,
+    slots: Vec::new(),
+});
+
+/// The decoding thread, once started.
+static THREAD: OnceLock<Thread> = OnceLock::new();
+
+/// A slot's voice, locked.
+fn lock(slot: &Mutex<Option<Voice>>) -> MutexGuard<'_, Option<Voice>> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Takes the XMA array of `count` contexts at host address `array`.
+pub(crate) fn attach(array: usize, count: u32) {
+    let mut voices = VOICES.write().unwrap_or_else(PoisonError::into_inner);
+    voices.array = array;
+    voices.slots = (0..count).map(|_| Mutex::new(None)).collect();
+}
+
+/// Lets go of the XMA array.
+pub(crate) fn detach() {
+    let mut voices = VOICES.write().unwrap_or_else(PoisonError::into_inner);
+    voices.array = 0;
+    voices.slots.clear();
+}
+
+impl Voices {
+    /// Context `index`, when the array holds it.
+    fn context(&self, index: u32) -> Option<Context> {
+        let index = index as usize;
+        (self.array != 0 && index < self.slots.len()).then(|| {
+            Context(std::ptr::with_exposed_provenance_mut(
+                self.array + index * CONTEXT_BYTES,
+            ))
+        })
+    }
+
+    /// Starts voice `index` from its context.
+    fn enable(&self, index: u32) {
+        let (Some(context), Some(slot)) = (self.context(index), self.slots.get(index as usize))
+        else {
+            return;
+        };
+        context.set_field(2, 26, 6, 0);
+        *lock(slot) = Some(Voice {
+            pcm: VecDeque::new(),
+            skip: context.field(1, 24, 3) as usize * SUBFRAME_SAMPLES,
+            ended: false,
+        });
+        wake();
+    }
+
+    /// Stops voice `index`.
+    fn disable(&self, index: u32) {
+        if let Some(slot) = self.slots.get(index as usize) {
+            *lock(slot) = None;
+        }
+    }
+
+    /// Moves voice `index`'s read block on by `blocks`, which frees ring
+    /// space.
+    fn advance(&self, index: u32, blocks: u32) {
+        let (Some(context), Some(slot)) = (self.context(index), self.slots.get(index as usize))
+        else {
+            return;
+        };
+        let guard = lock(slot);
+        let size = context.field(0, 22, 5).max(1);
+        let read = (context.field(9, 0, 5) + blocks % size) % size;
+        context.set_field(9, 0, 5, read);
+        if blocks > 0 {
+            context.set_field(1, 31, 1, 1);
+        }
+        drop(guard);
+        wake();
+    }
+
+    /// Fills every enabled voice's ring as far as there is room.
+    fn pump(&self) {
+        for (index, slot) in (0_u32..).zip(&self.slots) {
+            let Some(context) = self.context(index) else {
+                continue;
+            };
+            if let Some(voice) = lock(slot).as_mut() {
+                fill(context, voice);
+            }
+        }
+    }
+}
+
+/// Carries out an XMA command; false for one that is not an XMA command.
+pub(crate) fn command(command: u32, word: &impl Fn(usize) -> Option<u32>) -> bool {
+    let voices = VOICES.read().unwrap_or_else(PoisonError::into_inner);
+    match command {
+        ENABLE => voices.enable(word(0).unwrap_or(u32::MAX)),
+        DISABLE => voices.disable(word(0).unwrap_or(u32::MAX)),
+        ENABLE_MANY | DISABLE_MANY => {
+            for index in 0..u32::try_from(voices.slots.len()).unwrap_or(0) {
+                let mask = word(index as usize / 32).unwrap_or(0);
+                if mask & (1 << (index % 32)) != 0 {
+                    if command == ENABLE_MANY {
+                        voices.enable(index);
+                    } else {
+                        voices.disable(index);
+                    }
+                }
+            }
+        }
+        ADVANCE_READ => voices.advance(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0)),
+        _ => return false,
+    }
+    true
+}
+
+/// Starts the decoding thread the first time, and has it pass now.
+fn wake() {
+    THREAD
+        .get_or_init(|| {
+            std::thread::Builder::new()
+                .name(String::from("ravana XMA"))
+                .spawn(|| {
+                    loop {
+                        VOICES.read().unwrap_or_else(PoisonError::into_inner).pump();
+                        std::thread::park_timeout(PASS);
+                    }
+                })
+                .map_or_else(|_| std::thread::current(), |handle| handle.thread().clone())
+        })
+        .unpark();
+}
+
+/// Writes whole blocks of `voice` into its ring while there is room.
+fn fill(context: Context, voice: &mut Voice) {
+    let size = context.field(0, 22, 5);
+    if size == 0 {
+        return;
+    }
+    while context.field(1, 31, 1) == 1 {
+        for _ in 0..8 {
+            if voice.pcm.len() >= BLOCK_SAMPLES || !decode(context, voice) {
+                break;
+            }
+        }
+        if voice.pcm.is_empty() || (voice.pcm.len() < BLOCK_SAMPLES && !voice.ended) {
+            return;
+        }
+        let write = context.field(0, 27, 5) % size;
+        let address = context
+            .get(7)
+            .wrapping_add(write * u32::try_from(BLOCK_BYTES).unwrap_or(0));
+        let Some(target) = heap::host(address, BLOCK_BYTES) else {
+            return;
+        };
+        let mut block = [0_u8; BLOCK_BYTES];
+        for pair in block.as_chunks_mut::<2>().0 {
+            pair.copy_from_slice(&voice.pcm.pop_front().unwrap_or(0).to_le_bytes());
+        }
+        unsafe { target.copy_from_nonoverlapping(block.as_ptr(), BLOCK_BYTES) };
+        let write = (write + 1) % size;
+        context.set_field(0, 27, 5, write);
+        if write == context.field(9, 0, 5) % size {
+            context.set_field(1, 31, 1, 0);
+        }
+    }
+}
+
+/// Decodes the next frame of the current input into `voice`; false when
+/// nothing is left to decode.
+fn decode(context: Context, voice: &mut Voice) -> bool {
+    let valid = context.field(0, 20, 2);
+    if voice.ended {
+        if valid == 0 {
+            return false;
+        }
+        voice.ended = false;
+        if context.field(2, 26, 5) == INPUT_INVALID {
+            context.set_field(2, 26, 6, 0);
+        }
+    }
+    let channels = context.channels();
+    let mut current = context.field(4, 31, 1);
+    if valid & (1 << current) == 0 {
+        if valid & (1 << (1 - current)) == 0 {
+            voice.ended = true;
+            context.set_field(2, 26, 5, INPUT_INVALID);
+            context.set_field(2, 31, 1, 1);
+            return !voice.pcm.is_empty();
+        }
+        current = 1 - current;
+        context.set_field(4, 31, 1, current);
+        context.set_field(2, 0, 26, 0);
+    }
+    let (address, packets) = if current == 0 {
+        (context.get(5), context.field(0, 0, 12))
+    } else {
+        (context.get(6), context.field(1, 0, 12))
+    };
+    let length = packets as usize * PACKET_BYTES;
+    let Some(start) = heap::host(address & !0x7FF, length) else {
+        context.set_field(0, 20 + current, 1, 0);
+        return true;
+    };
+    let input = unsafe { std::slice::from_raw_parts(start.cast_const(), length) };
+    let mut at = context.field(2, 0, 26) as usize;
+    if at < 32 {
+        at = stream::first_frame(input, 0).unwrap_or(32);
+    }
+    let Some(frame) = stream::read_frame(input, at) else {
+        context.set_field(0, 20 + current, 1, 0);
+        return true;
+    };
+    let mut pcm = vec![0_i16; FRAME_SAMPLES * channels];
+    let mut next = frame.next;
+    let loops = context.field(0, 12, 8);
+    let loop_end = context.field(4, 0, 26) as usize;
+    let ends_loop = loop_end != 0
+        && (frame.start == loop_end
+            || (frame.start < loop_end && frame.next.is_none_or(|after| loop_end < after)));
+    let looping = loops > 0 && ends_loop;
+    if looping {
+        pcm.truncate((context.field(1, 12, 2) as usize + 1) * SUBFRAME_SAMPLES * channels);
+        next = Some(context.field(3, 0, 26) as usize);
+        if loops != 255 {
+            context.set_field(0, 12, 8, loops - 1);
+        }
+    }
+    let skipped = (voice.skip * channels).min(pcm.len());
+    voice.skip -= skipped / channels;
+    voice.pcm.extend(pcm.get(skipped..).unwrap_or_default());
+    if looping {
+        voice.skip = context.field(1, 17, 3) as usize * SUBFRAME_SAMPLES;
+    }
+    if next.is_none() {
+        context.set_field(0, 20 + current, 1, 0);
+    }
+    context.set_field(2, 0, 26, u32::try_from(next.unwrap_or(0)).unwrap_or(0));
+    true
+}

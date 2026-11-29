@@ -13,6 +13,7 @@ name = "ravana_rt"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ravana-audio.workspace = true
 ravana-core.workspace = true
 ravana-gpu.workspace = true
 ravana-hle.workspace = true

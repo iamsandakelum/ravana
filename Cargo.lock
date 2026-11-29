@@ -353,6 +353,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "opus-pure"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5afacd236411dddcc284983066ef66b27e306e53ce4de85cd745b3da9be8a0be"
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -396,6 +402,16 @@ dependencies = [
  "ravana-title",
  "sha2",
  "zlib-rs",
+]
+
+[[package]]
+name = "ravana-audio"
+version = "0.1.0"
+dependencies = [
+ "opus-pure",
+ "ravana-sys",
+ "tracing",
+ "windows",
 ]
 
 [[package]]
@@ -474,6 +490,7 @@ dependencies = [
 name = "ravana-rt"
 version = "0.1.0"
 dependencies = [
+ "ravana-audio",
  "ravana-core",
  "ravana-gpu",
  "ravana-hle",
