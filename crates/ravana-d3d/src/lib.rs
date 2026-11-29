@@ -5,6 +5,7 @@ mod commands;
 mod compute;
 mod error;
 mod gpu;
+mod heap;
 pub mod probe;
 mod validate;
 
@@ -13,4 +14,5 @@ pub use commands::Commands;
 pub use compute::{ComputeProgram, RootParameter, Timestamps};
 pub use error::{D3dError, D3dResult};
 pub use gpu::Gpu;
+pub use heap::DescriptorHeap;
 pub use validate::validate_dxil;

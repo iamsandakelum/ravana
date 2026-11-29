@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList,
 };
 
-use crate::{Buffer, ComputeProgram, Timestamps};
+use crate::{Buffer, ComputeProgram, DescriptorHeap, Timestamps};
 
 /// A command list being recorded by [`crate::Gpu::run`].
 #[derive(Debug)]
@@ -35,6 +35,20 @@ impl<'list> Commands<'list> {
         unsafe {
             self.list
                 .SetComputeRoot32BitConstants(index, count, values.as_ptr().cast(), 0);
+        }
+    }
+
+    /// Makes `heap` the heap programs take views from by index; set before
+    /// the program whose root signature indexes it.
+    pub fn use_heap(&mut self, heap: &DescriptorHeap) {
+        unsafe { self.list.SetDescriptorHeaps(&[Some(heap.heap().clone())]) };
+    }
+
+    /// Binds `buffer` as the root constant buffer view at `index`.
+    pub fn root_cbv(&mut self, index: u32, buffer: &Buffer) {
+        unsafe {
+            self.list
+                .SetComputeRootConstantBufferView(index, buffer.gpu_address());
         }
     }
 

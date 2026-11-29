@@ -47,6 +47,38 @@ struct Descriptor {
     add_lane: Value,
 }
 
+/// Where one half's buffer access lands.
+#[derive(Debug, Clone, Copy)]
+struct BufferPlace {
+    /// The view holding the memory.
+    handle: Value,
+    /// The byte offset of the access in the view.
+    start: Value,
+    /// The buffer's descriptor.
+    descriptor: Descriptor,
+    /// The record index.
+    index: Value,
+    /// The byte offset within the record.
+    offset: Value,
+}
+
+/// A data share atomic, by what it makes of the old value.
+#[derive(Debug, Clone, Copy)]
+enum SharedAtomic {
+    /// One the PC does as it is.
+    Direct(Atomic),
+    /// Stores the second data value where the old one equals the first.
+    CompareStore,
+    /// The data minus the old value.
+    ReverseSubtract,
+    /// The old value plus one, wrapping to zero at the data.
+    Increment,
+    /// The old value minus one, wrapping to the data at zero and above it.
+    Decrement,
+    /// The old value with the first data's bits cleared and the second's set.
+    MaskOr,
+}
+
 /// How many dwords a memory opcode moves, by its name.
 fn dwords_of(name: &str) -> u32 {
     if name.ends_with("x4") || name.ends_with("b128") {
@@ -309,6 +341,12 @@ impl Translator<'_> {
         if name.starts_with("buffer_gl") {
             return Ok(());
         }
+        if name.contains("_atomic_") {
+            for half in 0..self.halves {
+                self.memory_atomic(instruction, name, half)?;
+            }
+            return Ok(());
+        }
         let load = name.contains("load_dword");
         let store = name.contains("store_dword");
         if !load && !store {
@@ -324,14 +362,12 @@ impl Translator<'_> {
         Ok(())
     }
 
-    /// One half's buffer load or store.
-    fn buffer_access(
+    /// Where one half's buffer access lands.
+    fn buffer_place(
         &mut self,
         instruction: &Instruction,
-        name: &str,
-        load: bool,
         half: u8,
-    ) -> Result<(), Refusal> {
+    ) -> Result<BufferPlace, Refusal> {
         let (first, second) = (instruction.words[0], instruction.words[1]);
         if bits(first, 16, 1) != 0 || bits(second, 23, 1) != 0 {
             return Err(Refusal::Feature(
@@ -340,7 +376,6 @@ impl Translator<'_> {
         }
         let (offset_enabled, index_enabled) = (bits(first, 12, 1) != 0, bits(first, 13, 1) != 0);
         let address_register = byte(second, 0, 8);
-        let data = byte(second, 8, 8);
         let descriptor = self.descriptor(byte(second, 16, 5) * 4);
         let scalar_offset = self.source(half_field(second, 24), crate::isa::Ty::U32, 0, 0)?;
         let mut index = if index_enabled {
@@ -370,6 +405,32 @@ impl Translator<'_> {
         let within = self.cast(Cast::ZExt, within, long);
         let address = self.binary(Binary::Add, descriptor.base, within);
         let (handle, start) = self.locate(address, true);
+        Ok(BufferPlace {
+            handle,
+            start,
+            descriptor,
+            index,
+            offset,
+        })
+    }
+
+    /// One half's buffer load or store.
+    fn buffer_access(
+        &mut self,
+        instruction: &Instruction,
+        name: &str,
+        load: bool,
+        half: u8,
+    ) -> Result<(), Refusal> {
+        let data = byte(instruction.words[1], 8, 8);
+        let BufferPlace {
+            handle,
+            start,
+            descriptor,
+            index,
+            offset,
+        } = self.buffer_place(instruction, half)?;
+        let zero = self.int(0);
         let count = dwords_of(name);
         let outside: Vec<Value> = (0..count)
             .map(|dword| self.out_of_range(&descriptor, index, offset, dword))
@@ -425,13 +486,12 @@ impl Translator<'_> {
         self.select(is_zero, with_offset, structured_or)
     }
 
-    /// One half's global load or store.
-    fn global_access(&mut self, instruction: &Instruction, name: &str, load: bool, half: u8) {
+    /// Where one half's global access lands: the view and the byte offset
+    /// in it.
+    fn global_place(&mut self, instruction: &Instruction, half: u8) -> (Value, Value) {
         let (first, second) = (instruction.words[0], instruction.words[1]);
         let address_register = byte(second, 0, 8);
-        let data = byte(second, 8, 8);
         let scalar_register = byte(second, 16, 7);
-        let destination = byte(second, 24, 8);
         let immediate = i64::from((bits(first, 0, 12).cast_signed() << 20) >> 20);
         let long = self.types.long;
         let (address, varying) = if scalar_register == NO_REGISTER {
@@ -446,7 +506,15 @@ impl Translator<'_> {
         };
         let immediate = self.long(immediate.cast_unsigned());
         let address = self.binary(Binary::Add, address, immediate);
-        let (handle, start) = self.locate(address, varying);
+        self.locate(address, varying)
+    }
+
+    /// One half's global load or store.
+    fn global_access(&mut self, instruction: &Instruction, name: &str, load: bool, half: u8) {
+        let second = instruction.words[1];
+        let data = byte(second, 8, 8);
+        let destination = byte(second, 24, 8);
+        let (handle, start) = self.global_place(instruction, half);
         let count = dwords_of(name);
         if load {
             let loaded = self.load_dwords(handle, start, count);
@@ -462,6 +530,111 @@ impl Translator<'_> {
                 translator.store_dwords(handle, start, &values);
             });
         }
+    }
+
+    /// One half's buffer or global atomic on 32-bit integers, giving the
+    /// memory's old value to the data register, or to the destination for
+    /// global ones, when asked. Lanes out of a buffer's range neither change
+    /// memory nor read it, and get zero.
+    fn memory_atomic(
+        &mut self,
+        instruction: &Instruction,
+        name: &'static str,
+        half: u8,
+    ) -> Result<(), Refusal> {
+        let stem = name
+            .trim_start_matches("buffer_atomic_")
+            .trim_start_matches("global_atomic_");
+        let code = match stem {
+            "add" | "sub" => Some(0),
+            "and" => Some(1),
+            "or" => Some(2),
+            "xor" => Some(3),
+            "smin" => Some(4),
+            "smax" => Some(5),
+            "umin" => Some(6),
+            "umax" => Some(7),
+            "swap" => Some(8),
+            "cmpswap" => None,
+            _ => return Err(Refusal::Opcode(name)),
+        };
+        let (first, second) = (instruction.words[0], instruction.words[1]);
+        let data = byte(second, 8, 8);
+        let yes = self.module.bool(true);
+        let (handle, start, inside, returning, target) = if instruction.encoding == Encoding::Global
+        {
+            let (handle, start) = self.global_place(instruction, half);
+            (
+                handle,
+                start,
+                yes,
+                bits(first, 16, 1) != 0,
+                byte(second, 24, 8),
+            )
+        } else {
+            let place = self.buffer_place(instruction, half)?;
+            let outside = self.out_of_range(&place.descriptor, place.index, place.offset, 0);
+            let inside = self.binary(Binary::Xor, outside, yes);
+            (
+                place.handle,
+                place.start,
+                inside,
+                bits(first, 14, 1) != 0,
+                data,
+            )
+        };
+        let value = self.vgpr(data, half);
+        let value = if stem == "sub" {
+            let zero = self.int(0);
+            self.binary(Binary::Sub, zero, value)
+        } else {
+            value
+        };
+        let compare = if code.is_none() {
+            Some(self.vgpr(data.wrapping_add(1), half))
+        } else {
+            None
+        };
+        let active = self.active(half);
+        let condition = self.binary(Binary::And, active, inside);
+        let types = self.types;
+        let parameters = [
+            types.handle,
+            types.int,
+            types.int,
+            types.int,
+            types.int,
+            types.int,
+        ];
+        let old = self.guarded_value(condition, types.int, |translator| {
+            let undef = translator.module.undef(types.int);
+            match (code, compare) {
+                (Some(code), _) => {
+                    let code = translator.int(code);
+                    translator.call(
+                        Operation::AtomicBinOp,
+                        types.int,
+                        types.int,
+                        &parameters,
+                        &[handle, code, start, undef, undef, value],
+                    )
+                }
+                (None, compare) => {
+                    let compare = compare.unwrap_or(undef);
+                    translator.call(
+                        Operation::AtomicCompareExchange,
+                        types.int,
+                        types.int,
+                        &parameters,
+                        &[handle, start, undef, undef, compare, value],
+                    )
+                }
+            }
+        });
+        if returning {
+            self.set_vgpr(target, half, old);
+        }
+        Ok(())
     }
 
     /// The group-shared array standing for the local data share, made the
@@ -539,13 +712,18 @@ impl Translator<'_> {
             vec![offset0 | offset1 << 8]
         };
         if name.starts_with("ds_read") {
+            if name.contains("addtid") {
+                return Err(Refusal::Opcode(name));
+            }
             if name.contains("u8")
                 || name.contains("i8")
                 || name.contains("u16")
                 || name.contains("i16")
-                || name.contains("addtid")
             {
-                return Err(Refusal::Opcode("sub-dword data share reads"));
+                let position = positions.first().copied().unwrap_or(0);
+                let offset = self.int(position);
+                let byte_address = self.binary(Binary::Add, address, offset);
+                return self.shared_read_small(name, byte_address, destination, half);
             }
             let per = if paired {
                 element_dwords
@@ -569,8 +747,14 @@ impl Translator<'_> {
             return Ok(());
         }
         if name.starts_with("ds_write") {
-            if name.contains("b8") || name.contains("b16") || name.contains("addtid") {
-                return Err(Refusal::Opcode("sub-dword data share writes"));
+            if name.contains("addtid") {
+                return Err(Refusal::Opcode(name));
+            }
+            if name.contains("b8") || name.contains("b16") {
+                let position = positions.first().copied().unwrap_or(0);
+                let offset = self.int(position);
+                let byte_address = self.binary(Binary::Add, address, offset);
+                return self.shared_write_small(name, byte_address, data0, half);
             }
             let per = if paired {
                 element_dwords
@@ -600,51 +784,281 @@ impl Translator<'_> {
             return Ok(());
         }
         let position = positions.first().copied().unwrap_or(0);
-        self.data_share_atomic(name, position, address, data0, destination, half)
+        let offset = self.int(position);
+        let byte_address = self.binary(Binary::Add, address, offset);
+        self.data_share_atomic(name, byte_address, [data0, data1], destination, half)
     }
 
-    /// One half's data share atomic at byte `position` past `address`,
-    /// writing the old value to `destination` for `_rtn_` forms.
+    /// One half's data share atomic at byte `byte_address`, on the data
+    /// registers `data`, writing the old value to `destination` for `_rtn_`
+    /// forms.
     fn data_share_atomic(
         &mut self,
         name: &'static str,
-        position: u32,
-        address: Value,
-        data: u8,
+        byte_address: Value,
+        data: [u8; 2],
         destination: u8,
         half: u8,
     ) -> Result<(), Refusal> {
         let returning = name.contains("_rtn_");
         let stem = name.trim_start_matches("ds_").replace("rtn_", "");
-        let operation = match stem.as_str() {
-            "add_u32" => Atomic::Add,
-            "sub_u32" => Atomic::Sub,
-            "and_b32" => Atomic::And,
-            "or_b32" => Atomic::Or,
-            "xor_b32" => Atomic::Xor,
-            "min_i32" => Atomic::Min,
-            "max_i32" => Atomic::Max,
-            "min_u32" => Atomic::UMin,
-            "max_u32" => Atomic::UMax,
-            "wrxchg_b32" => Atomic::Exchange,
+        let atomic = match stem.as_str() {
+            "add_u32" => SharedAtomic::Direct(Atomic::Add),
+            "sub_u32" => SharedAtomic::Direct(Atomic::Sub),
+            "and_b32" => SharedAtomic::Direct(Atomic::And),
+            "or_b32" => SharedAtomic::Direct(Atomic::Or),
+            "xor_b32" => SharedAtomic::Direct(Atomic::Xor),
+            "min_i32" => SharedAtomic::Direct(Atomic::Min),
+            "max_i32" => SharedAtomic::Direct(Atomic::Max),
+            "min_u32" => SharedAtomic::Direct(Atomic::UMin),
+            "max_u32" => SharedAtomic::Direct(Atomic::UMax),
+            "wrxchg_b32" => SharedAtomic::Direct(Atomic::Exchange),
+            "cmpst_b32" => SharedAtomic::CompareStore,
+            "rsub_u32" => SharedAtomic::ReverseSubtract,
+            "inc_u32" => SharedAtomic::Increment,
+            "dec_u32" => SharedAtomic::Decrement,
+            "mskor_b32" => SharedAtomic::MaskOr,
             _ => return Err(Refusal::Opcode(name)),
         };
-        let offset = self.int(position);
-        let byte_address = self.binary(Binary::Add, address, offset);
         let two = self.int(2);
         let index = self.binary(Binary::LShr, byte_address, two);
-        let value = self.vgpr(data, half);
+        let first = self.vgpr(data[0], half);
+        let second = match atomic {
+            SharedAtomic::CompareStore | SharedAtomic::MaskOr => self.vgpr(data[1], half),
+            _ => first,
+        };
         let (element, inside) = self.shared_element(index)?;
         let active = self.active(half);
         let condition = self.binary(Binary::And, active, inside);
         let int = self.types.int;
-        let old = self.guarded_value(condition, int, |translator| {
-            translator
-                .module
-                .atomic(translator.block, operation, element, value)
+        let old = self.guarded_value(condition, int, |translator| match atomic {
+            SharedAtomic::Direct(operation) => {
+                translator
+                    .module
+                    .atomic(translator.block, operation, element, first)
+            }
+            SharedAtomic::CompareStore => {
+                let pair =
+                    translator
+                        .module
+                        .compare_exchange(translator.block, element, first, second);
+                translator.module.extract(translator.block, pair, 0)
+            }
+            _ => translator.shared_update(element, |translator, old| {
+                translator.shared_new_value(atomic, old, first, second)
+            }),
         });
         if returning {
             self.set_vgpr(destination, half, old);
+        }
+        Ok(())
+    }
+
+    /// What `atomic` makes of the old value `old` with data `first` and
+    /// `second`.
+    fn shared_new_value(
+        &mut self,
+        atomic: SharedAtomic,
+        old: Value,
+        first: Value,
+        second: Value,
+    ) -> Value {
+        let [zero, one] = [0, 1].map(|value| self.int(value));
+        match atomic {
+            SharedAtomic::ReverseSubtract => self.binary(Binary::Sub, first, old),
+            SharedAtomic::Increment => {
+                let wraps = self.compare(Predicate::UGe, old, first);
+                let next = self.binary(Binary::Add, old, one);
+                self.select(wraps, zero, next)
+            }
+            SharedAtomic::Decrement => {
+                let empty = self.compare(Predicate::Eq, old, zero);
+                let above = self.compare(Predicate::UGt, old, first);
+                let wraps = self.binary(Binary::Or, empty, above);
+                let previous = self.binary(Binary::Sub, old, one);
+                self.select(wraps, first, previous)
+            }
+            SharedAtomic::MaskOr => {
+                let ones = self.int(u32::MAX);
+                let keep = self.binary(Binary::Xor, first, ones);
+                let kept = self.binary(Binary::And, old, keep);
+                self.binary(Binary::Or, kept, second)
+            }
+            SharedAtomic::Direct(_) | SharedAtomic::CompareStore => old,
+        }
+    }
+
+    /// Replaces the data share dword at `element` by what `update` makes of
+    /// it, retrying until no other lane wrote it in between; the old value.
+    fn shared_update(
+        &mut self,
+        element: Value,
+        update: impl FnOnce(&mut Self, Value) -> Value,
+    ) -> Value {
+        let int = self.types.int;
+        let start = self.block;
+        let guess = self.module.load(start, element, false);
+        let header = self.module.block();
+        let done = self.module.block();
+        self.module.jump(start, header);
+        self.ssa.connect(start, header);
+        self.block = header;
+        let old = self.module.phi(header, int);
+        let new = update(self, old);
+        let tail = self.block;
+        let pair = self.module.compare_exchange(tail, element, old, new);
+        let seen = self.module.extract(tail, pair, 0);
+        let stored = self.module.extract(tail, pair, 1);
+        self.module.branch(tail, stored, done, header);
+        self.module.incoming(old, guess, start);
+        self.module.incoming(old, seen, tail);
+        self.ssa.connect(tail, header);
+        self.ssa.connect(tail, done);
+        self.ssa.seal(&mut self.module, header);
+        self.ssa.seal(&mut self.module, done);
+        self.block = done;
+        seen
+    }
+
+    /// Sets the bits `mask` selects in data share dword `index` to `bits` in
+    /// active lanes where `condition` holds, leaving the rest of the dword
+    /// as other lanes write it.
+    fn shared_merge(
+        &mut self,
+        index: Value,
+        mask: Value,
+        bits: Value,
+        condition: Value,
+        half: u8,
+    ) -> Result<(), Refusal> {
+        let (element, inside) = self.shared_element(index)?;
+        let active = self.active(half);
+        let condition = self.binary(Binary::And, condition, active);
+        let condition = self.binary(Binary::And, condition, inside);
+        let ones = self.int(u32::MAX);
+        let keep = self.binary(Binary::Xor, mask, ones);
+        self.guarded(condition, |translator| {
+            translator.shared_update(element, |translator, old| {
+                let kept = translator.binary(Binary::And, old, keep);
+                translator.binary(Binary::Or, kept, bits)
+            });
+        });
+        Ok(())
+    }
+
+    /// The dword index, and the bit shift within it, of data share byte
+    /// `byte_address`.
+    fn shared_byte(&mut self, byte_address: Value) -> (Value, Value) {
+        let [two, three] = [2, 3].map(|value| self.int(value));
+        let index = self.binary(Binary::LShr, byte_address, two);
+        let within = self.binary(Binary::And, byte_address, three);
+        (index, self.binary(Binary::Shl, within, three))
+    }
+
+    /// The `width`-bit value at data share byte `byte_address`, zero
+    /// extended; bytes outside the data share read as zero.
+    fn shared_bytes(&mut self, byte_address: Value, width: u32) -> Result<Value, Refusal> {
+        let (index, shift) = self.shared_byte(byte_address);
+        let zero = self.int(0);
+        let (element, inside) = self.shared_element(index)?;
+        let low = self.module.load(self.block, element, false);
+        let low = self.select(inside, low, zero);
+        let mut value = self.binary(Binary::LShr, low, shift);
+        if width == 16 {
+            let one = self.int(1);
+            let next = self.binary(Binary::Add, index, one);
+            let (element, inside) = self.shared_element(next)?;
+            let high = self.module.load(self.block, element, false);
+            let high = self.select(inside, high, zero);
+            let eight = self.int(8);
+            let carried = self.binary(Binary::Shl, high, eight);
+            let last = self.int(24);
+            let straddles = self.compare(Predicate::Eq, shift, last);
+            let carried = self.select(straddles, carried, zero);
+            value = self.binary(Binary::Or, value, carried);
+        }
+        let mask = self.int((1 << width) - 1);
+        Ok(self.binary(Binary::And, value, mask))
+    }
+
+    /// One half's data share read of a byte or 16-bit value at byte
+    /// `byte_address`, sign or zero extended into `destination`, or into
+    /// its low or high half for the `d16` forms, which keep the other half.
+    fn shared_read_small(
+        &mut self,
+        name: &str,
+        byte_address: Value,
+        destination: u8,
+        half: u8,
+    ) -> Result<(), Refusal> {
+        let width = if name.contains("u16") || name.contains("i16") {
+            16
+        } else {
+            8
+        };
+        let value = self.shared_bytes(byte_address, width)?;
+        let value = if name.contains("_i8") || name.contains("_i16") {
+            let shift = self.int(32 - width);
+            let raised = self.binary(Binary::Shl, value, shift);
+            self.binary(Binary::AShr, raised, shift)
+        } else {
+            value
+        };
+        let value = if name.contains("_d16") {
+            let old = self.vgpr(destination, half);
+            let low_mask = self.int(0xFFFF);
+            let short = self.binary(Binary::And, value, low_mask);
+            if name.ends_with("_hi") {
+                let sixteen = self.int(16);
+                let moved = self.binary(Binary::Shl, short, sixteen);
+                let kept = self.binary(Binary::And, old, low_mask);
+                self.binary(Binary::Or, moved, kept)
+            } else {
+                let high_mask = self.int(0xFFFF_0000);
+                let kept = self.binary(Binary::And, old, high_mask);
+                self.binary(Binary::Or, short, kept)
+            }
+        } else {
+            value
+        };
+        self.set_vgpr(destination, half, value);
+        Ok(())
+    }
+
+    /// One half's data share write of a byte or 16-bit value at byte
+    /// `byte_address`, from the low bits of register `data` or from its high
+    /// half for the `d16_hi` forms. A 16-bit value may straddle two dwords.
+    fn shared_write_small(
+        &mut self,
+        name: &str,
+        byte_address: Value,
+        data: u8,
+        half: u8,
+    ) -> Result<(), Refusal> {
+        let width = if name.contains("b16") { 16 } else { 8 };
+        let value = self.vgpr(data, half);
+        let value = if name.ends_with("_hi") {
+            let sixteen = self.int(16);
+            self.binary(Binary::LShr, value, sixteen)
+        } else {
+            value
+        };
+        let ones = self.int((1 << width) - 1);
+        let value = self.binary(Binary::And, value, ones);
+        let (index, shift) = self.shared_byte(byte_address);
+        let mask = self.binary(Binary::Shl, ones, shift);
+        let bits = self.binary(Binary::Shl, value, shift);
+        let yes = self.module.bool(true);
+        self.shared_merge(index, mask, bits, yes, half)?;
+        if width == 16 {
+            let last = self.int(24);
+            let straddles = self.compare(Predicate::Eq, shift, last);
+            let one = self.int(1);
+            let next = self.binary(Binary::Add, index, one);
+            let eight = self.int(8);
+            let rest = self.binary(Binary::LShr, value, eight);
+            let byte_mask = self.int(0xFF);
+            self.shared_merge(next, byte_mask, rest, straddles, half)?;
         }
         Ok(())
     }
@@ -653,4 +1067,121 @@ impl Translator<'_> {
 /// The 8-bit scalar source field at bit `low` of `word`, as a source field.
 fn half_field(word: u32, low: u32) -> u16 {
     half(word, low, 8)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::translate::run::{
+        BASE, LITERAL, compute, ds, global, inline, mubuf, run, sopp, v, vop1, vop2,
+    };
+
+    /// The words of `parts`, in order.
+    fn program(parts: &[&[u32]]) -> Vec<u32> {
+        parts.concat()
+    }
+
+    /// Bytes and 16-bit values written to and read from the data share at
+    /// any alignment land where the console puts them, sign extended where
+    /// asked.
+    #[test]
+    fn moves_small_values_through_the_data_share() {
+        let wait = [sopp("s_waitcnt", 0), sopp("s_barrier", 0)];
+        let words = program(&[
+            &[vop2("v_add_nc_u32", 1, LITERAL, v(0)), 0xC0],
+            &[vop2("v_lshlrev_b32", 3, inline(2), v(0))],
+            &[vop1("v_mov_b32", 4, inline(-1))],
+            &ds("ds_write_b32", 3, [4, 0], 0, 0),
+            &wait,
+            &ds("ds_write_b8", 0, [1, 0], 0, 0),
+            &[vop2("v_lshlrev_b32", 5, inline(1), v(0))],
+            &[vop2("v_add_nc_u32", 5, inline(63), v(5))],
+            &[vop2("v_mul_u32_u24", 6, LITERAL, v(0)), 0x101],
+            &[vop2("v_add_nc_u32", 6, LITERAL, v(6)), 0x2010],
+            &ds("ds_write_b16", 5, [6, 0], 0, 0),
+            &wait,
+            &ds("ds_read_b32", 3, [0, 0], 7, 0),
+            &ds("ds_read_u16", 5, [0, 0], 8, 0),
+            &ds("ds_read_i8", 0, [0, 0], 9, 0),
+            &[sopp("s_waitcnt", 0)],
+            &global("global_store_dword", 3, 7, 0, 0, 0, false),
+            &global("global_store_dword", 3, 8, 0, 0, 128, false),
+            &global("global_store_dword", 3, 9, 0, 0, 256, false),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let Some(memory) = run(&compute(&words, false, 32, 512), 1, &[BASE, 0], &[0; 96]) else {
+            return;
+        };
+        let mut shared = [0xFF_u8; 128];
+        for (lane, byte) in (0..32_u8).zip(0_usize..) {
+            shared[byte] = 0xC0 + lane;
+            let value = (0x101 * u32::from(lane) + 0x2010).to_le_bytes();
+            shared[63 + 2 * byte] = value[0];
+            shared[64 + 2 * byte] = value[1];
+        }
+        for (lane, at) in (0..32_u32).zip(0_usize..) {
+            let dword = u32::from_le_bytes(shared[at * 4..at * 4 + 4].try_into().unwrap());
+            assert_eq!(memory[at], dword, "dword {lane}");
+            assert_eq!(memory[32 + at], 0x101 * lane + 0x2010, "short {lane}");
+            assert_eq!(memory[64 + at], (0xC0 + lane) | 0xFFFF_FF00, "byte {lane}");
+        }
+    }
+
+    /// Atomics on the data share, global memory and buffers give each lane
+    /// its own old value; a buffer's range check drops lanes outside it.
+    #[test]
+    fn runs_atomics() {
+        let wait = [sopp("s_waitcnt", 0), sopp("s_barrier", 0)];
+        let words = program(&[
+            &[vop1("v_mov_b32", 4, inline(0))],
+            &[vop1("v_mov_b32", 1, inline(1))],
+            &[vop1("v_mov_b32", 5, LITERAL), 1000],
+            &ds("ds_write_b32", 4, [4, 0], 0, 0),
+            &wait,
+            &ds("ds_inc_rtn_u32", 4, [5, 0], 2, 0),
+            &wait,
+            &ds("ds_read_b32", 4, [0, 0], 6, 0),
+            &global("global_atomic_add", 4, 1, 0, 8, 0, true),
+            &[vop2("v_lshlrev_b32", 3, inline(2), v(0))],
+            &[vop2("v_add_nc_u32", 9, LITERAL, v(0)), 100],
+            &[vop1("v_mov_b32", 10, inline(1))],
+            &mubuf("buffer_atomic_cmpswap", 3, 9, 4, true),
+            &[sopp("s_waitcnt", 0)],
+            &global("global_store_dword", 3, 2, 0, 0, 4, false),
+            &global("global_store_dword", 3, 8, 0, 0, 132, false),
+            &global("global_store_dword", 3, 6, 0, 0, 260, false),
+            &global("global_store_dword", 3, 9, 0, 0, 388, false),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let mut memory = vec![0_u32; 512];
+        memory[256..260].copy_from_slice(&[0, 1, 2, 3]);
+        let descriptor = [BASE + 1024, 0, 16, 3 << 28];
+        let user = [
+            BASE,
+            0,
+            0,
+            0,
+            descriptor[0],
+            descriptor[1],
+            descriptor[2],
+            descriptor[3],
+        ];
+        let Some(memory) = run(&compute(&words, false, 32, 512), 1, &user, &memory) else {
+            return;
+        };
+        let sorted = |range: std::ops::Range<usize>| {
+            let mut values = memory[range].to_vec();
+            values.sort_unstable();
+            values
+        };
+        let lanes: Vec<u32> = (0..32).collect();
+        assert_eq!(memory[0], 32);
+        assert_eq!(sorted(1..33), lanes);
+        assert_eq!(sorted(33..65), lanes);
+        assert!(memory[65..97].iter().all(|&value| value == 32));
+        for (lane, &returned) in (0_u32..).zip(&memory[97..129]) {
+            let old = if lane < 4 { lane } else { 0 };
+            assert_eq!(returned, old, "returned {lane}");
+        }
+        assert_eq!(&memory[256..260], &[0, 101, 2, 3]);
+    }
 }

@@ -70,6 +70,10 @@ pub enum Operation {
     Fma = 47,
     /// A row of a constant buffer.
     CBufferLoadLegacy = 59,
+    /// An atomic operation on a resource's memory; the old value.
+    AtomicBinOp = 78,
+    /// An atomic compare and exchange on a resource's memory; the old value.
+    AtomicCompareExchange = 79,
     /// A thread-group barrier and memory fence.
     Barrier = 80,
     /// Discards the pixel when a condition holds.
@@ -159,6 +163,8 @@ impl Operation {
             Self::WavePrefixBitCount => "wavePrefixOp",
             Self::FMad | Self::Fma => "tertiary",
             Self::CBufferLoadLegacy => "cbufferLoadLegacy",
+            Self::AtomicBinOp => "atomicBinOp",
+            Self::AtomicCompareExchange => "atomicCompareExchange",
             Self::Barrier => "barrier",
             Self::ThreadId => "threadId",
             Self::GroupId => "groupId",
@@ -193,6 +199,8 @@ impl Operation {
             | Self::WaveAllBitCount
             | Self::WavePrefixBitCount
             | Self::RawBufferStore
+            | Self::AtomicBinOp
+            | Self::AtomicCompareExchange
             | Self::StoreOutput
             | Self::Discard => Attributes::NoUnwind,
             _ => Attributes::ReadNone,

@@ -9,6 +9,8 @@ mod cfg;
 mod io;
 mod memory;
 mod pixel;
+#[cfg(test)]
+mod run;
 mod scalar;
 mod ssa;
 mod vector;

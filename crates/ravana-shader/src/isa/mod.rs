@@ -217,7 +217,7 @@ impl Encoding {
     }
 
     /// The encoding's opcode table.
-    fn table(self) -> &'static [Option<Op>] {
+    pub(crate) fn table(self) -> &'static [Option<Op>] {
         match self {
             Self::Sop2 => &opcodes::SOP2,
             Self::Sopk => &opcodes::SOPK,
