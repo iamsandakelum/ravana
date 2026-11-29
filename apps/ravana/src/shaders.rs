@@ -21,6 +21,7 @@ use ravana_shader::archive::{self, Record};
 use ravana_shader::container::{Container, Tag};
 use ravana_shader::isa::{self, Encoding};
 use ravana_shader::native::{self, Program, Stage};
+use ravana_shader::translate;
 
 /// The archive holding the game's shaders.
 const ARCHIVE: &str = "shaders.rpf";
@@ -29,12 +30,16 @@ const ARCHIVE: &str = "shaders.rpf";
 const READ_CHUNK: u64 = 8 << 20;
 
 /// The census's stages, as the progress panel shows them.
-const STAGES: [(&str, Unit); 4] = [
+const STAGES: [(&str, Unit); 5] = [
     ("Reading", Unit::Bytes),
     ("Finding", Unit::Bytes),
     ("Unpacking", Unit::Items),
     ("Decoding", Unit::Items),
+    ("Translating", Unit::Items),
 ];
+
+/// The stack each worker gets: translation recurses through the blocks.
+const WORKER_STACK: usize = 64 << 20;
 
 /// How many unknown opcodes and failures the report lists.
 const LISTED: usize = 12;
@@ -66,6 +71,14 @@ struct Tally {
     failures: Vec<(String, String)>,
     /// How many could not be read.
     failed: u64,
+    /// Programs translated.
+    translated: u64,
+    /// The bytes of their PC containers.
+    translated_bytes: u64,
+    /// Why programs were not translated, how often, and one of them.
+    refusals: BTreeMap<String, (u64, String)>,
+    /// The translated programs kept for checking, by name.
+    kept: Vec<(String, Vec<u8>)>,
 }
 
 impl Tally {
@@ -96,6 +109,12 @@ impl Tally {
         }
         let room = LISTED.saturating_sub(self.failures.len());
         self.failures.extend(other.failures.into_iter().take(room));
+        self.translated += other.translated;
+        self.translated_bytes += other.translated_bytes;
+        for (reason, (count, example)) in other.refusals {
+            self.refusals.entry(reason).or_insert((0, example)).0 += count;
+        }
+        self.kept.extend(other.kept);
     }
 }
 
@@ -181,10 +200,13 @@ fn work(
     next: &AtomicUsize,
     seen: &Mutex<HashSet<[u8; 32]>>,
     progress: &Progress,
+    keep: bool,
 ) -> Tally {
     let unpacking = progress.stage(2);
     let decoding = progress.stage(3);
+    let translating = progress.stage(4);
     let mut tally = Tally::default();
+    let mut kept = Vec::new();
     while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
         let name = label(record);
         unpacking.show(&name);
@@ -209,14 +231,29 @@ fn work(
         }
         tally.containers += 1;
         tally.container_bytes += container.len() as u64;
-        let warnings = examine(&container, &name, &mut tally, &decoding);
+        let warnings = examine(
+            &container,
+            &name,
+            &mut tally,
+            &decoding,
+            &translating,
+            keep.then_some(&mut kept),
+        );
         progress.warn(warnings);
     }
+    tally.kept = kept;
     tally
 }
 
 /// Decodes the native programs of one container; the warnings it gives.
-fn examine(data: &[u8], name: &str, tally: &mut Tally, decoding: &progress::Stage) -> u64 {
+fn examine(
+    data: &[u8],
+    name: &str,
+    tally: &mut Tally,
+    decoding: &progress::Stage,
+    translating: &progress::Stage,
+    mut kept: Option<&mut Vec<(String, Vec<u8>)>>,
+) -> u64 {
     let container = match Container::parse(data) {
         Ok(container) => container,
         Err(error) => {
@@ -239,10 +276,29 @@ fn examine(data: &[u8], name: &str, tally: &mut Tally, decoding: &progress::Stag
         return 0;
     }
     decoding.grow(programs.len() as u64);
+    translating.grow(programs.len() as u64);
     let mut warnings = 0;
     for program in &programs {
         warnings += decode(program, name, tally);
         decoding.advance(1);
+        translating.show(name);
+        match translate::translate(program) {
+            Ok(translation) => {
+                tally.translated += 1;
+                tally.translated_bytes += translation.container.len() as u64;
+                if let Some(kept) = kept.as_deref_mut() {
+                    kept.push((name.to_owned(), translation.container));
+                }
+            }
+            Err(refusal) => {
+                tally
+                    .refusals
+                    .entry(refusal.to_string())
+                    .or_insert_with(|| (0, name.to_owned()))
+                    .0 += 1;
+            }
+        }
+        translating.advance(1);
     }
     warnings
 }
@@ -289,7 +345,7 @@ fn share(part: u64, whole: u64) -> String {
 ///
 /// Returns an error when no game folder is configured or the archive
 /// cannot be read.
-pub(crate) fn census(config: &Config) -> Result<String> {
+pub(crate) fn census(config: &Config, check: bool) -> Result<String> {
     let path = archive_path(config)?;
     let size = std::fs::metadata(&path)
         .with_context(|| format!("reading {}", path.display()))?
@@ -303,14 +359,21 @@ pub(crate) fn census(config: &Config) -> Result<String> {
     let data = read(&path, &progress.stage(0))?;
     let records = find(&data, &progress.stage(1));
     let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
-    let (unpacking, decoding) = (progress.stage(2), progress.stage(3));
+    let (unpacking, decoding, translating) =
+        (progress.stage(2), progress.stage(3), progress.stage(4));
     unpacking.begin(records.len() as u64);
     decoding.begin(0);
+    translating.begin(0);
     let next = AtomicUsize::new(0);
     let seen = Mutex::new(HashSet::with_capacity(records.len()));
     let tally = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
-            .map(|_| scope.spawn(|| work(&records, &next, &seen, &progress)))
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK)
+                    .spawn_scoped(scope, || work(&records, &next, &seen, &progress, check))
+                    .ok()
+            })
             .collect();
         let mut tally = Tally::default();
         for worker in workers {
@@ -322,8 +385,48 @@ pub(crate) fn census(config: &Config) -> Result<String> {
     });
     unpacking.finish();
     decoding.finish();
+    translating.finish();
     let taken = progress.finish();
-    Ok(report(&tally, records.len(), size, taken, threads))
+    let mut out = report(&tally, records.len(), size, taken, threads);
+    if check {
+        out.push_str(&check_pipelines(&tally.kept)?);
+    }
+    Ok(out)
+}
+
+/// Builds a pipeline of every program in `kept` on this PC's graphics
+/// card; a report of those refused.
+///
+/// # Errors
+///
+/// Returns an error when there is no Direct3D 12 device.
+fn check_pipelines(kept: &[(String, Vec<u8>)]) -> Result<String> {
+    let gpu = ravana_d3d::Gpu::new().context("creating a Direct3D 12 device")?;
+    let parameters = [ravana_d3d::RootParameter::Cbv(0)];
+    let mut refused: Vec<(String, String)> = Vec::new();
+    for (name, container) in kept {
+        if let Err(error) =
+            ravana_d3d::ComputeProgram::from_dxil(&gpu, container, &parameters, true)
+        {
+            refused.push((name.clone(), error.to_string()));
+        }
+    }
+    let accepted = kept.len() - refused.len();
+    let mut rows = vec![(
+        "pipelines",
+        format!(
+            "{} built · {} refused",
+            grouped(accepted as u64),
+            grouped(refused.len() as u64)
+        ),
+    )];
+    rows.extend(
+        refused
+            .iter()
+            .take(LISTED)
+            .map(|(name, error)| ("refused", format!("{name}: {error}"))),
+    );
+    Ok(banner("Pipeline check", &rows))
 }
 
 /// The census as text.
@@ -344,7 +447,20 @@ fn report(tally: &Tally, records: usize, size: u64, taken: Duration, threads: us
         }
     }
     rows.push(("mix", mix(tally)));
+    let programs: u64 = tally.programs.values().sum();
+    rows.push((
+        "translated",
+        format!(
+            "{} of {} programs · {} of PC programs",
+            grouped(tally.translated),
+            grouped(programs),
+            bytes(tally.translated_bytes)
+        ),
+    ));
     let mut out = banner("Shader census", &rows);
+    if !tally.refusals.is_empty() {
+        out.push_str(&refusals(tally));
+    }
     if !tally.unknown.is_empty() {
         out.push_str(&unknown_opcodes(tally));
     }
@@ -443,6 +559,33 @@ fn mix(tally: &Tally) -> String {
     shares.join(" · ")
 }
 
+/// Why programs were not translated, most common first.
+fn refusals(tally: &Tally) -> String {
+    let mut listed: Vec<_> = tally.refusals.iter().collect();
+    listed.sort_by_key(|&(_, &(count, _))| Reverse(count));
+    let lines: Vec<(String, String)> = listed
+        .iter()
+        .take(LISTED * 2)
+        .map(|(reason, (count, example))| {
+            (
+                (*reason).clone(),
+                format!("{} × · {example}", grouped(*count)),
+            )
+        })
+        .collect();
+    let rows: Vec<(&str, String)> = lines
+        .iter()
+        .map(|(label, value)| (label.as_str(), value.clone()))
+        .collect();
+    banner(
+        &format!(
+            "Not translated yet ({} reasons)",
+            grouped(tally.refusals.len() as u64)
+        ),
+        &rows,
+    )
+}
+
 /// The opcodes no table has, most common first.
 fn unknown_opcodes(tally: &Tally) -> String {
     let mut listed: Vec<_> = tally.unknown.iter().collect();
@@ -516,6 +659,29 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
             let listing = isa::listing(&program.patched_code(), program.wave64)
                 .with_context(|| format!("decoding {name}"))?;
             let _ = writeln!(out, "{listing}");
+            match translate::translate(program) {
+                Ok(translation) => {
+                    let folder = config.cache_dir().join("translated");
+                    config.create_dir(&folder)?;
+                    let file: String = name
+                        .chars()
+                        .map(|character| {
+                            if character.is_ascii_alphanumeric() {
+                                character
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    let path = folder.join(format!("{file}_{}.dxil", program.stage.name()));
+                    std::fs::write(&path, &translation.container)
+                        .with_context(|| format!("writing {}", path.display()))?;
+                    let _ = writeln!(out, "  translated: {}\n", path.display());
+                }
+                Err(refusal) => {
+                    let _ = writeln!(out, "  not translated: {refusal}\n");
+                }
+            }
         }
     }
     Ok(out)

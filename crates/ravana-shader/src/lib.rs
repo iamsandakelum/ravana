@@ -6,6 +6,7 @@ pub mod container;
 pub mod dxil;
 pub mod isa;
 pub mod native;
+pub mod translate;
 
 use zlib_rs::{InflateConfig, ReturnCode, decompress_slice};
 

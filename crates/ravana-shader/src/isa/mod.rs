@@ -345,7 +345,7 @@ impl Instruction {
     }
 
     /// Where execution goes after it.
-    fn flow(&self) -> Flow {
+    pub fn flow(&self) -> Flow {
         let name = self.name();
         match self.encoding {
             Encoding::Sopp => match name {
@@ -365,7 +365,7 @@ impl Instruction {
 
 /// Where execution goes after an instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Flow {
+pub enum Flow {
     /// To the next.
     Next,
     /// Nowhere the code says: the program ends or jumps by register.

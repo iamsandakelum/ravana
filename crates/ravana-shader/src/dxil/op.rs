@@ -8,6 +8,36 @@ use super::module::{Attributes, Block, Module, Type, TypeDef, Value};
 /// A DXIL operation, by its code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Operation {
+    /// The absolute value of a float.
+    FAbs = 6,
+    /// A float clamped to zero to one.
+    Saturate = 7,
+    /// Whether a float is NaN.
+    IsNaN = 8,
+    /// Whether a float is infinite.
+    IsInf = 9,
+    /// Cosine.
+    Cos = 12,
+    /// Sine.
+    Sin = 13,
+    /// Two to the power of a float.
+    Exp = 21,
+    /// The fraction of a float.
+    Frc = 22,
+    /// The base-two logarithm.
+    Log = 23,
+    /// The square root.
+    Sqrt = 24,
+    /// The reciprocal square root.
+    Rsqrt = 25,
+    /// Rounds to nearest, ties to even.
+    RoundNe = 26,
+    /// Rounds towards negative infinity.
+    RoundNi = 27,
+    /// Rounds towards positive infinity.
+    RoundPi = 28,
+    /// Rounds towards zero.
+    RoundZ = 29,
     /// Reverses the bits of an integer.
     Bfrev = 30,
     /// Counts the set bits of an integer.
@@ -22,6 +52,14 @@ pub enum Operation {
     FMax = 35,
     /// The smaller of two floats.
     FMin = 36,
+    /// The larger of two signed integers.
+    IMax = 37,
+    /// The smaller of two signed integers.
+    IMin = 38,
+    /// The larger of two unsigned integers.
+    UMax = 39,
+    /// The smaller of two unsigned integers.
+    UMin = 40,
     /// Multiply and add, without fusing.
     FMad = 46,
     /// Fused multiply and add.
@@ -48,6 +86,18 @@ pub enum Operation {
     WaveReadLaneAt = 117,
     /// A value from the first active lane.
     WaveReadLaneFirst = 118,
+    /// A value from a lane of the quad.
+    QuadReadLaneAt = 122,
+    /// A value from the quad's lane across, down or diagonally.
+    QuadOp = 123,
+    /// A 32-bit float as a 16-bit one, in the low bits.
+    LegacyF32ToF16 = 130,
+    /// The 16-bit float in the low bits as a 32-bit one.
+    LegacyF16ToF32 = 131,
+    /// The active lanes for which a condition holds.
+    WaveAllBitCount = 135,
+    /// The active lanes below this one for which a condition holds.
+    WavePrefixBitCount = 136,
     /// Loads from a raw or structured buffer.
     RawBufferLoad = 139,
     /// Stores to a raw or structured buffer.
@@ -64,11 +114,31 @@ impl Operation {
     /// The class the operation's function is named for.
     pub const fn class(self) -> &'static str {
         match self {
-            Self::Bfrev => "unary",
+            Self::FAbs
+            | Self::Saturate
+            | Self::Cos
+            | Self::Sin
+            | Self::Exp
+            | Self::Frc
+            | Self::Log
+            | Self::Sqrt
+            | Self::Rsqrt
+            | Self::RoundNe
+            | Self::RoundNi
+            | Self::RoundPi
+            | Self::RoundZ
+            | Self::Bfrev => "unary",
+            Self::IsNaN | Self::IsInf => "isSpecialFloat",
             Self::Countbits | Self::FirstbitLo | Self::FirstbitHi | Self::FirstbitSHi => {
                 "unaryBits"
             }
-            Self::FMax | Self::FMin => "binary",
+            Self::FMax | Self::FMin | Self::IMax | Self::IMin | Self::UMax | Self::UMin => "binary",
+            Self::QuadReadLaneAt => "quadReadLaneAt",
+            Self::QuadOp => "quadOp",
+            Self::LegacyF32ToF16 => "legacyF32ToF16",
+            Self::LegacyF16ToF32 => "legacyF16ToF32",
+            Self::WaveAllBitCount => "waveAllOp",
+            Self::WavePrefixBitCount => "wavePrefixOp",
             Self::FMad | Self::Fma => "tertiary",
             Self::CBufferLoadLegacy => "cbufferLoadLegacy",
             Self::Barrier => "barrier",
@@ -92,14 +162,17 @@ impl Operation {
     /// The attributes of the operation's function.
     pub const fn attributes(self) -> Attributes {
         match self {
-            Self::CBufferLoadLegacy
-            | Self::RawBufferLoad
-            | Self::WaveGetLaneIndex
-            | Self::WaveGetLaneCount => Attributes::ReadOnly,
+            Self::CBufferLoadLegacy | Self::RawBufferLoad | Self::WaveGetLaneIndex => {
+                Attributes::ReadOnly
+            }
             Self::Barrier => Attributes::NoDuplicate,
             Self::WaveActiveBallot
             | Self::WaveReadLaneAt
             | Self::WaveReadLaneFirst
+            | Self::QuadReadLaneAt
+            | Self::QuadOp
+            | Self::WaveAllBitCount
+            | Self::WavePrefixBitCount
             | Self::RawBufferStore => Attributes::NoUnwind,
             _ => Attributes::ReadNone,
         }
@@ -113,6 +186,10 @@ impl Operation {
                 | Self::WaveGetLaneIndex
                 | Self::WaveGetLaneCount
                 | Self::WaveActiveBallot
+                | Self::LegacyF32ToF16
+                | Self::LegacyF16ToF32
+                | Self::WaveAllBitCount
+                | Self::WavePrefixBitCount
                 | Self::AnnotateHandle
                 | Self::CreateHandleFromBinding
                 | Self::CreateHandleFromHeap

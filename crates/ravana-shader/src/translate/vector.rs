@@ -1,0 +1,1353 @@
+//! The vector unit's instructions: per-lane arithmetic under the execution
+//! mask, comparisons that make lane masks, and the instructions that move
+//! values between lanes.
+
+use super::{EXEC_HI, EXEC_LO, NULL, Refusal, Translator, VCC_LO};
+use crate::dxil::op::Operation;
+use crate::dxil::{Binary, Cast, Predicate, Value};
+use crate::isa::{Encoding, Instruction, Op, Ty, bits, byte, half};
+
+/// One source of a vector instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Source {
+    /// The source field's value.
+    field: u16,
+    /// Negate it, as a float.
+    negate: bool,
+    /// Take its absolute value, as a float.
+    absolute: bool,
+}
+
+/// Where a vector instruction's result goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    /// A vector register.
+    Vector(u8),
+    /// A scalar register or pair, by field value.
+    Scalar(u8),
+    /// The execution mask.
+    Exec,
+}
+
+/// A vector instruction's fields, whatever its encoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Form {
+    /// Where the result goes.
+    destination: Destination,
+    /// Where the carry or lane mask out goes, by scalar field value.
+    carry_out: Option<u8>,
+    /// The sources, in the order of the opcode's uses.
+    sources: Vec<Source>,
+    /// Clamp the result.
+    clamp: bool,
+    /// Scale the result: 1 doubles, 2 quadruples, 3 halves.
+    output_scale: u32,
+    /// The literal dword.
+    literal: u32,
+}
+
+/// Opcodes whose last use is their destination's old value.
+const TIED: [&str; 6] = [
+    "v_mac_f32",
+    "v_mac_legacy_f32",
+    "v_fmac_f32",
+    "v_fmac_legacy_f32",
+    "v_writelane_b32",
+    "v_dot2c_f32_f16",
+];
+
+impl Form {
+    /// The fields of `instruction`, whose opcode is `op`.
+    fn decode(instruction: &Instruction, op: &Op) -> Result<Self, Refusal> {
+        let words = instruction.words;
+        let uses: Vec<Ty> = op.uses.iter().copied().filter(|ty| ty.encoded()).collect();
+        let tied = TIED.contains(&op.name);
+        let plain = |field: u16| Source {
+            field,
+            negate: false,
+            absolute: false,
+        };
+        let compare = matches!(op.defs.first(), Some(Ty::Mask | Ty::Exec)) && op.defs.len() == 1;
+        let exec_compare = op.defs.first() == Some(&Ty::Exec);
+        match instruction.encoding {
+            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc => {
+                let field = half(words[0], 0, 9);
+                if matches!(field, 233 | 234 | 249 | 250) {
+                    return Err(Refusal::Feature("DPP and SDWA"));
+                }
+                let mut sources = vec![plain(field)];
+                if instruction.encoding != Encoding::Vop1 && uses.len() > 1 {
+                    sources.push(plain(256 + half(words[0], 9, 8)));
+                }
+                let destination_field = byte(words[0], 17, 8);
+                if instruction.encoding == Encoding::Vop2 {
+                    match uses.get(2) {
+                        Some(Ty::Mask) => sources.push(plain(u16::from(VCC_LO))),
+                        Some(Ty::Imm) => sources.push(plain(255)),
+                        Some(_) if tied => sources.push(plain(256 + u16::from(destination_field))),
+                        _ => {}
+                    }
+                }
+                let destination = if instruction.encoding == Encoding::Vopc {
+                    if exec_compare {
+                        Destination::Exec
+                    } else {
+                        Destination::Scalar(VCC_LO)
+                    }
+                } else if op.name == "v_readfirstlane_b32" {
+                    Destination::Scalar(destination_field)
+                } else {
+                    Destination::Vector(destination_field)
+                };
+                let carry_out = (instruction.encoding == Encoding::Vop2
+                    && op.defs.get(1) == Some(&Ty::Mask))
+                .then_some(VCC_LO);
+                Ok(Self {
+                    destination,
+                    carry_out,
+                    sources,
+                    clamp: false,
+                    output_scale: 0,
+                    literal: instruction.literal(),
+                })
+            }
+            Encoding::Vop3 => {
+                let carry = op.defs.len() >= 2 && op.defs[1] == Ty::Mask && !compare;
+                let negate = bits(words[1], 29, 3);
+                let absolute = if carry { 0 } else { bits(words[0], 8, 3) };
+                if !carry && bits(words[0], 11, 4) != 0 {
+                    return Err(Refusal::Feature("16-bit lane selection"));
+                }
+                let count = uses.len().saturating_sub(usize::from(tied));
+                let mut sources: Vec<Source> = (0..count)
+                    .map(|index| {
+                        let index = u32::try_from(index).unwrap_or(0);
+                        Source {
+                            field: half(words[1], 9 * index, 9),
+                            negate: bits(negate, index, 1) != 0,
+                            absolute: bits(absolute, index, 1) != 0,
+                        }
+                    })
+                    .collect();
+                let destination_field = byte(words[0], 0, 8);
+                if tied {
+                    sources.push(plain(256 + u16::from(destination_field)));
+                }
+                let scalar_result =
+                    compare || matches!(op.name, "v_readlane_b32" | "v_readfirstlane_b32");
+                let destination = if exec_compare {
+                    Destination::Exec
+                } else if scalar_result {
+                    Destination::Scalar(destination_field)
+                } else {
+                    Destination::Vector(destination_field)
+                };
+                Ok(Self {
+                    destination,
+                    carry_out: carry.then(|| byte(words[0], 8, 7)),
+                    sources,
+                    clamp: bits(words[0], 15, 1) != 0,
+                    output_scale: bits(words[1], 27, 2),
+                    literal: instruction.literal(),
+                })
+            }
+            _ => Err(Refusal::Opcode(op.name)),
+        }
+    }
+}
+
+/// Whether `ty` is a float type.
+const fn is_float(ty: Ty) -> bool {
+    matches!(ty, Ty::F32 | Ty::F64 | Ty::F16)
+}
+
+impl Translator<'_> {
+    /// The value of `source`, an operand of type `ty`, in `half`, with its
+    /// float modifiers applied.
+    fn modified(
+        &mut self,
+        source: Source,
+        ty: Ty,
+        half: u8,
+        literal: u32,
+    ) -> Result<Value, Refusal> {
+        let value = self.source(source.field, ty, half, literal)?;
+        if !is_float(ty) || !(source.negate || source.absolute) {
+            return Ok(value);
+        }
+        let wide = ty == Ty::F64;
+        let sign = match ty {
+            Ty::F64 => self.long(1 << 63),
+            Ty::F16 => self.int(0x8000),
+            _ => self.int(1 << 31),
+        };
+        let mut value = value;
+        if source.absolute {
+            let ones = if wide {
+                self.long(u64::MAX)
+            } else {
+                self.int(u32::MAX)
+            };
+            let keep = self.binary(Binary::Xor, sign, ones);
+            value = self.binary(Binary::And, value, keep);
+        }
+        if source.negate {
+            value = self.binary(Binary::Xor, value, sign);
+        }
+        Ok(value)
+    }
+
+    /// The bit of this lane's `half` in the lane mask the field `field`
+    /// names: a scalar register pair, or an inline constant.
+    fn mask_bit(&mut self, field: u16, half: u8) -> Result<Value, Refusal> {
+        let word = match field {
+            0..=127 => {
+                let register = u8::try_from(field).unwrap_or(NULL);
+                self.scalar(register.wrapping_add(half))
+            }
+            128 => self.int(0),
+            193 => self.int(u32::MAX),
+            _ => return Err(Refusal::Feature("lane masks from constants")),
+        };
+        let shifted = self.binary(Binary::LShr, word, self.lane);
+        let one = self.int(1);
+        let bit = self.binary(Binary::And, shifted, one);
+        let zero = self.int(0);
+        Ok(self.compare(Predicate::Ne, bit, zero))
+    }
+
+    /// Lowers a VOP1, VOP2, VOPC or VOP3 instruction.
+    pub(super) fn lower_vector(
+        &mut self,
+        instruction: &Instruction,
+        op: &Op,
+    ) -> Result<(), Refusal> {
+        if matches!(op.name, "v_nop" | "v_pipeflush") {
+            return Ok(());
+        }
+        let form = Form::decode(instruction, op)?;
+        match op.name {
+            "v_readfirstlane_b32" => return self.read_first_lane(&form),
+            "v_readlane_b32" => return self.read_lane(&form),
+            "v_writelane_b32" => return self.write_lane(&form),
+            _ => {}
+        }
+        if matches!(form.destination, Destination::Exec)
+            || (matches!(op.defs.first(), Some(Ty::Mask)) && op.defs.len() == 1)
+        {
+            return self.compare_lanes(&form, op);
+        }
+        let uses: Vec<Ty> = op.uses.iter().copied().filter(|ty| ty.encoded()).collect();
+        let result_ty = op.defs.first().copied().unwrap_or(Ty::U32);
+        let mut carries = Vec::new();
+        for half in 0..self.halves {
+            let mut arguments = Vec::with_capacity(form.sources.len());
+            for (source, &ty) in form.sources.iter().zip(&uses) {
+                let value = if ty == Ty::Mask {
+                    let bit = self.mask_bit(source.field, half)?;
+                    self.widen(bit)
+                } else {
+                    self.modified(*source, ty, half, form.literal)?
+                };
+                arguments.push(value);
+            }
+            let (result, carry) = self.compute(op, &arguments, half)?;
+            let result = self.output_modifiers(&form, result_ty, result)?;
+            if let Destination::Vector(register) = form.destination {
+                if result_ty.dwords(true) == 2 {
+                    self.set_vgpr_pair(register, half, result);
+                } else {
+                    self.set_vgpr(register, half, result);
+                }
+            }
+            if let Some(carry) = carry {
+                carries.push(carry);
+            }
+        }
+        if let Some(register) = form.carry_out
+            && !carries.is_empty()
+        {
+            self.write_lane_mask(Destination::Scalar(register), &carries);
+        }
+        Ok(())
+    }
+
+    /// Applies the output scale and clamp of `form` to `result` of type
+    /// `ty`.
+    fn output_modifiers(&mut self, form: &Form, ty: Ty, result: Value) -> Result<Value, Refusal> {
+        if form.output_scale == 0 && !form.clamp {
+            return Ok(result);
+        }
+        if ty != Ty::F32 {
+            return Err(Refusal::Feature("output modifiers outside 32-bit floats"));
+        }
+        let mut value = self.float_of(result);
+        if form.output_scale != 0 {
+            let scale = match form.output_scale {
+                1 => 2.0_f32,
+                2 => 4.0,
+                _ => 0.5,
+            };
+            let scale = self.module.f32(scale.to_bits());
+            value = self.binary(Binary::FMul, value, scale);
+        }
+        if form.clamp {
+            let float = self.types.float;
+            value = self.call(Operation::Saturate, float, float, &[float], &[value]);
+        }
+        Ok(self.float_bits(value))
+    }
+
+    /// Writes the per-half conditions `bits` as a lane mask to
+    /// `destination`, each active lane's bit set where its condition holds.
+    fn write_lane_mask(&mut self, destination: Destination, conditions: &[Value]) {
+        let mut words = Vec::with_capacity(conditions.len());
+        for (half, &condition) in (0_u8..).zip(conditions) {
+            let active = self.active(half);
+            let both = self.binary(Binary::And, active, condition);
+            words.push(self.ballot(both));
+        }
+        let (low, high) = match destination {
+            Destination::Exec => (EXEC_LO, EXEC_HI),
+            Destination::Scalar(register) => (register, register.wrapping_add(1)),
+            Destination::Vector(_) => return,
+        };
+        if let Some(&word) = words.first() {
+            self.set_scalar(low, word);
+        }
+        if let Some(&word) = words.get(1) {
+            self.set_scalar(high, word);
+        }
+    }
+
+    /// Lowers a comparison: each active lane's bit of the result mask is
+    /// whether its condition holds.
+    fn compare_lanes(&mut self, form: &Form, op: &Op) -> Result<(), Refusal> {
+        let uses: Vec<Ty> = op.uses.iter().copied().filter(|ty| ty.encoded()).collect();
+        let ty = uses.first().copied().unwrap_or(Ty::U32);
+        let mut conditions = Vec::new();
+        for half in 0..self.halves {
+            let a = self.modified(form.sources[0], ty, half, form.literal)?;
+            let second = uses.get(1).copied().unwrap_or(ty);
+            let b = self.modified(form.sources[1], second, half, form.literal)?;
+            conditions.push(self.condition(op.name, ty, a, b)?);
+        }
+        self.write_lane_mask(form.destination, &conditions);
+        Ok(())
+    }
+
+    /// The condition of comparison `name` on `a` and `b` of type `ty`.
+    fn condition(&mut self, name: &str, ty: Ty, a: Value, b: Value) -> Result<Value, Refusal> {
+        let stem = name
+            .trim_start_matches("v_cmpx_")
+            .trim_start_matches("v_cmp_");
+        let (test, kind) = stem
+            .split_once('_')
+            .ok_or(Refusal::Opcode("an unnamed comparison"))?;
+        if test == "class" {
+            return self.float_class(ty, a, b);
+        }
+        if test == "f" || test == "t" || test == "tru" {
+            return Ok(self.module.bool(test != "f"));
+        }
+        if is_float(ty) {
+            if ty == Ty::F16 {
+                return Err(Refusal::Feature("16-bit comparisons"));
+            }
+            let (a, b) = if ty == Ty::F64 {
+                let double = self.types.double;
+                (
+                    self.cast(Cast::Bitcast, a, double),
+                    self.cast(Cast::Bitcast, b, double),
+                )
+            } else {
+                (self.float_of(a), self.float_of(b))
+            };
+            let predicate = match test {
+                "lt" => Predicate::Olt,
+                "eq" => Predicate::Oeq,
+                "le" => Predicate::Ole,
+                "gt" => Predicate::Ogt,
+                "lg" => Predicate::One,
+                "ge" => Predicate::Oge,
+                "o" => Predicate::Ord,
+                "u" => Predicate::Uno,
+                "nge" => Predicate::Ult,
+                "nlg" => Predicate::Ueq,
+                "ngt" => Predicate::Ule,
+                "nle" => Predicate::Ugt,
+                "neq" => Predicate::Une,
+                "nlt" => Predicate::Uge,
+                _ => return Err(Refusal::Opcode("a float comparison")),
+            };
+            return Ok(self.compare(predicate, a, b));
+        }
+        if matches!(ty, Ty::U16) || kind.ends_with("16") {
+            return Err(Refusal::Feature("16-bit comparisons"));
+        }
+        let signed = kind.starts_with('i');
+        let predicate = match (test, signed) {
+            ("lt", true) => Predicate::SLt,
+            ("le", true) => Predicate::SLe,
+            ("gt", true) => Predicate::SGt,
+            ("ge", true) => Predicate::SGe,
+            ("lt", false) => Predicate::ULt,
+            ("le", false) => Predicate::ULe,
+            ("gt", false) => Predicate::UGt,
+            ("ge", false) => Predicate::UGe,
+            ("eq", _) => Predicate::Eq,
+            ("ne" | "lg", _) => Predicate::Ne,
+            _ => return Err(Refusal::Opcode("an integer comparison")),
+        };
+        Ok(self.compare(predicate, a, b))
+    }
+
+    /// Whether the float `value` of type `ty` is of a class `classes`
+    /// selects: bit 0 signalling NaN, 1 quiet NaN, 2 negative infinity, 3
+    /// negative normal, 4 negative denormal, 5 negative zero, 6 positive
+    /// zero, 7 positive denormal, 8 positive normal, 9 positive infinity.
+    fn float_class(&mut self, ty: Ty, value: Value, classes: Value) -> Result<Value, Refusal> {
+        if ty != Ty::F32 {
+            return Err(Refusal::Feature("classes of other than 32-bit floats"));
+        }
+        let int = |translator: &mut Self, value: u32| translator.int(value);
+        let sign_mask = int(self, 0x8000_0000);
+        let magnitude_mask = int(self, 0x7FFF_FFFF);
+        let magnitude = self.binary(Binary::And, value, magnitude_mask);
+        let negative_bit = self.binary(Binary::And, value, sign_mask);
+        let zero = int(self, 0);
+        let negative = self.compare(Predicate::Ne, negative_bit, zero);
+        let infinity = int(self, 0x7F80_0000);
+        let quiet = int(self, 0x7FC0_0000);
+        let smallest_normal = int(self, 0x0080_0000);
+        let is_nan = self.compare(Predicate::UGt, magnitude, infinity);
+        let is_quiet = self.compare(Predicate::UGe, magnitude, quiet);
+        let is_infinite = self.compare(Predicate::Eq, magnitude, infinity);
+        let is_zero = self.compare(Predicate::Eq, magnitude, zero);
+        let below_normal = self.compare(Predicate::ULt, magnitude, smallest_normal);
+        let yes = self.module.bool(true);
+        let not_zero = self.binary(Binary::Xor, is_zero, yes);
+        let is_denormal = self.binary(Binary::And, below_normal, not_zero);
+        let finite = self.compare(Predicate::ULt, magnitude, infinity);
+        let not_below = self.binary(Binary::Xor, below_normal, yes);
+        let is_normal = self.binary(Binary::And, finite, not_below);
+        let not_quiet = self.binary(Binary::Xor, is_quiet, yes);
+        let signalling = self.binary(Binary::And, is_nan, not_quiet);
+        let quiet_nan = self.binary(Binary::And, is_nan, is_quiet);
+        let positive = self.binary(Binary::Xor, negative, yes);
+        let mut any = self.module.bool(false);
+        let tests = [
+            (0, signalling, None),
+            (1, quiet_nan, None),
+            (2, is_infinite, Some(true)),
+            (3, is_normal, Some(true)),
+            (4, is_denormal, Some(true)),
+            (5, is_zero, Some(true)),
+            (6, is_zero, Some(false)),
+            (7, is_denormal, Some(false)),
+            (8, is_normal, Some(false)),
+            (9, is_infinite, Some(false)),
+        ];
+        for (bit, test, sign) in tests {
+            let shifted = {
+                let amount = int(self, bit);
+                self.binary(Binary::LShr, classes, amount)
+            };
+            let one = int(self, 1);
+            let selected = self.binary(Binary::And, shifted, one);
+            let selected = self.compare(Predicate::Ne, selected, zero);
+            let signed = match sign {
+                Some(true) => self.binary(Binary::And, test, negative),
+                Some(false) => self.binary(Binary::And, test, positive),
+                None => test,
+            };
+            let hit = self.binary(Binary::And, selected, signed);
+            any = self.binary(Binary::Or, any, hit);
+        }
+        Ok(any)
+    }
+
+    /// Lowers `v_readfirstlane_b32`: the value of the first active lane, or
+    /// of lane 0 when none is.
+    fn read_first_lane(&mut self, form: &Form) -> Result<(), Refusal> {
+        let Destination::Scalar(register) = form.destination else {
+            return Err(Refusal::Opcode("v_readfirstlane_b32"));
+        };
+        let int = self.types.int;
+        let low_exec = self.scalar(EXEC_LO);
+        let first_low = self.call(Operation::FirstbitLo, int, int, &[int], &[low_exec]);
+        let low_value = self.modified(form.sources[0], Ty::U32, 0, form.literal)?;
+        let none = self.int(u32::MAX);
+        let low_missing = self.compare(Predicate::Eq, first_low, none);
+        let zero = self.int(0);
+        let low_lane = self.select(low_missing, zero, first_low);
+        let from_low = self.read_lane_at(low_value, low_lane);
+        let value = if self.halves == 2 {
+            let high_exec = self.scalar(EXEC_HI);
+            let first_high = self.call(Operation::FirstbitLo, int, int, &[int], &[high_exec]);
+            let high_missing = self.compare(Predicate::Eq, first_high, none);
+            let high_lane = self.select(high_missing, zero, first_high);
+            let high_value = self.modified(form.sources[0], Ty::U32, 1, form.literal)?;
+            let from_high = self.read_lane_at(high_value, high_lane);
+            let high_present = self.compare(Predicate::Ne, high_exec, zero);
+            let use_high = self.binary(Binary::And, low_missing, high_present);
+            self.select(use_high, from_high, from_low)
+        } else {
+            from_low
+        };
+        self.set_scalar(register, value);
+        Ok(())
+    }
+
+    /// `value` as lane `lane` of the PC wave holds it.
+    fn read_lane_at(&mut self, value: Value, lane: Value) -> Value {
+        let int = self.types.int;
+        self.call(
+            Operation::WaveReadLaneAt,
+            int,
+            int,
+            &[int, int],
+            &[value, lane],
+        )
+    }
+
+    /// Lowers `v_readlane_b32`: a vector register's value in a lane a
+    /// scalar names.
+    fn read_lane(&mut self, form: &Form) -> Result<(), Refusal> {
+        let Destination::Scalar(register) = form.destination else {
+            return Err(Refusal::Opcode("v_readlane_b32"));
+        };
+        let selector = self.source(form.sources[1].field, Ty::U32, 0, form.literal)?;
+        let mask = self.int(if self.halves == 2 { 63 } else { 31 });
+        let selector = self.binary(Binary::And, selector, mask);
+        let thirty_one = self.int(31);
+        let lane = self.binary(Binary::And, selector, thirty_one);
+        let low = self.modified(form.sources[0], Ty::U32, 0, form.literal)?;
+        let from_low = self.read_lane_at(low, lane);
+        let value = if self.halves == 2 {
+            let high = self.modified(form.sources[0], Ty::U32, 1, form.literal)?;
+            let from_high = self.read_lane_at(high, lane);
+            let thirty_two = self.int(32);
+            let in_high = self.compare(Predicate::UGe, selector, thirty_two);
+            self.select(in_high, from_high, from_low)
+        } else {
+            from_low
+        };
+        self.set_scalar(register, value);
+        Ok(())
+    }
+
+    /// Lowers `v_writelane_b32`: a scalar value into one lane's vector
+    /// register, whatever the execution mask.
+    fn write_lane(&mut self, form: &Form) -> Result<(), Refusal> {
+        let Destination::Vector(register) = form.destination else {
+            return Err(Refusal::Opcode("v_writelane_b32"));
+        };
+        let value = self.source(form.sources[0].field, Ty::U32, 0, form.literal)?;
+        let selector = self.source(form.sources[1].field, Ty::U32, 0, form.literal)?;
+        let mask = self.int(if self.halves == 2 { 63 } else { 31 });
+        let selector = self.binary(Binary::And, selector, mask);
+        for half in 0..self.halves {
+            let offset = self.int(u32::from(half) * 32);
+            let lane = self.binary(Binary::Add, self.lane, offset);
+            let chosen = self.compare(Predicate::Eq, selector, lane);
+            let old = self.vgpr(register, half);
+            let new = self.select(chosen, value, old);
+            self.write(super::vgpr_variable(register, half), new);
+        }
+        Ok(())
+    }
+
+    /// The result of `op` on `arguments` (`i32` or `i64` bits) in `half`,
+    /// and its carry out where it has one.
+    fn compute(
+        &mut self,
+        op: &Op,
+        arguments: &[Value],
+        half: u8,
+    ) -> Result<(Value, Option<Value>), Refusal> {
+        let name = op.name;
+        let argument = |index: usize| arguments.get(index).copied().ok_or(Refusal::Opcode(name));
+        if let Some(result) = self.compute_float(name, arguments)? {
+            return Ok((result, None));
+        }
+        if let Some(result) = self.compute_carry(name, arguments)? {
+            return Ok(result);
+        }
+        if let Some(result) = self.compute_bits(name, arguments, half)? {
+            return Ok((result, None));
+        }
+        let result = match name {
+            "v_mov_b32" => argument(0)?,
+            "v_cndmask_b32" => {
+                let condition = self.int(0);
+                let condition = self.compare(Predicate::Ne, argument(2)?, condition);
+                self.select(condition, argument(1)?, argument(0)?)
+            }
+            "v_add_nc_u32" | "v_add_u32" => self.binary(Binary::Add, argument(0)?, argument(1)?),
+            "v_sub_nc_u32" | "v_sub_u32" => self.binary(Binary::Sub, argument(0)?, argument(1)?),
+            "v_subrev_nc_u32" | "v_subrev_u32" => {
+                self.binary(Binary::Sub, argument(1)?, argument(0)?)
+            }
+            "v_and_b32" => self.binary(Binary::And, argument(0)?, argument(1)?),
+            "v_or_b32" => self.binary(Binary::Or, argument(0)?, argument(1)?),
+            "v_xor_b32" => self.binary(Binary::Xor, argument(0)?, argument(1)?),
+            "v_xnor_b32" => {
+                let x = self.binary(Binary::Xor, argument(0)?, argument(1)?);
+                let ones = self.int(u32::MAX);
+                self.binary(Binary::Xor, x, ones)
+            }
+            "v_not_b32" => {
+                let ones = self.int(u32::MAX);
+                self.binary(Binary::Xor, argument(0)?, ones)
+            }
+            "v_lshlrev_b32" | "v_lshrrev_b32" | "v_ashrrev_i32" => {
+                let thirty_one = self.int(31);
+                let amount = self.binary(Binary::And, argument(0)?, thirty_one);
+                let operation = match name {
+                    "v_lshlrev_b32" => Binary::Shl,
+                    "v_lshrrev_b32" => Binary::LShr,
+                    _ => Binary::AShr,
+                };
+                self.binary(operation, argument(1)?, amount)
+            }
+            "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => {
+                let sixty_three = self.int(63);
+                let amount = self.binary(Binary::And, argument(0)?, sixty_three);
+                let long = self.types.long;
+                let amount = self.cast(Cast::ZExt, amount, long);
+                let operation = match name {
+                    "v_lshlrev_b64" => Binary::Shl,
+                    "v_lshrrev_b64" => Binary::LShr,
+                    _ => Binary::AShr,
+                };
+                self.binary(operation, argument(1)?, amount)
+            }
+            "v_min_i32" | "v_max_i32" | "v_min_u32" | "v_max_u32" => {
+                let operation = match name {
+                    "v_min_i32" => Operation::IMin,
+                    "v_max_i32" => Operation::IMax,
+                    "v_min_u32" => Operation::UMin,
+                    _ => Operation::UMax,
+                };
+                let int = self.types.int;
+                self.call(
+                    operation,
+                    int,
+                    int,
+                    &[int, int],
+                    &[argument(0)?, argument(1)?],
+                )
+            }
+            "v_mul_lo_u32" | "v_mul_lo_i32" => self.binary(Binary::Mul, argument(0)?, argument(1)?),
+            "v_mul_hi_u32" => self.high_product(argument(0)?, argument(1)?, Cast::ZExt),
+            "v_mul_hi_i32" => self.high_product(argument(0)?, argument(1)?, Cast::SExt),
+            "v_mul_u32_u24" | "v_mul_i32_i24" | "v_mad_u32_u24" | "v_mad_i32_i24" => {
+                let signed = name.contains("i24");
+                let a = self.twenty_four(argument(0)?, signed);
+                let b = self.twenty_four(argument(1)?, signed);
+                let product = self.binary(Binary::Mul, a, b);
+                if name.starts_with("v_mad") {
+                    self.binary(Binary::Add, product, argument(2)?)
+                } else {
+                    product
+                }
+            }
+            "v_mul_hi_u32_u24" | "v_mul_hi_i32_i24" => {
+                let signed = name.contains("i24");
+                let a = self.twenty_four(argument(0)?, signed);
+                let b = self.twenty_four(argument(1)?, signed);
+                self.high_product(a, b, if signed { Cast::SExt } else { Cast::ZExt })
+            }
+            _ => return Err(Refusal::Opcode(name)),
+        };
+        Ok((result, None))
+    }
+
+    /// The three-operand, bit field and lane-count arithmetic; `None` for
+    /// other opcodes.
+    fn compute_bits(
+        &mut self,
+        name: &'static str,
+        arguments: &[Value],
+        half: u8,
+    ) -> Result<Option<Value>, Refusal> {
+        let argument = |index: usize| arguments.get(index).copied().ok_or(Refusal::Opcode(name));
+        if let Some(result) = self.compute_lane_bits(name, arguments, half)? {
+            return Ok(Some(result));
+        }
+        Ok(Some(match name {
+            "v_add3_u32" => {
+                let sum = self.binary(Binary::Add, argument(0)?, argument(1)?);
+                self.binary(Binary::Add, sum, argument(2)?)
+            }
+            "v_lshl_add_u32" | "v_add_lshl_u32" | "v_lshl_or_b32" => {
+                let thirty_one = self.int(31);
+                if name == "v_add_lshl_u32" {
+                    let sum = self.binary(Binary::Add, argument(0)?, argument(1)?);
+                    let amount = self.binary(Binary::And, argument(2)?, thirty_one);
+                    self.binary(Binary::Shl, sum, amount)
+                } else {
+                    let amount = self.binary(Binary::And, argument(1)?, thirty_one);
+                    let shifted = self.binary(Binary::Shl, argument(0)?, amount);
+                    let operation = if name == "v_lshl_add_u32" {
+                        Binary::Add
+                    } else {
+                        Binary::Or
+                    };
+                    self.binary(operation, shifted, argument(2)?)
+                }
+            }
+            "v_and_or_b32" => {
+                let both = self.binary(Binary::And, argument(0)?, argument(1)?);
+                self.binary(Binary::Or, both, argument(2)?)
+            }
+            "v_or3_b32" => {
+                let either = self.binary(Binary::Or, argument(0)?, argument(1)?);
+                self.binary(Binary::Or, either, argument(2)?)
+            }
+            "v_xor3_b32" => {
+                let either = self.binary(Binary::Xor, argument(0)?, argument(1)?);
+                self.binary(Binary::Xor, either, argument(2)?)
+            }
+            "v_xad_u32" => {
+                let differ = self.binary(Binary::Xor, argument(0)?, argument(1)?);
+                self.binary(Binary::Add, differ, argument(2)?)
+            }
+            "v_bfe_u32" | "v_bfe_i32" => self.vector_field_extract(
+                argument(0)?,
+                argument(1)?,
+                argument(2)?,
+                name == "v_bfe_i32",
+            ),
+            "v_bfi_b32" => {
+                let kept = self.binary(Binary::And, argument(0)?, argument(1)?);
+                let ones = self.int(u32::MAX);
+                let inverse = self.binary(Binary::Xor, argument(0)?, ones);
+                let others = self.binary(Binary::And, inverse, argument(2)?);
+                self.binary(Binary::Or, kept, others)
+            }
+            "v_bfm_b32" => {
+                let thirty_one = self.int(31);
+                let width = self.binary(Binary::And, argument(0)?, thirty_one);
+                let offset = self.binary(Binary::And, argument(1)?, thirty_one);
+                let one = self.int(1);
+                let shifted = self.binary(Binary::Shl, one, width);
+                let mask = self.binary(Binary::Sub, shifted, one);
+                self.binary(Binary::Shl, mask, offset)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// Byte alignment, bit counts and searches, three-way choices, lane
+    /// counts and byte permutes; `None` for other opcodes.
+    fn compute_lane_bits(
+        &mut self,
+        name: &'static str,
+        arguments: &[Value],
+        half: u8,
+    ) -> Result<Option<Value>, Refusal> {
+        let argument = |index: usize| arguments.get(index).copied().ok_or(Refusal::Opcode(name));
+        Ok(Some(match name {
+            "v_alignbit_b32" | "v_alignbyte_b32" => {
+                let joined = self.join(argument(1)?, argument(0)?);
+                let mask = self.int(if name == "v_alignbit_b32" { 31 } else { 3 });
+                let amount = self.binary(Binary::And, argument(2)?, mask);
+                let amount = if name == "v_alignbyte_b32" {
+                    let three = self.int(3);
+                    self.binary(Binary::Shl, amount, three)
+                } else {
+                    amount
+                };
+                let long = self.types.long;
+                let amount = self.cast(Cast::ZExt, amount, long);
+                let shifted = self.binary(Binary::LShr, joined, amount);
+                let int = self.types.int;
+                self.cast(Cast::Trunc, shifted, int)
+            }
+            "v_bcnt_u32_b32" => {
+                let int = self.types.int;
+                let count = self.call(Operation::Countbits, int, int, &[int], &[argument(0)?]);
+                self.binary(Binary::Add, count, argument(1)?)
+            }
+            "v_ffbl_b32" | "v_ffbh_u32" | "v_ffbh_i32" | "v_bfrev_b32" => {
+                let operation = match name {
+                    "v_ffbl_b32" => Operation::FirstbitLo,
+                    "v_ffbh_u32" => Operation::FirstbitHi,
+                    "v_ffbh_i32" => Operation::FirstbitSHi,
+                    _ => Operation::Bfrev,
+                };
+                let int = self.types.int;
+                self.call(operation, int, int, &[int], &[argument(0)?])
+            }
+            "v_min3_i32" | "v_max3_i32" | "v_min3_u32" | "v_max3_u32" | "v_med3_i32"
+            | "v_med3_u32" => self.three_way(name, argument(0)?, argument(1)?, argument(2)?),
+            "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
+                self.mask_count(name, argument(0)?, argument(1)?, half)
+            }
+            "v_sad_u32" => {
+                let difference = {
+                    let a = argument(0)?;
+                    let b = argument(1)?;
+                    let larger = self.compare(Predicate::UGt, a, b);
+                    let forward = self.binary(Binary::Sub, a, b);
+                    let backward = self.binary(Binary::Sub, b, a);
+                    self.select(larger, forward, backward)
+                };
+                self.binary(Binary::Add, difference, argument(2)?)
+            }
+            "v_perm_b32" => self.permute_bytes(argument(0)?, argument(1)?, argument(2)?),
+            _ => return Ok(None),
+        }))
+    }
+
+    /// The low 24 bits of `value`, sign-extended when `signed`.
+    fn twenty_four(&mut self, value: Value, signed: bool) -> Value {
+        let eight = self.int(8);
+        let up = self.binary(Binary::Shl, value, eight);
+        self.binary(if signed { Binary::AShr } else { Binary::LShr }, up, eight)
+    }
+
+    /// The bit field of `value` at `offset` (5 bits) of `width` (5 bits).
+    fn vector_field_extract(
+        &mut self,
+        value: Value,
+        offset: Value,
+        width: Value,
+        signed: bool,
+    ) -> Value {
+        let thirty_one = self.int(31);
+        let offset = self.binary(Binary::And, offset, thirty_one);
+        let width = self.binary(Binary::And, width, thirty_one);
+        let zero = self.int(0);
+        let none = self.compare(Predicate::Eq, width, zero);
+        let shifted = self.binary(Binary::LShr, value, offset);
+        let thirty_two = self.int(32);
+        let unused = self.binary(Binary::Sub, thirty_two, width);
+        let unused = self.binary(Binary::And, unused, thirty_one);
+        let up = self.binary(Binary::Shl, shifted, unused);
+        let down = self.binary(if signed { Binary::AShr } else { Binary::LShr }, up, unused);
+        self.select(none, zero, down)
+    }
+
+    /// The minimum, maximum or median of three integers.
+    fn three_way(&mut self, name: &str, a: Value, b: Value, c: Value) -> Value {
+        let int = self.types.int;
+        let signed = name.ends_with("i32");
+        let (min, max) = if signed {
+            (Operation::IMin, Operation::IMax)
+        } else {
+            (Operation::UMin, Operation::UMax)
+        };
+        let pair = |translator: &mut Self, operation: Operation, x: Value, y: Value| {
+            translator.call(operation, int, int, &[int, int], &[x, y])
+        };
+        match &name[..5] {
+            "v_min" => {
+                let first = pair(self, min, a, b);
+                pair(self, min, first, c)
+            }
+            "v_max" => {
+                let first = pair(self, max, a, b);
+                pair(self, max, first, c)
+            }
+            _ => {
+                let low = pair(self, min, a, b);
+                let high = pair(self, max, a, b);
+                let capped = pair(self, min, high, c);
+                pair(self, max, low, capped)
+            }
+        }
+    }
+
+    /// `v_mbcnt_lo_u32_b32` and `v_mbcnt_hi_u32_b32`: the set bits of the
+    /// mask below this lane, in the low or high 32 lanes, plus `addend`.
+    fn mask_count(&mut self, name: &str, mask: Value, addend: Value, half: u8) -> Value {
+        let high = name == "v_mbcnt_hi_u32_b32";
+        let int = self.types.int;
+        let below = if high && half == 0 {
+            self.int(0)
+        } else if high {
+            self.lane
+        } else if half == 1 {
+            self.int(32)
+        } else {
+            self.lane
+        };
+        let one = self.int(1);
+        let thirty_two = self.int(32);
+        let full = self.compare(Predicate::UGe, below, thirty_two);
+        let thirty_one = self.int(31);
+        let safe = self.binary(Binary::And, below, thirty_one);
+        let shifted = self.binary(Binary::Shl, one, safe);
+        let partial = self.binary(Binary::Sub, shifted, one);
+        let ones = self.int(u32::MAX);
+        let window = self.select(full, ones, partial);
+        let selected = self.binary(Binary::And, mask, window);
+        let count = self.call(Operation::Countbits, int, int, &[int], &[selected]);
+        self.binary(Binary::Add, count, addend)
+    }
+
+    /// `v_perm_b32`: each result byte chosen from the eight bytes of `a`
+    /// (high) and `b` (low) by a selector byte of `selector`.
+    fn permute_bytes(&mut self, a: Value, b: Value, selector: Value) -> Value {
+        let joined = self.join(b, a);
+        let mut result = self.int(0);
+        for index in 0..4_u32 {
+            let shift = self.int(index * 8);
+            let choice = self.binary(Binary::LShr, selector, shift);
+            let byte_mask = self.int(0xFF);
+            let choice = self.binary(Binary::And, choice, byte_mask);
+            let seven = self.int(7);
+            let small = self.compare(Predicate::ULe, choice, seven);
+            let picked = {
+                let three = self.int(3);
+                let amount = self.binary(Binary::Shl, choice, three);
+                let sixty_three = self.int(63);
+                let amount = self.binary(Binary::And, amount, sixty_three);
+                let long = self.types.long;
+                let amount = self.cast(Cast::ZExt, amount, long);
+                let shifted = self.binary(Binary::LShr, joined, amount);
+                let int = self.types.int;
+                let narrow = self.cast(Cast::Trunc, shifted, int);
+                self.binary(Binary::And, narrow, byte_mask)
+            };
+            let sign_byte = {
+                let eight = self.int(8);
+                let which = self.binary(Binary::Sub, choice, eight);
+                let three = self.int(3);
+                let which = self.binary(Binary::And, which, three);
+                let sixteen = self.int(16);
+                let position = self.binary(Binary::Mul, which, sixteen);
+                let fifteen = self.int(15);
+                let position = self.binary(Binary::Add, position, fifteen);
+                let long = self.types.long;
+                let position = self.cast(Cast::ZExt, position, long);
+                let shifted = self.binary(Binary::LShr, joined, position);
+                let int = self.types.int;
+                let narrow = self.cast(Cast::Trunc, shifted, int);
+                let one = self.int(1);
+                let bit = self.binary(Binary::And, narrow, one);
+                let zero = self.int(0);
+                let set = self.compare(Predicate::Ne, bit, zero);
+                self.select(set, byte_mask, zero)
+            };
+            let twelve = self.int(12);
+            let is_sign = self.compare(Predicate::ULt, choice, twelve);
+            let zero_byte = self.compare(Predicate::Eq, choice, twelve);
+            let zero = self.int(0);
+            let ones_byte = self.int(0xFF);
+            let constant = self.select(zero_byte, zero, ones_byte);
+            let constant = self.select(is_sign, sign_byte, constant);
+            let value = self.select(small, picked, constant);
+            let placed = self.binary(Binary::Shl, value, shift);
+            result = self.binary(Binary::Or, result, placed);
+        }
+        result
+    }
+
+    /// The carrying additions and subtractions; `None` for other opcodes.
+    fn compute_carry(
+        &mut self,
+        name: &'static str,
+        arguments: &[Value],
+    ) -> Result<Option<(Value, Option<Value>)>, Refusal> {
+        let argument = |index: usize| {
+            arguments
+                .get(index)
+                .copied()
+                .ok_or(Refusal::Opcode("a carry operation"))
+        };
+        let carry_in = |translator: &mut Self| -> Result<Value, Refusal> {
+            let zero = translator.int(0);
+            let value = argument(2)?;
+            Ok(translator.compare(Predicate::Ne, value, zero))
+        };
+        Ok(Some(match name {
+            "v_add_co_u32" => {
+                let (sum, carry) = self.add_with_carry(argument(0)?, argument(1)?, None);
+                (sum, Some(carry))
+            }
+            "v_add_co_ci_u32" => {
+                let carry = carry_in(self)?;
+                let (sum, carry) = self.add_with_carry(argument(0)?, argument(1)?, Some(carry));
+                (sum, Some(carry))
+            }
+            "v_sub_co_u32" | "v_subrev_co_u32" => {
+                let (a, b) = if name == "v_sub_co_u32" {
+                    (argument(0)?, argument(1)?)
+                } else {
+                    (argument(1)?, argument(0)?)
+                };
+                let (difference, borrow) = self.subtract_with_borrow(a, b, None);
+                (difference, Some(borrow))
+            }
+            "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => {
+                let borrow = carry_in(self)?;
+                let (a, b) = if name == "v_sub_co_ci_u32" {
+                    (argument(0)?, argument(1)?)
+                } else {
+                    (argument(1)?, argument(0)?)
+                };
+                let (difference, borrow) = self.subtract_with_borrow(a, b, Some(borrow));
+                (difference, Some(borrow))
+            }
+            "v_mad_u64_u32" | "v_mad_i64_i32" => {
+                let extend = if name == "v_mad_u64_u32" {
+                    Cast::ZExt
+                } else {
+                    Cast::SExt
+                };
+                let long = self.types.long;
+                let a = self.cast(extend, argument(0)?, long);
+                let b = self.cast(extend, argument(1)?, long);
+                let product = self.binary(Binary::Mul, a, b);
+                let sum = self.binary(Binary::Add, product, argument(2)?);
+                let carry = if extend == Cast::ZExt {
+                    self.compare(Predicate::ULt, sum, argument(2)?)
+                } else {
+                    self.module.bool(false)
+                };
+                (sum, Some(carry))
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// The float arithmetic; `None` for other opcodes.
+    fn compute_float(
+        &mut self,
+        name: &'static str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, Refusal> {
+        let float = self.types.float;
+        if let Some(result) = self.compute_conversion(name, arguments)? {
+            return Ok(Some(result));
+        }
+        let floats: Vec<Value> = if name.ends_with("_f32") && !name.starts_with("v_cvt_f32") {
+            arguments
+                .iter()
+                .map(|&argument| self.float_of(argument))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let argument = |index: usize| {
+            floats
+                .get(index)
+                .copied()
+                .ok_or(Refusal::Opcode("a float operation"))
+        };
+        let unary = |translator: &mut Self, operation: Operation, value: Value| {
+            translator.call(operation, float, float, &[float], &[value])
+        };
+        let binary_op = |translator: &mut Self, operation: Operation, a: Value, b: Value| {
+            translator.call(operation, float, float, &[float, float], &[a, b])
+        };
+        if let Some(result) = self.compute_float_more(name, arguments)? {
+            return Ok(Some(self.float_bits(result)));
+        }
+        let result = match name {
+            "v_add_f32" => self.binary(Binary::FAdd, argument(0)?, argument(1)?),
+            "v_sub_f32" => self.binary(Binary::FSub, argument(0)?, argument(1)?),
+            "v_subrev_f32" => self.binary(Binary::FSub, argument(1)?, argument(0)?),
+            "v_mul_f32" => self.binary(Binary::FMul, argument(0)?, argument(1)?),
+            "v_mul_legacy_f32" => {
+                let product = self.binary(Binary::FMul, argument(0)?, argument(1)?);
+                let zero = self.module.f32(0);
+                let a_zero = self.compare(Predicate::Oeq, argument(0)?, zero);
+                let b_zero = self.compare(Predicate::Oeq, argument(1)?, zero);
+                let either = self.binary(Binary::Or, a_zero, b_zero);
+                self.select(either, zero, product)
+            }
+            "v_min_f32" => binary_op(self, Operation::FMin, argument(0)?, argument(1)?),
+            "v_max_f32" => binary_op(self, Operation::FMax, argument(0)?, argument(1)?),
+            "v_fma_f32" | "v_mad_f32" | "v_fmac_f32" | "v_mac_f32" | "v_fma_legacy_f32"
+            | "v_fmac_legacy_f32" => {
+                let (a, b, c) = (argument(0)?, argument(1)?, argument(2)?);
+                let product_sum = self.call(
+                    Operation::FMad,
+                    float,
+                    float,
+                    &[float, float, float],
+                    &[a, b, c],
+                );
+                if name.contains("legacy") {
+                    let zero = self.module.f32(0);
+                    let a_zero = self.compare(Predicate::Oeq, a, zero);
+                    let b_zero = self.compare(Predicate::Oeq, b, zero);
+                    let either = self.binary(Binary::Or, a_zero, b_zero);
+                    self.select(either, c, product_sum)
+                } else {
+                    product_sum
+                }
+            }
+            "v_rcp_f32" | "v_rcp_iflag_f32" => {
+                let one = self.module.f32(1.0_f32.to_bits());
+                self.binary(Binary::FDiv, one, argument(0)?)
+            }
+            "v_rsq_f32" => unary(self, Operation::Rsqrt, argument(0)?),
+            "v_sqrt_f32" => unary(self, Operation::Sqrt, argument(0)?),
+            "v_exp_f32" => unary(self, Operation::Exp, argument(0)?),
+            "v_log_f32" => unary(self, Operation::Log, argument(0)?),
+            "v_fract_f32" => unary(self, Operation::Frc, argument(0)?),
+            "v_trunc_f32" => unary(self, Operation::RoundZ, argument(0)?),
+            "v_ceil_f32" => unary(self, Operation::RoundPi, argument(0)?),
+            "v_floor_f32" => unary(self, Operation::RoundNi, argument(0)?),
+            "v_rndne_f32" => unary(self, Operation::RoundNe, argument(0)?),
+            _ => return Ok(None),
+        };
+        Ok(Some(if self.module.type_of(result) == float {
+            self.float_bits(result)
+        } else {
+            result
+        }))
+    }
+
+    /// The trigonometric, three-way and exponent float arithmetic; `None`
+    /// for other opcodes.
+    fn compute_float_more(
+        &mut self,
+        name: &'static str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, Refusal> {
+        let float = self.types.float;
+        let floats: Vec<Value> = arguments
+            .iter()
+            .map(|&argument| self.float_of(argument))
+            .collect();
+        let argument = |index: usize| {
+            floats
+                .get(index)
+                .copied()
+                .ok_or(Refusal::Opcode("a float operation"))
+        };
+        let unary = |translator: &mut Self, operation: Operation, value: Value| {
+            translator.call(operation, float, float, &[float], &[value])
+        };
+        let binary_op = |translator: &mut Self, operation: Operation, a: Value, b: Value| {
+            translator.call(operation, float, float, &[float, float], &[a, b])
+        };
+        Ok(Some(match name {
+            "v_fmamk_f32" | "v_madmk_f32" => {
+                let constant = argument(2)?;
+                self.call(
+                    Operation::FMad,
+                    float,
+                    float,
+                    &[float, float, float],
+                    &[argument(0)?, constant, argument(1)?],
+                )
+            }
+            "v_fmaak_f32" | "v_madak_f32" => {
+                let constant = argument(2)?;
+                self.call(
+                    Operation::FMad,
+                    float,
+                    float,
+                    &[float, float, float],
+                    &[argument(0)?, argument(1)?, constant],
+                )
+            }
+            "v_sin_f32" | "v_cos_f32" => {
+                let turn = self.module.f32(std::f32::consts::TAU.to_bits());
+                let radians = self.binary(Binary::FMul, argument(0)?, turn);
+                let operation = if name == "v_sin_f32" {
+                    Operation::Sin
+                } else {
+                    Operation::Cos
+                };
+                unary(self, operation, radians)
+            }
+            "v_min3_f32" | "v_max3_f32" | "v_med3_f32" => {
+                let (a, b, c) = (argument(0)?, argument(1)?, argument(2)?);
+                match &name[..5] {
+                    "v_min" => {
+                        let first = binary_op(self, Operation::FMin, a, b);
+                        binary_op(self, Operation::FMin, first, c)
+                    }
+                    "v_max" => {
+                        let first = binary_op(self, Operation::FMax, a, b);
+                        binary_op(self, Operation::FMax, first, c)
+                    }
+                    _ => {
+                        let low = binary_op(self, Operation::FMin, a, b);
+                        let high = binary_op(self, Operation::FMax, a, b);
+                        let capped = binary_op(self, Operation::FMin, high, c);
+                        binary_op(self, Operation::FMax, low, capped)
+                    }
+                }
+            }
+            "v_ldexp_f32" => {
+                let scale = self.int_to_float(
+                    arguments.get(1).copied().ok_or(Refusal::Opcode(name))?,
+                    true,
+                );
+                let factor = unary(self, Operation::Exp, scale);
+                self.binary(Binary::FMul, argument(0)?, factor)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// The conversions between floats and integers; `None` for other
+    /// opcodes.
+    fn compute_conversion(
+        &mut self,
+        name: &'static str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, Refusal> {
+        let float = self.types.float;
+        let first = arguments.first().copied().ok_or(Refusal::Opcode(name))?;
+        let unary = |translator: &mut Self, operation: Operation, value: Value| {
+            translator.call(operation, float, float, &[float], &[value])
+        };
+        let argument = |translator: &mut Self, _index: usize| -> Result<Value, Refusal> {
+            Ok(translator.float_of(first))
+        };
+        Ok(Some(match name {
+            "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
+                let mut value = argument(self, 0)?;
+                if name == "v_cvt_flr_i32_f32" {
+                    value = unary(self, Operation::RoundNi, value);
+                } else if name == "v_cvt_rpi_i32_f32" {
+                    let half = self.module.f32(0.5_f32.to_bits());
+                    let raised = self.binary(Binary::FAdd, value, half);
+                    value = unary(self, Operation::RoundNi, raised);
+                }
+                return Ok(Some(self.float_to_int(value, name != "v_cvt_u32_f32")));
+            }
+            "v_cvt_f32_i32" | "v_cvt_f32_u32" => {
+                let value = arguments.first().copied().ok_or(Refusal::Opcode(name))?;
+                let converted = self.int_to_float(value, name == "v_cvt_f32_i32");
+                self.float_bits(converted)
+            }
+            "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
+                let value = arguments.first().copied().ok_or(Refusal::Opcode(name))?;
+                let index = u32::from(name.as_bytes()[name.len() - 1] - b'0');
+                let shift = self.int(index * 8);
+                let shifted = self.binary(Binary::LShr, value, shift);
+                let mask = self.int(0xFF);
+                let byte_value = self.binary(Binary::And, shifted, mask);
+                let converted = self.int_to_float(byte_value, false);
+                self.float_bits(converted)
+            }
+            "v_cvt_f32_f16" => {
+                let value = arguments.first().copied().ok_or(Refusal::Opcode(name))?;
+                let int = self.types.int;
+                let converted = self.call(Operation::LegacyF16ToF32, int, float, &[int], &[value]);
+                self.float_bits(converted)
+            }
+            "v_cvt_pkrtz_f16_f32" => {
+                let low =
+                    self.half_toward_zero(arguments.first().copied().ok_or(Refusal::Opcode(name))?);
+                let high =
+                    self.half_toward_zero(arguments.get(1).copied().ok_or(Refusal::Opcode(name))?);
+                let sixteen = self.int(16);
+                let high = self.binary(Binary::Shl, high, sixteen);
+                return Ok(Some(self.binary(Binary::Or, low, high)));
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// The `i32` `value` as a float, signed or not.
+    fn int_to_float(&mut self, value: Value, signed: bool) -> Value {
+        let float = self.types.float;
+        self.cast(
+            if signed { Cast::SiToFp } else { Cast::UiToFp },
+            value,
+            float,
+        )
+    }
+
+    /// The float `value` as an integer, saturating as the console does: NaN
+    /// gives zero, and values beyond the range its ends.
+    fn float_to_int(&mut self, value: Value, signed: bool) -> Value {
+        let int = self.types.int;
+        let truncated = {
+            let float = self.types.float;
+            self.call(Operation::RoundZ, float, float, &[float], &[value])
+        };
+        let (low, high, low_result, high_result) = if signed {
+            (
+                self.module.f32((-2_147_483_648.0_f32).to_bits()),
+                self.module.f32(2_147_483_648.0_f32.to_bits()),
+                self.int(0x8000_0000),
+                self.int(0x7FFF_FFFF),
+            )
+        } else {
+            (
+                self.module.f32(0),
+                self.module.f32(4_294_967_296.0_f32.to_bits()),
+                self.int(0),
+                self.int(u32::MAX),
+            )
+        };
+        let converted = self.cast(
+            if signed { Cast::FpToSi } else { Cast::FpToUi },
+            truncated,
+            int,
+        );
+        let too_low = self.compare(Predicate::Ole, truncated, low);
+        let too_high = self.compare(Predicate::Oge, truncated, high);
+        let is_nan = self.compare(Predicate::Uno, value, value);
+        let clamped_low = self.select(too_low, low_result, converted);
+        let clamped = self.select(too_high, high_result, clamped_low);
+        let zero = self.int(0);
+        self.select(is_nan, zero, clamped)
+    }
+
+    /// The float in `i32` bits `value` as a 16-bit float, rounded toward
+    /// zero, in the low bits.
+    fn half_toward_zero(&mut self, value: Value) -> Value {
+        let constant = |translator: &mut Self, value: u32| translator.int(value);
+        let sign = {
+            let sixteen = constant(self, 16);
+            let shifted = self.binary(Binary::LShr, value, sixteen);
+            let mask = constant(self, 0x8000);
+            self.binary(Binary::And, shifted, mask)
+        };
+        let magnitude_mask = constant(self, 0x7FFF_FFFF);
+        let magnitude = self.binary(Binary::And, value, magnitude_mask);
+        let infinity = constant(self, 0x7F80_0000);
+        let is_nan = self.compare(Predicate::UGt, magnitude, infinity);
+        let is_infinite = self.compare(Predicate::Eq, magnitude, infinity);
+        let overflow_limit = constant(self, 0x4780_0000);
+        let overflows = self.compare(Predicate::UGe, magnitude, overflow_limit);
+        let normal_limit = constant(self, 0x3880_0000);
+        let normal = self.compare(Predicate::UGe, magnitude, normal_limit);
+        let subnormal_limit = constant(self, 0x3300_0000);
+        let subnormal = self.compare(Predicate::UGe, magnitude, subnormal_limit);
+        let normal_bits = {
+            let rebias = constant(self, 0x3800_0000);
+            let rebased = self.binary(Binary::Sub, magnitude, rebias);
+            let thirteen = constant(self, 13);
+            self.binary(Binary::LShr, rebased, thirteen)
+        };
+        let subnormal_bits = {
+            let mantissa_mask = constant(self, 0x7F_FFFF);
+            let mantissa = self.binary(Binary::And, magnitude, mantissa_mask);
+            let implicit = constant(self, 0x80_0000);
+            let full = self.binary(Binary::Or, mantissa, implicit);
+            let twenty_three = constant(self, 23);
+            let exponent = self.binary(Binary::LShr, magnitude, twenty_three);
+            let base = constant(self, 126);
+            let shift = self.binary(Binary::Sub, base, exponent);
+            let thirty_one = constant(self, 31);
+            let shift = self.binary(Binary::And, shift, thirty_one);
+            self.binary(Binary::LShr, full, shift)
+        };
+        let zero = constant(self, 0);
+        let small = self.select(subnormal, subnormal_bits, zero);
+        let finite = self.select(normal, normal_bits, small);
+        let largest = constant(self, 0x7BFF);
+        let finite = self.select(overflows, largest, finite);
+        let infinite_bits = constant(self, 0x7C00);
+        let finite = self.select(is_infinite, infinite_bits, finite);
+        let nan_bits = constant(self, 0x7E00);
+        let magnitude_bits = self.select(is_nan, nan_bits, finite);
+        self.binary(Binary::Or, sign, magnitude_bits)
+    }
+}

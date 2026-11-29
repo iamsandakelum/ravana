@@ -12,8 +12,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_QUERY_HEAP_DESC,
     D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
     D3D12_ROOT_DESCRIPTOR1, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-    D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER1,
-    D3D12_ROOT_PARAMETER1_0, D3D12_ROOT_SIGNATURE_DESC1,
+    D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV,
+    D3D12_ROOT_PARAMETER1, D3D12_ROOT_PARAMETER1_0, D3D12_ROOT_SIGNATURE_DESC1,
     D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, D3D12_ROOT_SIGNATURE_FLAG_NONE,
     D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_ALL, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0, D3D12SerializeVersionedRootSignature,
@@ -114,6 +114,8 @@ pub enum RootParameter {
         /// How many constants.
         count: u32,
     },
+    /// A constant buffer at `b<register>`.
+    Cbv(u32),
     /// A buffer to read at `t<register>`.
     Srv(u32),
     /// A buffer to read and write at `u<register>`.
@@ -140,6 +142,7 @@ fn root_parameter(parameter: RootParameter) -> D3D12_ROOT_PARAMETER1 {
                 },
             },
         ),
+        RootParameter::Cbv(register) => (D3D12_ROOT_PARAMETER_TYPE_CBV, descriptor(register)),
         RootParameter::Srv(register) => (D3D12_ROOT_PARAMETER_TYPE_SRV, descriptor(register)),
         RootParameter::Uav(register) => (D3D12_ROOT_PARAMETER_TYPE_UAV, descriptor(register)),
     };

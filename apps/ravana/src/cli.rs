@@ -66,6 +66,9 @@ pub(crate) enum Command {
         /// Prints the machine code of the shaders whose name contains this text.
         #[arg(long, value_name = "NAME")]
         show: Option<String>,
+        /// Also builds a pipeline of every translated program on this PC's graphics card.
+        #[arg(long)]
+        check: bool,
     },
     /// Downloads optional files from their makers: dlss, fsr or d3d12.
     Get {

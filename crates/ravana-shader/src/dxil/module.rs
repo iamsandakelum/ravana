@@ -307,6 +307,47 @@ pub(crate) enum Op {
     Alloca(Type, Value),
 }
 
+impl Op {
+    /// Passes every value operand through `map`.
+    fn operands_mut(&mut self, map: &impl Fn(Value) -> Value) {
+        match self {
+            Self::Binary(_, a, b)
+            | Self::Compare(_, a, b)
+            | Self::Store(a, b)
+            | Self::Atomic(_, a, b) => {
+                *a = map(*a);
+                *b = map(*b);
+            }
+            Self::Cast(_, value) | Self::Load(value, _) | Self::Extract(value, _) => {
+                *value = map(*value);
+            }
+            Self::Select(a, b, c) | Self::CompareExchange(a, b, c) => {
+                *a = map(*a);
+                *b = map(*b);
+                *c = map(*c);
+            }
+            Self::Phi(incoming) => {
+                for (value, _) in incoming {
+                    *value = map(*value);
+                }
+            }
+            Self::Call(function, arguments) => {
+                *function = map(*function);
+                for argument in arguments {
+                    *argument = map(*argument);
+                }
+            }
+            Self::Element(_, pointer, indices) => {
+                *pointer = map(*pointer);
+                for index in indices {
+                    *index = map(*index);
+                }
+            }
+            Self::Alloca(..) => {}
+        }
+    }
+}
+
 /// An instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Instruction {
@@ -677,7 +718,64 @@ impl Module {
     /// A phi of type `ty` at the start of `block`; its incoming values are
     /// added with [`Module::incoming`].
     pub fn phi(&mut self, block: Block, ty: Type) -> Value {
-        self.push(block, ty, Op::Phi(Vec::new()))
+        let at = index(self.instructions.len());
+        self.instructions.push(Instruction {
+            ty,
+            op: Op::Phi(Vec::new()),
+        });
+        let leading = self.blocks[block.0 as usize]
+            .instructions
+            .iter()
+            .take_while(|&&other| matches!(self.instructions[other as usize].op, Op::Phi(_)))
+            .count();
+        self.blocks[block.0 as usize]
+            .instructions
+            .insert(leading, at);
+        Value::Instruction(at)
+    }
+
+    /// The incoming values of `phi`, empty when it is not a phi.
+    pub fn incoming_values(&self, phi: Value) -> &[(Value, Block)] {
+        match phi {
+            Value::Instruction(at) => match &self.instructions[at as usize].op {
+                Op::Phi(incoming) => incoming,
+                _ => &[],
+            },
+            _ => &[],
+        }
+    }
+
+    /// Drops the instruction `value` from `block`.
+    pub fn remove(&mut self, block: Block, value: Value) {
+        if let Value::Instruction(at) = value {
+            self.blocks[block.0 as usize]
+                .instructions
+                .retain(|&other| other != at);
+        }
+    }
+
+    /// Replaces every operand that `replacement` maps by what it maps to,
+    /// following chains of replacements.
+    pub fn substitute(&mut self, replacement: &HashMap<Value, Value>) {
+        if replacement.is_empty() {
+            return;
+        }
+        let resolve = |mut value: Value| {
+            while let Some(&next) = replacement.get(&value) {
+                value = next;
+            }
+            value
+        };
+        for instruction in &mut self.instructions {
+            instruction.op.operands_mut(&resolve);
+        }
+        for block in &mut self.blocks {
+            match &mut block.terminator {
+                Some(Terminator::Branch(condition, ..)) => *condition = resolve(*condition),
+                Some(Terminator::Switch(value, ..)) => *value = resolve(*value),
+                _ => {}
+            }
+        }
     }
 
     /// Makes `phi` take `value` when control comes from `from`.

@@ -1,0 +1,889 @@
+//! Console programs translated into PC programs. The console's control
+//! flow is kept: its branches depend only on scalar registers, which every
+//! lane of a wave holds alike, so each PC lane takes the console wave's
+//! path and the execution mask only decides which lanes' vector registers
+//! an instruction writes. A wave of 64 runs on a PC wave of 32, each PC
+//! lane carrying console lanes `l` and `l + 32` as two halves.
+
+mod cfg;
+mod memory;
+mod scalar;
+mod ssa;
+mod vector;
+
+use std::collections::HashMap;
+
+use crate::container::Tag;
+use crate::dxil::container::{self as output, BoundResource, Kind, Validation};
+use crate::dxil::op::{Operation, properties};
+use crate::dxil::{Binary, Block, Bound, Cast, Entry, Module, Predicate, Type, Value};
+use crate::isa::{self, Encoding, Instruction, IsaError, Operand, Special, Ty};
+use crate::native::{Dispatch, Program, Stage, StageIo};
+
+use self::cfg::{BasicBlock, Exit};
+use self::ssa::{Ssa, Variable};
+
+/// The lanes of a PC wave.
+const HOST_LANES: u32 = 32;
+
+/// The register field value of `VCC`'s low half.
+const VCC_LO: u8 = 106;
+
+/// The register field value that names no register.
+const NULL: u8 = 125;
+
+/// The register field value of `EXEC`'s low half.
+const EXEC_LO: u8 = 126;
+
+/// The register field value of `EXEC`'s high half.
+const EXEC_HI: u8 = 127;
+
+/// The variable of the scalar condition code.
+const SCC: Variable = 128;
+
+/// The first vector register's variable.
+const VGPRS: Variable = 129;
+
+/// How many variables there are.
+const VARIABLES: usize = VGPRS + 512;
+
+/// The context buffer's register: user data, then Ravana's own values.
+const CONTEXT_BYTES: u32 = 256;
+
+/// Why a program is not translated.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    /// An opcode not translated yet.
+    #[error("{0} is not translated yet")]
+    Opcode(&'static str),
+    /// A stage not translated yet.
+    #[error("{0} programs are not translated yet")]
+    Stage(&'static str),
+    /// A feature not translated yet.
+    #[error("{0} is not translated yet")]
+    Feature(&'static str),
+    /// The machine code does not decode.
+    #[error(transparent)]
+    Isa(#[from] IsaError),
+}
+
+/// A translated program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Translation {
+    /// The PC program's container.
+    pub container: Vec<u8>,
+    /// Its thread-group size.
+    pub threads: [u32; 3],
+}
+
+/// The types the translation uses.
+#[derive(Debug, Clone, Copy)]
+struct Types {
+    /// No value.
+    void: Type,
+    /// A condition.
+    bit: Type,
+    /// A byte.
+    byte: Type,
+    /// A 32-bit integer, every register's type.
+    int: Type,
+    /// A 64-bit integer.
+    long: Type,
+    /// A 32-bit float.
+    float: Type,
+    /// A 64-bit float.
+    double: Type,
+    /// A resource handle.
+    handle: Type,
+}
+
+/// The variable of scalar register field value `register`.
+const fn scalar_variable(register: u8) -> Variable {
+    register as Variable
+}
+
+/// The variable of vector register `register` in `half`.
+const fn vgpr_variable(register: u8, half: u8) -> Variable {
+    VGPRS + 256 * half as Variable + register as Variable
+}
+
+/// A program being translated.
+#[derive(Debug)]
+pub(crate) struct Translator<'a> {
+    /// The console program.
+    program: &'a Program,
+    /// The PC program.
+    module: Module,
+    /// The registers' values.
+    ssa: Ssa,
+    /// The types used.
+    types: Types,
+    /// The DXIL operations declared.
+    operations: HashMap<(Operation, Type), Value>,
+    /// The block instructions go to.
+    block: Block,
+    /// How many halves each PC lane carries: 1 or 2.
+    halves: u8,
+    /// This PC lane's index in its wave.
+    lane: Value,
+    /// The context buffer's handle.
+    context: Value,
+    /// The handle of the memory directory.
+    directory: Value,
+    /// Whether `EXEC` holds the lanes present and no others, so vector
+    /// writes need no mask.
+    exec_full: bool,
+    /// Per half, the condition that this lane is active, while `EXEC` is
+    /// unchanged in the block.
+    active: [Option<(Value, Value)>; 2],
+    /// The group-shared array standing for the local data share, once
+    /// made.
+    shared: Option<Value>,
+}
+
+/// Translates `program`.
+///
+/// # Errors
+///
+/// Returns a [`Refusal`] for a program using something not translated yet.
+pub fn translate(program: &Program) -> Result<Translation, Refusal> {
+    let StageIo::Compute(dispatch) = program.io else {
+        return Err(Refusal::Stage(program.stage.name()));
+    };
+    if program.stage != Stage::Cs {
+        return Err(Refusal::Stage(program.stage.name()));
+    }
+    if dispatch.rsrc2 & 1 != 0 {
+        return Err(Refusal::Feature("scratch memory"));
+    }
+    let instructions = isa::decode(&program.patched_code())?;
+    let blocks = cfg::blocks(&instructions);
+    let mut translator = Translator::new(program);
+    let main = translator.module.entry("main");
+    let threads = translator.compute_prologue(&dispatch);
+    translator.lower_blocks(&instructions, &blocks)?;
+    translator.ssa.finish(&mut translator.module);
+    Ok(Translation {
+        container: translator.finish(main, threads),
+        threads,
+    })
+}
+
+impl<'a> Translator<'a> {
+    /// A translator for `program`.
+    fn new(program: &'a Program) -> Self {
+        let mut module = Module::new();
+        let types = Types {
+            void: module.void(),
+            bit: module.int(1),
+            byte: module.int(8),
+            int: module.int(32),
+            long: module.int(64),
+            float: module.float(),
+            double: module.double(),
+            handle: module.handle_type(),
+        };
+        let mut kinds = vec![types.int; VARIABLES];
+        kinds[SCC] = types.bit;
+        let block = module.block();
+        let undef = module.undef(types.int);
+        Self {
+            program,
+            module,
+            ssa: Ssa::new(kinds),
+            types,
+            operations: HashMap::new(),
+            block,
+            halves: if program.wave64 { 2 } else { 1 },
+            lane: undef,
+            context: undef,
+            directory: undef,
+            exec_full: false,
+            active: [None, None],
+            shared: None,
+        }
+    }
+
+    /// The `i32` constant `value`.
+    fn int(&mut self, value: u32) -> Value {
+        self.module.i32(value)
+    }
+
+    /// The `i64` constant `value`.
+    fn long(&mut self, value: u64) -> Value {
+        self.module.i64(value)
+    }
+
+    /// `a op b`.
+    fn binary(&mut self, op: Binary, a: Value, b: Value) -> Value {
+        self.module.binary(self.block, op, a, b)
+    }
+
+    /// Whether `a` and `b` meet `predicate`.
+    fn compare(&mut self, predicate: Predicate, a: Value, b: Value) -> Value {
+        self.module.compare(self.block, predicate, a, b)
+    }
+
+    /// `if_true` when `condition` holds, else `if_false`.
+    fn select(&mut self, condition: Value, if_true: Value, if_false: Value) -> Value {
+        self.module.select(self.block, condition, if_true, if_false)
+    }
+
+    /// `value` converted by `op` to `to`.
+    fn cast(&mut self, op: Cast, value: Value, to: Type) -> Value {
+        self.module.cast(self.block, op, value, to)
+    }
+
+    /// The `i32` bits of the float `value`.
+    fn float_bits(&mut self, value: Value) -> Value {
+        let int = self.types.int;
+        self.cast(Cast::Bitcast, value, int)
+    }
+
+    /// The float of `i32` bits `value`.
+    fn float_of(&mut self, value: Value) -> Value {
+        let float = self.types.float;
+        self.cast(Cast::Bitcast, value, float)
+    }
+
+    /// The condition `value` as an `i32` of 0 or 1.
+    fn widen(&mut self, value: Value) -> Value {
+        let int = self.types.int;
+        self.cast(Cast::ZExt, value, int)
+    }
+
+    /// The low and high `i32` halves of the `i64` `value`.
+    fn split(&mut self, value: Value) -> (Value, Value) {
+        let int = self.types.int;
+        let thirty_two = self.long(32);
+        let high = self.binary(Binary::LShr, value, thirty_two);
+        (
+            self.cast(Cast::Trunc, value, int),
+            self.cast(Cast::Trunc, high, int),
+        )
+    }
+
+    /// The `i64` of `i32` halves `low` and `high`.
+    fn join(&mut self, low: Value, high: Value) -> Value {
+        let long = self.types.long;
+        let low = self.cast(Cast::ZExt, low, long);
+        let high = self.cast(Cast::ZExt, high, long);
+        let thirty_two = self.long(32);
+        let high = self.binary(Binary::Shl, high, thirty_two);
+        self.binary(Binary::Or, low, high)
+    }
+
+    /// The function of DXIL `operation` for `overload`, declared once.
+    fn operation(
+        &mut self,
+        operation: Operation,
+        overload: Type,
+        result: Type,
+        parameters: &[Type],
+    ) -> Value {
+        if let Some(&function) = self.operations.get(&(operation, overload)) {
+            return function;
+        }
+        let function = self
+            .module
+            .operation(operation, overload, result, parameters);
+        self.operations.insert((operation, overload), function);
+        function
+    }
+
+    /// A call of DXIL `operation` for `overload`, giving `result`, with
+    /// `arguments` of `parameters`.
+    fn call(
+        &mut self,
+        operation: Operation,
+        overload: Type,
+        result: Type,
+        parameters: &[Type],
+        arguments: &[Value],
+    ) -> Value {
+        let function = self.operation(operation, overload, result, parameters);
+        self.module
+            .call_operation(self.block, function, operation, arguments)
+    }
+
+    /// The value of `variable` here.
+    fn read(&mut self, variable: Variable) -> Value {
+        self.ssa.read(&mut self.module, self.block, variable)
+    }
+
+    /// Sets `variable` to `value` from here on.
+    fn write(&mut self, variable: Variable, value: Value) {
+        self.ssa.write(self.block, variable, value);
+    }
+
+    /// The scalar register `register`.
+    fn scalar(&mut self, register: u8) -> Value {
+        if register == NULL {
+            return self.int(0);
+        }
+        self.read(scalar_variable(register))
+    }
+
+    /// Sets scalar register `register`.
+    fn set_scalar(&mut self, register: u8, value: Value) {
+        if register == NULL {
+            return;
+        }
+        if register == EXEC_LO || register == EXEC_HI {
+            self.exec_full = false;
+            self.active = [None, None];
+        }
+        self.write(scalar_variable(register), value);
+    }
+
+    /// The scalar register pair from `register`, as an `i64`.
+    fn scalar_pair(&mut self, register: u8) -> Value {
+        let low = self.scalar(register);
+        let high = self.scalar(register.wrapping_add(1));
+        self.join(low, high)
+    }
+
+    /// Sets the scalar register pair from `register` to the `i64` `value`.
+    fn set_scalar_pair(&mut self, register: u8, value: Value) {
+        let (low, high) = self.split(value);
+        self.set_scalar(register, low);
+        self.set_scalar(register.wrapping_add(1), high);
+    }
+
+    /// Vector register `register` of `half`.
+    fn vgpr(&mut self, register: u8, half: u8) -> Value {
+        self.read(vgpr_variable(register, half))
+    }
+
+    /// Whether this lane's `half` is active, as a condition.
+    fn active(&mut self, half: u8) -> Value {
+        let exec = self.scalar(if half == 0 { EXEC_LO } else { EXEC_HI });
+        if let Some((seen, active)) = self.active[usize::from(half)]
+            && seen == exec
+        {
+            return active;
+        }
+        let shifted = self.binary(Binary::LShr, exec, self.lane);
+        let one = self.int(1);
+        let bit = self.binary(Binary::And, shifted, one);
+        let zero = self.int(0);
+        let active = self.compare(Predicate::Ne, bit, zero);
+        self.active[usize::from(half)] = Some((exec, active));
+        active
+    }
+
+    /// Sets vector register `register` of `half` to `value` where the lane
+    /// is active.
+    fn set_vgpr(&mut self, register: u8, half: u8, value: Value) {
+        let value = if self.exec_full {
+            value
+        } else {
+            let old = self.vgpr(register, half);
+            let active = self.active(half);
+            self.select(active, value, old)
+        };
+        self.write(vgpr_variable(register, half), value);
+    }
+
+    /// Sets vector registers from `register` of `half` to the `i64`
+    /// `value`.
+    fn set_vgpr_pair(&mut self, register: u8, half: u8, value: Value) {
+        let (low, high) = self.split(value);
+        self.set_vgpr(register, half, low);
+        self.set_vgpr(register.wrapping_add(1), half, high);
+    }
+
+    /// The bits of inline float `value` for an operand of type `ty`.
+    fn inline_float(&mut self, value: isa::InlineFloat, ty: Ty) -> Value {
+        let float = value.value();
+        match ty {
+            Ty::F64 | Ty::U64 | Ty::PkF32 => self.long(f64::from(float).to_bits()),
+            Ty::F16 | Ty::U16 | Ty::Pk16 => self.int(u32::from(half_bits(float))),
+            _ => self.int(float.to_bits()),
+        }
+    }
+
+    /// The value of source field `field` for an operand of type `ty` in
+    /// `half`: an `i32`, or an `i64` for 64-bit types.
+    fn source(&mut self, field: u16, ty: Ty, half: u8, literal: u32) -> Result<Value, Refusal> {
+        let wide = ty.dwords(self.halves == 2) == 2;
+        let narrow = |translator: &mut Self, value: Value| {
+            if wide {
+                let long = translator.types.long;
+                translator.cast(Cast::ZExt, value, long)
+            } else {
+                value
+            }
+        };
+        Ok(match Operand::source(field, literal) {
+            Operand::Int(value) => {
+                if wide {
+                    self.long(i64::from(value).cast_unsigned())
+                } else {
+                    self.int(i32::from(value).cast_unsigned())
+                }
+            }
+            Operand::Float(value) => self.inline_float(value, ty),
+            Operand::Literal(value) => match ty {
+                Ty::F64 => self.long(u64::from(value) << 32),
+                _ if wide => self.long(u64::from(value)),
+                _ => self.int(value),
+            },
+            Operand::Vgpr(register) => {
+                if wide {
+                    let low = self.vgpr(register, half);
+                    let high = self.vgpr(register.wrapping_add(1), half);
+                    self.join(low, high)
+                } else {
+                    self.vgpr(register, half)
+                }
+            }
+            Operand::Special(special) => {
+                let flag = match special {
+                    Special::Scc => self.read(SCC),
+                    Special::Vccz => {
+                        let vcc = self.mask(VCC_LO);
+                        let zero = self.long(0);
+                        self.compare(Predicate::Eq, vcc, zero)
+                    }
+                    Special::Execz => {
+                        let exec = self.mask(EXEC_LO);
+                        let zero = self.long(0);
+                        self.compare(Predicate::Eq, exec, zero)
+                    }
+                    _ => return Err(Refusal::Feature("aperture and LDS sources")),
+                };
+                let flag = self.widen(flag);
+                narrow(self, flag)
+            }
+            Operand::Null => {
+                if wide {
+                    self.long(0)
+                } else {
+                    self.int(0)
+                }
+            }
+            Operand::Other(_) => return Err(Refusal::Feature("reserved sources")),
+            _ => {
+                let register = u8::try_from(field).unwrap_or(NULL);
+                if wide {
+                    self.scalar_pair(register)
+                } else {
+                    self.scalar(register)
+                }
+            }
+        })
+    }
+
+    /// The lane mask from scalar register `register` as an `i64`: one
+    /// register in a wave of 32, a pair in a wave of 64.
+    fn mask(&mut self, register: u8) -> Value {
+        if self.halves == 2 {
+            self.scalar_pair(register)
+        } else {
+            let low = self.scalar(register);
+            let long = self.types.long;
+            self.cast(Cast::ZExt, low, long)
+        }
+    }
+
+    /// Sets the lane mask at scalar register `register` to the `i64` `value`.
+    fn set_mask(&mut self, register: u8, value: Value) {
+        if self.halves == 2 {
+            self.set_scalar_pair(register, value);
+        } else {
+            let int = self.types.int;
+            let low = self.cast(Cast::Trunc, value, int);
+            self.set_scalar(register, low);
+        }
+    }
+
+    /// The handle of the resource heap's descriptor `index`, a raw buffer
+    /// read and written; `varying` when lanes may differ.
+    fn heap_buffer(&mut self, index: Value, varying: bool) -> Value {
+        let types = self.types;
+        let flag = self.module.bool(varying);
+        let no = self.module.bool(false);
+        let handle = self.call(
+            Operation::CreateHandleFromHeap,
+            types.void,
+            types.handle,
+            &[types.int, types.bit, types.bit],
+            &[index, no, flag],
+        );
+        let props = self.module.properties_type();
+        let kind = self.int(properties::RAW_BUFFER | properties::WRITABLE);
+        let zero = self.int(0);
+        let described = self.module.aggregate(props, &[kind, zero]);
+        self.call(
+            Operation::AnnotateHandle,
+            types.void,
+            types.handle,
+            &[types.handle, props],
+            &[handle, described],
+        )
+    }
+
+    /// The `i32` at dword `index` of the context buffer.
+    fn context_dword(&mut self, index: u32) -> Value {
+        let types = self.types;
+        let row_type = self.module.row_type(types.int);
+        let row = self.int(index / 4);
+        let context = self.context;
+        let loaded = self.call(
+            Operation::CBufferLoadLegacy,
+            types.int,
+            row_type,
+            &[types.handle, types.int],
+            &[context, row],
+        );
+        self.module.extract(self.block, loaded, index % 4)
+    }
+
+    /// Sets up the context buffer, the memory directory and this lane's
+    /// index; done first in the entry block.
+    fn common_prologue(&mut self) {
+        let types = self.types;
+        let binding = self.module.binding_type();
+        let zero = self.int(0);
+        let class = self.module.i8(2);
+        let range = self.module.aggregate(binding, &[zero, zero, zero, class]);
+        let no = self.module.bool(false);
+        let bound = self.call(
+            Operation::CreateHandleFromBinding,
+            types.void,
+            types.handle,
+            &[binding, types.int, types.bit],
+            &[range, zero, no],
+        );
+        let props = self.module.properties_type();
+        let kind = self.int(properties::CONSTANT_BUFFER);
+        let size = self.int(CONTEXT_BYTES);
+        let described = self.module.aggregate(props, &[kind, size]);
+        self.context = self.call(
+            Operation::AnnotateHandle,
+            types.void,
+            types.handle,
+            &[types.handle, props],
+            &[bound, described],
+        );
+        self.lane = self.call(Operation::WaveGetLaneIndex, types.void, types.int, &[], &[]);
+        let index = self.context_dword(memory::DIRECTORY_SLOT);
+        self.directory = self.heap_buffer(index, false);
+    }
+
+    /// Loads the user data into the first `count` scalar registers.
+    fn user_data(&mut self, count: u8) {
+        for register in 0..count {
+            let value = self.context_dword(u32::from(register));
+            self.set_scalar(register, value);
+        }
+    }
+
+    /// The prologue of a compute program: the context, user data, system
+    /// values and the lanes present; the PC thread-group size.
+    fn compute_prologue(&mut self, dispatch: &Dispatch) -> [u32; 3] {
+        self.ssa.seal(&mut self.module, self.block);
+        self.common_prologue();
+        let types = self.types;
+        let users = dispatch.user_sgprs();
+        self.user_data(users);
+        let mut next = users;
+        for (bit, axis) in [(7, 0), (8, 1), (9, 2)] {
+            if dispatch.rsrc2 >> bit & 1 != 0 {
+                let axis = self.int(axis);
+                let id = self.call(
+                    Operation::GroupId,
+                    types.int,
+                    types.int,
+                    &[types.int],
+                    &[axis],
+                );
+                self.set_scalar(next, id);
+                next += 1;
+            }
+        }
+        let console_lanes = if self.halves == 2 { 64 } else { 32 };
+        let total: u32 = dispatch.threads.iter().product();
+        let flat = self.call(
+            Operation::FlattenedThreadIdInGroup,
+            types.int,
+            types.int,
+            &[],
+            &[],
+        );
+        if dispatch.rsrc2 >> 10 & 1 != 0 {
+            let lanes = self.int(HOST_LANES);
+            let wave = self.binary(Binary::UDiv, flat, lanes);
+            let six = self.int(6);
+            let shifted = self.binary(Binary::Shl, wave, six);
+            let waves = self.int(total.div_ceil(console_lanes));
+            let info = self.binary(Binary::Or, shifted, waves);
+            self.set_scalar(next, info);
+        }
+        let host_threads = total.div_ceil(console_lanes) * HOST_LANES;
+        for half in 0..self.halves {
+            let wave = {
+                let lanes = self.int(HOST_LANES);
+                self.binary(Binary::UDiv, flat, lanes)
+            };
+            let base = {
+                let size = self.int(console_lanes);
+                self.binary(Binary::Mul, wave, size)
+            };
+            let offset = self.int(u32::from(half) * HOST_LANES);
+            let lane_base = self.binary(Binary::Add, base, offset);
+            let thread = self.binary(Binary::Add, lane_base, self.lane);
+            let limit = self.int(total);
+            let present = self.compare(Predicate::ULt, thread, limit);
+            let ballot = self.ballot(present);
+            self.set_scalar(if half == 0 { EXEC_LO } else { EXEC_HI }, ballot);
+            let [x, y, _] = dispatch.threads;
+            let ids = [
+                {
+                    let width = self.int(x);
+                    self.binary(Binary::URem, thread, width)
+                },
+                {
+                    let width = self.int(x);
+                    let row = self.binary(Binary::UDiv, thread, width);
+                    let height = self.int(y);
+                    self.binary(Binary::URem, row, height)
+                },
+                {
+                    let plane = self.int(x * y);
+                    self.binary(Binary::UDiv, thread, plane)
+                },
+            ];
+            let components = usize::from(dispatch.thread_id_vgprs());
+            for (register, id) in (0_u8..).zip(ids).take(components) {
+                self.write(vgpr_variable(register, half), id);
+            }
+        }
+        if self.halves == 1 {
+            let zero = self.int(0);
+            self.set_scalar(EXEC_HI, zero);
+        }
+        self.exec_full = total.is_multiple_of(console_lanes);
+        self.active = [None, None];
+        [host_threads, 1, 1]
+    }
+
+    /// A wave-wide mask of the lanes for which `condition` holds, as the
+    /// low `i32` of the PC wave's ballot.
+    fn ballot(&mut self, condition: Value) -> Value {
+        let types = self.types;
+        let four = self.module.four_type();
+        let ballot = self.call(
+            Operation::WaveActiveBallot,
+            types.void,
+            four,
+            &[types.bit],
+            &[condition],
+        );
+        self.module.extract(self.block, ballot, 0)
+    }
+
+    /// Lowers every block, in reverse postorder.
+    fn lower_blocks(
+        &mut self,
+        instructions: &[Instruction],
+        blocks: &[BasicBlock],
+    ) -> Result<(), Refusal> {
+        let hosts: Vec<Block> = blocks.iter().map(|_| self.module.block()).collect();
+        let mut waiting: Vec<usize> = blocks
+            .iter()
+            .map(|block| block.predecessors.len())
+            .collect();
+        waiting[0] += 1;
+        let entry = hosts[0];
+        self.module.jump(self.block, entry);
+        self.connect(&hosts, &mut waiting, 0);
+        for at in reverse_postorder(blocks) {
+            let block = &blocks[at];
+            self.block = hosts[at];
+            if at != 0 || !block.predecessors.is_empty() {
+                self.exec_full = false;
+            }
+            self.active = [None, None];
+            for instruction in &instructions[block.start..block.end] {
+                self.lower(instruction)?;
+            }
+            let last = &instructions[block.end - 1];
+            match block.exit {
+                Exit::Fall(next) | Exit::Jump(next) => {
+                    self.module.jump(self.block, hosts[next]);
+                    self.connect(&hosts, &mut waiting, next);
+                }
+                Exit::Branch { taken, fall } if taken == fall => {
+                    self.module.jump(self.block, hosts[taken]);
+                    self.connect(&hosts, &mut waiting, taken);
+                }
+                Exit::Branch { taken, fall } => {
+                    let condition = self.branch_condition(last)?;
+                    self.module
+                        .branch(self.block, condition, hosts[taken], hosts[fall]);
+                    self.connect(&hosts, &mut waiting, taken);
+                    self.connect(&hosts, &mut waiting, fall);
+                }
+                Exit::End => self.module.ret(self.block),
+            }
+        }
+        Ok(())
+    }
+
+    /// Records control going from the current block to console block
+    /// `to`, sealing it once all its predecessors are done.
+    fn connect(&mut self, hosts: &[Block], waiting: &mut [usize], to: usize) {
+        self.ssa.connect(self.block, hosts[to]);
+        waiting[to] -= 1;
+        if waiting[to] == 0 {
+            self.ssa.seal(&mut self.module, hosts[to]);
+        }
+    }
+
+    /// The condition of the conditional branch `instruction`.
+    fn branch_condition(&mut self, instruction: &Instruction) -> Result<Value, Refusal> {
+        let name = instruction.name();
+        let zero = self.long(0);
+        Ok(match name {
+            "s_cbranch_scc0" => {
+                let scc = self.read(SCC);
+                let yes = self.module.bool(true);
+                self.binary(Binary::Xor, scc, yes)
+            }
+            "s_cbranch_scc1" => self.read(SCC),
+            "s_cbranch_vccz" | "s_cbranch_vccnz" => {
+                let vcc = self.mask(VCC_LO);
+                let predicate = if name == "s_cbranch_vccz" {
+                    Predicate::Eq
+                } else {
+                    Predicate::Ne
+                };
+                self.compare(predicate, vcc, zero)
+            }
+            "s_cbranch_execz" | "s_cbranch_execnz" => {
+                let exec = self.mask(EXEC_LO);
+                let predicate = if name == "s_cbranch_execz" {
+                    Predicate::Eq
+                } else {
+                    Predicate::Ne
+                };
+                self.compare(predicate, exec, zero)
+            }
+            _ => return Err(Refusal::Opcode(name)),
+        })
+    }
+
+    /// Lowers one instruction.
+    fn lower(&mut self, instruction: &Instruction) -> Result<(), Refusal> {
+        let op = instruction
+            .op()
+            .ok_or(Refusal::Opcode("an unknown opcode"))?;
+        match instruction.encoding {
+            Encoding::Sop2 | Encoding::Sop1 | Encoding::Sopc | Encoding::Sopk => {
+                self.lower_scalar(instruction, op)
+            }
+            Encoding::Sopp => self.lower_control(instruction, op),
+            Encoding::Smem => self.lower_scalar_memory(instruction, op),
+            Encoding::Vop2 | Encoding::Vop1 | Encoding::Vopc | Encoding::Vop3 => {
+                self.lower_vector(instruction, op)
+            }
+            Encoding::Mubuf | Encoding::Global => self.lower_vector_memory(instruction, op),
+            Encoding::Ds => self.lower_data_share(instruction, op),
+            _ => Err(Refusal::Opcode(op.name)),
+        }
+    }
+
+    /// Writes the metadata and wraps the module in its container.
+    fn finish(mut self, main: Value, threads: [u32; 3]) -> Vec<u8> {
+        let int = self.types.int;
+        let ty = self.module.structure(Some("struct.Context"), &[int]);
+        let context = self.module.constant_buffer(
+            Bound {
+                id: 0,
+                ty,
+                register: 0,
+                space: 0,
+            },
+            CONTEXT_BYTES,
+        );
+        let resources = self.module.resource_lists(&[], &[], &[context], &[]);
+        self.module.describe(&Entry {
+            function: main,
+            name: "main",
+            kind: Kind::Compute,
+            resources: Some(resources),
+            flags: 0,
+            threads: Some(threads),
+            wave_size: Some(HOST_LANES),
+        });
+        let program = output::program(Kind::Compute, &self.module.bitcode());
+        let bound = [BoundResource {
+            class: 2,
+            space: 0,
+            lower: 0,
+            upper: 0,
+            kind: properties::CONSTANT_BUFFER,
+        }];
+        let validation = output::validation(&Validation {
+            kind: Kind::Compute,
+            threads,
+            wave_size: Some(HOST_LANES),
+            resources: &bound,
+            entry: "main",
+        });
+        let signature = output::empty_signature();
+        let features = output::features(
+            output::features::WAVE_OPS
+                | output::features::INT64_OPS
+                | output::features::RESOURCE_HEAP_INDEXING,
+        );
+        output::build(&[
+            (Tag(*b"SFI0"), &features),
+            (Tag::ISG1, &signature),
+            (Tag::OSG1, &signature),
+            (Tag::PSV0, &validation),
+            (Tag::DXIL, &program),
+        ])
+    }
+}
+
+/// The blocks in reverse postorder from the first.
+fn reverse_postorder(blocks: &[BasicBlock]) -> Vec<usize> {
+    let mut seen = vec![false; blocks.len()];
+    let mut order = Vec::with_capacity(blocks.len());
+    let mut stack = vec![(
+        0,
+        blocks.first().map_or_else(Vec::new, BasicBlock::successors),
+    )];
+    if let Some(first) = seen.first_mut() {
+        *first = true;
+    }
+    while let Some((block, pending)) = stack.last_mut() {
+        if let Some(next) = pending.pop() {
+            if !seen[next] {
+                seen[next] = true;
+                stack.push((next, blocks[next].successors()));
+            }
+        } else {
+            order.push(*block);
+            stack.pop();
+        }
+    }
+    order.reverse();
+    order
+}
+
+/// The bits of `value` as a 16-bit float, rounded to nearest.
+fn half_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = u16::try_from((bits >> 16) & 0x8000).unwrap_or(0);
+    let exponent = i32::try_from((bits >> 23) & 0xFF).unwrap_or(0) - 127 + 15;
+    let mantissa = bits & 0x7F_FFFF;
+    if value == 0.0 {
+        return sign;
+    }
+    let exponent = u16::try_from(exponent.clamp(1, 30)).unwrap_or(15);
+    sign | exponent << 10 | u16::try_from(mantissa >> 13).unwrap_or(0)
+}

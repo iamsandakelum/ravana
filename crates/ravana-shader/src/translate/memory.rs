@@ -1,0 +1,651 @@
+//! Memory: the game's memory through Ravana's page directory, buffers by
+//! their descriptors with the console's range checks, and the local data
+//! share as group-shared memory.
+//!
+//! A translated program finds game memory through a directory of 64 KiB
+//! pages: entry `p` at byte `8p` holds the resource heap index of a raw
+//! buffer view and the byte offset of page `p` in it. Index 0 is a view
+//! of nothing, which reads zero and drops writes. An access is found by
+//! its first page and runs on in the same view, so memory a buffer covers
+//! must be contiguous in one view.
+
+use super::{Refusal, Translator};
+use crate::dxil::op::Operation;
+use crate::dxil::{Atomic, Binary, Cast, Predicate, Type, Value};
+use crate::isa::{Encoding, Instruction, Op, bits, byte, half};
+
+/// The context dword holding the directory's resource heap index.
+pub(super) const DIRECTORY_SLOT: u32 = 32;
+
+/// The bits of a directory page's offset.
+const PAGE_BITS: u64 = 16;
+
+/// How many pages the directory covers: 128 GiB.
+const PAGES: u64 = 1 << 21;
+
+/// The scalar field value that names no register.
+const NO_REGISTER: u8 = 125;
+
+/// A buffer descriptor's fields.
+#[derive(Debug, Clone, Copy)]
+struct Descriptor {
+    /// The base address.
+    base: Value,
+    /// The record stride in bytes.
+    stride: Value,
+    /// The number of records, or bytes for raw buffers.
+    records: Value,
+    /// The range check mode: 0 structured with offset, 1 structured, 2 none,
+    /// 3 raw.
+    check: Value,
+    /// Whether the lane's index in the wave adds to the record index.
+    add_lane: Value,
+}
+
+/// How many dwords a memory opcode moves, by its name.
+fn dwords_of(name: &str) -> u32 {
+    if name.ends_with("x4") || name.ends_with("b128") {
+        4
+    } else if name.ends_with("x3") || name.ends_with("b96") {
+        3
+    } else if name.ends_with("x2") || name.ends_with("b64") {
+        2
+    } else if name.ends_with("x8") {
+        8
+    } else if name.ends_with("x16") {
+        16
+    } else {
+        1
+    }
+}
+
+impl Translator<'_> {
+    /// The view handle and byte offset of game memory at the `i64`
+    /// `address`; `varying` when lanes may differ.
+    fn locate(&mut self, address: Value, varying: bool) -> (Value, Value) {
+        let types = self.types;
+        let shift = self.long(PAGE_BITS);
+        let page = self.binary(Binary::LShr, address, shift);
+        let limit = self.long(PAGES);
+        let inside = self.compare(Predicate::ULt, page, limit);
+        let page = self.cast(Cast::Trunc, page, types.int);
+        let zero = self.int(0);
+        let page = self.select(inside, page, zero);
+        let eight = self.int(8);
+        let entry_offset = self.binary(Binary::Mul, page, eight);
+        let result = self.module.result_type(types.int);
+        let undef = self.module.undef(types.int);
+        let mask = self.module.i8(3);
+        let alignment = self.int(8);
+        let directory = self.directory;
+        let entry = self.call(
+            Operation::RawBufferLoad,
+            types.int,
+            result,
+            &[types.handle, types.int, types.int, types.byte, types.int],
+            &[directory, entry_offset, undef, mask, alignment],
+        );
+        let view = self.module.extract(self.block, entry, 0);
+        let base = self.module.extract(self.block, entry, 1);
+        let view = self.select(inside, view, zero);
+        let handle = self.heap_buffer(view, varying);
+        let low = self.cast(Cast::Trunc, address, types.int);
+        let page_mask = self.int(0xFFFF);
+        let within = self.binary(Binary::And, low, page_mask);
+        (handle, self.binary(Binary::Add, base, within))
+    }
+
+    /// Loads `count` dwords, at most four, at `offset` of view `handle`.
+    fn load_dwords(&mut self, handle: Value, offset: Value, count: u32) -> Vec<Value> {
+        let types = self.types;
+        let result = self.module.result_type(types.int);
+        let undef = self.module.undef(types.int);
+        let mask = self
+            .module
+            .i8(u8::try_from((1_u32 << count) - 1).unwrap_or(0xF));
+        let alignment = self.int(4);
+        let loaded = self.call(
+            Operation::RawBufferLoad,
+            types.int,
+            result,
+            &[types.handle, types.int, types.int, types.byte, types.int],
+            &[handle, offset, undef, mask, alignment],
+        );
+        (0..count)
+            .map(|index| self.module.extract(self.block, loaded, index))
+            .collect()
+    }
+
+    /// Stores `values`, at most four dwords, at `offset` of view `handle`.
+    fn store_dwords(&mut self, handle: Value, offset: Value, values: &[Value]) {
+        let types = self.types;
+        let undef = self.module.undef(types.int);
+        let mut slots = [undef; 4];
+        for (slot, &value) in slots.iter_mut().zip(values) {
+            *slot = value;
+        }
+        let mask = self
+            .module
+            .i8(u8::try_from((1_u32 << values.len()) - 1).unwrap_or(0xF));
+        let alignment = self.int(4);
+        self.call(
+            Operation::RawBufferStore,
+            types.int,
+            types.void,
+            &[
+                types.handle,
+                types.int,
+                types.int,
+                types.int,
+                types.int,
+                types.int,
+                types.int,
+                types.byte,
+                types.int,
+            ],
+            &[
+                handle, offset, undef, slots[0], slots[1], slots[2], slots[3], mask, alignment,
+            ],
+        );
+    }
+
+    /// Runs `body` only in lanes where `condition` holds, in blocks of its
+    /// own; the `ty` value it gives, undefined in other lanes.
+    fn guarded_value(
+        &mut self,
+        condition: Value,
+        ty: Type,
+        body: impl FnOnce(&mut Self) -> Value,
+    ) -> Value {
+        let start = self.block;
+        let then = self.module.block();
+        let rest = self.module.block();
+        self.module.branch(start, condition, then, rest);
+        self.ssa.connect(start, then);
+        self.ssa.connect(start, rest);
+        self.ssa.seal(&mut self.module, then);
+        self.block = then;
+        let value = body(self);
+        let finished = self.block;
+        self.module.jump(finished, rest);
+        self.ssa.connect(finished, rest);
+        self.ssa.seal(&mut self.module, rest);
+        self.block = rest;
+        let phi = self.module.phi(rest, ty);
+        let undef = self.module.undef(ty);
+        self.module.incoming(phi, value, finished);
+        self.module.incoming(phi, undef, start);
+        phi
+    }
+
+    /// Runs `body` only in lanes where `condition` holds, in blocks of
+    /// their own.
+    fn guarded(&mut self, condition: Value, body: impl FnOnce(&mut Self)) {
+        let then = self.module.block();
+        let rest = self.module.block();
+        self.module.branch(self.block, condition, then, rest);
+        self.ssa.connect(self.block, then);
+        self.ssa.connect(self.block, rest);
+        self.ssa.seal(&mut self.module, then);
+        self.block = then;
+        body(self);
+        self.module.jump(self.block, rest);
+        self.ssa.connect(self.block, rest);
+        self.ssa.seal(&mut self.module, rest);
+        self.block = rest;
+    }
+
+    /// Lowers a scalar memory load.
+    pub(super) fn lower_scalar_memory(
+        &mut self,
+        instruction: &Instruction,
+        op: &Op,
+    ) -> Result<(), Refusal> {
+        let name = op.name;
+        if name.starts_with("s_dcache") || name.starts_with("s_gl1") {
+            return Ok(());
+        }
+        let buffer = name.starts_with("s_buffer_load_dword");
+        if !buffer && !name.starts_with("s_load_dword") {
+            return Err(Refusal::Opcode(name));
+        }
+        let (first, second) = (instruction.words[0], instruction.words[1]);
+        let base_register = byte(first, 0, 6) * 2;
+        let data = byte(first, 6, 7);
+        let immediate = (bits(second, 0, 21).cast_signed() << 11) >> 11;
+        let register = byte(second, 25, 7);
+        let mut offset = self.int(immediate.cast_unsigned());
+        if register != NO_REGISTER {
+            let extra = self.scalar(register);
+            offset = self.binary(Binary::Add, offset, extra);
+        }
+        let mask = self.int(!3);
+        let offset = self.binary(Binary::And, offset, mask);
+        let count = dwords_of(name);
+        let (address, limit) = if buffer {
+            let descriptor = self.descriptor(base_register);
+            let size = self.descriptor_bytes(&descriptor);
+            (descriptor.base, Some(size))
+        } else {
+            let base = self.scalar_pair(base_register);
+            let base_mask = self.long((1 << 48) - 1);
+            (self.binary(Binary::And, base, base_mask), None)
+        };
+        let long = self.types.long;
+        let wide_offset = self.cast(Cast::SExt, offset, long);
+        let target = self.binary(Binary::Add, address, wide_offset);
+        let (handle, start) = self.locate(target, false);
+        let mut loaded = Vec::new();
+        for chunk in 0..count.div_ceil(4) {
+            let shift = self.int(chunk * 16);
+            let at = self.binary(Binary::Add, start, shift);
+            loaded.extend(self.load_dwords(handle, at, (count - chunk * 4).min(4)));
+        }
+        for (index, value) in (0_u32..).zip(loaded) {
+            let value = if let Some(size) = limit {
+                let end = self.int(index * 4 + 4);
+                let reach = self.binary(Binary::Add, offset, end);
+                let inside = self.compare(Predicate::ULe, reach, size);
+                let zero = self.int(0);
+                self.select(inside, value, zero)
+            } else {
+                value
+            };
+            self.set_scalar(data.wrapping_add(u8::try_from(index).unwrap_or(0)), value);
+        }
+        Ok(())
+    }
+
+    /// The buffer descriptor in the four scalar registers from `register`.
+    fn descriptor(&mut self, register: u8) -> Descriptor {
+        let words: Vec<Value> = (0..4)
+            .map(|index| self.scalar(register.wrapping_add(index)))
+            .collect();
+        let base_high_mask = self.int(0xFFFF);
+        let high = self.binary(Binary::And, words[1], base_high_mask);
+        let base = self.join(words[0], high);
+        let sixteen = self.int(16);
+        let stride = self.binary(Binary::LShr, words[1], sixteen);
+        let stride_mask = self.int(0x3FFF);
+        let stride = self.binary(Binary::And, stride, stride_mask);
+        let twenty_eight = self.int(28);
+        let check = self.binary(Binary::LShr, words[3], twenty_eight);
+        let three = self.int(3);
+        let check = self.binary(Binary::And, check, three);
+        let twenty_three = self.int(23);
+        let add_lane = self.binary(Binary::LShr, words[3], twenty_three);
+        let one = self.int(1);
+        let add_lane = self.binary(Binary::And, add_lane, one);
+        Descriptor {
+            base,
+            stride,
+            records: words[2],
+            check,
+            add_lane,
+        }
+    }
+
+    /// The bytes a descriptor covers for scalar loads: its records, times
+    /// its stride when it has one.
+    fn descriptor_bytes(&mut self, descriptor: &Descriptor) -> Value {
+        let zero = self.int(0);
+        let raw = self.compare(Predicate::Eq, descriptor.stride, zero);
+        let scaled = self.binary(Binary::Mul, descriptor.records, descriptor.stride);
+        self.select(raw, descriptor.records, scaled)
+    }
+
+    /// Lowers a buffer or global memory instruction.
+    pub(super) fn lower_vector_memory(
+        &mut self,
+        instruction: &Instruction,
+        op: &Op,
+    ) -> Result<(), Refusal> {
+        let name = op.name;
+        if name.starts_with("buffer_gl") {
+            return Ok(());
+        }
+        let load = name.contains("load_dword");
+        let store = name.contains("store_dword");
+        if !load && !store {
+            return Err(Refusal::Opcode(name));
+        }
+        for half in 0..self.halves {
+            if instruction.encoding == Encoding::Global {
+                self.global_access(instruction, name, load, half);
+            } else {
+                self.buffer_access(instruction, name, load, half)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One half's buffer load or store.
+    fn buffer_access(
+        &mut self,
+        instruction: &Instruction,
+        name: &str,
+        load: bool,
+        half: u8,
+    ) -> Result<(), Refusal> {
+        let (first, second) = (instruction.words[0], instruction.words[1]);
+        if bits(first, 16, 1) != 0 || bits(second, 23, 1) != 0 {
+            return Err(Refusal::Feature(
+                "buffer loads to the data share and with feedback",
+            ));
+        }
+        let (offset_enabled, index_enabled) = (bits(first, 12, 1) != 0, bits(first, 13, 1) != 0);
+        let address_register = byte(second, 0, 8);
+        let data = byte(second, 8, 8);
+        let descriptor = self.descriptor(byte(second, 16, 5) * 4);
+        let scalar_offset = self.source(half_field(second, 24), crate::isa::Ty::U32, 0, 0)?;
+        let mut index = if index_enabled {
+            self.vgpr(address_register, half)
+        } else {
+            self.int(0)
+        };
+        let lane_index = {
+            let base = self.int(u32::from(half) * 32);
+            self.binary(Binary::Add, base, self.lane)
+        };
+        let zero = self.int(0);
+        let add_lane = self.compare(Predicate::Ne, descriptor.add_lane, zero);
+        let lane_term = self.select(add_lane, lane_index, zero);
+        index = self.binary(Binary::Add, index, lane_term);
+        let vector_offset = if offset_enabled {
+            self.vgpr(address_register.wrapping_add(u8::from(index_enabled)), half)
+        } else {
+            self.int(0)
+        };
+        let immediate = self.int(bits(first, 0, 12));
+        let offset = self.binary(Binary::Add, vector_offset, immediate);
+        let scaled = self.binary(Binary::Mul, index, descriptor.stride);
+        let within = self.binary(Binary::Add, scaled, offset);
+        let within = self.binary(Binary::Add, within, scalar_offset);
+        let long = self.types.long;
+        let within = self.cast(Cast::ZExt, within, long);
+        let address = self.binary(Binary::Add, descriptor.base, within);
+        let (handle, start) = self.locate(address, true);
+        let count = dwords_of(name);
+        let outside: Vec<Value> = (0..count)
+            .map(|dword| self.out_of_range(&descriptor, index, offset, dword))
+            .collect();
+        if load {
+            let loaded = self.load_dwords(handle, start, count);
+            for (dword, value) in (0_u8..).zip(loaded) {
+                let value = self.select(outside[usize::from(dword)], zero, value);
+                self.set_vgpr(data.wrapping_add(dword), half, value);
+            }
+        } else {
+            for dword in 0..count {
+                let value = self.vgpr(data.wrapping_add(u8::try_from(dword).unwrap_or(0)), half);
+                let active = self.active(half);
+                let yes = self.module.bool(true);
+                let inside = self.binary(Binary::Xor, outside[dword as usize], yes);
+                let condition = self.binary(Binary::And, active, inside);
+                let four = self.int(dword * 4);
+                let at = self.binary(Binary::Add, start, four);
+                self.guarded(condition, |translator| {
+                    translator.store_dwords(handle, at, &[value]);
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether dword `dword` of an access at record `index`, byte `offset`,
+    /// is out of the descriptor's range.
+    fn out_of_range(
+        &mut self,
+        descriptor: &Descriptor,
+        index: Value,
+        offset: Value,
+        dword: u32,
+    ) -> Value {
+        let structured = self.compare(Predicate::UGe, index, descriptor.records);
+        let beyond_stride = self.compare(Predicate::UGe, offset, descriptor.stride);
+        let with_offset = self.binary(Binary::Or, structured, beyond_stride);
+        let long = self.types.long;
+        let wide_offset = self.cast(Cast::ZExt, offset, long);
+        let end = self.long(u64::from(dword * 4 + 4));
+        let reach = self.binary(Binary::Add, wide_offset, end);
+        let records = self.cast(Cast::ZExt, descriptor.records, long);
+        let raw = self.compare(Predicate::UGt, reach, records);
+        let no = self.module.bool(false);
+        let [zero, one, three] = [0, 1, 3].map(|mode| self.int(mode));
+        let is_zero = self.compare(Predicate::Eq, descriptor.check, zero);
+        let is_one = self.compare(Predicate::Eq, descriptor.check, one);
+        let is_three = self.compare(Predicate::Eq, descriptor.check, three);
+        let raw_or_none = self.select(is_three, raw, no);
+        let structured_or = self.select(is_one, structured, raw_or_none);
+        self.select(is_zero, with_offset, structured_or)
+    }
+
+    /// One half's global load or store.
+    fn global_access(&mut self, instruction: &Instruction, name: &str, load: bool, half: u8) {
+        let (first, second) = (instruction.words[0], instruction.words[1]);
+        let address_register = byte(second, 0, 8);
+        let data = byte(second, 8, 8);
+        let scalar_register = byte(second, 16, 7);
+        let destination = byte(second, 24, 8);
+        let immediate = i64::from((bits(first, 0, 12).cast_signed() << 20) >> 20);
+        let long = self.types.long;
+        let (address, varying) = if scalar_register == NO_REGISTER {
+            let low = self.vgpr(address_register, half);
+            let high = self.vgpr(address_register.wrapping_add(1), half);
+            (self.join(low, high), true)
+        } else {
+            let base = self.scalar_pair(scalar_register);
+            let offset = self.vgpr(address_register, half);
+            let offset = self.cast(Cast::ZExt, offset, long);
+            (self.binary(Binary::Add, base, offset), true)
+        };
+        let immediate = self.long(immediate.cast_unsigned());
+        let address = self.binary(Binary::Add, address, immediate);
+        let (handle, start) = self.locate(address, varying);
+        let count = dwords_of(name);
+        if load {
+            let loaded = self.load_dwords(handle, start, count);
+            for (dword, value) in (0_u8..).zip(loaded) {
+                self.set_vgpr(destination.wrapping_add(dword), half, value);
+            }
+        } else {
+            let values: Vec<Value> = (0..count)
+                .map(|dword| self.vgpr(data.wrapping_add(u8::try_from(dword).unwrap_or(0)), half))
+                .collect();
+            let active = self.active(half);
+            self.guarded(active, |translator| {
+                translator.store_dwords(handle, start, &values);
+            });
+        }
+    }
+
+    /// The group-shared array standing for the local data share, made the
+    /// first time.
+    fn data_share(&mut self) -> Result<(Value, u32), Refusal> {
+        let dwords = self.program.lds_bytes.div_ceil(4).max(1);
+        if let Some(found) = self.shared {
+            return Ok((found, dwords));
+        }
+        if self.program.lds_bytes == 0 {
+            return Err(Refusal::Feature("data share use without a size"));
+        }
+        let int = self.types.int;
+        let ty = self.module.array(u64::from(dwords), int);
+        let global = self.module.global("ravana.lds", ty, 3, None);
+        self.shared = Some(global);
+        Ok((global, dwords))
+    }
+
+    /// The address of dword `index` of the data share, clamped into it, and
+    /// whether it was inside.
+    fn shared_element(&mut self, index: Value) -> Result<(Value, Value), Refusal> {
+        let (array, dwords) = self.data_share()?;
+        let limit = self.int(dwords);
+        let inside = self.compare(Predicate::ULt, index, limit);
+        let zero = self.int(0);
+        let clamped = self.select(inside, index, zero);
+        let element = self.module.element(self.block, array, &[zero, clamped]);
+        Ok((element, inside))
+    }
+
+    /// Lowers a data share instruction.
+    pub(super) fn lower_data_share(
+        &mut self,
+        instruction: &Instruction,
+        op: &Op,
+    ) -> Result<(), Refusal> {
+        let name = op.name;
+        if bits(instruction.words[0], 17, 1) != 0 {
+            return Err(Refusal::Feature("global data share"));
+        }
+        for half in 0..self.halves {
+            self.data_share_half(instruction, name, half)?;
+        }
+        Ok(())
+    }
+
+    /// One half's data share instruction.
+    fn data_share_half(
+        &mut self,
+        instruction: &Instruction,
+        name: &str,
+        half: u8,
+    ) -> Result<(), Refusal> {
+        let (first, second) = (instruction.words[0], instruction.words[1]);
+        let offset0 = bits(first, 0, 8);
+        let offset1 = bits(first, 8, 8);
+        let address = self.vgpr(byte(second, 0, 8), half);
+        let data0 = byte(second, 8, 8);
+        let data1 = byte(second, 16, 8);
+        let destination = byte(second, 24, 8);
+        let two = self.int(2);
+        let dword_at = |translator: &mut Self, offset: u32| {
+            let offset = translator.int(offset);
+            let byte_address = translator.binary(Binary::Add, address, offset);
+            translator.binary(Binary::LShr, byte_address, two)
+        };
+        let paired = name.contains("read2") || name.contains("write2");
+        let scale = if name.contains("st64") { 64 } else { 1 };
+        let element_dwords = if name.contains("b64") { 2 } else { 1 };
+        let positions: Vec<u32> = if paired {
+            let unit = 4 * scale * element_dwords;
+            vec![offset0 * unit, offset1 * unit]
+        } else {
+            vec![offset0 | offset1 << 8]
+        };
+        if name.starts_with("ds_read") {
+            if name.contains("u8")
+                || name.contains("i8")
+                || name.contains("u16")
+                || name.contains("i16")
+                || name.contains("addtid")
+            {
+                return Err(Refusal::Opcode("sub-dword data share reads"));
+            }
+            let per = if paired {
+                element_dwords
+            } else {
+                dwords_of(name)
+            };
+            let mut target = destination;
+            for &position in &positions {
+                let base = dword_at(self, position);
+                for dword in 0..per {
+                    let step = self.int(dword);
+                    let index = self.binary(Binary::Add, base, step);
+                    let (element, inside) = self.shared_element(index)?;
+                    let value = self.module.load(self.block, element, false);
+                    let zero = self.int(0);
+                    let value = self.select(inside, value, zero);
+                    self.set_vgpr(target, half, value);
+                    target = target.wrapping_add(1);
+                }
+            }
+            return Ok(());
+        }
+        if name.starts_with("ds_write") {
+            if name.contains("b8") || name.contains("b16") || name.contains("addtid") {
+                return Err(Refusal::Opcode("sub-dword data share writes"));
+            }
+            let per = if paired {
+                element_dwords
+            } else {
+                dwords_of(name)
+            };
+            let sources = if paired {
+                vec![data0, data1]
+            } else {
+                vec![data0]
+            };
+            for (&position, &source) in positions.iter().zip(&sources) {
+                let base = dword_at(self, position);
+                for dword in 0..per {
+                    let step = self.int(dword);
+                    let index = self.binary(Binary::Add, base, step);
+                    let value =
+                        self.vgpr(source.wrapping_add(u8::try_from(dword).unwrap_or(0)), half);
+                    let (element, inside) = self.shared_element(index)?;
+                    let active = self.active(half);
+                    let condition = self.binary(Binary::And, active, inside);
+                    self.guarded(condition, |translator| {
+                        translator.module.store(translator.block, element, value);
+                    });
+                }
+            }
+            return Ok(());
+        }
+        let position = positions.first().copied().unwrap_or(0);
+        self.data_share_atomic(name, position, address, data0, destination, half)
+    }
+
+    /// One half's data share atomic at byte `position` past `address`,
+    /// writing the old value to `destination` for `_rtn_` forms.
+    fn data_share_atomic(
+        &mut self,
+        name: &str,
+        position: u32,
+        address: Value,
+        data: u8,
+        destination: u8,
+        half: u8,
+    ) -> Result<(), Refusal> {
+        let returning = name.contains("_rtn_");
+        let stem = name.trim_start_matches("ds_").replace("rtn_", "");
+        let operation = match stem.as_str() {
+            "add_u32" => Atomic::Add,
+            "sub_u32" => Atomic::Sub,
+            "and_b32" => Atomic::And,
+            "or_b32" => Atomic::Or,
+            "xor_b32" => Atomic::Xor,
+            "min_i32" => Atomic::Min,
+            "max_i32" => Atomic::Max,
+            "min_u32" => Atomic::UMin,
+            "max_u32" => Atomic::UMax,
+            "wrxchg_b32" => Atomic::Exchange,
+            _ => return Err(Refusal::Opcode("this data share atomic")),
+        };
+        let offset = self.int(position);
+        let byte_address = self.binary(Binary::Add, address, offset);
+        let two = self.int(2);
+        let index = self.binary(Binary::LShr, byte_address, two);
+        let value = self.vgpr(data, half);
+        let (element, inside) = self.shared_element(index)?;
+        let active = self.active(half);
+        let condition = self.binary(Binary::And, active, inside);
+        let int = self.types.int;
+        let old = self.guarded_value(condition, int, |translator| {
+            translator
+                .module
+                .atomic(translator.block, operation, element, value)
+        });
+        if returning {
+            self.set_vgpr(destination, half, old);
+        }
+        Ok(())
+    }
+}
+
+/// The 8-bit scalar source field at bit `low` of `word`, as a source field.
+fn half_field(word: u32, low: u32) -> u16 {
+    half(word, low, 8)
+}

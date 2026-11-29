@@ -75,11 +75,13 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             print!("{}", census::render(&config, *list)?);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Shaders { show: None } => {
-            print!("{}", shaders::census(&config)?);
+        Command::Shaders { show: None, check } => {
+            print!("{}", shaders::census(&config, *check)?);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Shaders { show: Some(name) } => {
+        Command::Shaders {
+            show: Some(name), ..
+        } => {
             print!("{}", shaders::show(&config, name)?);
             Ok(ExitCode::SUCCESS)
         }
