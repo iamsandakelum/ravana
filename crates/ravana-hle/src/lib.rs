@@ -10,8 +10,10 @@ mod debug;
 mod dstorage;
 mod files;
 mod gameinput;
+mod library;
 mod memory;
 mod net;
+mod runtime;
 mod system;
 mod vfs;
 mod xmem;
@@ -65,7 +67,9 @@ pub fn find(dll: &str, name: &str) -> Option<usize> {
         "kernel32" | "kernelbase" => memory::find(name)
             .or_else(|| files::find(name))
             .or_else(|| system::find(name))
-            .or_else(|| debug::find(name)),
+            .or_else(|| debug::find(name))
+            .or_else(|| library::find(name)),
+        _ if module.starts_with("api-ms-win-core-libraryloader-") => library::find(name),
         _ if module.starts_with("api-ms-win-core-debug-") => debug::find(name),
         _ if module.starts_with("api-ms-win-core-memory-") => memory::find(name),
         _ if module.starts_with("api-ms-win-core-file-") => files::find(name),
