@@ -1,0 +1,21 @@
+[package]
+name = "ravana"
+description = "The Ravana command-line front end: run, prepare, doctor and tools."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ravana-core.workspace = true
+ravana-d3d.workspace = true
+ravana-sys.workspace = true
+ravana-title.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

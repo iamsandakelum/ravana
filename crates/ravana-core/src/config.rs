@@ -1,0 +1,243 @@
+//! Paths: the game directory and Ravana's home with its cache, data and logs.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::guard;
+use crate::{CoreError, CoreResult};
+
+/// Values given on the command line, which take precedence over everything.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigOverrides {
+    /// The game directory, from `--game-dir`.
+    pub game_dir: Option<PathBuf>,
+    /// Ravana's home, from `--home`.
+    pub home: Option<PathBuf>,
+    /// The configuration file, from `--config`.
+    pub config_file: Option<PathBuf>,
+}
+
+/// The resolved locations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// The user's dump of the title, if configured. Never written to.
+    pub game_dir: Option<PathBuf>,
+    /// Ravana's home; everything Ravana writes lives below it.
+    pub home: PathBuf,
+    /// The configuration file that was read, if any.
+    pub source: Option<PathBuf>,
+}
+
+/// The shape of `ravana.toml`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    /// The `[paths]` table.
+    #[serde(default)]
+    paths: FilePaths,
+}
+
+/// The `[paths]` table of `ravana.toml`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilePaths {
+    /// The game directory.
+    game_dir: Option<PathBuf>,
+    /// Ravana's home.
+    home: Option<PathBuf>,
+}
+
+impl Config {
+    /// Resolves the locations from the command line, the process environment
+    /// and the configuration file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::MissingConfig`] for an explicitly named file that
+    /// does not exist, [`CoreError::Config`] for an invalid file,
+    /// [`CoreError::Io`] when it cannot be read, and [`CoreError::NoHome`]
+    /// when no home directory can be determined.
+    pub fn load(overrides: &ConfigOverrides) -> CoreResult<Self> {
+        let environment = |key: &str| std::env::var_os(key);
+        let explicit = overrides
+            .config_file
+            .clone()
+            .or_else(|| non_empty(environment("RAVANA_CONFIG")));
+        let file = match explicit {
+            Some(path) if path.is_file() => Some(read_file(&path)?),
+            Some(path) => return Err(CoreError::MissingConfig(path)),
+            None => {
+                let local = PathBuf::from("ravana.toml");
+                if local.is_file() {
+                    Some(read_file(&local)?)
+                } else {
+                    None
+                }
+            }
+        };
+        Self::resolve(overrides, file, environment)
+    }
+
+    /// Resolves the locations from already-read inputs; pure apart from the
+    /// environment lookup it is given.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::NoHome`] when no home directory can be determined.
+    fn resolve(
+        overrides: &ConfigOverrides,
+        file: Option<(PathBuf, FileConfig)>,
+        environment: impl Fn(&str) -> Option<OsString>,
+    ) -> CoreResult<Self> {
+        let (source, paths) = file.map_or((None, FilePaths::default()), |(path, parsed)| {
+            (Some(path), parsed.paths)
+        });
+        let game_dir = overrides
+            .game_dir
+            .clone()
+            .or_else(|| non_empty(environment("RAVANA_GAME_DIR")))
+            .or(paths.game_dir);
+        let home = match overrides
+            .home
+            .clone()
+            .or_else(|| non_empty(environment("RAVANA_HOME")))
+            .or(paths.home)
+        {
+            Some(home) => home,
+            None => non_empty(environment("LOCALAPPDATA"))
+                .map(|base| base.join("Ravana"))
+                .ok_or(CoreError::NoHome)?,
+        };
+        Ok(Self {
+            game_dir,
+            home,
+            source,
+        })
+    }
+
+    /// The directory for derived data that can be rebuilt at any time:
+    /// translated shaders, pipeline libraries, prepared images.
+    pub fn cache_dir(&self) -> PathBuf {
+        self.home.join("cache")
+    }
+
+    /// The directory for what must be kept: saves and persistent storage.
+    pub fn data_dir(&self) -> PathBuf {
+        self.home.join("data")
+    }
+
+    /// The directory for run logs and crash reports.
+    pub fn logs_dir(&self) -> PathBuf {
+        self.home.join("logs")
+    }
+
+    /// Creates `dir` after checking it with the write guard against the
+    /// source tree and the configured game directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns the guard's error for a refused path, or [`CoreError::Io`]
+    /// when the directory cannot be created.
+    pub fn create_dir(&self, dir: &Path) -> CoreResult<()> {
+        guard::create_dir_guarded(dir, self.game_dir.as_deref())
+    }
+}
+
+/// Reads and parses a configuration file.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] when the file cannot be read and
+/// [`CoreError::Config`] when it does not parse.
+fn read_file(path: &Path) -> CoreResult<(PathBuf, FileConfig)> {
+    let text = std::fs::read_to_string(path).map_err(|source| CoreError::Io {
+        action: "read",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let parsed = toml::from_str(&text).map_err(|source| CoreError::Config {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok((path.to_path_buf(), parsed))
+}
+
+/// Treats an empty environment value as unset and turns the rest into a path.
+fn non_empty(value: Option<OsString>) -> Option<PathBuf> {
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::{Config, ConfigOverrides, FileConfig, FilePaths};
+
+    /// An environment with only `LOCALAPPDATA` set.
+    fn local_app_data(key: &str) -> Option<OsString> {
+        (key == "LOCALAPPDATA").then(|| OsString::from("C:\\Users\\u\\AppData\\Local"))
+    }
+
+    /// With nothing configured, the home is `%LOCALAPPDATA%\Ravana`.
+    #[test]
+    fn default_home() {
+        let config = Config::resolve(&ConfigOverrides::default(), None, local_app_data).unwrap();
+        assert_eq!(
+            config.home,
+            PathBuf::from("C:\\Users\\u\\AppData\\Local").join("Ravana")
+        );
+        assert_eq!(config.game_dir, None);
+    }
+
+    /// The command line beats the environment, which beats the file.
+    #[test]
+    fn precedence() {
+        let file = FileConfig {
+            paths: FilePaths {
+                game_dir: Some("file-game".into()),
+                home: Some("file-home".into()),
+            },
+        };
+        let environment = |key: &str| match key {
+            "RAVANA_GAME_DIR" => Some(OsString::from("env-game")),
+            "RAVANA_HOME" => Some(OsString::from("env-home")),
+            _ => None,
+        };
+        let overrides = ConfigOverrides {
+            home: Some("cli-home".into()),
+            ..Default::default()
+        };
+        let config =
+            Config::resolve(&overrides, Some(("ravana.toml".into(), file)), environment).unwrap();
+        assert_eq!(config.home, PathBuf::from("cli-home"));
+        assert_eq!(config.game_dir, Some(PathBuf::from("env-game")));
+        assert_eq!(config.source, Some(PathBuf::from("ravana.toml")));
+    }
+
+    /// Empty environment values count as unset.
+    #[test]
+    fn empty_environment_values_are_ignored() {
+        let environment = |key: &str| match key {
+            "RAVANA_HOME" => Some(OsString::new()),
+            other => local_app_data(other),
+        };
+        let config = Config::resolve(&ConfigOverrides::default(), None, environment).unwrap();
+        assert!(config.home.ends_with("Ravana"));
+    }
+
+    /// Without any home source the resolution fails clearly.
+    #[test]
+    fn missing_home_is_an_error() {
+        assert!(Config::resolve(&ConfigOverrides::default(), None, |_| None).is_err());
+    }
+
+    /// Unknown keys in the file are rejected rather than silently ignored.
+    #[test]
+    fn unknown_keys_are_rejected() {
+        assert!(toml::from_str::<FileConfig>("[paths]\ngame = 'x'\n").is_err());
+        assert!(toml::from_str::<FileConfig>("[paths]\ngame_dir = 'x'\n").is_ok());
+    }
+}

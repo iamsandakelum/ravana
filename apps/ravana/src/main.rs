@@ -1,0 +1,69 @@
+//! Ravana command line.
+
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "command line tool"
+)]
+
+mod cli;
+mod doctor;
+mod paths;
+mod report;
+mod units;
+
+use std::process::ExitCode;
+
+use clap::Parser;
+use ravana_core::Config;
+
+use crate::cli::{Cli, Command};
+use crate::report::Status;
+
+/// Asks NVIDIA's Optimus driver to run this process on the discrete GPU.
+/// The driver looks the exported symbol up by this exact name.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals, reason = "name required by the driver")]
+static NvOptimusEnablement: u32 = 1;
+
+/// Asks AMD's PowerXpress driver to run this process on the discrete GPU.
+/// The driver looks the exported symbol up by this exact name.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals, reason = "name required by the driver")]
+static AmdPowerXpressRequestHighPerformance: u32 = 1;
+
+/// Parses the command line, runs the chosen command and reports a failure.
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(&cli) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("ravana: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs the command `cli` names and returns the process exit code.
+///
+/// # Errors
+///
+/// Returns an error when the configuration cannot be resolved.
+fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
+    let config = Config::load(&cli.paths.overrides())?;
+    match cli.command {
+        Command::Doctor => {
+            let report = doctor::run(&config);
+            print!("{}", report.render());
+            Ok(if report.worst() == Status::Fail {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
+        Command::Paths => {
+            print!("{}", paths::render(&config));
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}

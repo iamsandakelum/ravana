@@ -1,0 +1,370 @@
+//! Adapter, display and Direct3D 12 capability queries.
+
+use std::ffi::c_void;
+use std::fmt;
+
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D_SHADER_MODEL, D3D12_FEATURE, D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_D3D12_OPTIONS,
+    D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7,
+    D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_ARCHITECTURE1,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS16,
+    D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D12CreateDevice, ID3D12Device,
+    ID3D12Device3, ID3D12Device13,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_ADAPTER_FLAG3_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
+    DXGI_ERROR_NOT_FOUND, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter4, IDXGIDevice, IDXGIFactory6, IDXGIOutput,
+};
+use windows::core::Interface;
+
+use crate::{D3dError, D3dResult};
+
+/// A graphics vendor, identified by its PCI vendor id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vendor {
+    /// NVIDIA.
+    Nvidia,
+    /// AMD.
+    Amd,
+    /// Intel.
+    Intel,
+    /// Microsoft (the software rasterizer).
+    Microsoft,
+    /// Any other vendor, with its PCI id.
+    Other(u32),
+}
+
+impl Vendor {
+    /// The vendor with PCI vendor id `id`.
+    pub fn from_pci_id(id: u32) -> Self {
+        match id {
+            0x10DE => Self::Nvidia,
+            0x1002 | 0x1022 => Self::Amd,
+            0x8086 => Self::Intel,
+            0x1414 => Self::Microsoft,
+            other => Self::Other(other),
+        }
+    }
+}
+
+impl fmt::Display for Vendor {
+    /// Writes the vendor's name, or its PCI id for an unknown vendor.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Nvidia => formatter.write_str("NVIDIA"),
+            Self::Amd => formatter.write_str("AMD"),
+            Self::Intel => formatter.write_str("Intel"),
+            Self::Microsoft => formatter.write_str("Microsoft"),
+            Self::Other(id) => write!(formatter, "vendor {id:#06x}"),
+        }
+    }
+}
+
+/// A user-mode driver version as DXGI reports it: four 16-bit parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriverVersion(pub [u16; 4]);
+
+impl DriverVersion {
+    /// Splits the packed 64-bit version DXGI returns.
+    pub fn from_packed(packed: i64) -> Self {
+        let bytes = packed.to_be_bytes();
+        Self([
+            u16::from_be_bytes([bytes[0], bytes[1]]),
+            u16::from_be_bytes([bytes[2], bytes[3]]),
+            u16::from_be_bytes([bytes[4], bytes[5]]),
+            u16::from_be_bytes([bytes[6], bytes[7]]),
+        ])
+    }
+
+    /// NVIDIA's release number, such as "621.40" for version 32.0.16.2140:
+    /// the last digit of the third part followed by the fourth part.
+    pub fn nvidia_release(self) -> String {
+        let combined = u32::from(self.0[2] % 10) * 10_000 + u32::from(self.0[3]);
+        format!("{}.{:02}", combined / 100, combined % 100)
+    }
+}
+
+impl fmt::Display for DriverVersion {
+    /// Writes the version as four dotted parts.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c, d] = self.0;
+        write!(formatter, "{a}.{b}.{c}.{d}")
+    }
+}
+
+/// A display output connected to an adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    /// The output's device name, such as `\\.\DISPLAY1`.
+    pub device_name: String,
+    /// Whether the output is part of the desktop.
+    pub attached_to_desktop: bool,
+    /// Desktop width in pixels.
+    pub width: u32,
+    /// Desktop height in pixels.
+    pub height: u32,
+}
+
+/// What a Direct3D 12 device on an adapter supports.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent capability flags"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    /// The highest shader model, as `(major, minor)`.
+    pub shader_model: (u8, u8),
+    /// Whether wave (subgroup) operations are supported.
+    pub wave_ops: bool,
+    /// The smallest wave size the hardware runs.
+    pub wave_lanes_min: u32,
+    /// The largest wave size the hardware runs.
+    pub wave_lanes_max: u32,
+    /// The mesh shader tier (0: none, 10: tier 1).
+    pub mesh_shader_tier: i32,
+    /// The ray tracing tier (0: none, 10: 1.0, 11: 1.1).
+    pub raytracing_tier: i32,
+    /// The resource binding tier (1 to 3).
+    pub resource_binding_tier: i32,
+    /// The tiled resources tier (0 to 4).
+    pub tiled_resources_tier: i32,
+    /// Whether enhanced barriers are supported.
+    pub enhanced_barriers: bool,
+    /// Whether GPU upload heaps (CPU-visible video memory through Resizable
+    /// BAR) are supported.
+    pub gpu_upload_heap: bool,
+    /// Whether heaps can be opened over file mappings (`ID3D12Device3`).
+    pub existing_heap_from_file_mapping: bool,
+    /// Whether heaps can be opened over address ranges (`ID3D12Device13`).
+    pub existing_heap_from_address_range: bool,
+    /// Whether the adapter shares memory with the processor (unified memory).
+    pub uma: bool,
+}
+
+/// The answers about one adapter.
+#[derive(Debug, Clone)]
+pub struct Adapter {
+    /// Position in DXGI's high-performance order (0 is preferred).
+    pub preference: u32,
+    /// The adapter's description, such as `NVIDIA GeForce RTX 5070 Laptop GPU`.
+    pub name: String,
+    /// The vendor.
+    pub vendor: Vendor,
+    /// The PCI device id.
+    pub device_id: u32,
+    /// Dedicated video memory in bytes.
+    pub dedicated_video_memory: u64,
+    /// System memory the adapter may share, in bytes.
+    pub shared_system_memory: u64,
+    /// Whether this is a software adapter.
+    pub software: bool,
+    /// The user-mode driver version, if DXGI reports one.
+    pub driver: Option<DriverVersion>,
+    /// The local (video) memory budget the OS grants this process, in bytes.
+    pub local_budget: Option<u64>,
+    /// The displays this adapter drives right now.
+    pub outputs: Vec<Output>,
+    /// What a Direct3D 12 device on it supports; `None` for software
+    /// adapters or when no device could be created.
+    pub capabilities: Option<Capabilities>,
+}
+
+/// Every adapter, in DXGI's high-performance order.
+///
+/// # Errors
+///
+/// Returns an error when DXGI cannot create a factory or fails to enumerate.
+pub fn adapters() -> D3dResult<Vec<Adapter>> {
+    let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
+        .map_err(|source| D3dError::new("CreateDXGIFactory2", source))?;
+    let mut list = Vec::new();
+    for preference in 0_u32.. {
+        let enumerated: windows::core::Result<IDXGIAdapter4> = unsafe {
+            factory.EnumAdapterByGpuPreference(preference, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        };
+        match enumerated {
+            Ok(adapter) => list.push(describe(&adapter, preference)?),
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(error) => return Err(D3dError::new("EnumAdapterByGpuPreference", error)),
+        }
+    }
+    Ok(list)
+}
+
+/// Everything known about one adapter.
+///
+/// # Errors
+///
+/// Returns an error when the adapter cannot describe itself.
+fn describe(adapter: &IDXGIAdapter4, preference: u32) -> D3dResult<Adapter> {
+    let description =
+        unsafe { adapter.GetDesc3() }.map_err(|source| D3dError::new("GetDesc3", source))?;
+    let software = description.Flags.0 & DXGI_ADAPTER_FLAG3_SOFTWARE.0 != 0;
+    Ok(Adapter {
+        preference,
+        name: wide_text(&description.Description),
+        vendor: Vendor::from_pci_id(description.VendorId),
+        device_id: description.DeviceId,
+        dedicated_video_memory: u64::try_from(description.DedicatedVideoMemory).unwrap_or(0),
+        shared_system_memory: u64::try_from(description.SharedSystemMemory).unwrap_or(0),
+        software,
+        driver: driver_version(adapter),
+        local_budget: local_budget(adapter),
+        outputs: outputs(adapter),
+        capabilities: if software {
+            None
+        } else {
+            capabilities(adapter)
+        },
+    })
+}
+
+/// The user-mode driver version DXGI reports for `adapter`.
+fn driver_version(adapter: &IDXGIAdapter4) -> Option<DriverVersion> {
+    unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+        .ok()
+        .map(DriverVersion::from_packed)
+}
+
+/// The local memory budget the OS grants this process on `adapter`.
+fn local_budget(adapter: &IDXGIAdapter4) -> Option<u64> {
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &raw mut info) }
+        .ok()
+        .map(|()| info.Budget)
+}
+
+/// The displays `adapter` drives right now.
+fn outputs(adapter: &IDXGIAdapter4) -> Vec<Output> {
+    (0_u32..)
+        .map_while(|index| output_at(adapter, index))
+        .filter_map(|output| describe_output(&output))
+        .collect()
+}
+
+/// The output at `index` on `adapter`, or `None` past the last one.
+fn output_at(adapter: &IDXGIAdapter4, index: u32) -> Option<IDXGIOutput> {
+    unsafe { adapter.EnumOutputs(index) }.ok()
+}
+
+/// The description of one output.
+fn describe_output(output: &IDXGIOutput) -> Option<Output> {
+    let description = unsafe { output.GetDesc() }.ok()?;
+    let area = description.DesktopCoordinates;
+    Some(Output {
+        device_name: wide_text(&description.DeviceName),
+        attached_to_desktop: description.AttachedToDesktop.as_bool(),
+        width: u32::try_from(area.right - area.left).unwrap_or(0),
+        height: u32::try_from(area.bottom - area.top).unwrap_or(0),
+    })
+}
+
+/// What a Direct3D 12 device on `adapter` supports, or `None` when the
+/// adapter cannot create a feature level 12.0 device.
+fn capabilities(adapter: &IDXGIAdapter4) -> Option<Capabilities> {
+    let mut device: Option<ID3D12Device> = None;
+    unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &raw mut device) }.ok()?;
+    let device = device?;
+    let options: D3D12_FEATURE_DATA_D3D12_OPTIONS =
+        feature(&device, D3D12_FEATURE_D3D12_OPTIONS).unwrap_or_default();
+    let waves: D3D12_FEATURE_DATA_D3D12_OPTIONS1 =
+        feature(&device, D3D12_FEATURE_D3D12_OPTIONS1).unwrap_or_default();
+    let ray_tracing: D3D12_FEATURE_DATA_D3D12_OPTIONS5 =
+        feature(&device, D3D12_FEATURE_D3D12_OPTIONS5).unwrap_or_default();
+    let mesh: D3D12_FEATURE_DATA_D3D12_OPTIONS7 =
+        feature(&device, D3D12_FEATURE_D3D12_OPTIONS7).unwrap_or_default();
+    let barriers: D3D12_FEATURE_DATA_D3D12_OPTIONS12 =
+        feature(&device, D3D12_FEATURE_D3D12_OPTIONS12).unwrap_or_default();
+    let upload: D3D12_FEATURE_DATA_D3D12_OPTIONS16 =
+        feature(&device, D3D12_FEATURE_D3D12_OPTIONS16).unwrap_or_default();
+    let architecture: D3D12_FEATURE_DATA_ARCHITECTURE1 =
+        feature(&device, D3D12_FEATURE_ARCHITECTURE1).unwrap_or_default();
+    Some(Capabilities {
+        shader_model: shader_model(&device),
+        wave_ops: waves.WaveOps.as_bool(),
+        wave_lanes_min: waves.WaveLaneCountMin,
+        wave_lanes_max: waves.WaveLaneCountMax,
+        mesh_shader_tier: mesh.MeshShaderTier.0,
+        raytracing_tier: ray_tracing.RaytracingTier.0,
+        resource_binding_tier: options.ResourceBindingTier.0,
+        tiled_resources_tier: options.TiledResourcesTier.0,
+        enhanced_barriers: barriers.EnhancedBarriersSupported.as_bool(),
+        gpu_upload_heap: upload.GPUUploadHeapSupported.as_bool(),
+        existing_heap_from_file_mapping: device.cast::<ID3D12Device3>().is_ok(),
+        existing_heap_from_address_range: device.cast::<ID3D12Device13>().is_ok(),
+        uma: architecture.UMA.as_bool(),
+    })
+}
+
+/// One feature-support structure, or `None` when the runtime does not know
+/// the feature.
+fn feature<T: Default>(device: &ID3D12Device, which: D3D12_FEATURE) -> Option<T> {
+    let mut data = T::default();
+    let size = u32::try_from(size_of::<T>()).ok()?;
+    let pointer = (&raw mut data).cast::<c_void>();
+    unsafe { device.CheckFeatureSupport(which, pointer, size) }
+        .ok()
+        .map(|()| data)
+}
+
+/// The highest shader model the device supports, as `(major, minor)`. The
+/// runtime refuses a requested model it does not know, so the request
+/// starts high and steps down until one is accepted.
+fn shader_model(device: &ID3D12Device) -> (u8, u8) {
+    (0x60_u8..=0x69)
+        .rev()
+        .find_map(|candidate| shader_model_at_most(device, candidate))
+        .map_or((0, 0), |model| (model >> 4, model & 0x0F))
+}
+
+/// The highest shader model up to `candidate`, if the runtime knows `candidate`.
+fn shader_model_at_most(device: &ID3D12Device, candidate: u8) -> Option<u8> {
+    let mut data = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL(i32::from(candidate)),
+    };
+    let size = u32::try_from(size_of::<D3D12_FEATURE_DATA_SHADER_MODEL>()).ok()?;
+    let pointer = (&raw mut data).cast::<c_void>();
+    unsafe { device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, pointer, size) }.ok()?;
+    u8::try_from(data.HighestShaderModel.0).ok()
+}
+
+/// The UTF-16 text in a fixed-size buffer, up to its first NUL.
+fn wide_text(units: &[u16]) -> String {
+    let end = units
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(units.len());
+    String::from_utf16_lossy(units.get(..end).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DriverVersion, Vendor, adapters};
+
+    /// The packed driver version splits into its four parts and NVIDIA's
+    /// release number.
+    #[test]
+    fn driver_version_parts() {
+        let packed = (32_i64 << 48) | (16_i64 << 16) | 0x085C;
+        let version = DriverVersion::from_packed(packed);
+        assert_eq!(version.to_string(), "32.0.16.2140");
+        assert_eq!(version.nvidia_release(), "621.40");
+    }
+
+    /// Vendor ids map to names, unknown ones keep their id.
+    #[test]
+    fn vendors() {
+        assert_eq!(Vendor::from_pci_id(0x10DE), Vendor::Nvidia);
+        assert_eq!(Vendor::from_pci_id(0x1234).to_string(), "vendor 0x1234");
+    }
+
+    /// Every Windows machine lists at least the software adapter.
+    #[test]
+    fn this_machine_has_adapters() {
+        assert_ne!(adapters().unwrap().len(), 0);
+    }
+}

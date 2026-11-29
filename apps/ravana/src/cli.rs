@@ -1,0 +1,52 @@
+//! Command line definition.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+use ravana_core::ConfigOverrides;
+
+/// Runs your own Xbox Series dump of the title natively on Windows.
+#[derive(Debug, Parser)]
+#[command(name = "ravana", version)]
+pub(crate) struct Cli {
+    /// Where the game and Ravana's own data are.
+    #[command(flatten)]
+    pub(crate) paths: PathArgs,
+    /// What to do.
+    #[command(subcommand)]
+    pub(crate) command: Command,
+}
+
+/// Locations that override the environment and the configuration file.
+#[derive(Debug, Args)]
+pub(crate) struct PathArgs {
+    /// The folder of your game dump, holding `game_scarlett_master.exe`. Never written to.
+    #[arg(long, global = true, value_name = "DIR")]
+    pub(crate) game_dir: Option<PathBuf>,
+    /// Ravana's home for caches, saves and logs (default: %LOCALAPPDATA%\Ravana).
+    #[arg(long, global = true, value_name = "DIR")]
+    pub(crate) home: Option<PathBuf>,
+    /// A configuration file to read instead of `ravana.toml`.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub(crate) config: Option<PathBuf>,
+}
+
+impl PathArgs {
+    /// The configuration overrides these arguments give.
+    pub(crate) fn overrides(&self) -> ConfigOverrides {
+        ConfigOverrides {
+            game_dir: self.game_dir.clone(),
+            home: self.home.clone(),
+            config_file: self.config.clone(),
+        }
+    }
+}
+
+/// The commands.
+#[derive(Debug, Clone, Copy, Subcommand)]
+pub(crate) enum Command {
+    /// Checks this PC and the game dump against what Ravana needs. Read-only.
+    Doctor,
+    /// Shows where Ravana reads the game and where it writes its own data.
+    Paths,
+}

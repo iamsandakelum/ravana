@@ -1,0 +1,17 @@
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+avoid-breaking-exported-api = false
+doc-valid-idents = [
+    "..",
+    "BCPack",
+    "DirectStorage",
+    "DualSense",
+    "DualShock",
+    "FidelityFX",
+    "GameInput",
+    "PlayStation",
+    "PowerXpress",
+    "XInput",
+]
