@@ -332,6 +332,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "object"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11dbdb66876026054e4ffc8d757d862bdf5df5aebd5c0b95a41f17832a94f7d2"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -381,6 +390,7 @@ dependencies = [
  "clap",
  "ravana-core",
  "ravana-d3d",
+ "ravana-pe",
  "ravana-sys",
  "ravana-title",
  "sha2",
@@ -412,6 +422,14 @@ version = "0.1.0"
 dependencies = [
  "thiserror",
  "windows",
+]
+
+[[package]]
+name = "ravana-pe"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "thiserror",
 ]
 
 [[package]]

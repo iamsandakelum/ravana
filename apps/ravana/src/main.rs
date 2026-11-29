@@ -6,6 +6,7 @@
     reason = "command line tool"
 )]
 
+mod census;
 mod cli;
 mod doctor;
 mod paths;
@@ -63,6 +64,10 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Paths => {
             print!("{}", paths::render(&config));
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Census { list } => {
+            print!("{}", census::render(&config, list)?);
             Ok(ExitCode::SUCCESS)
         }
     }

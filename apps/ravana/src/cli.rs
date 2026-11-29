@@ -49,4 +49,10 @@ pub(crate) enum Command {
     Doctor,
     /// Shows where Ravana reads the game and where it writes its own data.
     Paths,
+    /// Lists what the game executable and the DLLs beside it import.
+    Census {
+        /// Also list every imported function.
+        #[arg(long)]
+        list: bool,
+    },
 }

@@ -15,10 +15,12 @@ ravana-core = { path = "crates/ravana-core" }
 ravana-sys = { path = "crates/ravana-sys" }
 ravana-d3d = { path = "crates/ravana-d3d" }
 ravana-title = { path = "crates/ravana-title" }
+ravana-pe = { path = "crates/ravana-pe" }
 
 anyhow = "1.0.104"
 blake3 = "1.8.8"
 clap = { version = "4.6.10", features = ["derive"] }
+object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.11.2"
 tempfile = "3.27.0"
