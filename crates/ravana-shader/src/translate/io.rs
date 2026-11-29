@@ -35,7 +35,7 @@ impl Interface {
                 Semantic::DepthLessEqual,
                 Semantic::DepthGreaterEqual,
             ],
-            Kind::Vertex => &[Semantic::Position],
+            Kind::Vertex | Kind::Geometry => &[Semantic::Position],
             _ => return false,
         };
         self.outputs

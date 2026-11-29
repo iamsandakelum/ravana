@@ -37,6 +37,11 @@
 //!            row, slot, flags (bit 0 16-bit, 1 two 16-bit rows packed);
 //!            +0x188 u32 count; +0x18c u32 SPI_SHADER_PGM_RSRC2_VS; +0x1a0
 //!            u32 PA_CL_VS_OUT_CNTL; +0x1a8 u32 VGPR_COMP_CNT
+//! ES  as VS; an output's parameter is its row's slot in the vertex records
+//!     the program writes to the data share for the geometry program
+//! GS  +0x28  u8 VGT_GS_OUT_PRIM_TYPE (0 points, 1 line strips, 2 triangle
+//!            strips); +0x150 outputs as VS, +0x210 count; +0x228 u32
+//!            PA_CL_VS_OUT_CNTL
 //! CS  +0x24  u32 COMPUTE_PGM_RSRC2, +0x28 u32 × 3 thread-group size
 //! MS  +0xc8  outputs as VS (a parameter's bit 7: per primitive), +0x188 count;
 //!            +0x194 u32 PA_CL_VS_OUT_CNTL; +0x448 u16 group lanes, u16 most
@@ -448,6 +453,20 @@ pub enum StageIo {
     Compute(Dispatch),
     /// A mesh program's.
     Mesh(Mesh),
+    /// A geometry program's.
+    Geometry(Geometry),
+}
+
+/// A geometry program's outputs and the primitives it makes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Geometry {
+    /// What its vertices carry to the pixel program, as a vertex program's
+    /// parameter exports.
+    pub outputs: Vec<Output>,
+    /// `PA_CL_VS_OUT_CNTL`: the clip and cull distances its positions carry.
+    pub clip_control: u32,
+    /// `VGT_GS_OUT_PRIM_TYPE`: 0 points, 1 line strips, 2 triangle strips.
+    pub primitive: u8,
 }
 
 /// A native program.
@@ -634,7 +653,7 @@ fn record(payload: &[u8], stage: Stage, at: u64) -> Result<Program, ShaderError>
     let lds_bytes = u32_at(record, 0x4c)?;
     let io = match stage {
         Stage::Ps => pixel(stage_data, code.len())?,
-        Stage::Vs => vertex(stage_data, flags)?,
+        Stage::Vs | Stage::Es => vertex(stage_data, flags)?,
         Stage::Cs => StageIo::Compute(Dispatch {
             rsrc2: u32_at(stage_data, 0x24)?,
             threads: [
@@ -644,7 +663,8 @@ fn record(payload: &[u8], stage: Stage, at: u64) -> Result<Program, ShaderError>
             ],
         }),
         Stage::Ms => mesh(stage_data)?,
-        Stage::Ls | Stage::Hs | Stage::Es | Stage::Gs => StageIo::None,
+        Stage::Gs => geometry(stage_data)?,
+        Stage::Ls | Stage::Hs => StageIo::None,
     };
     Ok(Program {
         stage,
@@ -749,7 +769,12 @@ fn vertex(data: &[u8], flags: u32) -> Result<StageIo, ShaderError> {
 
 /// A vertex or mesh program's parameter outputs.
 fn outputs(data: &[u8]) -> Result<Vec<Output>, ShaderError> {
-    Ok(semantics(data, 0xc8, 6, 0x188)?
+    outputs_at(data, 0xc8, 0x188)
+}
+
+/// The parameter outputs in a table at `at` whose count is at `count_at`.
+fn outputs_at(data: &[u8], at: usize, count_at: usize) -> Result<Vec<Output>, ShaderError> {
+    Ok(semantics(data, at, 6, count_at)?
         .as_chunks::<6>()
         .0
         .iter()
@@ -761,6 +786,17 @@ fn outputs(data: &[u8]) -> Result<Vec<Output>, ShaderError> {
             packed: entry[5] & 2 != 0,
         })
         .collect())
+}
+
+/// A geometry program's stage data.
+fn geometry(data: &[u8]) -> Result<StageIo, ShaderError> {
+    Ok(StageIo::Geometry(Geometry {
+        outputs: outputs_at(data, 0x150, 0x210)?,
+        clip_control: u32_at(data, 0x228)?,
+        primitive: *data
+            .get(0x28)
+            .ok_or(ShaderError::Malformed("stage data runs past its blob"))?,
+    }))
 }
 
 /// A mesh program's stage data.

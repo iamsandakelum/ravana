@@ -106,6 +106,12 @@ pub enum Operation {
     Coverage = 91,
     /// The thread's id in the dispatch.
     ThreadId = 93,
+    /// Emits a geometry program's vertex to a stream.
+    EmitStream = 97,
+    /// Ends a geometry program's strip on a stream.
+    CutStream = 98,
+    /// The primitive's index in the draw.
+    PrimitiveId = 108,
     /// The thread group's id.
     GroupId = 94,
     /// The thread's id in its group.
@@ -208,6 +214,9 @@ impl Operation {
             Self::AtomicBinOp => "atomicBinOp",
             Self::AtomicCompareExchange => "atomicCompareExchange",
             Self::Barrier => "barrier",
+            Self::EmitStream => "emitStream",
+            Self::CutStream => "cutStream",
+            Self::PrimitiveId => "primitiveID",
             Self::ThreadId => "threadId",
             Self::GroupId => "groupId",
             Self::ThreadIdInGroup => "threadIdInGroup",
@@ -259,6 +268,8 @@ impl Operation {
             | Self::AtomicBinOp
             | Self::AtomicCompareExchange
             | Self::StoreOutput
+            | Self::EmitStream
+            | Self::CutStream
             | Self::Discard => Attributes::NoUnwind,
             Self::SetMeshOutputCounts | Self::EmitIndices | Self::StoreVertexOutput => {
                 Attributes::NoUnwind
@@ -281,6 +292,8 @@ impl Operation {
                 | Self::WaveAllBitCount
                 | Self::WavePrefixBitCount
                 | Self::Discard
+                | Self::EmitStream
+                | Self::CutStream
                 | Self::AnnotateHandle
                 | Self::CreateHandleFromBinding
                 | Self::CreateHandleFromHeap
