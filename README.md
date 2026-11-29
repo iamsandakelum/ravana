@@ -1,275 +1,513 @@
 # Ravana
 
-Ravana is a native Windows runtime for a supported Xbox Series X|S title. You
-supply your own dump of the game; Ravana runs the title's original x86-64 code
-directly on your CPU and provides the console platform underneath it: the
-console's system services, its Direct3D 12 variant translated to PC
-Direct3D 12, the console GPU's shaders recompiled for your GPU, audio, storage
-and input.
+**Play your own Xbox Series copy of a supported game natively on a Windows PC.**
 
-> **Status: early development. The title does not boot yet.** The foundations
-> are in place and measured on real hardware; see [Status](#status) for exactly
-> what works today.
+Ravana is a single program, `ravana.exe`. You point it at your own dump of the
+game and it runs the game directly on your PC, with no virtual machine and no
+cloud streaming.
 
-No game files are included, and none ever will be. You need your own legally
-obtained copy. Ravana is offline-only and never writes into your game folder.
+> [!IMPORTANT]
+> **Ravana is in early development and nothing is playable yet.** Today the game
+> starts, sets up its memory, opens its data through Ravana's storage engine,
+> and stops where it creates its graphics device. [Status](#status) lists
+> exactly what works.
 
-## Contents
+> [!NOTE]
+> Ravana contains no game files and never will. You need your own legally
+> obtained copy. Ravana works offline and never writes into your game folder.
 
-- [Goals](#goals)
-- [What makes Ravana different](#what-makes-ravana-different)
-- [Status](#status)
-- [Measured on the reference laptop](#measured-on-the-reference-laptop)
-- [Requirements](#requirements)
-- [Getting started](#getting-started)
-- [Commands](#commands)
-- [Configuration](#configuration)
-- [Where Ravana keeps its data](#where-ravana-keeps-its-data)
-- [How it works](#how-it-works)
-- [Roadmap](#roadmap)
-- [Development](#development)
-- [Legal](#legal)
-- [License](#license)
+**Jump to:** [What it is](#what-is-ravana) ·
+[Why Ravana](#why-ravana) ·
+[What you need](#what-you-need) ·
+[Getting started](#getting-started) ·
+[Commands](#commands) ·
+[Settings](#settings) ·
+[Optional extras](#optional-extras) ·
+[Your files and privacy](#your-files-and-privacy) ·
+[FAQ](#faq) ·
+[Troubleshooting](#troubleshooting) ·
+[Status](#status) ·
+[For developers](#for-developers)
 
-## Goals
+---
 
-| Goal | Target |
+## What is Ravana?
+
+The Xbox Series consoles and Windows PCs use the same kind of processor
+(x86-64), so the game's own program code can run on your PC's processor exactly
+as it is. Everything *around* that code is different on a PC:
+
+| The console has | Ravana provides |
 |---|---|
-| Native frame rate | 30 fps minimum: 99th-percentile frame time at most 33.3 ms, without frame generation |
-| Image | The console's Series X graphics settings; Series S settings as an option |
-| Smoothness | No shader or pipeline compilation during play |
-| Memory | At most 12 GB of process commit, with a stretch goal of 10 GB |
-| Video memory | Fits an 8 GB laptop GPU, with headroom for the desktop |
-| Input | Full keyboard and mouse support in gameplay and menus, with matching on-screen prompts; controllers alongside |
-| Laptops | True fullscreen on the discrete GPU, so laptops with a display multiplexer switch to it |
+| Its own operating system services (memory, files, threads, users, saves) | The same services, written for Windows |
+| One pool of memory that the processor and the graphics chip share | Memory placed where each kind of data runs fastest on a PC |
+| Its own version of Direct3D 12 | A translation to the PC's Direct3D 12 |
+| Shader programs compiled for its AMD graphics chip | Those programs recompiled for your graphics card |
+| Fast storage with hardware decompression | A storage engine that uses every core of your processor |
+| Controllers only | Controllers, keyboard and mouse, with matching on-screen prompts |
 
-## What makes Ravana different
+The result is meant to be the console's picture, the console's frame rate or
+better, and proper PC controls.
 
-Other ports of this title prove the overall approach, but they stop short of a
-playable native frame rate. Most of their frame time goes to keeping copies of
-the console's memory in sync, and they lean on frame generation to look smooth.
-Ravana is a ground-up design built around removing those costs rather than
-optimising them.
+## Why Ravana?
 
-| Area | Typical approach elsewhere | Ravana |
+Other projects have already shown that this game can be started on a PC.
+Ravana is a fresh design built around the three problems that keep them from
+being comfortably playable:
+- the frame rate,
+- stutter,
+- memory use.
+
+| | Typical ports today | Ravana |
 |---|---|---|
-| Console memory | Host copies of the console's shared CPU/GPU memory, kept in sync by watching writes, copying both ways and waiting, mostly on one thread | Graphics memory lives where it is used: light per-frame data is shared in place with the GPU, heavy data lives once in video memory, so there is nothing to watch or copy back |
-| Descriptors | Tens of thousands of descriptor records mirrored on the CPU every frame | Console descriptors resolved on the GPU from their content; copying them costs nothing |
-| CPU usage | Fixed thread counts of 8 to 16 and one submission thread | Sized from the measured CPU layout: frame-critical work on performance cores, throughput work on every core, background work on efficiency cores at low priority |
-| Shader stutter | Pipelines compiled while you play | Every shader recompiled and every pipeline in the title's own pipeline cache compiled before play |
-| Process model | The game mapped as a library inside the tool | The game runs as the main executable of its own process, so its thread-local storage, debugging and crash dumps behave natively |
-| Laptops | Windowed or borderless presentation, so the display multiplexer never switches | True fullscreen on the discrete GPU, plus the driver hints that request it |
-| Keyboard and mouse | Mouse movement turned into thumbstick deflection | 1:1 mouse aim fed straight into the camera, mouse-driven menus, and every prompt swapped to the key you actually bound |
-| Memory footprint | 24 to 46 GB of RAM | A budget of 12 GB, enforced by always-on accounting |
-| Intel CPUs | AMD-only instructions trapped every time they run | Each AMD-only instruction patched once, where it first faults |
-| Configuration | Hundreds of environment switches | One typed settings file and command line options |
+| **Frame rate** | About 20 to 30 frames per second, even on strong desktop cards, and lower on laptops. It feels smooth only with AI-generated in-between frames | Built for a steady **30 or more without generated frames**, on a laptop RTX 5070 |
+| **Stutter** | Shaders are compiled while you play, so the picture freezes for a moment, sometimes for seconds, when something new appears | Every shader is prepared **once, before you play**, so nothing compiles mid-game |
+| **Memory (RAM)** | 24 to 46 GB | A budget of **12 GB**, checked all the time |
+| **Gaming laptops** | Run in a window, so the laptop keeps routing every frame through its slower built-in graphics | **Real fullscreen on the NVIDIA card**, so the laptop switches its display straight to it |
+| **Processor** | A fixed 8 to 16 worker threads, with one thread doing most of the work | **Every core used:** frame work on performance cores, background work on efficiency cores |
+| **Keyboard and mouse** | Mouse movement turned into a pretend thumbstick | **The mouse aims the camera one-to-one**, menus work with the mouse, and every on-screen prompt shows *your* key |
+| **Settings** | Dozens to hundreds of hidden switches | One short settings file now, and a full in-game menu planned |
+| **Your game folder** | Some put their program beside the game and write files into its folder | **One program kept wherever you like.** Your game folder is never written to; two separate safeguards block it |
+| **Going online** | Varies | **Never.** Ravana downloads something only when you ask, and only from the maker of the file |
 
-Where something is designed but not built yet, [Status](#status) says so.
+> [!NOTE]
+> Ravana's column describes how Ravana is built, not finished results. The game
+> does not reach the screen yet, so frame rates are goals. Each goal rests on the
+> [measurements](#measured-on-the-reference-laptop) taken so far, and the
+> [status list](#status) shows what is done.
 
-## Status
+## What you need
 
-| Feature | State |
-|---|---|
-| System and dump check (`ravana doctor`) | Done |
-| Import census of the game and its libraries (`ravana census`) | Done |
-| PE image parsing | Done |
-| Direct3D 12 foundation: device, buffers in every memory kind, compute programs, GPU timestamps | Done |
-| Memory shared in place between CPU and GPU, verified coherent in both directions | Done, measured |
-| Loader: the game runs as its own process with Ravana's runtime bound underneath (`ravana run`) | Done: the game's own code runs and reaches its first console calls |
-| Console log view: aligned, coloured lines and a startup banner | Done |
-| Console system services (memory, files, threads, game runtime, saves) | Planned |
-| Console Direct3D 12 translated to PC Direct3D 12 | Planned |
-| Shader recompiler: console GPU code to PC shaders | Planned |
-| Streaming storage with hardware decompression formats | Planned |
-| Audio: the console's decoder formats and DSP | Planned |
-| Input: controllers, keyboard and mouse, prompt swapping | Planned |
-| Ahead-of-time shader and pipeline preparation | Planned |
-| Ray tracing: native raster lighting path if the title can use it, otherwise a decision from side-by-side captures | Research: raster lighting paths found in the title |
+| | Minimum | Recommended |
+|---|---|---|
+| **Windows** | Windows 11, 64-bit | Latest Windows 11 |
+| **Graphics** | Direct3D 12 card with shader model 6.6, mesh shaders and resource binding tier 3 | NVIDIA GeForce RTX 40 or 50 series, 8 GB or more |
+| **Processor** | x86-64 with AVX2 | Recent 8-core or larger |
+| **Memory** | 16 GB | 32 GB |
+| **Storage** | Room for your dump plus a few GB for Ravana's shader cache | An NVMe SSD |
+| **The game** | Your own dump of the supported Xbox Series build, version 1.0.2.1 | |
 
-## Measured on the reference laptop
-
-Reference machine: GeForce RTX 5070 Laptop GPU (8 GB, Resizable BAR on),
-Core i9-14900HX (8 performance and 16 efficiency cores), 32 GB RAM,
-Windows 11.
-
-**`ravana doctor`** confirms the GPU supports everything Ravana's design rests
-on: shader model 6.8, mesh shaders, resource binding tier 3, enhanced
-barriers, Direct3D heaps opened over existing memory, and CPU-writable video
-memory through Resizable BAR.
-
-**`ravana-bench memory`**, GPU read bandwidth and CPU access per memory kind:
-
-| Memory | GPU read | CPU write | CPU read |
-|---|---|---|---|
-| Video memory | 348 GB/s | n/a | n/a |
-| Video memory written through Resizable BAR | 300 GB/s | 8.6 GB/s | too slow to use |
-| System memory | 24 GB/s | 17 GB/s | 7 GB/s |
-| System memory shared in place with the GPU | 7 to 11 GB/s | 3.5 GB/s | 7.5 GB/s |
-
-Memory shared in place stays coherent in both directions, so it carries small
-per-frame data; everything the GPU reads heavily is placed in video memory.
-
-**Shader corpus** of the supported build: 25,889 unique shaders, all shipped as
-native console GPU code with no portable intermediate form, about 89 % of them
-written for 64-wide waves. Ravana recompiles the native code and lowers it to
-the 32-wide waves of NVIDIA GPUs.
-
-## Requirements
-
-- Windows 11, 64-bit.
-- A Direct3D 12 GPU with shader model 6.6, mesh shaders and resource binding
-  tier 3. Ravana is tuned for NVIDIA RTX. `ravana doctor` checks all of it.
-- 16 GB of RAM at the very least; 32 GB recommended.
-- Your own dump of the supported title, build 1.0.2.1.
-- To build: Rust (the toolchain version is pinned in `rust-toolchain.toml` and
-  installed automatically) and the Visual Studio Build Tools with
-  "Desktop development with C++".
+`ravana doctor` checks all of this for you; see below.
 
 ## Getting started
 
+### 1. Get `ravana.exe`
+
+Ready-made downloads will appear on the Releases page once the game is
+playable. Until then, build it yourself in a few minutes:
+
 ```powershell
+# One-time setup: Rust, and Visual Studio's C++ build tools
+winget install Rustlang.Rustup
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive"
+
+# Build the single-file program
 git clone https://github.com/iamsandakelum/ravana
 cd ravana
-cargo build --release
-.\target\release\ravana.exe --game-dir 'E:\Path\To\Your\Dump' doctor
-.\target\release\ravana.exe --game-dir 'E:\Path\To\Your\Dump' run
+cargo xtask dist
 ```
 
-`cargo build --release` builds the command line tool and `ravana_rt.dll`, the
-runtime library loaded into the game's process.
+The result is one file, `target\dist\ravana.exe`. Copy it anywhere you like.
+It doesn't need to be next to the game.
 
-`doctor` is read-only. It reports your Windows version, processor and
-instruction sets, memory, GPU capabilities, which GPU drives your display,
-and whether your dump is the supported build.
+### 2. Check your PC
 
-`run` prepares a copy of the game's executable under Ravana's cache and starts
-it with the runtime underneath. Its log appears in the same console, with a
-startup banner and aligned, coloured lines, and is also written to
-`%LOCALAPPDATA%\Ravana\logs`.
+```powershell
+.\ravana.exe --game-dir "D:\Games\MyDump" doctor
+```
+
+`doctor` only reads. It reports:
+- your Windows version, processor and memory;
+- what your graphics card supports, and which card is driving your display;
+- whether your dump is the supported build.
+
+Anything that needs attention is marked.
+
+### 3. Run the game
+
+```powershell
+.\ravana.exe --game-dir "D:\Games\MyDump" run
+```
+
+Ravana prepares a working copy of the game's program in its own cache folder,
+starts it, and shows a live log in the same window:
+
+```text
+╭───────────────────────────────────────────────────────╮
+│ RAVANA 0.1.0                                          │
+├───────────────────────────────────────────────────────┤
+│ build     Xbox Series retail (master) 1.0.2.1         │
+│ console   Xbox Series X                               │
+│ game      D:\Games\MyDump                             │
+│ log       %LOCALAPPDATA%\Ravana\logs\game-….log       │
+╰───────────────────────────────────────────────────────╯
+    0.000  INFO   ravana_rt  runtime started  console=Xbox Series X
+    0.001  INFO   files      drives G: and T: mapped
+    0.007  INFO   ravana_rt  imports bound; running TLS callbacks  ravana=33  host=459  stubbed=95
+    0.120  INFO   storage    the game opened DirectStorage
+    0.121  INFO   storage    storage engine started  workers=32
+    0.205  WARN   stubs      unimplemented import called  import=d3d12_xs.dll!D3D12XboxCreateDevice
+```
+
+That last line is where development stands today: the game asks for its
+graphics device, which is the next thing being built.
+
+> [!TIP]
+> Tired of typing `--game-dir`? Put it in a [settings file](#settings) once.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `ravana doctor` | Checks the PC and the dump against what Ravana needs. Read-only |
-| `ravana paths` | Shows where Ravana reads the game and where it keeps its own data |
-| `ravana run` | Prepares the game and starts it with Ravana's runtime underneath, logging to this console and to a file |
-| `ravana census [--list]` | Lists what the game and the libraries beside it import, by library; `--list` names every function |
-| `ravana-bench memory` | Measures GPU and CPU bandwidth for each memory kind and checks in-place coherence |
+| `ravana run` | Starts the game with Ravana underneath. The log shows in the window and is saved to a file |
+| `ravana doctor` | Checks your PC and your dump. Changes nothing |
+| `ravana paths` | Shows where Ravana reads the game and where it keeps its own files |
+| `ravana get dlss` · `fsr` · `d3d12` | Downloads an [optional extra](#optional-extras) from its maker |
+| `ravana census [--list]` | For the curious: lists what the game's program and libraries ask of the system |
 
-Every `ravana` command accepts `--game-dir`, `--home` and `--config`.
+Every command accepts these options:
 
-## Configuration
+| Option | Meaning |
+|---|---|
+| `--game-dir <folder>` | Your game dump |
+| `--console series-x` or `series-s` | Which console to imitate. Series X is the default |
+| `--home <folder>` | Where Ravana keeps its cache, saves and logs |
+| `--config <file>` | A settings file other than `ravana.toml` |
 
-Settings resolve in this order: command line, environment, configuration file,
-defaults.
+## Settings
 
-| Setting | Command line | Environment | `ravana.toml` |
-|---|---|---|---|
-| Game folder | `--game-dir` | `RAVANA_GAME_DIR` | `[paths] game_dir` |
-| Ravana's home | `--home` | `RAVANA_HOME` | `[paths] home` |
-| Configuration file | `--config` | `RAVANA_CONFIG` | |
-| Log filter | | `RAVANA_LOG`, for example `ravana_gpu=debug,info` | |
-
-Example `ravana.toml` (unknown keys are rejected):
+Put a `ravana.toml` next to `ravana.exe`, or name one with `--config`:
 
 ```toml
 [paths]
-game_dir = 'E:\Path\To\Your\Dump'
+game_dir = 'D:\Games\MyDump'      # your dump
+# home = 'E:\RavanaData'          # optional: keep Ravana's files elsewhere
+
+[game]
+console = "series-x"              # or "series-s"
 ```
 
-## Where Ravana keeps its data
+Unknown keys are refused with a clear message rather than silently ignored.
+When the same setting is given in more than one place, the most specific
+place wins:
 
-Everything Ravana writes lives under its home, `%LOCALAPPDATA%\Ravana` by
-default:
+| Setting | Command line | Environment variable | `ravana.toml` |
+|---|---|---|---|
+| Game folder | `--game-dir` | `RAVANA_GAME_DIR` | `[paths] game_dir` |
+| Ravana's folder | `--home` | `RAVANA_HOME` | `[paths] home` |
+| Console | `--console` | `RAVANA_CONSOLE` | `[game] console` |
+| Settings file | `--config` | `RAVANA_CONFIG` | |
+| Log detail | | `RAVANA_LOG`, for example `info,storage=debug` | |
 
-| Folder | Contents |
+## Optional extras
+
+Nothing below is needed to play at the console's own settings. Each download
+adds one option, and Ravana fetches it only when you ask, straight from the
+company that makes it.
+
+| Command | What you get | From | Size | Checked by |
+|---|---|---|---|---|
+| `ravana get dlss` | NVIDIA DLSS upscaling and frame generation, for RTX cards | NVIDIA's GitHub (Streamline v2.14.16) | ~67 MB | NVIDIA's signature on every file |
+| `ravana get fsr` | AMD FSR 3.1 upscaling and frame generation, for any card | AMD's GitHub (FidelityFX SDK v2.4.0) | ~83 MB | Known SHA-256 hashes and AMD's signature |
+| `ravana get d3d12` | Microsoft's newer Direct3D 12 runtime, only for older Windows builds | nuget.org (Agility SDK 1.614.1) | ~3 MB | Known SHA-256 hashes and Microsoft's signature |
+
+```text
+> ravana get dlss
+NVIDIA DLSS through Streamline v2.14.16, from NVIDIA's GitHub:
+  sl.interposer.dll                                  612 KB  signed by NVIDIA
+  …
+  nvngx_dlss.dll                                   56.2 MB  signed by NVIDIA
+  in %LOCALAPPDATA%\Ravana\data\redist\nvidia-streamline-v2.14.16
+```
+
+Files go into `%LOCALAPPDATA%\Ravana\data\redist`. Each maker's licence is
+saved beside its files. A file that fails a check is deleted, never used.
+
+> [!NOTE]
+> Generated frames from DLSS or FSR frame generation never count toward
+> Ravana's 30 fps goal; the goal is 30 real frames. DLSS 5's neural rendering
+> changes how the game's lighting looks, so it will be an opt-in toggle, never a
+> default, once NVIDIA publishes it for developers.
+
+## The in-game menu (planned)
+
+| Key | Opens |
 |---|---|
-| `cache` | Data that can be rebuilt at any time: prepared images, recompiled shaders, pipeline libraries |
-| `data` | What must be kept: saves and the game's persistent storage |
-| `logs` | Run logs and crash reports |
+| <kbd>F1</kbd> | The settings menu: display, graphics, ray tracing, performance, controls, audio, saves |
+| <kbd>F2</kbd> | *What limits my frame rate?* It names the bottleneck in plain words and the setting most likely to help |
+| <kbd>F3</kbd> | A live stats panel: frame rate and lows, a frame-time graph, CPU and GPU time, video memory, RAM, streaming |
 
-A write guard refuses any path inside the game folder or inside a Ravana source
-tree, so the dump stays untouched and no game data can end up in the
-repository.
+The menu will work with mouse, keyboard or controller. It has search, a
+one-line description on every item, and changes apply as you make them; the
+few that need a restart offer a single button. The **Saves** page lists the
+game's saves with their dates and lets you back up, restore, import, export, or
+start the game straight into a save.
 
-## How it works
+## Your files and privacy
 
+- **Your game folder is read-only to Ravana.** One safeguard refuses to create
+  any of Ravana's folders inside it. Another sits underneath the game itself
+  and refuses every write the game tries to make there, whichever way the path
+  is spelled.
+- **Offline.** Ravana never contacts online services. The only network traffic
+  is `ravana get`, when you run it.
+- **Everything Ravana writes** lives in one folder, `%LOCALAPPDATA%\Ravana`:
+
+  | Folder | What's in it | Safe to delete? |
+  |---|---|---|
+  | `cache` | Prepared program copy, translated shaders, pipeline cache, scratch space | Yes. It is rebuilt when needed |
+  | `data` | Saves, the game's own stored settings, optional downloads | Only if you no longer want your saves |
+  | `logs` | Run logs and crash reports | Yes |
+
+- **To remove Ravana completely,** delete `ravana.exe` and that folder.
+
+## FAQ
+
+<details>
+<summary><b>Do I need an Xbox?</b></summary>
+
+You need your own dump of the game's Xbox Series version. Ravana does not
+include game files and does not help obtain them.
+</details>
+
+<details>
+<summary><b>Will it run on AMD or Intel graphics?</b></summary>
+
+Ravana is designed and tuned for NVIDIA RTX cards, and that is where it is
+tested. Other Direct3D 12 cards that pass `ravana doctor` may work later; AMD
+FSR is offered for them.
+</details>
+
+<details>
+<summary><b>Will the game look the same as on the console?</b></summary>
+
+That is the goal. Ravana runs the game's own rendering, including the
+console's own upscaler, at the Series X settings, or the Series S settings if
+you choose them. Anything that changes the look, such as DLSS or DLSS 5, is
+your choice and is off by default.
+</details>
+
+<details>
+<summary><b>What about ray tracing?</b></summary>
+
+The game ray traces some of its lighting with its own shaders. Ravana will
+either run it, accelerated, or switch to the game's own non-ray-traced lighting
+if that can be done without visual glitches. The choice will be made from
+side-by-side comparisons with the console.
+</details>
+
+<details>
+<summary><b>Why doesn't Ravana use Microsoft's DirectStorage for PC?</b></summary>
+
+The game speaks the console's DirectStorage, which differs from the PC version.
+It uses compression formats the PC library cannot decode, and it writes into
+console memory pages that the PC library knows nothing about. Ravana would
+still have to translate, decode and place everything itself, so its own engine,
+built on ordinary Windows file reads and using every core, is simpler and just
+as safe.
+</details>
+
+<details>
+<summary><b>Why is it a single file?</b></summary>
+
+Ravana's runtime library, the part that sits inside the game's process, is
+built into `ravana.exe`. It is written to the cache folder when the game
+starts, so there is nothing else to keep track of.
+</details>
+
+<details>
+<summary><b>Is this legal?</b></summary>
+
+Ravana contains no code, data or artwork from the game, the console or its
+platform, and it is not affiliated with any of their makers. You are
+responsible for using your own legally obtained copy.
+</details>
+
+## Troubleshooting
+
+When the game stops, Ravana says why in plain words and keeps the full log in
+`%LOCALAPPDATA%\Ravana\logs`.
+
+| Message | What it means | What to try |
+|---|---|---|
+| *stopped at a breakpoint, usually a failed assertion* | The game checked something and gave up | Usually a missing feature in this early version. Keep the log for a report |
+| *crashed: access violation* | The game read memory that was not there | Same as above. The log names the last thing Ravana did |
+| *a library the game needs was not found* | A Windows component is missing | Run `ravana doctor` |
+| *no game folder configured* | Ravana does not know where your dump is | Pass `--game-dir` or set it in `ravana.toml` |
+
+For a detailed log, set `RAVANA_LOG` before running:
+
+```powershell
+$env:RAVANA_LOG = "info,storage=debug,xmem=debug"
+.\ravana.exe run
 ```
- the game's own x86-64 code, running natively
-              |  imports
-              v
- system services ............ memory, files, threads, game runtime, saves, offline network
-              |  console Direct3D 12
-              v
- graphics translation ....... console objects and command lists on PC Direct3D 12
-              |                                \
-              v                                 v
- PC Direct3D 12 ............. ravana-d3d     shader recompiler: console GPU code to PC shaders
-              |
- Windows ..................... ravana-sys
+
+## Status
+
+**Foundations**
+- [x] PC and dump check (`ravana doctor`)
+- [x] The game runs as its own process, at its console address, with Ravana's runtime inside it
+- [x] Clear, coloured live log with a start-up banner
+- [x] Single-file build (`cargo xtask dist`)
+- [x] Optional downloads with signature and hash checks (`ravana get`)
+
+**Booting the game** *(in progress)*
+- [x] Console memory manager: virtual memory, physical memory pages, page mapping, memory budget
+- [x] Console drives `G:` and `T:`, with the game folder write-protected
+- [x] Console DirectStorage: queues, priorities, zlib decompression, every core, writes straight into game memory
+- [x] Input system (no devices connected yet)
+- [ ] **Graphics device creation** ← next
+- [ ] Console game services: users, saves, offline online-features
+
+**Graphics**
+- [ ] Console Direct3D 12 translated to PC Direct3D 12
+- [ ] Shader recompiler: console GPU code to PC shaders
+- [ ] True fullscreen presentation on the discrete GPU
+
+**Platform**
+- [ ] Texture decompression format used by the console
+- [ ] Audio
+- [ ] Controllers, keyboard and mouse, with prompt swapping
+- [ ] Saves
+
+**Playable and polished**
+- [ ] Every shader and pipeline prepared before first play
+- [ ] Ray tracing decision and visual comparison with the console
+- [ ] Steady 30 fps on the reference laptop
+- [ ] In-game menu (<kbd>F1</kbd>), frame-rate advisor (<kbd>F2</kbd>) and stats (<kbd>F3</kbd>)
+
+## Measured on the reference laptop
+
+GeForce RTX 5070 Laptop GPU (8 GB, Resizable BAR on), Core i9-14900HX
+(8 performance and 16 efficiency cores), 32 GB RAM, Windows 11.
+
+`ravana doctor` confirms everything the design rests on: shader model 6.8, mesh
+shaders, resource binding tier 3, enhanced barriers, Direct3D heaps opened over
+existing memory, and video memory the processor can write directly.
+
+How fast the graphics card reads each kind of memory, and how fast the
+processor reaches it (`ravana-bench memory`):
+
+| Memory | Graphics card reads | Processor writes | Processor reads |
+|---|---|---|---|
+| Video memory | 348 GB/s | n/a | n/a |
+| Video memory written through Resizable BAR | 300 GB/s | 8.6 GB/s | too slow to use |
+| System memory | 24 GB/s | 17 GB/s | 7 GB/s |
+| System memory shared in place with the card | 7 to 11 GB/s | 3.5 GB/s | 7.5 GB/s |
+
+What this means: anything the graphics card reads heavily belongs in video
+memory, and data the processor writes every frame for the card can go straight
+there through Resizable BAR. Copying back and forth between the two, which is
+where other ports lose most of their frame time, is avoided by design.
+
+The game's shaders: 25,889 unique programs, all shipped as native console GPU
+code with no portable form, about 89 % of them written for 64-wide waves.
+NVIDIA cards run 32-wide waves, so Ravana translates each program exactly,
+running two console lanes on each PC lane where needed.
+
+---
+
+## For developers
+
+### How it works
+
+```mermaid
+flowchart TD
+    game["The game's own x86-64 code<br/>(runs directly on the CPU)"]
+    rt["ravana-rt<br/>binds every import the game makes"]
+    hle["ravana-hle<br/>memory · drives · DirectStorage · input · services"]
+    gpu["Graphics translation<br/>console Direct3D 12 on PC Direct3D 12 (next)"]
+    shader["Shader recompiler<br/>console GPU code to DXIL (planned)"]
+    d3d["ravana-d3d<br/>PC Direct3D 12"]
+    sys["ravana-sys<br/>Windows"]
+    game --> rt
+    rt --> hle
+    rt --> gpu
+    gpu --> shader
+    gpu --> d3d
+    hle --> sys
+    d3d --> sys
 ```
+
+`ravana run` prepares a copy of the game's executable:
+- two small sections are added and the entry point is redirected through them;
+- the image is pinned to its console base address;
+- the copy's only import is Ravana's runtime library.
+
+Windows loads that library first. The library then binds each of the game's
+imports to one of three things:
+- Ravana's own implementation;
+- the PC's version of the function, where it behaves the same;
+- a logged stand-in, where nothing exists yet.
+
+Finally it runs the game's start-up code as normal.
+
+<details>
+<summary><b>Key design decisions</b></summary>
+
+- **Memory by class.** The game marks every piece of graphics memory with what
+  the graphics chip does with it. Ravana places each piece accordingly:
+  - pieces the processor writes and the card only reads go into video memory
+    the processor can write directly;
+  - pieces the card writes stay on the card;
+  - nothing is copied back unless the game actually reads it.
+- **Pages by number.** Console physical memory pages are slices of Windows
+  sections, so the game can show one page at many addresses. Streamed data is
+  written straight into pages by number, without touching the game's address
+  space.
+- **Content-addressed descriptors.** Console resource descriptors are resolved
+  on the graphics card from their contents, so copying them costs nothing.
+- **Exact wave translation.** Console shaders keep their own control flow, and
+  64-wide waves run as two console lanes per PC lane.
+- **No mid-game compiles.** Every pipeline the game can create is built ahead
+  of time from the game's own pipeline cache.
+</details>
+
+### Repository layout
 
 | Crate | Role | State |
 |---|---|---|
-| `ravana-core` | Configuration, the write guard, errors, logging | Done |
-| `ravana-sys` | Windows system calls: processor, memory, sections, registry, power | Done for current needs |
-| `ravana-d3d` | DXGI and Direct3D 12: probing, device, buffers, compute, timestamps | Done for current needs |
-| `ravana-pe` | Read-only parsing of PE32+ images | Done |
-| `ravana-title` | Title-specific knowledge: build identity, manifest | Started |
-| `ravana-loader` | Prepares the game's image so it runs as its own process | Done |
-| `ravana-rt` | The runtime library loaded first into the game's process: binds imports, runs the game | Started |
-| `ravana-hle` | Console system services | Planned |
-| `ravana-gpu` | Console Direct3D 12 on PC Direct3D 12 | Planned |
-| `ravana-shader` | Console GPU code to PC shaders | Planned |
-| `ravana-io` | Streaming storage and decompression | Planned |
-| `ravana-audio` | Console audio formats and DSP | Planned |
-| `ravana-input` | Controllers, keyboard and mouse, prompts | Planned |
-| `apps/ravana` | The command line tool | Started |
-| `apps/ravana-bench` | Measurements on the local machine | Started |
-| `xtask` | Repository checks and the CI gate | Done |
+| `apps/ravana` | The program: `run`, `doctor`, `get`, `paths`, `census` | Working |
+| `crates/ravana-rt` | Runtime library inside the game's process | Working |
+| `crates/ravana-hle` | Console system services | Memory, drives, storage, input started |
+| `crates/ravana-loader` | Prepares the game's executable | Done |
+| `crates/ravana-pe` | Read-only PE32+ parsing | Done |
+| `crates/ravana-sys` | Windows: memory, sections, files, HTTPS, signatures, processor | Growing |
+| `crates/ravana-d3d` | PC Direct3D 12 foundations | Done for current needs |
+| `crates/ravana-core` | Settings, write guard, errors, logging | Done |
+| `crates/ravana-title` | What Ravana knows about the supported build | Started |
+| `apps/ravana-bench` | Measurements on the local machine | Working |
+| `xtask` | Checks, CI gate and the single-file build | Working |
 
-## Roadmap
-
-1. **Foundations.** Done.
-2. **Boot.** In progress. The loader works and the game's code runs; next come
-   console memory and system services, until
-   the game reaches graphics device creation.
-3. **Graphics core.** Device, resources, descriptors, command lists, fullscreen
-   presentation, first shaders: menus on screen at a locked 30 fps.
-4. **Platform.** Streaming storage, audio, input, saves: into the world.
-5. **World.** Full shader coverage, mesh shaders, indirect drawing, the ray
-   tracing decision, side-by-side checks against the console.
-6. **Performance.** Ahead-of-time preparation, thread placement, memory
-   residency and pacing, until the 99th-percentile frame time stays at or under
-   33.3 ms.
-7. **Polish.** Launcher, settings overlay, optional DLSS.
-
-## Development
+### Building and checking
 
 ```powershell
-cargo xtask install-hooks   # asset and comment checks before every commit
-cargo xtask ci              # formatting, lints, tests, docs, licences, asset policy
+cargo build --release        # ravana.exe plus ravana_rt.dll, for development
+cargo xtask dist             # the single-file ravana.exe
+cargo xtask ci               # formatting, lints, tests, docs, licences, asset policy
+cargo xtask install-hooks    # the same checks before every commit
 ```
 
-House rules, all enforced by `cargo xtask ci`:
+### House rules
 
-- Every function, type, field and module has a doc comment; there are no
+All of these are enforced by `cargo xtask ci`:
+
+- Every module, type, field and function has a doc comment; there are no
   comments inside function bodies.
 - `clippy` runs with `pedantic` and selected restriction lints, warnings as
   errors; no `unwrap`, `expect` or `panic!` outside tests.
-- `unsafe` stays in the crates that call Windows and Direct3D, one operation
-  per block, behind safe functions.
-- The repository only holds small text files written for Ravana: nothing from
-  the game, ever.
+- `unsafe` lives in small functions with documented safety rules, one
+  operation per block.
+- The repository holds only text written for Ravana. Nothing from the game,
+  ever.
 
 ## Legal
 
 Ravana contains no code, data or assets from the game, the console or its
-platform. You must supply your own legally obtained copy. Ravana works offline
-and does not connect to any online service. It is not affiliated with or
-endorsed by the game's publisher, Microsoft, NVIDIA or AMD.
+platform, and it is not affiliated with or endorsed by the game's publisher,
+Microsoft, NVIDIA or AMD. Optional downloads come directly from their makers
+under their own licences, which are saved beside the files.
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+[GPL-3.0-or-later](LICENSE).
