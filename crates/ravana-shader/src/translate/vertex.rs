@@ -167,7 +167,7 @@ mod tests {
     use crate::isa::{Encoding, decode};
     use crate::native::{Output, PixelInput, Program, Stage, StageIo, Usage, Vertex, VertexInput};
     use crate::signature::{Signature, SignatureElement, Signatures};
-    use crate::translate::run::{plain_pixel, v, vop3};
+    use crate::translate::run::{DPP8, dpp8, plain_pixel, v, vop1, vop3};
     use crate::translate::{Refusal, Translation, translate};
 
     /// `s_swappc_b64 s[4:5], s[4:5]`: the call of the fetch program.
@@ -321,6 +321,34 @@ mod tests {
         };
         assert_eq!(read(0x80), Ok(()));
         assert!(read(0x80 + 32).is_err());
+    }
+
+    /// A move between lanes is refused in a vertex program, whose PC wave
+    /// may run with lanes that hold no values.
+    #[test]
+    fn refuses_moves_between_lanes() {
+        let mut words = vec![FETCH];
+        words.extend([
+            vop1("v_mov_b32", 8, DPP8),
+            dpp8(4, [1, 0, 3, 2, 5, 4, 7, 6]),
+        ]);
+        words.extend(export(12, [8, 5, 6, 7], true));
+        words.push(END);
+        let signatures = Signatures {
+            input: Signature {
+                elements: vec![element("POSITION", 0, 3, 0, 0xF)],
+            },
+            output: Signature {
+                elements: vec![element("SV_Position", 1, 3, 0, 0xF)],
+            },
+            primitive: Signature::default(),
+        };
+        assert_eq!(
+            translate(&program(&words, Vec::new(), 0), &signatures),
+            Err(Refusal::Feature(
+                "reads of other lanes in vertex programs, whose PC waves may run partly filled"
+            ))
+        );
     }
 
     /// The console signature of a position, four 16-bit values and two

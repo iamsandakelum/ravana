@@ -5,7 +5,12 @@
 //! operation when the move stays in a pixel program's quad, and otherwise
 //! by a wave read. Pixel programs take their helper lanes into wave
 //! operations, so helper lanes are read as the console reads them. The
-//! reads stay out of branches, so every PC lane takes part in each.
+//! reads stay out of branches, so every PC lane takes part in each. A mesh
+//! group runs as whole PC waves, each lane carrying two console lanes, so
+//! its moves are those of a compute program. A PC vertex wave may run with
+//! fewer vertices than lanes, and lanes that do not run have no values to
+//! read, where the console's lanes enabled past the vertices compute theirs;
+//! vertex programs' moves are refused.
 
 use super::vector::{Form, is_float, takes_extra_dword};
 use super::{EXEC_HI, EXEC_LO, HOST_LANES, Refusal, Translator, vgpr_variable};
@@ -24,6 +29,12 @@ const DPP8_FETCH: u16 = 234;
 /// without bound control or fetching inactive lanes: AMD's documents differ
 /// on whether the lane then reads zero or keeps its destination.
 const INACTIVE_READS: Refusal = Refusal::Feature("reads of inactive lanes without bound control");
+
+/// Why a move in a vertex program is refused: a PC vertex wave may run
+/// fewer lanes than it has, and a lane that does not run has no value.
+const VERTEX_READS: Refusal = Refusal::Feature(
+    "reads of other lanes in vertex programs, whose PC waves may run partly filled",
+);
 
 /// Which lane each lane `n` of a half, from 0 to 31, reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,7 +469,7 @@ impl Translator<'_> {
     ///
     /// # Errors
     ///
-    /// Refuses moves in vertex and mesh programs.
+    /// Refuses moves in vertex programs.
     fn read_pattern(
         &mut self,
         value: Value,
@@ -470,10 +481,10 @@ impl Translator<'_> {
         }
         match (self.kind, pattern.quad_plan()) {
             (Kind::Pixel, Some(plan)) => Ok(self.read_quad(value, plan)),
-            (Kind::Compute, _) | (Kind::Pixel, None) => Ok(self.read_lane_at(value, lane)),
-            _ => Err(Refusal::Feature(
-                "reads of other lanes in vertex and mesh programs",
-            )),
+            (Kind::Compute | Kind::Mesh, _) | (Kind::Pixel, None) => {
+                Ok(self.read_lane_at(value, lane))
+            }
+            _ => Err(VERTEX_READS),
         }
     }
 
@@ -554,7 +565,7 @@ impl Translator<'_> {
     /// # Errors
     ///
     /// Refuses reads of inactive lanes AMD's documents leave open, and reads
-    /// of other lanes in vertex and mesh programs.
+    /// of other lanes in vertex programs.
     pub(super) fn moved_source(
         &mut self,
         lanes: Lanes,
@@ -646,10 +657,8 @@ impl Translator<'_> {
                 let (lane, _) = self.source_lane(pattern);
                 (self.read_pattern(value, pattern, lane)?, lane)
             } else {
-                if !matches!(self.kind, Kind::Compute | Kind::Pixel) {
-                    return Err(Refusal::Feature(
-                        "lane permutes by scalar registers in vertex and mesh programs",
-                    ));
+                if self.kind == Kind::Vertex {
+                    return Err(VERTEX_READS);
                 }
                 if !bound_zero && !fetch_inactive && self.known_exec(half) != Some(u32::MAX) {
                     return Err(INACTIVE_READS);
@@ -712,10 +721,8 @@ impl Translator<'_> {
         if self.halves == 2 {
             return Err(Refusal::Feature("ds_bpermute_b32 in waves of 64"));
         }
-        if !matches!(self.kind, Kind::Compute | Kind::Pixel) {
-            return Err(Refusal::Feature(
-                "ds_bpermute_b32 in vertex and mesh programs",
-            ));
+        if self.kind == Kind::Vertex {
+            return Err(VERTEX_READS);
         }
         let [first, second, ..] = instruction.words;
         let offset = self.int(bits(first, 0, 16));

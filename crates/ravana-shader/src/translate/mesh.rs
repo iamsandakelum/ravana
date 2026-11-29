@@ -482,7 +482,7 @@ mod tests {
     use crate::native::{Mesh, Output, Program, Stage, StageIo, Usage};
     use crate::signature::{Signature, SignatureElement, Signatures};
     use crate::translate::cfg::blocks;
-    use crate::translate::run::{plain_pixel, sopp};
+    use crate::translate::run::{DPP8, dpp8, ds, inline, plain_pixel, sopp, v, vop2, vop3};
     use crate::translate::{Translation, translate};
 
     /// An export of `registers` to `target` with `done`.
@@ -556,7 +556,64 @@ mod tests {
         words.extend(export(32, [5, 5, 5, 5], false));
         words.extend(export(20, [5, 0, 0, 0], true));
         words.push(sopp("s_endpgm", 0));
-        let program = Program {
+        translate(&mesh_program(&words), &mesh_signatures()).unwrap()
+    }
+
+    /// A mesh program moving thread indices between lanes, as the game's
+    /// terrain and fire programs do: broadcasts within groups of four, a
+    /// DPP8 swap and a permute across rows, exported as its vertices.
+    #[test]
+    fn moves_values_between_lanes() {
+        let mut words = Vec::new();
+        words.extend(ds("ds_swizzle_b32", 5, [0, 0], 1, 0x1C));
+        words.extend(ds("ds_swizzle_b32", 5, [0, 0], 2, 0x5C));
+        words.extend([
+            vop2("v_add_nc_u32", 3, DPP8, v(5)),
+            dpp8(5, [1, 0, 3, 2, 5, 4, 7, 6]),
+        ]);
+        words.extend(vop3(
+            "v_permlanex16_b32",
+            4,
+            [v(5), inline(0), inline(0)],
+            0,
+        ));
+        words.extend(export(12, [1, 2, 3, 4], true));
+        words.extend(export(32, [4, 3, 2, 1], false));
+        words.extend(export(20, [5, 0, 0, 0], true));
+        words.push(sopp("s_endpgm", 0));
+        let translation = translate(&mesh_program(&words), &mesh_signatures()).unwrap();
+        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
+            assert_eq!(verdict, Ok(()));
+        }
+        let Ok(gpu) = ravana_d3d::Gpu::new() else {
+            return;
+        };
+        ravana_d3d::GraphicsProgram::mesh(
+            &gpu,
+            &translation.container,
+            &plain_pixel(),
+            &[ravana_d3d::RootParameter::Cbv(0)],
+            true,
+        )
+        .unwrap();
+    }
+
+    /// The signatures of the test mesh programs: a position and one
+    /// parameter.
+    fn mesh_signatures() -> Signatures {
+        Signatures {
+            input: Signature::default(),
+            output: Signature {
+                elements: vec![element("SV_Position", 1, 0), element("TEXCOORD", 0, 1)],
+            },
+            primitive: Signature::default(),
+        }
+    }
+
+    /// A mesh program of `words` with the game's limits, exporting one
+    /// parameter.
+    fn mesh_program(words: &[u32]) -> Program {
+        Program {
             stage: Stage::Ms,
             wave64: true,
             vgprs: 8,
@@ -580,15 +637,7 @@ mod tests {
                 user_sgprs: 16,
             }),
             code: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
-        };
-        let signatures = Signatures {
-            input: Signature::default(),
-            output: Signature {
-                elements: vec![element("SV_Position", 1, 0), element("TEXCOORD", 0, 1)],
-            },
-            primitive: Signature::default(),
-        };
-        translate(&program, &signatures).unwrap()
+        }
     }
 
     /// The barrier after the allocation, which only its wave reaches, is
