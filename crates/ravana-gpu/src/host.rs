@@ -17,6 +17,8 @@ use windows::Win32::Graphics::Dxgi::{
 pub(crate) struct Host {
     /// The device.
     device: ID3D12Device,
+    /// What it supports.
+    capabilities: ravana_d3d::probe::Capabilities,
 }
 
 impl Host {
@@ -58,7 +60,15 @@ impl Host {
             );
             return Err(windows::core::Error::from(E_FAIL));
         }
-        Ok(Self { device })
+        Ok(Self {
+            device,
+            capabilities,
+        })
+    }
+
+    /// What the device supports.
+    pub(crate) const fn capabilities(&self) -> &ravana_d3d::probe::Capabilities {
+        &self.capabilities
     }
 
     /// The device.

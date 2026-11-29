@@ -168,6 +168,8 @@ pub struct Capabilities {
     /// The most descriptors a shader-visible sampler heap may hold, 0 when
     /// the runtime does not say.
     pub max_sampler_heap: u32,
+    /// Whether samplers filter anisotropically with point mips.
+    pub aniso_point_mip: bool,
 }
 
 impl Capabilities {
@@ -377,6 +379,7 @@ pub fn device_capabilities(device: &ID3D12Device) -> Capabilities {
         relaxed_format_casting: barriers.RelaxedFormatCastingSupported.as_bool(),
         max_view_heap: heaps.MaxViewDescriptorHeapSize,
         max_sampler_heap: heaps.MaxSamplerDescriptorHeapSize,
+        aniso_point_mip: heaps.AnisoFilterWithPointMipSupported.as_bool(),
     }
 }
 

@@ -888,6 +888,19 @@ unsafe extern "system" fn resource_desc1(this: *mut c_void, out: *mut [u8; 64]) 
     out
 }
 
+/// The address of the resource at `resource` when it is a buffer.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's.
+pub(crate) unsafe fn buffer_address(resource: *mut c_void) -> Option<u64> {
+    if resource.is_null() {
+        return None;
+    }
+    let state = unsafe { Object::<ResourceState>::get(resource) };
+    (state.desc.dimension == BUFFER).then_some(state.address)
+}
+
 /// `GetGPUVirtualAddress`.
 ///
 /// # Safety

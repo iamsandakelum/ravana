@@ -19,7 +19,9 @@ mod pipeline;
 mod present;
 mod queue;
 mod resource;
+mod sampler;
 mod signature;
+mod view;
 mod xg;
 
 use std::sync::OnceLock;
