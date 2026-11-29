@@ -8,9 +8,10 @@ cloud streaming.
 
 > [!IMPORTANT]
 > **Ravana is in early development and nothing is playable yet.** Today the game
-> starts, sets up its memory, opens its data through Ravana's storage engine,
-> and stops where it creates its graphics device. [Status](#status) lists
-> exactly what works.
+> boots completely on Ravana: it signs in its player, opens its saves, streams
+> its data and runs its own frame loop at a steady 30 frames per second.
+> Nothing is drawn on screen yet; translating its graphics is the next step.
+> [Status](#status) lists exactly what works.
 
 > [!NOTE]
 > Ravana contains no game files and never will. You need your own legally
@@ -133,24 +134,32 @@ Ravana prepares a working copy of the game's program in its own cache folder,
 starts it, and shows a live log in the same window:
 
 ```text
-╭───────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0                                          │
-├───────────────────────────────────────────────────────┤
-│ build     Xbox Series retail (master) 1.0.2.1         │
-│ console   Xbox Series X                               │
-│ game      D:\Games\MyDump                             │
-│ log       %LOCALAPPDATA%\Ravana\logs\game-….log       │
-╰───────────────────────────────────────────────────────╯
+╭─────────────────────────────────────────────────────────────╮
+│ RAVANA 0.1.0                                                │
+├─────────────────────────────────────────────────────────────┤
+│ build       Xbox Series retail (master) 1.0.2.1             │
+│ console     Xbox Series X                                   │
+│ game        D:\Games\MyDump                                 │
+│ libraries   amd_fidelityfx_loader_xbox.dll, …               │
+│ log         %LOCALAPPDATA%\Ravana\logs\game-….log           │
+╰─────────────────────────────────────────────────────────────╯
     0.000  INFO   ravana_rt  runtime started  console=Xbox Series X
-    0.001  INFO   files      drives G: and T: mapped
-    0.007  INFO   ravana_rt  imports bound; running TLS callbacks  ravana=33  host=459  stubbed=95
-    0.120  INFO   storage    the game opened DirectStorage
-    0.121  INFO   storage    storage engine started  workers=32
-    0.205  WARN   stubs      unimplemented import called  import=d3d12_xs.dll!D3D12XboxCreateDevice
+    0.039  INFO   ravana_rt  imports bound; running TLS callbacks  ravana=107  libraries=72  host=408  stubbed=0
+    0.040  INFO   system     the game read its console model  console=Xbox Series X
+    0.080  INFO   runtime    the game runtime started, offline
+    0.096  INFO   storage    storage engine started  workers=32
+    0.112  INFO   files      drive S: mapped
+    0.188  INFO   d3d12      the game created its graphics device
+    2.769  INFO   runtime    the game signed in its user, offline  options=1
+    3.921  INFO   saves      game saves opened
+   10.010  INFO   d3d12      frames presented  frames=300  fps=30.0
 ```
 
-That last line is where development stands today: the game asks for its
-graphics device, which is the next thing being built.
+That is where development stands today. Every request the game makes on the
+way in is answered (`stubbed=0`), and the frame counter shows it running its
+own frame loop at 30 frames per second. Nothing appears on screen yet,
+because translating the game's graphics commands is the next thing being
+built.
 
 > [!TIP]
 > Tired of typing `--game-dir`? Put it in a [settings file](#settings) once.
@@ -251,14 +260,16 @@ start the game straight into a save.
   is spelled.
 - **Offline.** Ravana never contacts online services, and neither can the
   game: its network calls fail as on a console with no connection, so its
-  crash uploader never sends anything. The only network traffic is
+  crash uploader never sends anything. The console services the game signs
+  in and saves through are Ravana's own, so Windows' own game services, which
+  would go online, are never loaded. The only network traffic is
   `ravana get`, when you run it.
 - **Everything Ravana writes** lives in one folder, `%LOCALAPPDATA%\Ravana`:
 
   | Folder | What's in it | Safe to delete? |
   |---|---|---|
   | `cache` | Prepared program copy, translated shaders, pipeline cache, scratch space | Yes. It is rebuilt when needed |
-  | `data` | Saves, the game's own stored settings, optional downloads | Only if you no longer want your saves |
+  | `data` | Saves (`saves`), the game's own stored settings (`storage`), optional downloads (`redist`) | Only if you no longer want your saves |
   | `logs` | Run logs and crash reports | Yes |
 
 - **To remove Ravana completely,** delete `ravana.exe` and that folder.
@@ -270,6 +281,16 @@ start the game straight into a save.
 
 You need your own dump of the game's Xbox Series version. Ravana does not
 include game files and does not help obtain them.
+</details>
+
+<details>
+<summary><b>Where are my saves?</b></summary>
+
+In `%LOCALAPPDATA%\Ravana\data\saves`. Each save is one file that checks
+itself for damage. A new save is written beside the old one and swapped in
+only once it is complete, and the previous version stays as a `.bak` file, so
+a crash or a power cut never costs you a save. The game's own settings live
+in `data\storage`. Your game folder is never written to.
 </details>
 
 <details>
@@ -353,7 +374,7 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 - [x] Single-file build (`cargo xtask dist`)
 - [x] Optional downloads with signature and hash checks (`ravana get`)
 
-**Booting the game** *(in progress)*
+**Booting the game** *(done)*
 - [x] Console memory manager: virtual memory, physical memory pages, page mapping, memory budget
 - [x] Console drives `G:` and `T:`, with the game folder write-protected
 - [x] Console DirectStorage: queues, priorities, zlib decompression, every core, writes straight into game memory
@@ -363,19 +384,22 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 - [x] Crash reports that name the game address and known causes
 - [x] Console texture layouts: the GPU's tiling for every mode on both consoles, and the console's texture computer
 - [x] The console processor's own instructions the PC's lacks (cache-line zeroing)
-- [ ] **Console audio hardware** ← next
-- [ ] Console game services: users, saves, offline online-features
+- [x] Console audio hardware: the audio co-processor, compressed audio streams and the effects processor
+- [x] The game's own libraries, loaded and started by Ravana
+- [x] Console game services, offline and all Ravana's own: task queues, one signed-in player, saves, local storage on drive `S:`, the game's installation and its parts, networking, display and narration
+- [x] The game runs its frame loop at a steady 30 frames per second (nothing drawn yet)
 
 **Graphics**
-- [ ] Console Direct3D 12 translated to PC Direct3D 12
+- [ ] **Console Direct3D 12 translated to PC Direct3D 12** ← next
 - [ ] Shader recompiler: console GPU code to PC shaders
 - [ ] True fullscreen presentation on the discrete GPU
 
 **Platform**
 - [ ] Texture decompression format used by the console
-- [ ] Audio
+- [ ] Sound from your speakers
 - [ ] Controllers, keyboard and mouse, with prompt swapping
-- [ ] Saves
+- [x] Saves, kept safe in Ravana's data folder (importing older saves is planned)
+- [ ] The store's queries (licence and add-ons) and the console's dialogs
 
 **Playable and polished**
 - [ ] Every shader and pipeline prepared before first play
@@ -422,7 +446,8 @@ running two console lanes on each PC lane where needed.
 flowchart TD
     game["The game's own x86-64 code<br/>(runs directly on the CPU)"]
     rt["ravana-rt<br/>binds every import the game makes"]
-    hle["ravana-hle<br/>memory · drives · DirectStorage · input · services"]
+    hle["ravana-hle<br/>memory · drives · DirectStorage · input · game services"]
+    audio["ravana-audio<br/>the console's audio hardware"]
     gpu["ravana-gpu<br/>console Direct3D 12 and texture layouts; PC translation next"]
     formats["ravana-formats<br/>the console GPU's texture tiling"]
     shader["Shader recompiler<br/>console GPU code to DXIL (planned)"]
@@ -430,6 +455,7 @@ flowchart TD
     sys["ravana-sys<br/>Windows"]
     game --> rt
     rt --> hle
+    rt --> audio
     rt --> gpu
     gpu --> formats
     gpu --> shader
@@ -478,7 +504,8 @@ Finally it runs the game's start-up code as normal.
 |---|---|---|
 | `apps/ravana` | The program: `run`, `doctor`, `get`, `paths`, `census` | Working |
 | `crates/ravana-rt` | Runtime library inside the game's process | Working |
-| `crates/ravana-hle` | Console system services | Memory, drives, storage, input started |
+| `crates/ravana-hle` | Console system services and the game runtime's services | Working for the whole boot |
+| `crates/ravana-audio` | The console's audio hardware: co-processor, compressed streams, effects | Answers the game; sound output next |
 | `crates/ravana-gpu` | Console Direct3D 12 and the texture layout library | Device answers; PC translation next |
 | `crates/ravana-formats` | The console GPU's texture tiling and formats | Done for textures |
 | `crates/ravana-loader` | Prepares the game's executable | Done |
@@ -486,7 +513,7 @@ Finally it runs the game's start-up code as normal.
 | `crates/ravana-sys` | Windows: memory, sections, files, HTTPS, signatures, processor | Growing |
 | `crates/ravana-d3d` | PC Direct3D 12 foundations | Done for current needs |
 | `crates/ravana-core` | Settings, write guard, errors, logging | Done |
-| `crates/ravana-title` | What Ravana knows about the supported build | Started |
+| `crates/ravana-title` | What Ravana knows about the supported build: identity, manifest, package layout | Working |
 | `apps/ravana-bench` | Measurements on the local machine | Working |
 | `xtask` | Checks, CI gate and the single-file build | Working |
 
