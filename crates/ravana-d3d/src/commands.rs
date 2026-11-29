@@ -1,0 +1,105 @@
+//! Safe recording of compute, copy and query commands.
+
+use std::mem::ManuallyDrop;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER,
+    ID3D12GraphicsCommandList,
+};
+
+use crate::{Buffer, ComputeProgram, Timestamps};
+
+/// A command list being recorded by [`crate::Gpu::run`].
+#[derive(Debug)]
+pub struct Commands<'list> {
+    /// The list.
+    list: &'list ID3D12GraphicsCommandList,
+}
+
+impl<'list> Commands<'list> {
+    /// Wraps a list that is open for recording.
+    pub(crate) fn new(list: &'list ID3D12GraphicsCommandList) -> Self {
+        Self { list }
+    }
+
+    /// Binds a compute program and its root signature.
+    pub fn use_program(&mut self, program: &ComputeProgram) {
+        unsafe { self.list.SetComputeRootSignature(program.root_signature()) };
+        unsafe { self.list.SetPipelineState(program.pipeline()) };
+    }
+
+    /// Sets 32-bit root constants at root parameter `index`.
+    pub fn root_constants(&mut self, index: u32, values: &[u32]) {
+        let count = u32::try_from(values.len()).unwrap_or(0);
+        unsafe {
+            self.list
+                .SetComputeRoot32BitConstants(index, count, values.as_ptr().cast(), 0);
+        }
+    }
+
+    /// Binds `buffer` as the root shader resource view at `index`.
+    pub fn root_srv(&mut self, index: u32, buffer: &Buffer) {
+        unsafe {
+            self.list
+                .SetComputeRootShaderResourceView(index, buffer.gpu_address());
+        }
+    }
+
+    /// Binds `buffer` as the root unordered access view at `index`.
+    pub fn root_uav(&mut self, index: u32, buffer: &Buffer) {
+        unsafe {
+            self.list
+                .SetComputeRootUnorderedAccessView(index, buffer.gpu_address());
+        }
+    }
+
+    /// Dispatches thread groups.
+    pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        unsafe { self.list.Dispatch(x, y, z) };
+    }
+
+    /// Orders all unordered accesses before and after this point.
+    pub fn uav_barrier(&mut self) {
+        let barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: ManuallyDrop::new(None),
+                }),
+            },
+        };
+        unsafe { self.list.ResourceBarrier(&[barrier]) };
+    }
+
+    /// Copies `size` bytes from the start of `source` to the start of `destination`.
+    pub fn copy(&mut self, destination: &Buffer, source: &Buffer, size: u64) {
+        unsafe {
+            self.list
+                .CopyBufferRegion(destination.resource(), 0, source.resource(), 0, size);
+        }
+    }
+
+    /// Writes timestamp `index`.
+    pub fn timestamp(&mut self, timestamps: &Timestamps, index: u32) {
+        unsafe {
+            self.list
+                .EndQuery(timestamps.heap(), D3D12_QUERY_TYPE_TIMESTAMP, index);
+        }
+    }
+
+    /// Resolves every timestamp into its readback buffer.
+    pub fn resolve(&mut self, timestamps: &Timestamps) {
+        unsafe {
+            self.list.ResolveQueryData(
+                timestamps.heap(),
+                D3D12_QUERY_TYPE_TIMESTAMP,
+                0,
+                timestamps.count(),
+                timestamps.readback().resource(),
+                0,
+            );
+        }
+    }
+}

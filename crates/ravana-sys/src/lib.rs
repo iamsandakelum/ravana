@@ -6,6 +6,7 @@ pub mod memory;
 pub mod os;
 pub mod power;
 pub mod registry;
+pub mod section;
 mod wide;
 
 pub use error::{SysError, SysResult};

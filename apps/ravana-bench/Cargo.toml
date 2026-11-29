@@ -1,0 +1,17 @@
+[package]
+name = "ravana-bench"
+description = "Measurements on the local machine that Ravana's design depends on."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ravana-d3d.workspace = true
+ravana-sys.workspace = true
+
+[lints]
+workspace = true

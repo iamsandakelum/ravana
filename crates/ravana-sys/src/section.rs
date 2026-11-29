@@ -1,0 +1,155 @@
+//! Committed page-file sections that can be mapped and opened by the GPU.
+
+use std::ffi::c_void;
+use std::ptr::NonNull;
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+    PAGE_READWRITE, SEC_COMMIT, UnmapViewOfFile,
+};
+use windows::core::PCWSTR;
+
+use crate::{SysError, SysResult};
+
+/// A committed section backed by the page file.
+#[derive(Debug)]
+pub struct Section {
+    /// Section handle.
+    handle: HANDLE,
+    /// Size in bytes.
+    size: usize,
+}
+
+impl Section {
+    /// Creates a committed section of `size` bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Windows cannot create the section.
+    pub fn new(size: usize) -> SysResult<Self> {
+        let bytes = u64::try_from(size).unwrap_or(u64::MAX);
+        let high = u32::try_from(bytes >> 32).unwrap_or(u32::MAX);
+        let low = u32::try_from(bytes & 0xFFFF_FFFF).unwrap_or(u32::MAX);
+        let protection = PAGE_READWRITE | SEC_COMMIT;
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                protection,
+                high,
+                low,
+                PCWSTR::null(),
+            )
+        }
+        .map_err(|source| SysError::new("CreateFileMappingW", source))?;
+        Ok(Self { handle, size })
+    }
+
+    /// Size in bytes.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// The section handle. Valid while the section lives; do not close it.
+    pub fn raw_handle(&self) -> HANDLE {
+        self.handle
+    }
+
+    /// Maps the whole section read-write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Windows cannot map the view.
+    pub fn map(&self) -> SysResult<View> {
+        let address = unsafe { MapViewOfFile(self.handle, FILE_MAP_ALL_ACCESS, 0, 0, self.size) };
+        let base = NonNull::new(address.Value.cast::<u8>())
+            .ok_or_else(|| SysError::new("MapViewOfFile", windows::core::Error::from_thread()))?;
+        Ok(View {
+            base,
+            size: self.size,
+        })
+    }
+}
+
+impl Drop for Section {
+    /// Closes the section handle.
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.handle) };
+    }
+}
+
+/// A read-write view of a whole section.
+#[derive(Debug)]
+pub struct View {
+    /// First byte of the view.
+    base: NonNull<u8>,
+    /// Size in bytes.
+    size: usize,
+}
+
+impl View {
+    /// First byte of the view.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.base.as_ptr()
+    }
+
+    /// Size in bytes.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Copies `bytes` into the view at `offset`. Returns false when the range
+    /// does not fit.
+    pub fn write(&self, offset: usize, bytes: &[u8]) -> bool {
+        let fits = offset
+            .checked_add(bytes.len())
+            .is_some_and(|end| end <= self.size);
+        if fits {
+            let destination = self.base.as_ptr().wrapping_add(offset);
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination, bytes.len()) };
+        }
+        fits
+    }
+
+    /// Copies from the view at `offset` into `out`. Returns false when the
+    /// range does not fit.
+    pub fn read(&self, offset: usize, out: &mut [u8]) -> bool {
+        let fits = offset
+            .checked_add(out.len())
+            .is_some_and(|end| end <= self.size);
+        if fits {
+            let source = self.base.as_ptr().wrapping_add(offset);
+            unsafe { std::ptr::copy_nonoverlapping(source, out.as_mut_ptr(), out.len()) };
+        }
+        fits
+    }
+}
+
+impl Drop for View {
+    /// Unmaps the view.
+    fn drop(&mut self) {
+        let address = MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: self.base.as_ptr().cast::<c_void>(),
+        };
+        let _ = unsafe { UnmapViewOfFile(address) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Section;
+
+    /// Two views of one section see each other's writes.
+    #[test]
+    fn views_share_memory() {
+        let section = Section::new(1 << 16).unwrap();
+        let first = section.map().unwrap();
+        let second = section.map().unwrap();
+        assert!(first.write(100, b"ravana"));
+        let mut out = [0_u8; 6];
+        assert!(second.read(100, &mut out));
+        assert_eq!(&out, b"ravana");
+        assert!(!first.write(section.size() - 2, b"abc"));
+    }
+}

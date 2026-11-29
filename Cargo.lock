@@ -387,6 +387,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ravana-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ravana-d3d",
+ "ravana-sys",
+]
+
+[[package]]
 name = "ravana-core"
 version = "0.1.0"
 dependencies = [
