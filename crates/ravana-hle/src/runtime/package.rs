@@ -321,14 +321,24 @@ fn package() -> &'static Package {
     })
 }
 
-/// Whether `id` names this package.
+/// The game's package identifier; empty when unknown.
+pub(super) fn identifier() -> &'static str {
+    &package().identifier
+}
+
+/// Whether `id` names the game's package.
+pub(super) fn is_identifier(id: &str) -> bool {
+    let ours = identifier();
+    !ours.is_empty() && id.eq_ignore_ascii_case(ours)
+}
+
+/// Whether the game's string `id` names its package.
 ///
 /// # Safety
 ///
 /// `id` is null or a NUL-terminated string.
 unsafe fn is_ours(id: *const c_char) -> bool {
-    let ours = &package().identifier;
-    !ours.is_empty() && unsafe { text(id) }.is_some_and(|id| id.eq_ignore_ascii_case(ours))
+    unsafe { text(id) }.is_some_and(|id| is_identifier(&id))
 }
 
 /// The `count` selectors at `selectors`.

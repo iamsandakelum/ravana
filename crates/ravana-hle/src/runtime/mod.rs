@@ -19,9 +19,11 @@ mod package;
 mod saves;
 mod speech;
 mod storage;
+mod store;
 mod system;
 mod tasks;
 mod title;
+mod ui;
 mod user;
 
 /// `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`.
@@ -77,6 +79,8 @@ static AREAS: &[&[Interface]] = &[
     display::INTERFACES,
     networking::INTERFACES,
     speech::INTERFACES,
+    store::INTERFACES,
+    ui::INTERFACES,
 ];
 
 /// `AddRef` and `Release` of a static object.
