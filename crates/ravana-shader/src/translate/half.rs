@@ -233,6 +233,26 @@ impl Translator<'_> {
         }
     }
 
+    /// The float `value` as a 16-bit float in the low bits, rounded toward
+    /// zero as the texture unit narrows data: the nearest 16-bit float, one
+    /// step back toward zero where it lies beyond `value`, so values past
+    /// the largest finite one give it; infinities and NaNs stay as they are.
+    pub(super) fn toward_zero_half(&mut self, value: Value) -> Value {
+        let types = self.types;
+        let half = self.module.half();
+        let short = self.module.int(16);
+        let narrowed = self.cast(Cast::FpTrunc, value, half);
+        let raw = self.cast(Cast::Bitcast, narrowed, short);
+        let nearest = self.cast(Cast::ZExt, raw, types.int);
+        let back = self.cast(Cast::FpExt, narrowed, types.float);
+        let size = self.float_modified(back, true, false);
+        let limit = self.float_modified(value, true, false);
+        let beyond = self.compare(Predicate::Ogt, size, limit);
+        let one = self.int(1);
+        let stepped = self.binary(Binary::Sub, nearest, one);
+        self.select(beyond, stepped, nearest)
+    }
+
     /// `value` clamped to 0 to 1, NaN giving 0, when `clamp`.
     fn clamped(&mut self, value: Value, clamp: bool) -> Value {
         if !clamp {
