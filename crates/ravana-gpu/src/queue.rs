@@ -295,18 +295,69 @@ extern "system" fn copy_page_mappings(
 /// `PresentX(planes, plane parameters, parameters)`: nothing is drawn yet.
 /// Every few seconds the frames presented and their rate are logged, so a
 /// game that runs can be told from one that waits.
-extern "system" fn present(
+unsafe extern "system" fn present(
     _this: *mut c_void,
     planes: u32,
-    _plane_parameters: *const c_void,
+    plane_parameters: *const Plane,
     _parameters: *const c_void,
 ) -> i32 {
     if !PRESENTED.swap(true, Ordering::Relaxed) {
         tracing::info!(target: "d3d12", planes, "the game presented its first frame");
     }
     heartbeat();
-    crate::present::frame();
+    let shown = if planes == 0 {
+        None
+    } else {
+        unsafe { shown(plane_parameters) }
+    };
+    crate::present::frame(shown);
     S_OK
+}
+
+/// One plane of `PresentX`: what it shows and where.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Plane {
+    /// The game's own token for it.
+    token: u64,
+    /// The resources it shows.
+    count: u32,
+    /// Those resources.
+    resources: *const *mut c_void,
+    /// A source rectangle per resource, in texels: left, top, right and
+    /// bottom; null for the whole.
+    source: *const [i32; 4],
+    /// Its place on the screen as fractions of it; null for the whole.
+    place: *const [f32; 4],
+    /// Its colour space.
+    colour_space: u32,
+    /// Further options.
+    options: [u32; 7],
+}
+
+/// What the first plane at `plane` shows, if its first resource has a PC
+/// texture.
+///
+/// # Safety
+///
+/// `plane` is null or a plane whose pointers are null or valid.
+unsafe fn shown(plane: *const Plane) -> Option<crate::present::Shown> {
+    if plane.is_null() {
+        return None;
+    }
+    let plane = unsafe { plane.read_unaligned() };
+    if plane.count == 0 || plane.resources.is_null() {
+        return None;
+    }
+    let resource = unsafe { plane.resources.read_unaligned() };
+    let texture = unsafe { crate::resource::host_texture(resource) }?;
+    let source = (!plane.source.is_null()).then(|| unsafe { plane.source.read_unaligned() });
+    let screen = (!plane.place.is_null()).then(|| unsafe { plane.place.read_unaligned() });
+    Some(crate::present::Shown {
+        texture,
+        source,
+        place: screen,
+    })
 }
 
 /// Seconds between two heartbeat lines.

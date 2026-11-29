@@ -207,7 +207,7 @@ pub(crate) fn serialize_root_signature(
 /// # Errors
 ///
 /// Returns [`D3dError::Compile`] with the compiler's messages.
-fn compile_hlsl(source: &str, entry: &str, target: &str) -> D3dResult<Vec<u8>> {
+pub fn compile_hlsl(source: &str, entry: &str, target: &str) -> D3dResult<Vec<u8>> {
     let entry = CString::new(entry).map_err(|_| D3dError::Range("entry point"))?;
     let target = CString::new(target).map_err(|_| D3dError::Range("target"))?;
     let mut code: Option<ID3DBlob> = None;

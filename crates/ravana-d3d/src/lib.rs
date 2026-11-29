@@ -13,7 +13,7 @@ mod validate;
 
 pub use buffer::{Buffer, MemoryKind};
 pub use commands::Commands;
-pub use compute::{ComputeProgram, RootParameter, Timestamps};
+pub use compute::{ComputeProgram, RootParameter, Timestamps, compile_hlsl};
 pub use error::{D3dError, D3dResult};
 pub use gpu::Gpu;
 pub use graphics::{GraphicsProgram, InputKind, VertexInput};
