@@ -414,6 +414,9 @@ impl Translator<'_> {
     /// to one block that returns, as the PC loses a group's outputs when
     /// one returns from elsewhere.
     pub(super) fn end_program(&mut self) {
+        if self.kind == Kind::Geometry {
+            self.flush_geometry();
+        }
         if self.kind != Kind::Mesh {
             self.module.ret(self.block);
             return;

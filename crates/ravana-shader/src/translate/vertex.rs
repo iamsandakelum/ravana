@@ -27,7 +27,7 @@ const FETCH_ADDRESS: u8 = 4;
 const MERGED_FETCH_ADDRESS: u8 = 12;
 
 /// The first user-data register of a merged stage.
-const MERGED_USER_DATA: u8 = 8;
+pub(super) const MERGED_USER_DATA: u8 = 8;
 
 /// The register of a merged stage's wave information: its first half's
 /// lanes in bits 7..0, its second half's in 15..8, the wave's index in its
@@ -267,7 +267,7 @@ impl Translator<'_> {
                     .find(|&&(slot, _)| slot == at / 16)
                     .map(|&(_, row)| row);
                 let place = row
-                    .filter(|_| at % 4 == 0)
+                    .filter(|_| at.is_multiple_of(4))
                     .and_then(|row| {
                         let column = u8::try_from(at % 16 / 4).unwrap_or(0);
                         io::place(&self.interface.outputs, u32::from(row), column)
@@ -367,6 +367,7 @@ mod tests {
     use crate::isa::{Encoding, decode};
     use crate::native::{Output, Program, Stage, StageIo, Usage, Vertex, VertexInput};
     use crate::signature::{Signature, SignatureElement, Signatures};
+    use crate::translate::geometry::tests::{geometry_program, geometry_words};
     use crate::translate::run::{
         LITERAL, ds, inline, plain_pixel, sop1, sop2, sopc, sopp, v, vop3,
     };
@@ -739,6 +740,41 @@ mod tests {
             &gpu,
             &translation.container,
             &plain_pixel(),
+            &inputs,
+            &[ravana_d3d::RootParameter::Cbv(0)],
+            true,
+        )
+        .unwrap();
+    }
+
+    /// The halves of a merged stage make a PC pipeline of vertex, geometry
+    /// and pixel programs that the driver takes.
+    #[test]
+    fn builds_a_geometry_pipeline() {
+        let record = [
+            ds("ds_write2_b64", 15, [9, 11], 0, 0x0100),
+            ds("ds_write_b64", 15, [13, 0], 0, 16),
+        ];
+        let vertex = translate(
+            &export_program(&export_words(&record)),
+            &export_signatures(),
+        )
+        .unwrap();
+        let (program, signatures) = geometry_program(&geometry_words(&[0x12, 0x3]));
+        let geometry = translate(&program, &signatures).unwrap();
+        let Ok(gpu) = ravana_d3d::Gpu::new() else {
+            return;
+        };
+        let inputs =
+            [("POSITION", 4), ("TEXCOORD", 2)].map(|(name, columns)| ravana_d3d::VertexInput {
+                name: String::from(name),
+                index: 0,
+                kind: ravana_d3d::InputKind::Float,
+                columns,
+            });
+        ravana_d3d::GraphicsProgram::geometry(
+            &gpu,
+            [&vertex.container, &geometry.container, &plain_pixel()],
             &inputs,
             &[ravana_d3d::RootParameter::Cbv(0)],
             true,

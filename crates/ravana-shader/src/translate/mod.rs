@@ -7,6 +7,7 @@
 
 mod cfg;
 mod export;
+mod geometry;
 mod half;
 mod image;
 mod io;
@@ -185,6 +186,8 @@ pub(crate) struct Translator<'a> {
     /// The address the first half of a merged stage jumps to its second
     /// half with, as it starts in the scalar registers.
     next_half: Option<[Value; 2]>,
+    /// The vertices a geometry program emits.
+    geometry: geometry::Emitted,
 }
 
 /// Translates `program`, whose container's signatures are `signatures`.
@@ -219,6 +222,15 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
             vertex::check_lanes(&instructions)?;
             translator.vertex_interface(signatures, stage)?;
             translator.vertex_prologue(stage)?;
+            [0; 3]
+        }
+        (StageIo::Geometry(stage), Stage::Gs) => {
+            if blocks.len() != 1 {
+                return Err(Refusal::Feature("geometry programs with branches"));
+            }
+            translator.kind = Kind::Geometry;
+            translator.geometry_interface(signatures, stage)?;
+            translator.geometry_prologue();
             [0; 3]
         }
         (StageIo::Vertex(stage), Stage::Es) => {
@@ -292,6 +304,7 @@ impl<'a> Translator<'a> {
             exports: export::Exports::default(),
             mesh: mesh::MeshState::default(),
             next_half: None,
+            geometry: geometry::Emitted::default(),
         }
     }
 
@@ -1032,6 +1045,9 @@ impl<'a> Translator<'a> {
     fn describe_view_ids(&mut self, inputs: u32, outputs: u32) {
         let mut state = vec![inputs * 4, outputs * 4];
         state.extend(output::dependencies(inputs, outputs));
+        if self.kind == Kind::Geometry {
+            state.extend([0; 3]);
+        }
         let elements: Vec<u64> = state.iter().copied().map(u64::from).collect();
         let int = self.types.int;
         let array = self.module.array(elements.len() as u64, int);
@@ -1078,6 +1094,7 @@ impl<'a> Translator<'a> {
             threads: (self.kind == Kind::Compute).then_some(threads),
             wave_size: (self.kind == Kind::Compute).then_some(HOST_LANES),
             mesh: self.mesh_outputs(threads),
+            geometry: self.geometry_state(),
         });
         let (input_vectors, output_vectors) = (
             signature::vectors(&interface.inputs),
@@ -1113,6 +1130,7 @@ impl<'a> Translator<'a> {
             writes_special: special,
             sample_frequency,
             mesh: self.mesh_validation(),
+            geometry: self.geometry_validation(),
         });
         let (input_part, output_part) = if graphics {
             (

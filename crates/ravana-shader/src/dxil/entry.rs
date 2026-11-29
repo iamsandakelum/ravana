@@ -22,6 +22,9 @@ const WAVE_SIZE: u32 = 11;
 /// The tag of a mesh program's properties.
 const MESH: u32 = 9;
 
+/// The tag of a geometry program's properties.
+const GEOMETRY: u32 = 1;
+
 /// What makes a module a program.
 #[derive(Debug, Clone)]
 pub struct Entry<'a> {
@@ -45,6 +48,24 @@ pub struct Entry<'a> {
     pub wave_size: Option<u32>,
     /// A mesh program's thread-group size and output limits.
     pub mesh: Option<MeshOutputs>,
+    /// A geometry program's primitives and limits.
+    pub geometry: Option<GeometryState>,
+}
+
+/// What a geometry program takes and makes, as its entry's properties
+/// give it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeometryState {
+    /// The primitive it reads: 1 points, 2 lines, 3 triangles.
+    pub input: u32,
+    /// The most vertices one invocation emits.
+    pub vertices: u32,
+    /// The streams it emits to, as a mask.
+    pub streams: u32,
+    /// The topology it makes: 1 points, 3 line strips, 5 triangle strips.
+    pub topology: u32,
+    /// How many times it runs for each primitive.
+    pub instances: u32,
 }
 
 /// A mesh program's thread-group size and output limits, as its entry's
@@ -183,6 +204,17 @@ impl Module {
             shape.extend(limits);
             properties.push(Some(self.md_i32(MESH)));
             properties.push(Some(self.md_node(&shape)));
+        }
+        if let Some(geometry) = entry.geometry {
+            let state = self.md_i32s(&[
+                geometry.input,
+                geometry.vertices,
+                geometry.streams,
+                geometry.topology,
+                geometry.instances,
+            ]);
+            properties.push(Some(self.md_i32(GEOMETRY)));
+            properties.push(Some(state));
         }
         let properties = self.md_node(&properties);
         let point = [

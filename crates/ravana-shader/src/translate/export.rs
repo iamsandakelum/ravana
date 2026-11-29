@@ -388,6 +388,10 @@ impl Translator<'_> {
             (Kind::Vertex, Encoding::Sop1) if op.name == "s_swappc_b64" => {
                 Some(self.fetch_call(instruction))
             }
+            (Kind::Geometry, Encoding::Ds) => Some(self.geometry_data_share(instruction, op.name)),
+            (Kind::Geometry, Encoding::Sopp) if op.name == "s_sendmsg" => {
+                Some(self.geometry_message(instruction))
+            }
             (Kind::Vertex, Encoding::Ds) if self.program.stage == Stage::Es => {
                 Some(self.record_write(instruction, op.name))
             }
