@@ -222,6 +222,7 @@ pub(crate) unsafe extern "system" fn create_shader_resource_view(
     }
     let desc = unsafe { desc.read_unaligned() };
     if desc[1] != BUFFER_VIEW {
+        let _ = unsafe { resource::host_texture(resource) };
         return;
     }
     let words = unsafe { resource::buffer_address(resource) }.map_or([0; 4], |address| {

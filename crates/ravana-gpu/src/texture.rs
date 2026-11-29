@@ -1,0 +1,328 @@
+//! PC textures behind the game's textures. A texture the game renders to,
+//! writes or uses as a depth buffer has its PC texture from the moment it
+//! is made, because that is where those writes land; the others get theirs
+//! when a view first names them, filled from their console layout in title
+//! memory. A PC texture takes the typeless format of its family where one
+//! exists, so views of any format of the family can name it, as the
+//! console's views can.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use ravana_formats::{Dimension, TextureDesc};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BARRIER_LAYOUT_COMMON, D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT,
+    D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL, D3D12_FORMAT_SUPPORT1_RENDER_TARGET,
+    D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION, D3D12_RESOURCE_FLAGS,
+    ID3D12Device10, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::core::Interface;
+
+use crate::host::host;
+
+/// Resource flag: the texture is a render target.
+const RENDER_TARGET: u32 = 1;
+
+/// Resource flag: the texture is a depth or stencil buffer.
+const DEPTH_STENCIL: u32 = 2;
+
+/// Resource flag: shaders write the texture.
+const UNORDERED_ACCESS: u32 = 4;
+
+/// Resource flag: shaders never read the texture.
+const DENY_SHADER_RESOURCE: u32 = 8;
+
+/// The resource flags the PC has of the console's.
+const PC_FLAGS: u32 = RENDER_TARGET | DEPTH_STENCIL | UNORDERED_ACCESS | DENY_SHADER_RESOURCE;
+
+/// The console-only 16-bit depth formats with an 8-bit stencil, and the
+/// PC depth format of the same planes that holds them.
+const CONSOLE_DEPTH: [(u32, u32); 3] = [(118, 45), (119, 46), (120, 47)];
+
+/// Depth formats with their typeless family, which views of depth that
+/// shaders read need.
+const DEPTH_FAMILIES: [(u32, u32); 4] = [(20, 19), (40, 39), (45, 44), (55, 53)];
+
+/// Formats some PC cards cannot render to or write, and the format of the
+/// same channels that stands in for them there.
+const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
+
+/// Each typeless format and the last format of its family: every format
+/// after a typeless one up to that bound shares its bits.
+const FAMILIES: [(u32, u32); 21] = [
+    (1, 4),
+    (5, 8),
+    (9, 14),
+    (15, 18),
+    (19, 22),
+    (23, 25),
+    (27, 32),
+    (33, 38),
+    (39, 43),
+    (44, 47),
+    (48, 52),
+    (53, 59),
+    (60, 64),
+    (70, 72),
+    (73, 75),
+    (76, 78),
+    (79, 81),
+    (82, 84),
+    (94, 96),
+    (97, 99),
+    (90, 91),
+];
+
+/// The blue-first formats whose typeless form comes after them.
+const BLUE_FIRST: [(u32, u32); 2] = [(87, 90), (88, 92)];
+
+/// The blue-first sRGB formats whose typeless form comes before them.
+const BLUE_FIRST_SRGB: [(u32, u32); 2] = [(91, 90), (93, 92)];
+
+/// What the card answered about each format: 0 not asked, then 1 plus
+/// the supported uses (render target 2, depth 4, written by shaders 8).
+static SUPPORT: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+
+/// A PC texture behind one of the game's textures.
+#[derive(Debug)]
+pub(crate) struct HostTexture {
+    /// The PC texture.
+    resource: ID3D12Resource,
+}
+
+impl HostTexture {
+    /// The PC texture.
+    pub(crate) const fn resource(&self) -> &ID3D12Resource {
+        &self.resource
+    }
+}
+
+/// The PC format of console format `format`.
+pub(crate) fn pc_format(format: u32) -> u32 {
+    CONSOLE_DEPTH
+        .iter()
+        .find(|&&(console, _)| console == format)
+        .map_or(format, |&(_, pc)| pc)
+}
+
+/// The typeless format of the family of `format`, if it has one.
+pub(crate) fn typeless(format: u32) -> Option<u32> {
+    if let Some(&(_, family)) = BLUE_FIRST
+        .iter()
+        .chain(&BLUE_FIRST_SRGB)
+        .find(|&&(member, _)| member == format)
+    {
+        return Some(family);
+    }
+    FAMILIES
+        .iter()
+        .find(|&&(family, last)| (family..=last).contains(&format))
+        .map(|&(family, _)| family)
+}
+
+/// The uses of `format` the card supports, as [`SUPPORT`] codes them.
+fn support(format: u32) -> u8 {
+    let Some(slot) = usize::try_from(format).ok().and_then(|at| SUPPORT.get(at)) else {
+        return 1;
+    };
+    let known = slot.load(Ordering::Relaxed);
+    if known != 0 {
+        return known;
+    }
+    let mut data = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT(format.cast_signed()),
+        ..Default::default()
+    };
+    let size = u32::try_from(size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>()).unwrap_or(0);
+    let answered = host().is_some_and(|host| {
+        unsafe {
+            host.device().CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut data).cast(),
+                size,
+            )
+        }
+        .is_ok()
+    });
+    let uses = &data.Support1;
+    let code = 1
+        | u8::from(answered && (uses.0 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0) != 0) << 1
+        | u8::from(answered && (uses.0 & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL.0) != 0) << 2
+        | u8::from(answered && (uses.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0) != 0)
+            << 3;
+    slot.store(code, Ordering::Relaxed);
+    code
+}
+
+/// The format a texture of console `format` and PC `flags` is made in on
+/// the PC, where `supported` tells the uses the card has of a format.
+fn creation_format(format: u32, flags: u32, supported: impl Fn(u32) -> u8) -> u32 {
+    let mut format = pc_format(format);
+    let needs =
+        u8::from(flags & RENDER_TARGET != 0) << 1 | u8::from(flags & UNORDERED_ACCESS != 0) << 3;
+    if needs != 0
+        && supported(format) & needs != needs
+        && let Some(&(_, stand_in)) = STAND_INS.iter().find(|&&(refused, _)| refused == format)
+    {
+        format = stand_in;
+    }
+    if flags & DEPTH_STENCIL != 0 {
+        if flags & DENY_SHADER_RESOURCE == 0
+            && let Some(&(_, family)) = DEPTH_FAMILIES.iter().find(|&&(depth, _)| depth == format)
+        {
+            return family;
+        }
+        return format;
+    }
+    typeless(format).unwrap_or(format)
+}
+
+/// The PC flags of a texture with console `flags`: shaders cannot write a
+/// depth buffer on the PC.
+const fn pc_flags(flags: u32) -> u32 {
+    let flags = flags & PC_FLAGS;
+    if flags & DEPTH_STENCIL != 0 {
+        flags & !UNORDERED_ACCESS
+    } else {
+        flags
+    }
+}
+
+/// The PC description of console texture `desc`, its format chosen with
+/// `supported`.
+fn pc_desc(desc: &TextureDesc, supported: impl Fn(u32) -> u8) -> Option<D3D12_RESOURCE_DESC1> {
+    let flags = pc_flags(desc.flags);
+    let dimension = match desc.dimension {
+        Dimension::D1 => 2,
+        Dimension::D2 => 3,
+        Dimension::D3 => 4,
+    };
+    Some(D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION(dimension),
+        Alignment: 0,
+        Width: u64::from(desc.width.max(1)),
+        Height: desc.height.max(1),
+        DepthOrArraySize: u16::try_from(desc.depth_or_array.max(1)).ok()?,
+        MipLevels: u16::try_from(desc.mips).ok()?,
+        Format: DXGI_FORMAT(creation_format(desc.format, flags, supported).cast_signed()),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: desc.samples.max(1),
+            Quality: 0,
+        },
+        Flags: D3D12_RESOURCE_FLAGS(flags.cast_signed()),
+        ..Default::default()
+    })
+}
+
+/// Whether the game writes textures of `flags` on the GPU, so their PC
+/// texture is made with the resource.
+pub(crate) const fn written_on_gpu(flags: u32) -> bool {
+    flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED_ACCESS) != 0
+}
+
+/// Makes the PC texture of console texture `desc`; `None` when the PC
+/// cannot make it, which is logged.
+pub(crate) fn make(desc: &TextureDesc) -> Option<Arc<HostTexture>> {
+    let host = host()?;
+    let pc = pc_desc(desc, support)?;
+    let device: ID3D12Device10 = host.device().cast().ok()?;
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    let made = unsafe {
+        device.CreateCommittedResource3(
+            &raw const heap,
+            D3D12_HEAP_FLAG_NONE,
+            &raw const pc,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            None,
+            None,
+            None,
+            &raw mut resource,
+        )
+    };
+    match (made, resource) {
+        (Ok(()), Some(resource)) => Some(Arc::new(HostTexture { resource })),
+        (made, _) => {
+            tracing::warn!(
+                target: "d3d12",
+                error = ?made.err(),
+                width = desc.width,
+                height = desc.height,
+                depth = desc.depth_or_array,
+                mips = desc.mips,
+                format = desc.format,
+                flags = format_args!("{:#x}", desc.flags),
+                "the PC could not make one of the game's textures"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ravana_formats::{Dimension, TextureDesc};
+
+    use super::{creation_format, make, pc_desc, typeless};
+
+    /// A 2D texture description of `format` with `flags`.
+    fn texture(width: u32, height: u32, format: u32, flags: u32) -> TextureDesc {
+        TextureDesc {
+            dimension: Dimension::D2,
+            width,
+            height,
+            depth_or_array: 1,
+            mips: 1,
+            format,
+            samples: 1,
+            layout: 0,
+            flags,
+        }
+    }
+
+    /// Families take their typeless form; depth only where shaders read
+    /// it; console depth and refused formats take their PC forms.
+    #[test]
+    fn chooses_formats() {
+        let everything = |_: u32| 0x0F;
+        let nothing = |_: u32| 1;
+        assert_eq!(typeless(28), Some(27));
+        assert_eq!(typeless(29), Some(27));
+        assert_eq!(typeless(87), Some(90));
+        assert_eq!(typeless(91), Some(90));
+        assert_eq!(typeless(99), Some(97));
+        assert_eq!(typeless(26), None);
+        assert_eq!(creation_format(28, 0, everything), 27);
+        assert_eq!(creation_format(40, 2, everything), 39);
+        assert_eq!(creation_format(40, 2 | 8, everything), 40);
+        assert_eq!(creation_format(118, 2 | 8, everything), 45);
+        assert_eq!(creation_format(86, 1, nothing), 27);
+        assert_eq!(creation_format(86, 1, everything), 86);
+        assert_eq!(creation_format(86, 0, nothing), 86);
+        let desc = pc_desc(&texture(64, 32, 40, 2 | 4), everything).unwrap();
+        assert_eq!(desc.Flags.0, 2);
+    }
+
+    /// The card makes the textures the game's first screens use.
+    #[test]
+    fn makes_textures() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        for (desc, format) in [
+            (texture(3840, 2160, 28, 1), 27),
+            (texture(256, 256, 71, 0), 70),
+            (texture(1920, 1080, 40, 2), 39),
+            (texture(64, 64, 10, 4), 9),
+        ] {
+            let made = make(&desc).unwrap();
+            let desc = unsafe { made.resource().GetDesc() };
+            assert_eq!(desc.Format.0, format);
+        }
+    }
+}
