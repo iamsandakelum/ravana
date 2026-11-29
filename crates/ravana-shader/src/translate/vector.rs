@@ -1423,6 +1423,23 @@ impl Translator<'_> {
                 let converted = self.int_to_float(value, name == "v_cvt_f32_i32");
                 self.float_bits(converted)
             }
+            "v_cvt_pk_u8_f32" => {
+                let select = arguments.get(1).copied().ok_or(Refusal::Opcode(name))?;
+                let packed = arguments.get(2).copied().ok_or(Refusal::Opcode(name))?;
+                let value = argument(self, 0)?;
+                let value = unary(self, Operation::RoundNe, value);
+                let byte_value = self.saturated_byte(value);
+                let three = self.int(3);
+                let index = self.binary(Binary::And, select, three);
+                let shift = self.binary(Binary::Shl, index, three);
+                let placed = self.binary(Binary::Shl, byte_value, shift);
+                let mask = self.int(0xFF);
+                let hole = self.binary(Binary::Shl, mask, shift);
+                let ones = self.int(u32::MAX);
+                let keep = self.binary(Binary::Xor, hole, ones);
+                let kept = self.binary(Binary::And, packed, keep);
+                self.binary(Binary::Or, kept, placed)
+            }
             "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
                 let value = arguments.first().copied().ok_or(Refusal::Opcode(name))?;
                 let index = u32::from(name.as_bytes()[name.len() - 1] - b'0');
@@ -1450,6 +1467,30 @@ impl Translator<'_> {
             }
             _ => return Ok(None),
         }))
+    }
+
+    /// The whole float `value` held to 0 through 255, as an integer; NaN
+    /// gives 0.
+    fn saturated_byte(&mut self, value: Value) -> Value {
+        let float = self.types.float;
+        let zero = self.module.f32(0);
+        let most = self.module.f32(255.0_f32.to_bits());
+        let raised = self.call(
+            Operation::FMax,
+            float,
+            float,
+            &[float, float],
+            &[value, zero],
+        );
+        let held = self.call(
+            Operation::FMin,
+            float,
+            float,
+            &[float, float],
+            &[raised, most],
+        );
+        let int = self.types.int;
+        self.cast(Cast::FpToUi, held, int)
     }
 
     /// The `i32` `value` as a float, signed or not.
@@ -1557,7 +1598,8 @@ mod tests {
     use crate::isa::Encoding;
     use crate::signature::Signatures;
     use crate::translate::run::{
-        addresses, compute, inline, opcode, results, sopp, store, stored, v, vop1, vop2, vopc,
+        BASE, LITERAL, addresses, compute, global, inline, opcode, results, run, sopp, store,
+        stored, v, vop1, vop2, vopc,
     };
     use crate::translate::translate;
 
@@ -1646,5 +1688,49 @@ mod tests {
         words.push(sopp("s_endpgm", 0));
         let program = compute(&words, false, 32, 0);
         assert!(translate(&program, &Signatures::default()).is_err());
+    }
+
+    /// Floats round to the nearest whole number, even on ties, are held
+    /// to a byte, and land in the byte the second source picks.
+    #[test]
+    fn packs_bytes() {
+        let inputs: [f32; 12] = [
+            -1.0,
+            0.4,
+            0.5,
+            1.5,
+            2.5,
+            254.5,
+            255.5,
+            300.0,
+            f32::NAN,
+            -0.0,
+            127.49,
+            f32::INFINITY,
+        ];
+        let expected: [u32; 12] = [0, 0, 0, 2, 2, 254, 255, 255, 0, 0, 127, 255];
+        let mut words = vec![vop2("v_lshlrev_b32", 6, inline(2), v(0))];
+        words.extend(global("global_load_dword", 6, 0, 0, 1, 0, false));
+        words.extend([
+            vop2("v_and_b32", 2, inline(3), v(0)),
+            vop1("v_mov_b32", 3, LITERAL),
+            0xAABB_CCDD,
+            sopp("s_waitcnt", 0),
+        ]);
+        words.extend(vop3("v_cvt_pk_u8_f32", 3, [v(1), v(2), v(3)], [0, 0, 0]));
+        words.extend(global("global_store_dword", 6, 3, 0, 0, 128, false));
+        words.push(sopp("s_endpgm", 0));
+        let mut memory = vec![0_u32; 64];
+        for (slot, value) in memory.iter_mut().zip(inputs.iter().cycle()) {
+            *slot = value.to_bits();
+        }
+        let Some(memory) = run(&compute(&words, false, 32, 0), 1, &[BASE, 0], &memory) else {
+            return;
+        };
+        for (lane, &byte_value) in (0_u32..32).zip(expected.iter().cycle()) {
+            let shift = (lane & 3) * 8;
+            let want = (0xAABB_CCDD & !(0xFF << shift)) | byte_value << shift;
+            assert_eq!(memory[32 + lane as usize], want, "lane {lane}");
+        }
     }
 }

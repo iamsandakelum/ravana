@@ -247,6 +247,35 @@ fn work(
     tally
 }
 
+/// The elements of `signature` as one line: each name and index, register
+/// and channels.
+fn elements_text(signature: &Signature) -> String {
+    let channels = |mask: u8| -> String {
+        ['x', 'y', 'z', 'w']
+            .into_iter()
+            .zip(0..4)
+            .filter(|&(_, bit)| mask & 1 << bit != 0)
+            .map(|(name, _)| name)
+            .collect()
+    };
+    signature
+        .elements
+        .iter()
+        .map(|element| {
+            let register = element
+                .register
+                .map_or_else(|| String::from("-"), |register| format!("r{register}"));
+            format!(
+                "{}{} {register}.{}",
+                element.name,
+                element.index,
+                channels(element.mask)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The signatures a container's parts hold, empty where it has none.
 ///
 /// # Errors
@@ -836,6 +865,15 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
         let parsed = Container::parse(&container).with_context(|| format!("reading {name}"))?;
         let signatures =
             signatures_of(&parsed).with_context(|| format!("reading the signatures of {name}"))?;
+        for (title, signature) in [
+            ("reads", &signatures.input),
+            ("writes", &signatures.output),
+            ("writes per primitive", &signatures.primitive),
+        ] {
+            if !signature.elements.is_empty() {
+                let _ = writeln!(out, "{name} {title}: {}", elements_text(signature));
+            }
+        }
         let part = [Tag::DXIL, Tag::STAT, Tag::ACCC]
             .into_iter()
             .find_map(|tag| parsed.part(tag));

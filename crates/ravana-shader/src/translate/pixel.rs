@@ -507,6 +507,21 @@ impl Translator<'_> {
         );
     }
 
+    /// The output element export target `target` writes: the console packs
+    /// color exports, so the n-th goes to the n-th render target the
+    /// signature has.
+    fn render_target(&self, target: u32) -> Option<u32> {
+        let mut targets: Vec<(u32, u32)> = (0_u32..)
+            .zip(&self.interface.outputs)
+            .filter(|(_, output)| output.semantic == Semantic::Target)
+            .map(|(element, output)| (output.index, element))
+            .collect();
+        targets.sort_unstable();
+        targets
+            .get(usize::try_from(target).ok()?)
+            .map(|&(_, element)| element)
+    }
+
     /// Lowers a pixel program's export.
     ///
     /// # Errors
@@ -522,9 +537,9 @@ impl Translator<'_> {
         let enabled = |channel: u32| bits(first, channel, 1) != 0;
         match target {
             0..=7 => {
-                let element = io::find(&self.interface.outputs, Semantic::Target, target).ok_or(
-                    Refusal::Feature("an export to a render target the signature lacks"),
-                )?;
+                let element = self.render_target(target).ok_or(Refusal::Feature(
+                    "an export to a render target the signature lacks",
+                ))?;
                 let (start, columns) = {
                     let output = &self.interface.outputs[element as usize];
                     (output.start.map_or(0, |(_, column)| column), output.columns)
@@ -639,6 +654,58 @@ mod tests {
         if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
             assert_eq!(verdict, Ok(()));
         }
+    }
+
+    /// A render target of the signature as the console writes it: a float
+    /// at register `register`.
+    fn target(register: u32) -> SignatureElement {
+        SignatureElement {
+            stream: 0,
+            name: String::from("SV_Target"),
+            index: register,
+            system_value: 64,
+            component: 3,
+            register: Some(register),
+            mask: 0xF,
+            used: 0,
+            precision: 0,
+        }
+    }
+
+    /// Packed exports go to the render targets the signature has, in
+    /// order, and the runtime's validator takes the result.
+    #[test]
+    fn unpacks_color_exports() {
+        let words = [
+            0xF800_000F,
+            0x0302_0100,
+            0xF800_181F,
+            0x0302_0100,
+            0xBF81_0000,
+        ];
+        let program = pixel(&words, Vec::new(), 2, 0);
+        let signatures = Signatures {
+            output: Signature {
+                elements: vec![target(0), target(2)],
+            },
+            ..Signatures::default()
+        };
+        let translation = translate(&program, &signatures).unwrap();
+        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
+            assert_eq!(verdict, Ok(()));
+        }
+        let lone = Signatures {
+            output: Signature {
+                elements: vec![target(2)],
+            },
+            ..Signatures::default()
+        };
+        assert_eq!(
+            translate(&program, &lone),
+            Err(Refusal::Feature(
+                "an export to a render target the signature lacks"
+            ))
+        );
     }
 
     /// Two barycentrics of one perspective, which the PC cannot declare
