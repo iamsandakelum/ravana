@@ -396,7 +396,7 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 - [ ] **Console Direct3D 12 translated to PC Direct3D 12** ← next
 - [x] Every shader the game ships read and its console graphics code decoded, with nothing unknown (`ravana shaders`)
 - [x] PC shader programs written entirely by Ravana (no Microsoft compiler needed), accepted by Direct3D 12 and run on the graphics card
-- [ ] Shader recompiler: console GPU code to PC shaders (82 % of the game's programs so far)
+- [ ] Shader recompiler: console GPU code to PC shaders (97 % of the game's programs so far)
 - [ ] True fullscreen presentation on the discrete GPU
 
 **Platform**
@@ -442,9 +442,10 @@ NVIDIA cards run 32-wide waves, so Ravana translates each program exactly,
 running two console lanes on each PC lane where needed. `ravana shaders` reads
 all of them from the game's 393 MB archive and decodes their 26,084 programs,
 44 million instructions with not one unknown, in under a second on all cores.
-Translation is well under way: 21,362 of the 26,084 programs (compute, pixel,
+Translation is well under way: 25,293 of the 26,084 programs (compute, pixel,
 vertex and mesh, with texture sampling, image loads, stores and atomics, 16-bit
-maths and cross-lane operations) already become PC programs. The last full
+maths in every rounding mode and cross-lane operations) already become PC
+programs. The last full
 check passed every one of the 16,644 translated then through Microsoft's
 validator and built its pipeline on the graphics card, and `ravana shaders`
 lists what still holds back the rest.
@@ -522,7 +523,7 @@ Finally it runs the game's start-up code as normal.
 | `crates/ravana-hle` | Console system services and the game runtime's services | Working for the whole boot |
 | `crates/ravana-audio` | The console's audio hardware: co-processor, compressed streams, effects | Answers the game; sound output next |
 | `crates/ravana-gpu` | Console Direct3D 12 and the texture layout library | Device answers; the PC translation is being built |
-| `crates/ravana-shader` | The console GPU's shaders: archives, containers, native programs, machine code decoder and disassembler; PC programs written as DXIL | Decodes every program; translates 82 % of them |
+| `crates/ravana-shader` | The console GPU's shaders: archives, containers, native programs, machine code decoder and disassembler; PC programs written as DXIL | Decodes every program; translates 97 % of them |
 | `crates/ravana-formats` | The console GPU's texture tiling and formats | Done for textures |
 | `crates/ravana-loader` | Prepares the game's executable | Done |
 | `crates/ravana-pe` | Read-only PE32+ parsing | Done |
