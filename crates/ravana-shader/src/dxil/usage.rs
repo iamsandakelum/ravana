@@ -98,7 +98,7 @@ impl Module {
             self.note_type(&mut usage, instruction.ty);
             if let Op::Call(Value::Function(function), arguments) = &instruction.op {
                 let name = self.functions[*function as usize].name.as_str();
-                if name.starts_with("dx.op.wave") {
+                if name.starts_with("dx.op.wave") || name.starts_with("dx.op.quad") {
                     usage.add(Need::Wave);
                 }
                 if name == "dx.op.createHandleFromHeap" {

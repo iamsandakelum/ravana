@@ -2,6 +2,8 @@
 //! mask, comparisons that make lane masks, and the instructions that move
 //! values between lanes.
 
+use super::lanes::Lanes;
+use super::sdwa::{Part, Placement};
 use super::{EXEC_HI, EXEC_LO, NULL, Refusal, Translator, VCC_LO};
 use crate::dxil::op::Operation;
 use crate::dxil::{Binary, Cast, Predicate, Value};
@@ -9,18 +11,22 @@ use crate::isa::{Encoding, Instruction, Op, Ty, bits, byte, half};
 
 /// One source of a vector instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Source {
+pub(super) struct Source {
     /// The source field's value.
-    field: u16,
+    pub(super) field: u16,
     /// Negate it, as a float.
-    negate: bool,
+    pub(super) negate: bool,
     /// Take its absolute value, as a float.
-    absolute: bool,
+    pub(super) absolute: bool,
+    /// The part of it read, moved to the low bits.
+    pub(super) part: Part,
+    /// Sign extend the part rather than zero extend it.
+    pub(super) extend: bool,
 }
 
 /// Where a vector instruction's result goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Destination {
+pub(super) enum Destination {
     /// A vector register.
     Vector(u8),
     /// A scalar register or pair, by field value.
@@ -31,23 +37,27 @@ enum Destination {
 
 /// A vector instruction's fields, whatever its encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Form {
+pub(super) struct Form {
     /// Where the result goes.
-    destination: Destination,
+    pub(super) destination: Destination,
     /// Where the carry or lane mask out goes, by scalar field value.
     carry_out: Option<u8>,
     /// The sources, in the order of the opcode's uses.
-    sources: Vec<Source>,
+    pub(super) sources: Vec<Source>,
     /// Clamp the result.
-    clamp: bool,
+    pub(super) clamp: bool,
     /// Scale the result: 1 doubles, 2 quadruples, 3 halves.
-    output_scale: u32,
+    pub(super) output_scale: u32,
     /// The literal dword.
     literal: u32,
+    /// How the first source reads another lane, for the DPP forms.
+    pub(super) lanes: Option<Lanes>,
+    /// Where the result goes in its register, for the SDWA form.
+    pub(super) placement: Option<Placement>,
 }
 
 /// Opcodes whose last use is their destination's old value.
-const TIED: [&str; 6] = [
+pub(super) const TIED: [&str; 6] = [
     "v_mac_f32",
     "v_mac_legacy_f32",
     "v_fmac_f32",
@@ -56,114 +66,165 @@ const TIED: [&str; 6] = [
     "v_dot2c_f32_f16",
 ];
 
-impl Form {
-    /// The fields of `instruction`, whose opcode is `op`.
-    fn decode(instruction: &Instruction, op: &Op) -> Result<Self, Refusal> {
-        let words = instruction.words;
-        let uses: Vec<Ty> = op.uses.iter().copied().filter(|ty| ty.encoded()).collect();
-        let tied = TIED.contains(&op.name);
-        let plain = |field: u16| Source {
+impl Source {
+    /// The whole of source field `field`, unmodified.
+    const fn plain(field: u16) -> Self {
+        Self {
             field,
             negate: false,
             absolute: false,
-        };
-        let compare = matches!(op.defs.first(), Some(Ty::Mask | Ty::Exec)) && op.defs.len() == 1;
-        let exec_compare = op.defs.first() == Some(&Ty::Exec);
-        match instruction.encoding {
-            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc => {
-                let field = half(words[0], 0, 9);
-                if matches!(field, 233 | 234 | 249 | 250) {
-                    return Err(Refusal::Feature("DPP and SDWA"));
-                }
-                let mut sources = vec![plain(field)];
-                if instruction.encoding != Encoding::Vop1 && uses.len() > 1 {
-                    sources.push(plain(256 + half(words[0], 9, 8)));
-                }
-                let destination_field = byte(words[0], 17, 8);
-                if instruction.encoding == Encoding::Vop2 {
-                    match uses.get(2) {
-                        Some(Ty::Mask) => sources.push(plain(u16::from(VCC_LO))),
-                        Some(Ty::Imm) => sources.push(plain(255)),
-                        Some(_) if tied => sources.push(plain(256 + u16::from(destination_field))),
-                        _ => {}
-                    }
-                }
-                let destination = if instruction.encoding == Encoding::Vopc {
-                    if exec_compare {
-                        Destination::Exec
-                    } else {
-                        Destination::Scalar(VCC_LO)
-                    }
-                } else if op.name == "v_readfirstlane_b32" {
-                    Destination::Scalar(destination_field)
-                } else {
-                    Destination::Vector(destination_field)
-                };
-                let carry_out = (instruction.encoding == Encoding::Vop2
-                    && op.defs.get(1) == Some(&Ty::Mask))
-                .then_some(VCC_LO);
-                Ok(Self {
-                    destination,
-                    carry_out,
-                    sources,
-                    clamp: false,
-                    output_scale: 0,
-                    literal: instruction.literal(),
-                })
-            }
-            Encoding::Vop3 => {
-                let carry = op.defs.len() >= 2 && op.defs[1] == Ty::Mask && !compare;
-                let negate = bits(words[1], 29, 3);
-                let absolute = if carry { 0 } else { bits(words[0], 8, 3) };
-                if !carry && bits(words[0], 11, 4) != 0 {
-                    return Err(Refusal::Feature("16-bit lane selection"));
-                }
-                let count = uses.len().saturating_sub(usize::from(tied));
-                let mut sources: Vec<Source> = (0..count)
-                    .map(|index| {
-                        let index = u32::try_from(index).unwrap_or(0);
-                        Source {
-                            field: half(words[1], 9 * index, 9),
-                            negate: bits(negate, index, 1) != 0,
-                            absolute: bits(absolute, index, 1) != 0,
-                        }
-                    })
-                    .collect();
-                let destination_field = byte(words[0], 0, 8);
-                if tied {
-                    sources.push(plain(256 + u16::from(destination_field)));
-                }
-                let scalar_result =
-                    compare || matches!(op.name, "v_readlane_b32" | "v_readfirstlane_b32");
-                let destination = if exec_compare {
-                    Destination::Exec
-                } else if scalar_result {
-                    Destination::Scalar(destination_field)
-                } else {
-                    Destination::Vector(destination_field)
-                };
-                Ok(Self {
-                    destination,
-                    carry_out: carry.then(|| byte(words[0], 8, 7)),
-                    sources,
-                    clamp: bits(words[0], 15, 1) != 0,
-                    output_scale: bits(words[1], 27, 2),
-                    literal: instruction.literal(),
-                })
-            }
-            _ => Err(Refusal::Opcode(op.name)),
+            part: Part::Dword,
+            extend: false,
         }
     }
 }
 
+impl Form {
+    /// The fields of `instruction`, whose opcode is `op`.
+    fn decode(instruction: &Instruction, op: &Op) -> Result<Self, Refusal> {
+        let uses: Vec<Ty> = op.uses.iter().copied().filter(|ty| ty.encoded()).collect();
+        match instruction.encoding {
+            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc => {
+                Self::decode_short(instruction, op, &uses)
+            }
+            Encoding::Vop3 => Self::decode_long(instruction, op, &uses),
+            _ => Err(Refusal::Opcode(op.name)),
+        }
+    }
+
+    /// The fields of `instruction`, in the VOP1, VOP2 or VOPC encoding with
+    /// any DPP or SDWA dword, whose opcode `op` reads `uses`.
+    fn decode_short(instruction: &Instruction, op: &Op, uses: &[Ty]) -> Result<Self, Refusal> {
+        let [word, ..] = instruction.words;
+        let field = half(word, 0, 9);
+        let mut sources = vec![Source::plain(field)];
+        if instruction.encoding != Encoding::Vop1 && uses.len() > 1 {
+            sources.push(Source::plain(256 + half(word, 9, 8)));
+        }
+        let destination_field = byte(word, 17, 8);
+        if instruction.encoding == Encoding::Vop2 {
+            match uses.get(2) {
+                Some(Ty::Mask) => sources.push(Source::plain(u16::from(VCC_LO))),
+                Some(Ty::Imm) => sources.push(Source::plain(255)),
+                Some(_) if TIED.contains(&op.name) => {
+                    sources.push(Source::plain(256 + u16::from(destination_field)));
+                }
+                _ => {}
+            }
+        }
+        let destination = if instruction.encoding == Encoding::Vopc {
+            if op.defs.first() == Some(&Ty::Exec) {
+                Destination::Exec
+            } else {
+                Destination::Scalar(VCC_LO)
+            }
+        } else if op.name == "v_readfirstlane_b32" {
+            Destination::Scalar(destination_field)
+        } else {
+            Destination::Vector(destination_field)
+        };
+        let carry_out = (instruction.encoding == Encoding::Vop2
+            && op.defs.get(1) == Some(&Ty::Mask))
+        .then_some(VCC_LO);
+        let mut form = Self {
+            destination,
+            carry_out,
+            sources,
+            clamp: false,
+            output_scale: 0,
+            literal: instruction.literal(),
+            lanes: None,
+            placement: None,
+        };
+        match field {
+            233 | 234 | 250 => form.take_lanes(instruction, op, uses, field)?,
+            249 => form.take_parts(instruction, op, uses)?,
+            _ => {}
+        }
+        Ok(form)
+    }
+
+    /// The fields of `instruction`, in the VOP3 encoding, whose opcode `op`
+    /// reads `uses`.
+    fn decode_long(instruction: &Instruction, op: &Op, uses: &[Ty]) -> Result<Self, Refusal> {
+        let [first, second, ..] = instruction.words;
+        let tied = TIED.contains(&op.name);
+        let compare = matches!(op.defs.first(), Some(Ty::Mask | Ty::Exec)) && op.defs.len() == 1;
+        let carry = op.defs.get(1) == Some(&Ty::Mask) && !compare;
+        let negate = bits(second, 29, 3);
+        let absolute = if carry { 0 } else { bits(first, 8, 3) };
+        if !carry && bits(first, 11, 4) != 0 {
+            return Err(Refusal::Feature("16-bit lane selection"));
+        }
+        let count = uses.len().saturating_sub(usize::from(tied));
+        let mut sources: Vec<Source> = (0..count)
+            .map(|index| {
+                let index = u32::try_from(index).unwrap_or(0);
+                Source {
+                    negate: bits(negate, index, 1) != 0,
+                    absolute: bits(absolute, index, 1) != 0,
+                    ..Source::plain(half(second, 9 * index, 9))
+                }
+            })
+            .collect();
+        let destination_field = byte(first, 0, 8);
+        if tied {
+            sources.push(Source::plain(256 + u16::from(destination_field)));
+        }
+        let scalar_result = compare || matches!(op.name, "v_readlane_b32" | "v_readfirstlane_b32");
+        let destination = if op.defs.first() == Some(&Ty::Exec) {
+            Destination::Exec
+        } else if scalar_result {
+            Destination::Scalar(destination_field)
+        } else {
+            Destination::Vector(destination_field)
+        };
+        Ok(Self {
+            destination,
+            carry_out: carry.then(|| byte(first, 8, 7)),
+            sources,
+            clamp: bits(first, 15, 1) != 0,
+            output_scale: bits(second, 27, 2),
+            literal: instruction.literal(),
+            lanes: None,
+            placement: None,
+        })
+    }
+}
+
 /// Whether `ty` is a float type.
-const fn is_float(ty: Ty) -> bool {
+pub(super) const fn is_float(ty: Ty) -> bool {
     matches!(ty, Ty::F32 | Ty::F64 | Ty::F16)
 }
 
+/// Whether `op` may take a DPP or SDWA dword: no operand of it is 64 bits
+/// wide, and it neither reads the first lane, carries a constant of its
+/// own, swaps registers nor clears exceptions.
+pub(super) fn takes_extra_dword(op: &Op) -> bool {
+    let wide = op
+        .defs
+        .iter()
+        .chain(op.uses)
+        .any(|ty| ty.dwords(false) == 2);
+    !wide
+        && !matches!(
+            op.name,
+            "v_readfirstlane_b32"
+                | "v_madmk_f32"
+                | "v_madak_f32"
+                | "v_fmamk_f32"
+                | "v_fmaak_f32"
+                | "v_fmamk_f16"
+                | "v_fmaak_f16"
+                | "v_swap_b32"
+                | "v_swaprel_b32"
+                | "v_clrexcp"
+        )
+}
+
 impl Translator<'_> {
-    /// The value of `source`, an operand of type `ty`, in `half`, with its
-    /// float modifiers applied.
+    /// The value of `source`, an operand of type `ty`, in `half`: its part
+    /// selected, with its float modifiers applied.
     fn modified(
         &mut self,
         source: Source,
@@ -172,8 +233,15 @@ impl Translator<'_> {
         literal: u32,
     ) -> Result<Value, Refusal> {
         let value = self.source(source.field, ty, half, literal)?;
-        if !is_float(ty) || !(source.negate || source.absolute) {
-            return Ok(value);
+        let value = self.select_part(value, source.part, source.extend, ty);
+        Ok(self.float_modifiers(value, ty, source.negate, source.absolute))
+    }
+
+    /// `value`, an operand of type `ty`, with its absolute value then its
+    /// negation taken as a float where asked.
+    fn float_modifiers(&mut self, value: Value, ty: Ty, negate: bool, absolute: bool) -> Value {
+        if !is_float(ty) || !(negate || absolute) {
+            return value;
         }
         let wide = ty == Ty::F64;
         let sign = match ty {
@@ -182,7 +250,7 @@ impl Translator<'_> {
             _ => self.int(1 << 31),
         };
         let mut value = value;
-        if source.absolute {
+        if absolute {
             let ones = if wide {
                 self.long(u64::MAX)
             } else {
@@ -191,10 +259,10 @@ impl Translator<'_> {
             let keep = self.binary(Binary::Xor, sign, ones);
             value = self.binary(Binary::And, value, keep);
         }
-        if source.negate {
+        if negate {
             value = self.binary(Binary::Xor, value, sign);
         }
-        Ok(value)
+        value
     }
 
     /// The bit of this lane's `half` in the lane mask the field `field`
@@ -225,6 +293,9 @@ impl Translator<'_> {
         if matches!(op.name, "v_nop" | "v_pipeflush") {
             return Ok(());
         }
+        if matches!(op.name, "v_permlane16_b32" | "v_permlanex16_b32") {
+            return self.permute_lanes(instruction, op);
+        }
         let form = Form::decode(instruction, op)?;
         match op.name {
             "v_readfirstlane_b32" => return self.read_first_lane(&form),
@@ -241,11 +312,16 @@ impl Translator<'_> {
         let result_ty = op.defs.first().copied().unwrap_or(Ty::U32);
         let mut carries = Vec::new();
         for half in 0..self.halves {
+            let mut enable = None;
             let mut arguments = Vec::with_capacity(form.sources.len());
-            for (source, &ty) in form.sources.iter().zip(&uses) {
+            for (index, (source, &ty)) in form.sources.iter().zip(&uses).enumerate() {
                 let value = if ty == Ty::Mask {
                     let bit = self.mask_bit(source.field, half)?;
                     self.widen(bit)
+                } else if let (0, Some(lanes)) = (index, form.lanes) {
+                    let (moved, writes) = self.moved_source(lanes, half)?;
+                    enable = Some(writes);
+                    self.float_modifiers(moved, ty, source.negate, source.absolute)
                 } else {
                     self.modified(*source, ty, half, form.literal)?
                 };
@@ -254,11 +330,7 @@ impl Translator<'_> {
             let (result, carry) = self.compute(op, &arguments, half)?;
             let result = self.output_modifiers(&form, result_ty, result)?;
             if let Destination::Vector(register) = form.destination {
-                if result_ty.dwords(true) == 2 {
-                    self.set_vgpr_pair(register, half, result);
-                } else {
-                    self.set_vgpr(register, half, result);
-                }
+                self.write_result(&form, result_ty, register, half, result, enable);
             }
             if let Some(carry) = carry {
                 carries.push(carry);
@@ -270,6 +342,29 @@ impl Translator<'_> {
             self.write_lane_mask(Destination::Scalar(register), &carries);
         }
         Ok(())
+    }
+
+    /// Writes `result`, of type `ty`, to vector register `register` of
+    /// `half`: into the part the SDWA form names, and only where a DPP
+    /// form's `enable` holds.
+    fn write_result(
+        &mut self,
+        form: &Form,
+        ty: Ty,
+        register: u8,
+        half: u8,
+        result: Value,
+        enable: Option<Value>,
+    ) {
+        let result = match form.placement {
+            Some(placement) => self.place(result, placement, register, half),
+            None => result,
+        };
+        match enable {
+            Some(enable) => self.set_vgpr_where(register, half, result, enable),
+            None if ty.dwords(true) == 2 => self.set_vgpr_pair(register, half, result),
+            None => self.set_vgpr(register, half, result),
+        }
     }
 
     /// Applies the output scale and clamp of `form` to `result` of type
@@ -309,8 +404,8 @@ impl Translator<'_> {
         }
         let (low, high) = match destination {
             Destination::Exec => (EXEC_LO, EXEC_HI),
+            Destination::Scalar(NULL) | Destination::Vector(_) => return,
             Destination::Scalar(register) => (register, register.wrapping_add(1)),
-            Destination::Vector(_) => return,
         };
         if let Some(&word) = words.first() {
             self.set_scalar(low, word);
@@ -468,72 +563,71 @@ impl Translator<'_> {
     }
 
     /// Lowers `v_readfirstlane_b32`: the value of the first active lane, or
-    /// of lane 0 when none is.
+    /// of lane 0 when none is, read from the half holding that lane.
     fn read_first_lane(&mut self, form: &Form) -> Result<(), Refusal> {
         let Destination::Scalar(register) = form.destination else {
             return Err(Refusal::Opcode("v_readfirstlane_b32"));
         };
-        let int = self.types.int;
-        let low_exec = self.scalar(EXEC_LO);
-        let first_low = self.call(Operation::FirstbitLo, int, int, &[int], &[low_exec]);
-        let low_value = self.modified(form.sources[0], Ty::U32, 0, form.literal)?;
-        let none = self.int(u32::MAX);
-        let low_missing = self.compare(Predicate::Eq, first_low, none);
         let zero = self.int(0);
-        let low_lane = self.select(low_missing, zero, first_low);
-        let from_low = self.read_lane_at(low_value, low_lane);
-        let value = if self.halves == 2 {
-            let high_exec = self.scalar(EXEC_HI);
-            let first_high = self.call(Operation::FirstbitLo, int, int, &[int], &[high_exec]);
-            let high_missing = self.compare(Predicate::Eq, first_high, none);
-            let high_lane = self.select(high_missing, zero, first_high);
-            let high_value = self.modified(form.sources[0], Ty::U32, 1, form.literal)?;
-            let from_high = self.read_lane_at(high_value, high_lane);
-            let high_present = self.compare(Predicate::Ne, high_exec, zero);
-            let use_high = self.binary(Binary::And, low_missing, high_present);
-            self.select(use_high, from_high, from_low)
+        let low = self.scalar(EXEC_LO);
+        let source = form.sources[0];
+        let low_value = self.modified(source, Ty::U32, 0, form.literal)?;
+        let (word, value) = if self.halves == 2 {
+            let high = self.scalar(EXEC_HI);
+            let low_empty = self.compare(Predicate::Eq, low, zero);
+            let high_present = self.compare(Predicate::Ne, high, zero);
+            let upper = self.binary(Binary::And, low_empty, high_present);
+            let high_value = self.modified(source, Ty::U32, 1, form.literal)?;
+            (
+                self.select(upper, high, low),
+                self.select(upper, high_value, low_value),
+            )
         } else {
-            from_low
+            (low, low_value)
         };
-        self.set_scalar(register, value);
+        let lane = if let Some(known) = self.module.int_value(word) {
+            self.int(if known == 0 {
+                0
+            } else {
+                known.trailing_zeros()
+            })
+        } else {
+            let int = self.types.int;
+            let first = self.call(Operation::FirstbitLo, int, int, &[int], &[word]);
+            let empty = self.compare(Predicate::Eq, word, zero);
+            self.select(empty, zero, first)
+        };
+        let read = self.read_lane_at(value, lane);
+        self.set_scalar(register, read);
         Ok(())
     }
 
-    /// `value` as lane `lane` of the PC wave holds it.
-    fn read_lane_at(&mut self, value: Value, lane: Value) -> Value {
-        let int = self.types.int;
-        self.call(
-            Operation::WaveReadLaneAt,
-            int,
-            int,
-            &[int, int],
-            &[value, lane],
-        )
-    }
-
     /// Lowers `v_readlane_b32`: a vector register's value in a lane a
-    /// scalar names.
+    /// scalar names, read from the half holding that lane.
     fn read_lane(&mut self, form: &Form) -> Result<(), Refusal> {
         let Destination::Scalar(register) = form.destination else {
             return Err(Refusal::Opcode("v_readlane_b32"));
         };
-        let selector = self.source(form.sources[1].field, Ty::U32, 0, form.literal)?;
+        let field = form.sources[1].field;
+        if field >= 256 {
+            return Err(Refusal::Feature("lanes named by vector registers"));
+        }
+        let selector = self.source(field, Ty::U32, 0, form.literal)?;
         let mask = self.int(if self.halves == 2 { 63 } else { 31 });
         let selector = self.binary(Binary::And, selector, mask);
         let thirty_one = self.int(31);
         let lane = self.binary(Binary::And, selector, thirty_one);
         let low = self.modified(form.sources[0], Ty::U32, 0, form.literal)?;
-        let from_low = self.read_lane_at(low, lane);
         let value = if self.halves == 2 {
             let high = self.modified(form.sources[0], Ty::U32, 1, form.literal)?;
-            let from_high = self.read_lane_at(high, lane);
             let thirty_two = self.int(32);
-            let in_high = self.compare(Predicate::UGe, selector, thirty_two);
-            self.select(in_high, from_high, from_low)
+            let upper = self.compare(Predicate::UGe, selector, thirty_two);
+            self.select(upper, high, low)
         } else {
-            from_low
+            low
         };
-        self.set_scalar(register, value);
+        let read = self.read_lane_at(value, lane);
+        self.set_scalar(register, read);
         Ok(())
     }
 

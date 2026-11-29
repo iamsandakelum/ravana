@@ -216,29 +216,106 @@ fn dpp16(extra: u32) -> String {
     text
 }
 
+/// The names of the SDWA parts of a register, by select field value.
+const PARTS: [&str; 8] = [
+    "BYTE_0", "BYTE_1", "BYTE_2", "BYTE_3", "WORD_0", "WORD_1", "DWORD", "reserved",
+];
+
+/// What an SDWA result does with the rest of its register, by field value.
+const UNUSED: [&str; 4] = ["UNUSED_PAD", "UNUSED_SEXT", "UNUSED_PRESERVE", "reserved"];
+
+/// The name of the SDWA part in the three bits at `low` of `extra`.
+fn part_name(extra: u32, low: u32) -> &'static str {
+    PARTS
+        .get(bits(extra, low, 3) as usize)
+        .copied()
+        .unwrap_or("reserved")
+}
+
+/// The source an SDWA dword names by the 8-bit `code`: a scalar operand
+/// when `scalar`, else a vector register, as text spanning `dwords`, sign
+/// extended when `extend`.
+fn sdwa_source(code: u8, scalar: bool, extend: bool, dwords: u8) -> String {
+    let operand = if scalar {
+        Operand::source(u16::from(code), 0)
+    } else {
+        Operand::Vgpr(code)
+    };
+    let text = operand.sized(dwords).to_string();
+    if extend {
+        format!("sext({text})")
+    } else {
+        text
+    }
+}
+
+/// The controls of the SDWA dword `extra` after an instruction of
+/// `encoding`.
+fn sdwa_controls(extra: u32, encoding: Encoding) -> String {
+    let mut text = String::new();
+    if encoding != Encoding::Vopc {
+        let _ = write!(
+            text,
+            "dst_sel:{} dst_unused:{}",
+            part_name(extra, 8),
+            UNUSED
+                .get(bits(extra, 11, 2) as usize)
+                .copied()
+                .unwrap_or("reserved")
+        );
+        if bits(extra, 13, 1) != 0 {
+            text.push_str(" clamp");
+        }
+        match bits(extra, 14, 2) {
+            1 => text.push_str(" mul:2"),
+            2 => text.push_str(" mul:4"),
+            3 => text.push_str(" div:2"),
+            _ => {}
+        }
+        text.push(' ');
+    }
+    let _ = write!(text, "src0_sel:{}", part_name(extra, 16));
+    if encoding != Encoding::Vop1 {
+        let _ = write!(text, " src1_sel:{}", part_name(extra, 24));
+    }
+    text
+}
+
 /// The first source of a short vector instruction, with DPP and SDWA
-/// resolved, and the modifiers its extra dword gives.
+/// resolved, and what its extra dword says of the rest.
 #[derive(Debug)]
 struct First {
     /// The source as text.
     text: String,
     /// The second source's negation and absolute value.
     second: (bool, bool),
+    /// The second source as an SDWA dword gives it, when one does.
+    second_text: Option<String>,
+    /// The scalar destination an SDWA comparison names, when it names one.
+    target: Option<u8>,
     /// The DPP or SDWA controls.
     controls: Option<String>,
 }
 
 /// The first source of `instruction`, a short vector instruction, spanning
-/// `dwords` registers.
-fn first_source(instruction: &Instruction, dwords: u8) -> First {
+/// `dwords` registers, its second source spanning `second_dwords`.
+fn first_source(instruction: &Instruction, dwords: u8, second_dwords: u8) -> First {
     let field = half(instruction.words[0], 0, 9);
     let extra = instruction.words[1];
     let register = Operand::Vgpr(byte(extra, 0, 8)).sized(dwords);
+    let plain = First {
+        text: String::new(),
+        second: (false, false),
+        second_text: None,
+        target: None,
+        controls: None,
+    };
     match field {
         250 => First {
             text: modified(register, bits(extra, 20, 1) != 0, bits(extra, 21, 1) != 0),
             second: (bits(extra, 22, 1) != 0, bits(extra, 23, 1) != 0),
             controls: Some(dpp16(extra)),
+            ..plain
         },
         233 | 234 => {
             let lanes: Vec<String> = (0..8)
@@ -247,32 +324,37 @@ fn first_source(instruction: &Instruction, dwords: u8) -> First {
             let fetch = if field == 234 { " fi:1" } else { "" };
             First {
                 text: register.to_string(),
-                second: (false, false),
                 controls: Some(format!("dpp8:[{}]{fetch}", lanes.join(","))),
+                ..plain
             }
         }
         249 => {
-            let source = if bits(extra, 23, 1) != 0 {
-                Operand::source(half(extra, 0, 8), 0)
-            } else {
-                Operand::Vgpr(byte(extra, 0, 8))
-            };
+            let source = sdwa_source(
+                byte(extra, 0, 8),
+                bits(extra, 23, 1) != 0,
+                bits(extra, 19, 1) != 0,
+                dwords,
+            );
+            let second = sdwa_source(
+                byte(instruction.words[0], 9, 8),
+                bits(extra, 31, 1) != 0,
+                bits(extra, 27, 1) != 0,
+                second_dwords,
+            );
+            let comparison = instruction.encoding == Encoding::Vopc;
             First {
-                text: modified(
-                    source.sized(dwords),
-                    bits(extra, 20, 1) != 0,
-                    bits(extra, 21, 1) != 0,
-                ),
+                text: modified(source, bits(extra, 20, 1) != 0, bits(extra, 21, 1) != 0),
                 second: (bits(extra, 28, 1) != 0, bits(extra, 29, 1) != 0),
-                controls: Some(format!("sdwa:{extra:#010x}")),
+                second_text: Some(second),
+                target: (comparison && bits(extra, 15, 1) != 0).then(|| byte(extra, 8, 7)),
+                controls: Some(sdwa_controls(extra, instruction.encoding)),
             }
         }
         _ => First {
             text: Operand::source(field, instruction.literal())
                 .sized(dwords)
                 .to_string(),
-            second: (false, false),
-            controls: None,
+            ..plain
         },
     }
 }
@@ -438,10 +520,22 @@ impl Instruction {
         let word = self.words[0];
         let mask = Operand::VccLo.sized(Ty::Mask.dwords(wave64));
         let destination = byte(word, 17, 8);
+        let mut uses = encoded(op.uses);
+        let first_ty = uses.next();
+        let second_ty = uses.next();
+        let first = first_source(
+            self,
+            first_ty.map_or(1, |ty| ty.dwords(wave64)),
+            second_ty.map_or(1, |ty| ty.dwords(wave64)),
+        );
         let mut defs = encoded(op.defs);
         if let Some(ty) = defs.next() {
             match self.encoding {
-                Encoding::Vopc => line.operand(mask),
+                Encoding::Vopc if ty == Ty::Exec => {}
+                Encoding::Vopc => match first.target {
+                    Some(target) => line.operand(Operand::scalar(target).sized(ty.dwords(wave64))),
+                    None => line.operand(mask),
+                },
                 _ if SCALAR_RESULT.contains(&op.name) => {
                     line.operand(Operand::scalar(destination).sized(ty.dwords(wave64)));
                 }
@@ -451,16 +545,18 @@ impl Instruction {
         if self.encoding == Encoding::Vop2 && defs.next() == Some(Ty::Mask) {
             line.operand(mask);
         }
-        let mut uses = encoded(op.uses);
-        let Some(first_ty) = uses.next() else {
+        if first_ty.is_none() {
             return;
-        };
-        let first = first_source(self, first_ty.dwords(wave64));
+        }
         line.operand(&first.text);
         if self.encoding != Encoding::Vop1
-            && let Some(ty) = uses.next()
+            && let Some(ty) = second_ty
         {
-            let second = Operand::Vgpr(byte(word, 9, 8)).sized(ty.dwords(wave64));
+            let second = first.second_text.clone().unwrap_or_else(|| {
+                Operand::Vgpr(byte(word, 9, 8))
+                    .sized(ty.dwords(wave64))
+                    .to_string()
+            });
             let constant = format!("{:#x}", self.literal());
             let multiply_constant = op.name.ends_with("mk_f32") || op.name.ends_with("mk_f16");
             if multiply_constant {

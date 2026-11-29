@@ -176,6 +176,20 @@ impl Module {
             | (Binary::Or, _, Some(-1)) => return Some(b),
             (Binary::Sub | Binary::Xor, _, _) if a == b => return Some(self.int_constant(ty, 0)),
             (Binary::And | Binary::Or, _, _) if a == b => return Some(a),
+            (Binary::Or, Some(low_ones), None)
+                if bits == 64
+                    && low_ones & 0xFFFF_FFFF == 0xFFFF_FFFF
+                    && self.high_zero(b, DEPTH) =>
+            {
+                return Some(a);
+            }
+            (Binary::Or, None, Some(low_ones))
+                if bits == 64
+                    && low_ones & 0xFFFF_FFFF == 0xFFFF_FFFF
+                    && self.high_zero(a, DEPTH) =>
+            {
+                return Some(b);
+            }
             (Binary::Or, _, _) if bits == 64 => {
                 if let Some(whole) = self.rejoined(a, b) {
                     return Some(whole);
