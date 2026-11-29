@@ -26,17 +26,21 @@ pub(super) struct Interface {
 }
 
 impl Interface {
-    /// For pixel programs, whether they write depth; for vertex programs,
-    /// whether they write the position.
+    /// For pixel programs, whether they write depth, conservatively or
+    /// not; for vertex programs, whether they write the position.
     pub(super) fn writes_special(&self, kind: Kind) -> bool {
-        let wanted = match kind {
-            Kind::Pixel => Semantic::Depth,
-            Kind::Vertex => Semantic::Position,
+        let wanted: &[Semantic] = match kind {
+            Kind::Pixel => &[
+                Semantic::Depth,
+                Semantic::DepthLessEqual,
+                Semantic::DepthGreaterEqual,
+            ],
+            Kind::Vertex => &[Semantic::Position],
             _ => return false,
         };
         self.outputs
             .iter()
-            .any(|element| element.semantic == wanted)
+            .any(|element| wanted.contains(&element.semantic))
     }
 
     /// Whether a pixel program runs for each sample: it reads an input
@@ -288,9 +292,24 @@ pub(super) fn find(elements: &[Element], semantic: Semantic, index: u32) -> Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{element, elements, pack_halves, place, row_dwords};
+    use super::{Interface, element, elements, pack_halves, place, row_dwords};
+    use crate::dxil::container::Kind;
     use crate::dxil::signature::{Interpolation, Semantic};
     use crate::signature::{Signature, SignatureElement};
+
+    /// A pixel program writing a conservative depth writes depth.
+    #[test]
+    fn counts_conservative_depth() {
+        let mut depth = console("SV_DepthLessEqual", 3, 0, 1);
+        depth.system_value = 68;
+        depth.register = None;
+        let interface = Interface {
+            inputs: Vec::new(),
+            outputs: vec![element(&depth, Interpolation::Undefined).unwrap()],
+        };
+        assert!(interface.writes_special(Kind::Pixel));
+        assert!(!interface.writes_special(Kind::Vertex));
+    }
 
     /// A console element of `component` type at `register` with `mask`.
     fn console(name: &str, component: u32, register: u32, mask: u8) -> SignatureElement {

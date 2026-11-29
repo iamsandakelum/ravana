@@ -907,7 +907,7 @@ impl<'a> Translator<'a> {
             kind: self.kind,
             signatures,
             resources: Some(resources),
-            flags: if barycentrics { BARYCENTRICS_FLAG } else { 0 },
+            flags: if barycentrics { BARYCENTRICS_FLAG } else { 0 } | self.pixel_flags(),
             threads: (self.kind == Kind::Compute).then_some(threads),
             wave_size: (self.kind == Kind::Compute).then_some(HOST_LANES),
             mesh: self.mesh_outputs(threads),

@@ -7,11 +7,15 @@
 //! between the primitive's vertices. The translation does the same, with
 //! each vertex's value from the PC (`GetAttributeAtVertex`) and `i` and `j`
 //! the PC's barycentrics of vertices 1 and 2, so the result is the
-//! console's whatever the program does with them. A pixel whose lane is
-//! inactive at the export that ends the program is discarded.
+//! console's whatever the program does with them. `v_interp_mov_f32` of
+//! `P0` reads the provoking vertex's value, as a flat input does on the PC.
+//! A pixel whose lane is inactive at the export that ends the program is
+//! discarded; the program tests depth first where `DB_SHADER_CONTROL`
+//! says the console does.
 
 use super::io::{self, Place};
 use super::{EXEC_HI, EXEC_LO, Refusal, Translator, vgpr_variable};
+use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
 use crate::dxil::{Binary, Cast, Value};
@@ -38,6 +42,12 @@ const USER_REGISTERS: u8 = 32;
 
 /// The export target of the depth, stencil and sample mask.
 const DEPTH_TARGET: u32 = 8;
+
+/// `DB_SHADER_CONTROL`'s bit testing depth before the program runs.
+const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+
+/// The shader flag forcing depth and stencil tests before the program.
+const EARLY_DEPTH_FLAG: u64 = 0x8;
 
 /// The export target that writes nothing.
 const NULL_TARGET: u32 = 9;
@@ -90,13 +100,15 @@ impl Translator<'_> {
                 used: 0,
             });
         }
+        if (address & 0x7).count_ones() > 1 || (address >> 4 & 0x7).count_ones() > 1 {
+            return Err(Refusal::Feature(
+                "two kinds of barycentrics of one perspective",
+            ));
+        }
         let mut index = 0;
         for (bit, interpolation) in BARYCENTRICS {
             if address >> bit & 1 == 0 {
                 continue;
-            }
-            if index == 2 {
-                return Err(Refusal::Feature("more than two kinds of barycentrics"));
             }
             inputs.push(Element {
                 name: String::from("SV_Barycentrics"),
@@ -113,7 +125,21 @@ impl Translator<'_> {
         }
         self.interface.inputs = inputs;
         self.interface.outputs = io::elements(&signatures.output, Interpolation::Undefined)?;
+        if self.pixel_flags() != 0 && self.interface.writes_special(Kind::Pixel) {
+            return Err(Refusal::Feature("early depth tests with a written depth"));
+        }
         Ok(())
+    }
+
+    /// The shader flags a pixel program's stage data asks for: early depth
+    /// and stencil tests where `DB_SHADER_CONTROL` tests before it runs.
+    pub(super) fn pixel_flags(&self) -> u64 {
+        match &self.program.io {
+            StageIo::Pixel { shader_control, .. } if shader_control & DEPTH_BEFORE_SHADER != 0 => {
+                EARLY_DEPTH_FLAG
+            }
+            _ => 0,
+        }
     }
 
     /// A channel of PC input element `element` at `column`, as an `i32`,
@@ -284,7 +310,7 @@ impl Translator<'_> {
             ));
         }
         let value = match (op.name, source) {
-            ("v_interp_mov_f32", 2) => self.attribute_at(place, 0),
+            ("v_interp_mov_f32", 2) => self.load_input(place.element, place.column),
             ("v_interp_mov_f32", 0 | 1) => {
                 let first = self.attribute_float(place, 0);
                 let other = self.attribute_float(place, source + 1);
@@ -442,10 +468,62 @@ impl Translator<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::Translator;
+    use super::{EARLY_DEPTH_FLAG, Translator};
     use crate::native::{PixelInput, Program, Stage, StageIo, Usage};
     use crate::signature::{Signature, SignatureElement, Signatures};
     use crate::translate::io::Place;
+    use crate::translate::{Refusal, translate};
+
+    /// A pixel program of `words` with `inputs`, `SPI_PS_INPUT_ADDR` value
+    /// `address` and `DB_SHADER_CONTROL` value `control`.
+    fn pixel(words: &[u32], inputs: Vec<PixelInput>, address: u32, control: u32) -> Program {
+        Program {
+            stage: Stage::Ps,
+            wave64: false,
+            vgprs: 8,
+            sgprs: 8,
+            lds_bytes: 0,
+            layout: Vec::new(),
+            bindings: Vec::new(),
+            io: StageIo::Pixel {
+                inputs,
+                input_address: address,
+                shader_control: control,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        }
+    }
+
+    /// A program the console tests depth before asks the PC to, and the
+    /// runtime's validator takes it.
+    #[test]
+    fn tests_depth_early() {
+        let words = [0xF800_1890, 0, 0xBF81_0000];
+        let early = pixel(&words, Vec::new(), 2, 0x1010);
+        assert_eq!(Translator::new(&early).pixel_flags(), EARLY_DEPTH_FLAG);
+        let late = pixel(&words, Vec::new(), 2, 0x10);
+        assert_eq!(Translator::new(&late).pixel_flags(), 0);
+        let translation = translate(&early, &Signatures::default()).unwrap();
+        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
+            assert_eq!(verdict, Ok(()));
+        }
+    }
+
+    /// Two barycentrics of one perspective, which the PC cannot declare
+    /// together, are refused.
+    #[test]
+    fn refuses_barycentrics_of_one_perspective() {
+        let program = pixel(&[0xBF81_0000], Vec::new(), 0b110, 0);
+        assert_eq!(
+            translate(&program, &Signatures::default()),
+            Err(Refusal::Feature(
+                "two kinds of barycentrics of one perspective"
+            ))
+        );
+        let both = pixel(&[0xF800_1890, 0, 0xBF81_0000], Vec::new(), 0b10_0010, 0);
+        assert!(translate(&both, &Signatures::default()).is_ok());
+    }
 
     /// A console 16-bit element named `name` at `register` with `mask`.
     fn half(name: &str, register: u32, mask: u8) -> SignatureElement {
@@ -481,22 +559,7 @@ mod tests {
     /// after one of three or four.
     #[test]
     fn places_packed_attributes() {
-        let program = Program {
-            stage: Stage::Ps,
-            wave64: false,
-            vgprs: 8,
-            sgprs: 8,
-            lds_bytes: 0,
-            layout: Vec::new(),
-            bindings: Vec::new(),
-            io: StageIo::Pixel {
-                inputs: vec![packed(0, 0, 1), packed(1, 2, 3)],
-                input_address: 2,
-                shader_control: 0,
-                patches: Vec::new(),
-            },
-            code: Vec::new(),
-        };
+        let program = pixel(&[], vec![packed(0, 0, 1), packed(1, 2, 3)], 2, 0);
         let signatures = Signatures {
             input: Signature {
                 elements: vec![
