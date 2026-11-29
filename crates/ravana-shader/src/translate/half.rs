@@ -1306,13 +1306,14 @@ mod tests {
     }
 
     /// The vector register and offset of slot `slot` of a lane's memory:
-    /// `v6` holds the lane's byte offset and `v15` that plus 2048, as the
-    /// offsets of memory operations stop short of 2048.
+    /// `v6` holds the lane's byte offset, `v15` that plus 2048 and `v14`
+    /// that plus 4096, as the offsets of memory operations stop short of
+    /// 2048.
     fn place_of(slot: u32) -> (u32, u32) {
-        if slot < 8 {
-            (6, slot * 256)
-        } else {
-            (15, (slot - 8) * 256)
+        match slot {
+            0..8 => (6, slot * 256),
+            8..16 => (15, (slot - 8) * 256),
+            _ => (14, (slot - 16) * 256),
         }
     }
 
@@ -1329,13 +1330,15 @@ mod tests {
         global("global_store_dword", address, register, 0, 0, offset, false)
     }
 
-    /// Code setting `v6` and `v15` to each lane's byte offsets, loading
+    /// Code setting `v6`, `v15` and `v14` to each lane's byte offsets, loading
     /// `inputs` slots into `v1` onwards and waiting for them.
     fn prologue(inputs: u32) -> Vec<u32> {
         let mut words = vec![
             vop2("v_lshlrev_b32", 6, inline(2), v(0)),
             vop2("v_add_nc_u32", 15, LITERAL, v(6)),
             2048,
+            vop2("v_add_nc_u32", 14, LITERAL, v(6)),
+            4096,
         ];
         for input in 0..inputs {
             words.extend(load(1 + input, input));
@@ -2055,5 +2058,85 @@ mod tests {
                 },
             ],
         );
+    }
+
+    /// Whether the 16-bit float in the low bits of `bits` is a NaN.
+    fn is_nan_half(bits: u32) -> bool {
+        bits & 0x7C00 == 0x7C00 && bits & 0x03FF != 0
+    }
+
+    /// Operations on NaNs, and invalid ones, give NaNs in every rounding
+    /// mode, which clamping makes +0; no step of a directed rounding turns
+    /// a NaN into another value.
+    #[test]
+    fn keeps_nans_in_every_mode() {
+        let a = slot(&[
+            0x7C00_7E00,
+            0x7C00_7C00,
+            0x7C00_FE00,
+            0x7C00_3C00,
+            0x7C00_7D00,
+            0x7C00_7C01,
+        ]);
+        let b = slot(&[
+            0x7FC0_3C00,
+            0xFFC0_FC00,
+            0x7FFF_3C00,
+            0xFF81_7E01,
+            0x7FC0_0000,
+            0xFFC0_3C00,
+        ]);
+        let clamp = |words: [u32; 2]| vec![words[0] | 1 << 15, words[1]];
+        let words = in_every_mode(
+            2,
+            &[
+                &|register| vec![vop2("v_add_f16", register, v(1), 2)],
+                &|register| vop3("v_fma_f16", register, [v(1), v(2), v(1)], 0b0100).to_vec(),
+                &|register| vec![vop1("v_cvt_f16_f32", register, v(2))],
+                &|register| clamp(vop3("v_add_f16", register, [v(1), v(2), 0], 0)),
+            ],
+        );
+        let mut memory = [a, b].concat();
+        memory.resize(18 * LANES, 0);
+        for lanes in [32, 64] {
+            let program = compute(
+                &words_ended(&words),
+                lanes == 64,
+                u32::try_from(lanes).unwrap(),
+                0,
+            );
+            let Some(results) = run(&program, 1, &[BASE, 0], &memory) else {
+                return;
+            };
+            for mode in 0..4 {
+                for operation in 0..4 {
+                    let at = (2 + 4 * mode + operation) * LANES;
+                    for lane in 0..lanes {
+                        let result = results[at + lane];
+                        let kept = b[lane] & 0xFFFF_0000;
+                        assert_eq!(
+                            result & 0xFFFF_0000,
+                            kept,
+                            "high half, mode {mode}, lane {lane}"
+                        );
+                        if operation == 3 {
+                            assert_eq!(result & 0xFFFF, 0, "clamped, mode {mode}, lane {lane}");
+                        } else {
+                            assert!(
+                                is_nan_half(result),
+                                "operation {operation}, mode {mode}, lane {lane}: {result:#x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `words` ended.
+    fn words_ended(words: &[u32]) -> Vec<u32> {
+        let mut ended = words.to_vec();
+        ended.push(sopp("s_endpgm", 0));
+        ended
     }
 }
