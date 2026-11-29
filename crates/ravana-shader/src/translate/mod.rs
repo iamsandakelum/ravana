@@ -31,7 +31,7 @@ use crate::container::Tag;
 use crate::dxil::container::{self as output, BoundResource, Kind, Validation};
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::signature::{self, Semantic};
-use crate::dxil::{Binary, Block, Bound, Cast, Entry, Module, Predicate, Type, Value};
+use crate::dxil::{Binary, Block, Bound, Cast, Entry, Module, Op, Predicate, Type, Value};
 use crate::isa::{self, Encoding, Instruction, IsaError, Operand, Special, Ty};
 use crate::native::{Dispatch, Program, Stage, StageIo};
 use crate::signature::Signatures;
@@ -453,6 +453,48 @@ impl<'a> Translator<'a> {
         let active = self.compare(Predicate::Ne, bit, zero);
         self.active[usize::from(half)] = Some((exec, active));
         active
+    }
+
+    /// The lane mask whose bit for this lane `condition` tests, when it is
+    /// a condition [`Translator::active`] made.
+    fn tested_mask(&self, condition: Value) -> Option<Value> {
+        let &Op::Compare(Predicate::Ne, bit, zero) = self.module.op_of(condition)? else {
+            return None;
+        };
+        let &Op::Binary(Binary::And, shifted, one) = self.module.op_of(bit)? else {
+            return None;
+        };
+        let &Op::Binary(Binary::LShr, mask, lane) = self.module.op_of(shifted)? else {
+            return None;
+        };
+        let pattern = self.module.int_value(zero) == Some(0)
+            && self.module.int_value(one) == Some(1)
+            && lane == self.lane;
+        pattern.then_some(mask)
+    }
+
+    /// The bits `value` holds in every lane of `half` active here: those of
+    /// a constant, or of the constant a vector write gave the lanes active
+    /// under a mask that holds every lane active now; `None` when unknown.
+    fn active_constant(&mut self, value: Value, half: u8) -> Option<u32> {
+        let bits = |translator: &Self, value: Value| {
+            translator
+                .module
+                .int_value(value)
+                .and_then(|value| u32::try_from(value & 0xFFFF_FFFF).ok())
+        };
+        if let Some(found) = bits(self, value) {
+            return Some(found);
+        }
+        let &Op::Select(condition, chosen, _) = self.module.op_of(value)? else {
+            return None;
+        };
+        let written = self.tested_mask(condition)?;
+        let now = self.scalar(if half == 0 { EXEC_LO } else { EXEC_HI });
+        if !self.module.bits_within(now, written) {
+            return None;
+        }
+        bits(self, chosen)
     }
 
     /// Sets vector register `register` of `half` to `value` where the lane
