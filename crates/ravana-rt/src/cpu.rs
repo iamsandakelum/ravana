@@ -1,9 +1,15 @@
-//! Instructions of the console's AMD CPU that other CPUs lack. The game
-//! zeroes memory with `CLZERO`, one 64-byte line at a time, which faults as
-//! an illegal instruction elsewhere. The fault is answered by doing the
-//! work: a whole zeroing loop at once when the fault sits at the head of
-//! one (`clzero; add rax, step; cmp rax, end; jb head`), else the single
-//! line. The game's code is never rewritten, so no other thread can run
+//! Instructions of the console's AMD CPU that other CPUs lack, which fault
+//! as illegal instructions elsewhere and are answered by doing their work:
+//!
+//! - `CLZERO` zeroes a 64-byte line; at the head of a zeroing loop
+//!   (`clzero; add rax, step; cmp rax, end; jb head`) the whole loop is
+//!   done at once;
+//! - `MONITORX` arms an address monitor for `MWAITX`: nothing to do;
+//! - `MWAITX` waits for the monitored line or a timeout: the thread yields,
+//!   so a spin-wait built on it still gives the processor away;
+//! - `RDPRU` reads a processor counter: the time-stamp counter stands in.
+//!
+//! The game's code is never rewritten, so no other thread can run
 //! half-patched bytes.
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -23,6 +29,15 @@ const CONTINUE_EXECUTION: i32 = -1;
 
 /// `CLZERO`.
 const CLZERO: [u8; 3] = [0x0F, 0x01, 0xFC];
+
+/// `MONITORX`.
+const MONITORX: [u8; 3] = [0x0F, 0x01, 0xFA];
+
+/// `MWAITX`.
+const MWAITX: [u8; 3] = [0x0F, 0x01, 0xFB];
+
+/// `RDPRU`.
+const RDPRU: [u8; 3] = [0x0F, 0x01, 0xFD];
 
 /// Bytes of a cache line.
 const LINE: u64 = 64;
@@ -148,7 +163,7 @@ unsafe fn zero_line(address: u64) {
     unsafe { line.write_bytes(0, LINE_BYTES) };
 }
 
-/// Answers a `CLZERO` fault by doing its work.
+/// Answers a fault of a console instruction by doing its work.
 ///
 /// # Safety
 ///
@@ -168,10 +183,30 @@ unsafe extern "system" fn handler(pointers: *mut EXCEPTION_POINTERS) -> i32 {
     let context = unsafe { &mut *pointers.ContextRecord };
     let at = context.Rip as *const [u8; 12];
     let bytes = unsafe { at.read_unaligned() };
-    if bytes[..3] != CLZERO {
+    let site = context.Rip;
+    let opcode = [bytes[0], bytes[1], bytes[2]];
+    if opcode == MONITORX {
+        context.Rip = site + 3;
+        note(site, "MONITORX");
+        return CONTINUE_EXECUTION;
+    }
+    if opcode == MWAITX {
+        std::thread::yield_now();
+        context.Rip = site + 3;
+        note(site, "MWAITX");
+        return CONTINUE_EXECUTION;
+    }
+    if opcode == RDPRU {
+        let count = unsafe { core::arch::x86_64::_rdtsc() };
+        context.Rax = count & 0xFFFF_FFFF;
+        context.Rdx = count >> 32;
+        context.Rip = site + 3;
+        note(site, "RDPRU");
+        return CONTINUE_EXECUTION;
+    }
+    if opcode != CLZERO {
         return CONTINUE_SEARCH;
     }
-    let site = context.Rip;
     if let Some(found) = zeroing_loop(&bytes) {
         let end = register(context, found.end);
         let mut cursor = context.Rax;
@@ -184,19 +219,19 @@ unsafe extern "system" fn handler(pointers: *mut EXCEPTION_POINTERS) -> i32 {
         context.Rax = cursor;
         context.EFlags = compare_flags(context.EFlags, cursor, end);
         context.Rip = site + found.length;
-        note(site, "a zeroing loop");
+        note(site, "a CLZERO zeroing loop");
     } else {
         unsafe { zero_line(context.Rax) };
         context.Rip = site + 3;
-        note(site, "a single line");
+        note(site, "a CLZERO line");
     }
     CONTINUE_EXECUTION
 }
 
-/// Logs a `CLZERO` site the first times one is met.
+/// Logs console instruction sites the first times they are met.
 fn note(site: u64, what: &str) {
     if LOGGED.fetch_add(1, Ordering::Relaxed) < LOG_LIMIT {
-        tracing::debug!(target: "cpu", site = format_args!("{site:#x}"), "CLZERO done for the game: {what}");
+        tracing::debug!(target: "cpu", site = format_args!("{site:#x}"), "done for the game: {what}");
     }
 }
 

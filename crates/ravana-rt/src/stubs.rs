@@ -42,6 +42,8 @@ struct Block {
     base: usize,
     /// Thunks written so far.
     used: usize,
+    /// Whether the block is executable, and so not writable.
+    sealed: bool,
 }
 
 /// The current block, if any.
@@ -68,12 +70,16 @@ pub(crate) fn make(dll: &str, symbol: &Symbol) -> Result<usize, String> {
         None => guard.insert(Block {
             base: allocate_block()?,
             used: 0,
+            sealed: false,
         }),
     };
     if block.used == THUNKS_PER_BLOCK {
         return Err(String::from(
             "too many unimplemented imports for one stub block",
         ));
+    }
+    if block.sealed {
+        protect(block.base, PAGE_READWRITE)?;
     }
     let address = block.base + block.used * THUNK_SIZE;
     let constructor = matches!(symbol, Symbol::Name(name) if name.starts_with("??0"));
@@ -89,6 +95,9 @@ pub(crate) fn make(dll: &str, symbol: &Symbol) -> Result<usize, String> {
         handler,
     );
     block.used += 1;
+    if block.sealed {
+        protect(block.base, PAGE_EXECUTE_READ)?;
+    }
     Ok(address)
 }
 
@@ -98,20 +107,33 @@ pub(crate) fn make(dll: &str, symbol: &Symbol) -> Result<usize, String> {
 ///
 /// Returns a message when the protection cannot be changed.
 pub(crate) fn seal() -> Result<(), String> {
-    let guard = BLOCK.lock().map_err(|_| "the stub block is poisoned")?;
-    let Some(block) = guard.as_ref() else {
+    let mut guard = BLOCK.lock().map_err(|_| "the stub block is poisoned")?;
+    let Some(block) = guard.as_mut() else {
         return Ok(());
     };
+    if !block.sealed {
+        protect(block.base, PAGE_EXECUTE_READ)?;
+        block.sealed = true;
+    }
+    Ok(())
+}
+
+/// Gives the stub block at `base` the protection `protection`.
+///
+/// # Errors
+///
+/// Returns a message when the protection cannot be changed.
+fn protect(base: usize, protection: PAGE_PROTECTION_FLAGS) -> Result<(), String> {
     let mut previous = PAGE_PROTECTION_FLAGS(0);
     unsafe {
         VirtualProtect(
-            block.base as *const c_void,
+            base as *const c_void,
             THUNK_SIZE * THUNKS_PER_BLOCK,
-            PAGE_EXECUTE_READ,
+            protection,
             &raw mut previous,
         )
     }
-    .map_err(|error| format!("sealing the stub block: {error}"))
+    .map_err(|error| format!("protecting the stub block: {error}"))
 }
 
 /// Allocates a writable block for thunks.

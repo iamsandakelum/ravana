@@ -8,23 +8,26 @@
 use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, RtlLookupFunctionEntry,
-    RtlVirtualUnwind, UNW_FLAG_NHANDLER,
+    RtlVirtualUnwind, SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS, SYMOPT_UNDNAME, SymFromAddrW,
+    SymInitializeW, SymSetOptions, UNW_FLAG_NHANDLER,
 };
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::PCWSTR;
 
 /// Keep searching for a handler.
 const CONTINUE_SEARCH: i32 = 0;
 
 /// Frames walked at most.
-const FRAMES: usize = 24;
+pub(crate) const FRAMES: usize = 24;
 
 /// Reports logged at most.
 const REPORTS: u32 = 8;
@@ -115,7 +118,7 @@ unsafe extern "system" fn handler(pointers: *mut EXCEPTION_POINTERS) -> i32 {
         let _ = writeln!(report, "  known stop: {known}");
     }
     let _ = writeln!(report, "  {}", registers(&context));
-    for (index, frame) in backtrace(context).iter().enumerate() {
+    for (index, frame) in backtrace(&context).iter().enumerate() {
         let _ = writeln!(report, "  #{index:<2} {}", place(*frame));
     }
     tracing::error!(target: "crash", "{}", report.trim_end());
@@ -147,14 +150,23 @@ fn registers(context: &CONTEXT) -> String {
 
 /// The return addresses of the faulting thread, walked with each module's
 /// unwind data from the exception's context.
-fn backtrace(mut context: CONTEXT) -> Vec<u64> {
-    let mut frames = Vec::with_capacity(FRAMES);
-    for _ in 0..FRAMES {
+fn backtrace(context: &CONTEXT) -> Vec<u64> {
+    let mut frames = [0_u64; FRAMES];
+    let count = walk(*context, &mut frames);
+    frames[..count].to_vec()
+}
+
+/// Walks the stack of `context` into `frames` without allocating, so it can
+/// run while other threads are frozen; the frames found.
+pub(crate) fn walk(mut context: CONTEXT, frames: &mut [u64; FRAMES]) -> usize {
+    let mut count = 0;
+    for slot in frames.iter_mut() {
         let pc = context.Rip;
         if pc == 0 {
             break;
         }
-        frames.push(pc);
+        *slot = pc;
+        count += 1;
         let mut image_base = 0_u64;
         let entry = unsafe { RtlLookupFunctionEntry(pc, &raw mut image_base, None) };
         if entry.is_null() {
@@ -181,7 +193,7 @@ fn backtrace(mut context: CONTEXT) -> Vec<u64> {
             };
         }
     }
-    frames
+    count
 }
 
 /// The offset of `address` in the game's image, when it lies there.
@@ -193,10 +205,15 @@ fn game_offset(address: u64) -> Option<u64> {
 }
 
 /// `module+offset` for `address`, or the bare address.
-fn place(address: u64) -> String {
+pub(crate) fn place(address: u64) -> String {
     match module_of(address) {
         Some((base, name)) => {
             let short = name.rsplit(['\\', '/']).next().unwrap_or(&name).to_owned();
+            if short.eq_ignore_ascii_case("ravana_rt.dll")
+                && let Some(symbol) = symbol_of(address)
+            {
+                return format!("ravana!{symbol}");
+            }
             let short = if short.eq_ignore_ascii_case("game_scarlett_master.exe") {
                 String::from("game")
             } else {
@@ -206,6 +223,69 @@ fn place(address: u64) -> String {
         }
         None => format!("{address:#x}"),
     }
+}
+
+/// UTF-16 units of a symbol name looked up.
+const NAME_UNITS: u32 = 480;
+
+/// A symbol record with room for its name.
+#[repr(C)]
+#[derive(Debug)]
+struct Symbol {
+    /// The record, whose name runs on into `rest`.
+    info: SYMBOL_INFOW,
+    /// Room for the rest of the name.
+    rest: [u16; NAME_UNITS as usize],
+}
+
+/// The function of Ravana's own holding `address`, from the runtime's
+/// symbols beside it, as `name+offset`.
+fn symbol_of(address: u64) -> Option<String> {
+    static READY: Mutex<Option<bool>> = Mutex::new(None);
+    let mut ready = READY.lock().unwrap_or_else(PoisonError::into_inner);
+    let process = unsafe { GetCurrentProcess() };
+    if ready.is_none() {
+        unsafe { SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS) };
+        let folder = module_of(symbol_of as fn(u64) -> Option<String> as usize as u64)
+            .and_then(|(_, path)| {
+                std::path::Path::new(&path)
+                    .parent()
+                    .map(|parent| parent.display().to_string())
+            })
+            .unwrap_or_default();
+        let wide: Vec<u16> = folder.encode_utf16().chain([0]).collect();
+        *ready = Some(unsafe { SymInitializeW(process, PCWSTR(wide.as_ptr()), true) }.is_ok());
+    }
+    if *ready != Some(true) {
+        return None;
+    }
+    let mut symbol = Symbol {
+        info: SYMBOL_INFOW {
+            SizeOfStruct: u32::try_from(size_of::<SYMBOL_INFOW>()).unwrap_or(0),
+            MaxNameLen: NAME_UNITS,
+            ..SYMBOL_INFOW::default()
+        },
+        rest: [0; NAME_UNITS as usize],
+    };
+    let mut displacement = 0_u64;
+    unsafe {
+        SymFromAddrW(
+            process,
+            address,
+            Some(&raw mut displacement),
+            &raw mut symbol.info,
+        )
+    }
+    .ok()?;
+    let length = (symbol.info.NameLen as usize).min(NAME_UNITS as usize);
+    let first = (&raw const symbol)
+        .cast::<u16>()
+        .wrapping_byte_add(std::mem::offset_of!(SYMBOL_INFOW, Name));
+    let name = unsafe { std::slice::from_raw_parts(first, length) };
+    Some(format!(
+        "{}+{displacement:#x}",
+        String::from_utf16_lossy(name)
+    ))
 }
 
 /// The base and file name of the module holding `address`.

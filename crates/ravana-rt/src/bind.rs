@@ -1,6 +1,6 @@
 //! Binding of the game's original imports: Ravana's own implementations
-//! first, then host functions where the PC has them, stubs everywhere else
-//! for now.
+//! first, then the game's own libraries, then host functions where the PC
+//! has them, stubs everywhere else for now.
 
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
@@ -13,6 +13,7 @@ use windows::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, Virt
 use windows::core::{HSTRING, PCSTR};
 
 use crate::image::LoadedImage;
+use crate::library::Modules;
 use crate::stubs;
 
 /// Console libraries the PC does not have.
@@ -41,21 +42,28 @@ pub(crate) enum Symbol {
 pub(crate) struct BindReport {
     /// Imports bound to Ravana's own implementation.
     pub(crate) ravana: usize,
+    /// Imports bound to one of the game's own libraries.
+    pub(crate) libraries: usize,
     /// Imports bound to a host function.
     pub(crate) host: usize,
     /// Imports bound to a stub.
     pub(crate) stubbed: usize,
 }
 
-/// Binds every import of the descriptors at `directory`.
+/// Binds every import of the descriptors at `directory`, the game's own
+/// `libraries` answering for their names.
 ///
 /// # Errors
 ///
 /// Returns a message when an import slot cannot be written or a stub cannot
 /// be made.
-pub(crate) fn bind_imports(image: LoadedImage, directory: u32) -> Result<BindReport, String> {
+pub(crate) fn bind_imports(
+    image: LoadedImage,
+    directory: u32,
+    libraries: &Modules,
+) -> Result<BindReport, String> {
     let mut report = BindReport::default();
-    let mut libraries: HashMap<String, Option<HMODULE>> = HashMap::new();
+    let mut hosts: HashMap<String, Option<HMODULE>> = HashMap::new();
     for descriptor in (0_u32..).map(|index| directory + index * 20) {
         let name_rva = image.u32_at(descriptor + 12);
         if name_rva == 0 {
@@ -67,9 +75,14 @@ pub(crate) fn bind_imports(image: LoadedImage, directory: u32) -> Result<BindRep
             0 => iat,
             lookup => lookup,
         };
-        let library = *libraries
-            .entry(dll.clone())
-            .or_insert_with(|| host_library(&dll));
+        let game = libraries.get(&dll).copied();
+        let library = *hosts.entry(dll.clone()).or_insert_with(|| {
+            if game.is_some() {
+                None
+            } else {
+                host_library(&dll)
+            }
+        });
         for index in 0_u32.. {
             let entry = image.u64_at(table + index * 8);
             if entry == 0 {
@@ -78,6 +91,9 @@ pub(crate) fn bind_imports(image: LoadedImage, directory: u32) -> Result<BindRep
             let symbol = symbol_of(image, entry);
             let address = if let Some(address) = ravana_function(&dll, &symbol) {
                 report.ravana += 1;
+                address
+            } else if let Some(address) = game.and_then(|module| host_function(module, &symbol)) {
+                report.libraries += 1;
                 address
             } else if let Some(address) = library.and_then(|module| host_function(module, &symbol))
             {
@@ -90,8 +106,17 @@ pub(crate) fn bind_imports(image: LoadedImage, directory: u32) -> Result<BindRep
             write_slot(image.address(iat + index * 8), address)?;
         }
     }
-    stubs::seal()?;
     Ok(report)
+}
+
+/// The lowercase names of the libraries the descriptors at `directory`
+/// import from.
+pub(crate) fn imported_libraries(image: LoadedImage, directory: u32) -> Vec<String> {
+    (0_u32..4096)
+        .map(|index| image.u32_at(directory + index * 20 + 12))
+        .take_while(|&name| name != 0)
+        .map(|name| image.c_string(name).to_ascii_lowercase())
+        .collect()
 }
 
 /// The symbol an import lookup entry names.

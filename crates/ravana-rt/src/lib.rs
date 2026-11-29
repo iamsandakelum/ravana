@@ -7,6 +7,8 @@ mod bind;
 mod cpu;
 mod crash;
 mod image;
+mod library;
+mod stacks;
 mod stubs;
 
 use std::ffi::c_void;
@@ -61,6 +63,7 @@ fn bootstrap() -> Result<u32, String> {
     mount_drives();
     crash::install();
     cpu::install();
+    stacks::schedule();
     let module = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
     let image = LoadedImage::new(module.0.cast::<u8>().cast_const());
     let boot = image.boot_record()?;
@@ -69,13 +72,17 @@ fn bootstrap() -> Result<u32, String> {
         entry = format_args!("{:#x}", boot.entry),
         "the game's executable is mapped; binding imports"
     );
-    let report = bind::bind_imports(image, boot.imports)?;
+    let libraries = library::load(image, boot.imports)?;
+    let report = bind::bind_imports(image, boot.imports, &libraries)?;
+    stubs::seal()?;
     tracing::info!(
         ravana = report.ravana,
+        libraries = report.libraries,
         host = report.host,
         stubbed = report.stubbed,
         "imports bound; running TLS callbacks"
     );
+    library::start();
     let callbacks = image.tls_callbacks(&boot)?;
     let _ = TLS_CALLBACKS.set((image.base_address(), callbacks.clone()));
     run_tls_callbacks(image.base_address(), &callbacks, DLL_PROCESS_ATTACH);
@@ -142,6 +149,7 @@ pub extern "system" fn DllMain(_module: HMODULE, reason: u32, _reserved: *mut c_
     if (reason == DLL_THREAD_ATTACH || reason == DLL_THREAD_DETACH)
         && let Some((base, callbacks)) = TLS_CALLBACKS.get()
     {
+        library::thread_notice(reason);
         run_tls_callbacks(*base, callbacks, reason);
     }
     1

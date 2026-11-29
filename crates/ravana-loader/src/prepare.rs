@@ -17,7 +17,7 @@ use crate::bytes::{
 use crate::{LoaderError, LoaderResult};
 
 /// Version of the prepared image layout; bump it whenever preparation changes.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 /// File name of Ravana's runtime library.
 pub const RUNTIME_DLL: &str = "ravana_rt.dll";
@@ -160,8 +160,8 @@ impl Headers {
         align_up(end, self.section_alignment)
     }
 
-    /// Whether two more section headers fit before the first section's data.
-    fn has_room_for_two_sections(&self) -> bool {
+    /// Whether `more` section headers fit before the first section's data.
+    fn has_room_for(&self, more: usize) -> bool {
         let first_raw = self
             .sections
             .iter()
@@ -170,7 +170,7 @@ impl Headers {
             .min()
             .unwrap_or(self.header_size)
             .min(self.header_size);
-        let needed = self.table + (self.count + 2) * SECTION_HEADER;
+        let needed = self.table + (self.count + more) * SECTION_HEADER;
         usize::try_from(first_raw).is_ok_and(|first| needed <= first)
     }
 }
@@ -268,7 +268,7 @@ struct DataParts {
 pub fn prepare_executable(original: &[u8], module: &str) -> LoaderResult<(Vec<u8>, BootRecord)> {
     let image = Image::parse(original)?;
     let headers = Headers::read(original)?;
-    if !headers.has_room_for_two_sections() {
+    if !headers.has_room_for(2) {
         return Err(LoaderError::Layout("no room for two more section headers"));
     }
     let tls_field = tls_callback_field(original, &headers)?;
@@ -421,36 +421,100 @@ fn append_sections(
     data_rva: u32,
     data: &[u8],
 ) -> LoaderResult<()> {
+    append_section(out, headers, 0, *b".rvcode\0", code_rva, code, CODE_FLAGS)?;
+    append_section(out, headers, 1, *b".rvdata\0", data_rva, data, DATA_FLAGS)
+}
+
+/// Appends one section's raw data at the end of `out`, file-aligned, and
+/// its header as the `slot`th new entry of the section table.
+fn append_section(
+    out: &mut Vec<u8>,
+    headers: &Headers,
+    slot: usize,
+    name: [u8; 8],
+    rva: u32,
+    data: &[u8],
+    flags: u32,
+) -> LoaderResult<()> {
     let file_end = u32::try_from(out.len()).map_err(|_| LoaderError::Layout("file too large"))?;
-    let code_offset = align_up(file_end, headers.file_alignment)?;
-    let code_raw = align_up(CODE_SIZE, headers.file_alignment)?;
-    let data_len = u32::try_from(data.len()).map_err(|_| LoaderError::Layout("data too large"))?;
-    let data_offset = code_offset + code_raw;
-    let data_raw = align_up(data_len, headers.file_alignment)?;
-    let table_end = headers.table + headers.count * SECTION_HEADER;
-    write_section_header(
-        out,
-        table_end,
-        *b".rvcode\0",
-        [CODE_SIZE, code_rva, code_raw, code_offset],
-        CODE_FLAGS,
-    )?;
-    write_section_header(
-        out,
-        table_end + SECTION_HEADER,
+    let offset = align_up(file_end, headers.file_alignment)?;
+    let length = u32::try_from(data.len()).map_err(|_| LoaderError::Layout("data too large"))?;
+    let raw = align_up(length, headers.file_alignment)?;
+    let entry = headers.table + (headers.count + slot) * SECTION_HEADER;
+    write_section_header(out, entry, name, [length, rva, raw, offset], flags)?;
+    let start = usize::try_from(offset).map_err(|_| LoaderError::Layout("file too large"))?;
+    out.resize(start, 0);
+    out.extend_from_slice(data);
+    out.resize(start + usize::try_from(raw).unwrap_or(data.len()), 0);
+    Ok(())
+}
+
+/// Returns a prepared copy of the library `original` and the boot record
+/// stored in it. One more section holds the record and an empty TLS
+/// callback array; the import directories, the entry point and the TLS
+/// callbacks are detached, so Windows maps and relocates the library but
+/// runs none of its code and binds none of its imports. It keeps address
+/// randomisation: libraries load wherever there is room.
+///
+/// # Errors
+///
+/// Returns an error when the image is not a valid PE32+ image or has no
+/// room for one more section header.
+pub fn prepare_library(original: &[u8]) -> LoaderResult<(Vec<u8>, BootRecord)> {
+    let headers = Headers::read(original)?;
+    if !headers.has_room_for(1) {
+        return Err(LoaderError::Layout("no room for one more section header"));
+    }
+    let tls_field = tls_callback_field(original, &headers)?;
+    let boot = BootRecord {
+        entry: read_u32(original, headers.optional + 16)?,
+        imports: read_u32(original, headers.directory(DIR_IMPORT))?,
+        imports_size: read_u32(original, headers.directory(DIR_IMPORT) + 4)?,
+        tls_callbacks: match tls_field {
+            Some(offset) => read_u64(original, offset)?,
+            None => 0,
+        },
+        image_base: headers.image_base,
+    };
+    let data_rva = headers.next_rva()?;
+    let mut data = Layout::new(data_rva);
+    data.put(&boot.encode()?)?;
+    let empty_callbacks = data.zeros(16)?;
+    let mut out = original.to_vec();
+    append_section(
+        &mut out,
+        &headers,
+        0,
         *b".rvdata\0",
-        [data_len, data_rva, data_raw, data_offset],
+        data_rva,
+        &data.bytes,
         DATA_FLAGS,
     )?;
-    out.resize(usize::try_from(code_offset).unwrap_or(out.len()), 0);
-    out.extend_from_slice(code);
-    out.resize(usize::try_from(data_offset).unwrap_or(out.len()), 0);
-    out.extend_from_slice(data);
-    out.resize(
-        usize::try_from(data_offset + data_raw).unwrap_or(out.len()),
-        0,
-    );
-    Ok(())
+    let optional = headers.optional;
+    let count =
+        u16::try_from(headers.count + 1).map_err(|_| LoaderError::Layout("too many sections"))?;
+    write_u16(&mut out, optional - 20 + 2, count)?;
+    write_u32(&mut out, optional + 16, 0)?;
+    let data_len =
+        u32::try_from(data.bytes.len()).map_err(|_| LoaderError::Layout("data too large"))?;
+    write_u32(
+        &mut out,
+        optional + 56,
+        align_up(data_rva + data_len, headers.section_alignment)?,
+    )?;
+    write_u32(&mut out, optional + 64, 0)?;
+    for directory in [DIR_IMPORT, DIR_BOUND_IMPORT, DIR_IAT] {
+        write_u32(&mut out, headers.directory(directory), 0)?;
+        write_u32(&mut out, headers.directory(directory) + 4, 0)?;
+    }
+    if let (Some(offset), true) = (tls_field, boot.tls_callbacks != 0) {
+        write_u64(
+            &mut out,
+            offset,
+            headers.image_base + u64::from(empty_callbacks),
+        )?;
+    }
+    Ok((out, boot))
 }
 
 /// Writes one section header: `name`, then virtual size, RVA, raw size and
@@ -512,7 +576,7 @@ fn rewrite_headers(
 mod tests {
     use ravana_pe::{Image, Symbol};
 
-    use super::{RUNTIME_DLL, RUNTIME_ENTRY, prepare_executable};
+    use super::{RUNTIME_DLL, RUNTIME_ENTRY, prepare_executable, prepare_library};
     use crate::BootRecord;
 
     /// Preparing this test executable gives an image that imports only the
@@ -553,6 +617,37 @@ mod tests {
             .unwrap();
         let stored = BootRecord::decode(after.bytes_at(data.virtual_address).unwrap()).unwrap();
         assert_eq!(stored, boot);
+        if boot.tls_callbacks != 0 {
+            assert_eq!(after.tls().unwrap().unwrap().callbacks, Vec::<u64>::new());
+        }
+    }
+
+    /// A prepared library has no imports and no entry point, one more
+    /// section holding its boot record, and its originals recorded.
+    #[test]
+    fn prepares_a_library() {
+        let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let before = Image::parse(&original).unwrap();
+        let (prepared, boot) = prepare_library(&original).unwrap();
+        let after = Image::parse(&prepared).unwrap();
+        assert_eq!(after.imports().unwrap().len(), 0);
+        assert_eq!(after.headers().entry_point, 0);
+        assert_eq!(after.sections().len(), before.sections().len() + 1);
+        assert_eq!(boot.entry, before.headers().entry_point);
+        assert_eq!(
+            after.headers().dll_characteristics,
+            before.headers().dll_characteristics
+        );
+        let data = after
+            .sections()
+            .iter()
+            .find(|section| section.name == ".rvdata")
+            .unwrap()
+            .virtual_address;
+        assert_eq!(
+            BootRecord::decode(after.bytes_at(data).unwrap()).unwrap(),
+            boot
+        );
         if boot.tls_callbacks != 0 {
             assert_eq!(after.tls().unwrap().unwrap().callbacks, Vec::<u64>::new());
         }

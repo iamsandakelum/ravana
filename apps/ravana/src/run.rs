@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use ravana_core::{Config, logging};
-use ravana_loader::{FORMAT_VERSION, RUNTIME_DLL, prepare_executable};
+use ravana_loader::{FORMAT_VERSION, RUNTIME_DLL, prepare_executable, prepare_library};
 use ravana_title::{identity, manifest};
 
 /// Prepares and starts the game, waits for it, and reports how it ended.
@@ -40,6 +40,7 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
         &images.join(&found.executable),
         &found.executable,
     )?;
+    let libraries = prepare_libraries(game_dir, &executable, &images)?;
     install_runtime(&images)?;
     config.create_dir(&config.logs_dir())?;
     let log = config
@@ -55,6 +56,7 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
                 ("console", config.console.name().to_owned()),
                 ("game", game_dir.display().to_string()),
                 ("image", prepared.display().to_string()),
+                ("libraries", libraries.join(", ")),
                 ("log", log.display().to_string()),
             ],
         )
@@ -95,6 +97,61 @@ fn prepare(original: &Path, target: &Path, module: &str) -> Result<PathBuf> {
     std::fs::rename(&partial, target)
         .with_context(|| format!("publishing {}", target.display()))?;
     Ok(target.to_path_buf())
+}
+
+/// Name prefixes of the C++ runtime libraries a game ships, which the
+/// PC's own runtime stands in for.
+const HOST_RUNTIME: [&str; 5] = ["msvcp", "vcruntime", "concrt", "vccorlib", "vcomp"];
+
+/// Prepares the game's own libraries that its executable imports, and the
+/// ones they import in turn, next to the prepared executable in `images`;
+/// returns their names.
+///
+/// # Errors
+///
+/// Returns an error when a library cannot be read, prepared or written.
+fn prepare_libraries(game_dir: &Path, executable: &Path, images: &Path) -> Result<Vec<String>> {
+    let bytes =
+        std::fs::read(executable).with_context(|| format!("reading {}", executable.display()))?;
+    let mut pending = imported_names(&bytes)?;
+    let mut prepared = Vec::new();
+    while let Some(name) = pending.pop() {
+        let host = HOST_RUNTIME.iter().any(|prefix| name.starts_with(prefix));
+        let original = game_dir.join(&name);
+        if prepared.contains(&name) || host || !original.is_file() {
+            continue;
+        }
+        let library =
+            std::fs::read(&original).with_context(|| format!("reading {}", original.display()))?;
+        let target = images.join(&name);
+        if !target.is_file() {
+            let (copy, _) = prepare_library(&library)
+                .with_context(|| format!("preparing {}", original.display()))?;
+            let partial = target.with_extension("partial");
+            std::fs::write(&partial, copy)
+                .with_context(|| format!("writing {}", partial.display()))?;
+            std::fs::rename(&partial, &target)
+                .with_context(|| format!("publishing {}", target.display()))?;
+        }
+        pending.extend(imported_names(&library)?);
+        prepared.push(name);
+    }
+    prepared.sort();
+    Ok(prepared)
+}
+
+/// The lowercase names of the libraries the image `bytes` imports from.
+///
+/// # Errors
+///
+/// Returns an error when the image cannot be read.
+fn imported_names(bytes: &[u8]) -> Result<Vec<String>> {
+    let image = ravana_pe::Image::parse(bytes)?;
+    Ok(image
+        .imports()?
+        .into_iter()
+        .map(|import| import.name.to_ascii_lowercase())
+        .collect())
 }
 
 /// The runtime library built into this program, in a single-file build.

@@ -6,6 +6,8 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue;
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
@@ -291,6 +293,8 @@ extern "system" fn copy_page_mappings(
 }
 
 /// `PresentX(planes, plane parameters, parameters)`: nothing is drawn yet.
+/// Every few seconds the frames presented and their rate are logged, so a
+/// game that runs can be told from one that waits.
 extern "system" fn present(
     _this: *mut c_void,
     planes: u32,
@@ -300,7 +304,33 @@ extern "system" fn present(
     if !PRESENTED.swap(true, Ordering::Relaxed) {
         tracing::info!(target: "d3d12", planes, "the game presented its first frame");
     }
+    heartbeat();
     S_OK
+}
+
+/// Seconds between two heartbeat lines.
+const HEARTBEAT: Duration = Duration::from_secs(5);
+
+/// Frames presented so far, and when and at how many frames the last
+/// heartbeat was.
+static FRAMES: Mutex<(u64, Option<(Instant, u64)>)> = Mutex::new((0, None));
+
+/// Counts a present and logs the frame rate every [`HEARTBEAT`].
+fn heartbeat() {
+    let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    frames.0 += 1;
+    let count = frames.0;
+    match frames.1 {
+        None => frames.1 = Some((Instant::now(), count)),
+        Some((since, at)) if since.elapsed() >= HEARTBEAT => {
+            let presented = u32::try_from(count - at).unwrap_or(u32::MAX);
+            let rate = f64::from(presented) / since.elapsed().as_secs_f64();
+            frames.1 = Some((Instant::now(), count));
+            drop(frames);
+            tracing::info!(target: "d3d12", frames = count, fps = format_args!("{rate:.1}"), "frames presented");
+        }
+        Some(_) => {}
+    }
 }
 
 #[cfg(test)]

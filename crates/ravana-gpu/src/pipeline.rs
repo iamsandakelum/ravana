@@ -203,7 +203,8 @@ pub(crate) unsafe extern "system" fn create_compute(
     unsafe { make(PipelineKind::Compute, iid, out) }
 }
 
-/// `CreateComputePipelineStateX(desc, iid, out)`.
+/// `CreateComputePipelineStateX(desc, extension count, extensions, iid,
+/// out)`.
 ///
 /// # Safety
 ///
@@ -211,6 +212,8 @@ pub(crate) unsafe extern "system" fn create_compute(
 pub(crate) unsafe extern "system" fn create_compute_x(
     device: *mut c_void,
     desc: *const c_void,
+    _extension_count: u32,
+    _extensions: *const c_void,
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {

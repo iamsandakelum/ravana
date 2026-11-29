@@ -9,4 +9,6 @@ mod prepare;
 
 pub use boot::{BOOT_MAGIC, BootRecord};
 pub use error::{LoaderError, LoaderResult};
-pub use prepare::{FORMAT_VERSION, RUNTIME_DLL, RUNTIME_ENTRY, prepare_executable};
+pub use prepare::{
+    FORMAT_VERSION, RUNTIME_DLL, RUNTIME_ENTRY, prepare_executable, prepare_library,
+};
