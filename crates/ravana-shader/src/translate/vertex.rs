@@ -165,9 +165,9 @@ mod tests {
     use crate::container::{Container, Tag};
     use crate::dxil::container::Kind;
     use crate::isa::{Encoding, decode};
-    use crate::native::{Output, Program, Stage, StageIo, Usage, Vertex, VertexInput};
+    use crate::native::{Output, PixelInput, Program, Stage, StageIo, Usage, Vertex, VertexInput};
     use crate::signature::{Signature, SignatureElement, Signatures};
-    use crate::translate::run::plain_pixel;
+    use crate::translate::run::{plain_pixel, v, vop3};
     use crate::translate::{Refusal, Translation, translate};
 
     /// `s_swappc_b64 s[4:5], s[4:5]`: the call of the fetch program.
@@ -321,6 +321,108 @@ mod tests {
         };
         assert_eq!(read(0x80), Ok(()));
         assert!(read(0x80 + 32).is_err());
+    }
+
+    /// The console signature of a position, four 16-bit values and two
+    /// more, which pack into one parameter.
+    fn packed_signature() -> Signature {
+        Signature {
+            elements: vec![
+                element("SV_Position", 1, 3, 0, 0xF),
+                element("COLOR", 0, 6, 1, 0xF),
+                element("TEXCOORD", 0, 6, 2, 0x3),
+            ],
+        }
+    }
+
+    /// A vertex program exporting all four dwords of a packed parameter
+    /// links with a pixel program reading the last, which lies past both
+    /// registers' own dwords, and the driver takes the pipeline. Skipped
+    /// without a Direct3D 12 device.
+    #[test]
+    fn links_packed_parameters() {
+        let mut words = vec![FETCH];
+        words.extend(export(12, [4, 5, 6, 7], true));
+        words.extend(export(32, [4, 5, 6, 7], false));
+        words.push(END);
+        let signatures = Signatures {
+            input: Signature {
+                elements: vec![element("POSITION", 0, 3, 0, 0xF)],
+            },
+            output: packed_signature(),
+            primitive: Signature::default(),
+        };
+        let outputs = vec![output(Usage::Generic, 1, 0, true)];
+        let vertex = translate(&program(&words, outputs, 0), &signatures).unwrap();
+        assert_eq!(
+            part(&vertex.container, Tag::OSG1),
+            [
+                (String::from("SV_Position"), 0xF),
+                (String::from("COLOR"), 0x3),
+                (String::from("TEXCOORD"), 0x3)
+            ]
+        );
+        let slot = 0x100 | 3 << 6;
+        let mut code = vop3("v_interp_p1ll_f16", 2, [slot, v(0), 0], 0).to_vec();
+        code.extend(vop3("v_interp_p2_f16", 3, [slot, v(1), v(2)], 0));
+        code.extend([0xF800_180F, 0x0303_0302, END]);
+        let target = element("SV_Target", 64, 3, 0, 0xF);
+        let pixel = Program {
+            stage: Stage::Ps,
+            wave64: false,
+            vgprs: 8,
+            sgprs: 8,
+            lds_bytes: 0,
+            layout: Vec::new(),
+            bindings: Vec::new(),
+            io: StageIo::Pixel {
+                inputs: vec![PixelInput {
+                    usage: Usage::Generic,
+                    row: 1,
+                    mask: 3,
+                    attribute: 0,
+                    flat: false,
+                    half: true,
+                    packed: true,
+                    second_row: 2,
+                }],
+                input_address: 2,
+                shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: code.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        };
+        let reading = Signatures {
+            input: packed_signature(),
+            output: Signature {
+                elements: vec![target],
+            },
+            primitive: Signature::default(),
+        };
+        let pixel = translate(&pixel, &reading).unwrap();
+        for container in [&vertex.container, &pixel.container] {
+            if let Some(verdict) = ravana_d3d::validate_dxil(container) {
+                assert_eq!(verdict, Ok(()));
+            }
+        }
+        let Ok(gpu) = ravana_d3d::Gpu::new() else {
+            return;
+        };
+        let inputs = [ravana_d3d::VertexInput {
+            name: String::from("POSITION"),
+            index: 0,
+            kind: ravana_d3d::InputKind::Float,
+            columns: 4,
+        }];
+        ravana_d3d::GraphicsProgram::vertex(
+            &gpu,
+            &vertex.container,
+            &pixel.container,
+            &inputs,
+            &[ravana_d3d::RootParameter::Cbv(0)],
+            true,
+        )
+        .unwrap();
     }
 
     /// A program passing its attribute to the position and a parameter.
