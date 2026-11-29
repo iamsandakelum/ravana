@@ -5,10 +5,10 @@ use std::mem::ManuallyDrop;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
     D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER,
-    ID3D12GraphicsCommandList,
+    D3D12_TEXTURE_COPY_LOCATION, ID3D12GraphicsCommandList,
 };
 
-use crate::{Buffer, ComputeProgram, DescriptorHeap, Timestamps};
+use crate::{Buffer, ComputeProgram, DescriptorHeap, SamplerHeap, Timestamps};
 
 /// A command list being recorded by [`crate::Gpu::run`].
 #[derive(Debug)]
@@ -42,6 +42,30 @@ impl<'list> Commands<'list> {
     /// the program whose root signature indexes it.
     pub fn use_heap(&mut self, heap: &DescriptorHeap) {
         unsafe { self.list.SetDescriptorHeaps(&[Some(heap.heap().clone())]) };
+    }
+
+    /// Makes `views` and `samplers` the heaps programs take views and
+    /// samplers from by index; set before the program.
+    pub fn use_heaps(&mut self, views: &DescriptorHeap, samplers: &SamplerHeap) {
+        unsafe {
+            self.list
+                .SetDescriptorHeaps(&[Some(views.heap().clone()), Some(samplers.heap().clone())]);
+        }
+    }
+
+    /// Copies a texture layer to or from a buffer, as `destination` and
+    /// `source` locate them.
+    pub(crate) fn copy_region(
+        &mut self,
+        destination: D3D12_TEXTURE_COPY_LOCATION,
+        source: D3D12_TEXTURE_COPY_LOCATION,
+    ) {
+        unsafe {
+            self.list
+                .CopyTextureRegion(&raw const destination, 0, 0, 0, &raw const source, None);
+        }
+        drop(ManuallyDrop::into_inner(destination.pResource));
+        drop(ManuallyDrop::into_inner(source.pResource));
     }
 
     /// Binds `buffer` as the root constant buffer view at `index`.

@@ -1241,3 +1241,343 @@ impl Translator<'_> {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ravana_d3d::{Gpu, SamplerState, TexelFormat, Texture, TextureView};
+
+    use super::{DIM_2D, DIM_2D_ARRAY, DIM_CUBE, FLOAT, UINT, WRITABLE};
+    use crate::isa::Encoding;
+    use crate::translate::run::{
+        BASE, Image, LITERAL, compute, execute, global, inline, opcode, sopp, v, vop1, vop2,
+    };
+
+    /// An image instruction on data registers from `data`, at address
+    /// registers `addresses` (several make the form that lists them),
+    /// through the image and sampler descriptors from scalar registers
+    /// `descriptors`, of dimension `dimension` and channel mask `dmask`;
+    /// `glc` gives atomics' old values back.
+    fn mimg(
+        name: &str,
+        data: u32,
+        addresses: &[u32],
+        [resource, sampler]: [u32; 2],
+        [dimension, dmask]: [u32; 2],
+        glc: bool,
+    ) -> Vec<u32> {
+        let op = opcode(Encoding::Mimg, name);
+        let rest = &addresses[1..];
+        let extra = u32::try_from(rest.len().div_ceil(4)).unwrap();
+        let mut words = vec![
+            0x3C << 26
+                | (op & 0x7F) << 18
+                | u32::from(glc) << 13
+                | dmask << 8
+                | dimension << 3
+                | extra << 1
+                | op >> 7,
+            (sampler / 4) << 21 | (resource / 4) << 16 | data << 8 | addresses[0],
+        ];
+        for chunk in rest.chunks(4) {
+            words.push(
+                chunk
+                    .iter()
+                    .zip([0, 8, 16, 24])
+                    .fold(0, |word, (&register, shift)| word | register << shift),
+            );
+        }
+        words
+    }
+
+    /// A three-source vector operation, taking the absolute value of the
+    /// sources whose bits `absolute` sets.
+    fn vop3(name: &str, destination: u32, sources: [u32; 3], absolute: u32) -> [u32; 2] {
+        [
+            0x35 << 26 | opcode(Encoding::Vop3, name) << 16 | absolute << 8 | destination,
+            sources[2] << 18 | sources[1] << 9 | sources[0],
+        ]
+    }
+
+    /// `s_mov_b32` of a literal into scalar register `register`.
+    fn scalar_literal(register: u32, value: u32) -> [u32; 2] {
+        [
+            0x17D << 23 | register << 16 | opcode(Encoding::Sop1, "s_mov_b32") << 8 | LITERAL,
+            value,
+        ]
+    }
+
+    /// An image descriptor naming the view at heap index `index` of view
+    /// variant `variant`.
+    const fn descriptor(index: u32, variant: u32) -> [u32; 8] {
+        [0, 0, 0, 0, 0, 0, variant << 25, index]
+    }
+
+    /// The words of `parts`, in order.
+    fn assemble(parts: &[&[u32]]) -> Vec<u32> {
+        parts.concat()
+    }
+
+    /// The bytes of `words`.
+    fn bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    /// The dwords of `bytes`.
+    fn words(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect()
+    }
+
+    /// Loads, stores and atomics reach texels by integer coordinates through
+    /// the views the image descriptors name.
+    #[test]
+    fn loads_stores_and_atomics() {
+        let Ok(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let source = Texture::new(&gpu, TexelFormat::R32Uint, [4, 4, 2], false).unwrap();
+        let texels: Vec<u32> = (0..32)
+            .map(|at| 1000 * (at / 16) + 10 * ((at / 4) % 4) + at % 4)
+            .collect();
+        source.upload(&mut gpu, &bytes(&texels)).unwrap();
+        let target = Texture::new(&gpu, TexelFormat::R32Uint, [4, 4, 2], true).unwrap();
+        target.upload(&mut gpu, &[0; 128]).unwrap();
+        let array = [DIM_2D_ARRAY, 1];
+        let code = assemble(&[
+            &[vop2("v_and_b32", 1, inline(3), v(0))],
+            &[vop2("v_lshrrev_b32", 2, inline(2), v(0))],
+            &[vop2("v_and_b32", 2, inline(3), v(2))],
+            &[vop2("v_lshrrev_b32", 5, inline(4), v(0))],
+            &mimg("image_load", 3, &[1, 2, 5], [4, 0], array, false),
+            &[sopp("s_waitcnt", 0)],
+            &[vop2("v_add_nc_u32", 8, inline(7), v(3))],
+            &mimg(
+                "image_store",
+                8,
+                &[1, 2, 5],
+                [12, 0],
+                [DIM_2D_ARRAY, 0xF],
+                false,
+            ),
+            &[vop1("v_mov_b32", 12, LITERAL), 100],
+            &mimg("image_atomic_add", 12, &[1, 2, 5], [12, 0], array, true),
+            &[sopp("s_waitcnt", 0)],
+            &[vop2("v_lshlrev_b32", 6, inline(2), v(0))],
+            &global("global_store_dword", 6, 3, 0, 0, 0, false),
+            &global("global_store_dword", 6, 12, 0, 0, 128, false),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let user = assemble(&[
+            &[BASE, 0, 0, 0],
+            &descriptor(3, UINT),
+            &descriptor(4, WRITABLE | UINT),
+        ]);
+        let images = [
+            Image {
+                index: 3,
+                texture: &source,
+                view: TextureView::Array,
+                writable: false,
+            },
+            Image {
+                index: 4,
+                texture: &target,
+                view: TextureView::Array,
+                writable: true,
+            },
+        ];
+        let program = compute(&code, false, 32, 0);
+        let memory = execute(&mut gpu, &program, 1, &user, &[0; 64], &images, &[]);
+        let written = words(&target.download(&mut gpu).unwrap());
+        for (lane, &texel) in texels.iter().enumerate() {
+            assert_eq!(memory[lane], texel, "load {lane}");
+            assert_eq!(memory[32 + lane], texel + 7, "atomic {lane}");
+            assert_eq!(written[lane], texel + 107, "store {lane}");
+        }
+    }
+
+    /// Samples and gathers at level zero read the texels the coordinates
+    /// name, with samplers from the heap and built from constants alike.
+    #[test]
+    fn samples_and_gathers() {
+        let Ok(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let texture = Texture::new(&gpu, TexelFormat::R32Float, [4, 4, 1], false).unwrap();
+        let texel = |x: usize, y: usize| f32::from(u8::try_from(4 * y + x).unwrap()) + 0.25;
+        let texels: Vec<u32> = (0..16).map(|at| texel(at % 4, at / 4).to_bits()).collect();
+        texture.upload(&mut gpu, &bytes(&texels)).unwrap();
+        let mut coordinates = vec![0_u32; 64];
+        for lane in 0..32_usize {
+            let (x, y) = (lane % 4, (lane / 4) % 4);
+            let beyond = if lane >= 16 { 1.0 } else { 0.0 };
+            let (x, y) = (
+                f32::from(u8::try_from(x).unwrap()),
+                f32::from(u8::try_from(y).unwrap()),
+            );
+            coordinates[2 * lane] = ((x + 0.5) / 4.0 + beyond).to_bits();
+            coordinates[2 * lane + 1] = ((y + 0.5) / 4.0).to_bits();
+        }
+        let flat = [DIM_2D, 1];
+        let code = assemble(&[
+            &[vop2("v_lshlrev_b32", 6, inline(3), v(0))],
+            &global("global_load_dword", 6, 0, 0, 1, 0, false),
+            &global("global_load_dword", 6, 0, 0, 2, 4, false),
+            &scalar_literal(16, 0x92),
+            &scalar_literal(17, 0x00C0_0000),
+            &scalar_literal(18, 0x1400_0000),
+            &scalar_literal(19, 0),
+            &[sopp("s_waitcnt", 0)],
+            &mimg("image_sample_lz", 3, &[1, 2], [4, 12], flat, false),
+            &mimg("image_sample_lz", 4, &[1, 2], [4, 16], flat, false),
+            &mimg("image_gather4_lz", 8, &[1, 2], [4, 12], flat, false),
+            &[sopp("s_waitcnt", 0)],
+            &[vop2("v_lshlrev_b32", 7, inline(2), v(0))],
+            &[vop2("v_lshlrev_b32", 13, inline(4), v(0))],
+            &global("global_store_dword", 7, 3, 0, 0, 256, false),
+            &global("global_store_dword", 7, 4, 0, 0, 384, false),
+            &global("global_store_dwordx4", 13, 8, 0, 0, 512, false),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let user = assemble(&[&[BASE, 0, 0, 0], &descriptor(3, FLOAT), &[0, 0, 0, 5 << 12]]);
+        let images = [Image {
+            index: 3,
+            texture: &texture,
+            view: TextureView::Array,
+            writable: false,
+        }];
+        let samplers = [(5, SamplerState::default())];
+        let program = compute(&code, false, 32, 0);
+        let memory = execute(
+            &mut gpu,
+            &program,
+            1,
+            &user,
+            &[coordinates, vec![0; 192]].concat(),
+            &images,
+            &samplers,
+        );
+        for lane in 0..32_usize {
+            let x = if lane >= 16 { 3 } else { lane % 4 };
+            let y = (lane / 4) % 4;
+            let expected = texel(x, y).to_bits();
+            assert_eq!(memory[64 + lane], expected, "sample {lane}");
+            assert_eq!(memory[96 + lane], expected, "static sampler {lane}");
+            let right = if lane >= 16 { 3 } else { (x + 1).min(3) };
+            let below = (y + 1).min(3);
+            let gathered = [
+                texel(x, below),
+                texel(right, below),
+                texel(right, y),
+                texel(x, y),
+            ]
+            .map(f32::to_bits);
+            assert_eq!(
+                &memory[128 + 4 * lane..132 + 4 * lane],
+                &gathered,
+                "gather {lane}"
+            );
+        }
+    }
+
+    /// Cube coordinates made by the console's cube instructions sample the
+    /// face and texel the direction points at.
+    #[test]
+    fn samples_cubes() {
+        let Ok(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let texture = Texture::new(&gpu, TexelFormat::R32Float, [2, 2, 6], false).unwrap();
+        let texels: Vec<u32> = (0..24)
+            .map(|at: u8| f32::from((at / 4) * 10 + at % 4 + 1))
+            .map(f32::to_bits)
+            .collect();
+        texture.upload(&mut gpu, &bytes(&texels)).unwrap();
+        let directions: Vec<[f32; 3]> = (0..32)
+            .map(|lane| {
+                let axis = lane % 6;
+                let a = [0.3, -0.3, 0.6, -0.6][(lane / 6) % 4];
+                let b = [0.4, -0.7, -0.2, 0.7][(lane / 3) % 4];
+                let major = if axis % 2 == 0 { 1.0 } else { -1.0 };
+                match axis / 2 {
+                    0 => [major, a, b],
+                    1 => [a, major, b],
+                    _ => [a, b, major],
+                }
+            })
+            .collect();
+        let mut memory = vec![0_u32; 160];
+        for (lane, direction) in directions.iter().enumerate() {
+            for (axis, &value) in direction.iter().enumerate() {
+                memory[4 * lane + axis] = value.to_bits();
+            }
+        }
+        let cube = [DIM_CUBE, 1];
+        let code = assemble(&[
+            &[vop2("v_lshlrev_b32", 9, inline(4), v(0))],
+            &global("global_load_dwordx3", 9, 0, 0, 1, 0, false),
+            &[sopp("s_waitcnt", 0)],
+            &vop3("v_cubeid_f32", 4, [v(1), v(2), v(3)], 0),
+            &vop3("v_cubesc_f32", 5, [v(1), v(2), v(3)], 0),
+            &vop3("v_cubetc_f32", 6, [v(1), v(2), v(3)], 0),
+            &vop3("v_cubema_f32", 7, [v(1), v(2), v(3)], 0),
+            &vop3("v_rcp_f32", 7, [v(7), 0, 0], 1),
+            &vop3("v_fma_f32", 5, [v(5), v(7), LITERAL], 0),
+            &[1.5_f32.to_bits()],
+            &vop3("v_fma_f32", 6, [v(6), v(7), LITERAL], 0),
+            &[1.5_f32.to_bits()],
+            &mimg("image_sample_lz", 8, &[5, 6, 4], [4, 12], cube, false),
+            &[sopp("s_waitcnt", 0)],
+            &[vop2("v_lshlrev_b32", 10, inline(2), v(0))],
+            &global("global_store_dword", 10, 8, 0, 0, 512, false),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let user = assemble(&[&[BASE, 0, 0, 0], &descriptor(3, FLOAT), &[0, 0, 0, 5 << 12]]);
+        let images = [Image {
+            index: 3,
+            texture: &texture,
+            view: TextureView::Cubes,
+            writable: false,
+        }];
+        let samplers = [(5, SamplerState::default())];
+        let program = compute(&code, false, 32, 0);
+        let memory = execute(&mut gpu, &program, 1, &user, &memory, &images, &samplers);
+        for (lane, &[x, y, z]) in directions.iter().enumerate() {
+            let (face, across, down, major) = if z.abs() >= x.abs() && z.abs() >= y.abs() {
+                (
+                    4 + usize::from(z < 0.0),
+                    if z < 0.0 { -x } else { x },
+                    -y,
+                    z.abs(),
+                )
+            } else if y.abs() >= x.abs() {
+                (
+                    2 + usize::from(y < 0.0),
+                    x,
+                    if y < 0.0 { -z } else { z },
+                    y.abs(),
+                )
+            } else {
+                (
+                    usize::from(x < 0.0),
+                    if x < 0.0 { z } else { -z },
+                    -y,
+                    x.abs(),
+                )
+            };
+            let column = usize::from(across / major > 0.0);
+            let row = usize::from(down / major > 0.0);
+            let expected =
+                f32::from(u8::try_from(face * 10 + row * 2 + column + 1).unwrap()).to_bits();
+            assert_eq!(
+                memory[128 + lane],
+                expected,
+                "direction {lane}: {x} {y} {z}"
+            );
+        }
+    }
+}

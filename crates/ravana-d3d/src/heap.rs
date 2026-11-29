@@ -1,16 +1,159 @@
-//! Shader-visible descriptor heaps of buffer views, which programs index
-//! directly.
+//! Shader-visible descriptor heaps of buffer and texture views and of
+//! samplers, which programs index directly.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_UAV_DIMENSION_BUFFER,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12DescriptorHeap,
+    D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_COMPARISON_FUNC_LESS_EQUAL,
+    D3D12_COMPARISON_FUNC_NEVER, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE,
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FILTER,
+    D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+    D3D12_TEX2D_ARRAY_SRV, D3D12_TEX2D_ARRAY_UAV, D3D12_TEXCUBE_ARRAY_SRV,
+    D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_UAV_DIMENSION_BUFFER,
+    D3D12_UAV_DIMENSION_TEXTURE2DARRAY, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12DescriptorHeap,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 
 use crate::error::check;
-use crate::{Buffer, D3dError, D3dResult, Gpu};
+use crate::{Buffer, D3dError, D3dResult, Gpu, Texture};
+
+/// The mapping that reads each channel as itself.
+const IDENTITY_MAPPING: u32 = 0x1688;
+
+/// How a texture view sees a texture's layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextureView {
+    /// As an array of two-dimensional layers.
+    Array,
+    /// As an array of cubes, six layers each.
+    Cubes,
+}
+
+/// How a sampler filters and addresses texels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SamplerState {
+    /// Blends neighbouring texels rather than taking the nearest.
+    pub linear: bool,
+    /// Wraps coordinates rather than clamping them to the edge.
+    pub wrap: bool,
+    /// Compares with a depth, passing at or below it.
+    pub compare: bool,
+}
+
+/// A shader-visible heap of samplers.
+#[derive(Debug)]
+pub struct SamplerHeap {
+    /// The heap.
+    heap: ID3D12DescriptorHeap,
+    /// Where its first sampler is written.
+    start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    /// Bytes between samplers.
+    stride: usize,
+    /// How many samplers it holds.
+    count: u32,
+}
+
+/// A shader-visible heap of `count` descriptors of `kind`: the heap, its
+/// first descriptor's handle and the stride.
+///
+/// # Errors
+///
+/// Returns an error when the runtime refuses the heap.
+fn shader_heap(
+    gpu: &Gpu,
+    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+    count: u32,
+) -> D3dResult<(ID3D12DescriptorHeap, D3D12_CPU_DESCRIPTOR_HANDLE, usize)> {
+    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: kind,
+        NumDescriptors: count,
+        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        NodeMask: 0,
+    };
+    let heap: ID3D12DescriptorHeap = check("CreateDescriptorHeap", unsafe {
+        gpu.device().CreateDescriptorHeap(&raw const desc)
+    })?;
+    let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    let stride = unsafe { gpu.device().GetDescriptorHandleIncrementSize(kind) };
+    Ok((heap, start, usize::try_from(stride).unwrap_or(0)))
+}
+
+/// The handle of slot `index` of a heap of `count` slots from `start`,
+/// `stride` bytes apart.
+///
+/// # Errors
+///
+/// Returns [`D3dError::Range`] when `index` is outside the heap.
+fn slot(
+    start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    stride: usize,
+    count: u32,
+    index: u32,
+) -> D3dResult<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    if index >= count {
+        return Err(D3dError::Range("descriptor index"));
+    }
+    let at = usize::try_from(index).map_err(|_| D3dError::Range("descriptor index"))?;
+    Ok(D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: start.ptr + at * stride,
+    })
+}
+
+impl SamplerHeap {
+    /// A heap of `count` samplers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime refuses the heap.
+    pub fn new(gpu: &Gpu, count: u32) -> D3dResult<Self> {
+        let (heap, start, stride) = shader_heap(gpu, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, count)?;
+        Ok(Self {
+            heap,
+            start,
+            stride,
+            count,
+        })
+    }
+
+    /// Writes a sampler of `state` at `index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`D3dError::Range`] when `index` is outside the heap.
+    pub fn sampler(&self, gpu: &Gpu, index: u32, state: SamplerState) -> D3dResult<()> {
+        let handle = slot(self.start, self.stride, self.count, index)?;
+        let filter = i32::from(state.linear) * 0x15 + i32::from(state.compare) * 0x80;
+        let address = if state.wrap {
+            D3D12_TEXTURE_ADDRESS_MODE_WRAP
+        } else {
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP
+        };
+        let desc = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER(filter),
+            AddressU: address,
+            AddressV: address,
+            AddressW: address,
+            MipLODBias: 0.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: if state.compare {
+                D3D12_COMPARISON_FUNC_LESS_EQUAL
+            } else {
+                D3D12_COMPARISON_FUNC_NEVER
+            },
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+        };
+        unsafe { gpu.device().CreateSampler(&raw const desc, handle) };
+        Ok(())
+    }
+
+    /// The heap.
+    pub(crate) fn heap(&self) -> &ID3D12DescriptorHeap {
+        &self.heap
+    }
+}
 
 /// A shader-visible heap of resource views.
 #[derive(Debug)]
@@ -88,6 +231,89 @@ impl DescriptorHeap {
             gpu.device().CreateUnorderedAccessView(
                 buffer.map(Buffer::resource),
                 None,
+                Some(&raw const desc),
+                handle,
+            );
+        }
+        Ok(())
+    }
+
+    /// Writes at `index` a view of `texture` as `view` sees it, for reading
+    /// and writing when `writable` (writable views see arrays only).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`D3dError::Range`] when `index` is outside the heap.
+    pub fn texture_view(
+        &self,
+        gpu: &Gpu,
+        index: u32,
+        texture: &Texture,
+        view: TextureView,
+        writable: bool,
+    ) -> D3dResult<()> {
+        let handle = slot(self.start, self.stride, self.count, index)?;
+        let format = texture.format().dxgi();
+        let layers = texture.layers();
+        if writable {
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                        MipSlice: 0,
+                        FirstArraySlice: 0,
+                        ArraySize: layers,
+                        PlaneSlice: 0,
+                    },
+                },
+            };
+            unsafe {
+                gpu.device().CreateUnorderedAccessView(
+                    Some(texture.resource()),
+                    None,
+                    Some(&raw const desc),
+                    handle,
+                );
+            }
+            return Ok(());
+        }
+        let (dimension, contents) = match view {
+            TextureView::Array => (
+                D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        FirstArraySlice: 0,
+                        ArraySize: layers,
+                        PlaneSlice: 0,
+                        ResourceMinLODClamp: 0.0,
+                    },
+                },
+            ),
+            TextureView::Cubes => (
+                D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        First2DArrayFace: 0,
+                        NumCubes: layers / 6,
+                        ResourceMinLODClamp: 0.0,
+                    },
+                },
+            ),
+        };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: dimension,
+            Shader4ComponentMapping: IDENTITY_MAPPING,
+            Anonymous: contents,
+        };
+        unsafe {
+            gpu.device().CreateShaderResourceView(
+                texture.resource(),
                 Some(&raw const desc),
                 handle,
             );

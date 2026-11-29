@@ -1,12 +1,17 @@
 //! Runs translated compute programs on this PC's graphics card in tests.
 //! Console machine code is assembled by opcode name, translated, and
-//! dispatched with a context, a page directory and one buffer of game
-//! memory at [`BASE`], so results can be checked against the console's.
+//! dispatched with a context, a page directory, one buffer of game memory
+//! at [`BASE`] and any textures and samplers a test gives, so results can be
+//! checked against the console's.
 
-use ravana_d3d::{Buffer, ComputeProgram, DescriptorHeap, Gpu, MemoryKind, RootParameter};
+use ravana_d3d::{
+    Buffer, ComputeProgram, DescriptorHeap, Gpu, MemoryKind, RootParameter, SamplerHeap,
+    SamplerState, Texture, TextureView,
+};
 
+use super::image::SAMPLER_SLOT;
 use super::memory::DIRECTORY_SLOT;
-use super::{CONTEXT_BYTES, translate};
+use super::{CONTEXT_BYTES, StaticSampler, translate};
 use crate::isa::Encoding;
 use crate::native::{Dispatch, Program, Stage, StageIo};
 use crate::signature::Signatures;
@@ -24,7 +29,41 @@ const DIRECTORY_VIEW: u32 = 1;
 const MEMORY_VIEW: u32 = 2;
 
 /// The user registers a test program gets.
-const USER_REGISTERS: u32 = 8;
+const USER_REGISTERS: u32 = 24;
+
+/// How many views the resource heap holds.
+const VIEWS: u32 = 64;
+
+/// How many samplers the sampler heap holds.
+const SAMPLERS: u32 = 128;
+
+/// The sampler heap index of the first sampler made for the samplers a
+/// program builds from constants.
+const STATIC_SAMPLERS: u32 = 64;
+
+/// A texture view a test program reads or writes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Image<'t> {
+    /// Its resource heap index.
+    pub(crate) index: u32,
+    /// The texture.
+    pub(crate) texture: &'t Texture,
+    /// How the view sees the texture.
+    pub(crate) view: TextureView,
+    /// Whether the view is for writing.
+    pub(crate) writable: bool,
+}
+
+/// The sampler a test makes for a sampler a program builds from constants:
+/// bilinear when its descriptor asks for it, wrapping when it wraps.
+fn static_state(sampler: StaticSampler) -> SamplerState {
+    let [first, _, third, _] = sampler.words;
+    SamplerState {
+        linear: (third >> 20) & 3 != 0,
+        wrap: first.trailing_zeros() >= 3,
+        compare: sampler.compare,
+    }
+}
 
 /// The source field naming vector register `register`.
 pub(crate) const fn v(register: u32) -> u32 {
@@ -41,7 +80,7 @@ pub(crate) const fn inline(value: i32) -> u32 {
 }
 
 /// The opcode of `name` in `encoding`.
-fn opcode(encoding: Encoding, name: &str) -> u32 {
+pub(crate) fn opcode(encoding: Encoding, name: &str) -> u32 {
     let at = encoding
         .table()
         .iter()
@@ -160,31 +199,60 @@ pub(crate) fn run(
     memory: &[u32],
 ) -> Option<Vec<u32>> {
     let mut gpu = Gpu::new().ok()?;
+    Some(execute(&mut gpu, program, groups, user, memory, &[], &[]))
+}
+
+/// Runs `program` on `gpu` as [`run`] does, with `images` in the resource
+/// heap and `samplers` in the sampler heap at their indices; samplers the
+/// program builds from constants are made as [`static_state`] says.
+pub(crate) fn execute(
+    gpu: &mut Gpu,
+    program: &Program,
+    groups: u32,
+    user: &[u32],
+    memory: &[u32],
+    images: &[Image<'_>],
+    samplers: &[(u32, SamplerState)],
+) -> Vec<u32> {
     let translation = translate(program, &Signatures::default()).unwrap();
     let pages = (memory.len() * 4).div_ceil(1 << 16).max(1);
-    let memory_buffer = buffer_of(&gpu, memory, pages << 16, true);
+    let memory_buffer = buffer_of(gpu, memory, pages << 16, true);
     let first_page = (BASE >> 16) as usize;
     let mut entries = vec![0_u32; (first_page + pages) * 2];
     for page in 0..pages {
         entries[(first_page + page) * 2] = MEMORY_VIEW;
         entries[(first_page + page) * 2 + 1] = u32::try_from(page << 16).unwrap();
     }
-    let directory = buffer_of(&gpu, &entries, entries.len() * 4, true);
+    let directory = buffer_of(gpu, &entries, entries.len() * 4, true);
     let mut context = vec![0_u32; CONTEXT_BYTES as usize / 4];
     context[..user.len()].copy_from_slice(user);
     context[DIRECTORY_SLOT as usize] = DIRECTORY_VIEW;
-    let context = buffer_of(&gpu, &context, CONTEXT_BYTES as usize, false);
-    let heap = DescriptorHeap::new(&gpu, 3).unwrap();
-    heap.raw_view(&gpu, 0, None).unwrap();
-    heap.raw_view(&gpu, DIRECTORY_VIEW, Some(&directory))
+    let heap = DescriptorHeap::new(gpu, VIEWS).unwrap();
+    heap.raw_view(gpu, 0, None).unwrap();
+    heap.raw_view(gpu, DIRECTORY_VIEW, Some(&directory))
         .unwrap();
-    heap.raw_view(&gpu, MEMORY_VIEW, Some(&memory_buffer))
+    heap.raw_view(gpu, MEMORY_VIEW, Some(&memory_buffer))
         .unwrap();
+    for image in images {
+        heap.texture_view(gpu, image.index, image.texture, image.view, image.writable)
+            .unwrap();
+    }
+    let sampler_heap = SamplerHeap::new(gpu, SAMPLERS).unwrap();
+    for &(index, state) in samplers {
+        sampler_heap.sampler(gpu, index, state).unwrap();
+    }
+    for (&sampler, slot) in translation.samplers.iter().zip(0_u32..) {
+        sampler_heap
+            .sampler(gpu, STATIC_SAMPLERS + slot, static_state(sampler))
+            .unwrap();
+        context[(SAMPLER_SLOT + slot) as usize] = STATIC_SAMPLERS + slot;
+    }
+    let context = buffer_of(gpu, &context, CONTEXT_BYTES as usize, false);
     let pipeline =
-        ComputeProgram::from_dxil(&gpu, &translation.container, &[RootParameter::Cbv(0)], true)
+        ComputeProgram::from_dxil(gpu, &translation.container, &[RootParameter::Cbv(0)], true)
             .unwrap();
     gpu.run(|commands| {
-        commands.use_heap(&heap);
+        commands.use_heaps(&heap, &sampler_heap);
         commands.use_program(&pipeline);
         commands.root_cbv(0, &context);
         commands.dispatch(groups, 1, 1);
@@ -192,12 +260,10 @@ pub(crate) fn run(
     .unwrap();
     let mut bytes = vec![0; memory.len() * 4];
     assert!(memory_buffer.read(0, &mut bytes));
-    Some(
-        bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| u32::from_le_bytes(*word))
-            .collect(),
-    )
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .collect()
 }

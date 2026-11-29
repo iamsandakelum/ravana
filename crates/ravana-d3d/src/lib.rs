@@ -7,6 +7,7 @@ mod error;
 mod gpu;
 mod heap;
 pub mod probe;
+mod texture;
 mod validate;
 
 pub use buffer::{Buffer, MemoryKind};
@@ -14,5 +15,6 @@ pub use commands::Commands;
 pub use compute::{ComputeProgram, RootParameter, Timestamps};
 pub use error::{D3dError, D3dResult};
 pub use gpu::Gpu;
-pub use heap::DescriptorHeap;
+pub use heap::{DescriptorHeap, SamplerHeap, SamplerState, TextureView};
+pub use texture::{TexelFormat, Texture};
 pub use validate::validate_dxil;
