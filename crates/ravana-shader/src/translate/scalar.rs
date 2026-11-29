@@ -557,23 +557,24 @@ impl Translator<'_> {
     }
 
     /// `s_wqm`: every quad of lanes with any bit of `value` set, all set.
+    /// No quad straddles the two words of a 64-bit mask, so each word is
+    /// done alone and a word known to be empty stays known.
     fn whole_quads(&mut self, value: Value, wide: bool) -> Value {
-        let constant = |translator: &mut Self, bits: u64| {
-            if wide {
-                translator.long(bits)
-            } else {
-                translator.int(u32::try_from(bits & u64::from(u32::MAX)).unwrap_or(0))
-            }
-        };
+        if wide {
+            let (low, high) = self.split(value);
+            let low = self.whole_quads(low, false);
+            let high = self.whole_quads(high, false);
+            return self.join(low, high);
+        }
         let mut any = value;
         for shift in 1..4 {
-            let amount = constant(self, shift);
+            let amount = self.int(shift);
             let shifted = self.binary(Binary::LShr, value, amount);
             any = self.binary(Binary::Or, any, shifted);
         }
-        let lowest = constant(self, 0x1111_1111_1111_1111);
+        let lowest = self.int(0x1111_1111);
         let lowest = self.binary(Binary::And, any, lowest);
-        let spread = constant(self, 0xF);
+        let spread = self.int(0xF);
         self.binary(Binary::Mul, lowest, spread)
     }
 
@@ -836,4 +837,42 @@ fn scalar_predicate(name: &str) -> Option<Predicate> {
         ("le", false) => Predicate::ULe,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::translate::run::{addresses, results, sop1, sopp, store, stored, vop1};
+
+    /// Every quad of `mask` with a bit set, all set.
+    fn whole_quads(mask: u32) -> u32 {
+        (0..8)
+            .map(|quad| 0xF << (4 * quad))
+            .filter(|&nibble| mask & nibble != 0)
+            .fold(0, |filled, nibble| filled | nibble)
+    }
+
+    /// `s_wqm_b64` and `s_wqm_b32` fill every quad with a bit set, in either
+    /// word of a pair.
+    #[test]
+    fn fills_whole_quads() {
+        let user = [0x8000_0001, 0x0010_0300, 0, 0x0420_0008];
+        let mut words = addresses().to_vec();
+        words.extend([
+            sop1("s_wqm_b64", 10, 2),
+            sop1("s_wqm_b64", 12, 4),
+            sop1("s_wqm_b32", 14, 3),
+        ]);
+        for (slot, register) in (0..).zip(10..15) {
+            words.push(vop1("v_mov_b32", 5, register));
+            words.extend(store(5, slot));
+        }
+        words.push(sopp("s_endpgm", 0));
+        let Some(memory) = results(&words, false, &user) else {
+            return;
+        };
+        let expected = [user[0], user[1], user[2], user[3], user[1]].map(whole_quads);
+        for (slot, want) in expected.into_iter().enumerate() {
+            assert_eq!(stored(&memory, slot, 32), &[want; 32][..], "slot {slot}");
+        }
+    }
 }
