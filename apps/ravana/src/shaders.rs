@@ -892,6 +892,25 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
                 program.sgprs,
                 bytes(program.code.len() as u64)
             );
+            if let StageIo::Pixel { inputs, .. } = &program.io {
+                for input in inputs {
+                    let _ = writeln!(
+                        out,
+                        "  attribute {} → row {}{} · mask {:#x}{}{}{}",
+                        input.attribute,
+                        input.row,
+                        if input.packed {
+                            format!(" and {}", input.second_row)
+                        } else {
+                            String::new()
+                        },
+                        input.mask,
+                        if input.half { " · 16-bit" } else { "" },
+                        if input.packed { " · packed" } else { "" },
+                        if input.flat { " · flat" } else { "" },
+                    );
+                }
+            }
             let listing = isa::listing(&program.patched_code(), program.wave64)
                 .with_context(|| format!("decoding {name}"))?;
             let _ = writeln!(out, "{listing}");
