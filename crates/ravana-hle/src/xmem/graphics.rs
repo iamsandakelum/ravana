@@ -2,9 +2,11 @@
 //! it lives in page-file sections, which the graphics layer opens as heaps
 //! of the PC's GPU, so shaders reach the game's bytes where the CPU sees
 //! them. Commits up to [`CHUNK`] take slices of shared chunk sections;
-//! larger ones get a section of their own. Either way a commit is one view
-//! of one section, mapped into a placeholder at the address the game gets,
-//! so its pages lie side by side for the GPU as they do for the CPU.
+//! larger ones get a section of their own, so a commit is one view of one
+//! section, mapped into a placeholder at the address the game gets, and its
+//! pages lie side by side for the GPU as they do for the CPU. Only commits
+//! larger than [`MAX_SECTION`], which the GPU cannot open as one heap, are
+//! cut into several views.
 //!
 //! Ravana's books hold every allocation it made this way and every view in
 //! it. Decommitting a whole view unmaps it and leaves its placeholder;
@@ -27,6 +29,10 @@ pub(crate) const CHUNK: usize = 64 << 20;
 
 /// The unit views are cut on: the host's allocation granularity.
 pub(crate) const UNIT: usize = 0x1_0000;
+
+/// The largest section Ravana makes: the PC's GPU refuses to open one of
+/// 4 GiB or more as a heap.
+pub(crate) const MAX_SECTION: usize = 3 << 30;
 
 /// The bytes of a host page, the unit of decommitment.
 const HOST_PAGE: usize = 0x1000;
@@ -305,10 +311,34 @@ impl Books {
         drop(chunk);
     }
 
-    /// Maps `bytes` of fresh chunk memory into the placeholder that exactly
-    /// covers `[at, at + bytes)`, protected as `allocation` says. Returns
-    /// false, with the chunk memory given back, when the host refuses.
+    /// Maps fresh chunk memory into the placeholder that exactly covers
+    /// `[at, at + bytes)`, protected as `allocation` says: one view, or one
+    /// per [`MAX_SECTION`] for more. Returns false, with nothing mapped,
+    /// when the host refuses.
     fn map(&mut self, at: usize, bytes: usize, allocation: Allocation) -> bool {
+        let mut start = at;
+        let end = at + bytes;
+        while start < end {
+            let piece = (end - start).min(MAX_SECTION);
+            if piece < end - start {
+                let _ = unsafe { vm::ensure_boundary(start + piece) };
+            }
+            if !self.map_piece(start, piece, allocation) {
+                for view in self.views_in(at, start) {
+                    self.unmap(view);
+                }
+                let _ = unsafe { vm::coalesce_placeholders(at, bytes) };
+                return false;
+            }
+            start += piece;
+        }
+        true
+    }
+
+    /// Maps `bytes` of fresh chunk memory, at most [`MAX_SECTION`], into the
+    /// placeholder that exactly covers `[at, at + bytes)`. Returns false,
+    /// with the chunk memory given back, when the host refuses.
+    fn map_piece(&mut self, at: usize, bytes: usize, allocation: Allocation) -> bool {
         let Some(taken) = self.take(bytes) else {
             return false;
         };

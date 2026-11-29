@@ -1,0 +1,653 @@
+//! Title memory on the GPU. Every section of the game's GPU-visible memory
+//! is an arena, and the page directory names, for every page the game
+//! maps, the window and offset where shaders find it. The console memory
+//! manager's events keep both in step as the game maps, unmaps and frees
+//! memory, from the first allocation on.
+//!
+//! The PC's driver pins every page of a section when it opens it as a
+//! heap, at about half a millisecond per MiB, and opening two at once is
+//! slower than one after another; so arenas open on a thread of their own,
+//! in the order they appear, once the device exists. Until an arena is
+//! open its windows are views of nothing. Work that must see every arena
+//! waits with [`Title::wait_open`].
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use ravana_core::memory::{Event, Section as Shown};
+use ravana_sys::section::Section;
+use windows::Win32::Foundation::{E_POINTER, HANDLE};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, ID3D12Device,
+    ID3D12Resource,
+};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Threading::GetCurrentProcess;
+
+use crate::arena::{self, Arena, Placed};
+use crate::directory::{self, Directory, PAGE, PAGE_BITS, PAGES};
+use crate::remap::{self, Remap};
+use crate::views::{DIRECTORY_VIEW, FIRST_WINDOW, MOST_VIEWS, Views, WINDOWS};
+
+/// The time between two report lines when nothing but the directory
+/// changed.
+const REPORT_EVERY: Duration = Duration::from_secs(30);
+
+/// The game's memory on the GPU.
+static TITLE: LazyLock<Title> = LazyLock::new(Title::new);
+
+/// What exists once the PC's device does.
+#[derive(Debug)]
+struct Host {
+    /// The device.
+    device: ID3D12Device,
+    /// The views programs index.
+    views: Views,
+    /// The directory's GPU copy.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the queues record remaps into it")
+    )]
+    directory: ID3D12Resource,
+}
+
+/// The arenas by section, the free windows, and the arenas gone.
+#[derive(Debug, Default)]
+struct Book {
+    /// Arenas by section id.
+    arenas: HashMap<u64, &'static Arena>,
+    /// Free runs of window slots: first slot to count.
+    free: BTreeMap<u32, u32>,
+    /// Arenas whose sections are gone, kept until the GPU is done with
+    /// them.
+    retired: Vec<&'static Arena>,
+    /// When the last report line went out, and the writes then.
+    reported: Option<(Instant, u64, usize, usize)>,
+}
+
+impl Book {
+    /// Takes `count` consecutive window slots, first-fit.
+    fn take_windows(&mut self, count: u32) -> Option<u32> {
+        let (start, length) = self
+            .free
+            .iter()
+            .find(|&(_, &length)| length >= count)
+            .map(|(&start, &length)| (start, length))?;
+        self.free.remove(&start);
+        if length > count {
+            self.free.insert(start + count, length - count);
+        }
+        Some(start)
+    }
+
+    /// Gives window slots `windows` back, joined with free neighbours.
+    fn give_windows(&mut self, windows: std::ops::Range<u32>) {
+        let mut start = windows.start;
+        let mut length = windows.end - windows.start;
+        let before = self
+            .free
+            .range(..start)
+            .next_back()
+            .map(|(&first, &run)| (first, run));
+        if let Some((first, run)) = before
+            && first + run == start
+        {
+            self.free.remove(&first);
+            start = first;
+            length += run;
+        }
+        if let Some(run) = self.free.remove(&windows.end) {
+            length += run;
+        }
+        self.free.insert(start, length);
+    }
+}
+
+/// Arenas waiting to be opened, and how many are waiting or opening.
+#[derive(Debug, Default)]
+struct Queue {
+    /// Arenas waiting, oldest first.
+    arenas: VecDeque<&'static Arena>,
+    /// Arenas waiting or being opened.
+    waiting: usize,
+    /// When the current run of openings began, its arenas and bytes so
+    /// far, and the working set before it.
+    run: Option<(Instant, usize, u64, usize)>,
+}
+
+/// Where a range of the game's memory is for fixed-function GPU work.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Resolved {
+    /// The arena buffer holding it.
+    pub(crate) buffer: &'static ID3D12Resource,
+    /// Its first byte's offset in the buffer.
+    pub(crate) offset: u64,
+    /// Its first byte's GPU address.
+    pub(crate) gpu: u64,
+}
+
+/// The game's memory on the GPU: arenas, windows and the page directory.
+#[derive(Debug)]
+pub(crate) struct Title {
+    /// The page directory.
+    directory: Directory,
+    /// The arena each window slot shows, from [`FIRST_WINDOW`].
+    windows: Box<[AtomicPtr<Arena>]>,
+    /// The arenas, the free windows and the arenas gone.
+    book: Mutex<Book>,
+    /// What exists once the device does.
+    host: OnceLock<Host>,
+    /// Arenas waiting to be opened.
+    queue: Mutex<Queue>,
+    /// Woken when an arena waits to be opened.
+    work: Condvar,
+    /// Woken when no arena waits to be opened.
+    idle: Condvar,
+    /// Pages mapped past the directory's reach, which shaders cannot see.
+    beyond: AtomicU64,
+    /// Sections that could not become arenas.
+    refused: AtomicU64,
+}
+
+impl Title {
+    /// Nothing mapped, no device yet.
+    pub(crate) fn new() -> Self {
+        Self {
+            directory: Directory::new(),
+            windows: std::iter::repeat_with(|| AtomicPtr::new(std::ptr::null_mut()))
+                .take(usize::try_from(WINDOWS).unwrap_or(0))
+                .collect(),
+            book: Mutex::new(Book {
+                free: BTreeMap::from([(FIRST_WINDOW, WINDOWS)]),
+                ..Book::default()
+            }),
+            host: OnceLock::new(),
+            queue: Mutex::new(Queue::default()),
+            work: Condvar::new(),
+            idle: Condvar::new(),
+            beyond: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+        }
+    }
+
+    /// Locks the queue of arenas to open.
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Puts `arena` in line to be opened.
+    fn enqueue(&self, arena: &'static Arena) {
+        let mut queue = self.queue();
+        queue.arenas.push_back(arena);
+        queue.waiting += 1;
+        drop(queue);
+        self.work.notify_one();
+    }
+
+    /// Opens every arena waiting, one after another, until none is left;
+    /// returns how many it opened. Logs each run of openings when it ends.
+    pub(crate) fn open_pending(&self) -> usize {
+        let Some(host) = self.host.get() else {
+            return 0;
+        };
+        let mut opened = 0;
+        loop {
+            let next = {
+                let mut queue = self.queue();
+                let next = queue.arenas.pop_front();
+                if next.is_some() && queue.run.is_none() {
+                    queue.run = Some((Instant::now(), 0, 0, working_set().0));
+                }
+                next
+            };
+            let Some(arena) = next else {
+                break;
+            };
+            arena.open(&host.device, &host.views);
+            opened += 1;
+            let mut queue = self.queue();
+            queue.waiting -= 1;
+            if let Some(run) = queue.run.as_mut() {
+                run.1 += 1;
+                run.2 += arena.bytes();
+            }
+            if queue.waiting == 0 {
+                let run = queue.run.take();
+                drop(queue);
+                self.idle.notify_all();
+                if let Some((started, arenas, bytes, before)) = run {
+                    tracing::info!(
+                        target: "d3d12",
+                        arenas,
+                        mib = bytes >> 20,
+                        ms = started.elapsed().as_millis(),
+                        working_set_mib = format_args!("{} -> {}", before >> 20, working_set().0 >> 20),
+                        "arenas are open on the GPU"
+                    );
+                    self.report(true);
+                }
+            }
+        }
+        opened
+    }
+
+    /// Opens arenas as they come, for ever: the opener thread's work.
+    fn open_forever(&self) {
+        loop {
+            let queue = self.queue();
+            let queue = self
+                .work
+                .wait_while(queue, |queue| queue.arenas.is_empty())
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(queue);
+            self.open_pending();
+        }
+    }
+
+    /// Waits up to `timeout` until no arena waits to be opened; whether
+    /// none does.
+    pub(crate) fn wait_open(&self, timeout: Duration) -> bool {
+        let queue = self.queue();
+        let (queue, _) = self
+            .idle
+            .wait_timeout_while(queue, timeout, |queue| queue.waiting > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        queue.waiting == 0
+    }
+
+    /// The page directory.
+    pub(crate) fn directory(&self) -> &Directory {
+        &self.directory
+    }
+
+    /// Locks the book.
+    fn book(&self) -> MutexGuard<'_, Book> {
+        self.book.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Follows one change to the game's memory.
+    pub(crate) fn follow(&self, event: &Event) {
+        match *event {
+            Event::Mapped {
+                va,
+                bytes,
+                section,
+                offset,
+                ..
+            } => self.mapped(va, bytes, section, offset),
+            Event::Unmapped { va, bytes } => self.unmapped(va, bytes),
+            Event::Released { section } => self.released(section),
+            Event::Classified { .. } | Event::Written { .. } => {}
+        }
+    }
+
+    /// `bytes` of `section` from `offset` now show at `va`.
+    fn mapped(&self, va: u64, bytes: u64, section: Shown, offset: u64) {
+        let Some(arena) = self.arena(section) else {
+            return;
+        };
+        let bytes = bytes.min(arena.bytes().saturating_sub(offset));
+        let first = va >> PAGE_BITS;
+        for page in 0..bytes.div_ceil(PAGE) {
+            match usize::try_from(first + page).ok().filter(|&at| at < PAGES) {
+                Some(at) => self.directory.set(at, arena.entry(offset + page * PAGE)),
+                None => {
+                    self.beyond.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Nothing shows at `[va, va + bytes)` any more.
+    fn unmapped(&self, va: u64, bytes: u64) {
+        let first = va >> PAGE_BITS;
+        for page in 0..bytes.div_ceil(PAGE) {
+            if let Ok(at) = usize::try_from(first + page) {
+                self.directory.set(at, 0);
+            }
+        }
+    }
+
+    /// The arena of `section`, made the first time: its windows are taken,
+    /// its handle duplicated, and it waits to be opened when the device
+    /// exists.
+    fn arena(&self, section: Shown) -> Option<&'static Arena> {
+        let mut book = self.book();
+        if let Some(&arena) = book.arenas.get(&section.id) {
+            return Some(arena);
+        }
+        let made = Arena::windows_for(section.bytes).and_then(|count| {
+            let first = book.take_windows(count)?;
+            let arena = usize::try_from(section.bytes)
+                .ok()
+                .and_then(|bytes| {
+                    let handle = HANDLE(std::ptr::without_provenance_mut(section.handle));
+                    Section::duplicate(handle, bytes).ok()
+                })
+                .and_then(|copy| Arena::new(section.id, copy, section.bytes, first));
+            if arena.is_none() {
+                book.give_windows(first..first + count);
+            }
+            arena
+        });
+        let Some(arena) = made else {
+            let refused = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
+            if refused <= 4 || refused.is_power_of_two() {
+                tracing::warn!(
+                    target: "d3d12",
+                    section = section.id,
+                    bytes = section.bytes,
+                    refused,
+                    "a section of the game's memory has no arena; the GPU cannot reach it"
+                );
+            }
+            return None;
+        };
+        let arena: &'static Arena = Box::leak(Box::new(arena));
+        for window in arena.windows() {
+            if let Some(slot) = self.window_slot(window) {
+                slot.store(std::ptr::from_ref(arena).cast_mut(), Ordering::Release);
+            }
+        }
+        book.arenas.insert(section.id, arena);
+        if self.host.get().is_some() {
+            self.enqueue(arena);
+        }
+        tracing::debug!(
+            target: "d3d12",
+            section = section.id,
+            mib = section.bytes >> 20,
+            windows = format_args!("{}..{}", arena.windows().start, arena.windows().end),
+            tier = ?arena.tier(),
+            "arena"
+        );
+        Some(arena)
+    }
+
+    /// The section with id `id` is gone: its arena leaves the windows and
+    /// the directory, and is kept until the GPU is done with it.
+    fn released(&self, id: u64) {
+        let mut book = self.book();
+        let Some(arena) = book.arenas.remove(&id) else {
+            return;
+        };
+        for window in arena.windows() {
+            if let Some(slot) = self.window_slot(window) {
+                slot.store(std::ptr::null_mut(), Ordering::Release);
+            }
+        }
+        let forgotten = self.directory.forget_views(arena.windows());
+        if let Some(host) = self.host.get() {
+            arena.close_windows(&host.views);
+        }
+        book.give_windows(arena.windows());
+        book.retired.push(arena);
+        tracing::debug!(target: "d3d12", section = id, forgotten, "arena retired");
+    }
+
+    /// The slot of window `index` in the window table.
+    fn window_slot(&self, index: u32) -> Option<&AtomicPtr<Arena>> {
+        let at = index.checked_sub(FIRST_WINDOW)?;
+        self.windows.get(usize::try_from(at).ok()?)
+    }
+
+    /// The arena window `index` shows.
+    fn window_arena(&self, index: u32) -> Option<&'static Arena> {
+        let arena = self.window_slot(index)?.load(Ordering::Acquire);
+        unsafe { arena.as_ref() }
+    }
+
+    /// Makes what needs the device on `device`: the views and the
+    /// directory's GPU copy, filled from the twin; every arena so far waits
+    /// to be opened.
+    ///
+    /// # Errors
+    ///
+    /// Returns the device's error when it refuses the views or the
+    /// directory.
+    pub(crate) fn attach(&self, device: &ID3D12Device) -> windows::core::Result<()> {
+        let started = Instant::now();
+        let before = working_set();
+        let capabilities = ravana_d3d::probe::device_capabilities(device);
+        let count = match capabilities.max_view_heap {
+            0 => MOST_VIEWS,
+            most => most.min(MOST_VIEWS),
+        };
+        let views = Views::new(device, count)?;
+        let (copy, mapping) = directory_copy(device)?;
+        views.raw(
+            DIRECTORY_VIEW,
+            Some(&copy),
+            0,
+            u32::try_from(directory::BYTES / 4).unwrap_or(0),
+        );
+        let host = Host {
+            device: device.clone(),
+            views,
+            directory: copy,
+        };
+        if self.host.set(host).is_err() {
+            return Ok(());
+        }
+        let Some(host) = self.host.get() else {
+            return Ok(());
+        };
+        let book = self.book();
+        let mut arenas: Vec<&'static Arena> = book.arenas.values().copied().collect();
+        arenas.sort_by_key(|arena| arena.windows().start);
+        for arena in arenas {
+            self.enqueue(arena);
+        }
+        drop(book);
+        unsafe { self.directory.attach(mapping) };
+        let after = working_set();
+        tracing::info!(
+            target: "d3d12",
+            ms = started.elapsed().as_millis(),
+            views = host.views.count(),
+            working_set_mib = format_args!("{} -> {}", before.0 >> 20, after.0 >> 20),
+            commit_mib = format_args!("{} -> {}", before.1 >> 20, after.1 >> 20),
+            "the page directory and views are on the GPU"
+        );
+        Ok(())
+    }
+
+    /// The views, once the device exists.
+    pub(crate) fn views(&self) -> Option<&Views> {
+        self.host.get().map(|host| &host.views)
+    }
+
+    /// The directory's GPU copy, once the device exists: where queues copy
+    /// remaps to.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the queues record remaps into it")
+    )]
+    pub(crate) fn directory_copy(&self) -> Option<&ID3D12Resource> {
+        self.host.get().map(|host| &host.directory)
+    }
+
+    /// Where `[va, va + bytes)` is for fixed-function GPU work: the arena
+    /// buffer holding all of it, when its pages lie side by side in one
+    /// arena that is open. O(pages), lock-free.
+    pub(crate) fn resolve(&self, va: u64, bytes: u64) -> Option<Resolved> {
+        let first = usize::try_from(va >> PAGE_BITS).ok()?;
+        let last = usize::try_from(va.checked_add(bytes.max(1) - 1)? >> PAGE_BITS).ok()?;
+        if last >= PAGES {
+            return None;
+        }
+        let entry = self.directory.entry(first);
+        let arena = self.window_arena(directory::view_of(entry))?;
+        let base = arena.offset(entry)?;
+        for (step, page) in (1..).zip(first + 1..=last) {
+            if arena.offset(self.directory.entry(page)) != Some(base + step * PAGE) {
+                return None;
+            }
+        }
+        let placed: &'static Placed = arena.placed()?;
+        let offset = base + (va & (PAGE - 1));
+        Some(Resolved {
+            buffer: placed.buffer(),
+            offset,
+            gpu: placed.gpu() + offset,
+        })
+    }
+
+    /// The arena page `page` shows, and the byte of it there.
+    pub(crate) fn locate(&self, page: usize) -> Option<(&'static Arena, u64)> {
+        let entry = self.directory.entry(page);
+        let arena = self.window_arena(directory::view_of(entry))?;
+        Some((arena, arena.offset(entry)?))
+    }
+
+    /// `CopyPageMappingsBatchX` at the call: the twin takes the batches'
+    /// entries now and the plan of the GPU copy's writes comes back.
+    pub(crate) fn remap(
+        &self,
+        batches: &[(u64, &[remap::PageRange])],
+        pool: u64,
+        pool_pages: u32,
+    ) -> Remap {
+        Remap::plan(&self.directory, batches, pool, pool_pages)
+    }
+
+    /// Logs the arenas, windows and directory: always when `now`, else when
+    /// the arenas changed or [`REPORT_EVERY`] passed.
+    pub(crate) fn report(&self, now: bool) {
+        let mut book = self.book();
+        let arenas = book.arenas.len();
+        let opened = book
+            .arenas
+            .values()
+            .filter(|arena| arena.placed().is_some())
+            .count();
+        let writes = self.directory.writes();
+        let (rate, due) = match book.reported {
+            Some((when, at, before, open)) => {
+                let elapsed = when.elapsed();
+                let rate = u128::from(writes - at) * 1000 / elapsed.as_millis().max(1);
+                (
+                    rate,
+                    now || arenas != before || opened != open || elapsed >= REPORT_EVERY,
+                )
+            }
+            None => (0, true),
+        };
+        if !due {
+            return;
+        }
+        book.reported = Some((Instant::now(), writes, arenas, opened));
+        let bytes: u64 = book.arenas.values().map(|arena| arena.bytes()).sum();
+        let windows: u32 = book
+            .arenas
+            .values()
+            .map(|arena| arena.windows().end - arena.windows().start)
+            .sum();
+        let open_ms: u64 = book
+            .arenas
+            .values()
+            .map(|arena| arena.open_micros())
+            .sum::<u64>()
+            / 1000;
+        let largest = book
+            .arenas
+            .values()
+            .map(|arena| arena.bytes())
+            .max()
+            .unwrap_or(0);
+        tracing::info!(
+            target: "d3d12",
+            arenas,
+            opened,
+            arena_mib = bytes >> 20,
+            largest_mib = largest >> 20,
+            windows,
+            open_ms,
+            retired = book.retired.len(),
+            directory_entries = self.directory.mapped(),
+            directory_writes = writes,
+            writes_per_s = rate,
+            beyond_reach = self.beyond.load(Ordering::Relaxed),
+            gpu_copy = self.directory.attached(),
+            "title memory on the GPU"
+        );
+    }
+}
+
+/// Follows a change to the game's memory: the console memory manager calls
+/// this for every mapping, unmapping and release, in order.
+pub fn memory_event(event: &Event) {
+    TITLE.follow(event);
+}
+
+/// The game's memory on the GPU.
+pub(crate) fn title() -> &'static Title {
+    &TITLE
+}
+
+/// Puts the game's memory on the PC's `device`, once it exists, starts the
+/// thread that opens its arenas, and the memory probe when asked for.
+pub(crate) fn attach(device: &ID3D12Device) {
+    if let Err(error) = TITLE.attach(device) {
+        tracing::error!(target: "d3d12", %error, "the game's memory could not be put on the GPU");
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name(String::from("ravana arenas"))
+        .spawn(|| TITLE.open_forever());
+    if let Err(error) = spawned {
+        tracing::error!(target: "d3d12", %error, "no thread to open the game's memory on the GPU");
+        return;
+    }
+    crate::probe::start(device);
+}
+
+/// The directory's GPU copy in video memory the CPU writes through
+/// Resizable BAR, and the CPU's mapping of it.
+///
+/// # Errors
+///
+/// Returns the device's error when it refuses the buffer or its mapping.
+fn directory_copy(device: &ID3D12Device) -> windows::core::Result<(ID3D12Resource, *mut u64)> {
+    let properties = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+        ..Default::default()
+    };
+    let desc = arena::buffer_desc(directory::BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let mut resource: Option<ID3D12Resource> = None;
+    unsafe {
+        device.CreateCommittedResource(
+            &raw const properties,
+            D3D12_HEAP_FLAG_NONE,
+            &raw const desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &raw mut resource,
+        )
+    }?;
+    let resource = resource.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+    let mut mapping: *mut std::ffi::c_void = std::ptr::null_mut();
+    let read = D3D12_RANGE { Begin: 0, End: 0 };
+    unsafe { resource.Map(0, Some(&raw const read), Some(&raw mut mapping)) }?;
+    if mapping.is_null() {
+        return Err(windows::core::Error::from(E_POINTER));
+    }
+    Ok((resource, mapping.cast()))
+}
+
+/// The process's working set and private commit, in bytes.
+fn working_set() -> (usize, usize) {
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).unwrap_or(0),
+        ..Default::default()
+    };
+    let process = unsafe { GetCurrentProcess() };
+    let size = counters.cb;
+    match unsafe { GetProcessMemoryInfo(process, &raw mut counters, size) } {
+        Ok(()) => (counters.WorkingSetSize, counters.PagefileUsage),
+        Err(_) => (0, 0),
+    }
+}

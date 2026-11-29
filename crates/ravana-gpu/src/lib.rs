@@ -4,8 +4,10 @@
 //! submitted, so the game keeps booting while the translation onto the
 //! PC's Direct3D 12 is built behind the same objects.
 
+mod arena;
 mod descriptor;
 mod device;
+mod directory;
 mod dxgi;
 mod features;
 mod fence;
@@ -17,9 +19,15 @@ mod names;
 mod object;
 mod pipeline;
 mod present;
+mod probe;
 mod queue;
+mod remap;
 mod resource;
 mod signature;
+mod title;
+#[cfg(test)]
+mod title_tests;
+mod views;
 mod xg;
 
 use std::sync::OnceLock;
@@ -28,6 +36,7 @@ use ravana_core::Console;
 use ravana_formats::Pipes;
 
 pub use memory::{AllocRoutine, FreeRoutine, use_allocator};
+pub use title::memory_event;
 
 /// Shows the game's frames in `window`, the game's own window, as an
 /// address.

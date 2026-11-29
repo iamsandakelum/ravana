@@ -6,7 +6,9 @@ use std::ffi::CString;
 use std::mem::ManuallyDrop;
 use std::time::Duration;
 
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
+use windows::Win32::Graphics::Direct3D::Fxc::{
+    D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile,
+};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_QUERY_HEAP_DESC,
@@ -202,7 +204,8 @@ pub(crate) fn serialize_root_signature(
     }
 }
 
-/// Compiles HLSL with the system compiler.
+/// Compiles HLSL with the system compiler, allowing tables of views over
+/// a whole heap.
 ///
 /// # Errors
 ///
@@ -221,7 +224,7 @@ fn compile_hlsl(source: &str, entry: &str, target: &str) -> D3dResult<Vec<u8>> {
             None,
             PCSTR(entry.as_ptr().cast()),
             PCSTR(target.as_ptr().cast()),
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES,
             0,
             &raw mut code,
             Some(&raw mut errors),

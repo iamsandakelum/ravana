@@ -23,6 +23,11 @@ impl<'list> Commands<'list> {
         Self { list }
     }
 
+    /// The list itself, for commands these wrappers do not cover.
+    pub fn list(&self) -> &ID3D12GraphicsCommandList {
+        self.list
+    }
+
     /// Binds a compute program and its root signature.
     pub fn use_program(&mut self, program: &ComputeProgram) {
         unsafe { self.list.SetComputeRootSignature(program.root_signature()) };

@@ -1,0 +1,310 @@
+//! Arenas: sections of the game's memory opened as heaps of the PC's GPU.
+//! Each has one buffer placed over all of it and raw views of the buffer
+//! in 256 MiB windows, which reach 64 KiB past their end so that an access
+//! starting in a window's last page stays inside it, as programs locate an
+//! access by its first byte. The page directory names a window and an
+//! offset in it for every page the game maps.
+
+use std::ops::Range;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use ravana_sys::section::Section;
+use windows::Win32::Foundation::E_POINTER;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::core::Interface;
+
+use crate::directory::{self, offset_of, view_of};
+use crate::views::Views;
+
+/// Bytes of a window: where one raw view starts after the previous one.
+pub(crate) const WINDOW: u64 = 256 << 20;
+
+/// Bytes a window reaches past its end, so an access starting in its last
+/// page stays inside it.
+pub(crate) const OVERLAP: u64 = 64 << 10;
+
+/// Where an arena's memory lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tier {
+    /// The section itself, in the PC's memory, which the GPU reads across
+    /// the bus.
+    L0,
+}
+
+/// An arena opened on the device.
+#[derive(Debug)]
+pub(crate) struct Placed {
+    /// The heap opened over the section, kept for the buffer.
+    _heap: ID3D12Heap,
+    /// The buffer placed over all of it.
+    buffer: ID3D12Resource,
+    /// The buffer's GPU address.
+    gpu: u64,
+}
+
+impl Placed {
+    /// The buffer placed over all of the arena.
+    pub(crate) fn buffer(&self) -> &ID3D12Resource {
+        &self.buffer
+    }
+
+    /// The GPU address of the arena's first byte.
+    pub(crate) fn gpu(&self) -> u64 {
+        self.gpu
+    }
+}
+
+/// One section of the game's memory as the GPU sees it.
+#[derive(Debug)]
+pub(crate) struct Arena {
+    /// The section's id.
+    id: u64,
+    /// The section, through a handle of its own.
+    section: Section,
+    /// Bytes, a multiple of 64 KiB.
+    bytes: u64,
+    /// The heap index of its first window; the others follow.
+    first_window: u32,
+    /// How many windows it has.
+    windows: u32,
+    /// Where its memory lives.
+    tier: Tier,
+    /// The heap and buffer, once opened on the device; `None` when the
+    /// device refused them.
+    placed: OnceLock<Option<Placed>>,
+    /// Microseconds opening it took.
+    open_micros: AtomicU64,
+}
+
+impl Arena {
+    /// How many windows `bytes` of section take; `None` for an empty or
+    /// absurd section.
+    pub(crate) fn windows_for(bytes: u64) -> Option<u32> {
+        u32::try_from(bytes.div_ceil(WINDOW))
+            .ok()
+            .filter(|&windows| windows > 0)
+    }
+
+    /// The arena of section `id`, `bytes` long, whose windows start at heap
+    /// index `first_window`.
+    pub(crate) fn new(id: u64, section: Section, bytes: u64, first_window: u32) -> Option<Self> {
+        Some(Self {
+            id,
+            section,
+            bytes,
+            first_window,
+            windows: Self::windows_for(bytes)?,
+            tier: Tier::L0,
+            placed: OnceLock::new(),
+            open_micros: AtomicU64::new(0),
+        })
+    }
+
+    /// The section's id.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The section.
+    pub(crate) fn section(&self) -> &Section {
+        &self.section
+    }
+
+    /// Bytes.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The heap indices of its windows.
+    pub(crate) fn windows(&self) -> Range<u32> {
+        self.first_window..self.first_window + self.windows
+    }
+
+    /// Where its memory lives.
+    pub(crate) fn tier(&self) -> Tier {
+        self.tier
+    }
+
+    /// Microseconds opening it took, 0 until it is open.
+    pub(crate) fn open_micros(&self) -> u64 {
+        self.open_micros.load(Ordering::Relaxed)
+    }
+
+    /// The directory entry of the page at byte `offset` of the section: the
+    /// window holding it and its offset there.
+    pub(crate) fn entry(&self, offset: u64) -> u64 {
+        let window = offset / WINDOW;
+        let view = self.first_window + u32::try_from(window).unwrap_or(0);
+        let within = u32::try_from(offset - window * WINDOW).unwrap_or(0);
+        directory::entry(view, within)
+    }
+
+    /// The byte of the section `entry` names, when it names one of the
+    /// arena's windows.
+    pub(crate) fn offset(&self, entry: u64) -> Option<u64> {
+        let view = view_of(entry);
+        self.windows()
+            .contains(&view)
+            .then(|| u64::from(view - self.first_window) * WINDOW + u64::from(offset_of(entry)))
+    }
+
+    /// Window `window`'s first dword and dword count.
+    pub(crate) fn window(&self, window: u32) -> (u64, u32) {
+        let start = u64::from(window) * WINDOW;
+        let end = self.bytes.min(start + WINDOW + OVERLAP);
+        (
+            start / 4,
+            u32::try_from(end.saturating_sub(start) / 4).unwrap_or(0),
+        )
+    }
+
+    /// Opens the arena on `device`, once, and writes its windows into
+    /// `views`. Returns whether it is open.
+    pub(crate) fn open(&self, device: &ID3D12Device, views: &Views) -> bool {
+        self.placed
+            .get_or_init(|| {
+                let started = Instant::now();
+                let placed = place(device, &self.section, self.bytes)
+                    .inspect_err(|error| {
+                        tracing::warn!(
+                            target: "d3d12",
+                            section = self.id,
+                            bytes = self.bytes,
+                            %error,
+                            "a section of the game's memory could not be opened on the GPU"
+                        );
+                    })
+                    .ok()?;
+                for window in 0..self.windows {
+                    let (first, elements) = self.window(window);
+                    views.raw(
+                        self.first_window + window,
+                        Some(&placed.buffer),
+                        first,
+                        elements,
+                    );
+                }
+                let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                self.open_micros.store(micros.max(1), Ordering::Relaxed);
+                Some(placed)
+            })
+            .is_some()
+    }
+
+    /// The heap and buffer, once opened.
+    pub(crate) fn placed(&self) -> Option<&Placed> {
+        self.placed.get().and_then(Option::as_ref)
+    }
+
+    /// Writes the view of nothing over its windows.
+    pub(crate) fn close_windows(&self, views: &Views) {
+        for index in self.windows() {
+            views.raw(index, None, 0, 0);
+        }
+    }
+}
+
+/// Opens `section`, `bytes` long, as a heap on `device` and places a buffer
+/// over all of it that shaders read and write.
+///
+/// # Errors
+///
+/// Returns the device's error when it refuses the heap or the buffer.
+pub(crate) fn place(
+    device: &ID3D12Device,
+    section: &Section,
+    bytes: u64,
+) -> windows::core::Result<Placed> {
+    let opener: ID3D12Device3 = device.cast()?;
+    let heap: ID3D12Heap = unsafe { opener.OpenExistingHeapFromFileMapping(section.raw_handle()) }?;
+    let desc = buffer_desc(
+        bytes,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+    );
+    let mut buffer: Option<ID3D12Resource> = None;
+    unsafe {
+        device.CreatePlacedResource(
+            &heap,
+            0,
+            &raw const desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &raw mut buffer,
+        )
+    }?;
+    let buffer = buffer.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Ok(Placed {
+        _heap: heap,
+        buffer,
+        gpu,
+    })
+}
+
+/// The description of a buffer of `bytes` with `flags`.
+pub(crate) fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ravana_sys::section::Section;
+
+    use super::{Arena, OVERLAP, WINDOW};
+    use crate::directory::{PAGE, entry};
+
+    /// Pages find their window and offset; windows overlap by 64 KiB and
+    /// the last stops at the section's end.
+    #[test]
+    fn windows_and_entries() {
+        let bytes = 600 << 20;
+        let section = Section::new(1 << 16).unwrap();
+        let arena = Arena::new(7, section, bytes, 100).unwrap();
+        assert_eq!(arena.windows(), 100..103);
+        assert_eq!(arena.entry(0), entry(100, 0));
+        assert_eq!(
+            arena.entry(WINDOW - PAGE),
+            entry(100, u32::try_from(WINDOW - PAGE).unwrap())
+        );
+        assert_eq!(arena.entry(WINDOW), entry(101, 0));
+        assert_eq!(
+            arena.offset(entry(102, 0x30000)),
+            Some(2 * WINDOW + 0x30000)
+        );
+        assert_eq!(arena.offset(entry(103, 0)), None);
+        assert_eq!(
+            arena.window(0),
+            (0, u32::try_from((WINDOW + OVERLAP) / 4).unwrap())
+        );
+        assert_eq!(
+            arena.window(2),
+            (
+                2 * WINDOW / 4,
+                u32::try_from((bytes - 2 * WINDOW) / 4).unwrap()
+            )
+        );
+        assert!(Arena::windows_for(0).is_none());
+        assert_eq!(Arena::windows_for(WINDOW + 1), Some(2));
+    }
+}

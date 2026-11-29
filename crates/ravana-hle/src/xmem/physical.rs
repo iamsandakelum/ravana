@@ -1,6 +1,7 @@
 //! Physical pages: 64 KiB frames the game allocates by number and maps into
 //! its own reservations, at as many addresses as it likes. Each allocation
-//! is a committed page-file section and each page a 64 KiB slice of one.
+//! is one committed page-file section, or several of at most
+//! [`MAX_SECTION`] bytes, and each page a 64 KiB slice of one.
 //!
 //! Ravana's books are the authority on which page every mapped address
 //! shows and on the placeholders the game believes it has. The host
@@ -18,6 +19,7 @@ use ravana_core::memory::{Event, Section as Shown};
 use ravana_sys::section::{Section, View};
 use ravana_sys::vm;
 
+use super::graphics::MAX_SECTION;
 use super::{classes, events};
 use crate::{FALSE, TRUE};
 
@@ -540,36 +542,51 @@ pub(crate) fn allocated_bytes() -> usize {
     pages().allocated * PAGE
 }
 
-/// Allocates `wanted` pages as one section and returns their numbers, or
-/// nothing when the host or the page numbers run out.
+/// Allocates `wanted` pages, in sections of at most [`MAX_SECTION`] bytes
+/// that the GPU can open, and returns their numbers, or nothing when the
+/// host or the page numbers run out.
 fn allocate(wanted: usize) -> Vec<usize> {
-    let Some(size) = wanted.checked_mul(PAGE).filter(|&size| size > 0) else {
+    if wanted.checked_mul(PAGE).is_none_or(|size| size == 0) {
         return Vec::new();
-    };
-    let section = match Section::new(size) {
-        Ok(section) => Arc::new(Backing {
-            id: events::section_id(),
-            section,
-            window: OnceLock::new(),
-        }),
-        Err(error) => {
-            tracing::warn!(target: "xmem", wanted, %error, "no section for physical pages");
-            return Vec::new();
+    }
+    let per_section = MAX_SECTION / PAGE;
+    let mut sections = Vec::with_capacity(wanted.div_ceil(per_section));
+    let mut left = wanted;
+    while left > 0 {
+        let take = left.min(per_section);
+        match Section::new(take * PAGE) {
+            Ok(section) => sections.push((
+                Arc::new(Backing {
+                    id: events::section_id(),
+                    section,
+                    window: OnceLock::new(),
+                }),
+                take,
+            )),
+            Err(error) => {
+                tracing::warn!(target: "xmem", wanted, %error, "no section for physical pages");
+                return Vec::new();
+            }
         }
-    };
+        left -= take;
+    }
     let mut table = pages();
     let Some(first) = table.take(wanted) else {
         tracing::warn!(target: "xmem", wanted, "out of physical page numbers");
         return Vec::new();
     };
     let mut numbers = Vec::with_capacity(wanted);
-    for index in 0..wanted {
-        let frame = Frame {
-            section: Arc::clone(&section),
-            offset: u64::try_from(index * PAGE).unwrap_or(u64::MAX),
-        };
-        table.set(first + index, Some(frame));
-        numbers.push((first + index) * FRAMES_PER_PAGE);
+    let mut slot = first;
+    for (section, count) in sections {
+        for index in 0..count {
+            let frame = Frame {
+                section: Arc::clone(&section),
+                offset: u64::try_from(index * PAGE).unwrap_or(u64::MAX),
+            };
+            table.set(slot, Some(frame));
+            numbers.push(slot * FRAMES_PER_PAGE);
+            slot += 1;
+        }
     }
     table.allocated += wanted;
     numbers

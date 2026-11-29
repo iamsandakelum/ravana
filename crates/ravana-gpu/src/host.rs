@@ -74,12 +74,13 @@ pub(crate) fn prepare() {
     let spawned = std::thread::Builder::new()
         .name(String::from("ravana gpu"))
         .spawn(move || {
-            if host().is_some() {
+            if let Some(host) = host() {
                 tracing::info!(
                     target: "d3d12",
                     ms = started.elapsed().as_millis(),
                     "the PC's graphics device is ready"
                 );
+                crate::title::attach(host.device());
             }
         });
     if let Err(error) = spawned {
