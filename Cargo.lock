@@ -453,9 +453,11 @@ version = "0.1.0"
 name = "ravana-gpu"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "ravana-core",
  "ravana-d3d",
  "ravana-formats",
+ "ravana-shader",
  "ravana-sys",
  "tracing",
  "windows",

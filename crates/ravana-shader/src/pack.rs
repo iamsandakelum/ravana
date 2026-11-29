@@ -23,7 +23,7 @@
 
 use zlib_rs::{Inflate, InflateFlush, Status};
 
-use crate::{ShaderError, span, u32_at, u64_at};
+use crate::{ShaderError, native, span, u32_at, u64_at};
 
 /// The pack's first bytes.
 pub const MAGIC: [u8; 4] = *b"PS\0\x09";
@@ -359,6 +359,56 @@ pub fn stage_digest(metadata: &[u8]) -> Option<[u8; 16]> {
         .and_then(|digest| digest.try_into().ok())
 }
 
+/// The native program a compute pipeline's own parts describe: its
+/// dispatch registers `packet`, its `code` and the code's `metadata`. For
+/// stages whose container the archive lacks; they make the `FSPX` part a
+/// container carries such a program in.
+///
+/// # Errors
+///
+/// Returns a [`ShaderError`] when the parts do not read as a program.
+pub fn compute_program(
+    packet: &[u8],
+    code: &[u8],
+    metadata: &[u8],
+) -> Result<native::Program, ShaderError> {
+    let dwords = usize::try_from(u32_at(metadata, 8)?)
+        .map_err(|_| ShaderError::Malformed("compute code is out of reach"))?;
+    let code = dwords
+        .checked_mul(4)
+        .and_then(|len| code.get(..len))
+        .ok_or(ShaderError::Malformed(
+            "compute code is shorter than its metadata says",
+        ))?;
+    let entries = [(0_u32, packet), (6, code), (7, metadata)];
+    let table = 0x10 + 16 * entries.len();
+    let mut part = b"FSPX".to_vec();
+    part.extend(1_u32.to_le_bytes());
+    part.extend(3_u32.to_le_bytes());
+    part.extend(0_u32.to_le_bytes());
+    let mut offset = table;
+    for (kind, data) in entries {
+        for value in [kind, to_u32(offset)?, to_u32(data.len())?, 0] {
+            part.extend(value.to_le_bytes());
+        }
+        offset += data.len();
+    }
+    for (_, data) in entries {
+        part.extend_from_slice(data);
+    }
+    let size = to_u32(part.len())?;
+    part[12..16].copy_from_slice(&size.to_le_bytes());
+    native::programs(&part)?
+        .into_iter()
+        .next()
+        .ok_or(ShaderError::Malformed("compute parts hold no program"))
+}
+
+/// `value` as a `u32`.
+fn to_u32(value: usize) -> Result<u32, ShaderError> {
+    u32::try_from(value).map_err(|_| ShaderError::Malformed("compute parts are too large"))
+}
+
 /// One zlib stream of `file` at `at`: what it inflates to, and how many
 /// bytes it takes; `None` unless it ends within [`CHUNK`] bytes of output.
 fn stream_at(file: &[u8], at: usize, out: &mut [u8]) -> Option<(usize, usize)> {
@@ -448,7 +498,10 @@ pub fn find(file: &[u8]) -> Result<Vec<u8>, ShaderError> {
 pub(crate) mod tests {
     use zlib_rs::{DeflateConfig, ReturnCode, compress_bound, compress_slice};
 
-    use super::{GRAPHICS, HEADER, MAGIC, Pack, ShaderError, Slot, find, stage_digest};
+    use super::{
+        GRAPHICS, HEADER, MAGIC, Pack, ShaderError, Slot, compute_program, find, stage_digest,
+    };
+    use crate::native::{Stage, StageIo};
 
     /// `words` as little-endian bytes.
     fn words(words: &[u32]) -> Vec<u8> {
@@ -592,6 +645,31 @@ pub(crate) mod tests {
                 "the pipeline pack's streams end early"
             ))
         );
+    }
+
+    /// A compute pipeline's own parts read as its program: thread group,
+    /// wave size, code trimmed to what its metadata counts.
+    #[test]
+    fn compute_parts_read_as_a_program() {
+        let mut packet = vec![0_u8; 0x1c];
+        packet[0x0c..0x12].copy_from_slice(&[64, 0, 1, 0, 1, 0]);
+        packet[0x12] = 1 << 4;
+        packet[0x18..0x1c].copy_from_slice(&(2_u32 << 1).to_le_bytes());
+        let code = [0x00_u8, 0x00, 0x81, 0xBF, 0, 0, 0, 0];
+        let mut metadata = words(&[0x403, 0x2c, 1, 0, 0, 0x40]);
+        let mut record = vec![0x43_u8, 0, 0, 0];
+        record.resize(32, 0);
+        metadata.extend(record);
+        let program = compute_program(&packet, &code, &metadata).unwrap();
+        assert_eq!(program.stage, Stage::Cs);
+        assert!(!program.wave64);
+        assert_eq!(program.code, &code[..4]);
+        let StageIo::Compute(dispatch) = program.io else {
+            panic!("a compute program has dispatch settings");
+        };
+        assert_eq!(dispatch.threads, [64, 1, 1]);
+        assert_eq!(dispatch.user_sgprs(), 2);
+        assert!(compute_program(&packet, &code[..2], &metadata).is_err());
     }
 
     /// The game's shader archive, when `RAVANA_GAME_DIR` names the dump.

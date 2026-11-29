@@ -1,0 +1,447 @@
+//! The threads that build pipelines, never the game's own. Background
+//! workers run on the efficiency cores below normal priority and build
+//! every pipeline in the order the game made them; one more worker, at
+//! normal priority on any core, builds only those a draw or dispatch waits
+//! for, which background workers also take first. Counts and build times
+//! are logged as they go.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use ravana_shader::native::RootParameter;
+use ravana_sys::cpu::{self, Priority};
+
+use crate::pipeline::describe::{Description, Method};
+use crate::pipeline::make::{self, Pipeline, Timing};
+use crate::pipeline::why::Why;
+use crate::pipeline::{cache, library};
+
+/// The stack each worker gets: translation recurses through the blocks.
+const STACK: usize = 64 << 20;
+
+/// The most background workers made by default.
+const MOST_WORKERS: usize = 8;
+
+/// How often progress is logged while workers are busy.
+const REPORT_EVERY: Duration = Duration::from_secs(5);
+
+/// Pipelines waiting for a worker.
+#[derive(Debug, Default)]
+struct Queue {
+    /// Those a draw or dispatch waits for, first come first served.
+    wanted: VecDeque<Arc<Pipeline>>,
+    /// The rest, in the order the game made them.
+    background: VecDeque<Arc<Pipeline>>,
+}
+
+/// The workers' shared state.
+#[derive(Debug)]
+struct Pool {
+    /// The pipelines waiting.
+    queue: Mutex<Queue>,
+    /// Wakes background workers: any pipeline queued.
+    ready: Condvar,
+    /// Wakes the urgent worker: a pipeline a draw waits for queued.
+    urgent: Condvar,
+    /// Workers building right now.
+    busy: AtomicUsize,
+}
+
+/// Build times in powers of two of microseconds.
+#[derive(Debug)]
+struct Histogram {
+    /// Counts per bucket: bucket `b` holds times below `2^b` microseconds.
+    buckets: [AtomicU64; 40],
+    /// The longest time seen, in microseconds.
+    most: AtomicU64,
+}
+
+impl Histogram {
+    /// An empty histogram.
+    const fn new() -> Self {
+        Self {
+            buckets: [const { AtomicU64::new(0) }; 40],
+            most: AtomicU64::new(0),
+        }
+    }
+
+    /// Counts `time`.
+    fn add(&self, time: Duration) {
+        let micros = u64::try_from(time.as_micros()).unwrap_or(u64::MAX);
+        let bucket = usize::try_from(micros.bit_width()).unwrap_or(0);
+        if let Some(bucket) = self.buckets.get(bucket.min(39)) {
+            bucket.fetch_add(1, Ordering::Relaxed);
+        }
+        self.most.fetch_max(micros, Ordering::Relaxed);
+    }
+
+    /// How many times were counted.
+    fn count(&self) -> u64 {
+        self.buckets
+            .iter()
+            .map(|bucket| bucket.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// The upper bound of the bucket holding fraction `part` of the times,
+    /// in milliseconds.
+    fn quantile(&self, part: f64) -> f64 {
+        let total = self.count();
+        if total == 0 {
+            return 0.0;
+        }
+        let wanted = (f64_of(total) * part).ceil();
+        let mut seen = 0;
+        for (bucket, count) in self.buckets.iter().enumerate() {
+            seen += count.load(Ordering::Relaxed);
+            if f64_of(seen) >= wanted {
+                return f64_of(1_u64 << bucket.min(63)) / 1000.0;
+            }
+        }
+        f64_of(self.most.load(Ordering::Relaxed)) / 1000.0
+    }
+
+    /// The longest time seen, in milliseconds.
+    fn most_ms(&self) -> f64 {
+        f64_of(self.most.load(Ordering::Relaxed)) / 1000.0
+    }
+}
+
+/// `value` as a float, rounded as floats do.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "counts and times are reported, not computed with"
+)]
+fn f64_of(value: u64) -> f64 {
+    value as f64
+}
+
+/// What the workers and the creation calls have done.
+#[derive(Debug)]
+struct Stats {
+    /// Creation calls per method.
+    calls: [AtomicU64; 6],
+    /// New pipelines per method.
+    created: [AtomicU64; 6],
+    /// Calls declined per method, which the game then makes another way.
+    declined: [AtomicU64; 6],
+    /// Pipelines built.
+    built: AtomicU64,
+    /// Pipelines with no PC pipeline.
+    refused: AtomicU64,
+    /// Why pipelines were refused or declined: count and an example.
+    reasons: Mutex<Option<HashMap<String, (u64, String)>>>,
+    /// Time spent on programs per pipeline.
+    programs: Histogram,
+    /// Time spent making PC pipelines.
+    pipelines: Histogram,
+    /// When progress was last logged, in milliseconds from the first
+    /// build.
+    reported: AtomicU64,
+}
+
+/// The counts.
+static STATS: Stats = Stats {
+    calls: [const { AtomicU64::new(0) }; 6],
+    created: [const { AtomicU64::new(0) }; 6],
+    declined: [const { AtomicU64::new(0) }; 6],
+    built: AtomicU64::new(0),
+    refused: AtomicU64::new(0),
+    reasons: Mutex::new(None),
+    programs: Histogram::new(),
+    pipelines: Histogram::new(),
+    reported: AtomicU64::new(0),
+};
+
+/// When the first pipeline was made.
+static STARTED: OnceLock<Instant> = OnceLock::new();
+
+/// Counts a creation call of `method`, new or not.
+pub(crate) fn called(method: Method, new: bool) {
+    STATS.calls[method.index()].fetch_add(1, Ordering::Relaxed);
+    if new {
+        STATS.created[method.index()].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Counts a call of `method` declined for `why`.
+pub(crate) fn declined(method: Method, why: &Why) {
+    STATS.calls[method.index()].fetch_add(1, Ordering::Relaxed);
+    STATS.declined[method.index()].fetch_add(1, Ordering::Relaxed);
+    note(why, &format!("declined at {:#x}", method.slot()));
+}
+
+/// Counts `why` and logs it the first time it is seen, with `example`.
+fn note(why: &Why, example: &str) {
+    let reason = why.to_string();
+    let mut reasons = STATS.reasons.lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = reasons
+        .get_or_insert_with(HashMap::new)
+        .entry(reason.clone())
+        .or_insert_with(|| (0, example.to_owned()));
+    entry.0 += 1;
+    if entry.0 == 1 {
+        tracing::info!(target: "pipelines", kind = why.kind(), %reason, example, "a pipeline has no PC pipeline");
+    }
+}
+
+/// Logs root parameters a program's recipe leaves out, once per kind.
+pub(crate) fn note_skipped(skipped: &[RootParameter]) {
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    for parameter in skipped {
+        let kind = format!("{:?}", parameter.kind);
+        if !seen.contains(&kind) {
+            tracing::warn!(target: "pipelines", kind, user_data = parameter.user_data, dwords = parameter.dwords, "a root parameter no context carries");
+            seen.push(kind);
+        }
+    }
+}
+
+/// The number of background workers: `RAVANA_PIPELINE_WORKERS`, or half
+/// the efficiency cores, at least two and at most [`MOST_WORKERS`].
+fn worker_count(efficiency: usize) -> usize {
+    std::env::var("RAVANA_PIPELINE_WORKERS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or((efficiency / 2).clamp(2, MOST_WORKERS))
+        .clamp(1, 64)
+}
+
+/// Whether pipelines nothing waits for are built too:
+/// `RAVANA_PIPELINES=wanted` builds only those a draw waits for.
+fn builds_everything() -> bool {
+    std::env::var("RAVANA_PIPELINES").map_or(true, |value| value != "wanted")
+}
+
+/// The pool, its workers started the first time.
+fn pool() -> &'static Pool {
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let efficiency = cpu::efficiency_sets().unwrap_or_default();
+        let count = worker_count(efficiency.len());
+        let efficiency: Arc<[u32]> = Arc::from(efficiency);
+        for index in 0..=count {
+            let urgent = index == count;
+            let sets = Arc::clone(&efficiency);
+            let name = if urgent {
+                String::from("ravana pipelines urgent")
+            } else {
+                format!("ravana pipelines {index}")
+            };
+            let spawned = std::thread::Builder::new()
+                .name(name)
+                .stack_size(STACK)
+                .spawn(move || run(urgent, &sets));
+            if let Err(error) = spawned {
+                tracing::error!(target: "pipelines", %error, "no thread to build pipelines");
+            }
+        }
+        tracing::info!(target: "pipelines", workers = count, efficiency_cores = efficiency.len(), "pipeline workers started");
+        Pool {
+            queue: Mutex::new(Queue::default()),
+            ready: Condvar::new(),
+            urgent: Condvar::new(),
+            busy: AtomicUsize::new(0),
+        }
+    })
+}
+
+/// Queues `pipeline` for building in the background.
+pub(crate) fn submit(pipeline: Arc<Pipeline>) {
+    let _ = STARTED.get_or_init(Instant::now);
+    if !builds_everything() {
+        return;
+    }
+    let pool = pool();
+    pool.queue
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .background
+        .push_back(pipeline);
+    pool.ready.notify_one();
+}
+
+/// Queues `pipeline` ahead of everything nothing waits for.
+pub(crate) fn want(pipeline: &Arc<Pipeline>) {
+    let pool = pool();
+    pool.queue
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .wanted
+        .push_back(Arc::clone(pipeline));
+    pool.urgent.notify_one();
+    pool.ready.notify_one();
+}
+
+/// The next pipeline for a worker, waiting for one; an urgent worker takes
+/// only wanted ones.
+fn next(pool: &Pool, urgent: bool) -> Arc<Pipeline> {
+    let mut queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if let Some(pipeline) = queue.wanted.pop_front() {
+            return pipeline;
+        }
+        if !urgent && let Some(pipeline) = queue.background.pop_front() {
+            return pipeline;
+        }
+        let signal = if urgent { &pool.urgent } else { &pool.ready };
+        queue = signal.wait(queue).unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// A worker: builds pipelines until the process ends. Background workers
+/// keep to the CPU sets `efficiency` below normal priority.
+fn run(urgent: bool, efficiency: &[u32]) {
+    let priority = if urgent {
+        Priority::Normal
+    } else {
+        let _ = cpu::keep_current_thread_on(efficiency);
+        Priority::BelowNormal
+    };
+    let _ = cpu::set_current_thread_priority(priority);
+    let pool = pool();
+    loop {
+        let pipeline = next(pool, urgent);
+        let Some(description) = pipeline.take() else {
+            continue;
+        };
+        pool.busy.fetch_add(1, Ordering::AcqRel);
+        let wanted = pipeline.is_wanted() && !urgent;
+        if wanted {
+            let _ = cpu::set_current_thread_priority(Priority::Normal);
+        }
+        let timing = pipeline.build(&description);
+        if wanted {
+            let _ = cpu::set_current_thread_priority(priority);
+        }
+        finished(&pipeline, &description, timing);
+        let idle = pool.busy.fetch_sub(1, Ordering::AcqRel) == 1;
+        report(pool, idle);
+    }
+}
+
+/// Counts a pipeline a worker finished from `description` in `timing`.
+fn finished(pipeline: &Pipeline, description: &Description, timing: Timing) {
+    STATS.programs.add(timing.programs);
+    match pipeline.built() {
+        Some(Ok(_)) => {
+            STATS.pipelines.add(timing.pipeline);
+            STATS.built.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(Err(why)) => {
+            STATS.refused.fetch_add(1, Ordering::Relaxed);
+            note(why, &example(pipeline, description));
+        }
+        None => {}
+    }
+}
+
+/// A pipeline named for logs: its shader containers' names where the
+/// archive has them, else its key, and the method that made it.
+fn example(pipeline: &Pipeline, description: &Description) -> String {
+    let library = library::ready();
+    let names: Vec<String> = description
+        .stages
+        .iter()
+        .map(|stage| {
+            library
+                .and_then(|library| library.name(&stage.digest))
+                .map_or_else(|| cache::hex(&stage.digest[..6]), ToOwned::to_owned)
+        })
+        .collect();
+    format!("{} from {:#x}", names.join(" + "), pipeline.method().slot())
+}
+
+/// Logs progress every [`REPORT_EVERY`], and when the queue runs dry.
+fn report(pool: &Pool, idle: bool) {
+    let since = STARTED.get().map_or(Duration::ZERO, Instant::elapsed);
+    let now = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
+    let last = STATS.reported.load(Ordering::Relaxed);
+    let queued = {
+        let queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.background.len() + queue.wanted.len()
+    };
+    let drained = idle && queued == 0;
+    let due = now.saturating_sub(last) >= u64::try_from(REPORT_EVERY.as_millis()).unwrap_or(5000);
+    if !(drained || due)
+        || STATS
+            .reported
+            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let load = |counts: &[AtomicU64; 6]| -> Vec<u64> {
+        counts
+            .iter()
+            .map(|count| count.load(Ordering::Relaxed))
+            .collect()
+    };
+    tracing::info!(
+        target: "pipelines",
+        pipelines = make::count(),
+        built = STATS.built.load(Ordering::Relaxed),
+        refused = STATS.refused.load(Ordering::Relaxed),
+        queued,
+        calls = ?load(&STATS.calls),
+        new = ?load(&STATS.created),
+        declined = ?load(&STATS.declined),
+        programs_ms = format_args!("p50 {:.1} p90 {:.1} max {:.1}", STATS.programs.quantile(0.5), STATS.programs.quantile(0.9), STATS.programs.most_ms()),
+        pipeline_ms = format_args!("p50 {:.1} p90 {:.1} p99 {:.1} max {:.1}", STATS.pipelines.quantile(0.5), STATS.pipelines.quantile(0.9), STATS.pipelines.quantile(0.99), STATS.pipelines.most_ms()),
+        seconds = since.as_secs(),
+        "pipelines"
+    );
+    if drained {
+        log_reasons();
+    }
+}
+
+/// Logs every reason pipelines were refused or declined, most common
+/// first.
+fn log_reasons() {
+    let reasons = STATS.reasons.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(reasons) = reasons.as_ref() else {
+        return;
+    };
+    let mut listed: Vec<_> = reasons.iter().collect();
+    listed.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
+    for (reason, (count, example)) in listed {
+        tracing::info!(target: "pipelines", count, %reason, example, "no PC pipeline");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{Histogram, worker_count};
+
+    /// Times fall in power-of-two buckets; quantiles name their upper
+    /// bounds.
+    #[test]
+    fn histograms() {
+        let histogram = Histogram::new();
+        for millis in [1, 2, 3, 4, 100] {
+            histogram.add(Duration::from_millis(millis));
+        }
+        assert_eq!(histogram.count(), 5);
+        assert!((histogram.most_ms() - 100.0).abs() < 0.01);
+        let median = histogram.quantile(0.5);
+        assert!((2.0..=4.2).contains(&median), "{median}");
+        assert!(histogram.quantile(1.0) >= 100.0);
+        assert!((Histogram::new().quantile(0.5)).abs() < f64::EPSILON);
+    }
+
+    /// Half the efficiency cores work, within bounds.
+    #[test]
+    fn counts_workers() {
+        if std::env::var_os("RAVANA_PIPELINE_WORKERS").is_none() {
+            assert_eq!(worker_count(16), 8);
+            assert_eq!(worker_count(0), 2);
+            assert_eq!(worker_count(40), 8);
+        }
+    }
+}

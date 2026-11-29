@@ -1,9 +1,36 @@
 //! Root signatures, pipeline states, query heaps and command signatures.
-//! Pipelines keep the 32 bytes after the header that the game's state flush
-//! copies into a list; until the shader translation builds host pipelines,
-//! they are descriptions only.
+//! A pipeline state the game makes, by whichever method, stands for one of
+//! Ravana's pipelines: equal descriptions share one, which workers build
+//! off the game's threads while the call returns at once. The 32 bytes
+//! after the header that the game's state flush copies into a list stay
+//! zero; the pipeline follows them.
+
+mod cache;
+mod describe;
+mod library;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the list recorder reads built pipelines")
+)]
+mod make;
+mod program;
+mod pso;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the list recorder fills contexts")
+)]
+mod recipe;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the list recorder binds root signatures")
+)]
+mod root;
+mod state;
+mod why;
+mod workers;
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandSignature, ID3D12PipelineState, ID3D12QueryHeap, ID3D12RootSignature,
@@ -11,9 +38,15 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::{GUID, Interface};
 
 use crate::object::{
-    E_INVALIDARG, Kind, Object, PAGEABLE, Table, add_ref, hand_over, kind, missing_slots, query,
-    release, table,
+    E_INVALIDARG, E_NOTIMPL, Kind, Object, PAGEABLE, SLOTS, Table, add_ref, hand_over, kind,
+    missing_slots, query, release, table,
 };
+
+use self::describe::{Description, Method};
+use self::make::Pipeline;
+use self::program::Source;
+use self::root::ConsoleRoot;
+use self::why::Why;
 
 /// The root signature's method table.
 static ROOT_TABLE: Table = Table(table(
@@ -24,12 +57,16 @@ static ROOT_TABLE: Table = Table(table(
 ));
 
 /// The pipeline's method table.
-static PIPELINE_TABLE: Table = Table(table(
-    missing_slots!(kind::PIPELINE),
-    query::<PipelineState> as *const (),
-    add_ref::<PipelineState> as *const (),
-    release::<PipelineState> as *const (),
-));
+static PIPELINE_TABLE: Table = Table({
+    let mut slots: [*const (); SLOTS] = table(
+        missing_slots!(kind::PIPELINE),
+        query::<PipelineState> as *const (),
+        add_ref::<PipelineState> as *const (),
+        release::<PipelineState> as *const (),
+    );
+    slots[11] = information as *const ();
+    slots
+});
 
 /// The query heap's method table.
 static QUERY_TABLE: Table = Table(table(
@@ -47,12 +84,15 @@ static SIGNATURE_TABLE: Table = Table(table(
     release::<CommandSignatureState> as *const (),
 ));
 
-/// A root signature: its serialized form, kept for translating pipelines.
+/// A root signature: its serialized form, and how it lays out a list's
+/// root arguments.
 #[derive(Debug)]
 pub(crate) struct RootSignatureState {
     /// The serialized root signature.
-    #[expect(dead_code, reason = "read by the pipeline translation")]
+    #[expect(dead_code, reason = "kept as the game gave it")]
     blob: Vec<u8>,
+    /// The layout of its root arguments, when the blob is Ravana's record.
+    root: Option<ConsoleRoot>,
 }
 
 impl Kind for RootSignatureState {
@@ -64,25 +104,14 @@ impl Kind for RootSignatureState {
     ];
 }
 
-/// Which kind of pipeline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PipelineKind {
-    /// A graphics pipeline.
-    Graphics,
-    /// A compute pipeline.
-    Compute,
-    /// One made from a state stream.
-    Stream,
-}
-
 /// A pipeline state.
 #[repr(C)]
 #[derive(Debug)]
 pub(crate) struct PipelineState {
     /// The 32 bytes the game copies into a list, at offset 0x10.
     packet: [u32; 8],
-    /// Which kind it is.
-    kind: PipelineKind,
+    /// The pipeline it stands for, at offset 0x30.
+    pipeline: Arc<Pipeline>,
 }
 
 impl Kind for PipelineState {
@@ -131,6 +160,44 @@ impl Kind for CommandSignatureState {
     ];
 }
 
+/// Starts what pipelines need before the game makes any: indexing the
+/// game's shader containers.
+pub(crate) fn prepare() {
+    library::start();
+}
+
+/// The pipeline the game's pipeline state `object` stands for.
+///
+/// # Safety
+///
+/// `object` is null or a pipeline state Ravana made.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the list recorder binds pipelines")
+)]
+pub(crate) unsafe fn pipeline_of<'a>(object: *const c_void) -> Option<&'a Arc<Pipeline>> {
+    (!object.is_null()).then(|| &unsafe { Object::<PipelineState>::get(object) }.pipeline)
+}
+
+/// How the game's root signature `object` lays out a list's root
+/// arguments; `None` for one Ravana did not serialize.
+///
+/// # Safety
+///
+/// `object` is null or a root signature Ravana made.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the list recorder binds root signatures")
+)]
+pub(crate) unsafe fn console_root_of<'a>(object: *const c_void) -> Option<&'a ConsoleRoot> {
+    if object.is_null() {
+        return None;
+    }
+    unsafe { Object::<RootSignatureState>::get(object) }
+        .root
+        .as_ref()
+}
+
 /// `CreateRootSignature(nodes, blob, size, iid, out)`.
 ///
 /// # Safety
@@ -149,92 +216,241 @@ pub(crate) unsafe extern "system" fn create_root_signature(
         return E_INVALIDARG;
     }
     let blob = unsafe { std::slice::from_raw_parts(blob, size) }.to_vec();
-    let root = Object::create(&ROOT_TABLE, RootSignatureState { blob });
-    unsafe { hand_over::<RootSignatureState>(root, iid, out) }
+    let root = ConsoleRoot::parse(&blob);
+    if root.is_none() {
+        tracing::debug!(target: "pipelines", bytes = blob.len(), "a root signature Ravana did not serialize");
+    }
+    let object = Object::create(&ROOT_TABLE, RootSignatureState { blob, root });
+    unsafe { hand_over::<RootSignatureState>(object, iid, out) }
 }
 
-/// Makes a pipeline of `kind`.
+/// Hands the game a pipeline state standing for `pipeline`.
 ///
 /// # Safety
 ///
 /// `iid` is null or an interface id; `out` is null or room for a pointer.
-unsafe fn make(kind: PipelineKind, iid: *const GUID, out: *mut *mut c_void) -> i32 {
-    let pipeline = Object::create(
+unsafe fn hand_out(pipeline: Arc<Pipeline>, iid: *const GUID, out: *mut *mut c_void) -> i32 {
+    let object = Object::create(
         &PIPELINE_TABLE,
         PipelineState {
             packet: [0; 8],
-            kind,
+            pipeline,
         },
     );
-    unsafe { hand_over::<PipelineState>(pipeline, iid, out) }
+    unsafe { hand_over::<PipelineState>(object, iid, out) }
+}
+
+/// Hands the game the pipeline `description` gives, queued for building
+/// when new, or one refused for why there is no description.
+///
+/// # Safety
+///
+/// `iid` is null or an interface id; `out` is null or room for a pointer.
+unsafe fn create(
+    method: Method,
+    description: Result<Description, Why>,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    let pipeline = match description {
+        Ok(description) => {
+            let (pipeline, new) = make::intern(method, description);
+            workers::called(method, new);
+            if new {
+                workers::submit(Arc::clone(&pipeline));
+            }
+            pipeline
+        }
+        Err(why) => {
+            workers::declined(method, &why);
+            Pipeline::refused(method, describe::Kind::Vertex, why)
+        }
+    };
+    unsafe { hand_out(pipeline, iid, out) }
+}
+
+/// Declines a deserialization the game can make another way, for `why`.
+///
+/// # Safety
+///
+/// `out` is null or room for a pointer.
+unsafe fn decline(method: Method, why: &Why, out: *mut *mut c_void) -> i32 {
+    workers::declined(method, why);
+    if !out.is_null() {
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
+/// The description of a deserialized pipeline, its stages checked
+/// against the index of the game's containers once that is made: one
+/// whose container the archive lacks is declined, so the game passes the
+/// container itself; a compute stage keeps its own parts only while that
+/// is not known.
+fn checked(description: Result<Description, Why>) -> Result<Description, Why> {
+    let mut description = description?;
+    if let Some(library) = library::ready() {
+        if let Some(missing) = description
+            .stages
+            .iter()
+            .find(|stage| stage.source == Source::Archive && !library.contains(&stage.digest))
+        {
+            return Err(Why::Container(missing.stage));
+        }
+        for stage in &mut description.stages {
+            stage.fallback = None;
+        }
+    }
+    Ok(description)
+}
+
+/// `DeserializeGraphicsPipelineStateX(desc, iid, out)`: a graphics
+/// pipeline from the pipeline pack's own parts. One Ravana cannot take is
+/// declined, and the game then makes it from its shader containers with
+/// `CreatePipelineState`.
+///
+/// # Safety
+///
+/// `desc` is null or the game's description; `out` is null or room for a
+/// pointer.
+pub(crate) unsafe extern "system" fn deserialize_graphics(
+    _device: *mut c_void,
+    desc: *const u8,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    let method = Method::DeserializeGraphics;
+    if desc.is_null() {
+        return unsafe { decline(method, &Why::Described("no description"), out) };
+    }
+    match checked(unsafe { describe::deserialized_graphics(desc) }) {
+        Ok(description) => unsafe { create(method, Ok(description), iid, out) },
+        Err(why) => unsafe { decline(method, &why, out) },
+    }
+}
+
+/// `DeserializeComputePipelineStateX(desc, iid, out)`: a compute pipeline
+/// from the pipeline pack's own parts. One Ravana cannot take is
+/// declined, and the game then makes it from its shader container with
+/// `CreateComputePipelineStateX`.
+///
+/// # Safety
+///
+/// `desc` is null or the game's description; `out` is null or room for a
+/// pointer.
+pub(crate) unsafe extern "system" fn deserialize_compute(
+    _device: *mut c_void,
+    desc: *const u8,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    let method = Method::DeserializeCompute;
+    if desc.is_null() {
+        return unsafe { decline(method, &Why::Described("no description"), out) };
+    }
+    match checked(unsafe { describe::deserialized_compute(desc) }) {
+        Ok(description) => unsafe { create(method, Ok(description), iid, out) },
+        Err(why) => unsafe { decline(method, &why, out) },
+    }
 }
 
 /// `CreateGraphicsPipelineState(desc, iid, out)`.
 ///
 /// # Safety
 ///
-/// `out` is null or room for a pointer.
+/// `desc` is null or the game's description; `out` is null or room for a
+/// pointer.
 pub(crate) unsafe extern "system" fn create_graphics(
     _device: *mut c_void,
-    desc: *const c_void,
+    desc: *const u8,
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
     if desc.is_null() {
         return E_INVALIDARG;
     }
-    unsafe { make(PipelineKind::Graphics, iid, out) }
+    let description = unsafe { describe::graphics(desc) };
+    unsafe { create(Method::Graphics, description, iid, out) }
 }
 
 /// `CreateComputePipelineState(desc, iid, out)`.
 ///
 /// # Safety
 ///
-/// `out` is null or room for a pointer.
+/// `desc` is null or the game's description; `out` is null or room for a
+/// pointer.
 pub(crate) unsafe extern "system" fn create_compute(
     _device: *mut c_void,
-    desc: *const c_void,
+    desc: *const u8,
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
     if desc.is_null() {
         return E_INVALIDARG;
     }
-    unsafe { make(PipelineKind::Compute, iid, out) }
+    let description = unsafe { describe::compute(desc) };
+    unsafe { create(Method::Compute, description, iid, out) }
 }
 
 /// `CreateComputePipelineStateX(desc, extension count, extensions, iid,
-/// out)`.
+/// out)`: the PC's compute description; the console's extensions are not
+/// needed.
 ///
 /// # Safety
 ///
-/// `out` is null or room for a pointer.
+/// `desc` is null or the game's description; `out` is null or room for a
+/// pointer.
 pub(crate) unsafe extern "system" fn create_compute_x(
-    device: *mut c_void,
-    desc: *const c_void,
+    _device: *mut c_void,
+    desc: *const u8,
     _extension_count: u32,
     _extensions: *const c_void,
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
-    unsafe { create_compute(device, desc, iid, out) }
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let description = unsafe { describe::compute(desc) };
+    unsafe { create(Method::ComputeX, description, iid, out) }
 }
 
 /// `CreatePipelineState(stream desc, iid, out)`.
 ///
 /// # Safety
 ///
-/// `out` is null or room for a pointer.
+/// `desc` is null or the game's description; `out` is null or room for a
+/// pointer.
 pub(crate) unsafe extern "system" fn create_stream(
     _device: *mut c_void,
-    desc: *const c_void,
+    desc: *const u8,
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
     if desc.is_null() {
         return E_INVALIDARG;
     }
-    unsafe { make(PipelineKind::Stream, iid, out) }
+    let description = unsafe { describe::stream(desc) };
+    unsafe { create(Method::Stream, description, iid, out) }
+}
+
+/// The pipeline's `GetInformationX(kind, options, blob)`: the console
+/// driver's facts about its native programs, which a PC pipeline has
+/// none of; the blob is cleared.
+///
+/// # Safety
+///
+/// `blob` is null or room for a pointer.
+unsafe extern "system" fn information(
+    _this: *mut c_void,
+    _kind: u32,
+    _options: u64,
+    blob: *mut *mut c_void,
+) -> i32 {
+    if !blob.is_null() {
+        unsafe { blob.write(std::ptr::null_mut()) };
+    }
+    E_NOTIMPL
 }
 
 /// `CreateQueryHeap(desc, iid, out)`.
@@ -279,11 +495,90 @@ pub(crate) unsafe extern "system" fn create_command_signature(
 
 #[cfg(test)]
 mod tests {
-    use super::PipelineState;
+    use std::ffi::c_void;
+    use std::sync::Arc;
 
-    /// The packet the game copies follows the header.
+    use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
+    use windows::core::Interface;
+
+    use super::{
+        PipelineState, RootSignatureState, console_root_of, create_compute_x,
+        create_root_signature, pipeline_of,
+    };
+    use crate::signature::MAGIC;
+
+    /// A root signature the game serialized through Ravana tells how it
+    /// lays out root arguments; another kind of blob does not.
+    #[test]
+    fn root_signatures_keep_their_layout() {
+        let words: Vec<u32> = [
+            vec![MAGIC, 2, 0, 2, 0],
+            vec![1, 0, 0, 0, 3],
+            vec![2, 0, 1, 0, 0],
+        ]
+        .concat();
+        let record: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let foreign = b"DXBC and more bytes".to_vec();
+        let iid = ID3D12RootSignature::IID;
+        let mut layouts = Vec::new();
+        for blob in [&record, &foreign] {
+            let mut object: *mut c_void = std::ptr::null_mut();
+            let result = unsafe {
+                create_root_signature(
+                    std::ptr::null_mut(),
+                    0,
+                    blob.as_ptr(),
+                    blob.len(),
+                    &raw const iid,
+                    &raw mut object,
+                )
+            };
+            assert_eq!(result, 0);
+            layouts.push(unsafe { console_root_of(object) }.cloned());
+            unsafe { crate::object::release::<RootSignatureState>(object) };
+        }
+        let root = layouts[0].clone().unwrap();
+        assert_eq!(root.count(), 2);
+        assert_eq!(root.param(0).map(|param| param.constants), Some(3));
+        assert_eq!(layouts[1], None);
+    }
+
+    /// The packet the game copies follows the header, and the pipeline
+    /// follows the packet.
     #[test]
     fn packet_follows_the_header() {
         assert_eq!(16 + std::mem::offset_of!(PipelineState, packet), 0x10);
+        assert_eq!(16 + std::mem::offset_of!(PipelineState, pipeline), 0x30);
+    }
+
+    /// A compute pipeline of a container the call passes is handed out at
+    /// once; the same description twice stands for one pipeline.
+    #[test]
+    fn hands_out_pipelines() {
+        let container = [0x42_u8; 64];
+        let desc = [0_u64, container.as_ptr() as u64, container.len() as u64];
+        let iid = ID3D12PipelineState::IID;
+        let mut first: *mut c_void = std::ptr::null_mut();
+        let mut second: *mut c_void = std::ptr::null_mut();
+        for out in [&raw mut first, &raw mut second] {
+            let result = unsafe {
+                create_compute_x(
+                    std::ptr::null_mut(),
+                    desc.as_ptr().cast(),
+                    0,
+                    std::ptr::null(),
+                    &raw const iid,
+                    out,
+                )
+            };
+            assert_eq!(result, 0);
+        }
+        assert_ne!(first, second);
+        let one = unsafe { pipeline_of(first) }.unwrap();
+        let other = unsafe { pipeline_of(second) }.unwrap();
+        assert!(Arc::ptr_eq(one, other));
+        for object in [first, second] {
+            unsafe { crate::object::release::<PipelineState>(object) };
+        }
     }
 }

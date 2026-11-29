@@ -9,9 +9,11 @@ publish.workspace = true
 authors.workspace = true
 
 [dependencies]
+blake3.workspace = true
 ravana-core.workspace = true
 ravana-d3d.workspace = true
 ravana-formats.workspace = true
+ravana-shader.workspace = true
 ravana-sys.workspace = true
 tracing.workspace = true
 
