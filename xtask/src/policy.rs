@@ -30,6 +30,10 @@ const ALLOWED_NAMES: &[&str] = &[
     "LICENSE",
 ];
 
+/// Binary files the repository carries on purpose, by path: the program's
+/// icon. They still keep to the size limit and the forbidden signatures.
+const ALLOWED_BINARIES: &[&str] = &["apps/ravana/ravana.ico"];
+
 /// Leading signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"MZ", "PE executable"),
@@ -96,7 +100,8 @@ fn read_content(root: &Path, path: &str, staged: bool) -> Result<Vec<u8>, String
 /// Every policy problem of one file.
 fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
-    if !is_allowed_name(path) {
+    let binary = ALLOWED_BINARIES.contains(&path);
+    if !binary && !is_allowed_name(path) {
         problems.push(String::from("file type is not on the allowlist"));
     }
     if content.len() > MAX_FILE_BYTES {
@@ -110,6 +115,9 @@ fn check(path: &str, content: &[u8]) -> Vec<String> {
         .find(|(magic, _)| content.starts_with(magic))
     {
         problems.push(format!("starts with the signature of a {what}"));
+    }
+    if binary {
+        return problems;
     }
     match std::str::from_utf8(content) {
         Ok(text) if text.contains('\0') => problems.push(String::from("contains NUL bytes")),
@@ -171,6 +179,16 @@ mod tests {
         assert!(is_allowed_name(".githooks/pre-commit"));
         assert!(!is_allowed_name("dump/game_scarlett_master.exe"));
         assert!(!is_allowed_name("assets/shaders.rpf"));
+    }
+
+    /// The program's icon is the one binary file allowed, by its path.
+    #[test]
+    fn icon_is_allowed_by_path() {
+        let icon = [0_u8, 0, 1, 0, 1, 0, 0, 0];
+        let none: Vec<String> = Vec::new();
+        assert_eq!(check("apps/ravana/ravana.ico", &icon), none);
+        assert_ne!(check("assets/other.ico", &icon), none);
+        assert_ne!(check("apps/ravana/ravana.ico", b"MZ\x90\x00"), none);
     }
 
     /// A binary signature is refused even under an allowed extension.
