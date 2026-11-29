@@ -9,10 +9,12 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::{Mutex, PoisonError};
 
-use crate::com::{E_NOTIMPL, E_POINTER, Guid, S_OK};
+use crate::com::{E_NOT_SUFFICIENT_BUFFER, E_NOTIMPL, E_POINTER, Guid, S_OK};
 
 mod calls;
+mod system;
 mod tasks;
+mod title;
 
 /// `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`.
 const NOT_SUPPORTED: i32 = 0x8007_0032_u32.cast_signed();
@@ -55,7 +57,12 @@ impl Object {
 type Interface = (Guid, Guid, &'static Object);
 
 /// Every implemented area's interfaces.
-static AREAS: &[&[Interface]] = &[errors::INTERFACES, tasks::INTERFACES];
+static AREAS: &[&[Interface]] = &[
+    errors::INTERFACES,
+    tasks::INTERFACES,
+    system::INTERFACES,
+    title::INTERFACES,
+];
 
 /// `AddRef` and `Release` of a static object.
 pub(crate) extern "system" fn add_ref(_this: *const Object) -> u32 {
@@ -100,6 +107,25 @@ pub(crate) const fn methods<const K: usize>(known: [*const (); K]) -> Methods {
         index += 1;
     }
     Methods(table)
+}
+
+/// Writes `text` and a NUL into the game's `buffer` of `size` bytes, and
+/// the bytes written through `used`.
+///
+/// # Safety
+///
+/// `buffer` is null or `size` bytes; `used` is null or room for a size.
+pub(crate) unsafe fn put_text(text: &str, size: usize, buffer: *mut u8, used: *mut usize) -> i32 {
+    let length = text.len() + 1;
+    if buffer.is_null() || size < length {
+        return E_NOT_SUFFICIENT_BUFFER;
+    }
+    unsafe { buffer.copy_from_nonoverlapping(text.as_ptr(), text.len()) };
+    unsafe { buffer.wrapping_add(text.len()).write(0) };
+    if !used.is_null() {
+        unsafe { used.write_unaligned(length) };
+    }
+    S_OK
 }
 
 /// Ravana's function for the runtime export `name`, if any.

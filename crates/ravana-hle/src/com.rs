@@ -23,6 +23,12 @@ pub(crate) const E_PENDING: i32 = 0x8000_000A_u32.cast_signed();
 /// `E_INVALIDARG`.
 pub(crate) const E_INVALIDARG: i32 = 0x8007_0057_u32.cast_signed();
 
+/// `E_FAIL`.
+pub(crate) const E_FAIL: i32 = 0x8000_4005_u32.cast_signed();
+
+/// `E_NOT_SUFFICIENT_BUFFER`.
+pub(crate) const E_NOT_SUFFICIENT_BUFFER: i32 = 0x8007_007A_u32.cast_signed();
+
 /// `IUnknown`'s interface id.
 pub(crate) const IUNKNOWN: Guid = Guid::new(0, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
 

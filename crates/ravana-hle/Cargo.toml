@@ -11,6 +11,7 @@ authors.workspace = true
 [dependencies]
 ravana-core.workspace = true
 ravana-sys.workspace = true
+ravana-title.workspace = true
 tracing.workspace = true
 zlib-rs.workspace = true
 
@@ -27,6 +28,7 @@ features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ]

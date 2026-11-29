@@ -12,10 +12,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 
 use super::Object;
 use super::tasks::{self, COMPLETION, E_ABORT, Queue, Task, WORK, lock};
-use crate::com::{E_INVALIDARG, E_PENDING, S_OK};
-
-/// `E_NOT_SUFFICIENT_BUFFER`.
-const E_NOT_SUFFICIENT_BUFFER: i32 = 0x8007_007A_u32.cast_signed();
+use crate::com::{E_INVALIDARG, E_NOT_SUFFICIENT_BUFFER, E_PENDING, S_OK};
 
 /// `E_ILLEGAL_METHOD_CALL`: the result was taken already.
 const E_ILLEGAL_METHOD_CALL: i32 = 0x8000_000E_u32.cast_signed();
@@ -762,14 +759,11 @@ mod tests {
 
     use super::super::tasks::{self, E_ABORT, WORK};
     use super::{
-        AsyncBlock, BEGIN, CANCEL, CLEANUP, DO_WORK, E_ILLEGAL_METHOD_CALL,
-        E_NOT_SUFFICIENT_BUFFER, GET_RESULT, ProviderData, begin, begin_alloc, cancel, complete,
-        result, result_size, run, schedule, status,
+        AsyncBlock, BEGIN, CANCEL, CLEANUP, DO_WORK, E_ILLEGAL_METHOD_CALL, GET_RESULT,
+        ProviderData, begin, begin_alloc, cancel, complete, result, result_size, run, schedule,
+        status,
     };
-    use crate::com::{E_INVALIDARG, E_PENDING, S_OK};
-
-    /// `E_FAIL`.
-    const E_FAIL: i32 = 0x8000_4005_u32.cast_signed();
+    use crate::com::{E_FAIL, E_INVALIDARG, E_NOT_SUFFICIENT_BUFFER, E_PENDING, S_OK};
 
     /// What the test providers hand out.
     const VALUE: u32 = 0x1234_5678;

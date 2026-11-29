@@ -13,6 +13,7 @@ mod gameinput;
 mod library;
 mod memory;
 mod net;
+mod registry;
 mod runtime;
 mod system;
 mod vfs;
@@ -64,13 +65,16 @@ pub fn find(dll: &str, name: &str) -> Option<usize> {
         "ucrtbase" => crt::find(name),
         "ws2_32" => net::find_socket(name),
         "winhttp" => net::find_http(name),
+        "advapi32" => registry::find(name),
         "kernel32" | "kernelbase" => memory::find(name)
             .or_else(|| files::find(name))
             .or_else(|| system::find(name))
             .or_else(|| debug::find(name))
-            .or_else(|| library::find(name)),
+            .or_else(|| library::find(name))
+            .or_else(|| registry::find(name)),
         _ if module.starts_with("api-ms-win-core-libraryloader-") => library::find(name),
         _ if module.starts_with("api-ms-win-core-debug-") => debug::find(name),
+        _ if module.starts_with("api-ms-win-core-registry-") => registry::find(name),
         _ if module.starts_with("api-ms-win-core-memory-") => memory::find(name),
         _ if module.starts_with("api-ms-win-core-file-") => files::find(name),
         _ if module.starts_with("api-ms-win-core-sysinfo-") => system::find(name),
@@ -118,5 +122,7 @@ mod tests {
         assert!(find("xcrdapi.dll", "DStorageGetFactory").is_some());
         assert!(find("winhttp.dll", "WinHttpSendRequest").is_some());
         assert!(find_ordinal("ws2_32.dll", 4).is_some());
+        assert!(find("advapi32.dll", "RegQueryValueExW").is_some());
+        assert!(find("api-ms-win-core-registry-l1-1-0.dll", "RegOpenKeyExW").is_some());
     }
 }

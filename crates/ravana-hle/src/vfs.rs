@@ -4,9 +4,10 @@
 //! path that ends up inside the game folder, whichever way it was written,
 //! is read-only.
 
+use std::ffi::OsString;
 use std::ffi::c_char;
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
@@ -63,6 +64,13 @@ pub fn mount(game: &Path, temp: &Path) {
             "drives G: and T: mapped"
         );
     }
+}
+
+/// The game folder behind `G:`, once mapped.
+pub(crate) fn game_folder() -> Option<PathBuf> {
+    DRIVES
+        .get()
+        .map(|drives| PathBuf::from(OsString::from_wide(&drives.game)))
 }
 
 /// Resolves the game's NUL-terminated wide path at `path`.
