@@ -92,7 +92,8 @@ fn bootstrap() -> Result<u32, String> {
 }
 
 /// Maps the console's drives: `G:` to the game folder the launcher named and
-/// `T:` to a temporary folder in Ravana's home.
+/// `T:` to a temporary folder in Ravana's home, where saves and local
+/// storage also go, under `data`.
 fn mount_drives() {
     let game = std::env::var_os("RAVANA_GAME_DIR").map(std::path::PathBuf::from);
     let home = std::env::var_os("RAVANA_HOME").map(std::path::PathBuf::from);
@@ -106,7 +107,7 @@ fn mount_drives() {
     if let Err(error) = ravana_core::guard::create_dir_guarded(&temp, Some(&game)) {
         tracing::warn!(%error, "no temporary folder for drive T:");
     }
-    ravana_hle::mount(&game, &temp);
+    ravana_hle::mount(&game, &temp, &home.join("data"));
 }
 
 /// Starts logging to the file the launcher named, if any.

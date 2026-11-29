@@ -27,6 +27,8 @@ struct Drives {
     game: Vec<u16>,
     /// The temporary folder behind `T:`, likewise.
     temp: Vec<u16>,
+    /// The folder for what must be kept: saves and local storage.
+    data: PathBuf,
 }
 
 /// A game path resolved for the host.
@@ -50,11 +52,13 @@ impl HostPath {
     }
 }
 
-/// Maps `G:` to `game` and `T:` to `temp`. Only the first call counts.
-pub fn mount(game: &Path, temp: &Path) {
+/// Maps `G:` to `game` and `T:` to `temp`, and keeps saves and local
+/// storage in `data`. Only the first call counts.
+pub fn mount(game: &Path, temp: &Path, data: &Path) {
     let drives = Drives {
         game: folder_units(game),
         temp: folder_units(temp),
+        data: data.to_path_buf(),
     };
     if DRIVES.set(drives).is_ok() {
         tracing::info!(
@@ -64,6 +68,11 @@ pub fn mount(game: &Path, temp: &Path) {
             "drives G: and T: mapped"
         );
     }
+}
+
+/// The folder for saves and local storage, once mapped.
+pub(crate) fn data_folder() -> Option<PathBuf> {
+    DRIVES.get().map(|drives| drives.data.clone())
 }
 
 /// The game folder behind `G:`, once mapped.
@@ -254,7 +263,11 @@ mod tests {
 
     /// Mounts the test drives once.
     fn mounted() {
-        mount(Path::new("E:\\Games\\Title"), Path::new("C:\\Temp\\Ravana"));
+        mount(
+            Path::new("E:\\Games\\Title"),
+            Path::new("C:\\Temp\\Ravana"),
+            Path::new("C:\\Temp\\Ravana\\data"),
+        );
     }
 
     /// Drive letters map in every spelling; other paths do not.

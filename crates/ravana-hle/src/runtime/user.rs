@@ -6,7 +6,9 @@ use std::cmp::Ordering;
 use std::ffi::{CStr, c_char, c_void};
 
 use super::calls::{self, AsyncBlock, Payload};
-use super::{Interface, Methods, Object, add_ref, methods, missing, put, put_text, token};
+use super::{
+    Interface, Methods, Object, add_ref, identity, methods, missing, put, put_text, token,
+};
 use crate::com::{E_INVALIDARG, Guid};
 
 /// The area's provider, which is also the interface id the game asks for.
@@ -32,7 +34,7 @@ const USER_NOT_FOUND: i32 = 0x8924_5104_u32.cast_signed();
 const FAILED_TO_GET_TOKEN: i32 = 0x8924_5111_u32.cast_signed();
 
 /// The user's id.
-const XUID: u64 = 0x0009_0000_5241_5641;
+pub(super) const XUID: u64 = 0x0009_0000_5241_5641;
 
 /// The user's local id.
 const LOCAL_ID: u64 = 1;
@@ -64,11 +66,6 @@ static TOKEN: u8 = 0;
 /// The user's handle.
 fn user() -> *const c_void {
     (&raw const USER).cast()
-}
-
-/// The identity `marker`'s address stands for.
-fn identity(marker: &'static u8) -> usize {
-    std::ptr::from_ref(marker).addr()
 }
 
 /// `XUserDuplicateHandle(user, handle out)`.

@@ -344,6 +344,11 @@ struct TimerState {
     running: bool,
 }
 
+/// Runs `job` on the thread pool.
+pub(crate) fn spawn(job: impl FnOnce() + Send + 'static) {
+    POOL.submit(Pooled::Job(Box::new(job)));
+}
+
 /// One thread that waits out every delay and hands each job to the pool
 /// when it is due, so a slow callback holds up no other.
 struct Timer {

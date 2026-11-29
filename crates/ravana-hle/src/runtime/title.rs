@@ -47,7 +47,7 @@ const OFFERED: [u32; 20] = [
 ];
 
 /// The title id the game's manifest names, read once.
-fn title() -> Option<u32> {
+pub(super) fn title() -> Option<u32> {
     static ID: OnceLock<Option<u32>> = OnceLock::new();
     *ID.get_or_init(|| {
         let folder = vfs::game_folder()?;

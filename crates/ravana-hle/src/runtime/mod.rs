@@ -6,12 +6,14 @@
 //! installed: implemented areas are Ravana's objects, and every other area
 //! fails as unsupported, each logged once by its ids.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use crate::com::{E_NOT_SUFFICIENT_BUFFER, E_NOTIMPL, E_POINTER, Guid, S_OK};
 
 mod calls;
+mod saves;
 mod system;
 mod tasks;
 mod title;
@@ -64,6 +66,7 @@ static AREAS: &[&[Interface]] = &[
     system::INTERFACES,
     title::INTERFACES,
     user::INTERFACES,
+    saves::INTERFACES,
 ];
 
 /// `AddRef` and `Release` of a static object.
@@ -141,6 +144,69 @@ pub(crate) unsafe fn put<T>(out: *mut T, value: T) -> i32 {
     }
     unsafe { out.write_unaligned(value) };
     S_OK
+}
+
+/// The game's NUL-terminated string at `text`, if any.
+///
+/// # Safety
+///
+/// `text` is null or a NUL-terminated string.
+pub(crate) unsafe fn text(text: *const c_char) -> Option<String> {
+    (!text.is_null()).then(|| {
+        unsafe { CStr::from_ptr(text) }
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+/// The identity an async call of Ravana's own is begun with: the address
+/// of a marker of its own.
+pub(crate) fn identity(marker: &'static u8) -> usize {
+    std::ptr::from_ref(marker).addr()
+}
+
+/// Objects handed to the game, by handle: each one's address, valid until
+/// the game closes it. A handle never handed out, or closed, finds nothing.
+pub(crate) struct Handles<T> {
+    /// The objects by address.
+    objects: LazyLock<Mutex<HashMap<usize, Arc<T>>>>,
+}
+
+impl<T> Handles<T> {
+    /// No objects yet.
+    pub(crate) const fn new() -> Self {
+        Self {
+            objects: LazyLock::new(Mutex::default),
+        }
+    }
+
+    /// Hands `value` out, returning its handle.
+    pub(crate) fn add(&self, value: T) -> *mut c_void {
+        let object = Arc::new(value);
+        let handle = Arc::as_ptr(&object).cast::<c_void>().cast_mut();
+        self.objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(handle.addr(), object);
+        handle
+    }
+
+    /// The object behind `handle`, while the game holds it.
+    pub(crate) fn get(&self, handle: *const c_void) -> Option<Arc<T>> {
+        self.objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&handle.addr())
+            .cloned()
+    }
+
+    /// Takes `handle` back.
+    pub(crate) fn remove(&self, handle: *const c_void) -> Option<Arc<T>> {
+        self.objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&handle.addr())
+    }
 }
 
 /// A new token for an event registration. Offline, no registered event

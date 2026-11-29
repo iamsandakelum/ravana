@@ -794,6 +794,38 @@ pub(crate) fn finish(block: *mut AsyncBlock, identity: usize, result: Result<Pay
     }
 }
 
+/// `bytes` as a result of Ravana's own.
+pub(crate) fn bytes(bytes: &[u8]) -> Payload {
+    bytes.iter().copied().map(MaybeUninit::new).collect()
+}
+
+/// A call of Ravana's own on `block`, pending until `work`, run on the
+/// thread pool, returns its result: the game's thread never waits on it.
+pub(crate) fn defer(
+    block: *mut AsyncBlock,
+    identity: usize,
+    work: impl FnOnce() -> Result<Payload, i32> + Send + 'static,
+) -> i32 {
+    let call = match open(block, identity, Provider::Own(Mutex::default())) {
+        Ok(call) => call,
+        Err(failure) => return failure,
+    };
+    tasks::spawn(move || {
+        let (status, size) = match work() {
+            Ok(payload) => {
+                let size = payload.len();
+                if let Provider::Own(slot) = &call.provider {
+                    *lock(slot) = payload;
+                }
+                (S_OK, size)
+            }
+            Err(failure) => (failure, 0),
+        };
+        call.complete(status, size);
+    });
+    S_OK
+}
+
 /// The result of a call of Ravana's own begun for `identity`, written to
 /// `out`.
 ///
