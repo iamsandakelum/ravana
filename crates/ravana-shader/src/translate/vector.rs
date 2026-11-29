@@ -81,7 +81,7 @@ impl Source {
 
 impl Form {
     /// The fields of `instruction`, whose opcode is `op`.
-    fn decode(instruction: &Instruction, op: &Op) -> Result<Self, Refusal> {
+    pub(super) fn decode(instruction: &Instruction, op: &Op) -> Result<Self, Refusal> {
         let uses: Vec<Ty> = op.uses.iter().copied().filter(|ty| ty.encoded()).collect();
         match instruction.encoding {
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc => {
