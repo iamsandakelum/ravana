@@ -143,7 +143,48 @@ pub(crate) fn out_of_memory(error: &windows::core::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::Interest;
+    use tracing::{Event, Metadata, Subscriber};
+
     use super::{heap_field, held, process_heap};
+
+    /// Takes every event on the thread it is set for, as logging `memory`
+    /// in detail would.
+    #[derive(Debug)]
+    struct Detail;
+
+    impl Subscriber for Detail {
+        /// Asks on each thread, so other tests' threads stay without it.
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+            Interest::sometimes()
+        }
+
+        /// Takes everything.
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+
+        /// Gives every span the same id.
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        /// Keeps nothing.
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        /// Keeps nothing.
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        /// Keeps nothing.
+        fn event(&self, _: &Event<'_>) {}
+
+        /// Keeps nothing.
+        fn enter(&self, _: &Id) {}
+
+        /// Keeps nothing.
+        fn exit(&self, _: &Id) {}
+    }
 
     /// The process heap is read only when memory is logged in detail, and
     /// its field reads as before when it is.
@@ -156,5 +197,15 @@ mod tests {
             "  process_heap_mib=587 of 654"
         );
         assert_eq!(heap_field(None), "");
+    }
+
+    /// With memory logged in detail, the memory line names the process
+    /// heap again.
+    #[test]
+    fn the_process_heap_is_read_in_detail() {
+        tracing::subscriber::with_default(Detail, || {
+            assert!(process_heap().is_some_and(|(used, committed)| used <= committed));
+            assert!(held().contains("  process_heap_mib="), "{}", held());
+        });
     }
 }
