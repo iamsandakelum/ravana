@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ravana_formats::{Dimension, TextureDesc};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT_COMMON, D3D12_FEATURE_DATA_FORMAT_SUPPORT,
+    D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT_COMMON, D3D12_FEATURE_D3D12_OPTIONS12,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_FEATURE_DATA_FORMAT_SUPPORT,
     D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL,
     D3D12_FORMAT_SUPPORT1_RENDER_TARGET, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC1,
@@ -153,6 +154,8 @@ pub(crate) struct HostTexture {
     /// The typed PC format of the texture's data, which views of no format
     /// or of the texture's own format take.
     typed: u32,
+    /// The PC formats outside its family its views may take.
+    casts: &'static [u32],
     /// The piece of a block it is placed in; `None` when committed.
     piece: Option<vram::Piece>,
     /// The groups of shader-visible views made of it.
@@ -190,6 +193,9 @@ impl HostTexture {
         if format == 0 || wanted == pc_format(self.console) {
             return self.typed;
         }
+        if self.casts.contains(&wanted) {
+            return wanted;
+        }
         match (typeless(wanted), typeless(self.typed)) {
             (Some(view), Some(own)) if view == own => wanted,
             _ => self.typed,
@@ -197,12 +203,20 @@ impl HostTexture {
     }
 
     /// Whether a view of console format `format` shows the texture's data
-    /// as that format reads it: no format, its own, or one of its family.
+    /// as that format reads it: no format, its own, one of its family, or
+    /// one it was made castable to.
     pub(crate) fn shows(&self, format: u32) -> bool {
         let wanted = pc_format(format);
         format == 0
             || wanted == pc_format(self.console)
+            || self.casts.contains(&wanted)
             || matches!((typeless(wanted), typeless(self.typed)), (Some(view), Some(own)) if view == own)
+    }
+
+    /// Whether views of the texture may take PC format `format`, outside
+    /// its family.
+    pub(crate) fn casts_to(&self, format: u32) -> bool {
+        self.casts.contains(&format)
     }
 
     /// The first slot of the group of views `key` names, made by `make` the
@@ -332,10 +346,50 @@ fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
         resource: resource?,
         console: depth.console,
         typed: depth.typed,
+        casts: &[],
         piece: None,
         groups: Mutex::new(Vec::new()),
         twin: OnceLock::new(),
     }))
+}
+
+/// The PC formats outside their family that views of textures made in
+/// each typeless family may take: the GPU packs shared-exponent colour into
+/// 32-bit integers, and shaders sample the same memory as R9G9B9E5.
+const CASTS: [(u32, &[u32]); 1] = [(39, &[67])];
+
+/// Whether the card casts a texture to formats of its size outside its
+/// family, as it is made to.
+pub(crate) fn relaxed_casting() -> bool {
+    static RELAXED: OnceLock<bool> = OnceLock::new();
+    *RELAXED.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        let size = u32::try_from(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>()).unwrap_or(0);
+        let answered = host().is_some_and(|host| {
+            unsafe {
+                host.device().CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS12,
+                    (&raw mut options).cast(),
+                    size,
+                )
+            }
+            .is_ok()
+        });
+        answered && options.RelaxedFormatCastingSupported.as_bool()
+    })
+}
+
+/// The PC formats outside its family that views of a colour texture made
+/// in PC description `desc` may take, where the card casts; none for depth.
+fn casts(desc: &D3D12_RESOURCE_DESC1) -> &'static [u32] {
+    let format = desc.Format.0.cast_unsigned();
+    if desc.Flags.0.cast_unsigned() & DEPTH_STENCIL != 0 || !relaxed_casting() {
+        return &[];
+    }
+    CASTS
+        .iter()
+        .find(|&&(family, _)| family == format)
+        .map_or(&[], |&(_, casts)| casts)
 }
 
 /// Colour twins made so far.
@@ -512,15 +566,22 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
     let pc = pc_desc(desc, support)?;
     let device: ID3D12Device10 = host.device().cast().ok()?;
     let typed = typed_format(desc.format, pc_flags(desc.flags), support);
+    let casts = casts(&pc);
+    let castable: Vec<DXGI_FORMAT> = casts
+        .iter()
+        .map(|&format| DXGI_FORMAT(format.cast_signed()))
+        .collect();
+    let castable = (!castable.is_empty()).then_some(castable.as_slice());
     let placing = std::time::Instant::now();
     let targets = pc.Flags.0.cast_unsigned() & (RENDER_TARGET | DEPTH_STENCIL) != 0;
-    if !targets && let Some((resource, piece)) = vram::place(&device, &pc, layout) {
+    if !targets && let Some((resource, piece)) = vram::place(&device, &pc, layout, castable) {
         PLACED.fetch_add(1, Ordering::Relaxed);
         PLACED_MICROS.fetch_add(micros_since(placing), Ordering::Relaxed);
         return Some(Arc::new(HostTexture {
             resource,
             console: desc.format,
             typed,
+            casts,
             piece: Some(piece),
             groups: Mutex::new(Vec::new()),
             twin: OnceLock::new(),
@@ -540,7 +601,7 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
                 layout,
                 None,
                 None,
-                None,
+                castable,
                 &raw mut resource,
             )
         };
@@ -558,6 +619,7 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
             resource,
             console: desc.format,
             typed,
+            casts,
             piece: None,
             groups: Mutex::new(Vec::new()),
             twin: OnceLock::new(),
@@ -582,6 +644,12 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
 #[cfg(test)]
 mod tests {
     use ravana_formats::{Dimension, TextureDesc};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
+        D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV, ID3D12DescriptorHeap,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
     use super::{creation_format, make, pc_desc, typeless};
 
@@ -649,5 +717,50 @@ mod tests {
             let desc = unsafe { made.resource().GetDesc() };
             assert_eq!(desc.Format.0, format);
         }
+    }
+
+    /// A 32-bit colour texture shaders write, placed or a render target,
+    /// takes R9G9B9E5 views where the card casts, and the card accepts one;
+    /// a depth buffer takes none.
+    #[test]
+    fn views_32_bit_textures_as_shared_exponent() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if !super::relaxed_casting() {
+            return;
+        }
+        let device = host.device();
+        let heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
+        }
+        .unwrap();
+        for flags in [4, 1 | 4] {
+            let made = make(&texture(64, 64, 42, flags), 0).unwrap();
+            assert!(made.shows(67));
+            assert_eq!(made.view_format(67), 67);
+            assert!(!made.shows(28));
+            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT(67),
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: 0x1688,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            };
+            let slot = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+            unsafe {
+                device.CreateShaderResourceView(made.resource(), Some(&raw const view), slot);
+            }
+            assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
+        }
+        assert!(!make(&texture(64, 64, 40, 2), 0).unwrap().shows(67));
     }
 }

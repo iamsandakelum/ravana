@@ -8,7 +8,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap;
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, ID3D12DescriptorHeap};
 use windows::core::{GUID, Interface};
 
 use crate::group::{self, Shape};
@@ -347,30 +347,7 @@ unsafe fn texture_view(
         let plane = shape.plane.max(group::plane(format));
         (Shape { plane, ..shape }, format, desc[2])
     };
-    if let Some(reason) = group::unfit(
-        &texture,
-        &shape,
-        format,
-        writable,
-        crate::texture::typeless,
-        crate::texture::typed_writes,
-    ) {
-        let seen = UNFIT.fetch_add(1, Ordering::Relaxed);
-        if seen < UNFIT_LOGGED {
-            tracing::warn!(
-                target: "d3d12",
-                reason,
-                view = ?desc,
-                format,
-                texture_format = texture.Format.0,
-                flags = format_args!("{:#x}", texture.Flags.0),
-                dimension = texture.Dimension.0,
-                mips = texture.MipLevels,
-                layers = texture.DepthOrArraySize,
-                samples = texture.SampleDesc.Count,
-                "a texture view the card would not take"
-            );
-        }
+    if !fits(&host, &texture, &shape, format, writable, desc) {
         return None;
     }
     let key = group::Key {
@@ -426,6 +403,49 @@ unsafe fn texture_view(
         [format, mapping],
         writable,
     ))
+}
+
+/// Whether the card takes view `desc` of `shape` in PC format `format`,
+/// writable or not, of `texture`, the PC texture of `host` or its twin; a
+/// view it would not take is counted and logged.
+fn fits(
+    host: &crate::texture::HostTexture,
+    texture: &D3D12_RESOURCE_DESC,
+    shape: &Shape,
+    format: u32,
+    writable: bool,
+    desc: &[u32; 10],
+) -> bool {
+    let made_in = texture.Format.0.cast_unsigned();
+    let family = |view: u32| {
+        crate::texture::typeless(view).or_else(|| host.casts_to(view).then_some(made_in))
+    };
+    let Some(reason) = group::unfit(
+        texture,
+        shape,
+        format,
+        writable,
+        family,
+        crate::texture::typed_writes,
+    ) else {
+        return true;
+    };
+    if UNFIT.fetch_add(1, Ordering::Relaxed) < UNFIT_LOGGED {
+        tracing::warn!(
+            target: "d3d12",
+            reason,
+            view = ?desc,
+            format,
+            texture_format = texture.Format.0,
+            flags = format_args!("{:#x}", texture.Flags.0),
+            dimension = texture.Dimension.0,
+            mips = texture.MipLevels,
+            layers = texture.DepthOrArraySize,
+            samples = texture.SampleDesc.Count,
+            "a texture view the card would not take"
+        );
+    }
+    false
 }
 
 /// `CreateConstantBufferView(desc, destination)`: a V# of the buffer's
