@@ -148,12 +148,19 @@ pub(crate) fn typed(
     ])
 }
 
-/// The V# of a constant buffer view of `bytes` bytes at `location`.
+/// Bytes of a constant buffer's register: the element a program indexing
+/// one by register (`idxen`) steps by.
+const CONSTANT_REGISTER: u32 = 16;
+
+/// The V# of a constant buffer view of `bytes` bytes at `location`: raw
+/// range checks, with a stride of one register, since the console's
+/// programs index constant arrays by register.
 pub(crate) fn constant(location: u64, bytes: u32) -> [u32; 4] {
     if location == 0 {
         return [0; 4];
     }
-    raw(location, bytes)
+    let [low, high] = address_words(location, CONSTANT_REGISTER);
+    [low, high, bytes, RAW]
 }
 
 /// The V# of a buffer view of `count` elements from element `first` of the
@@ -199,7 +206,10 @@ mod tests {
             buffer(0x2000, [1, 0, 3, 48], false, 0, IDENTITY),
             [0x2030, 0x0030_0000, 3, 0x1101_4FAC]
         );
-        assert_eq!(constant(0x7_0000_0100, 256), [0x100, 7, 256, 0x3101_4FAC]);
+        assert_eq!(
+            constant(0x7_0000_0100, 256),
+            [0x100, 0x0010_0007, 256, 0x3101_4FAC]
+        );
         assert_eq!(constant(0, 256), [0; 4]);
         assert!(typed(0, 0, 29, 1, IDENTITY).is_none());
     }
