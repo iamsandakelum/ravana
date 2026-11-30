@@ -151,6 +151,24 @@ pub(crate) unsafe extern "system" fn add_ref<T>(this: *mut c_void) -> u32 {
     object.header.count.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Takes a reference to the object at `this` unless its last one is
+/// already gone; whether it took one.
+///
+/// # Safety
+///
+/// `this` is an object made by [`Object::create`] with this `T` whose
+/// memory is not yet freed.
+pub(crate) unsafe fn try_add_ref<T>(this: *mut c_void) -> bool {
+    let object = unsafe { &*this.cast::<Object<T>>() };
+    object
+        .header
+        .count
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count > 0).then_some(count + 1)
+        })
+        .is_ok()
+}
+
 /// `Release`: the last reference frees the object.
 ///
 /// # Safety

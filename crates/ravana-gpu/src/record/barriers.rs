@@ -52,6 +52,15 @@ const UNORDERED: u32 = 0x10;
 /// Copies' reads and writes.
 const COPIES: u32 = 0x400 | 0x800;
 
+/// Shader reads of textures.
+const SHADER_READS: u32 = 0x80;
+
+/// The highest texture layout the PC has.
+const LAST_LAYOUT: u32 = 30;
+
+/// Legacy split barrier flags: the first half, which only starts it.
+const BEGIN_ONLY: u32 = 1;
+
 /// The accesses global barriers may name on each kind of queue: buffer
 /// accesses only, and only copies on copy queues.
 const fn global_accesses(kind: Kind) -> u32 {
@@ -381,12 +390,107 @@ fn record_texture(
     drop(ManuallyDrop::into_inner(barrier.pResource));
 }
 
+/// Records into `list` a barrier moving all of PC texture `resource` from
+/// `before` to `after`, each a sync, an access and a layout.
+pub(super) fn texture_transition(
+    list: &ID3D12GraphicsCommandList7,
+    resource: &ID3D12Resource,
+    before: (u32, u32, u32),
+    after: (u32, u32, u32),
+) {
+    let all = D3D12_BARRIER_SUBRESOURCE_RANGE {
+        IndexOrFirstMipLevel: u32::MAX,
+        ..Default::default()
+    };
+    let global = Global {
+        sync: [before.0, after.0],
+        access: [before.1, after.1],
+    };
+    record_texture(list, global, [before.2, after.2], 0, resource, all);
+}
+
 /// The full barrier every queue takes: everything before done and seen by
 /// everything after.
 const FULL: Global = Global {
     sync: [D3D12_BARRIER_SYNC_ALL.0.cast_unsigned(); 2],
     access: [D3D12_BARRIER_ACCESS_COMMON.0.cast_unsigned(); 2],
 };
+
+/// The PC layout of the game's layout `layout`: the same where the PC has
+/// it, else the common layout. The console has layouts of its own the PC
+/// lacks, such as the one its front buffers are presented in; each is
+/// logged the first time.
+pub(crate) fn pc_layout(layout: u32) -> u32 {
+    static NOTED: AtomicU64 = AtomicU64::new(0);
+    if layout <= LAST_LAYOUT || layout == u32::MAX {
+        return layout;
+    }
+    let bit = 1_u64 << (layout - LAST_LAYOUT - 1).min(63);
+    if NOTED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        tracing::info!(target: "d3d12", layout, "the game uses a texture layout the PC does not have; it is taken as the common layout");
+    }
+    0
+}
+
+/// The PC layout a texture the game makes in its layout `layout` starts
+/// in: the undefined layout starts as the common one.
+pub(crate) fn initial_layout(layout: u32) -> u32 {
+    match pc_layout(layout) {
+        u32::MAX => 0,
+        pc => pc,
+    }
+}
+
+/// The PC layout a texture the game makes in legacy state `state` starts
+/// in.
+pub(crate) const fn layout_of_state(state: u32) -> u32 {
+    texture_side(state).1
+}
+
+/// The texture accesses PC layout `layout` allows beyond its own.
+const fn layout_allows(layout: u32) -> u32 {
+    match layout {
+        0 | 18 | 24 => SHADER_READS | COPIES,
+        1 | 19 | 25 => SHADER_READS | 0x800,
+        4 => 0x20 | 0x40,
+        5 => 0x40 | SHADER_READS,
+        _ => layout_access(layout),
+    }
+}
+
+/// The texture accesses legacy state `state` stands for, bit by bit.
+const fn state_access(state: u32) -> u32 {
+    let pairs: [(u32, u32); 11] = [
+        (0x4, 0x8),
+        (0x8, UNORDERED),
+        (0x10, 0x20),
+        (0x20, 0x40),
+        (0x40, SHADER_READS),
+        (0x80, SHADER_READS),
+        (0x400, 0x400),
+        (0x800, 0x800),
+        (0x1000, 0x1000),
+        (0x2000, 0x2000),
+        (0x100_0000, 0x1_0000),
+    ];
+    let mut access = 0;
+    let mut index = 0;
+    while index < pairs.len() {
+        if state & pairs[index].0 != 0 {
+            access |= pairs[index].1;
+        }
+        index += 1;
+    }
+    access
+}
+
+/// The number of planes textures of PC format `format` have.
+const fn planes_of(format: i32) -> u32 {
+    match format {
+        19..=22 | 44..=47 => 2,
+        _ => 1,
+    }
+}
 
 /// The access layout `layout` has, for texture barriers made again from
 /// their layouts.
@@ -473,10 +577,7 @@ fn subresources_of(range: [u32; 6], resource: &ID3D12Resource) -> D3D12_BARRIER_
     } else {
         u32::from(desc.DepthOrArraySize.max(1))
     };
-    let planes = match desc.Format.0 {
-        20 | 45 => 2,
-        _ => 1,
-    };
+    let planes = planes_of(desc.Format.0);
     let [
         first,
         count,
@@ -493,9 +594,14 @@ fn subresources_of(range: [u32; 6], resource: &ID3D12Resource) -> D3D12_BARRIER_
             && first_plane
                 .checked_add(plane_count)
                 .is_some_and(|end| end <= planes));
-    if fits && first != u32::MAX && count == 0 {
+    if first != u32::MAX && count == 0 {
+        let whole = if first < levels * slices * planes {
+            first
+        } else {
+            u32::MAX
+        };
         return D3D12_BARRIER_SUBRESOURCE_RANGE {
-            IndexOrFirstMipLevel: first,
+            IndexOrFirstMipLevel: whole,
             ..Default::default()
         };
     }
@@ -549,12 +655,19 @@ const fn state_parts(state: u32) -> (u32, u32, u32) {
     }
 }
 
-/// A texture barrier's sync and access on one side of a legacy transition
-/// to or from `state`.
+/// A texture barrier's sync, layout and access on one side of a legacy
+/// transition to or from `state`: every access the state's bits stand for
+/// that its layout allows, else the layout's own.
 const fn texture_side(state: u32) -> (u32, u32, u32) {
     let (sync, layout, _) = state_parts(state);
     let layout = if layout == u32::MAX { 0 } else { layout };
-    (sync, layout, layout_access(layout))
+    let access = state_access(state) & (layout_access(layout) | layout_allows(layout));
+    let access = if access == 0 {
+        layout_access(layout)
+    } else {
+        access
+    };
+    (sync, layout, access)
 }
 
 impl Recorder {
@@ -576,8 +689,10 @@ impl Recorder {
     /// Records a texture barrier on the PC texture behind console resource
     /// `resource`: as given, or with each layout's accesses and full syncs
     /// when the PC would not take it, or not at all when it would take
-    /// neither. Textures the GPU never writes are uploaded and stay in the
-    /// common layout, so their barriers are left out.
+    /// neither. Textures the game made for reading are uploaded and stay in
+    /// the common layout, so only their barriers' syncs and accesses are
+    /// kept, as a global barrier, for the copies and shader writes the game
+    /// still makes into them.
     fn record_texture_barrier(
         &mut self,
         global: Global,
@@ -586,10 +701,18 @@ impl Recorder {
         resource: u64,
         subresources: [u32; 6],
     ) {
+        if crate::trace::frame().is_some() {
+            self.end_run_into(resource);
+        }
         let console = std::ptr::with_exposed_provenance_mut(usize::try_from(resource).unwrap_or(0));
         let Some(texture) = (unsafe { crate::resource::written_texture(console) }) else {
+            if unsafe { crate::resource::made_texture(console) }.is_some() {
+                let kind = self.kind;
+                self.record_global_barrier(global_of(kind, global));
+            }
             return;
         };
+        let layout = layout.map(pc_layout);
         let pc = texture.resource();
         let class = class_of(pc);
         let kind = self.kind;
@@ -619,6 +742,19 @@ impl Recorder {
             };
             takes(kind, remade, Some((layout, flags, class))).then_some(remade)
         };
+        if let Some(frame) = crate::trace::frame() {
+            tracing::debug!(
+                target: "d3d12",
+                frame,
+                list = format_args!("{:#x}", std::ptr::from_ref(self).addr()),
+                resource = format_args!("{resource:#x}"),
+                ?layout,
+                sync = ?global.sync,
+                access = ?global.access,
+                taken = ?chosen.map(|taken| (taken.sync, taken.access)),
+                "traced texture barrier"
+            );
+        }
         let Some(global) = chosen else {
             REPLACED[1].fetch_add(1, Ordering::Relaxed);
             return;
@@ -693,7 +829,9 @@ impl Recorder {
     }
 
     /// `ResourceBarrier(count, barriers)`: each legacy barrier as the
-    /// enhanced barrier it stands for.
+    /// enhanced barrier it stands for. A split transition is made whole at
+    /// its second half; PC textures never alias, so aliasing barriers only
+    /// order the work.
     ///
     /// # Safety
     ///
@@ -706,6 +844,7 @@ impl Recorder {
         for index in 0..usize::try_from(count).unwrap_or(0) {
             let legacy = unsafe { barriers.wrapping_add(index).read_unaligned() };
             match legacy.kind {
+                0 if legacy.flags & BEGIN_ONLY != 0 => {}
                 0 => {
                     let [_, before, after, _] = legacy.rest;
                     let console = std::ptr::with_exposed_provenance_mut(
@@ -740,22 +879,7 @@ impl Recorder {
                         );
                     }
                 }
-                1 => {
-                    let after = u64::from(legacy.rest[0]) | u64::from(legacy.rest[1]) << 32;
-                    self.record_texture_barrier(
-                        Global {
-                            sync: [
-                                D3D12_BARRIER_SYNC_NONE.0.cast_unsigned(),
-                                D3D12_BARRIER_SYNC_ALL.0.cast_unsigned(),
-                            ],
-                            access: [D3D12_BARRIER_ACCESS_NO_ACCESS.0.cast_unsigned(), 0],
-                        },
-                        [u32::MAX, 0],
-                        1,
-                        after,
-                        [u32::MAX, 0, 0, 0, 0, 0],
-                    );
-                }
+                1 => self.record_global_barrier(FULL),
                 _ => self.sync_pipe(),
             }
         }
@@ -785,7 +909,10 @@ fn tried() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{FULL, Global, Kind, global_of, layout_access, state_parts, takes, tried};
+    use super::{
+        FULL, Global, Kind, global_of, initial_layout, layout_access, layout_of_state, pc_layout,
+        state_parts, takes, texture_side, tried,
+    };
 
     /// Global barriers keep only what the PC allows in them: view reads
     /// become unordered access, render-target access goes, copy queues
@@ -821,6 +948,13 @@ mod tests {
         assert_eq!(state_parts(0x8 | 1 << 25), (0x1000, 3, 0x10));
         assert_eq!(layout_access(2), 0x8);
         assert_eq!(layout_access(u32::MAX), 0x8000_0000);
+        assert_eq!(texture_side(0x20 | 0x80), (0x20 | 0x10, 5, 0x40 | 0x80));
+        assert_eq!(texture_side(0x4), (0x40, 2, 0x8));
+        assert_eq!(texture_side(0), (0x1, 0, 0));
+        assert_eq!(pc_layout(31), 0);
+        assert_eq!(pc_layout(8), 8);
+        assert_eq!(initial_layout(u32::MAX), 0);
+        assert_eq!(layout_of_state(0x10), 4);
     }
 
     /// Forms the PC takes and refuses are told apart on lists of their own,

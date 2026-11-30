@@ -11,7 +11,7 @@ use ravana_d3d::{
 
 use super::image::SAMPLER_SLOT;
 use super::memory::DIRECTORY_SLOT;
-use super::{CONTEXT_BYTES, StaticSampler, translate};
+use super::{CONTEXT_BYTES, StaticSampler, Translation, translate};
 use crate::isa::Encoding;
 use crate::native::{Dispatch, Program, Stage, StageIo};
 use crate::signature::{Signature, SignatureElement, Signatures};
@@ -459,6 +459,19 @@ pub(crate) fn execute(
     samplers: &[(u32, SamplerState)],
 ) -> Vec<u32> {
     let translation = translate(program, &Signatures::default()).unwrap();
+    dispatch(gpu, &translation, groups, user, memory, images, samplers)
+}
+
+/// Runs `translation` on `gpu` as [`execute`] runs a program.
+pub(crate) fn dispatch(
+    gpu: &mut Gpu,
+    translation: &Translation,
+    groups: u32,
+    user: &[u32],
+    memory: &[u32],
+    images: &[Image<'_>],
+    samplers: &[(u32, SamplerState)],
+) -> Vec<u32> {
     let pages = (memory.len() * 4).div_ceil(1 << 16).max(1);
     let memory_buffer = buffer_of(gpu, memory, pages << 16, true);
     let first_page = (BASE >> 16) as usize;

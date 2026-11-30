@@ -491,37 +491,45 @@ pub(crate) unsafe extern "system" fn create_depth_stencil_view(
     unsafe { write(destination, record.unwrap_or_default()) };
 }
 
-/// The PC handle a render-target record at `slot_address` names, if the
-/// record is one and still current.
+/// A view a record names, as bound: its PC handle and the console
+/// resource it views.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct View {
+    /// The PC view.
+    pub(crate) handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    /// The console resource viewed, as an address.
+    pub(crate) resource: u64,
+    /// The PC view's DXGI format.
+    pub(crate) format: u32,
+}
+
+/// The view a render-target record at `slot_address` names, if the record
+/// is one and still current.
 ///
 /// # Safety
 ///
 /// `slot_address` is 0 or a readable 128-byte descriptor slot.
-pub(crate) unsafe fn render_target(slot_address: u64) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+pub(crate) unsafe fn render_target_view(slot_address: u64) -> Option<View> {
     unsafe { current(slot_address, RENDER_TARGET, render_targets()?) }
 }
 
-/// The PC handle a depth-stencil record at `slot_address` names, if the
-/// record is one and still current.
+/// The view a depth-stencil record at `slot_address` names, if the record
+/// is one and still current.
 ///
 /// # Safety
 ///
 /// `slot_address` is 0 or a readable 128-byte descriptor slot.
-pub(crate) unsafe fn depth_stencil(slot_address: u64) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+pub(crate) unsafe fn depth_stencil_view(slot_address: u64) -> Option<View> {
     unsafe { current(slot_address, DEPTH_STENCIL, depth_stencils()?) }
 }
 
-/// The handle of the record at `slot_address` when it has `magic` and its
+/// The view of the record at `slot_address` when it has `magic` and its
 /// slot's current generation in `views`.
 ///
 /// # Safety
 ///
 /// `slot_address` is 0 or a readable 128-byte descriptor slot.
-unsafe fn current(
-    slot_address: u64,
-    magic: u32,
-    views: &Views,
-) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+unsafe fn current(slot_address: u64, magic: u32, views: &Views) -> Option<View> {
     if slot_address == 0 {
         return None;
     }
@@ -534,7 +542,11 @@ unsafe fn current(
         .generations
         .get(usize::try_from(record.slot).ok()?)
         .copied()?;
-    (generation == record.generation).then(|| views.handle(record.slot))
+    (generation == record.generation).then(|| View {
+        handle: views.handle(record.slot),
+        resource: record.resource,
+        format: record.format,
+    })
 }
 
 #[cfg(test)]
@@ -567,7 +579,7 @@ mod tests {
             layout: 0,
             flags: 1,
         };
-        let texture = crate::texture::make(&desc).unwrap();
+        let texture = crate::texture::make(&desc, 0).unwrap();
         let views = render_targets().unwrap();
         let identity = std::sync::Arc::as_ptr(&texture).addr();
         let mut made = 0;

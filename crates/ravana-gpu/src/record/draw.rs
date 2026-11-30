@@ -6,6 +6,7 @@
 //! opened after a cut starts with nothing, so everything is applied again.
 
 use std::ffi::c_void;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -27,6 +28,7 @@ use crate::pipeline::{
     ConsoleRoot, Pipeline, PipelineKind, RootInputs, Topology, console_root_of, pipeline_of, roots,
 };
 use crate::stats::Histogram;
+use crate::target::View;
 
 /// The graphics bind point.
 pub(crate) const GRAPHICS: usize = 0;
@@ -54,9 +56,6 @@ const TARGET_RECORD: u64 = 128;
 /// ever.
 const BUILD_WAIT: Duration = Duration::from_secs(30);
 
-/// How long a draw waits for the arena holding a buffer it reads.
-const OPEN_WAIT: Duration = Duration::from_millis(500);
-
 /// The scissor of no clipping, used until the game sets one.
 const WHOLE: RECT = RECT {
     left: 0,
@@ -67,6 +66,26 @@ const WHOLE: RECT = RECT {
 
 /// `DispatchX` flag: the counts are threads, not groups.
 const THREAD_COUNTS: u32 = 0x20;
+
+/// A draw or dispatch as the game called it, for traces: its name and its
+/// arguments.
+pub(super) type Call = (&'static str, [i64; 5]);
+
+/// Whether the call named `name` draws into render targets: every draw
+/// and mesh dispatch, not compute dispatches.
+fn name_draws(name: &str) -> bool {
+    name != "dispatch"
+}
+
+/// `bytes` in lowercase hexadecimal.
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
 
 /// Groups of state applied at the next draw.
 mod dirty {
@@ -192,12 +211,34 @@ static CONTEXTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// count.
 static UNRESOLVED: AtomicU64 = AtomicU64::new(0);
 
+/// Render targets and depth buffers set whose records were not current
+/// ones of Ravana's, since the last count.
+static STALE: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a target or depth buffer the game set whose record at `record`
+/// is not a current one of Ravana's, logging the slot's first words the
+/// first few times.
+fn stale(record: u64) {
+    static NOTED: AtomicU64 = AtomicU64::new(0);
+    STALE.fetch_add(1, Ordering::Relaxed);
+    if record != 0 && NOTED.fetch_add(1, Ordering::Relaxed) < 8 {
+        let words = unsafe { (record as *const [u32; 8]).read_unaligned() };
+        tracing::debug!(
+            target: "d3d12",
+            slot = format_args!("{record:#x}"),
+            words = format_args!("{words:08x?}"),
+            "a target the game set has no current record of Ravana's"
+        );
+    }
+}
+
 /// The time each draw and dispatch took to record.
 pub(crate) static DRAW_TIMES: Histogram = Histogram::new();
 
 /// What draws and dispatches did since the last count: recorded, dropped
-/// by reason, contexts written and reused, and buffers not in an arena.
-pub(crate) fn counts() -> (u64, [u64; 11], [u64; 2], u64) {
+/// by reason, contexts written and reused, buffers not in an arena, and
+/// targets set without a current record.
+pub(crate) fn counts() -> (u64, [u64; 11], [u64; 2], u64, u64) {
     (
         RECORDED.swap(0, Ordering::Relaxed),
         DROPS
@@ -207,6 +248,7 @@ pub(crate) fn counts() -> (u64, [u64; 11], [u64; 2], u64) {
             .each_ref()
             .map(|count| count.swap(0, Ordering::Relaxed)),
         UNRESOLVED.swap(0, Ordering::Relaxed),
+        STALE.swap(0, Ordering::Relaxed),
     )
 }
 
@@ -280,12 +322,13 @@ pub(crate) struct State {
     vertices: [VertexView; VERTEX_SLOTS],
     /// Vertex buffer slots set, from the first.
     vertex_count: usize,
-    /// The render targets' record addresses.
-    targets: [u64; TARGET_SLOTS],
-    /// Render targets set.
+    /// The render targets, resolved from the game's records when it set
+    /// them, as the console takes its descriptors then.
+    targets: [View; TARGET_SLOTS],
+    /// Render targets set, from the first.
     target_count: usize,
-    /// The depth buffer's record address.
-    depth: u64,
+    /// The depth buffer, resolved when the game set it.
+    depth: Option<View>,
     /// The viewports.
     viewports: [D3D12_VIEWPORT; VIEWPORT_SLOTS],
     /// Viewports set.
@@ -315,9 +358,9 @@ impl Default for State {
             index: IndexView::default(),
             vertices: [VertexView::default(); VERTEX_SLOTS],
             vertex_count: 0,
-            targets: [0; TARGET_SLOTS],
+            targets: [View::default(); TARGET_SLOTS],
             target_count: 0,
-            depth: 0,
+            depth: None,
             viewports: [D3D12_VIEWPORT::default(); VIEWPORT_SLOTS],
             viewport_count: 0,
             scissors: [RECT::default(); VIEWPORT_SLOTS],
@@ -350,6 +393,9 @@ pub(crate) struct Bound {
     contexts: [BoundContext; 3],
     /// The context the compute parameter has bound.
     compute: BoundContext,
+    /// Whether the PC list has a shading rate set other than full rate
+    /// with the combiners passing it through.
+    rate: bool,
 }
 
 impl Default for Bound {
@@ -363,6 +409,7 @@ impl Default for Bound {
             dirty: dirty::ALL,
             contexts: [None; 3],
             compute: None,
+            rate: false,
         }
     }
 }
@@ -543,8 +590,10 @@ impl Recorder {
         self.bound.dirty |= dirty::VERTICES;
     }
 
-    /// `OMSetRenderTargets(count, handles, single range, depth)`: the
-    /// record addresses of the targets and the depth buffer.
+    /// `OMSetRenderTargets(count, handles, single range, depth)`: the views
+    /// the game's records name now, since the game may write other views
+    /// into the same slots before it draws. Targets from the first whose
+    /// record is not current are left out, and counted.
     ///
     /// # Safety
     ///
@@ -558,23 +607,33 @@ impl Recorder {
         depth: *const u64,
     ) {
         let count = usize::try_from(count).unwrap_or(0).min(TARGET_SLOTS);
-        self.state.targets = [0; TARGET_SLOTS];
+        self.state.targets = [View::default(); TARGET_SLOTS];
+        self.state.target_count = 0;
         if !handles.is_null() {
             let first = unsafe { handles.read_unaligned() };
-            for (index, target) in self.state.targets.iter_mut().enumerate().take(count) {
-                *target = if single {
+            for index in 0..count {
+                let record = if single {
                     first + index as u64 * TARGET_RECORD
                 } else {
                     unsafe { handles.wrapping_add(index).read_unaligned() }
                 };
+                let Some(view) = (unsafe { crate::target::render_target_view(record) }) else {
+                    stale(record);
+                    break;
+                };
+                self.state.targets[index] = view;
+                self.state.target_count = index + 1;
             }
         }
-        self.state.target_count = if handles.is_null() { 0 } else { count };
-        self.state.depth = if depth.is_null() {
+        let depth = if depth.is_null() {
             0
         } else {
             unsafe { depth.read_unaligned() }
         };
+        self.state.depth = unsafe { crate::target::depth_stencil_view(depth) };
+        if depth != 0 && self.state.depth.is_none() {
+            stale(depth);
+        }
         self.bound.dirty |= dirty::TARGETS;
     }
 
@@ -788,9 +847,8 @@ impl Recorder {
         if dirty & dirty::BOUNDS != 0 {
             unsafe { list.OMSetDepthBounds(self.state.bounds[0], self.state.bounds[1]) };
         }
-        if dirty & dirty::RATE != 0
-            && let Some((rate, combiners)) = self.state.rate
-        {
+        if dirty & dirty::RATE != 0 && (self.state.rate.is_some() || self.bound.rate) {
+            let (rate, combiners) = self.state.rate.unwrap_or((0, [0; 2]));
             let combiners = combiners.map(|c| D3D12_SHADING_RATE_COMBINER(c.cast_signed()));
             unsafe {
                 list.RSSetShadingRate(
@@ -798,23 +856,21 @@ impl Recorder {
                     Some(combiners.as_ptr()),
                 );
             }
+            self.bound.rate = self.state.rate.is_some();
         }
     }
 
-    /// Binds the render targets and the depth buffer whose records are
-    /// current; targets after the first whose record is not are left out.
+    /// Binds the render targets and the depth buffer as the game set them.
     fn apply_targets(&self, list: &ID3D12GraphicsCommandList7) {
         let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); TARGET_SLOTS];
-        let mut current = 0;
-        for &record in &self.state.targets[..self.state.target_count] {
-            let Some(handle) = (unsafe { crate::target::render_target(record) }) else {
-                break;
-            };
-            handles[current] = handle;
-            current += 1;
+        for (handle, view) in handles
+            .iter_mut()
+            .zip(&self.state.targets[..self.state.target_count])
+        {
+            *handle = view.handle;
         }
-        let depth = unsafe { crate::target::depth_stencil(self.state.depth) };
-        let count = u32::try_from(current).unwrap_or(0);
+        let depth = self.state.depth.map(|view| view.handle);
+        let count = u32::try_from(self.state.target_count).unwrap_or(0);
         unsafe {
             list.OMSetRenderTargets(
                 count,
@@ -901,27 +957,126 @@ impl Recorder {
         Ok(list)
     }
 
-    /// Records a draw or dispatch with `record` on the list `ready` gave,
-    /// counting it, or counting why it was dropped.
+    /// Records the game's `call` with `record` on the list `ready` gave,
+    /// counting it, or counting why it was dropped; traced frames log it.
     fn record_draw(
         &mut self,
+        call: Call,
         ready: fn(&mut Self) -> Result<ID3D12GraphicsCommandList7, Dropped>,
         record: impl FnOnce(&ID3D12GraphicsCommandList7),
     ) {
         let started = Instant::now();
-        match ready(self) {
+        let traced = crate::trace::frame();
+        let drawing = name_draws(call.0);
+        let run = traced.filter(|_| drawing).and_then(|_| self.run_key());
+        if traced.is_some() && drawing {
+            self.before_draw(run);
+        }
+        let dropped = match ready(self) {
             Ok(list) => {
                 record(&list);
                 RECORDED.fetch_add(1, Ordering::Relaxed);
+                None
             }
-            Err(why) => why.count(),
-        }
+            Err(why) => {
+                why.count();
+                Some(why)
+            }
+        };
         DRAW_TIMES.since(started);
+        if let Some(frame) = traced {
+            self.trace_draw(frame, call, dropped);
+            if let Some(run) = run.filter(|_| dropped.is_none()) {
+                self.after_draw(run);
+            }
+        }
+    }
+
+    /// The run a draw now belongs to: its first render target, the
+    /// target's view format, and the first eight bytes of the pipeline's
+    /// key; `None` without a target or a pipeline.
+    fn run_key(&self) -> Option<super::checkpoint::RunKey> {
+        let target = self.state.targets[..self.state.target_count].first()?;
+        let key = self.state.pipeline.as_ref()?.key();
+        let pipeline = u64::from_le_bytes([
+            key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+        ]);
+        Some((target.resource, target.format, pipeline))
+    }
+
+    /// Logs `call` of the traced frame `frame`, dropped for `dropped` or
+    /// not, with the state it drew with, and notes the targets it wrote.
+    #[cold]
+    fn trace_draw(&self, frame: u64, (name, arguments): Call, dropped: Option<Dropped>) {
+        let state = &self.state;
+        let targets: Vec<String> = state.targets[..state.target_count]
+            .iter()
+            .map(|view| format!("{:#x}/{}", view.resource, view.format))
+            .collect();
+        let depth = state
+            .depth
+            .map(|view| format!("{:#x}/{}", view.resource, view.format));
+        let pipeline = state.pipeline.as_ref().map(|pipeline| {
+            let key = pipeline.key();
+            format!(
+                "{:016x} {:?}",
+                u64::from_le_bytes([
+                    key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]
+                ]),
+                pipeline.kind()
+            )
+        });
+        let programs: Vec<String> = state
+            .pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.built())
+            .and_then(|built| built.as_ref().ok())
+            .map_or_else(Vec::new, |built| {
+                built
+                    .stages
+                    .iter()
+                    .map(|stage| hex(&stage.digest))
+                    .collect()
+            });
+        let viewport = state.viewports[..state.viewport_count]
+            .first()
+            .map(|at| [at.TopLeftX, at.TopLeftY, at.Width, at.Height]);
+        let scissor = state.scissors[..state.scissor_count]
+            .first()
+            .map(|at| [at.left, at.top, at.right, at.bottom]);
+        tracing::debug!(
+            target: "d3d12",
+            frame,
+            list = format_args!("{:#x}", std::ptr::from_ref(self).addr()),
+            call = name,
+            arguments = ?arguments,
+            pipeline = ?pipeline,
+            programs = ?programs,
+            dropped = ?dropped.map(Dropped::name),
+            targets = ?targets,
+            depth = ?depth,
+            viewport = ?viewport,
+            scissor = ?scissor,
+            topology = state.topology,
+            "traced draw"
+        );
+        if dropped.is_none() && name_draws(name) {
+            for view in &state.targets[..state.target_count] {
+                crate::trace::touch(view.resource, view.format, "drawn");
+            }
+            if let Some(view) = state.depth {
+                crate::trace::touch(view.resource, view.format, "depth");
+            }
+        }
     }
 
     /// `DrawInstanced(vertices, instances, first vertex, first instance)`.
     pub(crate) fn draw(&mut self, vertices: u32, instances: u32, first: u32, first_instance: u32) {
-        self.record_draw(Self::ready_graphics, |list| unsafe {
+        let call = (
+            "draw",
+            [vertices, instances, first, first_instance, 0].map(i64::from),
+        );
+        self.record_draw(call, Self::ready_graphics, |list| unsafe {
             list.DrawInstanced(vertices, instances, first, first_instance);
         });
     }
@@ -936,7 +1091,17 @@ impl Recorder {
         base: i32,
         first_instance: u32,
     ) {
-        self.record_draw(Self::ready_graphics, |list| unsafe {
+        let call = (
+            "draw_indexed",
+            [
+                i64::from(indices),
+                i64::from(instances),
+                i64::from(first),
+                i64::from(base),
+                i64::from(first_instance),
+            ],
+        );
+        self.record_draw(call, Self::ready_graphics, |list| unsafe {
             list.DrawIndexedInstanced(indices, instances, first, base, first_instance);
         });
     }
@@ -949,7 +1114,8 @@ impl Recorder {
             Dropped::Mesh.count();
             return;
         }
-        self.record_draw(Self::ready_mesh, |list| unsafe {
+        let call = ("dispatch_mesh", [x, y, z, 0, 0].map(i64::from));
+        self.record_draw(call, Self::ready_mesh, |list| unsafe {
             list.DispatchMesh(x, 1, 1);
         });
     }
@@ -961,7 +1127,8 @@ impl Recorder {
             Dropped::Threads.count();
             return;
         }
-        self.record_draw(Self::ready_compute, |list| unsafe {
+        let call = ("dispatch", [x, y, z, flags, 0].map(i64::from));
+        self.record_draw(call, Self::ready_compute, |list| unsafe {
             list.Dispatch(x, y, z);
         });
     }
@@ -979,7 +1146,7 @@ impl Recorder {
         count: u32,
         rectangles: *const RECT,
     ) -> bool {
-        let Some(handle) = (unsafe { crate::target::render_target(record) }) else {
+        let Some(view) = (unsafe { crate::target::render_target_view(record) }) else {
             return false;
         };
         let colour = if colour.is_null() {
@@ -988,15 +1155,22 @@ impl Recorder {
             unsafe { colour.read_unaligned() }
         };
         let rectangles = unsafe { read_all(rectangles, count, 1024) };
+        if crate::trace::frame().is_some() {
+            self.end_run_into(view.resource);
+        }
         let Some(list) = self.list() else {
             return false;
         };
         unsafe {
             list.ClearRenderTargetView(
-                handle,
+                view.handle,
                 &colour,
                 (!rectangles.is_empty()).then_some(rectangles.as_slice()),
             );
+        }
+        if let Some(frame) = crate::trace::frame() {
+            tracing::debug!(target: "d3d12", frame, list = format_args!("{:#x}", std::ptr::from_ref(self).addr()), target = format_args!("{:#x}/{}", view.resource, view.format), ?colour, rectangles = rectangles.len(), "traced clear");
+            crate::trace::touch(view.resource, view.format, "cleared");
         }
         true
     }
@@ -1016,16 +1190,19 @@ impl Recorder {
         count: u32,
         rectangles: *const RECT,
     ) -> bool {
-        let Some(handle) = (unsafe { crate::target::depth_stencil(record) }) else {
+        let Some(view) = (unsafe { crate::target::depth_stencil_view(record) }) else {
             return false;
         };
         let rectangles = unsafe { read_all(rectangles, count, 1024) };
+        if let Some(frame) = crate::trace::frame() {
+            tracing::debug!(target: "d3d12", frame, list = format_args!("{:#x}", std::ptr::from_ref(self).addr()), target = format_args!("{:#x}/{}", view.resource, view.format), flags, depth, stencil, rectangles = rectangles.len(), "traced depth clear");
+        }
         let Some(list) = self.list() else {
             return false;
         };
         unsafe {
             list.ClearDepthStencilView(
-                handle,
+                view.handle,
                 windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS(flags.cast_signed() & 3),
                 depth,
                 stencil,
@@ -1060,7 +1237,7 @@ fn resolved(va: u64, bytes: u32) -> u64 {
         return 0;
     }
     crate::title::title()
-        .resolve_opened(va, u64::from(bytes).max(1), OPEN_WAIT)
+        .resolve_opened(va, u64::from(bytes).max(1))
         .map_or_else(
             || {
                 UNRESOLVED.fetch_add(1, Ordering::Relaxed);

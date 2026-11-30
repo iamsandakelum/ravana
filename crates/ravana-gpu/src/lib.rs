@@ -31,6 +31,7 @@ mod present;
 mod probe;
 mod queue;
 mod record;
+mod refresh;
 mod remap;
 mod removal;
 mod resource;
@@ -49,6 +50,7 @@ mod timeline;
 mod title;
 #[cfg(test)]
 mod title_tests;
+mod trace;
 mod upload;
 mod view;
 mod views;

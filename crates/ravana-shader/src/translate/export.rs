@@ -14,7 +14,7 @@
 //! write nothing.
 
 use super::io::{self, Place};
-use super::{EXEC_HI, EXEC_LO, Refusal, Translator};
+use super::{EXEC_LO, Refusal, Translator};
 use crate::dxil::container::Kind;
 use crate::dxil::signature::{Element, Interpolation, Semantic};
 use crate::dxil::{Binary, Value};
@@ -286,7 +286,7 @@ impl Translator<'_> {
         let active = if self.exec_full {
             None
         } else {
-            let exec = self.scalar(if half == 0 { EXEC_LO } else { EXEC_HI });
+            let exec = self.mask_word(EXEC_LO, half);
             match self.module.int_value(exec) {
                 Some(-1) => None,
                 Some(0) => return Exporting::Never,

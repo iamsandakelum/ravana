@@ -203,14 +203,23 @@ impl Fence {
             fence.submitted(value);
         }
         drop(host);
-        self.reach(value);
+        self.wake(value);
         crate::gate::wake_if_held();
     }
 
-    /// Sets the value in memory to `value`, which its PC fence already has,
-    /// and wakes anything waiting without a PC fence.
+    /// Raises the value in memory to `value`, never lowering a newer value
+    /// the GPU wrote, and wakes anything waiting without a PC fence.
     pub(crate) fn reach(self, value: u64) {
-        self.object.value.store(value, Ordering::Release);
+        let value = self
+            .object
+            .value
+            .fetch_max(value, Ordering::AcqRel)
+            .max(value);
+        self.wake(value);
+    }
+
+    /// Wakes anything waiting without a PC fence for at most `value`.
+    fn wake(self, value: u64) {
         let due: Vec<usize> = {
             let mut waiters = lock(&self.extra.waiters);
             let mut due = Vec::new();

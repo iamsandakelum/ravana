@@ -7,7 +7,7 @@ use super::{Encoding, Instruction, IsaError, Op, Operand, Ty, bits, byte, decode
 
 /// Opcodes whose last source is their destination's old value, which the
 /// encoding does not carry.
-const TIED: [&str; 10] = [
+pub(crate) const TIED: [&str; 10] = [
     "v_mac_f32",
     "v_mac_legacy_f32",
     "v_fmac_f32",

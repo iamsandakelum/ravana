@@ -196,8 +196,15 @@ impl Pages {
 struct Books {
     /// The page shown at each mapped page address.
     views: BTreeMap<usize, Frame>,
+    /// The addresses each page is shown at, by its section and offset.
+    shown: BTreeMap<(usize, u64), Vec<usize>>,
     /// The placeholders the game believes it has: start to size.
     placeholders: BTreeMap<usize, usize>,
+}
+
+/// The key of the page `frame` holds among the addresses pages are shown at.
+fn shown_key(frame: &Frame) -> (usize, u64) {
+    (Arc::as_ptr(&frame.section).addr(), frame.offset)
 }
 
 impl Books {
@@ -205,8 +212,33 @@ impl Books {
     const fn new() -> Self {
         Self {
             views: BTreeMap::new(),
+            shown: BTreeMap::new(),
             placeholders: BTreeMap::new(),
         }
+    }
+
+    /// Notes `frame` as shown at `address`.
+    fn place(&mut self, address: usize, frame: Frame) {
+        self.shown
+            .entry(shown_key(&frame))
+            .or_default()
+            .push(address);
+        self.views.insert(address, frame);
+    }
+
+    /// Forgets the page shown at `address`; whether one was.
+    fn take(&mut self, address: usize) -> bool {
+        let Some(frame) = self.views.remove(&address) else {
+            return false;
+        };
+        let key = shown_key(&frame);
+        if let Some(addresses) = self.shown.get_mut(&key) {
+            addresses.retain(|&shown| shown != address);
+            if addresses.is_empty() {
+                self.shown.remove(&key);
+            }
+        }
+        true
     }
 
     /// Shows `frame` at `address` in place of what was there. A page already
@@ -217,7 +249,7 @@ impl Books {
         }) {
             return true;
         }
-        let replaced = self.views.remove(&address).is_some();
+        let replaced = self.take(address);
         if replaced {
             if let Err(error) = unsafe { vm::unmap_view(address) } {
                 failed(address, &error.to_string());
@@ -240,7 +272,7 @@ impl Books {
                     offset: frame.offset,
                     class: classes::class_at(address),
                 });
-                self.views.insert(address, frame);
+                self.place(address, frame);
                 true
             }
             Err(error) => {
@@ -255,7 +287,7 @@ impl Books {
 
     /// Takes the page at `address` away, leaving a placeholder.
     fn hide(&mut self, address: usize) -> bool {
-        if self.views.remove(&address).is_none() {
+        if !self.take(address) {
             return true;
         }
         match unsafe { vm::unmap_view(address) } {
@@ -623,6 +655,44 @@ pub(crate) fn runs(numbers: &[usize], offset: usize, length: usize) -> Option<Ve
     Some(runs)
 }
 
+/// The game's addresses that show bytes `[offset, offset + length)` of the
+/// pages `numbers` (one per 64 KiB, the first starting `offset` bytes in):
+/// each address and length, for telling who follows the game's memory
+/// what a write to those pages changed.
+pub(crate) fn shown_at(numbers: &[usize], offset: usize, length: usize) -> Vec<(usize, usize)> {
+    let mut wanted = Vec::new();
+    {
+        let table = pages();
+        let mut position = offset;
+        let end = offset.saturating_add(length);
+        while position < end {
+            let within = position % PAGE;
+            let take = (PAGE - within).min(end - position);
+            if let Some(frame) = numbers
+                .get(position / PAGE)
+                .and_then(|&number| slot_of(number))
+                .and_then(|slot| table.get(slot))
+            {
+                wanted.push((shown_key(frame), within, take));
+            }
+            position += take;
+        }
+    }
+    let books = books();
+    wanted
+        .into_iter()
+        .flat_map(|(key, within, take)| {
+            books
+                .shown
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .map(move |&address| (address + within, take))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// Shows page `numbers[i]` at `addresses[i]`, or takes the page there away
 /// when `numbers` is `None` or the number is 0. Returns false when a page is
 /// unknown or the host refuses.
@@ -701,7 +771,7 @@ mod tests {
 
     use super::{
         Books, PAGE, Pages, allocate_pages, free_pages, map_pages, map_pages_scatter,
-        note_placeholder, release, runs, slot_of,
+        note_placeholder, release, runs, shown_at, slot_of,
     };
     use ravana_sys::vm::{self, Placement};
 
@@ -770,6 +840,38 @@ mod tests {
         let scattered = [numbers[2], numbers[0]];
         assert_eq!(runs(&scattered, 0, 2 * PAGE).unwrap().len(), 2);
         assert_eq!(unsafe { free_pages(3, numbers.as_ptr()) }, 1);
+        assert_eq!(release(base), Some(true));
+    }
+
+    /// A page shown at two addresses is found at both from its number, and
+    /// only where it is shown.
+    #[test]
+    fn finds_where_pages_are_shown() {
+        let placement = Placement {
+            lowest: 1 << 32,
+            highest: (1 << 37) - 1,
+            alignment: 0,
+            top_down: false,
+        };
+        let base = vm::reserve_placeholder(8 * PAGE, placement).unwrap();
+        note_placeholder(base, 8 * PAGE);
+        let mut count = 1_usize;
+        let mut numbers = [0_usize; 1];
+        assert_eq!(
+            unsafe { allocate_pages(0, &raw mut count, numbers.as_mut_ptr()) },
+            1
+        );
+        assert_eq!(shown_at(&numbers, 0, PAGE), Vec::new());
+        let addresses = [base as *mut c_void, (base + 3 * PAGE) as *mut c_void];
+        let both = [numbers[0], numbers[0]];
+        assert_eq!(
+            unsafe { map_pages_scatter(addresses.as_ptr(), 2, both.as_ptr()) },
+            1
+        );
+        let mut found = shown_at(&numbers, 16, 100);
+        found.sort_unstable();
+        assert_eq!(found, vec![(base + 16, 100), (base + 3 * PAGE + 16, 100)]);
+        assert_eq!(unsafe { free_pages(1, numbers.as_ptr()) }, 1);
         assert_eq!(release(base), Some(true));
     }
 

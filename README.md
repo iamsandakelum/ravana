@@ -456,14 +456,13 @@ NVIDIA cards run 32-wide waves, so Ravana translates each program exactly,
 running two console lanes on each PC lane where needed. `ravana shaders` reads
 all of them from the game's 393 MB archive and decodes their 26,084 programs,
 44 million instructions with not one unknown, in under a second on all cores.
-Translation is nearly complete: 25,994 of the 26,084 programs (compute,
-pixel, vertex, mesh and geometry, with texture sampling, image loads, stores
-and atomics, 16-bit and 64-bit maths in every rounding mode and cross-lane
-operations) become PC programs, and every one of them passes Microsoft's
-validator. The 90 left are 64 that trace rays with the console's own
-ray-tracing instructions, 16 that gather from a lower level of a texture and
-10 that write the graphics card's hardware registers; `ravana shaders` lists
-them.
+Translation is nearly complete: 26,010 of the 26,084 programs (compute,
+pixel, vertex, mesh and geometry, with texture sampling and gathers at any
+level, image loads, stores and atomics, 16-bit and 64-bit maths in every
+rounding mode and cross-lane operations) become PC programs, and every one of
+them passes Microsoft's validator. The 74 left are 64 that trace rays with the
+console's own ray-tracing instructions and 10 that ask for primitive-ordered
+shading, which this graphics card cannot run yet; `ravana shaders` lists them.
 
 The game's pipelines: at boot it asks for about 71,000 of them through four
 different calls. Ravana answers each call in microseconds (32 µs at the 99th
@@ -531,10 +530,12 @@ Finally it runs the game's start-up code as normal.
   space.
 - **Content-addressed descriptors.** Console resource descriptors are resolved
   on the graphics card from their contents, so copying them costs nothing.
-- **Exact wave translation.** Console shaders keep their own control flow, and
-  64-wide waves run as two console lanes per PC lane. Work a program can never
-  use, such as the empty upper half of a pixel wave, is folded away before the
-  driver sees it.
+- **Exact wave translation.** Console shaders keep their own control flow.
+  Where nothing ties the two halves of a 64-wide wave together, a compute
+  program runs each half as a 32-wide PC wave of its own (367 programs so
+  far); elsewhere each PC lane carries two console lanes. Work a program can
+  never use, such as the empty upper half of a pixel wave, is folded away
+  before the driver sees it.
 - **No mid-game compiles.** Every pipeline the game can create is built ahead
   of time from the game's own pipeline cache.
 </details>
