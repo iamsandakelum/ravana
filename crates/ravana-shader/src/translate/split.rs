@@ -965,6 +965,10 @@ enum Test {
     /// Whether the mask in the pair from this field, which a PC wave
     /// running one half holds its own word of alone, is not zero.
     Masked(u8),
+    /// Whether the mask in the pair from this field is not zero, a PC wave
+    /// running one half holding its own word as the console does but maybe
+    /// not the other.
+    Pair(u8),
     /// Something else of lane masks.
     Masks,
 }
@@ -1097,7 +1101,7 @@ fn tag(
     if let Some((field, low, high)) = unparked(instruction, tags.parked) {
         next = next.with(field, low, high);
     }
-    if let Test::Masked(field) = next.test
+    if let Test::Masked(field) | Test::Pair(field) = next.test
         && has(paired, field.into())
     {
         next.test = Test::Masks;
@@ -1132,6 +1136,8 @@ fn tag(
                 Test::Uniform
             } else if clean {
                 Test::Masked(logic.destination)
+            } else if logic.words == 2 {
+                Test::Pair(logic.destination)
             } else {
                 Test::Masks
             };
@@ -1422,6 +1428,26 @@ struct Decided<'d> {
     tied: &'d [Option<u8>],
 }
 
+/// The block a branch at the end of block `at`, tied on the pair from the
+/// field `tied` gives, goes to where that pair is zero over the whole wave,
+/// and the field; `None` for other blocks.
+fn emptied(
+    blocks: &[BasicBlock],
+    instructions: &[Instruction],
+    at: usize,
+    tied: Option<u8>,
+) -> Option<(usize, u8)> {
+    let Exit::Branch { taken, fall } = blocks[at].exit else {
+        return None;
+    };
+    let zero = matches!(
+        instructions[blocks[at].end - 1].name(),
+        "s_cbranch_execz" | "s_cbranch_vccz" | "s_cbranch_scc0"
+    );
+    tied.filter(|_| taken != fall)
+        .map(|field| (if zero { taken } else { fall }, field))
+}
+
 /// What a wave may hold where each block starts, `None` where nothing
 /// comes; or why the halves cannot run apart. A half takes the way of a
 /// branch on `EXEC` not being zero only with lanes active, unless the
@@ -1455,10 +1481,20 @@ fn entry_states(
             _ => None,
         }
         .filter(|_| decided.tied[at].is_none());
+        let emptied = emptied(blocks, instructions, at, decided.tied[at]);
         for next in block.successors() {
             let mut arriving = state;
             if guarded == Some(next) {
                 arriving.nonzero |= bit(EXEC_LO.into());
+            }
+            if let Some((zero, field)) = emptied
+                && zero == next
+            {
+                arriving.tags.test = match arriving.tags.test {
+                    Test::Exec if field == EXEC_LO => Test::Number,
+                    Test::Masked(tested) | Test::Pair(tested) if tested == field => Test::Number,
+                    test => test,
+                };
             }
             let merged = entries[next].map_or(arriving, |known| known.join(arriving));
             if entries[next] != Some(merged) {
@@ -2171,7 +2207,9 @@ fn deciding(branch: &Instruction, tags: Tags) -> Option<u8> {
         ("s_cbranch_execz" | "s_cbranch_execnz", _)
         | ("s_cbranch_scc0" | "s_cbranch_scc1", Test::Exec) => Some(EXEC_LO),
         ("s_cbranch_vccz" | "s_cbranch_vccnz", _) => Some(VCC_LO),
-        ("s_cbranch_scc0" | "s_cbranch_scc1", Test::Masked(field)) => Some(field),
+        ("s_cbranch_scc0" | "s_cbranch_scc1", Test::Masked(field) | Test::Pair(field)) => {
+            Some(field)
+        }
         _ => None,
     }
 }
@@ -2205,7 +2243,7 @@ fn ties(
         written,
         tied: &tied,
     };
-    let states = entry_states(
+    entry_states(
         instructions,
         blocks,
         &code.uses,
@@ -2214,12 +2252,6 @@ fn ties(
         &mut Vec::new(),
     )?;
     let barriers = shared_memory(instructions, blocks, reached)?;
-    let ways = code.ways(&states, trading)?;
-    for way in &ways {
-        if let Err(why) = way.apart {
-            tied[way.block] = Some(way.field.ok_or(why)?);
-        }
-    }
     let block_of = |index: usize| blocks.partition_point(|block| block.start <= index) - 1;
     let mut barred = vec![false; blocks.len()];
     for &index in &barriers {
@@ -2231,7 +2263,7 @@ fn ties(
             written,
             tied: &tied,
         };
-        entry_states(
+        let states = entry_states(
             instructions,
             blocks,
             &code.uses,
@@ -2239,6 +2271,7 @@ fn ties(
             decided,
             &mut trades,
         )?;
+        let ways = code.ways(&states, trading)?;
         let mut points = vec![false; blocks.len()];
         for &(index, _) in &trades {
             points[block_of(index)] = true;
@@ -2246,30 +2279,42 @@ fn ties(
         for (block, field) in tied.iter().enumerate() {
             points[block] |= field.is_some();
         }
-        let mut more = false;
-        for way in &ways {
-            let Ok(inside) = &way.apart else {
-                continue;
-            };
-            if tied[way.block].is_some() {
-                continue;
-            }
-            let why = if inside.iter().any(|&block| barred[block]) {
-                "data share uses where a half may skip"
+        let open = ways.iter().filter(|way| tied[way.block].is_none());
+        let failing = open
+            .clone()
+            .filter_map(|way| way.apart.as_ref().err().map(|&why| (way, why)));
+        let crowded = open.filter_map(|way| {
+            let inside = way.apart.as_ref().ok()?;
+            if inside.iter().any(|&block| barred[block]) {
+                Some((way, "data share uses where a half may skip"))
             } else if inside.iter().any(|&block| points[block]) {
-                "trades between halves where a half may skip"
+                Some((way, "trades between halves where a half may skip"))
             } else {
-                continue;
-            };
-            tied[way.block] = Some(way.field.ok_or(why)?);
-            more = true;
+                None
+            }
+        });
+        let mut stuck = None;
+        let mut more = false;
+        for (way, why) in failing.chain(crowded).collect::<Vec<_>>() {
+            match way.field {
+                Some(field) => {
+                    tied[way.block] = Some(field);
+                    more = true;
+                }
+                None => {
+                    stuck.get_or_insert(why);
+                }
+            }
         }
         if !more {
-            return Ok(Ties {
-                trades,
-                barriers,
-                tied,
-            });
+            return match stuck {
+                Some(why) => Err(why),
+                None => Ok(Ties {
+                    trades,
+                    barriers,
+                    tied,
+                }),
+            };
         }
     }
 }
@@ -2767,6 +2812,51 @@ mod tests {
             0,
             &|thread| 6 + 7 + odd(thread),
         );
+    }
+
+    /// A loop whose lanes leave it one by one, kept in a mask started from
+    /// all lanes, which a half cannot test alone, runs tied in a group of one
+    /// wave: both halves go round as long as either has lanes left.
+    #[test]
+    fn ties_loops_on_masks_a_half_cannot_test() {
+        check(&remaining(inline(-1)), 64, 0, &|thread| {
+            let rounds = if (thread >> 5) & 1 == 1 { 1 } else { 3 };
+            rounds * thread
+        });
+    }
+
+    /// A loop whose test an if a half may skip makes, in a group of one
+    /// wave, runs tied: both halves make the test as the console does, and
+    /// where the whole wave skips, both test the empty mask alike.
+    #[test]
+    fn ties_tests_made_where_a_half_may_skip() {
+        let mut code = Code::default();
+        code.put(&[
+            offset(),
+            vop1("v_mov_b32", 1, inline(0)),
+            sop1("s_mov_b32", 8, inline(0)),
+        ]);
+        code.label(1);
+        code.put(&[
+            sop2("s_add_u32", 8, 8, inline(1)),
+            vopc("v_cmp_gt_u32", inline(20), 0),
+            sop1("s_and_saveexec_b64", 2, VCC),
+        ]);
+        code.branch("s_cbranch_execz", 2);
+        code.put(&[
+            vop2("v_add_nc_u32", 1, inline(1), 1),
+            sopc("s_cmp_ge_u32", 8, inline(3)),
+        ]);
+        code.label(2);
+        code.put(&[sop1("s_mov_b64", EXEC, 2)]);
+        code.branch("s_cbranch_scc0", 1);
+        code.put(&result());
+        let words = code.done();
+        assert_eq!(
+            refused(&words),
+            Some("regions a half may skip that change what it reads after")
+        );
+        check(&words, 64, 0, &|thread| if thread < 20 { 3 } else { 0 });
     }
 
     /// A lower half alone, its upper half starting no lane and turning none
