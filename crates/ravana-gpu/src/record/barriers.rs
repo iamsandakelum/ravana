@@ -390,6 +390,25 @@ fn record_texture(
     drop(ManuallyDrop::into_inner(barrier.pResource));
 }
 
+/// Records into `list` a barrier moving all of PC texture `resource` from
+/// `before` to `after`, each a sync, an access and a layout.
+pub(super) fn texture_transition(
+    list: &ID3D12GraphicsCommandList7,
+    resource: &ID3D12Resource,
+    before: (u32, u32, u32),
+    after: (u32, u32, u32),
+) {
+    let all = D3D12_BARRIER_SUBRESOURCE_RANGE {
+        IndexOrFirstMipLevel: u32::MAX,
+        ..Default::default()
+    };
+    let global = Global {
+        sync: [before.0, after.0],
+        access: [before.1, after.1],
+    };
+    record_texture(list, global, [before.2, after.2], 0, resource, all);
+}
+
 /// The full barrier every queue takes: everything before done and seen by
 /// everything after.
 const FULL: Global = Global {
@@ -682,6 +701,9 @@ impl Recorder {
         resource: u64,
         subresources: [u32; 6],
     ) {
+        if crate::trace::frame().is_some() {
+            self.end_run_into(resource);
+        }
         let console = std::ptr::with_exposed_provenance_mut(usize::try_from(resource).unwrap_or(0));
         let Some(texture) = (unsafe { crate::resource::written_texture(console) }) else {
             if unsafe { crate::resource::made_texture(console) }.is_some() {

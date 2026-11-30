@@ -6,7 +6,7 @@
 //! are logged as they go.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -31,10 +31,28 @@ const REPORT_EVERY: Duration = Duration::from_secs(5);
 /// How many reasons for missing pipelines are listed at most.
 const LISTED: usize = 16;
 
-/// The free physical memory below which background workers wait, in MiB
-/// unless `RAVANA_PIPELINE_FREE_MIB` says otherwise: the game's own needs
-/// come first.
+/// The free physical memory below which background workers build one at a
+/// time, in MiB unless `RAVANA_PIPELINE_FREE_MIB` says otherwise: the
+/// game's own needs come first.
 const FREE_FLOOR_MIB: u64 = 4096;
+
+/// The free physical memory below which no background worker builds.
+const LOW_FLOOR: u64 = 2048 << 20;
+
+/// Whether a background worker is building while memory is short.
+static LOW_BUILDER: AtomicBool = AtomicBool::new(false);
+
+/// The right of the one background worker that builds while memory is
+/// short, given up when dropped.
+#[derive(Debug)]
+struct LowBuilder;
+
+impl Drop for LowBuilder {
+    /// Lets the next background worker build.
+    fn drop(&mut self) {
+        LOW_BUILDER.store(false, Ordering::Release);
+    }
+}
 
 /// How long a background worker waits before looking at free memory again.
 const MEMORY_RETRY: Duration = Duration::from_secs(1);
@@ -44,7 +62,7 @@ const MEMORY_RETRY: Duration = Duration::from_secs(1);
 const RESUME_MARGIN: u64 = 512 << 20;
 
 /// Whether background workers are waiting for memory, for the log.
-static SHORT_OF_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHORT_OF_MEMORY: AtomicBool = AtomicBool::new(false);
 
 /// The free physical memory background workers leave, in bytes.
 fn free_floor() -> u64 {
@@ -60,8 +78,10 @@ fn free_floor() -> u64 {
 
 /// Waits while free physical memory or free commit is below
 /// [`free_floor`], and once waiting until [`RESUME_MARGIN`] more is free,
-/// logging when background building pauses and resumes.
-fn wait_for_memory() {
+/// logging when background building slows and resumes. While at least
+/// [`LOW_FLOOR`] is free one worker at a time goes on, with the right it
+/// returns.
+fn wait_for_memory() -> Option<LowBuilder> {
     loop {
         let free = ravana_sys::memory::status().map_or(u64::MAX, |status| {
             status.available_physical.min(status.commit_available)
@@ -74,13 +94,20 @@ fn wait_for_memory() {
         let short = free < floor;
         if SHORT_OF_MEMORY.swap(short, Ordering::AcqRel) != short {
             if short {
-                tracing::info!(target: "pipelines", free_mib = free >> 20, "background pipeline building waits for memory");
+                tracing::info!(target: "pipelines", free_mib = free >> 20, "background pipeline building slows to one worker while memory is short");
             } else {
                 tracing::info!(target: "pipelines", free_mib = free >> 20, "background pipeline building goes on");
             }
         }
         if !short {
-            return;
+            return None;
+        }
+        if free >= LOW_FLOOR
+            && LOW_BUILDER
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return Some(LowBuilder);
         }
         std::thread::sleep(MEMORY_RETRY);
     }
@@ -423,9 +450,11 @@ fn run(urgent: bool, efficiency: &[u32]) {
             }
             continue;
         };
-        if !urgent && !pipeline.is_wanted() {
-            wait_for_memory();
-        }
+        let low_builder = if !urgent && !pipeline.is_wanted() {
+            wait_for_memory()
+        } else {
+            None
+        };
         let Some(description) = pipeline.take() else {
             continue;
         };
@@ -438,6 +467,7 @@ fn run(urgent: bool, efficiency: &[u32]) {
         if wanted {
             let _ = cpu::set_current_thread_priority(priority);
         }
+        drop(low_builder);
         finished(&pipeline, &description, timing);
         let idle = pool.busy.fetch_sub(1, Ordering::AcqRel) == 1;
         report(pool, idle);

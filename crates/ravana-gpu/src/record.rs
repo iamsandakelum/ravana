@@ -7,6 +7,7 @@
 //! takes a lock.
 
 mod barriers;
+mod checkpoint;
 mod copy;
 mod draw;
 mod query;
@@ -15,7 +16,6 @@ mod tests;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_QUERY_TYPE_TIMESTAMP, D3D12_WRITEBUFFERIMMEDIATE_MODE,
@@ -41,10 +41,6 @@ use crate::submit::{Step, Target};
 use crate::sync::Signalled;
 use crate::timeline::Stamp;
 use crate::{barrier, submit, title};
-
-/// How long a recording waits for an arena being opened when it writes
-/// into it.
-const OPEN_WAIT: Duration = Duration::from_secs(2);
 
 /// The flag of a 64-bit value write that asks for the GPU's timestamp.
 const GPU_TIMESTAMP: u32 = 1;
@@ -84,6 +80,9 @@ pub(crate) enum Signal {
     Value(Fence, u64),
     /// An address fence is signalled.
     Address(&'static AddressFence, u64),
+    /// The CPU writes a value at a title address the GPU cannot reach: the
+    /// address, the value, and whether it is 8 bytes rather than 4.
+    Memory(u64, u64, bool),
 }
 
 /// A closed PC list, what comes before it and what follows it.
@@ -119,6 +118,8 @@ pub(crate) struct Recorder {
     state: State,
     /// What the PC list being recorded has of it.
     bound: Bound,
+    /// The run of draws going on in a traced frame.
+    run: Option<checkpoint::Run>,
 }
 
 impl Recorder {
@@ -134,6 +135,7 @@ impl Recorder {
             ring: Cursor::default(),
             state: State::default(),
             bound: Bound::default(),
+            run: None,
         }
     }
 
@@ -161,6 +163,7 @@ impl Recorder {
     /// not open or close loses its work, never the wait and signal, which
     /// other queues and the game count on.
     fn cut(&mut self, signal: Option<Signal>) {
+        self.end_run();
         let opened = self.list().is_some();
         let list = self.open.take().filter(|_| opened).and_then(|list| {
             if let Err(error) = unsafe { list.Close() } {
@@ -207,6 +210,7 @@ impl Recorder {
         }
         self.ring.give_back(stamp);
         self.wait = None;
+        self.run = None;
     }
 
     /// Gives everything back for good, to be used again once the GPU has
@@ -221,7 +225,7 @@ impl Recorder {
     /// Where `bytes` at title address `va` are for the GPU's fixed-function
     /// work, counting a write it drops when they are nowhere.
     fn target(va: u64, bytes: u64) -> Option<Target> {
-        let resolved = title::title().resolve_opened(va, bytes, OPEN_WAIT);
+        let resolved = title::title().resolve_opened(va, bytes);
         if resolved.is_none() {
             UNRESOLVED.fetch_add(1, Ordering::Relaxed);
         }
@@ -244,6 +248,7 @@ impl Recorder {
             return true;
         }
         let Some(target) = Self::target(va, 4) else {
+            self.cut(Some(Signal::Memory(va, u64::from(value), false)));
             return true;
         };
         let kind = self.kind;
@@ -293,6 +298,7 @@ impl Recorder {
             return true;
         }
         let Some(target) = Self::target(va, 8) else {
+            self.cut(Some(Signal::Memory(va, value, true)));
             return true;
         };
         let Some(slice) = self.ring.take(8, 8) else {
@@ -392,10 +398,7 @@ impl Recorder {
                 flush(steps, batch);
                 steps.push(match wait {
                     Wait::Fence(fence, value) => Step::Wait(Arc::clone(fence), *value),
-                    Wait::Address(fence, value) => {
-                        fence.want(*value);
-                        Step::Wait(Arc::clone(fence.host()), *value)
-                    }
+                    Wait::Address(fence, value) => fence.wait_step(*value),
                     Wait::Gate(gate) => Step::Gate(*gate),
                 });
             }
@@ -408,10 +411,11 @@ impl Recorder {
                 match signal {
                     Signal::Value(fence, value) => steps.push(value_step(*fence, *value)),
                     Signal::Address(fence, value) => {
-                        if fence.advance(*value) {
-                            steps.push(Step::Signal(Arc::clone(fence.host()), *value));
+                        if let Some(step) = fence.signal_step(*value) {
+                            steps.push(step);
                         }
                     }
+                    &Signal::Memory(va, value, wide) => steps.push(Step::Write { va, value, wide }),
                 }
             }
         }
@@ -438,7 +442,7 @@ pub(crate) fn value_step(fence: Fence, value: u64) -> Step {
         fence: Some(fence),
         host,
         target: title::title()
-            .resolve_opened(fence.value_address(), 8, OPEN_WAIT)
+            .resolve_opened(fence.value_address(), 8)
             .map(|resolved| Target {
                 buffer: resolved.buffer.clone(),
                 offset: resolved.offset,

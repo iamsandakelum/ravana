@@ -268,6 +268,9 @@ pub(crate) struct StageInfo {
     /// The title address of the copy of its code, once made; zero when it
     /// could not be.
     pub(crate) code_address: OnceLock<u64>,
+    /// The digest of its program's container, which names the program in
+    /// traces and the translation cache.
+    pub(crate) digest: [u8; 16],
 }
 
 impl StageInfo {
@@ -282,6 +285,7 @@ impl StageInfo {
             reads_code: false,
             code: Arc::from(Vec::new()),
             code_address: OnceLock::new(),
+            digest: [0; 16],
         }
     }
 
@@ -425,6 +429,7 @@ pub(crate) mod tests {
             reads_code: true,
             code: Arc::from(vec![0_u8; 8]),
             code_address: OnceLock::new(),
+            digest: [0; 16],
         };
         let root = console_root();
         let inputs = RootInputs {

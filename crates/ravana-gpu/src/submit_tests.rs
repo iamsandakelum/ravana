@@ -236,6 +236,43 @@ fn gates_hold_later_work() {
     assert_eq!(read(cpu.wrapping_add(8)), 4);
 }
 
+/// Waits on an address go as memory gets there, each its own: with a wait
+/// for 2 pending, memory at 1 lets the wait for 1 go. A write lower than
+/// the last starts the address over, so a later wait for 1 holds until
+/// memory is 1 again.
+#[test]
+fn address_waits_follow_memory() {
+    let Some(device) = device() else {
+        return;
+    };
+    let first = HostQueue::new(0, 0).unwrap();
+    let second = HostQueue::new(2, 0).unwrap();
+    let (buffer, cpu) = readable(&device, 1 << 16);
+    let memory = Box::new(AtomicU64::new(0));
+    let va = std::ptr::from_ref(memory.as_ref()).expose_provenance() as u64;
+    let fence = crate::gate::address_fence_for(va, true).unwrap();
+    let (one, two) = (pc_fence(&device), pc_fence(&device));
+    first.submit([fence.wait_step(2), value(&two, &target(&buffer, 0), 2, 0)]);
+    second.submit([fence.wait_step(1), value(&one, &target(&buffer, 8), 1, 0)]);
+    memory.store(1, Ordering::Release);
+    assert!(reaches(&one, 1));
+    assert_eq!(unsafe { two.fence().GetCompletedValue() }, 0);
+    memory.store(2, Ordering::Release);
+    assert!(reaches(&two, 2));
+    assert_eq!((read(cpu), read(cpu.wrapping_add(8))), (2, 1));
+    memory.store(0, Ordering::Release);
+    assert!(fence.signal_step(0).is_none());
+    let again = pc_fence(&device);
+    second.submit([
+        fence.wait_step(1),
+        value(&again, &target(&buffer, 16), 5, 0),
+    ]);
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(unsafe { again.fence().GetCompletedValue() }, 0);
+    memory.store(1, Ordering::Release);
+    assert!(reaches(&again, 5));
+}
+
 /// A console queue of type `kind`.
 fn console_queue(kind: u32) -> *mut c_void {
     let desc = crate::queue::QueueDesc::of(kind);

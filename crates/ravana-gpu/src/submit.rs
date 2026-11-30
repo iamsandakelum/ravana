@@ -117,6 +117,16 @@ pub(crate) enum Step {
     Remap(Remap),
     /// Signals the queue's timeline.
     Timeline(u64),
+    /// Writes a value from the CPU once the work before is done, for
+    /// memory the GPU cannot reach.
+    Write {
+        /// The title address.
+        va: u64,
+        /// The value.
+        value: u64,
+        /// Whether it is 8 bytes rather than 4.
+        wide: bool,
+    },
 }
 
 /// What a queue records for itself: values, directory copies.
@@ -383,7 +393,20 @@ impl HostQueue {
             Step::Timeline(value) => {
                 let _ = unsafe { self.queue.Signal(self.timeline.fence(), value) };
             }
+            Step::Write { va, value, wide } => {
+                let at = self.relay(line);
+                crate::gate::mirror_write(va, value, wide, &self.drain, at);
+            }
         }
+    }
+
+    /// Signals the drain fence's next value once everything before is
+    /// done, without waiting for it; the value, for the CPU to wait on.
+    fn relay(&self, line: &mut Line) -> u64 {
+        line.drained += 1;
+        let value = line.drained;
+        let _ = unsafe { self.queue.Signal(&self.drain, value) };
+        value
     }
 
     /// Opens the list the queue records for itself.
@@ -455,19 +478,20 @@ impl HostQueue {
                 self.write_wide(line, target, value)
             }
         });
-        if let Err(error) = unsafe { self.queue.Signal(host.fence(), value) } {
-            tracing::warn!(target: "d3d12", %error, "a PC queue would not signal a fence");
+        match fence.filter(|_| !written) {
+            Some(fence) => {
+                let at = self.relay(line);
+                crate::gate::mirror(fence, host.fence(), value, &self.drain, at);
+            }
+            None => {
+                if let Err(error) = unsafe { self.queue.Signal(host.fence(), value) } {
+                    tracing::warn!(target: "d3d12", %error, "a PC queue would not signal a fence");
+                }
+            }
         }
         host.submitted(value);
         crate::gate::wake_if_held();
-        if written {
-            VALUES[0].fetch_add(1, Ordering::Relaxed);
-        } else {
-            VALUES[1].fetch_add(1, Ordering::Relaxed);
-            if let Some(fence) = fence {
-                crate::gate::mirror(fence, host.fence(), value);
-            }
-        }
+        VALUES[usize::from(!written)].fetch_add(1, Ordering::Relaxed);
         crate::gate::probe(host.fence(), value);
     }
 

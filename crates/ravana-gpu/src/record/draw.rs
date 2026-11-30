@@ -6,6 +6,7 @@
 //! opened after a cut starts with nothing, so everything is applied again.
 
 use std::ffi::c_void;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -55,9 +56,6 @@ const TARGET_RECORD: u64 = 128;
 /// ever.
 const BUILD_WAIT: Duration = Duration::from_secs(30);
 
-/// How long a draw waits for the arena holding a buffer it reads.
-const OPEN_WAIT: Duration = Duration::from_millis(500);
-
 /// The scissor of no clipping, used until the game sets one.
 const WHOLE: RECT = RECT {
     left: 0,
@@ -72,6 +70,22 @@ const THREAD_COUNTS: u32 = 0x20;
 /// A draw or dispatch as the game called it, for traces: its name and its
 /// arguments.
 pub(super) type Call = (&'static str, [i64; 5]);
+
+/// Whether the call named `name` draws into render targets: every draw
+/// and mesh dispatch, not compute dispatches.
+fn name_draws(name: &str) -> bool {
+    name != "dispatch"
+}
+
+/// `bytes` in lowercase hexadecimal.
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
 
 /// Groups of state applied at the next draw.
 mod dirty {
@@ -952,6 +966,12 @@ impl Recorder {
         record: impl FnOnce(&ID3D12GraphicsCommandList7),
     ) {
         let started = Instant::now();
+        let traced = crate::trace::frame();
+        let drawing = name_draws(call.0);
+        let run = traced.filter(|_| drawing).and_then(|_| self.run_key());
+        if traced.is_some() && drawing {
+            self.before_draw(run);
+        }
         let dropped = match ready(self) {
             Ok(list) => {
                 record(&list);
@@ -964,9 +984,24 @@ impl Recorder {
             }
         };
         DRAW_TIMES.since(started);
-        if let Some(frame) = crate::trace::frame() {
+        if let Some(frame) = traced {
             self.trace_draw(frame, call, dropped);
+            if let Some(run) = run.filter(|_| dropped.is_none()) {
+                self.after_draw(run);
+            }
         }
+    }
+
+    /// The run a draw now belongs to: its first render target, the
+    /// target's view format, and the first eight bytes of the pipeline's
+    /// key; `None` without a target or a pipeline.
+    fn run_key(&self) -> Option<super::checkpoint::RunKey> {
+        let target = self.state.targets[..self.state.target_count].first()?;
+        let key = self.state.pipeline.as_ref()?.key();
+        let pipeline = u64::from_le_bytes([
+            key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+        ]);
+        Some((target.resource, target.format, pipeline))
     }
 
     /// Logs `call` of the traced frame `frame`, dropped for `dropped` or
@@ -991,6 +1026,18 @@ impl Recorder {
                 pipeline.kind()
             )
         });
+        let programs: Vec<String> = state
+            .pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.built())
+            .and_then(|built| built.as_ref().ok())
+            .map_or_else(Vec::new, |built| {
+                built
+                    .stages
+                    .iter()
+                    .map(|stage| hex(&stage.digest))
+                    .collect()
+            });
         let viewport = state.viewports[..state.viewport_count]
             .first()
             .map(|at| [at.TopLeftX, at.TopLeftY, at.Width, at.Height]);
@@ -1004,6 +1051,7 @@ impl Recorder {
             call = name,
             arguments = ?arguments,
             pipeline = ?pipeline,
+            programs = ?programs,
             dropped = ?dropped.map(Dropped::name),
             targets = ?targets,
             depth = ?depth,
@@ -1012,7 +1060,7 @@ impl Recorder {
             topology = state.topology,
             "traced draw"
         );
-        if dropped.is_none() && !name.starts_with("dispatch") {
+        if dropped.is_none() && name_draws(name) {
             for view in &state.targets[..state.target_count] {
                 crate::trace::touch(view.resource, view.format, "drawn");
             }
@@ -1107,6 +1155,9 @@ impl Recorder {
             unsafe { colour.read_unaligned() }
         };
         let rectangles = unsafe { read_all(rectangles, count, 1024) };
+        if crate::trace::frame().is_some() {
+            self.end_run_into(view.resource);
+        }
         let Some(list) = self.list() else {
             return false;
         };
@@ -1186,7 +1237,7 @@ fn resolved(va: u64, bytes: u32) -> u64 {
         return 0;
     }
     crate::title::title()
-        .resolve_opened(va, u64::from(bytes).max(1), OPEN_WAIT)
+        .resolve_opened(va, u64::from(bytes).max(1))
         .map_or_else(
             || {
                 UNRESOLVED.fetch_add(1, Ordering::Relaxed);

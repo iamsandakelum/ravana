@@ -7,16 +7,23 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::capture::Pending;
 use crate::texture::HostTexture;
 
 /// Textures one frame's copies keep at most.
 const MOST_TOUCHED: usize = 24;
+
+/// Checkpoints one frame keeps at most.
+const MOST_CHECKPOINTS: usize = 16;
 
 /// The game's frame being recorded while it is one to trace; 0 for none.
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
 /// The textures the traced frame drew, cleared or copied into.
 static TOUCHED: Mutex<Vec<Touched>> = Mutex::new(Vec::new());
+
+/// The copies made within the traced frame's lists.
+static CHECKPOINTS: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
 
 /// A texture a traced frame wrote.
 #[derive(Debug, Clone)]
@@ -36,6 +43,24 @@ fn touched() -> MutexGuard<'static, Vec<Touched>> {
     TOUCHED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The checkpoints, locked.
+fn checkpoints() -> MutexGuard<'static, Vec<Pending>> {
+    CHECKPOINTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The number the next checkpoint of the traced frame takes, while it has
+/// room for one.
+pub(crate) fn checkpoint_room() -> Option<usize> {
+    frame()?;
+    let taken = checkpoints().len();
+    (taken < MOST_CHECKPOINTS).then_some(taken)
+}
+
+/// Keeps `pending`, a copy made within the traced frame's lists.
+pub(crate) fn checkpoint(pending: Pending) {
+    checkpoints().push(pending);
+}
+
 /// The game's frame being recorded, when it is one to trace.
 pub(crate) fn frame() -> Option<u64> {
     match FRAME.load(Ordering::Relaxed) {
@@ -45,16 +70,21 @@ pub(crate) fn frame() -> Option<u64> {
 }
 
 /// The game presented its frame `number`: the frame after it is traced
-/// when it is one to capture. Returns what frame `number` touched when it
-/// was traced.
-pub(crate) fn presented(number: u64) -> Option<Vec<Touched>> {
+/// when it is one to capture. Returns what frame `number` touched and the
+/// copies made within its lists, when it was traced.
+pub(crate) fn presented(number: u64) -> Option<(Vec<Touched>, Vec<Pending>)> {
     let next = if crate::capture::wanted().contains(&(number + 1)) {
         number + 1
     } else {
         0
     };
     let traced = FRAME.swap(next, Ordering::Relaxed) == number;
-    traced.then(|| std::mem::take(&mut *touched()))
+    traced.then(|| {
+        (
+            std::mem::take(&mut *touched()),
+            std::mem::take(&mut *checkpoints()),
+        )
+    })
 }
 
 /// Notes that the traced frame wrote console resource `resource`, read in

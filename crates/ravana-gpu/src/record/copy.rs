@@ -8,7 +8,6 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use std::mem::ManuallyDrop;
 
@@ -21,10 +20,6 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::Recorder;
-
-/// How long a copy waits for an arena being opened that it reads or
-/// writes.
-const OPEN_WAIT: Duration = Duration::from_millis(500);
 
 /// Copies recorded, and those dropped, since the last count.
 static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -93,7 +88,7 @@ unsafe fn pc_location(location: &Location) -> Option<D3D12_TEXTURE_COPY_LOCATION
     };
     let bytes = u64::from(pitch) * u64::from(rows.max(1)) * u64::from(depth.max(1));
     let start = unsafe { crate::resource::buffer_address(console) }? + location.offset;
-    let resolved = crate::title::title().resolve_opened(start, bytes, OPEN_WAIT)?;
+    let resolved = crate::title::title().resolve_opened(start, bytes)?;
     Some(D3D12_TEXTURE_COPY_LOCATION {
         pResource: ManuallyDrop::new(Some(resolved.buffer.clone())),
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -193,8 +188,8 @@ impl Recorder {
         }
         let title = crate::title::title();
         let (Some(to), Some(from)) = (
-            title.resolve_opened(destination, bytes, OPEN_WAIT),
-            title.resolve_opened(source, bytes, OPEN_WAIT),
+            title.resolve_opened(destination, bytes),
+            title.resolve_opened(source, bytes),
         ) else {
             return false;
         };

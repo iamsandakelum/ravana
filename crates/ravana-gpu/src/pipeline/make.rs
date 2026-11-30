@@ -240,7 +240,8 @@ fn build(description: &Description, timing: &mut Timing) -> Result<Built, Why> {
     let stages = translated
         .iter()
         .zip(parameters)
-        .map(|(translated, &parameter)| stage_info(translated, parameter))
+        .zip(&description.stages)
+        .map(|((translated, &parameter), source)| stage_info(translated, parameter, source.digest))
         .collect();
     Ok(Built {
         pipeline,
@@ -298,9 +299,9 @@ fn expect<'a>(
     }
 }
 
-/// What a stage's context needs, for `translated` bound at root parameter
-/// `parameter`.
-fn stage_info(translated: &Translated, parameter: u32) -> StageInfo {
+/// What a stage's context needs, for `translated`, the program of the
+/// container of `digest`, bound at root parameter `parameter`.
+fn stage_info(translated: &Translated, parameter: u32, digest: [u8; 16]) -> StageInfo {
     let (recipe, skipped) = Recipe::of(&translated.layout);
     if !skipped.is_empty() {
         workers::note_skipped(&skipped);
@@ -314,6 +315,7 @@ fn stage_info(translated: &Translated, parameter: u32) -> StageInfo {
         reads_code: translated.reads_code,
         code: Arc::clone(&translated.code),
         code_address: OnceLock::new(),
+        digest,
     }
 }
 

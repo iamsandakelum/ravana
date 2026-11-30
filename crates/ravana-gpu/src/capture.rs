@@ -4,10 +4,12 @@
 //! runs compare frame by frame, and written as PNG files to the logs
 //! folder. The textures each of those frames drew, cleared or copied into
 //! are kept the same way, copied in the game's queue right after the
-//! frame's work.
+//! frame's work, and so is each render target at the end of every run of
+//! draws one pipeline makes into it, copied from within the game's lists.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, E_FAIL};
 use windows::Win32::Graphics::Direct3D12::{
@@ -25,6 +27,7 @@ use windows::core::Interface;
 
 use crate::submit::{HostQueue, Step};
 use crate::sync::Signalled;
+use crate::texture::HostTexture;
 use crate::trace::Touched;
 
 /// How long a capture waits for its copy, in milliseconds.
@@ -33,6 +36,15 @@ const WAIT_MS: u32 = 5000;
 /// How long the copies of a frame's textures wait for the frame's work,
 /// in milliseconds.
 const TOUCHED_WAIT_MS: u32 = 20_000;
+
+/// How long the copies made within a frame's lists wait for the frames
+/// after it to be done.
+const CHECKPOINT_WAIT: Duration = Duration::from_secs(20);
+
+/// Frames after a traced one that must be done before the copies made
+/// within its lists are read: the game records a frame's lists before it
+/// presents the one before.
+const CHECKPOINT_FRAMES: u64 = 2;
 
 /// Frames shown so far, as the presenter counts them.
 static SHOWN: AtomicU64 = AtomicU64::new(0);
@@ -88,8 +100,8 @@ struct Frame {
     /// Its count among the frames shown.
     number: u64,
     /// What it is when it is a texture the frame wrote, not the frame:
-    /// the console resource and how the frame wrote it.
-    label: Option<(u64, &'static str)>,
+    /// the console resource and what the copy shows.
+    label: Option<(u64, String)>,
     /// Width in pixels.
     width: u32,
     /// Height in pixels.
@@ -238,7 +250,7 @@ fn save(frame: &Frame) {
             .pixels
             .chunks_exact(size)
             .all(|pixel| frame.pixels.get(..size) == Some(pixel));
-    let name = match frame.label {
+    let name = match &frame.label {
         None => format!("frame-{}-{}.png", std::process::id(), frame.number),
         Some((resource, how)) => format!(
             "frame-{}-{}-{resource:x}-{how}.png",
@@ -254,7 +266,7 @@ fn save(frame: &Frame) {
             .ok()?;
         Some(path)
     });
-    let Some((resource, how)) = frame.label else {
+    let Some((resource, how)) = &frame.label else {
         tracing::info!(
             target: "d3d12",
             frame = frame.number,
@@ -284,12 +296,18 @@ fn save(frame: &Frame) {
     );
 }
 
-/// A texture of a frame being copied back: where its copy goes and what
+/// A texture being copied back: what it is, where its copy goes and what
 /// the copy reads it as.
 #[derive(Debug)]
-struct Pending {
-    /// What it is.
-    touched: Touched,
+pub(crate) struct Pending {
+    /// The console resource, as an address.
+    resource: u64,
+    /// What the copy shows, for its name.
+    how: String,
+    /// The PC format its pixels are read in.
+    format: u32,
+    /// Its PC texture, held until the copy is read.
+    texture: Arc<HostTexture>,
     /// The readback buffer.
     buffer: ID3D12Resource,
     /// Its first level's place in the buffer.
@@ -298,6 +316,117 @@ struct Pending {
     rows: u32,
     /// Bytes of one row.
     row_bytes: u64,
+}
+
+impl Pending {
+    /// A copy to come of the first level of `texture`, the PC texture of
+    /// console resource `resource`, read in PC format `format` and named
+    /// by `how`; `None` for a multisampled texture.
+    ///
+    /// # Errors
+    ///
+    /// Returns the device's error when it makes no readback buffer.
+    pub(crate) fn new(
+        device: &ID3D12Device,
+        texture: Arc<HostTexture>,
+        resource: u64,
+        format: u32,
+        how: String,
+    ) -> windows::core::Result<Option<Self>> {
+        let desc = unsafe { texture.resource().GetDesc() };
+        if desc.SampleDesc.Count > 1 {
+            return Ok(None);
+        }
+        let (footprint, rows, row_bytes, total) = first_level(device, &desc);
+        let buffer = readback(device, total)?;
+        Ok(Some(Self {
+            resource,
+            how,
+            format,
+            texture,
+            buffer,
+            footprint,
+            rows,
+            row_bytes,
+        }))
+    }
+
+    /// The PC texture copied.
+    pub(crate) fn texture(&self) -> &ID3D12Resource {
+        self.texture.resource()
+    }
+
+    /// Records the copy into `list`.
+    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+        record_copy(list, self.texture.resource(), &self.buffer, self.footprint);
+    }
+
+    /// The texture as copied back, as a frame of the game's frame
+    /// `number`.
+    fn read(&self, number: u64) -> windows::core::Result<Frame> {
+        let fail = || windows::core::Error::from(E_FAIL);
+        let row_bytes = usize::try_from(self.row_bytes).map_err(|_| fail())?;
+        let pitch = self.footprint.Footprint.RowPitch as usize;
+        let first = usize::try_from(self.footprint.Offset).map_err(|_| fail())?;
+        let mut mapped = std::ptr::null_mut();
+        unsafe { self.buffer.Map(0, None, Some(&raw mut mapped)) }?;
+        let mut pixels = Vec::with_capacity(row_bytes * self.rows as usize);
+        for row in 0..self.rows as usize {
+            let start = mapped.cast::<u8>().wrapping_add(first + row * pitch);
+            pixels.extend_from_slice(unsafe { std::slice::from_raw_parts(start, row_bytes) });
+        }
+        unsafe { self.buffer.Unmap(0, None) };
+        Ok(Frame {
+            number,
+            label: Some((self.resource, self.how.clone())),
+            width: self.footprint.Footprint.Width,
+            height: self.footprint.Footprint.Height,
+            format: self.format,
+            row_bytes,
+            pixels,
+        })
+    }
+}
+
+/// Reads and saves `pending`, copies of the game's frame `number`.
+fn save_all(number: u64, pending: &[Pending]) {
+    for texture in pending {
+        match texture.read(number) {
+            Ok(frame) => save(&frame),
+            Err(error) => {
+                tracing::warn!(target: "d3d12", frame = number, %error, "a texture of a captured frame could not be read");
+            }
+        }
+    }
+}
+
+/// Saves `pending`, copies made within the lists of the game's frame
+/// `number`, on a thread of its own once the frames after it are done.
+pub(crate) fn checkpoints(number: u64, pending: Vec<Pending>) {
+    if pending.is_empty() {
+        return;
+    }
+    let Some(order) = crate::present::order() else {
+        return;
+    };
+    let finished = Arc::clone(order.finished());
+    let spawned = std::thread::Builder::new()
+        .name(String::from("ravana capture"))
+        .spawn(move || {
+            let started = Instant::now();
+            while unsafe { finished.fence().GetCompletedValue() } < number + CHECKPOINT_FRAMES {
+                if started.elapsed() >= CHECKPOINT_WAIT {
+                    tracing::warn!(target: "d3d12", frame = number, "the frames after a captured frame did not finish");
+                    std::mem::forget(pending);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            save_all(number, &pending);
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(target: "d3d12", %error, "no thread to save a captured frame's checkpoints");
+    }
 }
 
 /// Copies `textures`, which the game's frame `number` drew, cleared or
@@ -327,22 +456,20 @@ fn copy_touched(
         unsafe { device.CreateCommandList(0, kind, &allocator, None) }?;
     let mut pending = Vec::with_capacity(textures.len());
     for touched in textures {
-        let texture = touched.texture.resource();
-        let desc = unsafe { texture.GetDesc() };
-        if desc.SampleDesc.Count > 1 {
-            tracing::info!(target: "d3d12", frame = number, resource = format_args!("{:#x}", touched.resource), "a multisampled texture of a captured frame is not copied");
+        let resource = touched.resource;
+        let made = Pending::new(
+            &device,
+            touched.texture,
+            resource,
+            touched.format,
+            touched.how.to_owned(),
+        )?;
+        let Some(texture) = made else {
+            tracing::info!(target: "d3d12", frame = number, resource = format_args!("{resource:#x}"), "a multisampled texture of a captured frame is not copied");
             continue;
-        }
-        let (footprint, rows, row_bytes, total) = first_level(&device, &desc);
-        let buffer = readback(&device, total)?;
-        record_copy(&list, texture, &buffer, footprint);
-        pending.push(Pending {
-            touched,
-            buffer,
-            footprint,
-            rows,
-            row_bytes,
-        });
+        };
+        texture.record(&list);
+        pending.push(texture);
     }
     unsafe { list.Close() }?;
     let submitted: ID3D12CommandList = list.cast()?;
@@ -360,12 +487,7 @@ fn copy_touched(
                 std::mem::forget((pending, allocator, list, submitted, fence, signalled));
                 return;
             }
-            for texture in &pending {
-                match read_back(texture, number) {
-                    Ok(frame) => save(&frame),
-                    Err(error) => tracing::warn!(target: "d3d12", frame = number, %error, "a texture of a captured frame could not be read"),
-                }
-            }
+            save_all(number, &pending);
         });
     if let Err(error) = spawned {
         tracing::warn!(target: "d3d12", %error, "no thread to save a captured frame's textures");
@@ -435,32 +557,6 @@ fn reached(fence: &ID3D12Fence, wait_ms: u32) -> bool {
         let _ = unsafe { CloseHandle(event) };
         armed
     }) && unsafe { fence.GetCompletedValue() } >= 1
-}
-
-/// The texture `pending` copied back, as a frame of the game's frame
-/// `number`.
-fn read_back(pending: &Pending, number: u64) -> windows::core::Result<Frame> {
-    let fail = || windows::core::Error::from(E_FAIL);
-    let row_bytes = usize::try_from(pending.row_bytes).map_err(|_| fail())?;
-    let pitch = pending.footprint.Footprint.RowPitch as usize;
-    let first = usize::try_from(pending.footprint.Offset).map_err(|_| fail())?;
-    let mut mapped = std::ptr::null_mut();
-    unsafe { pending.buffer.Map(0, None, Some(&raw mut mapped)) }?;
-    let mut pixels = Vec::with_capacity(row_bytes * pending.rows as usize);
-    for row in 0..pending.rows as usize {
-        let start = mapped.cast::<u8>().wrapping_add(first + row * pitch);
-        pixels.extend_from_slice(unsafe { std::slice::from_raw_parts(start, row_bytes) });
-    }
-    unsafe { pending.buffer.Unmap(0, None) };
-    Ok(Frame {
-        number,
-        label: Some((pending.touched.resource, pending.touched.how)),
-        width: pending.footprint.Footprint.Width,
-        height: pending.footprint.Footprint.Height,
-        format: pending.touched.format,
-        row_bytes,
-        pixels,
-    })
 }
 
 /// The pixels of `frame` as 8-bit red, green and blue, for the formats

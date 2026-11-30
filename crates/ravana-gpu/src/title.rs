@@ -44,6 +44,10 @@ use crate::views::{DIRECTORY_VIEW, FIRST_WINDOW, MOST_VIEWS, Views, WINDOWS};
 /// threads that looked it up just before it went.
 const RETIRED_GRACE: Duration = Duration::from_secs(2);
 
+/// How long work waits for the arena it needs to open before it is logged
+/// and goes on without it: only an opener that is stuck takes this long.
+const OPEN_LIMIT: Duration = Duration::from_secs(60);
+
 /// The time between two report lines when nothing but the directory
 /// changed.
 const REPORT_EVERY: Duration = Duration::from_secs(30);
@@ -138,6 +142,9 @@ struct Queue {
     /// When the current run of openings began, its arenas and bytes so
     /// far, and the memory figures before it.
     run: Option<(Instant, usize, u64, Usage)>,
+    /// Each arena's place in line, by section id: it is done once the
+    /// opener is done with that many.
+    places: HashMap<u64, u64>,
 }
 
 /// Memory figures, in MiB: the process's working set, the PC's free
@@ -246,7 +253,8 @@ impl Title {
         let mut queue = self.queue();
         queue.arenas.push_back(arena);
         queue.waiting += 1;
-        self.made.fetch_add(1, Ordering::AcqRel);
+        let place = self.made.fetch_add(1, Ordering::AcqRel) + 1;
+        queue.places.insert(arena.id(), place);
         drop(queue);
         self.work.notify_one();
     }
@@ -280,27 +288,36 @@ impl Title {
         self.attached.load(Ordering::Acquire)
     }
 
-    /// Where `[va, va + bytes)` is for fixed-function GPU work, waiting up
-    /// to `timeout` for arenas in line to open when it is not there yet.
-    pub(crate) fn resolve_opened(
-        &self,
-        va: u64,
-        bytes: u64,
-        timeout: Duration,
-    ) -> Option<Resolved> {
+    /// Where `[va, va + bytes)` is for fixed-function GPU work. When it is
+    /// not there yet because the arena holding `va` is in line to open,
+    /// waits until the opener is done with that arena, up to
+    /// [`OPEN_LIMIT`], which is logged.
+    pub(crate) fn resolve_opened(&self, va: u64, bytes: u64) -> Option<Resolved> {
         if let Some(resolved) = self.resolve(va, bytes) {
             return Some(resolved);
         }
-        let generation = self.generation();
-        if self.opened_through(generation) {
+        let page = usize::try_from(va >> PAGE_BITS).ok()?;
+        let (arena, _) = self.locate(page)?;
+        let queue = self.queue();
+        let place = queue.places.get(&arena.id()).copied()?;
+        if self.opened_through(place) {
             return None;
         }
-        let queue = self.queue();
-        let (queue, _) = self
+        let (queue, waited) = self
             .idle
-            .wait_timeout_while(queue, timeout, |_| !self.opened_through(generation))
+            .wait_timeout_while(queue, OPEN_LIMIT, |_| !self.opened_through(place))
             .unwrap_or_else(PoisonError::into_inner);
         drop(queue);
+        if waited.timed_out() {
+            tracing::error!(
+                target: "d3d12",
+                va = format_args!("{va:#x}"),
+                section = arena.id(),
+                place,
+                done = self.done(),
+                "work waited a minute for the arena it needs to open; it goes on without it"
+            );
+        }
         self.resolve(va, bytes)
     }
 
@@ -463,8 +480,10 @@ impl Title {
         }
     }
 
-    /// Nothing shows at `[va, va + bytes)` any more.
+    /// Nothing shows at `[va, va + bytes)` any more; address fences there
+    /// go too.
     fn unmapped(&self, va: u64, bytes: u64) {
+        crate::gate::unmapped(va, bytes);
         let first = va >> PAGE_BITS;
         for page in 0..bytes.div_ceil(PAGE) {
             if let Ok(at) = usize::try_from(first + page) {
