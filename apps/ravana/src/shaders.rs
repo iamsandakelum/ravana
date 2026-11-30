@@ -22,6 +22,7 @@ use ravana_shader::container::{Container, Tag};
 use ravana_shader::dxil::container::Kind;
 use ravana_shader::isa::{self, Encoding};
 use ravana_shader::native::{self, Program, Stage, StageIo};
+use ravana_shader::pack::{self, Pack};
 use ravana_shader::signature::{Signature, SignatureElement, Signatures};
 use ravana_shader::translate;
 
@@ -919,12 +920,17 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
     if matching.is_empty() {
         bail!("no shader in {ARCHIVE} has `{wanted}` in its name or starting its digest");
     }
+    let pack_bytes = pack::find(&data).ok();
+    let pack = pack_bytes
+        .as_deref()
+        .and_then(|bytes| Pack::parse(bytes).ok());
     let mut out = String::new();
     for record in &matching {
         let name = label(record);
         let container = record
             .unpack()
             .with_context(|| format!("unpacking {name}"))?;
+        let digest = digest_of(&container);
         let parsed = Container::parse(&container).with_context(|| format!("reading {name}"))?;
         let signatures =
             signatures_of(&parsed).with_context(|| format!("reading the signatures of {name}"))?;
@@ -959,8 +965,53 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
             let listing = isa::listing(&program.patched_code(), program.wave64)
                 .with_context(|| format!("decoding {name}"))?;
             let _ = writeln!(out, "{listing}");
+            out.push_str(&pack_compiles(pack.as_ref(), &digest, program)?);
             out.push_str(&translated(config, &name, program, &signatures)?);
         }
+    }
+    Ok(out)
+}
+
+/// What the pipeline pack's records compiled from the container of
+/// `digest` hold for `program`'s stage: how many records carry each
+/// compile, whether it is the container's own code, and the code of each
+/// that is not, which is what the game passes when it makes those
+/// pipelines.
+///
+/// # Errors
+///
+/// Returns an error when a different compile does not decode.
+fn pack_compiles(pack: Option<&Pack<'_>>, digest: &[u8; 16], program: &Program) -> Result<String> {
+    let Some(pack) = pack else {
+        return Ok(String::from("  pipeline pack: not found\n"));
+    };
+    let mut compiles: Vec<(&[u8], usize)> = Vec::new();
+    let stages = pack
+        .graphics()
+        .flat_map(|graphics| graphics.stages.into_iter().flatten())
+        .chain(pack.compute().map(|compute| compute.stage));
+    for stage in stages.filter(|stage| pack::stage_digest(stage.metadata).as_ref() == Some(digest))
+    {
+        match compiles.iter_mut().find(|(code, _)| *code == stage.code) {
+            Some((_, count)) => *count += 1,
+            None => compiles.push((stage.code, 1)),
+        }
+    }
+    if compiles.is_empty() {
+        return Ok(String::from("  pipeline pack: no record compiles it\n"));
+    }
+    let mut out = String::new();
+    for (code, count) in compiles {
+        if code == program.code.as_slice() {
+            let _ = writeln!(
+                out,
+                "  pipeline pack: {count} records, the container's own code"
+            );
+            continue;
+        }
+        let _ = writeln!(out, "  pipeline pack: {count} records with other code:");
+        let listing = isa::listing(code, program.wave64).context("decoding a pack compile")?;
+        let _ = writeln!(out, "{listing}");
     }
     Ok(out)
 }
@@ -1010,20 +1061,27 @@ fn describe(out: &mut String, program: &Program) {
     }
 }
 
-/// The digest the GPU's logs name the container `bytes` by, in hexadecimal:
-/// its `HASH` part's, or for a container without one the first 16 bytes of
-/// its BLAKE3 hash.
-fn digest_text(bytes: &[u8]) -> String {
+/// The digest the GPU's logs name the container `bytes` by: its `HASH`
+/// part's, or for a container without one the first 16 bytes of its BLAKE3
+/// hash.
+fn digest_of(bytes: &[u8]) -> [u8; 16] {
     let mut digest = [0_u8; 16];
     if let Some(Ok(found)) = ravana_shader::container::hash_in_prefix(bytes) {
         digest = found;
     } else {
         digest.copy_from_slice(&blake3::hash(bytes).as_bytes()[..16]);
     }
-    digest.iter().fold(String::new(), |mut text, byte| {
-        let _ = write!(text, "{byte:02x}");
-        text
-    })
+    digest
+}
+
+/// [`digest_of`] `bytes`, in hexadecimal.
+fn digest_text(bytes: &[u8]) -> String {
+    digest_of(bytes)
+        .iter()
+        .fold(String::new(), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
 }
 
 /// What translating `program`, of the shader `name`, gives: where its PC
