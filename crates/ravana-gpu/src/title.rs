@@ -434,10 +434,14 @@ impl Title {
                 section,
                 offset,
                 ..
-            } => self.mapped(va, bytes, section, offset),
+            } => {
+                self.mapped(va, bytes, section, offset);
+                crate::refresh::touched(va, bytes);
+            }
             Event::Unmapped { va, bytes } => self.unmapped(va, bytes),
             Event::Released { section } => self.released(section),
-            Event::Classified { .. } | Event::Written { .. } => {}
+            Event::Written { va, bytes } => crate::refresh::touched(va, bytes),
+            Event::Classified { .. } => {}
         }
     }
 

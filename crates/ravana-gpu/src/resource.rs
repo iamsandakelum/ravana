@@ -16,7 +16,7 @@ use ravana_formats::{Dimension, Texture, TextureDesc};
 use crate::memory::Block;
 use crate::object::{
     E_INVALIDARG, E_OUTOFMEMORY, Kind, Object, PAGEABLE, S_OK, SLOTS, Table, add_ref, hand_over,
-    kind, missing_slots, query, release, table,
+    kind, missing_slots, query, release, table, try_add_ref,
 };
 use crate::texture::{self, HostTexture};
 use crate::upload;
@@ -236,8 +236,10 @@ pub(crate) struct ResourceState {
 }
 
 impl Drop for ResourceState {
-    /// Lets go of the heap of a placed resource.
+    /// Lets go of the heap of a placed resource, and stops following the
+    /// texture's memory.
     fn drop(&mut self) {
+        crate::refresh::forget(std::ptr::from_ref(self).addr());
         if let Backing::Placed(heap) = self.backing {
             let _ = unsafe { release::<HeapState>(heap as *mut c_void) };
         }
@@ -933,6 +935,34 @@ impl Held {
         unsafe { add_ref::<ResourceState>(resource) };
         Self(resource)
     }
+
+    /// Takes a reference to `resource` unless its last one is already gone.
+    ///
+    /// # Safety
+    ///
+    /// `resource` is a resource of Ravana's whose memory is not yet freed.
+    pub(crate) unsafe fn try_new(resource: *mut c_void) -> Option<Self> {
+        unsafe { try_add_ref::<ResourceState>(resource) }.then_some(Self(resource))
+    }
+
+    /// The resource held.
+    pub(crate) const fn resource(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+/// Queues a fresh upload of the PC texture behind the game texture `held`
+/// holds, when that texture has one; whether one was queued.
+pub(crate) fn upload_again(held: Held) -> bool {
+    let state = unsafe { Object::<ResourceState>::get(held.0) };
+    let Some(Some(host)) = state.host.get() else {
+        return false;
+    };
+    let Some(desc) = texture_desc(&state.desc) else {
+        return false;
+    };
+    upload::enqueue(Arc::clone(host), desc, state.address, Some(held));
+    true
 }
 
 impl Drop for Held {
@@ -984,6 +1014,13 @@ pub(crate) unsafe fn host_texture(resource: *mut c_void) -> Option<Arc<HostTextu
             let desc = texture_desc(&state.desc)?;
             let made = texture::make(&desc)?;
             if !texture::written_on_gpu(desc.flags) {
+                let bytes = Texture::new(&desc, crate::pipes()).map_or(0, |layout| layout.size);
+                crate::refresh::note(
+                    resource,
+                    std::ptr::from_ref(state).addr(),
+                    state.address,
+                    bytes,
+                );
                 let held = unsafe { Held::new(resource) };
                 upload::enqueue(Arc::clone(&made), desc, state.address, Some(held));
             }

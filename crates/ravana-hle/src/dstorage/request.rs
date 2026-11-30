@@ -103,8 +103,31 @@ pub(crate) fn execute(request: &Request, scratch: &mut Scratch) -> Result<(), i3
             va: request.destination.addr() as u64,
             bytes: u64::from(request.destination_size),
         });
+    } else if let Some((numbers, offset, length)) = pages_written(request) {
+        for (address, bytes) in physical::shown_at(&numbers, offset, length) {
+            events::emit(&Event::Written {
+                va: address as u64,
+                bytes: bytes as u64,
+            });
+        }
     }
     Ok(())
+}
+
+/// The pages a request with a page list writes, the offset into the first
+/// and the bytes written.
+fn pages_written(request: &Request) -> Option<(Vec<usize>, usize, usize)> {
+    let length = usize::try_from(request.destination_size).ok()?;
+    let offset = usize::try_from(request.page_offset & 0xFFFF).ok()?;
+    let count = (offset + length).div_ceil(PAGE);
+    let list = request.destination.cast::<usize>().cast_const();
+    let numbers: Vec<usize> = (0..count)
+        .map(|index| {
+            let entry = list.wrapping_add(index);
+            unsafe { entry.read_volatile() }
+        })
+        .collect();
+    Some((numbers, offset, length))
 }
 
 /// Moves `request`'s bytes from its source to its destination.
@@ -183,15 +206,7 @@ fn destination(request: &Request) -> Option<Vec<(usize, usize)>> {
     if request.options & PAGE_DESTINATION == 0 {
         return Some(vec![(request.destination.addr(), length)]);
     }
-    let offset = usize::try_from(request.page_offset & 0xFFFF).ok()?;
-    let count = (offset + length).div_ceil(PAGE);
-    let list = request.destination.cast::<usize>().cast_const();
-    let numbers: Vec<usize> = (0..count)
-        .map(|index| {
-            let entry = list.wrapping_add(index);
-            unsafe { entry.read_volatile() }
-        })
-        .collect();
+    let (numbers, offset, length) = pages_written(request)?;
     physical::runs(&numbers, offset, length)
 }
 

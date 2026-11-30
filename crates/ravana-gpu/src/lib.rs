@@ -31,6 +31,7 @@ mod present;
 mod probe;
 mod queue;
 mod record;
+mod refresh;
 mod remap;
 mod removal;
 mod resource;

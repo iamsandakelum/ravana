@@ -74,7 +74,7 @@ struct Job {
     address: u64,
     /// The game's texture, held until its memory has been read; `None` for
     /// memory that is not a game's resource.
-    _held: Option<crate::resource::Held>,
+    held: Option<crate::resource::Held>,
 }
 
 /// The uploads waiting, and woken as they arrive.
@@ -120,7 +120,7 @@ pub(crate) fn enqueue(
         texture,
         desc,
         address,
-        _held: held,
+        held,
     });
     QUEUED.fetch_add(1, Ordering::AcqRel);
     drop(jobs);
@@ -373,6 +373,9 @@ fn serve() {
             }
         };
         let started = std::time::Instant::now();
+        if let Some(held) = &job.held {
+            crate::refresh::started(held.resource());
+        }
         if let Some(bytes) = copier.upload(&job) {
             UPLOADED.fetch_add(1, Ordering::Relaxed);
             UPLOADED_BYTES.fetch_add(bytes, Ordering::Relaxed);
