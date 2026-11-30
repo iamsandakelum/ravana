@@ -105,6 +105,23 @@ fn waiting() -> &'static Waiting {
     })
 }
 
+/// Copies the game's memory from `va` into `out`: through Ravana's views of
+/// its sections, which reach memory the game keeps from the CPU, else at the
+/// address itself where the CPU may read it there.
+fn read_title(va: u64, out: &mut [u8]) -> bool {
+    if crate::title::title().read(va, out) {
+        return true;
+    }
+    let Ok(start) = usize::try_from(va) else {
+        return false;
+    };
+    if !ravana_sys::vm::readable(start, out.len()) {
+        return false;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(start as *const u8, out.as_mut_ptr(), out.len()) };
+    true
+}
+
 /// Queues the upload of `texture` from the console layout `desc` at
 /// `address`, keeping the game's texture `held` until it is read.
 pub(crate) fn enqueue(
@@ -225,16 +242,14 @@ impl Copier {
         }
         let console = Texture::new(&job.desc, crate::pipes()).ok()?;
         let plane = console.planes.first()?;
-        let start = usize::try_from(job.address + plane.offset).ok()?;
-        let length = usize::try_from(plane.layout.size).ok()?;
-        if !ravana_sys::vm::readable(start, length) {
+        let mut tiled = vec![0_u8; usize::try_from(plane.layout.size).ok()?];
+        if !read_title(job.address + plane.offset, &mut tiled) {
             UNREADABLE.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let staging = staging(total)?;
         let mut mapped = std::ptr::null_mut();
         unsafe { staging.Map(0, None, Some(&raw mut mapped)) }.ok()?;
-        let tiled = unsafe { std::slice::from_raw_parts(start as *const u8, length) };
         let linear = unsafe {
             std::slice::from_raw_parts_mut(mapped.cast::<u8>(), usize::try_from(total).ok()?)
         };
@@ -248,7 +263,7 @@ impl Copier {
             if let Err(error) =
                 plane
                     .layout
-                    .detile(tiled, mip, slice, target, row_pitch, depth_pitch)
+                    .detile(&tiled, mip, slice, target, row_pitch, depth_pitch)
             {
                 tracing::debug!(target: "d3d12", ?error, mip, slice, "a texture level Ravana cannot detile");
             }

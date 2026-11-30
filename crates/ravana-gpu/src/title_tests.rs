@@ -227,6 +227,38 @@ fn released_sections_are_not_opened() {
     assert!(arena.placed().is_none());
 }
 
+/// The game's memory reads through Ravana's own views of its sections, a
+/// page at a time and across sections, with no card and nothing the CPU may
+/// read at the game's addresses; a page showing nothing refuses the read.
+#[test]
+fn reads_through_section_views() {
+    let memory = Title::new();
+    let first = Section::new(STEP).unwrap();
+    let second = Section::new(2 * STEP).unwrap();
+    assert!(first.map().unwrap().write(STEP - 4, &[1, 2, 3, 4]));
+    assert!(second.map().unwrap().write(STEP, &[5, 6, 7, 8]));
+    let va = 1_u64 << 36;
+    let step = STEP as u64;
+    memory.follow(&Event::Mapped {
+        va,
+        bytes: step,
+        section: shown(&first, 21),
+        offset: 0,
+        class: None,
+    });
+    memory.follow(&Event::Mapped {
+        va: va + step,
+        bytes: step,
+        section: shown(&second, 22),
+        offset: step,
+        class: None,
+    });
+    let mut bytes = [0_u8; 8];
+    assert!(memory.read(va + step - 4, &mut bytes));
+    assert_eq!(bytes, [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(!memory.read(va + 2 * step - 4, &mut bytes));
+}
+
 /// A program that reads or writes one dword a thread of the game's memory:
 /// through the directory at a game address (mode 0 reads, mode 1 writes),
 /// or at a view and byte offset (mode 2 reads). Each 16-byte record holds

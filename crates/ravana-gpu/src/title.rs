@@ -683,6 +683,35 @@ impl Title {
         })
     }
 
+    /// Copies `out.len()` bytes of the game's memory from `va` into `out`
+    /// through Ravana's views of the sections behind it, a page at a time,
+    /// so memory the game keeps from the CPU reads too; false when a page is
+    /// not mapped to a section.
+    pub(crate) fn read(&self, va: u64, out: &mut [u8]) -> bool {
+        let mut done = 0;
+        while done < out.len() {
+            let at = va + done as u64;
+            let within = at & (PAGE - 1);
+            let take = usize::try_from(PAGE - within)
+                .unwrap_or(usize::MAX)
+                .min(out.len() - done);
+            let Ok(page) = usize::try_from(at >> PAGE_BITS) else {
+                return false;
+            };
+            let Some((arena, offset)) = self.locate(page) else {
+                return false;
+            };
+            let Some(part) = out.get_mut(done..done + take) else {
+                return false;
+            };
+            if !arena.read(offset + within, part) {
+                return false;
+            }
+            done += take;
+        }
+        true
+    }
+
     /// The arena page `page` shows, and the byte of it there.
     pub(crate) fn locate(&self, page: usize) -> Option<(&'static Arena, u64)> {
         let entry = self.directory.entry(page);

@@ -51,16 +51,13 @@ pub(crate) enum Tier {
     L0,
 }
 
-/// An arena opened on the device. The buffer goes first, then the heap,
-/// then the view they were opened from.
+/// An arena opened on the device. The buffer goes before the heap.
 #[derive(Debug)]
 pub(crate) struct Placed {
     /// The buffer placed over all of it.
     buffer: ID3D12Resource,
     /// The heap opened over the section, kept for the buffer.
     _heap: ID3D12Heap,
-    /// The whole view of the section the heap was opened from.
-    _view: View,
     /// The buffer's GPU address.
     gpu: u64,
 }
@@ -99,6 +96,10 @@ pub(crate) struct Arena {
     open_micros: AtomicU64,
     /// Whether its section is gone, set under the title's book lock.
     retired: AtomicBool,
+    /// Ravana's whole view of the section, above the game's addresses: the
+    /// heap is opened from it and the CPU reads the memory through it,
+    /// even where the game keeps it from the CPU. Dropped after the heap.
+    view: View,
 }
 
 impl Arena {
@@ -113,6 +114,7 @@ impl Arena {
     /// The arena of section `id`, `bytes` long, whose windows start at heap
     /// index `first_window`.
     pub(crate) fn new(id: u64, section: Section, bytes: u64, first_window: u32) -> Option<Self> {
+        let view = section.map_within(VIEWS).ok()?;
         Some(Self {
             id,
             section,
@@ -123,7 +125,14 @@ impl Arena {
             placed: OnceLock::new(),
             open_micros: AtomicU64::new(0),
             retired: AtomicBool::new(false),
+            view,
         })
+    }
+
+    /// Copies `out.len()` bytes from byte `offset` of the section into
+    /// `out`; false when they lie past its end.
+    pub(crate) fn read(&self, offset: u64, out: &mut [u8]) -> bool {
+        usize::try_from(offset).is_ok_and(|offset| self.view.read(offset, out))
     }
 
     /// The section's id.
@@ -189,7 +198,7 @@ impl Arena {
         self.placed
             .get_or_init(|| {
                 let started = Instant::now();
-                let placed = place(device, &self.section, self.bytes)
+                let placed = place(device, &self.view, self.bytes)
                     .inspect_err(|error| {
                         tracing::warn!(
                             target: "d3d12",
@@ -248,21 +257,19 @@ impl Arena {
     }
 }
 
-/// Opens `section`, `bytes` long, as a heap on `device`, from a whole view
-/// of it, and places a buffer over all of it that shaders read and write.
+/// Opens the section `view` shows whole, `bytes` long, as a heap on
+/// `device`, and places a buffer over all of it that shaders read and
+/// write.
 ///
 /// # Errors
 ///
 /// Returns the device's error when it refuses the heap or the buffer, and
-/// `E_FAIL` when the section cannot be mapped.
+/// `E_FAIL` when `bytes` does not fit the address space.
 pub(crate) fn place(
     device: &ID3D12Device,
-    section: &Section,
+    view: &View,
     bytes: u64,
 ) -> windows::core::Result<Placed> {
-    let view = section
-        .map_within(VIEWS)
-        .map_err(|_| windows::core::Error::from(E_FAIL))?;
     let size = usize::try_from(bytes).map_err(|_| windows::core::Error::from(E_FAIL))?;
     let opener: ID3D12Device13 = device.cast()?;
     let heap: ID3D12Heap =
@@ -287,7 +294,6 @@ pub(crate) fn place(
     Ok(Placed {
         buffer,
         _heap: heap,
-        _view: view,
         gpu,
     })
 }
