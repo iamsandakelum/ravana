@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use ravana_formats::{Texture, TextureDesc};
+use ravana_formats::{Plane, Texture, TextureDesc};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD,
@@ -46,6 +46,10 @@ static DONE: AtomicU64 = AtomicU64::new(0);
 /// were last counted.
 static UNREADABLE: AtomicU64 = AtomicU64::new(0);
 
+/// Textures the CPU writes left as they were because their bytes had not
+/// changed since their last upload, since they were last counted.
+static UNCHANGED: AtomicU64 = AtomicU64::new(0);
+
 /// Microseconds the upload thread spent on uploads since they were last
 /// counted.
 static UPLOAD_MICROS: AtomicU64 = AtomicU64::new(0);
@@ -59,6 +63,8 @@ pub(crate) struct Uploaded {
     pub(crate) bytes: u64,
     /// Textures skipped because their title memory cannot be read.
     pub(crate) unreadable: u64,
+    /// Textures the CPU writes left as they were, their bytes unchanged.
+    pub(crate) unchanged: u64,
     /// Microseconds the upload thread spent.
     pub(crate) micros: u64,
 }
@@ -161,6 +167,7 @@ pub(crate) fn uploaded() -> Uploaded {
         textures: UPLOADED.swap(0, Ordering::Relaxed),
         bytes: UPLOADED_BYTES.swap(0, Ordering::Relaxed),
         unreadable: UNREADABLE.swap(0, Ordering::Relaxed),
+        unchanged: UNCHANGED.swap(0, Ordering::Relaxed),
         micros: UPLOAD_MICROS.swap(0, Ordering::Relaxed),
     }
 }
@@ -206,10 +213,10 @@ impl Copier {
         })
     }
 
-    /// Records `job`'s copies from a staging buffer it detiles into, runs
-    /// them and waits; the bytes uploaded, or `None` when the job cannot be
-    /// done, which is logged.
-    fn upload(&mut self, job: &Job) -> Option<u64> {
+    /// Records `job`'s copies from a staging buffer it detiles `tiled`,
+    /// the bytes of `plane`, into; runs them and waits. The bytes uploaded,
+    /// or `None` when the job cannot be done.
+    fn upload(&mut self, job: &Job, plane: &Plane, tiled: &[u8]) -> Option<u64> {
         let device = host()?.device();
         let texture = job.texture.resource();
         let desc = unsafe { texture.GetDesc() };
@@ -240,13 +247,6 @@ impl Copier {
                 Some(&raw mut total),
             );
         }
-        let console = Texture::new(&job.desc, crate::pipes()).ok()?;
-        let plane = console.planes.first()?;
-        let mut tiled = vec![0_u8; usize::try_from(plane.layout.size).ok()?];
-        if !read_title(job.address + plane.offset, &mut tiled) {
-            UNREADABLE.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
         let staging = staging(total)?;
         let mut mapped = std::ptr::null_mut();
         unsafe { staging.Map(0, None, Some(&raw mut mapped)) }.ok()?;
@@ -263,7 +263,7 @@ impl Copier {
             if let Err(error) =
                 plane
                     .layout
-                    .detile(&tiled, mip, slice, target, row_pitch, depth_pitch)
+                    .detile(tiled, mip, slice, target, row_pitch, depth_pitch)
             {
                 tracing::debug!(target: "d3d12", ?error, mip, slice, "a texture level Ravana cannot detile");
             }
@@ -367,6 +367,74 @@ fn staging(bytes: u64) -> Option<ID3D12Resource> {
     buffer
 }
 
+/// The console layout of `job`'s texture and the bytes of its first plane,
+/// read from title memory; `None` when it has no layout or cannot be read,
+/// the latter counted.
+fn read_job(job: &Job) -> Option<(Texture, Vec<u8>)> {
+    let console = Texture::new(&job.desc, crate::pipes()).ok()?;
+    let plane = console.planes.first()?;
+    let mut tiled = vec![0_u8; usize::try_from(plane.layout.size).ok()?];
+    if !read_title(job.address + plane.offset, &mut tiled) {
+        UNREADABLE.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    Some((console, tiled))
+}
+
+/// Reads `job`'s texture and uploads it with `copier`, unless the CPU
+/// writes it and its bytes are those last uploaded to it; the bytes
+/// uploaded.
+fn carry_out(copier: &mut Copier, job: &Job) -> Option<u64> {
+    let (console, tiled) = read_job(job)?;
+    let plane = console.planes.first()?;
+    let watched = job
+        .held
+        .as_ref()
+        .map(crate::resource::Held::resource)
+        .filter(|&resource| crate::refresh::cpu_written(resource));
+    let digest = watched.map(|_| digest(&tiled));
+    if let Some(resource) = watched
+        && crate::refresh::uploaded(resource) == digest
+    {
+        UNCHANGED.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let bytes = copier.upload(job, plane, &tiled)?;
+    if let (Some(resource), Some(digest)) = (watched, digest) {
+        crate::refresh::set_uploaded(resource, digest);
+    }
+    Some(bytes)
+}
+
+/// A digest of `bytes` that tells whether they changed: four lanes of
+/// 64-bit words, each step a bijection of its lane, so a change to any one
+/// word always shows.
+fn digest(bytes: &[u8]) -> u64 {
+    const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+    let (blocks, rest) = bytes.as_chunks::<32>();
+    let mut tail = [0_u8; 32];
+    if let Some(start) = tail.get_mut(..rest.len()) {
+        start.copy_from_slice(rest);
+    }
+    let mut lanes = [
+        MIX,
+        MIX.rotate_left(16),
+        MIX.rotate_left(32),
+        MIX.rotate_left(48),
+    ];
+    for block in blocks.iter().chain(std::iter::once(&tail)) {
+        let (words, _) = block.as_chunks::<8>();
+        for (lane, word) in lanes.iter_mut().zip(words) {
+            *lane = (*lane ^ u64::from_le_bytes(*word))
+                .wrapping_mul(MIX)
+                .rotate_left(31);
+        }
+    }
+    lanes.iter().fold(bytes.len() as u64, |hash, lane| {
+        (hash ^ lane).wrapping_mul(MIX).rotate_left(29)
+    })
+}
+
 /// The upload thread: each texture in turn.
 fn serve() {
     let Some(mut copier) = Copier::new() else {
@@ -391,7 +459,7 @@ fn serve() {
         if let Some(held) = &job.held {
             crate::refresh::started(held.resource());
         }
-        if let Some(bytes) = copier.upload(&job) {
+        if let Some(bytes) = carry_out(&mut copier, &job) {
             UPLOADED.fetch_add(1, Ordering::Relaxed);
             UPLOADED_BYTES.fetch_add(bytes, Ordering::Relaxed);
         }

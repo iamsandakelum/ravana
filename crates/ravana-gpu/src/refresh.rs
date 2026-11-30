@@ -2,7 +2,9 @@
 //! uploaded texture lies in are noted; a write to those pages, or a page
 //! mapped there, queues a fresh upload of the texture, once until that
 //! upload starts, so data the game streams in or maps later reaches the
-//! card.
+//! card. Linear textures, which the CPU writes with no event (video frames),
+//! are uploaded again at each submission of the game's work, and the upload
+//! leaves them as they are while their bytes are those it last uploaded.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -20,6 +22,12 @@ struct Noted {
     last: u64,
     /// Whether an upload of it is queued and has not started.
     queued: bool,
+    /// Whether it is linear, which the CPU writes, and uploaded again at
+    /// each submission.
+    cpu_written: bool,
+    /// The digest of the bytes last uploaded to it, for those the CPU
+    /// writes.
+    uploaded: Option<u64>,
 }
 
 /// The noted textures, by the game resource's address, and the textures in
@@ -32,6 +40,8 @@ struct Index {
     states: HashMap<usize, usize>,
     /// The textures lying in each page.
     pages: HashMap<u64, Vec<usize>>,
+    /// The textures the CPU writes.
+    cpu_written: Vec<usize>,
 }
 
 /// The noted textures.
@@ -43,8 +53,15 @@ fn index() -> MutexGuard<'static, Index> {
 }
 
 /// Notes the texture of game resource `resource`, whose state lies at
-/// `state`, as `bytes` of memory from `address`.
-pub(crate) fn note(resource: *mut c_void, state: usize, address: u64, bytes: u64) {
+/// `state`, as `bytes` of memory from `address`; `cpu_written` for a linear
+/// texture, uploaded again at each submission.
+pub(crate) fn note(
+    resource: *mut c_void,
+    state: usize,
+    address: u64,
+    bytes: u64,
+    cpu_written: bool,
+) {
     if bytes == 0 {
         return;
     }
@@ -61,9 +78,14 @@ pub(crate) fn note(resource: *mut c_void, state: usize, address: u64, bytes: u64
             first,
             last,
             queued: false,
+            cpu_written,
+            uploaded: None,
         },
     );
     index.states.insert(state, key);
+    if cpu_written {
+        index.cpu_written.push(key);
+    }
     for page in first..=last {
         index.pages.entry(page).or_default().push(key);
     }
@@ -79,6 +101,9 @@ pub(crate) fn forget(state: usize) {
     let Some(noted) = index.textures.remove(&key) else {
         return;
     };
+    if noted.cpu_written {
+        index.cpu_written.retain(|&other| other != key);
+    }
     for page in noted.first..=noted.last {
         if let Some(keys) = index.pages.get_mut(&page) {
             keys.retain(|&other| other != key);
@@ -120,11 +145,69 @@ pub(crate) fn touched(va: u64, bytes: u64) {
             }
         }
     }
+    upload_again(held);
+}
+
+/// The game submits work: queues an upload of every texture the CPU writes
+/// that has none queued, so the work reads what the CPU last wrote.
+pub(crate) fn submitted() {
+    let mut held = Vec::new();
+    {
+        let mut index = index();
+        let Index {
+            textures,
+            cpu_written,
+            ..
+        } = &mut *index;
+        for &key in cpu_written.iter() {
+            let Some(noted) = textures.get_mut(&key) else {
+                continue;
+            };
+            if noted.queued {
+                continue;
+            }
+            if let Some(reference) = unsafe { crate::resource::Held::try_new(key as *mut c_void) } {
+                noted.queued = true;
+                held.push(reference);
+            }
+        }
+    }
+    upload_again(held);
+}
+
+/// Queues an upload of each texture `held` holds, outside the index's lock:
+/// letting a reference go may drop its texture, which forgets it.
+fn upload_again(held: Vec<crate::resource::Held>) {
     for reference in held {
         let resource = reference.resource();
         if !crate::resource::upload_again(reference) {
             started(resource);
         }
+    }
+}
+
+/// Whether the texture of game resource `resource` is one the CPU writes.
+pub(crate) fn cpu_written(resource: *mut c_void) -> bool {
+    index()
+        .textures
+        .get(&resource.addr())
+        .is_some_and(|noted| noted.cpu_written)
+}
+
+/// The digest of the bytes last uploaded to the texture of game resource
+/// `resource`, if it is one the CPU writes and has been uploaded.
+pub(crate) fn uploaded(resource: *mut c_void) -> Option<u64> {
+    index()
+        .textures
+        .get(&resource.addr())
+        .and_then(|noted| noted.uploaded)
+}
+
+/// Notes bytes of digest `digest` as uploaded to the texture of game
+/// resource `resource`.
+pub(crate) fn set_uploaded(resource: *mut c_void, digest: u64) {
+    if let Some(noted) = index().textures.get_mut(&resource.addr()) {
+        noted.uploaded = Some(digest);
     }
 }
 

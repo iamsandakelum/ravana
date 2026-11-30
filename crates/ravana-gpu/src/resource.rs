@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::{GUID, Interface};
 
-use ravana_formats::{Dimension, Texture, TextureDesc};
+use ravana_formats::{Dimension, Swizzle, Texture, TextureDesc};
 
 use crate::memory::Block;
 use crate::object::{
@@ -1041,12 +1041,15 @@ pub(crate) unsafe fn host_texture(resource: *mut c_void) -> Option<Arc<HostTextu
             let desc = texture_desc(&state.desc)?;
             let made = texture::make(&desc, 0)?;
             if !texture::written_on_gpu(desc.flags) {
-                let bytes = Texture::new(&desc, crate::pipes()).map_or(0, |layout| layout.size);
+                let layout = Texture::new(&desc, crate::pipes()).ok();
+                let bytes = layout.as_ref().map_or(0, |layout| layout.size);
+                let linear = layout.is_some_and(|layout| layout.swizzle == Swizzle::LINEAR);
                 crate::refresh::note(
                     resource,
                     std::ptr::from_ref(state).addr(),
                     state.address,
                     bytes,
+                    linear,
                 );
                 let held = unsafe { Held::new(resource) };
                 upload::enqueue(Arc::clone(&made), desc, state.address, Some(held));
