@@ -31,6 +31,7 @@ mod sdwa;
 mod split;
 mod ssa;
 mod typed;
+mod uniform;
 mod vector;
 mod vertex;
 mod zeros;
@@ -191,6 +192,9 @@ pub(crate) struct Translator<'a> {
     alone: bool,
     /// The group-shared array the halves trade through, once made.
     traded: Option<Value>,
+    /// The first element of that array this PC wave's wave of 64 trades
+    /// through, and how many waves of 64 a group holds.
+    trading: Option<(Value, u32)>,
     /// This PC lane's index in its wave.
     lane: Value,
     /// The context buffer's handle.
@@ -297,9 +301,15 @@ fn halves(
         (StageIo::Compute(dispatch), Stage::Cs) if program.wave64 => {
             let threads: u32 = dispatch.threads.iter().product();
             if threads.is_multiple_of(64) || threads < 64 {
+                let ids = [7, 8, 9]
+                    .into_iter()
+                    .filter(|&bit| dispatch.rsrc2 >> bit & 1 != 0)
+                    .count();
+                let starts = usize::from(dispatch.user_sgprs()) + ids;
                 let group = places::Group {
                     threads: dispatch.threads,
                     coordinates: dispatch.thread_id_vgprs(),
+                    alike: ((1_u128 << starts.min(126)) - 1) | (3 << EXEC_LO),
                 };
                 split::plan(instructions, blocks, group)
             } else {
@@ -446,6 +456,7 @@ impl<'a> Translator<'a> {
             written: Vec::new(),
             alone: false,
             traded: None,
+            trading: None,
             lane: undef,
             context: undef,
             directory: undef,
@@ -699,10 +710,14 @@ impl<'a> Translator<'a> {
             return values.to_vec();
         };
         let int = self.types.int;
+        let (base, waves) = match self.trading {
+            Some(trading) => trading,
+            None => (self.int(0), 1),
+        };
         let array = if let Some(array) = self.traded {
             array
         } else {
-            let ty = self.module.array(2 * u64::from(TRADED), int);
+            let ty = self.module.array(u64::from(waves * 2 * TRADED), int);
             let array = self.module.global("ravana.halves", ty, 3, None);
             self.traded = Some(array);
             array
@@ -710,7 +725,9 @@ impl<'a> Translator<'a> {
         let zero = self.int(0);
         let width = self.int(TRADED);
         let own = self.select(upper, width, zero);
+        let own = self.binary(Binary::Add, base, own);
         let other = self.select(upper, zero, width);
+        let other = self.binary(Binary::Add, base, other);
         for (&value, index) in values.iter().zip(0..TRADED) {
             let step = self.int(index);
             let at = self.binary(Binary::Add, own, step);
@@ -1167,6 +1184,11 @@ impl<'a> Translator<'a> {
         self.upper = Some(self.compare(Predicate::Ne, bit, zero));
         let total: u32 = dispatch.threads.iter().product();
         let whole = total.is_multiple_of(64);
+        let sixty_four = self.int(64);
+        let wave = self.binary(Binary::UDiv, flat, sixty_four);
+        let stride = self.int(2 * TRADED);
+        let base = self.binary(Binary::Mul, wave, stride);
+        self.trading = Some((base, total.div_ceil(64)));
         let every = if whole {
             self.int(u32::MAX)
         } else {
