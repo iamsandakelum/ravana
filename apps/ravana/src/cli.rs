@@ -49,8 +49,24 @@ impl PathArgs {
 /// The commands.
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum Command {
-    /// Prepares the game and runs it with Ravana underneath.
-    Run,
+    /// Prepares the game and runs it with Ravana underneath, building first the pipelines
+    /// not yet built for it on this PC.
+    Run {
+        /// Starts the game at once, leaving the pipelines not yet built to be built while it
+        /// plays.
+        #[arg(long)]
+        no_warm: bool,
+    },
+    /// Builds the game's pipelines on this PC ahead of play, so the driver has them when the
+    /// game asks; a run built before is taken up where it stopped.
+    Warm {
+        /// Processes building at once (default: two thirds of the processor's threads).
+        #[arg(long, value_name = "COUNT")]
+        jobs: Option<usize>,
+        /// Builds again every pipeline, those built before and those set aside too.
+        #[arg(long)]
+        again: bool,
+    },
     /// Checks this PC and the game dump against what Ravana needs. Read-only.
     Doctor,
     /// Shows where Ravana reads the game and where it writes its own data.

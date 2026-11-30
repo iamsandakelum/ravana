@@ -95,6 +95,14 @@ pub fn configure(console: Console) {
     }
 }
 
+/// Builds pipelines of the game's pack ahead of play instead of running
+/// the game, as `RAVANA_WARM` asks: `<first>+<count>` of the records of the
+/// pack in the file `RAVANA_WARM_PACK` names, each told of on standard
+/// output. The process's exit code.
+pub fn warm(spec: &str) -> u32 {
+    pipeline::warm(spec)
+}
+
 /// The console whose GPU the device describes.
 fn console() -> Console {
     CONSOLE.get().copied().unwrap_or_default()

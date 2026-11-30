@@ -58,6 +58,9 @@ fn bootstrap() -> Result<u32, String> {
     ravana_hle::configure(console);
     ravana_hle::on_graphics_memory(ravana_gpu::memory_event);
     ravana_gpu::configure(console);
+    if let Ok(spec) = std::env::var("RAVANA_WARM") {
+        return Ok(ravana_gpu::warm(&spec));
+    }
     let (alloc, free) = ravana_hle::game_allocator();
     ravana_gpu::use_allocator(alloc, free);
     ravana_gpu::use_title_memory(ravana_hle::title_memory);

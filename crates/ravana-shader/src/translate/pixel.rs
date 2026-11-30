@@ -410,9 +410,10 @@ impl Translator<'_> {
 
     /// Lowers the 16-bit interpolation steps: `v_interp_p1ll_f16` gives
     /// `P0 + i·P10` as a 32-bit float, and `v_interp_p2_f16` adds `j·P20` to
-    /// its third source and rounds to 16 bits as the program's mode says,
-    /// into one half of the destination. The vertex differences are held as
-    /// 16-bit floats, as the console's interpolator holds them.
+    /// its third source and rounds the exact result once to 16 bits as the
+    /// program's mode says, into one half of the destination. The vertex
+    /// differences are held as 16-bit floats, as the console's interpolator
+    /// holds them.
     ///
     /// # Errors
     ///
@@ -466,17 +467,17 @@ impl Translator<'_> {
             } else {
                 self.interpolation_operand(base_field, base_modifiers, half_index, literal)?
             };
-            let value = self.call(
-                Operation::FMad,
-                float,
-                float,
-                &[float, float, float],
-                &[weight, difference, base],
-            );
             let result = if first_step {
+                let value = self.call(
+                    Operation::FMad,
+                    float,
+                    float,
+                    &[float, float, float],
+                    &[weight, difference, base],
+                );
                 self.float_bits(value)
             } else {
-                let narrowed = self.narrowed(value)?;
+                let narrowed = self.fused_half([weight, difference, base], false)?;
                 let old = self.vgpr(destination, half_index);
                 self.with_word(old, narrowed, high_result)
             };
