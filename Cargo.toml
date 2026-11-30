@@ -19,6 +19,7 @@ ravana-pe = { path = "crates/ravana-pe" }
 ravana-loader = { path = "crates/ravana-loader" }
 ravana-hle = { path = "crates/ravana-hle" }
 ravana-input = { path = "crates/ravana-input" }
+ravana-prompts = { path = "crates/ravana-prompts" }
 ravana-gpu = { path = "crates/ravana-gpu" }
 ravana-formats = { path = "crates/ravana-formats" }
 ravana-shader = { path = "crates/ravana-shader" }

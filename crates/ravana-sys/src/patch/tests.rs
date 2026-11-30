@@ -1,0 +1,121 @@
+//! Tests of changes to code on executable pages of the test's own: a call
+//! and a tail jump sent elsewhere still return where they should, wrong
+//! bytes are refused untouched, and a pointer is swapped only when it is
+//! the one expected.
+
+use super::{PatchError, holds, rel32, retarget, stub, swap_pointer};
+use crate::vm::{self, Placement};
+
+/// `lea rax, [rcx + 1]; ret`: its argument plus one.
+const PLUS_ONE: [u8; 5] = [0x48, 0x8D, 0x41, 0x01, 0xC3];
+
+/// Where the test function lives on the page.
+const ORIGINAL: usize = 0;
+
+/// Where the function that calls it lives.
+const CALLER: usize = 0x100;
+
+/// Where the function that jumps to it lives.
+const JUMPER: usize = 0x200;
+
+/// An executable page of the test's own, never freed: stubs may point
+/// into it.
+struct Page {
+    /// Its first byte.
+    base: usize,
+}
+
+impl Page {
+    /// A page with the function, a caller of it and a tail jump to it.
+    fn new() -> Self {
+        let base = vm::allocate(None, 0x1000, 0x3000, 0x40, Placement::ANYWHERE).unwrap();
+        let page = Self { base };
+        page.write(ORIGINAL, &PLUS_ONE);
+        let mut caller = vec![0x48, 0x83, 0xEC, 0x28, 0xE8];
+        caller.extend(rel32((base + CALLER + 9) as u64, (base + ORIGINAL) as u64).unwrap());
+        caller.extend([0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        page.write(CALLER, &caller);
+        let mut jumper = vec![0xE9];
+        jumper.extend(rel32((base + JUMPER + 5) as u64, (base + ORIGINAL) as u64).unwrap());
+        page.write(JUMPER, &jumper);
+        page
+    }
+
+    /// Writes `code` at `offset`.
+    fn write(&self, offset: usize, code: &[u8]) {
+        let target = (self.base + offset) as *mut u8;
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), target, code.len()) };
+    }
+
+    /// Calls the function at `offset` with `value`.
+    fn call(&self, offset: usize, value: u64) -> u64 {
+        let function: extern "system" fn(u64) -> u64 =
+            unsafe { std::mem::transmute(self.base + offset) };
+        function(value)
+    }
+}
+
+/// Ten times its argument, in place of the page's function.
+extern "system" fn times_ten(value: u64) -> u64 {
+    value * 10
+}
+
+/// A call and a tail jump sent elsewhere return their new results to the
+/// callers; the function they went to stays as it was.
+#[test]
+fn sends_calls_and_jumps_elsewhere() {
+    let page = Page::new();
+    assert_eq!(page.call(CALLER, 4), 5);
+    assert_eq!(page.call(JUMPER, 6), 7);
+    let replacement = times_ten as *const () as usize;
+    unsafe { retarget(page.base + CALLER + 4, page.base + ORIGINAL, replacement) }.unwrap();
+    unsafe { retarget(page.base + JUMPER, page.base + ORIGINAL, replacement) }.unwrap();
+    assert_eq!(page.call(CALLER, 4), 40);
+    assert_eq!(page.call(JUMPER, 6), 60);
+    assert_eq!(page.call(ORIGINAL, 8), 9);
+    assert!(holds(page.base + ORIGINAL, &PLUS_ONE));
+}
+
+/// A site that does not go where expected, or is no call or jump, is
+/// refused and left as it was.
+#[test]
+fn refuses_other_code() {
+    let page = Page::new();
+    let before =
+        unsafe { std::slice::from_raw_parts((page.base + CALLER) as *const u8, 14) }.to_vec();
+    let replacement = times_ten as *const () as usize;
+    assert_eq!(
+        unsafe { retarget(page.base + CALLER + 4, page.base + 1, replacement) },
+        Err(PatchError::Mismatch)
+    );
+    assert_eq!(
+        unsafe { retarget(page.base + CALLER, page.base + ORIGINAL, replacement) },
+        Err(PatchError::Mismatch)
+    );
+    assert!(holds(page.base + CALLER, &before));
+    assert_eq!(page.call(CALLER, 1), 2);
+}
+
+/// A pointer is swapped only when it holds the one expected.
+#[test]
+fn swaps_pointers() {
+    let slot = Box::leak(Box::new(0x1234_usize));
+    let at = std::ptr::from_mut(slot).addr();
+    assert_eq!(
+        unsafe { swap_pointer(at, 0x9999, 0x5678) },
+        Err(PatchError::Mismatch)
+    );
+    assert_eq!(unsafe { (at as *const usize).read_volatile() }, 0x1234);
+    unsafe { swap_pointer(at, 0x1234, 0x5678) }.unwrap();
+    assert_eq!(unsafe { (at as *const usize).read_volatile() }, 0x5678);
+}
+
+/// A stub is a jump through the address after it.
+#[test]
+fn stubs_jump_through_their_address() {
+    let code = stub(0x0123_4567_89AB_CDEF);
+    assert_eq!(code[..6], [0xFF, 0x25, 0, 0, 0, 0]);
+    assert_eq!(code[6..], 0x0123_4567_89AB_CDEF_u64.to_le_bytes());
+    assert_eq!(rel32(100, 90), Some((-10_i32).to_le_bytes()));
+    assert_eq!(rel32(0, 1 << 40), None);
+}

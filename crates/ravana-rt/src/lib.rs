@@ -98,10 +98,9 @@ fn bootstrap() -> Result<u32, String> {
     let libraries = library::load(image, boot.imports)?;
     let report = bind::bind_imports(image, boot.imports, &libraries)?;
     stubs::seal()?;
-    ravana_input::install(
-        image.base_address(),
-        std::env::var("RAVANA_BUILD").ok().as_deref(),
-    );
+    let build = std::env::var("RAVANA_BUILD").ok();
+    ravana_input::install(image.base_address(), build.as_deref());
+    ravana_prompts::install(image.base_address(), build.as_deref());
     tracing::info!(
         ravana = report.ravana,
         libraries = report.libraries,

@@ -12,6 +12,7 @@ pub mod machine;
 pub mod memory;
 pub mod net;
 pub mod os;
+pub mod patch;
 pub mod power;
 pub mod probe;
 pub mod process;

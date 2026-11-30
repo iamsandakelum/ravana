@@ -1,0 +1,26 @@
+[package]
+name = "ravana-prompts"
+description = "Button prompts for the keyboard and mouse: the game's own icons redrawn as the keys bound to them, in the game's style."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[dependencies]
+ravana-formats.workspace = true
+ravana-input.workspace = true
+ravana-sys.workspace = true
+ravana-title.workspace = true
+tracing.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+]
+
+[lints]
+workspace = true

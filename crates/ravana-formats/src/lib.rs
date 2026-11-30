@@ -5,6 +5,7 @@
 
 pub mod bcpack;
 pub mod format;
+pub mod gfx;
 pub mod layout;
 mod patterns;
 pub mod swizzle;

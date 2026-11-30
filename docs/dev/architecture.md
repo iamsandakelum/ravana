@@ -297,6 +297,19 @@ thousand times real time on one efficiency core.
 It is every XInput controller merged, plus, while one of the game's windows has
 the focus, the keyboard and mouse as a pad of their own.
 
+**Prompts** (`crates/ravana-prompts`). The game draws every button prompt as an
+icon of one interface movie, picked by number, and only has controller
+pictures. The interface runtime asks the game where each movie lives through a
+single function pointer; Ravana takes that pointer over. When the store hands
+the icon movie over, Ravana parses it, keeps a copy in which each icon's shapes
+are redrawn as the keys bound to its controls, and from then on answers loads
+of the icon movie with the copy while the keyboard and mouse are in use. The
+keys are drawn in the game's own icon style: white face, the same 3-unit black
+ring, legends at the height of its button letters, and the signs a keyboard
+prints for Enter, Shift, Backspace, Tab, Caps Lock and the arrows. Every patched
+site is checked byte for byte first; on a build that differs, prompts stay the
+game's own.
+
 ## Where things live
 
 Everything Ravana writes goes under its home, `%LOCALAPPDATA%\Ravana` unless
@@ -319,7 +332,7 @@ refuses any write inside the game folder or the source tree.
 |---|---|
 | `apps/ravana` | the command line: `run`, `warm`, `doctor`, `paths`, `get` and the diagnostic commands |
 | `ravana-core` | configuration, the write guard, errors, logging and the console panels |
-| `ravana-sys` | Windows APIs: memory sections and placeholders, CPU sets, consoles, audio devices |
+| `ravana-sys` | Windows APIs: memory sections and placeholders, CPU sets, consoles, audio devices, code patches near the game |
 | `ravana-d3d` | DXGI and Direct3D 12 helpers |
 | `ravana-pe` | read-only PE32+ parsing |
 | `ravana-loader` | image preparation |
@@ -327,7 +340,8 @@ refuses any write inside the game folder or the source tree.
 | `ravana-hle` | the console system libraries |
 | `ravana-gpu` | the console's Direct3D 12 on the PC's |
 | `ravana-shader` | shader archives, RDNA2 decoding and the DXIL translator |
-| `ravana-formats` | texture tiling and formats, BCPack |
+| `ravana-formats` | texture tiling and formats, BCPack, interface movies |
 | `ravana-audio` | the audio hardware |
 | `ravana-input` | controllers, keyboard and mouse |
-| `ravana-title` | what is specific to the supported build: identity, manifest, the output-size patches |
+| `ravana-prompts` | button prompts drawn as the keys you use |
+| `ravana-title` | what is specific to the supported build: identity, manifest, the output-size patches, the prompt sites |

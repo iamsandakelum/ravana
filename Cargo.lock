@@ -515,6 +515,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ravana-prompts"
+version = "1.0.0"
+dependencies = [
+ "ravana-formats",
+ "ravana-input",
+ "ravana-sys",
+ "ravana-title",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "ravana-rt"
 version = "1.0.0"
 dependencies = [
@@ -524,6 +536,7 @@ dependencies = [
  "ravana-hle",
  "ravana-input",
  "ravana-loader",
+ "ravana-prompts",
  "ravana-sys",
  "ravana-title",
  "tracing",

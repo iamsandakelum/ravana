@@ -1,7 +1,8 @@
-//! Where a known build keeps the state the input system reads: offsets
-//! from the image's base of the game's own globals, and the name hashes of
-//! the screens it looks up. Every value here is data the game writes;
-//! nothing is patched through it.
+//! Where a known build keeps the state the input system reads, and where
+//! it draws its button prompts: offsets from the image's base, and the
+//! name hashes of the screens the input system looks up. The input sites
+//! are the game's own data, only read; the prompt sites are the few
+//! places Ravana changes, each checked byte for byte first.
 
 use crate::identity;
 
@@ -116,6 +117,141 @@ const RETAIL_1_0_2_1: InputSites = InputSites {
     input_owner: 0xAB7_A315,
 };
 
+/// A call or jump in a build's code and the function it goes to, as
+/// offsets from the image's base, with the bytes each starts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Branch {
+    /// The `call rel32` or `jmp rel32`.
+    pub site: usize,
+    /// Its five bytes.
+    pub bytes: [u8; 5],
+    /// The function it goes to.
+    pub target: usize,
+}
+
+/// Where a known build draws its button prompts and loads their pictures,
+/// as offsets from the image's base: the places prompts are drawn from
+/// and the functions they call, each checked byte for byte before
+/// anything changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptSites {
+    /// The pointer through which the interface runtime asks the game for
+    /// the address of a movie it loads.
+    pub movie_address_slot: usize,
+    /// The function that pointer holds.
+    pub movie_address: usize,
+    /// The first bytes of that function.
+    pub movie_address_start: &'static [u8],
+    /// The function that assigns C text to an interface string.
+    pub assign_text: usize,
+    /// The first bytes of that function.
+    pub assign_text_start: &'static [u8],
+    /// The one call of the function that draws a prompt's icons.
+    pub draw_icons: Branch,
+    /// The first bytes of that function.
+    pub draw_icons_start: &'static [u8],
+    /// The calls and the jump that hand a widget an icon by number.
+    pub bind_icon: [Branch; 4],
+    /// The first bytes of the function they go to.
+    pub bind_icon_start: &'static [u8],
+}
+
+/// The prompt sites of build 1.0.2.1.
+const PROMPTS_1_0_2_1: PromptSites = PromptSites {
+    movie_address_slot: 0x62F_3388,
+    movie_address: 0x1A3_0040,
+    movie_address_start: &[
+        0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x89, 0xD6,
+    ],
+    assign_text: 0xEB_BA60,
+    assign_text_start: &[
+        0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0x48, 0x85, 0xD2,
+    ],
+    draw_icons: Branch {
+        site: 0x1BE_3FC7,
+        bytes: [0xE8, 0xB4, 0xED, 0xE6, 0x00],
+        target: 0x2A5_2D80,
+    },
+    draw_icons_start: &[
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    ],
+    bind_icon: [
+        Branch {
+            site: 0x227_0C87,
+            bytes: [0xE8, 0xD4, 0x65, 0x4B, 0x03],
+            target: 0x572_7260,
+        },
+        Branch {
+            site: 0x227_0D81,
+            bytes: [0xE8, 0xDA, 0x64, 0x4B, 0x03],
+            target: 0x572_7260,
+        },
+        Branch {
+            site: 0x572_7186,
+            bytes: [0xE8, 0xD5, 0x00, 0x00, 0x00],
+            target: 0x572_7260,
+        },
+        Branch {
+            site: 0x572_71AA,
+            bytes: [0xE9, 0xB1, 0x00, 0x00, 0x00],
+            target: 0x572_7260,
+        },
+    ],
+    bind_icon_start: &[
+        0x48, 0x83, 0xEC, 0x28, 0x0F, 0xB6, 0xC2, 0x48, 0x6B, 0xC0, 0x7C,
+    ],
+};
+
+/// The prompt sites of the build whose executable hashes to `blake3`, any
+/// case; `None` for a build Ravana does not know.
+pub fn prompts(blake3: &str) -> Option<&'static PromptSites> {
+    let build = identity::identify(blake3)?;
+    (build.version == "1.0.2.1").then_some(&PROMPTS_1_0_2_1)
+}
+
+impl PromptSites {
+    /// Checks every site of the image at `base` with `holds`, which says
+    /// whether the bytes at an address are the ones given: the first
+    /// difference found, as its offset from the base, or `None` when all
+    /// are as expected.
+    pub fn verify(&self, base: usize, holds: impl Fn(usize, &[u8]) -> bool) -> Option<usize> {
+        let slot = (base + self.movie_address).to_le_bytes();
+        let mut expected: Vec<(usize, &[u8])> = vec![
+            (self.movie_address_slot, &slot),
+            (self.movie_address, self.movie_address_start),
+            (self.assign_text, self.assign_text_start),
+            (self.draw_icons.site, &self.draw_icons.bytes),
+            (self.draw_icons.target, self.draw_icons_start),
+            (self.bind_icon[0].target, self.bind_icon_start),
+        ];
+        expected.extend(
+            self.bind_icon
+                .iter()
+                .map(|branch| (branch.site, &branch.bytes[..])),
+        );
+        let branches = std::iter::once(&self.draw_icons).chain(&self.bind_icon);
+        for branch in branches {
+            if branch.target != branch_target(branch) {
+                return Some(branch.site);
+            }
+        }
+        expected
+            .into_iter()
+            .find(|(offset, bytes)| !holds(base + offset, bytes))
+            .map(|(offset, _)| offset)
+    }
+}
+
+/// Where a branch's bytes lead, as an offset from the base.
+fn branch_target(branch: &Branch) -> usize {
+    let [_, a, b, c, d] = branch.bytes;
+    let offset = i32::from_le_bytes([a, b, c, d]);
+    branch
+        .site
+        .wrapping_add(5)
+        .wrapping_add_signed(isize::try_from(offset).unwrap_or(0))
+}
+
 /// The input sites of the build whose executable hashes to `blake3`, any
 /// case; `None` for a build Ravana does not know.
 pub fn input(blake3: &str) -> Option<&'static InputSites> {
@@ -125,7 +261,7 @@ pub fn input(blake3: &str) -> Option<&'static InputSites> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SCREENS, input};
+    use super::{PROMPTS_1_0_2_1, SCREENS, input, prompts};
     use crate::identity::KNOWN_BUILDS;
 
     /// Every known build has its sites, and an unknown hash none.
@@ -136,6 +272,21 @@ mod tests {
             assert!(sites.frontend > 0x100_0000 && sites.input_owner < 0xB00_0000);
         }
         assert!(input("00").is_none());
+    }
+
+    /// The prompt sites' branches lead to their functions; a site that
+    /// holds other bytes is named by the check.
+    #[test]
+    fn prompt_sites_check() {
+        for build in KNOWN_BUILDS {
+            assert!(prompts(build.blake3).is_some());
+        }
+        assert!(prompts("00").is_none());
+        let sites = &PROMPTS_1_0_2_1;
+        assert_eq!(sites.verify(0x1_4000_0000, |_, _| true), None);
+        let draw = 0x1_4000_0000 + sites.draw_icons.site;
+        let found = sites.verify(0x1_4000_0000, |address, _| address != draw);
+        assert_eq!(found, Some(sites.draw_icons.site));
     }
 
     /// The screen hashes are the game's lowercase name hashes.
