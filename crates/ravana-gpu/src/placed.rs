@@ -318,8 +318,8 @@ mod tests {
     }
 
     /// A placed view over a texture the GPU writes at the same size shows
-    /// that texture in a format of its family, nothing in another, and
-    /// Ravana's own texture once it is gone.
+    /// that texture in a format of its family or one it casts to, nothing
+    /// in another, and Ravana's own texture once it is gone.
     #[test]
     fn shows_textures_the_gpu_writes() {
         let Some(host) = crate::host::host() else {
@@ -329,7 +329,10 @@ mod tests {
         let memory = crate::own::copy(&vec![0; 65_536], 65_536).unwrap();
         let gpu = written(memory, texture(42, 4));
         assert_eq!(resource(texture(41, 0), memory, 41), Ok(gpu));
-        assert!(resource(texture(67, 0), memory, 67).is_err());
+        if crate::texture::relaxed_casting() {
+            assert_eq!(resource(texture(67, 0), memory, 67), Ok(gpu));
+        }
+        assert!(resource(texture(28, 0), memory, 28).is_err());
         assert_eq!(unsafe { crate::object::release::<ResourceState>(gpu) }, 0);
         let own = resource(texture(41, 0), memory, 41).unwrap();
         assert!(unsafe { crate::resource::written_texture(own) }.is_none());
