@@ -25,6 +25,18 @@ const MEM_RESERVE_STATE: u32 = 0x2000;
 /// `VirtualQuery`'s state of free addresses.
 const MEM_FREE_STATE: u32 = 0x1_0000;
 
+/// `VirtualQuery`'s state of committed memory.
+const MEM_COMMIT_STATE: u32 = 0x1000;
+
+/// `VirtualQuery`'s kind of private memory.
+const MEM_PRIVATE_KIND: u32 = 0x2_0000;
+
+/// `VirtualQuery`'s kind of memory of sections and mapped files.
+const MEM_MAPPED_KIND: u32 = 0x4_0000;
+
+/// `VirtualQuery`'s kind of memory of executables and libraries.
+const MEM_IMAGE_KIND: u32 = 0x100_0000;
+
 /// `VirtualAlloc2`'s flag that takes the highest suitable address.
 const MEM_TOP_DOWN: u32 = 0x10_0000;
 
@@ -357,6 +369,57 @@ pub unsafe fn protect(address: usize, size: usize, protection: u32) -> SysResult
     }
     .map_err(|source| SysError::new("VirtualProtect", source))?;
     Ok(old.0)
+}
+
+/// This process's committed memory by kind, from a walk over its address
+/// space.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Committed {
+    /// Private pages.
+    pub private: u64,
+    /// Pages of sections and mapped files.
+    pub mapped: u64,
+    /// Pages of executables and libraries.
+    pub image: u64,
+    /// Committed regions walked.
+    pub regions: u64,
+    /// The allocations holding the most private pages: where each starts
+    /// and the bytes it holds, the most first.
+    pub largest: Vec<(usize, u64)>,
+}
+
+/// This process's committed memory by kind, with the `largest` private
+/// allocations named.
+#[must_use]
+pub fn committed(largest: usize) -> Committed {
+    let mut found = Committed::default();
+    let mut allocations: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+    let mut at = 0_usize;
+    while let Ok(region) = query(at) {
+        if region.state == MEM_COMMIT_STATE {
+            found.regions += 1;
+            let bytes = region.size as u64;
+            match region.kind {
+                MEM_PRIVATE_KIND => {
+                    found.private += bytes;
+                    *allocations.entry(region.allocation_base).or_default() += bytes;
+                }
+                MEM_MAPPED_KIND => found.mapped += bytes,
+                MEM_IMAGE_KIND => found.image += bytes,
+                _ => {}
+            }
+        }
+        let next = region.base.saturating_add(region.size);
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    let mut biggest: Vec<(usize, u64)> = allocations.into_iter().collect();
+    biggest.sort_unstable_by_key(|&(base, bytes)| (std::cmp::Reverse(bytes), base));
+    biggest.truncate(largest);
+    found.largest = biggest;
+    found
 }
 
 /// The largest run of free addresses in `[lowest, highest]` and how many

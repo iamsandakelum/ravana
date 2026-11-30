@@ -4,13 +4,17 @@
 //! streams, and submits one command per block. Activation hands back a
 //! status block whose second word is the ticket of the last completed
 //! command and whose fourth is its result; the game checks it a block later.
-//! Commands complete as they are submitted; their output is silence until
-//! the convolution is computed.
+//! Commands complete as they are submitted. Mono convolutions of 1024-frame
+//! blocks are worked out ([`convolve`]); other work gives silence.
+
+mod convolve;
 
 use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 
+use crate::stats::{self, Kind};
 use crate::{E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, S_OK};
+use convolve::{BLOCK, Convolver};
 
 /// Kind: convolution.
 const CONVOLUTION: u32 = 1;
@@ -20,6 +24,11 @@ const STEREO_OPTIONS: u32 = 2 | 8;
 
 /// An option a convolution refuses.
 const NOT_FOR_CONVOLUTION: u32 = 4;
+
+/// What worked-out convolutions are scaled by besides the inverse
+/// transform's 1/2048, which leaves televisions and phone calls quiet next
+/// to the rest of the mix; the hardware's own scale is not known.
+const GAIN: f32 = 2.0;
 
 /// A connection.
 #[derive(Debug)]
@@ -73,6 +82,9 @@ pub(crate) struct Stream {
     channels: u32,
     /// The status block, at a fixed address while the stream lives.
     status: Box<Status>,
+    /// The convolution worked out for the stream, when it is one Ravana
+    /// works out.
+    convolver: Option<Convolver>,
 }
 
 /// One block of work.
@@ -181,6 +193,21 @@ pub(crate) unsafe extern "system" fn activate(
         }
         *active += 1;
     }
+    stats::dsp_stream(true);
+    let (kind, options, frames, channels, floats) = (
+        desc.kind,
+        desc.options,
+        desc.frames,
+        desc.channels,
+        desc.response_floats,
+    );
+    let response = desc.response;
+    let convolver =
+        (kind == CONVOLUTION && channels == 1 && frames as usize == BLOCK && !response.is_null())
+            .then(|| unsafe { std::slice::from_raw_parts(response, floats as usize) })
+            .and_then(Convolver::new);
+    let worked_out = convolver.is_some();
+    tracing::debug!(target: "audio", kind, options, frames, channels, floats, worked_out, "audio DSP stream opened");
     let made = Box::new(Stream {
         dsp,
         frames: desc.frames,
@@ -191,6 +218,7 @@ pub(crate) unsafe extern "system" fn activate(
             reserved: 0,
             result: S_OK,
         }),
+        convolver,
     });
     unsafe { status.write(&raw const *made.status) };
     unsafe { stream.write(Box::into_raw(made)) };
@@ -213,7 +241,23 @@ pub(crate) unsafe extern "system" fn deactivate(stream: *mut Stream) -> i32 {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     *active = active.saturating_sub(1);
+    stats::dsp_stream(false);
     S_OK
+}
+
+/// `block` scaled from `gains[0]` at its first frame toward `gains[1]`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "frame numbers within a block are small"
+)]
+fn ramp(block: &mut [f32; BLOCK], [first, last]: [f32; 2]) {
+    if (first, last) == (1.0, 1.0) {
+        return;
+    }
+    let step = (last - first) / BLOCK as f32;
+    for (frame, sample) in block.iter_mut().enumerate() {
+        *sample *= first + frame as f32 * step;
+    }
 }
 
 /// `XDspSubmitCommand(stream, command, ticket out)`: completes at once.
@@ -230,11 +274,34 @@ pub(crate) unsafe extern "system" fn submit(
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
+    let _timing = stats::time(Kind::Dsp);
     let stream = unsafe { &mut *stream };
-    let output = unsafe { (*command).output };
-    if !output.is_null() {
+    let command = unsafe { command.read_unaligned() };
+    if !command.output.is_null() {
         let samples = stream.frames as usize * stream.channels as usize;
-        unsafe { output.write_bytes(0, samples) };
+        match stream.convolver.as_mut() {
+            Some(convolver) if !command.input.is_null() => {
+                let mut input = [0.0_f32; BLOCK];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        command.input.cast::<u8>(),
+                        input.as_mut_ptr().cast::<u8>(),
+                        size_of_val(&input),
+                    );
+                }
+                let mut output = [0.0_f32; BLOCK];
+                convolver.process(&input, &mut output, GAIN);
+                ramp(&mut output, command.gains);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        output.as_ptr().cast::<u8>(),
+                        command.output.cast::<u8>(),
+                        size_of_val(&output),
+                    );
+                }
+            }
+            _ => unsafe { command.output.write_bytes(0, samples) },
+        }
     }
     let next = stream.status.submitted.wrapping_add(1);
     let submitted = &raw mut stream.status.submitted;
@@ -247,4 +314,80 @@ pub(crate) unsafe extern "system" fn submit(
         unsafe { ticket.write(next) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::convolve::{BLOCK, layout};
+    use super::{
+        CONVOLUTION, Command, GAIN, Status, StreamDesc, activate, connect, deactivate, disconnect,
+        submit,
+    };
+
+    /// A mono convolution stream works out what the game submits: a
+    /// response of one sample, a half, two samples late, then a block
+    /// scaled down to nothing across it.
+    #[test]
+    fn convolves_blocks() {
+        let mut memory = vec![0_u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        let made = unsafe {
+            connect(
+                memory.as_mut_ptr().cast(),
+                0x10_0000,
+                24,
+                0x80,
+                1,
+                &raw mut dsp,
+            )
+        };
+        assert_eq!(made, 0);
+        let response = layout(&[0.0, 0.0, 0.5]);
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: 0x400,
+            channels: 1,
+            response_floats: u32::try_from(response.len()).unwrap(),
+            response: response.as_ptr(),
+        };
+        let mut status: *const Status = std::ptr::null();
+        let mut stream = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { activate(dsp, &raw const desc, &raw mut status, &raw mut stream) },
+            0
+        );
+        let input: Vec<f32> = (0..BLOCK)
+            .map(|i| f32::from(u8::try_from(i % 7).unwrap()) / 7.0)
+            .collect();
+        let mut output = vec![0.0_f32; BLOCK];
+        let mut command = Command {
+            gains: [1.0, 1.0],
+            input: input.as_ptr(),
+            output: output.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket = 0;
+        assert_eq!(
+            unsafe { submit(stream, &raw const command, &raw mut ticket) },
+            0
+        );
+        assert_eq!(unsafe { (*status).completed }, ticket);
+        for n in 2..BLOCK {
+            let want = input[n - 2] * 0.5 * GAIN;
+            assert!((output[n] - want).abs() < 1e-4, "sample {n}");
+        }
+        command.gains = [1.0, 0.0];
+        assert_eq!(
+            unsafe { submit(stream, &raw const command, &raw mut ticket) },
+            0
+        );
+        for n in 2..BLOCK {
+            let scale = 1.0 - f32::from(u16::try_from(n).unwrap()) / 1024.0;
+            let want = input[n - 2] * 0.5 * GAIN * scale;
+            assert!((output[n] - want).abs() < 1e-3, "sample {n}");
+        }
+        assert_eq!(unsafe { deactivate(stream) }, 0);
+        assert_eq!(unsafe { disconnect(dsp) }, 0);
+    }
 }

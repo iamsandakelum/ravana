@@ -3,7 +3,10 @@
 //! own, so the game's render thread never waits on the display. Each frame
 //! shows the PC texture behind the game's front buffer, drawn through its
 //! source rectangle into its place on the screen at the display's own
-//! resolution, scaled to fit and bordered in black. A window that fills its
+//! resolution, scaled to fit and bordered in black. A game that presents its
+//! interface as a plane of its own has it drawn over the frame the same way,
+//! its colour taken as premultiplied by its alpha, as the console's display
+//! blends it. A window that fills its
 //! display lets the swap chain go to the display without the desktop
 //! composing it, and the route frames take is logged: `presented through:
 //! direct scanout` or `composed`. Where the display's refresh rate is a
@@ -33,10 +36,10 @@ use ravana_core::Screen;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D_ROOT_SIGNATURE_VERSION_1, D3D12_BLEND_DESC, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD,
-    D3D12_BLEND_ZERO, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
-    D3D12_COMPARISON_FUNC_NEVER, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CULL_MODE_NONE,
-    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    D3D_ROOT_SIGNATURE_VERSION_1, D3D12_BLEND, D3D12_BLEND_DESC, D3D12_BLEND_INV_SRC_ALPHA,
+    D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD, D3D12_BLEND_ZERO, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_QUEUE_DESC, D3D12_COMPARISON_FUNC_NEVER, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_CULL_MODE_NONE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_RANGE,
     D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_FENCE_FLAG_NONE, D3D12_FILL_MODE_SOLID,
     D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_GPU_DESCRIPTOR_HANDLE,
@@ -152,9 +155,10 @@ fn ticks_per_second() -> u64 {
 /// The colour shown until the game's frames are.
 const BLANK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
-/// The programs that draw a frame into a buffer: a triangle covering the
-/// viewport, sampling the frame through the rectangle `region` gives in
-/// texture coordinates.
+/// The programs that draw a plane into a buffer: a triangle covering the
+/// viewport, sampling the plane through the rectangle `region` gives in
+/// texture coordinates, four samples averaged where it is shown smaller.
+/// The frame is drawn opaque; the interface keeps its alpha to be blended.
 const BLIT: &str = r"
 cbuffer Region : register(b0) { float4 region; };
 Texture2D<float4> frame : register(t0);
@@ -167,31 +171,46 @@ Corner vs(uint id : SV_VertexID) {
     corner.uv = region.xy + at * (region.zw - region.xy);
     return corner;
 }
-float4 ps(Corner corner) : SV_Target {
+float4 sampled(float2 uv) {
     float2 size;
     frame.GetDimensions(size.x, size.y);
-    float2 step = max(abs(ddx(corner.uv)), abs(ddy(corner.uv)));
+    float2 step = max(abs(ddx(uv)), abs(ddy(uv)));
     if (step.x * size.x <= 1.0 && step.y * size.y <= 1.0) {
-        return float4(frame.SampleLevel(smooth, corner.uv, 0.0).rgb, 1.0);
+        return frame.SampleLevel(smooth, uv, 0.0);
     }
     float2 quarter = step * 0.25;
-    float3 sum = frame.SampleLevel(smooth, corner.uv + float2(-quarter.x, -quarter.y), 0.0).rgb
-        + frame.SampleLevel(smooth, corner.uv + float2(quarter.x, -quarter.y), 0.0).rgb
-        + frame.SampleLevel(smooth, corner.uv + float2(-quarter.x, quarter.y), 0.0).rgb
-        + frame.SampleLevel(smooth, corner.uv + float2(quarter.x, quarter.y), 0.0).rgb;
-    return float4(sum * 0.25, 1.0);
+    float4 sum = frame.SampleLevel(smooth, uv + float2(-quarter.x, -quarter.y), 0.0)
+        + frame.SampleLevel(smooth, uv + float2(quarter.x, -quarter.y), 0.0)
+        + frame.SampleLevel(smooth, uv + float2(-quarter.x, quarter.y), 0.0)
+        + frame.SampleLevel(smooth, uv + float2(quarter.x, quarter.y), 0.0);
+    return sum * 0.25;
+}
+float4 ps(Corner corner) : SV_Target {
+    return float4(sampled(corner.uv).rgb, 1.0);
+}
+float4 ps_over(Corner corner) : SV_Target {
+    return sampled(corner.uv);
 }
 ";
 
-/// A frame to show: the PC texture behind the game's front buffer, the
-/// rectangle of it shown in texels, and its place on the screen as
-/// fractions of the window.
+/// A frame to show: the game's frame, the plane behind its front buffer,
+/// and the plane of its interface over it when it presents one.
 #[derive(Debug, Clone)]
 pub(crate) struct Shown {
-    /// The front buffer's PC texture.
-    pub(crate) texture: Arc<HostTexture>,
+    /// The game's frame.
+    pub(crate) frame: Layer,
     /// The front buffer, as an address, for traces.
     pub(crate) resource: u64,
+    /// The interface over the frame, when the game presents it apart.
+    pub(crate) over: Option<Layer>,
+}
+
+/// A plane to show: a PC texture, the rectangle of it shown in texels, and
+/// its place on the screen as fractions of the window.
+#[derive(Debug, Clone)]
+pub(crate) struct Layer {
+    /// The PC texture.
+    pub(crate) texture: Arc<HostTexture>,
     /// Left, top, right and bottom of the part shown; the whole when `None`.
     pub(crate) source: Option<[i32; 4]>,
     /// Left, top, right and bottom of its place; the whole window when
@@ -553,13 +572,18 @@ fn allows_tearing(factory: &IDXGIFactory2) -> bool {
     answered.is_ok() && allowed.as_bool()
 }
 
+/// Planes a frame shows at most: the game's frame and its interface.
+const PLANES: usize = 2;
+
 /// What draws a frame into a buffer.
 struct Blit {
-    /// The root signature: the rectangle's four constants, then the frame.
+    /// The root signature: the rectangle's four constants, then the plane.
     root: ID3D12RootSignature,
-    /// The pipeline.
+    /// The pipeline that draws the frame.
     pipeline: ID3D12PipelineState,
-    /// One frame view per buffer, visible to shaders.
+    /// The pipeline that blends the interface over it.
+    over: ID3D12PipelineState,
+    /// One view per plane of each buffer, visible to shaders.
     views: ID3D12DescriptorHeap,
     /// Bytes between views.
     view_size: usize,
@@ -572,56 +596,14 @@ impl Blit {
             ravana_d3d::compile_hlsl(BLIT, "vs", "vs_5_1").map_err(|error| error.to_string())?;
         let pixel =
             ravana_d3d::compile_hlsl(BLIT, "ps", "ps_5_1").map_err(|error| error.to_string())?;
+        let over = ravana_d3d::compile_hlsl(BLIT, "ps_over", "ps_5_1")
+            .map_err(|error| error.to_string())?;
         let root = blit_root(device)?;
-        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-            pRootSignature: ManuallyDrop::new(Some(root.clone())),
-            VS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: vertex.as_ptr().cast(),
-                BytecodeLength: vertex.len(),
-            },
-            PS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: pixel.as_ptr().cast(),
-                BytecodeLength: pixel.len(),
-            },
-            BlendState: {
-                let mut blend = D3D12_BLEND_DESC::default();
-                blend.RenderTarget[0].RenderTargetWriteMask = 0xF;
-                blend.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
-                blend.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO;
-                blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
-                blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
-                blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
-                blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
-                blend
-            },
-            SampleMask: u32::MAX,
-            RasterizerState: D3D12_RASTERIZER_DESC {
-                FillMode: D3D12_FILL_MODE_SOLID,
-                CullMode: D3D12_CULL_MODE_NONE,
-                DepthClipEnable: true.into(),
-                ..Default::default()
-            },
-            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-            NumRenderTargets: 1,
-            RTVFormats: std::array::from_fn(|index| {
-                if index == 0 {
-                    DXGI_FORMAT_R8G8B8A8_UNORM
-                } else {
-                    DXGI_FORMAT_UNKNOWN
-                }
-            }),
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            ..Default::default()
-        };
-        let pipeline = unsafe { device.CreateGraphicsPipelineState(&raw const desc) };
-        drop(ManuallyDrop::into_inner(desc.pRootSignature));
-        let pipeline = pipeline.map_err(|error| error.to_string())?;
+        let pipeline = blit_pipeline(device, &root, &vertex, &pixel, D3D12_BLEND_ZERO)?;
+        let over = blit_pipeline(device, &root, &vertex, &over, D3D12_BLEND_INV_SRC_ALPHA)?;
         let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: BUFFERS,
+            NumDescriptors: BUFFERS * u32::try_from(PLANES).unwrap_or(1),
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         };
@@ -635,10 +617,70 @@ impl Blit {
         Ok(Self {
             root,
             pipeline,
+            over,
             views,
             view_size,
         })
     }
+}
+
+/// A pipeline on `device` drawing with `vertex` and `pixel` under `root`,
+/// adding the colour it draws to what the buffer holds scaled by
+/// `behind`: zero to cover it, one less the drawn alpha to blend over it.
+fn blit_pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    vertex: &[u8],
+    pixel: &[u8],
+    behind: D3D12_BLEND,
+) -> Result<ID3D12PipelineState, String> {
+    let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        VS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: vertex.as_ptr().cast(),
+            BytecodeLength: vertex.len(),
+        },
+        PS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: pixel.as_ptr().cast(),
+            BytecodeLength: pixel.len(),
+        },
+        BlendState: {
+            let mut blend = D3D12_BLEND_DESC::default();
+            blend.RenderTarget[0].BlendEnable = (behind != D3D12_BLEND_ZERO).into();
+            blend.RenderTarget[0].RenderTargetWriteMask = 0xF;
+            blend.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+            blend.RenderTarget[0].DestBlend = behind;
+            blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+            blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+            blend.RenderTarget[0].DestBlendAlpha = behind;
+            blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            blend
+        },
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: 1,
+        RTVFormats: std::array::from_fn(|index| {
+            if index == 0 {
+                DXGI_FORMAT_R8G8B8A8_UNORM
+            } else {
+                DXGI_FORMAT_UNKNOWN
+            }
+        }),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    let pipeline = unsafe { device.CreateGraphicsPipelineState(&raw const desc) };
+    drop(ManuallyDrop::into_inner(desc.pRootSignature));
+    pipeline.map_err(|error| error.to_string())
 }
 
 /// The blit's root signature: four constants for the vertex program, one
@@ -905,20 +947,39 @@ impl Presenter {
         self.released = value;
     }
 
-    /// Draws `shown` into buffer `index`, the target the list renders to.
+    /// Draws `shown` into buffer `index`, the target the list renders to:
+    /// the frame, then the interface blended over it.
+    fn draw(&self, shown: &Shown, index: usize) {
+        let Some(blit) = &self.blit else {
+            return;
+        };
+        self.draw_layer(blit, &shown.frame, index, 0, &blit.pipeline);
+        if let Some(over) = &shown.over {
+            self.draw_layer(blit, over, index, 1, &blit.over);
+        }
+    }
+
+    /// Draws `layer` with `pipeline` into buffer `index`, the target the
+    /// list renders to, through the view of the buffer's plane `depth`: 0
+    /// for the frame, 1 for the interface.
     #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         reason = "texture and window sizes are far below 2^24"
     )]
-    fn draw(&self, shown: &Shown, index: usize) {
-        let Some(blit) = &self.blit else {
-            return;
-        };
-        let texture = shown.texture.resource();
+    fn draw_layer(
+        &self,
+        blit: &Blit,
+        layer: &Layer,
+        index: usize,
+        depth: usize,
+        pipeline: &ID3D12PipelineState,
+    ) {
+        let slot = index * PLANES + depth;
+        let texture = layer.texture.resource();
         let desc = unsafe { texture.GetDesc() };
         let (width, height) = (u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height);
-        let [left, top, right, bottom] = shown
+        let [left, top, right, bottom] = layer
             .source
             .filter(|&[left, top, right, bottom]| {
                 0 <= left
@@ -929,7 +990,7 @@ impl Presenter {
                     && u32::try_from(bottom).is_ok_and(|bottom| bottom <= height)
             })
             .unwrap_or([0, 0, width.cast_signed(), height.cast_signed()]);
-        let place = shown
+        let place = layer
             .place
             .filter(|&[left, top, right, bottom]| {
                 [left, top, right, bottom]
@@ -939,7 +1000,7 @@ impl Presenter {
                     && top < bottom
             })
             .unwrap_or([0.0, 0.0, 1.0, 1.0]);
-        let format = shown.texture.view_format(0);
+        let format = layer.texture.view_format(0);
         let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT(format.cast_signed()),
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -958,10 +1019,10 @@ impl Presenter {
         let cpu = unsafe { blit.views.GetCPUDescriptorHandleForHeapStart() };
         let gpu = unsafe { blit.views.GetGPUDescriptorHandleForHeapStart() };
         let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: cpu.ptr + index * blit.view_size,
+            ptr: cpu.ptr + slot * blit.view_size,
         };
         let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: gpu.ptr + (index * blit.view_size) as u64,
+            ptr: gpu.ptr + (slot * blit.view_size) as u64,
         };
         unsafe {
             self.device
@@ -989,7 +1050,7 @@ impl Presenter {
         let target = self.target(index);
         let list = &self.list;
         unsafe { list.SetGraphicsRootSignature(&blit.root) };
-        unsafe { list.SetPipelineState(&blit.pipeline) };
+        unsafe { list.SetPipelineState(pipeline) };
         unsafe { list.SetDescriptorHeaps(&[Some(blit.views.clone())]) };
         unsafe { list.SetGraphicsRoot32BitConstants(0, 4, region.as_ptr().cast(), 0) };
         unsafe { list.SetGraphicsRootDescriptorTable(1, gpu) };
@@ -1053,13 +1114,15 @@ impl Presenter {
         }
         unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };
         if let Some(shown) = shown {
-            crate::capture::shown(
-                &self.device,
-                &self.queue,
-                shown.texture.resource(),
-                shown.texture.view_format(0),
-                value,
-            );
+            let (texture, format) = if shown.over.is_some() {
+                (buffer, DXGI_FORMAT_R8G8B8A8_UNORM.0.cast_unsigned())
+            } else {
+                (
+                    shown.frame.texture.resource(),
+                    shown.frame.texture.view_format(0),
+                )
+            };
+            crate::capture::shown(&self.device, &self.queue, texture, format, value);
         }
         self.release(value);
         self.signalled += 1;

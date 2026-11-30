@@ -6,7 +6,7 @@
 //! a PC device, work is complete as soon as it is submitted.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -462,7 +462,8 @@ unsafe extern "system" fn copy_page_mappings(
 }
 
 /// `PresentX(planes, plane parameters, parameters)`: the presenter shows
-/// the first plane's texture once the queue has done the frame's work, and
+/// the first plane's texture, and the second's over it, once the queue has
+/// done the frame's work, and
 /// the queue's later work waits until the presenter is done with the frame
 /// before. The frame's signal comes first, so a frame the presenter skips
 /// never holds the queue. Every few seconds the frames presented and their
@@ -483,11 +484,7 @@ unsafe extern "system" fn present(
     }
     heartbeat();
     crate::vram::presented();
-    let shown = if planes == 0 {
-        None
-    } else {
-        unsafe { shown(plane_parameters) }
-    };
+    let shown = unsafe { shown(planes, plane_parameters) };
     let queue = unsafe { Object::<QueueState>::get(this) };
     let value = match (queue.host(), crate::present::order()) {
         (Some(host), Some(order)) => {
@@ -558,17 +555,58 @@ pub(crate) struct Plane {
     options: [u32; 7],
 }
 
-/// What the first plane at `plane` shows, if its first resource has a PC
-/// texture.
+const _: () = assert!(size_of::<Plane>() == 72);
+
+/// The number of planes the game presented last.
+static PLANES: AtomicU32 = AtomicU32::new(0);
+
+/// What the `planes` planes at `plane` show: the first plane's first
+/// resource, and the second's over it when it has one of its own, each when
+/// it has a PC texture. Each time the number of planes changes, what they
+/// show is logged.
 ///
 /// # Safety
 ///
-/// `plane` is null or a plane whose pointers are null or valid.
-unsafe fn shown(plane: *const Plane) -> Option<crate::present::Shown> {
-    if plane.is_null() {
+/// `plane` is null or points to `planes` planes whose pointers are null or
+/// valid.
+unsafe fn shown(planes: u32, plane: *const Plane) -> Option<crate::present::Shown> {
+    if planes == 0 || plane.is_null() {
         return None;
     }
-    let plane = unsafe { plane.read_unaligned() };
+    let first = unsafe { plane.read_unaligned() };
+    let (resource, frame) = unsafe { layer(&first) }?;
+    let over = if planes > 1 {
+        let second = unsafe { plane.add(1) };
+        let second = unsafe { second.read_unaligned() };
+        unsafe { layer(&second) }
+            .filter(|(over, _)| *over != resource)
+            .map(|(_, over)| over)
+    } else {
+        None
+    };
+    if PLANES.swap(planes, Ordering::Relaxed) != planes {
+        tracing::info!(
+            target: "d3d12",
+            planes,
+            frame = %described(&frame),
+            interface = %over.as_ref().map_or_else(|| String::from("none"), described),
+            "the game presents a number of planes"
+        );
+    }
+    Some(crate::present::Shown {
+        frame,
+        resource,
+        over,
+    })
+}
+
+/// The first resource `plane` shows, as an address, and its plane to show
+/// when it has a PC texture.
+///
+/// # Safety
+///
+/// `plane`'s pointers are null or valid.
+unsafe fn layer(plane: &Plane) -> Option<(u64, crate::present::Layer)> {
     if plane.count == 0 || plane.resources.is_null() {
         return None;
     }
@@ -576,12 +614,24 @@ unsafe fn shown(plane: *const Plane) -> Option<crate::present::Shown> {
     let texture = unsafe { crate::resource::host_texture(resource) }?;
     let source = (!plane.source.is_null()).then(|| unsafe { plane.source.read_unaligned() });
     let screen = (!plane.place.is_null()).then(|| unsafe { plane.place.read_unaligned() });
-    Some(crate::present::Shown {
-        texture,
-        resource: resource.addr() as u64,
-        source,
-        place: screen,
-    })
+    Some((
+        resource.addr() as u64,
+        crate::present::Layer {
+            texture,
+            source,
+            place: screen,
+        },
+    ))
+}
+
+/// `layer` in words: its texture's size and format, the part shown and
+/// its place.
+fn described(layer: &crate::present::Layer) -> String {
+    let desc = unsafe { layer.texture.resource().GetDesc() };
+    format!(
+        "{}x{} format {} from {:?} at {:?}",
+        desc.Width, desc.Height, desc.Format.0, layer.source, layer.place
+    )
 }
 
 /// Seconds between two heartbeat lines.
@@ -650,6 +700,13 @@ fn heartbeat() {
             log_dropped(presented);
             log_submissions(presented);
             log_draws(presented);
+            tracing::info!(
+                target: "d3d12",
+                memory = crate::pressure::figures(),
+                held = crate::pressure::held(),
+                "memory in use"
+            );
+            crate::pressure::census();
             let freed = title::title().reclaim();
             if freed > 0 {
                 tracing::debug!(target: "d3d12", freed, "retired arenas freed");

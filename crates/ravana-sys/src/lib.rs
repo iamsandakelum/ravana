@@ -1,5 +1,6 @@
 //! Windows system API wrappers.
 
+pub mod audio;
 pub mod console;
 pub mod cpu;
 pub mod display;

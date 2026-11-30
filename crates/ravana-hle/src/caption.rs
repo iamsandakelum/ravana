@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use ravana_core::Screen;
+use ravana_core::{Console, Output, Screen};
 use ravana_sys::display::Target;
 use ravana_sys::machine::Machine;
 
@@ -73,6 +73,8 @@ struct Unnamed {
 struct Caption {
     /// The game's name, once read.
     game: OnceLock<String>,
+    /// The output the game makes, once read.
+    output: OnceLock<String>,
     /// The newest title and what is still to be named.
     state: Mutex<State>,
     /// Wakes the naming thread when frames are shown somewhere new.
@@ -88,6 +90,7 @@ impl Caption {
     const fn new() -> Self {
         Self {
             game: OnceLock::new(),
+            output: OnceLock::new(),
             state: Mutex::new(State {
                 text: String::new(),
                 made: 0,
@@ -110,12 +113,17 @@ impl Caption {
         self.game.get_or_init(read_game)
     }
 
+    /// The output the game makes, read the first time.
+    fn output(&self) -> &str {
+        self.output.get_or_init(read_output)
+    }
+
     /// The newest title and its number; the game's name and the port's
     /// until frames are shown.
     fn newest(&self) -> (String, u64) {
         let mut state = self.lock();
         if state.made == 0 {
-            state.text = name::title(self.game(), None);
+            state.text = name::title(self.game(), self.output(), None);
             state.made = 1;
         }
         (state.text.clone(), state.made)
@@ -241,7 +249,11 @@ impl Caption {
         let asked = asked.saturating_add(1);
         let target = describe(&screen);
         if target.is_some() || asked == LOOKUPS {
-            let text = name::title(self.game(), Some(&place(&screen, target.as_ref())));
+            let text = name::title(
+                self.game(),
+                self.output(),
+                Some(&place(&screen, target.as_ref())),
+            );
             if self.retitle(text.clone()) {
                 tracing::info!(target: "window", title = %text, "the game's window is titled");
             }
@@ -280,6 +292,20 @@ fn read_game() -> String {
         manifest.map(|manifest| manifest.display_name.as_str()),
         &stem,
     )
+}
+
+/// The output the game makes: the one the launcher set, else the console's
+/// own, 1080p on a Series S and 2160p on a Series X.
+fn read_output() -> String {
+    let set = std::env::var("RAVANA_OUTPUT")
+        .ok()
+        .and_then(|value| value.parse::<Output>().ok())
+        .filter(|&output| output != Output::Auto);
+    let output = set.unwrap_or(match crate::console() {
+        Console::SeriesS => Output::P1080,
+        Console::SeriesX => Output::P2160,
+    });
+    output.key().to_owned()
 }
 
 /// The PC as its firmware names it, read once.
@@ -384,10 +410,11 @@ mod tests {
         unsafe { DestroyWindow(window) }.unwrap();
     }
 
-    /// A title for a game named `Example`.
+    /// A title for a game named `Example`, its output left out.
     fn example() -> &'static Caption {
         let caption = Box::leak(Box::new(Caption::new()));
         caption.game.set(String::from("Example")).unwrap();
+        caption.output.set(String::new()).unwrap();
         caption
     }
 
@@ -436,7 +463,7 @@ mod tests {
             refresh: Some(60.0),
             display: String::from("A Display"),
         };
-        let text = name::title(caption.game(), Some(&place));
+        let text = name::title(caption.game(), caption.output(), Some(&place));
         assert!(caption.retitle(text.clone()));
         assert!(!caption.retitle(text.clone()));
         caption.show(game);

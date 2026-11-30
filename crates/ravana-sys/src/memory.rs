@@ -1,5 +1,6 @@
 //! Physical memory and commit figures.
 
+use windows::Win32::System::Memory::{GetProcessHeap, HEAP_SUMMARY, HeapSummary};
 use windows::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
@@ -39,6 +40,21 @@ pub fn status() -> SysResult<MemoryStatus> {
         commit_limit: status.ullTotalPageFile,
         commit_available: status.ullAvailPageFile,
     })
+}
+
+/// The bytes the process's default heap has handed out and the bytes it
+/// has committed; `None` when Windows does not say.
+#[must_use]
+pub fn process_heap() -> Option<(u64, u64)> {
+    let heap = unsafe { GetProcessHeap() }.ok()?;
+    let mut summary = HEAP_SUMMARY {
+        cb: u32::try_from(size_of::<HEAP_SUMMARY>()).unwrap_or(u32::MAX),
+        ..Default::default()
+    };
+    if !unsafe { HeapSummary(heap, 0, &raw mut summary) }.as_bool() {
+        return None;
+    }
+    Some((summary.cbAllocated as u64, summary.cbCommitted as u64))
 }
 
 /// This process's memory, in bytes.

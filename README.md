@@ -8,7 +8,7 @@
   <img alt="Built for NVIDIA RTX" src="https://img.shields.io/badge/NVIDIA%20RTX-40%20and%2050%20series-76B900?style=for-the-badge&logo=nvidia&logoColor=white">
   <img alt="DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-5C2D91?style=for-the-badge">
   <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-107C10?style=for-the-badge&logo=xbox&logoColor=white">
-  <img alt="4K output" src="https://img.shields.io/badge/Output-3840%C3%972160-1F6FEB?style=for-the-badge">
+  <img alt="2160p, 1440p or 1080p output, as the display takes" src="https://img.shields.io/badge/Output-2160p%20%C2%B7%201440p%20%C2%B7%201080p-1F6FEB?style=for-the-badge">
   <img alt="Hybrid processors" src="https://img.shields.io/badge/Hybrid%20CPUs-P%20and%20E%20cores-0071C5?style=for-the-badge">
   <img alt="Works offline" src="https://img.shields.io/badge/Works-offline-2EA043?style=for-the-badge">
   <img alt="One program" src="https://img.shields.io/badge/One%20program-ravana.exe-6F42C1?style=for-the-badge">
@@ -138,6 +138,17 @@ being comfortably playable:
   means turning on G-SYNC Compatible in the NVIDIA Control Panel (Display, Set
   up G-SYNC, enable for full screen mode); where the Control Panel will not
   allow it, set the display to 60 or 120 Hz instead.
+- **Output size.** Like a Series X plugged into your display, the game makes
+  its picture at the size the display takes: 2160p on a 4K display, 1440p on
+  a 1440p or 1600p one, ultrawides included, and 1080p on smaller ones. Its
+  scene keeps the Series X's 2560 by 1440 at 1440p and 2160p, and below 2160p
+  its menus and HUD are drawn at 4K and laid over the picture, as the
+  console's display does. The picture is 16:9 and is shown pixel for pixel,
+  centred, with black bars where the display's shape differs: above and below
+  on a 16:10 display, at the sides on an ultrawide one. On a 1440p-class
+  display that is sharper than 2160p, where the game would scale its scene up
+  to 4K only for Ravana to scale it back down, and it runs at least as fast.
+  `output` in `ravana.toml` picks one size for every display.
 - **Laptops.** On battery, laptops slow their processor and graphics card down.
   With a MUX switch or Advanced Optimus, Ravana's full screen lets the NVIDIA
   card drive the display itself, which is faster and smoother.
@@ -159,6 +170,7 @@ System
   [ ok ] Memory                     31.6 GiB installed, 16.6 GiB available; Ravana's budget is 12.0 GiB for the title and itself
   [ ok ] Commit                     91.4 GiB limit, 17.8 GiB available
   [ ok ] Power                      on mains power
+  [ ok ] Sound                      plays through Speakers (Realtek(R) Audio)
 
 Graphics
   [info] Adapter 0                  NVIDIA GeForce RTX 5070 Laptop GPU (NVIDIA), 7.7 GiB video memory, driver 32.0.16.2140 (release 621.40)
@@ -221,6 +233,7 @@ It doesn't need to be next to the game.
 `doctor` only reads. It reports:
 - your Windows version, processor and memory;
 - what your graphics card supports, and which card is driving your display;
+- which playback device the game's sound goes to;
 - whether your dump is the supported build.
 
 Anything that needs attention is marked.
@@ -265,6 +278,7 @@ the same window:
 │ game        D:\Games\MyDump                                 │
 │ libraries   amd_fidelityfx_loader_xbox.dll, …               │
 │ log         %LOCALAPPDATA%\Ravana\logs\game-….log           │
+│ sound       Speakers (Realtek(R) Audio)                     │
 ╰─────────────────────────────────────────────────────────────╯
     0.000  INFO   ravana_rt  runtime started  console=Xbox Series X
     0.039  INFO   ravana_rt  imports bound; running TLS callbacks  ravana=107  libraries=72  host=408  stubbed=0
@@ -280,11 +294,14 @@ the same window:
 
 The game opens full screen on the display its window starts on, at that
 display's own resolution, and its frames go straight to the screen from the
-graphics card that draws them. Press <kbd>Alt</kbd>+<kbd>Enter</kbd> to put it
-in a window and again to go back. The window's title names the game, then
-"(PC Port by Ravana)", the graphics card, the resolution and refresh rate, and
-the display, for example "… (PC Port by Ravana) - NVIDIA GeForce RTX 5070
-Laptop GPU on 2560x1600 @ 240 Hz at ASUS ROG Strix G16 display".
+graphics card that draws them. Like a Series X plugged into that display, the
+game makes its picture at the size the display takes (2160p, 1440p or 1080p),
+and it is shown pixel for pixel, centred, with black bars where the display's
+shape differs. Press <kbd>Alt</kbd>+<kbd>Enter</kbd> to put it in a window and
+again to go back. The window's title names the game, then "(PC Port by
+Ravana)", the output, the graphics card, the resolution and refresh rate, and
+the display, for example "… (PC Port by Ravana) - 1440p output - NVIDIA GeForce
+RTX 5070 Laptop GPU on 2560x1600 @ 240 Hz at ASUS ROG Strix G16 display".
 
 That is where development stands today. Every request the game makes on the
 way in is answered (`stubbed=0`), the frame counter shows it running its own
@@ -336,6 +353,7 @@ game_dir = 'D:\Games\MyDump'      # your dump
 
 [game]
 console = "series-x"              # or "series-s"
+output = "auto"                   # or "2160p", "1440p", "1080p"
 ```
 
 Unknown keys are refused with a clear message rather than silently ignored.
@@ -347,6 +365,7 @@ place wins:
 | Game folder | `--game-dir` | `RAVANA_GAME_DIR` | `[paths] game_dir` |
 | Ravana's folder | `--home` | `RAVANA_HOME` | `[paths] home` |
 | Console | `--console` | `RAVANA_CONSOLE` | `[game] console` |
+| Output size | | `RAVANA_OUTPUT` | `[game] output` |
 | Settings file | `--config` | `RAVANA_CONFIG` | |
 | Log detail | | `RAVANA_LOG`, for example `info,storage=debug` | |
 | Start in a window | | `RAVANA_WINDOWED=1` | |
@@ -577,6 +596,7 @@ When the game stops, Ravana says why in plain words and keeps the full log in
 | *crashed: access violation* | The game read memory that was not there | Same as above. The log names the last thing Ravana did |
 | *a library the game needs was not found* | A Windows component is missing | Run `ravana doctor` |
 | *no game folder configured* | Ravana does not know where your dump is | Pass `--game-dir` or set it in `ravana.toml` |
+| The game stops at the story's loading screen, and the banner says `sound NONE` | Windows has no playback device, and the game's sound code waits for one for ever | Plug in or turn on any output in Windows' *Sound* settings (a virtual one will do), then start again |
 | Every start builds pipelines again | The graphics driver keeps a limited cache and drops the oldest | In the NVIDIA Control Panel set *Shader Cache Size* to *Unlimited* (*Manage 3D settings*), then run `ravana warm` once |
 | The picture tears | Your display runs at a rate that is not a multiple of 30 Hz and has a variable refresh range (the log says `vrr: on`), so each frame goes out the moment it is ready, but the graphics card is not using variable refresh on it | Set the display to 60 or 120 Hz (Windows' *Display* settings, *Advanced display*), which needs nothing else. Or, for a FreeSync display on an NVIDIA card, turn on G-SYNC Compatible in the NVIDIA Control Panel (*Display* > *Set up G-SYNC*: enable it for full screen and for the selected display). Or set `RAVANA_PRESENT=vsync` to wait for each refresh, which judders a little instead |
 
@@ -587,6 +607,11 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 .\ravana.exe run
 ```
 
+Every five seconds the log says what holds memory: the game's own memory,
+the PC textures and the video memory blocks they sit in, upload memory and
+command lists, beside the card's use against its budget. `memory=debug` adds
+a walk over the process's memory that names its largest private allocations.
+
 Two more switches help with graphics reports:
 
 - `RAVANA_CAPTURE=150,300,900` saves the frames the game shows at those counts
@@ -594,13 +619,17 @@ Two more switches help with graphics reports:
   compared frame by frame. `RAVANA_CAPTURE_EVERY=30` keeps every 30th frame
   as well, and the log says when the screen first shows more than one colour.
 - `RAVANA_DRED=1` makes the graphics card keep a record of its work, so that
-  if the graphics device is ever lost the log says which work was in flight
-  and which memory the card faulted on.
+  if the graphics device is ever lost the log says whether it hung or
+  faulted, how far each list of work in flight had come, and the memory the
+  card faulted on, if any.
 - `RAVANA_SAVES=<folder>` keeps the run's saves in that folder instead of your
   own, so a test run neither changes your progress nor depends on it.
 - `RAVANA_PRESS=A@12,A@20` presses the controller's A button 12 and 20 seconds
   after the game starts reading input, for runs nobody sits at; any button
-  name works (A, B, X, Y, Menu, View, Up, Down, Left, Right, LB, RB, LS, RS).
+  name works (A, B, X, Y, Menu, View, Up, Down, Left, Right, LB, RB, LS, RS),
+  `LS-Up` or `RS-Down` (any direction) pushes a stick fully, `LT` and `RT`
+  pull a trigger, and `+seconds` holds longer than the usual fifth of a
+  second: `RS-Down@87+1.5`.
 
 And two for shader and streaming reports:
 
@@ -652,6 +681,7 @@ And two for shader and streaming reports:
 - [x] True fullscreen presentation on the discrete GPU
   - [x] Borderless full screen on the game's display at its own resolution, <kbd>Alt</kbd>+<kbd>Enter</kbd> for a window
   - [x] Frames straight to the display from the discrete GPU, the route logged
+  - [x] The game's output at the size the display takes (2160p, 1440p or 1080p), shown pixel for pixel, with its menus and HUD laid over it as the console's display does
   - [x] Every display named with its refresh range, frame times measured as presented and as shown
 
 **Platform**
