@@ -1,9 +1,13 @@
 //! The threads that build pipelines, never the game's own. Background
 //! workers run on the efficiency cores below normal priority and build
-//! every pipeline in the order the game made them; one more worker, at
-//! normal priority on any core, builds only those a draw or dispatch waits
-//! for, which background workers also take first. Counts and build times
-//! are logged as they go.
+//! every pipeline, those earlier runs' draws waited for first and the rest
+//! in the order the game made them; one more worker, at normal priority on
+//! any core, builds only those a draw or dispatch waits for, which
+//! background workers also take first. Background building waits while it
+//! would leave too little commit, and goes one at a time while free memory
+//! is low; a build that runs too long has another worker take its place.
+//! Counts, build times, free memory and what each worker builds are logged
+//! as they go.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -32,27 +36,118 @@ const REPORT_EVERY: Duration = Duration::from_secs(5);
 const LISTED: usize = 16;
 
 /// The free physical memory below which background workers build one at a
-/// time, in MiB unless `RAVANA_PIPELINE_FREE_MIB` says otherwise: the
-/// game's own needs come first.
-const FREE_FLOOR_MIB: u64 = 4096;
+/// time, in MiB unless `RAVANA_PIPELINE_FREE_MIB` says otherwise. Windows
+/// pages out to make room, so low memory slows building rather than
+/// stopping it: the arenas keep free memory near 3 GiB all run.
+const FREE_FLOOR_MIB: u64 = 1024;
 
-/// The free commit below which no background worker builds: with the
-/// arenas pinning most of the PC's memory, free physical memory stays low
-/// while commit is what building pipelines takes.
-const LOW_FLOOR: u64 = 2048 << 20;
+/// The free commit background builds leave, in MiB unless
+/// `RAVANA_PIPELINE_COMMIT_MIB` says otherwise: when commit runs out every
+/// allocation in the process fails, the driver's compiler's included, so a
+/// build that would leave less waits.
+const COMMIT_FLOOR_MIB: u64 = 2048;
+
+/// What one build is taken to add to the process's commit at most,
+/// reserved from the free commit while it runs.
+const BUILD_BYTES: u64 = 512 << 20;
+
+/// Commit reserved by background builds running now.
+static RESERVED: AtomicU64 = AtomicU64::new(0);
+
+/// How long a build may run before another worker takes its place.
+const BUILD_LIMIT: Duration = Duration::from_secs(60);
+
+/// The most workers started in place of builds that ran too long.
+const MOST_REPLACED: usize = 4;
+
+/// Workers started in place of builds that ran too long.
+static REPLACED: AtomicUsize = AtomicUsize::new(0);
+
+/// What a worker builds: the pipeline's name, since when, and whether
+/// another worker has taken its place.
+#[derive(Debug, Clone)]
+struct Busy {
+    /// The pipeline's name.
+    name: String,
+    /// When the build began.
+    since: Instant,
+    /// Whether another worker took this one's place.
+    replaced: bool,
+}
+
+/// What each worker builds, by its number.
+static BUSY: Mutex<Vec<Option<Busy>>> = Mutex::new(Vec::new());
+
+/// Notes that worker `index` builds the pipeline named `name` from now, or
+/// nothing with `None`; whether another worker took its place meanwhile.
+fn note_busy(index: usize, name: Option<String>) -> bool {
+    let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+    if busy.len() <= index {
+        busy.resize(index + 1, None);
+    }
+    let replaced = busy[index].as_ref().is_some_and(|was| was.replaced);
+    busy[index] = name.map(|name| Busy {
+        name,
+        since: Instant::now(),
+        replaced: false,
+    });
+    replaced
+}
+
+/// Has another worker take the place of each build that has run longer
+/// than [`BUILD_LIMIT`], up to [`MOST_REPLACED`] in all, logging each.
+fn replace_overdue(pool: &'static Pool) {
+    let overdue: Vec<(usize, String, f64)> = {
+        let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+        busy.iter_mut()
+            .enumerate()
+            .filter_map(|(index, building)| {
+                let building = building.as_mut()?;
+                if building.replaced || building.since.elapsed() < BUILD_LIMIT {
+                    return None;
+                }
+                building.replaced = true;
+                Some((
+                    index,
+                    building.name.clone(),
+                    building.since.elapsed().as_secs_f64(),
+                ))
+            })
+            .collect()
+    };
+    for (index, name, seconds) in overdue {
+        let replacing = REPLACED.fetch_add(1, Ordering::AcqRel) < MOST_REPLACED;
+        tracing::warn!(target: "pipelines", worker = index, pipeline = name, seconds = format_args!("{seconds:.0}"), replacing, "a pipeline build has run past its limit; another worker takes its place");
+        if replacing {
+            let next = BUSY
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len()
+                .max(index + 1);
+            spawn(pool, next, false);
+        }
+    }
+}
 
 /// Whether a background worker is building while memory is short.
 static LOW_BUILDER: AtomicBool = AtomicBool::new(false);
 
-/// The right of the one background worker that builds while memory is
-/// short, given up when dropped.
+/// A background build's right to run: [`BUILD_BYTES`] of commit reserved,
+/// and whether it is the one build while free memory is low; both given
+/// back when dropped.
 #[derive(Debug)]
-struct LowBuilder;
+struct Admitted {
+    /// Whether it is the one build while free memory is low.
+    alone: bool,
+}
 
-impl Drop for LowBuilder {
-    /// Lets the next background worker build.
+impl Drop for Admitted {
+    /// Gives back the commit reserved, and lets the next build run alone.
     fn drop(&mut self) {
-        LOW_BUILDER.store(false, Ordering::Release);
+        RESERVED.fetch_sub(BUILD_BYTES, Ordering::AcqRel);
+        if self.alone {
+            LOW_BUILDER.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -66,56 +161,70 @@ const RESUME_MARGIN: u64 = 512 << 20;
 /// Whether background workers are waiting for memory, for the log.
 static SHORT_OF_MEMORY: AtomicBool = AtomicBool::new(false);
 
-/// The free physical memory background workers leave, in bytes.
-fn free_floor() -> u64 {
-    static FLOOR: OnceLock<u64> = OnceLock::new();
-    *FLOOR.get_or_init(|| {
-        std::env::var("RAVANA_PIPELINE_FREE_MIB")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(FREE_FLOOR_MIB)
-            << 20
-    })
+/// A floor of `default_mib` MiB, or of the MiB the environment variable
+/// `name` gives, in bytes.
+fn floor(name: &str, default_mib: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(default_mib)
+        << 20
 }
 
-/// Waits while free physical memory or free commit is below
-/// [`free_floor`], and once waiting until [`RESUME_MARGIN`] more is free,
-/// logging when background building slows and resumes. While at least
-/// [`LOW_FLOOR`] of commit is free one worker at a time goes on, however
-/// little physical memory is, with the right it returns.
-fn wait_for_memory() -> Option<LowBuilder> {
-    loop {
-        let (free, commit) = ravana_sys::memory::status().map_or((u64::MAX, u64::MAX), |status| {
-            (
-                status.available_physical.min(status.commit_available),
-                status.commit_available,
-            )
-        });
-        let floor = if SHORT_OF_MEMORY.load(Ordering::Acquire) {
-            free_floor() + RESUME_MARGIN
+/// The free physical memory below which background workers go one at a
+/// time, in bytes.
+fn free_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| floor("RAVANA_PIPELINE_FREE_MIB", FREE_FLOOR_MIB))
+}
+
+/// The free commit background builds leave, in bytes.
+fn commit_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| floor("RAVANA_PIPELINE_COMMIT_MIB", COMMIT_FLOOR_MIB))
+}
+
+/// A background build's right to start now, or `None` when it may not
+/// yet: not while it would leave less than [`commit_floor`] of commit,
+/// [`RESUME_MARGIN`] more once waiting, nor while builds running now have
+/// reserved the rest; one at a time while free memory is under
+/// [`free_floor`]. Logs when building stops for commit and when it goes
+/// on, with the figures.
+fn admit() -> Option<Admitted> {
+    let Ok(status) = ravana_sys::memory::status() else {
+        RESERVED.fetch_add(BUILD_BYTES, Ordering::AcqRel);
+        return Some(Admitted { alone: false });
+    };
+    let waiting = SHORT_OF_MEMORY.load(Ordering::Acquire);
+    let floor = commit_floor() + if waiting { RESUME_MARGIN } else { 0 };
+    let short = status.commit_available < floor + BUILD_BYTES;
+    if SHORT_OF_MEMORY.swap(short, Ordering::AcqRel) != short {
+        let commit_mib = status.commit_available >> 20;
+        if short {
+            tracing::info!(target: "pipelines", commit_mib, floor_mib = commit_floor() >> 20, "background pipeline building waits: a build would leave less commit than the floor");
         } else {
-            free_floor()
-        };
-        let short = free < floor;
-        if SHORT_OF_MEMORY.swap(short, Ordering::AcqRel) != short {
-            if short {
-                tracing::info!(target: "pipelines", free_mib = free >> 20, "background pipeline building slows to one worker while memory is short");
-            } else {
-                tracing::info!(target: "pipelines", free_mib = free >> 20, "background pipeline building goes on");
-            }
+            tracing::info!(target: "pipelines", commit_mib, "background pipeline building goes on");
         }
-        if !short {
-            return None;
-        }
-        if commit >= LOW_FLOOR
-            && LOW_BUILDER
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            return Some(LowBuilder);
-        }
-        std::thread::sleep(MEMORY_RETRY);
     }
+    let reserved = RESERVED.load(Ordering::Acquire);
+    if short
+        || status
+            .commit_available
+            .saturating_sub(reserved + BUILD_BYTES)
+            < commit_floor()
+    {
+        return None;
+    }
+    let alone = status.available_physical < free_floor();
+    if alone
+        && LOW_BUILDER
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return None;
+    }
+    RESERVED.fetch_add(BUILD_BYTES, Ordering::AcqRel);
+    Some(Admitted { alone })
 }
 
 /// Pipelines waiting for a worker.
@@ -123,6 +232,9 @@ fn wait_for_memory() -> Option<LowBuilder> {
 struct Queue {
     /// Those a draw or dispatch waits for, first come first served.
     wanted: VecDeque<Arc<Pipeline>>,
+    /// Those earlier runs' draws waited for, in the order the game made
+    /// them.
+    earlier: VecDeque<Arc<Pipeline>>,
     /// The rest, in the order the game made them.
     background: VecDeque<Arc<Pipeline>>,
 }
@@ -130,6 +242,8 @@ struct Queue {
 /// The workers' shared state.
 #[derive(Debug)]
 struct Pool {
+    /// The efficiency cores background workers keep to.
+    efficiency: Arc<[u32]>,
     /// The pipelines waiting.
     queue: Mutex<Queue>,
     /// Wakes background workers: any pipeline queued.
@@ -356,34 +470,38 @@ fn builds_everything() -> bool {
 /// The pool, its workers started the first time.
 fn pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let efficiency = cpu::efficiency_sets().unwrap_or_default();
-        let count = worker_count(efficiency.len());
-        let efficiency: Arc<[u32]> = Arc::from(efficiency);
+    static STARTED_WORKERS: std::sync::Once = std::sync::Once::new();
+    let pool = POOL.get_or_init(|| Pool {
+        efficiency: Arc::from(cpu::efficiency_sets().unwrap_or_default()),
+        queue: Mutex::new(Queue::default()),
+        ready: Condvar::new(),
+        urgent: Condvar::new(),
+        busy: AtomicUsize::new(0),
+    });
+    STARTED_WORKERS.call_once(|| {
+        let count = worker_count(pool.efficiency.len());
         for index in 0..=count {
-            let urgent = index == count;
-            let sets = Arc::clone(&efficiency);
-            let name = if urgent {
-                String::from("ravana pipelines urgent")
-            } else {
-                format!("ravana pipelines {index}")
-            };
-            let spawned = std::thread::Builder::new()
-                .name(name)
-                .stack_size(STACK)
-                .spawn(move || run(urgent, &sets));
-            if let Err(error) = spawned {
-                tracing::error!(target: "pipelines", %error, "no thread to build pipelines");
-            }
+            spawn(pool, index, index == count);
         }
-        tracing::info!(target: "pipelines", workers = count, efficiency_cores = efficiency.len(), "pipeline workers started");
-        Pool {
-            queue: Mutex::new(Queue::default()),
-            ready: Condvar::new(),
-            urgent: Condvar::new(),
-            busy: AtomicUsize::new(0),
-        }
-    })
+        tracing::info!(target: "pipelines", workers = count, efficiency_cores = pool.efficiency.len(), "pipeline workers started");
+    });
+    pool
+}
+
+/// Starts worker `index` of `pool`, the urgent one or a background one.
+fn spawn(pool: &'static Pool, index: usize, urgent: bool) {
+    let name = if urgent {
+        String::from("ravana pipelines urgent")
+    } else {
+        format!("ravana pipelines {index}")
+    };
+    let spawned = std::thread::Builder::new()
+        .name(name)
+        .stack_size(STACK)
+        .spawn(move || run(pool, index, urgent));
+    if let Err(error) = spawned {
+        tracing::error!(target: "pipelines", %error, "no thread to build pipelines");
+    }
 }
 
 /// Queues `pipeline` for building in the background.
@@ -393,16 +511,22 @@ pub(crate) fn submit(pipeline: Arc<Pipeline>) {
         return;
     }
     let pool = pool();
-    pool.queue
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .background
-        .push_back(pipeline);
+    let earlier = super::waited::earlier(pipeline.key());
+    {
+        let mut queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if earlier {
+            queue.earlier.push_back(pipeline);
+        } else {
+            queue.background.push_back(pipeline);
+        }
+    }
     pool.ready.notify_one();
 }
 
-/// Queues `pipeline` ahead of everything nothing waits for.
+/// Queues `pipeline` ahead of everything nothing waits for, and notes in
+/// the list kept for later runs that a draw waited for it.
 pub(crate) fn want(pipeline: &Arc<Pipeline>) {
+    super::waited::note(pipeline.key());
     let pool = pool();
     pool.queue
         .lock()
@@ -422,7 +546,12 @@ fn next(pool: &Pool, urgent: bool) -> Option<Arc<Pipeline>> {
         if let Some(pipeline) = queue.wanted.pop_front() {
             return Some(pipeline);
         }
-        if !urgent && let Some(pipeline) = queue.background.pop_front() {
+        if !urgent
+            && let Some(pipeline) = queue
+                .earlier
+                .pop_front()
+                .or_else(|| queue.background.pop_front())
+        {
             return Some(pipeline);
         }
         if urgent {
@@ -443,17 +572,29 @@ fn next(pool: &Pool, urgent: bool) -> Option<Arc<Pipeline>> {
     }
 }
 
-/// A worker: builds pipelines until the process ends. Background workers
-/// keep to the CPU sets `efficiency` below normal priority.
-fn run(urgent: bool, efficiency: &[u32]) {
+/// Puts `pipeline`, taken but not built, back at the front of the
+/// background queue, and waits until a pipeline is queued or
+/// [`MEMORY_RETRY`] passes.
+fn put_back(pool: &Pool, pipeline: Arc<Pipeline>) {
+    let mut queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    queue.background.push_front(pipeline);
+    let _ = pool
+        .ready
+        .wait_timeout(queue, MEMORY_RETRY)
+        .unwrap_or_else(PoisonError::into_inner);
+}
+
+/// Worker `index` of `pool`: builds pipelines until the process ends, or
+/// until a build of its ran so long that another worker took its place.
+/// Background workers keep to the efficiency cores below normal priority.
+fn run(pool: &'static Pool, index: usize, urgent: bool) {
     let priority = if urgent {
         Priority::Normal
     } else {
-        let _ = cpu::keep_current_thread_on(efficiency);
+        let _ = cpu::keep_current_thread_on(&pool.efficiency);
         Priority::BelowNormal
     };
     let _ = cpu::set_current_thread_priority(priority);
-    let pool = pool();
     loop {
         let Some(pipeline) = next(pool, urgent) else {
             if STARTED.get().is_some() {
@@ -461,10 +602,14 @@ fn run(urgent: bool, efficiency: &[u32]) {
             }
             continue;
         };
-        let low_builder = if !urgent && !pipeline.is_wanted() {
-            wait_for_memory()
-        } else {
+        let admitted = if urgent || pipeline.is_wanted() {
             None
+        } else if let Some(admitted) = admit() {
+            Some(admitted)
+        } else {
+            put_back(pool, pipeline);
+            report(pool, false);
+            continue;
         };
         let Some(description) = pipeline.take() else {
             continue;
@@ -474,14 +619,19 @@ fn run(urgent: bool, efficiency: &[u32]) {
         if wanted {
             let _ = cpu::set_current_thread_priority(Priority::Normal);
         }
+        note_busy(index, Some(example(&pipeline, &description)));
         let timing = pipeline.build(&description);
+        let replaced = note_busy(index, None);
         if wanted {
             let _ = cpu::set_current_thread_priority(priority);
         }
-        drop(low_builder);
+        drop(admitted);
         finished(&pipeline, &description, timing);
         let idle = pool.busy.fetch_sub(1, Ordering::AcqRel) == 1;
         report(pool, idle);
+        if replaced && !urgent {
+            return;
+        }
     }
 }
 
@@ -554,14 +704,16 @@ fn example(pipeline: &Pipeline, description: &Description) -> String {
     format!("{} from {:#x}", names.join(" + "), pipeline.method().slot())
 }
 
-/// Logs progress every [`REPORT_EVERY`], and when the queue runs dry.
-fn report(pool: &Pool, idle: bool) {
+/// Logs progress every [`REPORT_EVERY`], and when the queue runs dry,
+/// having another worker take the place of any build that ran too long.
+fn report(pool: &'static Pool, idle: bool) {
+    replace_overdue(pool);
     let since = STARTED.get().map_or(Duration::ZERO, Instant::elapsed);
     let now = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
     let last = STATS.reported.load(Ordering::Relaxed);
     let queued = {
         let queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        queue.background.len() + queue.wanted.len()
+        queue.background.len() + queue.earlier.len() + queue.wanted.len()
     };
     let drained = idle && queued == 0;
     let due = now.saturating_sub(last) >= u64::try_from(REPORT_EVERY.as_millis()).unwrap_or(5000);
@@ -575,6 +727,7 @@ fn report(pool: &Pool, idle: bool) {
     }
     let [made, kept, refused] = program::counts();
     let memory = ravana_sys::memory::process();
+    let free = ravana_sys::memory::status().ok();
     tracing::info!(
         target: "pipelines",
         pipelines = make::count(),
@@ -584,6 +737,8 @@ fn report(pool: &Pool, idle: bool) {
         queued,
         programs = format_args!("{made} translated, {kept} from disk, {refused} refused, ms p50 {:.1} p90 {:.1} max {:.1}", STATS.programs.quantile(0.5), STATS.programs.quantile(0.9), STATS.programs.most_ms()),
         memory_mib = format_args!("private {} working set {}", memory.private >> 20, memory.working_set >> 20),
+        free_mib = format_args!("commit {} physical {}", free.map_or(0, |status| status.commit_available >> 20), free.map_or(0, |status| status.available_physical >> 20)),
+        busy = busy_list(),
         call_us = format_args!("p50 {:.0} p99 {:.0} max {:.0}", STATS.call_times.quantile_us(0.5), STATS.call_times.quantile_us(0.99), STATS.call_times.most_ms() * 1000.0),
         seconds = since.as_secs(),
         "pipelines"
@@ -599,6 +754,29 @@ fn report(pool: &Pool, idle: bool) {
             .is_ok()
     {
         log_reasons();
+    }
+}
+
+/// What each busy worker builds and for how long, as one line.
+fn busy_list() -> String {
+    let busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+    let listed: Vec<String> = busy
+        .iter()
+        .enumerate()
+        .filter_map(|(index, building)| {
+            building.as_ref().map(|building| {
+                format!(
+                    "{index}: {} {:.1} s",
+                    building.name,
+                    building.since.elapsed().as_secs_f64()
+                )
+            })
+        })
+        .collect();
+    if listed.is_empty() {
+        String::from("none")
+    } else {
+        listed.join("; ")
     }
 }
 

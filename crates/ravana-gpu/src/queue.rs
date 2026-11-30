@@ -6,7 +6,7 @@
 //! a PC device, work is complete as soon as it is submitted.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -594,8 +594,30 @@ const DROPPED_SHOWN: usize = 12;
 /// heartbeat was.
 static FRAMES: Mutex<(u64, Option<(Instant, u64)>)> = Mutex::new((0, None));
 
+/// The longest a frame's draws and dispatches waited for pipelines since
+/// the last heartbeat, in microseconds.
+static FRAME_WAIT_MOST: AtomicU64 = AtomicU64::new(0);
+
+/// Frames whose draws or dispatches waited for a pipeline since the last
+/// heartbeat.
+static FRAMES_WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// `value` as a float, for the log.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "times are logged, not computed with"
+)]
+fn f64_of(value: u64) -> f64 {
+    value as f64
+}
+
 /// Counts a present and logs the frame rate every [`HEARTBEAT`].
 fn heartbeat() {
+    let waited = crate::pipeline::take_frame_wait();
+    FRAME_WAIT_MOST.fetch_max(waited, Ordering::Relaxed);
+    if waited > 0 {
+        FRAMES_WAITING.fetch_add(1, Ordering::Relaxed);
+    }
     let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
     frames.0 += 1;
     let count = frames.0;
@@ -607,6 +629,8 @@ fn heartbeat() {
             frames.1 = Some((Instant::now(), count));
             drop(frames);
             let (presents, shown) = crate::present::frame_times();
+            let wait_most = FRAME_WAIT_MOST.swap(0, Ordering::Relaxed);
+            let waiting = FRAMES_WAITING.swap(0, Ordering::Relaxed);
             let ms = |micros: u32| format!("{:.2}", f64::from(micros) / 1000.0);
             tracing::info!(
                 target: "d3d12",
@@ -618,6 +642,8 @@ fn heartbeat() {
                 shown_ms_p50 = ms(shown.p50),
                 shown_ms_p99 = ms(shown.p99),
                 shown = shown.count,
+                pipeline_wait_ms_most = format_args!("{:.1}", f64_of(wait_most) / 1000.0),
+                frames_waiting = waiting,
                 "frames presented"
             );
             log_dropped(presented);
