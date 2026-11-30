@@ -4,8 +4,10 @@
 //! The console's formats become the PC's here, and state the PC refuses
 //! but the console ignores is set aside.
 
+use std::fmt::Write as _;
 use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use ravana_shader::dxil::container::Kind;
 use windows::Win32::Graphics::Direct3D12::{
@@ -35,8 +37,9 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::BOOL;
 use windows::core::{Interface, PCSTR};
 
-use crate::pipeline::root::Roots;
+use crate::pipeline::root::{self, Roots};
 use crate::pipeline::state::{GraphicsState, Topology};
+use crate::pipeline::stored;
 use crate::pipeline::why::Why;
 
 /// The console's 16-bit depth formats with stencil, which the PC makes
@@ -138,7 +141,19 @@ pub(crate) fn compute(
         CS: bytecode(cs),
         ..Default::default()
     };
-    let pipeline = unsafe { device.CreateComputePipelineState(&raw const desc) };
+    let name = stored::name(&[b"compute", &root::COMPUTE_FLAGS.to_le_bytes(), cs]);
+    let pipeline = stored::load_compute(&name, &desc).map_or_else(
+        || {
+            let started = Instant::now();
+            let made: windows::core::Result<ID3D12PipelineState> =
+                unsafe { device.CreateComputePipelineState(&raw const desc) };
+            if let Ok(made) = &made {
+                stored::keep(&name, made, started.elapsed());
+            }
+            made
+        },
+        Ok,
+    );
     drop(ManuallyDrop::into_inner(desc.pRootSignature));
     pipeline.map_err(|error| Why::Host(error.message()))
 }
@@ -403,9 +418,60 @@ pub(crate) fn graphics(
         host.samples,
     );
     let desc = stream.desc();
+    let state = identity(&host);
+    let name = stored::name(&[
+        if kind == Kind::Mesh {
+            b"mesh"
+        } else {
+            b"vertex"
+        },
+        &root::GRAPHICS_FLAGS.to_le_bytes(),
+        main,
+        geometry.unwrap_or_default(),
+        pixel.unwrap_or_default(),
+        state.as_bytes(),
+    ]);
+    if let Some(loaded) = stored::load_graphics(&name, &desc) {
+        return Ok(loaded);
+    }
+    let started = Instant::now();
     let pipeline: windows::core::Result<ID3D12PipelineState> =
         unsafe { device.CreatePipelineState(&raw const desc) };
+    if let Ok(made) = &pipeline {
+        stored::keep(&name, made, started.elapsed());
+    }
     pipeline.map_err(|error| Why::Host(error.message()))
+}
+
+/// Everything `host` sets, as text that names it the same in every run:
+/// the input elements' names by their text, not where they lie.
+fn identity(host: &HostState) -> String {
+    let mut text = format!(
+        "{:?} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        host.blend,
+        host.sample_mask,
+        host.rasterizer,
+        host.depth,
+        host.strip_cut,
+        host.topology,
+        host.targets,
+        host.depth_format,
+        host.samples
+    );
+    for input in &host.inputs {
+        let name = unsafe { input.SemanticName.to_string() }.unwrap_or_default();
+        let _ = write!(
+            text,
+            " {name} {} {:?} {} {} {:?} {}",
+            input.SemanticIndex,
+            input.Format,
+            input.InputSlot,
+            input.AlignedByteOffset,
+            input.InputSlotClass,
+            input.InstanceDataStepRate
+        );
+    }
+    text
 }
 
 #[cfg(test)]

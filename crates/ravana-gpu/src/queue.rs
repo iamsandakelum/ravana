@@ -664,6 +664,7 @@ fn f64_of(value: u64) -> f64 {
 /// Counts a present and logs the frame rate every [`HEARTBEAT`].
 fn heartbeat() {
     crate::pipeline::next_frame();
+    record::collect_times();
     let waited = crate::pipeline::take_frame_wait();
     FRAME_WAIT_MOST.fetch_max(waited, Ordering::Relaxed);
     if waited > 0 {
@@ -700,6 +701,7 @@ fn heartbeat() {
             log_dropped(presented);
             log_submissions(presented);
             log_draws(presented);
+            record::log_times(presented);
             tracing::info!(
                 target: "d3d12",
                 memory = crate::pressure::figures(),

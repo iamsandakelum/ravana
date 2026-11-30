@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use super::Recorder;
+use super::timing::Label;
 use crate::pipeline::{
     ConsoleRoot, Pipeline, PipelineKind, RootInputs, Topology, console_root_of, pipeline_of, roots,
 };
@@ -1097,6 +1098,19 @@ impl Recorder {
         Ok(list)
     }
 
+    /// What the call `name` with the pipeline set runs, for its time on the
+    /// card.
+    fn label(&self, name: &'static str) -> Label {
+        let stages = self
+            .state
+            .pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.built())
+            .and_then(|built| built.as_ref().ok())
+            .map_or(&[][..], |built| &built.stages[..]);
+        Label::of(name, stages)
+    }
+
     /// Records the game's `call` with `record` on the list `ready` gave,
     /// counting it, or counting why it was dropped; traced frames log it.
     pub(super) fn record_draw(
@@ -1118,7 +1132,12 @@ impl Recorder {
                 if let Some(call) = snapshot {
                     self.snapshot(&list, call);
                 }
+                let pair = self.timed.begin(&list);
                 record(&list);
+                if let Some(pair) = pair {
+                    let label = self.label(call.0);
+                    self.timed.end(&list, pair, label);
+                }
                 RECORDED.fetch_add(1, Ordering::Relaxed);
                 None
             }

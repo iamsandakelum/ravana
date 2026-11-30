@@ -39,7 +39,7 @@ use ravana_sys::vm::Placement;
 use super::derive;
 use super::describe::{self, Description, Key, Method};
 use super::why::Why;
-use super::{cache, checked, library, make};
+use super::{cache, checked, library, make, stored};
 
 /// Where the pack's view may go: above anything the game would reserve.
 const VIEW_PLACEMENT: Placement = Placement {
@@ -309,6 +309,7 @@ pub(crate) fn run(spec: &str) -> u32 {
         Request::Keys => return u32::from(!tell_keys(&pack, &mut out)),
         Request::Build(records) => records,
     };
+    stored::turn_off();
     let _ = library::wait();
     let derivations = derivations();
     let bases = Bases::new(&pack, &derivations);

@@ -22,6 +22,7 @@ mod recipe;
 pub(crate) mod rect_tests;
 mod root;
 mod state;
+mod stored;
 mod warm;
 mod why;
 mod workers;
@@ -301,6 +302,12 @@ pub(crate) unsafe extern "system" fn create_root_signature(
     }
     let object = Object::create(&ROOT_TABLE, RootSignatureState { blob, root });
     unsafe { hand_over::<RootSignatureState>(object, iid, out) }
+}
+
+/// The name the game's shader archive gives the program of `digest`, once
+/// the archive is read, when its record has one.
+pub(crate) fn program_name(digest: &[u8; 16]) -> Option<&'static str> {
+    library::ready()?.name(digest)
 }
 
 /// A pipeline state standing for `pipeline`, for tests of lists.

@@ -346,6 +346,16 @@ fn frames_row(view: &View<'_>, inner: usize, cells: usize) -> String {
             palette,
         );
     }
+    if frames.hidden() && model.phase < Phase::Closing {
+        return status_row(
+            Mark::Info,
+            "frames",
+            Some(graphic),
+            &[piece(Tone::Quiet, "the window can't be seen: none shown")],
+            inner,
+            palette,
+        );
+    }
     let (Some(rate), Some(low), Some(time)) = (frames.rate(), frames.low(), frames.frame_time())
     else {
         let waiting = if model.phase >= Phase::Closing {

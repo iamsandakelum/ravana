@@ -177,6 +177,19 @@ pub(crate) fn host(device: u32, length: usize) -> Option<*mut u8> {
         .then(|| std::ptr::with_exposed_provenance_mut(base + offset))
 }
 
+/// The host address of `length` bytes at `device`, when one block the game
+/// was handed holds them all.
+pub(crate) fn host_in_block(device: u32, length: usize) -> Option<*mut u8> {
+    let offset = usize::try_from(device.checked_sub(DEVICE_BASE)?).ok()?;
+    let end = offset.checked_add(length)?;
+    let held = books()
+        .blocks
+        .range(..=offset)
+        .next_back()
+        .is_some_and(|(&start, &size)| end <= start + size);
+    if held { host(device, length) } else { None }
+}
+
 /// The device address of host address `address`, when audio memory holds
 /// it.
 pub(crate) fn device(address: usize) -> Option<u32> {
@@ -262,10 +275,10 @@ pub(crate) extern "system" fn is_valid(address: *const c_void, alignment: u32) -
 
 #[cfg(test)]
 mod tests {
-    use super::{DEVICE_BASE, device, give_back, host, take};
+    use super::{DEVICE_BASE, device, give_back, host, host_in_block, take};
 
-    /// Blocks are zeroed, aligned and reachable both ways; a freed block's
-    /// space is handed out again.
+    /// Blocks are zeroed, aligned and reachable both ways, and hold only
+    /// their own bytes; a freed block's space is handed out again.
     #[test]
     fn blocks() {
         let (first, address) = take(1000, 256).unwrap();
@@ -273,6 +286,12 @@ mod tests {
         assert_eq!(host(address, 1000), Some(first));
         assert_eq!(device(first.addr()), Some(address));
         assert_eq!(unsafe { first.read() }, 0);
+        assert_eq!(
+            host_in_block(address + 8, 1000),
+            Some(first.wrapping_add(8))
+        );
+        assert_eq!(host_in_block(address + 8, 1001), None);
+        assert_eq!(host_in_block(0, 1), None);
         unsafe { first.write_bytes(0xAB, 1000) };
         give_back(first.addr());
         let (again, _) = take(1000, 256).unwrap();

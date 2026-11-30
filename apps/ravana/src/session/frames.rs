@@ -106,6 +106,10 @@ pub(crate) struct Frames {
     run_times: Vec<u64>,
     /// Each second since the game started.
     seconds: Vec<Second>,
+    /// Since when the game's window can't be seen, while it can't.
+    hidden_since: Option<Duration>,
+    /// How long the window could not be seen before, after the first frame.
+    hidden_for: Duration,
 }
 
 impl Default for Frames {
@@ -122,6 +126,8 @@ impl Default for Frames {
             window_times: vec![0; BUCKETS],
             run_times: vec![0; BUCKETS],
             seconds: Vec::new(),
+            hidden_since: None,
+            hidden_for: Duration::ZERO,
         }
     }
 }
@@ -180,10 +186,51 @@ impl Frames {
         1e6 / real(self.target)
     }
 
+    /// Notes at `at` that the game's window can't be seen, when `hidden`,
+    /// or can again: it shows no frames meanwhile, which is no stall, so a
+    /// stall is timed again from when it can be seen.
+    pub(crate) fn hide(&mut self, hidden: bool, at: Duration) {
+        if hidden {
+            self.hidden_since.get_or_insert(at);
+            return;
+        }
+        if let Some(since) = self.hidden_since.take()
+            && let Some(first) = self.first
+        {
+            self.hidden_for += at.saturating_sub(since.max(first));
+        }
+        if self.last.is_some() {
+            self.last = Some(at);
+        }
+    }
+
+    /// Whether the game's window can't be seen.
+    pub(crate) const fn hidden(&self) -> bool {
+        self.hidden_since.is_some()
+    }
+
+    /// How long the window could not be seen after the first frame, up to
+    /// the last tick.
+    fn hidden_time(&self) -> Duration {
+        let Some(first) = self.first else {
+            return Duration::ZERO;
+        };
+        let ongoing = match (self.hidden_since, self.ticked) {
+            (Some(since), Some(ticked)) => ticked.saturating_sub(since.max(first)),
+            _ => Duration::ZERO,
+        };
+        self.hidden_for + ongoing
+    }
+
     /// Takes a tick at `at`: `frames` shown so far and the `times` between
-    /// those since the tick before.
+    /// those since the tick before. A tick without frames while the window
+    /// can't be seen tells nothing of the pace.
     pub(crate) fn tick(&mut self, at: Duration, frames: u64, times: &[(u16, u32)]) {
         let new = frames.saturating_sub(self.total);
+        if new == 0 && self.hidden() {
+            self.ticked = Some(at);
+            return;
+        }
         let span = self
             .ticked
             .map_or(Duration::ZERO, |ticked| at.saturating_sub(ticked));
@@ -285,10 +332,9 @@ impl Frames {
     }
 
     /// The whole run's average frame rate, from the first frame to the
-    /// last tick.
+    /// last tick, less the time the window could not be seen.
     pub(crate) fn average(&self) -> Option<f64> {
-        let (first, ticked) = (self.first?, self.ticked?);
-        let span = ticked.saturating_sub(first).as_secs_f64();
+        let span = self.shown_for().as_secs_f64();
         (span > 0.0).then(|| real(self.total.saturating_sub(1)) / span)
     }
 
@@ -297,10 +343,13 @@ impl Frames {
         quantile(&self.run_times, 0.99).map(|micros| 1e6 / real(micros.max(1)))
     }
 
-    /// How long frames were shown for: from the first to the last tick.
+    /// How long frames were shown for: from the first to the last tick,
+    /// less the time the window could not be seen.
     pub(crate) fn shown_for(&self) -> Duration {
         match (self.first, self.ticked) {
-            (Some(first), Some(ticked)) => ticked.saturating_sub(first),
+            (Some(first), Some(ticked)) => ticked
+                .saturating_sub(first)
+                .saturating_sub(self.hidden_time()),
             _ => Duration::ZERO,
         }
     }

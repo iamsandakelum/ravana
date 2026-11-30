@@ -633,7 +633,7 @@ the PC textures and the video memory blocks they sit in, upload memory and
 command lists, beside the card's use against its budget. `memory=debug` adds
 a walk over the process's memory that names its largest private allocations.
 
-Two more switches help with graphics reports:
+More switches help with graphics reports and test runs:
 
 - `RAVANA_CAPTURE=150,300,900` saves the frames the game shows at those counts
   as PNG files beside the log, and logs a hash of each so two runs can be
@@ -643,6 +643,10 @@ Two more switches help with graphics reports:
   if the graphics device is ever lost the log says whether it hung or
   faulted, how far each list of work in flight had come, and the memory the
   card faulted on, if any.
+- `RAVANA_GPU_TIMES=1` times every draw and dispatch on the graphics card,
+  and the log names the programs the card's time goes to, the busiest first,
+  with their milliseconds a frame, by the digest `ravana shaders --show`
+  takes.
 - `RAVANA_SAVES=<folder>` keeps the run's saves in that folder instead of your
   own, so a test run neither changes your progress nor depends on it.
 - `RAVANA_PANEL_COPY=<file>` writes each frame of the run's panel to that
@@ -684,7 +688,7 @@ And two for shader and streaming reports:
 - [x] Crash reports that name the game address and known causes
 - [x] Console texture layouts: the GPU's tiling for every mode on both consoles, and the console's texture computer
 - [x] The console processor's own instructions the PC's lacks: cache-line zeroing, and AMD's bit-field instructions, rewritten to run natively where the game runs them often
-- [x] Console audio hardware: the audio co-processor, compressed audio streams and the effects processor
+- [x] Console audio hardware: the audio co-processor, its Opus and XMA2 audio streams (XMA2 through Ravana's own decoder, with room for hundreds of voices on one efficiency core) and the effects processor
 - [x] The game's own libraries, loaded and started by Ravana
 - [x] Console game services, offline and all Ravana's own: task queues, one signed-in player, saves, local storage on drive `S:`, the game's installation and its parts, networking, display and narration
 - [x] The game runs its frame loop at a steady 30 frames per second
@@ -706,6 +710,7 @@ And two for shader and streaming reports:
   - [x] Borderless full screen on the game's display at its own resolution, <kbd>Alt</kbd>+<kbd>Enter</kbd> for a window
   - [x] Frames straight to the display from the discrete GPU, the route logged
   - [x] The game's output at the size the display takes (2160p, 1440p or 1080p), shown pixel for pixel, with its menus and HUD laid over it as the console's display does
+  - [x] The game keeps its own pace while its window can't be seen: minimised, behind the lock screen or on a display that is off
   - [x] Every display named with its refresh range, frame times measured as presented and as shown
 
 **Platform**
@@ -767,7 +772,9 @@ threads plus one more for anything the game is about to draw with; the rest
 are built the moment a draw first asks, from the driver's cache that
 `ravana warm` fills in processes of their own. Building all 52,000 the game
 asks for at its start inside its process held about 4 GB of RAM. Translations
-are kept on disk for the next start. The first build of a large compute
+are kept on disk for the next start, and pipelines the driver took 100 ms or
+more to build go into a pipeline library in Ravana's cache, which the next start
+loads at once even when the driver's own cache has let them go. The first build of a large compute
 pipeline can take seconds, which is why `ravana warm` builds every pipeline
 before first play. While the game plays, building ahead waits whenever it
 would leave less than 2 GB of memory free to commit or less than 1 GB of RAM
@@ -853,7 +860,7 @@ Finally it runs the game's start-up code as normal.
 | `crates/ravana-rt` | Runtime library inside the game's process | Working |
 | `crates/ravana-hle` | Console system services and the game runtime's services | Working for the whole boot |
 | `crates/ravana-input` | The console's input system: controllers through XInput, the keyboard and mouse as a controller | Working; mouse aim and prompts next |
-| `crates/ravana-audio` | The console's audio hardware: co-processor, compressed streams, effects | Answers the game; sound output next |
+| `crates/ravana-audio` | The console's audio hardware: co-processor, Opus and XMA2 decoding, effects | Decodes the game's audio; sound output next |
 | `crates/ravana-gpu` | Console Direct3D 12: the game's memory on the card, views, textures, pipelines, presentation | Pipelines and textures made; command lists next |
 | `crates/ravana-shader` | The console GPU's shaders: archives, containers, native programs, machine code decoder and disassembler; PC programs written as DXIL | Decodes every program; translates 99.7 % of them |
 | `crates/ravana-formats` | The console GPU's texture tiling and formats, and BCPack unpacking | Done for textures |

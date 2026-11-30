@@ -721,6 +721,17 @@ impl Model {
                 }
             }
             Meaning::FirstFrame => self.reach(Phase::StartScreen),
+            Meaning::Hidden => {
+                self.frames.hide(true, at);
+                self.feed.count(
+                    "hidden",
+                    Mark::Info,
+                    at,
+                    "the game's window can't be seen: no frames are shown",
+                    times,
+                );
+            }
+            Meaning::Visible => self.frames.hide(false, at),
             Meaning::Saved => {
                 if self.phase == Phase::Closing {
                     self.saved.get_or_insert(true);
@@ -906,7 +917,7 @@ impl Model {
     }
 
     /// Tells of a game with no first frame after a minute, frames that
-    /// stopped, and a game that says nothing.
+    /// stopped while its window can be seen, and a game that says nothing.
     fn watch_quiet(&mut self, now: Duration) {
         if !self.running() {
             return;
@@ -924,7 +935,11 @@ impl Model {
                 String::new(),
             );
         }
-        let still = self.frames.last().map(|last| now.saturating_sub(last));
+        let still = self
+            .frames
+            .last()
+            .filter(|_| !self.frames.hidden())
+            .map(|last| now.saturating_sub(last));
         match still {
             Some(still) if still >= SILENT && !self.told.was(Lasting::Stalled) => {
                 self.told.set(Lasting::Stalled, true);
@@ -966,6 +981,9 @@ impl Model {
                 "no word from the game for {}",
                 panel::duration(silent)
             ));
+        }
+        if self.frames.hidden() {
+            return None;
         }
         let Some(last) = self.frames.last() else {
             let started = self.started?;

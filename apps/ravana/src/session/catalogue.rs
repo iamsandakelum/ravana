@@ -29,6 +29,10 @@ pub(crate) enum Meaning {
     FrameInterval,
     /// The game's first frame.
     FirstFrame,
+    /// The game's window can't be seen, so it shows no frames.
+    Hidden,
+    /// The game's window can be seen again.
+    Visible,
     /// The game signed its user in.
     SignedIn,
     /// The game's saves are open.
@@ -74,7 +78,7 @@ pub(crate) enum Match {
 
 /// The events of note: target, the message or the text it starts with up
 /// to its first filled-in part, how it matches, and what it means.
-pub(crate) const KEYS: [(&str, &str, Match, Meaning); 26] = [
+pub(crate) const KEYS: [(&str, &str, Match, Meaning); 28] = [
     (
         "ravana_rt",
         "imports bound; running TLS callbacks",
@@ -119,6 +123,18 @@ pub(crate) const KEYS: [(&str, &str, Match, Meaning); 26] = [
         "the game presented its first frame",
         Match::Whole,
         Meaning::FirstFrame,
+    ),
+    (
+        "d3d12",
+        "the window can't be seen: frames keep the game's pace without the display",
+        Match::Whole,
+        Meaning::Hidden,
+    ),
+    (
+        "d3d12",
+        "the window is visible again",
+        Match::Whole,
+        Meaning::Visible,
     ),
     (
         "runtime",
@@ -279,6 +295,8 @@ pub(crate) const fn row(meaning: Meaning) -> Option<(Mark, &'static str)> {
         | Meaning::DeviceReady
         | Meaning::Route
         | Meaning::FrameInterval
+        | Meaning::Hidden
+        | Meaning::Visible
         | Meaning::Saved
         | Meaning::Titled => return None,
     })

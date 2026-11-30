@@ -660,6 +660,71 @@ fn tells_a_quiet_game() {
     assert!(quiet.starts_with("no new frame for"), "{quiet}");
 }
 
+/// A window that can't be seen shows no frames, which is no stall, and its
+/// time is left out of the run's average.
+#[test]
+fn hidden_window_is_no_stall() {
+    let mut model = readme_sample();
+    let started = 0.4;
+    let hidden = "the window can't be seen: frames keep the game's pace without the display";
+    model.apply(
+        Record::Event(event(23_500, Level::INFO, "d3d12", hidden, &[])),
+        at(started + 23.5),
+    );
+    let frames = model.frames.total();
+    for ms in (23_750..=53_500).step_by(250) {
+        let now = at(started) + Duration::from_millis(ms);
+        model.apply(
+            Record::Tick(Tick {
+                ms,
+                frames,
+                ..Tick::default()
+            }),
+            now,
+        );
+        model.sample(figures(13.2, 0), now);
+    }
+    let now = at(started + 53.5);
+    assert_eq!(model.quiet(now), None);
+    let lines = draw(&model, now, 81, 40, &PLAIN);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("» frames") && line.contains("can't be seen")),
+        "{lines:#?}"
+    );
+    model.apply(
+        Record::Event(event(
+            53_500,
+            Level::INFO,
+            "d3d12",
+            "the window is visible again",
+            &[],
+        )),
+        now,
+    );
+    play(
+        &mut model,
+        started,
+        &Play {
+            start: 53_500,
+            first: 53_500,
+            to: 60_000,
+            hitches: Vec::new(),
+            card: 4.9,
+            pipelines: (51_894, 0),
+            upload: 0,
+        },
+    );
+    assert!(
+        !model.feed.rows().any(|row| row.mark == Mark::Warning),
+        "{:#?}",
+        model.feed.rows().collect::<Vec<_>>()
+    );
+    let average = model.frames.average().unwrap();
+    assert!((29.0..31.0).contains(&average), "{average}");
+}
+
 /// The summary tells how the run ended, with what failed before a crash.
 #[test]
 fn sums_up() {
