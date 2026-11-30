@@ -631,7 +631,7 @@ And two for shader and streaming reports:
 - [x] Crash reports that name the game address and known causes
 - [x] Console texture layouts: the GPU's tiling for every mode on both consoles, and the console's texture computer
 - [x] The console processor's own instructions the PC's lacks: cache-line zeroing, and AMD's bit-field instructions, rewritten to run natively where the game runs them often
-- [x] Console audio hardware: the audio co-processor, compressed audio streams and the effects processor
+- [x] Console audio hardware: the audio co-processor, its Opus and XMA2 audio streams (XMA2 through Ravana's own decoder, with room for hundreds of voices on one efficiency core) and the effects processor
 - [x] The game's own libraries, loaded and started by Ravana
 - [x] Console game services, offline and all Ravana's own: task queues, one signed-in player, saves, local storage on drive `S:`, the game's installation and its parts, networking, display and narration
 - [x] The game runs its frame loop at a steady 30 frames per second
@@ -799,7 +799,7 @@ Finally it runs the game's start-up code as normal.
 | `crates/ravana-rt` | Runtime library inside the game's process | Working |
 | `crates/ravana-hle` | Console system services and the game runtime's services | Working for the whole boot |
 | `crates/ravana-input` | The console's input system: controllers through XInput, the keyboard and mouse as a controller | Working; mouse aim and prompts next |
-| `crates/ravana-audio` | The console's audio hardware: co-processor, compressed streams, effects | Answers the game; sound output next |
+| `crates/ravana-audio` | The console's audio hardware: co-processor, Opus and XMA2 decoding, effects | Decodes the game's audio; sound output next |
 | `crates/ravana-gpu` | Console Direct3D 12: the game's memory on the card, views, textures, pipelines, presentation | Pipelines and textures made; command lists next |
 | `crates/ravana-shader` | The console GPU's shaders: archives, containers, native programs, machine code decoder and disassembler; PC programs written as DXIL | Decodes every program; translates 99.7 % of them |
 | `crates/ravana-formats` | The console GPU's texture tiling and formats, and BCPack unpacking | Done for textures |
