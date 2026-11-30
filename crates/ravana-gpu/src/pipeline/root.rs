@@ -200,6 +200,7 @@ impl ConsoleRoot {
     }
 
     /// How many parameters it has.
+    #[cfg(test)]
     pub(crate) fn count(&self) -> usize {
         usize::from(self.count)
     }

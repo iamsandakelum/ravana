@@ -9,7 +9,9 @@
 //! Nothing runs on the GPU before the device exists and every arena the
 //! game has made so far is open, so the first submission waits for both;
 //! after that, a submission made while arenas are still being opened waits
-//! in line, as behind a gate, until every arena made before it is open.
+//! in line, as behind a gate, until every arena made before it is open,
+//! and one made while textures are being uploaded until those queued
+//! before it are done.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -35,6 +37,9 @@ use crate::{barrier, title};
 
 /// How long the first submission waits for the game's arenas to open.
 const OPEN_WAIT: Duration = Duration::from_secs(20);
+
+/// How long a queue's work may wait behind a gate before it is logged.
+const LONG_HOLD: Duration = Duration::from_secs(2);
 
 /// Lists a queue records for itself with one allocator before it takes
 /// another.
@@ -99,6 +104,9 @@ pub(crate) enum Step {
     /// Holds what follows until the first this many arenas put in line to
     /// open are open.
     Open(u64),
+    /// Holds what follows until the first this many texture uploads queued
+    /// are done.
+    Uploads(u64),
     /// Copies page-directory entries in queue order.
     Remap(Remap),
     /// Signals the queue's timeline.
@@ -128,6 +136,9 @@ struct Line {
     own: Own,
     /// The last value signalled on the drain fence.
     drained: u64,
+    /// Since when the step at the front has been held, and whether that
+    /// was logged.
+    held_since: Option<(Instant, bool)>,
 }
 
 /// A PC queue behind a console queue.
@@ -202,11 +213,15 @@ impl HostQueue {
         let started = Instant::now();
         title::publish();
         let generation = title::title().generation();
+        let uploads = crate::upload::generation();
         let mut line = self.line();
         let value = self.timeline.next();
         let was_held = !line.held.is_empty();
         if !title::title().opened_through(generation) {
             line.held.push_back(Step::Open(generation));
+        }
+        if !crate::upload::done_through(uploads) {
+            line.held.push_back(Step::Uploads(uploads));
         }
         line.held.extend(steps);
         line.held.push_back(Step::Timeline(value));
@@ -236,13 +251,59 @@ impl HostQueue {
             let closed = match &step {
                 Step::Gate(gate) => !gate.open(),
                 Step::Open(generation) => !title::title().opened_through(*generation),
+                Step::Uploads(generation) => !crate::upload::done_through(*generation),
                 _ => false,
             };
             if closed {
                 line.held.push_front(step);
+                if line.held_since.is_none() {
+                    line.held_since = Some((Instant::now(), false));
+                }
                 return;
             }
+            line.held_since = None;
             self.run(line, step);
+        }
+    }
+
+    /// Logs once the step that has held the queue's work longer than
+    /// [`LONG_HOLD`], with what it waits for.
+    fn note_long_hold(&self, line: &mut Line) {
+        let Some((since, false)) = line.held_since else {
+            return;
+        };
+        if since.elapsed() < LONG_HOLD {
+            return;
+        }
+        line.held_since = Some((since, true));
+        let waiting = line.held.len();
+        match line.held.front() {
+            Some(Step::Gate(gate)) => tracing::warn!(
+                target: "d3d12",
+                queue = self.index,
+                waiting,
+                va = format_args!("{:#x}", gate.va),
+                compare = gate.compare,
+                reference = gate.reference,
+                memory = ?gate.memory(),
+                "a queue's work has waited over two seconds for memory"
+            ),
+            Some(Step::Open(generation)) => tracing::warn!(
+                target: "d3d12",
+                queue = self.index,
+                waiting,
+                arenas = generation,
+                done = title::title().done(),
+                "a queue's work has waited over two seconds for arenas to open"
+            ),
+            Some(Step::Uploads(generation)) => tracing::warn!(
+                target: "d3d12",
+                queue = self.index,
+                waiting,
+                uploads = generation,
+                "a queue's work has waited over two seconds for texture uploads"
+            ),
+            _ => {}
         }
     }
 
@@ -255,7 +316,9 @@ impl HostQueue {
         }
         self.run_held(&mut line);
         let held = !line.held.is_empty();
-        if !held {
+        if held {
+            self.note_long_hold(&mut line);
+        } else {
             HELD.fetch_sub(1, Ordering::AcqRel);
         }
         held
@@ -286,7 +349,7 @@ impl HostQueue {
                 value,
                 previous,
             } => self.write_value(line, fence, &host, target.as_ref(), value, previous),
-            Step::Gate(_) | Step::Open(_) => {}
+            Step::Gate(_) | Step::Open(_) | Step::Uploads(_) => {}
             Step::Remap(plan) => self.record_remap(line, &plan),
             Step::Timeline(value) => {
                 let _ = unsafe { self.queue.Signal(self.timeline.fence(), value) };

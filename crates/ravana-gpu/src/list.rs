@@ -17,7 +17,6 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::{GUID, Interface};
 
-use crate::memory::Block;
 use crate::object::{
     E_INVALIDARG, Kind, Object, PAGEABLE, S_OK, SLOTS, Table, add_ref, hand_over, kind,
     missing_slots, query, release, table,
@@ -25,9 +24,6 @@ use crate::object::{
 use crate::record::Recorder;
 use crate::submit::Step;
 use crate::timeline::Stamp;
-
-/// Bytes of each block upload allocations come from.
-const UPLOAD_BLOCK: usize = 1 << 20;
 
 /// Calls taken and dropped, one bit per slot, for the log.
 static TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -78,6 +74,12 @@ static LIST_TABLE: Table = Table({
     slots[74] = wait64 as *const ();
     slots[139] = reset_x as *const ();
     slots[148] = allocate_upload as *const ();
+    let mut index = 0;
+    while index < crate::calls::SLOTS.len() {
+        let (slot, method) = crate::calls::SLOTS[index];
+        slots[slot] = method;
+        index += 1;
+    }
     slots
 });
 
@@ -119,7 +121,8 @@ pub(crate) struct ListState {
     pipeline_shadow: [u32; 8],
     /// Room the newer layout uses past 0x560.
     newer: [u32; 256],
-    /// Memory handed out for uploads, kept until the list is reset.
+    /// Memory handed out for uploads, kept until the list is reset and
+    /// the GPU has passed its last submission.
     uploads: Mutex<Uploads>,
     /// The recording into PC lists.
     recording: Recording,
@@ -139,6 +142,10 @@ impl Drop for ListState {
     fn drop(&mut self) {
         let stamp = *self.stamp.get_mut().unwrap_or_else(PoisonError::into_inner);
         self.recording.0.get_mut().retire(&stamp);
+        self.uploads
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .give_back(&stamp);
     }
 }
 
@@ -148,10 +155,16 @@ impl Drop for ListState {
 ///
 /// `this` is a list of Ravana's that no other thread records or submits
 /// meanwhile.
-unsafe fn recording<R>(this: *mut c_void, record: impl FnOnce(&mut Recorder) -> R) -> R {
+pub(crate) unsafe fn recording<R>(this: *mut c_void, record: impl FnOnce(&mut Recorder) -> R) -> R {
+    let started = std::time::Instant::now();
     let list = unsafe { Object::<ListState>::get(this) };
-    record(unsafe { &mut *list.recording.0.get() })
+    let result = record(unsafe { &mut *list.recording.0.get() });
+    CALL_TIMES.since(started);
+    result
 }
+
+/// The time each list call the recording took took.
+pub(crate) static CALL_TIMES: crate::stats::Histogram = crate::stats::Histogram::new();
 
 /// Adds the steps that run the closed list at `this` to `steps`, batching
 /// its PC lists into `batch`.
@@ -182,13 +195,57 @@ pub(crate) unsafe fn submitted(this: *mut c_void, index: usize, value: u64) {
         .mark(index, value);
 }
 
-/// Upload memory a list has handed out.
+/// Upload memory a list has handed out: chunks of title memory of
+/// Ravana's own, the last one being filled, and pieces too large for one.
 #[derive(Debug, Default)]
 struct Uploads {
-    /// Blocks in use; the last one is being filled.
-    blocks: Vec<Block>,
-    /// Bytes used of the last block.
+    /// Chunks in use; the last one is being filled.
+    chunks: Vec<usize>,
+    /// Bytes used of the last chunk.
     used: usize,
+    /// Pieces too large for a chunk.
+    large: Vec<crate::own::Own>,
+}
+
+impl Uploads {
+    /// `bytes` aligned to `alignment`, a power of two; its address, or
+    /// `None` when there is no memory or the alignment is beyond what a
+    /// chunk or a section has.
+    fn take(&mut self, bytes: usize, alignment: usize) -> Option<usize> {
+        if bytes > crate::own::CHUNK {
+            if alignment > 64 << 10 {
+                return None;
+            }
+            let piece = crate::own::large(bytes)?;
+            let base = piece.base();
+            self.large.push(piece);
+            return Some(base);
+        }
+        if alignment > crate::own::CHUNK {
+            return None;
+        }
+        let start = self.used.next_multiple_of(alignment);
+        let start = if !self.chunks.is_empty() && start + bytes <= crate::own::CHUNK {
+            start
+        } else {
+            self.chunks.push(crate::own::chunk()?);
+            0
+        };
+        self.used = start + bytes;
+        Some(self.chunks.last()? + start)
+    }
+
+    /// Gives every chunk and piece back, to be lent again once the GPU has
+    /// passed `stamp`.
+    fn give_back(&mut self, stamp: &Stamp) {
+        for chunk in self.chunks.drain(..) {
+            crate::own::give_chunk(chunk, stamp);
+        }
+        for piece in self.large.drain(..) {
+            crate::own::give_large(piece, stamp);
+        }
+        self.used = 0;
+    }
 }
 
 impl Kind for ListState {
@@ -344,17 +401,24 @@ unsafe extern "system" fn close(this: *mut c_void) -> i32 {
 unsafe extern "system" fn reset(
     this: *mut c_void,
     _allocator: *mut c_void,
-    _pipeline: *mut c_void,
+    pipeline: *mut c_void,
 ) -> i32 {
     let list = unsafe { Object::<ListState>::get(this) };
-    *list.uploads.lock().unwrap_or_else(PoisonError::into_inner) = Uploads::default();
     let stamp = std::mem::take(&mut *list.stamp.lock().unwrap_or_else(PoisonError::into_inner));
-    unsafe { recording(this, |recorder| recorder.reset(&stamp)) };
+    list.uploads
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .give_back(&stamp);
+    let record = |recorder: &mut Recorder| {
+        recorder.reset(&stamp);
+        unsafe { recorder.clear_state(pipeline) };
+    };
+    unsafe { recording(this, record) };
     S_OK
 }
 
 /// Counts a call of `slot` the recording did not take.
-fn drop_call(slot: usize) {
+pub(crate) fn drop_call(slot: usize) {
     if let Some(count) = DROPPED.get(slot) {
         count.fetch_add(1, Ordering::Relaxed);
     }
@@ -454,25 +518,12 @@ unsafe extern "system" fn allocate_upload(this: *mut c_void, size: u64, alignmen
     if !alignment.is_power_of_two() {
         return std::ptr::null_mut();
     }
-    let mut uploads = list.uploads.lock().unwrap_or_else(PoisonError::into_inner);
-    let fits = uploads.blocks.last().is_some_and(|block| {
-        let start = uploads.used.next_multiple_of(alignment);
-        start + size <= block.size()
-    });
-    if !fits {
-        let Some(block) = Block::new(size.max(UPLOAD_BLOCK), alignment) else {
-            return std::ptr::null_mut();
-        };
-        uploads.blocks.push(block);
-        uploads.used = 0;
-    }
-    let start = uploads.used.next_multiple_of(alignment);
-    uploads.used = start + size;
-    let base = uploads
-        .blocks
-        .last()
-        .map_or(0, |block| usize::try_from(block.address()).unwrap_or(0));
-    (base + start) as *mut u8
+    let address = list
+        .uploads
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take(size, alignment);
+    address.map_or(std::ptr::null_mut(), std::ptr::with_exposed_provenance_mut)
 }
 
 /// The taken-call entries for the listed slots.

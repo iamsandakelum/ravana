@@ -1,0 +1,1095 @@
+//! What the game sets on a list for its draws and dispatches, kept as it
+//! set it, and how a draw or dispatch applies it to the PC list: the
+//! views and samplers, the PC root signature, the pipeline, each stage's
+//! context, the input assembler, the targets and the rasterizer's state,
+//! each only when it changed since the PC list last had it. A PC list
+//! opened after a cut starts with nothing, so everything is applied again.
+
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_INDEX_BUFFER_VIEW, D3D12_SHADING_RATE,
+    D3D12_SHADING_RATE_COMBINER, D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT,
+    ID3D12GraphicsCommandList7,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
+
+use super::Recorder;
+use crate::pipeline::{
+    ConsoleRoot, Pipeline, PipelineKind, RootInputs, Topology, console_root_of, pipeline_of, roots,
+};
+use crate::stats::Histogram;
+
+/// The graphics bind point.
+pub(crate) const GRAPHICS: usize = 0;
+
+/// The compute bind point.
+pub(crate) const COMPUTE: usize = 1;
+
+/// Root parameters and constants a bind point holds.
+const ROOT_SLOTS: usize = 64;
+
+/// Vertex buffer slots.
+const VERTEX_SLOTS: usize = 32;
+
+/// Render target slots.
+const TARGET_SLOTS: usize = 8;
+
+/// Viewport and scissor slots.
+const VIEWPORT_SLOTS: usize = 16;
+
+/// Bytes between a range of render-target records.
+const TARGET_RECORD: u64 = 128;
+
+/// How long a draw waits for the arena holding a buffer it reads.
+const OPEN_WAIT: Duration = Duration::from_millis(500);
+
+/// The scissor of no clipping, used until the game sets one.
+const WHOLE: RECT = RECT {
+    left: 0,
+    top: 0,
+    right: 16_384,
+    bottom: 16_384,
+};
+
+/// `DispatchX` flag: the counts are threads, not groups.
+const THREAD_COUNTS: u32 = 0x20;
+
+/// Groups of state applied at the next draw.
+mod dirty {
+    /// Vertex buffers.
+    pub(super) const VERTICES: u32 = 1;
+    /// The index buffer.
+    pub(super) const INDEX: u32 = 2;
+    /// Render targets and the depth buffer.
+    pub(super) const TARGETS: u32 = 4;
+    /// Viewports.
+    pub(super) const VIEWPORTS: u32 = 8;
+    /// Scissor rectangles.
+    pub(super) const SCISSORS: u32 = 16;
+    /// The blend factor.
+    pub(super) const BLEND: u32 = 32;
+    /// The stencil reference.
+    pub(super) const STENCIL: u32 = 64;
+    /// The depth bounds.
+    pub(super) const BOUNDS: u32 = 128;
+    /// The shading rate.
+    pub(super) const RATE: u32 = 256;
+    /// All of them.
+    pub(super) const ALL: u32 = 511;
+}
+
+/// Why a draw or dispatch was dropped, for the heartbeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dropped {
+    /// No pipeline was set.
+    NoPipeline,
+    /// The pipeline could not be built.
+    Refused,
+    /// A compute pipeline for a draw or the other way round.
+    Mismatch,
+    /// A mesh dispatch of more than one row of groups, or with its
+    /// arguments in memory, not run yet.
+    Mesh,
+    /// The root signature is not one Ravana read.
+    NoRoot,
+    /// A primitive topology the pipeline cannot draw.
+    Topology,
+    /// A program's code could not be put in title memory.
+    Code,
+    /// No upload memory for a context.
+    Memory,
+    /// No PC device, list, views or samplers.
+    Device,
+    /// A dispatch counted in threads.
+    Threads,
+}
+
+impl Dropped {
+    /// Every reason, in the order of [`DROPS`].
+    pub(crate) const ALL: [Self; 10] = [
+        Self::NoPipeline,
+        Self::Refused,
+        Self::Mismatch,
+        Self::Mesh,
+        Self::NoRoot,
+        Self::Topology,
+        Self::Code,
+        Self::Memory,
+        Self::Device,
+        Self::Threads,
+    ];
+
+    /// Its name, for logs.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::NoPipeline => "no_pipeline",
+            Self::Refused => "refused",
+            Self::Mismatch => "mismatch",
+            Self::Mesh => "mesh",
+            Self::NoRoot => "no_root",
+            Self::Topology => "topology",
+            Self::Code => "code",
+            Self::Memory => "memory",
+            Self::Device => "device",
+            Self::Threads => "threads",
+        }
+    }
+
+    /// Its index in [`DROPS`].
+    const fn index(self) -> usize {
+        match self {
+            Self::NoPipeline => 0,
+            Self::Refused => 1,
+            Self::Mismatch => 2,
+            Self::Mesh => 3,
+            Self::NoRoot => 4,
+            Self::Topology => 5,
+            Self::Code => 6,
+            Self::Memory => 7,
+            Self::Device => 8,
+            Self::Threads => 9,
+        }
+    }
+
+    /// Counts one draw or dispatch dropped for it.
+    pub(crate) fn count(self) {
+        if let Some(count) = DROPS.get(self.index()) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Draws and dispatches dropped since the last count, by reason.
+static DROPS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// Draws and dispatches recorded since the last count.
+static RECORDED: AtomicU64 = AtomicU64::new(0);
+
+/// Contexts written, and those a draw reused from the one before, since
+/// the last count.
+static CONTEXTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Vertex and index buffers that are not in an open arena, since the last
+/// count.
+static UNRESOLVED: AtomicU64 = AtomicU64::new(0);
+
+/// The time each draw and dispatch took to record.
+pub(crate) static DRAW_TIMES: Histogram = Histogram::new();
+
+/// What draws and dispatches did since the last count: recorded, dropped
+/// by reason, contexts written and reused, and buffers not in an arena.
+pub(crate) fn counts() -> (u64, [u64; 10], [u64; 2], u64) {
+    (
+        RECORDED.swap(0, Ordering::Relaxed),
+        DROPS
+            .each_ref()
+            .map(|count| count.swap(0, Ordering::Relaxed)),
+        CONTEXTS
+            .each_ref()
+            .map(|count| count.swap(0, Ordering::Relaxed)),
+        UNRESOLVED.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// A vertex buffer as the game set it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub(crate) struct VertexView {
+    /// Its title address.
+    pub(crate) va: u64,
+    /// Its bytes.
+    pub(crate) bytes: u32,
+    /// Bytes per vertex.
+    pub(crate) stride: u32,
+}
+
+/// The index buffer as the game set it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub(crate) struct IndexView {
+    /// Its title address.
+    pub(crate) va: u64,
+    /// Its bytes.
+    pub(crate) bytes: u32,
+    /// Its format: 16 or 32-bit indices.
+    pub(crate) format: u32,
+}
+
+/// One bind point's root signature and arguments.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Root {
+    /// The game's root signature, as an address.
+    signature: usize,
+    /// Each parameter's table handle or view address.
+    arguments: [u64; ROOT_SLOTS],
+    /// The root constants, every parameter's at its base.
+    constants: [u32; ROOT_SLOTS],
+}
+
+impl Default for Root {
+    /// No root signature and nothing set.
+    fn default() -> Self {
+        Self {
+            signature: 0,
+            arguments: [0; ROOT_SLOTS],
+            constants: [0; ROOT_SLOTS],
+        }
+    }
+}
+
+impl Root {
+    /// The game's root signature, if Ravana read it.
+    fn console(&self) -> Option<&ConsoleRoot> {
+        unsafe { console_root_of(std::ptr::with_exposed_provenance(self.signature)) }
+    }
+}
+
+/// What the game set on a list, as it set it.
+#[derive(Debug, Clone)]
+pub(crate) struct State {
+    /// The pipeline.
+    pipeline: Option<Arc<Pipeline>>,
+    /// The graphics and compute root signatures and arguments.
+    roots: [Root; 2],
+    /// The starts of the view and sampler heaps.
+    heaps: [u64; 2],
+    /// The primitive topology.
+    topology: u32,
+    /// The index buffer.
+    index: IndexView,
+    /// The vertex buffers.
+    vertices: [VertexView; VERTEX_SLOTS],
+    /// Vertex buffer slots set, from the first.
+    vertex_count: usize,
+    /// The render targets' record addresses.
+    targets: [u64; TARGET_SLOTS],
+    /// Render targets set.
+    target_count: usize,
+    /// The depth buffer's record address.
+    depth: u64,
+    /// The viewports.
+    viewports: [D3D12_VIEWPORT; VIEWPORT_SLOTS],
+    /// Viewports set.
+    viewport_count: usize,
+    /// The scissor rectangles.
+    scissors: [RECT; VIEWPORT_SLOTS],
+    /// Scissor rectangles set.
+    scissor_count: usize,
+    /// The blend factor.
+    blend: [f32; 4],
+    /// The stencil reference.
+    stencil: u32,
+    /// The depth bounds.
+    bounds: [f32; 2],
+    /// The shading rate and its combiners, once set.
+    rate: Option<(u32, [u32; 2])>,
+}
+
+impl Default for State {
+    /// A list's state after a reset.
+    fn default() -> Self {
+        Self {
+            pipeline: None,
+            roots: [Root::default(); 2],
+            heaps: [0; 2],
+            topology: 0,
+            index: IndexView::default(),
+            vertices: [VertexView::default(); VERTEX_SLOTS],
+            vertex_count: 0,
+            targets: [0; TARGET_SLOTS],
+            target_count: 0,
+            depth: 0,
+            viewports: [D3D12_VIEWPORT::default(); VIEWPORT_SLOTS],
+            viewport_count: 0,
+            scissors: [RECT::default(); VIEWPORT_SLOTS],
+            scissor_count: 0,
+            blend: [1.0; 4],
+            stencil: 0,
+            bounds: [0.0, 1.0],
+            rate: None,
+        }
+    }
+}
+
+/// A context a parameter has bound: its GPU address and its dwords.
+type BoundContext = Option<(u64, [u32; 64])>;
+
+/// What the PC list being recorded has of the state.
+#[derive(Debug, Clone)]
+pub(crate) struct Bound {
+    /// Whether the view and sampler heaps are set.
+    heaps: bool,
+    /// Whether the graphics and compute root signatures are set.
+    roots: [bool; 2],
+    /// The PC pipeline set, as an address.
+    pipeline: usize,
+    /// The primitive topology set.
+    topology: i32,
+    /// Groups of state not applied yet.
+    dirty: u32,
+    /// The context each graphics parameter has bound.
+    contexts: [BoundContext; 3],
+    /// The context the compute parameter has bound.
+    compute: BoundContext,
+}
+
+impl Default for Bound {
+    /// A PC list just opened: nothing set, everything to apply.
+    fn default() -> Self {
+        Self {
+            heaps: false,
+            roots: [false; 2],
+            pipeline: 0,
+            topology: -1,
+            dirty: dirty::ALL,
+            contexts: [None; 3],
+            compute: None,
+        }
+    }
+}
+
+/// The PC topology a draw of console topology `console` uses with a
+/// pipeline drawing `drawn`; `None` when the pipeline cannot draw it.
+pub(crate) fn pc_topology(console: u32, drawn: Topology) -> Option<D3D_PRIMITIVE_TOPOLOGY> {
+    let fits = match drawn {
+        Topology::Rectangle => return Some(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST),
+        Topology::Point => console == 1,
+        Topology::Line => matches!(console, 2 | 3 | 10 | 11),
+        Topology::Triangle => matches!(console, 4 | 5 | 12 | 13),
+        _ => false,
+    };
+    fits.then(|| D3D_PRIMITIVE_TOPOLOGY(i32::try_from(console).unwrap_or(0)))
+}
+
+/// Reads `count` values of `T` at `values`, at most `most`.
+///
+/// # Safety
+///
+/// `values` is null or points to `count` readable values.
+unsafe fn read_all<T: Copy>(values: *const T, count: u32, most: usize) -> Vec<T> {
+    if values.is_null() {
+        return Vec::new();
+    }
+    let count = usize::try_from(count).unwrap_or(0).min(most);
+    (0..count)
+        .map(|index| unsafe { values.wrapping_add(index).read_unaligned() })
+        .collect()
+}
+
+impl Recorder {
+    /// `Reset(allocator, pipeline)` and `ClearState(pipeline)`: the state
+    /// a new list has, with `pipeline` set.
+    ///
+    /// # Safety
+    ///
+    /// `pipeline` is null or a pipeline state of Ravana's.
+    pub(crate) unsafe fn clear_state(&mut self, pipeline: *const c_void) {
+        self.state = State::default();
+        self.state.pipeline = unsafe { pipeline_of(pipeline) }.cloned();
+        self.bound.dirty = dirty::ALL;
+    }
+
+    /// `SetPipelineState(pipeline)`.
+    ///
+    /// # Safety
+    ///
+    /// `pipeline` is null or a pipeline state of Ravana's.
+    pub(crate) unsafe fn set_pipeline(&mut self, pipeline: *const c_void) {
+        self.state.pipeline = unsafe { pipeline_of(pipeline) }.cloned();
+    }
+
+    /// `SetDescriptorHeaps(count, heaps)`: the starts of the view and
+    /// sampler heaps, which contexts name.
+    ///
+    /// # Safety
+    ///
+    /// `heaps` is null or points to `count` descriptor heaps of Ravana's.
+    pub(crate) unsafe fn set_heaps(&mut self, count: u32, heaps: *const *const c_void) {
+        for heap in unsafe { read_all(heaps, count, 4) } {
+            match unsafe { crate::descriptor::heap_start(heap) } {
+                Some((0, start)) => self.state.heaps[0] = start,
+                Some((1, start)) => self.state.heaps[1] = start,
+                _ => {}
+            }
+        }
+    }
+
+    /// `Set{Graphics,Compute}RootSignature(signature)` for bind point
+    /// `point`.
+    pub(crate) fn set_root_signature(&mut self, point: usize, signature: *const c_void) {
+        if let Some(root) = self.state.roots.get_mut(point) {
+            root.signature = signature.expose_provenance();
+        }
+    }
+
+    /// `Set*RootDescriptorTable`, `Set*RootConstantBufferView`,
+    /// `Set*RootShaderResourceView` and `Set*RootUnorderedAccessView`:
+    /// parameter `slot` of bind point `point` takes `argument`.
+    pub(crate) fn set_argument(&mut self, point: usize, slot: u32, argument: u64) {
+        if let Some(at) = self
+            .state
+            .roots
+            .get_mut(point)
+            .and_then(|root| root.arguments.get_mut(usize::try_from(slot).ok()?))
+        {
+            *at = argument;
+        }
+    }
+
+    /// `Set*Root32BitConstants(slot, count, values, offset)` of bind point
+    /// `point`: the constants go at the parameter's base in the root
+    /// signature set.
+    ///
+    /// # Safety
+    ///
+    /// `values` is null or points to `count` readable dwords.
+    pub(crate) unsafe fn set_constants(
+        &mut self,
+        point: usize,
+        slot: u32,
+        count: u32,
+        values: *const u32,
+        offset: u32,
+    ) {
+        let Some(root) = self.state.roots.get_mut(point) else {
+            return;
+        };
+        let Some(base) = u8::try_from(slot)
+            .ok()
+            .and_then(|slot| root.console()?.param(slot))
+            .map(|param| usize::from(param.constant_base))
+        else {
+            return;
+        };
+        let start = base + usize::try_from(offset).unwrap_or(ROOT_SLOTS);
+        for (index, value) in unsafe { read_all(values, count, ROOT_SLOTS) }
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(at) = root.constants.get_mut(start + index) {
+                *at = value;
+            }
+        }
+    }
+
+    /// `IASetPrimitiveTopology(topology)`.
+    pub(crate) fn set_topology(&mut self, topology: u32) {
+        self.state.topology = topology;
+    }
+
+    /// `IASetIndexBuffer(view)`.
+    ///
+    /// # Safety
+    ///
+    /// `view` is null or a readable index buffer view.
+    pub(crate) unsafe fn set_index_buffer(&mut self, view: *const IndexView) {
+        self.state.index = if view.is_null() {
+            IndexView::default()
+        } else {
+            unsafe { view.read_unaligned() }
+        };
+        self.bound.dirty |= dirty::INDEX;
+    }
+
+    /// `IASetVertexBuffers(start, count, views)`; null views clear the
+    /// slots.
+    ///
+    /// # Safety
+    ///
+    /// `views` is null or points to `count` readable vertex buffer views.
+    pub(crate) unsafe fn set_vertex_buffers(
+        &mut self,
+        start: u32,
+        count: u32,
+        views: *const VertexView,
+    ) {
+        let start = usize::try_from(start).unwrap_or(VERTEX_SLOTS);
+        let count = usize::try_from(count).unwrap_or(0);
+        for index in 0..count {
+            let Some(slot) = self.state.vertices.get_mut(start + index) else {
+                break;
+            };
+            *slot = if views.is_null() {
+                VertexView::default()
+            } else {
+                unsafe { views.wrapping_add(index).read_unaligned() }
+            };
+        }
+        self.state.vertex_count = self
+            .state
+            .vertices
+            .iter()
+            .rposition(|view| view.va != 0)
+            .map_or(0, |last| last + 1);
+        self.bound.dirty |= dirty::VERTICES;
+    }
+
+    /// `OMSetRenderTargets(count, handles, single range, depth)`: the
+    /// record addresses of the targets and the depth buffer.
+    ///
+    /// # Safety
+    ///
+    /// `handles` is null or points to `count` handles, or to one when
+    /// `single`; `depth` is null or points to one handle.
+    pub(crate) unsafe fn set_targets(
+        &mut self,
+        count: u32,
+        handles: *const u64,
+        single: bool,
+        depth: *const u64,
+    ) {
+        let count = usize::try_from(count).unwrap_or(0).min(TARGET_SLOTS);
+        self.state.targets = [0; TARGET_SLOTS];
+        if !handles.is_null() {
+            let first = unsafe { handles.read_unaligned() };
+            for (index, target) in self.state.targets.iter_mut().enumerate().take(count) {
+                *target = if single {
+                    first + index as u64 * TARGET_RECORD
+                } else {
+                    unsafe { handles.wrapping_add(index).read_unaligned() }
+                };
+            }
+        }
+        self.state.target_count = if handles.is_null() { 0 } else { count };
+        self.state.depth = if depth.is_null() {
+            0
+        } else {
+            unsafe { depth.read_unaligned() }
+        };
+        self.bound.dirty |= dirty::TARGETS;
+    }
+
+    /// `RSSetViewports(count, viewports)`.
+    ///
+    /// # Safety
+    ///
+    /// `viewports` is null or points to `count` viewports.
+    pub(crate) unsafe fn set_viewports(&mut self, count: u32, viewports: *const D3D12_VIEWPORT) {
+        let read = unsafe { read_all(viewports, count, VIEWPORT_SLOTS) };
+        self.state.viewports[..read.len()].copy_from_slice(&read);
+        self.state.viewport_count = read.len();
+        self.bound.dirty |= dirty::VIEWPORTS;
+    }
+
+    /// `RSSetScissorRects(count, rectangles)`.
+    ///
+    /// # Safety
+    ///
+    /// `rectangles` is null or points to `count` rectangles.
+    pub(crate) unsafe fn set_scissors(&mut self, count: u32, rectangles: *const RECT) {
+        let read = unsafe { read_all(rectangles, count, VIEWPORT_SLOTS) };
+        self.state.scissors[..read.len()].copy_from_slice(&read);
+        self.state.scissor_count = read.len();
+        self.bound.dirty |= dirty::SCISSORS;
+    }
+
+    /// `OMSetBlendFactor(factor)`; null is all ones.
+    ///
+    /// # Safety
+    ///
+    /// `factor` is null or four readable floats.
+    pub(crate) unsafe fn set_blend_factor(&mut self, factor: *const [f32; 4]) {
+        self.state.blend = if factor.is_null() {
+            [1.0; 4]
+        } else {
+            unsafe { factor.read_unaligned() }
+        };
+        self.bound.dirty |= dirty::BLEND;
+    }
+
+    /// `OMSetStencilRef(reference)`.
+    pub(crate) fn set_stencil(&mut self, reference: u32) {
+        self.state.stencil = reference;
+        self.bound.dirty |= dirty::STENCIL;
+    }
+
+    /// `OMSetDepthBoundsX(min, max)`.
+    pub(crate) fn set_depth_bounds(&mut self, min: f32, max: f32) {
+        self.state.bounds = [min, max];
+        self.bound.dirty |= dirty::BOUNDS;
+    }
+
+    /// `RSSetShadingRate(rate, combiners)`: kept when the PC knows the rate
+    /// and the combiners.
+    ///
+    /// # Safety
+    ///
+    /// `combiners` is null or two readable combiners.
+    pub(crate) unsafe fn set_shading_rate(&mut self, rate: u32, combiners: *const [u32; 2]) {
+        let combiners = if combiners.is_null() {
+            [0; 2]
+        } else {
+            unsafe { combiners.read_unaligned() }
+        };
+        let known = matches!(rate, 0 | 1 | 4 | 5 | 6 | 9 | 10) && combiners.iter().all(|&c| c <= 4);
+        self.state.rate = known.then_some((rate, combiners));
+        self.bound.dirty |= dirty::RATE;
+    }
+
+    /// The PC list with everything a draw needs applied; why not when it
+    /// cannot be drawn.
+    fn ready_graphics(&mut self) -> Result<ID3D12GraphicsCommandList7, Dropped> {
+        self.ready_drawing(PipelineKind::Vertex)
+    }
+
+    /// The PC list with everything a mesh dispatch needs applied; why not
+    /// when it cannot be dispatched.
+    fn ready_mesh(&mut self) -> Result<ID3D12GraphicsCommandList7, Dropped> {
+        self.ready_drawing(PipelineKind::Mesh)
+    }
+
+    /// The PC list with everything a draw by a pipeline of `kind` needs
+    /// applied: the input assembler only for vertex pipelines.
+    fn ready_drawing(&mut self, kind: PipelineKind) -> Result<ID3D12GraphicsCommandList7, Dropped> {
+        let pipeline = self.state.pipeline.clone().ok_or(Dropped::NoPipeline)?;
+        let built = pipeline.wait().as_ref().map_err(|_| refused(&pipeline))?;
+        if pipeline.kind() != kind {
+            return Err(Dropped::Mismatch);
+        }
+        let topology = if kind == PipelineKind::Mesh {
+            None
+        } else {
+            Some(pc_topology(self.state.topology, built.topology).ok_or(Dropped::Topology)?)
+        };
+        let mut contexts = [(0_u32, [0_u32; 64]); 2];
+        let staged = built.stages.len().min(contexts.len());
+        {
+            let root = &self.state.roots[GRAPHICS];
+            let console = root.console().ok_or(Dropped::NoRoot)?;
+            let inputs = RootInputs {
+                root: console,
+                arguments: &root.arguments,
+                constants: &root.constants,
+                view_heap: self.state.heaps[0],
+                sampler_heap: self.state.heaps[1],
+            };
+            for (slot, stage) in contexts.iter_mut().zip(&built.stages) {
+                let code = stage.code_address().ok_or(Dropped::Code)?;
+                *slot = (stage.parameter, stage.context(&inputs, code));
+            }
+        }
+        let list = self.ready_list(GRAPHICS)?;
+        let pso = built.pipeline.as_raw().addr();
+        if self.bound.pipeline != pso {
+            unsafe { list.SetPipelineState(&built.pipeline) };
+            self.bound.pipeline = pso;
+        }
+        if let Some(topology) = topology
+            && self.bound.topology != topology.0
+        {
+            unsafe { list.IASetPrimitiveTopology(topology) };
+            self.bound.topology = topology.0;
+        }
+        self.apply(&list);
+        for (parameter, context) in contexts.iter().take(staged) {
+            self.bind_context(&list, GRAPHICS, *parameter, context)?;
+        }
+        Ok(list)
+    }
+
+    /// The PC list with the views, samplers and the root signature of bind
+    /// point `point` set.
+    fn ready_list(&mut self, point: usize) -> Result<ID3D12GraphicsCommandList7, Dropped> {
+        let views = crate::title::title().views().ok_or(Dropped::Device)?;
+        let samplers = crate::sampler::samplers().ok_or(Dropped::Device)?;
+        let roots = roots().ok_or(Dropped::Device)?;
+        let list = self.list().ok_or(Dropped::Device)?.clone();
+        if !self.bound.heaps {
+            unsafe {
+                list.SetDescriptorHeaps(&[
+                    Some(views.heap().clone()),
+                    Some(samplers.heap().clone()),
+                ]);
+            }
+            self.bound.heaps = true;
+        }
+        if !self.bound.roots[point] {
+            if point == COMPUTE {
+                unsafe { list.SetComputeRootSignature(&roots.compute) };
+                self.bound.compute = None;
+            } else {
+                unsafe { list.SetGraphicsRootSignature(&roots.graphics) };
+                self.bound.contexts = [None; 3];
+            }
+            self.bound.roots[point] = true;
+        }
+        Ok(list)
+    }
+
+    /// Applies the input assembler's, the targets' and the rasterizer's
+    /// state that changed.
+    fn apply(&mut self, list: &ID3D12GraphicsCommandList7) {
+        let dirty = std::mem::take(&mut self.bound.dirty);
+        if dirty & dirty::VERTICES != 0 {
+            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); VERTEX_SLOTS];
+            let count = self.state.vertex_count;
+            for (view, set) in views.iter_mut().zip(&self.state.vertices[..count]) {
+                *view = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: resolved(set.va, set.bytes),
+                    SizeInBytes: set.bytes,
+                    StrideInBytes: set.stride,
+                };
+            }
+            unsafe { list.IASetVertexBuffers(0, Some(&views[..count])) };
+        }
+        if dirty & dirty::INDEX != 0 && self.state.index.va != 0 {
+            let index = self.state.index;
+            let view = D3D12_INDEX_BUFFER_VIEW {
+                BufferLocation: resolved(index.va, index.bytes),
+                SizeInBytes: index.bytes,
+                Format: DXGI_FORMAT(index.format.cast_signed()),
+            };
+            unsafe { list.IASetIndexBuffer(Some(&raw const view)) };
+        }
+        if dirty & dirty::TARGETS != 0 {
+            self.apply_targets(list);
+        }
+        if dirty & dirty::VIEWPORTS != 0 && self.state.viewport_count > 0 {
+            unsafe { list.RSSetViewports(&self.state.viewports[..self.state.viewport_count]) };
+        }
+        if dirty & (dirty::SCISSORS | dirty::VIEWPORTS) != 0 {
+            let whole = [WHOLE; VIEWPORT_SLOTS];
+            let rectangles = if self.state.scissor_count > 0 {
+                &self.state.scissors[..self.state.scissor_count]
+            } else {
+                &whole[..self.state.viewport_count.clamp(1, VIEWPORT_SLOTS)]
+            };
+            unsafe { list.RSSetScissorRects(rectangles) };
+        }
+        if dirty & dirty::BLEND != 0 {
+            unsafe { list.OMSetBlendFactor(Some(&self.state.blend)) };
+        }
+        if dirty & dirty::STENCIL != 0 {
+            unsafe { list.OMSetStencilRef(self.state.stencil) };
+        }
+        if dirty & dirty::BOUNDS != 0 {
+            unsafe { list.OMSetDepthBounds(self.state.bounds[0], self.state.bounds[1]) };
+        }
+        if dirty & dirty::RATE != 0
+            && let Some((rate, combiners)) = self.state.rate
+        {
+            let combiners = combiners.map(|c| D3D12_SHADING_RATE_COMBINER(c.cast_signed()));
+            unsafe {
+                list.RSSetShadingRate(
+                    D3D12_SHADING_RATE(rate.cast_signed()),
+                    Some(combiners.as_ptr()),
+                );
+            }
+        }
+    }
+
+    /// Binds the render targets and the depth buffer whose records are
+    /// current; targets after the first whose record is not are left out.
+    fn apply_targets(&self, list: &ID3D12GraphicsCommandList7) {
+        let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); TARGET_SLOTS];
+        let mut current = 0;
+        for &record in &self.state.targets[..self.state.target_count] {
+            let Some(handle) = (unsafe { crate::target::render_target(record) }) else {
+                break;
+            };
+            handles[current] = handle;
+            current += 1;
+        }
+        let depth = unsafe { crate::target::depth_stencil(self.state.depth) };
+        let count = u32::try_from(current).unwrap_or(0);
+        unsafe {
+            list.OMSetRenderTargets(
+                count,
+                (count > 0).then_some(handles.as_ptr()),
+                false,
+                depth.as_ref().map(std::ptr::from_ref),
+            );
+        }
+    }
+
+    /// Binds `context` to parameter `parameter` of bind point `point`,
+    /// unless the parameter has it bound already.
+    fn bind_context(
+        &mut self,
+        list: &ID3D12GraphicsCommandList7,
+        point: usize,
+        parameter: u32,
+        context: &[u32; 64],
+    ) -> Result<(), Dropped> {
+        let slot = if point == COMPUTE {
+            &mut self.bound.compute
+        } else {
+            self.bound
+                .contexts
+                .get_mut(usize::try_from(parameter).unwrap_or(usize::MAX))
+                .ok_or(Dropped::Device)?
+        };
+        if slot.as_ref().is_some_and(|(_, bound)| bound == context) {
+            CONTEXTS[1].fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let slice = self.ring.take(256, 256).ok_or(Dropped::Memory)?;
+        unsafe {
+            slice.cpu.cast::<[u32; 64]>().write_unaligned(*context);
+        }
+        if point == COMPUTE {
+            unsafe { list.SetComputeRootConstantBufferView(parameter, slice.gpu) };
+        } else {
+            unsafe { list.SetGraphicsRootConstantBufferView(parameter, slice.gpu) };
+        }
+        *slot = Some((slice.gpu, *context));
+        CONTEXTS[0].fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The PC list with everything a dispatch needs applied; why not when
+    /// it cannot be dispatched.
+    fn ready_compute(&mut self) -> Result<ID3D12GraphicsCommandList7, Dropped> {
+        let pipeline = self.state.pipeline.clone().ok_or(Dropped::NoPipeline)?;
+        let built = pipeline.wait().as_ref().map_err(|_| refused(&pipeline))?;
+        if pipeline.kind() != PipelineKind::Compute {
+            return Err(Dropped::Mismatch);
+        }
+        let stage = built.stages.first().ok_or(Dropped::Refused)?;
+        let context = {
+            let root = &self.state.roots[COMPUTE];
+            let console = root.console().ok_or(Dropped::NoRoot)?;
+            let inputs = RootInputs {
+                root: console,
+                arguments: &root.arguments,
+                constants: &root.constants,
+                view_heap: self.state.heaps[0],
+                sampler_heap: self.state.heaps[1],
+            };
+            stage.context(&inputs, stage.code_address().ok_or(Dropped::Code)?)
+        };
+        let list = self.ready_list(COMPUTE)?;
+        let pso = built.pipeline.as_raw().addr();
+        if self.bound.pipeline != pso {
+            unsafe { list.SetPipelineState(&built.pipeline) };
+            self.bound.pipeline = pso;
+        }
+        self.bind_context(&list, COMPUTE, stage.parameter, &context)?;
+        Ok(list)
+    }
+
+    /// Records a draw or dispatch with `record` on the list `ready` gave,
+    /// counting it, or counting why it was dropped.
+    fn record_draw(
+        &mut self,
+        ready: fn(&mut Self) -> Result<ID3D12GraphicsCommandList7, Dropped>,
+        record: impl FnOnce(&ID3D12GraphicsCommandList7),
+    ) {
+        let started = Instant::now();
+        match ready(self) {
+            Ok(list) => {
+                record(&list);
+                RECORDED.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(why) => why.count(),
+        }
+        DRAW_TIMES.since(started);
+    }
+
+    /// `DrawInstanced(vertices, instances, first vertex, first instance)`.
+    pub(crate) fn draw(&mut self, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+        self.record_draw(Self::ready_graphics, |list| unsafe {
+            list.DrawInstanced(vertices, instances, first, first_instance);
+        });
+    }
+
+    /// `DrawIndexedInstanced(indices, instances, first index, base vertex,
+    /// first instance)`.
+    pub(crate) fn draw_indexed(
+        &mut self,
+        indices: u32,
+        instances: u32,
+        first: u32,
+        base: i32,
+        first_instance: u32,
+    ) {
+        self.record_draw(Self::ready_graphics, |list| unsafe {
+            list.DrawIndexedInstanced(indices, instances, first, base, first_instance);
+        });
+    }
+
+    /// `DispatchMesh(x, y, z)` and `DispatchMeshX` without arguments in
+    /// memory: translated mesh programs number their groups along x only,
+    /// so a grid of more than one row is not run yet.
+    pub(crate) fn dispatch_mesh(&mut self, x: u32, y: u32, z: u32) {
+        if y != 1 || z != 1 {
+            Dropped::Mesh.count();
+            return;
+        }
+        self.record_draw(Self::ready_mesh, |list| unsafe {
+            list.DispatchMesh(x, 1, 1);
+        });
+    }
+
+    /// `Dispatch(x, y, z)` and `DispatchX(x, y, z, flags)`: counts of
+    /// threads rather than groups are not run yet.
+    pub(crate) fn dispatch(&mut self, x: u32, y: u32, z: u32, flags: u32) {
+        if flags & THREAD_COUNTS != 0 {
+            Dropped::Threads.count();
+            return;
+        }
+        self.record_draw(Self::ready_compute, |list| unsafe {
+            list.Dispatch(x, y, z);
+        });
+    }
+
+    /// `ClearRenderTargetView(target, colour, count, rectangles)`.
+    ///
+    /// # Safety
+    ///
+    /// `colour` is null or four readable floats; `rectangles` is null or
+    /// points to `count` rectangles.
+    pub(crate) unsafe fn clear_target(
+        &mut self,
+        record: u64,
+        colour: *const [f32; 4],
+        count: u32,
+        rectangles: *const RECT,
+    ) -> bool {
+        let Some(handle) = (unsafe { crate::target::render_target(record) }) else {
+            return false;
+        };
+        let colour = if colour.is_null() {
+            [0.0; 4]
+        } else {
+            unsafe { colour.read_unaligned() }
+        };
+        let rectangles = unsafe { read_all(rectangles, count, 1024) };
+        let Some(list) = self.list() else {
+            return false;
+        };
+        unsafe {
+            list.ClearRenderTargetView(
+                handle,
+                &colour,
+                (!rectangles.is_empty()).then_some(rectangles.as_slice()),
+            );
+        }
+        true
+    }
+
+    /// `ClearDepthStencilView(target, flags, depth, stencil, count,
+    /// rectangles)`.
+    ///
+    /// # Safety
+    ///
+    /// `rectangles` is null or points to `count` rectangles.
+    pub(crate) unsafe fn clear_depth(
+        &mut self,
+        record: u64,
+        flags: u32,
+        depth: f32,
+        stencil: u8,
+        count: u32,
+        rectangles: *const RECT,
+    ) -> bool {
+        let Some(handle) = (unsafe { crate::target::depth_stencil(record) }) else {
+            return false;
+        };
+        let rectangles = unsafe { read_all(rectangles, count, 1024) };
+        let Some(list) = self.list() else {
+            return false;
+        };
+        unsafe {
+            list.ClearDepthStencilView(
+                handle,
+                windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS(flags.cast_signed() & 3),
+                depth,
+                stencil,
+                (!rectangles.is_empty()).then_some(rectangles.as_slice()),
+            );
+        }
+        true
+    }
+}
+
+/// Notes a draw or dispatch whose pipeline could not be built, naming the
+/// pipeline the first few times; the reason it is dropped for.
+fn refused(pipeline: &Pipeline) -> Dropped {
+    static NOTED: AtomicU64 = AtomicU64::new(0);
+    if NOTED.fetch_add(1, Ordering::Relaxed) < 16 {
+        let key = pipeline.key();
+        tracing::debug!(
+            target: "d3d12",
+            key = format_args!("{:016x}", u64::from_le_bytes([key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]])),
+            method = ?pipeline.method(),
+            "a draw or dispatch names a pipeline that could not be built"
+        );
+    }
+    Dropped::Refused
+}
+
+/// The GPU address where `bytes` at title address `va` are, for the input
+/// assembler; zero, which reads nothing, when they are not in an open
+/// arena.
+fn resolved(va: u64, bytes: u32) -> u64 {
+    if va == 0 {
+        return 0;
+    }
+    crate::title::title()
+        .resolve_opened(va, u64::from(bytes).max(1), OPEN_WAIT)
+        .map_or_else(
+            || {
+                UNRESOLVED.fetch_add(1, Ordering::Relaxed);
+                0
+            },
+            |resolved| resolved.gpu,
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+
+    use super::{Dropped, IndexView, VertexView, pc_topology};
+    use crate::pipeline::Topology;
+
+    /// Topologies follow the pipeline's kind of primitive; rectangle lists
+    /// draw as triangle lists.
+    #[test]
+    fn topologies() {
+        assert_eq!(
+            pc_topology(4, Topology::Triangle),
+            Some(D3D_PRIMITIVE_TOPOLOGY(4))
+        );
+        assert_eq!(
+            pc_topology(5, Topology::Triangle),
+            Some(D3D_PRIMITIVE_TOPOLOGY(5))
+        );
+        assert_eq!(pc_topology(2, Topology::Triangle), None);
+        assert_eq!(
+            pc_topology(3, Topology::Line),
+            Some(D3D_PRIMITIVE_TOPOLOGY(3))
+        );
+        assert_eq!(
+            pc_topology(1, Topology::Point),
+            Some(D3D_PRIMITIVE_TOPOLOGY(1))
+        );
+        assert_eq!(
+            pc_topology(17, Topology::Rectangle),
+            Some(D3D_PRIMITIVE_TOPOLOGY(4))
+        );
+        assert_eq!(pc_topology(17, Topology::Triangle), None);
+        assert_eq!(pc_topology(4, Topology::Undefined), None);
+    }
+
+    /// The game's views have the console's 16-byte layout, and every
+    /// reason has its own name.
+    #[test]
+    fn layouts_and_reasons() {
+        assert_eq!(size_of::<VertexView>(), 16);
+        assert_eq!(size_of::<IndexView>(), 16);
+        let mut names: Vec<&str> = Dropped::ALL.iter().map(|why| why.name()).collect();
+        names.dedup();
+        assert_eq!(names.len(), Dropped::ALL.len());
+    }
+}

@@ -133,7 +133,6 @@ impl Samplers {
     }
 
     /// The shader-visible heap, for lists to bind.
-    #[expect(dead_code, reason = "lists bind it once they record")]
     pub(crate) const fn heap(&self) -> &ID3D12DescriptorHeap {
         &self.heap
     }

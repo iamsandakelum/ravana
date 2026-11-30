@@ -1,8 +1,8 @@
 //! Command allocators and command lists of the PC, lent to the game's lists
-//! and queues. An allocator comes back with a stamp and is reset and lent
-//! again only once every queue has passed the work recorded with it; a
-//! list may be reset while its last recording still runs, so lists come
-//! back at once, though they stay alive until then.
+//! and queues. Both come back with a stamp and are lent again only once
+//! every queue has passed the work recorded with them: an allocator so it
+//! can be reset, and a list because a submission held behind a gate runs
+//! it later than the game's own submission returned.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,7 +75,8 @@ static ALLOCATORS: [Mutex<VecDeque<(ID3D12CommandAllocator, Stamp)>>; 3] =
     [const { Mutex::new(VecDeque::new()) }; 3];
 
 /// Lists given back per kind, closed.
-static LISTS: [Mutex<Vec<ID3D12GraphicsCommandList7>>; 3] = [const { Mutex::new(Vec::new()) }; 3];
+static LISTS: [Mutex<VecDeque<(ID3D12GraphicsCommandList7, Stamp)>>; 3] =
+    [const { Mutex::new(VecDeque::new()) }; 3];
 
 /// A pool, locked.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -127,8 +128,16 @@ pub(crate) fn give_allocator(kind: Kind, allocator: ID3D12CommandAllocator, stam
 
 /// A closed list of `kind`: one given back, or a new one.
 pub(crate) fn list(kind: Kind) -> Option<ID3D12GraphicsCommandList7> {
-    if let Some(list) = LISTS.get(kind.index()).and_then(|pool| lock(pool).pop()) {
-        return Some(list);
+    let reused = LISTS.get(kind.index()).and_then(|pool| {
+        let mut pool = lock(pool);
+        pool.iter()
+            .take(LOOK_AHEAD)
+            .position(|(_, stamp)| stamp.passed())
+            .and_then(|at| pool.remove(at))
+            .map(|(list, _)| list)
+    });
+    if reused.is_some() {
+        return reused;
     }
     let device: ID3D12Device4 = host()?.device().cast().ok()?;
     let made: windows::core::Result<ID3D12GraphicsCommandList7> =
@@ -145,10 +154,11 @@ pub(crate) fn list(kind: Kind) -> Option<ID3D12GraphicsCommandList7> {
     }
 }
 
-/// Gives closed `list` of `kind` back.
-pub(crate) fn give_list(kind: Kind, list: ID3D12GraphicsCommandList7) {
+/// Gives closed `list` of `kind` back, to be lent again once the GPU has
+/// passed `stamp`.
+pub(crate) fn give_list(kind: Kind, list: ID3D12GraphicsCommandList7, stamp: &Stamp) {
     if let Some(pool) = LISTS.get(kind.index()) {
-        lock(pool).push(list);
+        lock(pool).push_back((list, *stamp));
     }
 }
 
@@ -180,7 +190,7 @@ mod tests {
         let recorded = list(Kind::Copy).unwrap();
         unsafe { recorded.Reset(&lent, None) }.unwrap();
         unsafe { recorded.Close() }.unwrap();
-        give_list(Kind::Copy, recorded);
+        give_list(Kind::Copy, recorded, &Stamp::default());
         give_allocator(Kind::Copy, lent, &Stamp::default());
         assert!(allocator(Kind::Copy).is_some());
         assert!(list(Kind::Copy).is_some());

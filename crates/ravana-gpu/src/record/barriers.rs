@@ -1,0 +1,843 @@
+//! The game's barriers on the PC. Enhanced barriers have the PC's layout
+//! and go across one to one: buffer barriers become global barriers, since
+//! translated programs reach every buffer through the memory windows;
+//! texture barriers name the PC texture behind the game's; global barriers
+//! keep only what the PC allows in them. The older barriers and the
+//! console's pipe syncs become enhanced barriers first.
+//!
+//! The PC refuses a whole list at its close for one barrier it does not
+//! take, so each new form of barrier is tried once on a list of its own,
+//! with a stand-in resource like the real one, and a form the PC refuses
+//! is replaced by one it takes: a full barrier for global and buffer
+//! barriers, and for texture barriers the accesses each layout has.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_NO_ACCESS,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_LAYOUT,
+    D3D12_BARRIER_SUBRESOURCE_RANGE, D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC_ALL,
+    D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_TYPE_TEXTURE, D3D12_CLEAR_VALUE,
+    D3D12_COMMAND_LIST_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS, D3D12_TEXTURE_BARRIER,
+    D3D12_TEXTURE_BARRIER_FLAGS, ID3D12CommandAllocator, ID3D12Device4, ID3D12Device10,
+    ID3D12GraphicsCommandList7, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::core::Interface;
+
+use super::Recorder;
+use crate::pool::Kind;
+
+/// The sync bits the PC knows.
+const SYNC_MASK: u32 = 0x8180_FFFF;
+
+/// The access bits the PC knows.
+const ACCESS_MASK: u32 = 0x8001_FFFF;
+
+/// Access to buffers through views that translated programs make through
+/// the memory windows instead: constant and shader-resource reads.
+const VIEW_READS: u32 = 0x2 | 0x80;
+
+/// Unordered access.
+const UNORDERED: u32 = 0x10;
+
+/// Copies' reads and writes.
+const COPIES: u32 = 0x400 | 0x800;
+
+/// The accesses global barriers may name on each kind of queue: buffer
+/// accesses only, and only copies on copy queues.
+const fn global_accesses(kind: Kind) -> u32 {
+    match kind {
+        Kind::Direct => 0x1 | 0x2 | 0x4 | 0x10 | 0x80 | 0x100 | 0x200 | COPIES,
+        Kind::Compute => 0x2 | 0x10 | 0x80 | 0x200 | COPIES,
+        Kind::Copy => COPIES,
+    }
+}
+
+/// Barrier group types.
+mod group {
+    /// Global barriers.
+    pub(super) const GLOBAL: u32 = 0;
+    /// Texture barriers.
+    pub(super) const TEXTURE: u32 = 1;
+    /// Buffer barriers.
+    pub(super) const BUFFER: u32 = 2;
+}
+
+/// Barriers whose form the PC refused, replaced, and dropped, since the
+/// last count.
+static REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A group of barriers, as the game passes it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Group {
+    /// Global, texture or buffer barriers.
+    kind: u32,
+    /// How many.
+    count: u32,
+    /// The barriers.
+    barriers: u64,
+}
+
+/// A global barrier: syncs and accesses before and after.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct Global {
+    /// Sync before and after.
+    sync: [u32; 2],
+    /// Access before and after.
+    access: [u32; 2],
+}
+
+/// A texture barrier, as the game passes it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct Texture {
+    /// Sync before and after.
+    sync: [u32; 2],
+    /// Access before and after.
+    access: [u32; 2],
+    /// Layout before and after.
+    layout: [u32; 2],
+    /// The console resource.
+    resource: u64,
+    /// First level or subresource index, levels, first slice, slices,
+    /// first plane, planes.
+    subresources: [u32; 6],
+    /// Flags: 1 discards.
+    flags: u32,
+    /// Padding to 64 bytes.
+    _padding: u32,
+}
+
+/// A buffer barrier, as the game passes it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct Buffer {
+    /// Sync before and after.
+    sync: [u32; 2],
+    /// Access before and after.
+    access: [u32; 2],
+    /// The console resource.
+    resource: u64,
+    /// First byte.
+    offset: u64,
+    /// Bytes.
+    size: u64,
+}
+
+/// A legacy barrier, as the game passes it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Legacy {
+    /// Transition 0, aliasing 1, unordered access 2.
+    kind: u32,
+    /// Split flags.
+    flags: u32,
+    /// The resource, or the resource before for aliasing.
+    resource: u64,
+    /// The subresource and the states before and after; for aliasing, the
+    /// resource after.
+    rest: [u32; 4],
+}
+
+/// What makes a texture barrier valid or not on the PC beyond its own
+/// fields: the texture's kind, as bits of [`class`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Class(u8);
+
+/// The bits of a texture's class.
+mod class {
+    /// Render targets allowed.
+    pub(super) const TARGET: u8 = 1;
+    /// Depth allowed.
+    pub(super) const DEPTH: u8 = 2;
+    /// Unordered access allowed.
+    pub(super) const UNORDERED: u8 = 4;
+    /// Multisampled.
+    pub(super) const SAMPLES: u8 = 8;
+    /// Three-dimensional.
+    pub(super) const VOLUME: u8 = 16;
+}
+
+impl Class {
+    /// Whether it has `bit`.
+    const fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+}
+
+/// One form of barrier, as the cache of what the PC takes knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Form {
+    /// The kind of queue.
+    kind: u8,
+    /// Syncs and accesses.
+    global: Global,
+    /// Layouts, flags and the texture's class, for texture barriers.
+    texture: Option<([u32; 2], u32, Class)>,
+}
+
+/// What tries forms on lists of their own: a list per kind of queue and
+/// stand-in textures per class.
+#[derive(Debug, Default)]
+struct Trials {
+    /// Forms tried and whether the PC took them.
+    taken: HashMap<Form, bool>,
+    /// An allocator and a list per kind of queue.
+    lists: HashMap<u8, (ID3D12CommandAllocator, ID3D12GraphicsCommandList7)>,
+    /// Stand-in textures per class.
+    textures: HashMap<Class, Option<ID3D12Resource>>,
+}
+
+/// The cache of forms tried.
+static TRIALS: Mutex<Option<Trials>> = Mutex::new(None);
+
+/// The cache, locked.
+fn trials() -> MutexGuard<'static, Option<Trials>> {
+    TRIALS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The kind of queue's number in forms.
+const fn kind_number(kind: Kind) -> u8 {
+    match kind {
+        Kind::Direct => 0,
+        Kind::Compute => 1,
+        Kind::Copy => 2,
+    }
+}
+
+/// A texture of `class`, small, to try barriers on.
+fn stand_in(class: Class) -> Option<ID3D12Resource> {
+    let device: ID3D12Device10 = crate::host::host()?.device().cast().ok()?;
+    let mut flags = 0;
+    if class.has(class::TARGET) {
+        flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0;
+    }
+    if class.has(class::DEPTH) {
+        flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0;
+    }
+    if class.has(class::UNORDERED) && !class.has(class::SAMPLES) {
+        flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    }
+    let format = if class.has(class::DEPTH) { 40 } else { 28 };
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: if class.has(class::VOLUME) {
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        } else {
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        },
+        Width: 8,
+        Height: 8,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT(format),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: if class.has(class::SAMPLES) { 4 } else { 1 },
+            Quality: 0,
+        },
+        Flags: D3D12_RESOURCE_FLAGS(flags),
+        ..Default::default()
+    };
+    let properties = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    unsafe {
+        device.CreateCommittedResource3(
+            &raw const properties,
+            D3D12_HEAP_FLAG_NONE,
+            &raw const desc,
+            D3D12_BARRIER_LAYOUT(0),
+            None::<*const D3D12_CLEAR_VALUE>,
+            None,
+            None,
+            &raw mut resource,
+        )
+    }
+    .ok()?;
+    resource
+}
+
+/// Whether the PC takes a global barrier `global` on a list of `kind`, or
+/// a texture barrier when `texture` gives its layouts, flags and texture.
+fn takes(kind: Kind, global: Global, texture: Option<([u32; 2], u32, Class)>) -> bool {
+    let form = Form {
+        kind: kind_number(kind),
+        global,
+        texture,
+    };
+    let mut guard = trials();
+    let trials = guard.get_or_insert_with(Trials::default);
+    if let Some(&taken) = trials.taken.get(&form) {
+        return taken;
+    }
+    let taken = try_form(trials, kind, form).unwrap_or(false);
+    trials.taken.insert(form, taken);
+    if !taken {
+        tracing::debug!(target: "d3d12", ?form, "a form of barrier the PC does not take");
+    }
+    taken
+}
+
+/// Tries `form` on a list of its own; whether it closes, or `None` when
+/// there is no list or stand-in to try it on.
+fn try_form(trials: &mut Trials, kind: Kind, form: Form) -> Option<bool> {
+    if let Entry::Vacant(vacant) = trials.lists.entry(form.kind) {
+        let device = crate::host::host()?.device();
+        let allocator: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(kind.list_type()) }.ok()?;
+        let device4: ID3D12Device4 = device.cast().ok()?;
+        let list: ID3D12GraphicsCommandList7 = unsafe {
+            device4.CreateCommandList1(0, kind.list_type(), D3D12_COMMAND_LIST_FLAG_NONE)
+        }
+        .ok()?;
+        vacant.insert((allocator, list));
+    }
+    let resource = match form.texture {
+        Some((_, _, class)) => Some(
+            trials
+                .textures
+                .entry(class)
+                .or_insert_with(|| stand_in(class))
+                .clone()?,
+        ),
+        None => None,
+    };
+    let (allocator, list) = trials.lists.get(&form.kind)?;
+    unsafe { allocator.Reset() }.ok()?;
+    unsafe { list.Reset(allocator, None) }.ok()?;
+    match (form.texture, resource) {
+        (Some((layout, flags, _)), Some(resource)) => {
+            let all = D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: u32::MAX,
+                ..Default::default()
+            };
+            record_texture(list, form.global, layout, flags, &resource, all);
+        }
+        _ => record_global(list, form.global),
+    }
+    let closed = unsafe { list.Close() }.is_ok();
+    if !closed {
+        trials.lists.remove(&form.kind);
+    }
+    Some(closed)
+}
+
+/// Records global barrier `global` into `list`.
+fn record_global(list: &ID3D12GraphicsCommandList7, global: Global) {
+    crate::barrier::global(
+        list,
+        (
+            D3D12_BARRIER_SYNC(global.sync[0].cast_signed()),
+            D3D12_BARRIER_SYNC(global.sync[1].cast_signed()),
+        ),
+        (
+            D3D12_BARRIER_ACCESS(global.access[0].cast_signed()),
+            D3D12_BARRIER_ACCESS(global.access[1].cast_signed()),
+        ),
+    );
+}
+
+/// Records a texture barrier on `resource` with `global`'s syncs and
+/// accesses, `layout` and `flags`, over `subresources`.
+fn record_texture(
+    list: &ID3D12GraphicsCommandList7,
+    global: Global,
+    layout: [u32; 2],
+    flags: u32,
+    resource: &ID3D12Resource,
+    subresources: D3D12_BARRIER_SUBRESOURCE_RANGE,
+) {
+    let barrier = D3D12_TEXTURE_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(global.sync[0].cast_signed()),
+        SyncAfter: D3D12_BARRIER_SYNC(global.sync[1].cast_signed()),
+        AccessBefore: D3D12_BARRIER_ACCESS(global.access[0].cast_signed()),
+        AccessAfter: D3D12_BARRIER_ACCESS(global.access[1].cast_signed()),
+        LayoutBefore: D3D12_BARRIER_LAYOUT(layout[0].cast_signed()),
+        LayoutAfter: D3D12_BARRIER_LAYOUT(layout[1].cast_signed()),
+        pResource: ManuallyDrop::new(Some(resource.clone())),
+        Subresources: subresources,
+        Flags: D3D12_TEXTURE_BARRIER_FLAGS(flags.cast_signed()),
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pTextureBarriers: &raw const barrier,
+        },
+    };
+    unsafe { list.Barrier(&[group]) };
+    drop(ManuallyDrop::into_inner(barrier.pResource));
+}
+
+/// The full barrier every queue takes: everything before done and seen by
+/// everything after.
+const FULL: Global = Global {
+    sync: [D3D12_BARRIER_SYNC_ALL.0.cast_unsigned(); 2],
+    access: [D3D12_BARRIER_ACCESS_COMMON.0.cast_unsigned(); 2],
+};
+
+/// The access layout `layout` has, for texture barriers made again from
+/// their layouts.
+const fn layout_access(layout: u32) -> u32 {
+    match layout {
+        0 | 18 | 24 | 30 => 0,
+        2 => 0x8,
+        3 | 20 | 26 => UNORDERED,
+        4 => 0x20,
+        5 => 0x40,
+        6 | 21 | 27 => 0x80,
+        7 | 22 | 28 => 0x800,
+        8 | 23 | 29 => 0x400,
+        9 => 0x2000,
+        10 => 0x1000,
+        11 => 0x1_0000,
+        1 | 19 | 25 => 0x80 | 0x800,
+        _ => D3D12_BARRIER_ACCESS_NO_ACCESS.0.cast_unsigned(),
+    }
+}
+
+/// A global barrier of `kind`'s queue made from `global`'s bits: unknown
+/// bits dropped, buffer reads through views as unordered access, and only
+/// the accesses global barriers may name, nothing left meaning no access.
+fn global_of(kind: Kind, global: Global) -> Global {
+    let allowed = global_accesses(kind);
+    let access = global.access.map(|access| {
+        let access = access & ACCESS_MASK;
+        if access == 0 || access == D3D12_BARRIER_ACCESS_NO_ACCESS.0.cast_unsigned() {
+            return access;
+        }
+        let mut access = access;
+        if access & VIEW_READS != 0 && kind != Kind::Copy {
+            access = (access & !VIEW_READS) | UNORDERED;
+        }
+        match access & allowed {
+            0 => D3D12_BARRIER_ACCESS_NO_ACCESS.0.cast_unsigned(),
+            kept => kept,
+        }
+    });
+    Global {
+        sync: global.sync.map(|sync| sync & SYNC_MASK),
+        access,
+    }
+}
+
+/// The class of the PC texture `resource`.
+fn class_of(resource: &ID3D12Resource) -> Class {
+    let desc: D3D12_RESOURCE_DESC = unsafe { resource.GetDesc() };
+    let flags = desc.Flags.0;
+    let bits = [
+        (
+            flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 != 0,
+            class::TARGET,
+        ),
+        (
+            flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0,
+            class::DEPTH,
+        ),
+        (
+            flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0,
+            class::UNORDERED,
+        ),
+        (desc.SampleDesc.Count > 1, class::SAMPLES),
+        (
+            desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            class::VOLUME,
+        ),
+    ];
+    Class(
+        bits.iter()
+            .filter(|&&(set, _)| set)
+            .fold(0, |all, &(_, bit)| all | bit),
+    )
+}
+
+/// The game's subresources `range` of the PC texture `resource`, all of
+/// them when the range does not fit it.
+fn subresources_of(range: [u32; 6], resource: &ID3D12Resource) -> D3D12_BARRIER_SUBRESOURCE_RANGE {
+    let desc: D3D12_RESOURCE_DESC = unsafe { resource.GetDesc() };
+    let levels = u32::from(desc.MipLevels.max(1));
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(desc.DepthOrArraySize.max(1))
+    };
+    let planes = match desc.Format.0 {
+        20 | 45 => 2,
+        _ => 1,
+    };
+    let [
+        first,
+        count,
+        first_slice,
+        slice_count,
+        first_plane,
+        plane_count,
+    ] = range;
+    let fits = first == u32::MAX
+        || (first.checked_add(count).is_some_and(|end| end <= levels)
+            && first_slice
+                .checked_add(slice_count)
+                .is_some_and(|end| end <= slices)
+            && first_plane
+                .checked_add(plane_count)
+                .is_some_and(|end| end <= planes));
+    if fits && first != u32::MAX && count == 0 {
+        return D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: first,
+            ..Default::default()
+        };
+    }
+    if !fits || first == u32::MAX {
+        return D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: u32::MAX,
+            ..Default::default()
+        };
+    }
+    D3D12_BARRIER_SUBRESOURCE_RANGE {
+        IndexOrFirstMipLevel: first,
+        NumMipLevels: count,
+        FirstArraySlice: first_slice,
+        NumArraySlices: slice_count,
+        FirstPlane: first_plane,
+        NumPlanes: plane_count,
+    }
+}
+
+/// Barriers replaced and dropped since the last count.
+pub(crate) fn counts() -> [u64; 2] {
+    REPLACED
+        .each_ref()
+        .map(|count| count.swap(0, Ordering::Relaxed))
+}
+
+/// The console's states as the enhanced barrier's sync, texture layout and
+/// buffer access they stand for.
+const fn state_parts(state: u32) -> (u32, u32, u32) {
+    let state = state & 0x01FF_FFFF;
+    match state {
+        0x1 => (0x8 | 0x1000, u32::MAX, 0x1 | UNORDERED),
+        0x2 => (0x4, u32::MAX, 0x4),
+        0x4 => (0x40, 2, 0),
+        0x8 => (0x1000, 3, UNORDERED),
+        0x10 => (0x20, 4, 0),
+        0x20 => (0x20, 5, 0),
+        0x40 => (0x2000, 6, UNORDERED),
+        0x80 => (0x10, 6, UNORDERED),
+        0xC0 => (0x1000, 6, UNORDERED),
+        0x60 => (0x20 | 0x2000, 5, UNORDERED),
+        0xA0 => (0x20 | 0x10, 5, UNORDERED),
+        0xE0 => (0x20 | 0x1000, 5, UNORDERED),
+        0x200 => (0x800, u32::MAX, 0x200),
+        0x400 => (0x200, 8, 0x400),
+        0x800 => (0x200, 7, 0x800),
+        0x1000 => (0x400, 10, 0x1000),
+        0x2000 => (0x400, 9, 0x2000),
+        0xAC3 => (0x1, 1, 0x1 | 0x4 | 0x200 | 0x800 | UNORDERED),
+        _ => (0x1, 0, 0),
+    }
+}
+
+/// A texture barrier's sync and access on one side of a legacy transition
+/// to or from `state`.
+const fn texture_side(state: u32) -> (u32, u32, u32) {
+    let (sync, layout, _) = state_parts(state);
+    let layout = if layout == u32::MAX { 0 } else { layout };
+    (sync, layout, layout_access(layout))
+}
+
+impl Recorder {
+    /// Records global barrier `global`, as given or replaced by the full
+    /// barrier when the PC would not take it.
+    fn record_global_barrier(&mut self, global: Global) {
+        let kind = self.kind;
+        let global = if takes(kind, global, None) {
+            global
+        } else {
+            REPLACED[0].fetch_add(1, Ordering::Relaxed);
+            FULL
+        };
+        if let Some(list) = self.list() {
+            record_global(list, global);
+        }
+    }
+
+    /// Records a texture barrier on the PC texture behind console resource
+    /// `resource`: as given, or with each layout's accesses and full syncs
+    /// when the PC would not take it, or not at all when it would take
+    /// neither. Textures the GPU never writes are uploaded and stay in the
+    /// common layout, so their barriers are left out.
+    fn record_texture_barrier(
+        &mut self,
+        global: Global,
+        layout: [u32; 2],
+        flags: u32,
+        resource: u64,
+        subresources: [u32; 6],
+    ) {
+        let console = std::ptr::with_exposed_provenance_mut(usize::try_from(resource).unwrap_or(0));
+        let Some(texture) = (unsafe { crate::resource::written_texture(console) }) else {
+            return;
+        };
+        let pc = texture.resource();
+        let class = class_of(pc);
+        let kind = self.kind;
+        let flags = flags & 1;
+        let global = Global {
+            sync: global.sync.map(|sync| sync & SYNC_MASK),
+            access: global.access.map(|access| access & ACCESS_MASK),
+        };
+        let chosen = if takes(kind, global, Some((layout, flags, class))) {
+            Some(global)
+        } else {
+            REPLACED[0].fetch_add(1, Ordering::Relaxed);
+            let before = if layout[0] == u32::MAX {
+                (
+                    D3D12_BARRIER_SYNC_NONE.0.cast_unsigned(),
+                    D3D12_BARRIER_ACCESS_NO_ACCESS.0.cast_unsigned(),
+                )
+            } else {
+                (
+                    D3D12_BARRIER_SYNC_ALL.0.cast_unsigned(),
+                    layout_access(layout[0]),
+                )
+            };
+            let remade = Global {
+                sync: [before.0, D3D12_BARRIER_SYNC_ALL.0.cast_unsigned()],
+                access: [before.1, layout_access(layout[1])],
+            };
+            takes(kind, remade, Some((layout, flags, class))).then_some(remade)
+        };
+        let Some(global) = chosen else {
+            REPLACED[1].fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let range = subresources_of(subresources, pc);
+        if let Some(list) = self.list() {
+            record_texture(list, global, layout, flags, pc, range);
+        }
+    }
+
+    /// `Barrier(groups, count)`: the enhanced barriers, group by group.
+    ///
+    /// # Safety
+    ///
+    /// `groups` is null or points to `count` groups whose barriers are
+    /// readable.
+    pub(crate) unsafe fn barrier(&mut self, count: u32, groups: *const Group) {
+        if groups.is_null() {
+            return;
+        }
+        let kind = self.kind;
+        for index in 0..usize::try_from(count).unwrap_or(0) {
+            let group = unsafe { groups.wrapping_add(index).read_unaligned() };
+            let barriers = usize::try_from(group.barriers).unwrap_or(0);
+            if barriers == 0 {
+                continue;
+            }
+            for at in 0..usize::try_from(group.count).unwrap_or(0) {
+                match group.kind {
+                    group::GLOBAL => {
+                        let global = unsafe {
+                            std::ptr::with_exposed_provenance::<Global>(barriers)
+                                .wrapping_add(at)
+                                .read_unaligned()
+                        };
+                        self.record_global_barrier(global_of(kind, global));
+                    }
+                    group::TEXTURE => {
+                        let texture = unsafe {
+                            std::ptr::with_exposed_provenance::<Texture>(barriers)
+                                .wrapping_add(at)
+                                .read_unaligned()
+                        };
+                        let global = Global {
+                            sync: texture.sync,
+                            access: texture.access,
+                        };
+                        self.record_texture_barrier(
+                            global,
+                            texture.layout,
+                            texture.flags,
+                            texture.resource,
+                            texture.subresources,
+                        );
+                    }
+                    group::BUFFER => {
+                        let buffer = unsafe {
+                            std::ptr::with_exposed_provenance::<Buffer>(barriers)
+                                .wrapping_add(at)
+                                .read_unaligned()
+                        };
+                        let global = Global {
+                            sync: buffer.sync,
+                            access: buffer.access,
+                        };
+                        self.record_global_barrier(global_of(kind, global));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// `ResourceBarrier(count, barriers)`: each legacy barrier as the
+    /// enhanced barrier it stands for.
+    ///
+    /// # Safety
+    ///
+    /// `barriers` is null or points to `count` legacy barriers.
+    pub(crate) unsafe fn resource_barrier(&mut self, count: u32, barriers: *const Legacy) {
+        if barriers.is_null() {
+            return;
+        }
+        let kind = self.kind;
+        for index in 0..usize::try_from(count).unwrap_or(0) {
+            let legacy = unsafe { barriers.wrapping_add(index).read_unaligned() };
+            match legacy.kind {
+                0 => {
+                    let [_, before, after, _] = legacy.rest;
+                    let console = std::ptr::with_exposed_provenance_mut(
+                        usize::try_from(legacy.resource).unwrap_or(0),
+                    );
+                    if unsafe { crate::resource::buffer_address(console) }.is_some() {
+                        let (sync_before, _, access_before) = state_parts(before);
+                        let (sync_after, _, access_after) = state_parts(after);
+                        let global = Global {
+                            sync: [sync_before, sync_after],
+                            access: [access_before, access_after],
+                        };
+                        self.record_global_barrier(global_of(kind, global));
+                    } else {
+                        let (sync_before, layout_before, access_before) = texture_side(before);
+                        let (sync_after, layout_after, access_after) = texture_side(after);
+                        let subresource = legacy.rest[0];
+                        let range = if subresource == u32::MAX {
+                            [u32::MAX, 0, 0, 0, 0, 0]
+                        } else {
+                            [subresource, 0, 0, 0, 0, 0]
+                        };
+                        self.record_texture_barrier(
+                            Global {
+                                sync: [sync_before, sync_after],
+                                access: [access_before, access_after],
+                            },
+                            [layout_before, layout_after],
+                            0,
+                            legacy.resource,
+                            range,
+                        );
+                    }
+                }
+                1 => {
+                    let after = u64::from(legacy.rest[0]) | u64::from(legacy.rest[1]) << 32;
+                    self.record_texture_barrier(
+                        Global {
+                            sync: [
+                                D3D12_BARRIER_SYNC_NONE.0.cast_unsigned(),
+                                D3D12_BARRIER_SYNC_ALL.0.cast_unsigned(),
+                            ],
+                            access: [D3D12_BARRIER_ACCESS_NO_ACCESS.0.cast_unsigned(), 0],
+                        },
+                        [u32::MAX, 0],
+                        1,
+                        after,
+                        [u32::MAX, 0, 0, 0, 0, 0],
+                    );
+                }
+                _ => self.sync_pipe(),
+            }
+        }
+    }
+
+    /// `SyncTopOfPipeX` and `SyncBottomOfPipeX`, and unordered-access
+    /// barriers: everything before done, its writes seen by everything
+    /// after.
+    pub(crate) fn sync_pipe(&mut self) {
+        let kind = self.kind;
+        let writes = match kind {
+            Kind::Direct | Kind::Compute => UNORDERED | 0x400,
+            Kind::Copy => 0x400,
+        };
+        self.record_global_barrier(Global {
+            sync: [D3D12_BARRIER_SYNC_ALL.0.cast_unsigned(); 2],
+            access: [writes, D3D12_BARRIER_ACCESS_COMMON.0.cast_unsigned()],
+        });
+    }
+}
+
+/// Whether the cache of forms exists, for tests.
+#[cfg(test)]
+fn tried() -> usize {
+    trials().as_ref().map_or(0, |trials| trials.taken.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FULL, Global, Kind, global_of, layout_access, state_parts, takes, tried};
+
+    /// Global barriers keep only what the PC allows in them: view reads
+    /// become unordered access, render-target access goes, copy queues
+    /// keep copies.
+    #[test]
+    fn globals_keep_what_the_pc_allows() {
+        let read = global_of(
+            Kind::Direct,
+            Global {
+                sync: [1, 1],
+                access: [0x80, 0x8 | 0x10],
+            },
+        );
+        assert_eq!(read.access, [0x10, 0x10]);
+        let copy = global_of(
+            Kind::Copy,
+            Global {
+                sync: [0x200, 0x200],
+                access: [0x10, 0x400],
+            },
+        );
+        assert_eq!(copy.access, [0x8000_0000, 0x400]);
+        assert_eq!(global_of(Kind::Direct, FULL), FULL);
+    }
+
+    /// The legacy states stand for the enhanced barrier's parts of the
+    /// design's table.
+    #[test]
+    fn states_map_to_enhanced_parts() {
+        assert_eq!(state_parts(0x4), (0x40, 2, 0));
+        assert_eq!(state_parts(0x400), (0x200, 8, 0x400));
+        assert_eq!(state_parts(0x8), (0x1000, 3, 0x10));
+        assert_eq!(state_parts(0x8 | 1 << 25), (0x1000, 3, 0x10));
+        assert_eq!(layout_access(2), 0x8);
+        assert_eq!(layout_access(u32::MAX), 0x8000_0000);
+    }
+
+    /// Forms the PC takes and refuses are told apart on lists of their own,
+    /// and remembered.
+    #[test]
+    fn forms_are_tried_once() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        assert!(takes(Kind::Copy, FULL, None));
+        let refused = Global {
+            sync: [1, 1],
+            access: [0x10, 0x10],
+        };
+        assert!(!takes(Kind::Copy, refused, None));
+        let before = tried();
+        assert!(!takes(Kind::Copy, refused, None));
+        assert_eq!(tried(), before);
+    }
+}

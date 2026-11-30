@@ -8,26 +8,14 @@
 mod cache;
 mod describe;
 mod library;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the list recorder reads built pipelines")
-)]
 mod make;
 #[cfg(test)]
 mod pack_build;
 mod program;
 mod pso;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the list recorder fills contexts")
-)]
 mod recipe;
 #[cfg(test)]
-mod rect_tests;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the list recorder binds root signatures")
-)]
+pub(crate) mod rect_tests;
 mod root;
 mod state;
 mod why;
@@ -46,10 +34,13 @@ use crate::object::{
     missing_slots, query, release, table,
 };
 
+pub(crate) use self::describe::Kind as PipelineKind;
 use self::describe::{Description, Method};
-use self::make::Pipeline;
+pub(crate) use self::make::Pipeline;
 use self::program::Source;
-use self::root::ConsoleRoot;
+pub(crate) use self::recipe::RootInputs;
+pub(crate) use self::root::{ConsoleRoot, roots};
+pub(crate) use self::state::Topology;
 use self::why::Why;
 
 /// The root signature's method table.
@@ -176,10 +167,6 @@ pub(crate) fn prepare() {
 /// # Safety
 ///
 /// `object` is null or a pipeline state Ravana made.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the list recorder binds pipelines")
-)]
 pub(crate) unsafe fn pipeline_of<'a>(object: *const c_void) -> Option<&'a Arc<Pipeline>> {
     (!object.is_null()).then(|| &unsafe { Object::<PipelineState>::get(object) }.pipeline)
 }
@@ -190,10 +177,6 @@ pub(crate) unsafe fn pipeline_of<'a>(object: *const c_void) -> Option<&'a Arc<Pi
 /// # Safety
 ///
 /// `object` is null or a root signature Ravana made.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the list recorder binds root signatures")
-)]
 pub(crate) unsafe fn console_root_of<'a>(object: *const c_void) -> Option<&'a ConsoleRoot> {
     if object.is_null() {
         return None;
@@ -227,6 +210,48 @@ pub(crate) unsafe extern "system" fn create_root_signature(
     }
     let object = Object::create(&ROOT_TABLE, RootSignatureState { blob, root });
     unsafe { hand_over::<RootSignatureState>(object, iid, out) }
+}
+
+/// A pipeline state standing for `pipeline`, for tests of lists.
+#[cfg(test)]
+pub(crate) fn object_for_tests(pipeline: Arc<Pipeline>) -> *mut c_void {
+    Object::create(
+        &PIPELINE_TABLE,
+        PipelineState {
+            packet: [0; 8],
+            pipeline,
+        },
+    )
+}
+
+/// The rectangle-list pipeline of the rectangle tests, built on `device`
+/// with Ravana's root signatures and stages that read no root arguments.
+#[cfg(test)]
+pub(crate) fn rectangle_pipeline_for_tests(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+) -> Option<Arc<Pipeline>> {
+    let roots = roots()?;
+    let vertex = rect_tests::blit_vertex();
+    let pixel = rect_tests::blit_pixel();
+    let geometry =
+        ravana_shader::translate::rectangles(&vertex, &rect_tests::passed(), Some(&pixel)).ok()?;
+    let programs = pso::Programs {
+        main: &vertex,
+        kind: ravana_shader::dxil::container::Kind::Vertex,
+        geometry: Some(&geometry),
+        pixel: Some(&pixel),
+    };
+    let state = rect_tests::rectangle_state();
+    let pipeline = pso::graphics(device, roots, programs, &state).ok()?;
+    let built = make::Built {
+        pipeline,
+        stages: vec![
+            recipe::StageInfo::plain(root::VERTEX),
+            recipe::StageInfo::plain(root::PIXEL),
+        ],
+        topology: Topology::Rectangle,
+    };
+    Some(Pipeline::ready(describe::Kind::Vertex, built))
 }
 
 /// Hands the game a pipeline state standing for `pipeline`.

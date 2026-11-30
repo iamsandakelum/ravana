@@ -321,6 +321,6 @@ fn writes_between_barriers_run_on_every_queue() {
         assert_eq!(read(cpu.wrapping_add(8)), 11);
         ring.give_back(&Stamp::default());
         pool::give_allocator(lists, allocator, &Stamp::default());
-        pool::give_list(lists, list);
+        pool::give_list(lists, list, &Stamp::default());
     }
 }

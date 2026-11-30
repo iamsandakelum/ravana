@@ -942,6 +942,19 @@ impl Drop for Held {
     }
 }
 
+/// The bytes of the resource at `resource` when it is a buffer.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's.
+pub(crate) unsafe fn buffer_bytes(resource: *mut c_void) -> Option<u64> {
+    if resource.is_null() {
+        return None;
+    }
+    let state = unsafe { Object::<ResourceState>::get(resource) };
+    (state.desc.dimension == BUFFER).then_some(state.desc.width)
+}
+
 /// The game's address of the resource at `resource`.
 ///
 /// # Safety
@@ -977,6 +990,69 @@ pub(crate) unsafe fn host_texture(resource: *mut c_void) -> Option<Arc<HostTextu
             Some(made)
         })
         .clone()
+}
+
+/// The PC texture behind the texture at `resource` when the GPU writes it:
+/// a render target, a depth buffer or one shaders write. `None` for the
+/// others, which are uploaded and stay in the common layout, and for
+/// buffers.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's.
+pub(crate) unsafe fn written_texture(resource: *mut c_void) -> Option<Arc<HostTexture>> {
+    if resource.is_null() {
+        return None;
+    }
+    let state = unsafe { Object::<ResourceState>::get(resource) };
+    let desc = texture_desc(&state.desc)?;
+    if !texture::written_on_gpu(desc.flags) {
+        return None;
+    }
+    unsafe { host_texture(resource) }
+}
+
+/// A console render-target texture of `width` by `height` texels in
+/// console format `format`, made as the game makes one, for tests of
+/// lists.
+#[cfg(test)]
+pub(crate) fn target_for_tests(width: u32, height: u32, format: u32) -> *mut c_void {
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width: u64::from(width),
+        height,
+        depth_or_array: 1,
+        mips: 1,
+        format,
+        samples: 1,
+        quality: 0,
+        layout: 0,
+        flags: 1,
+    };
+    let heap = HeapProperties {
+        kind: 1,
+        ..HeapProperties::default()
+    };
+    let iid = <ID3D12Resource as Interface>::IID;
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let made = unsafe {
+        create_committed(
+            std::ptr::null_mut(),
+            &raw const heap,
+            0,
+            &raw const desc,
+            0,
+            std::ptr::null(),
+            &raw const iid,
+            &raw mut out,
+        )
+    };
+    if made == S_OK {
+        out
+    } else {
+        std::ptr::null_mut()
+    }
 }
 
 /// `GetGPUVirtualAddress`.

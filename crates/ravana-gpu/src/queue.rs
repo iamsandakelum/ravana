@@ -551,6 +551,7 @@ fn heartbeat() {
             tracing::info!(target: "d3d12", frames = count, fps = format_args!("{rate:.1}"), "frames presented");
             log_dropped(presented);
             log_submissions(presented);
+            log_draws(presented);
             let freed = title::title().reclaim();
             if freed > 0 {
                 tracing::debug!(target: "d3d12", freed, "retired arenas freed");
@@ -635,6 +636,47 @@ fn log_submissions(frames: u32) {
         allocators,
         lists,
         "submissions to the PC's queues"
+    );
+}
+
+/// Logs the draws and dispatches recorded over the last `frames` frames:
+/// how many per frame and how long each took to record, those dropped by
+/// reason, contexts written and reused, buffers not in an arena, and
+/// barriers replaced or dropped for forms the PC does not take.
+fn log_draws(frames: u32) {
+    let (recorded, dropped, contexts, unresolved) = record::draw_counts();
+    let [replaced, refused] = record::barrier_counts();
+    let [copied, uncopied] = record::copy_counts();
+    let times = record::DRAW_TIMES.take();
+    let calls = crate::list::CALL_TIMES.take();
+    if frames == 0 || recorded + dropped.iter().sum::<u64>() + replaced + refused == 0 {
+        return;
+    }
+    let reasons: Vec<String> = record::Dropped::ALL
+        .iter()
+        .zip(dropped)
+        .filter(|&(_, count)| count > 0)
+        .map(|(why, count)| format!("{} {count}", why.name()))
+        .collect();
+    tracing::info!(
+        target: "d3d12",
+        per_frame = format_args!("{:.1}", u32::try_from(recorded).map_or(f64::MAX, f64::from) / f64::from(frames)),
+        dropped = reasons.join(", "),
+        us_p50 = times.p50,
+        us_p99 = times.p99,
+        us_max = times.largest,
+        calls_per_frame = format_args!("{:.0}", u32::try_from(calls.count).map_or(f64::MAX, f64::from) / f64::from(frames)),
+        call_us_p50 = calls.p50,
+        call_us_p99 = calls.p99,
+        contexts_written = contexts[0],
+        contexts_reused = contexts[1],
+        unresolved_buffers = unresolved,
+        barriers_replaced = replaced,
+        barriers_dropped = refused,
+        copies = copied,
+        copies_dropped = uncopied,
+        code_kib = crate::own::made() >> 10,
+        "draws and dispatches recorded"
     );
 }
 

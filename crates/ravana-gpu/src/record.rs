@@ -6,6 +6,12 @@
 //! One thread records a list at a time, as on the console, so nothing here
 //! takes a lock.
 
+mod barriers;
+mod copy;
+mod draw;
+#[cfg(test)]
+mod tests;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -16,6 +22,12 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::System::Performance::QueryPerformanceCounter;
 
+pub(crate) use self::barriers::{Group, Legacy, counts as barrier_counts};
+pub(crate) use self::copy::counts as copy_counts;
+use self::draw::{Bound, State};
+pub(crate) use self::draw::{
+    COMPUTE, DRAW_TIMES, Dropped, GRAPHICS, IndexView, VertexView, counts as draw_counts,
+};
 use crate::fence::Fence;
 use crate::gate::{self, AddressFence, Gate, compare};
 use crate::pool::{self, Kind};
@@ -93,6 +105,10 @@ pub(crate) struct Recorder {
     wait: Option<Wait>,
     /// Upload memory for values and contexts.
     ring: Cursor,
+    /// What the game set for draws and dispatches.
+    state: State,
+    /// What the PC list being recorded has of it.
+    bound: Bound,
 }
 
 impl Recorder {
@@ -106,6 +122,8 @@ impl Recorder {
             spare: Vec::new(),
             wait: None,
             ring: Cursor::default(),
+            state: State::default(),
+            bound: Bound::default(),
         }
     }
 
@@ -123,6 +141,7 @@ impl Recorder {
                 return None;
             }
             self.open = Some(list);
+            self.bound = Bound::default();
         }
         self.open.as_ref()
     }
@@ -159,14 +178,17 @@ impl Recorder {
     }
 
     /// `Reset`: what the last recording held goes back, to be used again
-    /// once the GPU has passed `stamp`.
+    /// once the GPU has passed `stamp`. The PC lists it closed go back too,
+    /// as a submission held behind a gate may still have to run them; the
+    /// one never closed is kept to record into.
     pub(crate) fn reset(&mut self, stamp: &Stamp) {
         if let Some(list) = self.open.take() {
             let _ = unsafe { list.Close() };
             self.spare.push(list);
         }
-        self.spare
-            .extend(self.parts.drain(..).map(|part| part.list));
+        for part in self.parts.drain(..) {
+            pool::give_list(self.kind, part.list, stamp);
+        }
         if let Some(allocator) = self.allocator.take() {
             pool::give_allocator(self.kind, allocator, stamp);
         }
@@ -179,7 +201,7 @@ impl Recorder {
     pub(crate) fn retire(&mut self, stamp: &Stamp) {
         self.reset(stamp);
         for list in self.spare.drain(..) {
-            pool::give_list(self.kind, list);
+            pool::give_list(self.kind, list, stamp);
         }
     }
 

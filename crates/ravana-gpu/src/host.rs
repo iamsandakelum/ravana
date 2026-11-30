@@ -93,6 +93,7 @@ pub(crate) fn prepare() {
                 );
                 crate::removal::watch();
                 crate::ring::warm(host.device());
+                crate::own::warm();
                 crate::title::attach(host.device());
             }
         });

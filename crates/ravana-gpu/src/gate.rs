@@ -111,6 +111,11 @@ impl Gate {
         read(self.va, self.wide).is_none_or(|memory| holds(self.compare, memory, self.reference))
     }
 
+    /// The value in memory now, if it can be read.
+    pub(crate) fn memory(&self) -> Option<u64> {
+        read(self.va, self.wide)
+    }
+
     /// Counts a gate that held work.
     pub(crate) fn count_held() {
         GATES.fetch_add(1, Ordering::Relaxed);

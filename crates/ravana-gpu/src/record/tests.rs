@@ -1,0 +1,341 @@
+//! A frame drawn through the game's own calls: a console list sets the
+//! root signature, the pipeline, a vertex buffer in title memory, a render
+//! target from its record, the viewport and barriers, clears and draws
+//! rectangle lists, and a console queue runs it. The PC texture behind the
+//! console target then holds what the rectangle tests draw directly. Runs
+//! on the PC's device and skips without one.
+
+use std::ffi::c_void;
+
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::WAIT_OBJECT_0;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE, D3D12_SUBRESOURCE_FOOTPRINT,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_VIEWPORT, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device,
+    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource, ID3D12RootSignature,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::core::{Interface, PCWSTR};
+
+use super::VertexView;
+use crate::calls;
+use crate::pipeline::rect_tests::{
+    CLEAR, RECTANGLES, SIZE, STRIDE, TARGET_FORMAT, expected, readback, vertices,
+};
+
+/// How long a test waits for the GPU, in milliseconds.
+const WAIT_MS: u32 = 10_000;
+
+/// `ExecuteCommandLists` of a queue.
+type Execute = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
+
+/// `Signal` of a queue.
+type Signal = unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> i32;
+
+/// `SetEventOnCompletion` of a fence.
+type Completion = unsafe extern "system" fn(*mut c_void, u64, *mut c_void) -> i32;
+
+/// The function in slot `slot` of the method table of the object at
+/// `this`.
+fn method(this: *mut c_void, slot: usize) -> *const () {
+    let table = unsafe { this.cast::<*const *const ()>().read() };
+    let entry = table.wrapping_add(slot);
+    unsafe { entry.read() }
+}
+
+/// A console root signature with no parameters.
+fn empty_root() -> *mut c_void {
+    let blob: Vec<u8> = [crate::signature::MAGIC, 2, 0, 0, 0]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    let iid = ID3D12RootSignature::IID;
+    let mut root: *mut c_void = std::ptr::null_mut();
+    let made = unsafe {
+        crate::pipeline::create_root_signature(
+            std::ptr::null_mut(),
+            0,
+            blob.as_ptr(),
+            blob.len(),
+            &raw const iid,
+            &raw mut root,
+        )
+    };
+    assert_eq!(made, 0);
+    root
+}
+
+/// A console object made by `create` with interface `iid`.
+fn made(
+    iid: windows::core::GUID,
+    create: impl FnOnce(*const windows::core::GUID, *mut *mut c_void) -> i32,
+) -> *mut c_void {
+    let mut out: *mut c_void = std::ptr::null_mut();
+    assert_eq!(create(&raw const iid, &raw mut out), 0);
+    out
+}
+
+/// A texture barrier on console resource `resource`, as the game passes
+/// one: syncs, accesses and layouts before and after, every subresource.
+fn texture_barrier(
+    resource: *mut c_void,
+    sync: [u32; 2],
+    access: [u32; 2],
+    layout: [u32; 2],
+) -> [u32; 16] {
+    let address = resource.expose_provenance() as u64;
+    let low = u32::try_from(address & 0xFFFF_FFFF).unwrap();
+    let high = u32::try_from(address >> 32).unwrap();
+    [
+        sync[0],
+        sync[1],
+        access[0],
+        access[1],
+        layout[0],
+        layout[1],
+        low,
+        high,
+        u32::MAX,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+}
+
+/// Records one texture barrier group of `barrier` into console list
+/// `list`.
+fn barrier(list: *mut c_void, barrier: &[u32; 16]) {
+    let address = std::ptr::from_ref(barrier).expose_provenance() as u64;
+    let group: [u32; 4] = [
+        1,
+        1,
+        u32::try_from(address & 0xFFFF_FFFF).unwrap(),
+        u32::try_from(address >> 32).unwrap(),
+    ];
+    unsafe { calls::barrier(list, 1, std::ptr::from_ref(&group).cast()) };
+}
+
+/// Copies the PC texture `texture` back on `device` and gives its texels,
+/// four floats each, row by row.
+fn read_back(device: &ID3D12Device, texture: &ID3D12Resource) -> Vec<f32> {
+    let pitch = SIZE * 16;
+    let read = readback(device, u64::from(pitch * SIZE));
+    let desc = D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        ..Default::default()
+    };
+    let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&raw const desc) }.unwrap();
+    let allocator: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
+            .unwrap();
+    let destination = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: unsafe { std::mem::transmute_copy(&read) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    Width: SIZE,
+                    Height: SIZE,
+                    Depth: 1,
+                    RowPitch: pitch,
+                },
+            },
+        },
+    };
+    let source = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
+    };
+    unsafe { list.CopyTextureRegion(&raw const destination, 0, 0, 0, &raw const source, None) };
+    unsafe { list.Close() }.unwrap();
+    let base: ID3D12CommandList = list.cast().unwrap();
+    unsafe { queue.ExecuteCommandLists(&[Some(base)]) };
+    let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { queue.Signal(&fence, 1) }.unwrap();
+    let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.unwrap();
+    unsafe { fence.SetEventOnCompletion(1, event) }.unwrap();
+    let waited = unsafe { WaitForSingleObject(event, WAIT_MS) };
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+    assert_eq!(
+        waited, WAIT_OBJECT_0,
+        "the GPU did not finish the copy back"
+    );
+    let count = usize::try_from(SIZE * SIZE * 4).unwrap();
+    let mut texels = vec![0.0_f32; count];
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    let whole = D3D12_RANGE {
+        Begin: 0,
+        End: count * 4,
+    };
+    unsafe { read.Map(0, Some(&raw const whole), Some(&raw mut mapped)) }.unwrap();
+    unsafe { std::ptr::copy_nonoverlapping(mapped.cast::<f32>(), texels.as_mut_ptr(), count) };
+    unsafe { read.Unmap(0, None) };
+    texels
+}
+
+/// Sets on console list `list` root signature and pipeline `objects`,
+/// rectangle lists, vertex buffer `view`, the render target whose record
+/// is at `record`, and a viewport and scissor covering the target.
+fn set_state(list: *mut c_void, objects: [*mut c_void; 2], view: &VertexView, record: u64) {
+    let size = f32::from(u16::try_from(SIZE).unwrap());
+    let viewport = D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: size,
+        Height: size,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    let edge = i32::try_from(SIZE).unwrap();
+    let scissor = RECT {
+        left: 0,
+        top: 0,
+        right: edge,
+        bottom: edge,
+    };
+    unsafe { calls::set_graphics_root(list, objects[0]) };
+    unsafe { calls::set_pipeline(list, objects[1]) };
+    unsafe { calls::set_topology(list, 17) };
+    unsafe { calls::set_vertex_buffers(list, 0, 1, std::ptr::from_ref(view)) };
+    unsafe { calls::set_targets(list, 1, &raw const record, 0, std::ptr::null()) };
+    unsafe { calls::set_viewports(list, 1, &raw const viewport) };
+    unsafe { calls::set_scissors(list, 1, &raw const scissor) };
+}
+
+/// A console list of type `kind`, open.
+fn console_list(kind: u32) -> *mut c_void {
+    made(ID3D12GraphicsCommandList::IID, |iid, out| unsafe {
+        crate::list::create_list(
+            std::ptr::null_mut(),
+            0,
+            kind,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            iid,
+            out,
+        )
+    })
+}
+
+/// Closes console list `list` and runs it on a new console queue of type
+/// `kind`, waiting until the GPU is done with it.
+fn run(list: *mut c_void, kind: u32) {
+    let close: unsafe extern "system" fn(*mut c_void) -> i32 =
+        unsafe { std::mem::transmute(method(list, 9)) };
+    assert_eq!(unsafe { close(list) }, 0);
+    let desc = crate::queue::QueueDesc::of(kind);
+    let queue = made(ID3D12CommandQueue::IID, |iid, out| unsafe {
+        crate::queue::create(std::ptr::null_mut(), &raw const desc, iid, out)
+    });
+    let fence = made(ID3D12Fence::IID, |iid, out| unsafe {
+        crate::fence::create(std::ptr::null_mut(), 0, 0, iid, out)
+    });
+    let execute: Execute = unsafe { std::mem::transmute(method(queue, 10)) };
+    let signal: Signal = unsafe { std::mem::transmute(method(queue, 16)) };
+    let complete: Completion = unsafe { std::mem::transmute(method(fence, 9)) };
+    unsafe { execute(queue, 1, &raw const list) };
+    assert_eq!(unsafe { signal(queue, fence, 1) }, 0);
+    let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.unwrap();
+    assert_eq!(unsafe { complete(fence, 1, event.0) }, 0);
+    let waited = unsafe { WaitForSingleObject(event, WAIT_MS) };
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+    assert_eq!(waited, WAIT_OBJECT_0, "the GPU did not finish the list");
+}
+
+/// Copies between title memory recorded in console lists land, on every
+/// kind of queue.
+#[test]
+fn copies_between_title_memory() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::title::attach_for_tests(host.device());
+    let bytes: Vec<u8> = (0..=255).collect();
+    let source = crate::own::copy(&bytes, 256).unwrap();
+    for kind in [0, 2, 3] {
+        let destination = crate::own::copy(&[0; 256], 256).unwrap();
+        assert!(crate::title::title().wait_open(std::time::Duration::from_secs(10)));
+        let list = console_list(kind);
+        unsafe { calls::copy_memory(list, destination, source, 256, 0) };
+        run(list, kind);
+        let at =
+            std::ptr::with_exposed_provenance::<[u8; 256]>(usize::try_from(destination).unwrap());
+        assert_eq!(unsafe { at.read_volatile() }.to_vec(), bytes);
+    }
+}
+
+/// Rectangle lists drawn through a console list land in the PC texture
+/// behind the console render target exactly as drawn directly: every
+/// state call, the vertex buffer in title memory, the target's record,
+/// the barriers and the clear reach the PC list.
+#[test]
+fn draws_through_console_lists() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let device = host.device().clone();
+    crate::title::attach_for_tests(&device);
+    let pipeline = crate::pipeline::rectangle_pipeline_for_tests(&device).unwrap();
+    let pso = crate::pipeline::object_for_tests(pipeline);
+    let root = empty_root();
+    let target = crate::resource::target_for_tests(SIZE, SIZE, TARGET_FORMAT);
+    assert!(!target.is_null());
+    let record = Box::new([0_u8; 128]);
+    let record_address = std::ptr::from_ref(record.as_ref()).expose_provenance() as u64;
+    unsafe {
+        crate::target::create_render_target_view(
+            std::ptr::null_mut(),
+            target,
+            std::ptr::null(),
+            record_address,
+        );
+    }
+    let data = vertices();
+    let va = crate::own::copy(&data, 256).unwrap();
+    assert!(crate::title::title().wait_open(std::time::Duration::from_secs(10)));
+    let list = console_list(0);
+    let view = VertexView {
+        va,
+        bytes: u32::try_from(data.len()).unwrap(),
+        stride: STRIDE,
+    };
+    let to_target = texture_barrier(target, [0, 0x40], [0x8000_0000, 0x8], [0, 2]);
+    let to_copy = texture_barrier(target, [0x40, 0x200], [0x8, 0x800], [2, 7]);
+    set_state(list, [root, pso], &view, record_address);
+    barrier(list, &to_target);
+    let colour = [CLEAR; 4];
+    unsafe { calls::clear_target(list, record_address, &raw const colour, 0, std::ptr::null()) };
+    let vertex_count = u32::try_from(RECTANGLES.len() * 3).unwrap();
+    unsafe { calls::draw_instanced(list, vertex_count, 1, 0, 0) };
+    barrier(list, &to_copy);
+    run(list, 0);
+    let texture = unsafe { crate::resource::host_texture(target) }.unwrap();
+    let texels = read_back(&device, texture.resource());
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let at = usize::try_from((y * SIZE + x) * 4).unwrap();
+            let got = &texels[at..at + 4];
+            let wanted = expected(x, y);
+            let near = got
+                .iter()
+                .zip(wanted)
+                .all(|(got, wanted)| (got - wanted).abs() < 1e-5);
+            assert!(near, "pixel ({x}, {y}): {got:?}, not {wanted:?}");
+        }
+    }
+}

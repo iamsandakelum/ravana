@@ -60,8 +60,6 @@ enum Origin {
 pub(crate) struct Block {
     /// First byte.
     address: usize,
-    /// Bytes.
-    size: usize,
     /// Where it came from.
     origin: Origin,
 }
@@ -82,7 +80,6 @@ impl Block {
         match vm::allocate(None, size, COMMIT_RESERVE, PAGE_READWRITE, placement) {
             Ok(address) => Some(Self {
                 address,
-                size,
                 origin: Origin::Host,
             }),
             Err(error) => {
@@ -116,7 +113,6 @@ impl Block {
         }
         Some(Self {
             address: address.expose_provenance(),
-            size,
             origin: Origin::Game(attributes),
         })
     }
@@ -124,11 +120,6 @@ impl Block {
     /// First byte, which is also the GPU address.
     pub(crate) fn address(&self) -> u64 {
         self.address as u64
-    }
-
-    /// Bytes.
-    pub(crate) fn size(&self) -> usize {
-        self.size
     }
 }
 
@@ -161,7 +152,8 @@ mod tests {
         assert_eq!(address % (4 << 20), 0);
         assert!((1_usize << 32..1 << 37).contains(&address));
         assert_eq!(unsafe { (address as *const u64).read() }, 0);
-        assert!(block.size() >= 100_000);
+        let last = (address as *const u64).wrapping_add(12_499);
+        assert_eq!(unsafe { last.read() }, 0);
     }
 
     /// With no allocator named, game blocks are host pages.

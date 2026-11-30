@@ -59,10 +59,6 @@ struct Host {
     /// The views programs index.
     views: Views,
     /// The directory's GPU copy.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the queues record remaps into it")
-    )]
     directory: ID3D12Resource,
 }
 
@@ -259,6 +255,11 @@ impl Title {
     /// needs that many done.
     pub(crate) fn generation(&self) -> u64 {
         self.made.load(Ordering::Acquire)
+    }
+
+    /// How many arenas put in line are done: open, or never to be.
+    pub(crate) fn done(&self) -> u64 {
+        self.done.load(Ordering::Acquire)
     }
 
     /// Whether the first `generation` arenas put in line are done: open,
@@ -628,10 +629,6 @@ impl Title {
 
     /// The directory's GPU copy, once the device exists: where queues copy
     /// remaps to.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the queues record remaps into it")
-    )]
     pub(crate) fn directory_copy(&self) -> Option<&ID3D12Resource> {
         self.host.get().map(|host| &host.directory)
     }
@@ -751,10 +748,6 @@ pub fn memory_event(event: &Event) {
 
 /// Makes every directory entry written so far reach the GPU; queues call
 /// this before each submission.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the queues publish before they submit")
-)]
 pub(crate) fn publish() {
     directory::publish();
 }
@@ -762,6 +755,14 @@ pub(crate) fn publish() {
 /// The game's memory on the GPU.
 pub(crate) fn title() -> &'static Title {
     &TITLE
+}
+
+/// Puts the game's memory on `device` once for the whole test run, as the
+/// device thread does in the game.
+#[cfg(test)]
+pub(crate) fn attach_for_tests(device: &ID3D12Device) {
+    static ATTACHED: std::sync::Once = std::sync::Once::new();
+    ATTACHED.call_once(|| attach(device));
 }
 
 /// Puts the game's memory on the PC's `device`, once it exists, starts the

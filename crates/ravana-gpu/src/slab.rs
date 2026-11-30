@@ -8,7 +8,6 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
-use ravana_core::memory::{Class, Event, Section as Shown};
 use ravana_sys::section::{Section, View};
 
 use crate::timeline::Stamp;
@@ -24,10 +23,6 @@ pub(crate) const PER_CHUNK: usize = CHUNK / SLOT;
 
 /// The most sections of slots.
 pub(crate) const CHUNKS: usize = 16;
-
-/// The first section id Ravana gives its own sections, far past those of
-/// the console memory manager.
-const FIRST_ID: u64 = 1 << 62;
 
 /// One section of slots and the view that shows it.
 #[derive(Debug)]
@@ -76,30 +71,7 @@ fn make_chunk(index: usize) -> Option<&'static Chunk> {
     if let Some(chunk) = slot.get() {
         return Some(chunk);
     }
-    let section = Section::new(CHUNK)
-        .inspect_err(|error| tracing::error!(target: "d3d12", %error, "no section for fences"))
-        .ok()?;
-    let view = section
-        .map_within(crate::memory::PLACEMENT)
-        .inspect_err(
-            |error| tracing::error!(target: "d3d12", %error, "no view of the fence section"),
-        )
-        .ok()?;
-    let base = view.as_ptr().expose_provenance();
-    let bytes = CHUNK as u64;
-    crate::title::memory_event(&Event::Mapped {
-        va: base as u64,
-        bytes,
-        section: Shown {
-            id: FIRST_ID + index as u64,
-            handle: section.raw_handle().0.addr(),
-            bytes,
-        },
-        offset: 0,
-        class: Some(Class::ShaderWritable {
-            write_combined: false,
-        }),
-    });
+    let (section, view, base, _) = crate::own::section(CHUNK)?;
     let _ = slot.set(Chunk {
         _section: section,
         _view: view,
