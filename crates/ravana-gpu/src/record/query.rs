@@ -6,16 +6,12 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE, ID3D12QueryHeap,
 };
 
 use super::Recorder;
-
-/// How long a resolve waits for an arena being opened that it writes.
-const OPEN_WAIT: Duration = Duration::from_millis(500);
 
 /// Timestamps in the heap value writes take theirs from, used in turn.
 const STAMPS: u32 = 4096;
@@ -115,7 +111,7 @@ impl Recorder {
         let bytes = result_bytes(kind) * u64::from(queries);
         let target = start
             .filter(|&start| start % 8 == 0 && bytes > 0)
-            .and_then(|start| crate::title::title().resolve_opened(start, bytes, OPEN_WAIT));
+            .and_then(|start| crate::title::title().resolve_opened(start, bytes));
         let (Some(pc), Some(target)) = (pc, target) else {
             count(false);
             return;

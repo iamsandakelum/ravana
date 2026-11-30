@@ -14,10 +14,10 @@ use std::sync::{Condvar, Mutex, MutexGuard, Once, PoisonError};
 use windows::core::Interface;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_LAYOUT_COMMON, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
-    D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC1, D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT,
-    ID3D12Device10, ID3D12Heap, ID3D12Resource,
+    D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT_COMMON, D3D12_HEAP_DESC,
+    D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC1,
+    D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, ID3D12Device10, ID3D12Heap, ID3D12Resource,
 };
 
 /// Bytes of one block.
@@ -242,11 +242,13 @@ fn footprint(
     (info.SizeInBytes != u64::MAX).then_some((asked, info.SizeInBytes, info.Alignment.max(1)))
 }
 
-/// The texture `desc` describes, placed in a block, with its piece; `None`
-/// when it is too large for a block, multisampled, or the card refuses.
+/// The texture `desc` describes, placed in a block in PC layout `layout`
+/// or else the common one, with its piece; `None` when it is too large for
+/// a block, multisampled, or the card refuses.
 pub(crate) fn place(
     device: &ID3D12Device10,
     desc: &D3D12_RESOURCE_DESC1,
+    layout: u32,
 ) -> Option<(ID3D12Resource, Piece)> {
     if desc.SampleDesc.Count > 1 {
         return None;
@@ -288,19 +290,27 @@ pub(crate) fn place(
     };
     let heap = pool.blocks.get(index)?.heap.clone();
     drop(pool);
-    let mut resource: Option<ID3D12Resource> = None;
-    let made = unsafe {
-        device.CreatePlacedResource2(
-            &heap,
-            start,
-            &raw const desc,
-            D3D12_BARRIER_LAYOUT_COMMON,
-            None,
-            None,
-            &raw mut resource,
-        )
+    let placed = |layout: D3D12_BARRIER_LAYOUT| {
+        let mut resource: Option<ID3D12Resource> = None;
+        let made = unsafe {
+            device.CreatePlacedResource2(
+                &heap,
+                start,
+                &raw const desc,
+                layout,
+                None,
+                None,
+                &raw mut resource,
+            )
+        };
+        made.ok().and(resource)
     };
-    if let (Ok(()), Some(resource)) = (made, resource) {
+    let made = placed(D3D12_BARRIER_LAYOUT(layout.cast_signed())).or_else(|| {
+        (layout != 0)
+            .then(|| placed(D3D12_BARRIER_LAYOUT_COMMON))
+            .flatten()
+    });
+    if let Some(resource) = made {
         Some((resource, piece))
     } else {
         give_back(piece);

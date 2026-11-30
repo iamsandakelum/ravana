@@ -614,7 +614,7 @@ mod tests {
             .layout
             .tile(&mut tiled[start..], 0, 0, &rows, 64 * 4, 64 * 4 * 32)
             .unwrap();
-        let made = crate::texture::make(&desc).unwrap();
+        let made = crate::texture::make(&desc, 0).unwrap();
         enqueue(
             std::sync::Arc::clone(&made),
             desc,

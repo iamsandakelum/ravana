@@ -306,12 +306,15 @@ pub(crate) unsafe extern "system" fn create_allocator(
     unsafe { hand_over::<AllocatorState>(allocator, iid, out) }
 }
 
-/// Makes an open list of `kind`.
+/// Makes an open list of `kind` with `pipeline` set.
 ///
 /// # Safety
 ///
-/// `iid` is null or an interface id; `out` is null or room for a pointer.
-unsafe fn make(kind: u32, iid: *const GUID, out: *mut *mut c_void) -> i32 {
+/// `pipeline` is null or a pipeline state of Ravana's; `iid` is null or an
+/// interface id; `out` is null or room for a pointer.
+unsafe fn make(kind: u32, pipeline: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> i32 {
+    let mut recorder = Recorder::new(kind);
+    unsafe { recorder.clear_state(pipeline) };
     let list = Object::create(
         &LIST_TABLE,
         ListState {
@@ -323,7 +326,7 @@ unsafe fn make(kind: u32, iid: *const GUID, out: *mut *mut c_void) -> i32 {
             pipeline_shadow: [0; 8],
             newer: [0; 256],
             uploads: Mutex::new(Uploads::default()),
-            recording: Recording(UnsafeCell::new(Recorder::new(kind))),
+            recording: Recording(UnsafeCell::new(recorder)),
             stamp: Mutex::new(Stamp::default()),
         },
     );
@@ -334,30 +337,32 @@ unsafe fn make(kind: u32, iid: *const GUID, out: *mut *mut c_void) -> i32 {
 ///
 /// # Safety
 ///
-/// `iid` is null or an interface id; `out` is null or room for a pointer.
+/// `pipeline` is null or a pipeline state of Ravana's; `iid` is null or an
+/// interface id; `out` is null or room for a pointer.
 pub(crate) unsafe extern "system" fn create_list(
     _device: *mut c_void,
     _nodes: u32,
     kind: u32,
     _allocator: *mut c_void,
-    _pipeline: *mut c_void,
+    pipeline: *mut c_void,
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
-    unsafe { make(kind, iid, out) }
+    unsafe { make(kind, pipeline, iid, out) }
 }
 
 /// `CreateCommandListX(desc, allocator, pipeline, iid, out)`.
 ///
 /// # Safety
 ///
-/// `desc` is null or a console description; `iid` is null or an interface
-/// id; `out` is null or room for a pointer.
+/// `desc` is null or a console description; `pipeline` is null or a
+/// pipeline state of Ravana's; `iid` is null or an interface id; `out` is
+/// null or room for a pointer.
 pub(crate) unsafe extern "system" fn create_list_x(
     _device: *mut c_void,
     desc: *const ListDesc,
     _allocator: *mut c_void,
-    _pipeline: *mut c_void,
+    pipeline: *mut c_void,
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
@@ -365,7 +370,7 @@ pub(crate) unsafe extern "system" fn create_list_x(
         return E_INVALIDARG;
     }
     let desc = unsafe { desc.read_unaligned() };
-    unsafe { make(desc.kind, iid, out) }
+    unsafe { make(desc.kind, pipeline, iid, out) }
 }
 
 /// `ID3D12CommandAllocator::Reset`.

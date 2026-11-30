@@ -405,17 +405,20 @@ pub(crate) unsafe fn read_desc(desc: *const ResourceDesc) -> Option<ResourceDesc
     (!desc.is_null()).then(|| unsafe { desc.read_unaligned() })
 }
 
-/// Makes a resource over `address`.
+/// Makes a resource over `address`; a texture the GPU writes gets its PC
+/// texture now, in PC layout `layout`.
 ///
 /// # Safety
 ///
 /// `iid` is null or an interface id; `out` is null or room for a pointer.
+#[expect(clippy::too_many_arguments, reason = "the parts of one creation call")]
 unsafe fn make(
     desc: ResourceDesc,
     address: u64,
     heap: HeapProperties,
     heap_flags: u32,
     backing: Backing,
+    layout: u32,
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
@@ -423,7 +426,7 @@ unsafe fn make(
     if texture::written_on_gpu(desc.flags)
         && let Some(texture) = texture_desc(&desc)
     {
-        let _ = host.set(texture::make(&texture));
+        let _ = host.set(texture::make(&texture, layout));
     }
     let state = ResourceState {
         desc,
@@ -449,8 +452,27 @@ pub(crate) unsafe extern "system" fn create_committed(
     heap: *const HeapProperties,
     heap_flags: u32,
     desc: *const ResourceDesc,
-    _state: u32,
+    state: u32,
     _clear: *const c_void,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    let layout = crate::record::layout_of_state(state);
+    unsafe { committed(heap, heap_flags, desc, layout, iid, out) }
+}
+
+/// A committed resource in game memory whose PC texture, if the GPU writes
+/// it, starts in PC layout `layout`.
+///
+/// # Safety
+///
+/// The pointers are null or the game's structures; `out` is null or room
+/// for a pointer.
+unsafe fn committed(
+    heap: *const HeapProperties,
+    heap_flags: u32,
+    desc: *const ResourceDesc,
+    layout: u32,
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
@@ -478,6 +500,7 @@ pub(crate) unsafe extern "system" fn create_committed(
         flags = format_args!("{:#x}", desc.flags),
         heap = properties.kind,
         bytes = info.size,
+        layout,
         address = format_args!("{address:#x}"),
         "committed resource"
     );
@@ -488,6 +511,7 @@ pub(crate) unsafe extern "system" fn create_committed(
             properties,
             heap_flags,
             Backing::Committed(block),
+            layout,
             iid,
             out,
         )
@@ -503,19 +527,20 @@ pub(crate) unsafe extern "system" fn create_committed(
 /// The pointers are null or the game's structures; `out` is null or room
 /// for a pointer.
 pub(crate) unsafe extern "system" fn create_committed3(
-    device: *mut c_void,
+    _device: *mut c_void,
     heap: *const HeapProperties,
     heap_flags: u32,
     desc: *const ResourceDesc,
     layout: u32,
-    clear: *const c_void,
+    _clear: *const c_void,
     _protected: *mut c_void,
     _castable_count: u32,
     _castable: *const u32,
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
-    unsafe { create_committed(device, heap, heap_flags, desc, layout, clear, iid, out) }
+    let layout = crate::record::initial_layout(layout);
+    unsafe { committed(heap, heap_flags, desc, layout, iid, out) }
 }
 
 /// `CreateHeap(desc, iid, out)`.
@@ -561,7 +586,7 @@ pub(crate) unsafe extern "system" fn create_placed(
     heap: *mut c_void,
     offset: u64,
     desc: *const ResourceDesc,
-    _state: u32,
+    initial: u32,
     _clear: *const c_void,
     iid: *const GUID,
     out: *mut *mut c_void,
@@ -584,6 +609,7 @@ pub(crate) unsafe extern "system" fn create_placed(
             properties,
             flags,
             Backing::Placed(heap.addr()),
+            crate::record::layout_of_state(initial),
             iid,
             out,
         )
@@ -601,7 +627,7 @@ pub(crate) unsafe extern "system" fn create_at_address(
     _device: *mut c_void,
     address: u64,
     desc: *const ResourceDesc,
-    _layout: u32,
+    layout: u32,
     _clear: *const c_void,
     iid: *const GUID,
     out: *mut *mut c_void,
@@ -616,6 +642,7 @@ pub(crate) unsafe extern "system" fn create_at_address(
             HeapProperties::default(),
             0,
             Backing::Address,
+            crate::record::initial_layout(layout),
             iid,
             out,
         )
@@ -1012,7 +1039,7 @@ pub(crate) unsafe fn host_texture(resource: *mut c_void) -> Option<Arc<HostTextu
         .host
         .get_or_init(|| {
             let desc = texture_desc(&state.desc)?;
-            let made = texture::make(&desc)?;
+            let made = texture::make(&desc, 0)?;
             if !texture::written_on_gpu(desc.flags) {
                 let layout = Texture::new(&desc, crate::pipes()).ok();
                 let bytes = layout.as_ref().map_or(0, |layout| layout.size);
@@ -1030,6 +1057,20 @@ pub(crate) unsafe fn host_texture(resource: *mut c_void) -> Option<Arc<HostTextu
             Some(made)
         })
         .clone()
+}
+
+/// The PC texture behind the texture at `resource` if it has been made;
+/// never makes one.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's.
+pub(crate) unsafe fn made_texture(resource: *mut c_void) -> Option<Arc<HostTexture>> {
+    if resource.is_null() {
+        return None;
+    }
+    let state = unsafe { Object::<ResourceState>::get(resource) };
+    state.host.get().and_then(Option::clone)
 }
 
 /// The PC texture behind the texture at `resource` when the GPU writes it:
@@ -1121,6 +1162,7 @@ pub(crate) fn buffer_for_tests(address: u64, bytes: u64) -> *mut c_void {
             HeapProperties::default(),
             0,
             Backing::Address,
+            0,
             &raw const iid,
             &raw mut out,
         )
