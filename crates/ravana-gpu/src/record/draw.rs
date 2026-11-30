@@ -126,6 +126,9 @@ fn describe_descriptor(at: u64) -> String {
         return String::from("unreadable");
     }
     let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
+    if words == [0; 8] {
+        return format!("all zero; {}", crate::trace::descriptor_history(at));
+    }
     if let Some((group, writable)) = crate::group::named(&words) {
         if group
             < crate::group::NULL_GROUPS + u32::try_from(crate::group::NULL_VIEWS.len()).unwrap_or(0)
@@ -398,7 +401,37 @@ impl Default for Root {
     }
 }
 
+impl State {
+    /// The root signature and arguments of bind point `point`.
+    pub(super) fn root(&self, point: usize) -> &Root {
+        &self.roots[point.min(COMPUTE)]
+    }
+
+    /// The pipeline set.
+    pub(super) fn pipeline(&self) -> Option<&Arc<Pipeline>> {
+        self.pipeline.as_ref()
+    }
+
+    /// The index buffer set.
+    pub(super) fn index_view(&self) -> IndexView {
+        self.index
+    }
+
+    /// Vertex buffer `slot`, if one is set there.
+    pub(super) fn vertex_view(&self, slot: usize) -> Option<VertexView> {
+        self.vertices[..self.vertex_count]
+            .get(slot)
+            .copied()
+            .filter(|view| view.va != 0)
+    }
+}
+
 impl Root {
+    /// Root parameter `slot`'s table start or view address.
+    pub(super) fn argument(&self, slot: usize) -> u64 {
+        self.arguments.get(slot).copied().unwrap_or(0)
+    }
+
     /// The game's root signature, if Ravana read it.
     fn console(&self) -> Option<&ConsoleRoot> {
         unsafe { console_root_of(std::ptr::with_exposed_provenance(self.signature)) }
@@ -1070,6 +1103,7 @@ impl Recorder {
     ) {
         let started = Instant::now();
         let traced = crate::trace::frame();
+        let snapshot = traced.is_some().then_some(call);
         let drawing = name_draws(call.0);
         let run = traced.filter(|_| drawing).and_then(|_| self.run_key());
         if traced.is_some() && drawing {
@@ -1077,6 +1111,9 @@ impl Recorder {
         }
         let dropped = match ready(self) {
             Ok(list) => {
+                if let Some(call) = snapshot {
+                    self.snapshot(&list, call);
+                }
                 record(&list);
                 RECORDED.fetch_add(1, Ordering::Relaxed);
                 None

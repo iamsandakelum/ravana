@@ -195,6 +195,7 @@ const RAW_VIEW: u32 = 1;
 ///
 /// `destination` is 0 or a 32-byte descriptor slot.
 unsafe fn write_buffer_view(destination: u64, words: [u32; 4]) {
+    crate::trace::note_descriptor(destination, "buffer view", words);
     if destination != 0 {
         let slot = [words[0], words[1], words[2], words[3], 0, 0, 0, 0];
         unsafe { std::ptr::write_unaligned(destination as *mut [u32; 8], slot) };
@@ -262,6 +263,11 @@ unsafe fn write_texture_view(
     let counter = if words.is_some() { &NAMED } else { &UNNAMED };
     counter.fetch_add(1, Ordering::Relaxed);
     let words = words.unwrap_or_else(|| group::null_words(desc[1], writable));
+    crate::trace::note_descriptor(
+        destination,
+        "texture view",
+        [words[4], words[5], words[6], words[7]],
+    );
     unsafe { std::ptr::write_unaligned(destination as *mut [u32; 8], words) };
 }
 
@@ -509,7 +515,25 @@ pub(crate) unsafe extern "system" fn copy_simple(
     if destination == 0 || source == 0 || bytes == 0 {
         return;
     }
+    for index in 0..u64::from(count) {
+        let at = u64::from(step) * index;
+        crate::trace::note_descriptor(
+            destination + at,
+            "copy",
+            [low(source + at), high(source + at), 0, 0],
+        );
+    }
     unsafe { std::ptr::copy(source as *const u8, destination as *mut u8, bytes) };
+}
+
+/// The low half of `value`, for logs.
+const fn low(value: u64) -> u32 {
+    (value & 0xFFFF_FFFF) as u32
+}
+
+/// The high half of `value`, for logs.
+const fn high(value: u64) -> u32 {
+    (value >> 32) as u32
 }
 
 /// One side of a descriptor copy: its ranges' starts and sizes.
@@ -634,6 +658,7 @@ pub(crate) unsafe extern "system" fn copy(
             return;
         };
         if to != 0 && from != 0 {
+            crate::trace::note_descriptor(to, "copies", [low(from), high(from), 0, 0]);
             unsafe { std::ptr::copy(from as *const u8, to as *mut u8, length) };
         }
     }

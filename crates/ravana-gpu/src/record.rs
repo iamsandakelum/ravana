@@ -12,6 +12,7 @@ mod copy;
 mod draw;
 mod indirect;
 mod query;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 mod unordered;
@@ -35,6 +36,7 @@ pub(crate) use self::draw::{
     COMPUTE, DRAW_TIMES, Dropped, GRAPHICS, IndexView, VertexView, counts as draw_counts,
 };
 pub(crate) use self::query::counts as query_counts;
+pub(crate) use self::snapshot::Snapshot;
 pub(crate) use self::unordered::{Values, counts as unordered_counts};
 use crate::fence::Fence;
 use crate::gate::{self, AddressFence, Gate, compare};

@@ -409,6 +409,12 @@ pub(super) fn texture_transition(
     record_texture(list, global, [before.2, after.2], 0, resource, all);
 }
 
+/// Records into `list` the full barrier: everything before done and seen
+/// by everything after.
+pub(super) fn full_barrier(list: &ID3D12GraphicsCommandList7) {
+    record_global(list, FULL);
+}
+
 /// The full barrier every queue takes: everything before done and seen by
 /// everything after.
 const FULL: Global = Global {
