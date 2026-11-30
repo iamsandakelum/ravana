@@ -6,7 +6,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{IsTerminal as _, Read as _};
+use std::io::Read as _;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -135,26 +135,14 @@ impl Tally {
 ///
 /// # Errors
 ///
-/// Returns an error when no game folder is configured.
+/// Returns an error when no folder holding the game was named or found.
 fn archive_path(config: &Config) -> Result<PathBuf> {
-    let directory = config
-        .game_dir
-        .as_deref()
-        .context("no game folder configured: pass --game-dir")?;
-    Ok(directory.join(ARCHIVE))
+    Ok(crate::locate::game_dir(config)?.join(ARCHIVE))
 }
 
 /// The live panel on standard error, when it is a console.
 fn surface() -> Option<Surface> {
-    if !std::io::stderr().is_terminal() {
-        return None;
-    }
-    ravana_sys::console::enable_colour();
-    ravana_sys::console::restore_on_interrupt();
-    Some(Surface {
-        colour: std::env::var_os("NO_COLOR").is_none(),
-        width: ravana_sys::console::width,
-    })
+    crate::terminal::surface()
 }
 
 /// Reads `path` whole, showing its progress on `stage`.

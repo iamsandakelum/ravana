@@ -7,6 +7,7 @@ pub mod cpu;
 pub mod display;
 mod error;
 pub mod file;
+pub mod launch;
 pub mod machine;
 pub mod memory;
 pub mod net;

@@ -111,6 +111,42 @@ pub(super) fn ordered_section(instructions: &[Instruction], blocks: &[BasicBlock
     section
 }
 
+/// The offsets of the instructions a lane can run once it has entered the
+/// ordered `section`: the section's and every one after it. The PC may
+/// keep a lane in order at its pixel from its first ordered access to the
+/// end of the program, so none of them may wait on another lane.
+pub(super) fn interlocked(
+    instructions: &[Instruction],
+    blocks: &[BasicBlock],
+    section: &HashSet<u32>,
+) -> HashSet<u32> {
+    let mut pending: Vec<(usize, usize)> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(number, block)| {
+            (block.start..block.end)
+                .find(|&at| section.contains(&instructions[at].offset))
+                .map(|at| (number, at))
+        })
+        .collect();
+    let mut entered = vec![false; blocks.len()];
+    let mut after = HashSet::new();
+    while let Some((number, from)) = pending.pop() {
+        let block = &blocks[number];
+        after.extend(
+            instructions[from..block.end]
+                .iter()
+                .map(|instruction| instruction.offset),
+        );
+        for next in block.successors() {
+            if !std::mem::replace(&mut entered[next], true) {
+                pending.push((next, blocks[next].start));
+            }
+        }
+    }
+    after
+}
+
 /// The scalar source field of a literal that follows the instruction.
 const LITERAL_SOURCE: u32 = 255;
 
@@ -325,6 +361,7 @@ impl Translator<'_> {
         self.set_scalar(EXEC_LO, mask);
         let zero = self.int(0);
         self.set_scalar(EXEC_HI, zero);
+        self.lower_only = true;
         self.exec_full = false;
         self.active = [None, None];
         Ok(())
@@ -690,6 +727,7 @@ mod tests {
     use crate::native::{PixelInput, Program, Stage, StageIo, Usage};
     use crate::signature::{Signature, SignatureElement, Signatures};
     use crate::translate::cfg::blocks;
+    use crate::translate::image::ORDER_BY_VIEWS;
     use crate::translate::io::PAIRED_OTHERWISE;
     use crate::translate::io::Place;
     use crate::translate::run::{
@@ -724,10 +762,11 @@ mod tests {
         assert!(offsets("s_bfe_u32").iter().all(|at| !section.contains(at)));
     }
 
-    /// A section's views for writing are rasterizer ordered, as the program
-    /// declares and the runtime's validator takes, while the same accesses
-    /// outside a section are not; a section whose collision wave ID is not
-    /// taken apart is refused.
+    /// A section's views for writing are rasterizer ordered while ordering
+    /// by views is on, as the program declares and the runtime's validator
+    /// takes, and plain while it is off; the same accesses outside a section
+    /// never are. A section whose collision wave ID is not taken apart is
+    /// refused.
     #[test]
     fn orders_sections_by_rasterizer_ordered_views() {
         let features = |section| {
@@ -740,7 +779,8 @@ mod tests {
             let part = container.part(Tag::SFI0).unwrap();
             u64::from_le_bytes(part[..8].try_into().unwrap()) & ORDERED_VIEWS
         };
-        assert_eq!(features(Some(true)), ORDERED_VIEWS);
+        let ordered = if ORDER_BY_VIEWS { ORDERED_VIEWS } else { 0 };
+        assert_eq!(features(Some(true)), ordered);
         assert_eq!(features(None), 0);
         assert_eq!(
             translate(

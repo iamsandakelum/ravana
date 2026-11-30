@@ -2,6 +2,7 @@
 //! give the game another output size, and where a build keeps what
 //! Ravana reads.
 
+pub mod dump;
 pub mod identity;
 pub mod layout;
 pub mod manifest;

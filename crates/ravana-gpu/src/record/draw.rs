@@ -300,8 +300,11 @@ const REASONS: usize = 13;
 /// Draws and dispatches dropped since the last count, by reason.
 static DROPS: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
 
-/// Draws and dispatches recorded since the last count.
+/// Draws and dispatches recorded.
 static RECORDED: AtomicU64 = AtomicU64::new(0);
+
+/// [`RECORDED`] when last counted.
+static COUNTED: AtomicU64 = AtomicU64::new(0);
 
 /// Contexts written, and those a draw reused from the one before, since
 /// the last count.
@@ -339,8 +342,9 @@ pub(crate) static DRAW_TIMES: Histogram = Histogram::new();
 /// by reason, contexts written and reused, buffers not in an arena, and
 /// targets set without a current record.
 pub(crate) fn counts() -> (u64, [u64; REASONS], [u64; 2], u64, u64) {
+    let recorded = RECORDED.load(Ordering::Relaxed);
     (
-        RECORDED.swap(0, Ordering::Relaxed),
+        recorded.saturating_sub(COUNTED.swap(recorded, Ordering::Relaxed)),
         DROPS
             .each_ref()
             .map(|count| count.swap(0, Ordering::Relaxed)),
@@ -350,6 +354,11 @@ pub(crate) fn counts() -> (u64, [u64; REASONS], [u64; 2], u64, u64) {
         UNRESOLVED.swap(0, Ordering::Relaxed),
         STALE.swap(0, Ordering::Relaxed),
     )
+}
+
+/// Draws and dispatches recorded since the game started.
+pub(crate) fn recorded() -> u64 {
+    RECORDED.load(Ordering::Relaxed)
 }
 
 /// A vertex buffer as the game set it.

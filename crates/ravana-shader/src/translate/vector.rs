@@ -431,13 +431,21 @@ impl Translator<'_> {
     /// Writes the per-half conditions `bits` as a lane mask to
     /// `destination`, each active lane's bit set where its condition holds;
     /// a PC wave running one half of a wave of 64 writes its half's word
-    /// and zero in the other.
+    /// and zero in the other. From a primitive-ordered section on each lane
+    /// writes its own bit alone: there the rasterizer ordered view may hold
+    /// a lane back behind one of the same wave at its pixel until the
+    /// program ends, so a wave-wide operation would wait for it and neither
+    /// would go on.
     fn write_lane_mask(&mut self, destination: Destination, conditions: &[Value]) {
         let mut words = Vec::with_capacity(conditions.len());
         for (half, &condition) in (0_u8..).zip(conditions) {
             let active = self.active(half);
             let both = self.binary(Binary::And, active, condition);
-            words.push(self.ballot(both));
+            words.push(if self.interlocking {
+                self.own_bit(both)
+            } else {
+                self.ballot(both)
+            });
         }
         let (low, high) = match destination {
             Destination::Exec => (EXEC_LO, EXEC_HI),

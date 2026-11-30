@@ -39,6 +39,9 @@ const SAVE_DEADLINE: Duration = Duration::from_secs(20);
 /// How long a closing console waits for the end, at most.
 const CONSOLE_DEADLINE: Duration = Duration::from_secs(4);
 
+/// How long the launcher's relay is given to take the last events.
+const RELAY_DEADLINE: Duration = Duration::from_millis(500);
+
 /// `ERROR_INVALID_PARAMETER`.
 const INVALID_PARAMETER: u32 = 87;
 
@@ -130,8 +133,10 @@ fn call(list: &Mutex<Vec<Registration>>, flag: u8) {
     }
 }
 
-/// Ends the process at once.
+/// Ends the process at once, once the launcher's relay has the last
+/// events.
 fn terminate() -> ! {
+    ravana_core::relay::flush(RELAY_DEADLINE);
     let process = unsafe { GetCurrentProcess() };
     let _ = unsafe { TerminateProcess(process, 0) };
     std::process::exit(0)

@@ -16,6 +16,10 @@ mod threads;
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use ravana_core::logging::{Lines, LogOptions};
+use ravana_core::relay;
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -32,6 +36,10 @@ type TlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
 /// The game's TLS callbacks, once bootstrap has bound its imports.
 static TLS_CALLBACKS: OnceLock<(usize, Vec<usize>)> = OnceLock::new();
 
+/// How long the launcher's relay is given to take the last events before
+/// the process ends.
+const RELAY_DEADLINE: Duration = Duration::from_millis(500);
+
 /// Entry of the prepared game executable: binds its imports, runs its TLS
 /// callbacks and calls its original entry point, then ends the process with
 /// the game's exit code.
@@ -44,6 +52,7 @@ pub extern "system" fn rv_bootstrap() -> u32 {
             1
         }
     };
+    relay::flush(RELAY_DEADLINE);
     unsafe { ExitProcess(code) }
 }
 
@@ -60,6 +69,7 @@ fn bootstrap() -> Result<u32, String> {
         .unwrap_or_default();
     ravana_hle::configure(console);
     ravana_hle::on_graphics_memory(ravana_gpu::memory_event);
+    ravana_input::on_press(left_start_screen);
     ravana_gpu::configure(console);
     if let Ok(spec) = std::env::var("RAVANA_WARM") {
         return Ok(ravana_gpu::warm(&spec));
@@ -114,6 +124,15 @@ fn bootstrap() -> Result<u32, String> {
     Ok(call_entry(entry))
 }
 
+/// Tells the logo on the start screen of each press of A the game takes,
+/// which leaves that screen. Y would pick an account on the console; with
+/// one offline user the screen stays, and so does the logo.
+fn left_start_screen(buttons: u32) {
+    if buttons & ravana_input::pad::A != 0 {
+        ravana_gpu::start_screen_left();
+    }
+}
+
 /// Tells whoever presents frames and the input system of the game's
 /// window.
 fn window_made(window: usize) {
@@ -140,7 +159,8 @@ fn run_ahead() {
 
 /// Maps the console's drives: `G:` to the game folder the launcher named and
 /// `T:` to a temporary folder in Ravana's home, where saves and local
-/// storage also go, under `data`.
+/// storage also go, under `data`. The log says where the launcher found the
+/// game folder.
 fn mount_drives() {
     let game = std::env::var_os("RAVANA_GAME_DIR").map(std::path::PathBuf::from);
     let home = std::env::var_os("RAVANA_HOME").map(std::path::PathBuf::from);
@@ -150,6 +170,8 @@ fn mount_drives() {
         );
         return;
     };
+    let from = std::env::var("RAVANA_GAME_FROM").unwrap_or_else(|_| String::from("not said"));
+    tracing::info!(target: "files", folder = %game.display(), from = %from, "the game folder");
     let temp = home.join("cache").join("temp");
     if let Err(error) = ravana_core::guard::create_dir_guarded(&temp, Some(&game)) {
         tracing::warn!(%error, "no temporary folder for drive T:");
@@ -157,12 +179,26 @@ fn mount_drives() {
     ravana_hle::mount(&game, &temp, &home.join("data"));
 }
 
-/// Starts logging to the file the launcher named, if any.
+/// Starts logging to the file the launcher named, if any, and to the
+/// launcher's live panel through the pipe it handed down, else to the
+/// console.
 fn init_logging() {
+    let start = Instant::now();
     let file = std::env::var_os("RAVANA_LOG_FILE").map(std::path::PathBuf::from);
-    let _ = ravana_core::logging::init(&ravana_core::logging::LogOptions {
+    let lines = match std::env::var(relay::ENV) {
+        Ok(value) => value
+            .parse()
+            .ok()
+            .and_then(ravana_sys::process::inherited_pipe)
+            .and_then(|pipe| relay::start(pipe, start))
+            .map_or(Lines::Nowhere, Lines::Relay),
+        Err(_) => Lines::Console,
+    };
+    let _ = ravana_core::logging::init(&LogOptions {
         default_filter: "info",
         file: file.as_deref(),
+        lines,
+        start,
     });
 }
 

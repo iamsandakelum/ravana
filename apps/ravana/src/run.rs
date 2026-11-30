@@ -1,12 +1,13 @@
 //! `ravana run`: prepares the game's executable and starts it with Ravana's
-//! runtime underneath, in this console.
+//! runtime underneath, in this console: with a live panel on a console
+//! that takes one, else with the game's log lines as they come.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use ravana_core::{Config, Console, Output, logging};
+use ravana_core::{Config, Console, Output, logging, relay};
 use ravana_loader::{FORMAT_VERSION, RUNTIME_DLL, prepare_executable, prepare_library};
 use ravana_title::{identity, manifest};
 
@@ -32,13 +33,10 @@ pub(crate) struct Prepared {
 ///
 /// # Errors
 ///
-/// Returns an error when the game folder is not configured, the image
-/// cannot be prepared or the runtime library is missing.
+/// Returns an error when no folder holding the game was named or found, the
+/// image cannot be prepared or the runtime library is missing.
 pub(crate) fn prepare_game(config: &Config) -> Result<Prepared> {
-    let game_dir = config
-        .game_dir
-        .as_deref()
-        .context("no game folder configured: pass --game-dir")?;
+    let game_dir = crate::locate::game_dir(config)?;
     let found = manifest::read(game_dir)?;
     let executable = game_dir.join(&found.executable);
     let hash = identity::hash_file(&executable)
@@ -70,60 +68,59 @@ pub(crate) fn prepare_game(config: &Config) -> Result<Prepared> {
     })
 }
 
-/// Prepares and starts the game, after building the pipelines not yet
-/// built for it unless `warm` is false, waits for it, and reports how it
-/// ended.
+/// How `ravana run` is asked to run the game.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Options {
+    /// Builds the pipelines not yet built before the game starts.
+    pub(crate) warm: bool,
+    /// Prints the game's log lines above the live panel.
+    pub(crate) verbose: bool,
+    /// Prints the game's log lines without the live panel, even on a
+    /// console.
+    pub(crate) plain: bool,
+}
+
+/// Prepares and starts the game as `options` ask, with the live panel on a
+/// console that takes one, waits for it, and reports how it ended.
 ///
 /// # Errors
 ///
 /// Returns an error when `[controls]` has mistakes, the game folder is not
 /// configured, the image cannot be prepared, the runtime library is
 /// missing, or the process cannot be started.
-pub(crate) fn run(config: &Config, warm: bool) -> Result<ExitCode> {
+pub(crate) fn run(config: &Config, options: Options) -> Result<ExitCode> {
     let controls = crate::controls::summary(&crate::controls::table(config, false)?);
-    let game = prepare_game(config)?;
-    if warm {
-        crate::warm::before_play(config, &game);
+    match crate::session::surface(options.plain) {
+        Some(surface) => crate::session::run(
+            config,
+            surface,
+            crate::session::Options {
+                warm: options.warm,
+                verbose: options.verbose,
+            },
+        ),
+        None => plain(config, options.warm, &controls),
     }
-    let Prepared {
-        game_dir,
-        image: prepared,
-        build,
-        hash,
-        known,
-        libraries,
-    } = game;
-    let (output, shown) = output(config, known);
-    let game_dir = game_dir.as_path();
-    config.create_dir(&config.logs_dir())?;
-    let log = config
-        .logs_dir()
-        .join(format!("game-{}.log", unix_seconds()));
-    ravana_sys::console::enable_colour();
-    eprint!(
-        "{}",
-        logging::banner(
-            &format!("RAVANA {}", env!("CARGO_PKG_VERSION")),
-            &[
-                ("build", build),
-                ("console", config.console.name().to_owned()),
-                ("controls", controls),
-                ("game", game_dir.display().to_string()),
-                ("image", prepared.display().to_string()),
-                ("libraries", libraries.join(", ")),
-                ("log", log.display().to_string()),
-                ("output", shown),
-                ("sound", sound()),
-            ],
-        )
-    );
-    let mut command = Command::new(&prepared);
+}
+
+/// The game's command: the prepared image `game` in its folder, told where
+/// Ravana's home and the game are, its build, the settings file read, the
+/// console to imitate, the `output` to make unless it makes its own, and
+/// the log `log` to write.
+pub(crate) fn game_command(
+    config: &Config,
+    game: &Prepared,
+    output: Option<Output>,
+    log: &Path,
+) -> Command {
+    let mut command = Command::new(&game.image);
     command
-        .current_dir(game_dir)
-        .env("RAVANA_BUILD", &hash)
-        .env("RAVANA_LOG_FILE", &log)
+        .current_dir(&game.game_dir)
+        .env("RAVANA_BUILD", &game.hash)
+        .env("RAVANA_LOG_FILE", log)
         .env("RAVANA_HOME", &config.home)
-        .env("RAVANA_GAME_DIR", game_dir)
+        .env("RAVANA_GAME_DIR", &game.game_dir)
+        .env("RAVANA_GAME_FROM", crate::locate::origin(config))
         .env("RAVANA_CONSOLE", config.console.key())
         .env_remove("RAVANA_WARM");
     match output {
@@ -134,17 +131,66 @@ pub(crate) fn run(config: &Config, warm: bool) -> Result<ExitCode> {
         Some(source) => command.env("RAVANA_CONFIG", source),
         None => command.env_remove("RAVANA_CONFIG"),
     };
+    command
+}
+
+/// Prepares and starts the game, after building the pipelines not yet
+/// built for it unless `warm` is false, with its log lines as they come
+/// under a banner that names the `controls` in use; waits for it, and says
+/// how it ended.
+///
+/// # Errors
+///
+/// Returns an error when the game folder is not configured, the image
+/// cannot be prepared, the runtime library is missing, or the process
+/// cannot be started.
+fn plain(config: &Config, warm: bool, controls: &str) -> Result<ExitCode> {
+    let game = prepare_game(config)?;
+    if warm {
+        let _ = crate::warm::before_play(config, &game, false);
+    }
+    let (output, _, shown) = output(config, game.known);
+    config.create_dir(&config.logs_dir())?;
+    let log = config
+        .logs_dir()
+        .join(format!("game-{}.log", unix_seconds()));
+    let mut command = game_command(config, &game, output, &log);
+    let Prepared {
+        image: prepared,
+        build,
+        libraries,
+        ..
+    } = game;
+    let _ = ravana_sys::console::enable_colour();
+    eprint!(
+        "{}",
+        logging::banner(
+            &format!("RAVANA {}", env!("CARGO_PKG_VERSION")),
+            &[
+                ("build", build),
+                ("console", config.console.name().to_owned()),
+                ("controls", controls.to_owned()),
+                ("game", crate::locate::shown(config)),
+                ("image", prepared.display().to_string()),
+                ("libraries", libraries.join(", ")),
+                ("log", log.display().to_string()),
+                ("output", shown),
+                ("sound", sound()),
+            ],
+        )
+    );
     let mut game = command
+        .env_remove(relay::ENV)
         .spawn()
         .with_context(|| format!("starting {}", prepared.display()))?;
-    ravana_sys::console::leave_interrupts();
+    ravana_sys::console::hold_interrupts();
     let status = game
         .wait()
         .with_context(|| format!("waiting for {}", prepared.display()));
     ravana_sys::accessibility::restore(&ravana_input::accessibility_record(&config.home));
     let status = status?;
     let code = status.code().unwrap_or(-1);
-    eprintln!("\n{}", describe_exit(code));
+    eprintln!("\n{}", crate::session::describe_exit(code));
     Ok(if code == 0 {
         ExitCode::SUCCESS
     } else {
@@ -152,16 +198,21 @@ pub(crate) fn run(config: &Config, warm: bool) -> Result<ExitCode> {
     })
 }
 
-/// The output the game is to make, and what the banner says of it: the
-/// setting made definite by the main display. A Series S and a build Ravana
-/// does not know make their own.
-fn output(config: &Config, known: bool) -> (Option<Output>, String) {
+/// The output the game is to make, the size it makes its picture at, and
+/// what the banner says of it: the setting made definite by the main
+/// display. A Series S and a build Ravana does not know make their own.
+pub(crate) fn output(config: &Config, known: bool) -> (Option<Output>, Output, String) {
     if config.console != Console::SeriesX {
-        return (None, String::from("1920x1080, the Series S's own"));
+        return (
+            None,
+            Output::P1080,
+            String::from("1920x1080, the Series S's own"),
+        );
     }
     if !known {
         return (
             None,
+            Output::P2160,
             String::from("3840x2160, the game's own: Ravana does not know this build"),
         );
     }
@@ -175,7 +226,7 @@ fn output(config: &Config, known: bool) -> (Option<Output>, String) {
         (Output::Auto, None) => String::from("as no display was found"),
         (setting, _) => format!("as set ({setting})"),
     };
-    (Some(output), format!("{width}x{height} {why}"))
+    (Some(output), output, format!("{width}x{height} {why}"))
 }
 
 /// Where the game's sound will play, for the banner: the game waits for
@@ -312,26 +363,8 @@ fn install_runtime(images: &Path) -> Result<()> {
 }
 
 /// Seconds since the Unix epoch, for log file names.
-fn unix_seconds() -> u64 {
+pub(crate) fn unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
-}
-
-/// How the game's process ended, in words.
-fn describe_exit(code: i32) -> String {
-    let raw = code.cast_unsigned();
-    match raw {
-        0 => String::from("the game exited normally"),
-        0x8000_0003 => String::from(
-            "the game stopped at a breakpoint, usually a failed assertion (0x80000003)",
-        ),
-        0xC000_0005 => String::from("the game crashed: access violation (0xC0000005)"),
-        0xC000_001D => String::from("the game crashed: illegal instruction (0xC000001D)"),
-        0xC000_0409 => String::from("the game stopped: fail-fast (0xC0000409)"),
-        0xC000_0135 => String::from("a library the game needs was not found (0xC0000135)"),
-        0xC000_007B => String::from("a library the game loaded is invalid (0xC000007B)"),
-        _ if raw >= 0xC000_0000 => format!("the game crashed: status {raw:#010X}"),
-        _ => format!("the game exited with code {code}"),
-    }
 }

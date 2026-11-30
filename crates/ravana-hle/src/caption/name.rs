@@ -89,6 +89,17 @@ pub(super) struct Place {
     pub(super) display: String,
 }
 
+impl Place {
+    /// The display's mode in words: 2560x1600 @ 240 Hz.
+    pub(super) fn mode(&self) -> String {
+        let (width, height) = self.size;
+        let rate = self
+            .refresh
+            .map_or_default(|rate| format!(" @ {} Hz", hertz(rate)));
+        format!("{width}x{height}{rate}")
+    }
+}
+
 /// The window's title: the game's name and the port's, the `output` the
 /// game makes unless empty, then where frames are shown once the card and
 /// the display are known.
@@ -102,13 +113,11 @@ pub(super) fn title(game: &str, output: &str, place: Option<&Place>) -> String {
     else {
         return short;
     };
-    let (width, height) = place.size;
-    let rate = place
-        .refresh
-        .map_or_default(|rate| format!(" @ {} Hz", hertz(rate)));
     format!(
-        "{short} - {} on {width}x{height}{rate} at {}",
-        place.card, place.display
+        "{short} - {} on {} at {}",
+        place.card,
+        place.mode(),
+        place.display
     )
 }
 

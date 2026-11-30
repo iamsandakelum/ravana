@@ -1,0 +1,135 @@
+# Diagnostics
+
+Everything here is for finding out what a run did. None of it is needed to
+play, and most of it costs speed, so leave it off unless you are chasing
+something.
+
+## The log
+
+Every run writes one file, `%LOCALAPPDATA%\Ravana\logs\game-<unix time>.log`.
+The launcher creates it and passes its path to the game in `RAVANA_LOG_FILE`.
+Each line carries the seconds since the runtime started, the level and a
+*target*, the subsystem that wrote it:
+
+```text
+   27.780  INFO   cpu        INSERTQ xmm1, xmm1, 8, 16 faulted 16 times: it now runs natively
+   91.311  INFO   d3d12      frames presented  frames=2528  fps=30.2  frame_ms_p50=33.33  frame_ms_p99=33.93  frame_ms_max=81.16
+```
+
+`RAVANA_LOG` takes the usual `tracing` filter syntax: a default level, then
+per-target overrides.
+
+```powershell
+$env:RAVANA_LOG = "info,d3d12=debug,storage=debug"
+```
+
+| Target | What it covers |
+|---|---|
+| `ravana_rt`, `library` | start-up, import binding, the game's libraries |
+| `cpu`, `crash` | instruction rewrites, first-chance exceptions, crash reports |
+| `d3d12` | the graphics layer: device, lists, queues, presentation, the heartbeat |
+| `pipelines` | translation and pipeline builds |
+| `textures`, `memory` | texture placement and memory figures in detail |
+| `storage`, `xmem`, `files`, `saves`, `runtime`, `system` | platform services |
+| `input`, `audio` | input and audio |
+
+> [!WARNING]
+> `memory=debug` adds a walk over the process's memory every five seconds and
+> reads the process heap's figures, which stops every thread that allocates
+> for 50 to 70 ms. Expect a hitch every five seconds while it is on.
+
+## The heartbeat
+
+Every five seconds a thread of its own, below the game's priority, logs a set of
+lines. The present path only counts frames and wakes it, so the heartbeat never
+costs the game a frame. `heartbeat_us` on the first line says how long the
+previous one took.
+
+| Line | Read it for |
+|---|---|
+| `frames presented` | fps over the window, frame time p50, p99 and max as presented, the same as shown on the display, and how long draws waited for pipelines |
+| `submissions to the PC's queues` | submissions per frame and their cost, values written, gates and how long signals took to reach the CPU |
+| `draws and dispatches recorded` | draws per frame and the CPU time recording took |
+| `memory in use` | free RAM and commit, the card's use against its budget, and what holds memory: the game's own, PC textures, video memory blocks, upload memory, command lists |
+| `texture views written`, `PC textures made` | how many views and textures were made, and how long that took |
+| `textures uploaded`, `texture copies` | upload counts by outcome, staging use and copy throughput |
+| `pipelines` | pipelines made, built, queued and refused, build times, and the memory the builders held |
+
+A run that is healthy on this laptop looks like `fps=30.0`, a p99 within a
+millisecond or two of 33.3, and a max that only rises in windows where a frame
+was captured.
+
+## Switches
+
+Set them in the environment before `ravana run`. They are read once, at start.
+
+### Seeing what the card does
+
+| Variable | Effect |
+|---|---|
+| `RAVANA_CAPTURE=150,300,900` | Copies back the frames presented at those counts, logs a hash of each (so two runs compare frame by frame) and whether it is a single colour, and writes PNGs beside the log. The textures each of those frames drew into are kept too. Each capture costs one 60 to 65 ms frame. |
+| `RAVANA_CAPTURE_EVERY=30` | Keeps every 30th frame as well, frame only, and logs the first one that is not a single colour. |
+| `RAVANA_GPU_TIMES=1` | Times every draw and dispatch with GPU timestamps and logs, each heartbeat, the programs the card's time went to, busiest first, by the digest `ravana shaders --show` takes. A call's time runs from the end of the work before it to its own end, so calls that overlap share their time. |
+| `RAVANA_DRED=1` | Turns on Device Removed Extended Data before the device is made. If the device is lost, the log says whether it hung or faulted, how far every list in flight got, and the page the card faulted on. |
+| `RAVANA_PROBE=memory` | Once the game has booted, a compute pass reads random mapped pages through the page directory, exactly as translated programs do, and checksums them against the CPU's view of the same memory. |
+| `RAVANA_WATCH=<address>` | Write-protects one page of title memory while frames are traced and logs each write to it, with the writing instruction and the game's return addresses, to find which of the game's code fills a buffer. |
+
+### Following the CPU side
+
+| Variable | Effect |
+|---|---|
+| `RAVANA_STACKS=<seconds>` | Logs every thread's stack that long after start, by module and offset as crash reports name them. For a game that stopped moving. |
+| `RAVANA_INPUT_TRACE=1` | Logs each change of input situation and why, every pad change the keys make and how long the game took to read it, device changes, and the screens shown. `=2` adds the game's own menu and pointer values. Keys are never logged by name. |
+| `RAVANA_STORAGE_RECORD=<file>` | Writes one line per BCPack read the game makes: its options, sizes and file. `cargo test` replays the record against your dump when `RAVANA_GAME_DIR` is also set. |
+| `RAVANA_KEEP_PROGRAMS=1` | Keeps every program the game hands over that its shader archive lacks, under `cache\programs`, so `ravana shaders --show <digest>` can find it. |
+
+### Pipelines
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RAVANA_PIPELINES` | earlier runs' | What to build ahead of a draw: those earlier runs drew with or waited for, `all`, or `wanted` (none ahead; only what a draw waits for) |
+| `RAVANA_PIPELINE_WORKERS` | 4 | Background build threads |
+| `RAVANA_PIPELINE_FREE_MIB` | 1024 | Free RAM, in MiB, that background building always leaves the game |
+| `RAVANA_PIPELINE_COMMIT_MIB` | 2048 | Free commit, in MiB, that background building always leaves |
+| `RAVANA_SCREEN_WAIT_MS` | 10000 | How long a pass over the whole screen may wait for its pipeline in one frame |
+| `RAVANA_COMPUTE_WAIT_MS` | 3000 | The same for a dispatch |
+| `RAVANA_LIBRARY_KEEP_MS` | 100 | How slow a driver build must be to go into the pipeline library |
+| `RAVANA_LIBRARY_MIB` | 512 | The pipeline library's size cap |
+
+The waits exist because the game ends itself when its frames stop for 30 s. An
+ordinary draw never waits more than the rest of its frame; the game draws it
+again in the next one.
+
+### Test runs
+
+| Variable | Effect |
+|---|---|
+| `RAVANA_SAVES=<folder>` | Keeps the run's saves in that folder instead of yours, so a test run neither changes your progress nor depends on it |
+| `RAVANA_PRESS=<presses>` | Presses buttons and keys at set times, for runs nobody sits at (below) |
+| `RAVANA_PANEL_COPY=<file>` | Writes each frame of the console panel to that file without colour |
+| `RAVANA_WINDOWED=1` | Opens the game in a window instead of full screen |
+| `RAVANA_LOGO=0` | Leaves out the logo on the start screen |
+
+`RAVANA_PRESS` is a comma-separated list of `control@seconds`, with an
+optional `+seconds` hold, timed from when the game first reads input:
+
+```text
+A@12,A@46                    the A button at 12 s and 46 s
+RS-Down@87+1.5               right stick fully down for a second and a half
+LT@3+0.25                    left trigger
+key:Enter@46                 a key, through your controls as if pressed
+mouse:Left@52                a mouse button (Right, Middle, X1, X2)
+wheel:Down*3@67              three notches of the wheel
+move:+300,0@46+0.5           the mouse 300 counts right over half a second
+```
+
+Button names are those of the Xbox controller: `A B X Y Menu View Up Down Left
+Right LB RB LS RS LT RT`, and `LS-` or `RS-` with a direction for the sticks.
+
+## Building
+
+| Variable | Effect |
+|---|---|
+| `RAVANA_EMBED_RUNTIME` | Set by `cargo xtask dist`: the runtime library to embed in a single-file `ravana.exe` |
+| `RAVANA_TRANSLATOR_FINGERPRINT` | Set by `crates/ravana-shader/build.rs` from the translator's sources; keys the translation cache |
+| `RAVANA_CAST_FORMATS` | Whether colour textures are made castable to the formats of their size family where the card allows it (a diagnostic for format-cast bugs) |

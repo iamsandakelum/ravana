@@ -4,12 +4,14 @@
 //! the game to step through. The game finds the pad through device
 //! callbacks, which run for it as the game registers them; reading
 //! callbacks are refused, as the platform refuses them, so the game polls.
+//! A listener hears of the buttons the game sees pressed, as it takes each
+//! reading newer than the ones it took before.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -213,6 +215,8 @@ struct Hub {
     pending: Vec<Registration>,
     /// Callbacks running: their tokens and threads.
     running: Vec<(u64, ThreadId)>,
+    /// The sequence number and buttons of the newest reading the game took.
+    taken: Option<(u64, u32)>,
 }
 
 /// The hub.
@@ -222,6 +226,7 @@ static HUB: Mutex<Hub> = Mutex::new(Hub {
     callbacks: Vec::new(),
     pending: Vec::new(),
     running: Vec::new(),
+    taken: None,
 });
 
 /// Signalled when a device callback returns.
@@ -240,6 +245,9 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// Whether the game's first reading has been logged.
 static READ: AtomicBool = AtomicBool::new(false);
+
+/// Who hears of the buttons the game sees pressed.
+static PRESSED: OnceLock<fn(u32)> = OnceLock::new();
 
 /// The newest reading the game has read.
 static DELIVERED: AtomicU64 = AtomicU64::new(0);
@@ -308,6 +316,27 @@ impl Hub {
         }
         (Some(self.sequence), None)
     }
+
+    /// The game took the reading of `sequence`, which holds `buttons`: the
+    /// buttons it holds that the newest reading the game took before it did
+    /// not. None for the first reading the game takes, or one no newer than
+    /// a reading it took, so each press is told of once.
+    fn take(&mut self, sequence: u64, buttons: u32) -> u32 {
+        match self.taken {
+            Some((newest, _)) if sequence <= newest => 0,
+            before => {
+                self.taken = Some((sequence, buttons));
+                before.map_or(0, |(_, held)| buttons & !held)
+            }
+        }
+    }
+}
+
+/// Has `listener` told of the buttons the game sees pressed, each time it
+/// takes a reading newer than those it took before that holds buttons the
+/// one before did not. Only the first listener counts.
+pub(crate) fn on_press(listener: fn(u32)) {
+    let _ = PRESSED.set(listener);
 }
 
 /// Keeps the merged pad the input thread read, and runs the device
@@ -427,23 +456,34 @@ unsafe fn fail(out: Out, result: i32) -> i32 {
     result
 }
 
-/// Hands the game a reference to `reading`, or fails as having none.
+/// Hands the game a reference to the reading at `index` of `hub`'s
+/// history, or fails as having none; once the hub is unlocked, the
+/// listener hears of the buttons the game sees pressed in it.
 ///
 /// # Safety
 ///
 /// `out` is null or points to room for an interface pointer.
-unsafe fn hand(out: Out, reading: Option<&Held>) -> i32 {
+unsafe fn hand(out: Out, mut hub: MutexGuard<'static, Hub>, index: Option<usize>) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let Some(reading) = reading else {
+    let Some(held) = index.and_then(|index| hub.readings.get(index)) else {
         return unsafe { fail(out, READING_NOT_FOUND) };
     };
-    reading.reading().references.fetch_add(1, Ordering::Relaxed);
+    let reading = held.reading();
+    reading.references.fetch_add(1, Ordering::Relaxed);
+    unsafe { out.write(held.0.as_ptr().cast_const().cast()) };
+    let (sequence, buttons) = (reading.sequence, reading.pad.buttons);
+    let pressed = hub.take(sequence, buttons);
+    drop(hub);
     if !READ.swap(true, Ordering::Relaxed) {
         tracing::info!(target: "input", "the game reads the pad");
     }
-    unsafe { out.write(reading.0.as_ptr().cast_const().cast()) };
+    if pressed != 0
+        && let Some(listener) = PRESSED.get()
+    {
+        listener(pressed);
+    }
     S_OK
 }
 
@@ -494,7 +534,8 @@ unsafe extern "system" fn current_reading(_this: This, kind: u32, device: This, 
         return unsafe { fail(out, READING_NOT_FOUND) };
     }
     let hub = hub();
-    unsafe { hand(out, hub.readings.back()) }
+    let newest = hub.readings.len().checked_sub(1);
+    unsafe { hand(out, hub, newest) }
 }
 
 /// The reading after, or with `later` unset before, `reference` that
@@ -523,14 +564,13 @@ unsafe fn beside(reference: *const Reading, kind: u32, device: This, out: Out, l
     let found = if later {
         hub.readings
             .iter()
-            .find(|held| held.reading().sequence > sequence)
+            .position(|held| held.reading().sequence > sequence)
     } else {
         hub.readings
             .iter()
-            .rev()
-            .find(|held| held.reading().sequence < sequence)
+            .rposition(|held| held.reading().sequence < sequence)
     };
-    unsafe { hand(out, found) }
+    unsafe { hand(out, hub, found) }
 }
 
 /// `GetNextReading`: the pad's reading after `reference`.
@@ -570,9 +610,8 @@ unsafe extern "system" fn temporal_reading(
     let found = hub
         .readings
         .iter()
-        .rev()
-        .find(|held| held.reading().timestamp <= timestamp);
-    unsafe { hand(out, found) }
+        .rposition(|held| held.reading().timestamp <= timestamp);
+    unsafe { hand(out, hub, found) }
 }
 
 /// `RegisterReadingCallback`: refused, as the platform refuses it, with the

@@ -1,7 +1,10 @@
 //! `ravana warm`: the game's pipelines built on this PC ahead of play, so
 //! that the game finds them in the graphics driver's cache instead of
-//! waiting for them; those earlier play waited for first, then those it drew
-//! with in the most runs, so a warm cut short has built what matters. The driver keeps what it builds by program and card,
+//! waiting for them. Only those earlier play drew with or waited for are
+//! built unless every one is asked for: a few thousand of the pack's tens of
+//! thousands and the many more the game derives. Those waited for come first,
+//! then those drawn with in the most runs, so a warm cut short has built what
+//! matters. The driver keeps what it builds by program and card,
 //! so the builds run in processes started as the prepared game image: each
 //! builds a run of the records of the game's pipeline pack, one after
 //! another, and tells of each on its output. A process that crashes or
@@ -84,6 +87,9 @@ pub(crate) struct Options {
     pub(crate) most: Option<usize>,
     /// Gives out records for at most this long.
     pub(crate) limit: Option<Duration>,
+    /// Builds every record of the pack and every derived pipeline, not only
+    /// those earlier play drew with or waited for.
+    pub(crate) all: bool,
 }
 
 /// What a warm did.
@@ -152,19 +158,46 @@ pub(crate) fn command(config: &Config, options: Options) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// What a warm before play did, for the run's panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ahead {
+    /// So many of the pack's pipelines are ready.
+    Ready {
+        /// Those ready.
+        ready: u64,
+        /// The pack's pipelines.
+        total: u64,
+    },
+    /// The warm could not go on.
+    Failed,
+}
+
 /// Before `ravana run` starts the game: builds the pipelines not yet built
 /// for it, on a console only, where the panel shows it. A warm that cannot
-/// go on is told of, and the game starts all the same.
-pub(crate) fn before_play(config: &Config, game: &Prepared) {
+/// go on is told of, unless `quiet`, and the game starts all the same;
+/// what the warm did, when it ran.
+pub(crate) fn before_play(config: &Config, game: &Prepared, quiet: bool) -> Option<Ahead> {
     if !std::io::stderr().is_terminal() {
-        return;
+        return None;
     }
     match warm(config, game, Options::default()) {
-        Ok(outcome) if outcome.started => eprintln!("{}\n", outcome.summary()),
-        Ok(_) => {}
-        Err(error) => eprintln!(
-            "Pipelines were not built ahead: {error:#}. They are built while the game plays.\n"
-        ),
+        Ok(outcome) => {
+            if outcome.started && !quiet {
+                eprintln!("{}\n", outcome.summary());
+            }
+            Some(Ahead::Ready {
+                ready: outcome.before + outcome.built + outcome.refused,
+                total: outcome.total,
+            })
+        }
+        Err(error) => {
+            if !quiet {
+                eprintln!(
+                    "Pipelines were not built ahead: {error:#}. They are built while the game plays.\n"
+                );
+            }
+            Some(Ahead::Failed)
+        }
     }
 }
 
@@ -382,7 +415,9 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         until: options.limit.map(|limit| Instant::now() + limit),
     };
     let keys = greet(&shared, graphics + compute)?;
-    let (order, asked) = Order::read(config, &derived).sorted(pending, &keys, graphics + compute);
+    let (mut order, asked) =
+        Order::read(config, &derived).sorted(pending, &keys, graphics + compute);
+    let shown = scope(&mut order, asked, (before, total), options.all, &shared);
     *lock(&shared.queue) = runs(&order, asked);
     run_workers(&shared, &[panel.line(0), panel.line(1)], jobs);
     if let Some(why) = lock(&shared.failed).take() {
@@ -396,7 +431,7 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
     memory.sort_unstable();
     Ok(Outcome {
         started: true,
-        total: total as u64,
+        total: shown,
         before,
         built: shared.built.load(Ordering::Relaxed),
         refused: shared.refused.load(Ordering::Relaxed),
@@ -404,6 +439,27 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         taken: began.elapsed(),
         memory,
     })
+}
+
+/// The count the panel shows: every record when `all` is asked, `total`
+/// of them; otherwise `order` cut to its first `asked` records, those
+/// earlier play drew with or waited for, with the panel's stage and the
+/// count left told what that leaves, `before` of them built before.
+fn scope(
+    order: &mut Vec<usize>,
+    asked: usize,
+    (before, total): (u64, usize),
+    all: bool,
+    shared: &Shared<'_>,
+) -> u64 {
+    if all {
+        return total as u64;
+    }
+    order.truncate(asked);
+    shared.stage.begin(before + asked as u64);
+    shared.stage.reach(before);
+    shared.left.store(asked as u64, Ordering::Relaxed);
+    before + asked as u64
 }
 
 /// Shows on `stage` the pack of the archive at `archive` kept at `pack`:
@@ -457,15 +513,7 @@ fn run_workers(shared: &Shared<'_>, lines: &[Arc<Line>; 2], jobs: usize) {
 
 /// The live panel on standard error, when it is a console.
 fn surface() -> Option<Surface> {
-    if !std::io::stderr().is_terminal() {
-        return None;
-    }
-    ravana_sys::console::enable_colour();
-    ravana_sys::console::restore_on_interrupt();
-    Some(Surface {
-        colour: std::env::var_os("NO_COLOR").is_none(),
-        width: ravana_sys::console::width,
-    })
+    crate::terminal::surface()
 }
 
 /// Where the pack of the archive at `archive` is kept unpacked: in Ravana's
@@ -732,6 +780,7 @@ fn start(shared: &Shared<'_>, records: &[usize]) -> Result<Child> {
         .env("RAVANA_GAME_DIR", &shared.game.game_dir)
         .env("RAVANA_CONSOLE", shared.config.console.key())
         .env_remove("RAVANA_LOG_FILE")
+        .env_remove(ravana_core::relay::ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
