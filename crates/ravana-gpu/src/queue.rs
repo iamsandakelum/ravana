@@ -422,6 +422,16 @@ fn heartbeat() {
                     "PC textures made"
                 );
             }
+            let views = crate::descriptor::texture_views();
+            if views.named + views.unnamed > 0 {
+                tracing::info!(
+                    target: "d3d12",
+                    named = views.named,
+                    of_nothing = views.unnamed,
+                    groups = views.groups,
+                    "texture views written"
+                );
+            }
             let uploaded = crate::upload::uploaded();
             if uploaded.textures + uploaded.unreadable > 0 {
                 tracing::info!(

@@ -6,6 +6,7 @@
 //! them.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap;
 use windows::core::{GUID, Interface};
@@ -186,6 +187,36 @@ unsafe fn write_buffer_view(destination: u64, words: [u32; 4]) {
     }
 }
 
+/// Texture views written as T#s naming a group of PC views.
+static NAMED: AtomicU64 = AtomicU64::new(0);
+
+/// Texture views written as T#s of nothing: the texture or the view could
+/// not be had.
+static UNNAMED: AtomicU64 = AtomicU64::new(0);
+
+/// Groups of PC views made.
+static GROUPS: AtomicU64 = AtomicU64::new(0);
+
+/// Texture views written so far.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TextureViews {
+    /// Those naming a group of PC views.
+    pub(crate) named: u64,
+    /// Those of nothing.
+    pub(crate) unnamed: u64,
+    /// Groups of PC views made for them.
+    pub(crate) groups: u64,
+}
+
+/// The texture views written so far.
+pub(crate) fn texture_views() -> TextureViews {
+    TextureViews {
+        named: NAMED.load(Ordering::Relaxed),
+        unnamed: UNNAMED.load(Ordering::Relaxed),
+        groups: GROUPS.load(Ordering::Relaxed),
+    }
+}
+
 /// Writes at `destination` the T# of view `desc` of texture `resource`,
 /// writable or not, with the group of PC views it names made the first
 /// time; a T# of nothing when either cannot be had.
@@ -203,8 +234,10 @@ unsafe fn write_texture_view(
     if destination == 0 {
         return;
     }
-    let words = unsafe { texture_view(resource, desc, writable) }.unwrap_or([0; 8]);
-    unsafe { std::ptr::write_unaligned(destination as *mut [u32; 8], words) };
+    let words = unsafe { texture_view(resource, desc, writable) };
+    let counter = if words.is_some() { &NAMED } else { &UNNAMED };
+    counter.fetch_add(1, Ordering::Relaxed);
+    unsafe { std::ptr::write_unaligned(destination as *mut [u32; 8], words.unwrap_or([0; 8])) };
 }
 
 /// The T# of view `desc` of texture `resource`, writable or not, with the
@@ -234,6 +267,7 @@ unsafe fn texture_view(
     };
     let first = host.group(desc, writable, || {
         let views = title::title().views()?;
+        GROUPS.fetch_add(1, Ordering::Relaxed);
         if writable {
             let slots = views::reserve(1)?;
             let pc = group::unordered_access_desc(group::unordered_access_view(&shape, format));
