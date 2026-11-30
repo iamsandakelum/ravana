@@ -51,6 +51,44 @@ impl BasicBlock {
     }
 }
 
+/// The blocks reached from `start` without going through `stop`.
+pub(crate) fn region(blocks: &[BasicBlock], start: usize, stop: usize) -> Vec<bool> {
+    let mut inside = vec![false; blocks.len()];
+    let mut pending = vec![start];
+    while let Some(at) = pending.pop() {
+        if at == stop || inside[at] {
+            continue;
+        }
+        inside[at] = true;
+        pending.extend(blocks[at].successors());
+    }
+    inside
+}
+
+/// Whether every path from `start` comes to `join` without ending.
+fn closes(blocks: &[BasicBlock], start: usize, join: usize) -> bool {
+    let inside = region(blocks, start, join);
+    blocks
+        .iter()
+        .zip(&inside)
+        .filter(|&(_, &inside)| inside)
+        .all(|(block, _)| {
+            block.exit != Exit::End
+                && block
+                    .successors()
+                    .iter()
+                    .all(|&next| inside[next] || next == join)
+        })
+}
+
+/// The first block every path from `a` and from `b` comes to.
+pub(crate) fn join(blocks: &[BasicBlock], a: usize, b: usize) -> Option<usize> {
+    let (from_a, from_b) = (region(blocks, a, usize::MAX), region(blocks, b, usize::MAX));
+    (0..blocks.len())
+        .filter(|&at| from_a[at] && from_b[at])
+        .find(|&at| closes(blocks, a, at) && closes(blocks, b, at))
+}
+
 /// The blocks of `instructions`, decoded and ordered by offset; the first
 /// block is the entry.
 pub(crate) fn blocks(instructions: &[Instruction]) -> Vec<BasicBlock> {

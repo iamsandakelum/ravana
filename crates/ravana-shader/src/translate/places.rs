@@ -24,6 +24,9 @@ pub(super) struct Group {
     pub(super) threads: [u32; 3],
     /// How many coordinates the first vector registers hold.
     pub(super) coordinates: u8,
+    /// The scalar registers every wave of the group starts with alike, a
+    /// bit each: its user data, its place and `EXEC`.
+    pub(super) alike: u128,
 }
 
 /// A value each lane computes: its coordinates times `scale`, plus a value
@@ -610,6 +613,7 @@ mod tests {
         let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         let instructions = isa::decode(&code).unwrap();
         let group = Group {
+            alike: 0,
             threads,
             coordinates: 3,
         };

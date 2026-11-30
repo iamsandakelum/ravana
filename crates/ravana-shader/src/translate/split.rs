@@ -18,8 +18,9 @@
 //! a mask a branch tests is zero over the wave, so that both take a branch
 //! no half could skip alone as the console does.
 
-use super::cfg::{BasicBlock, Exit};
+use super::cfg::{BasicBlock, Exit, join, region};
 use super::places::{self, Group, Place};
+use super::uniform;
 use super::zeros::{self, Zeros};
 use crate::isa::{Encoding, Instruction, Op, Operand, TIED, Ty, bits, byte, half};
 
@@ -1713,16 +1714,14 @@ impl Reached {
 
 /// The instructions that use the data share where a lane of the other
 /// half may have used it since a barrier in a way that conflicts: a read
-/// after a write, a write after either. In a group of one wave, whole or
-/// partly filled, `alone`, a barrier between the halves goes before each;
-/// elsewhere the halves cannot run apart.
+/// after a write, a write after either. A barrier between the halves goes
+/// before each.
 fn shared_memory(
     instructions: &[Instruction],
     blocks: &[BasicBlock],
     reached: (&[Option<Place>], Group),
-) -> Result<Vec<usize>, &'static str> {
+) -> Vec<usize> {
     let (places, group) = reached;
-    let alone = group.threads.iter().product::<u32>() <= 64;
     let mut entries: Vec<Option<Shared>> = vec![None; blocks.len()];
     if let Some(first) = entries.first_mut() {
         *first = Some(Shared::default());
@@ -1749,9 +1748,6 @@ fn shared_memory(
             let apart = matches!(reaching, Reached::At(place) if place.apart(group));
             let conflict = (reads && state.written) || (writes && (state.read || state.written));
             if (conflict && !apart) || barriers[index] {
-                if !alone {
-                    return Err("data share uses by lanes of a wave with no barrier between");
-                }
                 barriers[index] = true;
                 state = Shared::default();
             }
@@ -1773,9 +1769,9 @@ fn shared_memory(
             }
         }
     }
-    Ok((0..instructions.len())
+    (0..instructions.len())
         .filter(|&index| barriers[index])
-        .collect())
+        .collect()
 }
 
 /// How the halves take a conditional branch.
@@ -1841,44 +1837,6 @@ fn divergence(
         ("s_cbranch_vccz" | "s_cbranch_vccnz", _) if uniform => Branch::Either { taken, fall },
         _ => return Err("branches on lane masks of conditions the halves may not share"),
     })
-}
-
-/// The blocks reached from `start` without going through `stop`.
-fn region(blocks: &[BasicBlock], start: usize, stop: usize) -> Vec<bool> {
-    let mut inside = vec![false; blocks.len()];
-    let mut pending = vec![start];
-    while let Some(at) = pending.pop() {
-        if at == stop || inside[at] {
-            continue;
-        }
-        inside[at] = true;
-        pending.extend(blocks[at].successors());
-    }
-    inside
-}
-
-/// Whether every path from `start` comes to `join` without ending.
-fn closes(blocks: &[BasicBlock], start: usize, join: usize) -> bool {
-    let inside = region(blocks, start, join);
-    blocks
-        .iter()
-        .zip(&inside)
-        .filter(|&(_, &inside)| inside)
-        .all(|(block, _)| {
-            block.exit != Exit::End
-                && block
-                    .successors()
-                    .iter()
-                    .all(|&next| inside[next] || next == join)
-        })
-}
-
-/// The first block every path from `a` and from `b` comes to.
-fn join(blocks: &[BasicBlock], a: usize, b: usize) -> Option<usize> {
-    let (from_a, from_b) = (region(blocks, a, usize::MAX), region(blocks, b, usize::MAX));
-    (0..blocks.len())
-        .filter(|&at| from_a[at] && from_b[at])
-        .find(|&at| closes(blocks, a, at) && closes(blocks, b, at))
 }
 
 /// The registers whose value, as the half reads it, is the one at the
@@ -2214,6 +2172,46 @@ fn deciding(branch: &Instruction, tags: Tags) -> Option<u8> {
     }
 }
 
+/// Refuses a group of several waves unless every wave comes alike to each
+/// place where the halves of a wave meet, `trades` and `barriers`: there a
+/// barrier for the halves of one wave holds every wave of the group.
+fn meeting(
+    code: &Code<'_>,
+    group: Group,
+    trades: &[(usize, Trade)],
+    barriers: &[usize],
+) -> Result<(), &'static str> {
+    let reads: Vec<Set> = code
+        .uses
+        .iter()
+        .map(|found| found.numbers | found.others)
+        .collect();
+    let writes: Vec<Set> = code.uses.iter().map(|found| found.clobbers).collect();
+    let converged = uniform::converged(
+        code.instructions,
+        code.blocks,
+        (&reads, &writes),
+        group.alike,
+    );
+    let blocks = code.blocks;
+    let block_of = |index: usize| blocks.partition_point(|block| block.start <= index) - 1;
+    if barriers.iter().any(|&index| !converged[block_of(index)]) {
+        return Err("data share uses by lanes of a wave with no barrier between");
+    }
+    for &(index, trade) in trades {
+        if !converged[block_of(index)] {
+            return Err(match trade {
+                Trade::Mask | Trade::Word(_) => "lane masks taken as numbers",
+                Trade::First => "reads of a wave's first lane where its lanes may differ",
+                Trade::Lane => "lane reads by scalar registers",
+                Trade::Order => "data share writes lanes of both halves may make to the same place",
+                Trade::Branch(_) => "branches on lane masks of conditions the halves may not share",
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Where the halves of a wave meet: what they trade and the barriers
 /// between them, by instruction, and the pair each branch they take tied
 /// tests, by block.
@@ -2251,7 +2249,7 @@ fn ties(
         decided,
         &mut Vec::new(),
     )?;
-    let barriers = shared_memory(instructions, blocks, reached)?;
+    let barriers = shared_memory(instructions, blocks, reached);
     let block_of = |index: usize| blocks.partition_point(|block| block.start <= index) - 1;
     let mut barred = vec![false; blocks.len()];
     for &index in &barriers {
@@ -2337,11 +2335,10 @@ pub(super) struct Plan {
     pub(super) alone: bool,
 }
 
-/// Whether the halves of a group shaped `group` can trade: it is one wave
-/// whose upper half starts a lane, so that a PC wave runs each half.
+/// Whether the halves of a group shaped `group` can trade: a PC wave runs
+/// each half of its waves, the upper starting a lane.
 fn trading(group: Group) -> bool {
-    let threads: u32 = group.threads.iter().product();
-    threads > 32 && threads <= 64
+    group.threads.iter().product::<u32>() > 32
 }
 
 /// Whether a wave of 64 whose upper half starts no lane, running
@@ -2422,6 +2419,9 @@ pub(super) fn plan(
         }
     }
     trades.sort_unstable_by_key(|&(index, _)| index);
+    if threads > 64 {
+        meeting(&code, group, &trades, &barriers)?;
+    }
     Ok(Plan {
         barriers: offsets(&barriers),
         trades: trades
@@ -2511,6 +2511,7 @@ mod tests {
         let group = Group {
             threads: [if alone { 64 } else { 128 }, 1, 1],
             coordinates: 1,
+            alike: 3 << 126,
         };
         plan(&instructions, &cfg::blocks(&instructions), group)
     }
@@ -2725,9 +2726,12 @@ mod tests {
             sop2("s_or_b64", EXEC, EXEC, 20),
         ]);
         code.put(&result());
-        check(&code.done(), 64, 0, &|thread| {
-            if thread < 50 { 50 + thread } else { 0 }
-        });
+        let words = code.done();
+        for threads in [64, 128] {
+            check(&words, threads, 0, &|thread| {
+                if thread < 50 { 50 + thread } else { 0 }
+            });
+        }
     }
 
     /// A lane a scalar names gives its value to every lane, from either
@@ -2854,7 +2858,7 @@ mod tests {
         let words = code.done();
         assert_eq!(
             refused(&words),
-            Some("regions a half may skip that change what it reads after")
+            Some("branches on lane masks of conditions the halves may not share")
         );
         check(&words, 64, 0, &|thread| if thread < 20 { 3 } else { 0 });
     }
@@ -2875,8 +2879,7 @@ mod tests {
         ]);
         code.put(&result());
         let words = code.done();
-        assert_eq!(refused(&words), Some("lane masks taken as numbers"));
-        for threads in [25, 32] {
+        for threads in [25, 32, 128] {
             check(&words, threads, 0, &|thread| {
                 if thread < 20 { 20 } else { 0 }
             });
@@ -2969,83 +2972,105 @@ mod tests {
         code.done()
     }
 
-    /// Lanes of both halves of one wave putting values at one place take
-    /// turns, the upper's landing last as on the console; in a group of
-    /// more waves they cannot.
+    /// Lanes of both halves of a wave putting values at one place take
+    /// turns, the upper's landing last as on the console.
     #[test]
     fn takes_turns_at_one_place() {
-        assert_eq!(
-            refused(&one_place()),
-            Some("data share writes lanes of both halves may make to the same place")
-        );
-        check(&one_place(), 64, 4, &|_| 7);
+        for threads in [64, 128] {
+            check(&one_place(), threads, 4, &|_| 7);
+        }
     }
 
-    /// The programs above run split; what ties a wave's halves together
-    /// keeps it on one PC wave.
+    /// Code running `inside` in the first wave of a group, the others
+    /// skipping it: a branch on a scalar the waves hold otherwise; `inside`
+    /// may go to label 2, at its end.
+    fn first_wave(inside: impl FnOnce(&mut Code)) -> Vec<u32> {
+        let mut code = Code::default();
+        code.put(&[
+            vop1("v_readfirstlane_b32", 9, v(0)),
+            sopc("s_cmp_eq_u32", 9, inline(0)),
+        ]);
+        code.branch("s_cbranch_scc0", 1);
+        inside(&mut code);
+        code.label(2);
+        code.label(1);
+        code.done()
+    }
+
+    /// Where every wave of a group comes alike, the halves of each wave
+    /// meet: they trade, and take tied the branches no half could skip
+    /// alone. Where waves of a group may go apart, a meeting keeps the
+    /// waves whole.
     #[test]
-    fn keeps_waves_whole_where_halves_meet() {
+    fn keeps_waves_whole_where_halves_meet_apart_from_other_waves() {
         assert_eq!(refused(&branches(&[], &seven())), None);
         assert_eq!(refused(&looping()), None);
-        let read = branches(&[], &[]);
         let mut counted = looping();
         let end = counted.len() - 1;
         counted.insert(end, vop2("v_add_nc_u32", 1, 8, 1));
-        for words in [read, counted] {
-            assert_eq!(
-                refused(&words),
-                Some("regions a half may skip that change what it reads after")
-            );
-        }
         let barrier = branches(&[sopp("s_barrier", 0)], &seven());
-        assert_eq!(
-            refused(&barrier),
-            Some("barriers and lane writes where a half may skip")
-        );
         let lit = branches(&[sop1("s_mov_b64", EXEC, inline(-1))], &seven());
+        for words in [branches(&[], &[]), barrier, lit] {
+            let tied = planned(&words, false).map(|plan| {
+                plan.trades
+                    .iter()
+                    .any(|&(_, trade)| matches!(trade, Trade::Branch(_)))
+            });
+            assert_eq!(tied, Ok(true));
+        }
+        assert_eq!(planned(&counted, true).map(|plan| plan.trades.len()), Ok(1));
         assert_eq!(
-            refused(&lit),
-            Some("regions a half may skip that turn its lanes on")
+            refused(&counted),
+            Some("branches on lane masks of conditions the halves may not share")
         );
-        let counting = [sop1("s_bcnt1_i32_b64", 2, EXEC), sopp("s_endpgm", 0)];
-        assert_eq!(refused(&counting), Some("lane masks taken as numbers"));
-        let first = [vop1("v_readfirstlane_b32", 2, v(0)), sopp("s_endpgm", 0)];
-        assert_eq!(
-            refused(&first),
-            Some("reads of a wave's first lane where its lanes may differ")
-        );
+        let counting = [sop1("s_bcnt1_i32_b64", 2, EXEC)];
+        let first = [vop1("v_readfirstlane_b32", 2, v(0))];
         let unguarded = [
             vop1("v_mov_b32", 5, 2),
             vopc("v_cmp_gt_u32", inline(20), 0),
             sop1("s_and_saveexec_b64", 4, VCC),
             vop1("v_readfirstlane_b32", 9, v(5)),
-            sopp("s_endpgm", 0),
         ];
-        assert_eq!(
-            refused(&unguarded),
-            Some("reads of a wave's first lane where its lanes may differ")
-        );
+        for (inside, why) in [
+            (&counting[..], "lane masks taken as numbers"),
+            (
+                &first[..],
+                "reads of a wave's first lane where its lanes may differ",
+            ),
+            (
+                &unguarded[..],
+                "reads of a wave's first lane where its lanes may differ",
+            ),
+        ] {
+            let alone = [inside, &[sopp("s_endpgm", 0)][..]].concat();
+            assert_eq!(refused(&alone), None);
+            assert_eq!(refused(&first_wave(|code| code.put(inside))), Some(why));
+        }
         let mut alike = Code::default();
         alike.put(&[vop1("v_mov_b32", 5, 2), vopc("v_cmp_eq_u32", inline(5), 5)]);
         alike.branch("s_cbranch_vccz", 1);
         alike.put(&[vop1("v_mov_b32", 1, inline(1))]);
         alike.label(1);
         assert_eq!(refused(&alike.done()), None);
-        let mut lanes = Code::default();
-        lanes.put(&[vopc("v_cmp_gt_u32", inline(20), 0)]);
-        lanes.branch("s_cbranch_vccz", 1);
-        lanes.put(&[vop1("v_mov_b32", 1, inline(1))]);
-        lanes.label(1);
+        let lanes = |code: &mut Code| {
+            code.put(&[vopc("v_cmp_gt_u32", inline(20), 0)]);
+            code.branch("s_cbranch_vccz", 2);
+            code.put(&[vop1("v_mov_b32", 1, inline(1))]);
+        };
+        let mut alone = Code::default();
+        lanes(&mut alone);
+        alone.label(2);
+        assert_eq!(refused(&alone.done()), None);
         assert_eq!(
-            refused(&lanes.done()),
+            refused(&first_wave(lanes)),
             Some("branches on lane masks of conditions the halves may not share")
         );
     }
 
-    /// Lanes that meet in the data share with no barrier between, or put
-    /// values that differ where lanes of the other half may put theirs,
-    /// keep a wave on one PC wave; in a group of one wave, the halves take
-    /// a branch around such a meeting tied.
+    /// Lanes that meet in the data share with no barrier between meet
+    /// behind a barrier where every wave of the group comes; the halves of
+    /// a group of one wave take a branch around such a meeting tied, and in
+    /// a group of more waves it keeps the waves whole.
     #[test]
     fn keeps_waves_whole_where_the_data_share_meets() {
         let mut shared = Code::default();
@@ -3053,8 +3078,13 @@ mod tests {
         shared.put(&ds("ds_write_b32", 3, [7, 0], 0, 0));
         shared.put(&[sopp("s_waitcnt", 0)]);
         shared.put(&ds("ds_read_b32", 5, [0, 0], 1, 0));
+        let shared = shared.done();
         assert_eq!(
-            refused(&shared.done()),
+            planned(&shared, false).map(|plan| plan.barriers.len()),
+            Ok(1)
+        );
+        assert_eq!(
+            refused(&first_wave(|code| code.put(&shared[..shared.len() - 1]))),
             Some("data share uses by lanes of a wave with no barrier between")
         );
         let mut twice = Code::default();
@@ -3065,8 +3095,8 @@ mod tests {
         twice.put(&ds("ds_read_b32", 3, [0, 0], 1, 0));
         let twice = twice.done();
         assert_eq!(
-            refused(&twice),
-            Some("data share uses by lanes of a wave with no barrier between")
+            planned(&twice, false).map(|plan| plan.barriers.len()),
+            Ok(1)
         );
         let mut same = Code::default();
         same.put(&[
@@ -3079,11 +3109,9 @@ mod tests {
         same.put(&[sopp("s_waitcnt", 0), sopp("s_barrier", 0)]);
         same.put(&ds("ds_read_b32", 6, [0, 0], 1, 0));
         let same = same.done();
-        assert_eq!(
-            refused(&same),
-            Some("data share uses by lanes of a wave with no barrier between")
-        );
-        assert_eq!(planned(&same, true).map(|plan| plan.barriers.len()), Ok(1));
+        for alone in [true, false] {
+            assert_eq!(planned(&same, alone).map(|plan| plan.barriers.len()), Ok(1));
+        }
         let mut inside = Code::default();
         inside.put(&[
             offset(),
@@ -3097,9 +3125,14 @@ mod tests {
         inside.put(&ds("ds_read_b32", 5, [0, 0], 1, 0));
         inside.label(1);
         inside.put(&[sop2("s_or_b64", EXEC, EXEC, 4)]);
+        let inside = inside.done();
         assert_eq!(
-            planned(&inside.done(), true).map(|plan| plan.trades),
+            planned(&inside, true).map(|plan| plan.trades),
             Ok(vec![(20, Trade::Branch(126))])
+        );
+        assert_eq!(
+            refused(&inside),
+            Some("data share uses by lanes of a wave with no barrier between")
         );
     }
 
@@ -3318,9 +3351,9 @@ mod tests {
     }
 
     /// A scalar kept in a lane where a half may skip, read after the if,
-    /// would come back old in that half.
+    /// would come back old in that half: the halves take the if tied.
     #[test]
-    fn keeps_waves_whole_where_kept_scalars_change() {
+    fn ties_ifs_where_kept_scalars_change() {
         let mut code = Code::default();
         code.put(&[offset(), sop1("s_mov_b32", 8, inline(5))]);
         code.put(&vop3("v_writelane_b32", 20, [8, inline(3), 0], 0));
@@ -3337,8 +3370,8 @@ mod tests {
         code.put(&[vop1("v_mov_b32", 1, 9)]);
         code.put(&result());
         assert_eq!(
-            refused(&code.done()),
-            Some("scalars kept in lanes where a half may skip, read after")
+            planned(&code.done(), false).map(|plan| plan.trades),
+            Ok(vec![(24, Trade::Branch(126))])
         );
     }
 
