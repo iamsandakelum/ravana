@@ -79,6 +79,12 @@ struct Tally {
     translated_bytes: u64,
     /// Why programs were not translated, how often, and one of them.
     refusals: BTreeMap<String, (u64, String)>,
+    /// Compute programs in waves of 64 translated with each half of a wave
+    /// on a PC wave of its own.
+    split: u64,
+    /// Why the others run both halves on one PC wave, how often, and one
+    /// of them.
+    tied: BTreeMap<String, (u64, String)>,
     /// The translated programs kept for checking: name, kind, container.
     kept: Vec<(String, Kind, Vec<u8>)>,
 }
@@ -115,6 +121,10 @@ impl Tally {
         self.translated_bytes += other.translated_bytes;
         for (reason, (count, example)) in other.refusals {
             self.refusals.entry(reason).or_insert((0, example)).0 += count;
+        }
+        self.split += other.split;
+        for (reason, (count, example)) in other.tied {
+            self.tied.entry(reason).or_insert((0, example)).0 += count;
         }
         self.kept.extend(other.kept);
     }
@@ -338,6 +348,18 @@ fn examine(
             Ok(translation) => {
                 tally.translated += 1;
                 tally.translated_bytes += translation.container.len() as u64;
+                if translation.split {
+                    tally.split += 1;
+                } else if program.wave64
+                    && program.stage == Stage::Cs
+                    && let Some(reason) = translate::halves_tied(program, &signatures)
+                {
+                    tally
+                        .tied
+                        .entry(reason)
+                        .or_insert_with(|| (0, name.to_owned()))
+                        .0 += 1;
+                }
                 if let Some(kept) = kept.as_deref_mut() {
                     kept.push((name.to_owned(), translation.kind, translation.container));
                 }
@@ -682,9 +704,29 @@ fn report(tally: &Tally, records: usize, size: u64, taken: Duration, threads: us
             bytes(tally.translated_bytes)
         ),
     ));
+    let compute = tally.programs.get(&(Stage::Cs, true)).copied().unwrap_or(0);
+    if compute > 0 {
+        rows.push((
+            "halves apart",
+            format!(
+                "{} of {} compute programs in waves of 64",
+                grouped(tally.split),
+                grouped(compute)
+            ),
+        ));
+    }
     let mut out = banner("Shader census", &rows);
     if !tally.refusals.is_empty() {
         out.push_str(&refusals(tally));
+    }
+    if !tally.tied.is_empty() {
+        out.push_str(&listing(
+            &tally.tied,
+            &format!(
+                "Waves of 64 kept on one PC wave ({} reasons)",
+                grouped(tally.tied.len() as u64)
+            ),
+        ));
     }
     if !tally.unknown.is_empty() {
         out.push_str(&unknown_opcodes(tally));
@@ -786,7 +828,19 @@ fn mix(tally: &Tally) -> String {
 
 /// Why programs were not translated, most common first.
 fn refusals(tally: &Tally) -> String {
-    let mut listed: Vec<_> = tally.refusals.iter().collect();
+    listing(
+        &tally.refusals,
+        &format!(
+            "Not translated yet ({} reasons)",
+            grouped(tally.refusals.len() as u64)
+        ),
+    )
+}
+
+/// The reasons of `reasons` under `title`, most common first, each with
+/// how often and an example.
+fn listing(reasons: &BTreeMap<String, (u64, String)>, title: &str) -> String {
+    let mut listed: Vec<_> = reasons.iter().collect();
     listed.sort_by_key(|&(_, &(count, _))| Reverse(count));
     let lines: Vec<(String, String)> = listed
         .iter()
@@ -802,13 +856,7 @@ fn refusals(tally: &Tally) -> String {
         .iter()
         .map(|(label, value)| (label.as_str(), value.clone()))
         .collect();
-    banner(
-        &format!(
-            "Not translated yet ({} reasons)",
-            grouped(tally.refusals.len() as u64)
-        ),
-        &rows,
-    )
+    banner(title, &rows)
 }
 
 /// The opcodes no table has, most common first.

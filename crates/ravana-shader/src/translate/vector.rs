@@ -282,7 +282,7 @@ impl Translator<'_> {
         let word = match field {
             0..=127 => {
                 let register = u8::try_from(field).unwrap_or(NULL);
-                self.scalar(register.wrapping_add(half))
+                self.mask_word(register, half)
             }
             128 => self.int(0),
             193 => self.int(u32::MAX),
@@ -429,7 +429,9 @@ impl Translator<'_> {
     }
 
     /// Writes the per-half conditions `bits` as a lane mask to
-    /// `destination`, each active lane's bit set where its condition holds.
+    /// `destination`, each active lane's bit set where its condition holds;
+    /// a PC wave running one half of a wave of 64 writes its half's word
+    /// and zero in the other.
     fn write_lane_mask(&mut self, destination: Destination, conditions: &[Value]) {
         let mut words = Vec::with_capacity(conditions.len());
         for (half, &condition) in (0_u8..).zip(conditions) {
@@ -442,6 +444,14 @@ impl Translator<'_> {
             Destination::Scalar(NULL) | Destination::Vector(_) => return,
             Destination::Scalar(register) => (register, register.wrapping_add(1)),
         };
+        if let (Some(upper), Some(&word)) = (self.upper, words.first()) {
+            let zero = self.int(0);
+            let low_word = self.select(upper, zero, word);
+            let high_word = self.select(upper, word, zero);
+            self.set_scalar(low, low_word);
+            self.set_scalar(high, high_word);
+            return;
+        }
         if let Some(&word) = words.first() {
             self.set_scalar(low, word);
         }
@@ -613,6 +623,9 @@ impl Translator<'_> {
         let Destination::Scalar(register) = form.destination else {
             return Err(Refusal::Opcode("v_readfirstlane_b32"));
         };
+        if self.upper.is_some() {
+            return Err(Refusal::Feature("first-lane reads over a wave's halves"));
+        }
         let zero = self.int(0);
         let low = self.scalar(EXEC_LO);
         let source = form.sources[0];
@@ -663,7 +676,7 @@ impl Translator<'_> {
             return Err(Refusal::Feature("lanes named by vector registers"));
         }
         let selector = self.source(field, Ty::U32, 0, form.literal)?;
-        let mask = self.int(if self.halves == 2 { 63 } else { 31 });
+        let mask = self.int(if self.wide_masks() { 63 } else { 31 });
         let selector = self.binary(Binary::And, selector, mask);
         let slot = form.sources[0]
             .field
@@ -681,6 +694,9 @@ impl Translator<'_> {
         {
             self.set_scalar(register, value);
             return Ok(());
+        }
+        if self.upper.is_some() {
+            return Err(Refusal::Feature("lane reads over a wave's halves"));
         }
         let thirty_one = self.int(31);
         let lane = self.binary(Binary::And, selector, thirty_one);
@@ -715,11 +731,10 @@ impl Translator<'_> {
         };
         let value = self.source(form.sources[0].field, Ty::U32, 0, form.literal)?;
         let selector = self.source(form.sources[1].field, Ty::U32, 0, form.literal)?;
-        let mask = self.int(if self.halves == 2 { 63 } else { 31 });
+        let mask = self.int(if self.wide_masks() { 63 } else { 31 });
         let selector = self.binary(Binary::And, selector, mask);
         for half in 0..self.halves {
-            let offset = self.int(u32::from(half) * 32);
-            let lane = self.binary(Binary::Add, self.lane, offset);
+            let lane = self.console_lane(half);
             let chosen = self.compare(Predicate::Eq, selector, lane);
             let old = self.vgpr(register, half);
             let new = self.select(chosen, value, old);
@@ -1115,14 +1130,13 @@ impl Translator<'_> {
         }
         let high = name == "v_mbcnt_hi_u32_b32";
         let int = self.types.int;
-        let below = if high && half == 0 {
-            self.int(0)
-        } else if high {
-            self.lane
-        } else if half == 1 {
-            self.int(32)
+        let upper = self.upper_half(half);
+        let below = if high {
+            let zero = self.int(0);
+            self.select(upper, self.lane, zero)
         } else {
-            self.lane
+            let thirty_two = self.int(32);
+            self.select(upper, thirty_two, self.lane)
         };
         let one = self.int(1);
         let thirty_two = self.int(32);

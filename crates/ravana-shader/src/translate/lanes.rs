@@ -14,7 +14,7 @@
 //! elsewhere while every lane is enabled.
 
 use super::vector::{Form, is_float, takes_extra_dword};
-use super::{EXEC_HI, EXEC_LO, HOST_LANES, Refusal, Translator, vgpr_variable};
+use super::{EXEC_LO, HOST_LANES, Refusal, Translator, vgpr_variable};
 use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
 use crate::dxil::{Binary, Predicate, Value};
@@ -331,7 +331,7 @@ impl Translator<'_> {
         if self.exec_full && self.present.is_none() {
             return Some(u32::MAX);
         }
-        let exec = self.scalar(if half == 0 { EXEC_LO } else { EXEC_HI });
+        let exec = self.mask_word(EXEC_LO, half);
         self.module
             .int_value(exec)
             .and_then(|value| u32::try_from(value & 0xFFFF_FFFF).ok())
@@ -343,7 +343,7 @@ impl Translator<'_> {
             Some(u32::MAX) => self.module.bool(true),
             Some(0) => self.module.bool(false),
             _ => {
-                let exec = self.scalar(if half == 0 { EXEC_LO } else { EXEC_HI });
+                let exec = self.mask_word(EXEC_LO, half);
                 let shifted = self.binary(Binary::LShr, exec, lane);
                 let one = self.int(1);
                 let bit = self.binary(Binary::And, shifted, one);
@@ -740,7 +740,7 @@ impl Translator<'_> {
     /// lane its address names in dwords, within its half, and zero from an
     /// inactive lane.
     pub(super) fn backward_permute(&mut self, instruction: &Instruction) -> Result<(), Refusal> {
-        if self.halves == 2 {
+        if self.wide_masks() {
             return Err(Refusal::Feature("ds_bpermute_b32 in waves of 64"));
         }
         let [first, second, ..] = instruction.words;

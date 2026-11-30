@@ -246,7 +246,7 @@ fn vector_writes(instruction: &Instruction) -> (u8, u8) {
 
 /// The scalar registers known to be zero after `instruction`, `zeros`
 /// before it.
-fn scalars_after(instruction: &Instruction, zeros: Zeros) -> Zeros {
+pub(super) fn scalars_after(instruction: &Instruction, zeros: Zeros) -> Zeros {
     let word = instruction.words[0];
     let name = instruction.name();
     let destination = byte(word, 16, 7);

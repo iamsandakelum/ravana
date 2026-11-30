@@ -419,10 +419,7 @@ impl Translator<'_> {
         } else {
             self.int(0)
         };
-        let lane_index = {
-            let base = self.int(u32::from(half) * 32);
-            self.binary(Binary::Add, base, self.lane)
-        };
+        let lane_index = self.console_lane(half);
         let zero = self.int(0);
         let add_lane = self.compare(Predicate::Ne, descriptor.add_lane, zero);
         let lane_term = self.select(add_lane, lane_index, zero);
