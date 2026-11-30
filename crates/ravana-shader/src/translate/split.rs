@@ -1100,6 +1100,67 @@ fn step(instruction: &Instruction, found: &Use, state: State) -> Result<State, &
     })
 }
 
+/// The vector registers whose values a data share instruction puts where
+/// lanes of both halves may put theirs, in an order the console keeps by
+/// lane and the halves would not: what plain writes, exchanges and the
+/// rest write, but for sums, differences, extremes and bit logic of
+/// integers, which come out alike in any order.
+fn placed(instruction: &Instruction) -> Vectors {
+    let name = instruction.name();
+    if instruction.encoding != Encoding::Ds
+        || name.starts_with("ds_read")
+        || matches!(
+            name,
+            "ds_swizzle_b32" | "ds_nop" | "ds_bpermute_b32" | "ds_permute_b32"
+        )
+    {
+        return [0; 2];
+    }
+    let stem = name
+        .trim_start_matches("ds_")
+        .trim_end_matches("_rtn")
+        .split('_')
+        .next()
+        .unwrap_or_default();
+    let typed = name.rsplit('_').next().unwrap_or_default();
+    let ordered = matches!(
+        stem,
+        "add" | "sub" | "rsub" | "min" | "max" | "and" | "or" | "xor"
+    ) && !typed.starts_with('f');
+    if ordered {
+        return [0; 2];
+    }
+    let second = instruction.words[1];
+    let size = match typed {
+        "b64" | "u64" | "i64" | "f64" => 2,
+        "b96" => 3,
+        "b128" => 4,
+        _ => 1,
+    };
+    union(
+        vgprs(byte(second, 8, 8), size),
+        if name.starts_with("ds_write2")
+            || name.starts_with("ds_cmpst")
+            || name.starts_with("ds_mskor")
+        {
+            vgprs(byte(second, 16, 8), size)
+        } else {
+            [0; 2]
+        },
+    )
+}
+
+/// Refuses a data share instruction putting values where lanes of both
+/// halves may put theirs, `state` holding before it, unless every active
+/// lane puts the same.
+fn same_place(instruction: &Instruction, state: State) -> Result<(), &'static str> {
+    if covers(state.alike, placed(instruction)) {
+        Ok(())
+    } else {
+        Err("data share writes lanes of both halves may make to the same place")
+    }
+}
+
 /// Refuses a read of the first active lane, `state` holding before it,
 /// unless a half running alone surely has a lane active there and every
 /// active lane of the wave holds the value alike.
@@ -1164,6 +1225,7 @@ fn entry_states(
         };
         for index in block.start..block.end {
             first_lane(&instructions[index], state)?;
+            same_place(&instructions[index], state)?;
             state = step(&instructions[index], &uses[index], state)?;
         }
     }
@@ -1230,11 +1292,9 @@ struct Shared {
 
 /// The instructions that use the data share where a lane of the other
 /// half may have used it since a barrier in a way that conflicts: a read
-/// after a write, a write after a read, and in a group of one wave,
-/// `alone`, a write after a write too. There a barrier between the halves
-/// goes before each; elsewhere the halves cannot run apart, but for writes
-/// after writes, which other lanes' writes to the same place would make a
-/// race of in the program itself.
+/// after a write, a write after either. In a group of one wave, `alone`, a
+/// barrier between the halves goes before each; elsewhere the halves cannot
+/// run apart.
 fn shared_memory(
     instructions: &[Instruction],
     blocks: &[BasicBlock],
@@ -1257,8 +1317,7 @@ fn shared_memory(
                 continue;
             }
             let (reads, writes) = sharing(&instructions[index]);
-            let conflict =
-                (reads && state.written) || (writes && (state.read || (alone && state.written)));
+            let conflict = (reads && state.written) || (writes && (state.read || state.written));
             if conflict || barriers[index] {
                 if !alone {
                     return Err("data share uses by lanes of a wave with no barrier between");
@@ -1838,8 +1897,8 @@ mod tests {
     #[test]
     fn shares_across_halves_after_a_barrier() {
         let mut code = Code::default();
-        code.put(&[offset()]);
-        code.put(&ds("ds_write_b32", 3, [0, 0], 0, 0));
+        code.put(&[offset(), vop1("v_mov_b32", 7, inline(7))]);
+        code.put(&ds("ds_write_b32", 3, [7, 0], 0, 0));
         code.put(&[
             sopp("s_waitcnt", 0),
             sopp("s_barrier", 0),
@@ -1849,7 +1908,7 @@ mod tests {
         code.put(&ds("ds_read_b32", 5, [0, 0], 1, 0));
         code.put(&[sopp("s_waitcnt", 0)]);
         code.put(&result());
-        check(&code.done(), 128, 512, &|thread| thread ^ 32);
+        check(&code.done(), 128, 512, &|_| 7);
     }
 
     /// The programs above run split; what ties a wave's halves together
@@ -1858,15 +1917,6 @@ mod tests {
     fn keeps_waves_whole_where_halves_meet() {
         assert_eq!(refused(&branches(&[], &seven())), None);
         assert_eq!(refused(&looping()), None);
-        let mut shared = Code::default();
-        shared.put(&[offset()]);
-        shared.put(&ds("ds_write_b32", 3, [0, 0], 0, 0));
-        shared.put(&[sopp("s_waitcnt", 0)]);
-        shared.put(&ds("ds_read_b32", 5, [0, 0], 1, 0));
-        assert_eq!(
-            refused(&shared.done()),
-            Some("data share uses by lanes of a wave with no barrier between")
-        );
         let read = branches(&[], &[]);
         let mut counted = looping();
         let end = counted.len() - 1;
@@ -1911,15 +1961,6 @@ mod tests {
         alike.put(&[vop1("v_mov_b32", 1, inline(1))]);
         alike.label(1);
         assert_eq!(refused(&alike.done()), None);
-        let mut twice = Code::default();
-        twice.put(&[offset()]);
-        twice.put(&ds("ds_write_b32", 3, [0, 0], 0, 0));
-        twice.put(&ds("ds_write_b32", 3, [0, 0], 0, 128));
-        twice.put(&[sopp("s_waitcnt", 0), sopp("s_barrier", 0)]);
-        twice.put(&ds("ds_read_b32", 3, [0, 0], 1, 0));
-        let twice = twice.done();
-        assert_eq!(refused(&twice), None);
-        assert_eq!(planned(&twice, true).map(|plan| plan.barriers.len()), Ok(1));
         let mut lanes = Code::default();
         lanes.put(&[vopc("v_cmp_gt_u32", inline(20), 0)]);
         lanes.branch("s_cbranch_vccz", 1);
@@ -1929,14 +1970,58 @@ mod tests {
             refused(&lanes.done()),
             Some("branches on lane masks of conditions the halves may not share")
         );
+    }
+
+    /// Lanes that meet in the data share with no barrier between, or put
+    /// values that differ where lanes of the other half may put theirs,
+    /// keep a wave on one PC wave.
+    #[test]
+    fn keeps_waves_whole_where_the_data_share_meets() {
+        let mut shared = Code::default();
+        shared.put(&[offset(), vop1("v_mov_b32", 7, inline(7))]);
+        shared.put(&ds("ds_write_b32", 3, [7, 0], 0, 0));
+        shared.put(&[sopp("s_waitcnt", 0)]);
+        shared.put(&ds("ds_read_b32", 5, [0, 0], 1, 0));
+        assert_eq!(
+            refused(&shared.done()),
+            Some("data share uses by lanes of a wave with no barrier between")
+        );
+        let mut twice = Code::default();
+        twice.put(&[offset()]);
+        twice.put(&ds("ds_write_b32", 3, [0, 0], 0, 0));
+        twice.put(&ds("ds_write_b32", 3, [0, 0], 0, 128));
+        twice.put(&[sopp("s_waitcnt", 0), sopp("s_barrier", 0)]);
+        twice.put(&ds("ds_read_b32", 3, [0, 0], 1, 0));
+        let twice = twice.done();
+        assert_eq!(
+            refused(&twice),
+            Some("data share writes lanes of both halves may make to the same place")
+        );
+        let mut same = Code::default();
+        same.put(&[
+            offset(),
+            vop1("v_mov_b32", 5, 2),
+            vop1("v_mov_b32", 6, inline(0)),
+        ]);
+        same.put(&ds("ds_write_b32", 6, [5, 0], 0, 0));
+        same.put(&ds("ds_write_b32", 6, [5, 0], 0, 4));
+        same.put(&[sopp("s_waitcnt", 0), sopp("s_barrier", 0)]);
+        same.put(&ds("ds_read_b32", 6, [0, 0], 1, 0));
+        let same = same.done();
+        assert_eq!(
+            refused(&same),
+            Some("data share uses by lanes of a wave with no barrier between")
+        );
+        assert_eq!(planned(&same, true).map(|plan| plan.barriers.len()), Ok(1));
         let mut inside = Code::default();
         inside.put(&[
             offset(),
+            vop1("v_mov_b32", 7, inline(7)),
             vopc("v_cmp_gt_u32", inline(20), 0),
             sop1("s_and_saveexec_b64", 4, VCC),
         ]);
         inside.branch("s_cbranch_execz", 1);
-        inside.put(&ds("ds_write_b32", 3, [0, 0], 0, 0));
+        inside.put(&ds("ds_write_b32", 3, [7, 0], 0, 0));
         inside.put(&ds("ds_read_b32", 3, [0, 0], 1, 0));
         inside.label(1);
         inside.put(&[sop2("s_or_b64", EXEC, EXEC, 4)]);
@@ -1952,16 +2037,16 @@ mod tests {
     #[test]
     fn meets_in_the_data_share_of_one_wave() {
         let mut code = Code::default();
-        code.put(&[offset()]);
-        code.put(&ds("ds_write_b32", 3, [0, 0], 0, 0));
+        code.put(&[
+            offset(),
+            vop1("v_mov_b32", 7, inline(7)),
+            vop1("v_mov_b32", 8, inline(9)),
+        ]);
+        code.put(&ds("ds_write_b32", 3, [7, 0], 0, 0));
         code.put(&[vop2("v_xor_b32", 5, LITERAL, 3), 128]);
         code.put(&ds("ds_read_b32", 5, [0, 0], 1, 0));
-        code.put(&[
-            sopp("s_waitcnt", 0),
-            vop2("v_add_nc_u32", 2, LITERAL, v(0)),
-            1000,
-        ]);
-        code.put(&ds("ds_write_b32", 3, [2, 0], 0, 0));
+        code.put(&[sopp("s_waitcnt", 0)]);
+        code.put(&ds("ds_write_b32", 3, [8, 0], 0, 0));
         code.put(&ds("ds_read_b32", 5, [0, 0], 4, 0));
         code.put(&[
             sopp("s_waitcnt", 0),
@@ -1971,10 +2056,15 @@ mod tests {
         code.put(&result());
         let words = code.done();
         assert_eq!(planned(&words, true).map(|plan| plan.barriers.len()), Ok(3));
-        check(&words, 64, 256, &|thread| {
-            let other = thread ^ 32;
-            other | (1000 + other) << 16
-        });
+        check(&words, 64, 256, &|_| 7 | 9 << 16);
+        let mut apart = Code::default();
+        apart.put(&[offset()]);
+        apart.put(&ds("ds_write_b32", 3, [0, 0], 0, 0));
+        apart.put(&[sopp("s_endpgm", 0)]);
+        assert_eq!(
+            planned(&apart.done(), true),
+            Err("data share writes lanes of both halves may make to the same place")
+        );
     }
 
     /// A branch on a mask of a condition both halves hold alike goes the
