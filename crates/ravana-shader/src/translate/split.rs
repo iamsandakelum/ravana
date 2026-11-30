@@ -136,12 +136,25 @@ struct Use {
     uniform: bool,
     /// Whether, writing `EXEC`, it only clears lanes.
     narrows: bool,
-    /// Whether it saves `EXEC` in the pair it makes.
-    saves: bool,
+    /// What it does besides reading and writing registers.
+    duty: Duty,
     /// The vector registers a plain comparison making a lane mask reads.
     compare: Option<Vectors>,
     /// Its word-wise form, when it has one.
     logic: Option<Logic>,
+}
+
+/// What an instruction does besides reading and writing registers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Duty {
+    /// Nothing more.
+    #[default]
+    Plain,
+    /// It saves `EXEC` in the pair it makes.
+    Saves,
+    /// It counts or searches a lane mask, or a word of one, that the
+    /// halves trade where they meet.
+    Counts,
 }
 
 /// What a word-wise operation does.
@@ -239,12 +252,38 @@ impl Logic {
 
 /// How `instruction` uses the scalar registers, or why the halves cannot
 /// run apart where it ties them together.
-fn usage(instruction: &Instruction) -> Result<Use, &'static str> {
-    let mut found = used(instruction)?;
+fn usage(instruction: &Instruction, trading: bool) -> Result<Use, &'static str> {
+    let mut found = match used(instruction) {
+        Err("lane reads by scalar registers") if trading => {
+            long(instruction, instruction.op().ok_or("unknown opcodes")?)
+        }
+        other => other?,
+    };
+    if trading && counts_lanes(instruction.name()) {
+        found.others |= found.numbers;
+        found.numbers = 0;
+        found.duty = Duty::Counts;
+    }
     if vector(instruction) {
         found.others |= EXEC;
     }
     Ok(found)
+}
+
+/// Whether the instruction `name` counts or searches the lanes of a mask:
+/// what the halves can trade their words of to come to the console's
+/// answer.
+fn counts_lanes(name: &str) -> bool {
+    matches!(
+        name,
+        "s_ff1_i32_b64"
+            | "s_ff0_i32_b64"
+            | "s_flbit_i32_b64"
+            | "s_bcnt1_i32_b64"
+            | "s_bcnt0_i32_b64"
+            | "v_mbcnt_lo_u32_b32"
+            | "v_mbcnt_hi_u32_b32"
+    )
 }
 
 /// How `instruction` uses the scalar registers it names, or why the halves
@@ -421,7 +460,7 @@ fn sop1(op: &Op, word: u32) -> Use {
             made: (destination != SCC).then_some(destination),
             uniform: narrows,
             narrows,
-            saves: true,
+            duty: Duty::Saves,
             ..Use::default()
         };
     }
@@ -1131,7 +1170,7 @@ fn nonzero_after(instruction: &Instruction, found: &Use, nonzero: Set) -> Set {
         if kept {
             next |= bit(logic.destination.into());
         }
-    } else if let (true, Some(pair)) = (found.saves, found.made) {
+    } else if let (Duty::Saves, Some(pair)) = (found.duty, found.made) {
         if exec {
             next |= bit(pair.into());
         }
@@ -1237,23 +1276,68 @@ fn same_place(
     }
 }
 
-/// Refuses a read of the first active lane, `state` holding before it,
-/// unless a half running alone surely has a lane active there and every
-/// active lane of the wave holds the value alike.
-fn first_lane(instruction: &Instruction, state: State) -> Result<(), &'static str> {
-    if instruction.name() != "v_readfirstlane_b32" {
-        return Ok(());
+/// What the halves trade at an instruction that ties them together, where
+/// a group is one wave: a PC wave takes the other half's word of a mask,
+/// the word of a mask the half that owns it holds, the first active lane's
+/// value, or a lane's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Trade {
+    /// The other half's word of the lane mask a count or search reads.
+    Mask,
+    /// The word of a lane mask the upper half owns where set, else the
+    /// lower, as a count of lanes below reads it.
+    Word(bool),
+    /// The value of the wave's first active lane.
+    First,
+    /// The value of the lane a scalar names.
+    Lane,
+}
+
+/// What the halves trade at `instruction`, used as `found` says, `state`
+/// holding before it, where they may; or why they cannot run apart: a
+/// read of the first active lane needs nothing where a half running alone
+/// surely has a lane active and every active lane holds the value alike.
+fn traded(
+    instruction: &Instruction,
+    found: &Use,
+    state: State,
+    trading: bool,
+) -> Result<Option<Trade>, &'static str> {
+    let name = instruction.name();
+    let tags = state.tags;
+    let masked = |field: u16| (has(tags.low, field), has(tags.high, field));
+    if found.duty == Duty::Counts {
+        if instruction.encoding == Encoding::Sop1 {
+            let field = half(instruction.words[0], 0, 8);
+            let (low, high) = (masked(field), masked(field + 1));
+            return Ok((low.0 || low.1 || high.0 || high.1).then_some(Trade::Mask));
+        }
+        return match masked(half(instruction.words[1], 0, 9)) {
+            (false, false) => Ok(None),
+            (low, false) => Ok(Some(Trade::Word(!low))),
+            (false, true) => Ok(Some(Trade::Word(true))),
+            (true, true) => Err("lane mask words moved across halves"),
+        };
     }
-    let field = if instruction.encoding == Encoding::Vop1 {
-        half(instruction.words[0], 0, 9)
-    } else {
-        half(instruction.words[1], 0, 9)
-    };
-    let alike = !matches!(field, 233 | 234 | 249 | 250) && covers(state.alike, registers(field, 1));
-    if alike && has(state.nonzero, EXEC_LO.into()) {
-        Ok(())
-    } else {
-        Err("reads of a wave's first lane where its lanes may differ")
+    match name {
+        "v_readfirstlane_b32" => {
+            let field = if instruction.encoding == Encoding::Vop1 {
+                half(instruction.words[0], 0, 9)
+            } else {
+                half(instruction.words[1], 0, 9)
+            };
+            let alike =
+                !matches!(field, 233 | 234 | 249 | 250) && covers(state.alike, registers(field, 1));
+            if alike && has(state.nonzero, EXEC_LO.into()) {
+                Ok(None)
+            } else if trading {
+                Ok(Some(Trade::First))
+            } else {
+                Err("reads of a wave's first lane where its lanes may differ")
+            }
+        }
+        "v_readlane_b32" if trading => Ok(Some(Trade::Lane)),
+        _ => Ok(None),
     }
 }
 
@@ -1265,8 +1349,10 @@ fn entry_states(
     blocks: &[BasicBlock],
     uses: &[Use],
     reached: (&[Option<Place>], Group),
+    trades: &mut Vec<(usize, Trade)>,
 ) -> Result<Vec<Option<State>>, &'static str> {
     let (places, group) = reached;
+    let trading = group.threads.iter().product::<u32>() == 64;
     let mut entries: Vec<Option<State>> = vec![None; blocks.len()];
     if let Some(first) = entries.first_mut() {
         *first = Some(State::START);
@@ -1302,7 +1388,9 @@ fn entry_states(
             continue;
         };
         for index in block.start..block.end {
-            first_lane(&instructions[index], state)?;
+            if let Some(trade) = traded(&instructions[index], &uses[index], state, trading)? {
+                trades.push((index, trade));
+            }
             same_place(&instructions[index], state, places[index], group)?;
             state = step(&instructions[index], &uses[index], state)?;
         }
@@ -1753,6 +1841,9 @@ pub(super) struct Plan {
     /// The offsets of the instructions a barrier between the halves goes
     /// before, in order.
     pub(super) barriers: Vec<u32>,
+    /// The offsets of the instructions the halves trade at, in order, and
+    /// what they trade.
+    pub(super) trades: Vec<(u32, Trade)>,
 }
 
 /// How a wave of 64 running `instructions`, in `blocks`, can run as two PC
@@ -1763,12 +1854,14 @@ pub(super) fn plan(
     blocks: &[BasicBlock],
     group: Group,
 ) -> Result<Plan, &'static str> {
+    let trading = group.threads.iter().product::<u32>() == 64;
     let uses = instructions
         .iter()
-        .map(usage)
+        .map(|instruction| usage(instruction, trading))
         .collect::<Result<Vec<_>, _>>()?;
     let places = places::places(instructions, blocks, group);
-    let states = entry_states(instructions, blocks, &uses, (&places, group))?;
+    let mut trades = Vec::new();
+    let states = entry_states(instructions, blocks, &uses, (&places, group), &mut trades)?;
     let barriers = shared_memory(instructions, blocks, (&places, group))?;
     let mut code = Code {
         instructions,
@@ -1808,10 +1901,19 @@ pub(super) fn plan(
     if barriers.iter().any(|&index| code.apart[block_of(index)]) {
         return Err("data share uses where a half may skip");
     }
+    trades.retain(|&(index, trade)| trade != Trade::Lane || !code.apart[block_of(index)]);
+    if trades.iter().any(|&(index, _)| code.apart[block_of(index)]) {
+        return Err("trades between halves where a half may skip");
+    }
+    trades.sort_unstable_by_key(|&(index, _)| index);
     Ok(Plan {
         barriers: barriers
             .into_iter()
             .map(|index| instructions[index].offset)
+            .collect(),
+        trades: trades
+            .into_iter()
+            .map(|(index, trade)| (instructions[index].offset, trade))
             .collect(),
     })
 }
@@ -2040,6 +2142,89 @@ mod tests {
         code.put(&[sop1("s_mov_b64", EXEC, 12)]);
         code.put(&result());
         code.done()
+    }
+
+    /// Code setting `v5` to each lane's place in its wave of 64.
+    fn lane_numbers() -> Vec<u32> {
+        let mut words = vop3("v_mbcnt_lo_u32_b32", 5, [inline(-1), inline(0), 0], 0).to_vec();
+        words.extend(vop3("v_mbcnt_hi_u32_b32", 5, [inline(-1), v(5), 0], 0));
+        words
+    }
+
+    /// The wave's first active lane, found by a count over `EXEC`, works
+    /// for the others, which take its result as the console's do, though
+    /// it is in the other half.
+    #[test]
+    fn trades_the_first_lane() {
+        let mut code = Code::default();
+        code.put(&[offset(), vop1("v_mov_b32", 1, inline(0))]);
+        code.put(&lane_numbers());
+        code.put(&[
+            vopc("v_cmp_le_u32", inline(40), 0),
+            sop1("s_and_saveexec_b64", 20, VCC),
+            sop1("s_ff1_i32_b64", 7, EXEC),
+            sop1("s_mov_b64", 18, EXEC),
+            vopc("v_cmpx_eq_u32", 7, 5),
+        ]);
+        code.branch("s_cbranch_execz", 1);
+        code.put(&[vop1("v_mov_b32", 6, 7)]);
+        code.label(1);
+        code.put(&[
+            sop1("s_mov_b64", EXEC, 18),
+            vop1("v_readfirstlane_b32", 9, v(6)),
+            vop1("v_mov_b32", 1, 9),
+            sop2("s_or_b64", EXEC, EXEC, 20),
+        ]);
+        code.put(&result());
+        check(&code.done(), 64, 0, &|thread| {
+            if thread >= 40 { 40 } else { 0 }
+        });
+    }
+
+    /// Lanes count those active below them over the whole wave, and the
+    /// first gives all the wave's count.
+    #[test]
+    fn trades_counts_of_lanes() {
+        let mut code = Code::default();
+        code.put(&[
+            offset(),
+            vop1("v_mov_b32", 1, inline(0)),
+            vopc("v_cmp_gt_u32", inline(50), 0),
+            sop1("s_and_saveexec_b64", 20, VCC),
+            sop1("s_mov_b64", 12, EXEC),
+            sop1("s_bcnt1_i32_b64", 8, 12),
+        ]);
+        code.put(&vop3("v_mbcnt_lo_u32_b32", 7, [12, inline(0), 0], 0));
+        code.put(&vop3("v_mbcnt_hi_u32_b32", 7, [13, v(7), 0], 0));
+        code.put(&[
+            vopc("v_cmp_eq_u32", inline(0), 7),
+            sop1("s_and_saveexec_b64", 22, VCC),
+        ]);
+        code.branch("s_cbranch_execz", 1);
+        code.put(&[vop1("v_mov_b32", 8, 8)]);
+        code.label(1);
+        code.put(&[
+            sop1("s_mov_b64", EXEC, 22),
+            vop1("v_readfirstlane_b32", 9, v(8)),
+            vop2("v_add_nc_u32", 1, 9, 7),
+            sop2("s_or_b64", EXEC, EXEC, 20),
+        ]);
+        code.put(&result());
+        check(&code.done(), 64, 0, &|thread| {
+            if thread < 50 { 50 + thread } else { 0 }
+        });
+    }
+
+    /// A lane a scalar names gives its value to every lane, from either
+    /// half.
+    #[test]
+    fn trades_a_lane() {
+        let mut code = Code::default();
+        code.put(&[offset(), sop1("s_mov_b32", 10, inline(37))]);
+        code.put(&vop3("v_readlane_b32", 11, [v(0), 10, 0], 0));
+        code.put(&[vop1("v_mov_b32", 1, 11)]);
+        code.put(&result());
+        check(&code.done(), 64, 0, &|_| 37);
     }
 
     /// A half with no lanes left ends the program where the console goes on

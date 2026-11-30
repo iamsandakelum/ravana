@@ -4,7 +4,7 @@
 
 use super::lanes::Lanes;
 use super::sdwa::{Part, Placement};
-use super::{EXEC_HI, EXEC_LO, NULL, Refusal, Translator, VCC_LO};
+use super::{EXEC_HI, EXEC_LO, NULL, Refusal, Translator, VCC_LO, split};
 use crate::dxil::op::Operation;
 use crate::dxil::{Binary, Cast, Predicate, Value};
 use crate::isa::{Encoding, Instruction, Op, Ty, bits, byte, half};
@@ -625,6 +625,9 @@ impl Translator<'_> {
         let Destination::Scalar(register) = form.destination else {
             return Err(Refusal::Opcode("v_readfirstlane_b32"));
         };
+        if self.trade() == Some(split::Trade::First) {
+            return self.read_first_traded(register, form);
+        }
         let zero = self.int(0);
         let low = self.mask_word(EXEC_LO, 0);
         let source = form.sources[0];
@@ -662,6 +665,38 @@ impl Translator<'_> {
         Ok(())
     }
 
+    /// Lowers `v_readfirstlane_b32` where the halves of a wave run on PC
+    /// waves of their own and trade: the value of the wave's first active
+    /// lane, the lower half's first where it has one, else the upper's,
+    /// and lane 0's where no lane is active.
+    fn read_first_traded(&mut self, register: u8, form: &Form) -> Result<(), Refusal> {
+        let upper = self.upper.ok_or(Refusal::Opcode("v_readfirstlane_b32"))?;
+        let word = self.mask_word(EXEC_LO, 0);
+        let zero = self.int(0);
+        let int = self.types.int;
+        let first = self.call(Operation::FirstbitLo, int, int, &[int], &[word]);
+        let empty = self.compare(Predicate::Eq, word, zero);
+        let lane = self.select(empty, zero, first);
+        let value = self.modified(form.sources[0], Ty::U32, 0, form.literal)?;
+        let own = self.read_lane_at(value, lane);
+        let present = self.compare(Predicate::Ne, word, zero);
+        let one = self.int(1);
+        let flag = self.select(present, one, zero);
+        let other = self.trade_halves(&[flag, own]);
+        let other_present = self.compare(Predicate::Ne, other[0], zero);
+        let lower_present = self.select(upper, other_present, present);
+        let lower = self.select(upper, other[1], own);
+        let higher = self.select(upper, own, other[1]);
+        let read = self.select(lower_present, lower, higher);
+        let upper_present = self.select(upper, present, other_present);
+        let none = self.binary(Binary::Or, lower_present, upper_present);
+        let yes = self.module.bool(true);
+        let none = self.binary(Binary::Xor, none, yes);
+        let read = self.select(none, lower, read);
+        self.set_scalar(register, read);
+        Ok(())
+    }
+
     /// Lowers `v_readlane_b32`: a vector register's value in a lane a
     /// scalar names, read from the half holding that lane. A lane that
     /// `v_writelane_b32` filled, the register written no other way since,
@@ -694,8 +729,21 @@ impl Translator<'_> {
             self.set_scalar(register, value);
             return Ok(());
         }
-        if self.upper.is_some() {
-            return Err(Refusal::Feature("lane reads over a wave's halves"));
+        if let Some(upper) = self.upper {
+            if self.trade() != Some(split::Trade::Lane) {
+                return Err(Refusal::Feature("lane reads over a wave's halves"));
+            }
+            let thirty_one = self.int(31);
+            let lane = self.binary(Binary::And, selector, thirty_one);
+            let value = self.modified(form.sources[0], Ty::U32, 0, form.literal)?;
+            let own = self.read_lane_at(value, lane);
+            let other = self.trade_halves(&[own])[0];
+            let thirty_two = self.int(32);
+            let owner = self.compare(Predicate::UGe, selector, thirty_two);
+            let mine = self.compare(Predicate::Eq, owner, upper);
+            let read = self.select(mine, own, other);
+            self.set_scalar(register, read);
+            return Ok(());
         }
         let thirty_one = self.int(31);
         let lane = self.binary(Binary::And, selector, thirty_one);
@@ -981,7 +1029,19 @@ impl Translator<'_> {
             "v_min3_i32" | "v_max3_i32" | "v_min3_u32" | "v_max3_u32" | "v_med3_i32"
             | "v_med3_u32" => self.three_way(name, argument(0)?, argument(1)?, argument(2)?),
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
-                self.mask_count(name, argument(0)?, argument(1)?, half)
+                let mask = match (self.trade(), self.upper) {
+                    (Some(split::Trade::Word(owner)), Some(upper)) => {
+                        let own = argument(0)?;
+                        let other = self.trade_halves(&[own])[0];
+                        if owner {
+                            self.select(upper, own, other)
+                        } else {
+                            self.select(upper, other, own)
+                        }
+                    }
+                    _ => argument(0)?,
+                };
+                self.mask_count(name, mask, argument(1)?, half)
             }
             "v_sad_u32" => {
                 let difference = {
