@@ -92,6 +92,7 @@ pub(crate) fn prepare() {
                     "the PC's graphics device is ready"
                 );
                 crate::removal::watch();
+                crate::ring::warm(host.device());
                 crate::title::attach(host.device());
             }
         });

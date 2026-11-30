@@ -12,7 +12,7 @@ use ravana_sys::vm::{self, Placement};
 
 /// Where graphics memory may lie: above 4 GiB and below 2^37, from the top
 /// down like the game's own.
-const PLACEMENT: Placement = Placement {
+pub(crate) const PLACEMENT: Placement = Placement {
     lowest: 1 << 32,
     highest: (1 << 37) - 1,
     alignment: 0,

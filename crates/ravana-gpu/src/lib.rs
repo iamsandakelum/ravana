@@ -5,6 +5,7 @@
 //! PC's Direct3D 12 is built behind the same objects.
 
 mod arena;
+mod barrier;
 mod descriptor;
 mod device;
 mod directory;
@@ -14,6 +15,7 @@ mod fence;
 #[cfg(test)]
 mod fixed_tests;
 mod frame;
+mod gate;
 mod group;
 mod host;
 mod list;
@@ -21,16 +23,25 @@ mod memory;
 mod names;
 mod object;
 mod pipeline;
+mod pool;
 mod present;
 mod probe;
 mod queue;
+mod record;
 mod remap;
 mod removal;
 mod resource;
+mod ring;
 mod sampler;
 mod signature;
+mod slab;
+mod stats;
+mod submit;
+#[cfg(test)]
+mod submit_tests;
 mod target;
 mod texture;
+mod timeline;
 mod title;
 #[cfg(test)]
 mod title_tests;

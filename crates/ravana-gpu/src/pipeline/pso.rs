@@ -200,6 +200,7 @@ pub(crate) fn host_state(
     };
     let mut blend = state.blend;
     let independent = blend.IndependentBlendEnable.as_bool();
+    let logic = state.blend.RenderTarget[0].LogicOpEnable.as_bool();
     for index in 0..8 {
         let format = if index < count {
             state.targets[index]
@@ -208,7 +209,7 @@ pub(crate) fn host_state(
         };
         targets.RTFormats[index] = DXGI_FORMAT(target_format(format).cast_signed());
         let source = if independent { index } else { 0 };
-        let mut target = blend.RenderTarget[source];
+        let mut target = state.blend.RenderTarget[source];
         if format == 0 || INTEGER_FORMATS.contains(&format) {
             target.BlendEnable = BOOL(0);
         }
@@ -221,7 +222,7 @@ pub(crate) fn host_state(
         }
         blend.RenderTarget[index] = target;
     }
-    blend.IndependentBlendEnable = BOOL(1);
+    blend.IndependentBlendEnable = BOOL(i32::from(!logic));
     let mut rasterizer = state.rasterizer;
     if DEPTH16.contains(&state.depth_format) {
         rasterizer.DepthBias = rasterizer.DepthBias.saturating_mul(256);

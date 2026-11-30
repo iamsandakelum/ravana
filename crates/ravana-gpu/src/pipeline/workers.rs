@@ -58,13 +58,14 @@ fn free_floor() -> u64 {
     })
 }
 
-/// Waits while free physical memory is below [`free_floor`], and once
-/// waiting until [`RESUME_MARGIN`] more is free, logging when background
-/// building pauses and resumes.
+/// Waits while free physical memory or free commit is below
+/// [`free_floor`], and once waiting until [`RESUME_MARGIN`] more is free,
+/// logging when background building pauses and resumes.
 fn wait_for_memory() {
     loop {
-        let free =
-            ravana_sys::memory::status().map_or(u64::MAX, |status| status.available_physical);
+        let free = ravana_sys::memory::status().map_or(u64::MAX, |status| {
+            status.available_physical.min(status.commit_available)
+        });
         let floor = if SHORT_OF_MEMORY.load(Ordering::Acquire) {
             free_floor() + RESUME_MARGIN
         } else {
@@ -416,15 +417,15 @@ fn run(urgent: bool, efficiency: &[u32]) {
     let _ = cpu::set_current_thread_priority(priority);
     let pool = pool();
     loop {
-        if !urgent {
-            wait_for_memory();
-        }
         let Some(pipeline) = next(pool, urgent) else {
             if STARTED.get().is_some() {
                 report(pool, false);
             }
             continue;
         };
+        if !urgent && !pipeline.is_wanted() {
+            wait_for_memory();
+        }
         let Some(description) = pipeline.take() else {
             continue;
         };

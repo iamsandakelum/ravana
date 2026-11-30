@@ -9,10 +9,15 @@
 //! slower than one after another; so arenas open on a thread of their own,
 //! in the order they appear, once the device exists. Until an arena is
 //! open its windows are views of nothing. Work that must see every arena
-//! waits with [`Title::wait_open`].
+//! waits with [`Title::wait_open`]; queues hold each submission until
+//! every arena made before it is open ([`Title::opened_through`]).
+//!
+//! An arena whose section is gone keeps its heap and its windows until
+//! every queue has passed the work submitted before, and a little longer
+//! for threads that looked it up then; [`Title::reclaim`] frees it after.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,7 +37,12 @@ use windows::Win32::System::Threading::{
 use crate::arena::{self, Arena, Placed};
 use crate::directory::{self, Directory, PAGE, PAGE_BITS, PAGES};
 use crate::remap::{self, Remap};
+use crate::timeline::Stamp;
 use crate::views::{DIRECTORY_VIEW, FIRST_WINDOW, MOST_VIEWS, Views, WINDOWS};
+
+/// How long a retired arena is kept after the GPU has passed it, for
+/// threads that looked it up just before it went.
+const RETIRED_GRACE: Duration = Duration::from_secs(2);
 
 /// The time between two report lines when nothing but the directory
 /// changed.
@@ -64,10 +74,24 @@ struct Book {
     /// Free runs of window slots: first slot to count.
     free: BTreeMap<u32, u32>,
     /// Arenas whose sections are gone, kept until the GPU is done with
-    /// them.
-    retired: Vec<&'static Arena>,
+    /// them, oldest first.
+    retired: VecDeque<Retired>,
     /// When the last report line went out, and the writes then.
     reported: Option<(Instant, u64, usize, usize)>,
+}
+
+/// An arena whose section is gone, and what must pass before it is freed.
+#[derive(Debug)]
+struct Retired {
+    /// The arena.
+    arena: &'static Arena,
+    /// The work submitted before it went.
+    stamp: Stamp,
+    /// When it went.
+    since: Instant,
+    /// The arenas put in line to open by then, which the opener must have
+    /// taken so it no longer holds this one.
+    generation: u64,
 }
 
 impl Book {
@@ -183,6 +207,13 @@ pub(crate) struct Title {
     beyond: AtomicU64,
     /// Sections that could not become arenas.
     refused: AtomicU64,
+    /// Arenas put in line to open so far.
+    made: AtomicU64,
+    /// Arenas the opener has taken and finished with, opened or not.
+    done: AtomicU64,
+    /// Whether the views and the directory's GPU copy exist and every
+    /// arena made before is in line.
+    attached: AtomicBool,
 }
 
 impl Title {
@@ -203,6 +234,9 @@ impl Title {
             idle: Condvar::new(),
             beyond: AtomicU64::new(0),
             refused: AtomicU64::new(0),
+            made: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+            attached: AtomicBool::new(false),
         }
     }
 
@@ -216,8 +250,81 @@ impl Title {
         let mut queue = self.queue();
         queue.arenas.push_back(arena);
         queue.waiting += 1;
+        self.made.fetch_add(1, Ordering::AcqRel);
         drop(queue);
         self.work.notify_one();
+    }
+
+    /// How many arenas have been put in line to open: work submitted now
+    /// needs that many done.
+    pub(crate) fn generation(&self) -> u64 {
+        self.made.load(Ordering::Acquire)
+    }
+
+    /// Whether the first `generation` arenas put in line are done: open,
+    /// or never to be.
+    pub(crate) fn opened_through(&self, generation: u64) -> bool {
+        self.done.load(Ordering::Acquire) >= generation
+    }
+
+    /// Waits up to `timeout` until the views and the directory's GPU copy
+    /// exist and every arena made before them is in line; whether they do.
+    pub(crate) fn wait_attached(&self, timeout: Duration) -> bool {
+        let queue = self.queue();
+        let (queue, _) = self
+            .idle
+            .wait_timeout_while(queue, timeout, |_| !self.attached.load(Ordering::Acquire))
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(queue);
+        self.attached.load(Ordering::Acquire)
+    }
+
+    /// Where `[va, va + bytes)` is for fixed-function GPU work, waiting up
+    /// to `timeout` for arenas in line to open when it is not there yet.
+    pub(crate) fn resolve_opened(
+        &self,
+        va: u64,
+        bytes: u64,
+        timeout: Duration,
+    ) -> Option<Resolved> {
+        if let Some(resolved) = self.resolve(va, bytes) {
+            return Some(resolved);
+        }
+        let generation = self.generation();
+        if self.opened_through(generation) {
+            return None;
+        }
+        let queue = self.queue();
+        let (queue, _) = self
+            .idle
+            .wait_timeout_while(queue, timeout, |_| !self.opened_through(generation))
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(queue);
+        self.resolve(va, bytes)
+    }
+
+    /// Frees the arenas whose sections are gone once every queue has
+    /// passed the work submitted before they went, the opener holds none of
+    /// them, and [`RETIRED_GRACE`] has passed; their windows are free again
+    /// then. Returns how many it freed.
+    pub(crate) fn reclaim(&self) -> usize {
+        let mut book = self.book();
+        let mut freed = 0;
+        while let Some(retired) = book.retired.front() {
+            let ready = retired.since.elapsed() >= RETIRED_GRACE
+                && self.opened_through(retired.generation)
+                && retired.stamp.passed();
+            if !ready {
+                break;
+            }
+            let Some(retired) = book.retired.pop_front() else {
+                break;
+            };
+            book.give_windows(retired.arena.windows());
+            drop(unsafe { Box::from_raw(std::ptr::from_ref(retired.arena).cast_mut()) });
+            freed += 1;
+        }
+        freed
     }
 
     /// Opens every arena waiting, one after another, until none is left;
@@ -249,14 +356,16 @@ impl Title {
             opened += 1;
             let mut queue = self.queue();
             queue.waiting -= 1;
+            self.done.fetch_add(1, Ordering::AcqRel);
             if let Some(run) = queue.run.as_mut() {
                 run.1 += 1;
                 run.2 += arena.bytes();
             }
+            self.idle.notify_all();
+            crate::gate::wake();
             if queue.waiting == 0 {
                 let run = queue.run.take();
                 drop(queue);
-                self.idle.notify_all();
                 if let Some((started, arenas, bytes, before)) = run {
                     let after = Usage::now();
                     tracing::info!(
@@ -431,8 +540,12 @@ impl Title {
         if let Some(host) = self.host.get() {
             arena.close_windows(&host.views);
         }
-        book.give_windows(arena.windows());
-        book.retired.push(arena);
+        book.retired.push_back(Retired {
+            arena,
+            stamp: Stamp::now(),
+            since: Instant::now(),
+            generation: self.generation(),
+        });
         tracing::debug!(target: "d3d12", section = id, forgotten, "arena retired");
     }
 
@@ -490,6 +603,10 @@ impl Title {
             self.enqueue(arena);
         }
         drop(book);
+        let queue = self.queue();
+        self.attached.store(true, Ordering::Release);
+        drop(queue);
+        self.idle.notify_all();
         unsafe { self.directory.attach(mapping) };
         let after = Usage::now();
         tracing::info!(
