@@ -1,5 +1,6 @@
-//! The window's title in words: the game's name and the port's, then the
-//! graphics card, the display's mode and the display's name. A PC's own
+//! The window's title in words: the game's name and the port's, the output
+//! the game makes, then the graphics card, the display's mode and the
+//! display's name. A PC's own
 //! panel is named after the PC, as its firmware names it; another display
 //! by the name Windows gives it, its maker in front where the name leaves
 //! the maker out.
@@ -88,10 +89,14 @@ pub(super) struct Place {
     pub(super) display: String,
 }
 
-/// The window's title: the game's name and the port's, then where frames
-/// are shown once the card and the display are known.
-pub(super) fn title(game: &str, place: Option<&Place>) -> String {
-    let short = format!("{game} {PORT}").trim().to_owned();
+/// The window's title: the game's name and the port's, the `output` the
+/// game makes unless empty, then where frames are shown once the card and
+/// the display are known.
+pub(super) fn title(game: &str, output: &str, place: Option<&Place>) -> String {
+    let mut short = format!("{game} {PORT}").trim().to_owned();
+    if !output.is_empty() {
+        short = format!("{short} - {output} output");
+    }
     let Some(place) =
         place.filter(|place| !place.card.is_empty() && place.size.0 > 0 && place.size.1 > 0)
     else {
@@ -462,27 +467,35 @@ mod tests {
             refresh: Some(240.0),
             display: String::from("ASUS ROG Strix G16 display"),
         };
-        assert_eq!(title("Example", None), "Example (PC Port by Ravana)");
+        assert_eq!(title("Example", "", None), "Example (PC Port by Ravana)");
         assert_eq!(
-            title("Example", Some(&place)),
+            title("Example", "", Some(&place)),
             "Example (PC Port by Ravana) - NVIDIA GeForce RTX 5070 Laptop GPU on 2560x1600 @ 240 Hz at ASUS ROG Strix G16 display"
+        );
+        assert_eq!(
+            title("Example", "1440p", None),
+            "Example (PC Port by Ravana) - 1440p output"
+        );
+        assert_eq!(
+            title("Example", "1440p", Some(&place)),
+            "Example (PC Port by Ravana) - 1440p output - NVIDIA GeForce RTX 5070 Laptop GPU on 2560x1600 @ 240 Hz at ASUS ROG Strix G16 display"
         );
         place.refresh = Some(60_000.0 / 1001.0);
         assert_eq!(
-            title("Example", Some(&place)),
+            title("Example", "", Some(&place)),
             "Example (PC Port by Ravana) - NVIDIA GeForce RTX 5070 Laptop GPU on 2560x1600 @ 59.94 Hz at ASUS ROG Strix G16 display"
         );
         place.refresh = None;
         assert_eq!(
-            title("Example", Some(&place)),
+            title("Example", "", Some(&place)),
             "Example (PC Port by Ravana) - NVIDIA GeForce RTX 5070 Laptop GPU on 2560x1600 at ASUS ROG Strix G16 display"
         );
         place.card.clear();
         assert_eq!(
-            title("Example", Some(&place)),
+            title("Example", "", Some(&place)),
             "Example (PC Port by Ravana)"
         );
-        assert_eq!(title("", None), "(PC Port by Ravana)");
+        assert_eq!(title("", "", None), "(PC Port by Ravana)");
     }
 
     /// The game's name is its manifest's, written out, else its

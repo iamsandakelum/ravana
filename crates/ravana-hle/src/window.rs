@@ -595,7 +595,7 @@ mod tests {
         let (game, other) = (hidden(), hidden());
         caption::adopt(game.expose_provenance());
         let ours = text(game);
-        assert!(ours.ends_with(" (PC Port by Ravana)"), "{ours}");
+        assert!(ours.contains(" (PC Port by Ravana)"), "{ours}");
         let (wide, narrow) = (w!("Theirs"), s!("Theirs"));
         assert_eq!(unsafe { set_window_text_wide(game, wide.as_ptr()) }, TRUE);
         assert_eq!(
