@@ -16,7 +16,7 @@ use ravana_shader::translate::{self, StaticSampler};
 use ravana_shader::{isa, pack};
 
 use crate::pipeline::why::Why;
-use crate::pipeline::{cache, library};
+use crate::pipeline::{cache, keep, library};
 
 /// A stage's program translated for the PC.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +108,7 @@ pub(crate) fn counts() -> [u64; 3] {
 
 /// Translates `source`'s program, or takes its kept translation.
 fn make(source: &StageSource) -> Result<Translated, Why> {
+    keep::stage(source);
     if let Some(kept) = cache::load(&source.digest, source.stage) {
         COUNTS[1].fetch_add(1, Ordering::Relaxed);
         if kept.is_err() {

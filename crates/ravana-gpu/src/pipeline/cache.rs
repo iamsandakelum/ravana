@@ -49,7 +49,7 @@ fn folder() -> Option<&'static PathBuf> {
 
 /// Ravana's configuration and the folder its caches go in.
 #[cfg(not(test))]
-fn root() -> Option<(ravana_core::Config, PathBuf)> {
+pub(super) fn root() -> Option<(ravana_core::Config, PathBuf)> {
     let config = ravana_core::Config::load(&ravana_core::ConfigOverrides::default()).ok()?;
     let root = config.cache_dir();
     Some((config, root))
@@ -58,7 +58,7 @@ fn root() -> Option<(ravana_core::Config, PathBuf)> {
 /// Ravana's configuration and, for tests, a folder of their own outside
 /// the user's caches.
 #[cfg(test)]
-fn root() -> Option<(ravana_core::Config, PathBuf)> {
+pub(super) fn root() -> Option<(ravana_core::Config, PathBuf)> {
     let config = ravana_core::Config::load(&ravana_core::ConfigOverrides::default()).ok()?;
     let root = std::env::temp_dir().join(format!("ravana-tests-{}", std::process::id()));
     Some((config, root))

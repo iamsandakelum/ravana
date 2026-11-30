@@ -64,7 +64,8 @@ pub(crate) enum Command {
     /// Reads every shader program the game ships and decodes its machine code. Read-only.
     Shaders {
         /// Prints the machine code of the shaders whose name contains this text, or
-        /// whose digest, as logs name programs, starts with it.
+        /// whose digest, as logs name programs, starts with it; programs kept by a run
+        /// with `RAVANA_KEEP_PROGRAMS=1` are found by digest too.
         #[arg(long, value_name = "NAME")]
         show: Option<String>,
         /// Also builds a pipeline of every translated program on this PC's graphics card.

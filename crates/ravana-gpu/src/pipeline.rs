@@ -7,6 +7,7 @@
 
 mod cache;
 mod describe;
+mod keep;
 mod library;
 mod make;
 #[cfg(test)]
