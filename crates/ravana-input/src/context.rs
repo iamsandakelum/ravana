@@ -221,6 +221,14 @@ pub fn publish(context: Context, changes: u32) {
     WORD.store(word, Ordering::Release);
 }
 
+/// The index of the stack in effect, as published, among
+/// [`Stack::all`]; read without allocating, for code on the game's
+/// threads.
+#[must_use]
+pub fn stack_index() -> usize {
+    usize::try_from(WORD.load(Ordering::Acquire) & 0xFF).unwrap_or(0)
+}
+
 /// The context in effect and the count of its changes, as published.
 #[must_use]
 pub fn current() -> (Context, u32) {

@@ -55,6 +55,20 @@ const PLACE_OBJECT_3: u16 = 70;
 /// Names the classes characters are exported as.
 const SYMBOL_CLASS: u16 = 76;
 
+/// Exports characters by name.
+const EXPORT_ASSETS: u16 = 56;
+
+/// A script block.
+const DO_ABC: u16 = 82;
+
+/// The flag of a script block whose scripts run when first needed.
+const LAZY: u32 = 1;
+
+/// Tags that define a character, its id first.
+const DEFINITIONS: [u16; 22] = [
+    2, 6, 7, 10, 11, 13, 14, 20, 21, 22, 32, 33, 34, 35, 36, 37, 39, 46, 48, 60, 75, 83,
+];
+
 /// The length field of a tag header that says a 32-bit length follows.
 const LONG: u16 = 0x3F;
 
@@ -472,6 +486,147 @@ impl<'a> Movie<'a> {
     }
 }
 
+/// What is added to a movie: definitions placed before its exports, the
+/// characters among them exported and named as classes, and the script
+/// block declaring those classes.
+#[derive(Debug, Clone, Copy)]
+pub struct Additions<'a> {
+    /// Whole definition tags.
+    pub definitions: &'a [u8],
+    /// Each character exported and the name it is exported and classed
+    /// as.
+    pub names: &'a [(u16, String)],
+    /// The script block, without its tag's flags and name.
+    pub script: &'a [u8],
+    /// The script block's name.
+    pub script_name: &'a str,
+}
+
+impl Movie<'_> {
+    /// The highest character id the movie defines.
+    #[must_use]
+    pub fn last_id(&self) -> u16 {
+        self.tags
+            .iter()
+            .filter(|tag| DEFINITIONS.contains(&tag.code))
+            .filter_map(|tag| u16_at(self.bytes.get(tag.body.clone())?, 0))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// A copy with `additions` made: the definitions before the first
+    /// export table, the names at the end of the last export table and
+    /// of the last class table, and the script block after the last one;
+    /// every original tag kept byte for byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns why when the movie has no export table, class table or
+    /// script block to add to, or a table grows too long.
+    pub fn with_additions(&self, additions: &Additions<'_>) -> Result<Vec<u8>, GfxError> {
+        let last = |code: u16| self.tags.iter().rposition(|tag| tag.code == code);
+        let first_export = self
+            .tags
+            .iter()
+            .position(|tag| tag.code == EXPORT_ASSETS)
+            .ok_or(GfxError::Unwritable)?;
+        let last_export = last(EXPORT_ASSETS).ok_or(GfxError::Unwritable)?;
+        let last_class = last(SYMBOL_CLASS).ok_or(GfxError::Unwritable)?;
+        let last_script = last(DO_ABC).ok_or(GfxError::Unwritable)?;
+        let mut out = Vec::with_capacity(
+            self.bytes.len() + additions.definitions.len() + additions.script.len() * 2,
+        );
+        out.extend_from_slice(self.bytes.get(..self.first).ok_or(GfxError::Truncated)?);
+        for (index, tag) in self.tags.iter().enumerate() {
+            let whole = self
+                .bytes
+                .get(tag.start..tag.body.end)
+                .ok_or(GfxError::Truncated)?;
+            let body = self
+                .bytes
+                .get(tag.body.clone())
+                .ok_or(GfxError::Truncated)?;
+            if index == first_export {
+                out.extend_from_slice(additions.definitions);
+            }
+            if index == last_export || index == last_class {
+                out.extend(table(tag.code, body, additions.names)?);
+            } else {
+                out.extend_from_slice(whole);
+            }
+            if index == last_script {
+                let mut block = LAZY.to_le_bytes().to_vec();
+                block.extend(additions.script_name.as_bytes());
+                block.push(0);
+                block.extend_from_slice(additions.script);
+                out.extend(tag_bytes(DO_ABC, &block)?);
+            }
+        }
+        let length = u32::try_from(out.len()).map_err(|_| GfxError::Unwritable)?;
+        out.get_mut(4..8)
+            .ok_or(GfxError::Truncated)?
+            .copy_from_slice(&length.to_le_bytes());
+        Ok(out)
+    }
+}
+
+/// The export or class table `body` with `names` added at its end.
+fn table(code: u16, body: &[u8], names: &[(u16, String)]) -> Result<Vec<u8>, GfxError> {
+    let count = u16_at(body, 0).ok_or(GfxError::Truncated)?;
+    let added = u16::try_from(names.len()).map_err(|_| GfxError::Unwritable)?;
+    let total = count.checked_add(added).ok_or(GfxError::Unwritable)?;
+    let mut grown = total.to_le_bytes().to_vec();
+    grown.extend_from_slice(body.get(2..).ok_or(GfxError::Truncated)?);
+    for (id, name) in names {
+        grown.extend(id.to_le_bytes());
+        grown.extend(name.as_bytes());
+        grown.push(0);
+    }
+    tag_bytes(code, &grown)
+}
+
+/// A whole tag of `code` around `body`, with a long header.
+///
+/// # Errors
+///
+/// Returns why when the body is too long for a tag.
+pub fn tag_bytes(code: u16, body: &[u8]) -> Result<Vec<u8>, GfxError> {
+    let length = u32::try_from(body.len()).map_err(|_| GfxError::Unwritable)?;
+    let mut out = Vec::with_capacity(body.len() + 6);
+    out.extend(((code << 6) | LONG).to_le_bytes());
+    out.extend(length.to_le_bytes());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// A whole `DefineShape3` tag for `shape`.
+///
+/// # Errors
+///
+/// Returns why when the shape is too long for a tag.
+pub fn shape_tag(shape: &ShapeBody) -> Result<Vec<u8>, GfxError> {
+    tag_bytes(DEFINE_SHAPE_3, &shape.bytes)
+}
+
+/// A whole sprite tag for `id` that places `shape` at depth 1 with no
+/// transform, in one still frame, as the game's icon sprites do.
+#[must_use]
+pub fn sprite_tag(id: u16, shape: u16) -> Vec<u8> {
+    let mut place = vec![HAS_CHARACTER | 0x04];
+    place.extend(1u16.to_le_bytes());
+    place.extend(shape.to_le_bytes());
+    place.push(0);
+    let mut body = id.to_le_bytes().to_vec();
+    body.extend(0u16.to_le_bytes());
+    body.extend((PLACE_OBJECT_2 << 6 | u16::try_from(place.len()).unwrap_or(0)).to_le_bytes());
+    body.extend(place);
+    body.extend(END.to_le_bytes());
+    let mut out = ((DEFINE_SPRITE << 6) | LONG).to_le_bytes().to_vec();
+    out.extend(u32::try_from(body.len()).unwrap_or(0).to_le_bytes());
+    out.extend(body);
+    out
+}
+
 /// Bits written most significant first.
 #[derive(Debug, Default)]
 struct Bits {
@@ -629,6 +784,8 @@ pub fn shape(id: u16, fills: &[Fill]) -> Result<ShapeBody, GfxError> {
         bytes: bits.bytes,
     })
 }
+
+pub mod abc;
 
 #[cfg(test)]
 mod tests;
