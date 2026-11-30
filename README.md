@@ -587,7 +587,7 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 .\ravana.exe run
 ```
 
-Two more switches help with graphics reports:
+More switches help with graphics reports and test runs:
 
 - `RAVANA_CAPTURE=150,300,900` saves the frames the game shows at those counts
   as PNG files beside the log, and logs a hash of each so two runs can be
@@ -596,6 +596,10 @@ Two more switches help with graphics reports:
 - `RAVANA_DRED=1` makes the graphics card keep a record of its work, so that
   if the graphics device is ever lost the log says which work was in flight
   and which memory the card faulted on.
+- `RAVANA_GPU_TIMES=1` times every draw and dispatch on the graphics card,
+  and the log names the programs the card's time goes to, the busiest first,
+  with their milliseconds a frame, by the digest `ravana shaders --show`
+  takes.
 - `RAVANA_SAVES=<folder>` keeps the run's saves in that folder instead of your
   own, so a test run neither changes your progress nor depends on it.
 - `RAVANA_PRESS=A@12,A@20` presses the controller's A button 12 and 20 seconds

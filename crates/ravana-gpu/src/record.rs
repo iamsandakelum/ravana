@@ -16,6 +16,7 @@ mod snapshot;
 mod spill;
 #[cfg(test)]
 mod tests;
+mod timing;
 mod unordered;
 
 use std::sync::Arc;
@@ -38,6 +39,7 @@ pub(crate) use self::draw::{
 };
 pub(crate) use self::query::counts as query_counts;
 pub(crate) use self::snapshot::Snapshot;
+pub(crate) use self::timing::{clock as time_clock, collect as collect_times, log as log_times};
 pub(crate) use self::unordered::{Values, counts as unordered_counts};
 use crate::fence::Fence;
 use crate::gate::{self, AddressFence, Gate, compare};
@@ -132,6 +134,8 @@ pub(crate) struct Recorder {
     /// The predicate the list's work runs under: the arena bytes it reads
     /// and the operation, since `SetPredication`.
     predicate: Option<(title::Resolved, u32)>,
+    /// Its draws and dispatches timed on the card.
+    timed: timing::Timed,
 }
 
 impl Recorder {
@@ -150,6 +154,7 @@ impl Recorder {
             bound: Bound::default(),
             run: None,
             predicate: None,
+            timed: timing::Timed::default(),
         }
     }
 
@@ -182,6 +187,9 @@ impl Recorder {
     fn cut(&mut self, signal: Option<Signal>) {
         self.end_run();
         let opened = self.list().is_some();
+        if let Some(list) = self.open.as_ref() {
+            self.timed.resolve(list);
+        }
         let list = self.open.take().filter(|_| opened).and_then(|list| {
             if let Err(error) = unsafe { list.Close() } {
                 BROKEN.fetch_add(1, Ordering::Relaxed);
@@ -227,6 +235,7 @@ impl Recorder {
         }
         self.ring.give_back(stamp);
         self.spills.give_back(stamp);
+        self.timed.retire(stamp);
         self.wait = None;
         self.run = None;
         self.predicate = None;
