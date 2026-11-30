@@ -7,9 +7,9 @@ use std::sync::{Mutex, PoisonError};
 
 use super::{
     BLOCKING, CONNECTED, DEVICE, DEVICE_ID, DEVICE_NOT_FOUND, Device, E_NOTIMPL, GAMEPAD,
-    READING_NOT_FOUND, Reading, create, current_reading, device_info, find_from_id, gamepad_state,
-    next_reading, previous_reading, publish, reading_release, register_device, register_reading,
-    sequence_number, temporal_reading, unregister_callback,
+    READING_NOT_FOUND, Reading, create, current_reading, delivery, device_info, find_from_id,
+    gamepad_state, next_reading, previous_reading, publish, reading_release, register_device,
+    register_reading, sequence_number, temporal_reading, unregister_callback,
 };
 use crate::pad::{self, Pad};
 
@@ -100,6 +100,37 @@ fn reads_the_pad() {
     let other = unsafe { current_reading(input(), GAMEPAD, 8 as *const c_void, &raw mut stepped) };
     assert_eq!(other, DEVICE_NOT_FOUND);
     for reading in [before, after, after, before] {
+        unsafe { reading_release(reading) };
+    }
+}
+
+/// A reading the game reads counts as delivered; while a change of
+/// buttons is unread, a change of sticks alone waits, so a game comparing
+/// a reading with the one before never misses the edge.
+#[test]
+fn holds_sticks_behind_unread_buttons() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let first = newest();
+    state(first);
+    publish(Pad::default());
+    let rest = newest();
+    state(rest);
+    let pressed = Pad {
+        buttons: pad::A,
+        ..Pad::default()
+    };
+    let edge = publish(pressed).unwrap();
+    let moved = Pad {
+        left_y: 0.5,
+        ..pressed
+    };
+    assert_eq!(publish(moved), None);
+    assert!(delivery().sequence < edge);
+    let read = newest();
+    assert_eq!(state(read), pressed);
+    assert!(delivery().sequence >= edge);
+    assert_eq!(publish(moved), Some(edge + 1));
+    for reading in [first, rest, read] {
         unsafe { reading_release(reading) };
     }
 }

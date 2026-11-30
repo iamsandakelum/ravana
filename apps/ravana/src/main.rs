@@ -8,6 +8,7 @@
 
 mod census;
 mod cli;
+mod controls;
 mod doctor;
 mod get;
 mod paths;
@@ -71,6 +72,13 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Run => run::run(&config),
+        Command::Controls { defaults } => {
+            print!(
+                "{}",
+                controls::render(&controls::table(&config, *defaults)?)
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Census { list } => {
             print!("{}", census::render(&config, *list)?);
             Ok(ExitCode::SUCCESS)

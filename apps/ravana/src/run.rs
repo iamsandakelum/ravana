@@ -41,6 +41,7 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
         &found.executable,
     )?;
     let libraries = prepare_libraries(game_dir, &executable, &images)?;
+    let controls = crate::controls::summary(&crate::controls::table(config, false)?);
     install_runtime(&images)?;
     config.create_dir(&config.logs_dir())?;
     let log = config
@@ -54,6 +55,7 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
             &[
                 ("build", build),
                 ("console", config.console.name().to_owned()),
+                ("controls", controls),
                 ("game", game_dir.display().to_string()),
                 ("image", prepared.display().to_string()),
                 ("libraries", libraries.join(", ")),
@@ -61,8 +63,13 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
             ],
         )
     );
-    let mut game = Command::new(&prepared)
+    let mut game = Command::new(&prepared);
+    if let Some(source) = &config.source {
+        game.env("RAVANA_CONFIG", source);
+    }
+    let mut game = game
         .current_dir(game_dir)
+        .env("RAVANA_BUILD", &hash)
         .env("RAVANA_LOG_FILE", &log)
         .env("RAVANA_HOME", &config.home)
         .env("RAVANA_GAME_DIR", game_dir)
@@ -72,7 +79,9 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
     ravana_sys::console::leave_interrupts();
     let status = game
         .wait()
-        .with_context(|| format!("waiting for {}", prepared.display()))?;
+        .with_context(|| format!("waiting for {}", prepared.display()));
+    ravana_sys::accessibility::restore(&ravana_input::accessibility_record(&config.home));
+    let status = status?;
     let code = status.code().unwrap_or(-1);
     eprintln!("\n{}", describe_exit(code));
     Ok(if code == 0 {

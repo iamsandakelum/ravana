@@ -4,8 +4,9 @@
 //! the display without the desktop composing them, or fits it to the screen
 //! at the game's shape with `RAVANA_WINDOWED=1`; Alt+Enter switches between
 //! the two. It paints the window black until frames arrive, ends the game
-//! properly when it is closed, and hands the window to whoever presents the
-//! frames.
+//! properly when it is closed, keeps Alt and F10 from freezing the game in
+//! the window menu's loop, turns the input method off, hands the window to
+//! whoever presents the frames and its messages to whoever wants them.
 
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -19,12 +20,13 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::Ime::{HIMC, ImmAssociateContextEx};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CW_USEDEFAULT, CallWindowProcA, CallWindowProcW, CreateWindowExA,
     CreateWindowExW, GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetWindowLongPtrW, GetWindowRect,
-    HMENU, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SetWindowLongPtrA,
-    SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_ERASEBKGND,
-    WM_SYSCHAR, WM_SYSKEYDOWN, WNDPROC, WS_POPUP, WS_VISIBLE,
+    HMENU, HWND_TOP, SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SetWindowLongPtrA, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    WM_ERASEBKGND, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WNDPROC, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCSTR, PCWSTR};
 
@@ -41,6 +43,13 @@ static WIDE: AtomicBool = AtomicBool::new(false);
 
 /// Who is told of the window: whoever presents frames.
 static LISTENER: OnceLock<fn(usize)> = OnceLock::new();
+
+/// Who sees the window's messages first: the window, the message and its
+/// parameters, answering when it handled the message.
+type MessageListener = fn(usize, u32, usize, isize) -> Option<isize>;
+
+/// Who sees the window's messages first.
+static MESSAGES: OnceLock<MessageListener> = OnceLock::new();
 
 /// The client size of a window made without one.
 const DEFAULT_SIZE: (i32, i32) = (1920, 1080);
@@ -92,6 +101,13 @@ pub fn on_window(listener: fn(usize)) {
             listener(window);
         }
     }
+}
+
+/// Has `listener` see each of the window's messages before Ravana and the
+/// game do; a message it answers goes no further. Only the first listener
+/// counts.
+pub fn on_window_message(listener: MessageListener) {
+    let _ = MESSAGES.set(listener);
 }
 
 /// The pointer, unless null.
@@ -200,6 +216,7 @@ unsafe fn adopt(window: HWND, wide: bool) {
     };
     WIDE.store(wide, Ordering::Release);
     PREVIOUS.store(previous.cast_unsigned(), Ordering::Release);
+    let _ = unsafe { ImmAssociateContextEx(window, HIMC::default(), 0) };
     let window = window.0.expose_provenance();
     WINDOW.store(window, Ordering::Release);
     if let Some(listener) = LISTENER.get() {
@@ -434,9 +451,10 @@ unsafe fn erase(window: HWND, context: HDC) {
     }
 }
 
-/// Ravana's window procedure: closing ends the game as on the console, the
-/// background is black, and Alt+Enter switches between full screen and the
-/// desktop; the rest goes to the game's procedure.
+/// Ravana's window procedure: the message listener first; closing ends
+/// the game as on the console, the background is black, Alt+Enter switches
+/// between full screen and the desktop, and the window menu never opens
+/// from the keyboard; the rest goes to the game's procedure.
 ///
 /// # Safety
 ///
@@ -447,7 +465,15 @@ unsafe extern "system" fn window_procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(listener) = MESSAGES.get()
+        && let Some(answer) = listener(window.0.addr(), message, wparam.0, lparam.0)
+    {
+        return LRESULT(answer);
+    }
     match message {
+        WM_SYSCOMMAND if wparam.0 & 0xFFF0 == usize::try_from(SC_KEYMENU).unwrap_or(0) => {
+            return LRESULT(0);
+        }
         WM_CLOSE => {
             lifecycle::end("the game's window was closed");
             return LRESULT(0);

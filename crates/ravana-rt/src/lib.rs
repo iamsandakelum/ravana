@@ -60,11 +60,13 @@ fn bootstrap() -> Result<u32, String> {
     ravana_gpu::configure(console);
     let (alloc, free) = ravana_hle::game_allocator();
     ravana_gpu::use_allocator(alloc, free);
-    ravana_hle::on_window(ravana_gpu::use_window);
+    ravana_hle::on_window(window_made);
+    ravana_hle::on_window_message(ravana_input::window_message);
     tracing::info!(console = console.name(), "runtime started");
     mount_drives();
     crash::install();
     cpu::install();
+    ravana_sys::probe::install();
     run_ahead();
     stacks::schedule();
     let module = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
@@ -78,6 +80,10 @@ fn bootstrap() -> Result<u32, String> {
     let libraries = library::load(image, boot.imports)?;
     let report = bind::bind_imports(image, boot.imports, &libraries)?;
     stubs::seal()?;
+    ravana_input::install(
+        image.base_address(),
+        std::env::var("RAVANA_BUILD").ok().as_deref(),
+    );
     tracing::info!(
         ravana = report.ravana,
         libraries = report.libraries,
@@ -92,6 +98,13 @@ fn bootstrap() -> Result<u32, String> {
     tracing::info!("entering the game");
     let entry = image.address(boot.entry);
     Ok(call_entry(entry))
+}
+
+/// Tells whoever presents frames and the input system of the game's
+/// window.
+fn window_made(window: usize) {
+    ravana_gpu::use_window(window);
+    ravana_input::use_window(window);
 }
 
 /// Puts the process ahead of ordinary programs before the game's first

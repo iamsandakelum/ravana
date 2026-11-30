@@ -241,6 +241,12 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// Whether the game's first reading has been logged.
 static READ: AtomicBool = AtomicBool::new(false);
 
+/// The newest reading the game has read.
+static DELIVERED: AtomicU64 = AtomicU64::new(0);
+
+/// When the game last read a reading, in microseconds.
+static DELIVERED_AT: AtomicU64 = AtomicU64::new(0);
+
 /// The game's pointer to one of the input system's objects.
 type This = *const c_void;
 
@@ -253,46 +259,79 @@ fn hub() -> MutexGuard<'static, Hub> {
 }
 
 /// Microseconds since the input system started.
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     u64::try_from(START.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
+/// A reading of `pad` taken at `timestamp`, numbered when kept.
+const fn fresh(pad: Pad, timestamp: u64) -> Reading {
+    Reading {
+        table: &READING_TABLE,
+        references: AtomicU32::new(1),
+        sequence: 0,
+        timestamp,
+        pad,
+    }
+}
+
 impl Hub {
-    /// Keeps `pad`, taken at `timestamp`, as a new reading unless it is the
-    /// last one's.
-    fn record(&mut self, pad: Pad, timestamp: u64) {
-        if self
-            .readings
-            .back()
-            .is_some_and(|last| last.reading().pad == pad)
-        {
-            return;
+    /// Keeps `fresh` as a new reading unless its pad is the last one's, or
+    /// it changes only sticks and triggers while the last reading's change
+    /// of buttons is still unread: a game comparing a reading's buttons
+    /// with the one before must see every change of them. The reading
+    /// that holds the pad, or `None` while it waits; and `fresh` back when
+    /// it was not kept, to be freed outside the lock.
+    fn record(&mut self, mut fresh: Box<Reading>) -> (Option<u64>, Option<Box<Reading>>) {
+        let pad = fresh.pad;
+        if let Some(last) = self.readings.back().map(Held::reading) {
+            if last.pad == pad {
+                return (Some(last.sequence), Some(fresh));
+            }
+            let before = self
+                .readings
+                .len()
+                .checked_sub(2)
+                .and_then(|index| self.readings.get(index))
+                .map(|held| held.reading().pad.buttons);
+            let unread_edge = before.is_some_and(|buttons| buttons != last.pad.buttons)
+                && DELIVERED.load(Ordering::Acquire) < last.sequence;
+            if unread_edge && last.pad.buttons == pad.buttons {
+                return (None, Some(fresh));
+            }
         }
         self.sequence += 1;
-        let reading = Box::new(Reading {
-            table: &READING_TABLE,
-            references: AtomicU32::new(1),
-            sequence: self.sequence,
-            timestamp,
-            pad,
-        });
+        fresh.sequence = self.sequence;
         self.readings
-            .push_back(Held(NonNull::from(Box::leak(reading))));
+            .push_back(Held(NonNull::from(Box::leak(fresh))));
         if self.readings.len() > HISTORY {
             self.readings.pop_front();
         }
+        (Some(self.sequence), None)
     }
 }
 
 /// Keeps the merged pad the input thread read, and runs the device
-/// callbacks waiting for it.
-pub(crate) fn publish(pad: Pad) {
-    let pending = {
+/// callbacks waiting for it; the reading that holds the pad, or `None`
+/// while it waits for the game to read a change of buttons.
+pub(crate) fn publish(pad: Pad) -> Option<u64> {
+    let reading = Box::new(fresh(pad, now()));
+    let (sequence, unused, pending) = {
         let mut hub = hub();
-        hub.record(pad, now());
-        std::mem::take(&mut hub.pending)
+        let (sequence, unused) = hub.record(reading);
+        (sequence, unused, std::mem::take(&mut hub.pending))
     };
+    drop(unused);
     deliver(&pending);
+    sequence
+}
+
+/// What the game has read of the pad: its newest reading read, and when
+/// it last read one.
+pub(crate) fn delivery() -> crate::mapper::Delivery {
+    crate::mapper::Delivery {
+        sequence: DELIVERED.load(Ordering::Acquire),
+        at: DELIVERED_AT.load(Ordering::Acquire),
+    }
 }
 
 /// Runs each of `registrations` still registered for the pad, never
@@ -360,12 +399,16 @@ unsafe extern "system" fn create(out: Out) -> i32 {
         return E_INVALIDARG;
     }
     LazyLock::force(&START);
-    {
+    let first = Box::new(fresh(Pad::default(), now()));
+    let unused = {
         let mut hub = hub();
         if hub.readings.is_empty() {
-            hub.record(Pad::default(), now());
+            hub.record(first).1
+        } else {
+            Some(first)
         }
-    }
+    };
+    drop(unused);
     listen();
     tracing::info!(target: "input", "the game opened the input system: one pad, from the PC's controllers, keyboard and mouse");
     unsafe { out.write(std::ptr::from_ref(&INPUT).cast()) };
@@ -927,7 +970,7 @@ unsafe extern "system" fn raw_report(_this: *const Reading, out: Out) -> bool {
     false
 }
 
-/// `GetGamepadState`: the pad.
+/// `GetGamepadState`: the pad. The reading counts as read.
 ///
 /// # Safety
 ///
@@ -936,8 +979,10 @@ unsafe extern "system" fn gamepad_state(this: *const Reading, out: *mut Pad) -> 
     if out.is_null() {
         return false;
     }
-    let pad = unsafe { (*this).pad };
-    unsafe { out.write_unaligned(pad) };
+    let reading = unsafe { &*this };
+    unsafe { out.write_unaligned(reading.pad) };
+    DELIVERED.fetch_max(reading.sequence, Ordering::AcqRel);
+    DELIVERED_AT.store(now(), Ordering::Release);
     true
 }
 

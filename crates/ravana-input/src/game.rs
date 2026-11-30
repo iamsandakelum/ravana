@@ -1,0 +1,483 @@
+//! Reading the game's state for the keys: the front end and pause flags,
+//! the screens it shows and the player's seat, from the globals of the
+//! known build. Every read goes through a probe and every pointer is
+//! checked, so a read the game races with comes back empty rather than
+//! wrong, and the last context stays.
+
+use ravana_sys::probe;
+use ravana_title::sites::{
+    self, HUD_COUNT, HUD_ENTRIES, HUD_STATE_SLOT, InputSites, MODAL_COUNT, REGISTRY_STRIDE,
+};
+
+use crate::context::{Seat, Signals, Vehicle};
+
+/// What the keys need of the game, read at once.
+pub trait GameView {
+    /// The signals now; `None` when they cannot be read.
+    fn signals(&self) -> Option<Signals>;
+}
+
+/// The game itself, read through its build's globals.
+#[derive(Debug, Clone, Copy)]
+pub struct Live {
+    /// The image's base.
+    base: usize,
+    /// The build's globals.
+    sites: &'static InputSites,
+}
+
+/// An entity's type byte for a ped.
+const PED: u8 = 3;
+
+/// An entity's type byte for a vehicle.
+const VEHICLE: u8 = 2;
+
+/// The index part of a handle, all ones for none.
+const INDEX: u32 = 0x1_FFFF;
+
+/// The type part of a handle.
+const HANDLE_TYPE: u32 = 0x3E_0000;
+
+/// A whole pointer that can point at the game's heap: canonical, past the
+/// first 64 KiB, aligned to `align`.
+const fn pointer(at: u64, align: u64) -> bool {
+    at >= 0x1_0000 && at >> 47 == 0 && at.is_multiple_of(align)
+}
+
+/// `at` as an address.
+fn address(at: u64) -> Option<usize> {
+    usize::try_from(at).ok()
+}
+
+impl Live {
+    /// The game at `base`, with `sites` its globals.
+    #[must_use]
+    pub const fn new(base: usize, sites: &'static InputSites) -> Self {
+        Self { base, sites }
+    }
+
+    /// The byte at the global `offset` from the base.
+    fn global_u8(&self, offset: usize) -> Option<u8> {
+        probe::read_u8(self.base + offset)
+    }
+
+    /// The pointer at the global `offset`, checked; `Some(0)` for null.
+    fn global_pointer(&self, offset: usize) -> Option<u64> {
+        let value = probe::read_u64(self.base + offset)?;
+        (value == 0 || pointer(value, 8)).then_some(value)
+    }
+
+    /// The game's table of screens: where its entries are, and how many;
+    /// none before the game makes any.
+    fn screens(&self) -> Option<(usize, usize)> {
+        let manager = self.global_pointer(self.sites.hud)?;
+        if manager == 0 {
+            return Some((0, 0));
+        }
+        let manager = address(manager)?;
+        let count = usize::from(probe::read_u16(manager + HUD_COUNT)?);
+        if count == 0 {
+            return Some((0, 0));
+        }
+        let entries = probe::read_u64(manager + HUD_ENTRIES)?;
+        if count > 4096 || !pointer(entries, 8) {
+            return None;
+        }
+        Some((address(entries)?, count))
+    }
+
+    /// Whether the screen named by `hash` shows in the table of `count`
+    /// screens at `entries`, by the game's rule: its state 2, not
+    /// suppressed, and visible or never hidden.
+    fn shows(&self, (entries, count): (usize, usize), hash: u32) -> Option<bool> {
+        let (mut low, mut high) = (0, count);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let entry = entries + middle * 16;
+            match probe::read_u32(entry)?.cmp(&hash) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => {
+                    return self.screen_shows(probe::read_u64(entry + 8)?);
+                }
+            }
+        }
+        Some(false)
+    }
+
+    /// Whether the screen at `screen` shows.
+    fn screen_shows(&self, screen: u64) -> Option<bool> {
+        if !pointer(screen, 8) {
+            return Some(false);
+        }
+        let screen = address(screen)?;
+        let table = probe::read_u64(screen)?;
+        if !pointer(table, 8) {
+            return Some(false);
+        }
+        let getter = probe::read_u64(address(table)? + HUD_STATE_SLOT)?;
+        if getter != u64::try_from(self.base + self.sites.hud_state).ok()? {
+            return Some(false);
+        }
+        let state = probe::read_u8(screen + 0x3A)?;
+        let suppressed = probe::read_u16(screen + 0x38)?;
+        let visibility = probe::read_u32(screen + 0x34)?;
+        Some(state == 2 && suppressed == 0 && (visibility & 2 != 0 || visibility & 1 == 0))
+    }
+
+    /// The component `component` of the entity `index` in a table of
+    /// `stride` components per entity, slot map `map` and pools `pools`.
+    fn component(
+        index: usize,
+        stride: usize,
+        map: u64,
+        pools: u64,
+        component: usize,
+    ) -> Option<usize> {
+        if !(1..=512).contains(&stride)
+            || component >= stride
+            || !pointer(map, 2)
+            || !pointer(pools, 8)
+        {
+            return None;
+        }
+        let slot = probe::read_u16(address(map)? + 2 * (index * stride + component))?;
+        if slot == 0xFFFF {
+            return None;
+        }
+        let pool = address(pools)? + component * 16;
+        let base = probe::read_u64(pool)?;
+        let size = probe::read_u64(pool + 8)?;
+        if !pointer(base, 8) || !(1..=0x4_0000).contains(&size) {
+            return None;
+        }
+        let at = base.checked_add(u64::from(slot).checked_mul(size)?)?;
+        pointer(at, 4).then(|| address(at)).flatten()
+    }
+
+    /// The ped component `component` of the ped with `handle`.
+    fn ped_component(&self, handle: u32, component: usize) -> Option<usize> {
+        if handle & HANDLE_TYPE != 0x6_0000 || handle & INDEX == INDEX {
+            return None;
+        }
+        let [stride, map, pools] = self.sites.ped_components;
+        let stride = usize::try_from(probe::read_u32(self.base + stride)?).ok()?;
+        let map = probe::read_u64(self.base + map)?;
+        let pools = probe::read_u64(self.base + pools)?;
+        let index = usize::try_from(handle & INDEX).ok()?;
+        Self::component(index, stride, map, pools, component)
+    }
+
+    /// Whether `at` is an entity of `kind`.
+    fn entity_is(at: u64, kind: u8) -> Option<bool> {
+        if !pointer(at, 8) {
+            return Some(false);
+        }
+        Some(probe::read_u8(address(at)? + 0x30)? == kind)
+    }
+
+    /// The vehicle the ped with `handle` sits in; `Some(0)` for none.
+    fn vehicle_of(&self, handle: u32) -> Option<u64> {
+        if let Some(seated) = self.ped_component(handle, 0x47) {
+            let flags = probe::read_u32(seated + 0x10)?;
+            let vehicle = probe::read_u64(seated + 0x898)?;
+            if flags & 0x20 != 0 && Self::entity_is(vehicle, VEHICLE)? {
+                return Some(vehicle);
+            }
+        }
+        if let Some(seated) = self.ped_component(handle, 0x46)
+            && probe::read_u8(seated + 0xDB2)? & 1 != 0
+        {
+            let vehicle = probe::read_u64(seated + 0xDA0)?;
+            if Self::entity_is(vehicle, VEHICLE)? {
+                return Some(vehicle);
+            }
+        }
+        Some(0)
+    }
+
+    /// The ped a seat's reference `reference` names, through the ped
+    /// pool.
+    fn ped_of(&self, reference: u32) -> Option<u64> {
+        let index = reference & INDEX;
+        if index == INDEX {
+            return None;
+        }
+        let [first, fallback] = self.sites.ped_pools;
+        let pool = self
+            .global_pointer(first)
+            .filter(|pool| *pool != 0)
+            .or_else(|| self.global_pointer(fallback))?;
+        if pool == 0 {
+            return None;
+        }
+        let pool = address(pool)?;
+        let storage = probe::read_u64(pool)?;
+        let size = u64::from(probe::read_u32(pool + 8)?);
+        let flags = probe::read_u64(pool + 0x28)?;
+        let occupied = probe::read_u32(pool + 0x30)?;
+        if !pointer(storage, 8)
+            || !pointer(flags, 4)
+            || occupied == 0
+            || !(1..=0x4_0000).contains(&size)
+        {
+            return None;
+        }
+        let flag = probe::read_u32(address(flags)? + 4 * usize::try_from(index).ok()?)?;
+        if flag & occupied != occupied || flag & 0x07FE_0000 != reference & 0xFFFE_0000 {
+            return None;
+        }
+        let ped = storage.checked_add(u64::from(index).checked_mul(size)?)?;
+        Self::entity_is(ped, PED)?.then_some(ped)
+    }
+
+    /// Whether `player` drives `vehicle`.
+    fn drives(&self, vehicle: u64, player: u64) -> Option<bool> {
+        let handle = probe::read_u32(address(vehicle)? + 0x9C)?;
+        if handle & HANDLE_TYPE != 0x4_0000 || handle & INDEX == INDEX {
+            return Some(false);
+        }
+        let kind = usize::try_from((handle >> 17) & 0x1F).ok()?;
+        let registry = self.base + self.sites.registry + kind * REGISTRY_STRIDE;
+        let stride = usize::try_from(probe::read_u32(registry + 0x14)?).ok()?;
+        let slot = probe::read_u8(registry + 0x77)?;
+        if slot == 0xFF {
+            return Some(false);
+        }
+        let map = probe::read_u64(registry + 0x20)?;
+        let pools = probe::read_u64(registry + 0x30)?;
+        let index = usize::try_from(handle & INDEX).ok()?;
+        let Some(seats) = Self::component(index, stride, map, pools, usize::from(slot)) else {
+            return Some(false);
+        };
+        let manager = seats + 0x40;
+        let driver_seat = usize::from(probe::read_u8(manager)?);
+        if driver_seat > 0x0F {
+            return Some(false);
+        }
+        let reference = probe::read_u32(manager + 0x44 + 4 * driver_seat)?;
+        Some(self.ped_of(reference) == Some(player))
+    }
+
+    /// The kind of `vehicle`, from its model.
+    fn kind_of(vehicle: u64) -> Option<Vehicle> {
+        let untagged = vehicle & !0xF;
+        if !pointer(untagged, 8) {
+            return None;
+        }
+        let model = probe::read_u64(address(untagged)? + 0x20)?;
+        if !pointer(model, 8) {
+            return None;
+        }
+        let model = address(model)?;
+        if probe::read_u8(model + 0x99)? & 7 != 5 {
+            return Some(Vehicle::Road);
+        }
+        let kind = probe::read_u32(model + 0x1DC)?;
+        Some(match kind {
+            1 | 5 | 6 => Vehicle::Aircraft,
+            8 => Vehicle::Bicycle,
+            _ => Vehicle::Road,
+        })
+    }
+
+    /// The hashes of every screen shown, for the trace.
+    pub(crate) fn screens_shown(&self) -> Option<Vec<u32>> {
+        let (entries, count) = self.screens()?;
+        let mut shown = Vec::new();
+        for index in 0..count {
+            let entry = entries + index * 16;
+            if self.screen_shows(probe::read_u64(entry + 8)?)? {
+                shown.push(probe::read_u32(entry)?);
+            }
+        }
+        Some(shown)
+    }
+
+    /// The game's own value of its input number `input`, for the trace:
+    /// its first source's reading, or nothing while the input is not
+    /// live.
+    pub(crate) fn input_value(&self, input: usize) -> Option<f32> {
+        let slot = probe::read_u32(self.base + self.sites.input_slots + 4 * input)?;
+        let index = usize::try_from(slot & 0xFFFF).ok()?;
+        let owner = u8::try_from((slot >> 16) & 0xFF).ok()?;
+        let live = probe::read_u8(self.base + self.sites.input_owner)?;
+        if index == 0 || owner == 0 || owner != live {
+            return None;
+        }
+        let values = self.global_pointer(self.sites.input_values)?;
+        if values == 0 {
+            return None;
+        }
+        let record = address(values)? + sites::INPUT_VALUE_SIZE * index;
+        if probe::read_u8(record + 0x158)? & 2 == 0 {
+            return Some(0.0);
+        }
+        let sources = probe::read_u32(record + 0xD4)?;
+        if sources == 0 {
+            return Some(0.0);
+        }
+        let first = probe::read_u64(record + 0xD8)?;
+        if !pointer(first, 4) {
+            return None;
+        }
+        probe::read_f32(address(first)? + 4)
+    }
+
+    /// Where the player at `player` sits.
+    fn seat(&self, player: u64) -> Option<Seat> {
+        if !Self::entity_is(player, PED)? {
+            return None;
+        }
+        let handle = probe::read_u32(address(player)? + 0x9C)?;
+        let vehicle = self.vehicle_of(handle)?;
+        if vehicle == 0 {
+            return Some(Seat::None);
+        }
+        if !self.drives(vehicle, player)? {
+            return Some(Seat::Passenger);
+        }
+        Some(Seat::Driver(Self::kind_of(vehicle)?))
+    }
+}
+
+impl GameView for Live {
+    /// Reads every signal; `None` when any read fails.
+    fn signals(&self) -> Option<Signals> {
+        let s = self.sites;
+        let player = self.global_pointer(s.local_player)?;
+        let paused = s
+            .pauses
+            .iter()
+            .map(|offset| self.global_u8(*offset).map(|byte| byte != 0))
+            .try_fold(false, |any, paused| paused.map(|paused| any || paused))?;
+        let modal = match self.global_pointer(s.modal)? {
+            0 => false,
+            manager => probe::read_u32(address(manager)? + MODAL_COUNT)? != 0,
+        };
+        let screens = sites::SCREENS;
+        let table = self.screens()?;
+        let seat = if player == 0 {
+            Seat::None
+        } else {
+            self.seat(player)?
+        };
+        Some(Signals {
+            frontend: self.global_u8(s.frontend)? != 0,
+            player: player != 0,
+            paused,
+            extra_pause: probe::read_u32(self.base + s.extra_pause)? != 0,
+            modal,
+            pause_menu: self.shows(table, screens.pause_menu)?,
+            shop_menu: self.shows(table, screens.shop_menu)?,
+            map: self.shows(table, screens.map)?,
+            quick_select: self.shows(table, screens.quick_select)?,
+            cellphone: self.shows(table, screens.cellphone)?,
+            home_menu: self.shows(table, screens.home_menu)?,
+            credits: self.shows(table, screens.credits)?,
+            seat,
+        })
+    }
+}
+
+/// A game for tests: whatever signals it is given.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Fake {
+    /// The signals, or `None` for a game that cannot be read.
+    pub signals: Option<Signals>,
+}
+
+#[cfg(test)]
+impl GameView for Fake {
+    /// The signals given.
+    fn signals(&self) -> Option<Signals> {
+        self.signals
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Fake, GameView, Live, pointer};
+    use crate::context::{Seat, Signals};
+    use ravana_title::sites::{HUD_COUNT, HUD_ENTRIES, HUD_STATE_SLOT, InputSites};
+
+    /// The fake game says what it is told, or nothing.
+    #[test]
+    fn fake_says_what_it_is_told() {
+        let signals = Signals {
+            player: true,
+            seat: Seat::Passenger,
+            ..Signals::default()
+        };
+        assert_eq!(
+            Fake {
+                signals: Some(signals)
+            }
+            .signals(),
+            Some(signals)
+        );
+        assert_eq!(Fake::default().signals(), None);
+    }
+
+    /// Pointers must be canonical, past the first page block and aligned.
+    #[test]
+    fn checks_pointers() {
+        assert!(pointer(0x1_4000_0000, 8));
+        assert!(!pointer(0x1_4000_0004, 8));
+        assert!(pointer(0x1_4000_0004, 4));
+        assert!(!pointer(0x8000, 8));
+        assert!(!pointer(0xFFFF_8000_0000_0000, 8));
+    }
+
+    /// A made-up game in memory: its front end, player and screen table
+    /// read as the game's own globals would.
+    #[test]
+    fn reads_a_made_up_game() {
+        assert!(ravana_sys::probe::install());
+        let mut memory = vec![0_u64; 0x1000];
+        let base = memory.as_mut_ptr().addr();
+        let global = |offset: usize| offset / 8;
+        let sites: &'static InputSites = Box::leak(Box::new(InputSites {
+            frontend: 0x10,
+            local_player: 0x18,
+            pauses: [0x20, 0x21, 0x22],
+            extra_pause: 0x28,
+            modal: 0x30,
+            hud: 0x38,
+            hud_state: 0x40,
+            ped_components: [0x48, 0x50, 0x58],
+            registry: 0x60,
+            ped_pools: [0x68, 0x70],
+            engine_clock: 0x78,
+            input_clock: 0x80,
+            input_slots: 0x88,
+            input_values: 0x90,
+            input_owner: 0x98,
+        }));
+        memory[global(0x10)] = 1;
+        let manager = 0x200;
+        let entries = 0x300;
+        let screen = 0x400;
+        let table = 0x500;
+        memory[global(0x38)] = u64::try_from(base + manager).unwrap();
+        memory[global(manager + HUD_ENTRIES)] = u64::try_from(base + entries).unwrap();
+        memory[global(manager + HUD_COUNT)] = 1;
+        memory[global(entries)] = 0x01C4_6AD2;
+        memory[global(entries + 8)] = u64::try_from(base + screen).unwrap();
+        memory[global(screen)] = u64::try_from(base + table).unwrap();
+        memory[global(table + HUD_STATE_SLOT)] = u64::try_from(base + 0x40).unwrap();
+        memory[global(screen + 0x38)] = 0x0002_0000;
+        let live = Live::new(base, sites);
+        let signals = live.signals().unwrap();
+        assert!(signals.frontend && !signals.player && signals.pause_menu);
+        assert!(!signals.map && !signals.quick_select && !signals.modal);
+        memory[global(manager + HUD_COUNT)] = 0;
+        let empty = live.signals().unwrap();
+        assert!(empty.frontend && !empty.pause_menu);
+        memory[global(manager + HUD_COUNT)] = 5000;
+        assert_eq!(live.signals(), None);
+        memory[global(0x38)] = 0x10;
+        assert_eq!(Live::new(base, sites).signals(), None);
+    }
+}

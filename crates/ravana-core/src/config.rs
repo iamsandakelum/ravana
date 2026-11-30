@@ -89,7 +89,7 @@ impl Config {
         let file = match explicit {
             Some(path) if path.is_file() => Some(read_file(&path)?),
             Some(path) => return Err(CoreError::MissingConfig(path)),
-            None => match first_file(&places(&environment), |path| path.is_file()) {
+            None => match first_file(&places(&environment), Path::is_file) {
                 Some(path) => Some(read_file(&path)?),
                 None => None,
             },
