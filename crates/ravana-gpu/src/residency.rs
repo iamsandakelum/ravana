@@ -46,6 +46,10 @@ const BUSY_MS: u32 = 100;
 /// Milliseconds between samples of what holds memory.
 const SAMPLE_MS: u64 = 1000;
 
+/// Milliseconds between the thread's own reports of the card and the PC,
+/// which come whether or not the game presents.
+const REPORT_MS: u64 = 2000;
+
 /// Things counted, in [`COUNTS`].
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Counter {
@@ -82,10 +86,36 @@ pub(super) enum Counter {
     GuardGroups,
     /// PC textures the card refused.
     Refused,
+    /// Textures made whole at their first view: written by the CPU, or not
+    /// to be stood in for by the guard.
+    WholeFirstView,
+    /// Textures made whole for a writable view or a copy into them.
+    WholeWritten,
+    /// Textures made whole for work that reads them directly.
+    WholeSource,
 }
 
 /// The counts, by [`Counter`].
-static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+
+/// Textures made whole described in the log, by reason.
+static DESCRIBED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// How many textures made whole are described in the log for each reason.
+const DESCRIBED_EACH: u64 = 12;
+
+/// Whether a texture made whole for `why` is described in the log: the
+/// first [`DESCRIBED_EACH`] of each reason.
+pub(super) fn described(why: Counter) -> bool {
+    let at = match why {
+        Counter::WholeFirstView => 0,
+        Counter::WholeWritten => 1,
+        _ => 2,
+    };
+    DESCRIBED
+        .get(at)
+        .is_some_and(|count| count.fetch_add(1, Ordering::Relaxed) < DESCRIBED_EACH)
+}
 
 /// Adds `amount` to `counter`.
 pub(super) fn count(counter: Counter, amount: u64) {
@@ -377,6 +407,7 @@ pub(crate) fn room_for_block() -> bool {
 fn run() {
     let budget = crate::budget::watch();
     let mut sampled = 0;
+    let mut reported = 0;
     let mut busy = false;
     loop {
         let timeout = if busy { BUSY_MS } else { IDLE_MS };
@@ -404,8 +435,43 @@ fn run() {
             sampled = now;
             crate::ledger::sample();
         }
+        if now >= reported + REPORT_MS {
+            reported = now;
+            report();
+        }
         busy = retiring || kept || flipping || waiting || over;
     }
+}
+
+/// Logs the card's use, the PC's memory and what the residences did, from
+/// the residency thread, so the log follows them while the game presents
+/// nothing.
+fn report() {
+    let mib = |bytes: u64| bytes >> 20;
+    let card = crate::budget::card();
+    let figures = room::figures();
+    let status = ravana_sys::memory::status().ok();
+    let process = ravana_sys::memory::process();
+    let queued = |queue: &Mutex<VecDeque<Weak<Residence>>>| {
+        queue.lock().unwrap_or_else(PoisonError::into_inner).len()
+    };
+    tracing::debug!(
+        target: "d3d12",
+        used_mib = mib(card.used),
+        budget_mib = mib(card.budget),
+        held_mib = mib(figures.held),
+        line_mib = mib(figures.line),
+        free_ram_mib = status.map_or(0, |status| mib(status.available_physical)),
+        free_commit_mib = status.map_or(0, |status| mib(status.commit_available)),
+        private_mib = mib(process.private),
+        working_set_mib = mib(process.working_set),
+        admitted = counted(Counter::Admitted),
+        waiting = queued(&WAITING) + queued(&GROWING),
+        background_mib = mib(figures.backlog),
+        whole = counted(Counter::WholeFirstView) + counted(Counter::WholeWritten) + counted(Counter::WholeSource),
+        evicted = counted(Counter::EvictedUnmapped) + counted(Counter::EvictedRoom),
+        "residency"
+    );
 }
 
 /// Lets go of what work used directly once the GPU has passed it; whether
@@ -513,6 +579,9 @@ pub(crate) fn log() {
         held = counted(Counter::Held),
         held_saved_mib = mib(counted(Counter::HeldSavedBytes)),
         forced = counted(Counter::Forced),
+        whole_first_view = counted(Counter::WholeFirstView),
+        whole_written = counted(Counter::WholeWritten),
+        whole_source = counted(Counter::WholeSource),
         eager = counted(Counter::Eager),
         grown = counted(Counter::Grown),
         regrown_written = counted(Counter::Regrown),

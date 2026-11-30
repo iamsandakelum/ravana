@@ -606,9 +606,32 @@ impl Residence {
         }
     }
 
-    /// Makes a whole PC texture now, kept for good unless the residence is
-    /// filled, its fill waited for by the work submitted after it.
-    fn make_whole(&self, inner: &mut Inner, todo: &mut Todo) -> Option<Arc<HostTexture>> {
+    /// Makes a whole PC texture now for `why`, kept for good unless the
+    /// residence is filled, its fill waited for by the work submitted after
+    /// it.
+    fn make_whole(
+        &self,
+        inner: &mut Inner,
+        todo: &mut Todo,
+        why: Counter,
+    ) -> Option<Arc<HostTexture>> {
+        count(why, 1);
+        if super::described(why) {
+            tracing::debug!(
+                target: "d3d12",
+                why = ?why,
+                class = ?self.class,
+                width = self.desc.width,
+                height = self.desc.height,
+                depth_or_array = self.desc.depth_or_array,
+                mips = self.desc.mips,
+                format = self.desc.format,
+                layout = format_args!("{:#x}", self.desc.layout),
+                flags = format_args!("{:#x}", self.desc.flags),
+                address = format_args!("{:#x}", self.address),
+                "a texture made whole at once"
+            );
+        }
         let blocks = if self.class == Class::Filled && !inner.written {
             crate::vram::Shelf::Plain
         } else {
@@ -666,7 +689,7 @@ impl Residence {
         } else {
             let was = inner.written;
             inner.written = true;
-            let Some(made) = self.make_whole(inner, todo) else {
+            let Some(made) = self.make_whole(inner, todo, Counter::WholeWritten) else {
                 inner.written = was;
                 return None;
             };
@@ -860,7 +883,7 @@ impl Residence {
         let deferred =
             self.class == Class::Filled && !inner.written && guard::stands_in(key.shape.dimension);
         if !deferred && inner.textures.is_empty() {
-            self.make_whole(inner, todo);
+            self.make_whole(inner, todo, Counter::WholeFirstView);
         }
         let shows = if deferred {
             super::group_seen(mip);
@@ -1003,7 +1026,7 @@ impl Residence {
                             self.read_directly(&inner, &texture, &mut todo);
                             Some(texture)
                         }
-                        None => self.make_whole(&mut inner, &mut todo),
+                        None => self.make_whole(&mut inner, &mut todo, Counter::WholeSource),
                     }
                 }
             }
