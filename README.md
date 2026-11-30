@@ -232,7 +232,7 @@ starts it, and shows a live log in the same window:
 
 ```text
 ╭─────────────────────────────────────────────────────────────╮
-│ RAVANA 0.1.0                                                │
+│ RAVANA 1.0.0                                                │
 ├─────────────────────────────────────────────────────────────┤
 │ build       Xbox Series retail (master) 1.0.2.1             │
 │ console     Xbox Series X                                   │
