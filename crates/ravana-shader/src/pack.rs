@@ -23,6 +23,8 @@
 
 use zlib_rs::{Inflate, InflateFlush, Status};
 
+pub mod derived;
+
 use crate::{ShaderError, native, span, u32_at, u64_at};
 
 /// The pack's first bytes.

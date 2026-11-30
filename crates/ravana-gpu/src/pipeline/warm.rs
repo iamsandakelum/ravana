@@ -12,17 +12,23 @@
 //! made <record> <ms> declined <why>   the game makes it another way
 //! ```
 //!
-//! Records count the pack's graphics records first, then its compute ones.
+//! Records count the pack's graphics records first, then its compute ones,
+//! then the pipelines the game derived from others in earlier play, in the
+//! file `RAVANA_WARM_DERIVED` names.
 
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::os::windows::ffi::OsStrExt as _;
+use std::sync::OnceLock;
 use std::time::Instant;
 
+use ravana_shader::pack::derived::{self, Derivation};
 use ravana_shader::pack::{self, Pack};
 use ravana_sys::file::MappedFile;
 use ravana_sys::vm::Placement;
 
-use super::describe::{self, Description, Method};
+use super::derive;
+use super::describe::{self, Description, Key, Method};
 use super::why::Why;
 use super::{cache, checked, library, make};
 
@@ -107,6 +113,93 @@ fn compute(record: &pack::Compute<'_>) -> Outcome {
     })
 }
 
+/// The descriptions derivations start from: the pack's own, found by
+/// describing every record once when first needed, and those derived
+/// before them.
+struct Bases<'a> {
+    /// The pack.
+    pack: &'a Pack<'a>,
+    /// The derivations, by key.
+    derived: HashMap<Key, &'a Derivation>,
+    /// The pack's records by their pipeline's key.
+    records: OnceLock<HashMap<Key, usize>>,
+}
+
+impl<'a> Bases<'a> {
+    /// The bases of `derivations` in `pack`.
+    fn new(pack: &'a Pack<'a>, derivations: &'a [Derivation]) -> Self {
+        Self {
+            pack,
+            derived: derivations
+                .iter()
+                .map(|derivation| (derivation.key, derivation))
+                .collect(),
+            records: OnceLock::new(),
+        }
+    }
+
+    /// The description of the pack's record `record`, as the game makes it.
+    fn record(&self, record: usize) -> Option<Description> {
+        let graphics = self.pack.counts().graphics;
+        let described = if record < graphics {
+            let words = graphics_words(&self.pack.graphics().nth(record)?);
+            unsafe { describe::deserialized_graphics(words.as_ptr().cast()) }
+        } else {
+            let words = compute_words(&self.pack.compute().nth(record - graphics)?);
+            unsafe { describe::deserialized_compute(words.as_ptr().cast()) }
+        };
+        checked(described).ok()
+    }
+
+    /// The pack's records by their pipeline's key.
+    fn records(&self) -> &HashMap<Key, usize> {
+        self.records.get_or_init(|| {
+            let graphics = self.pack.graphics().map(|record| {
+                let words = graphics_words(&record);
+                unsafe { describe::deserialized_graphics(words.as_ptr().cast()) }
+            });
+            let compute = self.pack.compute().map(|record| {
+                let words = compute_words(&record);
+                unsafe { describe::deserialized_compute(words.as_ptr().cast()) }
+            });
+            graphics
+                .chain(compute)
+                .enumerate()
+                .filter_map(|(record, description)| Some((description.ok()?.key, record)))
+                .collect()
+        })
+    }
+
+    /// The description of pipeline `key`: from the pack, or derived from
+    /// one at most `depth` derivations deep.
+    fn description(&self, key: &Key, depth: u8) -> Option<Description> {
+        if let Some(&record) = self.records().get(key) {
+            return self.record(record);
+        }
+        let derivation = self.derived.get(key)?;
+        let base = self.description(&derivation.base, depth.checked_sub(1)?)?;
+        derive::derived(&base, &derivation.parts).ok()
+    }
+
+    /// Builds the pipeline `derivation` gives.
+    fn build(&self, derivation: &Derivation) -> Outcome {
+        match self.description(&derivation.base, MOST_DEPTH) {
+            Some(base) => build(Method::Derived, derive::derived(&base, &derivation.parts)),
+            None => Outcome::Declined(String::from("the pipeline it is derived from is not known")),
+        }
+    }
+}
+
+/// The most derivations deep a pipeline is found.
+const MOST_DEPTH: u8 = 8;
+
+/// The derivations in the file `RAVANA_WARM_DERIVED` names.
+fn derivations() -> Vec<Derivation> {
+    std::env::var_os("RAVANA_WARM_DERIVED")
+        .and_then(|path| std::fs::read(path).ok())
+        .map_or_else(Vec::new, |bytes| derived::decode(&bytes).0)
+}
+
 /// The first record and the count `spec` names as `<first>+<count>`.
 fn parse(spec: &str) -> Option<(usize, usize)> {
     let (first, count) = spec.trim().split_once('+')?;
@@ -145,9 +238,12 @@ pub(crate) fn run(spec: &str) -> u32 {
         return 1;
     }
     let _ = library::wait();
+    let derivations = derivations();
+    let bases = Bases::new(&pack, &derivations);
     let mut graphics_records = pack.graphics().skip(first);
     let mut compute_records = pack.compute().skip(first.saturating_sub(counts.graphics));
-    for index in first..first.saturating_add(count).min(total) {
+    let everything = total + derivations.len();
+    for index in first..first.saturating_add(count).min(everything) {
         if writeln!(out, "at {index}")
             .and_then(|()| out.flush())
             .is_err()
@@ -157,8 +253,12 @@ pub(crate) fn run(spec: &str) -> u32 {
         let started = Instant::now();
         let outcome = if index < counts.graphics {
             graphics_records.next().map(|record| graphics(&record))
-        } else {
+        } else if index < total {
             compute_records.next().map(|record| compute(&record))
+        } else {
+            derivations
+                .get(index - total)
+                .map(|derivation| bases.build(derivation))
         };
         let Some(outcome) = outcome else {
             break;

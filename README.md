@@ -253,7 +253,7 @@ play. A live panel shows how far it is:
 The first time it takes about a quarter of an hour, since the driver compiles
 every pipeline of the game's pack; later starts skip it, and if you close it, it
 picks up where it stopped. The pipelines the game makes from those while it
-plays are built as it asks for them. Then the game starts, with a live log in
+plays are written down as it does, and the next `ravana warm` builds them too. Then the game starts, with a live log in
 the same window:
 
 ```text

@@ -8,11 +8,7 @@ use super::describe::Description;
 use super::state::{blend_from_bytes, depth_from_bytes, rasterizer_from_bytes};
 use super::why::Why;
 
-/// Bytes of one part.
-pub(crate) const PART: usize = 332;
-
-/// The most parts a call takes.
-pub(crate) const MOST_PARTS: usize = 8;
+pub(crate) use ravana_shader::pack::derived::{MOST_PARTS, PART};
 
 /// The kinds of part, as their first word gives them.
 mod kind {

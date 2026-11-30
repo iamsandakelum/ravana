@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use ravana_core::Config;
@@ -164,6 +164,8 @@ struct Shared<'a> {
     config: &'a Config,
     /// The unpacked pack.
     pack: &'a Path,
+    /// The pipelines the game derived in earlier play.
+    derived: &'a Path,
     /// Runs of records not yet given to a process: first and count.
     queue: Mutex<VecDeque<(usize, usize)>>,
     /// What each worker is doing.
@@ -257,6 +259,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
     let archive = game.game_dir.join(ARCHIVE);
     let pack = pack_path(config, &archive)?;
+    let derived = derived_path(&pack);
+    let played =
+        std::fs::read(&derived).map_or(0, |bytes| ravana_shader::pack::derived::count(&bytes));
     let (card, fingerprint) = fingerprint(game, &pack);
     let folder = config.cache_dir().join("pipelines").join("warm");
     config.create_dir(&folder)?;
@@ -271,7 +276,7 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         .ok()
         .and_then(|header| ravana_shader::pack::record_counts(&header).ok());
     if let Some((graphics, compute)) = known {
-        let total = graphics + compute;
+        let total = graphics + compute + played;
         if (0..total).all(|record| done.contains(&record) || bad.contains(&record)) {
             return Ok(Outcome {
                 total: total as u64,
@@ -300,7 +305,7 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
     let header = read_header(&pack)?;
     let (graphics, compute) = ravana_shader::pack::record_counts(&header)
         .with_context(|| format!("reading {}", pack.display()))?;
-    let total = graphics + compute;
+    let total = graphics + compute + played;
     let pending: Vec<usize> = (0..total)
         .filter(|record| !done.contains(record) && !bad.contains(record))
         .collect();
@@ -319,6 +324,7 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         game,
         config,
         pack: &pack,
+        derived: &derived,
         queue: Mutex::new(runs(&pending)),
         slots: Mutex::new(vec![Slot::Idle; jobs]),
         running: AtomicUsize::new(0),
@@ -333,7 +339,7 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         fruitless: AtomicUsize::new(0),
         failed: Mutex::new(None),
     };
-    greet(&shared, total)?;
+    greet(&shared, graphics + compute)?;
     run_workers(&shared, &[panel.line(0), panel.line(1)], jobs);
     if let Some(why) = lock(&shared.failed).take() {
         stage.fail();
@@ -396,17 +402,21 @@ fn surface() -> Option<Surface> {
 ///
 /// Returns an error when the archive is missing.
 fn pack_path(config: &Config, archive: &Path) -> Result<PathBuf> {
-    let meta =
-        std::fs::metadata(archive).with_context(|| format!("reading {}", archive.display()))?;
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_secs());
+    let identity = ravana_shader::pack::derived::identity(archive)
+        .with_context(|| format!("reading {}", archive.display()))?;
     Ok(config
         .cache_dir()
         .join("pipelines")
-        .join(format!("pack-{}-{modified}.bin", meta.len())))
+        .join(format!("pack-{identity}.bin")))
+}
+
+/// Where the game's runs write down the pipelines it derives from those of
+/// the pack at `pack`.
+fn derived_path(pack: &Path) -> PathBuf {
+    let name = pack
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    pack.with_file_name(name.replacen("pack-", "derived-", 1))
 }
 
 /// Unpacks the pack of the archive at `archive` into `pack`, showing it on
@@ -549,6 +559,7 @@ fn start(shared: &Shared<'_>, first: usize, count: usize) -> Result<Child> {
         .current_dir(&shared.game.game_dir)
         .env("RAVANA_WARM", format!("{first}+{count}"))
         .env("RAVANA_WARM_PACK", shared.pack)
+        .env("RAVANA_WARM_DERIVED", shared.derived)
         .env("RAVANA_HOME", &shared.config.home)
         .env("RAVANA_GAME_DIR", &shared.game.game_dir)
         .env("RAVANA_CONSOLE", shared.config.console.key())
@@ -565,7 +576,7 @@ fn start(shared: &Shared<'_>, first: usize, count: usize) -> Result<Child> {
 
 /// Has a first process tell how many records the pack holds before the
 /// others start, so an image that cannot build pipelines stops the warm
-/// at once.
+/// at once; `total` is the pack's records.
 ///
 /// # Errors
 ///
