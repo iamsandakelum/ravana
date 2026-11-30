@@ -1,9 +1,10 @@
 //! Command allocators and command lists. The game's inlined code writes GPU
 //! packets into a list only while the list's put pointer is below a limit,
 //! and calls the list's method otherwise; Ravana keeps the pointer and
-//! every limit at zero, so every command arrives as a call. Until the
-//! graphics translation records them, calls are taken and dropped.
+//! every limit at zero, so every command arrives as a call, and records it
+//! into PC lists. Calls not translated yet are taken, counted and dropped.
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -16,14 +17,13 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::{GUID, Interface};
 
-use crate::memory::Block;
 use crate::object::{
     E_INVALIDARG, Kind, Object, PAGEABLE, S_OK, SLOTS, Table, add_ref, hand_over, kind,
     missing_slots, query, release, table,
 };
-
-/// Bytes of each block upload allocations come from.
-const UPLOAD_BLOCK: usize = 1 << 20;
+use crate::record::Recorder;
+use crate::submit::Step;
+use crate::timeline::Stamp;
 
 /// Calls taken and dropped, one bit per slot, for the log.
 static TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -68,8 +68,18 @@ static LIST_TABLE: Table = Table({
     slots[8] = list_type as *const ();
     slots[9] = close as *const ();
     slots[10] = reset as *const ();
+    slots[71] = write32 as *const ();
+    slots[72] = write64 as *const ();
+    slots[73] = wait32 as *const ();
+    slots[74] = wait64 as *const ();
     slots[139] = reset_x as *const ();
     slots[148] = allocate_upload as *const ();
+    let mut index = 0;
+    while index < crate::calls::SLOTS.len() {
+        let (slot, method) = crate::calls::SLOTS[index];
+        slots[slot] = method;
+        index += 1;
+    }
     slots
 });
 
@@ -111,17 +121,131 @@ pub(crate) struct ListState {
     pipeline_shadow: [u32; 8],
     /// Room the newer layout uses past 0x560.
     newer: [u32; 256],
-    /// Memory handed out for uploads, kept until the list is reset.
+    /// Memory handed out for uploads, kept until the list is reset and
+    /// the GPU has passed its last submission.
     uploads: Mutex<Uploads>,
+    /// The recording into PC lists.
+    recording: Recording,
+    /// What the GPU must pass before the recording's memory is used again:
+    /// the queues it was submitted to and when.
+    stamp: Mutex<Stamp>,
 }
 
-/// Upload memory a list has handed out.
+/// A list's recording, used by one thread at a time: the game records a
+/// list on one thread and submits it only once it is closed.
+#[derive(Debug)]
+struct Recording(UnsafeCell<Recorder>);
+
+impl Drop for ListState {
+    /// Gives the recording's PC lists, allocator and memory back, to be
+    /// used again once the GPU has passed the list's last submission.
+    fn drop(&mut self) {
+        let stamp = *self.stamp.get_mut().unwrap_or_else(PoisonError::into_inner);
+        self.recording.0.get_mut().retire(&stamp);
+        self.uploads
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .give_back(&stamp);
+    }
+}
+
+/// Runs `record` on the recording of the list at `this`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's that no other thread records or submits
+/// meanwhile.
+pub(crate) unsafe fn recording<R>(this: *mut c_void, record: impl FnOnce(&mut Recorder) -> R) -> R {
+    let started = std::time::Instant::now();
+    let list = unsafe { Object::<ListState>::get(this) };
+    let result = record(unsafe { &mut *list.recording.0.get() });
+    CALL_TIMES.since(started);
+    result
+}
+
+/// The time each list call the recording took took.
+pub(crate) static CALL_TIMES: crate::stats::Histogram = crate::stats::Histogram::new();
+
+/// Adds the steps that run the closed list at `this` to `steps`, batching
+/// its PC lists into `batch`.
+///
+/// # Safety
+///
+/// `this` is a closed list of Ravana's that no thread records meanwhile.
+pub(crate) unsafe fn steps(
+    this: *mut c_void,
+    steps: &mut Vec<Step>,
+    batch: &mut Vec<Option<ID3D12CommandList>>,
+) {
+    let list = unsafe { Object::<ListState>::get(this) };
+    unsafe { &*list.recording.0.get() }.steps(steps, batch);
+}
+
+/// Notes that the list at `this` was submitted to the queue with timeline
+/// `index`, done once it passes `value`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's.
+pub(crate) unsafe fn submitted(this: *mut c_void, index: usize, value: u64) {
+    let list = unsafe { Object::<ListState>::get(this) };
+    list.stamp
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .mark(index, value);
+}
+
+/// Upload memory a list has handed out: chunks of title memory of
+/// Ravana's own, the last one being filled, and pieces too large for one.
 #[derive(Debug, Default)]
 struct Uploads {
-    /// Blocks in use; the last one is being filled.
-    blocks: Vec<Block>,
-    /// Bytes used of the last block.
+    /// Chunks in use; the last one is being filled.
+    chunks: Vec<usize>,
+    /// Bytes used of the last chunk.
     used: usize,
+    /// Pieces too large for a chunk.
+    large: Vec<crate::own::Own>,
+}
+
+impl Uploads {
+    /// `bytes` aligned to `alignment`, a power of two; its address, or
+    /// `None` when there is no memory or the alignment is beyond what a
+    /// chunk or a section has.
+    fn take(&mut self, bytes: usize, alignment: usize) -> Option<usize> {
+        if bytes > crate::own::CHUNK {
+            if alignment > 64 << 10 {
+                return None;
+            }
+            let piece = crate::own::large(bytes)?;
+            let base = piece.base();
+            self.large.push(piece);
+            return Some(base);
+        }
+        if alignment > crate::own::CHUNK {
+            return None;
+        }
+        let start = self.used.next_multiple_of(alignment);
+        let start = if !self.chunks.is_empty() && start + bytes <= crate::own::CHUNK {
+            start
+        } else {
+            self.chunks.push(crate::own::chunk()?);
+            0
+        };
+        self.used = start + bytes;
+        Some(self.chunks.last()? + start)
+    }
+
+    /// Gives every chunk and piece back, to be lent again once the GPU has
+    /// passed `stamp`.
+    fn give_back(&mut self, stamp: &Stamp) {
+        for chunk in self.chunks.drain(..) {
+            crate::own::give_chunk(chunk, stamp);
+        }
+        for piece in self.large.drain(..) {
+            crate::own::give_large(piece, stamp);
+        }
+        self.used = 0;
+    }
 }
 
 impl Kind for ListState {
@@ -199,6 +323,8 @@ unsafe fn make(kind: u32, iid: *const GUID, out: *mut *mut c_void) -> i32 {
             pipeline_shadow: [0; 8],
             newer: [0; 256],
             uploads: Mutex::new(Uploads::default()),
+            recording: Recording(UnsafeCell::new(Recorder::new(kind))),
+            stamp: Mutex::new(Stamp::default()),
         },
     );
     unsafe { hand_over::<ListState>(list, iid, out) }
@@ -256,12 +382,18 @@ unsafe extern "system" fn list_type(this: *mut c_void) -> u32 {
     unsafe { Object::<ListState>::get(this) }.kind
 }
 
-/// `Close`.
-extern "system" fn close(_this: *mut c_void) -> i32 {
+/// `Close`: the recording's last part closes.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's.
+unsafe extern "system" fn close(this: *mut c_void) -> i32 {
+    unsafe { recording(this, Recorder::close) };
     S_OK
 }
 
-/// `Reset(allocator, pipeline)`: upload memory goes back.
+/// `Reset(allocator, pipeline)`: upload memory goes back, and what the
+/// last recording held goes back once the GPU has passed it.
 ///
 /// # Safety
 ///
@@ -269,10 +401,90 @@ extern "system" fn close(_this: *mut c_void) -> i32 {
 unsafe extern "system" fn reset(
     this: *mut c_void,
     _allocator: *mut c_void,
-    _pipeline: *mut c_void,
+    pipeline: *mut c_void,
 ) -> i32 {
     let list = unsafe { Object::<ListState>::get(this) };
-    *list.uploads.lock().unwrap_or_else(PoisonError::into_inner) = Uploads::default();
+    let stamp = std::mem::take(&mut *list.stamp.lock().unwrap_or_else(PoisonError::into_inner));
+    list.uploads
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .give_back(&stamp);
+    let record = |recorder: &mut Recorder| {
+        recorder.reset(&stamp);
+        unsafe { recorder.clear_state(pipeline) };
+    };
+    unsafe { recording(this, record) };
+    S_OK
+}
+
+/// Counts a call of `slot` the recording did not take.
+pub(crate) fn drop_call(slot: usize) {
+    if let Some(count) = DROPPED.get(slot) {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `Write32BitValueBottomOfPipeX(va, value, flush, flags)`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's.
+unsafe extern "system" fn write32(
+    this: *mut c_void,
+    va: u64,
+    value: u32,
+    _flush: u32,
+    _flags: u32,
+) -> i32 {
+    if !unsafe { recording(this, |recorder| recorder.write32(va, value)) } {
+        drop_call(71);
+    }
+    S_OK
+}
+
+/// `Write64BitValueBottomOfPipeX(va, value, flush, flags)`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's.
+unsafe extern "system" fn write64(
+    this: *mut c_void,
+    va: u64,
+    value: u64,
+    _flush: u32,
+    flags: u32,
+) -> i32 {
+    if !unsafe { recording(this, |recorder| recorder.write64(va, value, flags)) } {
+        drop_call(72);
+    }
+    S_OK
+}
+
+/// `Wait32BitValueX(va, compare, reference)`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's.
+unsafe extern "system" fn wait32(this: *mut c_void, va: u64, compare: u32, reference: u64) -> i32 {
+    if !unsafe {
+        recording(this, |recorder| {
+            recorder.wait(va, compare, reference, false)
+        })
+    } {
+        drop_call(73);
+    }
+    S_OK
+}
+
+/// `Wait64BitValueX(va, compare, reference)`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's.
+unsafe extern "system" fn wait64(this: *mut c_void, va: u64, compare: u32, reference: u64) -> i32 {
+    if !unsafe { recording(this, |recorder| recorder.wait(va, compare, reference, true)) } {
+        drop_call(74);
+    }
     S_OK
 }
 
@@ -306,25 +518,12 @@ unsafe extern "system" fn allocate_upload(this: *mut c_void, size: u64, alignmen
     if !alignment.is_power_of_two() {
         return std::ptr::null_mut();
     }
-    let mut uploads = list.uploads.lock().unwrap_or_else(PoisonError::into_inner);
-    let fits = uploads.blocks.last().is_some_and(|block| {
-        let start = uploads.used.next_multiple_of(alignment);
-        start + size <= block.size()
-    });
-    if !fits {
-        let Some(block) = Block::new(size.max(UPLOAD_BLOCK), alignment) else {
-            return std::ptr::null_mut();
-        };
-        uploads.blocks.push(block);
-        uploads.used = 0;
-    }
-    let start = uploads.used.next_multiple_of(alignment);
-    uploads.used = start + size;
-    let base = uploads
-        .blocks
-        .last()
-        .map_or(0, |block| usize::try_from(block.address()).unwrap_or(0));
-    (base + start) as *mut u8
+    let address = list
+        .uploads
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take(size, alignment);
+    address.map_or(std::ptr::null_mut(), std::ptr::with_exposed_provenance_mut)
 }
 
 /// The taken-call entries for the listed slots.
@@ -350,9 +549,7 @@ const fn taken_slots() -> [*const (); SLOTS] {
 /// A list call taken and dropped until the translation records it: the
 /// first of each slot is logged for the list of what the game uses.
 pub(crate) extern "system" fn taken<const SLOT: usize>(_this: *mut c_void) -> i32 {
-    if let Some(count) = DROPPED.get(SLOT) {
-        count.fetch_add(1, Ordering::Relaxed);
-    }
+    drop_call(SLOT);
     let bit = 1_u64 << (SLOT % 64);
     if let Some(word) = TAKEN.get(SLOT / 64)
         && word.fetch_or(bit, Ordering::Relaxed) & bit == 0

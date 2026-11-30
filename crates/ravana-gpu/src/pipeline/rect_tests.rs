@@ -38,20 +38,20 @@ use crate::pipeline::state::{GraphicsState, InputElement, Topology};
 use crate::title_tests::transition;
 
 /// The render target's width and height in pixels.
-const SIZE: u32 = 16;
+pub(crate) const SIZE: u32 = 16;
 
 /// The console format of the render target: four 32-bit floats.
-const TARGET_FORMAT: u32 = 2;
+pub(crate) const TARGET_FORMAT: u32 = 2;
 
 /// The value the render target is cleared to.
-const CLEAR: f32 = -1.0;
+pub(crate) const CLEAR: f32 = -1.0;
 
 /// Bytes per vertex: a position, four floats and four integers.
-const STRIDE: u32 = 48;
+pub(crate) const STRIDE: u32 = 48;
 
 /// The rectangles drawn, each its three corners in pixels in the order
 /// drawn: the corner between the other two first, second, then third.
-const RECTANGLES: [[[f32; 2]; 3]; 3] = [
+pub(crate) const RECTANGLES: [[[f32; 2]; 3]; 3] = [
     [[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]],
     [[8.0, 0.0], [8.0, 8.0], [16.0, 8.0]],
     [[8.0, 8.0], [0.0, 16.0], [0.0, 8.0]],
@@ -117,7 +117,7 @@ fn program(stage: Stage, wave64: bool, io: StageIo, words: &[u32]) -> Program {
 
 /// The console values the blit programs pass: a position, four floats
 /// and four integers.
-fn passed() -> Signature {
+pub(crate) fn passed() -> Signature {
     Signature {
         elements: vec![
             element("SV_Position", 0, 1, 3, 0),
@@ -129,7 +129,7 @@ fn passed() -> Signature {
 
 /// The vertex program passing the three attributes its fetch call loads
 /// to the position and two parameters, translated.
-fn blit_vertex() -> Vec<u8> {
+pub(crate) fn blit_vertex() -> Vec<u8> {
     let mut words = vec![FETCH];
     words.extend(export(12, [4, 5, 6, 7], true));
     words.extend(export(32, [8, 9, 10, 11], false));
@@ -174,7 +174,7 @@ fn blit_vertex() -> Vec<u8> {
 
 /// The pixel program writing the first three floats interpolated and the
 /// first integer flat, translated.
-fn blit_pixel() -> Vec<u8> {
+pub(crate) fn blit_pixel() -> Vec<u8> {
     let mut words = Vec::new();
     for channel in 0..3 {
         words.push(interpolation(0, 2 + channel, 0, 0, channel));
@@ -214,7 +214,7 @@ fn blit_pixel() -> Vec<u8> {
 
 /// The fixed-function state: the console's rectangle lists, no culling,
 /// the vertex layout of [`vertices`] and one float target.
-fn rectangle_state() -> GraphicsState {
+pub(crate) fn rectangle_state() -> GraphicsState {
     let input = |name: &str, index: u32, format: u32, offset: u32| InputElement {
         name: CString::new(name).unwrap(),
         index,
@@ -242,7 +242,7 @@ fn rectangle_state() -> GraphicsState {
 /// The vertices of [`RECTANGLES`]: each corner's position, its pixel
 /// position over the target's size as floats, and the rectangle's number
 /// plus one as the flat value of its first corner, seven elsewhere.
-fn vertices() -> Vec<u8> {
+pub(crate) fn vertices() -> Vec<u8> {
     let size = 16.0_f32;
     let mut words: Vec<u32> = Vec::new();
     for (number, corners) in (1_u16..).zip(RECTANGLES) {
@@ -327,7 +327,7 @@ fn render_target(device: &ID3D12Device) -> (ID3D12Resource, ID3D12DescriptorHeap
 }
 
 /// A buffer the CPU reads back, of `bytes` bytes.
-fn readback(device: &ID3D12Device, bytes: u64) -> ID3D12Resource {
+pub(crate) fn readback(device: &ID3D12Device, bytes: u64) -> ID3D12Resource {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Alignment: 0,
@@ -448,7 +448,7 @@ fn draw(gpu: &mut Gpu, programs: Programs<'_>, state: &GraphicsState) -> Vec<f32
 
 /// The texel pixel `(x, y)` gets: the values of the rectangle covering it
 /// at its centre, or the clear value outside every rectangle.
-fn expected(x: u32, y: u32) -> [f32; 4] {
+pub(crate) fn expected(x: u32, y: u32) -> [f32; 4] {
     let number: u8 = match (x < 8, y < 8) {
         (true, true) => 1,
         (false, true) => 2,

@@ -88,6 +88,22 @@ impl Pipeline {
         Arc::new(pipeline)
     }
 
+    /// A pipeline of `kind` built already as `built`, for tests.
+    #[cfg(test)]
+    pub(crate) fn ready(kind: Kind, built: Built) -> Arc<Self> {
+        let pipeline = Self {
+            kind,
+            key: [0x7E; 32],
+            method: Method::Graphics,
+            description: Mutex::new(None),
+            built: OnceLock::new(),
+            taken: AtomicBool::new(true),
+            wanted: AtomicBool::new(false),
+        };
+        let _ = pipeline.built.set(Ok(built));
+        Arc::new(pipeline)
+    }
+
     /// What it runs.
     pub(crate) const fn kind(&self) -> Kind {
         self.kind
@@ -271,9 +287,9 @@ fn stage_info(translated: &Translated, parameter: u32) -> StageInfo {
         tail: tail(&translated.samplers, |sampler| {
             crate::sampler::static_index(sampler.words, sampler.compare)
         }),
-        samplers: translated.samplers.clone(),
         reads_code: translated.reads_code,
         code: Arc::clone(&translated.code),
+        code_address: OnceLock::new(),
     }
 }
 
@@ -406,7 +422,6 @@ pub(crate) mod tests {
         assert!(unsafe { built.pipeline.GetCachedBlob() }.is_ok());
         let stage = &built.stages[0];
         assert_eq!(stage.parameter, root::COMPUTE);
-        assert_eq!(stage.samplers.len(), 0);
         assert_eq!(stage.code.len(), 0);
         assert_eq!(
             stage.recipe.ops(),
