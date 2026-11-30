@@ -90,13 +90,12 @@ impl Translator<'_> {
     /// its half's word in `EXEC`.
     fn set_destination(&mut self, destination: u8, value: Value, wide: bool) -> Value {
         if wide {
-            let value = if destination == EXEC_LO {
+            self.set_scalar_pair(destination, value);
+            if destination == EXEC_LO {
                 self.own_mask(value)
             } else {
                 value
-            };
-            self.set_scalar_pair(destination, value);
-            value
+            }
         } else {
             self.set_scalar(destination, value);
             value
@@ -710,16 +709,16 @@ impl Translator<'_> {
             }
             _ => return Err(Refusal::Opcode("an unknown exec operation")),
         };
-        let result = if wide {
+        let owned = if wide {
             self.own_mask(result)
         } else {
             let mask = self.long(u64::from(u32::MAX));
             self.binary(Binary::And, result, mask)
         };
-        let saved = if write_new { result } else { exec };
+        let saved = if write_new { owned } else { exec };
         self.set_mask(destination, saved);
-        self.set_mask(EXEC_LO, result);
-        self.set_nonzero(result, true);
+        self.set_mask(EXEC_LO, if wide { result } else { owned });
+        self.set_nonzero(owned, true);
         Ok(())
     }
 

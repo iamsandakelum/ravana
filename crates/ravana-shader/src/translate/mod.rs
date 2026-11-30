@@ -649,10 +649,38 @@ impl<'a> Translator<'a> {
 
     /// What the halves trade at the instruction being lowered.
     fn trade(&self) -> Option<split::Trade> {
+        self.trade_at(self.at)
+    }
+
+    /// What the halves trade at the instruction at offset `offset`.
+    fn trade_at(&self, offset: u32) -> Option<split::Trade> {
         self.trades
-            .binary_search_by_key(&self.at, |&(offset, _)| offset)
+            .binary_search_by_key(&offset, |&(at, _)| at)
             .ok()
             .map(|at| self.trades[at].1)
+    }
+
+    /// The condition of the conditional branch `name` as the console takes
+    /// it, each half of a wave on a PC wave of its own: whether the pair
+    /// from field `field` is zero over the whole wave, each half's word
+    /// traded.
+    fn tied_condition(&mut self, name: &str, field: u8) -> Value {
+        let own = self.mask_word(field, 0);
+        let zero = self.int(0);
+        let set = self.compare(Predicate::Ne, own, zero);
+        let one = self.int(1);
+        let flag = self.select(set, one, zero);
+        let other = self.trade_halves(&[flag])[0];
+        let either = self.binary(Binary::Or, flag, other);
+        let predicate = if matches!(
+            name,
+            "s_cbranch_execz" | "s_cbranch_vccz" | "s_cbranch_scc0"
+        ) {
+            Predicate::Eq
+        } else {
+            Predicate::Ne
+        };
+        self.compare(predicate, either, zero)
     }
 
     /// The values the PC wave running the other half of this wave of 64
@@ -1352,6 +1380,9 @@ impl<'a> Translator<'a> {
     /// The condition of the conditional branch `instruction`.
     fn branch_condition(&mut self, instruction: &Instruction) -> Result<Value, Refusal> {
         let name = instruction.name();
+        if let Some(split::Trade::Branch(field)) = self.trade_at(instruction.offset) {
+            return Ok(self.tied_condition(name, field));
+        }
         let zero = self.long(0);
         Ok(match name {
             "s_cbranch_scc0" => {
