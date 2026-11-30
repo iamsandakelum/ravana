@@ -5,10 +5,12 @@
 
 use std::ffi::{CStr, c_char, c_void};
 
+use ravana_core::memory::Event;
 use zlib_rs::{InflateConfig, ReturnCode, decompress_slice};
 
 use super::FileState;
 use crate::com::{E_INVALIDARG, E_NOTIMPL, Shared, from_io};
+use crate::xmem::events;
 use crate::xmem::physical::{self, PAGE};
 
 /// Request option: the source is a zlib stream.
@@ -88,12 +90,29 @@ pub(crate) struct Scratch {
     output: Vec<u8>,
 }
 
-/// Carries out `request`.
+/// Carries out `request`, and tells the graphics layer what it wrote at an
+/// address.
 ///
 /// # Errors
 ///
 /// Returns the HRESULT the game's status entry receives.
 pub(crate) fn execute(request: &Request, scratch: &mut Scratch) -> Result<(), i32> {
+    carry_out(request, scratch)?;
+    if request.options & PAGE_DESTINATION == 0 {
+        events::emit(&Event::Written {
+            va: request.destination.addr() as u64,
+            bytes: u64::from(request.destination_size),
+        });
+    }
+    Ok(())
+}
+
+/// Moves `request`'s bytes from its source to its destination.
+///
+/// # Errors
+///
+/// Returns the HRESULT the game's status entry receives.
+fn carry_out(request: &Request, scratch: &mut Scratch) -> Result<(), i32> {
     let options = request.options;
     if options & !KNOWN_OPTIONS != 0 {
         return Err(failed(request, E_NOTIMPL, "unsupported request options"));

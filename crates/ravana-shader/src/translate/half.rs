@@ -3,23 +3,34 @@
 //! rounding mode the program sets.
 //!
 //! A 16-bit result replaces one half of its register and keeps the other,
-//! as the console's GFX10 vector unit does outside SDWA. Arithmetic runs on
-//! the exact 32-bit widening of its operands and is rounded once to 16 bits,
-//! which gives the console's result for additions, subtractions and
-//! products; fused multiply-adds round twice and can differ from the
-//! console's single rounding by one unit in the last place on ties.
+//! as the console's GFX10 vector unit does, DPP forms included; SDWA forms
+//! place it as their dword says, clearing the high half when they name the
+//! whole dword.
+//!
+//! Sums, differences, products and fused multiply-adds of 16-bit floats
+//! are rounded once from their exact values, in every rounding mode, by way
+//! of 32-bit floats rounded to odd. Mixed-precision fused results and
+//! interpolation round twice, to nearest or toward zero only, and can
+//! differ from the console's single rounding by one unit in the last place.
 
 use super::cfg::BasicBlock;
+use super::vector::{Destination, Form};
 use super::{Refusal, Translator};
 use crate::dxil::op::Operation;
 use crate::dxil::{Binary, Cast, Predicate, Value};
-use crate::isa::{Encoding, Instruction, Op, Ty, bits, byte, half as field};
+use crate::isa::{Encoding, Instruction, Op, Operand, Ty, bits, byte, half as field};
 
 /// The `MODE` hardware register.
 const MODE: u32 = 1;
 
 /// The rounding mode that rounds to the nearest, ties to even.
 pub(super) const NEAREST: u32 = 0;
+
+/// The rounding mode that rounds toward positive infinity.
+pub(super) const UP: u32 = 1;
+
+/// The rounding mode that rounds toward negative infinity.
+pub(super) const DOWN: u32 = 2;
 
 /// The rounding mode that rounds toward zero.
 const TOWARD_ZERO: u32 = 3;
@@ -35,9 +46,10 @@ const INVERSE_TWO_PI_WIDENED: u32 = 0x3E23_0000;
 const EXTRA_DWORD: [u32; 4] = [233, 234, 249, 250];
 
 /// Opcodes of the VOP3 encoding that take operand and destination halves.
-const SELECTS_HALVES: [&str; 6] = [
+const SELECTS_HALVES: [&str; 7] = [
     "v_pack_b32_f16",
     "v_fma_f16",
+    "v_med3_f16",
     "v_lshrrev_b16",
     "v_lshlrev_b16",
     "v_add_nc_u16",
@@ -69,14 +81,19 @@ fn mode_write(instruction: &Instruction, name: &str) -> Option<(u32, u32, Option
     Some((offset, size, value))
 }
 
-/// The 16-bit rounding mode after `instruction`, starting from `mode`.
+/// The 16-bit rounding mode after `instruction`, starting from `mode`; a
+/// write of both of its bits sets it whatever it was.
 fn after(instruction: &Instruction, mode: Option<u32>) -> Option<u32> {
     let name = instruction.name();
     match name {
         "s_setreg_b32" | "s_setreg_imm32_b32" => match mode_write(instruction, name) {
             Some((offset, size, value)) if offset <= 3 && offset + size > 2 => {
                 let value = value?;
-                let mut next = mode?;
+                let mut next = if offset <= 2 && offset + size >= 4 {
+                    0
+                } else {
+                    mode?
+                };
                 for bit in 2..4 {
                     if (offset..offset + size).contains(&bit) {
                         let set = (value >> (bit - offset)) & 1;
@@ -198,39 +215,158 @@ impl Translator<'_> {
         )
     }
 
-    /// The float `value` as a 16-bit float in the low bits, rounded as the
-    /// program's mode says.
+    /// The fused result `value`, already rounded to 32 bits, as a 16-bit
+    /// float in the low bits, rounded to nearest or toward zero as the
+    /// program's mode says; rounding twice, it can differ from the console's
+    /// single rounding by one unit in the last place.
     pub(super) fn narrowed(&mut self, value: Value) -> Result<Value, Refusal> {
+        if matches!(self.round16, Some(UP | DOWN)) {
+            return Err(Refusal::Feature("fused 16-bit results rounded up or down"));
+        }
         self.narrowed_by(value, self.round16)
     }
 
-    /// The float `value` as a 16-bit float in the low bits, rounded by
-    /// `mode`.
+    /// The float `value` as a 16-bit float in the low bits, rounded once by
+    /// `mode`: up and down step the rounding toward zero away from zero
+    /// where it was inexact on their side.
     pub(super) fn narrowed_by(
         &mut self,
         value: Value,
         mode: Option<u32>,
     ) -> Result<Value, Refusal> {
         let types = self.types;
-        match mode {
-            Some(NEAREST) => {
-                let half = self.module.half();
-                let short = self.module.int(16);
-                let narrowed = self.cast(Cast::FpTrunc, value, half);
-                let raw = self.cast(Cast::Bitcast, narrowed, short);
-                Ok(self.cast(Cast::ZExt, raw, types.int))
-            }
-            Some(TOWARD_ZERO) => Ok(self.call(
-                Operation::LegacyF32ToF16,
-                types.void,
-                types.int,
-                &[types.float],
-                &[value],
-            )),
-            _ => Err(Refusal::Feature(
-                "16-bit rounding other than to nearest or toward zero",
-            )),
+        let Some(mode) = mode else {
+            return Err(Refusal::Feature("16-bit rounding in a mode not known here"));
+        };
+        if mode == NEAREST {
+            let half = self.module.half();
+            let short = self.module.int(16);
+            let narrowed = self.cast(Cast::FpTrunc, value, half);
+            let raw = self.cast(Cast::Bitcast, narrowed, short);
+            return Ok(self.cast(Cast::ZExt, raw, types.int));
         }
+        let toward = self.call(
+            Operation::LegacyF32ToF16,
+            types.void,
+            types.int,
+            &[types.float],
+            &[value],
+        );
+        if mode == TOWARD_ZERO {
+            return Ok(toward);
+        }
+        let back = self.widened(toward);
+        let fell_short = self.compare(
+            if mode == UP {
+                Predicate::Olt
+            } else {
+                Predicate::Ogt
+            },
+            back,
+            value,
+        );
+        let one = self.int(1);
+        let stepped = self.binary(Binary::Add, toward, one);
+        Ok(self.select(fell_short, stepped, toward))
+    }
+
+    /// The exact sum of floats `x` and `y`, rounded to odd: the sum rounded
+    /// to nearest, moved a step toward zero where that rounded away from it
+    /// and made odd where it was inexact, so that rounding it to 16 bits in
+    /// any mode rounds the exact sum. Exact for the floats and products of
+    /// 16-bit floats, whose sums' errors are never denormal.
+    fn odd_sum(&mut self, x: Value, y: Value) -> Value {
+        let sum = self.binary(Binary::FAdd, x, y);
+        let y_part = self.binary(Binary::FSub, sum, x);
+        let x_part = self.binary(Binary::FSub, sum, y_part);
+        let x_error = self.binary(Binary::FSub, x, x_part);
+        let y_error = self.binary(Binary::FSub, y, y_part);
+        let error = self.binary(Binary::FAdd, x_error, y_error);
+        let zero = self.module.f32(0);
+        let inexact = self.compare(Predicate::One, error, zero);
+        let sum_bits = self.float_bits(sum);
+        let error_bits = self.float_bits(error);
+        let signs = self.binary(Binary::Xor, sum_bits, error_bits);
+        let sign = self.int(0x8000_0000);
+        let differ = self.binary(Binary::And, signs, sign);
+        let none = self.int(0);
+        let below = self.compare(Predicate::Ne, differ, none);
+        let one = self.int(1);
+        let lowered = self.binary(Binary::Sub, sum_bits, one);
+        let truncated = self.select(below, lowered, sum_bits);
+        let odd = self.binary(Binary::Or, truncated, one);
+        let bits = self.select(inexact, odd, sum_bits);
+        self.float_of(bits)
+    }
+
+    /// The 16 result bits of 16-bit float arithmetic `name`: a sum,
+    /// difference, product or fused multiply-add of `floats`, the 32-bit
+    /// floats of 16-bit ones, clamped when `clamp` and rounded once from its
+    /// exact value as the program's mode says. An exact zero sum is -0
+    /// rounding down unless both addends are +0, as IEEE 754 has it.
+    fn half_arithmetic(
+        &mut self,
+        name: &'static str,
+        floats: &[Value],
+        clamp: bool,
+    ) -> Result<Value, Refusal> {
+        let float = |index: usize| floats.get(index).copied().ok_or(Refusal::Opcode(name));
+        let mode = self.round16;
+        let (x, y, fused) = match name {
+            "v_mul_f16" | "v_pk_mul_f16" => {
+                let product = self.binary(Binary::FMul, float(0)?, float(1)?);
+                let value = self.clamped(product, clamp);
+                return self.narrowed_by(value, mode);
+            }
+            "v_add_f16" | "v_pk_add_f16" => (float(0)?, float(1)?, false),
+            "v_sub_f16" => (float(0)?, self.negative(float(1)?), false),
+            "v_subrev_f16" => (float(1)?, self.negative(float(0)?), false),
+            "v_fma_f16" | "v_fmac_f16" | "v_pk_fma_f16" => {
+                let product = self.binary(Binary::FMul, float(0)?, float(1)?);
+                (product, float(2)?, true)
+            }
+            _ => return Err(Refusal::Opcode(name)),
+        };
+        let value = if fused || mode != Some(NEAREST) {
+            self.odd_sum(x, y)
+        } else {
+            self.binary(Binary::FAdd, x, y)
+        };
+        let value = if mode == Some(DOWN) {
+            let zero = self.module.f32(0);
+            let is_zero = self.compare(Predicate::Oeq, value, zero);
+            let x_bits = self.float_bits(x);
+            let y_bits = self.float_bits(y);
+            let either = self.binary(Binary::Or, x_bits, y_bits);
+            let sign = self.int(0x8000_0000);
+            let negative = self.binary(Binary::And, either, sign);
+            let signed_zero = self.float_of(negative);
+            self.select(is_zero, signed_zero, value)
+        } else {
+            value
+        };
+        let value = self.clamped(value, clamp);
+        self.narrowed_by(value, mode)
+    }
+
+    /// The float `value` as a 16-bit float in the low bits, rounded toward
+    /// zero as the texture unit narrows data: the nearest 16-bit float, one
+    /// step back toward zero where it lies beyond `value`, so values past
+    /// the largest finite one give it; infinities and NaNs stay as they are.
+    pub(super) fn toward_zero_half(&mut self, value: Value) -> Value {
+        let types = self.types;
+        let half = self.module.half();
+        let short = self.module.int(16);
+        let narrowed = self.cast(Cast::FpTrunc, value, half);
+        let raw = self.cast(Cast::Bitcast, narrowed, short);
+        let nearest = self.cast(Cast::ZExt, raw, types.int);
+        let back = self.cast(Cast::FpExt, narrowed, types.float);
+        let size = self.float_modified(back, true, false);
+        let limit = self.float_modified(value, true, false);
+        let beyond = self.compare(Predicate::Ogt, size, limit);
+        let one = self.int(1);
+        let stepped = self.binary(Binary::Sub, nearest, one);
+        self.select(beyond, stepped, nearest)
     }
 
     /// `value` clamped to 0 to 1, NaN giving 0, when `clamp`.
@@ -269,18 +405,38 @@ impl Translator<'_> {
         let ty = if integer { Ty::U32 } else { Ty::F16 };
         let raw = self.half_source(source.field, ty, half, literal)?;
         let word = self.word(raw, source.high);
-        let word = if source.absolute {
+        Ok(self.modified_word(word, source.absolute, source.negate))
+    }
+
+    /// The 16-bit float bits `word`, its sign bit cleared when `absolute`
+    /// and then flipped when `negate`.
+    fn modified_word(&mut self, word: Value, absolute: bool, negate: bool) -> Value {
+        let word = if absolute {
             let mask = self.int(0x7FFF);
             self.binary(Binary::And, word, mask)
         } else {
             word
         };
-        Ok(if source.negate {
+        if negate {
             let sign = self.int(0x8000);
             self.binary(Binary::Xor, word, sign)
         } else {
             word
-        })
+        }
+    }
+
+    /// The 32-bit float bits `raw` as a 16-bit float in the low bits,
+    /// modified, clamped when `clamp` and rounded as the program's mode
+    /// says: `v_cvt_f16_f32`.
+    fn half_converted(
+        &mut self,
+        raw: Value,
+        [absolute, negate, clamp]: [bool; 3],
+    ) -> Result<Value, Refusal> {
+        let value = self.float_of(raw);
+        let value = self.float_modified(value, absolute, negate);
+        let value = self.clamped(value, clamp);
+        self.narrowed_by(value, self.round16)
     }
 
     /// The float of a mixed operation's operand: 32 bits, or the 16-bit
@@ -445,35 +601,41 @@ impl Translator<'_> {
             }
             "v_pk_max_f16" | "v_pk_min_f16" => {
                 let picked = self.half_extreme(a, b, name == "v_pk_max_f16");
-                if clamp {
-                    let value = self.widened(picked);
-                    let value = self.clamped(value, true);
-                    self.narrowed(value)
-                } else {
-                    Ok(picked)
-                }
+                self.clamped_word(picked, clamp)
             }
             "v_pk_fma_f16" | "v_pk_add_f16" | "v_pk_mul_f16" => {
-                let [first, second, third] = [a, b, c].map(|word| self.widened(word));
-                let value = match name {
-                    "v_pk_fma_f16" => self.fused(first, second, third),
-                    "v_pk_add_f16" => self.binary(Binary::FAdd, first, second),
-                    _ => self.binary(Binary::FMul, first, second),
-                };
-                let value = self.clamped(value, clamp);
-                self.nearest(value)
+                let floats = [a, b, c].map(|word| self.widened(word));
+                self.half_arithmetic(name, &floats, clamp)
             }
             _ => Err(Refusal::Opcode(name)),
         }
     }
 
-    /// The float `value` rounded to 16 bits, refusing modes other than to
-    /// nearest, where rounding twice would differ from the console.
-    fn nearest(&mut self, value: Value) -> Result<Value, Refusal> {
-        if self.round16 != Some(NEAREST) {
-            return Err(Refusal::Feature("16-bit arithmetic rounding toward zero"));
+    /// The 16-bit float `word` clamped to 0 to 1 when `clamp`, which rounds
+    /// nothing.
+    fn clamped_word(&mut self, word: Value, clamp: bool) -> Result<Value, Refusal> {
+        if !clamp {
+            return Ok(word);
         }
-        self.narrowed(value)
+        let value = self.widened(word);
+        let value = self.clamped(value, true);
+        self.narrowed_by(value, Some(NEAREST))
+    }
+
+    /// The median of 16-bit floats `a`, `b` and `c` as `v_med3_f16` picks
+    /// it: the larger of the two besides the first operand that is the
+    /// largest. The ISA takes the least instead where one is a NaN, which
+    /// this gives too when no more than one operand can be a NaN, as
+    /// `check_median` makes sure.
+    fn half_median(&mut self, a: Value, b: Value, c: Value) -> Value {
+        let high = self.half_extreme(a, b, true);
+        let largest = self.half_extreme(high, c, true);
+        let beside_a = self.half_extreme(b, c, true);
+        let beside_b = self.half_extreme(a, c, true);
+        let is_a = self.compare(Predicate::Eq, largest, a);
+        let is_b = self.compare(Predicate::Eq, largest, b);
+        let median = self.select(is_b, beside_b, high);
+        self.select(is_a, beside_a, median)
     }
 
     /// The larger, or smaller unless `larger`, of 16-bit floats `a` and `b`
@@ -500,8 +662,7 @@ impl Translator<'_> {
         self.select(a_nan, b, picked)
     }
 
-    /// Lowers a 16-bit operation of the vector unit outside DPP and SDWA;
-    /// whether it was one.
+    /// Lowers a 16-bit operation of the vector unit; whether it was one.
     pub(super) fn lower_half(
         &mut self,
         instruction: &Instruction,
@@ -520,7 +681,8 @@ impl Translator<'_> {
         let first = instruction.words[0];
         let vop3 = instruction.encoding == Encoding::Vop3;
         if !vop3 && EXTRA_DWORD.contains(&bits(first, 0, 9)) {
-            return Ok(false);
+            self.lower_half_extra(instruction, op)?;
+            return Ok(true);
         }
         let shape = HalfShape::decode(instruction, name)?;
         for half in 0..self.halves {
@@ -528,6 +690,65 @@ impl Translator<'_> {
             self.set_vgpr(shape.destination, half, result);
         }
         Ok(true)
+    }
+
+    /// Lowers the SDWA or DPP form of 16-bit operation `op`: SDWA picks its
+    /// sources' words and places its result as its dword says, and DPP reads
+    /// the first source from another lane and writes the low half, keeping
+    /// the high one.
+    fn lower_half_extra(&mut self, instruction: &Instruction, op: &Op) -> Result<(), Refusal> {
+        let name = op.name;
+        let form = Form::decode(instruction, op)?;
+        let Destination::Vector(register) = form.destination else {
+            return Err(Refusal::Opcode(name));
+        };
+        if form.output_scale != 0 {
+            return Err(Refusal::Feature("output scaling of 16-bit results"));
+        }
+        let uses: Vec<Ty> = op.uses.iter().copied().filter(|ty| ty.encoded()).collect();
+        let literal = instruction.literal();
+        for half in 0..self.halves {
+            let mut enable = None;
+            let mut operands = Vec::with_capacity(form.sources.len());
+            for (index, (source, &ty)) in (0_usize..).zip(form.sources.iter().zip(&uses)) {
+                let value = if let (0, Some(lanes)) = (index, form.lanes) {
+                    let (moved, writes) = self.moved_source(lanes, half)?;
+                    enable = Some(writes);
+                    moved
+                } else {
+                    let value = self.source(source.field, ty, half, literal)?;
+                    self.select_part(value, source.part, source.extend, ty)
+                };
+                operands.push(if ty == Ty::F16 {
+                    let word = self.word(value, false);
+                    self.modified_word(word, source.absolute, source.negate)
+                } else {
+                    value
+                });
+            }
+            let result = if name == "v_cvt_f16_f32" {
+                let &[raw] = operands.as_slice() else {
+                    return Err(Refusal::Opcode(name));
+                };
+                let source = form.sources.first().ok_or(Refusal::Opcode(name))?;
+                self.half_converted(raw, [source.absolute, source.negate, form.clamp])?
+            } else if uses.iter().all(|&ty| ty == Ty::F16) {
+                self.half_value_of(name, &operands, form.clamp)?
+            } else {
+                return Err(Refusal::Opcode(name));
+            };
+            let value = if let Some(placement) = form.placement {
+                self.place(result, placement, register, half)
+            } else {
+                let old = self.vgpr(register, half);
+                self.with_word(old, result, false)
+            };
+            match enable {
+                Some(enable) => self.set_vgpr_where(register, half, value, enable),
+                None => self.set_vgpr(register, half, value),
+            }
+        }
+        Ok(())
     }
 
     /// One half's new destination value of 16-bit operation `name`.
@@ -546,10 +767,8 @@ impl Translator<'_> {
                 .copied()
                 .ok_or(Refusal::Opcode(name))?;
             let raw = self.source(source.field, Ty::F32, half, literal)?;
-            let value = self.float_of(raw);
-            let value = self.float_modified(value, source.absolute, source.negate);
-            let value = self.clamped(value, shape.clamp);
-            let narrowed = self.narrowed(value)?;
+            let narrowed =
+                self.half_converted(raw, [source.absolute, source.negate, shape.clamp])?;
             return Ok(self.with_word(old, narrowed, shape.high_result));
         }
         let integer = INTEGER_HALVES.contains(&name);
@@ -599,12 +818,11 @@ impl Translator<'_> {
             "v_sub_nc_u16" => return Ok(integer(self, Binary::Sub, operand(0)?, operand(1)?)),
             "v_max_f16" | "v_min_f16" => {
                 let picked = self.half_extreme(operand(0)?, operand(1)?, name == "v_max_f16");
-                if !clamp {
-                    return Ok(picked);
-                }
-                let value = self.widened(picked);
-                let value = self.clamped(value, true);
-                return self.narrowed(value);
+                return self.clamped_word(picked, clamp);
+            }
+            "v_med3_f16" => {
+                let median = self.half_median(operand(0)?, operand(1)?, operand(2)?);
+                return self.clamped_word(median, clamp);
             }
             _ => {}
         }
@@ -621,11 +839,8 @@ impl Translator<'_> {
             )
         };
         let value = match name {
-            "v_add_f16" => self.binary(Binary::FAdd, float(0)?, float(1)?),
-            "v_sub_f16" => self.binary(Binary::FSub, float(0)?, float(1)?),
-            "v_subrev_f16" => self.binary(Binary::FSub, float(1)?, float(0)?),
-            "v_mul_f16" => self.binary(Binary::FMul, float(0)?, float(1)?),
-            "v_fma_f16" | "v_fmac_f16" => self.fused(float(0)?, float(1)?, float(2)?),
+            "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16"
+            | "v_fmac_f16" => return self.half_arithmetic(name, &floats, clamp),
             "v_rcp_f16" => {
                 let one = self.module.f32(1.0_f32.to_bits());
                 self.binary(Binary::FDiv, one, float(0)?)
@@ -655,20 +870,43 @@ impl Translator<'_> {
             _ => return Err(Refusal::Opcode(name)),
         };
         let value = self.clamped(value, clamp);
-        if matches!(
-            name,
-            "v_rcp_f16"
-                | "v_sqrt_f16"
-                | "v_rsq_f16"
-                | "v_exp_f16"
-                | "v_log_f16"
-                | "v_sin_f16"
-                | "v_cos_f16"
-        ) {
-            return self.narrowed_by(value, Some(NEAREST));
-        }
-        self.nearest(value)
+        self.narrowed_by(value, Some(NEAREST))
     }
+}
+
+/// The 16-bit float `source` reads, modified, when it is a constant;
+/// `None` for registers.
+fn constant_half(source: HalfSource, literal: u32) -> Option<u32> {
+    let raw = match Operand::source(source.field, literal) {
+        Operand::Int(value) => i32::from(value).cast_unsigned(),
+        Operand::Float(value) => u32::from(super::half_bits(value.value())),
+        Operand::Literal(value) => value,
+        Operand::Null => 0,
+        _ => return None,
+    };
+    let word = if source.high { raw >> 16 } else { raw & 0xFFFF };
+    let word = if source.absolute { word & 0x7FFF } else { word };
+    Some(if source.negate { word ^ 0x8000 } else { word })
+}
+
+/// Refuses a `v_med3_f16` whose median AMD's documents leave open: unless
+/// its operands are constants that are neither zeros nor NaNs but for one,
+/// its first or second, they may hold zeros of both signs, which the ISA's
+/// median orders by a comparison it does not define, or a signalling NaN
+/// last, which LLVM finds gives a quiet NaN rather than the ISA's minimum.
+fn check_median(sources: &[HalfSource], literal: u32) -> Result<(), Refusal> {
+    let refusal = Refusal::Feature(
+        "16-bit medians that may meet zeros of both signs or a signalling NaN last",
+    );
+    let mut varying = false;
+    for (index, &source) in sources.iter().enumerate() {
+        match constant_half(source, literal) {
+            Some(bits) if (1..=0x7C00).contains(&(bits & 0x7FFF)) => {}
+            None if !varying && index < 2 => varying = true,
+            _ => return Err(refusal),
+        }
+    }
+    Ok(())
 }
 
 /// A 16-bit operation's fields, whatever its encoding.
@@ -695,7 +933,7 @@ impl HalfShape {
             negate: false,
         };
         let count = match name {
-            "v_fma_f16" | "v_fmac_f16" => 3,
+            "v_fma_f16" | "v_fmac_f16" | "v_med3_f16" => 3,
             "v_cvt_f16_f32" | "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_exp_f16"
             | "v_log_f16" | "v_trunc_f16" | "v_floor_f16" | "v_ceil_f16" | "v_rndne_f16"
             | "v_sin_f16" | "v_cos_f16" => 1,
@@ -730,6 +968,9 @@ impl HalfShape {
                 if INTEGER_HALVES.contains(&name) && (absolute != 0 || negate != 0) {
                     return Err(Refusal::Feature("float modifiers on 16-bit integers"));
                 }
+                if bits(second, 27, 2) != 0 {
+                    return Err(Refusal::Feature("output scaling of 16-bit results"));
+                }
                 let mut sources: Vec<HalfSource> = (0..3_u32)
                     .map(|index| HalfSource {
                         field: field(second, 9 * index, 9),
@@ -744,6 +985,9 @@ impl HalfShape {
                     *tied = plain(256 + u16::from(destination));
                 }
                 sources.truncate(count);
+                if name == "v_med3_f16" {
+                    check_median(&sources, instruction.literal())?;
+                }
                 Ok(Self {
                     destination,
                     sources,
@@ -759,9 +1003,13 @@ impl HalfShape {
 #[cfg(test)]
 mod tests {
     use crate::isa::Encoding;
+    use crate::signature::Signatures;
     use crate::translate::run::{
-        BASE, LITERAL, compute, global, inline, opcode, run, sopp, v, vop1, vop2,
+        BASE, DPP8, DPP16, LITERAL, SDWA, SLOT, check_slots, compute, dpp8, dpp16, filled, global,
+        inline, mode_bits, opcode, rounding, run, sdwa, slot_prologue, sopc, sopp, store_slot, v,
+        vop1, vop2,
     };
+    use crate::translate::{Refusal, translate};
 
     /// The words of `parts`, in order.
     fn assemble(parts: &[&[u32]]) -> Vec<u32> {
@@ -798,14 +1046,6 @@ mod tests {
         [
             0x35 << 26 | opcode(Encoding::Vop3, name) << 16 | select << 11 | destination,
             sources[2] << 18 | sources[1] << 9 | sources[0],
-        ]
-    }
-
-    /// Sets the 16-bit rounding mode bits of `MODE` to `mode`.
-    fn rounding(mode: u32) -> [u32; 2] {
-        [
-            0b1011 << 28 | opcode(Encoding::Sopk, "s_setreg_imm32_b32") << 23 | 0x881,
-            mode,
         ]
     }
 
@@ -918,6 +1158,68 @@ mod tests {
         }
     }
 
+    /// Where paths in different modes meet, writing both rounding bits
+    /// sets the mode again, and writing one leaves it unknown.
+    #[test]
+    fn sets_the_mode_where_paths_meet() {
+        let branch = [sopc("s_cmp_eq_u32", 2, 3), sopp("s_cbranch_scc1", 2)];
+        let words = assemble(&[
+            &[vop2("v_lshlrev_b32", 6, inline(2), v(0))],
+            &global("global_load_dword", 6, 0, 0, 1, 0, false),
+            &[vop1("v_mov_b32", 2, LITERAL), 0xABCD_0000],
+            &[vop1("v_mov_b32", 3, LITERAL), 0x1234_0000],
+            &[sopp("s_waitcnt", 0)],
+            &rounding(3),
+            &branch,
+            &rounding(0),
+            &rounding(3),
+            &[vop1("v_cvt_f16_f32", 2, v(1))],
+            &branch,
+            &rounding(0),
+            &rounding(0),
+            &[vop1("v_cvt_f16_f32", 3, v(1))],
+            &global("global_store_dword", 6, 2, 0, 0, 128, false),
+            &global("global_store_dword", 6, 3, 0, 0, 256, false),
+            &[sopp("s_endpgm", 0)],
+        ]);
+        let inputs: [f32; 8] = [
+            0.7,
+            1.0 / 3.0,
+            1.000_732_4,
+            65520.0,
+            -2.7,
+            3.0e-5,
+            -0.1,
+            1.0,
+        ];
+        let mut memory = vec![0_u32; 96];
+        for (slot, value) in memory.iter_mut().zip(inputs.iter().cycle()) {
+            *slot = value.to_bits();
+        }
+        let input = memory.clone();
+        let partial = assemble(&[
+            &rounding(3),
+            &branch,
+            &rounding(0),
+            &mode_bits(2, 1, 1),
+            &[vop1("v_cvt_f16_f32", 2, v(1)), sopp("s_endpgm", 0)],
+        ]);
+        assert_eq!(
+            translate(&compute(&partial, false, 32, 0), &Signatures::default()).err(),
+            Some(Refusal::Feature("16-bit rounding in a mode not known here"))
+        );
+        let Some(memory) = run(&compute(&words, false, 32, 0), 1, &[BASE, 0], &memory) else {
+            return;
+        };
+        for lane in 0..32 {
+            let value = f64::from(f32::from_bits(input[lane]));
+            let toward = 0xABCD_0000 | u32::from(narrow(value, false));
+            let nearest = 0x1234_0000 | u32::from(narrow(value, true));
+            assert_eq!(memory[32 + lane], toward, "toward zero {value}");
+            assert_eq!(memory[64 + lane], nearest, "nearest {value}");
+        }
+    }
+
     /// Mixed and packed operations pick halves, keep the other half where
     /// they write one, and round their 16-bit results to nearest.
     #[test]
@@ -1020,5 +1322,936 @@ mod tests {
             assert_eq!(sum, 0xABCD_0000 | lane, "sum {lane}");
         }
         assert_eq!(&memory[32..64], &[0x1234_0000; 32][..]);
+    }
+
+    /// The SDWA select field value of a register's low word.
+    const WORD_0: u32 = 4;
+
+    /// The SDWA select field value of a register's high word.
+    const WORD_1: u32 = 5;
+
+    /// The SDWA select field value of a whole dword.
+    const DWORD: u32 = 6;
+
+    /// The SDWA `dst_unused` value that clears the rest of the register.
+    const PAD: u32 = 0;
+
+    /// The SDWA `dst_unused` value that sign extends the part written.
+    const EXTEND: u32 = 1;
+
+    /// The SDWA `dst_unused` value that keeps the rest of the register.
+    const PRESERVE: u32 = 2;
+
+    /// The SDWA bit that clamps the result.
+    const CLAMP: u32 = 1 << 13;
+
+    /// The SDWA bit that negates the first source.
+    const NEGATE_FIRST: u32 = 1 << 20;
+
+    /// The SDWA bit that takes the first source's absolute value.
+    const ABSOLUTE_FIRST: u32 = 1 << 21;
+
+    /// The SDWA bit that reads the first source from a scalar register.
+    const SCALAR_FIRST: u32 = 1 << 23;
+
+    /// The SDWA bit that takes the second source's absolute value.
+    const ABSOLUTE_SECOND: u32 = 1 << 29;
+
+    /// The SDWA bit that reads the second source from a scalar register.
+    const SCALAR_SECOND: u32 = 1 << 31;
+
+    /// The 16-bit word of `value` at `high` or the low one.
+    fn word_of(value: u32, high: bool) -> u16 {
+        u16::try_from(if high { value >> 16 } else { value & 0xFFFF }).unwrap()
+    }
+
+    /// The 16-bit float nearest the float `value`, ties to even.
+    fn nearest_half(value: f64) -> u32 {
+        u32::from(narrow(value, true))
+    }
+
+    /// SDWA conversions to 16 bits land in the word their dword names,
+    /// clearing, sign extending or keeping the rest, from modified vector
+    /// and scalar sources, clamped and rounded in the program's mode.
+    #[test]
+    fn converts_into_parts_of_registers() {
+        let floats: [f32; 16] = [
+            0.7,
+            1.0 / 3.0,
+            1.000_488_3,
+            -2.5,
+            65519.0,
+            65520.0,
+            70000.0,
+            1.0e-6,
+            3.0e-5,
+            -0.123_456,
+            1234.567,
+            2.0e-8,
+            0.5,
+            1.5,
+            -0.25,
+            -100.0,
+        ];
+        let x = filled(&floats.map(f32::to_bits));
+        let old = filled(&[
+            0x1234_5678,
+            0x8765_4321,
+            0xFFFF_FFFF,
+            0x0000_8001,
+            0x7FFF_0000,
+        ]);
+        let convert = |destination: u32, extra: u32| {
+            [
+                vop1("v_mov_b32", destination, v(2)),
+                vop1("v_cvt_f16_f32", destination, SDWA),
+                extra,
+            ]
+        };
+        let mut words = slot_prologue(2);
+        words.extend(convert(3, sdwa(1, [DWORD, DWORD], WORD_1, PRESERVE)));
+        words.extend(convert(4, sdwa(1, [DWORD, DWORD], WORD_1, PAD)));
+        words.extend(convert(5, sdwa(1, [DWORD, DWORD], DWORD, PRESERVE)));
+        words.extend(convert(7, sdwa(1, [DWORD, DWORD], WORD_0, EXTEND)));
+        words.extend(convert(
+            8,
+            sdwa(1, [DWORD, DWORD], WORD_0, PRESERVE) | CLAMP,
+        ));
+        words.extend(convert(
+            9,
+            sdwa(1, [DWORD, DWORD], WORD_0, PAD) | NEGATE_FIRST | ABSOLUTE_FIRST,
+        ));
+        words.extend(convert(
+            10,
+            sdwa(2, [DWORD, DWORD], WORD_1, PRESERVE) | SCALAR_FIRST,
+        ));
+        words.extend(rounding(3));
+        words.extend(convert(11, sdwa(1, [DWORD, DWORD], WORD_1, PRESERVE)));
+        words.extend(rounding(0));
+        for (slot, register) in (2..).zip([3, 4, 5, 7, 8, 9, 10, 11]) {
+            words.extend(store_slot(register, slot));
+        }
+        let float = |lane: usize| f64::from(f32::from_bits(x[lane]));
+        let low = |lane: usize| old[lane] & 0xFFFF;
+        let high = |lane: usize| old[lane] & 0xFFFF_0000;
+        let third = 0.333_f32;
+        check_slots(
+            words,
+            &[x, old],
+            &[third.to_bits()],
+            &[
+                &|lane| nearest_half(float(lane)) << 16 | low(lane),
+                &|lane| nearest_half(float(lane)) << 16,
+                &|lane| nearest_half(float(lane)),
+                &|lane| {
+                    let bits = nearest_half(float(lane));
+                    if bits & 0x8000 == 0 {
+                        bits
+                    } else {
+                        bits | 0xFFFF_0000
+                    }
+                },
+                &|lane| high(lane) | nearest_half(float(lane).clamp(0.0, 1.0)),
+                &|lane| nearest_half(-float(lane).abs()),
+                &|lane| nearest_half(f64::from(third)) << 16 | low(lane),
+                &|lane| u32::from(narrow(float(lane), false)) << 16 | low(lane),
+            ],
+        );
+    }
+
+    /// The code of `computes_in_parts_of_registers`: SDWA arithmetic on
+    /// the words of `v1`, `v2` and `s2`, each result written over a copy of
+    /// `v3` and stored.
+    fn sdwa_arithmetic() -> Vec<u32> {
+        let operate = |name: &str, destination: u32, second: u32, extra: u32| {
+            [
+                vop1("v_mov_b32", destination, v(3)),
+                vop2(name, destination, SDWA, second),
+                extra,
+            ]
+        };
+        let unary = |name: &str, destination: u32, extra: u32| {
+            [
+                vop1("v_mov_b32", destination, v(3)),
+                vop1(name, destination, SDWA),
+                extra,
+            ]
+        };
+        let both = ABSOLUTE_FIRST | ABSOLUTE_SECOND;
+        let mut words = slot_prologue(3);
+        for (name, destination, extra) in [
+            ("v_add_f16", 4, sdwa(1, [DWORD, WORD_1], DWORD, PAD)),
+            (
+                "v_mul_f16",
+                5,
+                sdwa(1, [WORD_1, DWORD], WORD_1, PRESERVE) | NEGATE_FIRST | SCALAR_SECOND,
+            ),
+            (
+                "v_sub_f16",
+                7,
+                sdwa(1, [WORD_1, DWORD], DWORD, PRESERVE) | both,
+            ),
+            ("v_max_f16", 8, sdwa(1, [WORD_1, WORD_1], DWORD, PAD) | both),
+            ("v_mul_f16", 9, sdwa(1, [DWORD, WORD_1], DWORD, PAD) | CLAMP),
+            ("v_min_f16", 12, sdwa(1, [DWORD, DWORD], WORD_0, PRESERVE)),
+        ] {
+            words.extend(operate(name, destination, 2, extra));
+        }
+        words.extend(unary(
+            "v_rcp_f16",
+            10,
+            sdwa(1, [WORD_1, DWORD], WORD_1, PRESERVE),
+        ));
+        words.extend(unary(
+            "v_sqrt_f16",
+            11,
+            sdwa(2, [WORD_1, DWORD], DWORD, PAD),
+        ));
+        for (slot, register) in (3..).zip([4, 5, 7, 8, 9, 10, 11, 12]) {
+            words.extend(store_slot(register, slot));
+        }
+        words
+    }
+
+    /// The larger of 16-bit floats `x` and `y`, neither a NaN, +0 over -0.
+    fn larger_half(x: u16, y: u16) -> u16 {
+        match wide(x).total_cmp(&wide(y)) {
+            std::cmp::Ordering::Greater => x,
+            std::cmp::Ordering::Less => y,
+            std::cmp::Ordering::Equal => x & y,
+        }
+    }
+
+    /// The smaller of 16-bit floats `x` and `y`, neither a NaN, -0 under +0.
+    fn smaller_half(x: u16, y: u16) -> u16 {
+        if wide(x) < wide(y) {
+            x
+        } else if wide(y) < wide(x) {
+            y
+        } else {
+            x | y
+        }
+    }
+
+    /// SDWA 16-bit arithmetic reads the words its dword names, modified,
+    /// from vector and scalar registers, and places its result.
+    #[test]
+    fn computes_in_parts_of_registers() {
+        let a = filled(&[
+            0x4000_3555,
+            0x3400_C100,
+            0xC400_5640,
+            0x3800_0400,
+            0x3C00_7000,
+            0x4800_2E66,
+            0xB000_3C01,
+            0x4C00_BC00,
+        ]);
+        let b = filled(&[
+            0x4400_3C00,
+            0x4080_4248,
+            0x3400_0001,
+            0x3C00_B800,
+            0x4880_1234,
+            0x4C00_7BFF,
+            0x2C00_3E00,
+            0x5640_8000,
+        ]);
+        let old = filled(&[0x1234_5678, 0x8765_4321, 0xFFFF_FFFF]);
+        let scalar = 0xC500_3E00_u32;
+        let half = |value: u32, high: bool| wide(word_of(value, high));
+        let low = |lane: usize| old[lane] & 0xFFFF;
+        let high = |lane: usize| old[lane] & 0xFFFF_0000;
+        check_slots(
+            sdwa_arithmetic(),
+            &[a, b, old],
+            &[scalar],
+            &[
+                &|lane| nearest_half(half(a[lane], false) + half(b[lane], true)),
+                &|lane| {
+                    let product = -half(a[lane], true) * half(scalar, false);
+                    nearest_half(product) << 16 | low(lane)
+                },
+                &|lane| nearest_half(half(a[lane], true).abs() - half(b[lane], false).abs()),
+                &|lane| {
+                    let x = word_of(a[lane], true) & 0x7FFF;
+                    let y = word_of(b[lane], true) & 0x7FFF;
+                    u32::from(larger_half(x, y))
+                },
+                &|lane| {
+                    let product = half(a[lane], false) * half(b[lane], true);
+                    nearest_half(product.clamp(0.0, 1.0))
+                },
+                &|lane| nearest_half(1.0 / half(a[lane], true)) << 16 | low(lane),
+                &|lane| nearest_half(half(b[lane], true).sqrt()),
+                &|lane| {
+                    let least = smaller_half(word_of(a[lane], false), word_of(b[lane], false));
+                    high(lane) | u32::from(least)
+                },
+            ],
+        );
+    }
+
+    /// DPP 16-bit operations read their first source from another lane,
+    /// modified, and write the low half, keeping the high one.
+    #[test]
+    fn moves_halves_between_lanes() {
+        let a: [u32; SLOT] = std::array::from_fn(|lane| {
+            let lane = f64::from(u32::try_from(lane).unwrap());
+            0xABCD_0000 | nearest_half(lane * 0.75 - 9.0)
+        });
+        let b: [u32; SLOT] = std::array::from_fn(|lane| {
+            let lane = u32::try_from(lane).unwrap();
+            0x5555_0000 | nearest_half(f64::from(lane * 7 % 17) * 0.25)
+        });
+        let x: [u32; SLOT] = std::array::from_fn(|lane| {
+            let lane = f32::from(u16::try_from(lane).unwrap());
+            (lane * 0.3 - 4.0).to_bits()
+        });
+        let old = filled(&[0x1234_5678, 0x8765_4321, 0xFFFF_FFFF]);
+        let selects = [3, 0, 7, 1, 2, 6, 4, 5];
+        let mirror = 0x140;
+        let mut words = slot_prologue(4);
+        for register in [5, 7, 8, 9] {
+            words.push(vop1("v_mov_b32", register, v(4)));
+        }
+        words.extend([
+            vop2("v_add_f16", 5, DPP16, 2),
+            dpp16(1, mirror, true, false, [0xF, 0xF]),
+            vop2("v_add_f16", 7, DPP8, 2),
+            dpp8(1, selects),
+            vop2("v_add_f16", 8, DPP16, 2),
+            dpp16(1, mirror, true, false, [0xF, 0xF]) | 1 << 21 | 1 << 22,
+            vop1("v_cvt_f16_f32", 9, DPP16),
+            dpp16(3, mirror, true, false, [0xF, 0xF]),
+        ]);
+        for (slot, register) in (4..).zip([5, 7, 8, 9]) {
+            words.extend(store_slot(register, slot));
+        }
+        let half = |value: u32| wide(word_of(value, false));
+        let mirrored = |lane: usize| lane ^ 15;
+        let picked = |lane: usize| (lane & !7) | usize::try_from(selects[lane & 7]).unwrap();
+        let kept = |lane: usize| old[lane] & 0xFFFF_0000;
+        check_slots(
+            words,
+            &[a, b, x, old],
+            &[],
+            &[
+                &|lane| kept(lane) | nearest_half(half(a[mirrored(lane)]) + half(b[lane])),
+                &|lane| kept(lane) | nearest_half(half(a[picked(lane)]) + half(b[lane])),
+                &|lane| kept(lane) | nearest_half(half(a[mirrored(lane)]).abs() - half(b[lane])),
+                &|lane| {
+                    let float = f64::from(f32::from_bits(x[mirrored(lane)]));
+                    kept(lane) | nearest_half(float)
+                },
+            ],
+        );
+    }
+
+    /// Output scaling of 16-bit results, which AMD's documents leave open
+    /// where 16-bit denormals are kept, is refused.
+    #[test]
+    fn refuses_scaled_halves() {
+        let scaled_sdwa = [
+            vop2("v_add_f16", 2, SDWA, 1),
+            sdwa(1, [DWORD, DWORD], DWORD, PAD) | 1 << 14,
+            sopp("s_endpgm", 0),
+        ];
+        let scaled_long = [
+            0x35 << 26 | opcode(Encoding::Vop3, "v_add_f16") << 16 | 2,
+            1 << 27 | v(1) << 9 | v(1),
+            sopp("s_endpgm", 0),
+        ];
+        for words in [&scaled_sdwa[..], &scaled_long[..]] {
+            assert_eq!(
+                translate(&compute(words, true, 64, 0), &Signatures::default()).err(),
+                Some(Refusal::Feature("output scaling of 16-bit results"))
+            );
+        }
+    }
+
+    /// The 16-bit float `value`, exact in an `f64`, rounds to in rounding
+    /// mode `mode`: 0 to nearest, ties to even, 1 up, 2 down, 3 toward zero;
+    /// past the largest finite value up and to nearest give infinity, down
+    /// and toward zero that value. Zero gives +0.
+    fn directed(value: f64, mode: u32) -> u16 {
+        let sign = if value < 0.0 { 0x8000 } else { 0 };
+        let magnitude = value.abs();
+        if magnitude.is_infinite() {
+            return sign | 0x7C00;
+        }
+        let below = (0..0x7C00_u16)
+            .rev()
+            .find(|&bits| wide(bits) <= magnitude)
+            .unwrap_or(0);
+        let low = wide(below);
+        if low.total_cmp(&magnitude).is_eq() {
+            return sign | below;
+        }
+        let above = below + 1;
+        let high = if above == 0x7C00 {
+            65536.0
+        } else {
+            wide(above)
+        };
+        let away = match mode {
+            0 => match (high - magnitude).total_cmp(&(magnitude - low)) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => below & 1 == 1,
+                std::cmp::Ordering::Greater => false,
+            },
+            1 => sign == 0,
+            2 => sign != 0,
+            _ => false,
+        };
+        sign | if away { above } else { below }
+    }
+
+    /// Whether the 16-bit float `bits` is negative, zeros included.
+    fn negative_half(bits: u16) -> bool {
+        bits & 0x8000 != 0
+    }
+
+    /// The 16-bit result in mode `mode` of a sum whose exact value is
+    /// `value` and whose addends are negative as `signs` says: an exact zero
+    /// is -0 rounding down unless both addends are +0, and +0 in the other
+    /// modes unless both are -0.
+    fn rounded_sum(value: f64, [first, second]: [bool; 2], mode: u32) -> u32 {
+        if value == 0.0 {
+            let negative = if mode == 2 {
+                first || second
+            } else {
+                first && second
+            };
+            return if negative { 0x8000 } else { 0 };
+        }
+        u32::from(directed(value, mode))
+    }
+
+    /// The 16-bit result in mode `mode` of the product of 16-bit floats `x`
+    /// and `y`: a zero takes the sign of the product.
+    fn rounded_product(x: u16, y: u16, mode: u32) -> u32 {
+        let value = wide(x) * wide(y);
+        if value == 0.0 {
+            return if negative_half(x) == negative_half(y) {
+                0
+            } else {
+                0x8000
+            };
+        }
+        u32::from(directed(value, mode))
+    }
+
+    /// The 16-bit result in mode `mode` of the fused `x·y + z`.
+    fn rounded_fused(x: u16, y: u16, z: u16, mode: u32) -> u32 {
+        let signs = [negative_half(x) != negative_half(y), negative_half(z)];
+        rounded_sum(wide(x).mul_add(wide(y), wide(z)), signs, mode)
+    }
+
+    /// The 16-bit float `bits` clamped to 0 to 1, -0 giving +0.
+    fn clamped_half(bits: u32) -> u32 {
+        let bits = u16::try_from(bits).unwrap();
+        if negative_half(bits) {
+            0
+        } else if wide(bits) > 1.0 {
+            0x3C00
+        } else {
+            u32::from(bits)
+        }
+    }
+
+    /// Pairs of 16-bit floats whose sums and differences round differently
+    /// in each mode: ties, values just off them and off whole halves, sums
+    /// past the largest half, exact zeros of every sign, and denormals.
+    const SUMS: [(u16, u16); 16] = [
+        (0x3C00, 0x1000),
+        (0x3C00, 0x1001),
+        (0x3C00, 0x8001),
+        (0x6800, 0x0001),
+        (0xE800, 0x0001),
+        (0x7BFF, 0x4C00),
+        (0x7BFF, 0x4800),
+        (0xFBFF, 0xD000),
+        (0x3C00, 0xBC00),
+        (0x0000, 0x8000),
+        (0x8000, 0x8000),
+        (0x0400, 0x8001),
+        (0x7C00, 0x3C00),
+        (0x3555, 0x2E66),
+        (0xB555, 0x2E66),
+        (0x0001, 0x0001),
+    ];
+
+    /// Triples of 16-bit floats `a`, `b`, `c` whose products `a·b` and
+    /// fused `a·b + c` round differently in each mode: one that rounding
+    /// the fused result to 32 bits first puts on a tie, sums whose small
+    /// part 32-bit floats lose, exact zeros, overflows and denormal ties.
+    const PRODUCTS: [(u16, u16, u16); 16] = [
+        (0x3C01, 0x0FFE, 0x3C01),
+        (0x0400, 0x1400, 0x6800),
+        (0x3C00, 0x3C00, 0xBC00),
+        (0x0000, 0x3C00, 0x8000),
+        (0x8000, 0x3C00, 0x8000),
+        (0x5BFF, 0x5BFF, 0x3C00),
+        (0x3555, 0x4248, 0xB800),
+        (0x3C01, 0x3C01, 0xBC00),
+        (0x5C00, 0x5C00, 0x0000),
+        (0x0400, 0x1000, 0x0000),
+        (0x8400, 0x1000, 0x8000),
+        (0xBC00, 0x0000, 0x0000),
+        (0x7BFF, 0x3C01, 0xFBFF),
+        (0x3E00, 0x4200, 0x4900),
+        (0x0001, 0x3800, 0x0000),
+        (0x2E66, 0x2E66, 0x1400),
+    ];
+
+    /// The case lanes from `lane` on read in the high halves.
+    const HIGH_CASES: usize = 5;
+
+    /// A slot whose lanes hold `low(lane)` in their low halves and
+    /// `low(lane + 5)` in their high ones.
+    fn pairs(low: impl Fn(usize) -> u16) -> [u32; SLOT] {
+        std::array::from_fn(|lane| u32::from(low(lane)) | u32::from(low(lane + HIGH_CASES)) << 16)
+    }
+
+    /// Code loading `inputs` slots, then running each of `operations`,
+    /// which give the words of an operation writing the destination they
+    /// are given, over a copy of `v2`, in each rounding mode in turn;
+    /// operation `k` in mode `m` is stored to slot `inputs + count·m + k`.
+    fn in_every_mode(inputs: u32, operations: &[&dyn Fn(u32) -> Vec<u32>]) -> Vec<u32> {
+        let mut words = slot_prologue(inputs);
+        let count = u32::try_from(operations.len()).unwrap();
+        for mode in 0..4 {
+            words.extend(rounding(mode));
+            for (index, operation) in (0..).zip(operations) {
+                let register = 16 + count * mode + index;
+                words.push(vop1("v_mov_b32", register, v(2)));
+                words.extend(operation(register));
+            }
+        }
+        words.extend(rounding(0));
+        for register in 16..16 + 4 * count {
+            words.extend(store_slot(register, inputs + register - 16));
+        }
+        words
+    }
+
+    /// Checks `words` from `in_every_mode` over `inputs`, `expected`
+    /// giving each operation's result in a lane and mode.
+    fn check_modes(
+        words: Vec<u32>,
+        inputs: &[[u32; SLOT]],
+        expected: &[&dyn Fn(usize, u32) -> u32],
+    ) {
+        let mut results: Vec<Box<dyn Fn(usize) -> u32 + '_>> = Vec::new();
+        for mode in 0..4 {
+            for &want in expected {
+                results.push(Box::new(move |lane| want(lane, mode)));
+            }
+        }
+        let results: Vec<&dyn Fn(usize) -> u32> = results.iter().map(AsRef::as_ref).collect();
+        check_slots(words, inputs, &[], &results);
+    }
+
+    /// Sums and differences of 16-bit floats round once from their exact
+    /// values in every rounding mode, exact zeros signed as IEEE 754 says.
+    #[test]
+    fn rounds_sums_in_every_mode() {
+        let a = pairs(|lane| SUMS[lane % SUMS.len()].0);
+        let b = pairs(|lane| SUMS[lane % SUMS.len()].1);
+        let words = in_every_mode(
+            2,
+            &[
+                &|register| vec![vop2("v_add_f16", register, v(1), 2)],
+                &|register| vec![vop2("v_sub_f16", register, v(1), 2)],
+                &|register| {
+                    vop3p("v_pk_add_f16", register, [v(1), v(2), 0], [0, 7], [0, 0]).to_vec()
+                },
+            ],
+        );
+        let sum = |lane: usize, high: bool, mode: u32, negate: bool| {
+            let x = word_of(a[lane], high);
+            let y = word_of(b[lane], high);
+            let y = if negate { y ^ 0x8000 } else { y };
+            rounded_sum(
+                wide(x) + wide(y),
+                [negative_half(x), negative_half(y)],
+                mode,
+            )
+        };
+        let kept = |lane: usize| b[lane] & 0xFFFF_0000;
+        check_modes(
+            words,
+            &[a, b],
+            &[
+                &|lane, mode| kept(lane) | sum(lane, false, mode, false),
+                &|lane, mode| kept(lane) | sum(lane, false, mode, true),
+                &|lane, mode| sum(lane, false, mode, false) | sum(lane, true, mode, false) << 16,
+            ],
+        );
+    }
+
+    /// Products and fused multiply-adds of 16-bit floats round once from
+    /// their exact values in every rounding mode.
+    #[test]
+    fn rounds_products_in_every_mode() {
+        let multipliers = pairs(|lane| PRODUCTS[lane % PRODUCTS.len()].0);
+        let fused: [u32; SLOT] = std::array::from_fn(|lane| {
+            let (multiplier, _, addend) = PRODUCTS[lane % PRODUCTS.len()];
+            u32::from(multiplier) | u32::from(addend) << 16
+        });
+        let multiplicands = pairs(|lane| PRODUCTS[lane % PRODUCTS.len()].1);
+        let words = in_every_mode(
+            3,
+            &[
+                &|register| vec![vop2("v_mul_f16", register, v(1), 2)],
+                &|register| vop3("v_fma_f16", register, [v(1), v(2), v(1)], 0b0100).to_vec(),
+                &|register| {
+                    vop3p("v_pk_mul_f16", register, [v(3), v(2), 0], [0, 7], [0, 0]).to_vec()
+                },
+            ],
+        );
+        let kept = |lane: usize| multiplicands[lane] & 0xFFFF_0000;
+        let case = |lane: usize| PRODUCTS[lane % PRODUCTS.len()];
+        check_modes(
+            words,
+            &[fused, multiplicands, multipliers],
+            &[
+                &|lane, mode| {
+                    let (multiplier, multiplicand, _) = case(lane);
+                    kept(lane) | rounded_product(multiplier, multiplicand, mode)
+                },
+                &|lane, mode| {
+                    let (multiplier, multiplicand, addend) = case(lane);
+                    kept(lane) | rounded_fused(multiplier, multiplicand, addend, mode)
+                },
+                &|lane, mode| {
+                    let low = rounded_product(
+                        word_of(multipliers[lane], false),
+                        word_of(multiplicands[lane], false),
+                        mode,
+                    );
+                    let high = rounded_product(
+                        word_of(multipliers[lane], true),
+                        word_of(multiplicands[lane], true),
+                        mode,
+                    );
+                    low | high << 16
+                },
+            ],
+        );
+    }
+
+    /// Packed fused multiply-adds and the 16-bit results of conversions
+    /// round once in every rounding mode; denormal 32-bit sources count as
+    /// zeros of their sign.
+    #[test]
+    fn rounds_conversions_in_every_mode() {
+        let floats: [u32; 16] = [
+            0x3F80_0001,
+            0xBF80_0001,
+            0x477F_E080,
+            70000.0_f32.to_bits(),
+            (-70000.0_f32).to_bits(),
+            1.0e-8_f32.to_bits(),
+            (-1.0e-8_f32).to_bits(),
+            0,
+            0x8000_0000,
+            f32::INFINITY.to_bits(),
+            0.5_f32.to_bits(),
+            0x3F80_0800,
+            0x0001_16C2,
+            0x8001_16C2,
+            65520.0_f32.to_bits(),
+            (-65520.0_f32).to_bits(),
+        ];
+        let x = filled(&floats);
+        let old = filled(&[0x1234_5678, 0x8765_4321, 0xFFFF_FFFF]);
+        let fa = pairs(|lane| PRODUCTS[lane % PRODUCTS.len()].0);
+        let fb = pairs(|lane| PRODUCTS[lane % PRODUCTS.len()].1);
+        let fc = pairs(|lane| PRODUCTS[lane % PRODUCTS.len()].2);
+        let words = in_every_mode(
+            5,
+            &[
+                &|register| vec![vop1("v_cvt_f16_f32", register, v(1))],
+                &|register| {
+                    vop3p("v_pk_fma_f16", register, [v(3), v(4), v(5)], [0, 7], [0, 0]).to_vec()
+                },
+            ],
+        );
+        let converted = |lane: usize, mode: u32| {
+            let bits = x[lane];
+            let sign = if bits >> 31 == 0 { 0 } else { 0x8000 };
+            if bits & 0x7F80_0000 == 0 {
+                return sign;
+            }
+            u32::from(directed(f64::from(f32::from_bits(bits)), mode))
+        };
+        let fused = |lane: usize, high: bool, mode: u32| {
+            rounded_fused(
+                word_of(fa[lane], high),
+                word_of(fb[lane], high),
+                word_of(fc[lane], high),
+                mode,
+            )
+        };
+        check_modes(
+            words,
+            &[x, old, fa, fb, fc],
+            &[
+                &|lane, mode| old[lane] & 0xFFFF_0000 | converted(lane, mode),
+                &|lane, mode| fused(lane, false, mode) | fused(lane, true, mode) << 16,
+            ],
+        );
+    }
+
+    /// Clamped 16-bit arithmetic gives +0 for results of -0, down included.
+    #[test]
+    fn clamps_negative_zeros() {
+        let a = pairs(|lane| SUMS[lane % SUMS.len()].0);
+        let b = pairs(|lane| SUMS[lane % SUMS.len()].1);
+        let clamp = |words: [u32; 2]| vec![words[0] | 1 << 15, words[1]];
+        let words = in_every_mode(
+            2,
+            &[
+                &|register| clamp(vop3("v_add_f16", register, [v(1), v(2), 0], 0)),
+                &|register| clamp(vop3("v_mul_f16", register, [v(1), v(2), 0], 0)),
+            ],
+        );
+        let kept = |lane: usize| b[lane] & 0xFFFF_0000;
+        let pair = |lane: usize| (word_of(a[lane], false), word_of(b[lane], false));
+        check_modes(
+            words,
+            &[a, b],
+            &[
+                &|lane, mode| {
+                    let (x, y) = pair(lane);
+                    let sum = rounded_sum(
+                        wide(x) + wide(y),
+                        [negative_half(x), negative_half(y)],
+                        mode,
+                    );
+                    kept(lane) | clamped_half(sum)
+                },
+                &|lane, mode| {
+                    let (x, y) = pair(lane);
+                    kept(lane) | clamped_half(rounded_product(x, y, mode))
+                },
+            ],
+        );
+    }
+
+    /// Whether the 16-bit float in the low bits of `bits` is a NaN.
+    fn is_nan_half(bits: u32) -> bool {
+        bits & 0x7C00 == 0x7C00 && bits & 0x03FF != 0
+    }
+
+    /// Operations on NaNs, and invalid ones, give NaNs in every rounding
+    /// mode, which clamping makes +0; no step of a directed rounding turns
+    /// a NaN into another value.
+    #[test]
+    fn keeps_nans_in_every_mode() {
+        let a = filled(&[
+            0x7C00_7E00,
+            0x7C00_7C00,
+            0x7C00_FE00,
+            0x7C00_3C00,
+            0x7C00_7D00,
+            0x7C00_7C01,
+        ]);
+        let b = filled(&[
+            0x7FC0_3C00,
+            0xFFC0_FC00,
+            0x7FFF_3C00,
+            0xFF81_7E01,
+            0x7FC0_0000,
+            0xFFC0_3C00,
+        ]);
+        let clamp = |words: [u32; 2]| vec![words[0] | 1 << 15, words[1]];
+        let words = in_every_mode(
+            2,
+            &[
+                &|register| vec![vop2("v_add_f16", register, v(1), 2)],
+                &|register| vop3("v_fma_f16", register, [v(1), v(2), v(1)], 0b0100).to_vec(),
+                &|register| vec![vop1("v_cvt_f16_f32", register, v(2))],
+                &|register| clamp(vop3("v_add_f16", register, [v(1), v(2), 0], 0)),
+            ],
+        );
+        let mut memory = [a, b].concat();
+        memory.resize(18 * SLOT, 0);
+        for lanes in [32, 64] {
+            let program = compute(
+                &words_ended(&words),
+                lanes == 64,
+                u32::try_from(lanes).unwrap(),
+                0,
+            );
+            let Some(results) = run(&program, 1, &[BASE, 0], &memory) else {
+                return;
+            };
+            for mode in 0..4 {
+                for operation in 0..4 {
+                    let at = (2 + 4 * mode + operation) * SLOT;
+                    for lane in 0..lanes {
+                        let result = results[at + lane];
+                        let kept = b[lane] & 0xFFFF_0000;
+                        assert_eq!(
+                            result & 0xFFFF_0000,
+                            kept,
+                            "high half, mode {mode}, lane {lane}"
+                        );
+                        if operation == 3 {
+                            assert_eq!(result & 0xFFFF, 0, "clamped, mode {mode}, lane {lane}");
+                        } else {
+                            assert!(
+                                is_nan_half(result),
+                                "operation {operation}, mode {mode}, lane {lane}: {result:#x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `words` ended.
+    fn words_ended(words: &[u32]) -> Vec<u32> {
+        let mut ended = words.to_vec();
+        ended.push(sopp("s_endpgm", 0));
+        ended
+    }
+
+    /// The larger, or smaller unless `larger`, of 16-bit floats `x` and `y`
+    /// by the ISA's `v_max_f16` and `v_min_f16`: a NaN gives the other, +0
+    /// is above -0, and of two equal values the second.
+    fn extreme(x: u16, y: u16, larger: bool) -> u16 {
+        let nan = |bits: u16| bits & 0x7FFF > 0x7C00;
+        if nan(x) {
+            return y;
+        }
+        if nan(y) {
+            return x;
+        }
+        if (x | y).trailing_zeros() >= 15 {
+            return if larger { x & y } else { x | y };
+        }
+        let beyond = if larger {
+            wide(x) > wide(y)
+        } else {
+            wide(x) < wide(y)
+        };
+        if beyond { x } else { y }
+    }
+
+    /// The median of 16-bit floats `a`, `b` and `c` by the ISA's
+    /// `v_med3_f16`.
+    fn median(a: u16, b: u16, c: u16) -> u16 {
+        if [a, b, c].iter().any(|&bits| bits & 0x7FFF > 0x7C00) {
+            return extreme(extreme(a, b, false), c, false);
+        }
+        let largest = extreme(extreme(a, b, true), c, true);
+        if largest == a {
+            extreme(b, c, true)
+        } else if largest == b {
+            extreme(a, c, true)
+        } else {
+            extreme(a, b, true)
+        }
+    }
+
+    /// Medians of a register between two constants that are neither zeros
+    /// nor NaNs follow the ISA: a NaN gives the lower constant, zeros keep
+    /// their signs, and modifiers, clamping and halves apply as elsewhere.
+    #[test]
+    fn takes_medians_between_constants() {
+        let values: [u16; 16] = [
+            0x7E00, 0x7C01, 0xFC01, 0x0000, 0x8000, 0x7C00, 0xFC00, 0x0001, 0x8001, 0x3800, 0xB800,
+            0x3C00, 0xBC00, 0x4000, 0x3BFF, 0xC400,
+        ];
+        let x: [u32; SLOT] = std::array::from_fn(|lane| {
+            let low = values[lane % values.len()];
+            let high = values[(lane + 7) % values.len()];
+            u32::from(low) | u32::from(high) << 16
+        });
+        let old = filled(&[0x1234_5678, 0x8765_4321, 0xFFFF_FFFF]);
+        let modified = |words: [u32; 2], absolute: u32, negate: u32, clamp: bool| {
+            vec![
+                words[0] | absolute << 8 | u32::from(clamp) << 15,
+                words[1] | negate << 29,
+            ]
+        };
+        let operations: [Vec<u32>; 7] = [
+            vop3("v_med3_f16", 0, [v(1), 243, 242], 0).to_vec(),
+            vop3("v_med3_f16", 0, [243, v(1), 242], 0).to_vec(),
+            vop3("v_med3_f16", 0, [v(1), 244, 240], 0).to_vec(),
+            [
+                vop3("v_med3_f16", 0, [v(1), LITERAL, 242], 0).as_slice(),
+                &[0x0000_B400],
+            ]
+            .concat(),
+            modified(vop3("v_med3_f16", 0, [v(1), 243, 242], 0), 1, 1, false),
+            modified(vop3("v_med3_f16", 0, [v(1), 243, 246], 0), 0, 0, true),
+            vop3("v_med3_f16", 0, [v(1), 243, 242], 0b1001).to_vec(),
+        ];
+        let mut words = slot_prologue(2);
+        for (register, operation) in (16..).zip(&operations) {
+            words.push(vop1("v_mov_b32", register, v(2)));
+            let mut operation = operation.clone();
+            operation[0] |= register;
+            words.extend(operation);
+        }
+        for register in 16..23 {
+            words.extend(store_slot(register, register - 14));
+        }
+        let low = |lane: usize| word_of(x[lane], false);
+        let kept_high = |lane: usize| old[lane] & 0xFFFF_0000;
+        let place = |lane: usize, bits: u16| kept_high(lane) | u32::from(bits);
+        check_slots(
+            words,
+            &[x, old],
+            &[],
+            &[
+                &|lane| place(lane, median(low(lane), 0xBC00, 0x3C00)),
+                &|lane| place(lane, median(0xBC00, low(lane), 0x3C00)),
+                &|lane| place(lane, median(low(lane), 0x4000, 0x3800)),
+                &|lane| place(lane, median(low(lane), 0xB400, 0x3C00)),
+                &|lane| place(lane, median(low(lane) | 0x8000, 0xBC00, 0x3C00)),
+                &|lane| {
+                    let bits = median(low(lane), 0xBC00, 0x4400);
+                    kept_high(lane) | clamped_half(u32::from(bits))
+                },
+                &|lane| {
+                    let bits = median(word_of(x[lane], true), 0xBC00, 0x3C00);
+                    old[lane] & 0xFFFF | u32::from(bits) << 16
+                },
+            ],
+        );
+    }
+
+    /// Medians that may meet zeros of both signs, or a signalling NaN last,
+    /// are refused.
+    #[test]
+    fn refuses_open_medians() {
+        let cases: [Vec<u32>; 5] = [
+            vop3("v_med3_f16", 2, [v(1), inline(0), 242], 0).to_vec(),
+            vop3("v_med3_f16", 2, [v(1), v(3), 242], 0).to_vec(),
+            vop3("v_med3_f16", 2, [243, 242, v(1)], 0).to_vec(),
+            [
+                vop3("v_med3_f16", 2, [v(1), LITERAL, 242], 0).as_slice(),
+                &[0x0000_7E00],
+            ]
+            .concat(),
+            vop3("v_med3_f16", 2, [v(1), 2, 242], 0).to_vec(),
+        ];
+        for mut words in cases {
+            words.push(sopp("s_endpgm", 0));
+            assert_eq!(
+                translate(&compute(&words, true, 64, 0), &Signatures::default()).err(),
+                Some(Refusal::Feature(
+                    "16-bit medians that may meet zeros of both signs or a signalling NaN last"
+                )),
+                "{words:x?}"
+            );
+        }
     }
 }

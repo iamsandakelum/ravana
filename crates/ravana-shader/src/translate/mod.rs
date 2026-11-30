@@ -7,7 +7,9 @@
 
 mod bytes;
 mod cfg;
+mod double;
 mod export;
+mod geometry;
 mod half;
 mod image;
 mod io;
@@ -34,7 +36,7 @@ use crate::container::Tag;
 use crate::dxil::container::{self as output, BoundResource, Kind, Validation};
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::signature::{self, Semantic};
-use crate::dxil::{Binary, Block, Bound, Cast, Entry, Module, Predicate, Type, Value};
+use crate::dxil::{Binary, Block, Bound, Cast, Entry, Module, Op, Predicate, Type, Value};
 use crate::isa::{self, Encoding, Instruction, IsaError, Operand, Special, Ty};
 use crate::native::{Dispatch, Program, Stage, StageIo};
 use crate::signature::Signatures;
@@ -65,6 +67,10 @@ const VGPRS: Variable = 129;
 
 /// How many variables there are.
 const VARIABLES: usize = VGPRS + 512;
+
+/// The bits the inline constant 1 / (2π) gives a 64-bit operand: the
+/// double truncated, as the console has it.
+const INVERSE_TWO_PI_DOUBLE: u64 = 0x3FC4_5F30_6DC9_C882;
 
 /// The context buffer's register: user data, then Ravana's own values.
 const CONTEXT_BYTES: u32 = 256;
@@ -201,6 +207,11 @@ pub(crate) struct Translator<'a> {
     group_reads: HashMap<u32, reduce::GroupRead>,
     /// The offset of the instruction being lowered.
     at: u32,
+    /// The address the first half of a merged stage jumps to its second
+    /// half with, as it starts in the scalar registers.
+    next_half: Option<[Value; 2]>,
+    /// The vertices a geometry program emits.
+    geometry: geometry::Emitted,
 }
 
 /// Translates `program`, whose container's signatures are `signatures`.
@@ -243,6 +254,22 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
             vertex::check_lanes(&instructions, &translator.group_reads)?;
             translator.vertex_interface(signatures, stage)?;
             translator.vertex_prologue(stage)?;
+            [0; 3]
+        }
+        (StageIo::Geometry(stage), Stage::Gs) => {
+            if blocks.len() != 1 {
+                return Err(Refusal::Feature("geometry programs with branches"));
+            }
+            translator.kind = Kind::Geometry;
+            translator.geometry_interface(signatures, stage)?;
+            translator.geometry_prologue();
+            [0; 3]
+        }
+        (StageIo::Vertex(stage), Stage::Es) => {
+            translator.kind = Kind::Vertex;
+            vertex::check_lanes(&instructions, &translator.group_reads)?;
+            translator.export_interface(signatures, stage)?;
+            translator.export_prologue(stage)?;
             [0; 3]
         }
         (StageIo::Mesh(stage), Stage::Ms) => {
@@ -316,6 +343,8 @@ impl<'a> Translator<'a> {
             present: None,
             group_reads: HashMap::new(),
             at: 0,
+            next_half: None,
+            geometry: geometry::Emitted::default(),
         }
     }
 
@@ -490,6 +519,48 @@ impl<'a> Translator<'a> {
         active
     }
 
+    /// The lane mask whose bit for this lane `condition` tests, when it is
+    /// a condition [`Translator::active`] made.
+    fn tested_mask(&self, condition: Value) -> Option<Value> {
+        let &Op::Compare(Predicate::Ne, bit, zero) = self.module.op_of(condition)? else {
+            return None;
+        };
+        let &Op::Binary(Binary::And, shifted, one) = self.module.op_of(bit)? else {
+            return None;
+        };
+        let &Op::Binary(Binary::LShr, mask, lane) = self.module.op_of(shifted)? else {
+            return None;
+        };
+        let pattern = self.module.int_value(zero) == Some(0)
+            && self.module.int_value(one) == Some(1)
+            && lane == self.lane;
+        pattern.then_some(mask)
+    }
+
+    /// The bits `value` holds in every lane of `half` active here: those of
+    /// a constant, or of the constant a vector write gave the lanes active
+    /// under a mask that holds every lane active now; `None` when unknown.
+    fn active_constant(&mut self, value: Value, half: u8) -> Option<u32> {
+        let bits = |translator: &Self, value: Value| {
+            translator
+                .module
+                .int_value(value)
+                .and_then(|value| u32::try_from(value & 0xFFFF_FFFF).ok())
+        };
+        if let Some(found) = bits(self, value) {
+            return Some(found);
+        }
+        let &Op::Select(condition, chosen, _) = self.module.op_of(value)? else {
+            return None;
+        };
+        let written = self.tested_mask(condition)?;
+        let now = self.scalar(if half == 0 { EXEC_LO } else { EXEC_HI });
+        if !self.module.bits_within(now, written) {
+            return None;
+        }
+        bits(self, chosen)
+    }
+
     /// Sets vector register `register` of `half` to `value` where the lane
     /// is active.
     fn set_vgpr(&mut self, register: u8, half: u8, value: Value) {
@@ -549,6 +620,9 @@ impl<'a> Translator<'a> {
     fn inline_float(&mut self, value: isa::InlineFloat, ty: Ty) -> Value {
         let float = value.value();
         match ty {
+            Ty::F64 | Ty::U64 if value == isa::InlineFloat::InverseTwoPi => {
+                self.long(INVERSE_TWO_PI_DOUBLE)
+            }
             Ty::F64 | Ty::U64 | Ty::PkF32 => self.long(f64::from(float).to_bits()),
             Ty::F16 | Ty::Pk16 => self.int(u32::from(half_bits(float))),
             _ => self.int(float.to_bits()),
@@ -1049,6 +1123,9 @@ impl<'a> Translator<'a> {
     fn describe_view_ids(&mut self, inputs: u32, outputs: u32) {
         let mut state = vec![inputs * 4, outputs * 4];
         state.extend(output::dependencies(inputs, outputs));
+        if self.kind == Kind::Geometry {
+            state.extend([0; 3]);
+        }
         let elements: Vec<u64> = state.iter().copied().map(u64::from).collect();
         let int = self.types.int;
         let array = self.module.array(elements.len() as u64, int);
@@ -1095,6 +1172,7 @@ impl<'a> Translator<'a> {
             threads: (self.kind == Kind::Compute).then_some(threads),
             wave_size: (self.kind == Kind::Compute).then_some(HOST_LANES),
             mesh: self.mesh_outputs(threads),
+            geometry: self.geometry_state(),
         });
         let (input_vectors, output_vectors) = (
             signature::vectors(&interface.inputs),
@@ -1130,6 +1208,7 @@ impl<'a> Translator<'a> {
             writes_special: special,
             sample_frequency,
             mesh: self.mesh_validation(),
+            geometry: self.geometry_validation(),
         });
         let (input_part, output_part) = if graphics {
             (

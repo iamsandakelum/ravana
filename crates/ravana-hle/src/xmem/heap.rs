@@ -15,7 +15,8 @@ use ravana_sys::vm;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::core::s;
 
-use super::{budget, region};
+use super::classes::Class;
+use super::{budget, graphics, region};
 
 /// Shift of the alignment field of allocation attributes, a log2.
 const ALIGNMENT_SHIFT: u64 = 24;
@@ -33,6 +34,9 @@ const ADDRESS_32BIT: u64 = 1 << 33;
 /// Shift of the memory type field (4 bits); type 0 is the cacheable heap,
 /// every other type graphics or physical memory.
 const MEMORY_TYPE_SHIFT: u64 = 29;
+
+/// The memory type of write-combined graphics memory.
+const WRITE_COMBINED_TYPE: u64 = 1;
 
 /// Shift of the page size field (2 bits).
 const PAGE_SIZE_SHIFT: u64 = 14;
@@ -149,6 +153,9 @@ pub(crate) unsafe extern "system" fn free_default(address: *mut c_void, attribut
         return;
     }
     if graphics(attributes) {
+        if graphics::free(address.addr(), 0, MEM_RELEASE).is_some() {
+            return;
+        }
         let bytes = region::committed_in_allocation(address.addr());
         if unsafe { vm::free(address.addr(), 0, MEM_RELEASE) }.is_ok() {
             budget::decommitted(bytes);
@@ -195,7 +202,9 @@ fn graphics(attributes: u64) -> bool {
 }
 
 /// A committed block of game graphics memory placed as `XMemVirtualAlloc`
-/// places it, in 2 MiB pages when asked. Returns its address, or 0.
+/// places it, in 2 MiB pages when asked, as a view of a section the GPU
+/// opens; private pages when there is no section for it. Returns its
+/// address, or 0.
 fn graphics_block(size: usize, attributes: u64, alignment: usize) -> usize {
     let large_pages = (attributes >> PAGE_SIZE_SHIFT) & 0x3 == PAGE_SIZE_2M;
     let alignment = if large_pages {
@@ -212,6 +221,12 @@ fn graphics_block(size: usize, attributes: u64, alignment: usize) -> usize {
             0
         };
     let placement = region::placement(flags, alignment);
+    let class = Class::ShaderWritable {
+        write_combined: (attributes >> MEMORY_TYPE_SHIFT) & 0xF == WRITE_COMBINED_TYPE,
+    };
+    if let Some(address) = graphics::block(size, placement, class) {
+        return address;
+    }
     match vm::allocate(None, size.max(1), COMMIT_RESERVE, PAGE_READWRITE, placement) {
         Ok(address) => {
             budget::committed(region::committed_in_allocation(address));

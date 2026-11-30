@@ -8,7 +8,8 @@ use ravana_sys::vm::{self, Placement};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQueryEx};
 
-use super::{budget, classes, physical};
+use super::classes::Class;
+use super::{budget, classes, graphics, physical};
 use crate::{FALSE, TRUE};
 
 /// `MEM_COMMIT`, also the committed state `VirtualQuery` reports.
@@ -75,6 +76,15 @@ const REACH_BITS: u64 = 37;
 /// Where memory above 4 GiB starts. The low 4 GiB stay free for the
 /// 32-bit requests the large pools would otherwise crowd out.
 const ABOVE_4G: usize = 1 << 32;
+
+/// Where Ravana's own views of game memory go: above every address the
+/// game is given, so they never take room it asks for later.
+pub(crate) const HOST_VIEWS: Placement = Placement {
+    lowest: 1 << REACH_BITS,
+    highest: 0,
+    alignment: 0,
+    top_down: false,
+};
 
 /// The highest address of the low 4 GiB.
 const BELOW_4G: usize = 0xFFFF_FFFF;
@@ -187,8 +197,9 @@ pub(crate) unsafe extern "system" fn virtual_query(
 
 /// Reserves or commits memory for the game as the console would: page size
 /// bits become placement and alignment, 64 KiB page reservations become
-/// placeholders for physical pages, and console protection bits go.
-/// Returns the address, or 0 when the host refuses.
+/// placeholders for physical pages, commits the GPU reaches become views of
+/// sections it can open, and console protection bits go. Returns the
+/// address, or 0 when the host refuses.
 pub(crate) fn allocate(base: usize, size: usize, kind: u32, flags: u64, protect: u32) -> usize {
     report_unknown(kind);
     let asked = protect;
@@ -205,6 +216,14 @@ pub(crate) fn allocate(base: usize, size: usize, kind: u32, flags: u64, protect:
     };
     if host_kind & MEM_REPLACE_PLACEHOLDER != 0 {
         physical::prepare_replace(base, size);
+    }
+    let class = Class::of(asked);
+    if host_kind & MEM_COMMIT != 0
+        && class.is_some()
+        && let Some(address) = graphics::commit(base, size, host_kind, protect, placement, class)
+    {
+        classes::note(address, size, asked);
+        return address;
     }
     let fresh = if base != 0 && host_kind & MEM_COMMIT != 0 {
         committed_in(base, base.saturating_add(size))
@@ -224,6 +243,7 @@ pub(crate) fn allocate(base: usize, size: usize, kind: u32, flags: u64, protect:
             address
         }
         Err(error) => {
+            let (largest, runs) = vm::largest_free(placement.lowest, placement.highest);
             tracing::warn!(
                 target: "xmem",
                 base = format_args!("{base:#x}"),
@@ -231,6 +251,8 @@ pub(crate) fn allocate(base: usize, size: usize, kind: u32, flags: u64, protect:
                 kind = format_args!("{kind:#x}"),
                 flags = format_args!("{flags:#x}"),
                 %error,
+                largest_free_mib = largest >> 20,
+                free_runs = runs,
                 "the host refused a memory request"
             );
             0
@@ -314,13 +336,17 @@ fn plan(base: usize, kind: u32, flags: u64, protect: u32) -> Plan {
 /// else from 4 GiB up to the width the field at bit 12 allows (47 bits
 /// less the field), 40 bits when it is 0, and never above the graphics
 /// layer's reach. The console keeps the game's memory below 2^40, and its
-/// ray-tracing builder refuses memory above.
+/// ray-tracing builder refuses memory above. The game's memory is placed
+/// from the top of its range down while the host's grows from the bottom
+/// up, so drivers filling the range cannot leave the game's large pools
+/// without room.
 pub(crate) fn placement(flags: u64, alignment: usize) -> Placement {
     if flags & ADDRESS_32BIT != 0 {
         return Placement {
             lowest: LOWEST_ADDRESS,
             highest: BELOW_4G,
             alignment,
+            top_down: true,
         };
     }
     let bits = match (flags >> WIDTH_SHIFT) & WIDTH_MASK {
@@ -331,6 +357,7 @@ pub(crate) fn placement(flags: u64, alignment: usize) -> Placement {
         lowest: ABOVE_4G,
         highest: (1_usize << bits.min(REACH_BITS)) - 1,
         alignment,
+        top_down: true,
     }
 }
 
@@ -399,7 +426,7 @@ mod tests {
         assert_ne!(address, 0);
         assert_eq!(address % (2 << 20), 0);
         assert!((ABOVE_4G..1 << 37).contains(&address));
-        unsafe { ravana_sys::vm::free(address, 0, 0x8000) }.unwrap();
+        assert_eq!(crate::xmem::graphics::free(address, 0, 0x8000), Some(true));
     }
 
     /// The structure is the console's 64 bytes.

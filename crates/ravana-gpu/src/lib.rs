@@ -4,12 +4,17 @@
 //! submitted, so the game keeps booting while the translation onto the
 //! PC's Direct3D 12 is built behind the same objects.
 
+mod arena;
 mod descriptor;
 mod device;
+mod directory;
 mod dxgi;
 mod features;
 mod fence;
+#[cfg(test)]
+mod fixed_tests;
 mod frame;
+mod group;
 mod host;
 mod list;
 mod memory;
@@ -17,9 +22,21 @@ mod names;
 mod object;
 mod pipeline;
 mod present;
+mod probe;
 mod queue;
+mod remap;
 mod resource;
+mod sampler;
 mod signature;
+mod target;
+mod texture;
+mod title;
+#[cfg(test)]
+mod title_tests;
+mod upload;
+mod view;
+mod views;
+mod vram;
 mod xg;
 
 use std::sync::OnceLock;
@@ -28,6 +45,7 @@ use ravana_core::Console;
 use ravana_formats::Pipes;
 
 pub use memory::{AllocRoutine, FreeRoutine, use_allocator};
+pub use title::memory_event;
 
 /// Shows the game's frames in `window`, the game's own window, as an
 /// address.
@@ -38,10 +56,14 @@ pub fn use_window(window: usize) {
 /// The console the game is told it runs on, once configured.
 static CONSOLE: OnceLock<Console> = OnceLock::new();
 
-/// Sets the console whose GPU the device describes. Only the first call
-/// counts; without one it is a Series X.
+/// Sets the console whose GPU the device describes, and starts making the
+/// PC's graphics device. Only the first call counts; without one it is a
+/// Series X.
 pub fn configure(console: Console) {
-    let _ = CONSOLE.set(console);
+    if CONSOLE.set(console).is_ok() {
+        host::prepare();
+        pipeline::prepare();
+    }
 }
 
 /// The console whose GPU the device describes.

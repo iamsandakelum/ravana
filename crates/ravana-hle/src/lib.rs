@@ -27,6 +27,7 @@ use ravana_core::Console;
 
 pub use vfs::mount;
 pub use window::on_window;
+pub use xmem::events::on_graphics_memory;
 
 /// Win32 `TRUE`.
 const TRUE: i32 = 1;

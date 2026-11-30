@@ -23,11 +23,15 @@ pub enum Need {
     TiledResources,
     /// Native 16-bit values.
     Native16,
+    /// 64-bit atomics on typed resources.
+    TypedAtomic64,
+    /// 64-bit atomics on resources from the heap.
+    HeapAtomic64,
 }
 
 impl Need {
     /// Every need.
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Int64,
         Self::Doubles,
         Self::Wave,
@@ -36,11 +40,13 @@ impl Need {
         Self::TypedUavLoad,
         Self::TiledResources,
         Self::Native16,
+        Self::TypedAtomic64,
+        Self::HeapAtomic64,
     ];
 
     /// Its bit in a [`Usage`].
-    const fn bit(self) -> u8 {
-        1 << self as u8
+    const fn bit(self) -> u16 {
+        1 << self as u16
     }
 
     /// Its shader flag.
@@ -54,6 +60,8 @@ impl Need {
             Self::TypedUavLoad => 0x2000,
             Self::TiledResources => 0x1000,
             Self::Native16 => 0x80_0020,
+            Self::TypedAtomic64 => 0x800_0000,
+            Self::HeapAtomic64 => 0x1_0000_0000,
         }
     }
 
@@ -68,13 +76,21 @@ impl Need {
             Self::TypedUavLoad => 0x800,
             Self::TiledResources => 0x100,
             Self::Native16 => 0x4_0000,
+            Self::TypedAtomic64 => 0x40_0000,
+            Self::HeapAtomic64 => 0x1000_0000,
         }
     }
 }
 
+/// The kind code of a raw buffer's handle.
+const RAW_BUFFER: u32 = 11;
+
+/// The kind code of a structured buffer's handle.
+const STRUCTURED_BUFFER: u32 = 12;
+
 /// The set of things a module uses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Usage(u8);
+pub struct Usage(u16);
 
 impl Usage {
     /// Adds `need`.
@@ -119,6 +135,15 @@ impl Module {
                 if name.starts_with("dx.op.textureLoad") && self.writable_view(arguments.get(1)) {
                     usage.add(Need::TypedUavLoad);
                 }
+                if name == "dx.op.atomicBinOp.i64" || name == "dx.op.atomicCompareExchange.i64" {
+                    let (kind, heap) = self.handle_origin(arguments.get(1));
+                    if kind.is_some_and(|kind| !matches!(kind, RAW_BUFFER | STRUCTURED_BUFFER)) {
+                        usage.add(Need::TypedAtomic64);
+                    }
+                    if heap {
+                        usage.add(Need::HeapAtomic64);
+                    }
+                }
                 if self.clamps(name, arguments) {
                     usage.add(Need::TiledResources);
                 }
@@ -156,6 +181,30 @@ impl Module {
             .first()
             .and_then(|&kind| self.int_value(kind))
             .is_some_and(|kind| kind & 0x1000 != 0)
+    }
+
+    /// The resource kind an annotated `handle` is given, without its flags,
+    /// and whether the handle comes from the heap.
+    fn handle_origin(&self, handle: Option<&Value>) -> (Option<u32>, bool) {
+        let Some(Op::Call(_, arguments)) = handle.and_then(|&handle| self.op_of(handle)) else {
+            return (None, false);
+        };
+        let kind = match arguments.get(2) {
+            Some(&Value::Constant(at)) => match self.constants.get(at as usize) {
+                Some((_, Constant::Aggregate(fields))) => fields
+                    .first()
+                    .and_then(|&kind| self.int_value(kind))
+                    .and_then(|kind| u32::try_from(kind & 0xFF).ok()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let heap = matches!(
+            arguments.get(1).and_then(|&created| self.op_of(created)),
+            Some(Op::Call(Value::Function(function), _))
+                if self.functions[*function as usize].name == "dx.op.createHandleFromHeap"
+        );
+        (kind, heap)
     }
 
     /// Whether a call of function `name` with `arguments` samples with a

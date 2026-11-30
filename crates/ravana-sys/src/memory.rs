@@ -1,6 +1,10 @@
 //! Physical memory and commit figures.
 
+use windows::Win32::System::ProcessStatus::{
+    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::{SysError, SysResult};
 
@@ -37,9 +41,52 @@ pub fn status() -> SysResult<MemoryStatus> {
     })
 }
 
+/// This process's memory, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessMemory {
+    /// Memory committed to it alone.
+    pub private: u64,
+    /// Its pages in physical memory.
+    pub working_set: u64,
+}
+
+/// This process's memory figures; zero where Windows does not give them.
+pub fn process() -> ProcessMemory {
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+        cb: u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS_EX>()).unwrap_or(u32::MAX),
+        ..Default::default()
+    };
+    let process = unsafe { GetCurrentProcess() };
+    let answered = unsafe {
+        K32GetProcessMemoryInfo(
+            process,
+            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    };
+    if !answered.as_bool() {
+        return ProcessMemory {
+            private: 0,
+            working_set: 0,
+        };
+    }
+    ProcessMemory {
+        private: u64::try_from(counters.PrivateUsage).unwrap_or(u64::MAX),
+        working_set: u64::try_from(counters.WorkingSetSize).unwrap_or(u64::MAX),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::status;
+    use super::{process, status};
+
+    /// The process has private memory and a working set.
+    #[test]
+    fn process_figures() {
+        let memory = process();
+        assert!(memory.private > 0);
+        assert!(memory.working_set > 0);
+    }
 
     /// The figures are present and ordered sensibly.
     #[test]

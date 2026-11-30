@@ -2,6 +2,7 @@
 //! ranks first for high performance, which on a laptop is the discrete card.
 
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_1;
@@ -16,6 +17,8 @@ use windows::Win32::Graphics::Dxgi::{
 pub(crate) struct Host {
     /// The device.
     device: ID3D12Device,
+    /// What it supports.
+    capabilities: ravana_d3d::probe::Capabilities,
 }
 
 impl Host {
@@ -34,18 +37,64 @@ impl Host {
         let mut device: Option<ID3D12Device> = None;
         unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &raw mut device) }?;
         let device = device.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        let capabilities = ravana_d3d::probe::device_capabilities(&device);
         tracing::info!(
             target: "d3d12",
             adapter = name,
             video_memory_mib = description.DedicatedVideoMemory >> 20,
+            shader_model = format_args!("{}.{}", capabilities.shader_model.0, capabilities.shader_model.1),
+            view_heap = capabilities.max_view_heap,
+            sampler_heap = capabilities.max_sampler_heap,
+            tiled_tier = capabilities.tiled_resources_tier,
+            typed_atomics64 = capabilities.atomic_int64_typed,
+            heap_atomics64 = capabilities.atomic_int64_heap,
+            relaxed_casting = capabilities.relaxed_format_casting,
             "the PC's graphics device"
         );
-        Ok(Self { device })
+        let missing = capabilities.missing();
+        if !missing.is_empty() {
+            tracing::error!(
+                target: "d3d12",
+                missing = missing.join(", "),
+                "the graphics card lacks what the game's graphics need"
+            );
+            return Err(windows::core::Error::from(E_FAIL));
+        }
+        Ok(Self {
+            device,
+            capabilities,
+        })
+    }
+
+    /// What the device supports.
+    pub(crate) const fn capabilities(&self) -> &ravana_d3d::probe::Capabilities {
+        &self.capabilities
     }
 
     /// The device.
     pub(crate) fn device(&self) -> &ID3D12Device {
         &self.device
+    }
+}
+
+/// Makes the PC's graphics device on a thread of its own, so it is ready
+/// by the time the game's graphics need it; callers before then wait.
+pub(crate) fn prepare() {
+    let started = Instant::now();
+    let spawned = std::thread::Builder::new()
+        .name(String::from("ravana gpu"))
+        .spawn(move || {
+            if let Some(host) = host() {
+                tracing::info!(
+                    target: "d3d12",
+                    ms = started.elapsed().as_millis(),
+                    "the PC's graphics device is ready"
+                );
+                crate::title::attach(host.device());
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::error!(target: "d3d12", %error, "no thread to make the graphics device");
     }
 }
 

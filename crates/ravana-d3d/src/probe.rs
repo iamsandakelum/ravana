@@ -6,13 +6,17 @@ use std::fmt;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D_SHADER_MODEL, D3D12_FEATURE, D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_D3D12_OPTIONS,
-    D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7,
-    D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_ARCHITECTURE1,
+    D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_D3D12_OPTIONS3, D3D12_FEATURE_D3D12_OPTIONS4,
+    D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_D3D12_OPTIONS9,
+    D3D12_FEATURE_D3D12_OPTIONS11, D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_D3D12_OPTIONS16,
+    D3D12_FEATURE_D3D12_OPTIONS19, D3D12_FEATURE_DATA_ARCHITECTURE1,
     D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3, D3D12_FEATURE_DATA_D3D12_OPTIONS4,
     D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS9, D3D12_FEATURE_DATA_D3D12_OPTIONS11,
     D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS16,
-    D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D12CreateDevice, ID3D12Device,
-    ID3D12Device3, ID3D12Device13,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS19, D3D12_FEATURE_DATA_SHADER_MODEL,
+    D3D12_FEATURE_SHADER_MODEL, D3D12CreateDevice, ID3D12Device, ID3D12Device3, ID3D12Device13,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG3_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
@@ -143,6 +147,58 @@ pub struct Capabilities {
     pub existing_heap_from_address_range: bool,
     /// Whether the adapter shares memory with the processor (unified memory).
     pub uma: bool,
+    /// Whether typed unordered-access loads cover the additional formats.
+    pub typed_uav_loads: bool,
+    /// Whether programs can use 64-bit integers.
+    pub int64_ops: bool,
+    /// Whether programs can use native 16-bit types.
+    pub native_16_bit: bool,
+    /// Whether pixel programs can read barycentrics and attributes at
+    /// vertices.
+    pub barycentrics: bool,
+    /// Whether 64-bit atomics work on typed resources.
+    pub atomic_int64_typed: bool,
+    /// Whether 64-bit atomics work on resources in descriptor heaps.
+    pub atomic_int64_heap: bool,
+    /// Whether formats of one family cast freely.
+    pub relaxed_format_casting: bool,
+    /// The most descriptors a shader-visible view heap may hold, 0 when
+    /// the runtime does not say.
+    pub max_view_heap: u32,
+    /// The most descriptors a shader-visible sampler heap may hold, 0 when
+    /// the runtime does not say.
+    pub max_sampler_heap: u32,
+    /// Whether samplers filter anisotropically with point mips.
+    pub aniso_point_mip: bool,
+}
+
+impl Capabilities {
+    /// What the translated programs and the runtime need that the device
+    /// lacks, by name; empty when it has everything.
+    #[must_use]
+    pub fn missing(&self) -> Vec<&'static str> {
+        [
+            (self.shader_model >= (6, 7), "shader model 6.7"),
+            (self.resource_binding_tier >= 3, "resource binding tier 3"),
+            (self.mesh_shader_tier >= 10, "mesh shaders"),
+            (self.enhanced_barriers, "enhanced barriers"),
+            (self.gpu_upload_heap, "GPU upload heaps"),
+            (
+                self.existing_heap_from_file_mapping,
+                "heaps over file mappings",
+            ),
+            (self.typed_uav_loads, "typed unordered-access loads"),
+            (self.wave_ops, "wave operations"),
+            (self.int64_ops, "64-bit integers in programs"),
+            (self.native_16_bit, "native 16-bit types in programs"),
+            (self.barycentrics, "barycentrics"),
+            (self.tiled_resources_tier >= 2, "tiled resources tier 2"),
+        ]
+        .into_iter()
+        .filter(|&(has, _)| !has)
+        .map(|(_, what)| what)
+        .collect()
+    }
 }
 
 /// The answers about one adapter.
@@ -268,23 +324,38 @@ fn describe_output(output: &IDXGIOutput) -> Option<Output> {
 fn capabilities(adapter: &IDXGIAdapter4) -> Option<Capabilities> {
     let mut device: Option<ID3D12Device> = None;
     unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &raw mut device) }.ok()?;
-    let device = device?;
+    Some(device_capabilities(&device?))
+}
+
+/// What `device` supports.
+#[must_use]
+pub fn device_capabilities(device: &ID3D12Device) -> Capabilities {
     let options: D3D12_FEATURE_DATA_D3D12_OPTIONS =
-        feature(&device, D3D12_FEATURE_D3D12_OPTIONS).unwrap_or_default();
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS).unwrap_or_default();
     let waves: D3D12_FEATURE_DATA_D3D12_OPTIONS1 =
-        feature(&device, D3D12_FEATURE_D3D12_OPTIONS1).unwrap_or_default();
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS1).unwrap_or_default();
     let ray_tracing: D3D12_FEATURE_DATA_D3D12_OPTIONS5 =
-        feature(&device, D3D12_FEATURE_D3D12_OPTIONS5).unwrap_or_default();
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS5).unwrap_or_default();
     let mesh: D3D12_FEATURE_DATA_D3D12_OPTIONS7 =
-        feature(&device, D3D12_FEATURE_D3D12_OPTIONS7).unwrap_or_default();
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS7).unwrap_or_default();
     let barriers: D3D12_FEATURE_DATA_D3D12_OPTIONS12 =
-        feature(&device, D3D12_FEATURE_D3D12_OPTIONS12).unwrap_or_default();
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS12).unwrap_or_default();
     let upload: D3D12_FEATURE_DATA_D3D12_OPTIONS16 =
-        feature(&device, D3D12_FEATURE_D3D12_OPTIONS16).unwrap_or_default();
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS16).unwrap_or_default();
     let architecture: D3D12_FEATURE_DATA_ARCHITECTURE1 =
-        feature(&device, D3D12_FEATURE_ARCHITECTURE1).unwrap_or_default();
-    Some(Capabilities {
-        shader_model: shader_model(&device),
+        feature(device, D3D12_FEATURE_ARCHITECTURE1).unwrap_or_default();
+    let interpolation: D3D12_FEATURE_DATA_D3D12_OPTIONS3 =
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS3).unwrap_or_default();
+    let low_precision: D3D12_FEATURE_DATA_D3D12_OPTIONS4 =
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS4).unwrap_or_default();
+    let typed_atomics: D3D12_FEATURE_DATA_D3D12_OPTIONS9 =
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS9).unwrap_or_default();
+    let heap_atomics: D3D12_FEATURE_DATA_D3D12_OPTIONS11 =
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS11).unwrap_or_default();
+    let heaps: D3D12_FEATURE_DATA_D3D12_OPTIONS19 =
+        feature(device, D3D12_FEATURE_D3D12_OPTIONS19).unwrap_or_default();
+    Capabilities {
+        shader_model: shader_model(device),
         wave_ops: waves.WaveOps.as_bool(),
         wave_lanes_min: waves.WaveLaneCountMin,
         wave_lanes_max: waves.WaveLaneCountMax,
@@ -297,7 +368,19 @@ fn capabilities(adapter: &IDXGIAdapter4) -> Option<Capabilities> {
         existing_heap_from_file_mapping: device.cast::<ID3D12Device3>().is_ok(),
         existing_heap_from_address_range: device.cast::<ID3D12Device13>().is_ok(),
         uma: architecture.UMA.as_bool(),
-    })
+        typed_uav_loads: options.TypedUAVLoadAdditionalFormats.as_bool(),
+        int64_ops: waves.Int64ShaderOps.as_bool(),
+        native_16_bit: low_precision.Native16BitShaderOpsSupported.as_bool(),
+        barycentrics: interpolation.BarycentricsSupported.as_bool(),
+        atomic_int64_typed: typed_atomics.AtomicInt64OnTypedResourceSupported.as_bool(),
+        atomic_int64_heap: heap_atomics
+            .AtomicInt64OnDescriptorHeapResourceSupported
+            .as_bool(),
+        relaxed_format_casting: barriers.RelaxedFormatCastingSupported.as_bool(),
+        max_view_heap: heaps.MaxViewDescriptorHeapSize,
+        max_sampler_heap: heaps.MaxSamplerDescriptorHeapSize,
+        aniso_point_mip: heaps.AnisoFilterWithPointMipSupported.as_bool(),
+    }
 }
 
 /// One feature-support structure, or `None` when the runtime does not know
