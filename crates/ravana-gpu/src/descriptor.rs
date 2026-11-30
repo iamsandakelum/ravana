@@ -218,6 +218,13 @@ static UNFIT: AtomicU64 = AtomicU64::new(0);
 /// How many views the card would not take are described in the log.
 const UNFIT_LOGGED: u64 = 16;
 
+/// Placed views of textures, left views of nothing until placed textures
+/// are made, since the start.
+static PLACED_TEXTURES: AtomicU64 = AtomicU64::new(0);
+
+/// How many placed views of textures are described in the log.
+const PLACED_LOGGED: u64 = 8;
+
 /// Texture views written so far.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TextureViews {
@@ -474,8 +481,98 @@ pub(crate) unsafe extern "system" fn create_unordered_access_view(
     unsafe { write_buffer_view(destination, words) };
 }
 
-/// `CreatePlacedRawShaderResourceViewX` and its unordered twin.
-pub(crate) extern "system" fn create_placed_raw_view(_device: *mut c_void) {}
+/// Where a placed view's memory starts: the address its view words 10 and
+/// 11 hold.
+fn placed_address(view: &[u32; 16]) -> u64 {
+    u64::from(view[10]) | u64::from(view[11]) << 32
+}
+
+/// Writes at `destination` the view of nothing a placed view of a texture
+/// shows, writable or not, and notes it: placed textures are not made yet.
+///
+/// # Safety
+///
+/// `destination` is 0 or a 32-byte descriptor slot.
+unsafe fn write_placed_texture(view: &[u32; 16], writable: bool, destination: u64) {
+    if PLACED_TEXTURES.fetch_add(1, Ordering::Relaxed) < PLACED_LOGGED {
+        tracing::warn!(
+            target: "d3d12",
+            dimension = view[1],
+            format = view[0],
+            address = format_args!("{:#x}", placed_address(view)),
+            writable,
+            "a placed view of a texture, which Ravana does not make yet; it shows nothing"
+        );
+    }
+    if destination != 0 {
+        let words = group::null_words(view[1], writable);
+        unsafe { std::ptr::write_unaligned(destination as *mut [u32; 8], words) };
+    }
+}
+
+/// `CreatePlacedRawShaderResourceViewX(resource, view, destination)`: a
+/// view of memory the game placed itself, at the address view words 10 and
+/// 11 hold, with no resource object. A buffer view becomes a V# there; a
+/// texture view, a view of nothing.
+///
+/// # Safety
+///
+/// `view` is null or the game's 16-word view description; `destination`
+/// is 0 or a slot.
+pub(crate) unsafe extern "system" fn create_placed_shader_resource_view(
+    _device: *mut c_void,
+    _resource: *const [u32; 14],
+    view: *const [u32; 16],
+    destination: u64,
+) {
+    if view.is_null() {
+        return;
+    }
+    let view = unsafe { view.read_unaligned() };
+    if view[1] != BUFFER_VIEW {
+        unsafe { write_placed_texture(&view, false, destination) };
+        return;
+    }
+    let words = view::buffer(
+        placed_address(&view),
+        [view[4], view[5], view[6], view[7]],
+        view[8] & RAW_VIEW != 0,
+        view[0],
+        view[2],
+    );
+    unsafe { write_buffer_view(destination, words) };
+}
+
+/// `CreatePlacedRawUnorderedAccessViewX(resource, view, destination)`: as
+/// [`create_placed_shader_resource_view`], writable.
+///
+/// # Safety
+///
+/// `view` is null or the game's 16-word view description; `destination`
+/// is 0 or a slot.
+pub(crate) unsafe extern "system" fn create_placed_unordered_access_view(
+    _device: *mut c_void,
+    _resource: *const [u32; 14],
+    view: *const [u32; 16],
+    destination: u64,
+) {
+    if view.is_null() {
+        return;
+    }
+    let view = unsafe { view.read_unaligned() };
+    if view[1] != BUFFER_VIEW {
+        unsafe { write_placed_texture(&view, true, destination) };
+        return;
+    }
+    let words = view::buffer(
+        placed_address(&view),
+        [view[2], view[3], view[4], view[5]],
+        view[8] & RAW_VIEW != 0,
+        view[0],
+        view::IDENTITY,
+    );
+    unsafe { write_buffer_view(destination, words) };
+}
 
 /// `CopyDescriptorsSimple(count, destination, source, type)`: descriptors
 /// are bytes at their handles.
@@ -634,7 +731,59 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap;
     use windows::core::Interface;
 
-    use super::{HeapDesc, Placement, copy, copy_simple, create_heap, start};
+    use super::{
+        HeapDesc, Placement, copy, copy_simple, create_heap, create_placed_shader_resource_view,
+        create_placed_unordered_access_view, start,
+    };
+    use crate::{group, view};
+
+    /// A placed buffer's resource description: a buffer of `width` bytes.
+    fn placed_buffer(width: u32) -> [u32; 14] {
+        [1, 0, 0, 0, width, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0]
+    }
+
+    /// A raw view of the game's own memory, as the game makes the 128 bytes
+    /// of matrices a blit reads, becomes the raw V# of that memory; a
+    /// structured unordered view takes its stride; a view of a placed
+    /// texture shows nothing.
+    #[test]
+    fn placed_views_name_the_game_memory() {
+        let address = 0xF5C9_62E0_u32;
+        let raw = [39, 1, 0x1688, 0, 0, 0, 32, 0, 1, 0, address, 0, 0, 0, 0, 0];
+        let (small, large) = (placed_buffer(128), placed_buffer(1024));
+        let mut slot = [0xAA_u32; 8];
+        unsafe {
+            create_placed_shader_resource_view(
+                std::ptr::null_mut(),
+                &raw const small,
+                &raw const raw,
+                slot.as_mut_ptr() as u64,
+            );
+        }
+        let expected = view::raw(u64::from(address), 128);
+        assert_eq!(slot[..4], expected);
+        assert_eq!(slot[4..], [0; 4]);
+        let structured = [0, 1, 2, 0, 3, 48, 0, 0, 0, 0, 0x2000, 0x7, 0, 0, 0, 0];
+        unsafe {
+            create_placed_unordered_access_view(
+                std::ptr::null_mut(),
+                &raw const large,
+                &raw const structured,
+                slot.as_mut_ptr() as u64,
+            );
+        }
+        assert_eq!(slot[..4], view::structured(0x7_0000_2000 + 2 * 48, 48, 3));
+        let texture = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, 0x4000, 0, 0, 0, 0, 0];
+        unsafe {
+            create_placed_shader_resource_view(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &raw const texture,
+                slot.as_mut_ptr() as u64,
+            );
+        }
+        assert_eq!(slot, group::null_words(4, false));
+    }
 
     /// A description followed by a placement, as newer games pass it.
     #[repr(C)]

@@ -14,6 +14,7 @@
 mod opcodes;
 mod operand;
 mod text;
+mod vectors;
 
 use std::collections::BTreeMap;
 
