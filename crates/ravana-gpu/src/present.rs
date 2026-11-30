@@ -26,6 +26,15 @@
 //! be drawn before the work that follows, so a front buffer is never drawn
 //! from while the game renders into it again, and a frame the presenter
 //! skips never holds either queue.
+//!
+//! A window nobody can see takes no frames: minimised, behind the lock
+//! screen, or on a display that is off. A frame the display has not taken
+//! within [`DISPLAY_WAIT_MS`] of being drawn, twice in a row, or a present
+//! Windows calls occluded, makes the window unseen: frames are then neither
+//! drawn nor presented and nothing waits for the display, so the game keeps
+//! its own frame clock. Each frame looks again without waiting, and frames
+//! are shown again once the display takes them and a test present finds
+//! the window visible.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,7 +42,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ravana_core::Screen;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HWND, RECT, WAIT_OBJECT_0,
+};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1, D3D12_BLEND, D3D12_BLEND_DESC, D3D12_BLEND_INV_SRC_ALPHA,
@@ -65,8 +76,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
     DXGI_FRAME_PRESENTATION_MODE_COMPOSED, DXGI_FRAME_STATISTICS, DXGI_FRAME_STATISTICS_MEDIA,
-    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_PRESENT_TEST,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory2, IDXGIFactory5,
     IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChainMedia,
@@ -76,7 +87,7 @@ use windows::Win32::System::Threading::{
     CreateEventW, INFINITE, WaitForSingleObject, WaitForSingleObjectEx,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
-use windows::core::Interface;
+use windows::core::{HRESULT, Interface};
 
 use crate::host;
 use crate::sync::Signalled;
@@ -85,8 +96,13 @@ use crate::texture::HostTexture;
 /// Buffers the swap chain cycles through.
 const BUFFERS: u32 = 3;
 
-/// How long a present waits for the display at most, in milliseconds.
-const DISPLAY_WAIT_MS: u32 = 1000;
+/// How long a present waits for the display to take the frame before,
+/// once that frame is drawn, in milliseconds.
+const DISPLAY_WAIT_MS: u32 = 100;
+
+/// Frames in a row the display may leave untaken before the window counts
+/// as unseen.
+const UNTAKEN_BEFORE_UNSEEN: u32 = 2;
 
 /// How long the presenter waits for the game's queue to submit a frame's
 /// signal before it draws the frame as it is.
@@ -483,6 +499,8 @@ struct Presenter {
     blit: Option<Blit>,
     /// Whether a frame-latency slot was taken that no present gave back.
     holding: bool,
+    /// Whether the window can be seen.
+    sight: Sight,
     /// The last order value the presenter's queue signalled done.
     released: u64,
     /// Whether frames may go to the display between its refreshes.
@@ -503,6 +521,17 @@ struct Presenter {
     /// The route last logged: whether straight to the display, and the
     /// display.
     route: Option<(bool, String)>,
+}
+
+/// Whether the window can be seen, and how many frames in a row the
+/// display has not taken in time.
+#[derive(Debug, Default, Clone, Copy)]
+struct Sight {
+    /// Whether the window cannot be seen, so frames are not shown and
+    /// nothing waits for the display.
+    unseen: bool,
+    /// Frames in a row the display has not taken in time.
+    untaken: u32,
 }
 
 /// How frames go to the display.
@@ -859,6 +888,7 @@ impl Presenter {
             flags,
             blit: None,
             holding: false,
+            sight: Sight::default(),
             released: 0,
             tearing: if tearing && !vsync {
                 Tearing::Allowed
@@ -1062,18 +1092,28 @@ impl Presenter {
     }
 
     /// Shows one frame, `shown` drawn into it when there is one, once the
-    /// game's work on the frame of order value `value` is done. A minimised
-    /// window shows nothing and takes no frame-latency slot; a slot taken
-    /// by a frame that failed is used by the next one.
+    /// game's work on the frame of order value `value` is done. A window
+    /// that cannot be seen shows nothing; a minimised one takes no
+    /// frame-latency slot, and a slot taken by a frame that failed or was
+    /// not shown is used by the next one.
     fn present(&mut self, shown: Option<&Shown>, value: Option<u64>) -> windows::core::Result<()> {
         let size = client_size(self.window);
         if size.0 == 0 || size.1 == 0 {
+            self.see(false);
             return Ok(());
         }
         if !self.holding {
-            let _ = unsafe { WaitForSingleObjectEx(self.waitable, DISPLAY_WAIT_MS, true) };
+            if !self.take_slot() {
+                return Ok(());
+            }
             self.holding = true;
         }
+        if self.sight.unseen
+            && unsafe { self.swap_chain.Present(0, DXGI_PRESENT_TEST) } == DXGI_STATUS_OCCLUDED
+        {
+            return Ok(());
+        }
+        self.see(true);
         if size != self.size {
             self.resize(size)?;
         }
@@ -1130,28 +1170,71 @@ impl Presenter {
         if let Some(pending) = self.pending.get_mut(index) {
             *pending = self.signalled;
         }
-        self.show()?;
+        let status = self.show()?;
         self.holding = false;
+        if status == DXGI_STATUS_OCCLUDED {
+            self.see(false);
+        }
         self.count_present();
         Ok(())
     }
 
+    /// Takes a frame-latency slot: once the frame before is drawn, waits
+    /// for the display to take it, at most [`DISPLAY_WAIT_MS`], or not at
+    /// all while the window cannot be seen. Whether a slot was taken; the
+    /// display leaving frames untaken [`UNTAKEN_BEFORE_UNSEEN`] times in a
+    /// row makes the window unseen.
+    fn take_slot(&mut self) -> bool {
+        let wait = if self.sight.unseen {
+            0
+        } else {
+            let _ = self.wait_for(self.signalled);
+            DISPLAY_WAIT_MS
+        };
+        let taken = unsafe { WaitForSingleObjectEx(self.waitable, wait, true) } == WAIT_OBJECT_0;
+        if taken {
+            self.sight.untaken = 0;
+        } else if !self.sight.unseen {
+            self.sight.untaken += 1;
+            if self.sight.untaken >= UNTAKEN_BEFORE_UNSEEN {
+                self.see(false);
+            }
+        }
+        taken
+    }
+
+    /// Notes whether the window can be seen, and logs each change. The
+    /// time it was unseen is not counted between frames.
+    fn see(&mut self, visible: bool) {
+        if self.sight.unseen != visible {
+            return;
+        }
+        self.sight.unseen = !visible;
+        self.sight.untaken = 0;
+        self.last = None;
+        self.shown = (0, 0);
+        if visible {
+            tracing::info!(target: "d3d12", "the window is visible again");
+        } else {
+            tracing::info!(target: "d3d12", "the window can't be seen: frames keep the game's pace without the display");
+        }
+    }
+
     /// Presents the buffer drawn: at once where the pacing says, else at
-    /// the next refresh. A present at once the card refuses is made at the
-    /// refresh, and none is asked at once again.
-    fn show(&mut self) -> windows::core::Result<()> {
+    /// the next refresh; the present's status. A present at once the card
+    /// refuses is made at the refresh, and none is asked at once again.
+    fn show(&mut self) -> windows::core::Result<HRESULT> {
         if self.tearing == Tearing::Allowed && self.pacing == Some(Pacing::AtOnce) {
-            let shown = unsafe { self.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) }.ok();
+            let shown = unsafe { self.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) };
             if shown.is_ok() {
-                return Ok(());
+                return Ok(shown);
             }
-            if let Err(error) = &shown {
-                tracing::warn!(target: "d3d12", %error, "vrr: off, the card refused a frame shown at once; frames wait for the refresh from now on");
-            }
+            tracing::warn!(target: "d3d12", error = %windows::core::Error::from(shown), "vrr: off, the card refused a frame shown at once; frames wait for the refresh from now on");
             self.tearing = Tearing::Refused;
             self.pacing = Some(Pacing::Uneven);
         }
-        unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) }.ok()
+        let shown = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };
+        shown.ok().map(|()| shown)
     }
 
     /// Counts a present: the time since the one before, the time between

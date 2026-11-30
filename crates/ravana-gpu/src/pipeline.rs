@@ -22,6 +22,7 @@ mod recipe;
 pub(crate) mod rect_tests;
 mod root;
 mod state;
+mod stored;
 mod warm;
 mod why;
 mod workers;
