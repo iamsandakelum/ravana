@@ -1140,8 +1140,8 @@ impl<'a> Translator<'a> {
     }
 
     /// The handle of the resource heap's descriptor `index`, a raw buffer
-    /// read and written, rasterizer ordered in an ordered section; `varying`
-    /// when lanes may differ.
+    /// read and written, rasterizer ordered in an ordered section while
+    /// [`image::ORDER_BY_VIEWS`] says so; `varying` when lanes may differ.
     fn heap_buffer(&mut self, index: Value, varying: bool) -> Value {
         let types = self.types;
         let flag = self.module.bool(varying);
@@ -1154,7 +1154,7 @@ impl<'a> Translator<'a> {
             &[index, no, flag],
         );
         let props = self.module.properties_type();
-        let ordered = if self.ordering {
+        let ordered = if image::ORDER_BY_VIEWS && self.ordering {
             properties::RASTERIZER_ORDERED
         } else {
             0
