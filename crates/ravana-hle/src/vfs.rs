@@ -1,8 +1,9 @@
 //! The game's view of storage. On the console the game's package is the
 //! drive `G:` and its scratch space the drive `T:`; Ravana maps those
-//! letters to the game folder and to a temporary folder of its own. Any
-//! path that ends up inside the game folder, whichever way it was written,
-//! is read-only.
+//! letters to the game folder and to a temporary folder of its own. The
+//! game writes only there and in its storage `S:`: every other path,
+//! however it is written, is read-only, so neither the game folder nor
+//! anything else on this PC is ever changed by the game.
 
 use std::ffi::OsString;
 use std::ffi::c_char;
@@ -40,7 +41,8 @@ struct Drives {
 pub(crate) struct HostPath {
     /// The host path, UTF-16 and NUL-terminated.
     pub(crate) wide: Vec<u16>,
-    /// Whether the path lies in the game folder, which is read-only.
+    /// Whether the game may not write there: anywhere but its scratch
+    /// drive `T:` and its storage `S:`.
     pub(crate) protected: bool,
 }
 
@@ -120,12 +122,18 @@ pub(crate) fn resolve(path: &[u16]) -> HostPath {
     let mut host = mapped(path).unwrap_or_else(|| path.to_vec());
     let protected = DRIVES
         .get()
-        .is_some_and(|drives| inside(&full_path(&host), &drives.game));
+        .is_some_and(|drives| !writable(&full_path(&host), drives));
     host.push(0);
     HostPath {
         wide: host,
         protected,
     }
+}
+
+/// Whether the game may write at the full host path `full`: inside its
+/// scratch drive `T:` or its storage `S:`, and nowhere else.
+fn writable(full: &[u16], drives: &Drives) -> bool {
+    inside(full, &drives.temp) || STORAGE.get().is_some_and(|storage| inside(full, storage))
 }
 
 /// The host form of a path on a mapped drive, or `None` for other paths.
@@ -304,14 +312,18 @@ mod tests {
         assert_eq!(mapped(&wide("relative\\path")), None);
     }
 
-    /// Everything in the game folder is protected, the rest is not.
+    /// The game writes only in its scratch drive: the game folder, other
+    /// drives and every other folder of this PC are protected.
     #[test]
-    fn protects_the_game_folder() {
+    fn protects_everything_but_the_scratch_drive() {
         mounted();
         assert!(resolve(&wide("G:\\save.dat")).protected);
         assert!(resolve(&wide("e:\\games\\title\\x.bin")).protected);
         assert!(!resolve(&wide("T:\\x.bin")).protected);
-        assert!(!resolve(&wide("E:\\Games\\Title2\\x.bin")).protected);
+        assert!(!resolve(&wide("c:\\temp\\ravana\\x.bin")).protected);
+        assert!(resolve(&wide("E:\\Games\\Title2\\x.bin")).protected);
+        assert!(resolve(&wide("D:\\decorations\\presets\\x.bin")).protected);
+        assert!(resolve(&wide("C:\\Temp\\Ravana2\\x.bin")).protected);
         assert!(inside(&wide("E:\\Games\\Title"), &wide("E:\\Games\\Title")));
     }
 }
