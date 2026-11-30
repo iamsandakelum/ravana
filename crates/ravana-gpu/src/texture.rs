@@ -196,6 +196,15 @@ impl HostTexture {
         }
     }
 
+    /// Whether a view of console format `format` shows the texture's data
+    /// as that format reads it: no format, its own, or one of its family.
+    pub(crate) fn shows(&self, format: u32) -> bool {
+        let wanted = pc_format(format);
+        format == 0
+            || wanted == pc_format(self.console)
+            || matches!((typeless(wanted), typeless(self.typed)), (Some(view), Some(own)) if view == own)
+    }
+
     /// The first slot of the group of views `key` names, made by `make` the
     /// first time.
     pub(crate) fn group(

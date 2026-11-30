@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use ravana_shader::native::RootParameter;
 use ravana_sys::cpu::{self, Priority};
 
-use crate::pipeline::describe::{Description, Method};
+use crate::pipeline::describe::{Description, METHODS, Method};
 use crate::pipeline::make::{self, Pipeline, Timing};
 use crate::pipeline::why::Why;
 use crate::pipeline::{cache, library, program};
@@ -219,21 +219,21 @@ fn f64_of(value: u64) -> f64 {
 #[derive(Debug)]
 struct Stats {
     /// Creation calls per method.
-    calls: [AtomicU64; 6],
+    calls: [AtomicU64; METHODS],
     /// New pipelines per method.
-    created: [AtomicU64; 6],
+    created: [AtomicU64; METHODS],
     /// Calls declined per method, which the game then makes another way.
-    declined: [AtomicU64; 6],
+    declined: [AtomicU64; METHODS],
     /// Pipelines built, per method.
-    built: [AtomicU64; 6],
+    built: [AtomicU64; METHODS],
     /// Pipelines with no PC pipeline, per method.
-    refused: [AtomicU64; 6],
+    refused: [AtomicU64; METHODS],
     /// Why pipelines were refused or declined: count and an example.
     reasons: Mutex<Option<HashMap<String, (u64, String)>>>,
     /// Time spent on programs per pipeline.
     programs: Histogram,
     /// Time spent making PC pipelines, per method.
-    pipelines: [Histogram; 6],
+    pipelines: [Histogram; METHODS],
     /// Time the game's threads spent in creation calls.
     call_times: Histogram,
     /// When progress was last logged, in milliseconds from the first
@@ -246,14 +246,14 @@ struct Stats {
 
 /// The counts.
 static STATS: Stats = Stats {
-    calls: [const { AtomicU64::new(0) }; 6],
-    created: [const { AtomicU64::new(0) }; 6],
-    declined: [const { AtomicU64::new(0) }; 6],
-    built: [const { AtomicU64::new(0) }; 6],
-    refused: [const { AtomicU64::new(0) }; 6],
+    calls: [const { AtomicU64::new(0) }; METHODS],
+    created: [const { AtomicU64::new(0) }; METHODS],
+    declined: [const { AtomicU64::new(0) }; METHODS],
+    built: [const { AtomicU64::new(0) }; METHODS],
+    refused: [const { AtomicU64::new(0) }; METHODS],
     reasons: Mutex::new(None),
     programs: Histogram::new(),
-    pipelines: [const { Histogram::new() }; 6],
+    pipelines: [const { Histogram::new() }; METHODS],
     call_times: Histogram::new(),
     reported: AtomicU64::new(0),
     listed: AtomicU64::new(0),
@@ -503,7 +503,7 @@ fn finished(pipeline: &Pipeline, description: &Description, timing: Timing) {
 }
 
 /// The sum of `counts`.
-fn total(counts: &[AtomicU64; 6]) -> u64 {
+fn total(counts: &[AtomicU64; METHODS]) -> u64 {
     counts
         .iter()
         .map(|count| count.load(Ordering::Relaxed))
@@ -513,7 +513,7 @@ fn total(counts: &[AtomicU64; 6]) -> u64 {
 /// What each method has made so far, those it was called for: calls, new
 /// pipelines, declined, built and refused, and build times.
 fn by_method() -> String {
-    let load = |counts: &[AtomicU64; 6], index: usize| counts[index].load(Ordering::Relaxed);
+    let load = |counts: &[AtomicU64; METHODS], index: usize| counts[index].load(Ordering::Relaxed);
     Method::ALL
         .iter()
         .filter(|method| load(&STATS.calls, method.index()) > 0)

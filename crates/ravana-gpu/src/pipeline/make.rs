@@ -49,8 +49,9 @@ pub(crate) struct Pipeline {
     key: Key,
     /// The method that first made it.
     method: Method,
-    /// What it is built from, until a worker takes it.
-    description: Mutex<Option<Description>>,
+    /// What it is built from, kept so pipelines can be made from it with
+    /// parts of its state changed; `None` for pipelines never built.
+    description: Option<Arc<Description>>,
     /// The built pipeline, or why there is none.
     built: OnceLock<Result<Built, Why>>,
     /// Whether a worker has taken it.
@@ -66,7 +67,7 @@ impl Pipeline {
             kind: description.kind,
             key: description.key,
             method,
-            description: Mutex::new(Some(description)),
+            description: Some(Arc::new(description)),
             built: OnceLock::new(),
             taken: AtomicBool::new(false),
             wanted: AtomicBool::new(false),
@@ -79,7 +80,7 @@ impl Pipeline {
             kind,
             key: [0; 32],
             method,
-            description: Mutex::new(None),
+            description: None,
             built: OnceLock::new(),
             taken: AtomicBool::new(true),
             wanted: AtomicBool::new(false),
@@ -95,7 +96,7 @@ impl Pipeline {
             kind,
             key: [0x7E; 32],
             method: Method::Graphics,
-            description: Mutex::new(None),
+            description: None,
             built: OnceLock::new(),
             taken: AtomicBool::new(true),
             wanted: AtomicBool::new(false),
@@ -168,14 +169,16 @@ impl Pipeline {
     }
 
     /// Takes it for building; `None` when a worker has it already.
-    pub(crate) fn take(&self) -> Option<Description> {
+    pub(crate) fn take(&self) -> Option<Arc<Description>> {
         if self.taken.swap(true, Ordering::AcqRel) {
             return None;
         }
-        self.description
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+        self.description.clone()
+    }
+
+    /// What it is built from, if it is built at all.
+    pub(crate) fn description(&self) -> Option<&Description> {
+        self.description.as_deref()
     }
 
     /// Builds it from `description`, taken by [`Pipeline::take`]; how long

@@ -26,6 +26,7 @@ mod names;
 mod object;
 mod own;
 mod pipeline;
+mod placed;
 mod pool;
 mod present;
 mod probe;
