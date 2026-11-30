@@ -65,6 +65,9 @@ struct Job {
     desc: TextureDesc,
     /// Its first byte in title memory.
     address: u64,
+    /// The game's texture, held until its memory has been read; `None` for
+    /// memory that is not a game's resource.
+    _held: Option<crate::resource::Held>,
 }
 
 /// The uploads waiting, and woken as they arrive.
@@ -96,14 +99,20 @@ fn waiting() -> &'static Waiting {
 }
 
 /// Queues the upload of `texture` from the console layout `desc` at
-/// `address`.
-pub(crate) fn enqueue(texture: Arc<HostTexture>, desc: TextureDesc, address: u64) {
+/// `address`, keeping the game's texture `held` until it is read.
+pub(crate) fn enqueue(
+    texture: Arc<HostTexture>,
+    desc: TextureDesc,
+    address: u64,
+    held: Option<crate::resource::Held>,
+) {
     let waiting = waiting();
     PENDING.fetch_add(1, Ordering::AcqRel);
     lock(&waiting.jobs).push_back(Job {
         texture,
         desc,
         address,
+        _held: held,
     });
     waiting.arrived.notify_one();
 }
@@ -497,7 +506,12 @@ mod tests {
             .tile(&mut tiled[start..], 0, 0, &rows, 64 * 4, 64 * 4 * 32)
             .unwrap();
         let made = crate::texture::make(&desc).unwrap();
-        enqueue(std::sync::Arc::clone(&made), desc, tiled.as_ptr() as u64);
+        enqueue(
+            std::sync::Arc::clone(&made),
+            desc,
+            tiled.as_ptr() as u64,
+            None,
+        );
         drain();
         let read = read_back(made.resource(), 64 * 4, 32).unwrap();
         assert_eq!(read, rows);

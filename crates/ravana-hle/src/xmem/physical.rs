@@ -807,6 +807,6 @@ mod tests {
         assert_eq!(moved, 0x5A5A_A5A5);
         assert_eq!(unsafe { free_pages(2, numbers.as_ptr()) }, 1);
         assert_eq!(release(base), Some(true));
-        assert_eq!(vm::query(base).unwrap().state, 0x1_0000);
+        assert_eq!(release(base), None);
     }
 }

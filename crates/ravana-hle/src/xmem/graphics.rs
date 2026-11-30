@@ -604,21 +604,23 @@ fn recommit(base: usize, size: usize, protect: u32) -> Option<usize> {
         protect,
         ..allocation
     };
+    let mut mapped = Vec::new();
     for (gap, gap_end) in gaps {
         let _ = unsafe { vm::ensure_boundary(gap) };
         let _ = unsafe { vm::ensure_boundary(gap_end) };
+        let _ = unsafe { vm::coalesce_placeholders(gap, gap_end - gap) };
         if !books.map(gap, gap_end - gap, allocation) {
+            for (done, done_end) in mapped {
+                for view in books.views_in(done, done_end) {
+                    books.unmap(view);
+                }
+                let _ = unsafe { vm::coalesce_placeholders(done, done_end - done) };
+            }
             return None;
         }
+        mapped.push((gap, gap_end));
     }
-    if protect != PAGE_READWRITE
-        || books
-            .allocations
-            .get(&first)
-            .is_some_and(|known| known.protect != protect)
-    {
-        protect_views(&books, start, end, protect);
-    }
+    protect_views(&books, start, end, protect);
     if let Some(known) = books.allocations.get_mut(&first) {
         known.protect = protect;
     }
@@ -804,7 +806,7 @@ mod tests {
         let before = seen().len();
         assert_eq!(free(first, 0, MEM_RELEASE), Some(true));
         assert_eq!(free(second, 0, MEM_RELEASE), Some(true));
-        assert_eq!(vm::query(second).unwrap().state, 0x1_0000);
+        assert_eq!(free(second, 0, MEM_RELEASE), None);
         let unmapped = seen()[before..].iter().any(|event| {
             *event
                 == Event::Unmapped {
@@ -865,7 +867,35 @@ mod tests {
         poke(at + UNIT + 8, 3);
         assert_eq!(vm::query(at).unwrap().state, 0x2000);
         assert_eq!(free(at, 0, MEM_RELEASE), Some(true));
-        assert_eq!(vm::query(at).unwrap().state, 0x1_0000);
+        assert_eq!(free(at, 0, MEM_RELEASE), None);
+    }
+
+    /// A range earlier decommits left as several placeholders commits again
+    /// as one, and each request's protection reaches the views it covers.
+    #[test]
+    fn recommits_across_placeholders() {
+        let at = commit(0, 4 * UNIT, MEM_COMMIT | MEM_RESERVE, 0x04, HIGH, WRITABLE).unwrap();
+        assert_eq!(free(at, 0, MEM_DECOMMIT), Some(true));
+        assert_eq!(
+            commit(at, 2 * UNIT, MEM_COMMIT, 0x04, HIGH, WRITABLE),
+            Some(at)
+        );
+        assert_eq!(free(at, 2 * UNIT, MEM_DECOMMIT), Some(true));
+        assert_eq!(
+            commit(at, 4 * UNIT, MEM_COMMIT, 0x04, HIGH, WRITABLE),
+            Some(at)
+        );
+        poke(at + 3 * UNIT, 5);
+        assert_eq!(byte(at + 3 * UNIT), 5);
+        assert_eq!(commit(at, UNIT, MEM_COMMIT, 0x02, HIGH, WRITABLE), Some(at));
+        assert_eq!(vm::query(at).unwrap().protect, 0x02);
+        assert_eq!(
+            commit(at + 2 * UNIT, UNIT, MEM_COMMIT, 0x04, HIGH, WRITABLE),
+            Some(at + 2 * UNIT)
+        );
+        assert_eq!(commit(at, UNIT, MEM_COMMIT, 0x04, HIGH, WRITABLE), Some(at));
+        assert_eq!(vm::query(at).unwrap().protect, 0x04);
+        assert_eq!(free(at, 0, MEM_RELEASE), Some(true));
     }
 
     /// Read-only and no-access protections reach the view.

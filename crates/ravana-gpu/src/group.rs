@@ -19,6 +19,9 @@ use windows::Win32::Graphics::Direct3D12::{
 /// The tag Ravana puts in the top nibble of word 6 of its T#s.
 const TAG: u32 = 0xA;
 
+/// The identity component mapping of a shader-resource view.
+const IDENTITY: u32 = 0x1688;
+
 /// DXGI formats of unsigned integers, whose views are class 1.
 const UNSIGNED: [u32; 13] = [3, 7, 12, 17, 22, 25, 30, 36, 42, 47, 50, 57, 62];
 
@@ -115,6 +118,128 @@ pub(crate) struct Shape {
     pub(crate) slices: u32,
     /// The plane shown.
     pub(crate) plane: u32,
+    /// The lowest level the view samples, as the bits of an `f32`.
+    pub(crate) min_lod: u32,
+}
+
+/// What makes a group: the view's shape, its PC format and component
+/// mapping, and whether it is writable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Key {
+    /// The view's shape.
+    pub(crate) shape: Shape,
+    /// The PC format of its views.
+    pub(crate) format: u32,
+    /// The component mapping.
+    pub(crate) mapping: u32,
+    /// Whether it is writable.
+    pub(crate) writable: bool,
+}
+
+/// The first slot of the groups of views of nothing, one per kind of group,
+/// which T#s of nothing name.
+pub(crate) const NULL_GROUPS: u32 = 2;
+
+/// The views of the groups of nothing from [`NULL_GROUPS`] on, and whether
+/// each is writable: 2D, cube and its faces, 3D, 1D and multisampled read
+/// views, then 2D, 3D and 1D written views.
+pub(crate) const NULL_VIEWS: [([u32; 10], bool); 9] = [
+    ([28, 5, 0x1688, 0, 0, 1, 0, 1, 0, 0], false),
+    ([28, 10, 0x1688, 0, 0, 1, 0, 1, 0, 0], false),
+    ([28, 5, 0x1688, 0, 0, 1, 0, 6, 0, 0], false),
+    ([28, 8, 0x1688, 0, 0, 1, 0, 0, 0, 0], false),
+    ([28, 3, 0x1688, 0, 0, 1, 0, 1, 0, 0], false),
+    ([28, 7, 0x1688, 0, 0, 1, 0, 0, 0, 0], false),
+    ([42, 5, 0, 0, 1, 0, 0, 0, 0, 0], true),
+    ([42, 8, 0, 0, 1, 0, 0, 0, 0, 0], true),
+    ([42, 3, 0, 0, 1, 0, 0, 0, 0, 0], true),
+];
+
+/// The group of views of nothing a view of console `dimension` names,
+/// writable or not.
+pub(crate) const fn null_group(dimension: u32, writable: bool) -> u32 {
+    let offset = match (writable, dimension) {
+        (true, dimension::TEXTURE_3D) => 7,
+        (true, dimension::TEXTURE_1D | dimension::TEXTURE_1D_ARRAY) => 8,
+        (true, _) => 6,
+        (false, dimension::TEXTURE_CUBE | dimension::TEXTURE_CUBE_ARRAY) => 1,
+        (false, dimension::TEXTURE_3D) => 3,
+        (false, dimension::TEXTURE_1D | dimension::TEXTURE_1D_ARRAY) => 4,
+        (false, dimension::TEXTURE_2D_MS | dimension::TEXTURE_2D_MS_ARRAY) => 5,
+        (false, _) => 0,
+    };
+    NULL_GROUPS + offset
+}
+
+/// Writes views of nothing over `slots`, the group `key` named, so that a
+/// copy of its T# the game still holds reads nothing once the texture is
+/// gone, not freed memory.
+pub(crate) fn empty(key: Key, slots: &std::ops::Range<u32>) {
+    let Some(views) = crate::title::title().views() else {
+        return;
+    };
+    let first = null_group(key.shape.dimension, key.writable) - NULL_GROUPS;
+    for (index, at) in slots.clone().zip(first..) {
+        let Some(&(words, writable)) = usize::try_from(at).ok().and_then(|at| NULL_VIEWS.get(at))
+        else {
+            continue;
+        };
+        if writable {
+            views.unordered(index, None, &unordered_access_desc(words));
+        } else {
+            views.shader_resource(index, None, &shader_resource_desc(words));
+        }
+    }
+}
+
+/// The T# of a view of nothing of console `dimension`, writable or not: it
+/// names the matching group of views of nothing.
+pub(crate) const fn null_words(dimension: u32, writable: bool) -> [u32; 8] {
+    let writes = if writable { 1 } else { 0 };
+    [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        TAG << 28 | writes << 27,
+        null_group(dimension, writable),
+    ]
+}
+
+/// The description, as the game would give it, of the view D3D12 makes of
+/// all of texture `texture` when it is given none, writable or not.
+pub(crate) fn default_view(texture: &D3D12_RESOURCE_DESC, writable: bool) -> [u32; 10] {
+    let layers = u32::from(texture.DepthOrArraySize).max(1);
+    let all = u32::MAX;
+    let (kind, union): (u32, [u32; 6]) = if texture.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+    {
+        if writable {
+            (dimension::TEXTURE_3D, [0, 0, all, 0, 0, 0])
+        } else {
+            (dimension::TEXTURE_3D, [0, all, 0, 0, 0, 0])
+        }
+    } else if texture.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+        if writable {
+            (dimension::TEXTURE_1D_ARRAY, [0, 0, layers, 0, 0, 0])
+        } else {
+            (dimension::TEXTURE_1D_ARRAY, [0, all, 0, layers, 0, 0])
+        }
+    } else if texture.SampleDesc.Count > 1 {
+        (dimension::TEXTURE_2D_MS_ARRAY, [0, layers, 0, 0, 0, 0])
+    } else if writable {
+        (dimension::TEXTURE_2D_ARRAY, [0, 0, layers, 0, 0, 0])
+    } else {
+        (dimension::TEXTURE_2D_ARRAY, [0, all, 0, layers, 0, 0])
+    };
+    if writable {
+        [0, kind, union[0], union[1], union[2], union[3], 0, 0, 0, 0]
+    } else {
+        [
+            0, kind, IDENTITY, 0, union[0], union[1], union[2], union[3], union[4], union[5],
+        ]
+    }
 }
 
 impl Shape {
@@ -122,17 +247,19 @@ impl Shape {
     /// game gives it) of a texture of `layers` slices.
     pub(crate) fn of_shader_resource(desc: &[u32; 10], layers: u32) -> Option<Self> {
         let union = &desc[4..];
-        let (mip, levels, first, slices, plane) = match desc[1] {
+        let (mip, levels, first, slices, plane, min_lod) = match desc[1] {
             dimension::TEXTURE_1D | dimension::TEXTURE_3D | dimension::TEXTURE_CUBE => {
-                (union[0], union[1], 0, 1, 0)
+                (union[0], union[1], 0, 1, 0, union[2])
             }
             dimension::TEXTURE_1D_ARRAY | dimension::TEXTURE_CUBE_ARRAY => {
-                (union[0], union[1], union[2], union[3], 0)
+                (union[0], union[1], union[2], union[3], 0, union[4])
             }
-            dimension::TEXTURE_2D => (union[0], union[1], 0, 1, union[2]),
-            dimension::TEXTURE_2D_ARRAY => (union[0], union[1], union[2], union[3], union[4]),
-            dimension::TEXTURE_2D_MS => (0, 1, 0, 1, 0),
-            dimension::TEXTURE_2D_MS_ARRAY => (0, 1, union[0], union[1], 0),
+            dimension::TEXTURE_2D => (union[0], union[1], 0, 1, union[2], union[3]),
+            dimension::TEXTURE_2D_ARRAY => {
+                (union[0], union[1], union[2], union[3], union[4], union[5])
+            }
+            dimension::TEXTURE_2D_MS => (0, 1, 0, 1, 0, 0),
+            dimension::TEXTURE_2D_MS_ARRAY => (0, 1, union[0], union[1], 0, 0),
             _ => return None,
         };
         let slices = if slices == u32::MAX {
@@ -147,6 +274,7 @@ impl Shape {
             first,
             slices,
             plane,
+            min_lod,
         })
     }
 
@@ -176,6 +304,7 @@ impl Shape {
             first,
             slices,
             plane,
+            min_lod: 0,
         })
     }
 
@@ -215,10 +344,11 @@ pub(crate) fn shader_resource_views(shape: &Shape, format: u32, mapping: u32) ->
         ]
     };
     let slices = shape.slices.max(1);
+    let clamp = shape.min_lod;
     match shape.dimension {
         dimension::TEXTURE_1D | dimension::TEXTURE_1D_ARRAY => vec![with(
             dimension::TEXTURE_1D_ARRAY,
-            [shape.mip, shape.levels, shape.first, slices, 0, 0],
+            [shape.mip, shape.levels, shape.first, slices, clamp, 0],
         )],
         dimension::TEXTURE_2D_MS | dimension::TEXTURE_2D_MS_ARRAY => {
             vec![with(
@@ -228,7 +358,7 @@ pub(crate) fn shader_resource_views(shape: &Shape, format: u32, mapping: u32) ->
         }
         dimension::TEXTURE_3D => vec![with(
             dimension::TEXTURE_3D,
-            [shape.mip, shape.levels, 0, 0, 0, 0],
+            [shape.mip, shape.levels, clamp, 0, 0, 0],
         )],
         dimension::TEXTURE_CUBE | dimension::TEXTURE_CUBE_ARRAY => {
             let cubes = if shape.dimension == dimension::TEXTURE_CUBE {
@@ -239,17 +369,24 @@ pub(crate) fn shader_resource_views(shape: &Shape, format: u32, mapping: u32) ->
             vec![
                 with(
                     dimension::TEXTURE_CUBE_ARRAY,
-                    [shape.mip, shape.levels, shape.first, cubes, 0, 0],
+                    [shape.mip, shape.levels, shape.first, cubes, clamp, 0],
                 ),
                 with(
                     dimension::TEXTURE_2D_ARRAY,
-                    [shape.mip, shape.levels, shape.first, 6 * cubes, 0, 0],
+                    [shape.mip, shape.levels, shape.first, 6 * cubes, 0, clamp],
                 ),
             ]
         }
         _ => vec![with(
             dimension::TEXTURE_2D_ARRAY,
-            [shape.mip, shape.levels, shape.first, slices, shape.plane, 0],
+            [
+                shape.mip,
+                shape.levels,
+                shape.first,
+                slices,
+                shape.plane,
+                clamp,
+            ],
         )],
     }
 }
@@ -513,6 +650,31 @@ mod tests {
             40..=43 => Some(39),
             _ => None,
         }
+    }
+
+    /// T#s of nothing name a group of views of nothing of their kind, and
+    /// a default view shows the whole texture.
+    #[test]
+    fn names_views_of_nothing_and_defaults() {
+        use super::{NULL_GROUPS, NULL_VIEWS, default_view, null_group, null_words};
+        assert_eq!(null_group(4, false), NULL_GROUPS);
+        assert_eq!(null_group(10, false), NULL_GROUPS + 1);
+        assert_eq!(NULL_VIEWS[1].0[1], 10);
+        assert_eq!(NULL_VIEWS[2].0[7], 6);
+        assert_eq!(
+            NULL_VIEWS[usize::try_from(null_group(8, true) - NULL_GROUPS).unwrap()].0[1],
+            8
+        );
+        assert!(NULL_VIEWS[usize::try_from(null_group(5, true) - NULL_GROUPS).unwrap()].1);
+        let words = null_words(4, true);
+        assert_eq!(words[7], null_group(4, true));
+        assert_eq!(words[6] >> 27, 0xA << 1 | 1);
+        let whole = default_view(&texture(64, 64, 3, 5), false);
+        let shape = Shape::of_shader_resource(&whole, 3).unwrap();
+        assert_eq!((shape.levels, shape.first, shape.slices), (u32::MAX, 0, 3));
+        let written = default_view(&texture(64, 64, 3, 5), true);
+        let shape = Shape::of_unordered_access(&written, 3).unwrap();
+        assert_eq!((shape.mip, shape.slices), (0, 3));
     }
 
     /// Views are checked against the PC texture as the card would.
