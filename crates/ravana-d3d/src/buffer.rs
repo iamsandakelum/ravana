@@ -3,7 +3,6 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD,
@@ -11,7 +10,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS,
     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
-    D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device3, ID3D12Heap,
+    D3D12_RESOURCE_STATES, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device13, ID3D12Heap,
     ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
@@ -121,16 +120,22 @@ impl Buffer {
         })
     }
 
-    /// Places a buffer over a section opened as a heap, so the GPU reads and
-    /// writes the section's memory in place.
+    /// Places a buffer over `size` bytes of this process's memory at
+    /// `memory`, opened as a heap, so the GPU reads and writes it in place.
     ///
     /// # Errors
     ///
-    /// Returns an error when the device cannot open the section or place the buffer.
-    pub fn in_section(gpu: &Gpu, section: HANDLE, size: u64) -> D3dResult<Self> {
-        let device: ID3D12Device3 = check("cast", gpu.device().cast())?;
-        let heap: ID3D12Heap = check("OpenExistingHeapFromFileMapping", unsafe {
-            device.OpenExistingHeapFromFileMapping(section)
+    /// Returns an error when the device cannot open the memory or place the buffer.
+    ///
+    /// # Safety
+    ///
+    /// `memory` is the start of `size` committed bytes, a multiple of 64 KiB,
+    /// that stay mapped while the buffer lives.
+    pub unsafe fn over_memory(gpu: &Gpu, memory: *const c_void, size: u64) -> D3dResult<Self> {
+        let device: ID3D12Device13 = check("cast", gpu.device().cast())?;
+        let bytes = usize::try_from(size).map_err(|_| D3dError::Range("memory size"))?;
+        let heap: ID3D12Heap = check("OpenExistingHeapFromAddress1", unsafe {
+            device.OpenExistingHeapFromAddress1(memory, bytes)
         })?;
         let desc = buffer_desc(size, flags(true, true));
         let mut resource: Option<ID3D12Resource> = None;

@@ -211,8 +211,14 @@ impl Bench {
         let started = Instant::now();
         ensure!(view.read(0, &mut scratch), "section view is not readable");
         let cpu_read = started.elapsed();
-        let buffer = Buffer::in_section(&self.gpu, section.raw_handle(), u64::try_from(SIZE)?)
-            .context("opening the section as a heap")?;
+        let buffer = unsafe {
+            Buffer::over_memory(
+                &self.gpu,
+                view.as_ptr().cast_const().cast(),
+                u64::try_from(SIZE)?,
+            )
+        }
+        .context("opening the section as a heap")?;
         Ok(Row {
             name: "system, section in place",
             gpu_read: self.gpu_read(&buffer)?,
@@ -258,7 +264,13 @@ impl Bench {
         let bytes = usize::try_from(COHERENCE_DWORDS)? * 4;
         let section = Section::new(bytes)?;
         let view = section.map()?;
-        let buffer = Buffer::in_section(&self.gpu, section.raw_handle(), u64::try_from(bytes)?)?;
+        let buffer = unsafe {
+            Buffer::over_memory(
+                &self.gpu,
+                view.as_ptr().cast_const().cast(),
+                u64::try_from(bytes)?,
+            )
+        }?;
         let cpu_to_gpu = self.cpu_to_gpu(&view, &buffer)?;
         let gpu_to_cpu = self.gpu_to_cpu(&view, &buffer)?;
         Ok(format!(

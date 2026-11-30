@@ -1,21 +1,25 @@
 //! Arenas: sections of the game's memory opened as heaps of the PC's GPU.
-//! Each has one buffer placed over all of it and raw views of the buffer
-//! in 256 MiB windows, which reach 64 KiB past their end so that an access
-//! starting in a window's last page stays inside it, as programs locate an
-//! access by its first byte. The page directory names a window and an
-//! offset in it for every page the game maps.
+//! Each is opened from a whole view of the section of Ravana's own, above
+//! the game's addresses, since the driver keeps a section opened directly
+//! charged against the machine's memory until reboot. Each has one buffer
+//! placed over all of it and raw views of the buffer in 256 MiB windows,
+//! which reach 64 KiB past their end so that an access starting in a
+//! window's last page stays inside it, as programs locate an access by its
+//! first byte. The page directory names a window and an offset in it for
+//! every page the game maps.
 
 use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use ravana_sys::section::Section;
-use windows::Win32::Foundation::E_POINTER;
+use ravana_sys::section::{Section, View};
+use ravana_sys::vm::Placement;
+use windows::Win32::Foundation::{E_FAIL, E_POINTER};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device, ID3D12Device13, ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
@@ -30,6 +34,15 @@ pub(crate) const WINDOW: u64 = 256 << 20;
 /// page stays inside it.
 pub(crate) const OVERLAP: u64 = 64 << 10;
 
+/// Where the views arenas are opened from go: above every address the game
+/// is given.
+const VIEWS: Placement = Placement {
+    lowest: 1 << 37,
+    highest: 0,
+    alignment: 0,
+    top_down: false,
+};
+
 /// Where an arena's memory lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tier {
@@ -38,13 +51,16 @@ pub(crate) enum Tier {
     L0,
 }
 
-/// An arena opened on the device.
+/// An arena opened on the device. The buffer goes first, then the heap,
+/// then the view they were opened from.
 #[derive(Debug)]
 pub(crate) struct Placed {
-    /// The heap opened over the section, kept for the buffer.
-    _heap: ID3D12Heap,
     /// The buffer placed over all of it.
     buffer: ID3D12Resource,
+    /// The heap opened over the section, kept for the buffer.
+    _heap: ID3D12Heap,
+    /// The whole view of the section the heap was opened from.
+    _view: View,
     /// The buffer's GPU address.
     gpu: u64,
 }
@@ -211,19 +227,25 @@ impl Arena {
     }
 }
 
-/// Opens `section`, `bytes` long, as a heap on `device` and places a buffer
-/// over all of it that shaders read and write.
+/// Opens `section`, `bytes` long, as a heap on `device`, from a whole view
+/// of it, and places a buffer over all of it that shaders read and write.
 ///
 /// # Errors
 ///
-/// Returns the device's error when it refuses the heap or the buffer.
+/// Returns the device's error when it refuses the heap or the buffer, and
+/// `E_FAIL` when the section cannot be mapped.
 pub(crate) fn place(
     device: &ID3D12Device,
     section: &Section,
     bytes: u64,
 ) -> windows::core::Result<Placed> {
-    let opener: ID3D12Device3 = device.cast()?;
-    let heap: ID3D12Heap = unsafe { opener.OpenExistingHeapFromFileMapping(section.raw_handle()) }?;
+    let view = section
+        .map_within(VIEWS)
+        .map_err(|_| windows::core::Error::from(E_FAIL))?;
+    let size = usize::try_from(bytes).map_err(|_| windows::core::Error::from(E_FAIL))?;
+    let opener: ID3D12Device13 = device.cast()?;
+    let heap: ID3D12Heap =
+        unsafe { opener.OpenExistingHeapFromAddress1(view.as_ptr().cast_const().cast(), size) }?;
     let desc = buffer_desc(
         bytes,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
@@ -242,8 +264,9 @@ pub(crate) fn place(
     let buffer = buffer.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     Ok(Placed {
-        _heap: heap,
         buffer,
+        _heap: heap,
+        _view: view,
         gpu,
     })
 }
