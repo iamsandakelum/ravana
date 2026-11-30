@@ -247,9 +247,10 @@ fn method(this: *mut c_void, slot: usize) -> *const () {
 /// the fences' values follow on the CPU.
 #[test]
 fn lists_signal_and_wait_on_console_fences() {
-    if device().is_none() {
+    let Some(device) = device() else {
         return;
-    }
+    };
+    crate::title::attach_for_tests(&device);
     let (first, first_value) = console_fence();
     let (second, second_value) = console_fence();
     let graphics = console_queue(0);

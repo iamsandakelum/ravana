@@ -49,24 +49,7 @@ fn method(this: *mut c_void, slot: usize) -> *const () {
 
 /// A console root signature with no parameters.
 fn empty_root() -> *mut c_void {
-    let blob: Vec<u8> = [crate::signature::MAGIC, 2, 0, 0, 0]
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect();
-    let iid = ID3D12RootSignature::IID;
-    let mut root: *mut c_void = std::ptr::null_mut();
-    let made = unsafe {
-        crate::pipeline::create_root_signature(
-            std::ptr::null_mut(),
-            0,
-            blob.as_ptr(),
-            blob.len(),
-            &raw const iid,
-            &raw mut root,
-        )
-    };
-    assert_eq!(made, 0);
-    root
+    root_of(&[crate::signature::MAGIC, 2, 0, 0, 0])
 }
 
 /// A console object made by `create` with interface `iid`.
@@ -255,6 +238,45 @@ fn run(list: *mut c_void, kind: u32) {
     let waited = unsafe { WaitForSingleObject(event, WAIT_MS) };
     let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
     assert_eq!(waited, WAIT_OBJECT_0, "the GPU did not finish the list");
+}
+
+/// A console root signature made of `words`.
+fn root_of(words: &[u32]) -> *mut c_void {
+    let blob: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    made(ID3D12RootSignature::IID, |iid, out| unsafe {
+        crate::pipeline::create_root_signature(
+            std::ptr::null_mut(),
+            0,
+            blob.as_ptr(),
+            blob.len(),
+            iid,
+            out,
+        )
+    })
+}
+
+/// A dispatch through a console list binds a context holding the root
+/// constants where the program's recipe puts them and the directory's
+/// view after the user data, and the GPU runs the list.
+#[test]
+fn dispatches_bind_their_contexts() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::title::attach_for_tests(host.device());
+    let pso = crate::pipeline::object_for_tests(crate::pipeline::compute_pipeline_for_tests());
+    let root = root_of(&crate::pipeline::root_words_for_tests());
+    let list = console_list(2);
+    let constants = [7_u32, 9];
+    unsafe { calls::set_compute_root(list, root) };
+    unsafe { calls::set_compute_constants(list, 3, 2, constants.as_ptr(), 0) };
+    unsafe { calls::set_pipeline(list, pso) };
+    unsafe { calls::dispatch(list, 1, 1, 1) };
+    let context =
+        unsafe { crate::list::recording(list, |recorder| recorder.compute_context()) }.unwrap();
+    assert_eq!(&context[..2], &constants);
+    assert_eq!(context[32], crate::views::DIRECTORY_VIEW);
+    run(list, 2);
 }
 
 /// Copies between title memory recorded in console lists land, on every

@@ -1,13 +1,24 @@
 //! Copies between the game's buffers and between its textures. Buffers
 //! live in title memory, so a copy between them copies between the arenas
-//! that hold them; textures copy between their PC textures. A copy whose
-//! memory is not in an open arena is dropped and counted.
+//! that hold them; textures copy between their PC textures, and a copy
+//! between a texture and a buffer laid out as the PC lays out copies (as
+//! the game's footprints are, since Ravana answers them) goes between the
+//! PC texture and the arena. A copy whose memory is not in an open arena
+//! is dropped and counted.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use std::mem::ManuallyDrop;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BOX, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::Recorder;
 
@@ -30,6 +41,82 @@ fn count(recorded: bool) {
     COPIES[usize::from(!recorded)].fetch_add(1, Ordering::Relaxed);
 }
 
+/// One side of a texture copy, as the game passes it: a texture's
+/// subresource, or a footprint in a buffer.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Location {
+    /// The console resource.
+    resource: u64,
+    /// 0 for a subresource, 1 for a footprint.
+    kind: u32,
+    /// Padding.
+    _padding: u32,
+    /// The subresource index, or the footprint's first byte in the buffer.
+    offset: u64,
+    /// The footprint's format, width, height, depth and row pitch.
+    footprint: [u32; 5],
+    /// Padding to 48 bytes.
+    _tail: u32,
+}
+
+/// Whether DXGI format `format` is block-compressed, four rows to a row of
+/// blocks.
+const fn compressed(format: u32) -> bool {
+    matches!(format, 70..=84 | 94..=99)
+}
+
+/// The PC side of the copy side `location`: the PC texture's subresource,
+/// or the footprint in the arena holding the buffer's bytes; `None` when
+/// there is neither.
+///
+/// # Safety
+///
+/// `location`'s resource is null or a resource of Ravana's.
+unsafe fn pc_location(location: &Location) -> Option<D3D12_TEXTURE_COPY_LOCATION> {
+    let console = std::ptr::with_exposed_provenance_mut(usize::try_from(location.resource).ok()?);
+    if location.kind == 0 {
+        let texture = unsafe { crate::resource::host_texture(console) }?;
+        return Some(D3D12_TEXTURE_COPY_LOCATION {
+            pResource: ManuallyDrop::new(Some(texture.resource().clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: u32::try_from(location.offset).ok()?,
+            },
+        });
+    }
+    let [format, width, height, depth, pitch] = location.footprint;
+    let rows = if compressed(format) {
+        height.div_ceil(4)
+    } else {
+        height
+    };
+    let bytes = u64::from(pitch) * u64::from(rows.max(1)) * u64::from(depth.max(1));
+    let start = unsafe { crate::resource::buffer_address(console) }? + location.offset;
+    let resolved = crate::title::title().resolve_opened(start, bytes, OPEN_WAIT)?;
+    Some(D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(resolved.buffer.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: resolved.offset,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT(crate::texture::pc_format(format).cast_signed()),
+                    Width: width,
+                    Height: height,
+                    Depth: depth,
+                    RowPitch: pitch,
+                },
+            },
+        },
+    })
+}
+
+/// Lets go of the resource a copy side holds.
+fn release(location: D3D12_TEXTURE_COPY_LOCATION) {
+    drop(ManuallyDrop::into_inner(location.pResource));
+}
+
 /// Whether PC textures `one` and `other` have the same shape and format
 /// family, as a whole copy between them needs.
 fn alike(one: &ID3D12Resource, other: &ID3D12Resource) -> bool {
@@ -44,6 +131,56 @@ fn alike(one: &ID3D12Resource, other: &ID3D12Resource) -> bool {
 }
 
 impl Recorder {
+    /// `CopyTextureRegion(destination, x, y, z, source, region)` and
+    /// `CopyTextureRegionX` with its flags.
+    ///
+    /// # Safety
+    ///
+    /// Both sides are null or readable copy sides naming resources of
+    /// Ravana's; `region` is null or a readable box.
+    pub(crate) unsafe fn copy_texture(
+        &mut self,
+        destination: *const Location,
+        at: [u32; 3],
+        source: *const Location,
+        region: *const D3D12_BOX,
+    ) {
+        if destination.is_null() || source.is_null() {
+            count(false);
+            return;
+        }
+        let to = unsafe { destination.read_unaligned() };
+        let from = unsafe { source.read_unaligned() };
+        let sides = (unsafe { pc_location(&to) }, unsafe { pc_location(&from) });
+        let (Some(to), Some(from)) = sides else {
+            if let Some(side) = sides.0 {
+                release(side);
+            }
+            if let Some(side) = sides.1 {
+                release(side);
+            }
+            count(false);
+            return;
+        };
+        let region = (!region.is_null()).then(|| unsafe { region.read_unaligned() });
+        let recorded = self.list().is_some_and(|list| {
+            unsafe {
+                list.CopyTextureRegion(
+                    &raw const to,
+                    at[0],
+                    at[1],
+                    at[2],
+                    &raw const from,
+                    region.as_ref().map(std::ptr::from_ref),
+                );
+            }
+            true
+        });
+        release(to);
+        release(from);
+        count(recorded);
+    }
+
     /// Copies `bytes` from title address `source` to title address
     /// `destination` between the arenas holding them; whether it could.
     fn copy_memory(&mut self, destination: u64, source: u64, bytes: u64) -> bool {
@@ -126,5 +263,24 @@ impl Recorder {
             }
         };
         count(recorded);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_LOCATION;
+
+    use super::{Location, compressed};
+
+    /// A copy side has the PC's layout, and block-compressed formats are
+    /// told apart.
+    #[test]
+    fn copy_sides() {
+        assert_eq!(
+            size_of::<Location>(),
+            size_of::<D3D12_TEXTURE_COPY_LOCATION>()
+        );
+        assert_eq!(size_of::<Location>(), 48);
+        assert!(compressed(71) && compressed(98) && !compressed(28));
     }
 }

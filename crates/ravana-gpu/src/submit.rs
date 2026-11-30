@@ -35,6 +35,10 @@ use crate::stats::Histogram;
 use crate::timeline::{self, MOST_QUEUES, Stamp, Timeline};
 use crate::{barrier, title};
 
+/// How long the first submission waits for the views and the page
+/// directory, which the device's thread makes right after the device.
+const ATTACH_WAIT: Duration = Duration::from_secs(5);
+
 /// How long the first submission waits for the game's arenas to open.
 const OPEN_WAIT: Duration = Duration::from_secs(20);
 
@@ -542,7 +546,7 @@ pub(crate) fn ready() -> bool {
         }
         let device_ms = started.elapsed().as_millis();
         let title = title::title();
-        let open = title.wait_attached(OPEN_WAIT) && title.wait_open(OPEN_WAIT);
+        let open = title.wait_attached(ATTACH_WAIT) && title.wait_open(OPEN_WAIT);
         tracing::info!(
             target: "d3d12",
             device_wait_ms = device_ms,

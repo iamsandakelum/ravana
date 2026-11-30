@@ -224,6 +224,38 @@ pub(crate) fn object_for_tests(pipeline: Arc<Pipeline>) -> *mut c_void {
     )
 }
 
+/// A compute pipeline whose program ends at once and reads two root
+/// constants of parameter 3 into its first user dwords, for tests of lists.
+#[cfg(test)]
+pub(crate) fn compute_pipeline_for_tests() -> Arc<Pipeline> {
+    let description = Description {
+        kind: describe::Kind::Compute,
+        key: [0xC7; 32],
+        stages: vec![program::StageSource {
+            stage: ravana_shader::native::Stage::Cs,
+            digest: [0x5B; 16],
+            source: Source::Archive,
+            fallback: Some(Arc::new(make::tests::compute_parts())),
+        }],
+        state: None,
+    };
+    make::intern(Method::DeserializeCompute, description).0
+}
+
+/// The words of a console root signature: a table, then four constants,
+/// then a root constant buffer view, then two constants.
+#[cfg(test)]
+pub(crate) fn root_words_for_tests() -> Vec<u32> {
+    [
+        vec![crate::signature::MAGIC, 2, 0, 4, 0],
+        vec![0, 0, 0, 0, 0],
+        vec![1, 0, 0, 0, 4],
+        vec![2, 0, 0, 0, 0],
+        vec![1, 0, 1, 0, 2],
+    ]
+    .concat()
+}
+
 /// The rectangle-list pipeline of the rectangle tests, built on `device`
 /// with Ravana's root signatures and stages that read no root arguments.
 #[cfg(test)]

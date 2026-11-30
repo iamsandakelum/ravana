@@ -7,10 +7,10 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_VIEWPORT};
 
 use crate::list::{drop_call, recording};
-use crate::record::{COMPUTE, GRAPHICS, Group, IndexView, Legacy, Recorder, VertexView};
+use crate::record::{COMPUTE, GRAPHICS, Group, IndexView, Legacy, Location, Recorder, VertexView};
 
 /// Whether a forced depth order and a partial sample mask have been
 /// logged.
@@ -115,6 +115,59 @@ pub(crate) unsafe extern "system" fn copy_buffer(
         );
     };
     unsafe { recording(this, record) };
+}
+
+/// `CopyTextureRegion(destination, x, y, z, source, region)`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's; both sides are null or copy sides naming
+/// resources of Ravana's; `region` is null or a box.
+pub(crate) unsafe extern "system" fn copy_texture(
+    this: *mut c_void,
+    destination: *const Location,
+    x: u32,
+    y: u32,
+    z: u32,
+    source: *const Location,
+    region: *const D3D12_BOX,
+) {
+    let record = |recorder: &mut Recorder| unsafe {
+        recorder.copy_texture(destination, [x, y, z], source, region);
+    };
+    unsafe { recording(this, record) };
+}
+
+/// `CopyTextureRegionX(destination, x, y, z, source, region, flags)`.
+///
+/// # Safety
+///
+/// As [`copy_texture`].
+pub(crate) unsafe extern "system" fn copy_texture_x(
+    this: *mut c_void,
+    destination: *const Location,
+    x: u32,
+    y: u32,
+    z: u32,
+    source: *const Location,
+    region: *const D3D12_BOX,
+    _flags: u32,
+) {
+    unsafe { copy_texture(this, destination, x, y, z, source, region) };
+}
+
+/// `CopyResourceX(destination, source, flags)`.
+///
+/// # Safety
+///
+/// As [`copy_resource`].
+pub(crate) unsafe extern "system" fn copy_resource_x(
+    this: *mut c_void,
+    destination: *mut c_void,
+    source: *mut c_void,
+    _flags: u32,
+) {
+    unsafe { copy_resource(this, destination, source) };
 }
 
 /// `CopyResource(destination, source)`.
@@ -576,13 +629,16 @@ pub(crate) unsafe extern "system" fn barrier(this: *mut c_void, count: u32, grou
 
 /// Slots of the methods here, for the list's table: each slot and its
 /// method.
-pub(crate) const SLOTS: [(usize, *const ()); 45] = [
+pub(crate) const SLOTS: [(usize, *const ()); 48] = [
     (11, clear_state as *const ()),
     (12, draw_instanced as *const ()),
     (13, draw_indexed as *const ()),
     (14, dispatch as *const ()),
     (15, copy_buffer as *const ()),
+    (16, copy_texture as *const ()),
     (17, copy_resource as *const ()),
+    (85, copy_texture_x as *const ()),
+    (86, copy_resource_x as *const ()),
     (62, copy_memory as *const ()),
     (100, dispatch_mesh_x as *const ()),
     (129, dispatch_mesh as *const ()),
