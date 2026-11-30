@@ -776,6 +776,9 @@ fn report(pool: &'static Pool, idle: bool) {
         queue.background.len() + queue.earlier.len() + queue.wanted.len() + queue.screen.len()
     };
     let drained = idle && queued == 0;
+    if drained {
+        super::stored::save();
+    }
     let due = now.saturating_sub(last) >= u64::try_from(REPORT_EVERY.as_millis()).unwrap_or(5000);
     if !(drained || due)
         || STATS
@@ -799,6 +802,7 @@ fn report(pool: &'static Pool, idle: bool) {
         memory_mib = format_args!("private {} working set {}", memory.private >> 20, memory.working_set >> 20),
         free_mib = format_args!("commit {} physical {}", free.map_or(0, |status| status.commit_available >> 20), free.map_or(0, |status| status.available_physical >> 20)),
         busy = busy_list(),
+        library = library_counts(),
         call_us = format_args!("p50 {:.0} p99 {:.0} max {:.0}", STATS.call_times.quantile_us(0.5), STATS.call_times.quantile_us(0.99), STATS.call_times.most_ms() * 1000.0),
         seconds = since.as_secs(),
         "pipelines"
@@ -815,6 +819,17 @@ fn report(pool: &'static Pool, idle: bool) {
     {
         log_reasons();
     }
+}
+
+/// What the pipeline library did this run, as one line.
+fn library_counts() -> String {
+    let counts = super::stored::counts();
+    format!(
+        "{} loaded, {} added, {} MiB",
+        counts.loaded,
+        counts.added,
+        counts.bytes >> 20
+    )
 }
 
 /// What each busy worker builds and for how long, as one line.

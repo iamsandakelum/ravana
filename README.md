@@ -710,7 +710,9 @@ threads plus one more for anything the game is about to draw with; the rest
 are built the moment a draw first asks, from the driver's cache that
 `ravana warm` fills in processes of their own. Building all 52,000 the game
 asks for at its start inside its process held about 4 GB of RAM. Translations
-are kept on disk for the next start. The first build of a large compute
+are kept on disk for the next start, and pipelines the driver took 100 ms or
+more to build go into a pipeline library in Ravana's cache, which the next start
+loads at once even when the driver's own cache has let them go. The first build of a large compute
 pipeline can take seconds, which is why `ravana warm` builds every pipeline
 before first play. While the game plays, building ahead waits whenever it
 would leave less than 2 GB of memory free to commit or less than 1 GB of RAM

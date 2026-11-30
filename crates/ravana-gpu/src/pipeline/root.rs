@@ -34,10 +34,10 @@ pub(crate) const COMPUTE: u32 = 0;
 /// The graphics root signature's flags: input layouts allowed, hull,
 /// domain, geometry and amplification programs denied root access, and
 /// both heaps indexed directly.
-const GRAPHICS_FLAGS: i32 = 0xD1D;
+pub(crate) const GRAPHICS_FLAGS: i32 = 0xD1D;
 
 /// The compute root signature's flags: both heaps indexed directly.
-const COMPUTE_FLAGS: i32 = 0xC00;
+pub(crate) const COMPUTE_FLAGS: i32 = 0xC00;
 
 /// The PC's two root signatures.
 #[derive(Debug)]
