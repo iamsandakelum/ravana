@@ -1,0 +1,393 @@
+//! The displays the desktop is on, as Windows' display configuration
+//! describes them: the mode each shows, its refresh rate as the exact
+//! fraction it runs at, how it is connected, and the name and maker its EDID
+//! gives. Nothing is changed.
+
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_MODE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+    DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, LUID};
+
+use crate::wide::from_wide;
+
+/// Reads of the configuration tried while displays come and go between
+/// sizing the buffers and filling them.
+const TRIES: usize = 3;
+
+/// The bit of a target's name flags set when its EDID's codes are valid.
+const EDID_IDS_VALID: u32 = 1 << 2;
+
+/// How a display is connected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    /// Inside the PC: the panel of a laptop, tablet or all-in-one.
+    Internal,
+    /// Through a connector or a network: a monitor, television or projector.
+    External,
+    /// Windows does not say.
+    Unknown,
+}
+
+/// A display's maker and model as its EDID codes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Product {
+    /// The maker's three-letter PNP id, such as `ACR`.
+    pub maker: String,
+    /// The maker's code for the model.
+    pub code: u16,
+}
+
+impl Product {
+    /// The id Windows knows the model by, such as `ACR091B`.
+    pub fn id(&self) -> String {
+        format!("{}{:04X}", self.maker, self.code)
+    }
+}
+
+/// An active display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// The desktop's width and height on it, in pixels.
+    pub size: (u32, u32),
+    /// Its refresh rate in hertz as a numerator and a denominator; zeros
+    /// when unknown.
+    pub refresh: (u32, u32),
+    /// How it is connected.
+    pub link: Link,
+    /// The name Windows gives it, from its EDID; empty when it has none.
+    pub name: String,
+    /// Its maker and model, when its EDID gives them.
+    pub product: Option<Product>,
+}
+
+impl Target {
+    /// Its refresh rate in hertz, when known.
+    pub fn hertz(&self) -> Option<f64> {
+        let (numerator, denominator) = self.refresh;
+        (numerator != 0 && denominator != 0).then(|| f64::from(numerator) / f64::from(denominator))
+    }
+}
+
+/// The active display Windows calls `device`, such as `\\.\DISPLAY1`. Of
+/// displays showing the same desktop, as when it is duplicated, the one
+/// named `name`, else one connected from outside, else the first.
+pub fn target(device: &str, name: &str) -> Option<Target> {
+    let (paths, modes) = active()?;
+    let showing = paths
+        .iter()
+        .filter(|path| source_name(path).is_some_and(|source| source.eq_ignore_ascii_case(device)))
+        .map(|path| describe(path, &modes))
+        .collect();
+    pick(showing, name)
+}
+
+/// Of `showing`, displays showing one desktop, the one named `name`, else
+/// the first connected from outside, else the first.
+fn pick(showing: Vec<Target>, name: &str) -> Option<Target> {
+    let name = name.trim();
+    let index = showing
+        .iter()
+        .position(|target| !name.is_empty() && target.name.eq_ignore_ascii_case(name))
+        .or_else(|| {
+            showing
+                .iter()
+                .position(|target| target.link == Link::External)
+        })
+        .unwrap_or(0);
+    showing.into_iter().nth(index)
+}
+
+/// Every active path from a desktop source to a display, and the modes the
+/// paths name.
+fn active() -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+    for _ in 0..TRIES {
+        let (mut path_count, mut mode_count) = (0_u32, 0_u32);
+        let sized = unsafe {
+            GetDisplayConfigBufferSizes(
+                QDC_ONLY_ACTIVE_PATHS,
+                &raw mut path_count,
+                &raw mut mode_count,
+            )
+        };
+        sized.ok().ok()?;
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); usize::try_from(path_count).ok()?];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); usize::try_from(mode_count).ok()?];
+        let read = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &raw mut path_count,
+                paths.as_mut_ptr(),
+                &raw mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if read == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        read.ok().ok()?;
+        paths.truncate(usize::try_from(path_count).ok()?);
+        modes.truncate(usize::try_from(mode_count).ok()?);
+        return Some((paths, modes));
+    }
+    None
+}
+
+/// The header of a request of `kind` about source or target `id` of
+/// adapter `adapter`, for an answer of type `T`.
+fn header<T>(
+    kind: DISPLAYCONFIG_DEVICE_INFO_TYPE,
+    adapter: LUID,
+    id: u32,
+) -> Option<DISPLAYCONFIG_DEVICE_INFO_HEADER> {
+    Some(DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: kind,
+        size: u32::try_from(size_of::<T>()).ok()?,
+        adapterId: adapter,
+        id,
+    })
+}
+
+/// The name Windows gives the desktop source of `path`.
+fn source_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+    let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+        header: header::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(
+            DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            path.sourceInfo.adapterId,
+            path.sourceInfo.id,
+        )?,
+        ..Default::default()
+    };
+    let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
+    (status == 0).then(|| from_wide(&name.viewGdiDeviceName))
+}
+
+/// What Windows knows of the display at the end of `path`.
+fn target_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<DISPLAYCONFIG_TARGET_DEVICE_NAME> {
+    let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+        header: header::<DISPLAYCONFIG_TARGET_DEVICE_NAME>(
+            DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+            path.targetInfo.adapterId,
+            path.targetInfo.id,
+        )?,
+        ..Default::default()
+    };
+    let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
+    (status == 0).then_some(name)
+}
+
+/// The mode at `index` of `modes`, when it is of `kind`.
+fn mode(
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+    index: u32,
+    kind: DISPLAYCONFIG_MODE_INFO_TYPE,
+) -> Option<&DISPLAYCONFIG_MODE_INFO> {
+    modes
+        .get(usize::try_from(index).ok()?)
+        .filter(|mode| mode.infoType == kind)
+}
+
+/// The display at the end of `path`, whose modes are among `modes`.
+fn describe(path: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> Target {
+    let source = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
+    let target = unsafe { path.targetInfo.Anonymous.modeInfoIdx };
+    let size = mode(modes, source, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE).map_or((0, 0), |mode| {
+        let source = unsafe { mode.Anonymous.sourceMode };
+        (source.width, source.height)
+    });
+    let signal = mode(modes, target, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
+        .map(|mode| unsafe { mode.Anonymous.targetMode }.targetVideoSignalInfo.vSyncFreq);
+    let refresh = [signal, Some(path.targetInfo.refreshRate)]
+        .into_iter()
+        .flatten()
+        .map(|rate| (rate.Numerator, rate.Denominator))
+        .find(|&(numerator, denominator)| numerator != 0 && denominator != 0)
+        .unwrap_or((0, 0));
+    let named = target_name(path);
+    Target {
+        size,
+        refresh,
+        link: link(named.map_or(path.targetInfo.outputTechnology, |named| {
+            named.outputTechnology
+        })),
+        name: named.map_or_default(|named| {
+            from_wide(&named.monitorFriendlyDeviceName)
+                .trim()
+                .to_owned()
+        }),
+        product: named.as_ref().and_then(product),
+    }
+}
+
+/// How a display is connected, from the output technology Windows gives.
+fn link(technology: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> Link {
+    match technology {
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS => Link::Internal,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER => Link::Unknown,
+        _ => Link::External,
+    }
+}
+
+/// The maker and model of the display `name` tells of: Windows' copy of
+/// its EDID's codes, else the id in its device path.
+fn product(name: &DISPLAYCONFIG_TARGET_DEVICE_NAME) -> Option<Product> {
+    let flags = unsafe { name.flags.Anonymous.value };
+    if flags & EDID_IDS_VALID != 0
+        && let Some(maker) = letters(name.edidManufactureId)
+    {
+        return Some(Product {
+            maker,
+            code: name.edidProductCodeId,
+        });
+    }
+    from_path(&from_wide(&name.monitorDevicePath))
+}
+
+/// The three letters of a PNP id packed five bits each, as an EDID holds
+/// them, from the bytes in the order Windows gives them.
+fn letters(id: u16) -> Option<String> {
+    let id = id.swap_bytes();
+    [10_u16, 5, 0]
+        .into_iter()
+        .map(|shift| {
+            let code = u8::try_from((id >> shift) & 0x1F).ok()?;
+            (1..=26)
+                .contains(&code)
+                .then(|| char::from(b'A' + code - 1))
+        })
+        .collect()
+}
+
+/// The maker and model in a monitor's device path, such as
+/// `\\?\DISPLAY#ACR091B#5&34be242&1&UID4352#{...}`.
+fn from_path(path: &str) -> Option<Product> {
+    let id = path.split('#').nth(1)?;
+    let (maker, code) = (id.get(..3)?, id.get(3..)?);
+    if !maker.bytes().all(|byte| byte.is_ascii_uppercase()) || code.len() != 4 {
+        return None;
+    }
+    Some(Product {
+        maker: maker.to_owned(),
+        code: u16::from_str_radix(code, 16).ok()?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER,
+    };
+
+    use super::{
+        Link, Product, Target, active, from_path, letters, link, pick, source_name, target,
+    };
+
+    /// PNP ids come out of the codes in the byte order Windows gives.
+    #[test]
+    fn reads_makers() {
+        assert_eq!(letters(0x7204).as_deref(), Some("ACR"));
+        assert_eq!(letters(0xE509).as_deref(), Some("BOE"));
+        assert_eq!(letters(0), None);
+    }
+
+    /// A device path gives the maker and model when the codes are missing.
+    #[test]
+    fn reads_device_paths() {
+        let path =
+            r"\\?\DISPLAY#ACR091B#5&34be242&1&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let product = from_path(path).unwrap();
+        assert_eq!(product.id(), "ACR091B");
+        assert_eq!(product.code, 0x091B);
+        assert_eq!(from_path(r"\\?\DISPLAY#Default_Monitor#1"), None);
+        assert_eq!(from_path("nothing"), None);
+    }
+
+    /// Embedded connections are the PC's own panel; connectors are not.
+    #[test]
+    fn tells_links() {
+        assert_eq!(
+            link(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL),
+            Link::Internal
+        );
+        assert_eq!(link(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI), Link::External);
+        assert_eq!(
+            link(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL),
+            Link::External
+        );
+        assert_eq!(link(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER), Link::Unknown);
+    }
+
+    /// The refresh rate is the fraction, and unknown without one.
+    #[test]
+    fn divides_refresh_rates() {
+        let mut panel = Target {
+            size: (2560, 1600),
+            refresh: (117_504_000, 489_600),
+            link: Link::Internal,
+            name: String::new(),
+            product: Some(Product {
+                maker: String::from("BOE"),
+                code: 0x0CFB,
+            }),
+        };
+        assert!((panel.hertz().unwrap() - 240.0).abs() < 1e-9);
+        panel.refresh = (60_000, 1001);
+        assert!((panel.hertz().unwrap() - 59.94).abs() < 0.001);
+        panel.refresh = (0, 0);
+        assert_eq!(panel.hertz(), None);
+    }
+
+    /// Of displays showing one desktop, the one named is taken, else one
+    /// connected from outside, else the first.
+    #[test]
+    fn picks_duplicated_displays() {
+        let display = |link, name: &str| Target {
+            size: (2560, 1600),
+            refresh: (240, 1),
+            link,
+            name: String::from(name),
+            product: None,
+        };
+        let panel = display(Link::Internal, "NE160QDM-NZC");
+        let monitor = display(Link::External, "XZ342CU P");
+        let both = || vec![panel.clone(), monitor.clone()];
+        assert_eq!(pick(both(), "NE160QDM-NZC").as_ref(), Some(&panel));
+        assert_eq!(pick(both(), " xz342cu p ").as_ref(), Some(&monitor));
+        assert_eq!(pick(both(), "").as_ref(), Some(&monitor));
+        assert_eq!(pick(both(), "Another").as_ref(), Some(&monitor));
+        assert_eq!(
+            pick(vec![panel.clone(), panel.clone()], "").as_ref(),
+            Some(&panel)
+        );
+        assert_eq!(
+            pick(vec![panel.clone()], "XZ342CU P").as_ref(),
+            Some(&panel)
+        );
+        assert_eq!(pick(Vec::new(), "XZ342CU P"), None);
+    }
+
+    /// Every active display of this PC is found by its own name and shows
+    /// a mode.
+    #[test]
+    fn finds_this_pcs_displays() {
+        let Some((paths, _)) = active() else {
+            return;
+        };
+        for name in paths.iter().filter_map(source_name) {
+            let found = target(&name, "").unwrap();
+            assert!(found.size.0 > 0 && found.size.1 > 0, "{name}: {found:?}");
+        }
+    }
+}

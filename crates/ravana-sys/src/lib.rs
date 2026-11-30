@@ -1,9 +1,12 @@
 //! Windows system API wrappers.
 
+pub mod audio;
 pub mod console;
 pub mod cpu;
+pub mod display;
 mod error;
 pub mod file;
+pub mod machine;
 pub mod memory;
 pub mod net;
 pub mod os;
@@ -14,5 +17,6 @@ pub mod section;
 pub mod trust;
 pub mod vm;
 mod wide;
+pub mod window;
 
 pub use error::{SysError, SysResult};

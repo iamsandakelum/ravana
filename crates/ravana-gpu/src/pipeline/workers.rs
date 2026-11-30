@@ -1,11 +1,14 @@
 //! The threads that build pipelines, never the game's own. Background
-//! workers run on the efficiency cores below normal priority and build
-//! every pipeline, those earlier runs' draws waited for first and the rest
-//! in the order the game made them; one more worker, at normal priority on
-//! any core, builds only those a draw or dispatch waits for, which
-//! background workers also take first. Background building waits while it
-//! would leave too little commit, and goes one at a time while free memory
-//! is low; a build that runs too long has another worker take its place.
+//! workers run on the efficiency cores below normal priority and build the
+//! pipelines earlier runs drew with, those their draws waited for first,
+//! in the order the game made them; the game draws with a few thousand of
+//! the tens of thousands it makes, and the rest are built in `ravana warm`'s
+//! processes, so a draw that asks for one finds it in the driver's cache.
+//! One more worker, at normal priority on any core, builds only those a
+//! draw or dispatch waits for, which background workers also take first.
+//! Background building waits while it would leave too little commit, or
+//! too little free memory for the game; a build that runs too long has
+//! another worker take its place.
 //! Counts, build times, free memory and what each worker builds are logged
 //! as they go.
 
@@ -35,11 +38,17 @@ const REPORT_EVERY: Duration = Duration::from_secs(5);
 /// How many reasons for missing pipelines are listed at most.
 const LISTED: usize = 16;
 
-/// The free physical memory below which background workers build one at a
-/// time, in MiB unless `RAVANA_PIPELINE_FREE_MIB` says otherwise. Windows
-/// pages out to make room, so low memory slows building rather than
-/// stopping it: the arenas keep free memory near 3 GiB all run.
+/// The free physical memory background builds leave the game, in MiB
+/// unless `RAVANA_PIPELINE_FREE_MIB` says otherwise. Under it Windows takes
+/// the game's own pages to make room, and its frames take seconds: a story
+/// load that built one large compute pipeline after another with 0.3 to
+/// 0.7 GiB free ran at 0.7 frames a second until memory came back.
 const FREE_FLOOR_MIB: u64 = 1024;
+
+/// What one build is taken to use of physical memory at most: measured in
+/// `ravana warm`'s processes, half of 361 builds took under 14 MiB, 99 in
+/// 100 under 492 MiB and the largest 591 MiB.
+const BUILD_RAM: u64 = 640 << 20;
 
 /// The free commit background builds leave, in MiB unless
 /// `RAVANA_PIPELINE_COMMIT_MIB` says otherwise: when commit runs out every
@@ -129,25 +138,15 @@ fn replace_overdue(pool: &'static Pool) {
     }
 }
 
-/// Whether a background worker is building while memory is short.
-static LOW_BUILDER: AtomicBool = AtomicBool::new(false);
-
-/// A background build's right to run: [`BUILD_BYTES`] of commit reserved,
-/// and whether it is the one build while free memory is low; both given
-/// back when dropped.
+/// A background build's right to run: [`BUILD_BYTES`] of commit, and
+/// [`BUILD_RAM`] of free memory, held back for it until dropped.
 #[derive(Debug)]
-struct Admitted {
-    /// Whether it is the one build while free memory is low.
-    alone: bool,
-}
+struct Admitted;
 
 impl Drop for Admitted {
-    /// Gives back the commit reserved, and lets the next build run alone.
+    /// Gives back what was held back.
     fn drop(&mut self) {
         RESERVED.fetch_sub(BUILD_BYTES, Ordering::AcqRel);
-        if self.alone {
-            LOW_BUILDER.store(false, Ordering::Release);
-        }
     }
 }
 
@@ -171,8 +170,7 @@ fn floor(name: &str, default_mib: u64) -> u64 {
         << 20
 }
 
-/// The free physical memory below which background workers go one at a
-/// time, in bytes.
+/// The free physical memory background builds leave the game, in bytes.
 fn free_floor() -> u64 {
     static FLOOR: OnceLock<u64> = OnceLock::new();
     *FLOOR.get_or_init(|| floor("RAVANA_PIPELINE_FREE_MIB", FREE_FLOOR_MIB))
@@ -184,47 +182,60 @@ fn commit_floor() -> u64 {
     *FLOOR.get_or_init(|| floor("RAVANA_PIPELINE_COMMIT_MIB", COMMIT_FLOOR_MIB))
 }
 
+/// Free commit and free physical memory, in bytes.
+#[derive(Debug, Clone, Copy)]
+struct Free {
+    /// Commit the PC can still promise.
+    commit: u64,
+    /// Physical memory free or on standby.
+    physical: u64,
+}
+
+/// Whether the PC itself is too short for one more build: it would leave
+/// less than the floors of commit or of free memory, by `margin` more
+/// once building waits.
+fn short(free: Free, margin: u64) -> bool {
+    free.commit < commit_floor() + margin + BUILD_BYTES
+        || free.physical < free_floor() + margin + BUILD_RAM
+}
+
+/// Whether one more build fits beside the `running` ones, each of which
+/// holds back its share.
+fn fits(free: Free, running: u64) -> bool {
+    free.commit.saturating_sub(BUILD_BYTES * (running + 1)) >= commit_floor()
+        && free.physical.saturating_sub(BUILD_RAM * (running + 1)) >= free_floor()
+}
+
 /// A background build's right to start now, or `None` when it may not
-/// yet: not while it would leave less than [`commit_floor`] of commit,
-/// [`RESUME_MARGIN`] more once waiting, nor while builds running now have
-/// reserved the rest; one at a time while free memory is under
-/// [`free_floor`]. Logs when building stops for commit and when it goes
-/// on, with the figures.
+/// yet: not while it would leave less than [`commit_floor`] of commit or
+/// [`free_floor`] of free memory, [`RESUME_MARGIN`] more once waiting, nor
+/// while builds running now hold back the rest. Logs when building stops
+/// for memory and when it goes on, with the figures.
 fn admit() -> Option<Admitted> {
     let Ok(status) = ravana_sys::memory::status() else {
         RESERVED.fetch_add(BUILD_BYTES, Ordering::AcqRel);
-        return Some(Admitted { alone: false });
+        return Some(Admitted);
+    };
+    let free = Free {
+        commit: status.commit_available,
+        physical: status.available_physical,
     };
     let waiting = SHORT_OF_MEMORY.load(Ordering::Acquire);
-    let floor = commit_floor() + if waiting { RESUME_MARGIN } else { 0 };
-    let short = status.commit_available < floor + BUILD_BYTES;
+    let short = short(free, if waiting { RESUME_MARGIN } else { 0 });
     if SHORT_OF_MEMORY.swap(short, Ordering::AcqRel) != short {
-        let commit_mib = status.commit_available >> 20;
+        let (commit_mib, free_mib) = (free.commit >> 20, free.physical >> 20);
         if short {
-            tracing::info!(target: "pipelines", commit_mib, floor_mib = commit_floor() >> 20, "background pipeline building waits: a build would leave less commit than the floor");
+            tracing::info!(target: "pipelines", commit_mib, free_mib, commit_floor_mib = commit_floor() >> 20, free_floor_mib = free_floor() >> 20, "background pipeline building waits: a build would leave too little memory");
         } else {
-            tracing::info!(target: "pipelines", commit_mib, "background pipeline building goes on");
+            tracing::info!(target: "pipelines", commit_mib, free_mib, "background pipeline building goes on");
         }
     }
-    let reserved = RESERVED.load(Ordering::Acquire);
-    if short
-        || status
-            .commit_available
-            .saturating_sub(reserved + BUILD_BYTES)
-            < commit_floor()
-    {
-        return None;
-    }
-    let alone = status.available_physical < free_floor();
-    if alone
-        && LOW_BUILDER
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-    {
+    let running = RESERVED.load(Ordering::Acquire) / BUILD_BYTES;
+    if short || !fits(free, running) {
         return None;
     }
     RESERVED.fetch_add(BUILD_BYTES, Ordering::AcqRel);
-    Some(Admitted { alone })
+    Some(Admitted)
 }
 
 /// Pipelines waiting for a worker.
@@ -463,10 +474,41 @@ fn worker_count(efficiency: usize) -> usize {
         .clamp(1, 64)
 }
 
-/// Whether pipelines nothing waits for are built too:
-/// `RAVANA_PIPELINES=wanted` builds only those a draw waits for.
-fn builds_everything() -> bool {
-    std::env::var("RAVANA_PIPELINES").map_or(true, |value| value != "wanted")
+/// Which pipelines nothing waits for yet are built in the game's process,
+/// as `RAVANA_PIPELINES` asks: those earlier runs drew with or waited for
+/// (the default), `all` of them, or none (`wanted`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ahead {
+    /// Those earlier runs drew with or waited for.
+    Drawn,
+    /// Every one.
+    All,
+    /// None.
+    Wanted,
+}
+
+/// What `RAVANA_PIPELINES` asks to build ahead of a draw.
+fn ahead() -> Ahead {
+    static AHEAD: OnceLock<Ahead> = OnceLock::new();
+    *AHEAD.get_or_init(|| match std::env::var("RAVANA_PIPELINES").as_deref() {
+        Ok("all") => Ahead::All,
+        Ok("wanted") => Ahead::Wanted,
+        _ => Ahead::Drawn,
+    })
+}
+
+/// Whether `pipeline` is built before a draw asks for it, and first: in
+/// the game's process only those earlier runs drew with or waited for are,
+/// unless `RAVANA_PIPELINES` asks otherwise; `ravana warm` builds the
+/// rest into the driver's cache, so a draw that asks finds them quickly.
+fn built_ahead(pipeline: &Pipeline) -> Option<bool> {
+    let key = pipeline.key();
+    let waited = super::history::WAITED.earlier(key);
+    match ahead() {
+        Ahead::All => Some(waited),
+        Ahead::Drawn if waited || super::history::USED.earlier(key) => Some(waited),
+        Ahead::Drawn | Ahead::Wanted => None,
+    }
 }
 
 /// The pool, its workers started the first time.
@@ -509,11 +551,10 @@ fn spawn(pool: &'static Pool, index: usize, urgent: bool) {
 /// Queues `pipeline` for building in the background.
 pub(crate) fn submit(pipeline: Arc<Pipeline>) {
     let _ = STARTED.get_or_init(Instant::now);
-    if !builds_everything() {
+    let Some(earlier) = built_ahead(&pipeline) else {
         return;
-    }
+    };
     let pool = pool();
-    let earlier = super::waited::earlier(pipeline.key());
     {
         let mut queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if earlier {
@@ -529,7 +570,7 @@ pub(crate) fn submit(pipeline: Arc<Pipeline>) {
 /// the screen ahead of the rest, and notes in the list kept for later runs
 /// that a draw waited for it.
 pub(crate) fn want(pipeline: &Arc<Pipeline>) {
-    super::waited::note(pipeline.key());
+    super::history::WAITED.note(pipeline.key());
     let pool = pool();
     {
         let mut queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -735,6 +776,9 @@ fn report(pool: &'static Pool, idle: bool) {
         queue.background.len() + queue.earlier.len() + queue.wanted.len() + queue.screen.len()
     };
     let drained = idle && queued == 0;
+    if queued == 0 && pool.busy.load(Ordering::Acquire) == 0 {
+        super::stored::save();
+    }
     let due = now.saturating_sub(last) >= u64::try_from(REPORT_EVERY.as_millis()).unwrap_or(5000);
     if !(drained || due)
         || STATS
@@ -758,6 +802,7 @@ fn report(pool: &'static Pool, idle: bool) {
         memory_mib = format_args!("private {} working set {}", memory.private >> 20, memory.working_set >> 20),
         free_mib = format_args!("commit {} physical {}", free.map_or(0, |status| status.commit_available >> 20), free.map_or(0, |status| status.available_physical >> 20)),
         busy = busy_list(),
+        library = library_counts(),
         call_us = format_args!("p50 {:.0} p99 {:.0} max {:.0}", STATS.call_times.quantile_us(0.5), STATS.call_times.quantile_us(0.99), STATS.call_times.most_ms() * 1000.0),
         seconds = since.as_secs(),
         "pipelines"
@@ -774,6 +819,17 @@ fn report(pool: &'static Pool, idle: bool) {
     {
         log_reasons();
     }
+}
+
+/// What the pipeline library did this run, as one line.
+fn library_counts() -> String {
+    let counts = super::stored::counts();
+    format!(
+        "{} loaded, {} added, {} MiB",
+        counts.loaded,
+        counts.added,
+        counts.bytes >> 20
+    )
 }
 
 /// What each busy worker builds and for how long, as one line.
@@ -831,7 +887,7 @@ fn log_reasons() {
 mod tests {
     use std::time::Duration;
 
-    use super::{Histogram, worker_count};
+    use super::{Free, Histogram, fits, short, worker_count};
 
     /// Times fall in power-of-two buckets; quantiles name their upper
     /// bounds.
@@ -847,6 +903,42 @@ mod tests {
         assert!((2.0..=4.2).contains(&median), "{median}");
         assert!(histogram.quantile(1.0) >= 100.0);
         assert!((Histogram::new().quantile(0.5)).abs() < f64::EPSILON);
+    }
+
+    /// Background builds leave the game its free memory and commit: none
+    /// starts under the floors, and each one running holds back its share.
+    #[test]
+    fn builds_leave_memory_to_the_game() {
+        if std::env::var_os("RAVANA_PIPELINE_FREE_MIB").is_some()
+            || std::env::var_os("RAVANA_PIPELINE_COMMIT_MIB").is_some()
+        {
+            return;
+        }
+        let gib = 1_u64 << 30;
+        let plenty = Free {
+            commit: 40 * gib,
+            physical: 8 * gib,
+        };
+        assert!(!short(plenty, 0));
+        assert!(fits(plenty, 0) && fits(plenty, 4));
+        let paging = Free {
+            commit: 40 * gib,
+            physical: gib / 2,
+        };
+        assert!(short(paging, 0));
+        assert!(!fits(paging, 0));
+        let room_for_one = Free {
+            commit: 40 * gib,
+            physical: 2 * gib,
+        };
+        assert!(fits(room_for_one, 0));
+        assert!(!fits(room_for_one, 1));
+        let little_commit = Free {
+            commit: 2 * gib,
+            physical: 8 * gib,
+        };
+        assert!(short(little_commit, 0));
+        assert!(!fits(little_commit, 0));
     }
 
     /// Half the efficiency cores work, within bounds.

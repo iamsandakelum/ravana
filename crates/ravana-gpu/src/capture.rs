@@ -2,13 +2,15 @@
 //! the game presents at those counts are copied back from the card; their
 //! pixels are hashed and checked for being all one colour, both logged so
 //! runs compare frame by frame, and written as PNG files to the logs
-//! folder. The textures each of those frames drew, cleared or copied into
-//! are kept the same way, copied in the game's queue right after the
-//! frame's work, and so is each render target at the end of every run of
-//! draws one pipeline makes into it, copied from within the game's lists.
+//! folder; a frame whose interface is a plane of its own is kept as the
+//! window shows it, the planes blended and bordered. The textures each of
+//! those frames drew, cleared or copied into are kept the same way, copied
+//! in the game's queue right after the frame's work, and so is each render
+//! target at the end of every run of draws one pipeline makes into it,
+//! copied from within the game's lists.
 //! With `RAVANA_CAPTURE_EVERY=n` every n-th frame presented is kept as well,
 //! frame alone, and the first one that is not all one colour is logged.
-//! With each frame kept, the swap chain's buffer it was drawn into is kept
+//! A frame kept alone has the swap chain's buffer it was drawn into kept
 //! too, as the screen showed it, Ravana's own drawing over the frame
 //! included.
 
@@ -91,14 +93,14 @@ pub(crate) fn wanted() -> &'static [u64] {
 /// Copies `texture`, whose view format is `format`, back from `queue` when
 /// the frame shown is one to capture: the game's frame `order` when it
 /// numbers its frames, else the presenter's own count; `screen`, the swap
-/// chain's buffer the frame was drawn into, is copied too. A failure is
-/// logged; the game goes on.
+/// chain's buffer the frame was drawn into when `texture` is not it, is
+/// copied too. A failure is logged; the game goes on.
 pub(crate) fn shown(
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
     texture: &ID3D12Resource,
     format: u32,
-    screen: &ID3D12Resource,
+    screen: Option<&ID3D12Resource>,
     order: Option<u64>,
 ) {
     let number = order.unwrap_or_else(|| SHOWN.fetch_add(1, Ordering::Relaxed) + 1);
@@ -107,11 +109,13 @@ pub(crate) fn shown(
         return;
     }
     let frame = copy_back(device, queue, texture, format, number);
-    let shown = copy_back(device, queue, screen, SCREEN_FORMAT, number).map(|frame| Frame {
-        screen: true,
-        ..frame
+    let shown = screen.map(|screen| {
+        copy_back(device, queue, screen, SCREEN_FORMAT, number).map(|frame| Frame {
+            screen: true,
+            ..frame
+        })
     });
-    for copied in [frame, shown] {
+    for copied in std::iter::once(frame).chain(shown) {
         match copied {
             Ok(frame) => {
                 let spawned = std::thread::Builder::new()

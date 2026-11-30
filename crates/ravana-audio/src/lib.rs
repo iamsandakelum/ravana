@@ -13,6 +13,7 @@ mod apu;
 mod dsp;
 mod heap;
 mod shape;
+mod stats;
 mod xma;
 
 /// `S_OK`.

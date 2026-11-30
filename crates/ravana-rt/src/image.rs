@@ -1,5 +1,7 @@
 //! Reading the game's executable as the operating system mapped it.
 
+use std::ops::Range;
+
 use ravana_loader::BootRecord;
 
 /// The mapped game executable.
@@ -23,6 +25,13 @@ impl LoadedImage {
     /// The address of `rva`.
     pub(crate) fn address(self, rva: u32) -> usize {
         self.base_address() + rva as usize
+    }
+
+    /// The addresses the mapping spans: its headers' size of the image.
+    pub(crate) fn span(self) -> Range<usize> {
+        let headers = self.u32_at(0x3C);
+        let size = self.u32_at(headers + 24 + 56) as usize;
+        self.base_address()..self.base_address() + size
     }
 
     /// Reads a byte at `rva`.

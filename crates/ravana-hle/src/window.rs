@@ -4,10 +4,10 @@
 //! the display without the desktop composing them, or fits it to the screen
 //! at the game's shape with `RAVANA_WINDOWED=1`; Alt+Enter switches between
 //! the two. It paints the window black until frames arrive, ends the game
-//! properly when it is closed, and hands the window to whoever presents the
-//! frames.
+//! properly when it is closed, titles it as Ravana's port, and hands the
+//! window to whoever presents the frames.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -23,12 +23,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CW_USEDEFAULT, CallWindowProcA, CallWindowProcW, CreateWindowExA,
     CreateWindowExW, GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetWindowLongPtrW, GetWindowRect,
     HMENU, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SetWindowLongPtrA,
-    SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_ERASEBKGND,
-    WM_SYSCHAR, WM_SYSKEYDOWN, WNDPROC, WS_POPUP, WS_VISIBLE,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextA, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_ERASEBKGND, WM_SETTEXT, WM_SYSCHAR, WM_SYSKEYDOWN, WNDPROC, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCSTR, PCWSTR};
 
-use crate::lifecycle;
+use crate::{TRUE, caption, lifecycle, vfs};
 
 /// The game's window, once made, as an address.
 static WINDOW: AtomicUsize = AtomicUsize::new(0);
@@ -78,6 +78,8 @@ pub(crate) fn find(name: &str) -> Option<*const ()> {
     let function = match name {
         "CreateWindowExA" => create_window_narrow as *const (),
         "CreateWindowExW" => create_window_wide as *const (),
+        "SetWindowTextA" => set_window_text_narrow as *const (),
+        "SetWindowTextW" => set_window_text_wide as *const (),
         _ => return None,
     };
     Some(function)
@@ -184,8 +186,8 @@ fn fit(style: u32, ex_style: u32, width: i32, height: i32) -> (i32, i32, i32, i3
     )
 }
 
-/// Takes the game's window over: Ravana's window procedure first, then the
-/// listener told.
+/// Takes the game's window over: Ravana's window procedure first, then
+/// Ravana's title, then the listener told. Called on the window's thread.
 ///
 /// # Safety
 ///
@@ -202,6 +204,7 @@ unsafe fn adopt(window: HWND, wide: bool) {
     PREVIOUS.store(previous.cast_unsigned(), Ordering::Release);
     let window = window.0.expose_provenance();
     WINDOW.store(window, Ordering::Release);
+    caption::adopt(window);
     if let Some(listener) = LISTENER.get() {
         listener(window);
     }
@@ -309,7 +312,9 @@ fn is_main(parent: *mut c_void) -> bool {
     parent.is_null() && WINDOW.load(Ordering::Acquire) == 0
 }
 
-/// `CreateWindowExA(...)`: the game's main window is fitted and taken over.
+/// `CreateWindowExA(...)`: the game's main window is fitted, titled and
+/// taken over. Its title is given as it is made where it is plain ASCII,
+/// and in full once made, before the game shows it.
 ///
 /// # Safety
 ///
@@ -337,6 +342,11 @@ unsafe extern "system" fn create_window_narrow(
     } else {
         (x, y, width, height)
     };
+    let title = main
+        .then(caption::text)
+        .filter(|title| title.is_ascii())
+        .and_then(|title| CString::new(title).ok());
+    let name = title.as_ref().map_or(name, |title| title.as_ptr());
     let made = unsafe {
         CreateWindowExA(
             WINDOW_EX_STYLE(ex_style),
@@ -393,6 +403,8 @@ unsafe extern "system" fn create_window_wide(
     } else {
         (x, y, width, height)
     };
+    let title: Option<Vec<u16>> = main.then(|| caption::text().encode_utf16().chain([0]).collect());
+    let name = title.as_ref().map_or(name, Vec::as_ptr);
     let made = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(ex_style),
@@ -421,6 +433,48 @@ unsafe extern "system" fn create_window_wide(
     window.0
 }
 
+/// `SetWindowTextA(window, text)`: the game's own title for its window is
+/// answered and kept out, so Ravana's stays; other windows take theirs.
+///
+/// # Safety
+///
+/// As the host function.
+unsafe extern "system" fn set_window_text_narrow(window: *mut c_void, text: *const c_char) -> i32 {
+    if caption::answers(window.expose_provenance()) {
+        kept_out(unsafe { vfs::narrow_to_wide(text) }.unwrap_or_default());
+        return TRUE;
+    }
+    i32::from(unsafe { SetWindowTextA(HWND(window), PCSTR(text.cast())) }.is_ok())
+}
+
+/// `SetWindowTextW(window, text)`: as [`set_window_text_narrow`].
+///
+/// # Safety
+///
+/// As the host function.
+unsafe extern "system" fn set_window_text_wide(window: *mut c_void, text: *const u16) -> i32 {
+    if caption::answers(window.expose_provenance()) {
+        kept_out(unsafe { vfs::wide_units(text) }.unwrap_or_default());
+        return TRUE;
+    }
+    i32::from(unsafe { SetWindowTextW(HWND(window), PCWSTR(text)) }.is_ok())
+}
+
+/// Notes the game's own title `theirs`, in UTF-16, kept out of its window,
+/// when it differs from the one before.
+fn kept_out(theirs: Vec<u16>) {
+    static LAST: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if *last != theirs {
+        tracing::debug!(
+            target: "window",
+            theirs = %String::from_utf16_lossy(&theirs),
+            "the game's own title for its window is kept out"
+        );
+        *last = theirs;
+    }
+}
+
 /// Paints the window's client area black.
 ///
 /// # Safety
@@ -435,8 +489,9 @@ unsafe fn erase(window: HWND, context: HDC) {
 }
 
 /// Ravana's window procedure: closing ends the game as on the console, the
-/// background is black, and Alt+Enter switches between full screen and the
-/// desktop; the rest goes to the game's procedure.
+/// background is black, Alt+Enter switches between full screen and the
+/// desktop, and the title stays Ravana's, shown anew when Ravana's title
+/// thread asks; the rest goes to the game's procedure.
 ///
 /// # Safety
 ///
@@ -463,6 +518,11 @@ unsafe extern "system" fn window_procedure(
             return LRESULT(0);
         }
         WM_SYSCHAR if wparam.0 == ENTER && lparam.0 & ALT_HELD != 0 => return LRESULT(0),
+        WM_SETTEXT => return LRESULT(1),
+        _ if caption::message() == Some(message) => {
+            caption::show(window.0.expose_provenance());
+            return LRESULT(0);
+        }
         _ => {}
     }
     let previous =
@@ -476,7 +536,47 @@ unsafe extern "system" fn window_procedure(
 
 #[cfg(test)]
 mod tests {
-    use super::shrink;
+    use std::ffi::c_void;
+    use std::sync::{Mutex, PoisonError};
+
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExA, DestroyWindow, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETTEXT,
+    };
+    use windows::core::{s, w};
+
+    use super::{adopt, set_window_text_narrow, set_window_text_wide, shrink};
+    use crate::{TRUE, caption};
+
+    /// Held by each test that makes a window the game's, one at a time.
+    static GAME: Mutex<()> = Mutex::new(());
+
+    /// A hidden window taking ANSI text as the game's does, made on this
+    /// thread.
+    fn hidden() -> *mut c_void {
+        let made = unsafe {
+            CreateWindowExA(
+                WINDOW_EX_STYLE(0),
+                s!("STATIC"),
+                s!("Before"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                16,
+                16,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        made.unwrap().0
+    }
+
+    /// The text of `window`.
+    fn text(window: *mut c_void) -> String {
+        ravana_sys::window::text(window.expose_provenance())
+    }
 
     /// A window larger than the room shrinks at its shape; a smaller one
     /// keeps its size.
@@ -485,5 +585,57 @@ mod tests {
         assert_eq!(shrink(3840, 2160, (2540, 1500)), (2540, 1428));
         assert_eq!(shrink(3840, 2160, (1900, 1000)), (1777, 1000));
         assert_eq!(shrink(1280, 720, (2540, 1500)), (1280, 720));
+    }
+
+    /// The game's own titles for its window are answered and kept out, so
+    /// Ravana's stays; other windows take theirs.
+    #[test]
+    fn keeps_the_games_titles_out() {
+        let _game = GAME.lock().unwrap_or_else(PoisonError::into_inner);
+        let (game, other) = (hidden(), hidden());
+        caption::adopt(game.expose_provenance());
+        let ours = text(game);
+        assert!(ours.contains(" (PC Port by Ravana)"), "{ours}");
+        let (wide, narrow) = (w!("Theirs"), s!("Theirs"));
+        assert_eq!(unsafe { set_window_text_wide(game, wide.as_ptr()) }, TRUE);
+        assert_eq!(
+            unsafe { set_window_text_narrow(game, narrow.as_ptr().cast()) },
+            TRUE
+        );
+        assert_eq!(text(game), ours);
+        let (wide, narrow) = (w!("Example"), s!("Other"));
+        assert_eq!(unsafe { set_window_text_wide(other, wide.as_ptr()) }, TRUE);
+        assert_eq!(text(other), "Example");
+        assert_eq!(
+            unsafe { set_window_text_narrow(other, narrow.as_ptr().cast()) },
+            TRUE
+        );
+        assert_eq!(text(other), "Other");
+        for window in [game, other] {
+            unsafe { DestroyWindow(HWND(window)) }.unwrap();
+        }
+    }
+
+    /// Ravana's window procedure keeps the title when the game's window is
+    /// sent another, and shows the newest when Ravana's title thread asks.
+    #[test]
+    fn window_procedure_keeps_the_title() {
+        let _game = GAME.lock().unwrap_or_else(PoisonError::into_inner);
+        let game = hidden();
+        unsafe { adopt(HWND(game), false) };
+        let ours = text(game);
+        assert_eq!(ours, caption::text());
+        let theirs = w!("Theirs").as_ptr().expose_provenance().cast_signed();
+        let answer = unsafe { SendMessageW(HWND(game), WM_SETTEXT, None, Some(LPARAM(theirs))) };
+        assert_eq!(answer.0, 1);
+        assert_eq!(text(game), ours);
+        assert!(ravana_sys::window::set_text(
+            game.expose_provenance(),
+            "Before"
+        ));
+        assert_eq!(text(game), "Before");
+        unsafe { SendMessageW(HWND(game), caption::message().unwrap(), None, None) };
+        assert_eq!(text(game), ours);
+        unsafe { DestroyWindow(HWND(game)) }.unwrap();
     }
 }

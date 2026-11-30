@@ -98,6 +98,11 @@ impl Request {
     }
 }
 
+/// The most bytes a worker keeps in one of its buffers between requests:
+/// a larger one is let go once its request is done, so a few large
+/// requests do not leave every worker holding their size for the run.
+const KEPT_MOST: usize = 2 << 20;
+
 /// Buffers a worker keeps between requests.
 #[derive(Debug, Default)]
 pub(crate) struct Scratch {
@@ -107,6 +112,22 @@ pub(crate) struct Scratch {
     output: Vec<u8>,
     /// Inflated BCPack data.
     intermediate: Vec<u8>,
+}
+
+impl Scratch {
+    /// Lets go of the buffers larger than [`KEPT_MOST`]; the bytes those
+    /// kept hold.
+    pub(crate) fn settle(&mut self) -> usize {
+        [&mut self.source, &mut self.output, &mut self.intermediate]
+            .into_iter()
+            .map(|buffer| {
+                if buffer.capacity() > KEPT_MOST {
+                    *buffer = Vec::new();
+                }
+                buffer.capacity()
+            })
+            .sum()
+    }
 }
 
 /// Where the BCPack tables come from: Ravana's data folder, or a test's.

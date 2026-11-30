@@ -28,6 +28,7 @@ const ALLOWED_NAMES: &[&str] = &[
     ".ravana-root",
     "pre-commit",
     "LICENSE",
+    "NOTICE",
 ];
 
 /// Binary files the repository carries on purpose, by path: the program's

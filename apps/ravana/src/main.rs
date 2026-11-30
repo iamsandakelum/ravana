@@ -72,11 +72,18 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Run { no_warm } => run::run(&config, !no_warm),
-        Command::Warm { jobs, again } => warm::command(
+        Command::Warm {
+            jobs,
+            again,
+            most,
+            seconds,
+        } => warm::command(
             &config,
             warm::Options {
                 jobs: *jobs,
                 again: *again,
+                most: *most,
+                limit: seconds.map(std::time::Duration::from_secs),
             },
         ),
         Command::Census { list } => {

@@ -66,6 +66,12 @@ pub(crate) enum Command {
         /// Builds again every pipeline, those built before and those set aside too.
         #[arg(long)]
         again: bool,
+        /// Stops after giving this many pipelines to build, and says how it went.
+        #[arg(long, value_name = "COUNT")]
+        most: Option<usize>,
+        /// Stops giving out pipelines after this many seconds, and says how it went.
+        #[arg(long = "for", value_name = "SECONDS")]
+        seconds: Option<u64>,
     },
     /// Checks this PC and the game dump against what Ravana needs. Read-only.
     Doctor,

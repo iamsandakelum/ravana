@@ -1,12 +1,14 @@
-//! Processor name, instruction set extensions and core layout.
+//! Processor name, instruction set extensions, core layout, and where and
+//! how eagerly threads run.
 
 use std::arch::x86_64::__cpuid;
 
 use windows::Win32::System::SystemInformation::{
-    CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+    CpuSetInformation, GROUP_AFFINITY, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_ABOVE_NORMAL,
+    GetCurrentThread, GetCurrentThreadId, GetThreadGroupAffinity, GetThreadPriority,
+    SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_ABOVE_NORMAL,
     THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
 };
 
@@ -228,6 +230,31 @@ pub fn set_current_thread_priority(priority: Priority) -> SysResult<()> {
         .map_err(|source| SysError::new("SetThreadPriority", source))
 }
 
+/// A thread as Windows runs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadPlacement {
+    /// Its id.
+    pub id: u32,
+    /// Its priority level, as `SetThreadPriority` takes it.
+    pub priority: i32,
+    /// The processors of its group it may run on; zero when Windows does
+    /// not say.
+    pub processors: u64,
+}
+
+/// The calling thread as Windows runs it.
+#[must_use]
+pub fn current_thread() -> ThreadPlacement {
+    let thread = unsafe { GetCurrentThread() };
+    let mut affinity = GROUP_AFFINITY::default();
+    let known = unsafe { GetThreadGroupAffinity(thread, &raw mut affinity) }.as_bool();
+    ThreadPlacement {
+        id: unsafe { GetCurrentThreadId() },
+        priority: unsafe { GetThreadPriority(thread) },
+        processors: if known { affinity.Mask as u64 } else { 0 },
+    }
+}
+
 /// The id and efficiency class of every logical processor's CPU set.
 ///
 /// # Errors
@@ -305,8 +332,8 @@ fn id_of(record: &SYSTEM_CPU_SET_INFORMATION) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Extension, Priority, brand, core_layout, efficiency_sets, keep_current_thread_on,
-        set_current_thread_priority,
+        Extension, Priority, brand, core_layout, current_thread, efficiency_sets,
+        keep_current_thread_on, set_current_thread_priority,
     };
 
     /// Every machine that builds Ravana has a brand string and the required
@@ -340,6 +367,21 @@ mod tests {
             set_current_thread_priority(Priority::BelowNormal).unwrap();
             set_current_thread_priority(Priority::Normal).unwrap();
             keep_current_thread_on(&[]).unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A thread is told as Windows runs it: its id, the priority it was
+    /// given and processors to run on.
+    #[test]
+    fn tells_where_a_thread_runs() {
+        std::thread::spawn(|| {
+            set_current_thread_priority(Priority::AboveNormal).unwrap();
+            let thread = current_thread();
+            assert_ne!(thread.id, 0);
+            assert_eq!(thread.priority, 1);
+            assert_ne!(thread.processors, 0);
         })
         .join()
         .unwrap();

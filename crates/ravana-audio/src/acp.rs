@@ -7,9 +7,10 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
+use crate::stats::{self, Kind};
 use crate::{E_FAIL, E_INVALIDARG, E_NOTIMPL, S_OK, heap, xma};
 
 /// Load a flowgraph.
@@ -141,9 +142,7 @@ pub(crate) struct Coprocessor {
 ///
 /// `this` is a coprocessor made by [`create`] and not yet released.
 unsafe fn state<'a>(this: *mut Coprocessor) -> MutexGuard<'a, State> {
-    unsafe { &(*this).state }
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    stats::lock(unsafe { &(*this).state })
 }
 
 /// A method a newer game might call.
@@ -196,6 +195,7 @@ unsafe extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> i32 {
+    let _timing = stats::time(Kind::Coprocessor);
     note_kind(command);
     let word = |index: usize| -> Option<u32> {
         (!data.is_null())
