@@ -324,7 +324,7 @@ impl Drop for HostTexture {
         count_live(self.piece.is_some(), self.bytes, false);
         crate::ledger::sub(self.kind, self.bytes, self.piece.is_some());
         if let Some(piece) = self.piece.take() {
-            vram::give_back(piece);
+            vram::give_back(piece, &crate::timeline::Stamp::now());
         } else {
             tracing::debug!(target: "textures", texture = format_args!("{:#x}", self.resource.as_raw().addr()), bytes = self.bytes, "a committed PC texture let go");
         }
@@ -613,6 +613,16 @@ const fn kind_of(flags: u32) -> Kind {
     }
 }
 
+/// The blocks a PC texture holding `kind` is placed in: those of textures
+/// that come and go for filled ones, else those kept for good.
+fn shelf_of(kind: Kind) -> vram::Shelf {
+    if kind == Kind::Textures {
+        vram::Shelf::Plain
+    } else {
+        vram::Shelf::Kept
+    }
+}
+
 /// Makes the PC texture of console texture `desc`, starting in PC layout
 /// `layout`; `None` when the PC cannot make it, which is logged.
 pub(crate) fn make(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
@@ -651,9 +661,8 @@ fn note_committed(resource: &ID3D12Resource, pc: &D3D12_RESOURCE_DESC1, casts: u
 /// whose size the card works out with their cast list. A layout the PC
 /// refuses for the texture gives way to the common layout.
 fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
-    let host = host()?;
     let pc = pc_desc(desc, support)?;
-    let device: ID3D12Device10 = host.device().cast().ok()?;
+    let device: ID3D12Device10 = host()?.device().cast().ok()?;
     let typed = typed_format(desc.format, pc_flags(desc.flags), support);
     let targets = pc.Flags.0.cast_unsigned() & (RENDER_TARGET | DEPTH_STENCIL) != 0;
     let casts = casts(&pc);
@@ -662,11 +671,11 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
         .map(|&format| DXGI_FORMAT(format.cast_signed()))
         .collect();
     let castable = (!castable.is_empty()).then_some(castable.as_slice());
-    let kind = kind_of(desc.flags);
+    let (kind, shelf) = (kind_of(desc.flags), shelf_of(kind_of(desc.flags)));
     let placing = std::time::Instant::now();
     if !targets
         && casts.is_empty()
-        && let Some((resource, piece)) = vram::place(&device, &pc, layout, None)
+        && let Ok((resource, piece)) = vram::place(&device, &pc, layout, None, shelf, false)
     {
         PLACED.fetch_add(1, Ordering::Relaxed);
         PLACED_MICROS.fetch_add(micros_since(placing), Ordering::Relaxed);

@@ -1,11 +1,13 @@
 //! Where the game's textures live on the PC. A thread of its own wakes when
 //! Windows changes the card's budget, and at least once a second, to ask
-//! the card's figures and sample what holds memory. Until textures hold
-//! only the levels their views show, it forecasts what that would save:
-//! each filled texture viewed counts whole, and from the level its first
-//! view shows on.
+//! the card's figures, give empty blocks of texture memory back and sample
+//! what holds memory. Until textures hold only the levels their views
+//! show, it forecasts what that would save: each filled texture viewed
+//! counts whole, and from the level its first view shows on.
 
+pub(crate) mod fence;
 mod levels;
+mod room;
 
 use std::ffi::c_void;
 use std::sync::Once;
@@ -125,6 +127,16 @@ fn run() {
             None => std::thread::sleep(Duration::from_millis(u64::from(SAMPLE_MS))),
         }
         crate::budget::fresh();
+        let released = crate::vram::tick();
+        if released > 0 {
+            tracing::debug!(target: "d3d12", mib = released >> 20, "empty blocks of texture memory given back");
+        }
         crate::ledger::sample();
     }
+}
+
+/// Whether the card and the PC have room for another block of texture
+/// memory made now.
+pub(crate) fn room_for_block() -> bool {
+    room::new_memory(crate::vram::BLOCK)
 }

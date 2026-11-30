@@ -324,6 +324,8 @@ pub(crate) fn log() {
     let spares = blocks.spare * crate::vram::BLOCK;
     let own = own();
     let charged = committed + blocks_bytes + spares + own;
+    let [blocks_made, blocks_refused, blocks_inline, unripe_waits] = crate::vram::counts();
+    let (rounds, rounds_ms) = crate::residency::fence::rounds();
     tracing::info!(
         target: "d3d12",
         budget_mib = mib(card.budget),
@@ -340,6 +342,14 @@ pub(crate) fn log() {
         placed_mib = mib(placed),
         blocks_mib = mib(blocks_bytes),
         blocks_free_mib = mib(blocks_bytes.saturating_sub(blocks.used)),
+        blocks_free_ripe_mib = mib(blocks.free_ripe),
+        blocks_made,
+        blocks_refused,
+        blocks_inline,
+        unripe_waits,
+        mapping_rounds = rounds,
+        mapping_ms = rounds_ms,
+        slots_left = crate::views::left(),
         spares_mib = mib(spares),
         small_waste_mib = mib(crate::vram::small_waste()),
         own_mib = mib(own),
