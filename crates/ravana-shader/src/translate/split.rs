@@ -352,7 +352,8 @@ fn used(instruction: &Instruction) -> Result<Use, &'static str> {
             } else {
                 0
             };
-            numbers(span(u16::from(byte(second, 16, 5)) * 4, 8) | sampler)
+            let resource = if bits(word, 15, 1) == 0 { 8 } else { 4 };
+            numbers(span(u16::from(byte(second, 16, 5)) * 4, resource) | sampler)
         }
         Encoding::Global | Encoding::Scratch => {
             let address = byte(second, 16, 7);
@@ -3481,5 +3482,28 @@ mod tests {
         check(&code.done(), 128, 0, &|thread| {
             if thread < 20 { 77 } else { 0 }
         });
+    }
+
+    /// An image instruction taking a 128-bit descriptor reads its four
+    /// registers only: a lane mask in the four after them stays one, where
+    /// a 256-bit descriptor would read it as a number.
+    #[test]
+    fn reads_only_the_registers_of_short_image_descriptors() {
+        let words = |short: bool| {
+            let mut code = Code::default();
+            code.put(&[
+                vopc("v_cmp_gt_u32", inline(20), 0),
+                sop1("s_mov_b64", 12, VCC),
+                0xF000_0F08 | u32::from(short) << 15,
+                0x0002_0200,
+                sop1("s_mov_b64", EXEC, 12),
+            ]);
+            code.done()
+        };
+        assert_eq!(planned(&words(true), true).err(), None);
+        assert_eq!(
+            planned(&words(false), true).err(),
+            Some("lane masks taken as numbers")
+        );
     }
 }
