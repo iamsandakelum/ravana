@@ -13,6 +13,7 @@ doc-valid-idents = [
     "GameInput",
     "PlayStation",
     "PowerXpress",
+    "SSE4a",
     "XInput",
     "WinHTTP",
     "XMem",

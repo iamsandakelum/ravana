@@ -518,6 +518,7 @@ dependencies = [
  "ravana-hle",
  "ravana-input",
  "ravana-loader",
+ "ravana-sys",
  "tracing",
  "windows",
 ]
