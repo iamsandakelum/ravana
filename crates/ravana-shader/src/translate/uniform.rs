@@ -77,13 +77,15 @@ fn diverging(blocks: &[BasicBlock], taken: usize, fall: usize) -> Vec<bool> {
 
 /// The blocks every wave of a group runs alike, running `instructions` in
 /// `blocks`, `reads` and `writes` the scalars each instruction reads and
-/// may write, `alike` the scalars every wave starts with alike: blocks no
-/// branch on scalars some waves may hold otherwise lets waves run apart in.
+/// may write, `alike` the scalars every wave starts with alike, `grouped`
+/// the blocks whose branches every wave takes alike whatever they test:
+/// blocks no branch on scalars some waves may hold otherwise lets waves run
+/// apart in.
 pub(super) fn converged(
     instructions: &[Instruction],
     blocks: &[BasicBlock],
     (reads, writes): (&[Set], &[Set]),
-    alike: Set,
+    (alike, grouped): (Set, &[bool]),
 ) -> Vec<bool> {
     let mut apart = vec![false; blocks.len()];
     loop {
@@ -100,7 +102,7 @@ pub(super) fn converged(
                     held & !writes[index]
                 };
             }
-            if reads[block.end - 1] & !held == 0 || taken == fall {
+            if grouped[at] || reads[block.end - 1] & !held == 0 || taken == fall {
                 continue;
             }
             for (block, within) in diverging(blocks, taken, fall).into_iter().enumerate() {

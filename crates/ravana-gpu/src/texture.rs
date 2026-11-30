@@ -154,7 +154,8 @@ pub(crate) struct HostTexture {
     /// The typed PC format of the texture's data, which views of no format
     /// or of the texture's own format take.
     typed: u32,
-    /// The PC formats outside its family its views may take.
+    /// Its cast list: the PC formats its views may take besides its own,
+    /// its family's included; empty when it has none.
     casts: &'static [u32],
     /// The piece of a block it is placed in; `None` when committed.
     piece: Option<vram::Piece>,
@@ -353,19 +354,21 @@ fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
     }))
 }
 
-/// The PC formats outside their family that views of textures made in
-/// each typeless family may take: the GPU packs shared-exponent colour into
-/// 32-bit integers, and shaders sample the same memory as R9G9B9E5.
-const CASTS: [(u32, &[u32]); 1] = [(39, &[67])];
+/// The PC formats views of colour textures made in each typeless family may
+/// take where the card casts. A cast list is all a texture's views may
+/// take, so it names the family's own colour formats too: a view in a
+/// format left out of it loses the device. The GPU packs shared-exponent
+/// colour into 32-bit integers, and shaders sample the same memory as
+/// R9G9B9E5.
+const CASTS: [(u32, &[u32]); 1] = [(39, &[41, 42, 43, 67])];
 
-/// Whether textures are made castable to formats of their size outside
-/// their family: only with `RAVANA_CAST_FORMATS=1`, and only where the card
-/// casts. Off by default: the device was lost soon after the game's first
-/// castable texture was filled.
+/// Whether colour textures are made castable to formats of their size
+/// outside their family: where the card casts, unless
+/// `RAVANA_CAST_FORMATS=0`.
 pub(crate) fn relaxed_casting() -> bool {
     static RELAXED: OnceLock<bool> = OnceLock::new();
     *RELAXED.get_or_init(|| {
-        if std::env::var_os("RAVANA_CAST_FORMATS").is_none_or(|value| value != "1") {
+        if std::env::var_os("RAVANA_CAST_FORMATS").is_some_and(|value| value == "0") {
             return false;
         }
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -384,10 +387,8 @@ pub(crate) fn relaxed_casting() -> bool {
     })
 }
 
-/// The PC formats outside its family that views of a colour texture made
-/// in PC description `desc` may take, where the card casts; none for depth.
-/// Only committed textures take them: a texture's place in a block is
-/// sized without them, and a castable texture placed there faults the card.
+/// The cast list of a colour texture made in PC description `desc`, where
+/// the card casts; none for depth or families with nothing outside them.
 fn casts(desc: &D3D12_RESOURCE_DESC1) -> &'static [u32] {
     let format = desc.Format.0.cast_unsigned();
     if desc.Flags.0.cast_unsigned() & DEPTH_STENCIL != 0 || !relaxed_casting() {
@@ -566,22 +567,26 @@ pub(crate) fn make(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> 
 
 /// Makes the PC texture of console texture `desc`, as [`make`] says.
 /// Render targets and depth buffers are committed: placed ones must be
-/// cleared or discarded before their first use. A layout the PC refuses
-/// for the texture gives way to the common layout.
+/// cleared or discarded before their first use. So are castable textures,
+/// whose size the card works out with their cast list. A layout the PC
+/// refuses for the texture gives way to the common layout.
 fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
     let host = host()?;
     let pc = pc_desc(desc, support)?;
     let device: ID3D12Device10 = host.device().cast().ok()?;
     let typed = typed_format(desc.format, pc_flags(desc.flags), support);
     let targets = pc.Flags.0.cast_unsigned() & (RENDER_TARGET | DEPTH_STENCIL) != 0;
-    let casts = if targets { casts(&pc) } else { &[] };
+    let casts = casts(&pc);
     let castable: Vec<DXGI_FORMAT> = casts
         .iter()
         .map(|&format| DXGI_FORMAT(format.cast_signed()))
         .collect();
     let castable = (!castable.is_empty()).then_some(castable.as_slice());
     let placing = std::time::Instant::now();
-    if !targets && let Some((resource, piece)) = vram::place(&device, &pc, layout, None) {
+    if !targets
+        && casts.is_empty()
+        && let Some((resource, piece)) = vram::place(&device, &pc, layout, None)
+    {
         PLACED.fetch_add(1, Ordering::Relaxed);
         PLACED_MICROS.fetch_add(micros_since(placing), Ordering::Relaxed);
         return Some(Arc::new(HostTexture {
@@ -654,7 +659,8 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
         D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
-        D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV, ID3D12DescriptorHeap,
+        D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_TEX2D_SRV, D3D12_UAV_DIMENSION_TEXTURE2D,
+        D3D12_UNORDERED_ACCESS_VIEW_DESC, ID3D12DescriptorHeap,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
@@ -726,9 +732,10 @@ mod tests {
         }
     }
 
-    /// A 32-bit colour render target shaders write takes R9G9B9E5 views
-    /// where the card casts, and the card accepts one; a texture placed in a
-    /// block and a depth buffer take none.
+    /// A 32-bit colour texture of any size and use, made after others,
+    /// takes R9G9B9E5 views where the card casts, and views in its own
+    /// family's formats, read and written, leave the card well; a depth
+    /// buffer takes none.
     #[test]
     fn views_32_bit_textures_as_shared_exponent() {
         let Some(host) = crate::host::host() else {
@@ -746,26 +753,41 @@ mod tests {
             })
         }
         .unwrap();
-        assert!(!make(&texture(64, 64, 42, 4), 0).unwrap().shows(67));
-        {
-            let made = make(&texture(64, 64, 42, 1 | 4), 0).unwrap();
+        let slot = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        for (size, flags) in [(64, 4), (64, 1 | 4), (1, 0)] {
+            let _neighbour = make(&texture(1, 1, 28, 0), 0).unwrap();
+            let made = make(&texture(size, size, 42, flags), 0).unwrap();
             assert!(made.shows(67));
             assert_eq!(made.view_format(67), 67);
             assert!(!made.shows(28));
-            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT(67),
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: 0x1688,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV {
-                        MipLevels: 1,
-                        ..Default::default()
+            for format in [67, 41, 42] {
+                let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT(format),
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: 0x1688,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV {
+                            MipLevels: 1,
+                            ..Default::default()
+                        },
                     },
-                },
+                };
+                unsafe {
+                    device.CreateShaderResourceView(made.resource(), Some(&raw const view), slot);
+                }
+            }
+            let written = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT(42),
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                ..Default::default()
             };
-            let slot = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
             unsafe {
-                device.CreateShaderResourceView(made.resource(), Some(&raw const view), slot);
+                device.CreateUnorderedAccessView(
+                    made.resource(),
+                    None,
+                    Some(&raw const written),
+                    slot,
+                );
             }
             assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
         }
