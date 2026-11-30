@@ -4,7 +4,7 @@
 //! it counts again; the mouse moved steadily, not bumped, and not just
 //! after the controller was used. Both devices always drive the game.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use crate::context::Micros;
 use crate::key::Key;
@@ -164,10 +164,20 @@ static CURRENT: AtomicU8 = AtomicU8::new(0);
 /// The count of changes of the device, as published.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a device has been published yet.
+static KNOWN: AtomicBool = AtomicBool::new(false);
+
 /// Publishes `device`, the `generation`th change.
 pub fn publish(device: Device, generation: u64) {
     CURRENT.store(u8::from(device == Device::Keyboard), Ordering::Release);
     GENERATION.store(generation, Ordering::Release);
+    KNOWN.store(true, Ordering::Release);
+}
+
+/// Whether the device in use is known yet: input has been read once.
+#[must_use]
+pub fn known() -> bool {
+    KNOWN.load(Ordering::Acquire)
 }
 
 /// The device in use.

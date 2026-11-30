@@ -19,6 +19,7 @@ ravana-gpu.workspace = true
 ravana-hle.workspace = true
 ravana-input.workspace = true
 ravana-loader.workspace = true
+ravana-prompts.workspace = true
 ravana-sys.workspace = true
 ravana-title.workspace = true
 tracing.workspace = true
