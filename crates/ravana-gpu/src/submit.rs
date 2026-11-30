@@ -56,6 +56,21 @@ const HIGH_PRIORITY: i32 = 100;
 /// Submissions' times, for the heartbeat.
 pub(crate) static SUBMIT_TIMES: Histogram = Histogram::new();
 
+/// How long queues' work was held before it ran, by what held it: arenas
+/// opening, texture uploads, memory a gate compares, and signals not yet
+/// submitted; for the heartbeat.
+pub(crate) static HOLD_TIMES: [Histogram; 4] = [const { Histogram::new() }; 4];
+
+/// The kind of hold `step` would make, as [`HOLD_TIMES`] indexes it.
+const fn hold_kind(step: &Step) -> usize {
+    match step {
+        Step::Open(_) => 0,
+        Step::Uploads(_) => 1,
+        Step::Gate(_) => 2,
+        _ => 3,
+    }
+}
+
 /// Console fence values written on the GPU and on the CPU instead, for the
 /// heartbeat.
 static VALUES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -288,7 +303,9 @@ impl HostQueue {
                 }
                 return;
             }
-            line.held_since = None;
+            if let Some((since, _)) = line.held_since.take() {
+                HOLD_TIMES[hold_kind(&step)].since(since);
+            }
             self.run(line, step);
         }
     }

@@ -20,6 +20,7 @@ use crate::object::{
     missing_slots, query, release, table,
 };
 use crate::remap::{self, PageRange};
+use crate::stats::{Histogram, Summary};
 use crate::submit::{HostQueue, Step};
 use crate::{record, submit, title};
 
@@ -683,6 +684,7 @@ fn log_submissions(frames: u32) {
         us_p50 = times.p50,
         us_p99 = times.p99,
         us_max = times.largest,
+        us_per_frame = times.total / u64::from(frames),
         parts,
         values_written = written,
         values_mirrored = mirrored,
@@ -697,6 +699,38 @@ fn log_submissions(frames: u32) {
         allocators,
         lists,
         "submissions to the PC's queues"
+    );
+    log_holds(frames);
+}
+
+/// Logs how long the queues' work was held before it ran over the last
+/// `frames` frames, by what held it: times held, the median, largest and
+/// time per frame, in microseconds.
+fn log_holds(frames: u32) {
+    let [open, uploads, gates, signals] = submit::HOLD_TIMES.each_ref().map(Histogram::take);
+    if open.count + uploads.count + gates.count + signals.count == 0 || frames == 0 {
+        return;
+    }
+    let per_frame = |summary: &Summary| summary.total / u64::from(frames);
+    tracing::info!(
+        target: "d3d12",
+        arenas = open.count,
+        arenas_us_p50 = open.p50,
+        arenas_us_max = open.largest,
+        arenas_us_per_frame = per_frame(&open),
+        uploads = uploads.count,
+        uploads_us_p50 = uploads.p50,
+        uploads_us_max = uploads.largest,
+        uploads_us_per_frame = per_frame(&uploads),
+        gates = gates.count,
+        gates_us_p50 = gates.p50,
+        gates_us_max = gates.largest,
+        gates_us_per_frame = per_frame(&gates),
+        signals = signals.count,
+        signals_us_p50 = signals.p50,
+        signals_us_max = signals.largest,
+        signals_us_per_frame = per_frame(&signals),
+        "queues' work held"
     );
 }
 
@@ -731,6 +765,8 @@ fn log_draws(frames: u32) {
         calls_per_frame = format_args!("{:.0}", u32::try_from(calls.count).map_or(f64::MAX, f64::from) / f64::from(frames)),
         call_us_p50 = calls.p50,
         call_us_p99 = calls.p99,
+        us_per_frame = times.total / u64::from(frames),
+        call_us_per_frame = calls.total / u64::from(frames),
         contexts_written = contexts[0],
         contexts_reused = contexts[1],
         unresolved_buffers = unresolved,
