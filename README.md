@@ -568,6 +568,8 @@ Two more switches help with graphics reports:
 - `RAVANA_DRED=1` makes the graphics card keep a record of its work, so that
   if the graphics device is ever lost the log says which work was in flight
   and which memory the card faulted on.
+- `RAVANA_SAVES=<folder>` keeps the run's saves in that folder instead of your
+  own, so a test run neither changes your progress nor depends on it.
 - `RAVANA_PRESS=A@12,A@20` presses the controller's A button 12 and 20 seconds
   after the game starts reading input, for runs nobody sits at; any button
   name works (A, B, X, Y, Menu, View, Up, Down, Left, Right, LB, RB, LS, RS).
