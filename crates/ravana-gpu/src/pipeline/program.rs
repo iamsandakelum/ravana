@@ -10,13 +10,13 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ravana_shader::container::{Container, Tag};
 use ravana_shader::dxil::container::Kind;
-use ravana_shader::native::{self, Program, RootParameter, Stage};
+use ravana_shader::native::{self, Program, RootParameter, Stage, StageIo};
 use ravana_shader::signature::{Signature, Signatures};
 use ravana_shader::translate::{self, StaticSampler};
 use ravana_shader::{isa, pack};
 
 use crate::pipeline::why::Why;
-use crate::pipeline::{cache, library};
+use crate::pipeline::{cache, keep, library};
 
 /// A stage's program translated for the PC.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +33,10 @@ pub(crate) struct Translated {
     pub(crate) reads_code: bool,
     /// The native code it reads by address; empty unless `reads_code`.
     pub(crate) code: Arc<[u8]>,
+    /// The user-data dword its spilled root parameters start at, which a
+    /// table in title memory holds from its first dword, the table's address
+    /// in user-data dwords 0 and 1; 0 when it spills none.
+    pub(crate) spill_from: u8,
 }
 
 /// The parts of a compute pipeline the game passed, for a stage whose
@@ -108,6 +112,7 @@ pub(crate) fn counts() -> [u64; 3] {
 
 /// Translates `source`'s program, or takes its kept translation.
 fn make(source: &StageSource) -> Result<Translated, Why> {
+    keep::stage(source);
     if let Some(kept) = cache::load(&source.digest, source.stage) {
         COUNTS[1].fetch_add(1, Ordering::Relaxed);
         if kept.is_err() {
@@ -130,12 +135,35 @@ fn make(source: &StageSource) -> Result<Translated, Why> {
                 } else {
                     Arc::from(Vec::new())
                 },
+                spill_from: spill_from(&program),
             }
         })
         .map_err(|refusal| refusal.to_string());
     cache::store(&source.digest, source.stage, &result);
     COUNTS[if result.is_ok() { 0 } else { 2 }].fetch_add(1, Ordering::Relaxed);
     result.map_err(Why::Translation)
+}
+
+/// The user-data dword `program`'s spilled root parameters start at: its
+/// stage's user-data registers, 16 for compute and 32 for the others, when
+/// a parameter lies at or past them and the registers it starts with hold
+/// the table's address; 0 otherwise.
+fn spill_from(program: &Program) -> u8 {
+    let (registers, held) = match &program.io {
+        StageIo::Compute(dispatch) => (16, Some(dispatch.user_sgprs())),
+        StageIo::Vertex(vertex) => (32, Some(vertex.user_sgprs)),
+        StageIo::Mesh(mesh) => (32, Some(mesh.user_sgprs)),
+        _ => (32, None),
+    };
+    let spills = program
+        .layout
+        .iter()
+        .any(|parameter| parameter.dwords > 0 && parameter.user_data >= registers);
+    if spills && held.is_none_or(|held| held >= 2) {
+        registers
+    } else {
+        0
+    }
 }
 
 /// Whether `program` reads its own code's address: through

@@ -885,7 +885,8 @@ fn unknown_opcodes(tally: &Tally) -> String {
 }
 
 /// The machine code of the shaders whose name contains `wanted`, or whose
-/// digest starts with it, as text.
+/// digest starts with it, as text: the archive's, else the programs kept
+/// from runs with `RAVANA_KEEP_PROGRAMS=1`.
 ///
 /// # Errors
 ///
@@ -904,10 +905,8 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
         })
         .take(SHOWN)
         .collect();
-    if matching.is_empty()
-        && wanted.len() >= 8
-        && wanted.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    let digest = wanted.len() >= 8 && wanted.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if matching.is_empty() && digest {
         matching = archive::records(&data)
             .filter(|record| {
                 record
@@ -917,21 +916,131 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
             .take(SHOWN)
             .collect();
     }
-    if matching.is_empty() {
-        bail!("no shader in {ARCHIVE} has `{wanted}` in its name or starting its digest");
+    let kept = if matching.is_empty() && digest {
+        kept_programs(config, &wanted)?
+    } else {
+        Vec::new()
+    };
+    if matching.is_empty() && kept.is_empty() {
+        bail!(
+            "no shader in {ARCHIVE} or among the kept programs has `{wanted}` in its name or starting its digest"
+        );
     }
     let pack_bytes = pack::find(&data).ok();
     let pack = pack_bytes
         .as_deref()
         .and_then(|bytes| Pack::parse(bytes).ok());
+    let shown = Shown {
+        config,
+        pack: pack.as_ref(),
+    };
     let mut out = String::new();
     for record in &matching {
         let name = label(record);
         let container = record
             .unpack()
             .with_context(|| format!("unpacking {name}"))?;
-        let digest = digest_of(&container);
-        let parsed = Container::parse(&container).with_context(|| format!("reading {name}"))?;
+        shown.container(&mut out, &name, &container)?;
+    }
+    for kept in &kept {
+        let name = &kept.name;
+        if kept.bytes.starts_with(b"FSPX") {
+            let programs = native::programs(&kept.bytes)
+                .with_context(|| format!("reading the programs of {name}"))?;
+            for program in &programs {
+                shown.program(
+                    &mut out,
+                    name,
+                    &kept.digest,
+                    program,
+                    &Signatures::default(),
+                )?;
+            }
+        } else {
+            shown.container(&mut out, name, &kept.bytes)?;
+        }
+    }
+    Ok(out)
+}
+
+/// A program a run with `RAVANA_KEEP_PROGRAMS=1` kept.
+#[derive(Debug)]
+struct Kept {
+    /// Its name in the report.
+    name: String,
+    /// The digest of its container.
+    digest: [u8; 16],
+    /// A container, or a compute stage's parts as an `FSPX` part.
+    bytes: Vec<u8>,
+}
+
+/// The programs kept by runs with `RAVANA_KEEP_PROGRAMS=1` whose digest
+/// starts with `wanted`, at most [`SHOWN`].
+///
+/// # Errors
+///
+/// Returns an error when a kept program cannot be read.
+fn kept_programs(config: &Config, wanted: &str) -> Result<Vec<Kept>> {
+    let Ok(entries) = std::fs::read_dir(config.cache_dir().join("programs")) else {
+        return Ok(Vec::new());
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|extension| extension == "bin")
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| stem.starts_with(wanted))
+        })
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .take(SHOWN)
+        .map(|path| {
+            let bytes =
+                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            let stem = path
+                .file_stem()
+                .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+            let mut digest = [0_u8; 16];
+            for (at, byte) in digest.iter_mut().enumerate() {
+                *byte = stem
+                    .get(2 * at..2 * at + 2)
+                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                    .unwrap_or(0);
+            }
+            Ok(Kept {
+                name: format!("kept {stem}"),
+                digest,
+                bytes,
+            })
+        })
+        .collect()
+}
+
+/// What `--show` writes each program with.
+#[derive(Debug, Clone, Copy)]
+struct Shown<'a> {
+    /// Ravana's configuration.
+    config: &'a Config,
+    /// The game's pipeline pack, when found.
+    pack: Option<&'a Pack<'a>>,
+}
+
+impl Shown<'_> {
+    /// Writes to `out` the signatures of the container `bytes`, of the
+    /// shader `name`, and each of its programs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the container or a program does not read or
+    /// decode, or a PC program cannot be written.
+    fn container(&self, out: &mut String, name: &str, bytes: &[u8]) -> Result<()> {
+        let digest = digest_of(bytes);
+        let parsed = Container::parse(bytes).with_context(|| format!("reading {name}"))?;
         let signatures =
             signatures_of(&parsed).with_context(|| format!("reading the signatures of {name}"))?;
         for (title, signature) in [
@@ -952,24 +1061,45 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
             .with_context(|| format!("reading the programs of {name}"))?
             .unwrap_or_default();
         for program in &programs {
-            let _ = writeln!(
-                out,
-                "{name} · {} · wave{} · {} VGPRs · {} SGPRs · {} of code",
-                program.stage.name(),
-                if program.wave64 { 64 } else { 32 },
-                program.vgprs,
-                program.sgprs,
-                bytes(program.code.len() as u64)
-            );
-            describe(&mut out, program);
-            let listing = isa::listing(&program.patched_code(), program.wave64)
-                .with_context(|| format!("decoding {name}"))?;
-            let _ = writeln!(out, "{listing}");
-            out.push_str(&pack_compiles(pack.as_ref(), &digest, program)?);
-            out.push_str(&translated(config, &name, program, &signatures)?);
+            self.program(out, name, &digest, program, &signatures)?;
         }
+        Ok(())
     }
-    Ok(out)
+
+    /// Writes to `out` the program `program` of the shader `name`, whose
+    /// container has digest `digest`: its stage and sizes, what it reads,
+    /// its machine code, what the pipeline pack compiled from it, and its
+    /// translation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the code does not decode or the PC program
+    /// cannot be written.
+    fn program(
+        &self,
+        out: &mut String,
+        name: &str,
+        digest: &[u8; 16],
+        program: &Program,
+        signatures: &Signatures,
+    ) -> Result<()> {
+        let _ = writeln!(
+            out,
+            "{name} · {} · wave{} · {} VGPRs · {} SGPRs · {} of code",
+            program.stage.name(),
+            if program.wave64 { 64 } else { 32 },
+            program.vgprs,
+            program.sgprs,
+            bytes(program.code.len() as u64)
+        );
+        describe(out, program);
+        let listing = isa::listing(&program.patched_code(), program.wave64)
+            .with_context(|| format!("decoding {name}"))?;
+        let _ = writeln!(out, "{listing}");
+        out.push_str(&pack_compiles(self.pack, digest, program)?);
+        out.push_str(&translated(self.config, name, program, signatures)?);
+        Ok(())
+    }
 }
 
 /// What the pipeline pack's records compiled from the container of

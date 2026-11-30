@@ -372,6 +372,21 @@ pub fn compute_program(
     code: &[u8],
     metadata: &[u8],
 ) -> Result<native::Program, ShaderError> {
+    native::programs(&compute_part(packet, code, metadata)?)?
+        .into_iter()
+        .next()
+        .ok_or(ShaderError::Malformed("compute parts hold no program"))
+}
+
+/// The `FSPX` part a compute pipeline's own parts make, as a container
+/// would carry their program: its dispatch registers `packet`, its `code`
+/// and the code's `metadata`.
+///
+/// # Errors
+///
+/// Returns a [`ShaderError`] when the metadata does not read or the code
+/// is shorter than it says.
+pub fn compute_part(packet: &[u8], code: &[u8], metadata: &[u8]) -> Result<Vec<u8>, ShaderError> {
     let dwords = usize::try_from(u32_at(metadata, 8)?)
         .map_err(|_| ShaderError::Malformed("compute code is out of reach"))?;
     let code = dwords
@@ -398,10 +413,7 @@ pub fn compute_program(
     }
     let size = to_u32(part.len())?;
     part[12..16].copy_from_slice(&size.to_le_bytes());
-    native::programs(&part)?
-        .into_iter()
-        .next()
-        .ok_or(ShaderError::Malformed("compute parts hold no program"))
+    Ok(part)
 }
 
 /// `value` as a `u32`.

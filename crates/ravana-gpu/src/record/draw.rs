@@ -878,9 +878,13 @@ impl Recorder {
                 view_heap: self.state.heaps[0],
                 sampler_heap: self.state.heaps[1],
             };
-            for (slot, stage) in contexts.iter_mut().zip(&built.stages) {
+            for (index, (slot, stage)) in contexts.iter_mut().zip(&built.stages).enumerate() {
                 let code = stage.code_address().ok_or(Dropped::Code)?;
-                *slot = (stage.parameter, stage.context(&inputs, code));
+                let spill = self
+                    .spills
+                    .place(1 + index, stage, &inputs)
+                    .ok_or(Dropped::Memory)?;
+                *slot = (stage.parameter, stage.context(&inputs, code, spill));
             }
         }
         let list = self.ready_list(GRAPHICS)?;
@@ -1081,7 +1085,11 @@ impl Recorder {
                 view_heap: self.state.heaps[0],
                 sampler_heap: self.state.heaps[1],
             };
-            stage.context(&inputs, stage.code_address().ok_or(Dropped::Code)?)
+            let spill = self
+                .spills
+                .place(0, stage, &inputs)
+                .ok_or(Dropped::Memory)?;
+            stage.context(&inputs, stage.code_address().ok_or(Dropped::Code)?, spill)
         };
         let list = self.ready_list(COMPUTE)?;
         let pso = built.pipeline.as_raw().addr();

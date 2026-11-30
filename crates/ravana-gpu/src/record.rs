@@ -13,6 +13,7 @@ mod draw;
 mod indirect;
 mod query;
 mod snapshot;
+mod spill;
 #[cfg(test)]
 mod tests;
 mod unordered;
@@ -119,6 +120,9 @@ pub(crate) struct Recorder {
     wait: Option<Wait>,
     /// Upload memory for values and contexts.
     ring: Cursor,
+    /// Title memory for the spill tables of programs whose root parameters
+    /// lie past their user-data registers.
+    spills: spill::Spills,
     /// What the game set for draws and dispatches.
     state: State,
     /// What the PC list being recorded has of it.
@@ -141,6 +145,7 @@ impl Recorder {
             spare: Vec::new(),
             wait: None,
             ring: Cursor::default(),
+            spills: spill::Spills::default(),
             state: State::default(),
             bound: Bound::default(),
             run: None,
@@ -221,6 +226,7 @@ impl Recorder {
             pool::give_allocator(self.kind, allocator, stamp);
         }
         self.ring.give_back(stamp);
+        self.spills.give_back(stamp);
         self.wait = None;
         self.run = None;
         self.predicate = None;
