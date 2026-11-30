@@ -341,6 +341,7 @@ pub(crate) fn log() {
         blocks_mib = mib(blocks_bytes),
         blocks_free_mib = mib(blocks_bytes.saturating_sub(blocks.used)),
         spares_mib = mib(spares),
+        small_waste_mib = mib(crate::vram::small_waste()),
         own_mib = mib(own),
         unattributed_mib = signed_mib(card.used + budget::since_asked(&card), charged),
         targets_grew_mib = mib(targets_grew()),

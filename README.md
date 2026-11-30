@@ -601,10 +601,13 @@ texture views line says what the textures would take if they held only the
 levels their views show. `memory=debug` adds a walk over the process's
 memory that names its largest private allocations.
 
-This helps with memory reports:
+These help with memory reports:
 
 - `RAVANA_VRAM_BUDGET_MB=4096` counts the card's budget as no more than
   that (2048 at least), to see how a smaller card would fare.
+- `RAVANA_SMALL_TEXTURES=1` packs textures of 64 KiB or less 4 KiB apart, in
+  video memory blocks of their own, instead of 64 KiB apart like the rest;
+  the card memory line says what that saves as `small_waste_mib`.
 
 These help with graphics reports:
 
