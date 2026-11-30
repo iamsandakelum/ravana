@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::{GUID, Interface};
 
-use ravana_formats::{Dimension, Swizzle, Texture, TextureDesc};
+use ravana_formats::{Dimension, Texture, TextureDesc};
 
 use crate::ledger::census::{self, Evidence};
 use crate::memory::Block;
@@ -19,8 +19,8 @@ use crate::object::{
     E_INVALIDARG, E_OUTOFMEMORY, Kind, Object, PAGEABLE, S_OK, SLOTS, Table, add_ref, hand_over,
     kind, missing_slots, query, release, table, try_add_ref,
 };
+use crate::residency::Residence;
 use crate::texture::{self, HostTexture};
-use crate::upload;
 
 /// The smallest resource alignment: 64 KiB.
 const SMALL_ALIGNMENT: u64 = 1 << 16;
@@ -231,15 +231,19 @@ pub(crate) struct ResourceState {
     heap_flags: u32,
     /// What holds the memory.
     backing: Backing,
-    /// The PC texture behind a texture, once made; `None` inside when the
-    /// PC cannot make it.
-    host: OnceLock<Option<Arc<HostTexture>>>,
+    /// Where a texture lives on the PC, once made; `None` inside when the
+    /// PC cannot describe it.
+    home: OnceLock<Option<Arc<Residence>>>,
 }
 
 impl Drop for ResourceState {
-    /// Lets go of the heap of a placed resource, stops following the
-    /// texture's memory, and forgets a texture the GPU writes.
+    /// Lets go of the texture's residence and the heap of a placed
+    /// resource, stops following the texture's memory, and forgets a
+    /// texture the GPU writes.
     fn drop(&mut self) {
+        if let Some(Some(home)) = self.home.get() {
+            home.orphan();
+        }
         crate::refresh::forget(std::ptr::from_ref(self).addr());
         if texture::written_on_gpu(self.desc.flags) {
             crate::placed::forget_written(self.address, std::ptr::from_ref(self).addr());
@@ -427,13 +431,16 @@ unsafe fn make(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
-    let host = OnceLock::new();
+    let home = OnceLock::new();
     if texture::written_on_gpu(desc.flags)
         && let Some(texture) = texture_desc(&desc)
     {
-        let _ = host.set(texture::make(&texture, layout));
+        let made = texture::make(&texture, layout)
+            .and_then(|made| Residence::new(texture, address, Some(made)))
+            .map(Arc::new);
+        let _ = home.set(made);
     }
-    let written = host.get().is_some_and(Option::is_some);
+    let written = home.get().is_some_and(Option::is_some);
     if desc.dimension == BUFFER {
         census::note(address, desc.width, Evidence::Buffer);
     } else if written {
@@ -448,11 +455,14 @@ unsafe fn make(
         heap,
         heap_flags,
         backing,
-        host,
+        home,
     };
     let resource = Object::create(&RESOURCE_TABLE, state);
     if written {
         let state = unsafe { Object::<ResourceState>::get(resource) };
+        if let Some(Some(home)) = state.home.get() {
+            home.adopt(resource);
+        }
         crate::placed::note_written(address, resource, std::ptr::from_ref(state).addr());
     }
     unsafe { hand_over::<ResourceState>(resource, iid, out) }
@@ -973,16 +983,6 @@ pub(crate) struct Held(*mut c_void);
 unsafe impl Send for Held {}
 
 impl Held {
-    /// Takes a reference to `resource`.
-    ///
-    /// # Safety
-    ///
-    /// `resource` is a live resource of Ravana's.
-    unsafe fn new(resource: *mut c_void) -> Self {
-        unsafe { add_ref::<ResourceState>(resource) };
-        Self(resource)
-    }
-
     /// Takes a reference to `resource` unless its last one is already gone.
     ///
     /// # Safety
@@ -998,18 +998,10 @@ impl Held {
     }
 }
 
-/// Queues a fresh upload of the PC texture behind the game texture `held`
-/// holds, when that texture has one; whether one was queued.
+/// Queues a fresh upload of the PC textures behind the game texture `held`
+/// holds, or asks for one waiting for its memory; whether one was queued.
 pub(crate) fn upload_again(held: Held) -> bool {
-    let state = unsafe { Object::<ResourceState>::get(held.0) };
-    let Some(Some(host)) = state.host.get() else {
-        return false;
-    };
-    let Some(desc) = texture_desc(&state.desc) else {
-        return false;
-    };
-    upload::enqueue(Arc::clone(host), desc, state.address, Some(held));
-    true
+    crate::residency::upload_again(held)
 }
 
 impl Drop for Held {
@@ -1032,51 +1024,27 @@ pub(crate) unsafe fn buffer_bytes(resource: *mut c_void) -> Option<u64> {
     (state.desc.dimension == BUFFER).then_some(state.desc.width)
 }
 
-/// The game's address of the resource at `resource`.
+/// Where the texture at `resource` lives on the PC, its residence made the
+/// first time with no PC texture yet, its memory noted for refreshes;
+/// `None` for buffers and textures the PC cannot describe.
 ///
 /// # Safety
 ///
 /// `resource` is null or a resource of Ravana's.
-pub(crate) unsafe fn address(resource: *mut c_void) -> Option<u64> {
-    if resource.is_null() {
-        return None;
-    }
-    Some(unsafe { Object::<ResourceState>::get(resource) }.address)
-}
-
-/// The console texture `resource` is, with its description; `None` for
-/// buffers.
-///
-/// # Safety
-///
-/// `resource` is null or a resource of Ravana's.
-pub(crate) unsafe fn described(resource: *mut c_void) -> Option<TextureDesc> {
-    if resource.is_null() {
-        return None;
-    }
-    texture_desc(&unsafe { Object::<ResourceState>::get(resource) }.desc)
-}
-
-/// The PC texture behind the texture at `resource`, made the first time;
-/// `None` for buffers and textures the PC cannot make.
-///
-/// # Safety
-///
-/// `resource` is null or a resource of Ravana's.
-pub(crate) unsafe fn host_texture(resource: *mut c_void) -> Option<Arc<HostTexture>> {
+pub(crate) unsafe fn residence(resource: *mut c_void) -> Option<Arc<Residence>> {
     if resource.is_null() {
         return None;
     }
     let state = unsafe { Object::<ResourceState>::get(resource) };
     state
-        .host
+        .home
         .get_or_init(|| {
             let desc = texture_desc(&state.desc)?;
-            let made = texture::make(&desc, 0)?;
+            let residence = Residence::new(desc, state.address, None)?;
+            residence.adopt(resource);
             if !texture::written_on_gpu(desc.flags) {
-                let layout = Texture::new(&desc, crate::pipes()).ok();
-                let bytes = layout.as_ref().map_or(0, |layout| layout.size);
-                let linear = layout.is_some_and(|layout| layout.swizzle == Swizzle::LINEAR);
+                let bytes = residence.bytes();
+                let linear = residence.cpu_written();
                 if linear {
                     describe_linear(&desc, state.address, bytes);
                 }
@@ -1088,26 +1056,24 @@ pub(crate) unsafe fn host_texture(resource: *mut c_void) -> Option<Arc<HostTextu
                     bytes,
                     linear,
                 );
-                let held = unsafe { Held::new(resource) };
-                upload::enqueue(Arc::clone(&made), desc, state.address, Some(held));
             }
-            Some(made)
+            Some(Arc::new(residence))
         })
         .clone()
 }
 
-/// The PC texture behind the texture at `resource` if it has been made;
-/// never makes one.
+/// Where the texture at `resource` lives on the PC, if its residence was
+/// made; never makes one.
 ///
 /// # Safety
 ///
 /// `resource` is null or a resource of Ravana's.
-pub(crate) unsafe fn made_texture(resource: *mut c_void) -> Option<Arc<HostTexture>> {
+pub(crate) unsafe fn residence_made(resource: *mut c_void) -> Option<Arc<Residence>> {
     if resource.is_null() {
         return None;
     }
     let state = unsafe { Object::<ResourceState>::get(resource) };
-    state.host.get().and_then(Option::clone)
+    state.home.get().and_then(Option::clone)
 }
 
 /// Linear textures described in the log so far.
@@ -1153,15 +1119,7 @@ fn describe_linear(desc: &TextureDesc, address: u64, bytes: u64) {
 ///
 /// `resource` is null or a resource of Ravana's.
 pub(crate) unsafe fn written_texture(resource: *mut c_void) -> Option<Arc<HostTexture>> {
-    if resource.is_null() {
-        return None;
-    }
-    let state = unsafe { Object::<ResourceState>::get(resource) };
-    let desc = texture_desc(&state.desc)?;
-    if !texture::written_on_gpu(desc.flags) {
-        return None;
-    }
-    unsafe { host_texture(resource) }
+    unsafe { residence_made(resource) }?.written()
 }
 
 /// A console render-target texture of `width` by `height` texels in

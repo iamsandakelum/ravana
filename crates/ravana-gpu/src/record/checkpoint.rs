@@ -78,7 +78,7 @@ impl Recorder {
         };
         let console =
             std::ptr::with_exposed_provenance_mut(usize::try_from(run.resource).unwrap_or(0));
-        let Some(texture) = (unsafe { crate::resource::host_texture(console) }) else {
+        let Some(texture) = (unsafe { crate::residency::current(console) }) else {
             return;
         };
         let Some(device) = crate::host::host().map(|host| host.device().clone()) else {

@@ -490,7 +490,7 @@ fn depth_writes_go_through_a_twin() {
             at,
         );
     }
-    let texture = unsafe { crate::resource::host_texture(depth) }.unwrap();
+    let texture = unsafe { crate::resource::written_texture(depth) }.unwrap();
     assert!(texture.made_twin().is_some());
     let list = console_list(0);
     barrier(
@@ -606,7 +606,7 @@ fn clears_texture_views() {
         &texture_barrier(target, [0x1000, 0x200], [0x10, 0x800], [3, 7]),
     );
     run(list, 0);
-    let texture = unsafe { crate::resource::host_texture(target) }.unwrap();
+    let texture = unsafe { crate::resource::written_texture(target) }.unwrap();
     let texels = read_back(&device, texture.resource());
     assert!(texels.iter().all(|&texel| (texel - 0.25).abs() < 1e-6));
 }
@@ -725,7 +725,7 @@ fn draw_rectangles(device: &ID3D12Device, draw: impl FnOnce(*mut c_void, u32)) -
     draw(list, vertex_count);
     barrier(list, &to_copy);
     run(list, 0);
-    let texture = unsafe { crate::resource::host_texture(target) }.unwrap();
+    let texture = unsafe { crate::resource::written_texture(target) }.unwrap();
     read_back(device, texture.resource())
 }
 

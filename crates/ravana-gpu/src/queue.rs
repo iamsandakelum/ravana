@@ -417,6 +417,8 @@ unsafe extern "system" fn desc(this: *mut c_void, out: *mut QueueDesc) -> *mut Q
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: the
 /// page directory's twin takes the batches' entries at the call, and its
 /// GPU copy takes them in the queue's order; without a PC queue, at once.
+/// Textures in the pages remapped are filled again, or made once they are
+/// all mapped.
 ///
 /// # Safety
 ///
@@ -443,6 +445,10 @@ unsafe extern "system" fn copy_page_mappings(
     let pages = plan.pages();
     let refused = plan.refused();
     crate::ledger::census::remapped(pages);
+    for (destination, ranges) in &batches {
+        let remapped: u64 = ranges.iter().map(|range| u64::from(range.count)).sum();
+        crate::refresh::touched(*destination, remapped << crate::directory::PAGE_BITS);
+    }
     match queue.host() {
         Some(host) => {
             host.submit([Step::Remap(plan)]);
@@ -612,7 +618,10 @@ unsafe fn layer(plane: &Plane) -> Option<(u64, crate::present::Layer)> {
         return None;
     }
     let resource = unsafe { plane.resources.read_unaligned() };
-    let texture = unsafe { crate::resource::host_texture(resource) }?;
+    let texture = unsafe { crate::resource::written_texture(resource) }.or_else(|| {
+        unsafe { crate::residency::now(resource, crate::residency::Use::Source(0)) }
+            .map(|direct| direct.texture)
+    })?;
     let source = (!plane.source.is_null()).then(|| unsafe { plane.source.read_unaligned() });
     let screen = (!plane.place.is_null()).then(|| unsafe { plane.place.read_unaligned() });
     Some((

@@ -139,13 +139,12 @@ fn buffer_slot() -> Option<u32> {
 ///
 /// `resource` is null or a resource of Ravana's.
 unsafe fn texture_view(resource: *mut c_void, group: u32) -> Option<Cleared> {
-    let host = unsafe { crate::resource::host_texture(resource) }?;
-    let key = host.group_key(group)?;
+    let (key, written) = unsafe { crate::residency::group_key(resource, group) }?;
     let gpu = crate::title::title().views()?.gpu_handle(group)?;
     let desc = crate::group::unordered_access_desc(crate::group::unordered_access_view(
         &key.shape, key.format,
     ));
-    Some((gpu, desc, host.written_resource().clone()))
+    Some((gpu, desc, written))
 }
 
 /// The view to clear behind buffer V# `words`: its elements typed when

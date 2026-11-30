@@ -684,8 +684,9 @@ impl Layout {
 
     /// Calls `copy(tiled offset, linear offset, bytes)` for every run of
     /// subresource `mip`, `slice` that lies together in both buffers, after
-    /// checking both buffers' sizes: a whole row of a linear plane, else
-    /// one element.
+    /// checking both buffers' sizes, the tiled one holding at least the
+    /// levels from `mip` on: a whole row of a linear plane, else one
+    /// element.
     #[expect(
         clippy::too_many_arguments,
         reason = "the two buffers' shapes and the subresource"
@@ -714,7 +715,7 @@ impl Layout {
         }
         let needed =
             (depths - 1) * depth_pitch + (level.height as usize - 1) * row_pitch + row_bytes;
-        if linear_len < needed || (tiled_len as u64) < self.size {
+        if linear_len < needed || (tiled_len as u64) < self.bytes_from(mip) {
             return Err(Error::TooSmall);
         }
         for depth in 0..depths {
@@ -898,6 +899,41 @@ mod tests {
         let next = layout.mips[3].tail.unwrap();
         assert_eq!((next.offset, next.x, next.y), (16 << 10, 0, 64));
         assert!(layout.mips[8].tail.is_some());
+    }
+
+    /// Each level detiled from the bytes from it on reads what it reads
+    /// from the whole plane, in every swizzle mode the game's textures use.
+    #[test]
+    fn detile_prefix_equals_whole() {
+        for swizzle in [
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_R_X,
+        ] {
+            for (pipes, element_log2) in [(Pipes::SeriesX, 3), (Pipes::SeriesS, 2)] {
+                let layout =
+                    Layout::new(&desc(1024, 512, 11, element_log2, swizzle), pipes).unwrap();
+                let tiled: Vec<u8> = (0..layout.size)
+                    .map(|at| (at.wrapping_mul(2_654_435_761) >> 13).to_le_bytes()[0])
+                    .collect();
+                for mip in 1..11 {
+                    let level = layout.mips[usize::try_from(mip).unwrap()];
+                    let row = usize::try_from(level.width).unwrap() << element_log2;
+                    let rows = usize::try_from(level.height).unwrap();
+                    let mut whole = vec![0; row * rows];
+                    let mut prefix = vec![1; row * rows];
+                    let held = usize::try_from(layout.bytes_from(mip)).unwrap();
+                    layout
+                        .detile(&tiled, mip, 0, &mut whole, row, row * rows)
+                        .unwrap();
+                    layout
+                        .detile(&tiled[..held], mip, 0, &mut prefix, row, row * rows)
+                        .unwrap();
+                    assert_eq!(whole, prefix, "{swizzle:?} level {mip}");
+                }
+            }
+        }
     }
 
     /// The bytes from a level hold every element of it and of the smaller

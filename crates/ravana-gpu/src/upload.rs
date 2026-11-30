@@ -9,6 +9,12 @@
 //! made it, so a write after the check reaches the card a frame later. A
 //! plane whose checks found it changed frames in a row, a playing video's,
 //! is uploaded unchecked for a while and digested while its copy runs.
+//!
+//! A PC texture holds the console's levels from its first held level on,
+//! so only the bytes of those levels are read. Uploads of textures a view
+//! shows are waited for by the work submitted after them; first fills of
+//! textures no view shows yet run in the background after them, waited for
+//! by nothing, and the residency module is told of each fill.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -55,6 +61,9 @@ static UPLOADED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Uploads queued and not yet done.
 static PENDING: AtomicU64 = AtomicU64::new(0);
+
+/// Uploads queued in the background and not yet started, and their bytes.
+static BACKGROUND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Uploads queued so far.
 static QUEUED: AtomicU64 = AtomicU64::new(0);
@@ -211,6 +220,8 @@ const fn single(desc: &TextureDesc) -> bool {
 struct Seen {
     /// Room for the bytes of the texture read, kept for the next.
     bytes: Vec<u8>,
+    /// Whether the last job could not read its memory.
+    unread: bool,
     /// What it tracks of each texture the CPU writes, by the game
     /// resource's address.
     tracks: HashMap<usize, Track>,
@@ -248,11 +259,20 @@ impl Seen {
     }
 }
 
+/// The jobs waiting, oldest first: those work waits for, then the others.
+#[derive(Debug, Default)]
+struct Queues {
+    /// Jobs submissions wait for.
+    awaited: VecDeque<Job>,
+    /// Jobs nothing waits for.
+    background: VecDeque<Job>,
+}
+
 /// The uploads waiting, and woken as they arrive.
 #[derive(Debug, Default)]
 struct Waiting {
-    /// The jobs, oldest first.
-    jobs: Mutex<VecDeque<Job>>,
+    /// The jobs.
+    jobs: Mutex<Queues>,
     /// Woken when a job arrives.
     arrived: Condvar,
 }
@@ -294,7 +314,9 @@ fn read_title(va: u64, out: &mut [u8]) -> bool {
 }
 
 /// Queues the upload of `texture` from the console layout `desc` at
-/// `address`, keeping the game's texture `held` until it is read.
+/// `address`, keeping the game's texture `held` until it is read: waited
+/// for by the work submitted after it when a view shows the texture, else
+/// in the background.
 pub(crate) fn enqueue(
     texture: Arc<HostTexture>,
     desc: TextureDesc,
@@ -303,17 +325,34 @@ pub(crate) fn enqueue(
 ) {
     let waiting = waiting();
     PENDING.fetch_add(1, Ordering::AcqRel);
-    let mut jobs = lock(&waiting.jobs);
-    jobs.push_back(Job {
+    let awaited = texture.shown();
+    let bytes = texture.bytes();
+    let job = Job {
         texture,
         desc,
         address,
         held,
         frame: crate::vram::frames(),
-    });
-    QUEUED.fetch_add(1, Ordering::AcqRel);
+    };
+    let mut jobs = lock(&waiting.jobs);
+    if awaited {
+        jobs.awaited.push_back(job);
+        QUEUED.fetch_add(1, Ordering::AcqRel);
+    } else {
+        jobs.background.push_back(job);
+        BACKGROUND[0].fetch_add(1, Ordering::Relaxed);
+        BACKGROUND[1].fetch_add(bytes, Ordering::Relaxed);
+    }
     drop(jobs);
     waiting.arrived.notify_one();
+}
+
+/// Uploads queued in the background and not yet started, and their bytes.
+pub(crate) fn background() -> (u64, u64) {
+    (
+        BACKGROUND[0].load(Ordering::Relaxed),
+        BACKGROUND[1].load(Ordering::Relaxed),
+    )
 }
 
 /// Uploads queued and not yet done.
@@ -458,6 +497,7 @@ impl Copier {
         self.wait();
         let device = host()?.device();
         let texture = job.texture.resource();
+        let base = job.texture.base();
         let desc = unsafe { texture.GetDesc() };
         if desc.SampleDesc.Count > 1 {
             return None;
@@ -499,7 +539,7 @@ impl Copier {
             if let Err(error) =
                 plane
                     .layout
-                    .detile(tiled, mip, slice, target, row_pitch, depth_pitch)
+                    .detile(tiled, mip + base, slice, target, row_pitch, depth_pitch)
             {
                 tracing::debug!(target: "d3d12", ?error, mip, slice, "a texture level Ravana cannot detile");
                 let depth = usize::try_from(footprint.Footprint.Depth).ok()?;
@@ -611,13 +651,14 @@ fn staging(bytes: u64) -> Option<ID3D12Resource> {
     buffer
 }
 
-/// The console layout of `job`'s texture and the bytes of its first plane,
-/// read from title memory into `room`, which keeps its size for the next
-/// job; `None` when it has no layout or cannot be read, the latter counted.
+/// The console layout of `job`'s texture and the bytes of its first plane
+/// its PC texture holds, from its first held level on, read from title
+/// memory into `room`, which keeps its size for the next job; `None` when
+/// it has no layout or cannot be read, the latter counted.
 fn read_job<'a>(job: &Job, room: &'a mut Vec<u8>) -> Option<(Texture, &'a [u8])> {
     let console = Texture::new(&job.desc, crate::pipes()).ok()?;
     let plane = console.planes.first()?;
-    let size = usize::try_from(plane.layout.size).ok()?;
+    let size = usize::try_from(plane.layout.bytes_from(job.texture.base())).ok()?;
     if room.len() < size {
         room.resize(size, 0);
     }
@@ -646,7 +687,10 @@ fn carry_out(copier: &mut Copier, seen: &mut Seen, job: &Job) -> Option<u64> {
         SKIPPED.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let (console, tiled) = read_job(job, &mut seen.bytes)?;
+    let Some((console, tiled)) = read_job(job, &mut seen.bytes) else {
+        seen.unread = true;
+        return None;
+    };
     let plane = console.planes.first()?;
     if let (Plan::Trust, Some(resource)) = (plan, watched) {
         let (bytes, found) = upload_unchecked(copier, job, plane, tiled, resource, last)?;
@@ -732,11 +776,16 @@ fn serve() {
     let mut seen = Seen::default();
     let waiting = waiting();
     loop {
-        let job = {
+        let (job, awaited) = {
             let mut jobs = lock(&waiting.jobs);
             loop {
-                if let Some(job) = jobs.pop_front() {
-                    break job;
+                if let Some(job) = jobs.awaited.pop_front() {
+                    break (job, true);
+                }
+                if let Some(job) = jobs.background.pop_front() {
+                    BACKGROUND[0].fetch_sub(1, Ordering::Relaxed);
+                    BACKGROUND[1].fetch_sub(job.texture.bytes(), Ordering::Relaxed);
+                    break (job, false);
                 }
                 jobs = waiting
                     .arrived
@@ -748,15 +797,21 @@ fn serve() {
         if let Some(held) = &job.held {
             crate::refresh::started(held.resource());
         }
+        seen.unread = false;
         if let Some(bytes) = carry_out(&mut copier, &mut seen, &job) {
             UPLOADED.fetch_add(1, Ordering::Relaxed);
             UPLOADED_BYTES.fetch_add(bytes, Ordering::Relaxed);
         }
+        if let Some(held) = &job.held {
+            unsafe { crate::residency::uploaded(held.resource(), &job.texture, !seen.unread) };
+        }
         let spent = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         UPLOAD_MICROS.fetch_add(spent, Ordering::Relaxed);
         PENDING.fetch_sub(1, Ordering::AcqRel);
-        DONE.fetch_add(1, Ordering::AcqRel);
-        crate::gate::wake();
+        if awaited {
+            DONE.fetch_add(1, Ordering::AcqRel);
+            crate::gate::wake();
+        }
     }
 }
 

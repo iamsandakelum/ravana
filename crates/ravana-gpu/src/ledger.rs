@@ -44,11 +44,13 @@ pub(crate) enum Kind {
     Written,
     /// A texture filled from title memory or written by the CPU.
     Textures,
+    /// The guard views of textures not yet made show.
+    Guard,
 }
 
 impl Kind {
     /// How many kinds there are.
-    const COUNT: usize = 4;
+    const COUNT: usize = 5;
 
     /// Its place in a [`Textures`] ledger.
     const fn index(self) -> usize {
@@ -242,8 +244,13 @@ fn grew(seen: &VecDeque<(u64, u64)>) -> u64 {
         .map_or(0, |&(_, last)| last.saturating_sub(least))
 }
 
+/// Bytes of PC textures of `kind` alive.
+pub(crate) fn kind(kind: Kind) -> u64 {
+    TEXTURES.kind(kind)
+}
+
 /// Bytes the targets grew by over the last [`GREW_MS`].
-fn targets_grew() -> u64 {
+pub(crate) fn targets_grew() -> u64 {
     grew(&TARGETS_SEEN.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
@@ -309,7 +316,8 @@ pub(crate) fn lost() {
     census::log(budget::now_ms() + 1);
 }
 
-/// Logs what holds the card's memory and the process's.
+/// Logs what holds the card's memory and the process's, and what the
+/// residences did.
 pub(crate) fn log() {
     let mib = |bytes: u64| bytes >> 20;
     let signed_mib = |more: u64, less: u64| {
@@ -339,6 +347,7 @@ pub(crate) fn log() {
         twins_mib = mib(TEXTURES.kind(Kind::Twins)),
         written_mib = mib(TEXTURES.kind(Kind::Written)),
         textures_mib = mib(TEXTURES.kind(Kind::Textures)),
+        guard_mib = mib(TEXTURES.kind(Kind::Guard)),
         placed_mib = mib(placed),
         blocks_mib = mib(blocks_bytes),
         blocks_free_mib = mib(blocks_bytes.saturating_sub(blocks.used)),
@@ -387,6 +396,7 @@ pub(crate) fn log() {
         unattributed_mib = signed_mib(process.private, charged + staging + heap + pipelines_bytes),
         "memory by kind"
     );
+    crate::residency::log();
 }
 
 #[cfg(test)]

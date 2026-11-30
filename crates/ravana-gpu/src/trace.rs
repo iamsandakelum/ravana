@@ -220,7 +220,7 @@ pub(crate) fn touch(resource: u64, format: u32, how: &'static str) {
         return;
     }
     let console = std::ptr::with_exposed_provenance_mut(usize::try_from(resource).unwrap_or(0));
-    if let Some(texture) = unsafe { crate::resource::host_texture(console) } {
+    if let Some(texture) = unsafe { crate::residency::current(console) } {
         let format = if format == 0 {
             texture.view_format(0)
         } else {

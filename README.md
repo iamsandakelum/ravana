@@ -615,10 +615,11 @@ textures shaders write, the other textures, their blocks and Ravana's own,
 the rest being the driver's), and the process's memory by what it is spent on
 (the card's memory, the game's memory pinned for the card, uploads, the
 process heap and pipelines). Every 30 seconds a census says which of the
-game's memory the card reads as buffers and which only as textures, and the
-texture views line says what the textures would take if they held only the
-levels their views show. `memory=debug` adds a walk over the process's
-memory that names its largest private allocations.
+game's memory the card reads as buffers and which only as textures. The
+residences line says how textures come and go: made, holding fewer levels
+and what that saves, waiting for their memory or for room, let go, and
+refused by the room gate and why. `memory=debug` adds a walk over the
+process's memory that names its largest private allocations.
 
 These help with memory reports:
 
@@ -627,6 +628,13 @@ These help with memory reports:
 - `RAVANA_SMALL_TEXTURES=1` packs textures of 64 KiB or less 4 KiB apart, in
   video memory blocks of their own, instead of 64 KiB apart like the rest;
   the card memory line says what that saves as `small_waste_mib`.
+- `RAVANA_VRAM_LINE_PERCENT=85` keeps textures under that share of the card's
+  budget (50 to 97) instead of the budget less 768 MiB.
+- `RAVANA_TEXTURE_GATE=0` makes every texture whole the first time a view
+  names it, mapped or not, and has the game's work wait for its upload, as
+  before the room gate.
+- `RAVANA_HELD_LEVELS=0` makes textures whole instead of holding only the
+  levels their views show.
 
 More switches help with graphics reports and test runs:
 
@@ -695,6 +703,7 @@ And two for shader and streaming reports:
   - [x] A draw never holds a frame longer than the rest of it for a pipeline still being built; passes over the whole screen wait up to 10 s and dispatches up to 3 s a frame, well under the game's own 30 s limit
   - [x] The game's command lists recorded and run on the card: its start screen is drawn, at 30 frames per second
   - [x] Textures the game places in its own memory without a resource, and pipelines it derives from others
+  - [x] Textures made only once the game has loaded them, holding only the levels the game shows, waiting while the card is full and let go when the game streams them out, so the card stays within its budget
 - [x] Every shader the game ships read and its console graphics code decoded, with nothing unknown (`ravana shaders`)
 - [x] PC shader programs written entirely by Ravana (no Microsoft compiler needed), accepted by Direct3D 12 and run on the graphics card
 - [ ] Shader recompiler: console GPU code to PC shaders (99.7 % of the game's programs so far)

@@ -298,8 +298,7 @@ unsafe fn write_texture_view(
 /// `resource` is null or a resource of Ravana's; `destination` is 0 or a
 /// 32-byte descriptor slot.
 unsafe fn write_default_view(resource: *mut c_void, writable: bool, destination: u64) {
-    let texture = unsafe { resource::host_texture(resource) }
-        .map(|host| unsafe { host.resource().GetDesc() });
+    let texture = unsafe { crate::residency::full_desc(resource) };
     let desc = texture.map_or([0, 4, 0, 0, 0, 0, 0, 0, 0, 0], |texture| {
         group::default_view(&texture, writable)
     });
@@ -308,7 +307,7 @@ unsafe fn write_default_view(resource: *mut c_void, writable: bool, destination:
 
 /// The shader-visible view heap, waited for while the device is being
 /// attached; `None` when there is no device.
-fn ready_views() -> Option<&'static views::Views> {
+pub(crate) fn ready_views() -> Option<&'static views::Views> {
     crate::host::host()?;
     for _ in 0..500 {
         if let Some(views) = title::title().views() {
@@ -330,92 +329,19 @@ unsafe fn texture_view(
     desc: &[u32; 10],
     writable: bool,
 ) -> Option<[u32; 8]> {
-    let address = unsafe { resource::address(resource) }?;
-    let host = unsafe { resource::host_texture(resource) }?;
-    let shown = if writable {
-        host.twin()
-            .map_or_else(|| host.resource().clone(), |twin| twin.resource().clone())
-    } else {
-        host.resource().clone()
-    };
-    let texture = unsafe { shown.GetDesc() };
-    let layers = u32::from(texture.DepthOrArraySize);
-    let own = host.view_format(desc[0]);
-    let (shape, format, mapping) = if writable {
-        let shape = Shape::of_unordered_access(desc, layers)?;
-        (shape, group::writable(own), view::IDENTITY)
-    } else {
-        let format = group::readable(own);
-        let shape = Shape::of_shader_resource(desc, layers)?;
-        let plane = shape.plane.max(group::plane(format));
-        (Shape { plane, ..shape }, format, desc[2])
-    };
-    if !fits(&host, &texture, &shape, format, writable, desc) {
-        return None;
-    }
-    let key = group::Key {
-        shape,
-        format,
-        mapping,
-        writable,
-    };
-    let first = host.group(key, || {
-        let views = ready_views()?;
-        GROUPS.fetch_add(1, Ordering::Relaxed);
-        if !writable {
-            unsafe { crate::residency::group_made(resource, &host, shape.mip) };
-        }
-        if !crate::capture::wanted().is_empty() && unsafe { resource::written_texture(resource) }.is_some() {
-            static NAMED: AtomicU64 = AtomicU64::new(0);
-            if NAMED.fetch_add(1, Ordering::Relaxed) < 64 {
-                let callers = crate::watch::callers();
-                tracing::debug!(target: "d3d12", resource = format_args!("{:#x}", resource.addr()), writable, format, width = texture.Width, height = texture.Height, callers = format_args!("{callers:#x?}"), "a view group of a texture the GPU draws");
-            }
-        }
-        if writable {
-            let slots = views::reserve(1)?;
-            let pc = group::unordered_access_desc(group::unordered_access_view(&shape, format));
-            views.unordered(slots.start, Some(&shown), &pc);
-            return Some(slots);
-        }
-        let all = group::shader_resource_views(&shape, format, mapping);
-        let slots = views::reserve(u32::try_from(all.len()).ok()?)?;
-        for (index, words) in (slots.start..).zip(all) {
-            views.shader_resource(
-                index,
-                Some(host.resource()),
-                &group::shader_resource_desc(words),
-            );
-        }
-        Some(slots)
-    })?;
-    crate::trace::note_group(
-        first,
-        crate::trace::Shown {
-            resource: resource.addr() as u64,
-            format,
-            size: [
-                u32::try_from(texture.Width).unwrap_or(u32::MAX),
-                texture.Height,
-            ],
-            written: unsafe { resource::written_texture(resource) }.is_some(),
-        },
-    );
-    Some(group::words(
-        first,
-        &texture,
-        &shape,
-        address,
-        [format, mapping],
-        writable,
-    ))
+    unsafe { crate::residency::view(resource, desc, writable) }
+}
+
+/// Counts a group of PC views made.
+pub(crate) fn count_group() {
+    GROUPS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Whether the card takes view `desc` of `shape` in PC format `format`,
-/// writable or not, of `texture`, the PC texture of `host` or its twin; a
-/// view it would not take is counted and logged.
-fn fits(
-    host: &crate::texture::HostTexture,
+/// writable or not, of `texture`, a PC texture of a texture in `formats`
+/// or its twin; a view it would not take is counted and logged.
+pub(crate) fn fits(
+    formats: &crate::texture::Formats,
     texture: &D3D12_RESOURCE_DESC,
     shape: &Shape,
     format: u32,
@@ -424,7 +350,7 @@ fn fits(
 ) -> bool {
     let made_in = texture.Format.0.cast_unsigned();
     let family = |view: u32| {
-        crate::texture::typeless(view).or_else(|| host.casts_to(view).then_some(made_in))
+        crate::texture::typeless(view).or_else(|| formats.casts_to(view).then_some(made_in))
     };
     let Some(reason) = group::unfit(
         texture,

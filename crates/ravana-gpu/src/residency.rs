@@ -1,111 +1,363 @@
-//! Where the game's textures live on the PC. A thread of its own wakes when
-//! Windows changes the card's budget, and at least once a second, to ask
-//! the card's figures, give empty blocks of texture memory back and sample
-//! what holds memory. Until textures hold only the levels their views
-//! show, it forecasts what that would save: each filled texture viewed
-//! counts whole, and from the level its first view shows on.
+//! Where the game's textures live on the PC. Each of the game's textures
+//! has a residence that decides when its PC textures are made, which
+//! levels they hold, what its views show meanwhile and when they go. A
+//! thread of its own wakes when Windows changes the card's budget, when
+//! work arrives, and at least once a second: it lets go of textures the
+//! GPU is done with, shows views whose textures became ready, admits the
+//! textures waiting for room, sweeps out textures the game streamed out or
+//! that do not fit the card, gives empty blocks of texture memory back and
+//! samples what holds memory.
 
 pub(crate) mod fence;
+mod guard;
 mod levels;
+mod residence;
 mod room;
+mod sweep;
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
-use ravana_formats::{Texture, TextureDesc};
-use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, ID3D12Device10, ID3D12Resource,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
+use windows::core::Interface;
 
+pub(crate) use residence::Residence;
+
+use crate::group::Key;
+use crate::resource::Held;
 use crate::texture::HostTexture;
+use crate::timeline::Stamp;
 
-/// Milliseconds the thread waits for word of the budget between samples.
-const SAMPLE_MS: u32 = 1000;
+/// Milliseconds the thread waits between rounds while nothing waits.
+const IDLE_MS: u32 = 1000;
+
+/// Milliseconds it waits while textures wait for room or flips.
+const BUSY_MS: u32 = 100;
+
+/// Milliseconds between samples of what holds memory.
+const SAMPLE_MS: u64 = 1000;
+
+/// Things counted, in [`COUNTS`].
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Counter {
+    /// Filled textures whose first PC texture waited for the gate.
+    Deferred,
+    /// PC textures the gate admitted.
+    Admitted,
+    /// Their bytes.
+    AdmittedBytes,
+    /// Of those, bytes their levels below the base would have taken more.
+    HeldSavedBytes,
+    /// Of those, the ones holding fewer levels than the texture has.
+    Held,
+    /// PC textures made for work that reads or writes them directly.
+    Forced,
+    /// Residences made whole at their first view.
+    Eager,
+    /// PC textures made to hold more levels.
+    Grown,
+    /// Textures made whole for work writing them, their other PC textures
+    /// let go.
+    Regrown,
+    /// PC textures let go for their memory being unmapped.
+    EvictedUnmapped,
+    /// PC textures let go to make room.
+    EvictedRoom,
+    /// Their bytes.
+    EvictedBytes,
+    /// Textures admitted again after they were let go.
+    Returned,
+    /// First fills that could not read their memory.
+    Unread,
+    /// Groups first made showing the guard.
+    GuardGroups,
+    /// PC textures the card refused.
+    Refused,
+}
+
+/// The counts, by [`Counter`].
+static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// Adds `amount` to `counter`.
+pub(super) fn count(counter: Counter, amount: u64) {
+    if let Some(slot) = COUNTS.get(counter as usize) {
+        slot.fetch_add(amount, Ordering::Relaxed);
+    }
+}
+
+/// The count of `counter`.
+fn counted(counter: Counter) -> u64 {
+    COUNTS
+        .get(counter as usize)
+        .map_or(0, |slot| slot.load(Ordering::Relaxed))
+}
 
 /// Groups of views of filled textures by the first level they show: 0 to
 /// 4, then 5 and beyond.
 static BY_LEVEL: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-/// Bytes of the filled textures viewed, made whole.
-static WHOLE: AtomicU64 = AtomicU64::new(0);
+/// Milliseconds from a texture's first view to its first PC texture shown:
+/// how many, their sum and the longest.
+static FIRST_SHOWN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Bytes of the same textures made from the levels their first views show.
-static HELD: AtomicU64 = AtomicU64::new(0);
+/// Residences waiting for room on a first showing or a return, oldest
+/// first.
+static WAITING: Mutex<VecDeque<Weak<Residence>>> = Mutex::new(VecDeque::new());
 
-/// What holding only the levels views show would save.
+/// Residences waiting for room to hold more levels, oldest first.
+static GROWING: Mutex<VecDeque<Weak<Residence>>> = Mutex::new(VecDeque::new());
+
+/// Residences whose groups wait for a filled PC texture to be mapped.
+static PENDING: Mutex<Vec<Weak<Residence>>> = Mutex::new(Vec::new());
+
+/// What work directly read or wrote, kept until the GPU passes it.
+static KEPT: Mutex<Vec<(Vec<Arc<HostTexture>>, Stamp)>> = Mutex::new(Vec::new());
+
+/// What a group of views of a filled texture holding fewer levels would
+/// save, as the heartbeat shows it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Forecast {
     /// Groups of views of filled textures by the first level they show: 0
     /// to 4, then 5 and beyond.
     pub(crate) by_level: [u64; 6],
-    /// Bytes of the filled textures viewed, made whole.
+    /// Bytes the filled textures admitted would take whole.
     pub(crate) whole: u64,
-    /// Bytes of the same textures from the levels their first views show.
+    /// Bytes they take.
     pub(crate) held: u64,
 }
 
-/// The forecast so far.
+/// The figures so far.
 pub(crate) fn forecast() -> Forecast {
+    let held = counted(Counter::AdmittedBytes);
     Forecast {
         by_level: BY_LEVEL
             .each_ref()
             .map(|count| count.load(Ordering::Relaxed)),
-        whole: WHOLE.load(Ordering::Relaxed),
-        held: HELD.load(Ordering::Relaxed),
+        whole: held + counted(Counter::HeldSavedBytes),
+        held,
     }
 }
 
-/// Counts a group of views of `texture`, the PC texture of `resource`, made
-/// to show from level `first` on: in the forecast, at its first view, when
-/// the game fills it.
-///
-/// # Safety
-///
-/// `resource` is a resource of Ravana's.
-pub(crate) unsafe fn group_made(resource: *mut c_void, texture: &HostTexture, first: u32) {
-    let Some(desc) = (unsafe { crate::resource::described(resource) }) else {
-        return;
-    };
-    if crate::texture::written_on_gpu(desc.flags) {
-        return;
-    }
+/// Milliseconds since the start.
+pub(super) fn now_ms() -> u64 {
+    crate::budget::now_ms()
+}
+
+/// Whether filled textures wait for their memory and the gate: unless
+/// `RAVANA_TEXTURE_GATE=0`.
+pub(super) fn gate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_TEXTURE_GATE").is_none_or(|value| value != "0"))
+}
+
+/// Counts a group of views of a filled texture made to show from level
+/// `first` on.
+pub(super) fn group_seen(first: u32) {
     let at = usize::try_from(first).map_or(5, |first| first.min(5));
     if let Some(count) = BY_LEVEL.get(at) {
         count.fetch_add(1, Ordering::Relaxed);
     }
-    if !texture.first_view() {
-        return;
-    }
-    let whole = texture.bytes();
-    WHOLE.fetch_add(whole, Ordering::Relaxed);
-    HELD.fetch_add(held(&desc, first, whole), Ordering::Relaxed);
 }
 
-/// Bytes of a texture of `desc` that takes `whole` bytes with every level,
-/// made from the level views from `first` on would start at: the share of
-/// its console bytes from that level.
-fn held(desc: &TextureDesc, first: u32, whole: u64) -> u64 {
-    if first == 0 || !levels::may_hold(desc) {
-        return whole;
+/// Counts a PC texture admitted for a texture described whole as `full`,
+/// holding the levels from `base` on in `bytes`.
+pub(super) fn admitted(full: &D3D12_RESOURCE_DESC1, base: u32, bytes: u64) {
+    count(Counter::Admitted, 1);
+    count(Counter::AdmittedBytes, bytes);
+    if base == 0 {
+        return;
     }
-    let Ok(texture) = Texture::new(desc, crate::pipes()) else {
-        return whole;
-    };
-    let base = levels::base(desc, &texture, first);
-    let Some(layout) = texture.planes.first().map(|plane| &plane.layout) else {
-        return whole;
-    };
-    if base == 0 || layout.size == 0 {
-        return whole;
+    count(Counter::Held, 1);
+    let device = crate::host::host().and_then(|host| host.device().cast::<ID3D12Device10>().ok());
+    let whole = device.map_or(bytes, |device| {
+        unsafe { device.GetResourceAllocationInfo2(0, 1, full, None) }.SizeInBytes
+    });
+    count(Counter::HeldSavedBytes, whole.saturating_sub(bytes));
+}
+
+/// Notes `ms` from a texture's first view to its first PC texture shown.
+pub(super) fn first_shown(ms: u64) {
+    FIRST_SHOWN[0].fetch_add(1, Ordering::Relaxed);
+    FIRST_SHOWN[1].fetch_add(ms, Ordering::Relaxed);
+    FIRST_SHOWN[2].fetch_max(ms, Ordering::Relaxed);
+}
+
+/// The event that wakes the thread when work arrives, made the first time.
+fn work() -> Option<HANDLE> {
+    static WORK: OnceLock<Option<usize>> = OnceLock::new();
+    let raw = (*WORK.get_or_init(|| {
+        unsafe { CreateEventW(None, false, false, None) }
+            .ok()
+            .map(|event| event.0.expose_provenance())
+    }))?;
+    Some(HANDLE(std::ptr::with_exposed_provenance_mut(raw)))
+}
+
+/// Wakes the thread.
+fn wake() {
+    if let Some(event) = work() {
+        let _ = unsafe { SetEvent(event) };
     }
-    let share = u128::from(whole) * u128::from(layout.bytes_from(base)) / u128::from(layout.size);
-    u64::try_from(share).unwrap_or(whole)
+}
+
+/// Queues `residence` to ask the gate again, among those that grow when
+/// `growth`.
+pub(super) fn queue(residence: &Arc<Residence>, growth: bool) {
+    let queue = if growth { &GROWING } else { &WAITING };
+    queue
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push_back(Arc::downgrade(residence));
+    wake();
+}
+
+/// Queues `residence` for flips once its textures are mapped.
+pub(super) fn pending(residence: &Arc<Residence>) {
+    PENDING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Arc::downgrade(residence));
+    wake();
+}
+
+/// How work uses a texture directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Use {
+    /// It reads console level `.0` and those after it.
+    Source(u32),
+    /// It writes the texture.
+    Destination,
+}
+
+/// The PC texture work uses directly, and the console texture's levels.
+#[derive(Debug, Clone)]
+pub(crate) struct Direct {
+    /// The PC texture.
+    pub(crate) texture: Arc<HostTexture>,
+    /// Levels of the console texture.
+    mips: u32,
+}
+
+impl Direct {
+    /// The PC subresource of console subresource `index`; `None` when the
+    /// PC texture does not hold its level.
+    pub(crate) fn subresource(&self, index: u32) -> Option<u32> {
+        let base = self.texture.base();
+        if base == 0 {
+            return Some(index);
+        }
+        let mips = self.mips.max(1);
+        let (mip, rest) = (index % mips, index / mips);
+        mip.checked_sub(base)
+            .map(|level| level + rest * mips.saturating_sub(base))
+    }
+}
+
+/// The T# of view `desc` of texture `resource`, writable or not, with its
+/// group of PC views made the first time; `None` when either cannot be had.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's.
+pub(crate) unsafe fn view(
+    resource: *mut c_void,
+    desc: &[u32; 10],
+    writable: bool,
+) -> Option<[u32; 8]> {
+    let residence = unsafe { crate::resource::residence(resource) }?;
+    residence.view(resource, desc, writable)
+}
+
+/// The D3D12 description of all of texture `resource`, made or not.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's.
+pub(crate) unsafe fn full_desc(resource: *mut c_void) -> Option<D3D12_RESOURCE_DESC> {
+    Some(unsafe { crate::resource::residence(resource) }?.full())
+}
+
+/// The newest PC texture of texture `resource`, if one is made; never
+/// makes one.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's.
+pub(crate) unsafe fn current(resource: *mut c_void) -> Option<Arc<HostTexture>> {
+    unsafe { crate::resource::residence_made(resource) }?.current()
+}
+
+/// The PC texture work uses texture `resource` through for `use_`, made
+/// now when none holds what it needs.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's.
+pub(crate) unsafe fn now(resource: *mut c_void, use_: Use) -> Option<Direct> {
+    let residence = unsafe { crate::resource::residence(resource) }?;
+    let texture = residence.now(use_)?;
+    let mips = u32::from(residence.full().MipLevels);
+    Some(Direct { texture, mips })
+}
+
+/// What the group of views whose first slot is `first` of texture
+/// `resource` shows, with the PC texture its writes land in.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's.
+pub(crate) unsafe fn group_key(resource: *mut c_void, first: u32) -> Option<(Key, ID3D12Resource)> {
+    unsafe { crate::resource::residence_made(resource) }?.group_key(first)
+}
+
+/// Memory the texture `held` holds is filled from changed: queues a fill
+/// of its PC textures, or asks the gate again for one waiting for its
+/// memory. Whether a fill was queued.
+pub(crate) fn upload_again(held: Held) -> bool {
+    let residence = unsafe { crate::resource::residence_made(held.resource()) };
+    residence.is_some_and(|residence| residence.refresh(held))
+}
+
+/// The upload thread filled `texture` of the game's texture `resource`, or
+/// could not read its memory when not `read`.
+///
+/// # Safety
+///
+/// `resource` is a live resource of Ravana's.
+pub(crate) unsafe fn uploaded(resource: *mut c_void, texture: &Arc<HostTexture>, read: bool) {
+    if let Some(residence) = unsafe { crate::resource::residence_made(resource) } {
+        residence.uploaded(texture, read);
+    }
+}
+
+/// Keeps `textures`, which recorded work used directly, until the GPU has
+/// passed `stamp`.
+pub(crate) fn release_after(textures: Vec<Arc<HostTexture>>, stamp: &Stamp) {
+    if textures.is_empty() {
+        return;
+    }
+    if stamp.passed() {
+        return;
+    }
+    KEPT.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((textures, *stamp));
 }
 
 /// Starts the residency thread, once.
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
+        guard::warm();
         let spawned = std::thread::Builder::new()
             .name(String::from("ravana residency"))
             .spawn(run);
@@ -115,28 +367,178 @@ pub(crate) fn start() {
     });
 }
 
-/// The residency thread: waits for word of the budget, or a second, then
-/// asks the card's figures and samples what holds memory.
-fn run() {
-    let event = crate::budget::watch();
-    loop {
-        match event {
-            Some(event) => {
-                let _ = unsafe { WaitForSingleObject(event, SAMPLE_MS) };
-            }
-            None => std::thread::sleep(Duration::from_millis(u64::from(SAMPLE_MS))),
-        }
-        crate::budget::fresh();
-        let released = crate::vram::tick();
-        if released > 0 {
-            tracing::debug!(target: "d3d12", mib = released >> 20, "empty blocks of texture memory given back");
-        }
-        crate::ledger::sample();
-    }
-}
-
 /// Whether the card and the PC have room for another block of texture
 /// memory made now.
 pub(crate) fn room_for_block() -> bool {
     room::new_memory(crate::vram::BLOCK)
+}
+
+/// The residency thread's rounds.
+fn run() {
+    let budget = crate::budget::watch();
+    let mut sampled = 0;
+    let mut busy = false;
+    loop {
+        let timeout = if busy { BUSY_MS } else { IDLE_MS };
+        match (budget, work()) {
+            (Some(budget), Some(work)) => {
+                let _ = unsafe { WaitForMultipleObjects(&[budget, work], false, timeout) };
+            }
+            (Some(event), None) | (None, Some(event)) => {
+                let _ = unsafe { WaitForSingleObject(event, timeout) };
+            }
+            (None, None) => std::thread::sleep(Duration::from_millis(u64::from(timeout))),
+        }
+        crate::budget::fresh();
+        let now = now_ms();
+        let retiring = sweep::retire_passed();
+        let kept = drop_kept();
+        let flipping = flip_pending();
+        let waiting = admit_waiting();
+        let over = sweep::sweep(now);
+        let released = crate::vram::tick();
+        if released > 0 {
+            tracing::debug!(target: "d3d12", mib = released >> 20, "empty blocks of texture memory given back");
+        }
+        if now >= sampled + SAMPLE_MS {
+            sampled = now;
+            crate::ledger::sample();
+        }
+        busy = retiring || kept || flipping || waiting || over;
+    }
+}
+
+/// Lets go of what work used directly once the GPU has passed it; whether
+/// any is still kept.
+fn drop_kept() -> bool {
+    let passed: Vec<(Vec<Arc<HostTexture>>, Stamp)> = {
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        let (passed, waiting) = std::mem::take(&mut *kept)
+            .into_iter()
+            .partition(|(_, stamp)| stamp.passed());
+        *kept = waiting;
+        passed
+    };
+    drop(passed);
+    !KEPT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_empty()
+}
+
+/// Shows the views of the residences whose filled textures were waiting to
+/// be mapped; whether any still wait.
+fn flip_pending() -> bool {
+    let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut still = Vec::new();
+    for weak in pending {
+        let Some(residence) = weak.upgrade() else {
+            continue;
+        };
+        if residence.flip_pending() {
+            still.push(weak);
+        }
+    }
+    let waiting = !still.is_empty();
+    PENDING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(still);
+    waiting
+}
+
+/// Asks the gate again for the textures waiting for room, first showings
+/// and returns before growth, until the allowance, the backlog, new memory
+/// or the room under the line runs out; whether any still wait.
+fn admit_waiting() -> bool {
+    let mut figures = room::figures();
+    let mut stopped = false;
+    for queue in [&WAITING, &GROWING] {
+        let taken = std::mem::take(&mut *queue.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut left = VecDeque::new();
+        for weak in taken {
+            if stopped {
+                left.push_back(weak);
+                continue;
+            }
+            let Some(residence) = weak.upgrade() else {
+                continue;
+            };
+            residence.dequeued();
+            if !residence.waits_for_room() {
+                continue;
+            }
+            if let Some(refusal) = residence.admit(&mut figures) {
+                stopped = refusal != room::Refusal::Line
+                    || figures.held + figures.reserve >= figures.line;
+            }
+        }
+        let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let fresh = std::mem::take(&mut *queue);
+        *queue = left;
+        queue.extend(fresh);
+    }
+    !WAITING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_empty()
+        || !GROWING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+}
+
+/// Logs what the residences did, with the heartbeat.
+pub(crate) fn log() {
+    let mib = |bytes: u64| bytes >> 20;
+    let figures = room::figures();
+    let [line, real, commit, paced, backlog, forced] = room::refused();
+    let [retired, retired_bytes] = sweep::retired();
+    let [shown, shown_ms, slowest] = FIRST_SHOWN
+        .each_ref()
+        .map(|count| count.load(Ordering::Relaxed));
+    let (jobs, bytes) = crate::upload::background();
+    let queued = |queue: &Mutex<VecDeque<Weak<Residence>>>| {
+        queue.lock().unwrap_or_else(PoisonError::into_inner).len()
+    };
+    tracing::info!(
+        target: "d3d12",
+        held_mib = mib(figures.held),
+        line_mib = mib(figures.line),
+        reserve_mib = mib(figures.reserve),
+        guard_mib = mib(guard::BYTES),
+        deferred = counted(Counter::Deferred),
+        admitted = counted(Counter::Admitted),
+        admitted_mib = mib(counted(Counter::AdmittedBytes)),
+        held = counted(Counter::Held),
+        held_saved_mib = mib(counted(Counter::HeldSavedBytes)),
+        forced = counted(Counter::Forced),
+        eager = counted(Counter::Eager),
+        grown = counted(Counter::Grown),
+        regrown_written = counted(Counter::Regrown),
+        waiting = queued(&WAITING),
+        growing = queued(&GROWING),
+        pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner).len(),
+        first_shown = shown,
+        first_show_ms_mean = shown_ms.checked_div(shown).unwrap_or(0),
+        first_show_ms_max = slowest,
+        guard_groups = counted(Counter::GuardGroups),
+        unread = counted(Counter::Unread),
+        evicted_unmapped = counted(Counter::EvictedUnmapped),
+        evicted_room = counted(Counter::EvictedRoom),
+        evicted_mib = mib(counted(Counter::EvictedBytes)),
+        returned = counted(Counter::Returned),
+        retired,
+        retired_mib = mib(retired_bytes),
+        refused_line = line,
+        refused_real = real,
+        refused_commit = commit,
+        refused_paced = paced,
+        refused_backlog = backlog,
+        forced_past_gate = forced,
+        refused_by_card = counted(Counter::Refused),
+        background = jobs,
+        background_mib = mib(bytes),
+        "residences"
+    );
 }

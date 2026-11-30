@@ -1,14 +1,51 @@
 //! The levels a PC texture needs to hold: those from the first level its
 //! views show. The game lays a texture's smaller levels out first, so a
 //! texture it streams has memory for the levels it holds and another
-//! texture right behind them.
+//! texture right behind them. A view of a PC texture holding the levels
+//! from a base on starts that many levels lower; its T# still describes
+//! the whole texture, as the game reads it.
+
+use std::sync::OnceLock;
 
 use ravana_formats::{Dimension, Swizzle, Texture, TextureDesc};
+
+use crate::group::Shape;
+
+/// Whether textures hold only the levels their views show: unless
+/// `RAVANA_HELD_LEVELS=0`.
+pub(super) fn held_levels() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_HELD_LEVELS").is_none_or(|value| value != "0"))
+}
+
+/// `shape` as a view of a PC texture that holds the levels from `base` on:
+/// its first level and the lowest level it samples moved down by `base`,
+/// and levels it shows below the base left out.
+pub(super) fn relative(shape: &Shape, base: u32) -> Shape {
+    if base == 0 {
+        return *shape;
+    }
+    let lost = base.saturating_sub(shape.mip);
+    let levels = if shape.levels == u32::MAX {
+        u32::MAX
+    } else {
+        shape.levels.saturating_sub(lost).max(1)
+    };
+    let lowered = f32::from(u16::try_from(base).unwrap_or(u16::MAX));
+    let clamp = (f32::from_bits(shape.min_lod) - lowered).max(0.0);
+    Shape {
+        mip: shape.mip.saturating_sub(base),
+        levels,
+        min_lod: clamp.to_bits(),
+        ..*shape
+    }
+}
 
 /// Whether a texture of `desc` may hold fewer levels than it has: one the
 /// game fills, 2D, of one layer, more than one level and one sample.
 pub(super) fn may_hold(desc: &TextureDesc) -> bool {
-    matches!(desc.dimension, Dimension::D2)
+    held_levels()
+        && matches!(desc.dimension, Dimension::D2)
         && desc.depth_or_array <= 1
         && desc.mips != 1
         && desc.samples <= 1
@@ -48,7 +85,35 @@ pub(super) fn base(desc: &TextureDesc, texture: &Texture, first: u32) -> u32 {
 mod tests {
     use ravana_formats::{Dimension, Pipes, Swizzle, Texture, TextureDesc};
 
-    use super::{base, may_hold};
+    use super::{base, may_hold, relative};
+    use crate::group::Shape;
+
+    /// A view of a texture holding the levels from 2 on starts 2 levels
+    /// lower and samples no lower than 2 levels less.
+    #[test]
+    fn relative_shape_offsets_mip_and_clamp() {
+        let shape = Shape {
+            dimension: 4,
+            mip: 3,
+            levels: u32::MAX,
+            first: 0,
+            slices: 1,
+            plane: 0,
+            min_lod: 3.5_f32.to_bits(),
+        };
+        let moved = relative(&shape, 2);
+        assert_eq!((moved.mip, moved.levels), (1, u32::MAX));
+        assert!((f32::from_bits(moved.min_lod) - 1.5).abs() < f32::EPSILON);
+        assert_eq!(relative(&shape, 0), shape);
+        let low = Shape {
+            mip: 0,
+            levels: 4,
+            min_lod: 0,
+            ..shape
+        };
+        let cut = relative(&low, 2);
+        assert_eq!((cut.mip, cut.levels, cut.min_lod), (0, 2, 0));
+    }
 
     /// A texture of `width` by `height` texels in `format` with `mips`
     /// levels, laid out as `layout` says.

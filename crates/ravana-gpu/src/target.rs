@@ -370,7 +370,7 @@ fn shape(texture: &D3D12_RESOURCE_DESC, mip: u32, slices: [u32; 2]) -> [u32; 4] 
 unsafe fn texture_of(
     resource: *mut c_void,
 ) -> Option<(std::sync::Arc<HostTexture>, D3D12_RESOURCE_DESC)> {
-    let texture = unsafe { resource::host_texture(resource) }?;
+    let texture = unsafe { resource::written_texture(resource) }?;
     let desc = unsafe { texture.resource().GetDesc() };
     Some((texture, desc))
 }

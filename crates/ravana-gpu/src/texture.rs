@@ -1,17 +1,16 @@
 //! PC textures behind the game's textures. A texture the game renders to,
 //! writes or uses as a depth buffer has its PC texture from the moment it
 //! is made, because that is where those writes land; the others get theirs
-//! when a view first names them, filled from their console layout in title
-//! memory. A PC texture takes the typeless format of its family where one
-//! exists, so views of any format of the family can name it, as the
-//! console's views can. The PC gives a depth texture no unordered access,
-//! which the console does, so shaders write a colour twin of it instead,
-//! copied to and from it where the game moves the texture between the two
-//! uses.
+//! as the residency module decides, filled from their console layout in
+//! title memory from the first level they hold on. A PC texture takes the
+//! typeless format of its family where one exists, so views of any format
+//! of the family can name it, as the console's views can. The PC gives a
+//! depth texture no unordered access, which the console does, so shaders
+//! write a colour twin of it instead, copied to and from it where the game
+//! moves the texture between the two uses.
 
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 use ravana_formats::{Dimension, TextureDesc};
 use windows::Win32::Graphics::Direct3D12::{
@@ -28,6 +27,8 @@ use windows::core::Interface;
 
 use crate::host::host;
 use crate::ledger::Kind;
+use crate::residency::fence;
+use crate::timeline::Stamp;
 use crate::vram;
 
 /// Resource flag: the texture is a render target.
@@ -166,11 +167,10 @@ fn micros_since(started: std::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
-/// A PC texture behind one of the game's textures.
-#[derive(Debug)]
-pub(crate) struct HostTexture {
-    /// The PC texture.
-    resource: ID3D12Resource,
+/// The formats of one of the game's textures on the PC, known before any
+/// PC texture of it is made.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Formats {
     /// The console format of the game's texture.
     console: u32,
     /// The typed PC format of the texture's data, which views of no format
@@ -179,51 +179,9 @@ pub(crate) struct HostTexture {
     /// Its cast list: the PC formats its views may take besides its own,
     /// its family's included; empty when it has none.
     casts: &'static [u32],
-    /// The piece of a block it is placed in; `None` when committed.
-    piece: Option<vram::Piece>,
-    /// Bytes of video memory it takes.
-    bytes: u64,
-    /// What it holds, as the memory ledger counts it.
-    kind: Kind,
-    /// Whether a view of it has been written.
-    viewed: AtomicBool,
-    /// The groups of shader-visible views made of it.
-    groups: Mutex<Vec<Group>>,
-    /// The colour twin shaders write instead of it, made the first time
-    /// one of its written views is; `None` inside for textures that need
-    /// none or cannot have one.
-    twin: OnceLock<Option<Arc<HostTexture>>>,
 }
 
-/// Typeless depth formats whose colour twin takes the same format: 16-bit
-/// and 32-bit depth without stencil.
-const TWIN_FORMATS: [i32; 2] = [53, 39];
-
-/// A group of shader-visible views made of a texture.
-#[derive(Debug)]
-struct Group {
-    /// What it shows.
-    key: crate::group::Key,
-    /// Its slots.
-    slots: Range<u32>,
-}
-
-impl HostTexture {
-    /// The PC texture.
-    pub(crate) const fn resource(&self) -> &ID3D12Resource {
-        &self.resource
-    }
-
-    /// Bytes of video memory it takes.
-    pub(crate) const fn bytes(&self) -> u64 {
-        self.bytes
-    }
-
-    /// Whether this is the first view of it written: true once.
-    pub(crate) fn first_view(&self) -> bool {
-        !self.viewed.swap(true, Ordering::Relaxed)
-    }
-
+impl Formats {
     /// The PC format of a view of console format `format`: the texture's
     /// own typed format for no format, its own format, or a format outside
     /// its family; else that format's PC form.
@@ -257,22 +215,138 @@ impl HostTexture {
     pub(crate) fn casts_to(&self, format: u32) -> bool {
         self.casts.contains(&format)
     }
+}
 
-    /// The first slot of the group of views `key` names, made by `make` the
-    /// first time.
-    pub(crate) fn group(
-        &self,
-        key: crate::group::Key,
-        make: impl FnOnce() -> Option<Range<u32>>,
-    ) -> Option<u32> {
-        let mut groups = self.groups.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(group) = groups.iter().find(|group| group.key == key) {
-            return Some(group.slots.start);
+/// When a new PC texture's memory may be shown in a slot lists already on
+/// the card may read: once a mapping round covered its allocation and the
+/// GPU passed the work submitted before it was made.
+#[derive(Debug, Clone, Copy, Default)]
+struct Mapping {
+    /// The work submitted when it was made.
+    stamp: Stamp,
+    /// Its allocation for [`fence::ensure_mapped`]; 0 for a texture placed
+    /// in a block already mapped for every list.
+    allocation: u64,
+}
+
+impl Mapping {
+    /// Memory made just now as allocation `allocation`.
+    fn new(allocation: u64) -> Self {
+        Self {
+            stamp: if allocation == 0 {
+                Stamp::default()
+            } else {
+                Stamp::now()
+            },
+            allocation,
         }
-        let slots = make()?;
-        let first = slots.start;
-        groups.push(Group { key, slots });
-        Some(first)
+    }
+}
+
+/// A PC texture behind one of the game's textures.
+#[derive(Debug)]
+pub(crate) struct HostTexture {
+    /// The PC texture.
+    resource: ID3D12Resource,
+    /// The game's texture's formats.
+    formats: Formats,
+    /// The piece of a block it is placed in; `None` when committed.
+    piece: Option<vram::Piece>,
+    /// Bytes of video memory it takes.
+    bytes: u64,
+    /// What it holds, as the memory ledger counts it.
+    kind: Kind,
+    /// The first console level it holds, its own level 0.
+    base: u32,
+    /// When its memory may be shown to lists already on the card.
+    mapping: Mapping,
+    /// Whether it has been filled once.
+    filled: AtomicBool,
+    /// Whether a view shows it or work reads it directly, so its uploads
+    /// are waited for by the work submitted after them.
+    shown: AtomicBool,
+    /// The colour twin shaders write instead of it, made the first time
+    /// one of its written views is; `None` inside for textures that need
+    /// none or cannot have one.
+    twin: OnceLock<Option<Arc<HostTexture>>>,
+}
+
+/// Typeless depth formats whose colour twin takes the same format: 16-bit
+/// and 32-bit depth without stencil.
+const TWIN_FORMATS: [i32; 2] = [53, 39];
+
+impl HostTexture {
+    /// The PC texture.
+    pub(crate) const fn resource(&self) -> &ID3D12Resource {
+        &self.resource
+    }
+
+    /// Bytes of video memory it takes.
+    pub(crate) const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The first console level it holds.
+    pub(crate) const fn base(&self) -> u32 {
+        self.base
+    }
+
+    /// The block it is placed in, `None` when committed.
+    pub(crate) fn block(&self) -> Option<usize> {
+        self.piece.as_ref().map(vram::Piece::block)
+    }
+
+    /// Whether it has been filled once.
+    pub(crate) fn filled(&self) -> bool {
+        self.filled.load(Ordering::Acquire)
+    }
+
+    /// Notes it filled; whether this is the first time.
+    pub(crate) fn fill(&self) -> bool {
+        !self.filled.swap(true, Ordering::AcqRel)
+    }
+
+    /// Whether a view shows it or work reads it directly.
+    pub(crate) fn shown(&self) -> bool {
+        self.shown.load(Ordering::Acquire)
+    }
+
+    /// Notes it shown: its uploads are waited for from now on.
+    pub(crate) fn show(&self) {
+        self.shown.store(true, Ordering::Release);
+    }
+
+    /// Whether lists already on the card may meet its memory: a mapping
+    /// round covered it, run now when `map` and none did yet, and the GPU
+    /// passed the work submitted before it was made.
+    pub(crate) fn mapped(&self, map: bool) -> bool {
+        let covered = if map {
+            fence::ensure_mapped(self.mapping.allocation)
+        } else {
+            fence::covered(self.mapping.allocation)
+        };
+        covered && self.mapping.stamp.passed()
+    }
+
+    /// Runs a mapping round for its memory, and its twin's, if none covered
+    /// them yet, so a slot no list has read may show them.
+    pub(crate) fn map(&self) {
+        fence::ensure_mapped(self.mapping.allocation);
+        if let Some(twin) = self.made_twin() {
+            fence::ensure_mapped(twin.mapping.allocation);
+        }
+    }
+
+    /// The PC format of a view of console format `format`, as
+    /// [`Formats::view_format`] says.
+    pub(crate) fn view_format(&self, format: u32) -> u32 {
+        self.formats.view_format(format)
+    }
+
+    /// Whether a view of console format `format` shows the texture's data,
+    /// as [`Formats::shows`] says.
+    pub(crate) fn shows(&self, format: u32) -> bool {
+        self.formats.shows(format)
     }
 
     /// The colour twin shaders write instead of this depth texture, made
@@ -294,37 +368,18 @@ impl HostTexture {
         self.made_twin()
             .map_or(&self.resource, |twin| twin.resource())
     }
-
-    /// What the group of views whose first slot is `first` shows, when it
-    /// is one of this texture's.
-    pub(crate) fn group_key(&self, first: u32) -> Option<crate::group::Key> {
-        self.groups
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(|group| group.slots.start == first)
-            .map(|group| group.key)
-    }
 }
 
 impl Drop for HostTexture {
-    /// Lets the texture's render-target and depth views go, gives its
-    /// view groups' slots back, and its piece of video memory.
+    /// Lets the texture's render-target and depth views go, and gives its
+    /// piece of video memory back once the GPU has passed the work
+    /// submitted so far.
     fn drop(&mut self) {
         crate::target::forget(std::ptr::from_ref(self).addr());
-        let groups = std::mem::take(
-            self.groups
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        for group in groups {
-            crate::group::empty(group.key, &group.slots);
-            crate::views::release(group.slots);
-        }
         count_live(self.piece.is_some(), self.bytes, false);
         crate::ledger::sub(self.kind, self.bytes, self.piece.is_some());
         if let Some(piece) = self.piece.take() {
-            vram::give_back(piece, &crate::timeline::Stamp::now());
+            vram::give_back(piece, &Stamp::now());
         } else {
             tracing::debug!(target: "textures", texture = format_args!("{:#x}", self.resource.as_raw().addr()), bytes = self.bytes, "a committed PC texture let go");
         }
@@ -386,20 +441,25 @@ fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
         return None;
     }
     TWINS.fetch_add(1, Ordering::Relaxed);
+    let allocation = fence::allocated();
     let bytes =
         unsafe { device.GetResourceAllocationInfo2(0, 1, &raw const twin, None) }.SizeInBytes;
     count_live(false, bytes, true);
     crate::ledger::add(Kind::Twins, bytes, false);
+    crate::budget::made(bytes);
     Some(Arc::new(HostTexture {
         resource: resource?,
-        console: depth.console,
-        typed: depth.typed,
-        casts: &[],
+        formats: Formats {
+            casts: &[],
+            ..depth.formats
+        },
         piece: None,
         bytes,
         kind: Kind::Twins,
-        viewed: AtomicBool::new(false),
-        groups: Mutex::new(Vec::new()),
+        base: 0,
+        mapping: Mapping::new(allocation),
+        filled: AtomicBool::new(true),
+        shown: AtomicBool::new(true),
         twin: OnceLock::new(),
     }))
 }
@@ -613,27 +673,109 @@ const fn kind_of(flags: u32) -> Kind {
     }
 }
 
-/// The blocks a PC texture holding `kind` is placed in: those of textures
-/// that come and go for filled ones, else those kept for good.
-fn shelf_of(kind: Kind) -> vram::Shelf {
-    if kind == Kind::Textures {
-        vram::Shelf::Plain
+/// How a PC texture is made.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct How {
+    /// The blocks it may be placed in.
+    pub(crate) shelf: vram::Shelf,
+    /// Whether only blocks mapped for every list may be cut, the texture
+    /// waiting while none has room.
+    pub(crate) ripe: bool,
+}
+
+/// Why a PC texture was not made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unmade {
+    /// No block mapped for every list had room yet.
+    Unripe,
+    /// The PC could not make it, which is logged.
+    Refused,
+}
+
+/// The formats of console texture `desc` and the PC description of the
+/// whole of it, its levels counted when the console leaves them to the
+/// card; `None` when the PC cannot describe it.
+pub(crate) fn formats(desc: &TextureDesc) -> Option<(Formats, D3D12_RESOURCE_DESC1)> {
+    let mut pc = pc_desc(desc, support)?;
+    if pc.MipLevels == 0 {
+        pc.MipLevels = whole_chain(&pc);
+    }
+    let formats = Formats {
+        console: desc.format,
+        typed: typed_format(desc.format, pc_flags(desc.flags), support),
+        casts: casts(&pc),
+    };
+    Some((formats, pc))
+}
+
+/// The levels of the whole chain of a texture of `pc`.
+fn whole_chain(pc: &D3D12_RESOURCE_DESC1) -> u16 {
+    let deep = if pc.Dimension.0 == 4 {
+        u64::from(pc.DepthOrArraySize)
     } else {
-        vram::Shelf::Kept
+        1
+    };
+    let largest = pc.Width.max(u64::from(pc.Height)).max(deep).max(1);
+    u16::try_from(64 - largest.leading_zeros()).unwrap_or(1)
+}
+
+/// The PC description of the levels of `full` from `base` on.
+pub(crate) fn levels_from(full: &D3D12_RESOURCE_DESC1, base: u32) -> D3D12_RESOURCE_DESC1 {
+    if base == 0 {
+        return *full;
+    }
+    let held = u16::try_from(base).unwrap_or(u16::MAX);
+    D3D12_RESOURCE_DESC1 {
+        Width: (full.Width >> base).max(1),
+        Height: (full.Height >> base).max(1),
+        MipLevels: full.MipLevels.saturating_sub(held).max(1),
+        ..*full
     }
 }
 
-/// Makes the PC texture of console texture `desc`, starting in PC layout
-/// `layout`; `None` when the PC cannot make it, which is logged.
+/// Makes the PC texture of console texture `desc`, whole, starting in PC
+/// layout `layout`; `None` when the PC cannot make it, which is logged.
 pub(crate) fn make(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
+    let (formats, full) = formats(desc)?;
+    let shelf = if kind_of(desc.flags) == Kind::Textures {
+        vram::Shelf::Plain
+    } else {
+        vram::Shelf::Kept
+    };
+    let how = How { shelf, ripe: false };
+    make_from(desc, formats, &full, 0, layout, how).ok()
+}
+
+/// Makes a PC texture of console texture `desc` in `formats`, whole as
+/// `full` describes it, holding its levels from `base` on, starting in PC
+/// layout `layout`, placed as `how` says.
+///
+/// # Errors
+///
+/// [`Unmade::Unripe`] when it waits for a block; [`Unmade::Refused`] when
+/// the PC cannot make it, which is logged.
+pub(crate) fn make_from(
+    desc: &TextureDesc,
+    formats: Formats,
+    full: &D3D12_RESOURCE_DESC1,
+    base: u32,
+    layout: u32,
+    how: How,
+) -> Result<Arc<HostTexture>, Unmade> {
     let started = std::time::Instant::now();
     let ready = host().is_some();
     WAIT_MICROS.fetch_add(micros_since(started), Ordering::Relaxed);
-    let made = if ready { create(desc, layout) } else { None };
+    let made = if ready {
+        create(desc, formats, &levels_from(full, base), base, layout, how)
+    } else {
+        Err(Unmade::Refused)
+    };
     let spent = micros_since(started);
-    MADE.fetch_add(1, Ordering::Relaxed);
-    MAKE_MICROS.fetch_add(spent, Ordering::Relaxed);
-    SLOWEST_MICROS.fetch_max(spent, Ordering::Relaxed);
+    if made.is_ok() {
+        MADE.fetch_add(1, Ordering::Relaxed);
+        MAKE_MICROS.fetch_add(spent, Ordering::Relaxed);
+        SLOWEST_MICROS.fetch_max(spent, Ordering::Relaxed);
+    }
     made
 }
 
@@ -655,45 +797,57 @@ fn note_committed(resource: &ID3D12Resource, pc: &D3D12_RESOURCE_DESC1, casts: u
     );
 }
 
-/// Makes the PC texture of console texture `desc`, as [`make`] says.
-/// Render targets and depth buffers are committed: placed ones must be
-/// cleared or discarded before their first use. So are castable textures,
-/// whose size the card works out with their cast list. A layout the PC
-/// refuses for the texture gives way to the common layout.
-fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
-    let pc = pc_desc(desc, support)?;
-    let device: ID3D12Device10 = host()?.device().cast().ok()?;
-    let typed = typed_format(desc.format, pc_flags(desc.flags), support);
+/// Makes the PC texture `pc` of console texture `desc` in `formats`, its
+/// levels from `base` on, as [`make_from`] says. Render targets and depth
+/// buffers are committed: placed ones must be cleared or discarded before
+/// their first use. So are castable textures, whose size the card works
+/// out with their cast list. A layout the PC refuses for the texture gives
+/// way to the common layout.
+fn create(
+    desc: &TextureDesc,
+    formats: Formats,
+    pc: &D3D12_RESOURCE_DESC1,
+    base: u32,
+    layout: u32,
+    how: How,
+) -> Result<Arc<HostTexture>, Unmade> {
+    let host = host().ok_or(Unmade::Refused)?;
+    let device: ID3D12Device10 = host.device().cast().map_err(|_| Unmade::Refused)?;
     let targets = pc.Flags.0.cast_unsigned() & (RENDER_TARGET | DEPTH_STENCIL) != 0;
-    let casts = casts(&pc);
-    let castable: Vec<DXGI_FORMAT> = casts
+    let castable: Vec<DXGI_FORMAT> = formats
+        .casts
         .iter()
         .map(|&format| DXGI_FORMAT(format.cast_signed()))
         .collect();
     let castable = (!castable.is_empty()).then_some(castable.as_slice());
-    let (kind, shelf) = (kind_of(desc.flags), shelf_of(kind_of(desc.flags)));
+    let kind = kind_of(desc.flags);
     let placing = std::time::Instant::now();
-    if !targets
-        && casts.is_empty()
-        && let Ok((resource, piece)) = vram::place(&device, &pc, layout, None, shelf, false)
-    {
-        PLACED.fetch_add(1, Ordering::Relaxed);
-        PLACED_MICROS.fetch_add(micros_since(placing), Ordering::Relaxed);
-        let bytes = piece.len();
-        count_live(true, bytes, true);
-        crate::ledger::add(kind, bytes, true);
-        return Some(Arc::new(HostTexture {
-            resource,
-            console: desc.format,
-            typed,
-            casts,
-            piece: Some(piece),
-            bytes,
-            kind,
-            viewed: AtomicBool::new(false),
-            groups: Mutex::new(Vec::new()),
-            twin: OnceLock::new(),
-        }));
+    let texture = |resource, piece: Option<vram::Piece>, bytes, allocation| HostTexture {
+        resource,
+        formats,
+        piece,
+        bytes,
+        kind,
+        base,
+        mapping: Mapping::new(allocation),
+        filled: AtomicBool::new(false),
+        shown: AtomicBool::new(false),
+        twin: OnceLock::new(),
+    };
+    if !targets && formats.casts.is_empty() {
+        match vram::place(&device, pc, layout, None, how.shelf, how.ripe) {
+            Ok((resource, piece)) => {
+                PLACED.fetch_add(1, Ordering::Relaxed);
+                PLACED_MICROS.fetch_add(micros_since(placing), Ordering::Relaxed);
+                let bytes = piece.len();
+                count_live(true, bytes, true);
+                crate::ledger::add(kind, bytes, true);
+                let allocation = piece.allocation();
+                return Ok(Arc::new(texture(resource, Some(piece), bytes, allocation)));
+            }
+            Err(vram::Unplaced::Unripe) => return Err(Unmade::Unripe),
+            Err(vram::Unplaced::Never) => {}
+        }
     }
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -705,7 +859,7 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
             device.CreateCommittedResource3(
                 &raw const heap,
                 D3D12_HEAP_FLAG_NONE,
-                &raw const pc,
+                pc,
                 layout,
                 None,
                 None,
@@ -724,42 +878,44 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
     };
     match (made, resource) {
         (Ok(()), Some(resource)) => {
-            let bytes =
-                unsafe { device.GetResourceAllocationInfo2(0, 1, &raw const pc, None) }.SizeInBytes;
+            let allocation = fence::allocated();
+            let bytes = unsafe { device.GetResourceAllocationInfo2(0, 1, pc, None) }.SizeInBytes;
             count_live(false, bytes, true);
             crate::ledger::add(kind, bytes, false);
-            note_committed(&resource, &pc, casts.len(), bytes);
-            Some(Arc::new(HostTexture {
-                resource,
-                console: desc.format,
-                typed,
-                casts,
-                piece: None,
-                bytes,
-                kind,
-                viewed: AtomicBool::new(false),
-                groups: Mutex::new(Vec::new()),
-                twin: OnceLock::new(),
-            }))
+            crate::budget::made(bytes);
+            note_committed(&resource, pc, formats.casts.len(), bytes);
+            Ok(Arc::new(texture(resource, None, bytes, allocation)))
         }
         (made, _) => {
-            if let Err(error) = &made {
-                crate::ledger::out_of_memory(error);
-            }
-            tracing::warn!(
-                target: "d3d12",
-                error = ?made.err(),
-                width = desc.width,
-                height = desc.height,
-                depth = desc.depth_or_array,
-                mips = desc.mips,
-                format = desc.format,
-                flags = format_args!("{:#x}", desc.flags),
-                "the PC could not make one of the game's textures"
-            );
-            None
+            refused(desc, pc, base, made.as_ref().err());
+            Err(Unmade::Refused)
         }
     }
+}
+
+/// Logs that the PC could not make `pc`, the levels from `base` on of
+/// console texture `desc`, for `error`.
+fn refused(
+    desc: &TextureDesc,
+    pc: &D3D12_RESOURCE_DESC1,
+    base: u32,
+    error: Option<&windows::core::Error>,
+) {
+    if let Some(error) = error {
+        crate::ledger::out_of_memory(error);
+    }
+    tracing::warn!(
+        target: "d3d12",
+        error = ?error,
+        width = pc.Width,
+        height = pc.Height,
+        depth = desc.depth_or_array,
+        mips = pc.MipLevels,
+        base,
+        format = desc.format,
+        flags = format_args!("{:#x}", desc.flags),
+        "the PC could not make one of the game's textures"
+    );
 }
 
 #[cfg(test)]

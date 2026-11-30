@@ -138,12 +138,25 @@ pub(crate) struct Piece {
     bytes: Range<u64>,
     /// Bytes it takes past what it would at 4 KiB.
     waste: u64,
+    /// The block's allocation, for [`fence::ensure_mapped`]; 0 when the
+    /// block was ripe.
+    allocation: u64,
 }
 
 impl Piece {
     /// Its bytes.
     pub(crate) const fn len(&self) -> u64 {
         self.bytes.end - self.bytes.start
+    }
+
+    /// The allocation to see mapped before a view shows it; 0 for none.
+    pub(crate) const fn allocation(&self) -> u64 {
+        self.allocation
+    }
+
+    /// The block it is of.
+    pub(crate) const fn block(&self) -> usize {
+        self.block
     }
 }
 
@@ -553,7 +566,7 @@ fn footprint(
 /// common one, with its piece. With `ripe`, only blocks no list on the
 /// card can meet unmapped are cut, and a texture with no such room waits,
 /// counted; without, a block is made on this thread when none has room,
-/// and mapped for every list before the texture is placed in it.
+/// and the piece names it for [`fence::ensure_mapped`].
 ///
 /// # Errors
 ///
@@ -618,16 +631,18 @@ pub(crate) fn place(
         .and_then(Option::as_ref)
         .ok_or(Unplaced::Never)?;
     let heap = block.heap.clone();
-    let unripe = (!block.ripe(false)).then_some(block.allocation);
+    let allocation = if block.ripe(false) {
+        0
+    } else {
+        block.allocation
+    };
     drop(pool);
-    if let Some(allocation) = unripe {
-        fence::ensure_mapped(allocation);
-    }
     let piece = Piece {
         shelf,
         block: index,
         bytes: start..start + size,
         waste,
+        allocation,
     };
     SMALL_WASTE.fetch_add(waste, Ordering::Relaxed);
     let placed = |layout: D3D12_BARRIER_LAYOUT| {
@@ -656,6 +671,42 @@ pub(crate) fn place(
         give_back(piece, &Stamp::default());
         Err(Unplaced::Never)
     }
+}
+
+/// Bytes a texture of `desc` takes placed in a block; `None` when it is
+/// not placed: too large, multisampled, a render target or depth, or
+/// refused by the card.
+pub(crate) fn placed_size(device: &ID3D12Device10, desc: &D3D12_RESOURCE_DESC1) -> Option<u64> {
+    if desc.SampleDesc.Count > 1 || desc.Flags.0 & TARGET_OR_DEPTH != 0 {
+        return None;
+    }
+    let footprint = footprint(device, desc, Shelf::Plain, small_textures())?;
+    (footprint.size <= LARGEST).then_some(footprint.size)
+}
+
+/// Whether a ripe block of the shelf textures that come and go has a free
+/// range `size` bytes at 64 KiB fit in, so placing one takes no new memory.
+pub(crate) fn fits_ripe(size: u64) -> bool {
+    let mut pool = pool(Shelf::Plain);
+    pool.blocks.iter_mut().flatten().any(|block| {
+        block.settle();
+        block.fits(size, 64 << 10).is_some() && block.ripe(false)
+    })
+}
+
+/// Bytes free in each block of the shelf textures that come and go, by
+/// the block's place; a block given back counts as empty.
+pub(crate) fn free_by_block() -> Vec<u64> {
+    let mut pool = pool(Shelf::Plain);
+    pool.blocks
+        .iter_mut()
+        .map(|block| {
+            block.as_mut().map_or(BLOCK, |block| {
+                block.settle();
+                block.free_bytes()
+            })
+        })
+        .collect()
 }
 
 /// Gives `piece` back: it is handed out again once the GPU has passed
