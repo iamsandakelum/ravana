@@ -165,6 +165,8 @@ pub(crate) struct HostTexture {
     /// one of its written views is; `None` inside for textures that need
     /// none or cannot have one.
     twin: OnceLock<Option<Arc<HostTexture>>>,
+    /// What its uploads keep from one to the next.
+    uploads: crate::copies::Kept,
 }
 
 /// Typeless depth formats whose colour twin takes the same format: 16-bit
@@ -184,6 +186,17 @@ impl HostTexture {
     /// The PC texture.
     pub(crate) const fn resource(&self) -> &ID3D12Resource {
         &self.resource
+    }
+
+    /// What its uploads keep from one to the next.
+    pub(crate) const fn uploads(&self) -> &crate::copies::Kept {
+        &self.uploads
+    }
+
+    /// Whether it lies in a piece of a block, whose memory another texture
+    /// may have held before.
+    pub(crate) const fn placed(&self) -> bool {
+        self.piece.is_some()
     }
 
     /// The PC format of a view of console format `format`: the texture's
@@ -351,6 +364,7 @@ fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
         piece: None,
         groups: Mutex::new(Vec::new()),
         twin: OnceLock::new(),
+        uploads: crate::copies::Kept::default(),
     }))
 }
 
@@ -597,6 +611,7 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
             piece: Some(piece),
             groups: Mutex::new(Vec::new()),
             twin: OnceLock::new(),
+            uploads: crate::copies::Kept::default(),
         }));
     }
     let heap = D3D12_HEAP_PROPERTIES {
@@ -635,6 +650,7 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
             piece: None,
             groups: Mutex::new(Vec::new()),
             twin: OnceLock::new(),
+            uploads: crate::copies::Kept::default(),
         })),
         (made, _) => {
             tracing::warn!(

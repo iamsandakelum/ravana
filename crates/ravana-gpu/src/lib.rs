@@ -6,10 +6,13 @@
 
 mod arena;
 mod barrier;
+mod cadence;
 mod calls;
 mod capture;
+mod copies;
 mod descriptor;
 mod device;
+mod digest;
 mod directory;
 mod display;
 mod dxgi;
@@ -26,6 +29,8 @@ mod memory;
 mod names;
 mod object;
 mod own;
+mod pages;
+mod partial;
 mod pipeline;
 mod placed;
 mod pool;
@@ -42,6 +47,7 @@ mod ring;
 mod sampler;
 mod signature;
 mod slab;
+mod staging;
 mod stats;
 mod submit;
 #[cfg(test)]
@@ -54,6 +60,7 @@ mod title;
 #[cfg(test)]
 mod title_tests;
 mod trace;
+mod transfer;
 mod upload;
 mod view;
 mod views;

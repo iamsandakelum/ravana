@@ -126,7 +126,7 @@ pub(crate) enum Step {
     /// open are open.
     Open(u64),
     /// Holds what follows until the first this many texture uploads queued
-    /// are done.
+    /// are done, then waits on the GPU for their copies.
     Uploads(u64),
     /// Copies page-directory entries in queue order.
     Remap(Remap),
@@ -261,7 +261,7 @@ impl HostQueue {
         if !title::title().opened_through(generation) {
             line.held.push_back(Step::Open(generation));
         }
-        if !crate::upload::done_through(uploads) {
+        if crate::upload::outstanding(uploads) {
             line.held.push_back(Step::Uploads(uploads));
         }
         line.held.extend(steps);
@@ -345,6 +345,7 @@ impl HostQueue {
                 queue = self.index,
                 waiting,
                 uploads = generation,
+                done = crate::transfer::through(),
                 "a queue's work has waited over two seconds for texture uploads"
             ),
             Some(Step::Wait(fence, value)) => tracing::warn!(
@@ -405,7 +406,8 @@ impl HostQueue {
                 value,
                 previous,
             } => self.write_value(line, fence, &host, target.as_ref(), value, previous),
-            Step::Gate(_) | Step::Open(_) | Step::Uploads(_) => {}
+            Step::Gate(_) | Step::Open(_) => {}
+            Step::Uploads(_) => crate::upload::wait_for(&self.queue),
             Step::Remap(plan) => self.record_remap(line, &plan),
             Step::Timeline(value) => {
                 let _ = unsafe { self.queue.Signal(self.timeline.fence(), value) };
