@@ -154,6 +154,15 @@ pub struct PromptSites {
     pub bind_icon: [Branch; 4],
     /// The first bytes of the function they go to.
     pub bind_icon_start: &'static [u8],
+    /// The call, first in the game's input update each frame, of the
+    /// function that clears the game's "controls changed" flag.
+    pub refresh: Branch,
+    /// The bytes of that function: one store of 0 to the flag, and a
+    /// return.
+    pub refresh_start: &'static [u8],
+    /// The "controls changed" flag: while it is 1 for a frame, the game
+    /// rebuilds its prompts.
+    pub controls_changed: usize,
 }
 
 /// The prompt sites of build 1.0.2.1.
@@ -200,6 +209,13 @@ const PROMPTS_1_0_2_1: PromptSites = PromptSites {
     bind_icon_start: &[
         0x48, 0x83, 0xEC, 0x28, 0x0F, 0xB6, 0xC2, 0x48, 0x6B, 0xC0, 0x7C,
     ],
+    refresh: Branch {
+        site: 0x223_3002,
+        bytes: [0xE8, 0x79, 0xFC, 0xFF, 0xFF],
+        target: 0x223_2C80,
+    },
+    refresh_start: &[0xC6, 0x05, 0xCA, 0x84, 0x94, 0x08, 0x00, 0xC3],
+    controls_changed: 0xAB7_B151,
 };
 
 /// The prompt sites of the build whose executable hashes to `blake3`, any
@@ -223,17 +239,31 @@ impl PromptSites {
             (self.draw_icons.site, &self.draw_icons.bytes),
             (self.draw_icons.target, self.draw_icons_start),
             (self.bind_icon[0].target, self.bind_icon_start),
+            (self.refresh.site, &self.refresh.bytes),
+            (self.refresh.target, self.refresh_start),
         ];
         expected.extend(
             self.bind_icon
                 .iter()
                 .map(|branch| (branch.site, &branch.bytes[..])),
         );
-        let branches = std::iter::once(&self.draw_icons).chain(&self.bind_icon);
+        let branches = [&self.draw_icons, &self.refresh]
+            .into_iter()
+            .chain(&self.bind_icon);
         for branch in branches {
             if branch.target != branch_target(branch) {
                 return Some(branch.site);
             }
+        }
+        let [_, _, a, b, c, d, _, _] = *self.refresh_start else {
+            return Some(self.refresh.target);
+        };
+        let stored =
+            self.refresh.target.wrapping_add(7).wrapping_add_signed(
+                isize::try_from(i32::from_le_bytes([a, b, c, d])).unwrap_or(0),
+            );
+        if stored != self.controls_changed {
+            return Some(self.refresh.target);
         }
         expected
             .into_iter()

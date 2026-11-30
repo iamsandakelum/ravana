@@ -193,9 +193,10 @@ impl Input {
         let elapsed = self.started.elapsed();
         let table = bindings::current();
         let controllers = controllers(&mut self.slots);
+        let scripted = self.schedule.pad(elapsed);
         self.device_tracker(table);
         if let Some(device) = &mut self.device
-            && device.controller(&controllers, now)
+            && device.controller(&controllers.merged(scripted), now)
         {
             self.trace.device(device.current(), device.generation());
         }
@@ -228,7 +229,7 @@ impl Input {
         let asked = self.schedule.motion(elapsed);
         let motion = (felt.0 + asked.0, felt.1 + asked.1);
         self.move_sticks(&mut keys, motion, context, now, table);
-        let merged = controllers.merged(keys).merged(self.schedule.pad(elapsed));
+        let merged = controllers.merged(keys).merged(scripted);
         if let Some(sequence) = publish(merged) {
             self.mapper.stamp(sequence);
             if keys != self.keys_pad {

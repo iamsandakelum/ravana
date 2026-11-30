@@ -9,7 +9,7 @@
 //! are in use. Nothing else about a request or a call changes.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use ravana_sys::{patch, vm};
@@ -111,6 +111,23 @@ static SERVED: AtomicBool = AtomicBool::new(false);
 
 /// Whether a load of the icon movie went unanswered by a copy.
 static MISSED: AtomicBool = AtomicBool::new(false);
+
+/// The game's "controls changed" flag.
+static FLAG: AtomicUsize = AtomicUsize::new(0);
+
+/// The device and binding generations prompts were last rebuilt for:
+/// the device's in the high half, the bindings' in the low; `u64::MAX`
+/// before the first frame.
+static REFRESHED_FOR: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// When prompts were last rebuilt, in microseconds since the first frame.
+static REFRESHED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The least time between two rebuilds of the prompts.
+const REFRESH_GAP_MICROS: u64 = 250_000;
+
+/// The first frame's time.
+static FIRST_FRAME: OnceLock<std::time::Instant> = OnceLock::new();
 
 /// A movie in memory, as an address names it:
 /// `memory:$<address>,<length>,<number>:<tag>`.
@@ -347,6 +364,43 @@ unsafe extern "system" fn bind_icon(widget: u64, slot: u64, icon: u64) -> u64 {
     unsafe { (game.bind_icon)(widget, slot, passed) }
 }
 
+/// Whether the prompts should be rebuilt this frame: the device in use or
+/// the bindings changed since they last were, and the last rebuild is a
+/// quarter of a second old. A change inside that quarter is answered when
+/// it ends.
+fn refresh_due() -> bool {
+    let device = ravana_input::device::generation() & 0xFFFF_FFFF;
+    let bindings = ravana_input::bindings::current().generation() & 0xFFFF_FFFF;
+    let now_for = (device << 32) | bindings;
+    let before = REFRESHED_FOR.load(Ordering::Acquire);
+    let elapsed = FIRST_FRAME.get_or_init(std::time::Instant::now).elapsed();
+    let now = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    if before == u64::MAX {
+        REFRESHED_FOR.store(now_for, Ordering::Release);
+        REFRESHED_AT.store(now, Ordering::Release);
+        return false;
+    }
+    if before == now_for || now < REFRESHED_AT.load(Ordering::Acquire) + REFRESH_GAP_MICROS {
+        return false;
+    }
+    REFRESHED_FOR.store(now_for, Ordering::Release);
+    REFRESHED_AT.store(now, Ordering::Release);
+    true
+}
+
+/// The game's clearing of its "controls changed" flag, first in its input
+/// update each frame: the flag is set instead when the prompts should be
+/// rebuilt for a new device or new bindings, as the game sets it after a
+/// remap of its controls.
+unsafe extern "system" fn refresh() {
+    let flag = FLAG.load(Ordering::Acquire);
+    if flag == 0 {
+        return;
+    }
+    let raised = u8::from(refresh_due());
+    unsafe { (flag as *mut u8).write_volatile(raised) };
+}
+
 /// Leads the game's movie address function, its icon drawer and its icon
 /// binder here, for the image at `base` whose executable hashes to
 /// `build`; logged and left alone when the build is unknown or any of its
@@ -385,9 +439,14 @@ pub fn install(base: usize, build: Option<&str>) {
         tracing::warn!(target: "prompts", ?error, "prompts stay the game's own");
         return;
     }
+    FLAG.store(base + sites.controls_changed, Ordering::Release);
     let draw: DrawIcons = draw_icons;
     let bind: BindIcon = bind_icon;
-    let mut branches = vec![(sites.draw_icons, draw as usize)];
+    let rebuild: unsafe extern "system" fn() = refresh;
+    let mut branches = vec![
+        (sites.draw_icons, draw as usize),
+        (sites.refresh, rebuild as usize),
+    ];
     branches.extend(
         sites
             .bind_icon
