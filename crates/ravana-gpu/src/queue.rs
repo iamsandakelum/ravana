@@ -678,6 +678,7 @@ fn heartbeat() {
             }
             let views = crate::descriptor::texture_views();
             if views.named + views.unnamed > 0 {
+                let forecast = crate::residency::forecast();
                 tracing::info!(
                     target: "d3d12",
                     named = views.named,
@@ -687,6 +688,10 @@ fn heartbeat() {
                     placed = views.placed.made,
                     placed_aliased = views.placed.aliased,
                     placed_hidden = views.placed.hidden,
+                    from_level_1_plus = forecast.by_level.iter().skip(1).sum::<u64>(),
+                    groups_by_first_level = format_args!("{:?}", forecast.by_level),
+                    forecast_whole_mib = forecast.whole >> 20,
+                    forecast_held_mib = forecast.held >> 20,
                     "texture views written"
                 );
             }

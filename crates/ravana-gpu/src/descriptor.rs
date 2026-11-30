@@ -362,6 +362,9 @@ unsafe fn texture_view(
     let first = host.group(key, || {
         let views = ready_views()?;
         GROUPS.fetch_add(1, Ordering::Relaxed);
+        if !writable {
+            unsafe { crate::residency::group_made(resource, &host, shape.mip) };
+        }
         if !crate::capture::wanted().is_empty() && unsafe { resource::written_texture(resource) }.is_some() {
             static NAMED: AtomicU64 = AtomicU64::new(0);
             if NAMED.fetch_add(1, Ordering::Relaxed) < 64 {

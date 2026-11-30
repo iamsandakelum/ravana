@@ -10,7 +10,7 @@
 //! uses.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ravana_formats::{Dimension, TextureDesc};
@@ -185,6 +185,8 @@ pub(crate) struct HostTexture {
     bytes: u64,
     /// What it holds, as the memory ledger counts it.
     kind: Kind,
+    /// Whether a view of it has been written.
+    viewed: AtomicBool,
     /// The groups of shader-visible views made of it.
     groups: Mutex<Vec<Group>>,
     /// The colour twin shaders write instead of it, made the first time
@@ -210,6 +212,16 @@ impl HostTexture {
     /// The PC texture.
     pub(crate) const fn resource(&self) -> &ID3D12Resource {
         &self.resource
+    }
+
+    /// Bytes of video memory it takes.
+    pub(crate) const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Whether this is the first view of it written: true once.
+    pub(crate) fn first_view(&self) -> bool {
+        !self.viewed.swap(true, Ordering::Relaxed)
     }
 
     /// The PC format of a view of console format `format`: the texture's
@@ -384,6 +396,7 @@ fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
         piece: None,
         bytes,
         kind: Kind::Twins,
+        viewed: AtomicBool::new(false),
         groups: Mutex::new(Vec::new()),
         twin: OnceLock::new(),
     }))
@@ -648,6 +661,7 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
             piece: Some(piece),
             bytes,
             kind,
+            viewed: AtomicBool::new(false),
             groups: Mutex::new(Vec::new()),
             twin: OnceLock::new(),
         }));
@@ -693,6 +707,7 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
                 piece: None,
                 bytes,
                 kind,
+                viewed: AtomicBool::new(false),
                 groups: Mutex::new(Vec::new()),
                 twin: OnceLock::new(),
             }))

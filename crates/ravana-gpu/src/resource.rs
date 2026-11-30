@@ -1044,6 +1044,19 @@ pub(crate) unsafe fn address(resource: *mut c_void) -> Option<u64> {
     Some(unsafe { Object::<ResourceState>::get(resource) }.address)
 }
 
+/// The console texture `resource` is, with its description; `None` for
+/// buffers.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's.
+pub(crate) unsafe fn described(resource: *mut c_void) -> Option<TextureDesc> {
+    if resource.is_null() {
+        return None;
+    }
+    texture_desc(&unsafe { Object::<ResourceState>::get(resource) }.desc)
+}
+
 /// The PC texture behind the texture at `resource`, made the first time;
 /// `None` for buffers and textures the PC cannot make.
 ///

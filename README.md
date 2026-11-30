@@ -596,9 +596,10 @@ textures shaders write, the other textures, their blocks and Ravana's own,
 the rest being the driver's), and the process's memory by what it is spent on
 (the card's memory, the game's memory pinned for the card, uploads, the
 process heap and pipelines). Every 30 seconds a census says which of the
-game's memory the card reads as buffers and which only as textures.
-`memory=debug` adds a walk over the process's memory that names its largest
-private allocations.
+game's memory the card reads as buffers and which only as textures, and the
+texture views line says what the textures would take if they held only the
+levels their views show. `memory=debug` adds a walk over the process's
+memory that names its largest private allocations.
 
 This helps with memory reports:
 
