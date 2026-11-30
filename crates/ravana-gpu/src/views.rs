@@ -5,6 +5,7 @@
 //! indices. Ranges given back are handed out again only a few presented
 //! frames later, once work that read their views has finished.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -51,36 +52,57 @@ static NEXT: AtomicU32 = AtomicU32::new(FIRST_RESERVED);
 struct Returned {
     /// Ranges given back and the frame each came back in.
     cooling: Vec<(Range<u32>, u64)>,
-    /// Ranges free to hand out again.
-    free: Vec<Range<u32>>,
+    /// Ranges free to hand out again, by first slot, each joined to its
+    /// neighbours.
+    free: BTreeMap<u32, u32>,
 }
 
 impl Returned {
-    /// Takes `count` slots from a range that has cooled by frame `now`.
+    /// Takes `count` slots from a range that has cooled by frame `now`: one
+    /// of exactly that length when there is one, else the shortest longer.
     fn take(&mut self, count: u32, now: u64) -> Option<Range<u32>> {
-        let Self { cooling, free } = self;
-        cooling.retain(|(range, frame)| {
-            let cooled = now >= frame + COOLING;
-            if cooled {
-                free.push(range.clone());
+        let mut index = 0;
+        while index < self.cooling.len() {
+            if now >= self.cooling[index].1 + COOLING {
+                let (range, _) = self.cooling.swap_remove(index);
+                self.give(range);
+            } else {
+                index += 1;
             }
-            !cooled
-        });
-        let index = free
-            .iter()
-            .position(|range| range.end - range.start >= count)?;
-        let range = free.swap_remove(index);
-        if range.end - range.start > count {
-            free.push(range.start + count..range.end);
         }
-        Some(range.start..range.start + count)
+        let (&start, &end) = self
+            .free
+            .iter()
+            .filter(|&(&start, &end)| end - start >= count)
+            .min_by_key(|&(&start, &end)| end - start)?;
+        self.free.remove(&start);
+        if end - start > count {
+            self.free.insert(start + count, end);
+        }
+        Some(start..start + count)
+    }
+
+    /// Puts `range` among the free ones, joining it to its neighbours.
+    fn give(&mut self, range: Range<u32>) {
+        let mut start = range.start;
+        let mut end = range.end;
+        if let Some((&before, &before_end)) = self.free.range(..start).next_back()
+            && before_end == start
+        {
+            self.free.remove(&before);
+            start = before;
+        }
+        if let Some(after_end) = self.free.remove(&end) {
+            end = after_end;
+        }
+        self.free.insert(start, end);
     }
 }
 
 /// The ranges given back.
 static RETURNED: Mutex<Returned> = Mutex::new(Returned {
     cooling: Vec::new(),
-    free: Vec::new(),
+    free: BTreeMap::new(),
 });
 
 /// Reserves `count` consecutive slots for an owner, past the memory
@@ -104,7 +126,7 @@ pub(crate) fn reserve(count: u32) -> Option<Range<u32>> {
 }
 
 /// Gives `range` back, to be handed out again after [`COOLING`] presented
-/// frames.
+/// frames. Its owner has written views of nothing over it first.
 pub(crate) fn release(range: Range<u32>) {
     if range.is_empty() {
         return;
@@ -269,6 +291,8 @@ impl Views {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::{FIRST_RESERVED, MOST_VIEWS, Returned, reserve};
 
     /// Reserved ranges lie past the windows, never overlap, and stop at the
@@ -289,11 +313,27 @@ mod tests {
     fn reuses_cooled_ranges() {
         let mut returned = Returned {
             cooling: vec![(100..108, 5)],
-            free: Vec::new(),
+            free: BTreeMap::new(),
         };
         assert_eq!(returned.take(4, 8), None);
         assert_eq!(returned.take(4, 9), Some(100..104));
         assert_eq!(returned.take(4, 9), Some(104..108));
         assert_eq!(returned.take(1, 9), None);
+    }
+
+    /// Ranges given back join their neighbours, and a request takes the
+    /// range that fits it best, so pairs stay whole for pairs.
+    #[test]
+    fn joins_ranges_and_fits_best() {
+        let mut returned = Returned {
+            cooling: vec![(200..202, 0), (300..301, 0), (202..203, 0)],
+            free: BTreeMap::new(),
+        };
+        assert_eq!(returned.take(1, 4), Some(300..301));
+        assert_eq!(returned.take(3, 4), Some(200..203));
+        returned.cooling.push((400..402, 4));
+        returned.cooling.push((402..403, 4));
+        assert_eq!(returned.take(2, 8), Some(400..402));
+        assert_eq!(returned.take(1, 8), Some(402..403));
     }
 }

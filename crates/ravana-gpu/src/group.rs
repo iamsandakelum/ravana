@@ -171,6 +171,27 @@ pub(crate) const fn null_group(dimension: u32, writable: bool) -> u32 {
     NULL_GROUPS + offset
 }
 
+/// Writes views of nothing over `slots`, the group `key` named, so that a
+/// copy of its T# the game still holds reads nothing once the texture is
+/// gone, not freed memory.
+pub(crate) fn empty(key: Key, slots: &std::ops::Range<u32>) {
+    let Some(views) = crate::title::title().views() else {
+        return;
+    };
+    let first = null_group(key.shape.dimension, key.writable) - NULL_GROUPS;
+    for (index, at) in slots.clone().zip(first..) {
+        let Some(&(words, writable)) = usize::try_from(at).ok().and_then(|at| NULL_VIEWS.get(at))
+        else {
+            continue;
+        };
+        if writable {
+            views.unordered(index, None, &unordered_access_desc(words));
+        } else {
+            views.shader_resource(index, None, &shader_resource_desc(words));
+        }
+    }
+}
+
 /// The T# of a view of nothing of console `dimension`, writable or not: it
 /// names the matching group of views of nothing.
 pub(crate) const fn null_words(dimension: u32, writable: bool) -> [u32; 8] {

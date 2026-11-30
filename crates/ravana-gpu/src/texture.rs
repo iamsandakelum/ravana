@@ -213,6 +213,7 @@ impl Drop for HostTexture {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         for group in groups {
+            crate::group::empty(group.key, &group.slots);
             crate::views::release(group.slots);
         }
         if let Some(piece) = self.piece.take() {
