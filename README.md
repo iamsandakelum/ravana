@@ -395,8 +395,8 @@ included.
 
 | | Works today | Being built |
 |---|---|---|
-| Menus and the first screens | Keys, left click to accept, right click to go back, the wheel to scroll | A pointer that hovers and clicks items |
-| Playing | | Every key below: built on the game's own layout and tested, then checked in game once the story loads. The mouse turning the camera one-to-one (until then it turns it through the right stick) |
+| Menus and the first screens | Keys (<kbd>Enter</kbd> accepts, <kbd>Esc</kbd> goes back, the arrows move), a left click to accept, a right click to go back, the wheel to scroll | A pointer that hovers over items: the game's menus read none, so the full map's own pointer comes first |
+| Playing | | Every key below, placed on the game's own pad layout and tested against it, then checked in game once the story loads. The mouse turning the camera one-to-one (until then it turns it through the right stick) |
 | Prompts | | Every on-screen hint drawn as a keycap of *your* key, switching back to controller buttons the moment you pick one up |
 | Changing keys | `[controls]` in `ravana.toml`, applied while you play | A controls page in Ravana's <kbd>F1</kbd> menu, and one in the game's own settings menu being looked into |
 
@@ -783,8 +783,8 @@ And two for shader and streaming reports:
 **Platform**
 - [x] The console's texture packing, BCPack, unpacked bit for bit for every format the game uses, once you import its tables
 - [ ] Sound from your speakers
-- [x] Controllers through XInput, and the keyboard and mouse on the game's own actions, following what you do, changed in `ravana.toml`
-- [ ] One-to-one mouse aim, prompts that show your keys, and a controls page in a menu
+- [x] Controllers through XInput, and the keyboard and mouse through the menus and the first screens, every key changeable in `ravana.toml`
+- [ ] The keyboard and mouse in play checked in game, one-to-one mouse aim, prompts that show your keys, and a controls page in a menu
 - [x] Saves, kept safe in Ravana's data folder (importing older saves is planned)
 - [ ] The store's queries (licence and add-ons) and the console's dialogs
 
