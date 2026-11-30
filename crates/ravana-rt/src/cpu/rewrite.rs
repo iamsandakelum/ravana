@@ -12,13 +12,12 @@
 //! trampoline, and one that faulted on the old bytes is answered from the
 //! instruction kept here, so none runs half-written code.
 
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use ravana_sys::vm::{self, Placement};
-use windows::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache};
-use windows::Win32::System::Threading::{FlushProcessWriteBuffers, GetCurrentProcess};
+use ravana_sys::patch::{self, EXECUTE_READ_WRITE, PatchError};
+use ravana_sys::vm;
+use windows::Win32::System::Diagnostics::Debug::CONTEXT;
 
 use super::sse4a::{self, Sse4a};
 use super::{CONTINUE_EXECUTION, CONTINUE_SEARCH};
@@ -30,28 +29,6 @@ pub(super) const REWRITE_AFTER: u64 = 16;
 
 /// Sites kept at most.
 const SLOTS: usize = 256;
-
-/// Bytes of executable memory reserved at a time for trampolines.
-const REGION: u64 = 64 << 10;
-
-/// How far from a site its trampoline region is looked for first.
-const NEAR: u64 = 256 << 20;
-
-/// The furthest a trampoline region may start or end from its site, well
-/// inside a 32-bit jump's reach.
-const REACH: u64 = (1 << 31) - (1 << 20);
-
-/// Windows' allocation granularity.
-const GRANULE: u64 = 64 << 10;
-
-/// `MEM_COMMIT | MEM_RESERVE`.
-const COMMIT_RESERVE: u32 = 0x3000;
-
-/// `PAGE_EXECUTE_READ`.
-const EXECUTE_READ: u32 = 0x20;
-
-/// `PAGE_EXECUTE_READWRITE`.
-const EXECUTE_READ_WRITE: u32 = 0x40;
 
 /// `int3`.
 const BREAKPOINT: u8 = 0xCC;
@@ -77,24 +54,11 @@ struct Site {
     trampoline: AtomicU64,
 }
 
-/// Executable memory near the game's code that trampolines are written in.
-#[derive(Debug, Clone, Copy)]
-struct Region {
-    /// Its first byte.
-    base: u64,
-    /// Bytes used.
-    used: u64,
-}
-
 /// The sites, by a hash of their address.
 static SITES: [OnceLock<Site>; SLOTS] = [const { OnceLock::new() }; SLOTS];
 
 /// Held while a site is added, so that each is added once.
 static ADDING: Mutex<()> = Mutex::new(());
-
-/// The trampoline regions, held while code is rewritten, so that one
-/// rewrite runs at a time.
-static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
 
 /// Answers an illegal-instruction fault at `context`'s instruction, whose
 /// first bytes are `code`, when it is an SSE4a instruction: does its work,
@@ -228,24 +192,10 @@ impl Site {
             .ok_or("it has no trampoline")?
             .len();
         let size = u64::try_from(size).map_err(|_| "its trampoline is too long")?;
-        let mut regions = REGIONS.lock().unwrap_or_else(PoisonError::into_inner);
-        let found = regions
-            .iter()
-            .position(|region| fits(*region, self.address, size));
-        let number = if let Some(number) = found {
-            number
-        } else {
-            regions.push(Region {
-                base: reserve(self.address)?,
-                used: 0,
-            });
-            regions.len() - 1
-        };
-        let region = &mut regions[number];
-        let place = region.base + region.used;
-        let code = sse4a::trampoline(self.instruction, place, next).ok_or("it is out of reach")?;
-        write_code(place, &code)?;
-        region.used += size.next_multiple_of(16);
+        let place = patch::place(self.address, size, |place| {
+            sse4a::trampoline(self.instruction, place, next)
+        })
+        .map_err(reason)?;
         unsafe { self.jump_to(place) }?;
         Ok(place)
     }
@@ -267,69 +217,29 @@ impl Site {
         self.trampoline.store(trampoline, Ordering::Release);
         let bytes = at as *mut u8;
         unsafe { bytes.write_volatile(BREAKPOINT) };
-        settle(at, length);
+        patch::settle(at, length);
         let mut tail = [NOP; 16];
         tail[..4].copy_from_slice(&jump.to_le_bytes());
         for (offset, &byte) in tail.iter().take(length - 1).enumerate() {
             let at = bytes.wrapping_add(offset + 1);
             unsafe { at.write_volatile(byte) };
         }
-        settle(at, length);
+        patch::settle(at, length);
         unsafe { bytes.write_volatile(JUMP) };
-        settle(at, length);
+        patch::settle(at, length);
         let _ = unsafe { vm::protect(at, length, old) };
         Ok(())
     }
 }
 
-/// Whether `bytes` more bytes fit in `region` and all of it is within
-/// reach of `site`.
-fn fits(region: Region, site: u64, bytes: u64) -> bool {
-    region.used + bytes <= REGION
-        && region.base.abs_diff(site) <= REACH
-        && (region.base + REGION).abs_diff(site) <= REACH
-}
-
-/// Reserves a region of executable memory near `site`, looking close by
-/// first.
-fn reserve(site: u64) -> Result<u64, &'static str> {
-    [NEAR, REACH]
-        .into_iter()
-        .find_map(|reach| {
-            let lowest = site.saturating_sub(reach).next_multiple_of(GRANULE);
-            let highest = (site.saturating_add(reach) & !(GRANULE - 1)).checked_sub(1)?;
-            let placement = Placement {
-                lowest: usize::try_from(lowest).ok()?,
-                highest: usize::try_from(highest).ok()?,
-                alignment: 0,
-                top_down: false,
-            };
-            let length = usize::try_from(REGION).ok()?;
-            let base = vm::allocate(None, length, COMMIT_RESERVE, EXECUTE_READ, placement).ok()?;
-            u64::try_from(base).ok()
-        })
-        .ok_or("no memory is free near it")
-}
-
-/// Writes `code` at `place` in a trampoline region, which stays executable
-/// throughout for the trampolines other threads may be running.
-fn write_code(place: u64, code: &[u8]) -> Result<(), &'static str> {
-    let at = usize::try_from(place).map_err(|_| "its trampoline is out of reach")?;
-    let old = unsafe { vm::protect(at, code.len(), EXECUTE_READ_WRITE) }
-        .map_err(|_| "its trampoline cannot be written")?;
-    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
-    let _ = unsafe { vm::protect(at, code.len(), old) };
-    settle(at, code.len());
-    Ok(())
-}
-
-/// Makes every processor that runs the game's threads see the `length`
-/// bytes of code at `at` as they are now: the instruction cache is flushed,
-/// and each such processor is interrupted, which serializes it.
-fn settle(at: usize, length: usize) {
-    let process = unsafe { GetCurrentProcess() };
-    let _ = unsafe { FlushInstructionCache(process, Some(at as *const c_void), length) };
-    unsafe { FlushProcessWriteBuffers() };
+/// Why a trampoline could not be placed, as the log says it.
+fn reason(error: PatchError) -> &'static str {
+    match error {
+        PatchError::NoRoom => "no memory is free near it",
+        PatchError::Unwritable => "its trampoline cannot be written",
+        PatchError::OutOfReach | PatchError::Unplaced => "it is out of reach",
+        PatchError::Mismatch | PatchError::Unreadable => "its code is not as expected",
+    }
 }
 
 #[cfg(test)]
