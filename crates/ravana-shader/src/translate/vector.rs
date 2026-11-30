@@ -731,6 +731,19 @@ impl Translator<'_> {
             self.set_scalar(register, value);
             return Ok(());
         }
+        if self.alone {
+            if self
+                .module
+                .int_value(selector)
+                .is_none_or(|lane| lane >= 32)
+            {
+                return Err(Refusal::Feature("lane reads over a wave's halves"));
+            }
+            let value = self.modified(form.sources[0], Ty::U32, 0, form.literal)?;
+            let read = self.read_lane_at(value, selector);
+            self.set_scalar(register, read);
+            return Ok(());
+        }
         if let Some(upper) = self.upper {
             if self.trade() != Some(split::Trade::Lane) {
                 return Err(Refusal::Feature("lane reads over a wave's halves"));
