@@ -4,6 +4,7 @@
 //! and every texture it draws, clears or copies into is copied back once
 //! its work is done and saved beside the frame itself.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -24,6 +25,48 @@ static TOUCHED: Mutex<Vec<Touched>> = Mutex::new(Vec::new());
 
 /// The copies made within the traced frame's lists.
 static CHECKPOINTS: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
+
+/// What each group of texture views shows, by its first slot, kept while
+/// frames are to be traced.
+static GROUPS: Mutex<Option<HashMap<u32, Shown>>> = Mutex::new(None);
+
+/// What a group of texture views shows: the console texture, as an
+/// address, the views' PC format, the texture's size, and whether the GPU
+/// writes it rather than Ravana uploading it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Shown {
+    /// The console texture, as an address.
+    pub(crate) resource: u64,
+    /// The views' PC format.
+    pub(crate) format: u32,
+    /// The texture's width and height.
+    pub(crate) size: [u32; 2],
+    /// Whether the GPU writes it.
+    pub(crate) written: bool,
+}
+
+/// Notes that the group of views from slot `first` shows `shown`, when
+/// frames are to be traced.
+pub(crate) fn note_group(first: u32, shown: Shown) {
+    if crate::capture::wanted().is_empty() {
+        return;
+    }
+    GROUPS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(first, shown);
+}
+
+/// What the group of views from slot `first` shows, if it was noted.
+pub(crate) fn group(first: u32) -> Option<Shown> {
+    GROUPS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()?
+        .get(&first)
+        .copied()
+}
 
 /// A texture a traced frame wrote.
 #[derive(Debug, Clone)]

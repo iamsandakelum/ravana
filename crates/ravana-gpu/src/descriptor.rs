@@ -372,6 +372,18 @@ unsafe fn texture_view(
         }
         Some(slots)
     })?;
+    crate::trace::note_group(
+        first,
+        crate::trace::Shown {
+            resource: resource.addr() as u64,
+            format,
+            size: [
+                u32::try_from(texture.Width).unwrap_or(u32::MAX),
+                texture.Height,
+            ],
+            written: unsafe { resource::written_texture(resource) }.is_some(),
+        },
+    );
     Some(group::words(
         first,
         &texture,
