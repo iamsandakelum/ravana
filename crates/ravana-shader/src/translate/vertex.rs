@@ -161,6 +161,7 @@ impl Translator<'_> {
         self.set_scalar(EXEC_LO, every);
         let zero = self.int(0);
         self.set_scalar(EXEC_HI, zero);
+        self.lower_only = true;
         self.exec_full = true;
         self.active = [None, None];
         Ok(())
@@ -214,6 +215,7 @@ impl Translator<'_> {
         self.present = Some(every);
         self.set_scalar(EXEC_LO, every);
         self.set_scalar(EXEC_HI, zero);
+        self.lower_only = true;
         self.exec_full = true;
         self.active = [None, None];
         Ok(())

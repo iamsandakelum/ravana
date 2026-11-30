@@ -20,6 +20,8 @@ mod lanes;
 mod memory;
 mod mesh;
 mod minmax;
+#[cfg(test)]
+mod ordered_tests;
 mod pixel;
 mod places;
 mod rect;
@@ -164,6 +166,10 @@ const fn vgpr_variable(register: u8, half: u8) -> Variable {
 
 /// A program being translated.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about the program and the instruction being translated"
+)]
 pub(crate) struct Translator<'a> {
     /// The console program.
     program: &'a Program,
@@ -211,6 +217,11 @@ pub(crate) struct Translator<'a> {
     /// Per half, the condition that this lane is active, while `EXEC` is
     /// unchanged in the block.
     active: [Option<(Value, Value)>; 2],
+    /// Whether the upper half of a wave of 64 holds no lanes: in a pixel,
+    /// vertex or geometry program each PC lane is one pixel, vertex or
+    /// primitive, carried in the lower half, so the upper word of `EXEC`
+    /// stays zero whatever the program writes there.
+    lower_only: bool,
     /// The group-shared array standing for the local data share, once
     /// made.
     shared: Option<Value>,
@@ -259,6 +270,15 @@ pub(crate) struct Translator<'a> {
     section: HashSet<u32>,
     /// Whether the instruction being lowered is in the ordered section.
     ordering: bool,
+    /// The offsets of the instructions a lane can run once it has entered
+    /// the ordered section: the section's and every one after it, where the
+    /// PC may hold the lane in order at its pixel until the program ends.
+    interlocked: HashSet<u32>,
+    /// Whether the instruction being lowered is one of them.
+    interlocking: bool,
+    /// Whether a lane read another lane from the ordered section on, which
+    /// the rasterizer ordered view could leave waiting for good.
+    crossed: bool,
     /// The scalar register a pixel program with an ordered section takes
     /// its collision wave ID from.
     collision: Option<u8>,
@@ -387,6 +407,10 @@ fn translate_with(
                 translator.collision = Some(pixel::collision_register(instructions).ok_or(
                     Refusal::Feature("primitive-ordered shading without a collision wave ID"),
                 )?);
+                translator.interlocked =
+                    pixel::interlocked(instructions, blocks, &translator.section);
+                split::ordered_lanes(instructions, blocks, &translator.interlocked)
+                    .map_err(Refusal::Feature)?;
             }
             translator.module.include_helpers(main);
             translator.pixel_interface(signatures, *input_address)?;
@@ -427,6 +451,11 @@ fn translate_with(
     #[cfg(test)]
     translator.absent_lanes_for_tests();
     translator.lower_blocks(instructions, blocks)?;
+    if translator.crossed {
+        return Err(Refusal::Feature(
+            "lanes read across in or after a primitive-ordered section",
+        ));
+    }
     translator.check_distances()?;
     translator.ssa.finish(&mut translator.module);
     let replaced = translator.module.simplify();
@@ -485,6 +514,7 @@ impl<'a> Translator<'a> {
             directory: undef,
             exec_full: false,
             active: [None, None],
+            lower_only: false,
             shared: None,
             kind: Kind::Compute,
             interface: io::Interface::default(),
@@ -505,6 +535,9 @@ impl<'a> Translator<'a> {
             geometry: geometry::Emitted::default(),
             section: HashSet::new(),
             ordering: false,
+            interlocked: HashSet::new(),
+            interlocking: false,
+            crossed: false,
             collision: None,
         }
     }
@@ -630,7 +663,8 @@ impl<'a> Translator<'a> {
     }
 
     /// Sets scalar register `register`. A PC wave running one half of a
-    /// wave of 64 keeps zero in the other half's word of `EXEC`.
+    /// wave of 64 keeps zero in the other half's word of `EXEC`, and a
+    /// program whose upper half holds no lanes keeps zero in its upper word.
     fn set_scalar(&mut self, register: u8, value: Value) {
         if register == NULL {
             return;
@@ -646,6 +680,8 @@ impl<'a> Translator<'a> {
                 } else {
                     self.select(upper, zero, value)
                 };
+            } else if self.lower_only && register == EXEC_HI {
+                value = self.int(0);
             }
         }
         self.write(scalar_variable(register), value);
@@ -1325,6 +1361,15 @@ impl<'a> Translator<'a> {
         }
     }
 
+    /// This lane's bit of a lane mask, set where `condition` holds, the
+    /// other lanes' left clear.
+    fn own_bit(&mut self, condition: Value) -> Value {
+        let one = self.int(1);
+        let bit = self.binary(Binary::Shl, one, self.lane);
+        let zero = self.int(0);
+        self.select(condition, bit, zero)
+    }
+
     /// A wave-wide mask of the lanes for which `condition` holds, as the
     /// low `i32` of the PC wave's ballot.
     fn ballot(&mut self, condition: Value) -> Value {
@@ -1552,6 +1597,7 @@ impl<'a> Translator<'a> {
     fn lower(&mut self, instruction: &Instruction) -> Result<(), Refusal> {
         self.at = instruction.offset;
         self.ordering = self.section.contains(&instruction.offset);
+        self.interlocking = self.interlocked.contains(&instruction.offset);
         let op = instruction
             .op()
             .ok_or(Refusal::Opcode("an unknown opcode"))?;

@@ -18,6 +18,8 @@
 //! a mask a branch tests is zero over the wave, so that both take a branch
 //! no half could skip alone as the console does.
 
+use std::collections::HashSet;
+
 use super::cfg::{BasicBlock, Exit, join, region};
 use super::places::{self, Group, Place};
 use super::uniform;
@@ -2474,6 +2476,184 @@ pub(super) fn plan(
             .collect(),
         written: offsets(&written),
         alone: false,
+    })
+}
+
+/// Where the instructions of `section`, a primitive-ordered section and
+/// all after it, whose lanes each keep only their own bit of the lane masks
+/// they make, would not read as the console's waves do: a lane mask made
+/// lane by lane taken as a number, a loop lanes leave one by one, or a
+/// register written in a block lanes skip one by one and read where the
+/// block joins its branch again, which a lane that skipped the block would
+/// still hold from before. A lane mask written there is taken only where a
+/// skipping lane's own bit comes out as the console's: cleared with
+/// `s_andn2` of a mask zero for every skipping lane, or zero for every
+/// skipping lane both before the block and after it.
+pub(super) fn ordered_lanes(
+    instructions: &[Instruction],
+    blocks: &[BasicBlock],
+    section: &HashSet<u32>,
+) -> Result<(), &'static str> {
+    let uses = instructions
+        .iter()
+        .map(ordered_usage)
+        .collect::<Result<Vec<Use>, _>>()?;
+    let live = liveness(blocks, &uses);
+    let mut entry: Vec<Set> = vec![0; blocks.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (index, block) in blocks.iter().enumerate() {
+            let mut lanes = entry[index];
+            for at in block.start..block.end {
+                lanes = lanes_after(&instructions[at], &uses[at], lanes, section)?.0;
+            }
+            for next in block.successors() {
+                let joined = entry[next] | lanes;
+                if joined != entry[next] {
+                    entry[next] = joined;
+                    changed = true;
+                }
+            }
+        }
+    }
+    for (index, block) in blocks.iter().enumerate() {
+        let Exit::Branch { taken, .. } = block.exit else {
+            continue;
+        };
+        let mut lanes = entry[index];
+        for at in block.start..block.end {
+            lanes = lanes_after(&instructions[at], &uses[at], lanes, section)?.0;
+        }
+        if uses[block.end - 1].others & lanes == 0 {
+            continue;
+        }
+        if taken <= index {
+            return Err("loops lanes leave one by one in a primitive-ordered section");
+        }
+        let joins = blocks[index + 1..taken]
+            .iter()
+            .any(|skipped| skipped.successors().iter().any(|&next| next >= taken));
+        if !joins {
+            continue;
+        }
+        let start = match instructions[block.end - 1].name() {
+            "s_cbranch_execz" => EXEC,
+            "s_cbranch_vccz" => 3 << VCC_LO,
+            _ => 0,
+        };
+        let (mut zero, mut numbers, mut masks) = (start, 0, 0);
+        for skipped in index + 1..taken {
+            let mut lanes = entry[skipped];
+            for at in blocks[skipped].start..blocks[skipped].end {
+                let found = &uses[at];
+                let (after, written) = lanes_after(&instructions[at], found, lanes, section)?;
+                let (kept, zeroed) = skipped_bits(&instructions[at], found, zero);
+                numbers |= written;
+                masks |= found.writes & !written & !kept;
+                zero = (zero & !found.writes) | zeroed;
+                lanes = after;
+            }
+        }
+        if numbers & live[taken] != 0 {
+            return Err(
+                "numbers written in a block lanes skip one by one, read after it, in a primitive-ordered section",
+            );
+        }
+        if masks & live[taken] & !(zero & start) != 0 {
+            return Err(
+                "lane masks written in a block lanes skip one by one, read after it, in a primitive-ordered section",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// For a lane that skips the block holding `instruction`, which `found`
+/// describes, given the registers of `zero` whose bit is zero for every
+/// such lane: the registers it writes keeping that lane's own bit as it
+/// was, and those it writes zero for that lane.
+fn skipped_bits(instruction: &Instruction, found: &Use, zero: Set) -> (Set, Set) {
+    let zeroed_field =
+        |field: u16, words: u8| field == ZERO || (field < 128 && span(field, words) & !zero == 0);
+    let quiet = zero & EXEC == EXEC;
+    if vector(instruction) {
+        let masks = found.made.map_or(0, |pair| span(pair.into(), 2))
+            | if found.narrows { EXEC } else { 0 };
+        return (0, if quiet { masks } else { 0 });
+    }
+    if found.duty == Duty::Saves {
+        let source = half(instruction.words[0], 0, 8);
+        let saved = span(byte(instruction.words[0], 16, 7).into(), 2) & !(1 << SCC);
+        let narrowed = instruction.name() == "s_and_saveexec_b64";
+        let exec = if (narrowed && (quiet || zeroed_field(source, 2)))
+            || (quiet && zeroed_field(source, 2))
+        {
+            EXEC
+        } else {
+            0
+        };
+        return (0, exec | if quiet { saved } else { 0 });
+    }
+    let Some(logic) = found.logic else {
+        return (0, 0);
+    };
+    let [a, b] = logic.sources;
+    let target = span(logic.destination.into(), logic.words);
+    let (z_a, z_b) = (zeroed_field(a, logic.words), zeroed_field(b, logic.words));
+    let zeroed = match logic.gate {
+        Gate::And => z_a || z_b,
+        Gate::AndNot | Gate::Copy => z_a,
+        Gate::Or | Gate::Xor | Gate::Choose => z_a && z_b,
+        Gate::Other => false,
+    };
+    let kept = logic.gate == Gate::AndNot && a == u16::from(logic.destination) && z_b;
+    (
+        if kept { target } else { 0 },
+        if zeroed { target } else { 0 },
+    )
+}
+
+/// How `instruction` uses the scalar registers, for the lanes check of a
+/// primitive-ordered section: as the split analysis says, and for the
+/// messages, cache invalidations, permutes and lane reads it turns away
+/// there, what they read.
+fn ordered_usage(instruction: &Instruction) -> Result<Use, &'static str> {
+    match usage(instruction, false, [0; 2]) {
+        Err("messages") => Ok(Use {
+            numbers: bit(M0.into()),
+            ..Use::default()
+        }),
+        Err("cache invalidations" | "lane permutes over a wave") => Ok(Use::default()),
+        Err("lane reads by scalar registers") => usage(instruction, true, [0; 2]),
+        other => other,
+    }
+}
+
+/// The registers holding lane masks made lane by lane after `instruction`,
+/// which `found` describes, given those of `lanes` before it, and the
+/// registers it writes numbers to; or why the section cannot be kept lane
+/// by lane.
+fn lanes_after(
+    instruction: &Instruction,
+    found: &Use,
+    lanes: Set,
+    section: &HashSet<u32>,
+) -> Result<(Set, Set), &'static str> {
+    if found.numbers & lanes != 0 {
+        return Err("lane masks taken as numbers in a primitive-ordered section");
+    }
+    let inside = section.contains(&instruction.offset);
+    let read = found.others | found.pairs | found.pairs << 1;
+    let made = if vector(instruction) {
+        inside
+    } else {
+        read & lanes != 0 || (inside && found.made.is_some())
+    };
+    Ok(if made {
+        (lanes | found.writes, 0)
+    } else {
+        (lanes & !found.writes, found.writes)
     })
 }
 
