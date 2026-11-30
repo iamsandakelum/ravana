@@ -776,7 +776,7 @@ fn report(pool: &'static Pool, idle: bool) {
         queue.background.len() + queue.earlier.len() + queue.wanted.len() + queue.screen.len()
     };
     let drained = idle && queued == 0;
-    if drained {
+    if queued == 0 && pool.busy.load(Ordering::Acquire) == 0 {
         super::stored::save();
     }
     let due = now.saturating_sub(last) >= u64::try_from(REPORT_EVERY.as_millis()).unwrap_or(5000);
