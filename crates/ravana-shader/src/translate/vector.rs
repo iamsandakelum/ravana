@@ -316,6 +316,13 @@ impl Translator<'_> {
         let form = Form::decode(instruction, op)?;
         match op.name {
             "v_readfirstlane_b32" => return self.read_first_lane(&form),
+            "v_readlane_b32" if self.parked.binary_search(&instruction.offset).is_ok() => {
+                if let Destination::Scalar(register) = form.destination {
+                    let zero = self.int(0);
+                    self.set_scalar(register, zero);
+                }
+                return Ok(());
+            }
             "v_readlane_b32" => return self.read_lane(&form),
             "v_writelane_b32" => return self.write_lane(&form),
             _ => {}

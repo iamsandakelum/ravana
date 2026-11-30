@@ -24,6 +24,7 @@ mod ssa;
 mod typed;
 mod vector;
 mod vertex;
+mod zeros;
 
 use std::collections::HashMap;
 
@@ -184,6 +185,9 @@ pub(crate) struct Translator<'a> {
     entry: Block,
     /// The 16-bit float rounding mode here, `None` where it is not known.
     round16: Option<u32>,
+    /// The offsets of the lane reads that take back a zero parked in a
+    /// lane, in order.
+    parked: Vec<u32>,
     /// Where a vertex or mesh program's exports go.
     exports: export::Exports,
     /// A mesh program's limits and threads.
@@ -306,6 +310,7 @@ impl<'a> Translator<'a> {
             pending: Vec::new(),
             entry: block,
             round16: Some(half::NEAREST),
+            parked: Vec::new(),
             exports: export::Exports::default(),
             mesh: mesh::MeshState::default(),
             next_half: None,
@@ -793,7 +798,11 @@ impl<'a> Translator<'a> {
             let thread = self.binary(Binary::Add, lane_base, self.lane);
             let limit = self.int(total);
             let present = self.compare(Predicate::ULt, thread, limit);
-            let ballot = self.ballot(present);
+            let ballot = if half == 1 && total <= HOST_LANES {
+                self.int(0)
+            } else {
+                self.ballot(present)
+            };
             self.set_scalar(if half == 0 { EXEC_LO } else { EXEC_HI }, ballot);
             let [x, y, _] = dispatch.threads;
             let ids = [
@@ -870,6 +879,10 @@ impl<'a> Translator<'a> {
         let (root, selector) = flow.target(PROLOGUE, 0);
         let order = flow.order(blocks, root);
         let modes = half::entry_modes(instructions, blocks);
+        let entry = self.known_zeros();
+        let known = zeros::known_zeros(instructions, blocks, entry);
+        self.parked = known.parked;
+        let zeros = known.entries;
         for &node in &order {
             for next in flow.successors(blocks, node) {
                 flow.waiting[next] += 1;
@@ -891,12 +904,36 @@ impl<'a> Translator<'a> {
                 self.exec_full = false;
             }
             self.round16 = modes.get(node).copied().flatten();
+            self.pin_zeros(zeros.get(node).copied().unwrap_or_default());
             for instruction in &instructions[block.start..block.end] {
                 self.lower(instruction)?;
             }
             self.lower_exit(&mut flow, node, block, &instructions[block.end - 1])?;
         }
         Ok(())
+    }
+
+    /// The scalar registers the prologue leaves holding zero.
+    fn known_zeros(&mut self) -> zeros::Zeros {
+        (0..128_u8).fold(0, |known, register| {
+            let value = self.scalar(register);
+            if self.module.int_value(value) == Some(0) {
+                known | 1 << register
+            } else {
+                known
+            }
+        })
+    }
+
+    /// Sets the scalar registers of `known` to zero where a block starts,
+    /// which the analysis found zero on every path there.
+    fn pin_zeros(&mut self, known: zeros::Zeros) {
+        let zero = self.int(0);
+        for register in (0..128_u8).filter(|&register| known >> register & 1 != 0) {
+            if register != NULL {
+                self.write(scalar_variable(register), zero);
+            }
+        }
     }
 
     /// Ends console block `at`, whose last instruction is `last`.
