@@ -159,6 +159,7 @@ System
   [ ok ] Memory                     31.6 GiB installed, 16.6 GiB available; Ravana's budget is 12.0 GiB for the title and itself
   [ ok ] Commit                     91.4 GiB limit, 17.8 GiB available
   [ ok ] Power                      on mains power
+  [ ok ] Sound                      plays through Speakers (Realtek(R) Audio)
 
 Graphics
   [info] Adapter 0                  NVIDIA GeForce RTX 5070 Laptop GPU (NVIDIA), 7.7 GiB video memory, driver 32.0.16.2140 (release 621.40)
@@ -221,6 +222,7 @@ It doesn't need to be next to the game.
 `doctor` only reads. It reports:
 - your Windows version, processor and memory;
 - what your graphics card supports, and which card is driving your display;
+- which playback device the game's sound goes to;
 - whether your dump is the supported build.
 
 Anything that needs attention is marked.
@@ -243,6 +245,7 @@ starts it, and shows a live log in the same window:
 │ game        D:\Games\MyDump                                 │
 │ libraries   amd_fidelityfx_loader_xbox.dll, …               │
 │ log         %LOCALAPPDATA%\Ravana\logs\game-….log           │
+│ sound       Speakers (Realtek(R) Audio)                     │
 ╰─────────────────────────────────────────────────────────────╯
     0.000  INFO   ravana_rt  runtime started  console=Xbox Series X
     0.039  INFO   ravana_rt  imports bound; running TLS callbacks  ravana=107  libraries=72  host=408  stubbed=0
@@ -551,6 +554,7 @@ When the game stops, Ravana says why in plain words and keeps the full log in
 | *crashed: access violation* | The game read memory that was not there | Same as above. The log names the last thing Ravana did |
 | *a library the game needs was not found* | A Windows component is missing | Run `ravana doctor` |
 | *no game folder configured* | Ravana does not know where your dump is | Pass `--game-dir` or set it in `ravana.toml` |
+| The game stops at the story's loading screen, and the banner says `sound NONE` | Windows has no playback device, and the game's sound code waits for one for ever | Plug in or turn on any output in Windows' *Sound* settings (a virtual one will do), then start again |
 | The picture tears | Your display runs at a rate that is not a multiple of 30 Hz and has a variable refresh range (the log says `vrr: on`), so each frame goes out the moment it is ready, but the graphics card is not using variable refresh on it | Set the display to 60 or 120 Hz (Windows' *Display* settings, *Advanced display*), which needs nothing else. Or, for a FreeSync display on an NVIDIA card, turn on G-SYNC Compatible in the NVIDIA Control Panel (*Display* > *Set up G-SYNC*: enable it for full screen and for the selected display). Or set `RAVANA_PRESENT=vsync` to wait for each refresh, which judders a little instead |
 
 For a detailed log, set `RAVANA_LOG` before running:

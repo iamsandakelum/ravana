@@ -58,6 +58,7 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
                 ("image", prepared.display().to_string()),
                 ("libraries", libraries.join(", ")),
                 ("log", log.display().to_string()),
+                ("sound", sound()),
             ],
         )
     );
@@ -80,6 +81,19 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// Where the game's sound will play, for the banner: the game waits for
+/// ever at its story load when Windows has no playback device.
+fn sound() -> String {
+    match ravana_sys::audio::default_playback() {
+        Ok(Some(name)) if !name.is_empty() => name,
+        Ok(Some(_)) => String::from("a playback device"),
+        Ok(None) => String::from(
+            "NONE: the game stops at its story load; turn a playback device on in Windows",
+        ),
+        Err(error) => format!("not known ({error})"),
+    }
 }
 
 /// The prepared executable at `target`, made from `original` unless it is
