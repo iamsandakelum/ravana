@@ -197,6 +197,13 @@ static UNNAMED: AtomicU64 = AtomicU64::new(0);
 /// Groups of PC views made.
 static GROUPS: AtomicU64 = AtomicU64::new(0);
 
+/// Texture views the card would not take, of those written as T#s of
+/// nothing.
+static UNFIT: AtomicU64 = AtomicU64::new(0);
+
+/// How many views the card would not take are described in the log.
+const UNFIT_LOGGED: u64 = 16;
+
 /// Texture views written so far.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TextureViews {
@@ -206,6 +213,8 @@ pub(crate) struct TextureViews {
     pub(crate) unnamed: u64,
     /// Groups of PC views made for them.
     pub(crate) groups: u64,
+    /// Of those of nothing, the views the card would not take.
+    pub(crate) unfit: u64,
 }
 
 /// The texture views written so far.
@@ -214,6 +223,7 @@ pub(crate) fn texture_views() -> TextureViews {
         named: NAMED.load(Ordering::Relaxed),
         unnamed: UNNAMED.load(Ordering::Relaxed),
         groups: GROUPS.load(Ordering::Relaxed),
+        unfit: UNFIT.load(Ordering::Relaxed),
     }
 }
 
@@ -265,6 +275,32 @@ unsafe fn texture_view(
         let plane = shape.plane.max(group::plane(format));
         (Shape { plane, ..shape }, format, desc[2])
     };
+    if let Some(reason) = group::unfit(
+        &texture,
+        &shape,
+        format,
+        writable,
+        crate::texture::typeless,
+        crate::texture::typed_writes,
+    ) {
+        let seen = UNFIT.fetch_add(1, Ordering::Relaxed);
+        if seen < UNFIT_LOGGED {
+            tracing::warn!(
+                target: "d3d12",
+                reason,
+                view = ?desc,
+                format,
+                texture_format = texture.Format.0,
+                flags = format_args!("{:#x}", texture.Flags.0),
+                dimension = texture.Dimension.0,
+                mips = texture.MipLevels,
+                layers = texture.DepthOrArraySize,
+                samples = texture.SampleDesc.Count,
+                "a texture view the card would not take"
+            );
+        }
+        return None;
+    }
     let first = host.group(desc, writable, || {
         let views = title::title().views()?;
         GROUPS.fetch_add(1, Ordering::Relaxed);

@@ -428,6 +428,7 @@ fn heartbeat() {
                     target: "d3d12",
                     named = views.named,
                     of_nothing = views.unnamed,
+                    unfit = views.unfit,
                     groups = views.groups,
                     "texture views written"
                 );
