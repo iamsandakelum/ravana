@@ -7,7 +7,7 @@
 //! from 36 the sampler heap indices of the samplers it builds from
 //! constants.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ravana_shader::native::{RootKind, RootParameter};
 use ravana_shader::translate::StaticSampler;
@@ -164,6 +164,7 @@ impl Recipe {
     }
 
     /// Its steps.
+    #[cfg(test)]
     pub(crate) fn ops(&self) -> &[Op] {
         &self.ops
     }
@@ -259,17 +260,44 @@ pub(crate) struct StageInfo {
     pub(crate) recipe: Recipe,
     /// Its program tail, the code address left zero.
     pub(crate) tail: [u32; CONTEXT_DWORDS - USER_DWORDS],
-    /// The samplers it builds from constants, in the order of their
-    /// context slots from dword 36.
-    pub(crate) samplers: Vec<StaticSampler>,
     /// Whether its program reads its own code's address.
     pub(crate) reads_code: bool,
     /// Its native code, which must sit in title memory where the context's
     /// code address points when `reads_code`; empty otherwise.
     pub(crate) code: Arc<[u8]>,
+    /// The title address of the copy of its code, once made; zero when it
+    /// could not be.
+    pub(crate) code_address: OnceLock<u64>,
 }
 
 impl StageInfo {
+    /// A stage bound at `parameter` whose program reads no root arguments,
+    /// no samplers and not its code, for tests.
+    #[cfg(test)]
+    pub(crate) fn plain(parameter: u32) -> Self {
+        Self {
+            parameter,
+            recipe: Recipe::default(),
+            tail: tail(&[], |_| 0),
+            reads_code: false,
+            code: Arc::from(Vec::new()),
+            code_address: OnceLock::new(),
+        }
+    }
+
+    /// The title address its context names for its code: a copy of the
+    /// code made the first time when its program reads it, else zero;
+    /// `None` when the copy cannot be made.
+    pub(crate) fn code_address(&self) -> Option<u64> {
+        if !self.reads_code {
+            return Some(0);
+        }
+        let address = *self
+            .code_address
+            .get_or_init(|| crate::own::copy(&self.code, 256).unwrap_or(0));
+        (address != 0).then_some(address)
+    }
+
     /// The stage's context for a draw or dispatch: the recipe run on
     /// `inputs`, then the tail with `code_address`, the address of a copy
     /// of [`StageInfo::code`] in title memory.
@@ -293,7 +321,7 @@ impl StageInfo {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
 
     use ravana_shader::native::{RootKind, RootParameter};
     use ravana_shader::translate::StaticSampler;
@@ -394,9 +422,9 @@ pub(crate) mod tests {
             parameter: 1,
             recipe: Recipe::default(),
             tail,
-            samplers: samplers.to_vec(),
             reads_code: true,
             code: Arc::from(vec![0_u8; 8]),
+            code_address: OnceLock::new(),
         };
         let root = console_root();
         let inputs = RootInputs {

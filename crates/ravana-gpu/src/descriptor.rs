@@ -84,6 +84,20 @@ impl Kind for HeapState {
     ];
 }
 
+/// The type and first descriptor's address of the descriptor heap at
+/// `object`: 0 views, 1 samplers, 2 render targets, 3 depth buffers.
+///
+/// # Safety
+///
+/// `object` is null or a descriptor heap of Ravana's.
+pub(crate) unsafe fn heap_start(object: *const c_void) -> Option<(u32, u64)> {
+    if object.is_null() {
+        return None;
+    }
+    let heap = unsafe { Object::<HeapState>::get(object) };
+    Some((heap.desc.kind, heap.start))
+}
+
 /// The descriptor size of heap type `kind`.
 fn increment(kind: u32) -> Option<u32> {
     INCREMENTS.get(usize::try_from(kind).ok()?).copied()

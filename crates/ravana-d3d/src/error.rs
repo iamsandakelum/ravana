@@ -21,6 +21,9 @@ pub enum D3dError {
     /// A size or count does not fit the runtime's types.
     #[error("{0} is out of range")]
     Range(&'static str),
+    /// The GPU did not finish the work within the given seconds.
+    #[error("the GPU did not finish within {0} seconds")]
+    Timeout(u32),
 }
 
 impl D3dError {

@@ -88,6 +88,22 @@ impl Pipeline {
         Arc::new(pipeline)
     }
 
+    /// A pipeline of `kind` built already as `built`, for tests.
+    #[cfg(test)]
+    pub(crate) fn ready(kind: Kind, built: Built) -> Arc<Self> {
+        let pipeline = Self {
+            kind,
+            key: [0x7E; 32],
+            method: Method::Graphics,
+            description: Mutex::new(None),
+            built: OnceLock::new(),
+            taken: AtomicBool::new(true),
+            wanted: AtomicBool::new(false),
+        };
+        let _ = pipeline.built.set(Ok(built));
+        Arc::new(pipeline)
+    }
+
     /// What it runs.
     pub(crate) const fn kind(&self) -> Kind {
         self.kind
@@ -110,8 +126,8 @@ impl Pipeline {
     }
 
     /// The built pipeline or why there is none, waiting for a worker to
-    /// finish it first; a draw or dispatch that needs it calls this, which
-    /// puts it ahead of every pipeline nothing waits for.
+    /// finish it first, ahead of every pipeline nothing waits for.
+    #[cfg(test)]
     pub(crate) fn wait(self: &Arc<Self>) -> &Result<Built, Why> {
         if let Some(built) = self.built.get() {
             return built;
@@ -120,6 +136,30 @@ impl Pipeline {
             workers::want(self);
         }
         self.built.wait()
+    }
+
+    /// The built pipeline or why there is none, waiting up to `timeout`
+    /// for a worker to finish it, ahead of every pipeline nothing waits
+    /// for; `None` when it is still being built then.
+    pub(crate) fn wait_for(self: &Arc<Self>, timeout: Duration) -> Option<&Result<Built, Why>> {
+        if let Some(built) = self.built.get() {
+            return Some(built);
+        }
+        if !self.wanted.swap(true, Ordering::AcqRel) {
+            workers::want(self);
+        }
+        let started = Instant::now();
+        let mut pause = Duration::from_micros(50);
+        loop {
+            if let Some(built) = self.built.get() {
+                return Some(built);
+            }
+            if started.elapsed() >= timeout {
+                return None;
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(2));
+        }
     }
 
     /// Whether a draw or dispatch waits for it.
@@ -271,9 +311,9 @@ fn stage_info(translated: &Translated, parameter: u32) -> StageInfo {
         tail: tail(&translated.samplers, |sampler| {
             crate::sampler::static_index(sampler.words, sampler.compare)
         }),
-        samplers: translated.samplers.clone(),
         reads_code: translated.reads_code,
         code: Arc::clone(&translated.code),
+        code_address: OnceLock::new(),
     }
 }
 
@@ -406,7 +446,6 @@ pub(crate) mod tests {
         assert!(unsafe { built.pipeline.GetCachedBlob() }.is_ok());
         let stage = &built.stages[0];
         assert_eq!(stage.parameter, root::COMPUTE);
-        assert_eq!(stage.samplers.len(), 0);
         assert_eq!(stage.code.len(), 0);
         assert_eq!(
             stage.recipe.ops(),

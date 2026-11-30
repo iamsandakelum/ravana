@@ -105,7 +105,8 @@ impl Directory {
     }
 
     /// Writes the entry of page `page` in the GPU's copy alone, if it is
-    /// attached: one 8-byte store, which the GPU sees whole.
+    /// attached: one 8-byte store, which the GPU sees whole, fenced so it
+    /// leaves this core's write-combining buffer before the caller goes on.
     pub(crate) fn set_copy(&self, page: usize, entry: u64) {
         let copy = self.copy.load(Ordering::Acquire);
         if copy.is_null() || page >= PAGES {
@@ -113,25 +114,39 @@ impl Directory {
         }
         let slot = copy.wrapping_add(page);
         unsafe { slot.write_volatile(entry) };
+        unsafe { std::arch::x86_64::_mm_sfence() };
     }
 
     /// Attaches the GPU's copy at `copy`, the CPU's mapping of [`BYTES`]
-    /// bytes, and fills it from the twin. A page written meanwhile is
-    /// written again until the copy agrees with the twin, so no entry is
-    /// lost to a writer that raced the fill.
+    /// bytes, and fills it from the twin a 64-byte line at a time. Each
+    /// line is fenced out of the write-combining buffer before it is
+    /// checked against the twin and written again until they agree, so a
+    /// writer that raced the fill always lands last and no entry is lost.
     ///
     /// # Safety
     ///
     /// `copy` points to [`BYTES`] writable bytes that stay mapped as long
     /// as the directory lives.
     pub(crate) unsafe fn attach(&self, copy: *mut u64) {
+        const LINE: usize = 8;
         self.copy.store(copy, Ordering::SeqCst);
-        for (page, slot) in self.twin.iter().enumerate() {
+        for (line, slots) in self.twin.chunks(LINE).enumerate() {
+            let first = copy.wrapping_add(line * LINE);
             loop {
-                let entry = slot.load(Ordering::SeqCst);
-                let target = copy.wrapping_add(page);
-                unsafe { target.write_volatile(entry) };
-                if slot.load(Ordering::SeqCst) == entry {
+                let entries: [u64; LINE] = std::array::from_fn(|offset| {
+                    slots
+                        .get(offset)
+                        .map_or(0, |slot| slot.load(Ordering::SeqCst))
+                });
+                for (offset, entry) in entries.iter().take(slots.len()).enumerate() {
+                    unsafe { first.wrapping_add(offset).write_volatile(*entry) };
+                }
+                unsafe { std::arch::x86_64::_mm_sfence() };
+                if slots
+                    .iter()
+                    .zip(entries)
+                    .all(|(slot, entry)| slot.load(Ordering::SeqCst) == entry)
+                {
                     break;
                 }
             }

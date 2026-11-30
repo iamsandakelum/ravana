@@ -497,7 +497,6 @@ pub(crate) unsafe extern "system" fn create_depth_stencil_view(
 /// # Safety
 ///
 /// `slot_address` is 0 or a readable 128-byte descriptor slot.
-#[expect(dead_code, reason = "lists bind render targets once they record")]
 pub(crate) unsafe fn render_target(slot_address: u64) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
     unsafe { current(slot_address, RENDER_TARGET, render_targets()?) }
 }
@@ -508,7 +507,6 @@ pub(crate) unsafe fn render_target(slot_address: u64) -> Option<D3D12_CPU_DESCRI
 /// # Safety
 ///
 /// `slot_address` is 0 or a readable 128-byte descriptor slot.
-#[expect(dead_code, reason = "lists bind depth buffers once they record")]
 pub(crate) unsafe fn depth_stencil(slot_address: u64) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
     unsafe { current(slot_address, DEPTH_STENCIL, depth_stencils()?) }
 }

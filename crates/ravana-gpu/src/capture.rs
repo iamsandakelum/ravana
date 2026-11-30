@@ -1,0 +1,391 @@
+//! Frames kept for checks. With `RAVANA_CAPTURE=30,60,…` set, the frames
+//! the game presents at those counts are copied back from the card; their
+//! pixels are hashed and checked for being all one colour, both logged so
+//! runs compare frame by frame, and written as PNG files to the logs
+//! folder.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use windows::Win32::Foundation::{CloseHandle, E_FAIL};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue,
+    ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::core::Interface;
+
+/// How long a capture waits for its copy, in milliseconds.
+const WAIT_MS: u32 = 5000;
+
+/// Frames shown so far, as the presenter counts them.
+static SHOWN: AtomicU64 = AtomicU64::new(0);
+
+/// The frame counts to capture, from `RAVANA_CAPTURE`.
+fn wanted() -> &'static [u64] {
+    static WANTED: OnceLock<Vec<u64>> = OnceLock::new();
+    WANTED.get_or_init(|| {
+        std::env::var("RAVANA_CAPTURE").map_or_else(
+            |_| Vec::new(),
+            |list| {
+                list.split(',')
+                    .filter_map(|item| item.trim().parse().ok())
+                    .collect()
+            },
+        )
+    })
+}
+
+/// Copies `texture`, whose view format is `format`, back from `queue` when
+/// the frame shown is one to capture: the game's frame `order` when it
+/// numbers its frames, else the presenter's own count. A failure is
+/// logged; the game goes on.
+pub(crate) fn shown(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    texture: &ID3D12Resource,
+    format: u32,
+    order: Option<u64>,
+) {
+    let number = order.unwrap_or_else(|| SHOWN.fetch_add(1, Ordering::Relaxed) + 1);
+    if !wanted().contains(&number) {
+        return;
+    }
+    match copy_back(device, queue, texture, format, number) {
+        Ok(frame) => {
+            let spawned = std::thread::Builder::new()
+                .name(String::from("ravana capture"))
+                .spawn(move || save(&frame));
+            if let Err(error) = spawned {
+                tracing::warn!(target: "d3d12", %error, "no thread to save a captured frame");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(target: "d3d12", frame = number, %error, "the frame could not be captured");
+        }
+    }
+}
+
+/// A frame copied back: its rows packed tight.
+#[derive(Debug)]
+struct Frame {
+    /// Its count among the frames shown.
+    number: u64,
+    /// Width in pixels.
+    width: u32,
+    /// Height in pixels.
+    height: u32,
+    /// The DXGI format its pixels are read in.
+    format: u32,
+    /// Bytes of one row.
+    row_bytes: usize,
+    /// The rows.
+    pixels: Vec<u8>,
+}
+
+/// A readback buffer of `bytes`.
+fn readback(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    unsafe {
+        device.CreateCommittedResource(
+            &raw const heap,
+            D3D12_HEAP_FLAG_NONE,
+            &raw const desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &raw mut buffer,
+        )
+    }?;
+    buffer.ok_or_else(|| windows::core::Error::from(E_FAIL))
+}
+
+/// Copies the first level of `texture` back after the work `queue` has
+/// been given, and waits for the copy. Objects the copy may still use
+/// when the wait fails are kept, not freed.
+fn copy_back(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    texture: &ID3D12Resource,
+    format: u32,
+    number: u64,
+) -> windows::core::Result<Frame> {
+    let desc = unsafe { texture.GetDesc() };
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut rows = 0_u32;
+    let mut row_size = 0_u64;
+    let mut total = 0_u64;
+    unsafe {
+        device.GetCopyableFootprints(
+            &raw const desc,
+            0,
+            1,
+            0,
+            Some(&raw mut footprint),
+            Some(&raw mut rows),
+            Some(&raw mut row_size),
+            Some(&raw mut total),
+        );
+    }
+    let buffer = readback(device, total)?;
+    let allocator: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }?;
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }?;
+    let destination = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: footprint,
+        },
+    };
+    let source = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(texture.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
+    };
+    unsafe { list.CopyTextureRegion(&raw const destination, 0, 0, 0, &raw const source, None) };
+    drop(std::mem::ManuallyDrop::into_inner(destination.pResource));
+    drop(std::mem::ManuallyDrop::into_inner(source.pResource));
+    unsafe { list.Close() }?;
+    let submitted: ID3D12CommandList = list.cast()?;
+    let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?;
+    unsafe { queue.ExecuteCommandLists(&[Some(submitted.clone())]) };
+    let signalled = unsafe { queue.Signal(&fence, 1) }.is_ok();
+    let finished = signalled
+        && unsafe { CreateEventW(None, false, false, None) }.is_ok_and(|event| {
+            let armed = unsafe { fence.SetEventOnCompletion(1, event) }.is_ok();
+            if armed {
+                unsafe { WaitForSingleObject(event, WAIT_MS) };
+            }
+            let _ = unsafe { CloseHandle(event) };
+            armed
+        })
+        && unsafe { fence.GetCompletedValue() } >= 1;
+    if !finished {
+        std::mem::forget((buffer, allocator, list, submitted, fence));
+        return Err(windows::core::Error::from(E_FAIL));
+    }
+    let row_bytes = usize::try_from(row_size).map_err(|_| windows::core::Error::from(E_FAIL))?;
+    let pitch = footprint.Footprint.RowPitch as usize;
+    let first =
+        usize::try_from(footprint.Offset).map_err(|_| windows::core::Error::from(E_FAIL))?;
+    let count = rows as usize;
+    let mut mapped = std::ptr::null_mut();
+    unsafe { buffer.Map(0, None, Some(&raw mut mapped)) }?;
+    let mut pixels = Vec::with_capacity(row_bytes * count);
+    for row in 0..count {
+        let start = mapped.cast::<u8>().wrapping_add(first + row * pitch);
+        pixels.extend_from_slice(unsafe { std::slice::from_raw_parts(start, row_bytes) });
+    }
+    unsafe { buffer.Unmap(0, None) };
+    Ok(Frame {
+        number,
+        width: u32::try_from(desc.Width).unwrap_or(0),
+        height: desc.Height,
+        format,
+        row_bytes,
+        pixels,
+    })
+}
+
+/// Hashes `frame`, checks whether it is one colour, writes its PNG when
+/// its format is one Ravana reads, and logs all three.
+fn save(frame: &Frame) {
+    let hash = blake3::hash(&frame.pixels).to_hex();
+    let size = frame.row_bytes / usize::try_from(frame.width.max(1)).unwrap_or(1);
+    let uniform = size > 0
+        && frame
+            .pixels
+            .chunks_exact(size)
+            .all(|pixel| frame.pixels.get(..size) == Some(pixel));
+    let written = rgb(frame).and_then(|rgb| {
+        let config = ravana_core::Config::load(&ravana_core::ConfigOverrides::default()).ok()?;
+        let path = config
+            .logs_dir()
+            .join(format!("frame-{}-{}.png", std::process::id(), frame.number));
+        std::fs::write(&path, png(frame.width, frame.height, &rgb))
+            .inspect_err(|error| tracing::warn!(target: "d3d12", %error, "a captured frame could not be written"))
+            .ok()?;
+        Some(path)
+    });
+    tracing::info!(
+        target: "d3d12",
+        frame = frame.number,
+        width = frame.width,
+        height = frame.height,
+        format = frame.format,
+        hash = &hash.as_str()[..16],
+        uniform,
+        png = ?written,
+        "frame captured"
+    );
+}
+
+/// The pixels of `frame` as 8-bit red, green and blue, for the formats
+/// Ravana reads; `None` for others.
+fn rgb(frame: &Frame) -> Option<Vec<u8>> {
+    let pixels = &frame.pixels;
+    let out = match frame.format {
+        27..=29 => pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect(),
+        87 | 88 | 90 | 91 => pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[2], p[1], p[0]])
+            .collect(),
+        23..=25 => pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| {
+                let word = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                [0, 10, 20].map(|shift| eight((word >> shift) & 0x3FF, 1023.0))
+            })
+            .collect(),
+        9 | 10 => pixels
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .flat_map(|p| {
+                [0, 2, 4].map(|at| {
+                    let bits = u32::from(u16::from_le_bytes([p[at], p[at + 1]]));
+                    unit(
+                        small_float(bits & 0x7FFF, 10)
+                            * if bits & 0x8000 == 0 { 1.0 } else { -1.0 },
+                    )
+                })
+            })
+            .collect(),
+        26 => pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| {
+                let word = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                [
+                    unit(small_float(word & 0x7FF, 6)),
+                    unit(small_float((word >> 11) & 0x7FF, 6)),
+                    unit(small_float(word >> 22, 5)),
+                ]
+            })
+            .collect(),
+        _ => return None,
+    };
+    Some(out)
+}
+
+/// `value` out of `most` as an 8-bit level.
+#[expect(clippy::cast_precision_loss, reason = "levels are at most 10 bits")]
+fn eight(value: u32, most: f32) -> u8 {
+    unit(value as f32 / most)
+}
+
+/// `value`, clamped to [0, 1], as an 8-bit level.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is clamped to [0, 255.5] first"
+)]
+fn unit(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+/// The value of an unsigned float with a 5-bit exponent and a mantissa of
+/// `mantissa` bits; infinities and NaNs read as 1.
+#[expect(clippy::cast_precision_loss, reason = "mantissas are at most 10 bits")]
+fn small_float(bits: u32, mantissa: u32) -> f32 {
+    let exponent = bits >> mantissa;
+    let fraction = (bits & ((1 << mantissa) - 1)) as f32 / (1_u32 << mantissa) as f32;
+    match exponent {
+        0 => fraction * 2.0_f32.powi(-14),
+        31 => 1.0,
+        _ => (1.0 + fraction) * 2.0_f32.powi(exponent.cast_signed() - 15),
+    }
+}
+
+/// A PNG file of `width` by `height` pixels of 8-bit red, green and blue.
+fn png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let row = usize::try_from(width).unwrap_or(0) * 3;
+    let mut raw = Vec::with_capacity((row + 1) * usize::try_from(height).unwrap_or(0));
+    for line in rgb.chunks_exact(row.max(1)) {
+        raw.push(0);
+        raw.extend_from_slice(line);
+    }
+    let mut packed = vec![0; zlib_rs::compress_bound(raw.len())];
+    let (stream, _) = zlib_rs::compress_slice(&mut packed, &raw, zlib_rs::DeflateConfig::new(6));
+    let mut header = Vec::with_capacity(13);
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut out, *b"IHDR", &header);
+    chunk(&mut out, *b"IDAT", stream);
+    chunk(&mut out, *b"IEND", &[]);
+    out
+}
+
+/// Appends to `out` the PNG chunk `kind` holding `data`.
+fn chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(0).to_be_bytes());
+    out.extend_from_slice(&kind);
+    out.extend_from_slice(data);
+    let crc = zlib_rs::crc32::crc32(zlib_rs::crc32::crc32(0, &kind), data);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Frame, png, rgb, small_float};
+
+    /// The float formats decode as their bits say, and a PNG starts and ends
+    /// as the format requires.
+    #[test]
+    fn reads_formats_and_writes_png() {
+        assert!((small_float(0x3C00 & 0x7FFF, 10) - 1.0).abs() < 1e-6);
+        assert!((small_float(0x3800, 10) - 0.5).abs() < 1e-6);
+        let frame = Frame {
+            number: 1,
+            width: 2,
+            height: 1,
+            format: 24,
+            row_bytes: 8,
+            pixels: vec![0xFF, 0x03, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x3F],
+        };
+        assert_eq!(rgb(&frame).unwrap(), vec![255, 0, 0, 0, 0, 255]);
+        let file = png(2, 1, &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(&file[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&file[12..16], b"IHDR");
+        assert_eq!(&file[file.len() - 8..file.len() - 4], b"IEND");
+    }
+}

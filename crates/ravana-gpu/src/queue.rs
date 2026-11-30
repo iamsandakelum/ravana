@@ -1,24 +1,27 @@
 //! Command queues, in the newer console layout the game uses: every slot
 //! from `Signal` on sits two later than on older titles, after the GPU and
 //! timing markers. The game reads the list type right after the header.
-//! Until the graphics translation runs, submitted work is complete when it
-//! is submitted, so signals land at once.
+//! Each queue has a PC queue of the same type, made at its first use, that
+//! runs the recorded lists, waits and signals in the game's order; without
+//! a PC device, work is complete as soon as it is submitted.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue;
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::core::{GUID, Interface};
 
+use crate::fence::Fence;
 use crate::object::{
     E_INVALIDARG, Kind, Object, PAGEABLE, S_OK, SLOTS, Table, add_ref, hand_over, kind,
     missing_slots, query, release, table,
 };
 use crate::remap::{self, PageRange};
-use crate::{fence, title};
+use crate::submit::{HostQueue, Step};
+use crate::{record, submit, title};
 
 /// The queue's method table.
 static TABLE: Table = Table({
@@ -56,6 +59,9 @@ static PRESENTED: AtomicBool = AtomicBool::new(false);
 /// Whether a page-mapping copy has been logged.
 static REMAPPED: AtomicBool = AtomicBool::new(false);
 
+/// Whether a `Signal2X` and a `WaitX` have been logged.
+static EXTENDED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+
 /// `D3D12_COMMAND_QUEUE_DESC`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -68,6 +74,19 @@ pub(crate) struct QueueDesc {
     flags: u32,
     /// Node mask.
     nodes: u32,
+}
+
+#[cfg(test)]
+impl QueueDesc {
+    /// A description of a queue of type `kind` at normal priority.
+    pub(crate) const fn of(kind: u32) -> Self {
+        Self {
+            kind,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        }
+    }
 }
 
 /// The console's description for `CreateCommandQueueX`: an engine or pipe
@@ -93,6 +112,20 @@ pub(crate) struct QueueState {
     kind: u32,
     /// The description.
     desc: QueueDesc,
+    /// The PC queue, made at the first use; `None` without a device.
+    host: OnceLock<Option<&'static HostQueue>>,
+}
+
+impl QueueState {
+    /// The PC queue, made the first time once work can run on the GPU.
+    fn host(&self) -> Option<&'static HostQueue> {
+        *self.host.get_or_init(|| {
+            if !submit::ready() {
+                return None;
+            }
+            HostQueue::new(self.desc.kind, self.desc.priority)
+        })
+    }
 }
 
 impl Kind for QueueState {
@@ -117,6 +150,7 @@ unsafe fn make(desc: QueueDesc, iid: *const GUID, out: *mut *mut c_void) -> i32 
         QueueState {
             kind: desc.kind,
             desc,
+            host: OnceLock::new(),
         },
     );
     unsafe { hand_over::<QueueState>(queue, iid, out) }
@@ -166,17 +200,59 @@ pub(crate) unsafe extern "system" fn create_x(
     unsafe { make(desc, iid, out) }
 }
 
-/// `ExecuteCommandLists(count, lists)`: complete as submitted.
-extern "system" fn execute(_this: *mut c_void, _count: u32, _lists: *const *mut c_void) {}
+/// Runs the `count` closed lists at `lists` on the PC queue of the queue
+/// at `this`: their parts in order, with their waits and signals, then the
+/// queue's timeline, which each list keeps as when its memory is free.
+///
+/// # Safety
+///
+/// `this` is a queue of Ravana's; `lists` points to `count` lists of
+/// Ravana's, or is null.
+unsafe fn submit_lists(this: *mut c_void, count: u32, lists: *const *mut c_void) {
+    let queue = unsafe { Object::<QueueState>::get(this) };
+    let Some(host) = queue.host() else {
+        return;
+    };
+    let lists: &[*mut c_void] = match usize::try_from(count) {
+        Ok(count) if count > 0 && !lists.is_null() => unsafe {
+            std::slice::from_raw_parts(lists, count)
+        },
+        _ => &[],
+    };
+    let mut steps = Vec::with_capacity(lists.len() + 1);
+    let mut batch = Vec::with_capacity(lists.len());
+    for &list in lists.iter().filter(|list| !list.is_null()) {
+        unsafe { crate::list::steps(list, &mut steps, &mut batch) };
+    }
+    record::flush(&mut steps, &mut batch);
+    let value = host.submit(steps);
+    for &list in lists.iter().filter(|list| !list.is_null()) {
+        unsafe { crate::list::submitted(list, host.index(), value) };
+    }
+}
+
+/// `ExecuteCommandLists(count, lists)`.
+///
+/// # Safety
+///
+/// As [`submit_lists`].
+unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *mut c_void) {
+    unsafe { submit_lists(this, count, lists) };
+}
 
 /// `ExecuteCommandLists2X(count, lists, frame token, flags)`.
-extern "system" fn execute_x(
-    _this: *mut c_void,
-    _count: u32,
-    _lists: *const *mut c_void,
+///
+/// # Safety
+///
+/// As [`submit_lists`].
+unsafe extern "system" fn execute_x(
+    this: *mut c_void,
+    count: u32,
+    lists: *const *mut c_void,
     _token: u64,
     _flags: u32,
 ) {
+    unsafe { submit_lists(this, count, lists) };
 }
 
 /// Markers and events for tools: nothing to do.
@@ -187,80 +263,139 @@ extern "system" fn accept(_this: *mut c_void) -> i32 {
     S_OK
 }
 
-/// `Signal(fence, value)`: everything before it is done.
+/// `Signal(fence, value)`: the fence's value is written once everything
+/// submitted before is done, then its PC fence is signalled.
 ///
 /// # Safety
 ///
-/// `fence` is null or a fence of Ravana's.
-unsafe extern "system" fn signal(_this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
-    unsafe { fence::signal_from_queue(fence, value) };
+/// `this` is a queue of Ravana's; `fence` is null or a fence of Ravana's.
+unsafe extern "system" fn signal(this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
+    let queue = unsafe { Object::<QueueState>::get(this) };
+    let Some(fence) = (unsafe { Fence::of(fence) }) else {
+        return S_OK;
+    };
+    match queue.host() {
+        Some(host) => {
+            host.submit([record::value_step(fence, value)]);
+        }
+        None => fence.store(value),
+    }
     S_OK
 }
 
-/// `Signal2X(fence, value, bottom sync, top sync)`: as [`signal`].
+/// `Signal2X(fence, value, bottom sync, top sync)`: as [`signal`]; the
+/// sync arguments of the first call are logged.
 ///
 /// # Safety
 ///
-/// `fence` is null or a fence of Ravana's.
+/// As [`signal`].
 unsafe extern "system" fn signal_x(
-    _this: *mut c_void,
+    this: *mut c_void,
     fence: *mut c_void,
     value: u64,
-    _bottom: *const c_void,
-    _top: *const c_void,
+    bottom: *const c_void,
+    top: *const c_void,
 ) -> i32 {
-    unsafe { fence::signal_from_queue(fence, value) };
-    S_OK
+    if !EXTENDED[0].swap(true, Ordering::Relaxed) {
+        tracing::debug!(target: "d3d12", ?bottom, ?top, "Signal2X sync arguments");
+    }
+    unsafe { signal(this, fence, value) }
 }
 
-/// `Wait(fence, value)`: nothing to hold back yet.
-extern "system" fn wait(_this: *mut c_void, _fence: *mut c_void, _value: u64) -> i32 {
-    S_OK
-}
-
-/// `WaitX(fence, value, top sync)`: as [`wait`].
-extern "system" fn wait_x(
-    _this: *mut c_void,
-    _fence: *mut c_void,
-    _value: u64,
-    _top: *const c_void,
-) -> i32 {
-    S_OK
-}
-
-/// `GetTimestampFrequency`: the host's performance counter rate.
+/// `Wait(fence, value)`: the PC queue waits on the GPU until the fence's
+/// PC fence reaches `value`.
 ///
 /// # Safety
 ///
-/// `out` is null or room for a value.
-unsafe extern "system" fn timestamp_frequency(_this: *mut c_void, out: *mut u64) -> i32 {
+/// `this` is a queue of Ravana's; `fence` is null or a fence of Ravana's.
+unsafe extern "system" fn wait(this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
+    let queue = unsafe { Object::<QueueState>::get(this) };
+    let Some(fence) = (unsafe { Fence::of(fence) }) else {
+        return S_OK;
+    };
+    if fence.value() >= value {
+        return S_OK;
+    }
+    if let (Some(host), Some(pc)) = (queue.host(), fence.host()) {
+        host.submit([Step::Wait(pc, value)]);
+    }
+    S_OK
+}
+
+/// `WaitX(fence, value, top sync)`: as [`wait`]; the sync argument of the
+/// first call is logged.
+///
+/// # Safety
+///
+/// As [`wait`].
+unsafe extern "system" fn wait_x(
+    this: *mut c_void,
+    fence: *mut c_void,
+    value: u64,
+    top: *const c_void,
+) -> i32 {
+    if !EXTENDED[1].swap(true, Ordering::Relaxed) {
+        tracing::debug!(target: "d3d12", ?top, "WaitX sync argument");
+    }
+    unsafe { wait(this, fence, value) }
+}
+
+/// `GetTimestampFrequency`: the PC queue's, which the GPU timestamps the
+/// game's queries take count in; the performance counter's rate without a
+/// PC queue.
+///
+/// # Safety
+///
+/// `this` is a queue of Ravana's; `out` is null or room for a value.
+unsafe extern "system" fn timestamp_frequency(this: *mut c_void, out: *mut u64) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let mut frequency = 0_i64;
-    let _ = unsafe { QueryPerformanceFrequency(&raw mut frequency) };
-    unsafe { out.write_unaligned(frequency.cast_unsigned()) };
+    let queue = unsafe { Object::<QueueState>::get(this) };
+    let pc = queue
+        .host()
+        .and_then(|host| unsafe { host.queue().GetTimestampFrequency() }.ok());
+    let frequency = pc.unwrap_or_else(|| {
+        let mut frequency = 0_i64;
+        let _ = unsafe { QueryPerformanceFrequency(&raw mut frequency) };
+        frequency.cast_unsigned()
+    });
+    unsafe { out.write_unaligned(frequency) };
     S_OK
 }
 
-/// `GetClockCalibration(gpu, cpu)`: both clocks are the performance
-/// counter.
+/// `GetClockCalibration(gpu, cpu)`: the PC queue's GPU timestamp and the
+/// performance counter at the same moment; the performance counter for
+/// both without a PC queue.
 ///
 /// # Safety
 ///
-/// Both are null or room for a value.
+/// `this` is a queue of Ravana's; both are null or room for a value.
 unsafe extern "system" fn clock_calibration(
-    _this: *mut c_void,
+    this: *mut c_void,
     gpu: *mut u64,
     cpu: *mut u64,
 ) -> i32 {
     if gpu.is_null() || cpu.is_null() {
         return E_INVALIDARG;
     }
-    let mut now = 0_i64;
-    let _ = unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&raw mut now) };
-    unsafe { gpu.write_unaligned(now.cast_unsigned()) };
-    unsafe { cpu.write_unaligned(now.cast_unsigned()) };
+    let queue = unsafe { Object::<QueueState>::get(this) };
+    let mut times = (0_u64, 0_u64);
+    let calibrated = queue.host().is_some_and(|host| {
+        unsafe {
+            host.queue()
+                .GetClockCalibration(&raw mut times.0, &raw mut times.1)
+        }
+        .is_ok()
+    });
+    if !calibrated {
+        let mut now = 0_i64;
+        let _ =
+            unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&raw mut now) };
+        times = (now.cast_unsigned(), now.cast_unsigned());
+    }
+    unsafe { gpu.write_unaligned(times.0) };
+    unsafe { cpu.write_unaligned(times.1) };
     S_OK
 }
 
@@ -278,15 +413,15 @@ unsafe extern "system" fn desc(this: *mut c_void, out: *mut QueueDesc) -> *mut Q
 }
 
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: the
-/// page directory's twin takes the batches' entries at the call. Its GPU
-/// copy takes them at once too, which is the queue's order while GPU work
-/// is done as soon as it is submitted.
+/// page directory's twin takes the batches' entries at the call, and its
+/// GPU copy takes them in the queue's order; without a PC queue, at once.
 ///
 /// # Safety
 ///
-/// `batches` points to `count` batches of the game's, or is null.
+/// `this` is a queue of Ravana's; `batches` points to `count` batches of
+/// the game's, or is null.
 unsafe extern "system" fn copy_page_mappings(
-    _this: *mut c_void,
+    this: *mut c_void,
     count: u32,
     batches: *const remap::Batch,
     pool: u64,
@@ -302,13 +437,21 @@ unsafe extern "system" fn copy_page_mappings(
         .collect();
     let title = title::title();
     let plan = title.remap(&batches, pool, pool_pages);
-    plan.apply_now(title.directory());
+    let queue = unsafe { Object::<QueueState>::get(this) };
+    let pages = plan.pages();
+    let refused = plan.refused();
+    match queue.host() {
+        Some(host) => {
+            host.submit([Step::Remap(plan)]);
+        }
+        None => plan.apply_now(title.directory()),
+    }
     if !REMAPPED.swap(true, Ordering::Relaxed) {
         tracing::info!(
             target: "d3d12",
             batches = count,
-            pages = plan.pages(),
-            refused = plan.refused(),
+            pages,
+            refused,
             registered_pool = remap::is_pool(pool),
             "the game remaps GPU pages"
         );
@@ -316,11 +459,18 @@ unsafe extern "system" fn copy_page_mappings(
     S_OK
 }
 
-/// `PresentX(planes, plane parameters, parameters)`: nothing is drawn yet.
-/// Every few seconds the frames presented and their rate are logged, so a
-/// game that runs can be told from one that waits.
+/// `PresentX(planes, plane parameters, parameters)`: the presenter shows
+/// the first plane's texture once the queue has done the frame's work, and
+/// the queue's next frame waits until the presenter is done with the one
+/// before. Every few seconds the frames presented and their rate are
+/// logged, so a game that runs can be told from one that waits.
+///
+/// # Safety
+///
+/// `this` is a queue of Ravana's; `plane_parameters` is null or points to
+/// `planes` planes.
 unsafe extern "system" fn present(
-    _this: *mut c_void,
+    this: *mut c_void,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const c_void,
@@ -335,7 +485,21 @@ unsafe extern "system" fn present(
     } else {
         unsafe { shown(plane_parameters) }
     };
-    crate::present::frame(shown);
+    let queue = unsafe { Object::<QueueState>::get(this) };
+    let value = match (queue.host(), crate::present::order()) {
+        (Some(host), Some(order)) => {
+            let value = order.next();
+            let mut steps = Vec::with_capacity(2);
+            if value > 1 {
+                steps.push(Step::Wait(order.drawn().clone(), value - 1));
+            }
+            steps.push(Step::Signal(order.finished().clone(), value));
+            host.submit(steps);
+            Some(value)
+        }
+        _ => None,
+    };
+    crate::present::frame(shown, value);
     S_OK
 }
 
@@ -409,6 +573,12 @@ fn heartbeat() {
             drop(frames);
             tracing::info!(target: "d3d12", frames = count, fps = format_args!("{rate:.1}"), "frames presented");
             log_dropped(presented);
+            log_submissions(presented);
+            log_draws(presented);
+            let freed = title::title().reclaim();
+            if freed > 0 {
+                tracing::debug!(target: "d3d12", freed, "retired arenas freed");
+            }
             let made = crate::texture::made();
             if made.textures > 0 {
                 tracing::info!(
@@ -447,6 +617,93 @@ fn heartbeat() {
         }
         Some(_) => {}
     }
+}
+
+/// Logs the submissions to the PC's queues over the last `frames` frames:
+/// how many and how long they took, the parts recorded, values written,
+/// gates, rescues and how long signals took to reach the CPU.
+fn log_submissions(frames: u32) {
+    let times = submit::SUBMIT_TIMES.take();
+    if times.count == 0 || frames == 0 {
+        return;
+    }
+    let (unresolved, parts, broken) = record::counts();
+    let (written, mirrored) = submit::values();
+    let (rescues, gates, mut latencies) = crate::gate::counts();
+    latencies.sort_unstable();
+    let latency = |fraction: usize| {
+        latencies
+            .get((latencies.len() * fraction / 100).min(latencies.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(0)
+    };
+    let (pages, large) = crate::ring::made();
+    let (allocators, lists) = crate::pool::made();
+    tracing::info!(
+        target: "d3d12",
+        per_frame = format_args!("{:.1}", u32::try_from(times.count).map_or(f64::MAX, f64::from) / f64::from(frames)),
+        us_p50 = times.p50,
+        us_p99 = times.p99,
+        us_max = times.largest,
+        parts,
+        values_written = written,
+        values_mirrored = mirrored,
+        unresolved,
+        broken,
+        gates,
+        rescues,
+        signal_us_p50 = latency(50),
+        signal_us_max = latencies.last().copied().unwrap_or(0),
+        upload_pages = pages,
+        large_upload_kib = large >> 10,
+        allocators,
+        lists,
+        "submissions to the PC's queues"
+    );
+}
+
+/// Logs the draws and dispatches recorded over the last `frames` frames:
+/// how many per frame and how long each took to record, those dropped by
+/// reason, contexts written and reused, buffers not in an arena, and
+/// barriers replaced or dropped for forms the PC does not take.
+fn log_draws(frames: u32) {
+    let (recorded, dropped, contexts, unresolved) = record::draw_counts();
+    let [replaced, refused] = record::barrier_counts();
+    let [copied, uncopied] = record::copy_counts();
+    let [queried, unqueried] = record::query_counts();
+    let times = record::DRAW_TIMES.take();
+    let calls = crate::list::CALL_TIMES.take();
+    if frames == 0 || recorded + dropped.iter().sum::<u64>() + replaced + refused == 0 {
+        return;
+    }
+    let reasons: Vec<String> = record::Dropped::ALL
+        .iter()
+        .zip(dropped)
+        .filter(|&(_, count)| count > 0)
+        .map(|(why, count)| format!("{} {count}", why.name()))
+        .collect();
+    tracing::info!(
+        target: "d3d12",
+        per_frame = format_args!("{:.1}", u32::try_from(recorded).map_or(f64::MAX, f64::from) / f64::from(frames)),
+        dropped = reasons.join(", "),
+        us_p50 = times.p50,
+        us_p99 = times.p99,
+        us_max = times.largest,
+        calls_per_frame = format_args!("{:.0}", u32::try_from(calls.count).map_or(f64::MAX, f64::from) / f64::from(frames)),
+        call_us_p50 = calls.p50,
+        call_us_p99 = calls.p99,
+        contexts_written = contexts[0],
+        contexts_reused = contexts[1],
+        unresolved_buffers = unresolved,
+        barriers_replaced = replaced,
+        barriers_dropped = refused,
+        copies = copied,
+        copies_dropped = uncopied,
+        queries = queried,
+        queries_dropped = unqueried,
+        code_kib = crate::own::made() >> 10,
+        "draws and dispatches recorded"
+    );
 }
 
 /// Logs the list calls dropped over the last `frames` frames, per frame,

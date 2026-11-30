@@ -4,9 +4,17 @@
 //! the PC texture behind the game's front buffer, drawn through its source
 //! rectangle into its place on the screen, scaled to fit and bordered in
 //! black.
+//!
+//! The GPU keeps the order: the game's queue signals when a frame's work is
+//! done, the presenter's queue waits for that before drawing the frame and
+//! signals once it has, and the game's queue waits for that before it
+//! finishes the next frame, so a front buffer is never drawn from while the
+//! game renders into it again.
 
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
@@ -51,6 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::Interface;
 
 use crate::host;
+use crate::sync::Signalled;
 use crate::texture::HostTexture;
 
 /// Buffers the swap chain cycles through.
@@ -58,6 +67,10 @@ const BUFFERS: u32 = 3;
 
 /// How long a present waits for the display at most, in milliseconds.
 const DISPLAY_WAIT_MS: u32 = 1000;
+
+/// How long the presenter waits for the game's queue to submit a frame's
+/// signal before it draws the frame as it is.
+const SIGNAL_WAIT: Duration = Duration::from_secs(2);
 
 /// The colour shown until the game's frames are.
 const BLANK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -103,6 +116,9 @@ struct Frames {
     finished: u64,
     /// The last frame named.
     shown: Option<Shown>,
+    /// The order value of the last frame finished, when the GPU keeps the
+    /// order.
+    value: Option<u64>,
 }
 
 /// Frames the game has finished, and woken as each one is.
@@ -110,9 +126,80 @@ static FRAMES: (Mutex<Frames>, Condvar) = (
     Mutex::new(Frames {
         finished: 0,
         shown: None,
+        value: None,
     }),
     Condvar::new(),
 );
+
+/// Whether the presenter runs, so the game's queues may wait for it.
+static LIVE: AtomicBool = AtomicBool::new(false);
+
+/// The fences that order the game's frames with the presenter's draws.
+#[derive(Debug)]
+pub(crate) struct Order {
+    /// Signalled by the game's queue once a frame's work is done.
+    finished: Arc<Signalled>,
+    /// Signalled by the presenter's queue once it is done with a frame.
+    drawn: Arc<Signalled>,
+    /// The last order value handed out.
+    next: AtomicU64,
+}
+
+impl Order {
+    /// Takes the next frame's order value.
+    pub(crate) fn next(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// The fence the game's queue signals once a frame's work is done.
+    pub(crate) fn finished(&self) -> &Arc<Signalled> {
+        &self.finished
+    }
+
+    /// The fence the presenter's queue signals once it is done with a
+    /// frame.
+    pub(crate) fn drawn(&self) -> &Arc<Signalled> {
+        &self.drawn
+    }
+
+    /// Waits on the CPU, up to [`SIGNAL_WAIT`], until the game's queue has
+    /// submitted the signal that frame `value`'s work is done, so the
+    /// presenter's queue never waits on the GPU for a signal still to come;
+    /// whether it has.
+    fn await_finished(&self, value: u64) -> bool {
+        let started = Instant::now();
+        while !self.finished.on_its_way(value) {
+            if started.elapsed() >= SIGNAL_WAIT {
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(250));
+        }
+        true
+    }
+}
+
+/// The fences that order frames, made the first time; `None` without a
+/// device or while no presenter runs.
+pub(crate) fn order() -> Option<&'static Order> {
+    static ORDER: OnceLock<Option<Order>> = OnceLock::new();
+    if !LIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    ORDER
+        .get_or_init(|| {
+            let device = host::host()?.device();
+            let finished: ID3D12Fence =
+                unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            let drawn: ID3D12Fence =
+                unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            Some(Order {
+                finished: Signalled::new(finished, 0),
+                drawn: Signalled::new(drawn, 0),
+                next: AtomicU64::new(0),
+            })
+        })
+        .as_ref()
+}
 
 /// A lock, whether or not a panicking thread held it.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -133,12 +220,16 @@ pub(crate) fn start(window: usize) {
 }
 
 /// Tells the presenter the game has finished a frame showing `shown`, or
-/// the last frame it named when `None`.
-pub(crate) fn frame(shown: Option<Shown>) {
+/// the last frame it named when `None`; `value` is the frame's order value
+/// when the GPU keeps the order.
+pub(crate) fn frame(shown: Option<Shown>, value: Option<u64>) {
     let mut frames = lock(&FRAMES.0);
     frames.finished += 1;
     if shown.is_some() {
         frames.shown = shown;
+    }
+    if value.is_some() {
+        frames.value = value;
     }
     drop(frames);
     FRAMES.1.notify_one();
@@ -155,17 +246,20 @@ fn serve(window: usize) {
             return;
         }
     };
+    LIVE.store(true, Ordering::Release);
     let mut finished = 0_u64;
     loop {
-        let frame = {
+        let (frame, value) = {
             let frames = FRAMES
                 .1
                 .wait_while(lock(&FRAMES.0), |frames| frames.finished == finished)
                 .unwrap_or_else(PoisonError::into_inner);
             finished = frames.finished;
-            frames.shown.clone()
+            (frames.shown.clone(), frames.value)
         };
-        if let Err(error) = presenter.present(frame.as_ref()) {
+        let shown = presenter.present(frame.as_ref(), value);
+        presenter.release(value);
+        if let Err(error) = shown {
             tracing::warn!(target: "d3d12", %error, "a frame could not be shown");
         }
     }
@@ -245,6 +339,10 @@ struct Presenter {
     /// What draws frames into the buffers; `None` when it could not be
     /// made, and frames stay black.
     blit: Option<Blit>,
+    /// Whether a frame-latency slot was taken that no present gave back.
+    holding: bool,
+    /// The last order value the presenter's queue signalled done.
+    released: u64,
 }
 
 /// What draws a frame into a buffer.
@@ -506,6 +604,8 @@ impl Presenter {
             size,
             flags,
             blit: None,
+            holding: false,
+            released: 0,
         };
         presenter.blit = Blit::new(&presenter.device)
             .inspect_err(|error| tracing::warn!(target: "d3d12", error, "frames cannot be drawn into the window; they stay black"))
@@ -547,15 +647,37 @@ impl Presenter {
     }
 
     /// Follows the window's size: the buffers are remade at the new one.
+    /// After a failure the size is unknown, so the next frame tries again.
     fn resize(&mut self, size: (u32, u32)) -> windows::core::Result<()> {
+        self.size = (0, 0);
         self.wait_for(self.signalled)?;
         self.buffers.clear();
         unsafe {
             self.swap_chain
                 .ResizeBuffers(BUFFERS, size.0, size.1, DXGI_FORMAT_UNKNOWN, self.flags)
         }?;
+        self.make_targets()?;
         self.size = size;
-        self.make_targets()
+        Ok(())
+    }
+
+    /// Tells the game's queues the presenter is done with the frame of
+    /// order value `value`, once the frame's work is done, if it has not
+    /// said so yet.
+    fn release(&mut self, value: Option<u64>) {
+        let (Some(value), Some(order)) = (value, order()) else {
+            return;
+        };
+        if value <= self.released {
+            return;
+        }
+        if order.await_finished(value) {
+            let _ = unsafe { self.queue.Wait(order.finished.fence(), value) };
+        }
+        let _ = unsafe { self.queue.Signal(order.drawn.fence(), value) };
+        order.drawn.submitted(value);
+        crate::gate::wake_if_held();
+        self.released = value;
     }
 
     /// Draws `shown` into buffer `index`, the target the list renders to.
@@ -653,22 +775,29 @@ impl Presenter {
         unsafe { list.DrawInstanced(3, 1, 0, 0) };
     }
 
-    /// Shows one frame, `shown` drawn into it when there is one.
-    fn present(&mut self, shown: Option<&Shown>) -> windows::core::Result<()> {
-        let _ = unsafe { WaitForSingleObjectEx(self.waitable, DISPLAY_WAIT_MS, true) };
+    /// Shows one frame, `shown` drawn into it when there is one, once the
+    /// game's work on the frame of order value `value` is done. A minimised
+    /// window shows nothing and takes no frame-latency slot; a slot taken
+    /// by a frame that failed is used by the next one.
+    fn present(&mut self, shown: Option<&Shown>, value: Option<u64>) -> windows::core::Result<()> {
         let size = client_size(self.window);
         if size.0 == 0 || size.1 == 0 {
             return Ok(());
+        }
+        if !self.holding {
+            let _ = unsafe { WaitForSingleObjectEx(self.waitable, DISPLAY_WAIT_MS, true) };
+            self.holding = true;
         }
         if size != self.size {
             self.resize(size)?;
         }
         let index = unsafe { self.swap_chain.GetCurrentBackBufferIndex() } as usize;
-        self.wait_for(self.pending[index])?;
-        let allocator = &self.allocators[index];
+        let missing = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+        self.wait_for(self.pending.get(index).copied().unwrap_or(0))?;
+        let allocator = self.allocators.get(index).ok_or_else(missing)?;
         unsafe { allocator.Reset() }?;
         unsafe { self.list.Reset(allocator, None) }?;
-        let buffer = &self.buffers[index];
+        let buffer = self.buffers.get(index).ok_or_else(missing)?;
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 buffer,
@@ -692,11 +821,30 @@ impl Presenter {
         }
         unsafe { self.list.Close() }?;
         let list: ID3D12CommandList = self.list.cast()?;
+        if let (Some(value), Some(order)) = (value, order())
+            && order.await_finished(value)
+        {
+            unsafe { self.queue.Wait(order.finished.fence(), value) }?;
+        }
         unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };
+        if let Some(shown) = shown {
+            crate::capture::shown(
+                &self.device,
+                &self.queue,
+                shown.texture.resource(),
+                shown.texture.view_format(0),
+                value,
+            );
+        }
+        self.release(value);
         self.signalled += 1;
         unsafe { self.queue.Signal(&self.fence, self.signalled) }?;
-        self.pending[index] = self.signalled;
-        unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) }.ok()
+        if let Some(pending) = self.pending.get_mut(index) {
+            *pending = self.signalled;
+        }
+        unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) }.ok()?;
+        self.holding = false;
+        Ok(())
     }
 }
 

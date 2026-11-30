@@ -210,10 +210,6 @@ impl Remap {
     /// `memory` points to [`Self::upload_bytes`] writable bytes of
     /// `upload_buffer` from `upload_offset`, which stay unchanged until
     /// the list has run.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the queues record remaps in their order")
-    )]
     pub(crate) unsafe fn record(
         &self,
         list: &ID3D12GraphicsCommandList,
@@ -246,10 +242,6 @@ impl Remap {
     }
 
     /// The upload bytes [`Self::record`] needs.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the queues record remaps in their order")
-    )]
     pub(crate) fn upload_bytes(&self) -> u64 {
         self.entries.len() as u64 * 8
     }

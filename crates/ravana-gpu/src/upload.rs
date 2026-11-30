@@ -35,6 +35,13 @@ static UPLOADED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Uploads queued and not yet done.
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
+/// Uploads queued so far.
+static QUEUED: AtomicU64 = AtomicU64::new(0);
+
+/// Uploads done so far, in the order they were queued: copied on the GPU
+/// and waited for, or given up.
+static DONE: AtomicU64 = AtomicU64::new(0);
+
 /// Textures skipped because their title memory cannot be read, since they
 /// were last counted.
 static UNREADABLE: AtomicU64 = AtomicU64::new(0);
@@ -108,13 +115,27 @@ pub(crate) fn enqueue(
 ) {
     let waiting = waiting();
     PENDING.fetch_add(1, Ordering::AcqRel);
-    lock(&waiting.jobs).push_back(Job {
+    let mut jobs = lock(&waiting.jobs);
+    jobs.push_back(Job {
         texture,
         desc,
         address,
         _held: held,
     });
+    QUEUED.fetch_add(1, Ordering::AcqRel);
+    drop(jobs);
     waiting.arrived.notify_one();
+}
+
+/// How many uploads have been queued: work submitted now reads what the
+/// first that many upload.
+pub(crate) fn generation() -> u64 {
+    QUEUED.load(Ordering::Acquire)
+}
+
+/// Whether the first `generation` uploads queued are done.
+pub(crate) fn done_through(generation: u64) -> bool {
+    DONE.load(Ordering::Acquire) >= generation
 }
 
 /// What uploads did since this was last asked.
@@ -359,6 +380,8 @@ fn serve() {
         let spent = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         UPLOAD_MICROS.fetch_add(spent, Ordering::Relaxed);
         PENDING.fetch_sub(1, Ordering::AcqRel);
+        DONE.fetch_add(1, Ordering::AcqRel);
+        crate::gate::wake();
     }
 }
 

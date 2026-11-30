@@ -8,36 +8,25 @@
 mod cache;
 mod describe;
 mod library;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the list recorder reads built pipelines")
-)]
 mod make;
 #[cfg(test)]
 mod pack_build;
 mod program;
 mod pso;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the list recorder fills contexts")
-)]
 mod recipe;
 #[cfg(test)]
-mod rect_tests;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the list recorder binds root signatures")
-)]
+pub(crate) mod rect_tests;
 mod root;
 mod state;
 mod why;
 mod workers;
 
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12CommandSignature, ID3D12PipelineState, ID3D12QueryHeap, ID3D12RootSignature,
+    D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE, ID3D12CommandSignature, ID3D12PipelineState,
+    ID3D12QueryHeap, ID3D12RootSignature,
 };
 use windows::core::{GUID, Interface};
 
@@ -46,10 +35,13 @@ use crate::object::{
     missing_slots, query, release, table,
 };
 
+pub(crate) use self::describe::Kind as PipelineKind;
 use self::describe::{Description, Method};
-use self::make::Pipeline;
+pub(crate) use self::make::Pipeline;
 use self::program::Source;
-use self::root::ConsoleRoot;
+pub(crate) use self::recipe::RootInputs;
+pub(crate) use self::root::{ConsoleRoot, roots};
+pub(crate) use self::state::Topology;
 use self::why::Why;
 
 /// The root signature's method table.
@@ -132,8 +124,10 @@ impl Kind for PipelineState {
 #[derive(Debug)]
 pub(crate) struct QueryHeapState {
     /// Query type, count and node mask.
-    #[expect(dead_code, reason = "read by the query translation")]
     desc: [u32; 3],
+    /// The PC's query heap, made the first time a list uses it; `None`
+    /// inside when the PC refused it.
+    host: OnceLock<Option<ID3D12QueryHeap>>,
 }
 
 impl Kind for QueryHeapState {
@@ -176,10 +170,6 @@ pub(crate) fn prepare() {
 /// # Safety
 ///
 /// `object` is null or a pipeline state Ravana made.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the list recorder binds pipelines")
-)]
 pub(crate) unsafe fn pipeline_of<'a>(object: *const c_void) -> Option<&'a Arc<Pipeline>> {
     (!object.is_null()).then(|| &unsafe { Object::<PipelineState>::get(object) }.pipeline)
 }
@@ -190,10 +180,6 @@ pub(crate) unsafe fn pipeline_of<'a>(object: *const c_void) -> Option<&'a Arc<Pi
 /// # Safety
 ///
 /// `object` is null or a root signature Ravana made.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the list recorder binds root signatures")
-)]
 pub(crate) unsafe fn console_root_of<'a>(object: *const c_void) -> Option<&'a ConsoleRoot> {
     if object.is_null() {
         return None;
@@ -227,6 +213,80 @@ pub(crate) unsafe extern "system" fn create_root_signature(
     }
     let object = Object::create(&ROOT_TABLE, RootSignatureState { blob, root });
     unsafe { hand_over::<RootSignatureState>(object, iid, out) }
+}
+
+/// A pipeline state standing for `pipeline`, for tests of lists.
+#[cfg(test)]
+pub(crate) fn object_for_tests(pipeline: Arc<Pipeline>) -> *mut c_void {
+    Object::create(
+        &PIPELINE_TABLE,
+        PipelineState {
+            packet: [0; 8],
+            pipeline,
+        },
+    )
+}
+
+/// A compute pipeline whose program ends at once and reads two root
+/// constants of parameter 3 into its first user dwords, for tests of lists.
+#[cfg(test)]
+pub(crate) fn compute_pipeline_for_tests() -> Arc<Pipeline> {
+    let description = Description {
+        kind: describe::Kind::Compute,
+        key: [0xC7; 32],
+        stages: vec![program::StageSource {
+            stage: ravana_shader::native::Stage::Cs,
+            digest: [0x5B; 16],
+            source: Source::Archive,
+            fallback: Some(Arc::new(make::tests::compute_parts())),
+        }],
+        state: None,
+    };
+    make::intern(Method::DeserializeCompute, description).0
+}
+
+/// The words of a console root signature: a table, then four constants,
+/// then a root constant buffer view, then two constants.
+#[cfg(test)]
+pub(crate) fn root_words_for_tests() -> Vec<u32> {
+    [
+        vec![crate::signature::MAGIC, 2, 0, 4, 0],
+        vec![0, 0, 0, 0, 0],
+        vec![1, 0, 0, 0, 4],
+        vec![2, 0, 0, 0, 0],
+        vec![1, 0, 1, 0, 2],
+    ]
+    .concat()
+}
+
+/// The rectangle-list pipeline of the rectangle tests, built on `device`
+/// with Ravana's root signatures and stages that read no root arguments.
+#[cfg(test)]
+pub(crate) fn rectangle_pipeline_for_tests(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+) -> Option<Arc<Pipeline>> {
+    let roots = roots()?;
+    let vertex = rect_tests::blit_vertex();
+    let pixel = rect_tests::blit_pixel();
+    let geometry =
+        ravana_shader::translate::rectangles(&vertex, &rect_tests::passed(), Some(&pixel)).ok()?;
+    let programs = pso::Programs {
+        main: &vertex,
+        kind: ravana_shader::dxil::container::Kind::Vertex,
+        geometry: Some(&geometry),
+        pixel: Some(&pixel),
+    };
+    let state = rect_tests::rectangle_state();
+    let pipeline = pso::graphics(device, roots, programs, &state).ok()?;
+    let built = make::Built {
+        pipeline,
+        stages: vec![
+            recipe::StageInfo::plain(root::VERTEX),
+            recipe::StageInfo::plain(root::PIXEL),
+        ],
+        topology: Topology::Rectangle,
+    };
+    Some(Pipeline::ready(describe::Kind::Vertex, built))
 }
 
 /// Hands the game a pipeline state standing for `pipeline`.
@@ -479,8 +539,44 @@ pub(crate) unsafe extern "system" fn create_query_heap(
         return E_INVALIDARG;
     }
     let desc = unsafe { desc.read_unaligned() };
-    let heap = Object::create(&QUERY_TABLE, QueryHeapState { desc });
+    let heap = Object::create(
+        &QUERY_TABLE,
+        QueryHeapState {
+            desc,
+            host: OnceLock::new(),
+        },
+    );
     unsafe { hand_over::<QueryHeapState>(heap, iid, out) }
+}
+
+/// The PC's query heap behind the game's query heap `object`, made the
+/// first time with the same type and count; `None` when there is none.
+///
+/// # Safety
+///
+/// `object` is null or a query heap Ravana made.
+pub(crate) unsafe fn query_heap_of(object: *const c_void) -> Option<ID3D12QueryHeap> {
+    if object.is_null() {
+        return None;
+    }
+    let heap = unsafe { Object::<QueryHeapState>::get(object) };
+    heap.host
+        .get_or_init(|| {
+            let device = crate::host::host()?.device();
+            let desc = D3D12_QUERY_HEAP_DESC {
+                Type: D3D12_QUERY_HEAP_TYPE(heap.desc[0].cast_signed()),
+                Count: heap.desc[1].max(1),
+                NodeMask: 0,
+            };
+            let mut made: Option<ID3D12QueryHeap> = None;
+            unsafe { device.CreateQueryHeap(&raw const desc, &raw mut made) }
+                .inspect_err(|error| {
+                    tracing::warn!(target: "d3d12", %error, kind = heap.desc[0], count = heap.desc[1], "no PC query heap");
+                })
+                .ok()?;
+            made
+        })
+        .clone()
 }
 
 /// `CreateCommandSignature(desc, root signature, iid, out)`.

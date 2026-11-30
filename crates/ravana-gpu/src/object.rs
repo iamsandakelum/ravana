@@ -170,6 +170,19 @@ pub(crate) unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
     left
 }
 
+/// Drops one reference of the object at `this` without freeing it, for
+/// objects whose memory is not a box of their own; returns how many are
+/// left.
+///
+/// # Safety
+///
+/// `this` is a live object of this type and the caller gives up one
+/// reference.
+pub(crate) unsafe fn unreference<T>(this: *mut c_void) -> u32 {
+    let object = unsafe { &*this.cast::<Object<T>>() };
+    object.header.count.fetch_sub(1, Ordering::AcqRel) - 1
+}
+
 /// `AddRef` and `Release` of an object that lives as long as the process.
 pub(crate) extern "system" fn fixed_count(_this: *mut c_void) -> u32 {
     1
@@ -220,12 +233,27 @@ pub(crate) unsafe fn hand_over<T: Kind>(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
+    unsafe { hand_over_with::<T>(object, iid, out, release::<T>) }
+}
+
+/// [`hand_over`] for an object whose last reference is dropped by
+/// `release`.
+///
+/// # Safety
+///
+/// As [`hand_over`]; `release` drops one reference of objects of kind `T`.
+pub(crate) unsafe fn hand_over_with<T: Kind>(
+    object: *mut c_void,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+) -> i32 {
     if out.is_null() || iid.is_null() {
-        unsafe { release::<T>(object) };
+        unsafe { release(object) };
         return if out.is_null() { S_FALSE } else { E_INVALIDARG };
     }
     let result = unsafe { query::<T>(object, iid, out) };
-    unsafe { release::<T>(object) };
+    unsafe { release(object) };
     result
 }
 
