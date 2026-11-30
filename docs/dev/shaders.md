@@ -1,0 +1,187 @@
+# Shaders and pipelines
+
+The game's shaders are machine code for the console's RDNA2 GPU. Ravana
+translates that machine code into DXIL, the program format Direct3D 12 takes on
+the PC, and builds PC pipelines from the result. Everything here is in
+`crates/ravana-shader` (decoding and translation) and
+`crates/ravana-gpu/src/pipeline` (pipelines, caches and the build threads).
+
+There is no compiler in the loop. Ravana builds each DXIL module in memory,
+writes the LLVM bitcode itself, and wraps it in a container under the hash the
+Direct3D runtime checks. Microsoft's DXIL validator is used only during
+development, when a Windows SDK provides it (`crates/ravana-d3d/src/validate.rs`).
+A player's PC never needs it.
+
+## Where the programs come from
+
+The game ships three kinds of shader data, all read from its own archives:
+
+| What | Format | Read by |
+|---|---|---|
+| shader archives | databases inside the game's packages; each record holds one deflate-packed shader container | `archive.rs` |
+| shader containers | DXBC-style containers whose bitcode was stripped, keeping the console compiler's *native* program for each stage | `container.rs`, `native.rs` |
+| the pipeline pack | every pipeline the console's driver built for the game, serialized the way the device's `Deserialize*PipelineStateX` methods take them back | `pack.rs` |
+
+The native program is the only executable form left, so it is what Ravana
+translates. The containers are named by the digest in their `HASH` part, and a
+pipeline names its stages' containers by that digest.
+
+## From RDNA2 to DXIL
+
+```mermaid
+flowchart LR
+    C[container stage] --> D[decode RDNA2<br/>isa/]
+    D --> B[basic blocks<br/>translate/cfg.rs]
+    B --> S[SSA values<br/>translate/ssa.rs]
+    S --> L[lower each instruction<br/>scalar, vector, memory, image...]
+    L --> M[DXIL module<br/>dxil/module.rs]
+    M --> W[bitcode + container + hash<br/>dxil/write.rs, dxil/container.rs]
+```
+
+The interesting decisions are in how the console's execution model maps onto
+the PC's.
+
+### Control flow is kept
+
+An RDNA2 wave branches only on scalar registers (`SCC`, `VCC`, `EXEC`, or a
+scalar compare), which every lane of the wave holds alike. So Ravana keeps the
+program's own control flow: every PC lane follows the same path the console
+wave would. Divergence lives in the execution mask, `EXEC`, which only decides
+which lanes' vector registers an instruction writes. There is no
+structurisation pass and no per-lane rewrite of the control flow graph.
+
+Lane masks such as `EXEC` and the results of vector compares are 64-bit values
+on the console. On the PC a compare's mask is assembled with a wave ballot, so
+code that reads the mask as a number (counts, first-lane searches) sees the
+same bits the console would.
+
+### Waves of 64 on a GPU of 32
+
+Most of the game's programs were compiled for waves of 64 lanes. NVIDIA GPUs run
+waves of 32. There are two ways to run a console wave of 64:
+
+- **Folded.** One PC wave of 32 carries the whole console wave, each PC lane
+  holding console lanes `l` and `l + 32` as two halves. Cross-lane operations
+  are exact, because both halves of every lane are in the same PC wave.
+- **Split.** Two PC waves of 32 each run one half. This is only correct when
+  nothing ties the halves together: no lane reads the other half, no mask is
+  read as a number, and no lane meets data-share memory another half's lane used
+  since a barrier. `translate/split.rs` proves that per program, and falls back
+  to folding when it cannot.
+
+### Memory
+
+Every global or buffer access goes through Ravana's page directory: the
+translated program looks up the 64 KiB page of the game address, finds the
+memory window and offset that hold it, and reads or writes there
+(`translate/memory.rs`). Addresses stored inside data work unchanged.
+
+### The other pieces
+
+| Module | Handles |
+|---|---|
+| `scalar.rs`, `vector.rs` | the scalar and vector units' arithmetic and logic |
+| `half.rs`, `double.rs`, `sdwa.rs` | 16-bit and mixed precision, 64-bit floats with their rounding mode, sub-dword operand selection |
+| `lanes.rs`, `reduce.rs`, `relative.rs` | DPP and cross-lane moves, the compiler's wave reductions, registers indexed at run time |
+| `image.rs`, `typed.rs`, `bytes.rs` | sampling, image loads and stores, typed buffer formats, byte and short accesses |
+| `places.rs` | where lanes put values in the data share (LDS) |
+| `vertex.rs`, `geometry.rs`, `mesh.rs`, `rect.rs`, `export.rs` | the vertex, geometry and mesh stages, the console's rectangle lists, and their exports |
+| `pixel.rs` | pixel inputs, interpolation, exports, and primitive-ordered sections as rasterizer-ordered views |
+| `bvh.rs` | the ray-tracing node test (`image_bvh_intersect_ray`), in software |
+
+## One root signature
+
+The console passes a stage its root arguments in user-data registers. On the
+PC every graphics pipeline shares one root signature, and every compute pipeline
+another (`pipeline/root.rs`). Each stage gets one root constant buffer at `b0`,
+which holds that stage's 256-byte *context*; resources and samplers are indexed
+straight from the descriptor heaps (Shader Model 6.6).
+
+The context is 64 dwords (`pipeline/recipe.rs`):
+
+| Dwords | Contents |
+|---|---|
+| 0-31 | user data: what the console's driver would load into the program's user registers |
+| 32 | the page directory's heap index |
+| 34-35 | the program's code address |
+| 36 and up | heap indices of samplers the program builds from constants |
+
+A *recipe*, made once per program, says where each root parameter lands, and
+fills the context at every draw or dispatch from the list's root arguments.
+Parameters past the stage's user-data registers are spilled by the console's
+driver to a table in title memory; the recipe fills that table too.
+
+Sharing one root signature means the driver never has to rebuild a pipeline
+because two programs declared their roots differently, and switching pipelines
+never resets root arguments.
+
+## Pipelines
+
+The game creates about 71,000 pipeline objects in a session and draws with a few
+thousand of them. A cold build in the driver can take from milliseconds to
+several seconds, and a draw that has to wait for one is a visible hitch. The
+strategy is to build early, build only what is used, and never build the same
+thing twice.
+
+```mermaid
+flowchart TD
+    G[game creates a pipeline] --> K[one Ravana pipeline per key<br/>pipeline/make.rs]
+    K --> Q{drawn before?}
+    Q -- "yes (pipeline/history.rs)" --> BG[background workers<br/>efficiency cores, below normal]
+    Q -- "first draw waits" --> FG[urgent worker<br/>normal priority]
+    BG --> L{in the pipeline library?}
+    FG --> L
+    L -- yes --> R[loaded at once]
+    L -- no --> D[driver build]
+    D -- "took 100 ms or more" --> S[saved to the library]
+```
+
+- **One per key.** However often the game creates the same pipeline, and through
+  whichever call, Ravana keeps one (`make.rs`). Each stage's program is translated
+  once and shared by every pipeline that uses it (`program.rs`).
+- **Workers, never the game's threads.** Background workers run on the efficiency
+  cores below normal priority and build what earlier runs drew with, waited-for
+  ones first. One more worker, at normal priority, builds only what a draw is
+  waiting for (`workers.rs`). Background building pauses when it would leave too
+  little free memory or commit for the game.
+- **Ahead of play.** `ravana warm` builds the pipelines earlier play drew with,
+  most-used first, before the game starts. It runs in processes started as the
+  prepared game image, so the driver files what it builds under the game's own
+  program, where the game's later requests will find it (`warm.rs`).
+- **Kept across runs.** Builds that took the driver 100 ms or more are kept in a
+  Direct3D 12 pipeline library on disk (`stored.rs`). Each is named by a hash of
+  everything the PC pipeline is made of: its programs' code, the root signature
+  and the fixed-function state. The library is a series of numbered files: the
+  newest is mapped read-only at start, and a save writes the next number, so a
+  file a running game has mapped is never replaced under it. The driver refuses
+  a library from another card or driver, so a stale one is never used.
+
+## Caches
+
+| Cache | Location | Keyed by |
+|---|---|---|
+| translated programs | `cache\shaders\<fingerprint>\` | the translator's fingerprint, then the container digest and stage |
+| pipeline library | `cache\pipelines\library\` | a hash of the PC pipeline's content |
+| play history | `cache\pipelines\` | which pipelines earlier runs drew with |
+
+The translator fingerprint is a hash of the translator's own source code, taken
+at build time (`crates/ravana-shader/build.rs`), so a build of Ravana whose
+translator differs never reads another's translations. Refusals are cached too: a program the translator does not take is
+not retried every run.
+
+> [!TIP]
+> Deleting `cache\shaders` is always safe; programs are translated again as they
+> are used. Deleting `cache\pipelines` is safe as well, but the next runs will
+> build pipelines in the driver again, and the first of them will hitch.
+
+## Checking the translator
+
+`ravana shaders` reads every program the game ships and decodes its machine
+code, without writing anything. With `--check` it also builds a pipeline of every
+translated program on this PC's graphics card. That uses every core and several
+gigabytes of memory, so run it on a machine you are not using for anything else.
+
+`ravana shaders --show <text>` prints the machine code of the programs whose name
+contains the text, or whose digest (as the logs name programs) starts with it.
+
+All 26,084 programs in the supported build translate and validate.
