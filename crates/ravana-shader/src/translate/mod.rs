@@ -186,6 +186,9 @@ pub(crate) struct Translator<'a> {
     /// The offsets of the lane reads of lanes a lane write surely wrote, in
     /// order.
     written: Vec<u32>,
+    /// Whether the lower half of each wave of 64 runs alone, holding every
+    /// register as the console does, its upper half starting no lane.
+    alone: bool,
     /// The group-shared array the halves trade through, once made.
     traded: Option<Value>,
     /// This PC lane's index in its wave.
@@ -282,8 +285,9 @@ pub(crate) fn translate_folded(
 }
 
 /// How each half of `program`'s waves of 64 can run on a PC wave of its
-/// own: a compute program whose groups are whole waves of 64 and whose
-/// halves nothing ties together; or why not, before translating.
+/// own: a compute program whose groups are whole waves of 64, or one wave
+/// partly filled, and whose halves nothing ties together; or why not,
+/// before translating.
 fn halves(
     program: &Program,
     instructions: &[Instruction],
@@ -292,7 +296,7 @@ fn halves(
     match (&program.io, program.stage) {
         (StageIo::Compute(dispatch), Stage::Cs) if program.wave64 => {
             let threads: u32 = dispatch.threads.iter().product();
-            if threads.is_multiple_of(64) {
+            if threads.is_multiple_of(64) || threads < 64 {
                 let group = places::Group {
                     threads: dispatch.threads,
                     coordinates: dispatch.thread_id_vgprs(),
@@ -336,6 +340,7 @@ fn translate_with(
         translator.barriers.clone_from(&plan.barriers);
         translator.trades.clone_from(&plan.trades);
         translator.written.clone_from(&plan.written);
+        translator.alone = plan.alone;
     }
     translator.far_jumps = (0..instructions.len())
         .filter(|&at| {
@@ -439,6 +444,7 @@ impl<'a> Translator<'a> {
             barriers: Vec::new(),
             trades: Vec::new(),
             written: Vec::new(),
+            alone: false,
             traded: None,
             lane: undef,
             context: undef,
@@ -650,10 +656,38 @@ impl<'a> Translator<'a> {
 
     /// What the halves trade at the instruction being lowered.
     fn trade(&self) -> Option<split::Trade> {
+        self.trade_at(self.at)
+    }
+
+    /// What the halves trade at the instruction at offset `offset`.
+    fn trade_at(&self, offset: u32) -> Option<split::Trade> {
         self.trades
-            .binary_search_by_key(&self.at, |&(offset, _)| offset)
+            .binary_search_by_key(&offset, |&(at, _)| at)
             .ok()
             .map(|at| self.trades[at].1)
+    }
+
+    /// The condition of the conditional branch `name` as the console takes
+    /// it, each half of a wave on a PC wave of its own: whether the pair
+    /// from field `field` is zero over the whole wave, each half's word
+    /// traded.
+    fn tied_condition(&mut self, name: &str, field: u8) -> Value {
+        let own = self.mask_word(field, 0);
+        let zero = self.int(0);
+        let set = self.compare(Predicate::Ne, own, zero);
+        let one = self.int(1);
+        let flag = self.select(set, one, zero);
+        let other = self.trade_halves(&[flag])[0];
+        let either = self.binary(Binary::Or, flag, other);
+        let predicate = if matches!(
+            name,
+            "s_cbranch_execz" | "s_cbranch_vccz" | "s_cbranch_scc0"
+        ) {
+            Predicate::Eq
+        } else {
+            Predicate::Ne
+        };
+        self.compare(predicate, either, zero)
     }
 
     /// The values the PC wave running the other half of this wave of 64
@@ -1121,22 +1155,30 @@ impl<'a> Translator<'a> {
         [host_threads, 1, 1]
     }
 
-    /// The lanes of a compute program whose groups are whole waves of 64,
-    /// each half running on a PC wave of its own, `flat` its thread's index
-    /// in the group; the PC thread-group size.
+    /// The lanes of a compute program whose groups are whole waves of 64, or
+    /// one wave partly filled, each half running on a PC wave of its own,
+    /// `flat` its thread's index in the group; the PC thread-group size. A
+    /// half's word of `EXEC` holds the lanes its PC wave runs.
     fn split_lanes(&mut self, dispatch: &Dispatch, flat: Value) -> [u32; 3] {
         self.halves = 1;
         let thirty_two = self.int(32);
         let bit = self.binary(Binary::And, flat, thirty_two);
         let zero = self.int(0);
         self.upper = Some(self.compare(Predicate::Ne, bit, zero));
-        let every = self.int(u32::MAX);
+        let total: u32 = dispatch.threads.iter().product();
+        let whole = total.is_multiple_of(64);
+        let every = if whole {
+            self.int(u32::MAX)
+        } else {
+            let yes = self.module.bool(true);
+            self.ballot(yes)
+        };
         self.set_scalar(EXEC_LO, every);
         self.set_scalar(EXEC_HI, every);
         self.thread_ids(dispatch, flat, 0);
-        self.exec_full = true;
+        self.exec_full = whole;
         self.active = [None, None];
-        [dispatch.threads.iter().product(), 1, 1]
+        [total, 1, 1]
     }
 
     /// Writes the thread IDs of console thread `thread` into the vector
@@ -1353,6 +1395,9 @@ impl<'a> Translator<'a> {
     /// The condition of the conditional branch `instruction`.
     fn branch_condition(&mut self, instruction: &Instruction) -> Result<Value, Refusal> {
         let name = instruction.name();
+        if let Some(split::Trade::Branch(field)) = self.trade_at(instruction.offset) {
+            return Ok(self.tied_condition(name, field));
+        }
         let zero = self.long(0);
         Ok(match name {
             "s_cbranch_scc0" => {

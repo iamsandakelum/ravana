@@ -195,6 +195,13 @@ const RAW_VIEW: u32 = 1;
 ///
 /// `destination` is 0 or a 32-byte descriptor slot.
 unsafe fn write_buffer_view(destination: u64, words: [u32; 4]) {
+    crate::trace::note_descriptor(destination, "buffer view", words);
+    if words == [0; 4] {
+        static NOTED: AtomicU64 = AtomicU64::new(0);
+        if NOTED.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::debug!(target: "d3d12", destination = format_args!("{destination:#x}"), "a buffer view of nothing is written");
+        }
+    }
     if destination != 0 {
         let slot = [words[0], words[1], words[2], words[3], 0, 0, 0, 0];
         unsafe { std::ptr::write_unaligned(destination as *mut [u32; 8], slot) };
@@ -269,6 +276,11 @@ unsafe fn write_texture_view(
     let counter = if words.is_some() { &NAMED } else { &UNNAMED };
     counter.fetch_add(1, Ordering::Relaxed);
     let words = words.unwrap_or_else(|| group::null_words(desc[1], writable));
+    crate::trace::note_descriptor(
+        destination,
+        "texture view",
+        [words[4], words[5], words[6], words[7]],
+    );
     unsafe { std::ptr::write_unaligned(destination as *mut [u32; 8], words) };
 }
 
@@ -315,7 +327,13 @@ unsafe fn texture_view(
 ) -> Option<[u32; 8]> {
     let address = unsafe { resource::address(resource) }?;
     let host = unsafe { resource::host_texture(resource) }?;
-    let texture = unsafe { host.resource().GetDesc() };
+    let shown = if writable {
+        host.twin()
+            .map_or_else(|| host.resource().clone(), |twin| twin.resource().clone())
+    } else {
+        host.resource().clone()
+    };
+    let texture = unsafe { shown.GetDesc() };
     let layers = u32::from(texture.DepthOrArraySize);
     let own = host.view_format(desc[0]);
     let (shape, format, mapping) = if writable {
@@ -362,10 +380,17 @@ unsafe fn texture_view(
     let first = host.group(key, || {
         let views = ready_views()?;
         GROUPS.fetch_add(1, Ordering::Relaxed);
+        if !crate::capture::wanted().is_empty() && unsafe { resource::written_texture(resource) }.is_some() {
+            static NAMED: AtomicU64 = AtomicU64::new(0);
+            if NAMED.fetch_add(1, Ordering::Relaxed) < 64 {
+                let callers = crate::watch::callers();
+                tracing::debug!(target: "d3d12", resource = format_args!("{:#x}", resource.addr()), writable, format, width = texture.Width, height = texture.Height, callers = format_args!("{callers:#x?}"), "a view group of a texture the GPU draws");
+            }
+        }
         if writable {
             let slots = views::reserve(1)?;
             let pc = group::unordered_access_desc(group::unordered_access_view(&shape, format));
-            views.unordered(slots.start, Some(host.resource()), &pc);
+            views.unordered(slots.start, Some(&shown), &pc);
             return Some(slots);
         }
         let all = group::shader_resource_views(&shape, format, mapping);
@@ -379,6 +404,18 @@ unsafe fn texture_view(
         }
         Some(slots)
     })?;
+    crate::trace::note_group(
+        first,
+        crate::trace::Shown {
+            resource: resource.addr() as u64,
+            format,
+            size: [
+                u32::try_from(texture.Width).unwrap_or(u32::MAX),
+                texture.Height,
+            ],
+            written: unsafe { resource::written_texture(resource) }.is_some(),
+        },
+    );
     Some(group::words(
         first,
         &texture,
@@ -400,12 +437,16 @@ pub(crate) unsafe extern "system" fn create_constant_buffer_view(
     desc: *const [u32; 3],
     destination: u64,
 ) {
-    let words = if desc.is_null() {
-        [0; 4]
-    } else {
-        let [low, high, bytes] = unsafe { desc.read_unaligned() };
+    let given = (!desc.is_null()).then(|| unsafe { desc.read_unaligned() });
+    let words = given.map_or([0; 4], |[low, high, bytes]| {
         view::constant(u64::from(low) | u64::from(high) << 32, bytes)
-    };
+    });
+    if words == [0; 4] {
+        static NOTED: AtomicU64 = AtomicU64::new(0);
+        if NOTED.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::debug!(target: "d3d12", destination = format_args!("{destination:#x}"), desc = ?given, "a constant buffer view of nothing is written");
+        }
+    }
     unsafe { write_buffer_view(destination, words) };
 }
 
@@ -594,7 +635,25 @@ pub(crate) unsafe extern "system" fn copy_simple(
     if destination == 0 || source == 0 || bytes == 0 {
         return;
     }
+    for index in 0..u64::from(count) {
+        let at = u64::from(step) * index;
+        crate::trace::note_descriptor(
+            destination + at,
+            "copy",
+            [low(source + at), high(source + at), 0, 0],
+        );
+    }
     unsafe { std::ptr::copy(source as *const u8, destination as *mut u8, bytes) };
+}
+
+/// The low half of `value`, for logs.
+const fn low(value: u64) -> u32 {
+    (value & 0xFFFF_FFFF) as u32
+}
+
+/// The high half of `value`, for logs.
+const fn high(value: u64) -> u32 {
+    (value >> 32) as u32
 }
 
 /// One side of a descriptor copy: its ranges' starts and sizes.
@@ -719,6 +778,7 @@ pub(crate) unsafe extern "system" fn copy(
             return;
         };
         if to != 0 && from != 0 {
+            crate::trace::note_descriptor(to, "copies", [low(from), high(from), 0, 0]);
             unsafe { std::ptr::copy(from as *const u8, to as *mut u8, length) };
         }
     }

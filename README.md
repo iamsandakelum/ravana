@@ -429,14 +429,15 @@ And two for shader and streaming reports:
 - [x] Console audio hardware: the audio co-processor, compressed audio streams and the effects processor
 - [x] The game's own libraries, loaded and started by Ravana
 - [x] Console game services, offline and all Ravana's own: task queues, one signed-in player, saves, local storage on drive `S:`, the game's installation and its parts, networking, display and narration
-- [x] The game runs its frame loop at a steady 30 frames per second (nothing drawn yet)
+- [x] The game runs its frame loop at a steady 30 frames per second
 
 **Graphics**
 - [ ] **Console Direct3D 12 translated to PC Direct3D 12** ← next
   - [x] The game's graphics memory opened on the card where it lies, with a page directory shaders read through
   - [x] Texture views, buffer views and samplers written the way translated shaders read them
   - [x] The game's pipelines built from its own pipeline pack on background threads, without the game waiting
-  - [ ] The game's command lists recorded and run on the card
+  - [x] The game's command lists recorded and run on the card: its start screen is drawn, at 30 frames per second
+  - [ ] Textures the game places in its own memory without a resource, and pipelines it derives from others
 - [x] Every shader the game ships read and its console graphics code decoded, with nothing unknown (`ravana shaders`)
 - [x] PC shader programs written entirely by Ravana (no Microsoft compiler needed), accepted by Direct3D 12 and run on the graphics card
 - [ ] Shader recompiler: console GPU code to PC shaders (99.7 % of the game's programs so far)
@@ -560,11 +561,12 @@ Finally it runs the game's start-up code as normal.
 - **Content-addressed descriptors.** Console resource descriptors are resolved
   on the graphics card from their contents, so copying them costs nothing.
 - **Exact wave translation.** Console shaders keep their own control flow.
-  Where nothing ties the two halves of a 64-wide wave together, a compute
-  program runs each half as a 32-wide PC wave of its own (367 programs so
-  far); elsewhere each PC lane carries two console lanes. Work a program can
-  never use, such as the empty upper half of a pixel wave, is folded away
-  before the driver sees it.
+  A compute program runs each half of a 64-wide wave as a 32-wide PC wave of
+  its own, even where the halves are tied together: they trade what they
+  share through group memory, so every result is the console's (940 of the
+  1,154 such programs); elsewhere each PC lane carries two console lanes.
+  Work a program can never use, such as the empty upper half of a pixel
+  wave, is folded away before the driver sees it.
 - **No mid-game compiles.** Every pipeline the game can create is built ahead
   of time from the game's own pipeline cache.
 </details>

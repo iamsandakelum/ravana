@@ -27,8 +27,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS, D3D12_TEXTURE_BARRIER,
-    D3D12_TEXTURE_BARRIER_FLAGS, ID3D12CommandAllocator, ID3D12Device4, ID3D12Device10,
-    ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_TEXTURE_BARRIER_FLAGS, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12CommandAllocator, ID3D12Device4,
+    ID3D12Device10, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
@@ -84,6 +85,63 @@ mod group {
 /// Barriers whose form the PC refused, replaced, and dropped, since the
 /// last count.
 static REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Copies between depth textures and their colour twins since the last
+/// count.
+static TWIN_COPIES: AtomicU64 = AtomicU64::new(0);
+
+/// The copy sync.
+const COPY_SYNC: u32 = 0x200;
+
+/// Whether PC layout `layout` is one of unordered access.
+const fn unordered(layout: u32) -> bool {
+    matches!(layout, 3 | 20 | 26)
+}
+
+/// Records into `list` a copy of subresources `range` of PC texture `from`
+/// into the same subresources of `to`, which has the same shape.
+fn copy_sides(
+    list: &ID3D12GraphicsCommandList7,
+    from: &ID3D12Resource,
+    to: &ID3D12Resource,
+    range: D3D12_BARRIER_SUBRESOURCE_RANGE,
+) {
+    if range.IndexOrFirstMipLevel == u32::MAX {
+        unsafe { list.CopyResource(to, from) };
+        return;
+    }
+    let desc: D3D12_RESOURCE_DESC = unsafe { from.GetDesc() };
+    let levels = u32::from(desc.MipLevels.max(1));
+    let indices: Vec<u32> = if range.NumMipLevels == 0 {
+        vec![range.IndexOrFirstMipLevel]
+    } else {
+        (range.FirstArraySlice..range.FirstArraySlice + range.NumArraySlices.max(1))
+            .flat_map(|slice| {
+                (range.IndexOrFirstMipLevel..range.IndexOrFirstMipLevel + range.NumMipLevels)
+                    .map(move |level| level + slice * levels)
+            })
+            .collect()
+    };
+    for index in indices {
+        let side = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: ManuallyDrop::new(Some(resource.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: index,
+            },
+        };
+        let (destination, source) = (side(to), side(from));
+        unsafe { list.CopyTextureRegion(&raw const destination, 0, 0, 0, &raw const source, None) };
+        drop(ManuallyDrop::into_inner(destination.pResource));
+        drop(ManuallyDrop::into_inner(source.pResource));
+    }
+}
+
+/// Copies between depth textures and their colour twins since the last
+/// count.
+pub(crate) fn twin_copies() -> u64 {
+    TWIN_COPIES.swap(0, Ordering::Relaxed)
+}
 
 /// A group of barriers, as the game passes it.
 #[repr(C)]
@@ -409,6 +467,12 @@ pub(super) fn texture_transition(
     record_texture(list, global, [before.2, after.2], 0, resource, all);
 }
 
+/// Records into `list` the full barrier: everything before done and seen
+/// by everything after.
+pub(super) fn full_barrier(list: &ID3D12GraphicsCommandList7) {
+    record_global(list, FULL);
+}
+
 /// The full barrier every queue takes: everything before done and seen by
 /// everything after.
 const FULL: Global = Global {
@@ -713,6 +777,17 @@ impl Recorder {
             return;
         };
         let layout = layout.map(pc_layout);
+        if let Some(twin) = texture.made_twin()
+            && self.twin_barrier(
+                texture.resource(),
+                twin.resource(),
+                global,
+                layout,
+                subresources,
+            )
+        {
+            return;
+        }
         let pc = texture.resource();
         let class = class_of(pc);
         let kind = self.kind;
@@ -763,6 +838,98 @@ impl Recorder {
         if let Some(list) = self.list() {
             record_texture(list, global, layout, flags, pc, range);
         }
+    }
+
+    /// A barrier the game makes on a depth texture shaders write through
+    /// its colour twin, `depth` and `twin` the two PC textures: moving it
+    /// into unordered access copies the depth texture into the twin, as
+    /// shaders write the twin from then on; moving it out of unordered
+    /// access copies the twin back before the depth texture is used again;
+    /// staying in unordered access orders the twin's writes. The depth
+    /// texture waits in the copy-source layout while the twin is in use.
+    /// Whether the barrier was one of these.
+    fn twin_barrier(
+        &mut self,
+        depth: &ID3D12Resource,
+        twin: &ID3D12Resource,
+        global: Global,
+        layout: [u32; 2],
+        subresources: [u32; 6],
+    ) -> bool {
+        let into = !unordered(layout[0]) && unordered(layout[1]);
+        let out = unordered(layout[0]) && !unordered(layout[1]);
+        let kind = self.kind;
+        if !into && !out {
+            if unordered(layout[0]) {
+                self.record_global_barrier(global_of(kind, global));
+                return true;
+            }
+            return false;
+        }
+        let range = subresources_of(subresources, depth);
+        let sync = global.sync.map(|sync| match sync & SYNC_MASK {
+            0 => D3D12_BARRIER_SYNC_ALL.0.cast_unsigned(),
+            sync => sync,
+        });
+        let class = class_of(depth);
+        let move_depth = |list: &ID3D12GraphicsCommandList7, sides: [(u32, u32, u32); 2]| {
+            let form = Global {
+                sync: [sides[0].0, sides[1].0],
+                access: [sides[0].1, sides[1].1],
+            };
+            let layouts = [sides[0].2, sides[1].2];
+            let global = if takes(kind, form, Some((layouts, 0, class))) {
+                form
+            } else {
+                FULL
+            };
+            record_texture(list, global, layouts, 0, depth, range);
+        };
+        let Some(list) = self.list().cloned() else {
+            return true;
+        };
+        let copy_source = (COPY_SYNC, 0x800, 7);
+        if into {
+            let before = if layout[0] == u32::MAX {
+                (
+                    D3D12_BARRIER_SYNC_NONE.0.cast_unsigned(),
+                    D3D12_BARRIER_ACCESS_NO_ACCESS.0.cast_unsigned(),
+                    u32::MAX,
+                )
+            } else {
+                (sync[0], layout_access(layout[0]), layout[0])
+            };
+            move_depth(&list, [before, copy_source]);
+            if layout[0] != u32::MAX {
+                copy_sides(&list, depth, twin, range);
+            }
+            record_global(
+                &list,
+                Global {
+                    sync: [COPY_SYNC, sync[1]],
+                    access: [0x400, UNORDERED],
+                },
+            );
+        } else {
+            record_global(
+                &list,
+                Global {
+                    sync: [sync[0], COPY_SYNC],
+                    access: [UNORDERED, 0x800],
+                },
+            );
+            move_depth(&list, [copy_source, (COPY_SYNC, 0x400, 8)]);
+            copy_sides(&list, twin, depth, range);
+            move_depth(
+                &list,
+                [
+                    (COPY_SYNC, 0x400, 8),
+                    (sync[1], layout_access(layout[1]), layout[1]),
+                ],
+            );
+        }
+        TWIN_COPIES.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// `Barrier(groups, count)`: the enhanced barriers, group by group.

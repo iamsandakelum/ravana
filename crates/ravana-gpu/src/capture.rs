@@ -27,6 +27,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DE
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
+use crate::record::Snapshot;
 use crate::submit::{HostQueue, Step};
 use crate::sync::Signalled;
 use crate::texture::HostTexture;
@@ -133,7 +134,7 @@ struct Frame {
 }
 
 /// A readback buffer of `bytes`.
-fn readback(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Resource> {
+pub(crate) fn readback(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Resource> {
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_READBACK,
         ..Default::default()
@@ -422,9 +423,10 @@ fn save_all(number: u64, pending: &[Pending]) {
 }
 
 /// Saves `pending`, copies made within the lists of the game's frame
-/// `number`, on a thread of its own once the frames after it are done.
-pub(crate) fn checkpoints(number: u64, pending: Vec<Pending>) {
-    if pending.is_empty() {
+/// `number`, and logs `snapshots`, what its draws read, on a thread of its
+/// own once the frames after it are done.
+pub(crate) fn checkpoints(number: u64, pending: Vec<Pending>, snapshots: Vec<Snapshot>) {
+    if pending.is_empty() && snapshots.is_empty() {
         return;
     }
     let Some(order) = crate::present::order() else {
@@ -438,12 +440,15 @@ pub(crate) fn checkpoints(number: u64, pending: Vec<Pending>) {
             while unsafe { finished.fence().GetCompletedValue() } < number + CHECKPOINT_FRAMES {
                 if started.elapsed() >= CHECKPOINT_WAIT {
                     tracing::warn!(target: "d3d12", frame = number, "the frames after a captured frame did not finish");
-                    std::mem::forget(pending);
+                    std::mem::forget((pending, snapshots));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             save_all(number, &pending);
+            for snapshot in &snapshots {
+                log_snapshot(number, snapshot);
+            }
         });
     if let Err(error) = spawned {
         tracing::warn!(target: "d3d12", %error, "no thread to save a captured frame's checkpoints");
@@ -514,6 +519,47 @@ fn copy_touched(
         tracing::warn!(target: "d3d12", %error, "no thread to save a captured frame's textures");
     }
     Ok(())
+}
+
+/// Logs what one draw of the game's frame `number` read, piece by piece:
+/// the words, and for vertices and views their values as floats too.
+fn log_snapshot(number: u64, snapshot: &Snapshot) {
+    let mut mapped = std::ptr::null_mut();
+    if unsafe { snapshot.buffer.Map(0, None, Some(&raw mut mapped)) }.is_err() {
+        return;
+    }
+    for (label, at, placed) in &snapshot.pieces {
+        let Some((offset, bytes)) = *placed else {
+            tracing::debug!(target: "d3d12", frame = number, draw = snapshot.draw, piece = label, at = format_args!("{at:#x}"), "traced draw data outside the arenas");
+            continue;
+        };
+        let count = usize::try_from(bytes / 4).unwrap_or(0);
+        let start = mapped
+            .cast::<u8>()
+            .wrapping_add(usize::try_from(offset).unwrap_or(0));
+        let words: Vec<u32> = (0..count)
+            .map(|index| {
+                let at = start.wrapping_add(index * 4);
+                u32::from_le_bytes(unsafe { at.cast::<[u8; 4]>().read() })
+            })
+            .collect();
+        let floats: Vec<f32> = if label.starts_with("vertices") || label.ends_with("view") {
+            words.iter().map(|&word| f32::from_bits(word)).collect()
+        } else {
+            Vec::new()
+        };
+        tracing::debug!(
+            target: "d3d12",
+            frame = number,
+            draw = snapshot.draw,
+            piece = label,
+            at = format_args!("{at:#x}"),
+            words = format_args!("{words:08x?}"),
+            floats = ?floats,
+            "traced draw data"
+        );
+    }
+    unsafe { snapshot.buffer.Unmap(0, None) };
 }
 
 /// Where the first level of a texture of `desc` goes in a readback buffer:

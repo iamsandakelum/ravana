@@ -491,10 +491,10 @@ unsafe extern "system" fn present(
     let value = match (queue.host(), crate::present::order()) {
         (Some(host), Some(order)) => {
             let value = order.next();
-            if let Some((touched, checkpoints)) = crate::trace::presented(value) {
-                log_traced(value, shown.as_ref(), &touched);
-                crate::capture::touched(host, value, touched);
-                crate::capture::checkpoints(value, checkpoints);
+            if let Some(traced) = crate::trace::presented(value) {
+                log_traced(value, shown.as_ref(), &traced.touched);
+                crate::capture::touched(host, value, traced.touched);
+                crate::capture::checkpoints(value, traced.checkpoints, traced.snapshots);
             }
             let mut steps = Vec::with_capacity(2);
             steps.push(Step::Signal(order.finished().clone(), value));
@@ -740,6 +740,8 @@ fn log_draws(frames: u32) {
         queries_dropped = unqueried,
         unordered_clears = cleared,
         unordered_clears_dropped = uncleared,
+        twin_copies = record::twin_copies(),
+        twins = crate::texture::twins(),
         code_kib = crate::own::made() >> 10,
         "draws and dispatches recorded"
     );
