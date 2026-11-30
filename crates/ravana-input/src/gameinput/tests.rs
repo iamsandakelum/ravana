@@ -8,9 +8,9 @@ use std::sync::{Mutex, PoisonError};
 
 use super::{
     BLOCKING, CONNECTED, DEVICE, DEVICE_ID, DEVICE_NOT_FOUND, Device, E_NOTIMPL, GAMEPAD, Hub,
-    READING_NOT_FOUND, Reading, create, current_reading, device_info, find_from_id, gamepad_state,
-    next_reading, on_press, previous_reading, publish, reading_release, register_device,
-    register_reading, sequence_number, temporal_reading, unregister_callback,
+    READING_NOT_FOUND, Reading, create, current_reading, delivery, device_info, find_from_id,
+    gamepad_state, next_reading, on_press, previous_reading, publish, reading_release,
+    register_device, register_reading, sequence_number, temporal_reading, unregister_callback,
 };
 use crate::pad::{self, Pad};
 
@@ -116,6 +116,37 @@ fn reads_the_pad() {
     }
 }
 
+/// A reading the game reads counts as delivered; while a change of
+/// buttons is unread, a change of sticks alone waits, so a game comparing
+/// a reading with the one before never misses the edge.
+#[test]
+fn holds_sticks_behind_unread_buttons() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let first = newest();
+    state(first);
+    publish(Pad::default());
+    let rest = newest();
+    state(rest);
+    let pressed = Pad {
+        buttons: pad::A,
+        ..Pad::default()
+    };
+    let edge = publish(pressed).unwrap();
+    let moved = Pad {
+        left_y: 0.5,
+        ..pressed
+    };
+    assert_eq!(publish(moved), None);
+    assert!(delivery().sequence < edge);
+    let read = newest();
+    assert_eq!(state(read), pressed);
+    assert!(delivery().sequence >= edge);
+    assert_eq!(publish(moved), Some(edge + 1));
+    for reading in [first, rest, read] {
+        unsafe { reading_release(reading) };
+    }
+}
+
 /// Device callbacks report the pad, connected: during a blocking
 /// enumeration before the registration returns, during an asynchronous one
 /// on the input thread's next read, and never for kinds the pad does not
@@ -217,8 +248,10 @@ fn tells_of_each_press_once() {
 }
 
 /// The listener hears once of a press the game takes, though the reading
-/// where the button went down was passed over, and not again as the game
-/// takes the reading again or walks back.
+/// where the button went down was passed over for one with another button
+/// down too (a change of sticks alone would be held back until the press
+/// was read), and not again as the game takes the reading again or walks
+/// back.
 #[test]
 fn tells_the_listener_of_presses() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
@@ -234,8 +267,7 @@ fn tells_the_listener_of_presses() {
         ..Pad::default()
     });
     publish(Pad {
-        buttons: pad::A,
-        left_x: 0.5,
+        buttons: pad::A | pad::B,
         ..Pad::default()
     });
     let pressed = newest();
@@ -254,7 +286,7 @@ fn tells_the_listener_of_presses() {
     assert_eq!(state(stepped.cast()).buttons, pad::A);
     assert_eq!(
         *NOTED.lock().unwrap_or_else(PoisonError::into_inner),
-        [pad::A]
+        [pad::A | pad::B]
     );
     for reading in [calm, pressed, again, stepped.cast()] {
         unsafe { reading_release(reading) };

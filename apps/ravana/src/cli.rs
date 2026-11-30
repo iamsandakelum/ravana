@@ -123,6 +123,12 @@ pub(crate) enum Command {
     Doctor,
     /// Shows where Ravana reads the game and where it writes its own data.
     Paths,
+    /// Prints every key of every situation and what it presses, with the changes in `[controls]`.
+    Controls {
+        /// Prints the default keys, ignoring `[controls]`.
+        #[arg(long)]
+        defaults: bool,
+    },
     /// Lists what the game executable and the DLLs beside it import.
     Census {
         /// Also list every imported function.

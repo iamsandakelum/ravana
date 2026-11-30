@@ -15,6 +15,7 @@ clap.workspace = true
 ravana-core.workspace = true
 ravana-d3d.workspace = true
 ravana-formats.workspace = true
+ravana-input.workspace = true
 ravana-loader.workspace = true
 ravana-pe.workspace = true
 ravana-shader.workspace = true

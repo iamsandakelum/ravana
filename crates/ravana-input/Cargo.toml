@@ -9,6 +9,9 @@ publish.workspace = true
 authors.workspace = true
 
 [dependencies]
+ravana-sys.workspace = true
+ravana-title.workspace = true
+toml.workspace = true
 tracing.workspace = true
 
 [dependencies.windows]

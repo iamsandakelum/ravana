@@ -21,6 +21,8 @@ pub(crate) struct Prepared {
     pub(crate) image: PathBuf,
     /// The game's build, in words.
     pub(crate) build: String,
+    /// The executable's hash, which names the build to the runtime.
+    pub(crate) hash: String,
     /// Whether Ravana knows the build.
     pub(crate) known: bool,
     /// The game's own libraries prepared beside it.
@@ -60,6 +62,7 @@ pub(crate) fn prepare_game(config: &Config) -> Result<Prepared> {
         game_dir: game_dir.to_path_buf(),
         image,
         build,
+        hash,
         known: known.is_some(),
         libraries,
     })
@@ -82,10 +85,11 @@ pub(crate) struct Options {
 ///
 /// # Errors
 ///
-/// Returns an error when the game folder is not configured, the image
-/// cannot be prepared, the runtime library is missing, or the process
-/// cannot be started.
+/// Returns an error when `[controls]` has mistakes, the game folder is not
+/// configured, the image cannot be prepared, the runtime library is
+/// missing, or the process cannot be started.
 pub(crate) fn run(config: &Config, options: Options) -> Result<ExitCode> {
+    let controls = crate::controls::summary(&crate::controls::table(config, false)?);
     match crate::session::surface(options.plain) {
         Some(surface) => crate::session::run(
             config,
@@ -95,13 +99,14 @@ pub(crate) fn run(config: &Config, options: Options) -> Result<ExitCode> {
                 verbose: options.verbose,
             },
         ),
-        None => plain(config, options.warm),
+        None => plain(config, options.warm, &controls),
     }
 }
 
 /// The game's command: the prepared image `game` in its folder, told where
-/// Ravana's home and the game are, the console to imitate, the `output` to
-/// make unless it makes its own, and the log `log` to write.
+/// Ravana's home and the game are, its build, the settings file read, the
+/// console to imitate, the `output` to make unless it makes its own, and
+/// the log `log` to write.
 pub(crate) fn game_command(
     config: &Config,
     game: &Prepared,
@@ -111,6 +116,7 @@ pub(crate) fn game_command(
     let mut command = Command::new(&game.image);
     command
         .current_dir(&game.game_dir)
+        .env("RAVANA_BUILD", &game.hash)
         .env("RAVANA_LOG_FILE", log)
         .env("RAVANA_HOME", &config.home)
         .env("RAVANA_GAME_DIR", &game.game_dir)
@@ -121,19 +127,24 @@ pub(crate) fn game_command(
         Some(output) => command.env("RAVANA_OUTPUT", output.key()),
         None => command.env_remove("RAVANA_OUTPUT"),
     };
+    match &config.source {
+        Some(source) => command.env("RAVANA_CONFIG", source),
+        None => command.env_remove("RAVANA_CONFIG"),
+    };
     command
 }
 
 /// Prepares and starts the game, after building the pipelines not yet
 /// built for it unless `warm` is false, with its log lines as they come
-/// under a banner; waits for it, and says how it ended.
+/// under a banner that names the `controls` in use; waits for it, and says
+/// how it ended.
 ///
 /// # Errors
 ///
 /// Returns an error when the game folder is not configured, the image
 /// cannot be prepared, the runtime library is missing, or the process
 /// cannot be started.
-fn plain(config: &Config, warm: bool) -> Result<ExitCode> {
+fn plain(config: &Config, warm: bool, controls: &str) -> Result<ExitCode> {
     let game = prepare_game(config)?;
     if warm {
         let _ = crate::warm::before_play(config, &game, false);
@@ -158,6 +169,7 @@ fn plain(config: &Config, warm: bool) -> Result<ExitCode> {
             &[
                 ("build", build),
                 ("console", config.console.name().to_owned()),
+                ("controls", controls.to_owned()),
                 ("game", crate::locate::shown(config)),
                 ("image", prepared.display().to_string()),
                 ("libraries", libraries.join(", ")),
@@ -174,7 +186,9 @@ fn plain(config: &Config, warm: bool) -> Result<ExitCode> {
     ravana_sys::console::hold_interrupts();
     let status = game
         .wait()
-        .with_context(|| format!("waiting for {}", prepared.display()))?;
+        .with_context(|| format!("waiting for {}", prepared.display()));
+    ravana_sys::accessibility::restore(&ravana_input::accessibility_record(&config.home));
+    let status = status?;
     let code = status.code().unwrap_or(-1);
     eprintln!("\n{}", crate::session::describe_exit(code));
     Ok(if code == 0 {

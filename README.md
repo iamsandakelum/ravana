@@ -363,6 +363,7 @@ which it chose and why (`vrr: not needed`, `vrr: on` or `vrr: off`).
 | `ravana warm [--jobs <n>] [--for <seconds>] [--most <n>] [--again]` | Builds the game's pipelines ahead of play, with a live panel, and picks up where an earlier one stopped. It runs as many builds at once as your processor's threads and free memory allow (up to two thirds of the threads, leaving 4 GB of RAM free); `--jobs` sets fewer or more. `--for` and `--most` stop it after a time or a number of pipelines, to warm a little at a time; `--again` builds every one again |
 | `ravana doctor` | Checks your PC and your dump. Changes nothing |
 | `ravana paths` | Shows where Ravana reads the game and where it keeps its own files |
+| `ravana controls [--defaults]` | Prints every key of every situation and what it presses on the controller, with your changes from `[controls]` (or without them) |
 | `ravana get dlss` · `fsr` · `d3d12` | Downloads an [optional extra](#optional-extras) from its maker |
 | `ravana get bcpack <file>` | Imports the [BCPack decoder tables](#optional-extras) the game's streamed textures need, from a file you have. Nothing is downloaded |
 | `ravana census [--list]` | For the curious: lists what the game's program and libraries ask of the system |
@@ -379,7 +380,9 @@ Every command accepts these options:
 
 ## Settings
 
-Put a `ravana.toml` next to `ravana.exe`, or name one with `--config`:
+Put a `ravana.toml` next to `ravana.exe` (or in the folder you run it from, or
+in `%LOCALAPPDATA%\Ravana`), or name one with `--config`; its `[controls]`
+table is described under [Changing keys](#changing-keys):
 
 ```toml
 [paths]
@@ -416,59 +419,139 @@ the run's banner and its log all say where the folder came from.
 
 ## Controls
 
-> [!NOTE]
-> **Full keyboard and mouse controls are being built.** What works today is a
-> temporary map, shown at the end of this section, that presses the controller's
-> buttons from a few keys so you can get through the first screens. Everything
-> below it is what Ravana is building; each part moves to "works today" as it
-> lands.
+Xbox controllers work as on the console: the game sees one controller,
+always connected, made of every controller Windows sees and the keyboard and
+mouse, all at once. Use whichever is in your hands; both work at any moment.
 
-Xbox controllers work today: the game sees one controller, always connected,
-made of every controller Windows sees and the keyboard and mouse, all at once.
+### Keyboard and mouse
 
-### What keyboard and mouse players get
+The keys follow what you are doing, the way players of the series' PC
+releases expect. Ravana reads what the game shows (a menu, the map, a weapon
+or radio wheel) and where you sit (on foot, at the wheel, on a bicycle, at
+the controls of an aircraft, in a passenger seat), and each key does the
+natural thing there: <kbd>W</kbd> walks on foot and accelerates in a car,
+<kbd>Space</kbd> jumps on foot and pulls the handbrake in a car,
+<kbd>Enter</kbd> and a left click accept in menus. Every key is placed on the
+game's own actions, from the game's own pad layout, so a key always does
+exactly what the game's button for that action does, short and long presses
+included.
 
-- **Keys that follow what you are doing**, the way players of the series' PC
-  releases expect: on foot, in a fight, driving, riding, flying, sailing,
-  swimming, on the phone, on the weapon and radio wheels, and in menus. The same
-  key does the natural thing in each: <kbd>W</kbd> walks on foot and accelerates
-  in a car, <kbd>Space</kbd> jumps on foot and pulls the handbrake in a car.
-- **True one-to-one mouse aim.** The mouse turns the camera itself, through the
-  game's own camera, with no pretend thumbstick, no acceleration and no dead
-  zone, and with separate sensitivity for walking, aiming and driving.
-- **The mouse in menus.** A pointer on the pause menu, the map and dialogs, with
-  the wheel to scroll and zoom.
-- **Every key yours to change.** Every action can be rebound for each situation,
-  with a warning when two actions share a key, in Ravana's F1 menu. A page in
-  the game's own settings menu, in the game's own look, is being looked into.
-- **Prompts that show your keys.** Every on-screen hint shows the key you bound,
-  drawn as a keycap in the game's own style, and switches back to controller
-  buttons the moment you pick up a controller.
+| | Works today | Being built |
+|---|---|---|
+| Menus and the first screens | Keys (<kbd>Enter</kbd> accepts, <kbd>Esc</kbd> goes back, the arrows move), a left click to accept, a right click to go back, the wheel to scroll | A pointer that hovers over items: the game's menus read none, so the full map's own pointer comes first |
+| Playing | | Every key below, placed on the game's own pad layout and tested against it, then checked in game once the story loads. The mouse turning the camera one-to-one (until then it turns it through the right stick) |
+| Prompts | | Every on-screen hint drawn as a keycap of *your* key, switching back to controller buttons the moment you pick one up |
+| Changing keys | `[controls]` in `ravana.toml`, applied while you play | A controls page in Ravana's <kbd>F1</kbd> menu, and one in the game's own settings menu being looked into |
 
-### Default keys (being built)
+Keys count only while the game's window is in front, and Ravana never keeps
+or logs what you type anywhere else.
 
-| | Keys |
+#### Default keys
+
+| On foot | |
 |---|---|
-| **On foot** | <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> move · <kbd>Shift</kbd> sprint · <kbd>Space</kbd> jump · <kbd>Ctrl</kbd> crouch · <kbd>F</kbd> enter a vehicle · <kbd>Q</kbd> take cover · <kbd>R</kbd> reload · <kbd>E</kbd> interact |
-| **Weapons** | Left mouse fire · Right mouse aim · <kbd>Tab</kbd> weapon wheel · mouse wheel next or previous weapon |
-| **Driving** | <kbd>W</kbd> accelerate · <kbd>S</kbd> brake and reverse · <kbd>A</kbd> <kbd>D</kbd> steer · <kbd>Space</kbd> handbrake · <kbd>F</kbd> get out · <kbd>E</kbd> horn · <kbd>H</kbd> headlights · <kbd>Q</kbd> radio wheel |
-| **Everywhere** | <kbd>C</kbd> look behind · <kbd>V</kbd> camera view · <kbd>↑</kbd> phone · <kbd>Esc</kbd> pause · <kbd>M</kbd> map |
+| Move | <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> |
+| Sprint · jump · crouch | <kbd>Shift</kbd> · <kbd>Space</kbd> · <kbd>Ctrl</kbd> |
+| Enter a vehicle, interact | <kbd>F</kbd> or <kbd>E</kbd> |
+| Take cover · melee | <kbd>Q</kbd> · <kbd>R</kbd> |
+| Fire · aim | Left mouse · right mouse |
+| Holster (tap) · weapon wheel (hold) | <kbd>Tab</kbd> |
+| Look behind · camera view | <kbd>C</kbd> · <kbd>V</kbd> |
+| Phone · radar · detonate | Middle mouse or <kbd>↑</kbd> · <kbd>Z</kbd> · <kbd>G</kbd> |
+| Character wheel (hold) | <kbd>Left Alt</kbd>, which never fires with <kbd>Alt</kbd>+<kbd>Tab</kbd> or <kbd>Alt</kbd>+<kbd>Enter</kbd> |
+| Rest | <kbd>X</kbd> |
+| Pause · map | <kbd>Esc</kbd> or <kbd>P</kbd> · <kbd>M</kbd> |
+| Arrow keys | The d-pad, tapped or held as on the controller |
 
-### What works today (temporary)
+Aiming has keys of its own (<kbd>G</kbd> throws, the wheel zooms a scope)
+that take over once Ravana reads when the game aims; until then aiming uses
+the keys above, with <kbd>Q</kbd> always a quick tap so it never throws.
+Swimming and under a parachute the same keys press the same buttons:
+<kbd>Shift</kbd> swims fast and opens the parachute.
 
-The keyboard and mouse count only while the game's window has the focus:
-
-| Key | Presses the controller's |
+| Driving a car, boat or motorbike | |
 |---|---|
-| <kbd>Enter</kbd> or <kbd>Space</kbd> | A |
-| <kbd>Esc</kbd> or <kbd>Backspace</kbd> | B |
-| <kbd>X</kbd> / <kbd>Y</kbd> | X / Y |
-| <kbd>Tab</kbd> | View |
-| <kbd>P</kbd> | Menu |
-| <kbd>Q</kbd> / <kbd>E</kbd> | Left / right shoulder |
-| Arrow keys | D-pad |
-| <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> | Left stick |
-| Moving the mouse | Right stick |
+| Accelerate · brake and reverse | <kbd>W</kbd> · <kbd>S</kbd> |
+| Steer · lean | <kbd>A</kbd> <kbd>D</kbd> · <kbd>Shift</kbd> <kbd>Ctrl</kbd> |
+| Handbrake · get out | <kbd>Space</kbd> · <kbd>F</kbd> |
+| Horn · headlights | <kbd>E</kbd> · <kbd>H</kbd> (hold <kbd>X</kbd> to duck) |
+| Vehicle menu (hold) | <kbd>Q</kbd> |
+| Fire from the vehicle | Left mouse |
+| Indicators | <kbd>←</kbd> <kbd>→</kbd> |
+
+| Riding a bicycle | |
+|---|---|
+| Pedal · rear brake · front brake | <kbd>W</kbd> · <kbd>S</kbd> · <kbd>Q</kbd> |
+| Hop · get off · bell | <kbd>Space</kbd> · <kbd>F</kbd> · <kbd>E</kbd> |
+
+| Flying | |
+|---|---|
+| Throttle up · down | <kbd>W</kbd> · <kbd>S</kbd> |
+| Turn left · right | <kbd>A</kbd> · <kbd>D</kbd> |
+| Pitch · roll | <kbd>Num8</kbd> <kbd>Num5</kbd> · <kbd>Num4</kbd> <kbd>Num6</kbd> (or <kbd>I</kbd> <kbd>K</kbd> · <kbd>J</kbd> <kbd>L</kbd>) |
+| Fire · landing gear | Left mouse or <kbd>Space</kbd> · <kbd>G</kbd> |
+
+| Menus | |
+|---|---|
+| Accept · back | <kbd>Enter</kbd> or left click · <kbd>Esc</kbd>, <kbd>Backspace</kbd> or right click |
+| Options | <kbd>Space</kbd> · <kbd>Tab</kbd> |
+| Tabs · pages | <kbd>Q</kbd> <kbd>E</kbd> · <kbd>Page Down</kbd> <kbd>Page Up</kbd> |
+| Move | Arrow keys or <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> |
+| Scroll | The wheel (sideways with <kbd>Shift</kbd>) |
+
+On the weapon and radio wheels the mouse points at a slot and the mouse
+wheel steps through its items. `ravana controls` prints every key of every
+situation, and what it presses.
+
+#### The mouse
+
+While you play and in menus the pointer is hidden and kept in the game's
+window, so a click never lands on the desktop. It is let go whenever the
+window is behind another, moved or minimised, and <kbd>F9</kbd> lets it go
+and takes it back; clicking in the window takes it back too, and that click
+does not reach the game. While Ravana runs, pressing <kbd>Shift</kbd> five
+times does not open the Sticky Keys dialog; Windows' own setting is put back
+when the game ends.
+
+#### Changing keys
+
+Put a `[controls]` table in `ravana.toml` and list only what you change, by
+situation and action. Up to four keys an action; the first is the one prompts
+show; `[]` unbinds it. A situation that builds on another (aiming, a
+passenger seat, swimming and the parachute on foot; the bicycle and aircraft
+on driving) follows your changes there unless you change it too.
+
+```toml
+[controls]
+prompts = "auto"          # whose buttons prompts show: auto, keyboard or controller
+menu_cursor = "hidden"    # or "free" to let the pointer go in menus
+view_button = "camera"    # what the game's View button does in its own settings: camera or map
+layout = "standard"       # the game's controller layout: standard, experimental or experimental-left
+aim = "hold"              # or "toggle"
+
+[controls.mouse]
+sensitivity = 4.0         # how fast the mouse turns the camera
+invert_y = false
+
+[controls.on_foot]
+jump = ["Space", "Mouse4"]
+cover = ["T"]
+
+[controls.driving]
+handbrake = ["Space"]
+```
+
+The situations are `on_foot`, `aiming`, `passenger`, `driving`, `bicycle`,
+`aircraft`, `swimming`, `parachute`, `melee`, `wheel`, `phone`, `menu` and
+`map`. Keys are named as on a US keyboard: letters, digits, `F5` to `F12`,
+`LShift`, `RCtrl`, `LAlt`, `Space`, `Enter`, `Tab`, `CapsLock`, `Grave`,
+`Minus`, `Num0` to `Num9`, `Up`, `PageDown`, `Mouse1` to `Mouse5`,
+`WheelUp`, `WheelDown` and so on; the keys sit where they do on any layout.
+<kbd>F1</kbd> to <kbd>F3</kbd>, <kbd>F9</kbd> and the Windows keys are
+Ravana's own. A key doing two things in one situation, a long press on a
+wheel notch, or a menu left without <kbd>Enter</kbd> and <kbd>Esc</kbd> is
+refused with the line it is on, before the game starts, and edits made while
+playing apply within a second.
 
 ## Optional extras
 
@@ -683,7 +766,15 @@ More switches help with graphics reports and test runs:
   name works (A, B, X, Y, Menu, View, Up, Down, Left, Right, LB, RB, LS, RS),
   `LS-Up` or `RS-Down` (any direction) pushes a stick fully, `LT` and `RT`
   pull a trigger, and `+seconds` holds longer than the usual fifth of a
-  second: `RS-Down@87+1.5`.
+  second: `RS-Down@87+1.5`. Keys and the mouse go through your controls as
+  if pressed: `key:Enter@46`, `mouse:Left@52` (`Right`, `Middle`, `X1`,
+  `X2`), `wheel:Down*3@67` and `move:+300,0@46+0.5`, which moves the mouse
+  300 counts right over half a second.
+- `RAVANA_INPUT_TRACE=1` logs what the keys do: each change of situation and
+  why, every change they make to the controller and how long the game took
+  to read it, and the screens the game shows. `RAVANA_INPUT_TRACE=2` also
+  logs the game's own menu inputs as they change. Keys are never logged by
+  name.
 
 And two for shader and streaming reports:
 
@@ -745,8 +836,8 @@ And two for shader and streaming reports:
 **Platform**
 - [x] The console's texture packing, BCPack, unpacked bit for bit for every format the game uses, once you import its tables
 - [ ] Sound from your speakers
-- [x] Controllers through XInput, and the keyboard and mouse as a controller
-- [ ] One-to-one mouse aim, rebinding, and prompts that show your keys
+- [x] Controllers through XInput, and the keyboard and mouse through the menus and the first screens, every key changeable in `ravana.toml`
+- [ ] The keyboard and mouse in play checked in game, one-to-one mouse aim, prompts that show your keys, and a controls page in a menu
 - [x] Saves, kept safe in Ravana's data folder (importing older saves is planned)
 - [ ] The store's queries (licence and add-ons) and the console's dialogs
 
@@ -888,7 +979,7 @@ Finally it runs the game's start-up code as normal.
 | `apps/ravana` | The program: `run`, `doctor`, `get`, `paths`, `census`, `shaders` | Working |
 | `crates/ravana-rt` | Runtime library inside the game's process | Working |
 | `crates/ravana-hle` | Console system services and the game runtime's services | Working for the whole boot |
-| `crates/ravana-input` | The console's input system: controllers through XInput, the keyboard and mouse as a controller | Working; mouse aim and prompts next |
+| `crates/ravana-input` | The console's input system: controllers through XInput, and the keyboard and mouse placed on the game's own actions, situation by situation | Working; one-to-one aim and prompts next |
 | `crates/ravana-audio` | The console's audio hardware: co-processor, Opus and XMA2 decoding, effects | Decodes the game's audio; sound output next |
 | `crates/ravana-gpu` | Console Direct3D 12: the game's memory on the card, views, textures, pipelines, presentation | Pipelines and textures made; command lists next |
 | `crates/ravana-shader` | The console GPU's shaders: archives, containers, native programs, machine code decoder and disassembler; PC programs written as DXIL | Decodes every program; translates 99.7 % of them |

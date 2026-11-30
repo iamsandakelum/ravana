@@ -8,6 +8,7 @@
 
 mod census;
 mod cli;
+mod controls;
 mod doctor;
 mod get;
 mod locate;
@@ -95,6 +96,13 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
                 plain: *plain,
             },
         ),
+        Command::Controls { defaults } => {
+            print!(
+                "{}",
+                controls::render(&controls::table(&config, *defaults)?)
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Warm {
             jobs,
             again,
