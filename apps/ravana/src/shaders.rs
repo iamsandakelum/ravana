@@ -883,17 +883,19 @@ fn unknown_opcodes(tally: &Tally) -> String {
     )
 }
 
-/// The machine code of the shaders whose name contains `wanted`, as text.
+/// The machine code of the shaders whose name contains `wanted`, or whose
+/// digest starts with it, as text.
 ///
 /// # Errors
 ///
 /// Returns an error when the archive cannot be read, no shader's name
-/// contains `wanted`, or one of them does not unpack or decode.
+/// contains `wanted` nor digest starts with it, or one of them does not
+/// unpack or decode.
 pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
     let path = archive_path(config)?;
     let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let wanted = wanted.to_ascii_lowercase();
-    let matching: Vec<Record<'_>> = archive::records(&data)
+    let mut matching: Vec<Record<'_>> = archive::records(&data)
         .filter(|record| {
             record
                 .name
@@ -901,8 +903,21 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
         })
         .take(SHOWN)
         .collect();
+    if matching.is_empty()
+        && wanted.len() >= 8
+        && wanted.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        matching = archive::records(&data)
+            .filter(|record| {
+                record
+                    .unpack()
+                    .is_ok_and(|container| digest_text(&container).starts_with(&wanted))
+            })
+            .take(SHOWN)
+            .collect();
+    }
     if matching.is_empty() {
-        bail!("no shader in {ARCHIVE} has `{wanted}` in its name");
+        bail!("no shader in {ARCHIVE} has `{wanted}` in its name or starting its digest");
     }
     let mut out = String::new();
     for record in &matching {
@@ -959,6 +974,15 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
                     );
                 }
             }
+            if let StageIo::Vertex(vertex) = &program.io {
+                for input in &vertex.inputs {
+                    let _ = writeln!(
+                        out,
+                        "  input {:?} row {} → v{} · mask {:#x}",
+                        input.usage, input.row, input.vgpr, input.mask
+                    );
+                }
+            }
             let listing = isa::listing(&program.patched_code(), program.wave64)
                 .with_context(|| format!("decoding {name}"))?;
             let _ = writeln!(out, "{listing}");
@@ -966,6 +990,22 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+/// The digest the GPU's logs name the container `bytes` by, in hexadecimal:
+/// its `HASH` part's, or for a container without one the first 16 bytes of
+/// its BLAKE3 hash.
+fn digest_text(bytes: &[u8]) -> String {
+    let mut digest = [0_u8; 16];
+    if let Some(Ok(found)) = ravana_shader::container::hash_in_prefix(bytes) {
+        digest = found;
+    } else {
+        digest.copy_from_slice(&blake3::hash(bytes).as_bytes()[..16]);
+    }
+    digest.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
 }
 
 /// What translating `program`, of the shader `name`, gives: where its PC

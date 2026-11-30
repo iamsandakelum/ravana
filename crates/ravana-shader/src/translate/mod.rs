@@ -19,6 +19,7 @@ mod lanes;
 mod memory;
 mod mesh;
 mod pixel;
+mod places;
 mod rect;
 mod reduce;
 mod relative;
@@ -40,7 +41,7 @@ pub use rect::rectangles;
 
 use crate::container::Tag;
 use crate::dxil::container::{self as output, BoundResource, Kind, Validation};
-use crate::dxil::op::{Operation, properties};
+use crate::dxil::op::{BARRIER_GROUP_SHARED, Operation, properties};
 use crate::dxil::signature::{self, Semantic};
 use crate::dxil::{Binary, Block, Bound, Cast, Entry, Module, Op, Predicate, Type, Value};
 use crate::isa::{self, Encoding, Instruction, IsaError, Operand, Special, Ty};
@@ -52,6 +53,9 @@ use self::ssa::{Ssa, Variable};
 
 /// The lanes of a PC wave.
 const HOST_LANES: u32 = 32;
+
+/// The most dwords the halves of a wave trade at one instruction.
+const TRADED: u32 = 2;
 
 /// The register field value of `VCC`'s low half.
 const VCC_LO: u8 = 106;
@@ -175,6 +179,11 @@ pub(crate) struct Translator<'a> {
     /// The offsets of the instructions a barrier between the halves of a
     /// wave goes before, in order, when each runs on a PC wave of its own.
     barriers: Vec<u32>,
+    /// The offsets of the instructions the halves trade at, in order, and
+    /// what they trade.
+    trades: Vec<(u32, split::Trade)>,
+    /// The group-shared array the halves trade through, once made.
+    traded: Option<Value>,
     /// This PC lane's index in its wave.
     lane: Value,
     /// The context buffer's handle.
@@ -280,7 +289,11 @@ fn halves(
         (StageIo::Compute(dispatch), Stage::Cs) if program.wave64 => {
             let threads: u32 = dispatch.threads.iter().product();
             if threads.is_multiple_of(64) {
-                split::plan(instructions, blocks, threads == 64)
+                let group = places::Group {
+                    threads: dispatch.threads,
+                    coordinates: dispatch.thread_id_vgprs(),
+                };
+                split::plan(instructions, blocks, group)
             } else {
                 Err("groups that are not whole waves of 64")
             }
@@ -317,6 +330,7 @@ fn translate_with(
     let mut translator = Translator::new(program);
     if let Some(plan) = split {
         translator.barriers.clone_from(&plan.barriers);
+        translator.trades.clone_from(&plan.trades);
     }
     translator.far_jumps = (0..instructions.len())
         .filter(|&at| {
@@ -418,6 +432,8 @@ impl<'a> Translator<'a> {
             halves: if program.wave64 { 2 } else { 1 },
             upper: None,
             barriers: Vec::new(),
+            trades: Vec::new(),
+            traded: None,
             lane: undef,
             context: undef,
             directory: undef,
@@ -624,6 +640,64 @@ impl<'a> Translator<'a> {
         let low = self.long(0xFFFF_FFFF);
         let kept = self.select(upper, high, low);
         self.binary(Binary::And, value, kept)
+    }
+
+    /// What the halves trade at the instruction being lowered.
+    fn trade(&self) -> Option<split::Trade> {
+        self.trades
+            .binary_search_by_key(&self.at, |&(offset, _)| offset)
+            .ok()
+            .map(|at| self.trades[at].1)
+    }
+
+    /// The values the PC wave running the other half of this wave of 64
+    /// holds for `values`, each the same in every lane of its wave: each
+    /// wave writes its own to a group-shared array and reads the other's
+    /// between barriers.
+    fn trade_halves(&mut self, values: &[Value]) -> Vec<Value> {
+        let Some(upper) = self.upper else {
+            return values.to_vec();
+        };
+        let int = self.types.int;
+        let array = if let Some(array) = self.traded {
+            array
+        } else {
+            let ty = self.module.array(2 * u64::from(TRADED), int);
+            let array = self.module.global("ravana.halves", ty, 3, None);
+            self.traded = Some(array);
+            array
+        };
+        let zero = self.int(0);
+        let width = self.int(TRADED);
+        let own = self.select(upper, width, zero);
+        let other = self.select(upper, zero, width);
+        for (&value, index) in values.iter().zip(0..TRADED) {
+            let step = self.int(index);
+            let at = self.binary(Binary::Add, own, step);
+            let element = self.module.element(self.block, array, &[zero, at]);
+            self.module.store(self.block, element, value);
+        }
+        self.barrier(BARRIER_GROUP_SHARED);
+        let mut read = Vec::with_capacity(values.len());
+        for index in (0..TRADED).take(values.len()) {
+            let step = self.int(index);
+            let at = self.binary(Binary::Add, other, step);
+            let element = self.module.element(self.block, array, &[zero, at]);
+            read.push(self.module.load(self.block, element, false));
+        }
+        self.barrier(BARRIER_GROUP_SHARED);
+        read
+    }
+
+    /// The `i64` lane mask from scalar register `register` as the console
+    /// holds it, a PC wave running one half taking the other's word from it.
+    fn whole_mask(&mut self, register: u8) -> Value {
+        let own = self.mask_word(register, 0);
+        let other = self.trade_halves(&[own])[0];
+        let upper = self.upper.unwrap_or_else(|| self.module.bool(false));
+        let low = self.select(upper, other, own);
+        let high = self.select(upper, own, other);
+        self.join(low, high)
     }
 
     /// This lane's place in its wave of 64, or of 32: the PC lane, in the
