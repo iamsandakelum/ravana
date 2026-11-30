@@ -1639,8 +1639,19 @@ impl Code<'_> {
         }
     }
 
+    /// Whether block `at` ends the program doing nothing a half could be
+    /// seen to do: no lane's work and no barrier.
+    fn ends(&self, at: usize) -> bool {
+        let block = &self.blocks[at];
+        block.exit == Exit::End
+            && self.instructions[block.start..block.end]
+                .iter()
+                .all(|instruction| !vector(instruction) && instruction.name() != "s_barrier")
+    }
+
     /// Refuses a region unless the console, running it with the half's
-    /// lanes inactive, changes nothing the half sees.
+    /// lanes inactive, changes nothing the half sees; a region may end the
+    /// program where the half, skipping it, ends it too.
     fn region(&mut self, area: Region) -> Result<(), &'static str> {
         if area.start == area.join {
             return Ok(());
@@ -1651,7 +1662,7 @@ impl Code<'_> {
                 continue;
             }
             self.apart[number] = true;
-            if block.exit == Exit::End {
+            if block.exit == Exit::End && !self.ends(area.join) {
                 return Err("programs ending where a half may skip");
             }
             if block
@@ -2029,6 +2040,28 @@ mod tests {
         code.put(&[sop1("s_mov_b64", EXEC, 12)]);
         code.put(&result());
         code.done()
+    }
+
+    /// A half with no lanes left ends the program where the console goes on
+    /// for the other half's.
+    #[test]
+    fn ends_where_a_half_has_no_lanes() {
+        let mut code = Code::default();
+        code.put(&[
+            offset(),
+            vop1("v_mov_b32", 1, inline(7)),
+            vopc("v_cmp_gt_u32", inline(20), 0),
+            sop1("s_and_saveexec_b64", 4, VCC),
+        ]);
+        code.branch("s_cbranch_execz", 1);
+        code.branch("s_branch", 2);
+        code.label(1);
+        code.put(&[sopp("s_endpgm", 0)]);
+        code.label(2);
+        code.put(&result());
+        check(&code.done(), 128, 0, &|thread| {
+            if thread < 20 { 7 } else { 0 }
+        });
     }
 
     /// A loop runs on in a half while the other half's lanes are done, as

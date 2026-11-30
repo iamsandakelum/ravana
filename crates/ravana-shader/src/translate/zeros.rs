@@ -234,6 +234,7 @@ pub(super) fn vector_writes(instruction: &Instruction) -> (u8, u8) {
         | Encoding::Smem
         | Encoding::Vopc
         | Encoding::Exp => (0, 0),
+        Encoding::Vop1 | Encoding::Vop2 | Encoding::Vop3 if scalar_result(instruction) => (0, 0),
         Encoding::Vop1 | Encoding::Vop2 => (byte(word, 17, 8), 2),
         Encoding::Vop3 | Encoding::Vop3p => (byte(word, 0, 8), 2),
         Encoding::Vintrp => (byte(word, 18, 8), 1),
@@ -273,6 +274,15 @@ pub(super) fn vector_writes(instruction: &Instruction) -> (u8, u8) {
         }
         Encoding::Mimg => (byte(second, 8, 8), image_returned(instruction)),
     }
+}
+
+/// Whether `instruction` writes no vector register: a comparison writing a
+/// lane mask or `EXEC`, or a read of lanes into a scalar register.
+fn scalar_result(instruction: &Instruction) -> bool {
+    instruction.op().is_some_and(|op| {
+        matches!(op.defs.first(), Some(Ty::Mask | Ty::Exec))
+            || matches!(op.name, "v_readlane_b32" | "v_readfirstlane_b32")
+    })
 }
 
 /// The vector registers a memory instruction `name` returns to: what a
