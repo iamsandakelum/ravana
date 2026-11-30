@@ -231,8 +231,30 @@ Anything that needs attention is marked.
 .\ravana.exe --game-dir "D:\Games\MyDump" run
 ```
 
-Ravana prepares a working copy of the game's program in its own cache folder,
-starts it, and shows a live log in the same window:
+Ravana prepares a working copy of the game's program in its own cache folder.
+The first time, and again after a new graphics driver, it builds the game's
+pipelines before the game starts, so the game never waits for them while you
+play. A live panel shows how far it is:
+
+```text
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA · warming pipelines                NVIDIA GeForce RTX 5070 Laptop GPU │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ ✓ pack        ━━━━━━━━━━━━━━━━━━━━━━ 100%              393.1 MiB       2.1 s │
+│ ⠸ pipelines   ━━━━━━━━━━╸───────────  47%        13,237 / 28,164        18/s │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ built 13,180 · queued 14,927 · refused 57 · set aside 0                      │
+│ workers ▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱  11 of 16 building · free memory 13.9 GiB           │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 2:31 elapsed · about 13:49 left                                      #13,238 │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+The first time it takes about a quarter of an hour, since the driver compiles
+every pipeline of the game's pack; later starts skip it, and if you close it, it
+picks up where it stopped. The pipelines the game makes from those while it
+plays are written down as it does, and the next `ravana warm` builds them too. Then the game starts, with a live log in
+the same window:
 
 ```text
 ╭─────────────────────────────────────────────────────────────╮
@@ -282,7 +304,8 @@ which it chose and why (`vrr: not needed`, `vrr: on` or `vrr: off`).
 
 | Command | What it does |
 |---|---|
-| `ravana run` | Starts the game with Ravana underneath. The log shows in the window and is saved to a file |
+| `ravana run [--no-warm]` | Starts the game with Ravana underneath. The log shows in the window and is saved to a file. Pipelines not yet built on this PC are built first; `--no-warm` starts at once and leaves them to be built while the game plays |
+| `ravana warm [--jobs <n>] [--again]` | Builds the game's pipelines ahead of play, with a live panel, and picks up where an earlier one stopped. `--jobs` sets how many build at once (two thirds of your processor's threads by default); `--again` builds every one again |
 | `ravana doctor` | Checks your PC and your dump. Changes nothing |
 | `ravana paths` | Shows where Ravana reads the game and where it keeps its own files |
 | `ravana get dlss` · `fsr` · `d3d12` | Downloads an [optional extra](#optional-extras) from its maker |
@@ -551,6 +574,7 @@ When the game stops, Ravana says why in plain words and keeps the full log in
 | *crashed: access violation* | The game read memory that was not there | Same as above. The log names the last thing Ravana did |
 | *a library the game needs was not found* | A Windows component is missing | Run `ravana doctor` |
 | *no game folder configured* | Ravana does not know where your dump is | Pass `--game-dir` or set it in `ravana.toml` |
+| Every start builds pipelines again | The graphics driver keeps a limited cache and drops the oldest | In the NVIDIA Control Panel set *Shader Cache Size* to *Unlimited* (*Manage 3D settings*), then run `ravana warm` once |
 | The picture tears | Your display runs at a rate that is not a multiple of 30 Hz and has a variable refresh range (the log says `vrr: on`), so each frame goes out the moment it is ready, but the graphics card is not using variable refresh on it | Set the display to 60 or 120 Hz (Windows' *Display* settings, *Advanced display*), which needs nothing else. Or, for a FreeSync display on an NVIDIA card, turn on G-SYNC Compatible in the NVIDIA Control Panel (*Display* > *Set up G-SYNC*: enable it for full screen and for the selected display). Or set `RAVANA_PRESENT=vsync` to wait for each refresh, which judders a little instead |
 
 For a detailed log, set `RAVANA_LOG` before running:
@@ -615,6 +639,8 @@ And two for shader and streaming reports:
   - [x] The game's graphics memory opened on the card where it lies, with a page directory shaders read through
   - [x] Texture views, buffer views and samplers written the way translated shaders read them
   - [x] The game's pipelines built from its own pipeline pack on background threads, without the game waiting
+  - [x] Every pipeline built ahead of play (`ravana warm`, and on a first `ravana run`), in processes that run as the game's own program so the driver keeps them for it
+  - [x] A draw never holds a frame longer than the rest of it for a pipeline still being built; passes over the whole screen wait up to 10 s and dispatches up to 3 s a frame, well under the game's own 30 s limit
   - [x] The game's command lists recorded and run on the card: its start screen is drawn, at 30 frames per second
   - [x] Textures the game places in its own memory without a resource, and pipelines it derives from others
 - [x] Every shader the game ships read and its console graphics code decoded, with nothing unknown (`ravana shaders`)
@@ -683,8 +709,9 @@ one more for anything the game is about to draw with, from the game's own
 pipeline pack. Translations are kept on disk for the next start. About 52,000
 are built in the first 15 seconds once the driver has seen them before, but
 the first build of a large compute pipeline can take seconds, which is why
-every pipeline will be built before first play. Building pauses whenever free
-memory drops under 4 GB.
+`ravana warm` builds every pipeline before first play. While the game plays,
+building waits whenever it would leave less than 2 GB of memory free to commit,
+and builds one at a time when less than 1 GB of RAM is free.
 
 ---
 

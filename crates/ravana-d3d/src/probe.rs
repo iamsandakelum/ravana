@@ -229,6 +229,26 @@ pub struct Adapter {
     pub capabilities: Option<Capabilities>,
 }
 
+/// The name and driver of the adapter DXGI ranks first for high
+/// performance, which Ravana makes its device on, without making a device.
+///
+/// # Errors
+///
+/// Returns an error when DXGI cannot create a factory or finds no adapter.
+pub fn preferred_adapter() -> D3dResult<(String, Option<DriverVersion>)> {
+    let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
+        .map_err(|source| D3dError::new("CreateDXGIFactory2", source))?;
+    let adapter: IDXGIAdapter4 =
+        unsafe { factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }
+            .map_err(|source| D3dError::new("EnumAdapterByGpuPreference", source))?;
+    let description =
+        unsafe { adapter.GetDesc3() }.map_err(|source| D3dError::new("GetDesc3", source))?;
+    Ok((
+        wide_text(&description.Description),
+        driver_version(&adapter),
+    ))
+}
+
 /// Every adapter, in DXGI's high-performance order.
 ///
 /// # Errors

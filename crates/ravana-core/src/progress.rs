@@ -1,8 +1,9 @@
 //! Live progress of long work on the console: a panel with one row per
-//! stage, each with its bar, counts and rate, under a title and above a
-//! footer with the time taken, the time left, warnings and the item at
-//! hand. It is redrawn in place about twelve times a second. Without a
-//! console, each stage prints one plain line when it ends.
+//! stage, each with its bar, counts and rate, under a title, then any lines
+//! the work keeps up to date, above a footer with the time taken, the time
+//! left, warnings and the item at hand. It is redrawn in place about twelve
+//! times a second. Without a console, each stage prints one plain line when
+//! it ends, and a stage that asks for it one at each tenth of the way.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -95,6 +96,9 @@ pub struct Stage {
     item: Mutex<String>,
     /// Whether it prints a plain line when it ends, there being no console.
     plain: bool,
+    /// Whether it also prints one at each tenth of the way, there being no
+    /// console.
+    tenths: AtomicBool,
 }
 
 impl Stage {
@@ -109,6 +113,7 @@ impl Stage {
             times: Mutex::new(Times::default()),
             item: Mutex::new(String::new()),
             plain,
+            tenths: AtomicBool::new(false),
         }
     }
 
@@ -129,12 +134,40 @@ impl Stage {
 
     /// Records `count` more done.
     pub fn advance(&self, count: u64) {
-        self.done.fetch_add(count, Ordering::Relaxed);
+        let before = self.done.fetch_add(count, Ordering::Relaxed);
+        self.passed(before, before.saturating_add(count));
     }
 
     /// Records `done` done in all.
     pub fn reach(&self, done: u64) {
-        self.done.store(done, Ordering::Relaxed);
+        let before = self.done.swap(done, Ordering::Relaxed);
+        self.passed(before, done);
+    }
+
+    /// Prints a plain line at each tenth of the way, there being no
+    /// console.
+    pub fn tell_tenths(&self) {
+        self.tenths.store(true, Ordering::Relaxed);
+    }
+
+    /// Prints the plain line of a tenth of the way passed going from
+    /// `before` done to `after`, when asked for.
+    fn passed(&self, before: u64, after: u64) {
+        let total = self.total.load(Ordering::Relaxed);
+        if !self.plain || !self.tenths.load(Ordering::Relaxed) || total == 0 {
+            return;
+        }
+        let tenth = |done: u64| done.min(total).saturating_mul(10) / total;
+        if tenth(after) > tenth(before) && after < total {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "  {:<12}{:>3}%  {} / {}",
+                self.name,
+                tenth(after) * 10,
+                amount(self.unit, after),
+                amount(self.unit, total)
+            );
+        }
     }
 
     /// Names the item at hand; skipped while another thread names one.
@@ -200,6 +233,39 @@ impl Stage {
     }
 }
 
+/// How a piece of a line is coloured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    /// Ordinary text.
+    Plain,
+    /// Quiet text, in the frame's colour.
+    Quiet,
+    /// The colour of work under way.
+    Accent,
+    /// The colour of work done well.
+    Done,
+    /// The colour of failures.
+    Failed,
+    /// The colour of warnings.
+    Warning,
+    /// Emphasis.
+    Bold,
+}
+
+/// A line of the panel under its stages, kept up to date from any thread.
+#[derive(Debug, Default)]
+pub struct Line {
+    /// Its pieces, each with its tone.
+    pieces: Mutex<Vec<(Tone, String)>>,
+}
+
+impl Line {
+    /// Shows `pieces` on the line.
+    pub fn set(&self, pieces: Vec<(Tone, String)>) {
+        *self.pieces.lock().unwrap_or_else(PoisonError::into_inner) = pieces;
+    }
+}
+
 /// Where the panel is drawn.
 #[derive(Debug, Clone, Copy)]
 pub struct Surface {
@@ -218,6 +284,8 @@ struct Shared {
     detail: String,
     /// The stages, top to bottom.
     stages: Vec<Arc<Stage>>,
+    /// The lines under the stages, top to bottom.
+    lines: Vec<Arc<Line>>,
     /// Warnings so far.
     warnings: AtomicU64,
     /// When the work began.
@@ -245,6 +313,18 @@ impl Progress {
         stages: &[(&'static str, Unit)],
         surface: Option<Surface>,
     ) -> Self {
+        Self::start_with_lines(title, detail, stages, 0, surface)
+    }
+
+    /// As [`Progress::start`], with `lines` lines under the stages for the
+    /// work to keep up to date, drawn only on a console.
+    pub fn start_with_lines(
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        stages: &[(&'static str, Unit)],
+        lines: usize,
+        surface: Option<Surface>,
+    ) -> Self {
         let plain = surface.is_none();
         let shared = Arc::new(Shared {
             title: title.into(),
@@ -253,6 +333,7 @@ impl Progress {
                 .iter()
                 .map(|&(name, unit)| Arc::new(Stage::new(name, unit, plain)))
                 .collect(),
+            lines: (0..lines).map(|_| Arc::new(Line::default())).collect(),
             warnings: AtomicU64::new(0),
             began: Instant::now(),
             stop: AtomicBool::new(false),
@@ -270,6 +351,15 @@ impl Progress {
             );
         }
         Self { shared, painter }
+    }
+
+    /// The line at `index`, to keep up to date from any thread.
+    ///
+    /// # Panics
+    ///
+    /// Panics when there is no line at `index`.
+    pub fn line(&self, index: usize) -> Arc<Line> {
+        Arc::clone(&self.shared.lines[index])
     }
 
     /// The stage at `index`, to update from any thread.
@@ -349,6 +439,21 @@ const PLAIN: Palette = Palette {
     warning: "",
     bold: "",
 };
+
+impl Palette {
+    /// The colour of `tone`.
+    const fn of(&self, tone: Tone) -> &'static str {
+        match tone {
+            Tone::Plain => "",
+            Tone::Quiet => self.frame,
+            Tone::Accent => self.accent,
+            Tone::Done => self.done,
+            Tone::Failed => self.failed,
+            Tone::Warning => self.warning,
+            Tone::Bold => self.bold,
+        }
+    }
+}
 
 /// A stage's rate, measured over the last few seconds.
 #[derive(Debug, Default)]
@@ -478,6 +583,12 @@ fn render(
     for (stage, rate) in shared.stages.iter().zip(rates) {
         lines.push(edge(row(stage, *rate, inner, tick, palette, now)));
     }
+    if !shared.lines.is_empty() {
+        lines.push(format!("{}├{rule}┤{}", palette.frame, palette.reset));
+        for line in &shared.lines {
+            lines.push(edge(styled(line, inner, palette)));
+        }
+    }
     lines.push(format!("{}├{rule}┤{}", palette.frame, palette.reset));
     lines.push(edge(footer(shared, rates, inner, palette, now)));
     lines.push(format!("{}╰{rule}╯{}", palette.frame, palette.reset));
@@ -544,6 +655,32 @@ fn row(
         clip(&speed, 10),
         palette.reset
     )
+}
+
+/// `line`'s pieces in their colours, cut or padded to `inner` columns.
+fn styled(line: &Line, inner: usize, palette: &Palette) -> String {
+    let pieces = line
+        .pieces
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let mut out = String::new();
+    let mut used = 0;
+    for (tone, text) in pieces {
+        if used >= inner {
+            break;
+        }
+        let text = clip(&text, inner - used);
+        used += text.chars().count();
+        let colour = palette.of(tone);
+        if colour.is_empty() {
+            out.push_str(&text);
+        } else {
+            let _ = write!(out, "{colour}{text}{}", palette.reset);
+        }
+    }
+    out.push_str(&" ".repeat(inner - used));
+    out
 }
 
 /// A bar of `cells` columns filled to `fraction`, or a sweeping block when
@@ -769,7 +906,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64};
     use std::time::{Duration, Instant};
 
-    use super::{COLOURED, PLAIN, Shared, Stage, Unit, bytes, duration, grouped, render};
+    use super::{
+        COLOURED, Line, PLAIN, Shared, Stage, Tone, Unit, bytes, duration, grouped, render,
+    };
 
     /// `line` without its colour codes.
     fn visible(line: &str) -> String {
@@ -804,6 +943,7 @@ mod tests {
             title: String::from("Shader census"),
             detail: String::from("shaders.rpf · 392.6 MiB"),
             stages: stages.to_vec(),
+            lines: Vec::new(),
             warnings: AtomicU64::new(2),
             began: Instant::now(),
             stop: AtomicBool::new(false),
@@ -850,6 +990,39 @@ mod tests {
         assert!(unpacking.contains("12,733 / 26,503"), "{unpacking}");
         assert!(unpacking.contains("8,412/s"), "{unpacking}");
         assert!(visible(&lines[7]).contains("2 warnings"));
+    }
+
+    /// Lines under the stages keep the panel's width, cut when too long,
+    /// coloured or not.
+    #[test]
+    fn lines_fit() {
+        let mut shared = work();
+        let counts = Arc::new(Line::default());
+        counts.set(vec![
+            (Tone::Quiet, String::from("built ")),
+            (Tone::Done, String::from("41,233")),
+            (Tone::Quiet, String::from(" · refused ")),
+            (Tone::Warning, String::from("448")),
+        ]);
+        let long = Arc::new(Line::default());
+        long.set(vec![(Tone::Accent, "▰".repeat(200))]);
+        shared.lines = vec![counts, long];
+        for palette in [&COLOURED, &PLAIN] {
+            let lines = render(
+                &shared,
+                80,
+                0,
+                &[None, Some(8412.0), None],
+                palette,
+                Instant::now(),
+            );
+            assert_eq!(lines.len(), 12);
+            for line in &lines {
+                assert_eq!(visible(line).chars().count(), 80, "{line}");
+            }
+            assert!(visible(&lines[7]).contains("built 41,233 · refused 448"));
+            assert!(visible(&lines[8]).ends_with("… │"));
+        }
     }
 
     /// Numbers read the way people write them.

@@ -13,6 +13,7 @@ mod library;
 mod make;
 #[cfg(test)]
 mod pack_build;
+mod played;
 mod program;
 mod pso;
 mod recipe;
@@ -21,6 +22,7 @@ pub(crate) mod rect_tests;
 mod root;
 mod state;
 mod waited;
+mod warm;
 mod why;
 mod workers;
 
@@ -46,6 +48,7 @@ use self::program::Source;
 pub(crate) use self::recipe::{RootInputs, SPILL_DWORDS, StageInfo};
 pub(crate) use self::root::{ConsoleRoot, roots};
 pub(crate) use self::state::Topology;
+pub(crate) use self::warm::run as warm;
 use self::why::Why;
 
 /// The root signature's method table.
@@ -641,6 +644,9 @@ pub(crate) unsafe extern "system" fn derive(
             "a derived pipeline of a pipeline never built",
         ))
         .and_then(|description| derive::derived(description, bytes));
+    if let Ok(description) = &description {
+        played::note(&description.key, base.key(), bytes);
+    }
     unsafe { create(Method::Derived, description, iid, out) }
 }
 
