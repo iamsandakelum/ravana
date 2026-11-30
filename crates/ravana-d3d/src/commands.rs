@@ -43,6 +43,12 @@ impl<'list> Commands<'list> {
         unsafe { self.list.SetPipelineState(program.pipeline()) };
     }
 
+    /// Points the graphics root table at `index` to the start of `heap`.
+    pub fn graphics_root_heap(&mut self, index: u32, heap: &DescriptorHeap) {
+        let start = heap.gpu_start();
+        unsafe { self.list.SetGraphicsRootDescriptorTable(index, start) };
+    }
+
     /// Binds `buffer` as the graphics root constant buffer view at `index`.
     pub fn graphics_root_cbv(&mut self, index: u32, buffer: &Buffer) {
         unsafe {
@@ -52,21 +58,24 @@ impl<'list> Commands<'list> {
     }
 
     /// Draws the first `vertices` vertices of `buffer`, `stride` bytes each,
-    /// as a list of triangles over `width` by `height` pixels with no render
-    /// target bound, so what the pixel programs write to views is all they
-    /// leave.
+    /// input slot `n` reading each from byte `offsets[n]` of it, as a list
+    /// of triangles over `width` by `height` pixels with no render target
+    /// bound, so what the pixel programs write to views is all they leave.
     pub fn draw_triangles(
         &mut self,
-        buffer: &Buffer,
-        stride: u32,
+        (buffer, stride, offsets): (&Buffer, u32, &[u32]),
         vertices: u32,
         [width, height]: [u32; 2],
     ) {
-        let view = D3D12_VERTEX_BUFFER_VIEW {
-            BufferLocation: buffer.gpu_address(),
-            SizeInBytes: u32::try_from(buffer.size()).unwrap_or(u32::MAX),
-            StrideInBytes: stride,
-        };
+        let size = u32::try_from(buffer.size()).unwrap_or(u32::MAX);
+        let views: Vec<D3D12_VERTEX_BUFFER_VIEW> = offsets
+            .iter()
+            .map(|&offset| D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: buffer.gpu_address() + u64::from(offset),
+                SizeInBytes: size.saturating_sub(offset),
+                StrideInBytes: stride,
+            })
+            .collect();
         let float = |pixels: u32| f32::from(u16::try_from(pixels).unwrap_or(u16::MAX));
         let viewport = D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -87,7 +96,7 @@ impl<'list> Commands<'list> {
             self.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         }
-        unsafe { self.list.IASetVertexBuffers(0, Some(&[view])) };
+        unsafe { self.list.IASetVertexBuffers(0, Some(&views)) };
         unsafe { self.list.RSSetViewports(&[viewport]) };
         unsafe { self.list.RSSetScissorRects(&[scissor]) };
         unsafe { self.list.OMSetRenderTargets(0, None, false, None) };

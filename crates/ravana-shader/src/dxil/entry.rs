@@ -147,6 +147,34 @@ impl Module {
         self.md_node(&fields)
     }
 
+    /// The record of every view of the resource heap from `u0` of the
+    /// space of `resource`, rasterizer ordered, of kind code `kind` and,
+    /// when typed, of component type `component`.
+    pub fn ordered_view(&mut self, resource: Bound, kind: u32, component: Option<u32>) -> Metadata {
+        let array = self.array(0, resource.ty);
+        let pointer = self.pointer(array, 0);
+        let undef = self.undef(pointer);
+        let no = self.bool(false);
+        let no = self.md_value(no);
+        let yes = self.bool(true);
+        let yes = self.md_value(yes);
+        let element = component.map(|component| self.md_i32s(&[0, component]));
+        let fields = [
+            Some(self.md_i32(resource.id)),
+            Some(self.md_value(undef)),
+            Some(self.md_string("")),
+            Some(self.md_i32(resource.space)),
+            Some(self.md_i32(resource.register)),
+            Some(self.md_i32(u32::MAX)),
+            Some(self.md_i32(kind)),
+            Some(no),
+            Some(no),
+            Some(yes),
+            element,
+        ];
+        self.md_node(&fields)
+    }
+
     /// The record of a constant buffer of `bytes` bytes.
     pub fn constant_buffer(&mut self, resource: Bound, bytes: u32) -> Metadata {
         let mut fields = self.resource_head(resource);

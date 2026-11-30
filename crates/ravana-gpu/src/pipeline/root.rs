@@ -1,21 +1,27 @@
 //! Root signatures. On the PC every graphics pipeline shares one root
 //! signature and every compute pipeline another: one root constant buffer
 //! at `b0` per stage, which holds that stage's 256-byte context, with
-//! resources and samplers taken from the heaps by index. The game's own
-//! root signatures only say how its root arguments are laid out.
+//! resources and samplers taken from the heaps by index. Pixel programs
+//! also have a table of the view heap at `u0` of each ordered space, which
+//! the views their primitive-ordered sections write are taken through. The
+//! game's own root signatures only say how its root arguments are laid
+//! out.
 
 use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_ROOT_DESCRIPTOR_FLAG_NONE, D3D12_ROOT_DESCRIPTOR1,
-    D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER1, D3D12_ROOT_PARAMETER1_0,
+    D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_ROOT_DESCRIPTOR_FLAG_NONE, D3D12_ROOT_DESCRIPTOR_TABLE1,
+    D3D12_ROOT_DESCRIPTOR1, D3D12_ROOT_PARAMETER_TYPE_CBV,
+    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER1, D3D12_ROOT_PARAMETER1_0,
     D3D12_ROOT_SIGNATURE_DESC1, D3D12_ROOT_SIGNATURE_FLAGS, D3D12_SHADER_VISIBILITY,
     D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
     D3D12_SHADER_VISIBILITY_VERTEX, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0, D3D12SerializeVersionedRootSignature, ID3D12Device,
     ID3D12RootSignature,
 };
+
+use ravana_shader::translate::{ORDERED_SPACE, ORDERED_SPACES};
 
 use crate::signature::MAGIC;
 
@@ -30,6 +36,9 @@ pub(crate) const MESH: u32 = 2;
 
 /// The root parameter of a compute program's context.
 pub(crate) const COMPUTE: u32 = 0;
+
+/// The graphics root parameter of the table of ordered views.
+pub(crate) const ORDERED: u32 = 3;
 
 /// The graphics root signature's flags: input layouts allowed, hull,
 /// domain, geometry and amplification programs denied root access, and
@@ -63,15 +72,17 @@ impl Roots {
                     D3D12_SHADER_VISIBILITY_PIXEL,
                     D3D12_SHADER_VISIBILITY_MESH,
                 ],
+                true,
                 GRAPHICS_FLAGS,
             )?,
-            compute: make(device, &[D3D12_SHADER_VISIBILITY_ALL], COMPUTE_FLAGS)?,
+            compute: make(device, &[D3D12_SHADER_VISIBILITY_ALL], false, COMPUTE_FLAGS)?,
         })
     }
 }
 
 /// A root signature of one root constant buffer at `b0` per visibility in
-/// `stages`, with `flags`.
+/// `stages`, then, when `ordered`, the pixel programs' table of ordered
+/// views, with `flags`.
 ///
 /// # Errors
 ///
@@ -79,9 +90,11 @@ impl Roots {
 fn make(
     device: &ID3D12Device,
     stages: &[D3D12_SHADER_VISIBILITY],
+    ordered: bool,
     flags: i32,
 ) -> windows::core::Result<ID3D12RootSignature> {
-    let parameters: Vec<D3D12_ROOT_PARAMETER1> = stages
+    let ranges = ravana_d3d::heap_views(ORDERED_SPACE, ORDERED_SPACES);
+    let mut parameters: Vec<D3D12_ROOT_PARAMETER1> = stages
         .iter()
         .map(|&visibility| D3D12_ROOT_PARAMETER1 {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
@@ -95,6 +108,18 @@ fn make(
             ShaderVisibility: visibility,
         })
         .collect();
+    if ordered {
+        parameters.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: u32::try_from(ranges.len()).unwrap_or(0),
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        });
+    }
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {

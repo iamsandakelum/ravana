@@ -11,16 +11,20 @@ use windows::Win32::Graphics::Direct3D::Fxc::{
 };
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_QUERY_HEAP_DESC,
+    D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
+    D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_DESCRIPTOR_RANGE1, D3D12_QUERY_HEAP_DESC,
     D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
-    D3D12_ROOT_DESCRIPTOR1, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-    D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV,
-    D3D12_ROOT_PARAMETER1, D3D12_ROOT_PARAMETER1_0, D3D12_ROOT_SIGNATURE_DESC1,
-    D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, D3D12_ROOT_SIGNATURE_FLAG_NONE,
-    D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED, D3D12_ROOT_SIGNATURE_FLAGS,
-    D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_ALL, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
-    D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0, D3D12SerializeVersionedRootSignature,
-    ID3D12PipelineState, ID3D12QueryHeap, ID3D12RootSignature,
+    D3D12_ROOT_DESCRIPTOR_TABLE1, D3D12_ROOT_DESCRIPTOR1,
+    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_CBV,
+    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER_TYPE_SRV,
+    D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER1, D3D12_ROOT_PARAMETER1_0,
+    D3D12_ROOT_SIGNATURE_DESC1, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+    D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+    D3D12_ROOT_SIGNATURE_FLAGS, D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_ALL,
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0,
+    D3D12SerializeVersionedRootSignature, ID3D12PipelineState, ID3D12QueryHeap,
+    ID3D12RootSignature,
 };
 use windows::core::PCSTR;
 
@@ -124,10 +128,22 @@ pub enum RootParameter {
     Srv(u32),
     /// A buffer to read and write at `u<register>`.
     Uav(u32),
+    /// A table of every view of the resource heap to read and write, from
+    /// `u0` of each of `count` register spaces from `first`.
+    HeapViews {
+        /// The first register space.
+        first: u32,
+        /// How many register spaces.
+        count: u32,
+    },
 }
 
-/// The root parameter `parameter` as the runtime describes it.
-fn root_parameter(parameter: RootParameter) -> D3D12_ROOT_PARAMETER1 {
+/// The root parameter `parameter` as the runtime describes it, a table's
+/// ranges being `ranges`.
+fn root_parameter(
+    parameter: RootParameter,
+    ranges: &[D3D12_DESCRIPTOR_RANGE1],
+) -> D3D12_ROOT_PARAMETER1 {
     let descriptor = |register: u32| D3D12_ROOT_PARAMETER1_0 {
         Descriptor: D3D12_ROOT_DESCRIPTOR1 {
             ShaderRegister: register,
@@ -149,12 +165,40 @@ fn root_parameter(parameter: RootParameter) -> D3D12_ROOT_PARAMETER1 {
         RootParameter::Cbv(register) => (D3D12_ROOT_PARAMETER_TYPE_CBV, descriptor(register)),
         RootParameter::Srv(register) => (D3D12_ROOT_PARAMETER_TYPE_SRV, descriptor(register)),
         RootParameter::Uav(register) => (D3D12_ROOT_PARAMETER_TYPE_UAV, descriptor(register)),
+        RootParameter::HeapViews { .. } => (
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: u32::try_from(ranges.len()).unwrap_or(0),
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+        ),
     };
     D3D12_ROOT_PARAMETER1 {
         ParameterType: kind,
         Anonymous: contents,
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
     }
+}
+
+/// The ranges of a table of every view of the resource heap to read and
+/// write, from `u0` of each of `count` register spaces from `first`: all
+/// start at the table's start and run to the heap's end, their views
+/// written while the table is bound.
+#[must_use]
+pub fn heap_views(first: u32, count: u32) -> Vec<D3D12_DESCRIPTOR_RANGE1> {
+    (first..first.saturating_add(count))
+        .map(|space| D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: u32::MAX,
+            BaseShaderRegister: 0,
+            RegisterSpace: space,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+            OffsetInDescriptorsFromTableStart: 0,
+        })
+        .collect()
 }
 
 /// Serializes the root signature of `parameters`, with `flags` besides.
@@ -167,9 +211,17 @@ pub(crate) fn serialize_root_signature(
     heap_indexed: bool,
     flags: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> D3dResult<Vec<u8>> {
+    let ranges: Vec<Vec<D3D12_DESCRIPTOR_RANGE1>> = parameters
+        .iter()
+        .map(|&parameter| match parameter {
+            RootParameter::HeapViews { first, count } => heap_views(first, count),
+            _ => Vec::new(),
+        })
+        .collect();
     let roots: Vec<D3D12_ROOT_PARAMETER1> = parameters
         .iter()
-        .map(|&parameter| root_parameter(parameter))
+        .zip(&ranges)
+        .map(|(&parameter, ranges)| root_parameter(parameter, ranges))
         .collect();
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: D3D_ROOT_SIGNATURE_VERSION_1_1,

@@ -48,7 +48,9 @@ use crate::container::Tag;
 use crate::dxil::container::{self as output, BoundResource, Kind, Validation};
 use crate::dxil::op::{BARRIER_GROUP_SHARED, Operation, properties};
 use crate::dxil::signature::{self, Semantic};
-use crate::dxil::{Binary, Block, Bound, Cast, Entry, Module, Op, Predicate, Type, Value};
+use crate::dxil::{
+    Binary, Block, Bound, Cast, Entry, Metadata, Module, Op, Predicate, Type, Value,
+};
 use crate::isa::{self, Encoding, Instruction, IsaError, Operand, Special, Ty};
 use crate::native::{Dispatch, Program, Stage, StageIo};
 use crate::signature::Signatures;
@@ -89,6 +91,29 @@ const INVERSE_TWO_PI_DOUBLE: u64 = 0x3FC4_5F30_6DC9_C882;
 
 /// The context buffer's register: user data, then Ravana's own values.
 const CONTEXT_BYTES: u32 = 256;
+
+/// The register space of the first kind of view an ordered section writes.
+/// The PC's card hangs on rasterizer ordered views taken from the heap by
+/// index, so each kind is taken instead through a table: every view of the
+/// heap from `u0` of its own space, which the graphics root signature
+/// gives at the heap's start.
+pub const ORDERED_SPACE: u32 = 1;
+
+/// How many kinds of views ordered sections may write: the register spaces
+/// from [`ORDERED_SPACE`] that table covers.
+pub const ORDERED_SPACES: u32 = 16;
+
+/// The resource class of views for writing in a binding.
+const UAV_CLASS: u8 = 1;
+
+/// The validation data's resource type of views for writing of a type.
+const TYPED_VIEW: u32 = 6;
+
+/// The validation data's resource type of raw views for writing.
+const RAW_VIEW: u32 = 7;
+
+/// The component types a 32-bit float holds a record's elements in.
+const FLOAT_COMPONENTS: [u32; 2] = [8, 9];
 
 /// The shader flag of programs reading barycentrics.
 const BARYCENTRICS_FLAG: u64 = 0x40_0000;
@@ -279,6 +304,9 @@ pub(crate) struct Translator<'a> {
     /// Whether a lane read another lane from the ordered section on, which
     /// the rasterizer ordered view could leave waiting for good.
     crossed: bool,
+    /// The properties of each kind of view the ordered section writes, in
+    /// the order of their register spaces from [`ORDERED_SPACE`].
+    ordered_views: Vec<[u32; 2]>,
     /// The scalar register a pixel program with an ordered section takes
     /// its collision wave ID from.
     collision: Option<u8>,
@@ -451,10 +479,8 @@ fn translate_with(
     #[cfg(test)]
     translator.absent_lanes_for_tests();
     translator.lower_blocks(instructions, blocks)?;
-    if translator.crossed {
-        return Err(Refusal::Feature(
-            "lanes read across in or after a primitive-ordered section",
-        ));
+    if let Some(refusal) = translator.ordering_refusal() {
+        return Err(refusal);
     }
     translator.check_distances()?;
     translator.ssa.finish(&mut translator.module);
@@ -538,6 +564,7 @@ impl<'a> Translator<'a> {
             interlocked: HashSet::new(),
             interlocking: false,
             crossed: false,
+            ordered_views: Vec::new(),
             collision: None,
         }
     }
@@ -1143,6 +1170,10 @@ impl<'a> Translator<'a> {
     /// read and written, rasterizer ordered in an ordered section while
     /// [`image::ORDER_BY_VIEWS`] says so; `varying` when lanes may differ.
     fn heap_buffer(&mut self, index: Value, varying: bool) -> Value {
+        if image::ORDER_BY_VIEWS && self.ordering {
+            let kind = properties::RAW_BUFFER | properties::WRITABLE;
+            return self.ordered_handle(index, varying, [kind, 0]);
+        }
         let types = self.types;
         let flag = self.module.bool(varying);
         let no = self.module.bool(false);
@@ -1154,12 +1185,7 @@ impl<'a> Translator<'a> {
             &[index, no, flag],
         );
         let props = self.module.properties_type();
-        let ordered = if image::ORDER_BY_VIEWS && self.ordering {
-            properties::RASTERIZER_ORDERED
-        } else {
-            0
-        };
-        let kind = self.int(properties::RAW_BUFFER | properties::WRITABLE | ordered);
+        let kind = self.int(properties::RAW_BUFFER | properties::WRITABLE);
         let zero = self.int(0);
         let described = self.module.aggregate(props, &[kind, zero]);
         self.call(
@@ -1169,6 +1195,117 @@ impl<'a> Translator<'a> {
             &[types.handle, props],
             &[handle, described],
         )
+    }
+
+    /// The rasterizer ordered handle of the resource heap's descriptor
+    /// `index`, a view of properties `properties`, taken through the table
+    /// of its kind's register space; `varying` when lanes may differ.
+    fn ordered_handle(&mut self, index: Value, varying: bool, properties: [u32; 2]) -> Value {
+        let properties = [
+            properties[0] | properties::RASTERIZER_ORDERED,
+            properties[1],
+        ];
+        let kind = self
+            .ordered_views
+            .iter()
+            .position(|&known| known == properties)
+            .unwrap_or_else(|| {
+                self.ordered_views.push(properties);
+                self.ordered_views.len() - 1
+            });
+        let space = ORDERED_SPACE.saturating_add(u32::try_from(kind).unwrap_or(u32::MAX));
+        let types = self.types;
+        let binding = self.module.binding_type();
+        let zero = self.int(0);
+        let last = self.int(u32::MAX);
+        let space = self.int(space);
+        let class = self.module.i8(UAV_CLASS);
+        let range = self.module.aggregate(binding, &[zero, last, space, class]);
+        let flag = self.module.bool(varying);
+        let handle = self.call(
+            Operation::CreateHandleFromBinding,
+            types.void,
+            types.handle,
+            &[binding, types.int, types.bit],
+            &[range, index, flag],
+        );
+        let props = self.module.properties_type();
+        let [kind, shape] = properties.map(|value| self.int(value));
+        let described = self.module.aggregate(props, &[kind, shape]);
+        self.call(
+            Operation::AnnotateHandle,
+            types.void,
+            types.handle,
+            &[types.handle, props],
+            &[handle, described],
+        )
+    }
+
+    /// Why the program's ordered section cannot run on the PC, if it
+    /// cannot: a lane reading another from the section on, or more kinds
+    /// of ordered views than the table holds.
+    fn ordering_refusal(&self) -> Option<Refusal> {
+        if self.crossed {
+            return Some(Refusal::Feature(
+                "lanes read across in or after a primitive-ordered section",
+            ));
+        }
+        (self.ordered_views.len() > ORDERED_SPACES as usize).then_some(Refusal::Feature(
+            "more kinds of ordered views than the PC's table holds",
+        ))
+    }
+
+    /// The records of the kinds of ordered views the program writes, and
+    /// their bindings in the validation data.
+    fn ordered_resources(&mut self) -> (Vec<Metadata>, Vec<BoundResource>) {
+        let ordered = std::mem::take(&mut self.ordered_views);
+        let records = (0_u32..)
+            .zip(&ordered)
+            .map(|(id, &properties)| self.ordered_record(id, properties))
+            .collect();
+        let bound = (ORDERED_SPACE..)
+            .zip(&ordered)
+            .map(|(space, &[kind, _])| {
+                let code = kind & 0xFF;
+                BoundResource {
+                    class: if code == properties::RAW_BUFFER {
+                        RAW_VIEW
+                    } else {
+                        TYPED_VIEW
+                    },
+                    space,
+                    lower: 0,
+                    upper: u32::MAX,
+                    kind: code,
+                }
+            })
+            .collect();
+        (records, bound)
+    }
+
+    /// The record of ordered view kind `id`, of properties `properties`:
+    /// every view of the heap from `u0` of its register space.
+    fn ordered_record(&mut self, id: u32, [kind, shape]: [u32; 2]) -> Metadata {
+        let code = kind & 0xFF;
+        let component = (code != properties::RAW_BUFFER).then_some(shape & 0xFF);
+        let float = component.is_some_and(|component| FLOAT_COMPONENTS.contains(&component));
+        let field = if float {
+            self.types.float
+        } else {
+            self.types.int
+        };
+        let name = match component {
+            Some(component) => format!("class.RasterizerOrdered.{code}.{component}"),
+            None => String::from("struct.RasterizerOrderedByteAddressBuffer"),
+        };
+        let ty = self.module.structure(Some(&name), &[field]);
+        let resource = Bound {
+            id,
+            ty,
+            register: 0,
+            space: ORDERED_SPACE + id,
+        };
+        self.module.ordered_view(resource, code, component)
     }
 
     /// The `i32` at dword `index` of the context buffer.
@@ -1661,7 +1798,8 @@ impl<'a> Translator<'a> {
             },
             CONTEXT_BYTES,
         );
-        let resources = self.module.resource_lists(&[], &[], &[context], &[]);
+        let (views, ordered) = self.ordered_resources();
+        let resources = self.module.resource_lists(&[], &views, &[context], &[]);
         let graphics = self.kind != Kind::Compute;
         let interface = std::mem::take(&mut self.interface);
         let barycentrics = interface
@@ -1697,13 +1835,14 @@ impl<'a> Translator<'a> {
             self.describe_view_ids(input_vectors, output_vectors);
         }
         let program = output::program(self.kind, &self.module.bitcode());
-        let bound = [BoundResource {
+        let mut bound = vec![BoundResource {
             class: 2,
             space: 0,
             lower: 0,
             upper: 0,
             kind: properties::CONSTANT_BUFFER,
         }];
+        bound.extend(ordered);
         let special = interface.writes_special(self.kind);
         let sample_frequency = interface.per_sample();
         let validation = output::validation(&Validation {
