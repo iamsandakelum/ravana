@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC1,
     D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, ID3D12Device10, ID3D12Heap, ID3D12Resource,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 /// Bytes of one block.
 const BLOCK: u64 = 64 << 20;
@@ -242,13 +243,15 @@ fn footprint(
     (info.SizeInBytes != u64::MAX).then_some((asked, info.SizeInBytes, info.Alignment.max(1)))
 }
 
-/// The texture `desc` describes, placed in a block in PC layout `layout`
-/// or else the common one, with its piece; `None` when it is too large for
-/// a block, multisampled, or the card refuses.
+/// The texture `desc` describes, castable to the formats `castable`
+/// lists, placed in a block in PC layout `layout` or else the common one,
+/// with its piece; `None` when it is too large for a block, multisampled,
+/// or the card refuses.
 pub(crate) fn place(
     device: &ID3D12Device10,
     desc: &D3D12_RESOURCE_DESC1,
     layout: u32,
+    castable: Option<&[DXGI_FORMAT]>,
 ) -> Option<(ID3D12Resource, Piece)> {
     if desc.SampleDesc.Count > 1 {
         return None;
@@ -299,7 +302,7 @@ pub(crate) fn place(
                 &raw const desc,
                 layout,
                 None,
-                None,
+                castable,
                 &raw mut resource,
             )
         };
