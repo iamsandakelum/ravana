@@ -1,4 +1,12 @@
 //! A Direct3D 12 device with one direct queue that runs work to completion.
+//!
+//! Threads take turns at the card: while one thread's devices live, other
+//! threads wait to make theirs. Work submitted from several threads at once,
+//! each on a queue of its own, now and then never finishes, or ends the
+//! process with an access violation.
+
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::thread::ThreadId;
 
 use windows::Win32::Foundation::{CloseHandle, E_POINTER, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -22,6 +30,45 @@ use crate::{D3dError, D3dResult};
 /// takes longer fails instead of holding its caller for ever.
 pub(crate) const RUN_LIMIT_MS: u32 = 60_000;
 
+/// The thread whose devices use the card, and how many of them live.
+static HOLDER: Mutex<(Option<ThreadId>, usize)> = Mutex::new((None, 0));
+
+/// Wakes the threads waiting for their turn when one ends.
+static TURN_ENDED: Condvar = Condvar::new();
+
+/// A thread's turn at the card, held for the life of one of its devices.
+#[derive(Debug)]
+struct Turn;
+
+impl Turn {
+    /// Waits until no other thread's device lives, then takes the turn, or
+    /// joins this thread's own.
+    fn take() -> Self {
+        let me = std::thread::current().id();
+        let mut holder = HOLDER.lock().unwrap_or_else(PoisonError::into_inner);
+        while holder.0.is_some_and(|thread| thread != me) {
+            holder = TURN_ENDED
+                .wait(holder)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        holder.0 = Some(me);
+        holder.1 += 1;
+        Self
+    }
+}
+
+impl Drop for Turn {
+    /// Ends the turn with the thread's last device.
+    fn drop(&mut self) {
+        let mut holder = HOLDER.lock().unwrap_or_else(PoisonError::into_inner);
+        holder.1 = holder.1.saturating_sub(1);
+        if holder.1 == 0 {
+            holder.0 = None;
+            TURN_ENDED.notify_all();
+        }
+    }
+}
+
 /// A device on the high-performance adapter with one direct queue.
 #[derive(Debug)]
 pub struct Gpu {
@@ -41,15 +88,19 @@ pub struct Gpu {
     event: HANDLE,
     /// Queue timestamp ticks per second.
     timestamp_frequency: u64,
+    /// This thread's turn at the card, given up after everything above.
+    _turn: Turn,
 }
 
 impl Gpu {
-    /// Creates a device on the adapter DXGI ranks first for high performance.
+    /// Creates a device on the adapter DXGI ranks first for high performance,
+    /// once no other thread's device lives.
     ///
     /// # Errors
     ///
     /// Returns an error when no Direct3D 12 device can be created.
     pub fn new() -> D3dResult<Self> {
+        let _turn = Turn::take();
         let factory: IDXGIFactory6 = check("CreateDXGIFactory2", unsafe {
             CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
         })?;
@@ -65,12 +116,13 @@ impl Gpu {
     }
 
     /// One direct queue, with what runs work on it, on an existing
-    /// `device`.
+    /// `device`, once no other thread's device lives.
     ///
     /// # Errors
     ///
     /// Returns an error when the device refuses the queue or its parts.
     pub fn with_device(device: ID3D12Device) -> D3dResult<Self> {
+        let turn = Turn::take();
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
@@ -103,6 +155,7 @@ impl Gpu {
             fence_value: 0,
             event,
             timestamp_frequency,
+            _turn: turn,
         })
     }
 
@@ -150,8 +203,47 @@ impl Gpu {
 }
 
 impl Drop for Gpu {
-    /// Closes the completion event.
+    /// Closes the completion event, unless work it waits for still runs: a
+    /// late completion would set whatever came to hold the handle next.
     fn drop(&mut self) {
-        let _ = unsafe { CloseHandle(self.event) };
+        if unsafe { self.fence.GetCompletedValue() } >= self.fence_value {
+            let _ = unsafe { CloseHandle(self.event) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use super::Gpu;
+
+    /// Devices made on several threads at once take turns: no two threads'
+    /// devices live at the same time, while one thread may hold several.
+    #[test]
+    fn threads_take_turns_at_the_card() {
+        let spans = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let Ok(first) = Gpu::new() else {
+                        return;
+                    };
+                    let start = Instant::now();
+                    let second = Gpu::new().unwrap();
+                    std::thread::sleep(Duration::from_millis(25));
+                    drop(second);
+                    let end = Instant::now();
+                    drop(first);
+                    spans.lock().unwrap().push((start, end));
+                });
+            }
+        });
+        let mut spans = spans.into_inner().unwrap();
+        spans.sort_unstable();
+        for pair in spans.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "two threads held devices at once");
+        }
     }
 }

@@ -435,15 +435,25 @@ fn buffer_of(gpu: &Gpu, words: &[u32], size: usize, unordered: bool) -> Buffer {
 
 /// Translates `program` and runs `groups` groups of it with its user
 /// registers holding `user`, over `memory` placed at [`BASE`]; the memory
-/// afterwards, or `None` on a PC without a graphics card.
+/// afterwards, or `None` on a PC without a graphics card. The device comes
+/// after the translation, so other threads' tests use the card meanwhile.
 pub(crate) fn run(
     program: &Program,
     groups: u32,
     user: &[u32],
     memory: &[u32],
 ) -> Option<Vec<u32>> {
+    let translation = translate(program, &Signatures::default()).unwrap();
     let mut gpu = Gpu::new().ok()?;
-    Some(execute(&mut gpu, program, groups, user, memory, &[], &[]))
+    Some(dispatch(
+        &mut gpu,
+        &translation,
+        groups,
+        user,
+        memory,
+        &[],
+        &[],
+    ))
 }
 
 /// Runs `program` on `gpu` as [`run`] does, with `images` in the resource
