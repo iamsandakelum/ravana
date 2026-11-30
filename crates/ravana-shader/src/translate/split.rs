@@ -2382,9 +2382,19 @@ fn alone(instructions: &[Instruction], blocks: &[BasicBlock], written: &[usize])
     })
 }
 
+/// Whether block `at` of `blocks` lies on a loop: a way out of it comes
+/// back to it.
+fn looping(blocks: &[BasicBlock], at: usize) -> bool {
+    blocks[at]
+        .successors()
+        .into_iter()
+        .any(|next| region(blocks, next, usize::MAX)[at])
+}
+
 /// How a wave of 64 running `instructions`, in `blocks`, can run as two PC
 /// waves of 32, one for each half, in a group shaped `group`; or why it
-/// cannot.
+/// cannot. A wave whose halves would meet inside a loop stays whole: there
+/// each round would wait at a barrier the folded wave never needs.
 pub(super) fn plan(
     instructions: &[Instruction],
     blocks: &[BasicBlock],
@@ -2442,6 +2452,15 @@ pub(super) fn plan(
         }
     }
     trades.sort_unstable_by_key(|&(index, _)| index);
+    let block_of = |index: usize| blocks.partition_point(|block| block.start <= index) - 1;
+    if trades
+        .iter()
+        .map(|&(index, _)| index)
+        .chain(barriers.iter().copied())
+        .any(|index| looping(blocks, block_of(index)))
+    {
+        return Err("meetings of a wave's halves inside loops");
+    }
     if threads > 64 {
         meeting(&code, (group, &grouped), &trades, &barriers)?;
     }
@@ -2797,7 +2816,7 @@ mod tests {
     fn loops_while_lanes_remain() {
         assert_eq!(
             refused(&remaining(inline(-1))),
-            Some("branches on lane masks of conditions the halves may not share")
+            Some("meetings of a wave's halves inside loops")
         );
         check(&remaining(EXEC), 128, 0, &|thread| {
             let rounds = if (thread >> 5) & 1 == 1 { 1 } else { 3 };
@@ -2841,22 +2860,9 @@ mod tests {
         );
     }
 
-    /// A loop whose lanes leave it one by one, kept in a mask started from
-    /// all lanes, which a half cannot test alone, runs tied in a group of one
-    /// wave: both halves go round as long as either has lanes left.
-    #[test]
-    fn ties_loops_on_masks_a_half_cannot_test() {
-        check(&remaining(inline(-1)), 64, 0, &|thread| {
-            let rounds = if (thread >> 5) & 1 == 1 { 1 } else { 3 };
-            rounds * thread
-        });
-    }
-
-    /// A loop whose test an if a half may skip makes, in a group of one
-    /// wave, runs tied: both halves make the test as the console does, and
-    /// where the whole wave skips, both test the empty mask alike.
-    #[test]
-    fn ties_tests_made_where_a_half_may_skip() {
+    /// Code making a loop's test in an if a half may skip: the halves could
+    /// only go round tied.
+    fn tested_in_ifs() -> Vec<u32> {
         let mut code = Code::default();
         code.put(&[
             offset(),
@@ -2878,12 +2884,20 @@ mod tests {
         code.put(&[sop1("s_mov_b64", EXEC, 2)]);
         code.branch("s_cbranch_scc0", 1);
         code.put(&result());
-        let words = code.done();
-        assert_eq!(
-            refused(&words),
-            Some("branches on lane masks of conditions the halves may not share")
-        );
-        check(&words, 64, 0, &|thread| if thread < 20 { 3 } else { 0 });
+        code.done()
+    }
+
+    /// Halves that would meet inside a loop, tied there, keep the wave
+    /// whole: a loop of lanes leaving one by one kept in a mask a half cannot
+    /// test alone, and a loop whose test an if a half may skip makes.
+    #[test]
+    fn keeps_waves_whole_where_halves_meet_in_loops() {
+        let why = Err("meetings of a wave's halves inside loops");
+        for words in [remaining(inline(-1)), tested_in_ifs()] {
+            for alone in [true, false] {
+                assert_eq!(planned(&words, alone), why);
+            }
+        }
     }
 
     /// A lower half alone, its upper half starting no lane and turning none
@@ -3088,10 +3102,9 @@ mod tests {
             });
             assert_eq!(tied, Ok(true));
         }
-        assert_eq!(planned(&counted, true).map(|plan| plan.trades.len()), Ok(1));
         assert_eq!(
             refused(&counted),
-            Some("branches on lane masks of conditions the halves may not share")
+            Some("meetings of a wave's halves inside loops")
         );
         let counting = [sop1("s_bcnt1_i32_b64", 2, EXEC)];
         let first = [vop1("v_readfirstlane_b32", 2, v(0))];

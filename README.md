@@ -593,8 +593,10 @@ Finally it runs the game's start-up code as normal.
 - **Exact wave translation.** Console shaders keep their own control flow.
   A compute program runs each half of a 64-wide wave as a 32-wide PC wave of
   its own, even where the halves are tied together: they trade what they
-  share through group memory, so every result is the console's (1,031 of the
-  1,154 such programs); elsewhere each PC lane carries two console lanes.
+  share through group memory, so every result is the console's (815 of the
+  1,154 such programs). Each PC lane carries two console lanes instead where
+  the halves would meet inside a loop, which is faster there, and where they
+  cannot run apart.
   Work a program can never use, such as the empty upper half of a pixel
   wave, is folded away before the driver sees it.
 - **No mid-game compiles.** Every pipeline the game can create is built ahead
