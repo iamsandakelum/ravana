@@ -10,7 +10,9 @@
 //! the console's would.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_SHADER_RESOURCE_VIEW_DESC,
     D3D12_UNORDERED_ACCESS_VIEW_DESC,
 };
 
@@ -325,6 +327,79 @@ pub(crate) fn words(
     ]
 }
 
+/// Typeless formats of two planes, depth and stencil, whose views may show
+/// plane 1.
+const TWO_PLANES: [u32; 2] = [19, 44];
+
+/// Why a view cannot be made of a PC texture as the card would take it, or
+/// `None` when it can: `texture` is the PC texture, `format` the view's PC
+/// format, `family` the typeless format of a format's family, and `typed`
+/// whether the card writes a format through typed views.
+pub(crate) fn unfit(
+    texture: &D3D12_RESOURCE_DESC,
+    shape: &Shape,
+    format: u32,
+    writable: bool,
+    family: impl Fn(u32) -> Option<u32>,
+    typed: impl Fn(u32) -> bool,
+) -> Option<&'static str> {
+    let flags = texture.Flags.0;
+    let own = u32::try_from(texture.Format.0).unwrap_or(0);
+    if writable && flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+        return Some("a written view of a texture shaders never write");
+    }
+    if !writable && flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0 {
+        return Some("a read view of a texture shaders never read");
+    }
+    if writable && !typed(format) {
+        return Some("a written view in a format the card cannot write");
+    }
+    if format != own && family(format) != Some(own) {
+        return Some("a view format outside the texture's family");
+    }
+    let wanted = match shape.dimension {
+        dimension::TEXTURE_1D | dimension::TEXTURE_1D_ARRAY => D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+        dimension::TEXTURE_3D => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        _ => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    };
+    if texture.Dimension != wanted {
+        return Some("a view of another dimension than the texture's");
+    }
+    let multisampled = matches!(
+        shape.dimension,
+        dimension::TEXTURE_2D_MS | dimension::TEXTURE_2D_MS_ARRAY
+    );
+    if multisampled != (texture.SampleDesc.Count > 1) {
+        return Some("a view that does not match the texture's samples");
+    }
+    let mips = u32::from(texture.MipLevels).max(1);
+    let levels_fit = shape.levels == u32::MAX
+        || (shape.levels >= 1
+            && shape
+                .mip
+                .checked_add(shape.levels)
+                .is_some_and(|end| end <= mips));
+    if shape.mip >= mips || !levels_fit {
+        return Some("a view of levels the texture does not have");
+    }
+    let layers = u32::from(texture.DepthOrArraySize).max(1);
+    let faces = if shape.cube() { 6 } else { 1 };
+    let slices_fit = wanted == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        || (shape.slices >= 1
+            && shape
+                .slices
+                .checked_mul(faces)
+                .and_then(|count| count.checked_add(shape.first))
+                .is_some_and(|end| end <= layers));
+    if !slices_fit {
+        return Some("a view of slices the texture does not have");
+    }
+    if shape.plane > u32::from(TWO_PLANES.contains(&own)) {
+        return Some("a view of a plane the texture does not have");
+    }
+    None
+}
+
 /// The format a writable view of `format` takes: pairs of 32-bit values as
 /// unsigned integers, the form 64-bit image atomics need; the rest as they
 /// are.
@@ -361,9 +436,16 @@ mod tests {
         DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32_UINT,
     };
 
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R32_TYPELESS,
+    };
+
     use super::{
-        Shape, class, readable, shader_resource_desc, shader_resource_views, unordered_access_desc,
-        unordered_access_view, words, writable,
+        Shape, class, readable, shader_resource_desc, shader_resource_views, unfit,
+        unordered_access_desc, unordered_access_view, words, writable,
     };
 
     /// A 2D texture description of `width` by `height`, `layers` slices
@@ -422,6 +504,40 @@ mod tests {
         assert_eq!(class(43), 2);
         assert_eq!(class(41), 0);
         assert_eq!(readable(40), 41);
+    }
+
+    /// The family of `format` among the few the tests use.
+    fn family(format: u32) -> Option<u32> {
+        match format {
+            28 | 29 => Some(27),
+            40..=43 => Some(39),
+            _ => None,
+        }
+    }
+
+    /// Views are checked against the PC texture as the card would.
+    #[test]
+    fn refuses_views_the_card_would_not_take() {
+        let mut colour = texture(64, 64, 1, 4);
+        colour.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        let read =
+            Shape::of_shader_resource(&[28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0], 1).unwrap();
+        assert_eq!(unfit(&colour, &read, 28, false, family, |_| true), None);
+        assert!(unfit(&colour, &read, 41, false, family, |_| true).is_some());
+        let deep = Shape::of_shader_resource(&[28, 4, 0x1688, 0, 2, 3, 0, 0, 0, 0], 1).unwrap();
+        assert!(unfit(&colour, &deep, 28, false, family, |_| true).is_some());
+        let written = Shape::of_unordered_access(&[28, 4, 0, 0, 0, 0, 0, 0, 0, 0], 1).unwrap();
+        assert!(unfit(&colour, &written, 28, true, family, |_| true).is_some());
+        colour.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        assert_eq!(unfit(&colour, &written, 28, true, family, |_| true), None);
+        assert!(unfit(&colour, &written, 29, true, family, |format| format != 29).is_some());
+        let mut depth = texture(64, 64, 1, 1);
+        depth.Format = DXGI_FORMAT_R32_TYPELESS;
+        depth.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        let plain = Shape::of_shader_resource(&[41, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0], 1).unwrap();
+        assert!(unfit(&depth, &plain, 41, false, family, |_| true).is_some());
+        let cube = Shape::of_shader_resource(&[28, 9, 0x1688, 0, 0, 1, 0, 0, 0, 0], 1).unwrap();
+        assert!(unfit(&colour, &cube, 28, false, family, |_| true).is_some());
     }
 
     /// View words become PC descriptions field by field, and writable pairs

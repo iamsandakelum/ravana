@@ -288,6 +288,11 @@ fn support(format: u32) -> u8 {
     code
 }
 
+/// Whether the card writes `format` through typed views.
+pub(crate) fn typed_writes(format: u32) -> bool {
+    support(format) & 8 != 0
+}
+
 /// The typed PC format of a texture of console `format` and PC `flags`,
 /// where `supported` tells the uses the card has of a format.
 fn typed_format(format: u32, flags: u32, supported: impl Fn(u32) -> u8) -> u32 {
