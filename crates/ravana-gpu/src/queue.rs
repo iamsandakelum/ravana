@@ -225,6 +225,7 @@ unsafe fn submit_lists(this: *mut c_void, count: u32, lists: *const *mut c_void)
         unsafe { crate::list::steps(list, &mut steps, &mut batch) };
     }
     record::flush(&mut steps, &mut batch);
+    crate::refresh::submitted();
     let value = host.submit(steps);
     for &list in lists.iter().filter(|list| !list.is_null()) {
         unsafe { crate::list::submitted(list, host.index(), value) };
@@ -604,12 +605,13 @@ fn heartbeat() {
                 );
             }
             let uploaded = crate::upload::uploaded();
-            if uploaded.textures + uploaded.unreadable > 0 {
+            if uploaded.textures + uploaded.unreadable + uploaded.unchanged > 0 {
                 tracing::info!(
                     target: "d3d12",
                     textures = uploaded.textures,
                     mib = uploaded.bytes >> 20,
                     unreadable = uploaded.unreadable,
+                    unchanged = uploaded.unchanged,
                     ms = uploaded.micros / 1000,
                     "textures uploaded"
                 );
