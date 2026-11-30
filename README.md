@@ -298,7 +298,10 @@ graphics card that draws them. Like a Series X plugged into that display, the
 game makes its picture at the size the display takes (2160p, 1440p or 1080p),
 and it is shown pixel for pixel, centred, with black bars where the display's
 shape differs. Press <kbd>Alt</kbd>+<kbd>Enter</kbd> to put it in a window and
-again to go back.
+again to go back. The window's title names the game, then "(PC Port by
+Ravana)", the graphics card, the resolution and refresh rate, and the display,
+for example "… (PC Port by Ravana) - NVIDIA GeForce RTX 5070 Laptop GPU on
+2560x1600 @ 240 Hz at ASUS ROG Strix G16 display".
 
 That is where development stands today. Every request the game makes on the
 way in is answered (`stubbed=0`), the frame counter shows it running its own

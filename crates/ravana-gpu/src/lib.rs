@@ -82,6 +82,13 @@ pub fn use_game_memory(figures: fn() -> [usize; 4]) {
     pressure::use_game_memory(figures);
 }
 
+/// Has `listener` told where the game's frames are shown: the graphics card
+/// and the display, again each time the display or its mode changes. Only
+/// the first listener counts.
+pub fn on_screen(listener: fn(&ravana_core::Screen)) {
+    present::on_screen(listener);
+}
+
 /// The console the game is told it runs on, once configured.
 static CONSOLE: OnceLock<Console> = OnceLock::new();
 
