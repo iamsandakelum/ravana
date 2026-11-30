@@ -806,7 +806,7 @@ mod tests {
         let before = seen().len();
         assert_eq!(free(first, 0, MEM_RELEASE), Some(true));
         assert_eq!(free(second, 0, MEM_RELEASE), Some(true));
-        assert_eq!(vm::query(second).unwrap().state, 0x1_0000);
+        assert_eq!(free(second, 0, MEM_RELEASE), None);
         let unmapped = seen()[before..].iter().any(|event| {
             *event
                 == Event::Unmapped {
@@ -867,7 +867,7 @@ mod tests {
         poke(at + UNIT + 8, 3);
         assert_eq!(vm::query(at).unwrap().state, 0x2000);
         assert_eq!(free(at, 0, MEM_RELEASE), Some(true));
-        assert_eq!(vm::query(at).unwrap().state, 0x1_0000);
+        assert_eq!(free(at, 0, MEM_RELEASE), None);
     }
 
     /// A range earlier decommits left as several placeholders commits again
