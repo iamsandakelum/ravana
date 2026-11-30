@@ -798,9 +798,9 @@ fn show(shared: &Shared<'_>, lines: &[Arc<Line>; 2]) {
     let mut slowest: Option<(usize, Duration)> = None;
     for slot in &slots {
         let (tone, glyph) = match *slot {
-            Slot::Idle => (Tone::Quiet, "▱"),
-            Slot::Memory => (Tone::Warning, "▱"),
-            Slot::Starting => (Tone::Accent, "▰"),
+            Slot::Idle => (Tone::Quiet, progress::EMPTY),
+            Slot::Memory => (Tone::Warning, progress::EMPTY),
+            Slot::Starting => (Tone::Accent, progress::FILLED),
             Slot::Building { record, since } => {
                 busy += 1;
                 let taken = now - since;
@@ -812,7 +812,7 @@ fn show(shared: &Shared<'_>, lines: &[Arc<Line>; 2]) {
                     2..30 => Tone::Warning,
                     _ => Tone::Failed,
                 };
-                (tone, "▰")
+                (tone, progress::FILLED)
             }
         };
         pieces.push((tone, glyph.to_owned()));
