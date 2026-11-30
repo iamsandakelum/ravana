@@ -183,7 +183,7 @@ fn add(address: u64, code: &[u8; 16]) -> Option<&'static Site> {
             trampoline: AtomicU64::new(0),
         })
     };
-    tracing::debug!(target: "cpu", site = %crash::place(address), "done for the game: {}", site.instruction);
+    tracing::info!(target: "cpu", site = %crash::place(address), "done for the game: {}", site.instruction);
     Some(site)
 }
 

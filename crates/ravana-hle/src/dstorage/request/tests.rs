@@ -1,5 +1,6 @@
 //! Tests of requests: the layout, zlib, BCPack against tables of uniform
-//! models, and a replay of recorded BCPack requests against the dump.
+//! models, reads tried again when memory runs short, and a replay of
+//! recorded BCPack requests against the dump.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -8,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ravana_formats::bcpack::{TABLES_BYTES, TABLES_FILE, Tables};
+use ravana_sys::SysError;
+use windows::core::HRESULT;
 use zlib_rs::{DeflateConfig, ReturnCode, compress_bound, compress_slice};
 
 use super::{
-    BCPACK, E_NOTIMPL, INVALID_DATA, MEMORY_SOURCE, PAGE_DESTINATION, Request, Scratch, ZLIB,
-    carry_out, execute, inflate,
+    BCPACK, E_NOTIMPL, INVALID_DATA, MEMORY_SOURCE, PAGE_DESTINATION, RETRIES, Request,
+    SMALLEST_PIECE, Scratch, ZLIB, carry_out, execute, inflate, read_retrying,
 };
 
 /// A BCPack stream of one BC4 block for the uniform tables: endpoints 10
@@ -103,6 +106,92 @@ fn request(options: u64, source: &[u8], out: &mut [u8], intermediate: u32) -> Re
         tag: 0,
         name: std::ptr::null(),
     }
+}
+
+/// A host error of `code`, a Win32 error, as reads return it.
+fn host_error(code: u32) -> SysError {
+    SysError {
+        call: "ReadFile",
+        source: windows::core::Error::from_hresult(HRESULT((0x8007_0000 | code).cast_signed())),
+    }
+}
+
+/// A read that memory runs short for is tried again in halves until the
+/// pieces pass, and every byte arrives where it belongs.
+#[test]
+fn reads_again_in_pieces_when_memory_runs_short() {
+    let source: Vec<u8> = (0..1_000_000_u32)
+        .map(|n| n.to_le_bytes()[0] ^ n.to_le_bytes()[1])
+        .collect();
+    let mut out = vec![0; source.len()];
+    let (mut asked, mut pauses) = (Vec::new(), Vec::new());
+    let read = |buffer: &mut [u8], at: u64| {
+        asked.push(buffer.len());
+        if buffer.len() > 300_000 {
+            return Err(host_error(1450));
+        }
+        let start = usize::try_from(at - 100).unwrap();
+        let count = buffer.len().min(source.len() - start);
+        buffer[..count].copy_from_slice(&source[start..start + count]);
+        Ok(count)
+    };
+    let done = read_retrying(&mut out, 100, read, |retries, piece| {
+        pauses.push((retries, piece));
+    });
+    assert_eq!(done.unwrap(), source.len());
+    assert!(out == source);
+    assert_eq!(pauses, [(1, 500_000), (2, 250_000)]);
+    assert_eq!(
+        asked,
+        [1_000_000, 500_000, 250_000, 250_000, 250_000, 250_000]
+    );
+}
+
+/// A read that memory stays short for gives its error after the last try,
+/// in pieces no smaller than the least; any other error comes back at once.
+#[test]
+fn gives_up_on_reads_that_keep_failing() {
+    let mut out = vec![0; 1 << 20];
+    let mut pauses = Vec::new();
+    let done = read_retrying(
+        &mut out,
+        0,
+        |_, _| Err(host_error(1453)),
+        |retries, piece| {
+            pauses.push((retries, piece));
+        },
+    );
+    assert_eq!(
+        done.unwrap_err().source.code().0.cast_unsigned(),
+        0x8007_05AD
+    );
+    assert_eq!(pauses.len(), usize::try_from(RETRIES).unwrap());
+    assert_eq!(pauses.last(), Some(&(RETRIES, SMALLEST_PIECE)));
+    for code in [8, 14] {
+        let mut tries = 0;
+        let _ = read_retrying(
+            &mut out,
+            0,
+            |_, _| {
+                tries += 1;
+                Err(host_error(code))
+            },
+            |_, _| {},
+        );
+        assert_eq!(tries, RETRIES + 1);
+    }
+    let mut tries = 0;
+    let denied = read_retrying(
+        &mut out,
+        0,
+        |_, _| {
+            tries += 1;
+            Err(host_error(5))
+        },
+        |_, _| {},
+    );
+    assert!(denied.is_err());
+    assert_eq!(tries, 1);
 }
 
 /// The request is the console's 0x48 bytes.
