@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{
@@ -51,11 +51,6 @@ const VIEWPORT_SLOTS: usize = 16;
 
 /// Bytes between a range of render-target records.
 const TARGET_RECORD: u64 = 128;
-
-/// How long a draw or dispatch waits for its pipeline to be built before
-/// it is dropped, so a build that never ends cannot hold the game for
-/// ever.
-const BUILD_WAIT: Duration = Duration::from_secs(30);
 
 /// The scissor of no clipping, used until the game sets one.
 const WHOLE: RECT = RECT {
@@ -206,7 +201,8 @@ mod dirty {
 pub(crate) enum Dropped {
     /// No pipeline was set.
     NoPipeline,
-    /// The pipeline was still being built after [`BUILD_WAIT`].
+    /// The pipeline was still being built when the frame's wait for it
+    /// ran out.
     Building,
     /// The pipeline could not be built.
     Refused,
@@ -854,7 +850,7 @@ impl Recorder {
     fn ready_drawing(&mut self, kind: PipelineKind) -> Result<ID3D12GraphicsCommandList7, Dropped> {
         let pipeline = self.state.pipeline.clone().ok_or(Dropped::NoPipeline)?;
         let built = pipeline
-            .wait_for(BUILD_WAIT)
+            .wait_within()
             .ok_or(Dropped::Building)?
             .as_ref()
             .map_err(|_| refused(&pipeline))?;
@@ -1067,7 +1063,7 @@ impl Recorder {
     pub(super) fn ready_compute(&mut self) -> Result<ID3D12GraphicsCommandList7, Dropped> {
         let pipeline = self.state.pipeline.clone().ok_or(Dropped::NoPipeline)?;
         let built = pipeline
-            .wait_for(BUILD_WAIT)
+            .wait_within()
             .ok_or(Dropped::Building)?
             .as_ref()
             .map_err(|_| refused(&pipeline))?;
