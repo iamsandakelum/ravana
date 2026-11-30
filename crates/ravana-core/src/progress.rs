@@ -31,8 +31,26 @@ const ROW_FIXED: usize = 54;
 /// The columns of a stage row's counts.
 const COUNTS: usize = 21;
 
-/// The frames of a running stage's spinner.
-const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+/// The frames of a running stage's spinner: a dot that swells and shrinks.
+/// Every glyph the panel draws is one each console font has (Consolas,
+/// Cascadia, the old console host's): a glyph a font lacks is drawn from
+/// another font at another width and pushes the frame's right edge out.
+const SPINNER: [char; 4] = ['·', '•', '●', '•'];
+
+/// The mark of a stage waiting to start.
+const WAITING: char = '·';
+
+/// The mark of a stage done.
+const DONE: char = '√';
+
+/// The mark of a stage that failed.
+const FAILED: char = '×';
+
+/// A filled cell of a row of cells, such as a busy worker.
+pub const FILLED: &str = "■";
+
+/// An empty cell of a row of cells, such as an idle worker.
+pub const EMPTY: &str = "□";
 
 /// What a stage's counts measure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -608,10 +626,10 @@ fn row(
     let total = stage.total.load(Ordering::Relaxed);
     let done = stage.done.load(Ordering::Relaxed);
     let (icon, colour) = match status {
-        State::Waiting => ('·', palette.frame),
+        State::Waiting => (WAITING, palette.frame),
         State::Running => (SPINNER[tick % SPINNER.len()], palette.accent),
-        State::Done => ('✓', palette.done),
-        State::Failed => ('✗', palette.failed),
+        State::Done => (DONE, palette.done),
+        State::Failed => (FAILED, palette.failed),
     };
     let cells = inner - ROW_FIXED;
     let fraction = match status {
@@ -907,8 +925,52 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        COLOURED, Line, PLAIN, Shared, Stage, Tone, Unit, bytes, duration, grouped, render,
+        COLOURED, DONE, EMPTY, FAILED, FILLED, Line, PLAIN, SPINNER, Shared, Stage, Tone, Unit,
+        WAITING, bytes, duration, grouped, render,
     };
+
+    /// Whether every console font has `glyph`: ASCII and Latin-1, a few
+    /// marks of the fonts' common set, and the box drawing and block
+    /// element ranges.
+    fn in_every_console_font(glyph: char) -> bool {
+        glyph.is_ascii()
+            || ('\u{a0}'..='\u{ff}').contains(&glyph)
+            || ('\u{2500}'..='\u{259f}').contains(&glyph)
+            || matches!(
+                glyph,
+                '\u{2014}'
+                    | '\u{2022}'
+                    | '\u{2026}'
+                    | '\u{221a}'
+                    | '\u{25a0}'
+                    | '\u{25a1}'
+                    | '\u{25cf}'
+            )
+    }
+
+    #[test]
+    fn draws_only_glyphs_every_console_font_has() {
+        let marks = [WAITING, DONE, FAILED]
+            .into_iter()
+            .chain(SPINNER)
+            .chain(FILLED.chars())
+            .chain(EMPTY.chars());
+        for glyph in marks {
+            assert!(
+                in_every_console_font(glyph),
+                "{glyph:?} is missing from common console fonts"
+            );
+        }
+        let source = include_str!("progress.rs");
+        let strays: Vec<char> = source
+            .chars()
+            .filter(|&c| !in_every_console_font(c))
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "glyphs outside the common set: {strays:?}"
+        );
+    }
 
     /// `line` without its colour codes.
     fn visible(line: &str) -> String {
@@ -1005,7 +1067,7 @@ mod tests {
             (Tone::Warning, String::from("448")),
         ]);
         let long = Arc::new(Line::default());
-        long.set(vec![(Tone::Accent, "▰".repeat(200))]);
+        long.set(vec![(Tone::Accent, FILLED.repeat(200))]);
         shared.lines = vec![counts, long];
         for palette in [&COLOURED, &PLAIN] {
             let lines = render(

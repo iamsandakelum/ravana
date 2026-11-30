@@ -208,6 +208,9 @@ impl HostQueue {
         let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&raw const desc) }
             .inspect_err(|error| tracing::error!(target: "d3d12", %error, "no PC queue"))
             .ok()?;
+        if kind != Kind::Copy {
+            crate::record::time_clock(&queue);
+        }
         let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         let drain: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         let Some(index) = timeline::register(fence) else {

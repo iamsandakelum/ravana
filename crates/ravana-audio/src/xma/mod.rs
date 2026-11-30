@@ -3,7 +3,11 @@
 //! an output ring of 256-byte blocks of 16-bit samples, loop points and
 //! subframes to skip. Enabled voices are decoded on a thread of Ravana's
 //! into their rings as far as the game has read them, as the hardware
-//! does.
+//! does, each voice's frames by a decoder of its own that carries the
+//! overlap of one frame into the next across its inputs. A voice that runs
+//! out of input with an overlap buffer leaves what its decoder carries for
+//! the context the game points at the same buffer next, which goes on from
+//! it without a seam; one without ends with its last block fading out.
 //!
 //! The context's words, as the game writes them:
 //! 0: input 0 packets (bits 0-11), loops left (12-19, 255 for ever), valid
@@ -15,20 +19,20 @@
 //!    (31);
 //! 3: the loop start in bits (0-25); 4: the loop end in bits (0-25), the
 //!    current input (31); 5 and 6: the inputs' device addresses; 7: the
-//!    ring's; 9: the read block (0-4).
+//!    ring's; 8: the overlap buffer's; 9: the read block (0-4).
 
+mod decoder;
 mod stream;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use crate::{heap, stats};
+use decoder::{Carry, Decoder, FRAME_SAMPLES};
 use stream::PACKET_BYTES;
-
-/// Samples per channel of a frame.
-const FRAME_SAMPLES: usize = 512;
 
 /// Samples per channel of a subframe, the unit of skips and loop ends.
 const SUBFRAME_SAMPLES: usize = 128;
@@ -64,6 +68,26 @@ const ADVANCE_READ: u32 = 18;
 /// 2.7 ms at 48 kHz.
 const PASS: Duration = Duration::from_millis(2);
 
+/// The sample rates of the context's rate field.
+const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+
+/// The tag Ravana writes at an overlap buffer's start, before the key of
+/// the carry it keeps for it.
+const CARRY_TAG: [u8; 4] = *b"RXO1";
+
+/// Bytes of the tag and the key.
+const CARRY_BYTES: usize = 8;
+
+/// The most carries kept at once; the oldest goes first.
+const CARRIES_KEPT: usize = 256;
+
+/// What voices that ran out of input carry for the contexts after them, by
+/// the key in their overlap buffers.
+static CARRIES: Mutex<BTreeMap<u32, Carry>> = Mutex::new(BTreeMap::new());
+
+/// The key of the next carry kept.
+static NEXT_CARRY: AtomicU32 = AtomicU32::new(1);
+
 /// A voice's context words in audio memory.
 #[derive(Debug, Clone, Copy)]
 struct Context(*mut u32);
@@ -94,11 +118,21 @@ impl Context {
     fn channels(self) -> usize {
         1 + self.field(1, 29, 1) as usize
     }
+
+    /// Samples a second.
+    fn rate(self) -> u32 {
+        RATES[self.field(1, 27, 2) as usize]
+    }
 }
 
 /// A voice being decoded.
 #[derive(Debug)]
 struct Voice {
+    /// The decoder of its frames: made at its first frame, or at its start
+    /// to go on from a voice before it.
+    decoder: Option<Box<Decoder>>,
+    /// Frames that did not decode, which play as silence.
+    damaged: u32,
     /// Samples decoded and not yet written to the ring, interleaved.
     pcm: VecDeque<i16>,
     /// Samples per channel still to drop from the start of what is decoded.
@@ -163,7 +197,13 @@ impl Voices {
         };
         context.set_field(2, 26, 6, 0);
         stats::voice_started();
+        let decoder = carried(context);
+        if decoder.is_some() {
+            tracing::debug!(target: "audio", index, "an XMA voice goes on from its overlap buffer");
+        }
         *stats::lock(slot) = Some(Voice {
+            decoder,
+            damaged: 0,
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * SUBFRAME_SAMPLES,
             ended: false,
@@ -330,6 +370,13 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let mut current = context.field(4, 31, 1);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
+            if let Some(decoder) = voice.decoder.as_mut()
+                && !keep(context, decoder)
+            {
+                let mut tail = Vec::with_capacity(FRAME_SAMPLES * channels);
+                decoder.flush(&mut tail);
+                voice.pcm.extend(tail);
+            }
             voice.ended = true;
             context.set_field(2, 26, 5, INPUT_INVALID);
             context.set_field(2, 31, 1, 1);
@@ -358,7 +405,20 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let mut pcm = vec![0_i16; FRAME_SAMPLES * channels];
+    let rate = context.rate();
+    let decoder = voice
+        .decoder
+        .get_or_insert_with(|| Box::new(Decoder::new(channels, rate)));
+    if decoder.channels() != channels {
+        **decoder = Decoder::new(channels, rate);
+    }
+    let mut pcm = Vec::with_capacity(FRAME_SAMPLES * channels);
+    if let Err(damage) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+        voice.damaged += 1;
+        if voice.damaged == 1 {
+            tracing::debug!(target: "audio", at, bits = frame.bits, damage, "an XMA frame did not decode; it plays as silence");
+        }
+    }
     let mut next = frame.next;
     let loops = context.field(0, 12, 8);
     let loop_end = context.field(4, 0, 26) as usize;
@@ -384,6 +444,45 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     }
     context.set_field(2, 0, 26, u32::try_from(next.unwrap_or(0)).unwrap_or(0));
     true
+}
+
+/// Keeps what `decoder` carries for the context the game points at this
+/// one's overlap buffer next; false when it has none.
+fn keep(context: Context, decoder: &Decoder) -> bool {
+    let Some(buffer) = heap::host_in_block(context.get(8), CARRY_BYTES) else {
+        return false;
+    };
+    let key = NEXT_CARRY.fetch_add(1, Ordering::Relaxed);
+    let mut carries = CARRIES.lock().unwrap_or_else(PoisonError::into_inner);
+    if carries.len() >= CARRIES_KEPT {
+        carries.pop_first();
+    }
+    carries.insert(key, decoder.carry());
+    drop(carries);
+    let mut bytes = [0_u8; CARRY_BYTES];
+    bytes[..4].copy_from_slice(&CARRY_TAG);
+    bytes[4..].copy_from_slice(&key.to_le_bytes());
+    unsafe { buffer.copy_from_nonoverlapping(bytes.as_ptr(), CARRY_BYTES) };
+    true
+}
+
+/// A decoder that goes on from what a voice before kept for the context's
+/// overlap buffer, once.
+fn carried(context: Context) -> Option<Box<Decoder>> {
+    let buffer = heap::host_in_block(context.get(8), CARRY_BYTES)?;
+    let mut bytes = [0_u8; CARRY_BYTES];
+    unsafe { buffer.copy_to_nonoverlapping(bytes.as_mut_ptr(), CARRY_BYTES) };
+    let [tag @ .., k0, k1, k2, k3] = bytes;
+    if tag != CARRY_TAG {
+        return None;
+    }
+    unsafe { buffer.write_bytes(0, CARRY_TAG.len()) };
+    let carry = CARRIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&u32::from_le_bytes([k0, k1, k2, k3]))?;
+    let mut decoder = Box::new(Decoder::new(context.channels(), context.rate()));
+    decoder.resume(&carry).then_some(decoder)
 }
 
 #[cfg(test)]

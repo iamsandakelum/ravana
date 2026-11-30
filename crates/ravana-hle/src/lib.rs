@@ -3,6 +3,7 @@
 //! the host's libraries, so these also replace host functions whose console
 //! behaviour differs.
 
+mod caption;
 mod com;
 mod crt;
 mod d3d12;
@@ -24,6 +25,7 @@ use std::sync::OnceLock;
 
 use ravana_core::Console;
 
+pub use caption::shown_on;
 pub use vfs::mount;
 pub use window::{full_screen, on_window};
 pub use xmem::events::on_graphics_memory;
@@ -132,6 +134,7 @@ mod tests {
         assert!(find("kernel32.dll", "CreateFileW").is_some());
         assert!(find("kernel32.dll", "Sleep").is_none());
         assert!(find("user32.dll", "VirtualFree").is_none());
+        assert!(find("user32.dll", "SetWindowTextW").is_some());
         assert!(find("api-ms-win-core-file-l1-1-0.dll", "CreateFileW").is_some());
         assert!(find("api-ms-win-crt-stdio-l1-1-0.dll", "_wfopen").is_some());
         assert!(find("api-ms-win-core-sysinfo-l1-1-0.dll", "GlobalMemoryStatusEx").is_some());
