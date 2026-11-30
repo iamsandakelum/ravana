@@ -105,10 +105,10 @@ fn pack_pipelines_build() {
     let Some(bytes) = game_pack() else {
         return;
     };
-    if crate::host::host().is_none() {
-        return;
-    }
     let pack = Pack::parse(&bytes).unwrap();
+    let Some(_card) = crate::host::card() else {
+        return;
+    };
     let _ = library::wait();
     let compute: Vec<_> = pack
         .compute()
@@ -150,10 +150,10 @@ fn aot_builds_pack() {
     let Some(bytes) = game_pack() else {
         return;
     };
-    if crate::host::host().is_none() {
-        return;
-    }
     let pack = Pack::parse(&bytes).unwrap();
+    let Some(_card) = crate::host::card() else {
+        return;
+    };
     let started = Instant::now();
     let _ = library::wait();
     let indexed = started.elapsed();

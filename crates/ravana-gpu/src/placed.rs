@@ -286,7 +286,7 @@ mod tests {
     /// words hold, and a placed view of it names a group of views.
     #[test]
     fn places_one_texture_per_address_and_description() {
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::card() else {
             return;
         };
         crate::title::attach_for_tests(host.device());
@@ -322,7 +322,7 @@ mod tests {
     /// in another, and Ravana's own texture once it is gone.
     #[test]
     fn shows_textures_the_gpu_writes() {
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::card() else {
             return;
         };
         crate::title::attach_for_tests(host.device());

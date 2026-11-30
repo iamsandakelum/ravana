@@ -565,9 +565,9 @@ mod tests {
     /// them, and a forgotten texture's records stop matching.
     #[test]
     fn makes_views_and_records() {
-        if crate::host::host().is_none() {
+        let Some(_card) = crate::host::card() else {
             return;
-        }
+        };
         let desc = TextureDesc {
             dimension: Dimension::D2,
             width: 256,

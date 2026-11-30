@@ -183,9 +183,9 @@ mod tests {
         assert_eq!(Kind::of(2), Kind::Compute);
         assert_eq!(Kind::of(3), Kind::Copy);
         assert_eq!(Kind::of(9), Kind::Direct);
-        if crate::host::host().is_none() {
+        let Some(_card) = crate::host::card() else {
             return;
-        }
+        };
         let lent = allocator(Kind::Copy).unwrap();
         let recorded = list(Kind::Copy).unwrap();
         unsafe { recorded.Reset(&lent, None) }.unwrap();

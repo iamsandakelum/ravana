@@ -1,9 +1,9 @@
 //! A Direct3D 12 device with one direct queue that runs work to completion.
 //!
-//! Threads take turns at the card: while one thread's devices live, other
-//! threads wait to make theirs. Work submitted from several threads at once,
-//! each on a queue of its own, now and then never finishes, or ends the
-//! process with an access violation.
+//! Threads take turns at the card: while one thread's devices or [`Turn`]s
+//! live, other threads wait for theirs. Work submitted from several threads
+//! at once, each on a queue of its own, now and then never finishes, or ends
+//! the process with an access violation.
 
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread::ThreadId;
@@ -30,20 +30,24 @@ use crate::{D3dError, D3dResult};
 /// takes longer fails instead of holding its caller for ever.
 pub(crate) const RUN_LIMIT_MS: u32 = 60_000;
 
-/// The thread whose devices use the card, and how many of them live.
+/// The thread whose turn it is at the card, and how many of its turns live.
 static HOLDER: Mutex<(Option<ThreadId>, usize)> = Mutex::new((None, 0));
 
 /// Wakes the threads waiting for their turn when one ends.
 static TURN_ENDED: Condvar = Condvar::new();
 
-/// A thread's turn at the card, held for the life of one of its devices.
+/// A thread's turn at the card, held while it lives: a [`Gpu`] holds one,
+/// and work on other queues of the device takes one around itself.
 #[derive(Debug)]
-struct Turn;
+pub struct Turn {
+    /// Keeps turns from being made but by [`Turn::take`].
+    _taken: (),
+}
 
 impl Turn {
-    /// Waits until no other thread's device lives, then takes the turn, or
-    /// joins this thread's own.
-    fn take() -> Self {
+    /// Waits until no other thread holds a turn, then takes one, or joins
+    /// this thread's own.
+    pub fn take() -> Self {
         let me = std::thread::current().id();
         let mut holder = HOLDER.lock().unwrap_or_else(PoisonError::into_inner);
         while holder.0.is_some_and(|thread| thread != me) {
@@ -53,12 +57,12 @@ impl Turn {
         }
         holder.0 = Some(me);
         holder.1 += 1;
-        Self
+        Self { _taken: () }
     }
 }
 
 impl Drop for Turn {
-    /// Ends the turn with the thread's last device.
+    /// Ends the thread's turn with the last of its holds.
     fn drop(&mut self) {
         let mut holder = HOLDER.lock().unwrap_or_else(PoisonError::into_inner);
         holder.1 = holder.1.saturating_sub(1);

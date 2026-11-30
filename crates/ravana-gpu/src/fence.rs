@@ -492,6 +492,9 @@ mod tests {
     /// A PC fence made later starts at the value, and follows CPU signals.
     #[test]
     fn host_fence_follows() {
+        let Some(_card) = crate::host::card() else {
+            return;
+        };
         let fence = make(3);
         let named = unsafe { Fence::of(fence) }.unwrap();
         let Some(host) = named.host() else {

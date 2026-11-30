@@ -288,7 +288,7 @@ fn root_of(words: &[u32]) -> *mut c_void {
 /// view after the user data, and the GPU runs the list.
 #[test]
 fn dispatches_bind_their_contexts() {
-    let Some(host) = crate::host::host() else {
+    let Some(host) = crate::host::card() else {
         return;
     };
     crate::title::attach_for_tests(host.device());
@@ -313,7 +313,7 @@ fn dispatches_bind_their_contexts() {
 /// constants where the root view points.
 #[test]
 fn dispatches_read_spilled_parameters() {
-    let Some(host) = crate::host::host() else {
+    let Some(host) = crate::host::card() else {
         return;
     };
     crate::title::attach_for_tests(host.device());
@@ -356,7 +356,7 @@ fn dispatches_read_spilled_parameters() {
 /// land in the title memory the buffer covers, in order.
 #[test]
 fn queries_resolve_into_title_memory() {
-    let Some(host) = crate::host::host() else {
+    let Some(host) = crate::host::card() else {
         return;
     };
     crate::title::attach_for_tests(host.device());
@@ -389,7 +389,7 @@ fn queries_resolve_into_title_memory() {
 /// given, in order.
 #[test]
 fn timestamp_writes_take_the_gpu_clock() {
-    let Some(host) = crate::host::host() else {
+    let Some(host) = crate::host::card() else {
         return;
     };
     crate::title::attach_for_tests(host.device());
@@ -410,7 +410,7 @@ fn timestamp_writes_take_the_gpu_clock() {
 /// kind of queue.
 #[test]
 fn copies_between_title_memory() {
-    let Some(host) = crate::host::host() else {
+    let Some(host) = crate::host::card() else {
         return;
     };
     crate::title::attach_for_tests(host.device());
@@ -433,7 +433,7 @@ fn copies_between_title_memory() {
 /// access copies the twin into it.
 #[test]
 fn depth_writes_go_through_a_twin() {
-    let Some(host) = crate::host::host() else {
+    let Some(host) = crate::host::card() else {
         return;
     };
     let device = host.device().clone();
@@ -483,7 +483,7 @@ fn depth_writes_go_through_a_twin() {
 /// lists.
 #[test]
 fn clears_buffer_views() {
-    let Some(host) = crate::host::host() else {
+    let Some(host) = crate::host::card() else {
         return;
     };
     crate::title::attach_for_tests(host.device());
@@ -536,7 +536,7 @@ fn clears_buffer_views() {
 /// texture through the view's group, every texel.
 #[test]
 fn clears_texture_views() {
-    let Some(host) = crate::host::host() else {
+    let Some(host) = crate::host::card() else {
         return;
     };
     let device = host.device().clone();
@@ -579,7 +579,7 @@ fn clears_texture_views() {
 /// the barriers and the clear reach the PC list.
 #[test]
 fn draws_through_console_lists() {
-    let Some(host) = crate::host::host() else {
+    let Some(host) = crate::host::card() else {
         return;
     };
     let texels = draw_rectangles(host.device(), |list, vertices| unsafe {
@@ -593,7 +593,7 @@ fn draws_through_console_lists() {
 /// with a count of one only the first, which draws nothing, runs.
 #[test]
 fn execute_indirect_from_title_memory() {
-    let Some(host) = crate::host::host() else {
+    let Some(host) = crate::host::card() else {
         return;
     };
     crate::title::attach_for_tests(host.device());

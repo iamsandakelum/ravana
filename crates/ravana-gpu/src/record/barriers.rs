@@ -1128,9 +1128,9 @@ mod tests {
     /// and remembered.
     #[test]
     fn forms_are_tried_once() {
-        if crate::host::host().is_none() {
+        let Some(_card) = crate::host::card() else {
             return;
-        }
+        };
         assert!(takes(Kind::Copy, FULL, None));
         let refused = Global {
             sync: [1, 1],
