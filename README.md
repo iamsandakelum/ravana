@@ -10,7 +10,8 @@ cloud streaming.
 > **Ravana is in early development and nothing is playable yet.** Today the game
 > boots completely on Ravana: it signs in its player, opens its saves, streams
 > its data and runs its own frame loop at a steady 30 frames per second.
-> Nothing is drawn on screen yet; translating its graphics is the next step.
+> Nothing is drawn on screen yet: the game's pipelines and textures are already
+> made on the graphics card, and translating its drawing commands is under way.
 > [Status](#status) lists exactly what works.
 
 > [!NOTE]
@@ -157,9 +158,9 @@ starts it, and shows a live log in the same window:
 
 That is where development stands today. Every request the game makes on the
 way in is answered (`stubbed=0`), and the frame counter shows it running its
-own frame loop at 30 frames per second. Nothing appears on screen yet,
-because translating the game's graphics commands is the next thing being
-built.
+own frame loop at 30 frames per second. Nothing appears on screen yet: the
+game's pipelines and textures are already made on the graphics card while it
+runs, and translating its drawing commands is what is being built now.
 
 > [!TIP]
 > Tired of typing `--game-dir`? Put it in a [settings file](#settings) once.
@@ -394,6 +395,10 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 
 **Graphics**
 - [ ] **Console Direct3D 12 translated to PC Direct3D 12** ← next
+  - [x] The game's graphics memory opened on the card where it lies, with a page directory shaders read through
+  - [x] Texture views, buffer views and samplers written the way translated shaders read them
+  - [x] The game's pipelines built from its own pipeline pack on background threads, without the game waiting
+  - [ ] The game's command lists recorded and run on the card
 - [x] Every shader the game ships read and its console graphics code decoded, with nothing unknown (`ravana shaders`)
 - [x] PC shader programs written entirely by Ravana (no Microsoft compiler needed), accepted by Direct3D 12 and run on the graphics card
 - [ ] Shader recompiler: console GPU code to PC shaders (97 % of the game's programs so far)
@@ -449,6 +454,16 @@ programs. The last full
 check passed every one of the 16,644 translated then through Microsoft's
 validator and built its pipeline on the graphics card, and `ravana shaders`
 lists what still holds back the rest.
+
+The game's pipelines: at boot it asks for about 71,000 of them through four
+different calls. Ravana answers each call in microseconds (32 µs at the 99th
+percentile), then builds the pipelines on four efficiency-core threads, plus
+one more for anything the game is about to draw with, from the game's own
+pipeline pack. Translations are kept on disk for the next start. About 52,000
+are built in the first 15 seconds once the driver has seen them before, but
+the first build of a large compute pipeline can take seconds, which is why
+every pipeline will be built before first play. Building pauses whenever free
+memory drops under 4 GB.
 
 ---
 
@@ -522,7 +537,7 @@ Finally it runs the game's start-up code as normal.
 | `crates/ravana-rt` | Runtime library inside the game's process | Working |
 | `crates/ravana-hle` | Console system services and the game runtime's services | Working for the whole boot |
 | `crates/ravana-audio` | The console's audio hardware: co-processor, compressed streams, effects | Answers the game; sound output next |
-| `crates/ravana-gpu` | Console Direct3D 12 and the texture layout library | Device answers; the PC translation is being built |
+| `crates/ravana-gpu` | Console Direct3D 12: the game's memory on the card, views, textures, pipelines, presentation | Pipelines and textures made; command lists next |
 | `crates/ravana-shader` | The console GPU's shaders: archives, containers, native programs, machine code decoder and disassembler; PC programs written as DXIL | Decodes every program; translates 97 % of them |
 | `crates/ravana-formats` | The console GPU's texture tiling and formats | Done for textures |
 | `crates/ravana-loader` | Prepares the game's executable | Done |

@@ -34,6 +34,7 @@ impl Host {
             .position(|&unit| unit == 0)
             .unwrap_or(description.Description.len());
         let name = String::from_utf16_lossy(&description.Description[..length]);
+        crate::removal::enable_records();
         let mut device: Option<ID3D12Device> = None;
         unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &raw mut device) }?;
         let device = device.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
@@ -90,6 +91,7 @@ pub(crate) fn prepare() {
                     ms = started.elapsed().as_millis(),
                     "the PC's graphics device is ready"
                 );
+                crate::removal::watch();
                 crate::title::attach(host.device());
             }
         });

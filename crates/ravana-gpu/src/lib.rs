@@ -25,6 +25,7 @@ mod present;
 mod probe;
 mod queue;
 mod remap;
+mod removal;
 mod resource;
 mod sampler;
 mod signature;
