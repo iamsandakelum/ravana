@@ -247,7 +247,38 @@ unsafe fn write_texture_view(
     let words = unsafe { texture_view(resource, desc, writable) };
     let counter = if words.is_some() { &NAMED } else { &UNNAMED };
     counter.fetch_add(1, Ordering::Relaxed);
-    unsafe { std::ptr::write_unaligned(destination as *mut [u32; 8], words.unwrap_or([0; 8])) };
+    let words = words.unwrap_or_else(|| group::null_words(desc[1], writable));
+    unsafe { std::ptr::write_unaligned(destination as *mut [u32; 8], words) };
+}
+
+/// Writes at `destination` the T# of the view D3D12 makes of all of texture
+/// `resource` when it is given no description, writable or not; a T# of
+/// nothing for a buffer or no resource.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's; `destination` is 0 or a
+/// 32-byte descriptor slot.
+unsafe fn write_default_view(resource: *mut c_void, writable: bool, destination: u64) {
+    let texture = unsafe { resource::host_texture(resource) }
+        .map(|host| unsafe { host.resource().GetDesc() });
+    let desc = texture.map_or([0, 4, 0, 0, 0, 0, 0, 0, 0, 0], |texture| {
+        group::default_view(&texture, writable)
+    });
+    unsafe { write_texture_view(resource, &desc, writable, destination) };
+}
+
+/// The shader-visible view heap, waited for while the device is being
+/// attached; `None` when there is no device.
+fn ready_views() -> Option<&'static views::Views> {
+    crate::host::host()?;
+    for _ in 0..500 {
+        if let Some(views) = title::title().views() {
+            return Some(views);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    None
 }
 
 /// The T# of view `desc` of texture `resource`, writable or not, with the
@@ -301,8 +332,14 @@ unsafe fn texture_view(
         }
         return None;
     }
-    let first = host.group(desc, writable, || {
-        let views = title::title().views()?;
+    let key = group::Key {
+        shape,
+        format,
+        mapping,
+        writable,
+    };
+    let first = host.group(key, || {
+        let views = ready_views()?;
         GROUPS.fetch_add(1, Ordering::Relaxed);
         if writable {
             let slots = views::reserve(1)?;
@@ -365,6 +402,7 @@ pub(crate) unsafe extern "system" fn create_shader_resource_view(
     destination: u64,
 ) {
     if desc.is_null() {
+        unsafe { write_default_view(resource, false, destination) };
         return;
     }
     let desc = unsafe { desc.read_unaligned() };
@@ -399,6 +437,7 @@ pub(crate) unsafe extern "system" fn create_unordered_access_view(
     destination: u64,
 ) {
     if desc.is_null() {
+        unsafe { write_default_view(resource, true, destination) };
         return;
     }
     let desc = unsafe { desc.read_unaligned() };

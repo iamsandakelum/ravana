@@ -161,6 +161,15 @@ impl Views {
             count,
         };
         views.raw(NULL_VIEW, None, 0, 0);
+        for (index, (words, writable)) in
+            (crate::group::NULL_GROUPS..).zip(crate::group::NULL_VIEWS)
+        {
+            if writable {
+                views.unordered(index, None, &crate::group::unordered_access_desc(words));
+            } else {
+                views.shader_resource(index, None, &crate::group::shader_resource_desc(words));
+            }
+        }
         for index in FIRST_WINDOW..(FIRST_WINDOW + WINDOWS).min(count) {
             views.raw(index, None, 0, 0);
         }
