@@ -1,11 +1,14 @@
 //! The threads that build pipelines, never the game's own. Background
-//! workers run on the efficiency cores below normal priority and build
-//! every pipeline, those earlier runs' draws waited for first and the rest
-//! in the order the game made them; one more worker, at normal priority on
-//! any core, builds only those a draw or dispatch waits for, which
-//! background workers also take first. Background building waits while it
-//! would leave too little commit, and goes one at a time while free memory
-//! is low; a build that runs too long has another worker take its place.
+//! workers run on the efficiency cores below normal priority and build the
+//! pipelines earlier runs drew with, those their draws waited for first,
+//! in the order the game made them; the game draws with a few thousand of
+//! the tens of thousands it makes, and the rest are built in `ravana warm`'s
+//! processes, so a draw that asks for one finds it in the driver's cache.
+//! One more worker, at normal priority on any core, builds only those a
+//! draw or dispatch waits for, which background workers also take first.
+//! Background building waits while it would leave too little commit, and
+//! goes one at a time while free memory is low; a build that runs too long
+//! has another worker take its place.
 //! Counts, build times, free memory and what each worker builds are logged
 //! as they go.
 
@@ -463,10 +466,41 @@ fn worker_count(efficiency: usize) -> usize {
         .clamp(1, 64)
 }
 
-/// Whether pipelines nothing waits for are built too:
-/// `RAVANA_PIPELINES=wanted` builds only those a draw waits for.
-fn builds_everything() -> bool {
-    std::env::var("RAVANA_PIPELINES").map_or(true, |value| value != "wanted")
+/// Which pipelines nothing waits for yet are built in the game's process,
+/// as `RAVANA_PIPELINES` asks: those earlier runs drew with or waited for
+/// (the default), `all` of them, or none (`wanted`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ahead {
+    /// Those earlier runs drew with or waited for.
+    Drawn,
+    /// Every one.
+    All,
+    /// None.
+    Wanted,
+}
+
+/// What `RAVANA_PIPELINES` asks to build ahead of a draw.
+fn ahead() -> Ahead {
+    static AHEAD: OnceLock<Ahead> = OnceLock::new();
+    *AHEAD.get_or_init(|| match std::env::var("RAVANA_PIPELINES").as_deref() {
+        Ok("all") => Ahead::All,
+        Ok("wanted") => Ahead::Wanted,
+        _ => Ahead::Drawn,
+    })
+}
+
+/// Whether `pipeline` is built before a draw asks for it, and first: in
+/// the game's process only those earlier runs drew with or waited for are,
+/// unless `RAVANA_PIPELINES` asks otherwise; `ravana warm` builds the
+/// rest into the driver's cache, so a draw that asks finds them quickly.
+fn built_ahead(pipeline: &Pipeline) -> Option<bool> {
+    let key = pipeline.key();
+    let waited = super::history::WAITED.earlier(key);
+    match ahead() {
+        Ahead::All => Some(waited),
+        Ahead::Drawn if waited || super::history::USED.earlier(key) => Some(waited),
+        Ahead::Drawn | Ahead::Wanted => None,
+    }
 }
 
 /// The pool, its workers started the first time.
@@ -509,11 +543,10 @@ fn spawn(pool: &'static Pool, index: usize, urgent: bool) {
 /// Queues `pipeline` for building in the background.
 pub(crate) fn submit(pipeline: Arc<Pipeline>) {
     let _ = STARTED.get_or_init(Instant::now);
-    if !builds_everything() {
+    let Some(earlier) = built_ahead(&pipeline) else {
         return;
-    }
+    };
     let pool = pool();
-    let earlier = super::waited::earlier(pipeline.key());
     {
         let mut queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if earlier {
@@ -529,7 +562,7 @@ pub(crate) fn submit(pipeline: Arc<Pipeline>) {
 /// the screen ahead of the rest, and notes in the list kept for later runs
 /// that a draw waited for it.
 pub(crate) fn want(pipeline: &Arc<Pipeline>) {
-    super::waited::note(pipeline.key());
+    super::history::WAITED.note(pipeline.key());
     let pool = pool();
     {
         let mut queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);

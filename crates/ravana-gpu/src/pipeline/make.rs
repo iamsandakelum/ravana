@@ -267,6 +267,8 @@ pub(crate) struct Pipeline {
     wait: Wait,
     /// Whether a draw or dispatch went without it, still being built.
     dropped: AtomicBool,
+    /// Whether a draw or dispatch has drawn with it this run.
+    used: AtomicBool,
 }
 
 impl Pipeline {
@@ -282,6 +284,7 @@ impl Pipeline {
             taken: AtomicBool::new(false),
             wanted: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
+            used: AtomicBool::new(false),
         }
     }
 
@@ -297,6 +300,7 @@ impl Pipeline {
             wanted: AtomicBool::new(false),
             wait: Wait::Ordinary,
             dropped: AtomicBool::new(false),
+            used: AtomicBool::new(false),
         };
         let _ = pipeline.built.set(Err(why));
         Arc::new(pipeline)
@@ -315,6 +319,7 @@ impl Pipeline {
             wanted: AtomicBool::new(false),
             wait: Wait::Ordinary,
             dropped: AtomicBool::new(false),
+            used: AtomicBool::new(false),
         };
         let _ = pipeline.built.set(Ok(built));
         Arc::new(pipeline)
@@ -360,6 +365,7 @@ impl Pipeline {
     /// still being built then. The time waited counts towards the frame's.
     pub(crate) fn wait_within(self: &Arc<Self>) -> Option<&Result<Built, Why>> {
         if let Some(built) = self.built.get() {
+            self.note_used(built);
             return Some(built);
         }
         if !self.wanted.swap(true, Ordering::AcqRel) {
@@ -387,10 +393,22 @@ impl Pipeline {
             u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
-        if built.is_none() {
-            self.went_without(waited);
+        match built {
+            Some(built) => self.note_used(built),
+            None => self.went_without(waited),
         }
         built
+    }
+
+    /// Notes in the list kept for later runs, the first time this run, that
+    /// a draw or dispatch draws with it, as `built`.
+    fn note_used(&self, built: &Result<Built, Why>) {
+        if built.is_ok()
+            && !self.used.load(Ordering::Relaxed)
+            && !self.used.swap(true, Ordering::Relaxed)
+        {
+            super::history::USED.note(&self.key);
+        }
     }
 
     /// Names it in the log the first time a draw or dispatch goes without

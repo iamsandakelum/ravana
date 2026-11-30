@@ -703,15 +703,18 @@ rounding mode and cross-lane operations) become PC programs, and every one of
 them passes Microsoft's validator.
 
 The game's pipelines: at boot it asks for about 71,000 of them through four
-different calls. Ravana answers each call in microseconds (32 µs at the 99th
-percentile), then builds the pipelines on four efficiency-core threads, plus
-one more for anything the game is about to draw with, from the game's own
-pipeline pack. Translations are kept on disk for the next start. About 52,000
-are built in the first 15 seconds once the driver has seen them before, but
-the first build of a large compute pipeline can take seconds, which is why
-`ravana warm` builds every pipeline before first play. While the game plays,
-building waits whenever it would leave less than 2 GB of memory free to commit,
-and builds one at a time when less than 1 GB of RAM is free.
+different calls, and draws with a few thousand. Ravana answers each call in
+microseconds (32 µs at the 99th percentile). In the game's own process it
+builds ahead only the pipelines earlier runs drew with, on four efficiency-core
+threads plus one more for anything the game is about to draw with; the rest
+are built the moment a draw first asks, from the driver's cache that
+`ravana warm` fills in processes of their own. Building all 52,000 the game
+asks for at its start inside its process held about 4 GB of RAM. Translations
+are kept on disk for the next start. The first build of a large compute
+pipeline can take seconds, which is why `ravana warm` builds every pipeline
+before first play. While the game plays, building waits whenever it would
+leave less than 2 GB of memory free to commit, and builds one at a time when
+less than 1 GB of RAM is free.
 
 ---
 
