@@ -5,6 +5,7 @@
 //! as they are added.
 
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 /// A type of the module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -793,7 +794,7 @@ impl Module {
 
     /// Replaces every operand that `replacement` maps by what it maps to,
     /// following chains of replacements.
-    pub fn substitute(&mut self, replacement: &HashMap<Value, Value>) {
+    pub fn substitute<S: BuildHasher>(&mut self, replacement: &HashMap<Value, Value, S>) {
         if replacement.is_empty() {
             return;
         }

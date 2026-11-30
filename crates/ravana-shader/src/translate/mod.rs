@@ -5,6 +5,7 @@
 //! an instruction writes. A wave of 64 runs on a PC wave of 32, each PC
 //! lane carrying console lanes `l` and `l + 32` as two halves.
 
+mod bytes;
 mod cfg;
 mod double;
 mod export;
@@ -16,6 +17,8 @@ mod lanes;
 mod memory;
 mod mesh;
 mod pixel;
+mod reduce;
+mod relative;
 #[cfg(test)]
 mod run;
 mod scalar;
@@ -25,7 +28,7 @@ mod typed;
 mod vector;
 mod vertex;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub use image::StaticSampler;
 
@@ -188,6 +191,22 @@ pub(crate) struct Translator<'a> {
     exports: export::Exports,
     /// A mesh program's limits and threads.
     mesh: mesh::MeshState,
+    /// The offsets of the `s_setpc_b64` instructions making far jumps, whose
+    /// targets the control flow already takes.
+    far_jumps: HashSet<u32>,
+    /// The values `v_writelane_b32` put in a lane of a vector register, by
+    /// register and lane: the value, and whether no other write changed the
+    /// register since.
+    slots: HashMap<(u8, u8), (Variable, Variable)>,
+    /// Whether each vector register has lane slots.
+    slotted: [bool; 256],
+    /// The lanes the PC runs, in a pixel program, whose waves may run
+    /// partly filled.
+    present: Option<Value>,
+    /// The lane reads of the compiler's reductions, by instruction offset.
+    group_reads: HashMap<u32, reduce::GroupRead>,
+    /// The offset of the instruction being lowered.
+    at: u32,
     /// The address the first half of a merged stage jumps to its second
     /// half with, as it starts in the scalar registers.
     next_half: Option<[Value; 2]>,
@@ -207,6 +226,14 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
     }
     let blocks = cfg::blocks(&instructions);
     let mut translator = Translator::new(program);
+    translator.far_jumps = (0..instructions.len())
+        .filter(|&at| {
+            instructions[at].flow() == isa::Flow::Stop
+                && matches!(isa::flow_in(&instructions, at), isa::Flow::Jump(_))
+        })
+        .map(|at| instructions[at].offset)
+        .collect();
+    translator.group_reads = reduce::group_reads(&instructions, program.wave64);
     let main = translator.module.entry("main");
     let threads = match (&program.io, program.stage) {
         (StageIo::Compute(dispatch), Stage::Cs) => {
@@ -224,7 +251,7 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
         }
         (StageIo::Vertex(stage), Stage::Vs) => {
             translator.kind = Kind::Vertex;
-            vertex::check_lanes(&instructions)?;
+            vertex::check_lanes(&instructions, &translator.group_reads)?;
             translator.vertex_interface(signatures, stage)?;
             translator.vertex_prologue(stage)?;
             [0; 3]
@@ -240,7 +267,7 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
         }
         (StageIo::Vertex(stage), Stage::Es) => {
             translator.kind = Kind::Vertex;
-            vertex::check_lanes(&instructions)?;
+            vertex::check_lanes(&instructions, &translator.group_reads)?;
             translator.export_interface(signatures, stage)?;
             translator.export_prologue(stage)?;
             [0; 3]
@@ -253,6 +280,8 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
         }
         _ => return Err(Refusal::Stage(program.stage.name())),
     };
+    #[cfg(test)]
+    translator.absent_lanes_for_tests();
     translator.lower_blocks(&instructions, &blocks)?;
     translator.check_distances()?;
     translator.ssa.finish(&mut translator.module);
@@ -308,6 +337,12 @@ impl<'a> Translator<'a> {
             round16: Some(half::NEAREST),
             exports: export::Exports::default(),
             mesh: mesh::MeshState::default(),
+            far_jumps: HashSet::new(),
+            slots: HashMap::new(),
+            slotted: [false; 256],
+            present: None,
+            group_reads: HashMap::new(),
+            at: 0,
             next_half: None,
             geometry: geometry::Emitted::default(),
         }
@@ -537,6 +572,40 @@ impl<'a> Translator<'a> {
             self.select(active, value, old)
         };
         self.write(vgpr_variable(register, half), value);
+        self.forget_slots(register);
+    }
+
+    /// The slot of lane `lane` of vector register `register`: its value
+    /// variable and its validity variable, made the first time.
+    fn lane_slot(&mut self, register: u8, lane: u8) -> (Variable, Variable) {
+        if let Some(&found) = self.slots.get(&(register, lane)) {
+            return found;
+        }
+        let made = (
+            self.ssa.variable(self.types.int),
+            self.ssa.variable(self.types.bit),
+        );
+        self.slots.insert((register, lane), made);
+        self.slotted[usize::from(register)] = true;
+        made
+    }
+
+    /// Marks the lane slots of vector register `register` stale: a write
+    /// other than `v_writelane_b32` may change any of its lanes.
+    fn forget_slots(&mut self, register: u8) {
+        if !self.slotted[usize::from(register)] {
+            return;
+        }
+        let stale: Vec<Variable> = self
+            .slots
+            .iter()
+            .filter(|&(&(at, _), _)| at == register)
+            .map(|(_, &(_, valid))| valid)
+            .collect();
+        let no = self.module.bool(false);
+        for valid in stale {
+            self.write(valid, no);
+        }
     }
 
     /// Sets vector registers from `register` of `half` to the `i64`
@@ -1018,6 +1087,7 @@ impl<'a> Translator<'a> {
 
     /// Lowers one instruction.
     fn lower(&mut self, instruction: &Instruction) -> Result<(), Refusal> {
+        self.at = instruction.offset;
         let op = instruction
             .op()
             .ok_or(Refusal::Opcode("an unknown opcode"))?;

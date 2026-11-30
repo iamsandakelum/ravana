@@ -23,6 +23,9 @@ pub(super) struct Interface {
     pub(super) inputs: Vec<Element>,
     /// What it writes.
     pub(super) outputs: Vec<Element>,
+    /// Each register of 16-bit values starting a packed pair, and its
+    /// partner if it has one.
+    pub(super) pairs: Vec<(u32, Option<u32>)>,
 }
 
 impl Interface {
@@ -247,6 +250,89 @@ pub(super) fn pack_halves(
     Ok(())
 }
 
+/// The registers of 16-bit values in `console` that pack two to a
+/// parameter, each with its partner: the console pairs them in order, two
+/// by two, leaving out those in `unpacked`, one value to a dword. A last
+/// one left over is alone.
+pub(super) fn pairs(console: &Signature, unpacked: &[u32]) -> Vec<(u32, Option<u32>)> {
+    let mut rows: Vec<u32> = console
+        .elements
+        .iter()
+        .filter_map(|element| element.register.filter(|_| is_half(element)))
+        .filter(|row| !unpacked.contains(row))
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    rows.chunks(2)
+        .filter_map(|pair| match *pair {
+            [first, second] => Some((first, Some(second))),
+            [first] => Some((first, None)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where dword `dword` of a packed parameter sits among `elements`: in the
+/// parameter's first register `register` while it has dwords, then in its
+/// partner `partner`.
+pub(super) fn packed_place(
+    elements: &[Element],
+    register: u32,
+    partner: Option<u32>,
+    dword: u8,
+) -> Option<Place> {
+    let first = row_dwords(elements, register);
+    if dword < first {
+        place(elements, register, dword)
+    } else {
+        place(elements, partner?, dword - first)
+    }
+}
+
+/// Why a program is refused whose stage data pairs 16-bit registers
+/// otherwise than the console's compiler does everywhere in the game.
+pub(super) const PAIRED_OTHERWISE: Refusal =
+    Refusal::Feature("16-bit registers paired otherwise than in order");
+
+/// The partner of packed register `register` among `pairs`, `None` when it
+/// is alone.
+///
+/// # Errors
+///
+/// Returns [`PAIRED_OTHERWISE`] when `register` starts no pair.
+pub(super) fn partner(pairs: &[(u32, Option<u32>)], register: u32) -> Result<Option<u32>, Refusal> {
+    pairs
+        .iter()
+        .find(|&&(first, _)| first == register)
+        .map(|&(_, second)| second)
+        .ok_or(PAIRED_OTHERWISE)
+}
+
+/// Widens the last element of each pair's second register to the dwords of
+/// a parameter of four its first register leaves. The console moves values
+/// sharing a register with others to the end of a parameter with room, so a
+/// parameter can carry more dwords than its two registers take; values pass
+/// between stages as raw dwords, so they only need the same place on both.
+pub(super) fn widen_partners(elements: &mut [Element], pairs: &[(u32, Option<u32>)]) {
+    for &(first, second) in pairs {
+        let Some(second) = second else {
+            continue;
+        };
+        let wanted = 4_u8.saturating_sub(row_dwords(elements, first));
+        if row_dwords(elements, second) >= wanted {
+            continue;
+        }
+        let last = elements
+            .iter_mut()
+            .filter(|element| element.start.is_some_and(|(row, _)| row == second))
+            .max_by_key(|element| element.start.map_or(0, |(_, column)| column));
+        if let Some(element) = last {
+            let start = element.start.map_or(0, |(_, column)| column);
+            element.columns = wanted.saturating_sub(start).max(element.columns);
+        }
+    }
+}
+
 /// The dwords the elements at register `register` take, from the first.
 pub(super) fn row_dwords(elements: &[Element], register: u32) -> u8 {
     elements
@@ -305,6 +391,7 @@ mod tests {
         let interface = Interface {
             inputs: Vec::new(),
             outputs: vec![element(&depth, Interpolation::Undefined).unwrap()],
+            ..Interface::default()
         };
         assert!(interface.writes_special(Kind::Pixel));
         assert!(!interface.writes_special(Kind::Vertex));

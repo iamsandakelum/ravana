@@ -167,6 +167,7 @@ impl Translator<'_> {
         }
         let yes = self.module.bool(true);
         let every = self.ballot(yes);
+        self.present = Some(every);
         self.set_scalar(EXEC_LO, every);
         self.set_scalar(EXEC_HI, zero);
         self.exec_full = true;

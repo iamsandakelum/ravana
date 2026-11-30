@@ -1214,7 +1214,7 @@ impl Translator<'_> {
     /// Replaces the bits of the dword at `offset` of `handle` that `keep`
     /// clears by `bits`, compare-and-exchanging until no other lane wrote
     /// the dword in between.
-    fn merge_dword(&mut self, handle: Value, offset: Value, keep: Value, bits: Value) {
+    pub(super) fn merge_dword(&mut self, handle: Value, offset: Value, keep: Value, bits: Value) {
         let types = self.types;
         let guess = self
             .load_dwords(handle, offset, 1)

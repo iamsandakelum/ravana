@@ -10,8 +10,11 @@
 //! half a wave of 64 would carry never runs, as in a wave the console fills
 //! only partly.
 
+use std::collections::HashMap;
+
 use super::io;
 use super::memory::CODE_SLOT;
+use super::reduce::GroupRead;
 use super::{EXEC_HI, EXEC_LO, Refusal, Translator, vgpr_variable};
 use crate::dxil::Binary;
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
@@ -154,6 +157,7 @@ impl Translator<'_> {
         }
         let yes = self.module.bool(true);
         let every = self.ballot(yes);
+        self.present = Some(every);
         self.set_scalar(EXEC_LO, every);
         let zero = self.int(0);
         self.set_scalar(EXEC_HI, zero);
@@ -207,6 +211,7 @@ impl Translator<'_> {
         }
         let yes = self.module.bool(true);
         let every = self.ballot(yes);
+        self.present = Some(every);
         self.set_scalar(EXEC_LO, every);
         self.set_scalar(EXEC_HI, zero);
         self.exec_full = true;
@@ -326,6 +331,7 @@ impl Translator<'_> {
                 for half in 0..self.halves {
                     self.write(vgpr_variable(register, half), value);
                 }
+                self.forget_slots(register);
             }
         }
         let low = self.context_dword(CODE_SLOT);
@@ -339,16 +345,24 @@ impl Translator<'_> {
 }
 
 /// Checks that a vertex program's lanes read no lane of the half of a wave
-/// of 64 that never runs: `v_readlane_b32` takes an inline lane below 32.
+/// of 64 that never runs: `v_readlane_b32` takes an inline lane below 32,
+/// but in the compiler's reductions, `reductions`, whose upper lanes hold
+/// the identity the console's would.
 ///
 /// # Errors
 ///
 /// Returns a [`Refusal`] for reads of other lanes.
-pub(super) fn check_lanes(instructions: &[Instruction]) -> Result<(), Refusal> {
+pub(super) fn check_lanes(
+    instructions: &[Instruction],
+    reductions: &HashMap<u32, GroupRead>,
+) -> Result<(), Refusal> {
     for instruction in instructions {
         let name = instruction.name();
         let reads_high = match name {
-            "v_readlane_b32" => !LOW_LANES.contains(&half(instruction.words[1], 9, 9)),
+            "v_readlane_b32" => {
+                !LOW_LANES.contains(&half(instruction.words[1], 9, 9))
+                    && !reductions.contains_key(&instruction.offset)
+            }
             "ds_bpermute_b32" | "ds_permute_b32" => true,
             _ => false,
         };
@@ -365,11 +379,11 @@ mod tests {
     use crate::container::{Container, Tag};
     use crate::dxil::container::Kind;
     use crate::isa::{Encoding, decode};
-    use crate::native::{Output, Program, Stage, StageIo, Usage, Vertex, VertexInput};
+    use crate::native::{Output, PixelInput, Program, Stage, StageIo, Usage, Vertex, VertexInput};
     use crate::signature::{Signature, SignatureElement, Signatures};
     use crate::translate::geometry::tests::{geometry_program, geometry_words};
     use crate::translate::run::{
-        LITERAL, ds, inline, plain_pixel, sop1, sop2, sopc, sopp, v, vop3,
+        DPP8, LITERAL, dpp8, ds, inline, plain_pixel, sop1, sop2, sopc, sopp, v, vop1, vop3,
     };
     use crate::translate::{Refusal, Translation, translate};
 
@@ -520,10 +534,152 @@ mod tests {
                 0x101 | lane << 9,
             ];
             let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-            check_lanes(&decode(&code).unwrap())
+            check_lanes(&decode(&code).unwrap(), &std::collections::HashMap::new())
         };
         assert_eq!(read(0x80), Ok(()));
         assert!(read(0x80 + 32).is_err());
+    }
+
+    /// A move between lanes translates in a vertex program while only the
+    /// vertices are enabled, lanes the PC does not run reading as inactive,
+    /// and is refused with every lane enabled outside the compiler's
+    /// reductions, as a lane the PC does not run has no value.
+    #[test]
+    fn moves_between_lanes_that_run() {
+        let code = |enable: bool| {
+            let mut words = vec![FETCH];
+            if enable {
+                words.push(0xBE80_25C1);
+            }
+            words.extend([
+                vop1("v_mov_b32", 8, DPP8),
+                dpp8(4, [1, 0, 3, 2, 5, 4, 7, 6]),
+            ]);
+            words.extend(export(12, [8, 5, 6, 7], true));
+            words.push(END);
+            words
+        };
+        let signatures = Signatures {
+            input: Signature {
+                elements: vec![element("POSITION", 0, 3, 0, 0xF)],
+            },
+            output: Signature {
+                elements: vec![element("SV_Position", 1, 3, 0, 0xF)],
+            },
+            primitive: Signature::default(),
+        };
+        let translation = translate(&program(&code(false), Vec::new(), 0), &signatures).unwrap();
+        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
+            assert_eq!(verdict, Ok(()));
+        }
+        assert_eq!(
+            translate(&program(&code(true), Vec::new(), 0), &signatures),
+            Err(Refusal::Feature(
+                "reads of other lanes with every lane enabled, outside reductions, in partly filled waves"
+            ))
+        );
+    }
+
+    /// The console signature of a position, four 16-bit values and two
+    /// more, which pack into one parameter.
+    fn packed_signature() -> Signature {
+        Signature {
+            elements: vec![
+                element("SV_Position", 1, 3, 0, 0xF),
+                element("COLOR", 0, 6, 1, 0xF),
+                element("TEXCOORD", 0, 6, 2, 0x3),
+            ],
+        }
+    }
+
+    /// A vertex program exporting all four dwords of a packed parameter
+    /// links with a pixel program reading the last, which lies past both
+    /// registers' own dwords, and the driver takes the pipeline. Skipped
+    /// without a Direct3D 12 device.
+    #[test]
+    fn links_packed_parameters() {
+        let mut words = vec![FETCH];
+        words.extend(export(12, [4, 5, 6, 7], true));
+        words.extend(export(32, [4, 5, 6, 7], false));
+        words.push(END);
+        let signatures = Signatures {
+            input: Signature {
+                elements: vec![element("POSITION", 0, 3, 0, 0xF)],
+            },
+            output: packed_signature(),
+            primitive: Signature::default(),
+        };
+        let outputs = vec![output(Usage::Generic, 1, 0, true)];
+        let vertex = translate(&program(&words, outputs, 0), &signatures).unwrap();
+        assert_eq!(
+            part(&vertex.container, Tag::OSG1),
+            [
+                (String::from("SV_Position"), 0xF),
+                (String::from("COLOR"), 0x3),
+                (String::from("TEXCOORD"), 0x3)
+            ]
+        );
+        let slot = 0x100 | 3 << 6;
+        let mut code = vop3("v_interp_p1ll_f16", 2, [slot, v(0), 0], 0).to_vec();
+        code.extend(vop3("v_interp_p2_f16", 3, [slot, v(1), v(2)], 0));
+        code.extend([0xF800_180F, 0x0303_0302, END]);
+        let target = element("SV_Target", 64, 3, 0, 0xF);
+        let pixel = Program {
+            stage: Stage::Ps,
+            wave64: false,
+            vgprs: 8,
+            sgprs: 8,
+            lds_bytes: 0,
+            layout: Vec::new(),
+            bindings: Vec::new(),
+            io: StageIo::Pixel {
+                inputs: vec![PixelInput {
+                    usage: Usage::Generic,
+                    row: 1,
+                    mask: 3,
+                    attribute: 0,
+                    flat: false,
+                    half: true,
+                    packed: true,
+                    second_row: 2,
+                }],
+                input_address: 2,
+                shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: code.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        };
+        let reading = Signatures {
+            input: packed_signature(),
+            output: Signature {
+                elements: vec![target],
+            },
+            primitive: Signature::default(),
+        };
+        let pixel = translate(&pixel, &reading).unwrap();
+        for container in [&vertex.container, &pixel.container] {
+            if let Some(verdict) = ravana_d3d::validate_dxil(container) {
+                assert_eq!(verdict, Ok(()));
+            }
+        }
+        let Ok(gpu) = ravana_d3d::Gpu::new() else {
+            return;
+        };
+        let inputs = [ravana_d3d::VertexInput {
+            name: String::from("POSITION"),
+            index: 0,
+            kind: ravana_d3d::InputKind::Float,
+            columns: 4,
+        }];
+        ravana_d3d::GraphicsProgram::vertex(
+            &gpu,
+            &vertex.container,
+            &pixel.container,
+            &inputs,
+            &[ravana_d3d::RootParameter::Cbv(0)],
+            true,
+        )
+        .unwrap();
     }
 
     /// A program passing its attribute to the position and a parameter.
