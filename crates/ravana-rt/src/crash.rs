@@ -42,7 +42,7 @@ const FATAL: [(u32, &str); 5] = [
 ];
 
 /// Known stops of the supported build by offset in the game's image.
-const KNOWN: [(u64, &str); 5] = [
+const KNOWN: [(u64, &str); 7] = [
     (
         0x221_9650,
         "Series S with a 1920x1080 (DLAA) scene stops at boot",
@@ -60,6 +60,14 @@ const KNOWN: [(u64, &str); 5] = [
         "the game's own data check failed: archives cut short or mismatched",
     ),
     (0x29D_EFB1, "damaged game files of the right size"),
+    (
+        0x1E6_C284,
+        "the game's 6.5 GB heap was refused: its address window was full",
+    ),
+    (
+        0x247_AF2D,
+        "the game's UI target pool was sized for an output other than 2560x1440",
+    ),
 ];
 
 /// Reports logged so far.
