@@ -182,6 +182,15 @@ pub(crate) unsafe extern "system" fn activate(
         }
         *active += 1;
     }
+    stats::dsp_stream(true);
+    let (kind, options, frames, channels, floats) = (
+        desc.kind,
+        desc.options,
+        desc.frames,
+        desc.channels,
+        desc.response_floats,
+    );
+    tracing::debug!(target: "audio", kind, options, frames, channels, floats, "audio DSP stream opened");
     let made = Box::new(Stream {
         dsp,
         frames: desc.frames,
@@ -214,6 +223,7 @@ pub(crate) unsafe extern "system" fn deactivate(stream: *mut Stream) -> i32 {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     *active = active.saturating_sub(1);
+    stats::dsp_stream(false);
     S_OK
 }
 

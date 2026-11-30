@@ -2,10 +2,11 @@
 //! while the game uses it. Each kind of call is counted and timed: how long
 //! it kept the game's thread, and the longest gap between two, which shows
 //! when the game's mixer fell behind. Waits the game had for a lock of
-//! Ravana's are timed, XMA passes are timed, reads that left an XMA ring
-//! with nothing written are counted, and the first call of each kind from
-//! a thread names the thread, its priority and its processors. Nothing is
-//! logged per call.
+//! Ravana's are timed, XMA passes are timed, the XMA voices started and
+//! the blocks the game read are counted, with the reads that left a ring
+//! with nothing written, the DSP streams open are kept, and the first call
+//! of each kind from a thread names the thread, its priority and its
+//! processors. Nothing is logged per call.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -82,6 +83,15 @@ static PASSES: Histogram = Histogram::new();
 
 /// Reads that left an XMA ring with no written block unread.
 static RAN_DRY: AtomicU64 = AtomicU64::new(0);
+
+/// XMA voices started.
+static VOICES_STARTED: AtomicU64 = AtomicU64::new(0);
+
+/// XMA blocks the game read.
+static BLOCKS: AtomicU64 = AtomicU64::new(0);
+
+/// DSP streams open.
+static STREAMS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// The kinds of call this thread was named for.
@@ -173,6 +183,27 @@ pub(crate) fn ran_dry() {
     RAN_DRY.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Counts an XMA voice started.
+pub(crate) fn voice_started() {
+    VOICES_STARTED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts `blocks` XMA blocks the game read.
+pub(crate) fn blocks_read(blocks: u32) {
+    BLOCKS.fetch_add(u64::from(blocks), Ordering::Relaxed);
+}
+
+/// Counts a DSP stream opened, or closed when not `open`.
+pub(crate) fn dsp_stream(open: bool) {
+    if open {
+        STREAMS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        let _ = STREAMS.try_update(Ordering::Relaxed, Ordering::Relaxed, |streams| {
+            Some(streams.saturating_sub(1))
+        });
+    }
+}
+
 /// Starts the thread that writes the lines, the first time.
 fn start_reports() {
     static STARTED: Once = Once::new();
@@ -198,6 +229,8 @@ fn report() {
     let passes = PASSES.take();
     let waits = WAITS.take();
     let ran_dry = RAN_DRY.swap(0, Ordering::Relaxed);
+    let started = VOICES_STARTED.swap(0, Ordering::Relaxed);
+    let blocks = BLOCKS.swap(0, Ordering::Relaxed);
     if opus.count + commands.count + dsp.count + passes.count == 0 {
         return;
     }
@@ -214,7 +247,10 @@ fn report() {
         dsp = dsp.count,
         dsp_us_max = dsp.largest,
         dsp_gap_ms = ms(dsp_gap),
+        dsp_streams = STREAMS.load(Ordering::Relaxed),
         xma_voices = crate::xma::enabled(),
+        xma_started = started,
+        xma_blocks = blocks,
         xma_passes = passes.count,
         xma_pass_us_p99 = passes.p99,
         xma_pass_us_max = passes.largest,

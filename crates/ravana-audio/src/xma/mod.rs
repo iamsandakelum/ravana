@@ -162,6 +162,7 @@ impl Voices {
             return;
         };
         context.set_field(2, 26, 6, 0);
+        stats::voice_started();
         *stats::lock(slot) = Some(Voice {
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * SUBFRAME_SAMPLES,
@@ -194,6 +195,7 @@ impl Voices {
             if guard.is_some() && blocks >= written {
                 stats::ran_dry();
             }
+            stats::blocks_read(blocks.min(size));
             context.set_field(1, 31, 1, 1);
         }
         drop(guard);
