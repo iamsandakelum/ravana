@@ -41,7 +41,7 @@ use crate::object::{
 
 pub(crate) use self::describe::Kind as PipelineKind;
 use self::describe::{Description, Method};
-pub(crate) use self::make::{Pipeline, take_frame_wait};
+pub(crate) use self::make::{Pipeline, next_frame, take_frame_wait};
 use self::program::Source;
 pub(crate) use self::recipe::{RootInputs, SPILL_DWORDS, StageInfo};
 pub(crate) use self::root::{ConsoleRoot, roots};

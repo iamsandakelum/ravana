@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12PipelineState;
 use crate::pipeline::describe::{Description, Key, Kind, Method};
 use crate::pipeline::program::{self, Translated};
 use crate::pipeline::recipe::{Recipe, StageInfo, tail};
-use crate::pipeline::state::Topology;
+use crate::pipeline::state::{GraphicsState, Topology};
 use crate::pipeline::why::Why;
 use crate::pipeline::{pso, root, workers};
 
@@ -50,6 +50,201 @@ pub(crate) fn take_frame_wait() -> u64 {
     FRAME_WAIT.swap(0, Ordering::Relaxed)
 }
 
+/// Pipelines named in the log when a draw or dispatch first went without
+/// them, at most.
+const NAMED_MOST: u64 = 64;
+
+/// What a draw or dispatch is to the time it may wait for its pipeline.
+/// The game ends itself when its frames stop for 30 s, so the most a
+/// frame waits, the rest of it and both budgets below, stays well under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// An ordinary draw: at most the rest of the frame, as the game draws
+    /// it again in the next.
+    Ordinary,
+    /// A pass over the whole screen, which the game may draw once and
+    /// never again, such as one filling a lighting table: a frame's passes
+    /// wait up to `RAVANA_SCREEN_WAIT_MS` (10 s) together, and their
+    /// pipelines are built before any other.
+    Screen,
+    /// A dispatch, whose results the game may read for as long as a scene
+    /// lasts: a frame's dispatches wait up to `RAVANA_COMPUTE_WAIT_MS`
+    /// (3 s) together.
+    Compute,
+}
+
+impl Wait {
+    /// How draws or dispatches of `description` wait.
+    fn of(description: &Description) -> Self {
+        match description.kind {
+            Kind::Compute => Self::Compute,
+            Kind::Vertex
+                if description
+                    .state
+                    .as_ref()
+                    .is_some_and(GraphicsState::covers_screen) =>
+            {
+                Self::Screen
+            }
+            Kind::Vertex | Kind::Mesh => Self::Ordinary,
+        }
+    }
+
+    /// Its name for the log.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Ordinary => "draw",
+            Self::Screen => "pass over the screen",
+            Self::Compute => "dispatch",
+        }
+    }
+
+    /// The frame's waits of its kind, which share one budget however many
+    /// threads wait at once, and that budget; none for ordinary draws.
+    fn shared(self) -> Option<(&'static Mutex<Spent>, Duration)> {
+        static BUDGETS: OnceLock<[Duration; 2]> = OnceLock::new();
+        let budgets = BUDGETS.get_or_init(|| {
+            let millis = |name: &str, default: u64| {
+                Duration::from_millis(
+                    std::env::var(name)
+                        .ok()
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(default),
+                )
+            };
+            [
+                millis("RAVANA_SCREEN_WAIT_MS", 10_000),
+                millis("RAVANA_COMPUTE_WAIT_MS", 3_000),
+            ]
+        });
+        match self {
+            Self::Ordinary => None,
+            Self::Screen => Some((&SPENT[0], budgets[0])),
+            Self::Compute => Some((&SPENT[1], budgets[1])),
+        }
+    }
+
+    /// Starts a wait of its kind: how long it may go on.
+    fn start(self) -> Duration {
+        self.shared().map_or_else(rest_of_frame, |(spent, budget)| {
+            spent.lock().unwrap_or_else(PoisonError::into_inner).begin(
+                FRAME.load(Ordering::Relaxed),
+                Instant::now(),
+                budget,
+            )
+        })
+    }
+
+    /// Ends a wait of its kind that [`Self::start`] let go on.
+    fn end(self) {
+        if let Some((spent, _)) = self.shared() {
+            spent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .finish(FRAME.load(Ordering::Relaxed), Instant::now());
+        }
+    }
+}
+
+/// A frame's waits of one kind.
+#[derive(Debug)]
+struct Spent {
+    /// The frame counted.
+    frame: u64,
+    /// The time a wait of the kind went on in it, up to `since`.
+    waited: Duration,
+    /// Waits going on now.
+    waiting: u32,
+    /// Since when one has gone on, while one does.
+    since: Option<Instant>,
+}
+
+impl Spent {
+    /// Counts for frame `frame` from `now` on: what still waits when the
+    /// game presents counts towards the new frame from then.
+    fn roll(&mut self, frame: u64, now: Instant) {
+        if self.frame != frame {
+            self.frame = frame;
+            self.waited = Duration::ZERO;
+            self.since = self.since.map(|_| now);
+        }
+    }
+
+    /// The time a wait of the kind has gone on in the frame by `now`;
+    /// waits at once count once.
+    fn by(&self, now: Instant) -> Duration {
+        self.waited
+            + self
+                .since
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
+    }
+
+    /// Starts a wait in frame `frame` at `now` within `budget`: how long it
+    /// may go on.
+    fn begin(&mut self, frame: u64, now: Instant, budget: Duration) -> Duration {
+        self.roll(frame, now);
+        let left = budget.saturating_sub(self.by(now));
+        if !left.is_zero() {
+            self.waiting += 1;
+            self.since.get_or_insert(now);
+        }
+        left
+    }
+
+    /// Ends a wait [`Self::begin`] let go on, in frame `frame` at `now`.
+    fn finish(&mut self, frame: u64, now: Instant) {
+        self.roll(frame, now);
+        self.waiting = self.waiting.saturating_sub(1);
+        if self.waiting == 0
+            && let Some(since) = self.since.take()
+        {
+            self.waited += now.saturating_duration_since(since);
+        }
+    }
+}
+
+/// The frame's waits of passes over the screen and of dispatches.
+static SPENT: [Mutex<Spent>; 2] = [const {
+    Mutex::new(Spent {
+        frame: 0,
+        waited: Duration::ZERO,
+        waiting: 0,
+        since: None,
+    })
+}; 2];
+
+/// Frames the game has presented, which wait budgets are counted in.
+static FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// When the game last presented, in microseconds of [`now_us`]; 0 before
+/// it has.
+static FRAME_STARTED: AtomicU64 = AtomicU64::new(0);
+
+/// Microseconds since the first call, at least 1.
+fn now_us() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_micros())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// Starts a new frame for the waits: the game has presented.
+pub(crate) fn next_frame() {
+    FRAME.fetch_add(1, Ordering::Relaxed);
+    FRAME_STARTED.store(now_us(), Ordering::Relaxed);
+}
+
+/// The rest of the frame: one frame interval less the time since the game
+/// last presented, or since the first wait before it ever has.
+fn rest_of_frame() -> Duration {
+    let now = now_us();
+    let started = FRAME_STARTED
+        .compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed)
+        .map_or_else(|started| started, |_| now);
+    Duration::from_secs_f64(1.0 / crate::frame::rate())
+        .saturating_sub(Duration::from_micros(now.saturating_sub(started)))
+}
+
 /// A pipeline the game made.
 #[derive(Debug)]
 pub(crate) struct Pipeline {
@@ -68,6 +263,10 @@ pub(crate) struct Pipeline {
     taken: AtomicBool,
     /// Whether a draw or dispatch waits for it.
     wanted: AtomicBool,
+    /// How draws or dispatches wait for it.
+    wait: Wait,
+    /// Whether a draw or dispatch went without it, still being built.
+    dropped: AtomicBool,
 }
 
 impl Pipeline {
@@ -77,10 +276,12 @@ impl Pipeline {
             kind: description.kind,
             key: description.key,
             method,
+            wait: Wait::of(&description),
             description: Some(Arc::new(description)),
             built: OnceLock::new(),
             taken: AtomicBool::new(false),
             wanted: AtomicBool::new(false),
+            dropped: AtomicBool::new(false),
         }
     }
 
@@ -94,6 +295,8 @@ impl Pipeline {
             built: OnceLock::new(),
             taken: AtomicBool::new(true),
             wanted: AtomicBool::new(false),
+            wait: Wait::Ordinary,
+            dropped: AtomicBool::new(false),
         };
         let _ = pipeline.built.set(Err(why));
         Arc::new(pipeline)
@@ -110,6 +313,8 @@ impl Pipeline {
             built: OnceLock::new(),
             taken: AtomicBool::new(true),
             wanted: AtomicBool::new(false),
+            wait: Wait::Ordinary,
+            dropped: AtomicBool::new(false),
         };
         let _ = pipeline.built.set(Ok(built));
         Arc::new(pipeline)
@@ -149,32 +354,67 @@ impl Pipeline {
         self.built.wait()
     }
 
-    /// The built pipeline or why there is none, waiting up to `timeout`
-    /// for a worker to finish it, ahead of every pipeline nothing waits
-    /// for; `None` when it is still being built then. The time waited
-    /// counts towards the frame's.
-    pub(crate) fn wait_for(self: &Arc<Self>, timeout: Duration) -> Option<&Result<Built, Why>> {
+    /// The built pipeline or why there is none, waiting for a worker to
+    /// finish it, ahead of every pipeline nothing waits for, as long as
+    /// its kind of draw or dispatch may in this frame; `None` when it is
+    /// still being built then. The time waited counts towards the frame's.
+    pub(crate) fn wait_within(self: &Arc<Self>) -> Option<&Result<Built, Why>> {
         if let Some(built) = self.built.get() {
             return Some(built);
         }
         if !self.wanted.swap(true, Ordering::AcqRel) {
             workers::want(self);
         }
+        let left = self.wait.start();
         let started = Instant::now();
         let mut pause = Duration::from_micros(50);
         let built = loop {
             if let Some(built) = self.built.get() {
                 break Some(built);
             }
-            if started.elapsed() >= timeout {
+            let rest = left.saturating_sub(started.elapsed());
+            if rest.is_zero() {
                 break None;
             }
-            std::thread::sleep(pause);
+            std::thread::sleep(pause.min(rest));
             pause = (pause * 2).min(Duration::from_millis(2));
         };
-        let waited = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        FRAME_WAIT.fetch_add(waited, Ordering::Relaxed);
+        if !left.is_zero() {
+            self.wait.end();
+        }
+        let waited = started.elapsed();
+        FRAME_WAIT.fetch_add(
+            u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        if built.is_none() {
+            self.went_without(waited);
+        }
         built
+    }
+
+    /// Names it in the log the first time a draw or dispatch goes without
+    /// it, having waited `waited`, for the first [`NAMED_MOST`] pipelines.
+    fn went_without(&self, waited: Duration) {
+        static NAMED: AtomicU64 = AtomicU64::new(0);
+        if self.dropped.swap(true, Ordering::Relaxed)
+            || NAMED.fetch_add(1, Ordering::Relaxed) >= NAMED_MOST
+        {
+            return;
+        }
+        tracing::info!(
+            target: "pipelines",
+            pipeline = workers::name(self),
+            waited_ms = format_args!("{:.1}", waited.as_secs_f64() * 1000.0),
+            "a {} went without its pipeline, still being built",
+            self.wait.name()
+        );
+    }
+
+    /// Whether it draws passes over the whole screen, whose pipelines are
+    /// built before any other.
+    pub(crate) const fn covers_screen(&self) -> bool {
+        matches!(self.wait, Wait::Screen)
     }
 
     /// Whether a draw or dispatch waits for it.
@@ -395,10 +635,11 @@ pub(crate) fn count() -> usize {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use ravana_shader::native::Stage;
 
-    use super::intern;
+    use super::{Spent, intern};
     use crate::pipeline::describe::{Description, Kind, Method};
     use crate::pipeline::program::{ComputeParts, Source, StageSource};
     use crate::pipeline::recipe::tests::console_root;
@@ -548,5 +789,29 @@ pub(crate) mod tests {
         let context = stage.context(&inputs, 0, 0);
         assert_eq!(&context[..2], &[0xAB, 0xCD]);
         assert_eq!(context[32], 1);
+    }
+
+    /// Waits at once count once against a frame's budget, waits one after
+    /// another add up, and a new frame starts with the whole budget.
+    #[test]
+    fn waits_share_a_frame_budget() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let budget = Duration::from_millis(100);
+        let mut spent = Spent {
+            frame: 1,
+            waited: Duration::ZERO,
+            waiting: 0,
+            since: None,
+        };
+        assert_eq!(spent.begin(1, at(0), budget), budget);
+        assert_eq!(spent.begin(1, at(30), budget), Duration::from_millis(70));
+        spent.finish(1, at(40));
+        spent.finish(1, at(50));
+        assert_eq!(spent.by(at(50)), Duration::from_millis(50));
+        assert_eq!(spent.begin(1, at(90), budget), Duration::from_millis(50));
+        spent.finish(1, at(140));
+        assert!(spent.begin(1, at(150), budget).is_zero());
+        assert_eq!(spent.begin(2, at(150), budget), budget);
     }
 }

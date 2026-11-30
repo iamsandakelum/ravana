@@ -195,6 +195,17 @@ const fn disabled(mask: u8) -> D3D12_RENDER_TARGET_BLEND_DESC {
 }
 
 impl GraphicsState {
+    /// Whether it draws passes over the whole screen: triangles or
+    /// rectangles into render targets, with no vertex input and no depth
+    /// or stencil test.
+    pub(crate) fn covers_screen(&self) -> bool {
+        self.inputs.is_empty()
+            && self.target_count > 0
+            && matches!(self.topology, Topology::Triangle | Topology::Rectangle)
+            && (self.depth_format == 0
+                || (!self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool()))
+    }
+
     /// Appends every field to `out` in a fixed order, padding left out, so
     /// that equal states give equal bytes.
     pub(crate) fn canonical(&self, out: &mut Vec<u8>) {
@@ -716,7 +727,7 @@ pub(crate) mod tests {
         D3D12_CULL_MODE_NONE, D3D12_FILL_MODE_SOLID, D3D12_STENCIL_OP_REPLACE,
     };
 
-    use super::{GraphicsState, Topology, from_registers, word};
+    use super::{GraphicsState, InputElement, Topology, from_registers, word};
 
     /// A vertex pipeline's register image with `fixed` words written from
     /// the fixed part's start.
@@ -868,5 +879,45 @@ pub(crate) mod tests {
         assert_eq!(word(&one, 0), Some(0));
         let default = GraphicsState::default();
         assert_eq!(default.sample_mask, u32::MAX);
+    }
+
+    /// Passes over the whole screen: no vertex input, no depth or stencil
+    /// test, render targets, triangles or rectangles.
+    #[test]
+    fn covers_screen() {
+        let screen = GraphicsState {
+            target_count: 1,
+            topology: Topology::Rectangle,
+            ..GraphicsState::default()
+        };
+        assert!(screen.covers_screen());
+        let mut tested = screen.clone();
+        tested.depth_format = 40;
+        assert!(!tested.covers_screen());
+        tested.depth.DepthEnable = windows::core::BOOL(0);
+        assert!(tested.covers_screen());
+        let fed = GraphicsState {
+            inputs: vec![InputElement {
+                name: c"POSITION".to_owned(),
+                index: 0,
+                format: 71,
+                slot: 0,
+                offset: 0,
+                per_instance: false,
+                step_rate: 0,
+            }],
+            ..screen.clone()
+        };
+        assert!(!fed.covers_screen());
+        let lines = GraphicsState {
+            topology: Topology::Line,
+            ..screen.clone()
+        };
+        assert!(!lines.covers_screen());
+        let untargeted = GraphicsState {
+            target_count: 0,
+            ..screen
+        };
+        assert!(!untargeted.covers_screen());
     }
 }

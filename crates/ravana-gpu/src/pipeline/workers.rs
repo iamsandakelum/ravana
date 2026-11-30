@@ -230,7 +230,9 @@ fn admit() -> Option<Admitted> {
 /// Pipelines waiting for a worker.
 #[derive(Debug, Default)]
 struct Queue {
-    /// Those a draw or dispatch waits for, first come first served.
+    /// Those a pass over the whole screen waits for, before any other.
+    screen: VecDeque<Arc<Pipeline>>,
+    /// Those another draw or dispatch waits for, first come first served.
     wanted: VecDeque<Arc<Pipeline>>,
     /// Those earlier runs' draws waited for, in the order the game made
     /// them.
@@ -523,16 +525,20 @@ pub(crate) fn submit(pipeline: Arc<Pipeline>) {
     pool.ready.notify_one();
 }
 
-/// Queues `pipeline` ahead of everything nothing waits for, and notes in
-/// the list kept for later runs that a draw waited for it.
+/// Queues `pipeline` ahead of everything nothing waits for, a pass over
+/// the screen ahead of the rest, and notes in the list kept for later runs
+/// that a draw waited for it.
 pub(crate) fn want(pipeline: &Arc<Pipeline>) {
     super::waited::note(pipeline.key());
     let pool = pool();
-    pool.queue
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .wanted
-        .push_back(Arc::clone(pipeline));
+    {
+        let mut queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if pipeline.covers_screen() {
+            queue.screen.push_back(Arc::clone(pipeline));
+        } else {
+            queue.wanted.push_back(Arc::clone(pipeline));
+        }
+    }
     pool.urgent.notify_one();
     pool.ready.notify_one();
 }
@@ -543,7 +549,11 @@ pub(crate) fn want(pipeline: &Arc<Pipeline>) {
 fn next(pool: &Pool, urgent: bool) -> Option<Arc<Pipeline>> {
     let mut queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
-        if let Some(pipeline) = queue.wanted.pop_front() {
+        if let Some(pipeline) = queue
+            .screen
+            .pop_front()
+            .or_else(|| queue.wanted.pop_front())
+        {
             return Some(pipeline);
         }
         if !urgent
@@ -559,7 +569,7 @@ fn next(pool: &Pool, urgent: bool) -> Option<Arc<Pipeline>> {
                 .urgent
                 .wait_timeout(queue, REPORT_EVERY)
                 .unwrap_or_else(PoisonError::into_inner);
-            if timeout.timed_out() && waited.wanted.is_empty() {
+            if timeout.timed_out() && waited.screen.is_empty() && waited.wanted.is_empty() {
                 return None;
             }
             queue = waited;
@@ -688,6 +698,15 @@ fn by_method() -> String {
         .join("; ")
 }
 
+/// `pipeline` named for logs as [`example`] names it, or by its key when
+/// it has no description.
+pub(crate) fn name(pipeline: &Pipeline) -> String {
+    pipeline.description().map_or_else(
+        || cache::hex(&pipeline.key()[..8]),
+        |description| example(pipeline, description),
+    )
+}
+
 /// A pipeline named for logs: its shader containers' names where the
 /// archive has them, else its key, and the method that made it.
 fn example(pipeline: &Pipeline, description: &Description) -> String {
@@ -713,7 +732,7 @@ fn report(pool: &'static Pool, idle: bool) {
     let last = STATS.reported.load(Ordering::Relaxed);
     let queued = {
         let queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        queue.background.len() + queue.earlier.len() + queue.wanted.len()
+        queue.background.len() + queue.earlier.len() + queue.wanted.len() + queue.screen.len()
     };
     let drained = idle && queued == 0;
     let due = now.saturating_sub(last) >= u64::try_from(REPORT_EVERY.as_millis()).unwrap_or(5000);
