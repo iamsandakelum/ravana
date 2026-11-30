@@ -60,6 +60,40 @@ pub(crate) struct Piece {
     bytes: Range<u64>,
 }
 
+impl Piece {
+    /// Its bytes.
+    pub(crate) const fn len(&self) -> u64 {
+        self.bytes.end - self.bytes.start
+    }
+}
+
+/// What the blocks hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Held {
+    /// Blocks textures are placed in.
+    pub(crate) blocks: u64,
+    /// Empty blocks made ahead of need.
+    pub(crate) spare: u64,
+    /// Bytes of the blocks textures take, those given back not yet free
+    /// included.
+    pub(crate) used: u64,
+}
+
+/// What the blocks of both pools hold now.
+pub(crate) fn held() -> Held {
+    let mut held = Held::default();
+    for targets in [false, true] {
+        let pool = pool(targets);
+        held.blocks += pool.blocks.len() as u64;
+        held.spare += pool.spare.len() as u64;
+        for block in &pool.blocks {
+            let free: u64 = block.free.iter().map(|range| range.end - range.start).sum();
+            held.used += BLOCK.saturating_sub(free);
+        }
+    }
+    held
+}
+
 /// One block: its heap, its free ranges in order, and the ranges given
 /// back that are not yet free, with the frame each came back in.
 #[derive(Debug)]

@@ -17,6 +17,7 @@ use ravana_sys::file::ReadOnlyFile;
 use windows::Win32::Foundation::HANDLE;
 
 use self::engine::Command;
+pub(crate) use self::engine::scratch_kept;
 use self::request::Request;
 use crate::com::{
     self, E_INVALIDARG, E_NOINTERFACE, E_PENDING, Guid, IUNKNOWN, S_OK, Shared, Table, fail,

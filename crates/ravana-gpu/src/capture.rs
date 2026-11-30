@@ -2,10 +2,12 @@
 //! the game presents at those counts are copied back from the card; their
 //! pixels are hashed and checked for being all one colour, both logged so
 //! runs compare frame by frame, and written as PNG files to the logs
-//! folder. The textures each of those frames drew, cleared or copied into
-//! are kept the same way, copied in the game's queue right after the
-//! frame's work, and so is each render target at the end of every run of
-//! draws one pipeline makes into it, copied from within the game's lists.
+//! folder; a frame whose interface is a plane of its own is kept as the
+//! window shows it, the planes blended and bordered. The textures each of
+//! those frames drew, cleared or copied into are kept the same way, copied
+//! in the game's queue right after the frame's work, and so is each render
+//! target at the end of every run of draws one pipeline makes into it,
+//! copied from within the game's lists.
 //! With `RAVANA_CAPTURE_EVERY=n` every n-th frame presented is kept as well,
 //! frame alone, and the first one that is not all one colour is logged.
 

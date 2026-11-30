@@ -14,9 +14,24 @@ use windows::core::HRESULT;
 use zlib_rs::{DeflateConfig, ReturnCode, compress_bound, compress_slice};
 
 use super::{
-    BCPACK, E_NOTIMPL, INVALID_DATA, MEMORY_SOURCE, PAGE_DESTINATION, RETRIES, Request,
+    BCPACK, E_NOTIMPL, INVALID_DATA, KEPT_MOST, MEMORY_SOURCE, PAGE_DESTINATION, RETRIES, Request,
     SMALLEST_PIECE, Scratch, ZLIB, carry_out, execute, inflate, read_retrying,
 };
+
+/// A worker keeps small buffers between requests and lets large ones go.
+#[test]
+fn keeps_small_buffers_only() {
+    let mut scratch = Scratch::default();
+    scratch.source.reserve_exact(KEPT_MOST + 1);
+    scratch.output.reserve_exact(1000);
+    let kept = scratch.settle();
+    assert_eq!(scratch.source.capacity(), 0);
+    assert!(scratch.output.capacity() >= 1000);
+    assert_eq!(
+        kept,
+        scratch.output.capacity() + scratch.intermediate.capacity()
+    );
+}
 
 /// A BCPack stream of one BC4 block for the uniform tables: endpoints 10
 /// and -3, pixel `p` at position `p mod 8` along the line.

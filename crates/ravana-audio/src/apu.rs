@@ -8,12 +8,13 @@
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 
 use opus_pure::OpusDecoder;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 
+use crate::stats::{self, Kind};
 use crate::{E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, S_OK};
 
 /// The stream's command queue is full.
@@ -463,13 +464,7 @@ unsafe fn write_frames(output: *mut u8, samples: &[f32], channels: usize, split:
 /// `handle` is a connection made by [`connect`] and not yet disconnected.
 unsafe fn state<'a>(handle: *mut Connection) -> (&'a Connection, MutexGuard<'a, State>) {
     let connection = unsafe { &*handle };
-    (
-        connection,
-        connection
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner),
-    )
+    (connection, stats::lock(&connection.state))
 }
 
 /// `XApuConnect(input, output, connection out)`.
@@ -576,6 +571,7 @@ pub(crate) unsafe extern "system" fn enqueue(
     if handle.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
+    let _timing = stats::time(Kind::Opus);
     let id = unsafe { command.read_unaligned() };
     let (connection, mut state) = unsafe { state(handle) };
     let stream = id.stream as usize;

@@ -78,6 +78,7 @@ fn system(section: &mut Section) {
     extensions(section);
     memory_status(section);
     power_source(section);
+    sound(section);
 }
 
 /// The processor's name and core layout.
@@ -195,6 +196,27 @@ fn power_source(section: &mut Section) {
             "on battery: the processor and GPU are throttled; plug in for full performance",
         ),
         PowerSource::Unknown => section.add(Status::Info, "Power", "power source unknown"),
+    }
+}
+
+/// The playback device the game's sound goes to: without one the game
+/// waits for ever at its story load.
+fn sound(section: &mut Section) {
+    match ravana_sys::audio::default_playback() {
+        Ok(Some(name)) if !name.is_empty() => {
+            section.add(Status::Pass, "Sound", format!("plays through {name}"));
+        }
+        Ok(Some(_)) => section.add(Status::Pass, "Sound", "a playback device is on"),
+        Ok(None) => section.add(
+            Status::Fail,
+            "Sound",
+            "no playback device: the game stops at its story load without one; turn one on in Windows' Sound settings (a virtual one will do)",
+        ),
+        Err(error) => section.add(
+            Status::Info,
+            "Sound",
+            format!("Windows could not say which device plays: {error}"),
+        ),
     }
 }
 

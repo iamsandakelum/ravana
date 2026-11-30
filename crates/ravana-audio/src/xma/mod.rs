@@ -28,9 +28,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread::Thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::heap;
+use crate::{heap, stats};
 use decoder::{Carry, Decoder, FRAME_SAMPLES};
 use stream::PACKET_BYTES;
 
@@ -196,11 +196,12 @@ impl Voices {
             return;
         };
         context.set_field(2, 26, 6, 0);
+        stats::voice_started();
         let decoder = carried(context);
         if decoder.is_some() {
             tracing::debug!(target: "audio", index, "an XMA voice goes on from its overlap buffer");
         }
-        *lock(slot) = Some(Voice {
+        *stats::lock(slot) = Some(Voice {
             decoder,
             damaged: 0,
             pcm: VecDeque::new(),
@@ -213,22 +214,28 @@ impl Voices {
     /// Stops voice `index`.
     fn disable(&self, index: u32) {
         if let Some(slot) = self.slots.get(index as usize) {
-            *lock(slot) = None;
+            *stats::lock(slot) = None;
         }
     }
 
     /// Moves voice `index`'s read block on by `blocks`, which frees ring
-    /// space.
+    /// space, counting a read that took every block written.
     fn advance(&self, index: u32, blocks: u32) {
         let (Some(context), Some(slot)) = (self.context(index), self.slots.get(index as usize))
         else {
             return;
         };
-        let guard = lock(slot);
+        let guard = stats::lock(slot);
         let size = context.field(0, 22, 5).max(1);
-        let read = (context.field(9, 0, 5) + blocks % size) % size;
-        context.set_field(9, 0, 5, read);
+        let read = context.field(9, 0, 5) % size;
+        let write = context.field(0, 27, 5) % size;
+        let written = unread(read, write, size, context.field(1, 31, 1) == 1);
+        context.set_field(9, 0, 5, (read + blocks % size) % size);
         if blocks > 0 {
+            if guard.is_some() && blocks >= written {
+                stats::ran_dry();
+            }
+            stats::blocks_read(blocks.min(size));
             context.set_field(1, 31, 1, 1);
         }
         drop(guard);
@@ -246,6 +253,26 @@ impl Voices {
             }
         }
     }
+}
+
+/// Blocks written and not yet read in a ring of `size` blocks, from its
+/// read and write blocks and whether it takes more.
+fn unread(read: u32, write: u32, size: u32, writable: bool) -> u32 {
+    if !writable && read == write {
+        size
+    } else {
+        (write + size - read) % size
+    }
+}
+
+/// Voices enabled now; one being filled or read at the moment counts.
+pub(crate) fn enabled() -> usize {
+    let voices = VOICES.read().unwrap_or_else(PoisonError::into_inner);
+    voices
+        .slots
+        .iter()
+        .filter(|slot| !matches!(slot.try_lock(), Ok(voice) if voice.is_none()))
+        .count()
 }
 
 /// Carries out an XMA command; false for one that is not an XMA command.
@@ -280,7 +307,9 @@ fn wake() {
                 .name(String::from("ravana XMA"))
                 .spawn(|| {
                     loop {
+                        let started = Instant::now();
                         VOICES.read().unwrap_or_else(PoisonError::into_inner).pump();
+                        stats::passed(started);
                         std::thread::park_timeout(PASS);
                     }
                 })
@@ -454,4 +483,20 @@ fn carried(context: Context) -> Option<Box<Decoder>> {
         .remove(&u32::from_le_bytes([k0, k1, k2, k3]))?;
     let mut decoder = Box::new(Decoder::new(context.channels(), context.rate()));
     decoder.resume(&carry).then_some(decoder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unread;
+
+    /// A ring holds what was written past the read block, all of it when
+    /// it takes no more, and none when the game read up to the write block.
+    #[test]
+    fn counts_unread_blocks() {
+        assert_eq!(unread(1, 5, 8, true), 4);
+        assert_eq!(unread(6, 2, 8, true), 4);
+        assert_eq!(unread(3, 3, 8, true), 0);
+        assert_eq!(unread(3, 3, 8, false), 8);
+        assert_eq!(unread(0, 0, 1, true), 0);
+    }
 }
