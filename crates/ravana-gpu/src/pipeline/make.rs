@@ -50,6 +50,20 @@ pub(crate) fn take_frame_wait() -> u64 {
     FRAME_WAIT.swap(0, Ordering::Relaxed)
 }
 
+/// How long an ordinary draw looks for a worker to take its pipeline
+/// before it goes without: it waits only for a pipeline being built, as
+/// it is drawn again in the next frame.
+const TAKE_GRACE: Duration = Duration::from_millis(2);
+
+/// Whether a draw or dispatch that has waited `waited` of the `left` it may
+/// keeps waiting for a pipeline that a worker has `taken` or not; a
+/// `patient` one, a pass over the screen or a dispatch the game may make
+/// only once, waits for one still queued too, as every worker takes those
+/// first.
+fn keeps_waiting(patient: bool, taken: bool, waited: Duration, left: Duration) -> bool {
+    waited < left && (patient || taken || waited < TAKE_GRACE)
+}
+
 /// Pipelines named in the log when a draw or dispatch first went without
 /// them, at most.
 const NAMED_MOST: u64 = 64;
@@ -361,8 +375,9 @@ impl Pipeline {
 
     /// The built pipeline or why there is none, waiting for a worker to
     /// finish it, ahead of every pipeline nothing waits for, as long as
-    /// its kind of draw or dispatch may in this frame; `None` when it is
-    /// still being built then. The time waited counts towards the frame's.
+    /// its kind of draw or dispatch may in this frame and a worker builds
+    /// it; `None` when it is still being built then, or no worker took it.
+    /// The time waited counts towards the frame's.
     pub(crate) fn wait_within(self: &Arc<Self>) -> Option<&Result<Built, Why>> {
         if let Some(built) = self.built.get() {
             self.note_used(built);
@@ -378,11 +393,12 @@ impl Pipeline {
             if let Some(built) = self.built.get() {
                 break Some(built);
             }
-            let rest = left.saturating_sub(started.elapsed());
-            if rest.is_zero() {
+            let waited = started.elapsed();
+            let patient = self.wait != Wait::Ordinary;
+            if !keeps_waiting(patient, self.taken.load(Ordering::Acquire), waited, left) {
                 break None;
             }
-            std::thread::sleep(pause.min(rest));
+            std::thread::sleep(pause.min(left.saturating_sub(waited)));
             pause = (pause * 2).min(Duration::from_millis(2));
         };
         if !left.is_zero() {
@@ -657,7 +673,7 @@ pub(crate) mod tests {
 
     use ravana_shader::native::Stage;
 
-    use super::{Spent, intern};
+    use super::{Spent, TAKE_GRACE, intern, keeps_waiting};
     use crate::pipeline::describe::{Description, Kind, Method};
     use crate::pipeline::program::{ComputeParts, Source, StageSource};
     use crate::pipeline::recipe::tests::console_root;
@@ -807,6 +823,31 @@ pub(crate) mod tests {
         let context = stage.context(&inputs, 0, 0);
         assert_eq!(&context[..2], &[0xAB, 0xCD]);
         assert_eq!(context[32], 1);
+    }
+
+    /// An ordinary draw waits for a pipeline only while a worker builds it,
+    /// a patient one while it is queued too, neither longer than its
+    /// budget.
+    #[test]
+    fn waits_only_for_pipelines_being_built() {
+        let budget = Duration::from_millis(30);
+        assert!(keeps_waiting(
+            false,
+            true,
+            Duration::from_millis(20),
+            budget
+        ));
+        assert!(!keeps_waiting(false, true, budget, budget));
+        assert!(keeps_waiting(false, false, Duration::ZERO, budget));
+        assert!(!keeps_waiting(false, false, TAKE_GRACE, budget));
+        assert!(!keeps_waiting(false, false, Duration::ZERO, Duration::ZERO));
+        assert!(keeps_waiting(
+            true,
+            false,
+            Duration::from_millis(20),
+            budget
+        ));
+        assert!(!keeps_waiting(true, false, budget, budget));
     }
 
     /// Waits at once count once against a frame's budget, waits one after

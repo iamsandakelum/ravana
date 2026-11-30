@@ -712,9 +712,10 @@ are built the moment a draw first asks, from the driver's cache that
 asks for at its start inside its process held about 4 GB of RAM. Translations
 are kept on disk for the next start. The first build of a large compute
 pipeline can take seconds, which is why `ravana warm` builds every pipeline
-before first play. While the game plays, building waits whenever it would
-leave less than 2 GB of memory free to commit, and builds one at a time when
-less than 1 GB of RAM is free.
+before first play. While the game plays, building ahead waits whenever it
+would leave less than 2 GB of memory free to commit or less than 1 GB of RAM
+free, counting 640 MB for each build running: in `ravana warm` 99 builds in 100
+took under 500 MB, the largest 591 MB.
 
 ---
 
