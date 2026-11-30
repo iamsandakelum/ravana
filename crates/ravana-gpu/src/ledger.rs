@@ -8,6 +8,8 @@
 //! growth left, calm again at 5 and 6 GiB, critical under 1.5 GiB of commit
 //! or right after the PC ran out of memory.
 
+pub(crate) mod census;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -245,8 +247,8 @@ fn targets_grew() -> u64 {
     grew(&TARGETS_SEEN.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// Samples the PC's state and the targets' bytes, from the residency
-/// thread about once a second; a change of state is logged.
+/// Samples the PC's state and the targets' bytes, and the census, from the
+/// residency thread about once a second; a change of state is logged.
 pub(crate) fn sample() {
     let now = budget::now_ms() + 1;
     {
@@ -259,6 +261,7 @@ pub(crate) fn sample() {
             seen.pop_front();
         }
     }
+    census::sample(now);
     let Ok(status) = ravana_sys::memory::status() else {
         return;
     };
@@ -299,10 +302,11 @@ fn own() -> u64 {
         + crate::present::chain_bytes()
 }
 
-/// Logs what holds the card's memory and the process's when the device is
-/// lost.
+/// Logs what holds the card's memory and the process's, and the census,
+/// when the device is lost.
 pub(crate) fn lost() {
     log();
+    census::log(budget::now_ms() + 1);
 }
 
 /// Logs what holds the card's memory and the process's.

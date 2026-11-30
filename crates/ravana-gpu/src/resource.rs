@@ -13,6 +13,7 @@ use windows::core::{GUID, Interface};
 
 use ravana_formats::{Dimension, Swizzle, Texture, TextureDesc};
 
+use crate::ledger::census::{self, Evidence};
 use crate::memory::Block;
 use crate::object::{
     E_INVALIDARG, E_OUTOFMEMORY, Kind, Object, PAGEABLE, S_OK, SLOTS, Table, add_ref, hand_over,
@@ -433,6 +434,14 @@ unsafe fn make(
         let _ = host.set(texture::make(&texture, layout));
     }
     let written = host.get().is_some_and(Option::is_some);
+    if desc.dimension == BUFFER {
+        census::note(address, desc.width, Evidence::Buffer);
+    } else if written {
+        let laid_out = texture_desc(&desc).map(|texture| Texture::new(&texture, crate::pipes()));
+        if let Some(Ok(texture)) = laid_out {
+            census::note(address, texture.size, Evidence::Texture);
+        }
+    }
     let state = ResourceState {
         desc,
         address,
@@ -1058,6 +1067,7 @@ pub(crate) unsafe fn host_texture(resource: *mut c_void) -> Option<Arc<HostTextu
                 if linear {
                     describe_linear(&desc, state.address, bytes);
                 }
+                census::note(state.address, bytes, Evidence::Texture);
                 crate::refresh::note(
                     resource,
                     std::ptr::from_ref(state).addr(),

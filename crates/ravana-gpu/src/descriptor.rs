@@ -196,6 +196,9 @@ const RAW_VIEW: u32 = 1;
 /// `destination` is 0 or a 32-byte descriptor slot.
 unsafe fn write_buffer_view(destination: u64, words: [u32; 4]) {
     crate::trace::note_descriptor(destination, "buffer view", words);
+    if let Some((base, bytes, _)) = view::extent(words) {
+        crate::ledger::census::note(base, bytes, crate::ledger::census::Evidence::View);
+    }
     if words == [0; 4] {
         static NOTED: AtomicU64 = AtomicU64::new(0);
         if NOTED.fetch_add(1, Ordering::Relaxed) < 16 {

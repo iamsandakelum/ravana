@@ -442,6 +442,7 @@ unsafe extern "system" fn copy_page_mappings(
     let queue = unsafe { Object::<QueueState>::get(this) };
     let pages = plan.pages();
     let refused = plan.refused();
+    crate::ledger::census::remapped(pages);
     match queue.host() {
         Some(host) => {
             host.submit([Step::Remap(plan)]);
