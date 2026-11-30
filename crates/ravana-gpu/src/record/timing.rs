@@ -87,6 +87,23 @@ impl Label {
         }
         Self { call, programs }
     }
+
+    /// Its programs as the log names them, each after its name in the
+    /// game's shader archive when it has one.
+    fn named(&self) -> String {
+        self.programs
+            .iter()
+            .filter(|&&program| program != 0)
+            .map(|&program| {
+                let digest = format!("{program:032x}");
+                match crate::pipeline::program_name(&program.to_be_bytes()) {
+                    Some(name) => format!("{name} {digest}"),
+                    None => digest,
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 impl fmt::Display for Label {
@@ -418,7 +435,7 @@ pub(crate) fn log(frames: u32) {
             us_each = format_args!("{:.1}", float(time.nanos) / float(time.calls.max(1)) / 1e3),
             us_longest = format_args!("{:.1}", float(time.longest) / 1e3),
             call = label.call,
-            programs = %label,
+            programs = label.named(),
             "card time"
         );
     }

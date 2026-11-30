@@ -304,6 +304,12 @@ pub(crate) unsafe extern "system" fn create_root_signature(
     unsafe { hand_over::<RootSignatureState>(object, iid, out) }
 }
 
+/// The name the game's shader archive gives the program of `digest`, once
+/// the archive is read, when its record has one.
+pub(crate) fn program_name(digest: &[u8; 16]) -> Option<&'static str> {
+    library::ready()?.name(digest)
+}
+
 /// A pipeline state standing for `pipeline`, for tests of lists.
 #[cfg(test)]
 pub(crate) fn object_for_tests(pipeline: Arc<Pipeline>) -> *mut c_void {
