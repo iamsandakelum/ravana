@@ -101,7 +101,7 @@ being comfortably playable:
 
 ## What you need
 
-| | Minimum | Recommended | Tested on |
+| | Minimum | Recommended | Tested on (ASUS ROG Strix G16) |
 |---|---|---|---|
 | **Windows** | Windows 11, 64-bit (build 22000 or newer) | Windows 11 with this month's updates | Windows 11 Pro 26H2, build 26300 |
 | **Graphics card** | Direct3D 12 with shader model 6.7, mesh shaders, resource binding tier 3, enhanced barriers, Resizable BAR, and in-place heaps over memory (`ID3D12Device13`); 8 GB of video memory | NVIDIA GeForce RTX 40 or 50 series with 8 GB or more and a current Game Ready driver | NVIDIA GeForce RTX 5070 Laptop GPU, 8 GB, driver 621.40 |
@@ -109,7 +109,7 @@ being comfortably playable:
 | **Memory (RAM)** | 24 GB | 32 GB | 32 GB |
 | **Page file** | 12 GB of free commit while playing; a system-managed page file gives this | System-managed, on an SSD | System-managed, 91 GB commit limit |
 | **Storage** | 209 GB for your dump, plus 2 GB for Ravana's caches | An NVMe SSD for both | NVMe SSD |
-| **Display** | Any display the graphics card drives | A refresh rate that is a multiple of 30 (60, 90, 120 or 240 Hz), which needs nothing set; at other rates, G-SYNC or G-SYNC Compatible, so 30 frames per second never judder | 3440x1440 at 60 Hz |
+| **Display** | Any display the graphics card drives | A refresh rate that is a multiple of 30 (60, 90, 120 or 240 Hz), which needs nothing set; at other rates, G-SYNC or G-SYNC Compatible, so 30 frames per second never judder | The laptop's own 2560x1600 display at 240 Hz, with G-SYNC: 8 refreshes a frame, nothing to set |
 | **Gaming laptops** | Plugged in | Plugged in, with a MUX switch or Advanced Optimus, so the NVIDIA card drives the display directly | Advanced Optimus: frames go straight to the display |
 | **The game** | Your own dump of the supported Xbox Series build, version 1.0.2.1 | The same, with the BCPack tables imported (`ravana get bcpack`) | Version 1.0.2.1, tables imported |
 
@@ -174,8 +174,8 @@ Graphics
   [info] Video memory budget        7.0 GiB of 7.7 GiB granted to this process (Ravana keeps the title within it)
 
 Displays
-  [info] \\.\DISPLAY5               3440x1440 driven by NVIDIA GeForce RTX 5070 Laptop GPU
-  [ ok ] Display path               NVIDIA GeForce RTX 5070 Laptop GPU drives a display directly (MUX on the discrete GPU)
+  [info] \\.\DISPLAY1               2560x1600 driven by Intel(R) UHD Graphics
+  [info] Display path               hybrid mode: the panel is driven through another adapter; Ravana's true fullscreen lets Advanced Optimus switch the MUX to NVIDIA GeForce RTX 5070 Laptop GPU
 
 Game dump
   [info] Game folder                D:\Games\your dump (read-only: Ravana never writes here)
