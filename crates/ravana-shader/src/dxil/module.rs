@@ -738,7 +738,8 @@ impl Module {
         self.push(block, ty, Op::Compare(predicate, a, b))
     }
 
-    /// `if_true` when `condition` holds, else `if_false`.
+    /// `if_true` when `condition` holds, else `if_false`; an arm that is a
+    /// choice by the same condition gives the value it would choose.
     pub fn select(
         &mut self,
         block: Block,
@@ -746,6 +747,14 @@ impl Module {
         if_true: Value,
         if_false: Value,
     ) -> Value {
+        let if_true = match self.op_of(if_true) {
+            Some(&Op::Select(inner, chosen, _)) if inner == condition => chosen,
+            _ => if_true,
+        };
+        let if_false = match self.op_of(if_false) {
+            Some(&Op::Select(inner, _, chosen)) if inner == condition => chosen,
+            _ => if_false,
+        };
         if let Some(folded) = self.fold_select(condition, if_true, if_false) {
             return folded;
         }

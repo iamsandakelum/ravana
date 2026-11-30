@@ -81,12 +81,21 @@ impl Translator<'_> {
         self.lower_pair(op, destination, a, b, wide)
     }
 
-    /// Writes `value` to `destination`, a register or a pair.
-    fn set_destination(&mut self, destination: u8, value: Value, wide: bool) {
+    /// Writes `value` to `destination`, a register or a pair; the value
+    /// written, of which a PC wave running one half of a wave of 64 keeps
+    /// its half's word in `EXEC`.
+    fn set_destination(&mut self, destination: u8, value: Value, wide: bool) -> Value {
         if wide {
+            let value = if destination == EXEC_LO {
+                self.own_mask(value)
+            } else {
+                value
+            };
             self.set_scalar_pair(destination, value);
+            value
         } else {
             self.set_scalar(destination, value);
+            value
         }
     }
 
@@ -143,7 +152,7 @@ impl Translator<'_> {
             } else {
                 result
             };
-            self.set_destination(destination, result, wide);
+            let result = self.set_destination(destination, result, wide);
             self.set_nonzero(result, wide);
             return Ok(());
         }
@@ -201,7 +210,7 @@ impl Translator<'_> {
                 _ => return Err(Refusal::Opcode(name)),
             }
         };
-        self.set_destination(destination, result, wide);
+        let result = self.set_destination(destination, result, wide);
         if condition == Condition::NonZero {
             self.set_nonzero(result, wide);
         }
@@ -464,7 +473,7 @@ impl Translator<'_> {
                 _ => return Err(Refusal::Opcode(name)),
             }
         };
-        self.set_destination(destination, result, wide);
+        let result = self.set_destination(destination, result, wide);
         if condition == Condition::NonZero {
             self.set_nonzero(result, wide);
         }
@@ -664,7 +673,7 @@ impl Translator<'_> {
         a: Value,
         write_new: bool,
     ) -> Result<(), Refusal> {
-        let wide = self.halves == 2;
+        let wide = self.wide_masks();
         let a = if self.module.type_of(a) == self.types.long {
             a
         } else {
@@ -698,7 +707,7 @@ impl Translator<'_> {
             _ => return Err(Refusal::Opcode("an unknown exec operation")),
         };
         let result = if wide {
-            result
+            self.own_mask(result)
         } else {
             let mask = self.long(u64::from(u32::MAX));
             self.binary(Binary::And, result, mask)
@@ -796,6 +805,19 @@ impl Translator<'_> {
         Ok(())
     }
 
+    /// A barrier of the whole group, fencing its shared and global memory.
+    pub(super) fn group_barrier(&mut self) {
+        let types = self.types;
+        let mode = self.int(BARRIER);
+        self.call(
+            Operation::Barrier,
+            types.void,
+            types.void,
+            &[types.int],
+            &[mode],
+        );
+    }
+
     /// Lowers a SOPP instruction; branches and the end are the blocks'.
     pub(super) fn lower_control(
         &mut self,
@@ -804,17 +826,7 @@ impl Translator<'_> {
     ) -> Result<(), Refusal> {
         let name = op.name;
         match name {
-            "s_barrier" => {
-                let types = self.types;
-                let mode = self.int(BARRIER);
-                self.call(
-                    Operation::Barrier,
-                    types.void,
-                    types.void,
-                    &[types.int],
-                    &[mode],
-                );
-            }
+            "s_barrier" => self.group_barrier(),
             "s_endpgm" | "s_branch" | "s_nop" | "s_waitcnt" | "s_sleep" | "s_setprio"
             | "s_inst_prefetch" | "s_clause" | "s_waitcnt_depctr" | "s_code_end"
             | "s_icache_inv" | "s_ttracedata" | "s_setkill" => {}

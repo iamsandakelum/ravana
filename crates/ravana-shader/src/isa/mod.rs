@@ -18,6 +18,7 @@ mod text;
 use std::collections::BTreeMap;
 
 pub use operand::{InlineFloat, Operand, Shown, Special};
+pub(crate) use text::TIED;
 pub use text::listing;
 
 /// The type of something an opcode defines or reads.

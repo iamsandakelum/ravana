@@ -32,7 +32,7 @@
 //! sampler descriptors carry their sampler heap index in bits 29..12 of
 //! dword 3, with the comparison form at the next index.
 
-use super::{EXEC_HI, EXEC_LO, Refusal, Translator};
+use super::{EXEC_LO, Refusal, Translator};
 use crate::dxil::op::Operation;
 use crate::dxil::{Binary, Block, Cast, Predicate, Replaced, Value};
 use crate::isa::{Instruction, Op, bits, byte};
@@ -445,7 +445,7 @@ impl Translator<'_> {
             return Err(Refusal::Feature("multisampled images"));
         }
         for half in 0..self.halves {
-            let exec = self.scalar(if half == 0 { EXEC_LO } else { EXEC_HI });
+            let exec = self.mask_word(EXEC_LO, half);
             if self.module.int_value(exec) == Some(0) {
                 continue;
             }

@@ -3,7 +3,9 @@
 //! lane of a wave holds alike, so each PC lane takes the console wave's
 //! path and the execution mask only decides which lanes' vector registers
 //! an instruction writes. A wave of 64 runs on a PC wave of 32, each PC
-//! lane carrying console lanes `l` and `l + 32` as two halves.
+//! lane carrying console lanes `l` and `l + 32` as two halves; or, in a
+//! compute program whose halves nothing ties together, on two PC waves of
+//! 32, one for each half.
 
 mod bytes;
 mod cfg;
@@ -24,10 +26,12 @@ mod relative;
 mod run;
 mod scalar;
 mod sdwa;
+mod split;
 mod ssa;
 mod typed;
 mod vector;
 mod vertex;
+mod zeros;
 
 use std::collections::{HashMap, HashSet};
 
@@ -109,6 +113,9 @@ pub struct Translation {
     pub kind: Kind,
     /// Its thread-group size, for compute programs.
     pub threads: [u32; 3],
+    /// Whether each half of the console's waves of 64 runs on a PC wave of
+    /// its own.
+    pub split: bool,
     /// The samplers it builds from constants, in the order of their
     /// context slots.
     pub samplers: Vec<StaticSampler>,
@@ -162,6 +169,12 @@ pub(crate) struct Translator<'a> {
     block: Block,
     /// How many halves each PC lane carries: 1 or 2.
     halves: u8,
+    /// Whether this PC wave runs the upper half of a wave of 64, as an
+    /// `i1`, when each half of the wave runs on a PC wave of its own.
+    upper: Option<Value>,
+    /// The offsets of the instructions a barrier between the halves of a
+    /// wave goes before, in order, when each runs on a PC wave of its own.
+    barriers: Vec<u32>,
     /// This PC lane's index in its wave.
     lane: Value,
     /// The context buffer's handle.
@@ -189,6 +202,9 @@ pub(crate) struct Translator<'a> {
     entry: Block,
     /// The 16-bit float rounding mode here, `None` where it is not known.
     round16: Option<u32>,
+    /// The offsets of the lane reads that take back a zero parked in a
+    /// lane, in order.
+    parked: Vec<u32>,
     /// Where a vertex or mesh program's exports go.
     exports: export::Exports,
     /// A mesh program's limits and threads.
@@ -227,22 +243,96 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
         return Err(Refusal::Feature("programs without code"));
     }
     let blocks = cfg::blocks(&instructions);
+    if let Ok(plan) = halves(program, &instructions, &blocks)
+        && let Ok(translation) =
+            translate_with(program, signatures, &instructions, &blocks, Some(&plan))
+    {
+        return Ok(translation);
+    }
+    translate_with(program, signatures, &instructions, &blocks, None)
+}
+
+/// Translates `program` as [`translate`] does, but with each PC lane
+/// carrying both halves of a wave of 64.
+///
+/// # Errors
+///
+/// Returns a [`Refusal`] for a program using something not translated yet.
+#[cfg(test)]
+pub(crate) fn translate_folded(
+    program: &Program,
+    signatures: &Signatures,
+) -> Result<Translation, Refusal> {
+    let instructions = isa::decode(&program.patched_code())?;
+    let blocks = cfg::blocks(&instructions);
+    translate_with(program, signatures, &instructions, &blocks, None)
+}
+
+/// How each half of `program`'s waves of 64 can run on a PC wave of its
+/// own: a compute program whose groups are whole waves of 64 and whose
+/// halves nothing ties together; or why not, before translating.
+fn halves(
+    program: &Program,
+    instructions: &[Instruction],
+    blocks: &[BasicBlock],
+) -> Result<split::Plan, &'static str> {
+    match (&program.io, program.stage) {
+        (StageIo::Compute(dispatch), Stage::Cs) if program.wave64 => {
+            let threads: u32 = dispatch.threads.iter().product();
+            if threads.is_multiple_of(64) {
+                split::plan(instructions, blocks, threads == 64)
+            } else {
+                Err("groups that are not whole waves of 64")
+            }
+        }
+        _ => Err("programs other than compute in waves of 64"),
+    }
+}
+
+/// Why each half of the waves of 64 of `program` does not run on a PC wave
+/// of its own: what ties the halves together, or what the translation of a
+/// half does not take yet; `None` where they run apart.
+pub fn halves_tied(program: &Program, signatures: &Signatures) -> Option<String> {
+    let Ok(instructions) = isa::decode(&program.patched_code()) else {
+        return Some(String::from("code that does not decode"));
+    };
+    let blocks = cfg::blocks(&instructions);
+    match halves(program, &instructions, &blocks) {
+        Ok(plan) => translate_with(program, signatures, &instructions, &blocks, Some(&plan))
+            .err()
+            .map(|refusal| format!("halves: {refusal}")),
+        Err(reason) => Some(String::from(reason)),
+    }
+}
+
+/// Translates `program`, decoded as `instructions` in `blocks`; each half
+/// of its waves of 64 on a PC wave of its own as `split` plans.
+fn translate_with(
+    program: &Program,
+    signatures: &Signatures,
+    instructions: &[Instruction],
+    blocks: &[BasicBlock],
+    split: Option<&split::Plan>,
+) -> Result<Translation, Refusal> {
     let mut translator = Translator::new(program);
+    if let Some(plan) = split {
+        translator.barriers.clone_from(&plan.barriers);
+    }
     translator.far_jumps = (0..instructions.len())
         .filter(|&at| {
             instructions[at].flow() == isa::Flow::Stop
-                && matches!(isa::flow_in(&instructions, at), isa::Flow::Jump(_))
+                && matches!(isa::flow_in(instructions, at), isa::Flow::Jump(_))
         })
         .map(|at| instructions[at].offset)
         .collect();
-    translator.group_reads = reduce::group_reads(&instructions, program.wave64);
+    translator.group_reads = reduce::group_reads(instructions, program.wave64);
     let main = translator.module.entry("main");
     let threads = match (&program.io, program.stage) {
         (StageIo::Compute(dispatch), Stage::Cs) => {
             if dispatch.rsrc2 & 1 != 0 {
                 return Err(Refusal::Feature("scratch memory"));
             }
-            translator.compute_prologue(dispatch)
+            translator.compute_prologue(dispatch, split.is_some())
         }
         (StageIo::Pixel { input_address, .. }, Stage::Ps) => {
             translator.kind = Kind::Pixel;
@@ -253,7 +343,7 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
         }
         (StageIo::Vertex(stage), Stage::Vs) => {
             translator.kind = Kind::Vertex;
-            vertex::check_lanes(&instructions, &translator.group_reads)?;
+            vertex::check_lanes(instructions, &translator.group_reads)?;
             translator.vertex_interface(signatures, stage)?;
             translator.vertex_prologue(stage)?;
             [0; 3]
@@ -269,7 +359,7 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
         }
         (StageIo::Vertex(stage), Stage::Es) => {
             translator.kind = Kind::Vertex;
-            vertex::check_lanes(&instructions, &translator.group_reads)?;
+            vertex::check_lanes(instructions, &translator.group_reads)?;
             translator.export_interface(signatures, stage)?;
             translator.export_prologue(stage)?;
             [0; 3]
@@ -277,14 +367,14 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
         (StageIo::Mesh(stage), Stage::Ms) => {
             translator.kind = Kind::Mesh;
             translator.stage_outputs(&signatures.output, &stage.outputs, stage.clip_control)?;
-            translator.drop_barriers(&instructions, &blocks);
+            translator.drop_barriers(instructions, blocks);
             translator.mesh_prologue(stage)?
         }
         _ => return Err(Refusal::Stage(program.stage.name())),
     };
     #[cfg(test)]
     translator.absent_lanes_for_tests();
-    translator.lower_blocks(&instructions, &blocks)?;
+    translator.lower_blocks(instructions, blocks)?;
     translator.check_distances()?;
     translator.ssa.finish(&mut translator.module);
     let replaced = translator.module.simplify();
@@ -295,6 +385,7 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
         container: translator.finish(main, threads),
         kind,
         threads,
+        split: split.is_some(),
         samplers,
     })
 }
@@ -325,6 +416,8 @@ impl<'a> Translator<'a> {
             operations: HashMap::new(),
             block,
             halves: if program.wave64 { 2 } else { 1 },
+            upper: None,
+            barriers: Vec::new(),
             lane: undef,
             context: undef,
             directory: undef,
@@ -337,6 +430,7 @@ impl<'a> Translator<'a> {
             pending: Vec::new(),
             entry: block,
             round16: Some(half::NEAREST),
+            parked: Vec::new(),
             exports: export::Exports::default(),
             mesh: mesh::MeshState::default(),
             far_jumps: HashSet::new(),
@@ -470,16 +564,76 @@ impl<'a> Translator<'a> {
         self.read(scalar_variable(register))
     }
 
-    /// Sets scalar register `register`.
+    /// Sets scalar register `register`. A PC wave running one half of a
+    /// wave of 64 keeps zero in the other half's word of `EXEC`.
     fn set_scalar(&mut self, register: u8, value: Value) {
         if register == NULL {
             return;
         }
+        let mut value = value;
         if register == EXEC_LO || register == EXEC_HI {
             self.exec_full = false;
             self.active = [None, None];
+            if let Some(upper) = self.upper {
+                let zero = self.int(0);
+                value = if register == EXEC_HI {
+                    self.select(upper, value, zero)
+                } else {
+                    self.select(upper, zero, value)
+                };
+            }
         }
         self.write(scalar_variable(register), value);
+    }
+
+    /// Whether lane masks take two words: in a wave of 64, whether its
+    /// halves run on one PC wave or two.
+    fn wide_masks(&self) -> bool {
+        self.halves == 2 || self.upper.is_some()
+    }
+
+    /// Whether `half` is the upper half of a wave of 64, as an `i1`: in a
+    /// PC wave running one half, whether it runs the upper.
+    fn upper_half(&mut self, half: u8) -> Value {
+        match self.upper {
+            Some(upper) => upper,
+            None => self.module.bool(half == 1),
+        }
+    }
+
+    /// The word of the lane mask from scalar register `register` holding
+    /// `half`'s lanes.
+    fn mask_word(&mut self, register: u8, half: u8) -> Value {
+        match self.upper {
+            Some(upper) => {
+                let low = self.scalar(register);
+                let high = self.scalar(register.wrapping_add(1));
+                self.select(upper, high, low)
+            }
+            None => self.scalar(register.wrapping_add(half)),
+        }
+    }
+
+    /// The `i64` lane mask `value` with only the word of this PC wave's
+    /// half kept, where it runs one half of a wave of 64.
+    fn own_mask(&mut self, value: Value) -> Value {
+        let Some(upper) = self.upper else {
+            return value;
+        };
+        let high = self.long(0xFFFF_FFFF_0000_0000);
+        let low = self.long(0xFFFF_FFFF);
+        let kept = self.select(upper, high, low);
+        self.binary(Binary::And, value, kept)
+    }
+
+    /// This lane's place in its wave of 64, or of 32: the PC lane, in the
+    /// upper half 32 more.
+    fn console_lane(&mut self, half: u8) -> Value {
+        let upper = self.upper_half(half);
+        let thirty_two = self.int(32);
+        let zero = self.int(0);
+        let base = self.select(upper, thirty_two, zero);
+        self.binary(Binary::Add, base, self.lane)
     }
 
     /// The scalar register pair from `register`, as an `i64`.
@@ -503,7 +657,7 @@ impl<'a> Translator<'a> {
 
     /// Whether this lane's `half` is active, as a condition.
     fn active(&mut self, half: u8) -> Value {
-        let exec = self.scalar(if half == 0 { EXEC_LO } else { EXEC_HI });
+        let exec = self.mask_word(EXEC_LO, half);
         if let Some((seen, active)) = self.active[usize::from(half)]
             && seen == exec
         {
@@ -556,7 +710,7 @@ impl<'a> Translator<'a> {
             return None;
         };
         let written = self.tested_mask(condition)?;
-        let now = self.scalar(if half == 0 { EXEC_LO } else { EXEC_HI });
+        let now = self.mask_word(EXEC_LO, half);
         if !self.module.bits_within(now, written) {
             return None;
         }
@@ -634,7 +788,7 @@ impl<'a> Translator<'a> {
     /// The value of source field `field` for an operand of type `ty` in
     /// `half`: an `i32`, or an `i64` for 64-bit types.
     fn source(&mut self, field: u16, ty: Ty, half: u8, literal: u32) -> Result<Value, Refusal> {
-        let wide = ty.dwords(self.halves == 2) == 2;
+        let wide = ty.dwords(self.wide_masks()) == 2;
         let narrow = |translator: &mut Self, value: Value| {
             if wide {
                 let long = translator.types.long;
@@ -704,10 +858,12 @@ impl<'a> Translator<'a> {
     }
 
     /// The lane mask from scalar register `register` as an `i64`: one
-    /// register in a wave of 32, a pair in a wave of 64.
+    /// register in a wave of 32, a pair in a wave of 64, of which a PC wave
+    /// running one half keeps its half's word.
     fn mask(&mut self, register: u8) -> Value {
-        if self.halves == 2 {
-            self.scalar_pair(register)
+        if self.wide_masks() {
+            let pair = self.scalar_pair(register);
+            self.own_mask(pair)
         } else {
             let low = self.scalar(register);
             let long = self.types.long;
@@ -717,7 +873,7 @@ impl<'a> Translator<'a> {
 
     /// Sets the lane mask at scalar register `register` to the `i64` `value`.
     fn set_mask(&mut self, register: u8, value: Value) {
-        if self.halves == 2 {
+        if self.wide_masks() {
             self.set_scalar_pair(register, value);
         } else {
             let int = self.types.int;
@@ -809,8 +965,9 @@ impl<'a> Translator<'a> {
     }
 
     /// The prologue of a compute program: the context, user data, system
-    /// values and the lanes present; the PC thread-group size.
-    fn compute_prologue(&mut self, dispatch: &Dispatch) -> [u32; 3] {
+    /// values and the lanes present; the PC thread-group size. Each half of
+    /// a wave of 64 runs on a PC wave of its own when `split`.
+    fn compute_prologue(&mut self, dispatch: &Dispatch, split: bool) -> [u32; 3] {
         self.ssa.seal(&mut self.module, self.block);
         self.common_prologue();
         let types = self.types;
@@ -841,13 +998,16 @@ impl<'a> Translator<'a> {
             &[],
         );
         if dispatch.rsrc2 >> 10 & 1 != 0 {
-            let lanes = self.int(HOST_LANES);
+            let lanes = self.int(if split { console_lanes } else { HOST_LANES });
             let wave = self.binary(Binary::UDiv, flat, lanes);
             let six = self.int(6);
             let shifted = self.binary(Binary::Shl, wave, six);
             let waves = self.int(total.div_ceil(console_lanes));
             let info = self.binary(Binary::Or, shifted, waves);
             self.set_scalar(next, info);
+        }
+        if split {
+            return self.split_lanes(dispatch, flat);
         }
         let host_threads = total.div_ceil(console_lanes) * HOST_LANES;
         for half in 0..self.halves {
@@ -864,29 +1024,13 @@ impl<'a> Translator<'a> {
             let thread = self.binary(Binary::Add, lane_base, self.lane);
             let limit = self.int(total);
             let present = self.compare(Predicate::ULt, thread, limit);
-            let ballot = self.ballot(present);
+            let ballot = if half == 1 && total <= HOST_LANES {
+                self.int(0)
+            } else {
+                self.ballot(present)
+            };
             self.set_scalar(if half == 0 { EXEC_LO } else { EXEC_HI }, ballot);
-            let [x, y, _] = dispatch.threads;
-            let ids = [
-                {
-                    let width = self.int(x);
-                    self.binary(Binary::URem, thread, width)
-                },
-                {
-                    let width = self.int(x);
-                    let row = self.binary(Binary::UDiv, thread, width);
-                    let height = self.int(y);
-                    self.binary(Binary::URem, row, height)
-                },
-                {
-                    let plane = self.int(x * y);
-                    self.binary(Binary::UDiv, thread, plane)
-                },
-            ];
-            let components = usize::from(dispatch.thread_id_vgprs());
-            for (register, id) in (0_u8..).zip(ids).take(components) {
-                self.write(vgpr_variable(register, half), id);
-            }
+            self.thread_ids(dispatch, thread, half);
         }
         if self.halves == 1 {
             let zero = self.int(0);
@@ -895,6 +1039,50 @@ impl<'a> Translator<'a> {
         self.exec_full = total.is_multiple_of(console_lanes);
         self.active = [None, None];
         [host_threads, 1, 1]
+    }
+
+    /// The lanes of a compute program whose groups are whole waves of 64,
+    /// each half running on a PC wave of its own, `flat` its thread's index
+    /// in the group; the PC thread-group size.
+    fn split_lanes(&mut self, dispatch: &Dispatch, flat: Value) -> [u32; 3] {
+        self.halves = 1;
+        let thirty_two = self.int(32);
+        let bit = self.binary(Binary::And, flat, thirty_two);
+        let zero = self.int(0);
+        self.upper = Some(self.compare(Predicate::Ne, bit, zero));
+        let every = self.int(u32::MAX);
+        self.set_scalar(EXEC_LO, every);
+        self.set_scalar(EXEC_HI, every);
+        self.thread_ids(dispatch, flat, 0);
+        self.exec_full = true;
+        self.active = [None, None];
+        [dispatch.threads.iter().product(), 1, 1]
+    }
+
+    /// Writes the thread IDs of console thread `thread` into the vector
+    /// registers of `half` the dispatch gives them in.
+    fn thread_ids(&mut self, dispatch: &Dispatch, thread: Value, half: u8) {
+        let [x, y, _] = dispatch.threads;
+        let ids = [
+            {
+                let width = self.int(x);
+                self.binary(Binary::URem, thread, width)
+            },
+            {
+                let width = self.int(x);
+                let row = self.binary(Binary::UDiv, thread, width);
+                let height = self.int(y);
+                self.binary(Binary::URem, row, height)
+            },
+            {
+                let plane = self.int(x * y);
+                self.binary(Binary::UDiv, thread, plane)
+            },
+        ];
+        let components = usize::from(dispatch.thread_id_vgprs());
+        for (register, id) in (0_u8..).zip(ids).take(components) {
+            self.write(vgpr_variable(register, half), id);
+        }
     }
 
     /// A wave-wide mask of the lanes for which `condition` holds, as the
@@ -941,6 +1129,10 @@ impl<'a> Translator<'a> {
         let (root, selector) = flow.target(PROLOGUE, 0);
         let order = flow.order(blocks, root);
         let modes = half::entry_modes(instructions, blocks);
+        let entry = self.known_zeros();
+        let known = zeros::known_zeros(instructions, blocks, entry);
+        self.parked = known.parked;
+        let zeros = known.entries;
         for &node in &order {
             for next in flow.successors(blocks, node) {
                 flow.waiting[next] += 1;
@@ -962,12 +1154,36 @@ impl<'a> Translator<'a> {
                 self.exec_full = false;
             }
             self.round16 = modes.get(node).copied().flatten();
+            self.pin_zeros(zeros.get(node).copied().unwrap_or_default());
             for instruction in &instructions[block.start..block.end] {
                 self.lower(instruction)?;
             }
             self.lower_exit(&mut flow, node, block, &instructions[block.end - 1])?;
         }
         Ok(())
+    }
+
+    /// The scalar registers the prologue leaves holding zero.
+    fn known_zeros(&mut self) -> zeros::Zeros {
+        (0..128_u8).fold(0, |known, register| {
+            let value = self.scalar(register);
+            if self.module.int_value(value) == Some(0) {
+                known | 1 << register
+            } else {
+                known
+            }
+        })
+    }
+
+    /// Sets the scalar registers of `known` to zero where a block starts,
+    /// which the analysis found zero on every path there.
+    fn pin_zeros(&mut self, known: zeros::Zeros) {
+        let zero = self.int(0);
+        for register in (0..128_u8).filter(|&register| known >> register & 1 != 0) {
+            if register != NULL {
+                self.write(scalar_variable(register), zero);
+            }
+        }
     }
 
     /// Ends console block `at`, whose last instruction is `last`.
@@ -1093,6 +1309,9 @@ impl<'a> Translator<'a> {
         let op = instruction
             .op()
             .ok_or(Refusal::Opcode("an unknown opcode"))?;
+        if self.barriers.binary_search(&instruction.offset).is_ok() {
+            self.group_barrier();
+        }
         if let Some(lowered) = self.lower_stage(instruction, op) {
             return lowered;
         }

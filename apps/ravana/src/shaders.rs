@@ -79,6 +79,12 @@ struct Tally {
     translated_bytes: u64,
     /// Why programs were not translated, how often, and one of them.
     refusals: BTreeMap<String, (u64, String)>,
+    /// Compute programs in waves of 64 translated with each half of a wave
+    /// on a PC wave of its own.
+    split: u64,
+    /// Why the others run both halves on one PC wave, how often, and one
+    /// of them.
+    tied: BTreeMap<String, (u64, String)>,
     /// The translated programs kept for checking: name, kind, container.
     kept: Vec<(String, Kind, Vec<u8>)>,
 }
@@ -115,6 +121,10 @@ impl Tally {
         self.translated_bytes += other.translated_bytes;
         for (reason, (count, example)) in other.refusals {
             self.refusals.entry(reason).or_insert((0, example)).0 += count;
+        }
+        self.split += other.split;
+        for (reason, (count, example)) in other.tied {
+            self.tied.entry(reason).or_insert((0, example)).0 += count;
         }
         self.kept.extend(other.kept);
     }
@@ -338,6 +348,18 @@ fn examine(
             Ok(translation) => {
                 tally.translated += 1;
                 tally.translated_bytes += translation.container.len() as u64;
+                if translation.split {
+                    tally.split += 1;
+                } else if program.wave64
+                    && program.stage == Stage::Cs
+                    && let Some(reason) = translate::halves_tied(program, &signatures)
+                {
+                    tally
+                        .tied
+                        .entry(reason)
+                        .or_insert_with(|| (0, name.to_owned()))
+                        .0 += 1;
+                }
                 if let Some(kept) = kept.as_deref_mut() {
                     kept.push((name.to_owned(), translation.kind, translation.container));
                 }
@@ -682,9 +704,29 @@ fn report(tally: &Tally, records: usize, size: u64, taken: Duration, threads: us
             bytes(tally.translated_bytes)
         ),
     ));
+    let compute = tally.programs.get(&(Stage::Cs, true)).copied().unwrap_or(0);
+    if compute > 0 {
+        rows.push((
+            "halves apart",
+            format!(
+                "{} of {} compute programs in waves of 64",
+                grouped(tally.split),
+                grouped(compute)
+            ),
+        ));
+    }
     let mut out = banner("Shader census", &rows);
     if !tally.refusals.is_empty() {
         out.push_str(&refusals(tally));
+    }
+    if !tally.tied.is_empty() {
+        out.push_str(&listing(
+            &tally.tied,
+            &format!(
+                "Waves of 64 kept on one PC wave ({} reasons)",
+                grouped(tally.tied.len() as u64)
+            ),
+        ));
     }
     if !tally.unknown.is_empty() {
         out.push_str(&unknown_opcodes(tally));
@@ -786,7 +828,19 @@ fn mix(tally: &Tally) -> String {
 
 /// Why programs were not translated, most common first.
 fn refusals(tally: &Tally) -> String {
-    let mut listed: Vec<_> = tally.refusals.iter().collect();
+    listing(
+        &tally.refusals,
+        &format!(
+            "Not translated yet ({} reasons)",
+            grouped(tally.refusals.len() as u64)
+        ),
+    )
+}
+
+/// The reasons of `reasons` under `title`, most common first, each with
+/// how often and an example.
+fn listing(reasons: &BTreeMap<String, (u64, String)>, title: &str) -> String {
+    let mut listed: Vec<_> = reasons.iter().collect();
     listed.sort_by_key(|&(_, &(count, _))| Reverse(count));
     let lines: Vec<(String, String)> = listed
         .iter()
@@ -802,13 +856,7 @@ fn refusals(tally: &Tally) -> String {
         .iter()
         .map(|(label, value)| (label.as_str(), value.clone()))
         .collect();
-    banner(
-        &format!(
-            "Not translated yet ({} reasons)",
-            grouped(tally.refusals.len() as u64)
-        ),
-        &rows,
-    )
+    banner(title, &rows)
 }
 
 /// The opcodes no table has, most common first.
@@ -914,30 +962,50 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
             let listing = isa::listing(&program.patched_code(), program.wave64)
                 .with_context(|| format!("decoding {name}"))?;
             let _ = writeln!(out, "{listing}");
-            match translate::translate(program, &signatures) {
-                Ok(translation) => {
-                    let folder = config.cache_dir().join("translated");
-                    config.create_dir(&folder)?;
-                    let file: String = name
-                        .chars()
-                        .map(|character| {
-                            if character.is_ascii_alphanumeric() {
-                                character
-                            } else {
-                                '_'
-                            }
-                        })
-                        .collect();
-                    let path = folder.join(format!("{file}_{}.dxil", program.stage.name()));
-                    std::fs::write(&path, &translation.container)
-                        .with_context(|| format!("writing {}", path.display()))?;
-                    let _ = writeln!(out, "  translated: {}\n", path.display());
-                }
-                Err(refusal) => {
-                    let _ = writeln!(out, "  not translated: {refusal}\n");
-                }
-            }
+            out.push_str(&translated(config, &name, program, &signatures)?);
         }
     }
+    Ok(out)
+}
+
+/// What translating `program`, of the shader `name`, gives: where its PC
+/// program went, and whether its waves of 64 run their halves apart; or
+/// why it is not translated.
+///
+/// # Errors
+///
+/// Returns an error when the PC program cannot be written.
+fn translated(
+    config: &Config,
+    name: &str,
+    program: &Program,
+    signatures: &Signatures,
+) -> Result<String> {
+    let translation = match translate::translate(program, signatures) {
+        Ok(translation) => translation,
+        Err(refusal) => return Ok(format!("  not translated: {refusal}\n\n")),
+    };
+    let folder = config.cache_dir().join("translated");
+    config.create_dir(&folder)?;
+    let file: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = folder.join(format!("{file}_{}.dxil", program.stage.name()));
+    std::fs::write(&path, &translation.container)
+        .with_context(|| format!("writing {}", path.display()))?;
+    let mut out = format!("  translated: {}\n", path.display());
+    if program.wave64 && program.stage == Stage::Cs {
+        let halves = translate::halves_tied(program, signatures)
+            .map_or_else(|| String::from("apart"), |why| format!("together: {why}"));
+        let _ = writeln!(out, "  halves of a wave: {halves}");
+    }
+    out.push('\n');
     Ok(out)
 }
