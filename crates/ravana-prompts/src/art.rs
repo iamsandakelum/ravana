@@ -202,23 +202,68 @@ fn arrow(ink: &mut Ink, direction: At) {
     ink.white.push(inner);
 }
 
-/// The directions an icon of the camera stick asks for, by its number.
-fn directions(number: i32) -> Vec<At> {
-    let (up, down, left, right) = ([0.0, -1.0], [0.0, 1.0], [-1.0, 0.0], [1.0, 0.0]);
-    match number {
-        21 => vec![up],
-        22 => vec![down],
-        23 => vec![left],
-        24 => vec![right],
-        27 => vec![up, down],
-        28 => vec![left, right],
-        _ => vec![up, down, left, right],
+/// How an icon's keys stand in its cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Form {
+    /// One key, or the mouse with what is pressed on it.
+    Single,
+    /// Two keys, one over the other.
+    Upright,
+    /// Two keys side by side.
+    Level,
+    /// Four keys as a cross: up, down, left, right; grey faces when no
+    /// direction is asked for.
+    Cross {
+        /// Whether the faces are grey.
+        grey: bool,
+    },
+    /// The mouse moving, with an arrow for each direction asked for: bits
+    /// for up, down, left and right.
+    Motion(u8),
+}
+
+/// A picture of a prompt: how its keys stand, and the keys.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Picture {
+    /// How the keys stand.
+    pub form: Form,
+    /// The keys, in the order the icon's controls are drawn.
+    pub keys: Vec<Key>,
+}
+
+impl Picture {
+    /// The picture of icon `number` for `keys`, one for each control it
+    /// shows; `None` when no form holds that many keys.
+    #[must_use]
+    pub fn of(number: i32, keys: &[Key]) -> Option<Self> {
+        let form = if !keys.is_empty() && keys.iter().all(|&key| key == Key::MOTION) {
+            Form::Motion(match number {
+                21 => 0b0001,
+                22 => 0b0010,
+                23 => 0b0100,
+                24 => 0b1000,
+                27 => 0b0011,
+                28 => 0b1100,
+                _ => 0b1111,
+            })
+        } else {
+            match keys.len() {
+                1 => Form::Single,
+                2 if matches!(number, 10 | 18 | 27) => Form::Upright,
+                2 => Form::Level,
+                4 => Form::Cross { grey: number == 8 },
+                _ => return None,
+            }
+        };
+        Some(Self {
+            form,
+            keys: keys.to_vec(),
+        })
     }
 }
 
-/// The mouse moving: small, with arrows for the directions icon `number`
-/// asks for.
-fn motion(glyphs: &dyn Glyphs, number: i32) -> Option<Ink> {
+/// The mouse moving: small, with an arrow for each direction in `ways`.
+fn motion(glyphs: &dyn Glyphs, ways: u8) -> Option<Ink> {
     let parts = mouse::parts(Mouse::Motion, glyphs)?;
     let size = 0.55;
     let small = parts.map(|[x, y]| {
@@ -232,26 +277,24 @@ fn motion(glyphs: &dyn Glyphs, number: i32) -> Option<Ink> {
         white: small.white(),
         grey: Vec::new(),
     };
-    for direction in directions(number) {
-        arrow(&mut ink, direction);
+    let directions = [[0.0, -1.0], [0.0, 1.0], [-1.0, 0.0], [1.0, 0.0]];
+    for (bit, direction) in directions.into_iter().enumerate() {
+        if ways & (1 << bit) != 0 {
+            arrow(&mut ink, direction);
+        }
     }
     Some(ink)
 }
 
-/// Whether icon `number`'s two controls stand one over the other.
-fn upright(number: i32) -> bool {
-    matches!(number, 10 | 18 | 27)
-}
-
-/// Icon `number` drawn for `keys`, one for each control it shows, their
-/// legends set in `glyphs`; `None` when a key has no legend or the icon
-/// shows a count of controls it is not drawn for.
+/// `picture` drawn, its legends set in `glyphs`; `None` when a key has no
+/// legend or its form does not hold its keys.
 #[must_use]
-pub fn icon(glyphs: &dyn Glyphs, number: i32, keys: &[Key]) -> Option<Ink> {
-    if !keys.is_empty() && keys.iter().all(|&key| key == Key::MOTION) {
-        return motion(glyphs, number);
+pub fn draw(glyphs: &dyn Glyphs, picture: &Picture) -> Option<Ink> {
+    if let Form::Motion(ways) = picture.form {
+        return motion(glyphs, ways);
     }
-    let legends = keys
+    let legends = picture
+        .keys
         .iter()
         .map(|&key| legend::legend(key))
         .collect::<Option<Vec<Legend>>>()?;
@@ -263,16 +306,16 @@ pub fn icon(glyphs: &dyn Glyphs, number: i32, keys: &[Key]) -> Option<Ink> {
             _ => None,
         })
         .collect();
-    if pressed.len() == legends.len() {
+    if !pressed.is_empty() && pressed.len() == legends.len() {
         let parts = mouse::parts_for(&pressed, glyphs)?;
         ink.black = parts.black();
         ink.white = parts.white();
         return Some(ink);
     }
-    match legends.as_slice() {
-        [one] => key(&mut ink, glyphs, SINGLE_CAP, one, false)?,
-        [first, second] => {
-            let (rects, height) = if upright(number) {
+    match (picture.form, legends.as_slice()) {
+        (Form::Single, [one]) => key(&mut ink, glyphs, SINGLE_CAP, one, false)?,
+        (Form::Upright | Form::Level, [first, second]) => {
+            let (rects, height) = if picture.form == Form::Upright {
                 (UPRIGHT_PAIR, 16.5)
             } else {
                 (LEVEL_PAIR, 18.0)
@@ -287,7 +330,7 @@ pub fn icon(glyphs: &dyn Glyphs, number: i32, keys: &[Key]) -> Option<Ink> {
                 key(&mut ink, glyphs, cap, legend, false)?;
             }
         }
-        [_, _, _, _] => {
+        (Form::Cross { grey }, [_, _, _, _]) => {
             for (centre, legend) in CROSS.into_iter().zip(&legends) {
                 let cap = Cap {
                     rect: Rect::around(centre, 20.0, 20.0),
@@ -295,12 +338,20 @@ pub fn icon(glyphs: &dyn Glyphs, number: i32, keys: &[Key]) -> Option<Ink> {
                     radius: 5.0,
                     scale: 12.0 / LETTER,
                 };
-                key(&mut ink, glyphs, cap, legend, number == 8)?;
+                key(&mut ink, glyphs, cap, legend, grey)?;
             }
         }
         _ => return None,
     }
     Some(ink)
+}
+
+/// Icon `number` drawn for `keys`, one for each control it shows, their
+/// legends set in `glyphs`; `None` when a key has no legend or the icon
+/// shows a count of controls it is not drawn for.
+#[must_use]
+pub fn icon(glyphs: &dyn Glyphs, number: i32, keys: &[Key]) -> Option<Ink> {
+    draw(glyphs, &Picture::of(number, keys)?)
 }
 
 #[cfg(test)]

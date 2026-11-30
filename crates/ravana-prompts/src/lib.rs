@@ -8,13 +8,15 @@
 //! and the arrows.
 
 pub mod art;
+pub mod catalogue;
 mod font;
 mod hook;
 pub mod layout;
 pub mod legend;
 pub mod mouse;
 pub mod outline;
-pub mod redraw;
+pub mod remap;
+pub mod splice;
 pub mod symbols;
 
 pub use hook::install;

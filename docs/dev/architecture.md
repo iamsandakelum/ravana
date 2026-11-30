@@ -301,12 +301,18 @@ the focus, the keyboard and mouse as a pad of their own.
 icon of one interface movie, picked by number, and only has controller
 pictures. The interface runtime asks the game where each movie lives through a
 single function pointer; Ravana takes that pointer over. When the store hands
-the icon movie over, Ravana parses it, keeps a copy in which each icon's shapes
-are redrawn as the keys bound to its controls, and from then on answers loads
-of the icon movie with the copy while the keyboard and mouse are in use. The
-keys are drawn in the game's own icon style: white face, the same 3-unit black
-ring, legends at the height of its button letters, and the signs a keyboard
-prints for Enter, Shift, Backspace, Tab, Caps Lock and the arrows. Every patched
+the icon movie over, Ravana adds a picture for every set of keys any situation's
+bindings give any icon, and one for every single key, each a sprite with a
+class of its own declared in an extra script block written the way the game's
+compiler writes its own; the original icons stay byte for byte. Every movie that
+loads the icon movie gets that copy. The one call that draws a prompt's icons
+and the four places that hand a widget an icon are sent through Ravana too:
+while the keyboard and mouse are in use, each icon number becomes the number of
+the picture of the keys bound in the situation in effect, read lock-free from a
+table rebuilt when the bindings change. The pictures use the game's own icon
+style (white face, the same 3-unit black ring, legends at the height of its
+button letters, words condensed like its labels, and the signs a keyboard
+prints for Enter, Shift, Backspace, Tab, Caps Lock and the arrows). Every patched
 site is checked byte for byte first; on a build that differs, prompts stay the
 game's own.
 

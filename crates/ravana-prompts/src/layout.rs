@@ -21,6 +21,10 @@ pub trait Glyphs {
     fn glyph(&self, character: char) -> Option<Glyph>;
 }
 
+/// How much narrower words of three letters or more are set than the
+/// font draws them, as the game's own condensed labels are.
+const CONDENSED: f64 = 0.8;
+
 /// The gap between two rows, in parts of the taller row's cap height.
 const ROW_GAP: f64 = 0.32;
 
@@ -40,9 +44,10 @@ fn cap_height(glyphs: &dyn Glyphs) -> f64 {
         .unwrap_or(0.7)
 }
 
-/// One row set in ems: its outlines with each glyph's outer contours
-/// running clockwise once y points down, and its ink's left and right.
-fn set(glyphs: &dyn Glyphs, text: &str) -> Option<(Vec<Outline>, f64, f64)> {
+/// One row set in ems, `width` times as wide as the font draws it: its
+/// outlines with each glyph's outer contours running clockwise once y
+/// points down, and its ink's left and right.
+fn set(glyphs: &dyn Glyphs, text: &str, width: f64) -> Option<(Vec<Outline>, f64, f64)> {
     let mut outlines = Vec::new();
     let mut pen = 0.0;
     for character in text.chars() {
@@ -50,7 +55,7 @@ fn set(glyphs: &dyn Glyphs, text: &str) -> Option<(Vec<Outline>, f64, f64)> {
         let flipped: Vec<Outline> = glyph
             .outlines
             .iter()
-            .map(|outline| outline.map(|[x, y]| [x + pen, -y]))
+            .map(|outline| outline.map(|[x, y]| [x * width + pen, -y]))
             .collect();
         let largest = flipped
             .iter()
@@ -62,7 +67,7 @@ fn set(glyphs: &dyn Glyphs, text: &str) -> Option<(Vec<Outline>, f64, f64)> {
         } else {
             outlines.extend(flipped);
         }
-        pen += glyph.advance;
+        pen += glyph.advance * width;
     }
     let (left, right) = outlines
         .iter()
@@ -89,7 +94,12 @@ pub fn text(
     let mut set_rows = Vec::with_capacity(rows.len());
     let mut fit: f64 = 1.0;
     for row in rows {
-        let (outlines, left, right) = set(glyphs, row.text)?;
+        let width_of_row = if row.text.chars().count() >= 3 {
+            CONDENSED
+        } else {
+            1.0
+        };
+        let (outlines, left, right) = set(glyphs, row.text, width_of_row)?;
         let units = row.cap * scale / cap;
         let wide = (right - left) * units;
         if wide > width {
