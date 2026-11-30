@@ -683,13 +683,36 @@ impl<'a> Translator<'a> {
     /// from field `field` is zero over the whole wave, each half's word
     /// traded.
     fn tied_condition(&mut self, name: &str, field: u8) -> Value {
+        let flag = self.own_flag(field);
+        let other = self.trade_halves(&[flag])[0];
+        let either = self.binary(Binary::Or, flag, other);
+        self.taken(name, either)
+    }
+
+    /// The condition of the conditional branch `name` as every wave of the
+    /// group takes it alike: whether the pair from field `field` is zero
+    /// over the whole group, each half of each wave giving whether its own
+    /// word is.
+    fn grouped_condition(&mut self, name: &str, field: u8) -> Value {
+        let flag = self.own_flag(field);
+        let any = self.trade_all(flag);
+        self.taken(name, any)
+    }
+
+    /// 1 where this PC wave's half's word of the pair from field `field` is
+    /// not zero, else 0.
+    fn own_flag(&mut self, field: u8) -> Value {
         let own = self.mask_word(field, 0);
         let zero = self.int(0);
         let set = self.compare(Predicate::Ne, own, zero);
         let one = self.int(1);
-        let flag = self.select(set, one, zero);
-        let other = self.trade_halves(&[flag])[0];
-        let either = self.binary(Binary::Or, flag, other);
+        self.select(set, one, zero)
+    }
+
+    /// Whether the conditional branch `name` is taken where `any` says
+    /// whether what it tests is not zero.
+    fn taken(&mut self, name: &str, any: Value) -> Value {
+        let zero = self.int(0);
         let predicate = if matches!(
             name,
             "s_cbranch_execz" | "s_cbranch_vccz" | "s_cbranch_scc0"
@@ -698,7 +721,7 @@ impl<'a> Translator<'a> {
         } else {
             Predicate::Ne
         };
-        self.compare(predicate, either, zero)
+        self.compare(predicate, any, zero)
     }
 
     /// The values the PC wave running the other half of this wave of 64
@@ -709,19 +732,7 @@ impl<'a> Translator<'a> {
         let Some(upper) = self.upper else {
             return values.to_vec();
         };
-        let int = self.types.int;
-        let (base, waves) = match self.trading {
-            Some(trading) => trading,
-            None => (self.int(0), 1),
-        };
-        let array = if let Some(array) = self.traded {
-            array
-        } else {
-            let ty = self.module.array(u64::from(waves * 2 * TRADED), int);
-            let array = self.module.global("ravana.halves", ty, 3, None);
-            self.traded = Some(array);
-            array
-        };
+        let (array, base, _) = self.trade_array();
         let zero = self.int(0);
         let width = self.int(TRADED);
         let own = self.select(upper, width, zero);
@@ -744,6 +755,52 @@ impl<'a> Translator<'a> {
         }
         self.barrier(BARRIER_GROUP_SHARED);
         read
+    }
+
+    /// The group-shared array the halves trade through, made the first
+    /// time; the first element this PC wave's wave of 64 trades through,
+    /// and how many waves of 64 a group holds.
+    fn trade_array(&mut self) -> (Value, Value, u32) {
+        let (base, waves) = match self.trading {
+            Some(trading) => trading,
+            None => (self.int(0), 1),
+        };
+        let array = if let Some(array) = self.traded {
+            array
+        } else {
+            let int = self.types.int;
+            let ty = self.module.array(u64::from(waves * 2 * TRADED), int);
+            let array = self.module.global("ravana.halves", ty, 3, None);
+            self.traded = Some(array);
+            array
+        };
+        (array, base, waves)
+    }
+
+    /// The bitwise or of `value`, the same in every lane of a PC wave, over
+    /// every PC wave of the group: each writes its own to the group-shared
+    /// array of trades and reads all of them between barriers.
+    fn trade_all(&mut self, value: Value) -> Value {
+        let Some(upper) = self.upper else {
+            return value;
+        };
+        let (array, base, waves) = self.trade_array();
+        let zero = self.int(0);
+        let width = self.int(TRADED);
+        let own = self.select(upper, width, zero);
+        let own = self.binary(Binary::Add, base, own);
+        let element = self.module.element(self.block, array, &[zero, own]);
+        self.module.store(self.block, element, value);
+        self.barrier(BARRIER_GROUP_SHARED);
+        let mut any = zero;
+        for slot in 0..waves * 2 {
+            let at = self.int(slot * TRADED);
+            let element = self.module.element(self.block, array, &[zero, at]);
+            let read = self.module.load(self.block, element, false);
+            any = self.binary(Binary::Or, any, read);
+        }
+        self.barrier(BARRIER_GROUP_SHARED);
+        any
     }
 
     /// The `i64` lane mask from scalar register `register` as the console
@@ -1417,8 +1474,10 @@ impl<'a> Translator<'a> {
     /// The condition of the conditional branch `instruction`.
     fn branch_condition(&mut self, instruction: &Instruction) -> Result<Value, Refusal> {
         let name = instruction.name();
-        if let Some(split::Trade::Branch(field)) = self.trade_at(instruction.offset) {
-            return Ok(self.tied_condition(name, field));
+        match self.trade_at(instruction.offset) {
+            Some(split::Trade::Branch(field)) => return Ok(self.tied_condition(name, field)),
+            Some(split::Trade::Group(field)) => return Ok(self.grouped_condition(name, field)),
+            _ => {}
         }
         let zero = self.long(0);
         Ok(match name {
