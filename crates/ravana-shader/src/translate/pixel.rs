@@ -11,11 +11,18 @@
 //! `P0` reads the provoking vertex's value, as a flat input does on the PC.
 //! A pixel whose lane is inactive at the export that ends the program is
 //! discarded; the program tests depth first where `DB_SHADER_CONTROL`
-//! says the console does.
+//! says the console does. In an ordered section, which the console runs
+//! for a pixel only once the waves of earlier primitives there have left
+//! theirs, the views for writing are rasterizer ordered, which keeps that
+//! order on the PC, and the console's own wait finds nothing to wait for.
 
+use std::collections::HashSet;
+
+use super::cfg::BasicBlock;
 use super::half::NEAREST;
 use super::io::{self, PAIRED_OTHERWISE, Place};
-use super::{EXEC_HI, EXEC_LO, Refusal, Translator, vgpr_variable};
+use super::scalar::{ORDERED_PS_DONE, POPS_PACKER};
+use super::{EXEC_HI, EXEC_LO, Refusal, Translator, VCC_LO, vgpr_variable};
 use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
@@ -52,6 +59,74 @@ const EARLY_DEPTH_FLAG: u64 = 0x8;
 
 /// The export target that writes nothing.
 const NULL_TARGET: u32 = 9;
+
+/// The field of the collision wave ID naming the packer, as `s_bfe_u32`
+/// takes it: 2 bits from bit 28.
+const PACKER_FIELD: u32 = 0x0002_001C;
+
+/// The collision wave ID a program with an ordered section is given:
+/// overlapping no other wave, as wave 1 and collision 0, with which the
+/// console's wait for the waves holding earlier primitives at its pixels
+/// ends at once; the PC's rasterizer ordered views do that waiting.
+const NO_COLLISION: u32 = 1 << 16;
+
+/// The offsets of the instructions of a pixel program's ordered section:
+/// from each write of the packer register, along every path, to the
+/// message that ends the section or the end of the program.
+pub(super) fn ordered_section(instructions: &[Instruction], blocks: &[BasicBlock]) -> HashSet<u32> {
+    let starts = |instruction: &Instruction| {
+        matches!(instruction.name(), "s_setreg_b32" | "s_setreg_imm32_b32")
+            && bits(instruction.words[0], 0, 6) == POPS_PACKER
+    };
+    let ends = |instruction: &Instruction| {
+        instruction.name() == "s_sendmsg" && bits(instruction.words[0], 0, 4) == ORDERED_PS_DONE
+    };
+    let mut pending: Vec<(usize, usize)> = blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(number, block)| {
+            (block.start..block.end)
+                .filter(|&at| starts(&instructions[at]))
+                .map(move |at| (number, at))
+        })
+        .collect();
+    let mut entered = vec![false; blocks.len()];
+    let mut section = HashSet::new();
+    while let Some((number, from)) = pending.pop() {
+        let block = &blocks[number];
+        let end = (from..block.end).find(|&at| ends(&instructions[at]));
+        section.extend(
+            instructions[from..end.unwrap_or(block.end)]
+                .iter()
+                .map(|instruction| instruction.offset),
+        );
+        if end.is_none() {
+            for next in block.successors() {
+                if !std::mem::replace(&mut entered[next], true) {
+                    pending.push((next, blocks[next].start));
+                }
+            }
+        }
+    }
+    section
+}
+
+/// The scalar source field of a literal that follows the instruction.
+const LITERAL_SOURCE: u32 = 255;
+
+/// The scalar register a pixel program takes its collision wave ID from:
+/// the one whose packer field it takes apart.
+pub(super) fn collision_register(instructions: &[Instruction]) -> Option<u8> {
+    instructions.iter().find_map(|instruction| {
+        let word = instruction.words[0];
+        let packer = instruction.name() == "s_bfe_u32"
+            && bits(word, 8, 8) == LITERAL_SOURCE
+            && instruction.literal() == PACKER_FIELD;
+        u8::try_from(bits(word, 0, 8))
+            .ok()
+            .filter(|&register| packer && register < VCC_LO)
+    })
+}
 
 impl Translator<'_> {
     /// Builds the PC signatures of a pixel program from the console's, with
@@ -197,6 +272,10 @@ impl Translator<'_> {
         self.ssa.seal(&mut self.module, self.block);
         self.common_prologue();
         self.user_data(USER_REGISTERS);
+        if let Some(collision) = self.collision {
+            let value = self.int(NO_COLLISION);
+            self.set_scalar(collision, value);
+        }
         let mut register = 0_u8;
         let mut barycentric = 0;
         for (bit, &count) in (0_u32..).zip(&INPUT_REGISTERS) {
@@ -604,13 +683,74 @@ impl Translator<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EARLY_DEPTH_FLAG, Translator};
+    use super::{EARLY_DEPTH_FLAG, Translator, ordered_section};
+    use crate::container::{Container, Tag};
+    use crate::isa::decode;
     use crate::native::{PixelInput, Program, Stage, StageIo, Usage};
     use crate::signature::{Signature, SignatureElement, Signatures};
+    use crate::translate::cfg::blocks;
     use crate::translate::io::PAIRED_OTHERWISE;
     use crate::translate::io::Place;
-    use crate::translate::run::{DPP16, dpp16, sopp, v, vop1, vop3};
+    use crate::translate::run::{
+        DPP16, dpp16, ordered_words, pixel_program, sopp, target_zero, v, vop1, vop3,
+    };
     use crate::translate::{Refusal, translate};
+
+    /// The features part's flag of rasterizer ordered views.
+    const ORDERED_VIEWS: u64 = 0x1000;
+
+    /// The section runs from the write of the packer register to the
+    /// message that ends it, the wait in it and a store past it not.
+    #[test]
+    fn finds_the_ordered_section() {
+        let code: Vec<u8> = ordered_words(Some(true), true)
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let instructions = decode(&code).unwrap();
+        let section = ordered_section(&instructions, &blocks(&instructions));
+        let offsets = |name: &str| -> Vec<u32> {
+            instructions
+                .iter()
+                .filter(|instruction| instruction.name() == name)
+                .map(|instruction| instruction.offset)
+                .collect()
+        };
+        let stores = offsets("image_store");
+        assert!(section.contains(&stores[0]));
+        assert!(!section.contains(&stores[1]));
+        assert!(offsets("s_sleep").iter().all(|at| section.contains(at)));
+        assert!(offsets("s_bfe_u32").iter().all(|at| !section.contains(at)));
+    }
+
+    /// A section's views for writing are rasterizer ordered, as the program
+    /// declares and the runtime's validator takes, while the same accesses
+    /// outside a section are not; a section whose collision wave ID is not
+    /// taken apart is refused.
+    #[test]
+    fn orders_sections_by_rasterizer_ordered_views() {
+        let features = |section| {
+            let program = pixel_program(&ordered_words(section, true));
+            let translation = translate(&program, &target_zero()).unwrap();
+            if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
+                assert_eq!(verdict, Ok(()));
+            }
+            let container = Container::parse(&translation.container).unwrap();
+            let part = container.part(Tag::SFI0).unwrap();
+            u64::from_le_bytes(part[..8].try_into().unwrap()) & ORDERED_VIEWS
+        };
+        assert_eq!(features(Some(true)), ORDERED_VIEWS);
+        assert_eq!(features(None), 0);
+        assert_eq!(
+            translate(
+                &pixel_program(&ordered_words(Some(false), false)),
+                &target_zero()
+            ),
+            Err(Refusal::Feature(
+                "primitive-ordered shading without a collision wave ID"
+            ))
+        );
+    }
 
     /// A pixel program of `words` with `inputs`, `SPI_PS_INPUT_ADDR` value
     /// `address` and `DB_SHADER_CONTROL` value `control`.

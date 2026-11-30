@@ -11,6 +11,7 @@ use ravana_d3d::{
 
 use super::image::SAMPLER_SLOT;
 use super::memory::DIRECTORY_SLOT;
+use super::scalar::POPS_PACKER;
 use super::{CONTEXT_BYTES, StaticSampler, Translation, translate};
 use crate::isa::Encoding;
 use crate::native::{Dispatch, Program, Stage, StageIo};
@@ -388,12 +389,120 @@ pub(crate) fn compute(words: &[u32], wave64: bool, threads: u32, lds_bytes: u32)
 /// A pixel program writing zero to render target 0, to draw with the
 /// vertex and mesh programs tested.
 pub(crate) fn plain_pixel() -> Vec<u8> {
-    let words = [0xF800_180F_u32, 0, sopp("s_endpgm", 0)];
-    let program = Program {
+    translate(
+        &pixel_program(&[0xF800_180F_u32, 0, sopp("s_endpgm", 0)]),
+        &target_zero(),
+    )
+    .unwrap()
+    .container
+}
+
+/// A pixel program counting at a texel in an ordered section, as
+/// [`ordered_words`] makes it, to draw with the vertex programs tested.
+pub(crate) fn ordered_pixel() -> Vec<u8> {
+    translate(
+        &pixel_program(&ordered_words(Some(true), false)),
+        &target_zero(),
+    )
+    .unwrap()
+    .container
+}
+
+/// The scalar source field of `src_pops_exiting_wave_id`.
+const EXITING_WAVE: u32 = 239;
+
+/// The scalar field of `EXEC`'s low dword.
+const EXEC: u32 = 126;
+
+/// The scalar field of `VCC`'s low dword.
+const VCC: u32 = 106;
+
+/// The scalar field of the null register.
+const NULL: u32 = 125;
+
+/// A coherent image instruction `name` of four channels from `v2`, at the
+/// texel `v[0:1]` of the two-dimensional image whose descriptor is in
+/// `s[8:15]`.
+fn texel(name: &str) -> [u32; 2] {
+    let op = opcode(Encoding::Mimg, name);
+    [
+        0x3C << 26 | op << 18 | 1 << 13 | 0xF << 8 | 1 << 3,
+        2 << 16 | 2 << 8,
+    ]
+}
+
+/// A pixel program adding 1 to the texel at the origin of the image whose
+/// descriptor `s0` points to; with `section`, in an ordered section entered
+/// as the console's compiler enters one: the collision wave ID in `s1`
+/// taken apart, its packer field only when `section` holds true, the
+/// packer named, and a wait for the waves it overlaps. `after` stores the
+/// texel again once the section is over.
+pub(crate) fn ordered_words(section: Option<bool>, after: bool) -> Vec<u32> {
+    let mut words = vec![sop1("s_mov_b32", 2, 0), sop1("s_mov_b32", 3, inline(0))];
+    words.extend(smem("s_load_dwordx8", 8, 2, NULL, 0));
+    match section {
+        Some(true) => words.extend([sop2("s_bfe_u32", 16, 1, LITERAL), 0x0002_001C]),
+        Some(false) => words.push(sop1("s_mov_b32", 16, inline(0))),
+        None => {}
+    }
+    if section.is_some() {
+        words.extend(entry());
+    }
+    words.extend([
+        vop1("v_mov_b32", 0, inline(0)),
+        vop1("v_mov_b32", 1, inline(0)),
+    ]);
+    words.extend(texel("image_load"));
+    words.push(vop2("v_add_f32", 2, 242, v(2)));
+    words.extend(texel("image_store"));
+    if section.is_some() {
+        words.push(sopp("s_sendmsg", 7));
+    }
+    if after {
+        words.extend(texel("image_store"));
+    }
+    words.extend([0xF800_180F, 0x0202_0202, sopp("s_endpgm", 0)]);
+    words
+}
+
+/// The entry to an ordered section after the packer field of the collision
+/// wave ID in `s1` is taken into `s16`: the rest of it taken apart, the
+/// packer named, and the wait for the waves holding earlier primitives at
+/// the wave's pixels.
+fn entry() -> [u32; 22] {
+    [
+        sop2("s_bfe_u32", 17, 1, LITERAL),
+        0x000A_0000,
+        sop2("s_lshl_b32", 16, 16, inline(1)),
+        sop2("s_bfe_u32", 18, 1, LITERAL),
+        0x000A_0010,
+        sop1("s_not_b32", 17, 17),
+        sop2("s_lshr_b32", 19, 1, inline(31)),
+        sop2("s_or_b32", 16, 16, inline(1)),
+        sop2("s_add_i32", 18, 18, 17),
+        sopc("s_cmp_eq_u32", 19, inline(0)),
+        0xB << 28 | opcode(Encoding::Sopk, "s_setreg_b32") << 23 | 16 << 16 | 2 << 11 | POPS_PACKER,
+        sop2("s_cselect_b32", 20, EXEC, inline(0)),
+        sop2("s_add_i32", 21, EXITING_WAVE, 17),
+        sopc("s_cmp_gt_u32", 21, 18),
+        sop2("s_cselect_b32", 22, EXEC, inline(0)),
+        sop2("s_or_b32", 20, 20, 22),
+        sop2("s_and_b32", VCC, EXEC, 20),
+        sopp("s_cbranch_vccnz", 4),
+        sopp("s_sleep", 0xFFFF),
+        sop2("s_add_i32", 21, EXITING_WAVE, 17),
+        sopc("s_cmp_lt_u32", 18, 21),
+        sopp("s_cbranch_scc0", 0xFFFC),
+    ]
+}
+
+/// A pixel program of `words`, with no inputs.
+pub(crate) fn pixel_program(words: &[u32]) -> Program {
+    Program {
         stage: Stage::Ps,
         wave64: false,
-        vgprs: 4,
-        sgprs: 4,
+        vgprs: 8,
+        sgprs: 24,
         lds_bytes: 0,
         layout: Vec::new(),
         bindings: Vec::new(),
@@ -404,7 +513,11 @@ pub(crate) fn plain_pixel() -> Vec<u8> {
             patches: Vec::new(),
         },
         code: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
-    };
+    }
+}
+
+/// Signatures writing a float to render target 0.
+pub(crate) fn target_zero() -> Signatures {
     let target = SignatureElement {
         stream: 0,
         name: String::from("SV_Target"),
@@ -416,13 +529,12 @@ pub(crate) fn plain_pixel() -> Vec<u8> {
         used: 0,
         precision: 0,
     };
-    let signatures = Signatures {
+    Signatures {
         output: Signature {
             elements: vec![target],
         },
         ..Signatures::default()
-    };
-    translate(&program, &signatures).unwrap().container
+    }
 }
 
 /// A buffer of `words` in system memory.

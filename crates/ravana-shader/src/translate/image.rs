@@ -34,6 +34,7 @@
 
 use super::{EXEC_LO, Refusal, Translator};
 use crate::dxil::op::Operation;
+use crate::dxil::op::properties::RASTERIZER_ORDERED;
 use crate::dxil::{Binary, Block, Cast, Predicate, Replaced, Value};
 use crate::isa::{Instruction, Op, bits, byte};
 
@@ -629,8 +630,12 @@ impl Translator<'_> {
         )
     }
 
-    /// `handle` with resource properties `properties`.
-    fn annotated(&mut self, handle: Value, properties: [u32; 2]) -> Value {
+    /// `handle` with resource properties `properties`; a view for writing
+    /// made in an ordered section is rasterizer ordered.
+    fn annotated(&mut self, handle: Value, mut properties: [u32; 2]) -> Value {
+        if self.ordering && properties[0] & UAV != 0 {
+            properties[0] |= RASTERIZER_ORDERED;
+        }
         let types = self.types;
         let props = self.module.properties_type();
         let [kind, shape] = properties.map(|value| self.int(value));
