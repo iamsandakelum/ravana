@@ -326,9 +326,17 @@ const fn pc_flags(flags: u32) -> u32 {
 }
 
 /// The PC description of console texture `desc`, its format chosen with
-/// `supported`.
+/// `supported`. A texture the card can write through typed views may be
+/// written by shaders whatever the game declared, as the console allows, so
+/// it is made writable unless it is a depth buffer or multisampled.
 fn pc_desc(desc: &TextureDesc, supported: impl Fn(u32) -> u8) -> Option<D3D12_RESOURCE_DESC1> {
-    let flags = pc_flags(desc.flags);
+    let mut flags = pc_flags(desc.flags);
+    if flags & (DEPTH_STENCIL | UNORDERED_ACCESS) == 0
+        && desc.samples <= 1
+        && supported(typed_format(desc.format, flags, &supported)) & 8 != 0
+    {
+        flags |= UNORDERED_ACCESS;
+    }
     let dimension = match desc.dimension {
         Dimension::D1 => 2,
         Dimension::D2 => 3,
@@ -341,7 +349,7 @@ fn pc_desc(desc: &TextureDesc, supported: impl Fn(u32) -> u8) -> Option<D3D12_RE
         Height: desc.height.max(1),
         DepthOrArraySize: u16::try_from(desc.depth_or_array.max(1)).ok()?,
         MipLevels: u16::try_from(desc.mips).ok()?,
-        Format: DXGI_FORMAT(creation_format(desc.format, flags, supported).cast_signed()),
+        Format: DXGI_FORMAT(creation_format(desc.format, flags, &supported).cast_signed()),
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: desc.samples.max(1),
             Quality: 0,
@@ -476,6 +484,16 @@ mod tests {
         assert_eq!(creation_format(86, 0, nothing), 86);
         let desc = pc_desc(&texture(64, 32, 40, 2 | 4), everything).unwrap();
         assert_eq!(desc.Flags.0, 2);
+        let plain = pc_desc(&texture(64, 32, 56, 0), everything).unwrap();
+        assert_eq!(plain.Flags.0, 4);
+        let packed = pc_desc(
+            &texture(64, 32, 71, 0),
+            |format| if format == 71 { 1 } else { 0x0F },
+        )
+        .unwrap();
+        assert_eq!(packed.Flags.0, 0);
+        let target = pc_desc(&texture(64, 32, 28, 1), everything).unwrap();
+        assert_eq!(target.Flags.0, 1 | 4);
     }
 
     /// The card makes the textures the game's first screens use.
