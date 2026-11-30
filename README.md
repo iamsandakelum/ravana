@@ -15,7 +15,7 @@
   <img alt="Licence GPL-3.0 or later" src="https://img.shields.io/badge/Licence-GPL--3.0--or--later-A42E2B?style=for-the-badge">
 </p>
 <p align="center">
-  <img alt="G-Sync and VRR, in progress" src="https://img.shields.io/badge/G--Sync%20%2F%20VRR-in%20progress-D29922?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="G-Sync and VRR, supported" src="https://img.shields.io/badge/G--Sync%20%2F%20VRR-supported-2EA043?style=for-the-badge&logo=nvidia&logoColor=white">
   <img alt="Keyboard and mouse with key prompts, in progress" src="https://img.shields.io/badge/Keyboard%20%26%20mouse-key%20prompts%20in%20progress-D29922?style=for-the-badge">
   <img alt="DLSS 4 Super Resolution and DLAA, planned" src="https://img.shields.io/badge/DLSS%204-Super%20Resolution%20%C2%B7%20DLAA-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
   <img alt="DLSS Frame Generation 2x, and Multi Frame Generation 3x and 4x on RTX 50, planned" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20%C2%B7%203%C3%97%20%C2%B7%204%C3%97-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
