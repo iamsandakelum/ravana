@@ -1,0 +1,183 @@
+//! Tests of the input system as the game sees it, the pad's state handed in
+//! as the input thread hands it.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use super::{
+    BLOCKING, CONNECTED, DEVICE, DEVICE_ID, DEVICE_NOT_FOUND, Device, E_NOTIMPL, GAMEPAD,
+    READING_NOT_FOUND, Reading, create, current_reading, device_info, find_from_id, gamepad_state,
+    next_reading, previous_reading, publish, reading_release, register_device, register_reading,
+    sequence_number, temporal_reading, unregister_callback,
+};
+use crate::pad::{self, Pad};
+
+/// Keeps the tests, which share the input system, one at a time.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// Calls of [`counted`] so far.
+static CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// The status the last call of [`counted`] was given.
+static STATUS: AtomicU64 = AtomicU64::new(0);
+
+/// A device callback that counts its calls and keeps the status given.
+extern "system" fn counted(
+    _token: u64,
+    _context: *mut c_void,
+    device: *const Device,
+    _timestamp: u64,
+    current: u32,
+    previous: u32,
+) {
+    assert!(std::ptr::eq(device, &raw const DEVICE));
+    CALLS.fetch_add(1, Ordering::SeqCst);
+    STATUS.store(
+        u64::from(current) << 32 | u64::from(previous),
+        Ordering::SeqCst,
+    );
+}
+
+/// The input object, made as the game makes it.
+fn input() -> *const c_void {
+    let mut object: *const c_void = std::ptr::null();
+    assert_eq!(unsafe { create((&raw mut object).cast()) }, 0);
+    object
+}
+
+/// The pad's newest reading.
+fn newest() -> *const Reading {
+    let mut reading: *const c_void = std::ptr::null();
+    let result = unsafe { current_reading(input(), GAMEPAD, std::ptr::null(), &raw mut reading) };
+    assert_eq!(result, 0);
+    reading.cast()
+}
+
+/// The pad a reading holds.
+fn state(reading: *const Reading) -> Pad {
+    let mut pad = Pad::default();
+    assert!(unsafe { gamepad_state(reading, &raw mut pad) });
+    pad
+}
+
+/// The pad is read as the input thread last handed it, each change a new
+/// reading the game can step back and forth through; other kinds of
+/// readings are not found.
+#[test]
+fn reads_the_pad() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let pressed = Pad {
+        buttons: pad::A,
+        left_y: 1.0,
+        ..Pad::default()
+    };
+    publish(Pad::default());
+    let before = newest();
+    publish(pressed);
+    publish(pressed);
+    let after = newest();
+    assert_eq!(state(after), pressed);
+    assert_eq!(state(before), Pad::default());
+    let first = unsafe { sequence_number(before, GAMEPAD) };
+    let second = unsafe { sequence_number(after, GAMEPAD) };
+    assert_eq!(second, first + 1);
+    assert_eq!(unsafe { sequence_number(after, 0x10) }, 0);
+    let mut stepped: *const c_void = std::ptr::null();
+    let later =
+        unsafe { next_reading(input(), before, GAMEPAD, std::ptr::null(), &raw mut stepped) };
+    assert_eq!((later, stepped.cast()), (0, after));
+    let earlier =
+        unsafe { previous_reading(input(), after, GAMEPAD, std::ptr::null(), &raw mut stepped) };
+    assert_eq!((earlier, stepped.cast()), (0, before));
+    let none = unsafe { next_reading(input(), after, GAMEPAD, std::ptr::null(), &raw mut stepped) };
+    assert_eq!((none, stepped), (READING_NOT_FOUND, std::ptr::null()));
+    let timestamp = unsafe { (*after).timestamp };
+    let found = unsafe { temporal_reading(input(), timestamp, std::ptr::null(), &raw mut stepped) };
+    assert_eq!((found, stepped.cast()), (0, after));
+    let keyboard = unsafe { current_reading(input(), 0x10, std::ptr::null(), &raw mut stepped) };
+    assert_eq!((keyboard, stepped), (READING_NOT_FOUND, std::ptr::null()));
+    let other = unsafe { current_reading(input(), GAMEPAD, 8 as *const c_void, &raw mut stepped) };
+    assert_eq!(other, DEVICE_NOT_FOUND);
+    for reading in [before, after, after, before] {
+        unsafe { reading_release(reading) };
+    }
+}
+
+/// Device callbacks report the pad, connected: during a blocking
+/// enumeration before the registration returns, during an asynchronous one
+/// on the input thread's next read, and never for kinds the pad does not
+/// give; reading callbacks are refused.
+#[test]
+fn reports_the_pad() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let register = |kind: u32, enumeration: u32| {
+        let mut token = 0;
+        let result = unsafe {
+            register_device(
+                input(),
+                std::ptr::null(),
+                kind,
+                0xFF_FFFF,
+                enumeration,
+                std::ptr::null_mut(),
+                Some(counted),
+                &raw mut token,
+            )
+        };
+        assert_eq!(result, 0);
+        token
+    };
+    let start = CALLS.load(Ordering::SeqCst);
+    let blocking = register(GAMEPAD, BLOCKING);
+    assert_eq!(CALLS.load(Ordering::SeqCst), start + 1);
+    assert_eq!(STATUS.load(Ordering::SeqCst), u64::from(CONNECTED) << 32);
+    let later = register(GAMEPAD | 0x10, 1);
+    let keyboard = register(0x10, BLOCKING);
+    assert_eq!(CALLS.load(Ordering::SeqCst), start + 1);
+    publish(Pad::default());
+    assert_eq!(CALLS.load(Ordering::SeqCst), start + 2);
+    publish(Pad::default());
+    assert_eq!(CALLS.load(Ordering::SeqCst), start + 2);
+    for token in [blocking, later, keyboard] {
+        assert!(unregister_callback(input(), token, 0));
+    }
+    let mut token = 7;
+    let refused = unsafe {
+        register_reading(
+            input(),
+            std::ptr::null(),
+            GAMEPAD,
+            0.0,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &raw mut token,
+        )
+    };
+    assert_eq!((refused, token), (E_NOTIMPL, 0));
+}
+
+/// The pad says it is a gamepad with its id where the game reads it, and
+/// is found by that id.
+#[test]
+fn finds_the_pad() {
+    let info = device_info((&raw const DEVICE).cast());
+    let id = unsafe { info.byte_add(0x20) }.cast::<[u8; 32]>();
+    let id = unsafe { id.read_unaligned() };
+    assert_eq!(id, DEVICE_ID);
+    let supported = unsafe { info.byte_add(0x68) }.cast::<u32>();
+    let supported = unsafe { supported.read_unaligned() };
+    assert_eq!(supported, GAMEPAD);
+    let mut found: *const c_void = std::ptr::null();
+    let id = DEVICE_ID;
+    assert_eq!(
+        unsafe { find_from_id(input(), &raw const id, &raw mut found) },
+        0
+    );
+    assert!(std::ptr::eq(found, (&raw const DEVICE).cast()));
+    let other = [0_u8; 32];
+    assert_eq!(
+        unsafe { find_from_id(input(), &raw const other, &raw mut found) },
+        DEVICE_NOT_FOUND
+    );
+}

@@ -211,6 +211,30 @@ place wins:
 | Settings file | `--config` | `RAVANA_CONFIG` | |
 | Log detail | | `RAVANA_LOG`, for example `info,storage=debug` | |
 
+## Controls
+
+The game sees one controller, always connected. It is every Xbox controller
+Windows sees (any pad XInput lists), and the keyboard and mouse, all at once:
+use whichever is in your hands, or both.
+
+The keyboard and mouse count only while the game's window has the focus:
+
+| Key | Does what the controller's … does |
+|---|---|
+| <kbd>Enter</kbd> or <kbd>Space</kbd> | A |
+| <kbd>Esc</kbd> or <kbd>Backspace</kbd> | B |
+| <kbd>X</kbd> / <kbd>Y</kbd> | X / Y |
+| <kbd>Tab</kbd> | View |
+| <kbd>P</kbd> | Menu |
+| <kbd>Q</kbd> / <kbd>E</kbd> | Left / right shoulder |
+| Arrow keys | D-pad |
+| <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> | Left stick |
+| Moving the mouse | Right stick |
+
+This is the first step of full keyboard and mouse support. One-to-one mouse
+aim, rebinding every key, and on-screen prompts that show your keys come
+next.
+
 ## Optional extras
 
 Each download adds one option, and Ravana fetches it only when you ask,
@@ -396,6 +420,9 @@ Two more switches help with graphics reports:
 - `RAVANA_DRED=1` makes the graphics card keep a record of its work, so that
   if the graphics device is ever lost the log says which work was in flight
   and which memory the card faulted on.
+- `RAVANA_PRESS=A@12,A@20` presses the controller's A button 12 and 20 seconds
+  after the game starts reading input, for runs nobody sits at; any button
+  name works (A, B, X, Y, Menu, View, Up, Down, Left, Right, LB, RB, LS, RS).
 
 And two for shader and streaming reports:
 
@@ -420,7 +447,7 @@ And two for shader and streaming reports:
 - [x] Console memory manager: virtual memory, physical memory pages, page mapping, memory budget
 - [x] Console drives `G:` and `T:`, with the game folder write-protected
 - [x] Console DirectStorage: queues, priorities, zlib decompression, every core, writes straight into game memory
-- [x] Input system (no devices connected yet)
+- [x] Input system: one controller that is your controllers, keyboard and mouse together
 - [x] Graphics device: queues, command lists, fences, resources, root signatures and the frame clock, with memory taken from the game's own allocator as on the console
 - [x] Network kept off: the game never reaches the internet, not even its crash uploader
 - [x] Crash reports that name the game address and known causes
@@ -446,7 +473,8 @@ And two for shader and streaming reports:
 **Platform**
 - [x] The console's texture packing, BCPack, unpacked bit for bit for every format the game uses, once you import its tables
 - [ ] Sound from your speakers
-- [ ] Controllers, keyboard and mouse, with prompt swapping
+- [x] Controllers through XInput, and the keyboard and mouse as a controller
+- [ ] One-to-one mouse aim, rebinding, and prompts that show your keys
 - [x] Saves, kept safe in Ravana's data folder (importing older saves is planned)
 - [ ] The store's queries (licence and add-ons) and the console's dialogs
 
@@ -514,7 +542,8 @@ memory drops under 4 GB.
 flowchart TD
     game["The game's own x86-64 code<br/>(runs directly on the CPU)"]
     rt["ravana-rt<br/>binds every import the game makes"]
-    hle["ravana-hle<br/>memory · drives · DirectStorage · input · game services"]
+    hle["ravana-hle<br/>memory · drives · DirectStorage · game services"]
+    input["ravana-input<br/>controllers, keyboard and mouse as the console's pad"]
     audio["ravana-audio<br/>the console's audio hardware"]
     gpu["ravana-gpu<br/>console Direct3D 12 and texture layouts; PC translation next"]
     formats["ravana-formats<br/>the console GPU's texture tiling · BCPack"]
@@ -523,6 +552,7 @@ flowchart TD
     sys["ravana-sys<br/>Windows"]
     game --> rt
     rt --> hle
+    rt --> input
     rt --> audio
     rt --> gpu
     gpu --> formats
@@ -578,6 +608,7 @@ Finally it runs the game's start-up code as normal.
 | `apps/ravana` | The program: `run`, `doctor`, `get`, `paths`, `census`, `shaders` | Working |
 | `crates/ravana-rt` | Runtime library inside the game's process | Working |
 | `crates/ravana-hle` | Console system services and the game runtime's services | Working for the whole boot |
+| `crates/ravana-input` | The console's input system: controllers through XInput, the keyboard and mouse as a controller | Working; mouse aim and prompts next |
 | `crates/ravana-audio` | The console's audio hardware: co-processor, compressed streams, effects | Answers the game; sound output next |
 | `crates/ravana-gpu` | Console Direct3D 12: the game's memory on the card, views, textures, pipelines, presentation | Pipelines and textures made; command lists next |
 | `crates/ravana-shader` | The console GPU's shaders: archives, containers, native programs, machine code decoder and disassembler; PC programs written as DXIL | Decodes every program; translates 99.7 % of them |

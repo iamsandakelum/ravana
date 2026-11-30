@@ -17,6 +17,7 @@ ravana-audio.workspace = true
 ravana-core.workspace = true
 ravana-gpu.workspace = true
 ravana-hle.workspace = true
+ravana-input.workspace = true
 ravana-loader.workspace = true
 tracing.workspace = true
 
