@@ -589,9 +589,9 @@ mod tests {
     /// the rows it was made from.
     #[test]
     fn uploads_console_layouts() {
-        if host().is_none() {
+        let Some(_card) = crate::host::card() else {
             return;
-        }
+        };
         let desc = TextureDesc {
             dimension: Dimension::D2,
             width: 64,

@@ -496,11 +496,11 @@ pub(crate) mod tests {
     /// device.
     #[test]
     fn builds_graphics_pipelines() {
-        let Some(host) = crate::host::host() else {
+        let (vertex, pixel) = translated_pair();
+        let Some(host) = crate::host::card() else {
             return;
         };
         let roots = Roots::new(host.device()).unwrap();
-        let (vertex, pixel) = translated_pair();
         let blend = 1 << 30 | 4 | 5 << 8;
         let control = 1 | 2 | 4 | 3 << 4 | 7 << 8;
         let image = packet(&[

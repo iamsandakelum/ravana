@@ -116,6 +116,35 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// The PC's graphics device for a test, held with the test thread's turn
+/// at the card while it lives, as tests from several threads at once now
+/// and then stall the driver; `None` without a device.
+#[cfg(test)]
+pub(crate) fn card() -> Option<Card> {
+    let turn = ravana_d3d::Turn::take();
+    host().map(|host| Card { host, _turn: turn })
+}
+
+/// The PC's graphics device with a test's turn at the card.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct Card {
+    /// The device.
+    host: &'static Host,
+    /// The turn, given up when the test lets the card go.
+    _turn: ravana_d3d::Turn,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for Card {
+    type Target = Host;
+
+    /// The device.
+    fn deref(&self) -> &Host {
+        self.host
+    }
+}
+
 /// Keeps the calling thread, which frames wait for and `what` names, on
 /// the processor's fastest cores and ahead of ordinary threads, so neither
 /// a slow core nor a busy program beside the game delays it.

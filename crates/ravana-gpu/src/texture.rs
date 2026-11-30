@@ -717,9 +717,9 @@ mod tests {
     /// The card makes the textures the game's first screens use.
     #[test]
     fn makes_textures() {
-        if crate::host::host().is_none() {
+        let Some(_card) = crate::host::card() else {
             return;
-        }
+        };
         for (desc, format) in [
             (texture(3840, 2160, 28, 1), 27),
             (texture(256, 256, 71, 0), 70),
@@ -738,7 +738,7 @@ mod tests {
     /// buffer takes none.
     #[test]
     fn views_32_bit_textures_as_shared_exponent() {
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::card() else {
             return;
         };
         if !super::relaxed_casting() {

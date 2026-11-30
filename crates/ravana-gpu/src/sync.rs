@@ -58,7 +58,7 @@ mod tests {
     /// A value is on its way once submitted, or once the fence has it.
     #[test]
     fn values_on_their_way() {
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::card() else {
             return;
         };
         let fence = unsafe { host.device().CreateFence(2, D3D12_FENCE_FLAG_NONE) }.unwrap();

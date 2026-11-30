@@ -6,9 +6,11 @@
 //! zlib too, as the console's hardware does.
 
 use std::ffi::{CStr, c_char, c_void};
+use std::time::Duration;
 
 use ravana_core::memory::Event;
 use ravana_formats::bcpack::{self, Packing, Tables};
+use ravana_sys::SysError;
 use zlib_rs::{InflateConfig, ReturnCode, decompress_slice};
 
 use super::{FileState, packed};
@@ -37,6 +39,18 @@ const END_OF_FILE: i32 = 0x8007_0026_u32.cast_signed();
 
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a damaged compressed stream.
 const INVALID_DATA: i32 = 0x8007_000D_u32.cast_signed();
+
+/// Windows errors of a read that memory ran short for, which pass once
+/// memory frees up: `ERROR_NOT_ENOUGH_MEMORY`, `ERROR_OUTOFMEMORY`,
+/// `ERROR_NO_SYSTEM_RESOURCES` and `ERROR_WORKING_SET_QUOTA`.
+const SHORT_OF_MEMORY: [u32; 4] = [8, 14, 1450, 1453];
+
+/// Times a read that memory runs short for is tried again, each after
+/// twice the wait of the last: about two seconds in all.
+const RETRIES: u32 = 8;
+
+/// The smallest piece a read that memory runs short for is split into.
+const SMALLEST_PIECE: usize = 64 << 10;
 
 /// A read request as the game builds it, 0x48 bytes.
 #[repr(C)]
@@ -313,7 +327,19 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), i32> {
         return Ok(());
     }
     let file = unsafe { Shared::<FileState>::state(request.source) };
-    match file.file.read_at(out, request.offset) {
+    let read = |buffer: &mut [u8], at| file.file.read_at(buffer, at);
+    let pause = |retries: u32, piece: usize| {
+        tracing::info!(
+            target: "storage",
+            name = request.label(),
+            offset = request.offset,
+            piece,
+            retries,
+            "a read ran short of memory: trying it again in smaller pieces"
+        );
+        std::thread::sleep(Duration::from_millis(4 << retries));
+    };
+    match read_retrying(out, request.offset, read, pause) {
         Ok(read) if read == out.len() => Ok(()),
         Ok(_) => Err(failed(request, END_OF_FILE, "the file ends early")),
         Err(error) => {
@@ -323,6 +349,46 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), i32> {
             Err(failed(request, code, &format!("reading {}", file.name)))
         }
     }
+}
+
+/// Fills `out` from `offset` through `read`, which reads at most what it is
+/// given; returns the bytes read, fewer only at the end of the source. A
+/// read that memory runs short for is tried again up to [`RETRIES`] times,
+/// in pieces halved each time down to [`SMALLEST_PIECE`], since a smaller
+/// read locks fewer pages at once, after `pause` with the tries so far and
+/// the new piece.
+///
+/// # Errors
+///
+/// Returns the host's error once the tries are spent, or any other at once.
+fn read_retrying(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> Result<usize, SysError>,
+    mut pause: impl FnMut(u32, usize),
+) -> Result<usize, SysError> {
+    let (mut done, mut piece, mut retries) = (0, out.len(), 0);
+    while done < out.len() {
+        let end = out.len().min(done + piece);
+        let at = offset + u64::try_from(done).unwrap_or(u64::MAX);
+        match read(&mut out[done..end], at) {
+            Ok(0) => break,
+            Ok(count) => done += count,
+            Err(error) if retries < RETRIES && short_of_memory(&error) => {
+                retries += 1;
+                piece = (piece / 2).max(SMALLEST_PIECE);
+                pause(retries, piece);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(done)
+}
+
+/// Whether `error` is one of [`SHORT_OF_MEMORY`].
+fn short_of_memory(error: &SysError) -> bool {
+    let code = error.source.code().0.cast_unsigned();
+    code >> 16 == 0x8007 && SHORT_OF_MEMORY.contains(&(code & 0xFFFF))
 }
 
 /// Inflates the zlib stream `input` into `out`; returns the bytes written.

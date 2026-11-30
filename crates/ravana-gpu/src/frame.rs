@@ -44,6 +44,16 @@ struct Clock {
     first: u64,
 }
 
+/// The frame rate the game paces itself at, in frames a second: one over
+/// its frame interval, or over a sixtieth of a second before it sets one.
+pub(crate) fn rate() -> f64 {
+    let interval = CLOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .map_or(SIXTIETH, |clock| clock.interval);
+    1.0 / interval.as_secs_f64().max(1e-6)
+}
+
 /// The last tick of `kind`.
 fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[usize::try_from(kind).unwrap_or(0).min(KINDS - 1)]

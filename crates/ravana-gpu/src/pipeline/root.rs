@@ -251,7 +251,7 @@ mod tests {
     /// The PC makes both root signatures.
     #[test]
     fn makes_host_roots() {
-        let Some(host) = crate::host::host() else {
+        let Some(host) = crate::host::card() else {
             return;
         };
         assert!(Roots::new(host.device()).is_ok());

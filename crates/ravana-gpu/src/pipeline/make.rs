@@ -484,9 +484,9 @@ pub(crate) mod tests {
     /// Skipped without a Direct3D 12 device.
     #[test]
     fn builds_compute_pipelines() {
-        if crate::host::host().is_none() {
+        let Some(_card) = crate::host::card() else {
             return;
-        }
+        };
         let key = [0xC5; 32];
         let description = Description {
             kind: Kind::Compute,

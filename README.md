@@ -109,7 +109,7 @@ being comfortably playable:
 | **Memory (RAM)** | 24 GB | 32 GB | 32 GB |
 | **Page file** | 12 GB of free commit while playing; a system-managed page file gives this | System-managed, on an SSD | System-managed, 91 GB commit limit |
 | **Storage** | 209 GB for your dump, plus 2 GB for Ravana's caches | An NVMe SSD for both | NVMe SSD |
-| **Display** | Any display the graphics card drives | A variable-refresh display (G-SYNC or G-SYNC Compatible), so 30 frames per second never judder | 3440x1440 at 100 Hz, variable refresh 48 to 100 Hz |
+| **Display** | Any display the graphics card drives | A refresh rate that is a multiple of 30 (60, 90, 120 or 240 Hz), which needs nothing set; at other rates, G-SYNC or G-SYNC Compatible, so 30 frames per second never judder | 3440x1440 at 60 Hz |
 | **Gaming laptops** | Plugged in | Plugged in, with a MUX switch or Advanced Optimus, so the NVIDIA card drives the display directly | Advanced Optimus: frames go straight to the display |
 | **The game** | Your own dump of the supported Xbox Series build, version 1.0.2.1 | The same, with the BCPack tables imported (`ravana get bcpack`) | Version 1.0.2.1, tables imported |
 
@@ -129,11 +129,15 @@ being comfortably playable:
   processors have are rewritten by Ravana on Intel processors, once each.
 - **Storage.** The game streams its world from disk as you play. An NVMe SSD
   keeps that as quick as the console's own drive.
-- **Display.** The game runs at a steady 30 frames per second. On a display
-  whose refresh rate is not a multiple of 30, each frame would be held for an
-  uneven number of refreshes; variable refresh shows every frame for exactly
-  33.3 ms. For FreeSync displays, turn on G-SYNC Compatible in the NVIDIA
-  Control Panel (Display, Set up G-SYNC, enable for full screen mode).
+- **Display.** The game runs at a steady 30 frames per second. At a refresh
+  rate that is a multiple of 30 (60, 90, 120 or 240 Hz) every frame stays for
+  the same number of refreshes, 33.3 ms each, with nothing to set. At other
+  rates (100, 144 or 165 Hz) each frame would stay for an uneven number of
+  refreshes, so Ravana shows each one the moment it is ready and lets
+  variable refresh show it for exactly 33.3 ms. For FreeSync displays that
+  means turning on G-SYNC Compatible in the NVIDIA Control Panel (Display, Set
+  up G-SYNC, enable for full screen mode); where the Control Panel will not
+  allow it, set the display to 60 or 120 Hz instead.
 - **Laptops.** On battery, laptops slow their processor and graphics card down.
   With a MUX switch or Advanced Optimus, Ravana's full screen lets the NVIDIA
   card drive the display itself, which is faster and smoother.
@@ -263,11 +267,13 @@ frame loop at 30 frames per second, and its start screen is drawn and shown.
 The log names each display, the route frames take to it (`presented through:
 direct scanout` or `composed`) and how even the frames are.
 
-On a display with variable refresh (G-SYNC, or FreeSync with G-SYNC Compatible
-turned on in the NVIDIA Control Panel) each frame is shown for exactly as long
-as the game paces it, 33.3 ms at 30 frames per second. Ravana shows each frame
-the moment it is ready there, so if variable refresh is off for the display
-the picture tears: see [Troubleshooting](#troubleshooting).
+At a refresh rate that is a multiple of 30 (60, 90, 120 or 240 Hz) every frame
+stays on screen for exactly 33.3 ms with nothing to set: each one waits for the
+display's refresh. At other rates Ravana shows each frame the moment it is
+ready and needs variable refresh for an even picture (G-SYNC, or FreeSync with
+G-SYNC Compatible turned on in the NVIDIA Control Panel); with variable refresh
+off the picture tears, see [Troubleshooting](#troubleshooting). The log says
+which it chose and why (`vrr: not needed`, `vrr: on` or `vrr: off`).
 
 > [!TIP]
 > Tired of typing `--game-dir`? Put it in a [settings file](#settings) once.
@@ -544,7 +550,7 @@ When the game stops, Ravana says why in plain words and keeps the full log in
 | *crashed: access violation* | The game read memory that was not there | Same as above. The log names the last thing Ravana did |
 | *a library the game needs was not found* | A Windows component is missing | Run `ravana doctor` |
 | *no game folder configured* | Ravana does not know where your dump is | Pass `--game-dir` or set it in `ravana.toml` |
-| The picture tears | Your display has a variable refresh range (the log says `vrr: on`), so each frame goes out the moment it is ready, but the graphics card is not using variable refresh on it | For a FreeSync display on an NVIDIA card, turn on G-SYNC Compatible in the NVIDIA Control Panel (*Display* > *Set up G-SYNC*: enable it for full screen and for the selected display). Or set `RAVANA_PRESENT=vsync` to wait for each refresh instead |
+| The picture tears | Your display runs at a rate that is not a multiple of 30 Hz and has a variable refresh range (the log says `vrr: on`), so each frame goes out the moment it is ready, but the graphics card is not using variable refresh on it | Set the display to 60 or 120 Hz (Windows' *Display* settings, *Advanced display*), which needs nothing else. Or, for a FreeSync display on an NVIDIA card, turn on G-SYNC Compatible in the NVIDIA Control Panel (*Display* > *Set up G-SYNC*: enable it for full screen and for the selected display). Or set `RAVANA_PRESENT=vsync` to wait for each refresh, which judders a little instead |
 
 For a detailed log, set `RAVANA_LOG` before running:
 

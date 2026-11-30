@@ -257,9 +257,9 @@ mod tests {
     /// page when one is full, and refuses pieces larger than a page.
     #[test]
     fn cursor() {
-        if crate::host::host().is_none() {
+        let Some(_card) = crate::host::card() else {
             return;
-        }
+        };
         let mut cursor = Cursor::default();
         let first = cursor.take(8, 8).unwrap();
         let second = cursor.take(256, 256).unwrap();

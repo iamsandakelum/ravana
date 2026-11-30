@@ -23,15 +23,18 @@ use windows::core::Interface;
 
 use crate::fence::{self, Fence};
 use crate::gate::{Gate, compare};
+use crate::host::Card;
 use crate::pool::{self, Kind};
 use crate::ring::Cursor;
 use crate::submit::{self, HostQueue, Step, Target};
 use crate::sync::Signalled;
 use crate::timeline::Stamp;
 
-/// The PC's device, or `None` to skip.
-fn device() -> Option<ID3D12Device> {
-    Some(crate::host::host()?.device().clone())
+/// The PC's device with the test's turn at the card, or `None` to skip.
+fn device() -> Option<(Card, ID3D12Device)> {
+    let card = crate::host::card()?;
+    let device = card.device().clone();
+    Some((card, device))
 }
 
 /// A buffer of `bytes` in the PC's memory that the GPU writes and the CPU
@@ -111,7 +114,7 @@ fn value(fence: &Arc<Signalled>, target: &Target, value: u64, previous: u64) -> 
 /// queue.
 #[test]
 fn values_land_in_order() {
-    let Some(device) = device() else {
+    let Some((_card, device)) = device() else {
         return;
     };
     for kind in [0, 2, 3] {
@@ -135,7 +138,7 @@ fn values_land_in_order() {
 /// the signal comes.
 #[test]
 fn queues_wait_for_each_other() {
-    let Some(device) = device() else {
+    let Some((_card, device)) = device() else {
         return;
     };
     let compute = HostQueue::new(2, 0).unwrap();
@@ -161,7 +164,7 @@ fn queues_wait_for_each_other() {
 /// after it lets the waiting work go.
 #[test]
 fn waits_for_later_signals_never_hold_the_gpu() {
-    let Some(device) = device() else {
+    let Some((_card, device)) = device() else {
         return;
     };
     let compute = HostQueue::new(2, 0).unwrap();
@@ -214,7 +217,7 @@ fn waits_for_later_signals_never_hold_the_gpu() {
 /// it, and the gate thread lets it go.
 #[test]
 fn gates_hold_later_work() {
-    let Some(device) = device() else {
+    let Some((_card, device)) = device() else {
         return;
     };
     let queue = HostQueue::new(3, 0).unwrap();
@@ -242,7 +245,7 @@ fn gates_hold_later_work() {
 /// memory is 1 again.
 #[test]
 fn address_waits_follow_memory() {
-    let Some(device) = device() else {
+    let Some((_card, device)) = device() else {
         return;
     };
     let first = HostQueue::new(0, 0).unwrap();
@@ -345,7 +348,7 @@ fn method(this: *mut c_void, slot: usize) -> *const () {
 /// the fences' values follow on the CPU.
 #[test]
 fn lists_signal_and_wait_on_console_fences() {
-    let Some(device) = device() else {
+    let Some((_card, device)) = device() else {
         return;
     };
     crate::title::attach_for_tests(&device);
@@ -384,7 +387,7 @@ fn lists_signal_and_wait_on_console_fences() {
 /// queue, and both writes land before the signal after them.
 #[test]
 fn writes_between_barriers_run_on_every_queue() {
-    let Some(device) = device() else {
+    let Some((_card, device)) = device() else {
         return;
     };
     for kind in [0, 2, 3] {
