@@ -1,20 +1,23 @@
 //! Descriptor heaps and views. The game hands newer heaps memory of its
 //! own for the descriptors, or none to have the heap allocate; handles are
-//! addresses in that memory, the same for the CPU and the GPU. Views are
-//! taken without writing descriptors until the graphics translation reads
+//! addresses in that memory, the same for the CPU and the GPU. Buffer views
+//! become V#s of the game's memory; texture views become T#s naming a group
+//! of PC views in the shader-visible heap, as translated programs read
 //! them.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap;
 use windows::core::{GUID, Interface};
 
+use crate::group::{self, Shape};
 use crate::memory::Block;
 use crate::object::{
     E_INVALIDARG, E_OUTOFMEMORY, Kind, Object, PAGEABLE, SLOTS, Table, add_ref, hand_over, kind,
     missing_slots, query, release, table,
 };
-use crate::{resource, view};
+use crate::{resource, title, view, views};
 
 /// Descriptor sizes by heap type: views, samplers, render targets, depth
 /// targets.
@@ -184,6 +187,114 @@ unsafe fn write_buffer_view(destination: u64, words: [u32; 4]) {
     }
 }
 
+/// Texture views written as T#s naming a group of PC views.
+static NAMED: AtomicU64 = AtomicU64::new(0);
+
+/// Texture views written as T#s of nothing: the texture or the view could
+/// not be had.
+static UNNAMED: AtomicU64 = AtomicU64::new(0);
+
+/// Groups of PC views made.
+static GROUPS: AtomicU64 = AtomicU64::new(0);
+
+/// Texture views written so far.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TextureViews {
+    /// Those naming a group of PC views.
+    pub(crate) named: u64,
+    /// Those of nothing.
+    pub(crate) unnamed: u64,
+    /// Groups of PC views made for them.
+    pub(crate) groups: u64,
+}
+
+/// The texture views written so far.
+pub(crate) fn texture_views() -> TextureViews {
+    TextureViews {
+        named: NAMED.load(Ordering::Relaxed),
+        unnamed: UNNAMED.load(Ordering::Relaxed),
+        groups: GROUPS.load(Ordering::Relaxed),
+    }
+}
+
+/// Writes at `destination` the T# of view `desc` of texture `resource`,
+/// writable or not, with the group of PC views it names made the first
+/// time; a T# of nothing when either cannot be had.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's; `destination` is 0 or a
+/// 32-byte descriptor slot.
+unsafe fn write_texture_view(
+    resource: *mut c_void,
+    desc: &[u32; 10],
+    writable: bool,
+    destination: u64,
+) {
+    if destination == 0 {
+        return;
+    }
+    let words = unsafe { texture_view(resource, desc, writable) };
+    let counter = if words.is_some() { &NAMED } else { &UNNAMED };
+    counter.fetch_add(1, Ordering::Relaxed);
+    unsafe { std::ptr::write_unaligned(destination as *mut [u32; 8], words.unwrap_or([0; 8])) };
+}
+
+/// The T# of view `desc` of texture `resource`, writable or not, with the
+/// group of PC views it names made the first time.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's.
+unsafe fn texture_view(
+    resource: *mut c_void,
+    desc: &[u32; 10],
+    writable: bool,
+) -> Option<[u32; 8]> {
+    let address = unsafe { resource::address(resource) }?;
+    let host = unsafe { resource::host_texture(resource) }?;
+    let texture = unsafe { host.resource().GetDesc() };
+    let layers = u32::from(texture.DepthOrArraySize);
+    let own = host.view_format(desc[0]);
+    let (shape, format, mapping) = if writable {
+        let shape = Shape::of_unordered_access(desc, layers)?;
+        (shape, group::writable(own), view::IDENTITY)
+    } else {
+        let format = group::readable(own);
+        let shape = Shape::of_shader_resource(desc, layers)?;
+        let plane = shape.plane.max(group::plane(format));
+        (Shape { plane, ..shape }, format, desc[2])
+    };
+    let first = host.group(desc, writable, || {
+        let views = title::title().views()?;
+        GROUPS.fetch_add(1, Ordering::Relaxed);
+        if writable {
+            let slots = views::reserve(1)?;
+            let pc = group::unordered_access_desc(group::unordered_access_view(&shape, format));
+            views.unordered(slots.start, Some(host.resource()), &pc);
+            return Some(slots);
+        }
+        let all = group::shader_resource_views(&shape, format, mapping);
+        let slots = views::reserve(u32::try_from(all.len()).ok()?)?;
+        for (index, words) in (slots.start..).zip(all) {
+            views.shader_resource(
+                index,
+                Some(host.resource()),
+                &group::shader_resource_desc(words),
+            );
+        }
+        Some(slots)
+    })?;
+    Some(group::words(
+        first,
+        &texture,
+        &shape,
+        address,
+        [format, mapping],
+        writable,
+    ))
+}
+
 /// `CreateConstantBufferView(desc, destination)`: a V# of the buffer's
 /// title memory.
 ///
@@ -205,7 +316,7 @@ pub(crate) unsafe extern "system" fn create_constant_buffer_view(
 }
 
 /// `CreateShaderResourceView(resource, desc, destination)`: buffers become
-/// V#s; textures wait for the PC textures behind them.
+/// V#s, textures T#s of view groups.
 ///
 /// # Safety
 ///
@@ -222,7 +333,7 @@ pub(crate) unsafe extern "system" fn create_shader_resource_view(
     }
     let desc = unsafe { desc.read_unaligned() };
     if desc[1] != BUFFER_VIEW {
-        let _ = unsafe { resource::host_texture(resource) };
+        unsafe { write_texture_view(resource, &desc, false, destination) };
         return;
     }
     let words = unsafe { resource::buffer_address(resource) }.map_or([0; 4], |address| {
@@ -238,7 +349,7 @@ pub(crate) unsafe extern "system" fn create_shader_resource_view(
 }
 
 /// `CreateUnorderedAccessView(resource, counter, desc, destination)`:
-/// buffers become V#s; textures wait for the PC textures behind them.
+/// buffers become V#s, textures T#s of view groups.
 ///
 /// # Safety
 ///
@@ -256,6 +367,7 @@ pub(crate) unsafe extern "system" fn create_unordered_access_view(
     }
     let desc = unsafe { desc.read_unaligned() };
     if desc[1] != BUFFER_VIEW {
+        unsafe { write_texture_view(resource, &desc, true, destination) };
         return;
     }
     if !counter.is_null() {

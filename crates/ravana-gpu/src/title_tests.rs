@@ -298,6 +298,7 @@ fn arena_coherence() {
         lowest: 1 << 32,
         highest: (1 << 37) - 1,
         alignment: 0,
+        top_down: false,
     };
     let va = vm::reserve_placeholder(bytes, placement).unwrap();
     vm::map_view(section.raw_handle(), va, 0, bytes).unwrap();

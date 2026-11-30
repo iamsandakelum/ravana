@@ -43,6 +43,11 @@ pub(crate) fn presented() {
     PRESENTED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Frames presented so far.
+pub(crate) fn frames() -> u64 {
+    PRESENTED.load(Ordering::Relaxed)
+}
+
 /// A piece of a block a texture is placed in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Piece {

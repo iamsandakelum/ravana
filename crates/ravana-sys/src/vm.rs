@@ -22,6 +22,12 @@ const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 /// `VirtualQuery`'s state of reserved memory.
 const MEM_RESERVE_STATE: u32 = 0x2000;
 
+/// `VirtualQuery`'s state of free addresses.
+const MEM_FREE_STATE: u32 = 0x1_0000;
+
+/// `VirtualAlloc2`'s flag that takes the highest suitable address.
+const MEM_TOP_DOWN: u32 = 0x10_0000;
+
 /// Where an allocation may be placed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Placement {
@@ -31,6 +37,8 @@ pub struct Placement {
     pub highest: usize,
     /// Required alignment of the start address; 0 for the default 64 KiB.
     pub alignment: usize,
+    /// Whether the highest acceptable address is taken first.
+    pub top_down: bool,
 }
 
 impl Placement {
@@ -39,6 +47,7 @@ impl Placement {
         lowest: 0,
         highest: 0,
         alignment: 0,
+        top_down: false,
     };
 }
 
@@ -101,7 +110,11 @@ pub fn allocate(
     protect: u32,
     placement: Placement,
 ) -> SysResult<usize> {
-    let kind = VIRTUAL_ALLOCATION_TYPE(kind);
+    let kind = VIRTUAL_ALLOCATION_TYPE(if placement.top_down && base.is_none() {
+        kind | MEM_TOP_DOWN
+    } else {
+        kind
+    });
     let address = match base {
         Some(base) => unsafe {
             VirtualAlloc2(None, Some(base as *const c_void), size, kind, protect, None)
@@ -270,6 +283,37 @@ pub fn map_view(section: HANDLE, address: usize, offset: u64, size: usize) -> Sy
     Ok(())
 }
 
+/// Maps all of the read-only file mapping `mapping` anywhere within
+/// `placement`. Returns the view's start address.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses the view.
+pub fn map_read_only(mapping: HANDLE, placement: Placement) -> SysResult<usize> {
+    let process = unsafe { GetCurrentProcess() };
+    let mut requirements = requirements(placement);
+    let mut parameters = [address_parameter(&mut requirements)];
+    let view = unsafe {
+        MapViewOfFile3(
+            mapping,
+            Some(process),
+            None,
+            0,
+            0,
+            VIRTUAL_ALLOCATION_TYPE(0),
+            windows::Win32::System::Memory::PAGE_READONLY.0,
+            Some(&mut parameters),
+        )
+    };
+    if view.Value.is_null() {
+        return Err(SysError::new(
+            "MapViewOfFile3",
+            windows::core::Error::from_thread(),
+        ));
+    }
+    Ok(view.Value as usize)
+}
+
 /// Unmaps the view at `address`, leaving a placeholder in its place.
 ///
 /// # Errors
@@ -315,9 +359,32 @@ pub unsafe fn protect(address: usize, size: usize, protection: u32) -> SysResult
     Ok(old.0)
 }
 
+/// The largest run of free addresses in `[lowest, highest]` and how many
+/// free runs there are, for reports of refused requests.
+pub fn largest_free(lowest: usize, highest: usize) -> (usize, usize) {
+    let mut at = lowest;
+    let mut largest = 0;
+    let mut runs = 0;
+    while at < highest {
+        let Ok(region) = query(at) else {
+            break;
+        };
+        let end = region.base.saturating_add(region.size).min(highest);
+        if end <= at {
+            break;
+        }
+        if region.state == MEM_FREE_STATE {
+            runs += 1;
+            largest = largest.max(end - at);
+        }
+        at = end;
+    }
+    (largest, runs)
+}
+
 /// Windows' address requirements for a placement. Windows refuses a lowest
 /// address that is not a multiple of the alignment, so it is rounded up.
-fn requirements(placement: Placement) -> MEM_ADDRESS_REQUIREMENTS {
+pub(crate) fn requirements(placement: Placement) -> MEM_ADDRESS_REQUIREMENTS {
     let lowest = if placement.alignment > 1 {
         placement
             .lowest
@@ -334,7 +401,9 @@ fn requirements(placement: Placement) -> MEM_ADDRESS_REQUIREMENTS {
 }
 
 /// An extended parameter that points at `requirements`.
-fn address_parameter(requirements: &mut MEM_ADDRESS_REQUIREMENTS) -> MEM_EXTENDED_PARAMETER {
+pub(crate) fn address_parameter(
+    requirements: &mut MEM_ADDRESS_REQUIREMENTS,
+) -> MEM_EXTENDED_PARAMETER {
     MEM_EXTENDED_PARAMETER {
         Anonymous1: MEM_EXTENDED_PARAMETER_0 {
             _bitfield: u64::try_from(MemExtendedParameterAddressRequirements.0).unwrap_or(1),
@@ -353,8 +422,8 @@ pub fn protection(flags: u32) -> PAGE_PROTECTION_FLAGS {
 #[cfg(test)]
 mod tests {
     use super::{
-        Placement, allocate, coalesce_placeholders, ensure_boundary, free, map_view, query,
-        reserve_placeholder, split_placeholder, unmap_view,
+        Placement, allocate, coalesce_placeholders, ensure_boundary, free, largest_free, map_view,
+        query, reserve_placeholder, split_placeholder, unmap_view,
     };
     use crate::section::Section;
 
@@ -369,6 +438,7 @@ mod tests {
             lowest: 0x1_0000,
             highest: 0xFFFF_FFFF,
             alignment: 2 << 20,
+            top_down: false,
         };
         let address = allocate(None, 0x2_0000, MEM_COMMIT_RESERVE, 0x04, placement).unwrap();
         assert!(address < 1 << 32 && address.is_multiple_of(2 << 20));
@@ -382,6 +452,7 @@ mod tests {
             lowest: 0x1_0000,
             highest: 0xFFFF_FFFF,
             alignment: 0,
+            top_down: false,
         };
         let address = allocate(None, 1 << 20, MEM_COMMIT_RESERVE, 0x04, placement).unwrap();
         assert!(address < 0x1_0000_0000);
@@ -425,6 +496,41 @@ mod tests {
         unsafe { free(base, 0, 0x8000) }.unwrap();
     }
 
+    /// Top-down placements take the top of their range, placeholders too,
+    /// and the free-run report sees the gap they leave.
+    #[test]
+    fn places_from_the_top() {
+        const PAGE: usize = 1 << 16;
+        let placement = Placement {
+            lowest: 1 << 32,
+            highest: (1 << 37) - 1,
+            alignment: 0,
+            top_down: true,
+        };
+        let plain = allocate(None, PAGE, MEM_COMMIT_RESERVE, 0x04, placement).unwrap();
+        let held = reserve_placeholder(4 * PAGE, placement).unwrap();
+        assert!(plain > 1 << 36 && held > 1 << 36);
+        assert!(plain + PAGE <= 1 << 37 && held + 4 * PAGE <= 1 << 37);
+        let (largest, runs) = largest_free(1 << 32, (1 << 37) - 1);
+        assert!(largest > 0 && runs > 0);
+        unsafe { free(plain, 0, 0x8000) }.unwrap();
+        unsafe { free(held, 0, 0x8000) }.unwrap();
+    }
+
+    /// A whole section mapped above a lowest address lands there.
+    #[test]
+    fn maps_sections_above_an_address() {
+        const PAGE: usize = 1 << 16;
+        let section = Section::new(2 * PAGE).unwrap();
+        let above = Placement {
+            lowest: 1 << 37,
+            ..Placement::ANYWHERE
+        };
+        let view = section.map_within(above).unwrap();
+        assert!(view.as_ptr() as usize >= 1 << 37);
+        assert!(view.write(PAGE, &7_u32.to_le_bytes()));
+    }
+
     /// One section page mapped at two addresses shows the same bytes.
     #[test]
     fn maps_one_page_at_two_addresses() {
@@ -434,6 +540,7 @@ mod tests {
             lowest: 0x1_0000_0000,
             highest: (1 << 40) - 1,
             alignment: 0,
+            top_down: false,
         };
         let base = reserve_placeholder(2 * PAGE, placement).unwrap();
         unsafe { split_placeholder(base, PAGE) }.unwrap();

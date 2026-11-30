@@ -9,13 +9,17 @@ use windows::Win32::Foundation::{
     GENERIC_READ, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, OPEN_EXISTING,
-    ReadFile,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, GetFileSizeEx,
+    OPEN_EXISTING, ReadFile,
 };
 use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY, UnmapViewOfFile,
+};
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess};
 use windows::core::PCWSTR;
 
+use crate::vm::{self, Placement};
 use crate::{SysError, SysResult};
 
 /// The largest single host read.
@@ -173,11 +177,107 @@ impl Drop for ReadOnlyFile {
     }
 }
 
+/// A whole file mapped read-only into memory; its pages come from the
+/// system's file cache as they are touched.
+#[derive(Debug)]
+pub struct MappedFile {
+    /// The first byte of the view, or null for an empty file.
+    view: *const u8,
+    /// The file's size.
+    len: usize,
+}
+
+unsafe impl Send for MappedFile {}
+
+unsafe impl Sync for MappedFile {}
+
+impl MappedFile {
+    /// Maps the file at the NUL-terminated UTF-16 `path` within
+    /// `placement`, sharing reads with others.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be opened or mapped.
+    pub fn open(path: &[u16], placement: Placement) -> SysResult<Self> {
+        if path.last() != Some(&0) {
+            return Err(SysError::new(
+                "CreateFileW",
+                windows::core::Error::from_hresult(windows::core::HRESULT(
+                    0x8007_0057_u32.cast_signed(),
+                )),
+            ));
+        }
+        let file = unsafe {
+            CreateFileW(
+                PCWSTR(path.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_READ,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .map_err(|source| SysError::new("CreateFileW", source))?;
+        let mapped = Self::map(file, placement);
+        let _ = unsafe { CloseHandle(file) };
+        mapped
+    }
+
+    /// Maps the open file `file` within `placement`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when its size cannot be read or it cannot be mapped.
+    fn map(file: HANDLE, placement: Placement) -> SysResult<Self> {
+        let mut size = 0_i64;
+        unsafe { GetFileSizeEx(file, &raw mut size) }
+            .map_err(|source| SysError::new("GetFileSizeEx", source))?;
+        let len = usize::try_from(size).unwrap_or(0);
+        if len == 0 {
+            return Ok(Self {
+                view: std::ptr::null(),
+                len: 0,
+            });
+        }
+        let mapping =
+            unsafe { CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, PCWSTR::null()) }
+                .map_err(|source| SysError::new("CreateFileMappingW", source))?;
+        let view = vm::map_read_only(mapping, placement);
+        let _ = unsafe { CloseHandle(mapping) };
+        Ok(Self {
+            view: std::ptr::with_exposed_provenance(view?),
+            len,
+        })
+    }
+
+    /// The file's bytes.
+    pub fn bytes(&self) -> &[u8] {
+        if self.view.is_null() {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(self.view, self.len) }
+    }
+}
+
+impl Drop for MappedFile {
+    /// Unmaps the view.
+    fn drop(&mut self) {
+        if !self.view.is_null() {
+            let address = MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.view.cast_mut().cast(),
+            };
+            let _ = unsafe { UnmapViewOfFile(address) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::windows::ffi::OsStrExt;
 
-    use super::ReadOnlyFile;
+    use super::{MappedFile, ReadOnlyFile};
+    use crate::vm::Placement;
 
     /// Reads at offsets from several threads see the file's bytes, and the
     /// end of the file shortens a read.
@@ -207,5 +307,31 @@ mod tests {
         assert_eq!(file.read_at(&mut tail, (1 << 20) - 10).unwrap(), 10);
         let handle = file.duplicate().unwrap();
         let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
+    }
+
+    /// A mapped file shows its bytes; an empty one shows none.
+    #[test]
+    fn maps_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("mapped.bin");
+        let bytes: Vec<u8> = (0..=255_u8).cycle().take(70_000).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let high = Placement {
+            lowest: 1 << 41,
+            highest: 0,
+            alignment: 0,
+            top_down: false,
+        };
+        let mapped = MappedFile::open(&wide, high).unwrap();
+        assert_eq!(mapped.bytes(), &bytes[..]);
+        assert!(mapped.bytes().as_ptr().addr() >= 1 << 41);
+        drop(mapped);
+        std::fs::write(&path, []).unwrap();
+        let empty = MappedFile::open(&wide, Placement::ANYWHERE).unwrap();
+        assert_eq!(empty.bytes().len(), 0);
+        let missing: Vec<u16> = "Z:\nothing".encode_utf16().chain([0]).collect();
+        assert!(MappedFile::open(&missing, Placement::ANYWHERE).is_err());
     }
 }

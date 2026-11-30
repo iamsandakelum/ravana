@@ -14,6 +14,7 @@ mod fence;
 #[cfg(test)]
 mod fixed_tests;
 mod frame;
+mod group;
 mod host;
 mod list;
 mod memory;
@@ -24,6 +25,7 @@ mod present;
 mod probe;
 mod queue;
 mod remap;
+mod removal;
 mod resource;
 mod sampler;
 mod signature;
@@ -61,6 +63,7 @@ static CONSOLE: OnceLock<Console> = OnceLock::new();
 pub fn configure(console: Console) {
     if CONSOLE.set(console).is_ok() {
         host::prepare();
+        pipeline::prepare();
     }
 }
 

@@ -6,8 +6,9 @@
 //! exists, so views of any format of the family can name it, as the
 //! console's views can.
 
-use std::sync::Arc;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ravana_formats::{Dimension, TextureDesc};
 use windows::Win32::Graphics::Direct3D12::{
@@ -150,6 +151,19 @@ pub(crate) struct HostTexture {
     typed: u32,
     /// The piece of a block it is placed in; `None` when committed.
     piece: Option<vram::Piece>,
+    /// The groups of shader-visible views made of it.
+    groups: Mutex<Vec<Group>>,
+}
+
+/// A group of shader-visible views made of a texture.
+#[derive(Debug)]
+struct Group {
+    /// The console view it shows.
+    view: [u32; 10],
+    /// Whether it is writable.
+    writable: bool,
+    /// Its slots.
+    slots: Range<u32>,
 }
 
 impl HostTexture {
@@ -171,13 +185,46 @@ impl HostTexture {
             _ => self.typed,
         }
     }
+
+    /// The first slot of the group of views showing console view `desc`,
+    /// writable or not, made by `make` the first time.
+    pub(crate) fn group(
+        &self,
+        desc: &[u32; 10],
+        writable: bool,
+        make: impl FnOnce() -> Option<Range<u32>>,
+    ) -> Option<u32> {
+        let mut groups = self.groups.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(group) = groups
+            .iter()
+            .find(|group| group.view == *desc && group.writable == writable)
+        {
+            return Some(group.slots.start);
+        }
+        let slots = make()?;
+        let first = slots.start;
+        groups.push(Group {
+            view: *desc,
+            writable,
+            slots,
+        });
+        Some(first)
+    }
 }
 
 impl Drop for HostTexture {
-    /// Lets the texture's render-target and depth views go, and gives its
-    /// piece of video memory back.
+    /// Lets the texture's render-target and depth views go, gives its
+    /// view groups' slots back, and its piece of video memory.
     fn drop(&mut self) {
         crate::target::forget(std::ptr::from_ref(self).addr());
+        let groups = std::mem::take(
+            self.groups
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for group in groups {
+            crate::views::release(group.slots);
+        }
         if let Some(piece) = self.piece.take() {
             vram::give_back(piece);
         }
@@ -343,6 +390,7 @@ fn create(desc: &TextureDesc) -> Option<Arc<HostTexture>> {
             console: desc.format,
             typed,
             piece: Some(piece),
+            groups: Mutex::new(Vec::new()),
         }));
     }
     let heap = D3D12_HEAP_PROPERTIES {
@@ -368,6 +416,7 @@ fn create(desc: &TextureDesc) -> Option<Arc<HostTexture>> {
             console: desc.format,
             typed,
             piece: None,
+            groups: Mutex::new(Vec::new()),
         })),
         (made, _) => {
             tracing::warn!(
