@@ -150,6 +150,11 @@ pub(crate) fn enqueue(
     waiting.arrived.notify_one();
 }
 
+/// Uploads queued and not yet done.
+pub(crate) fn pending() -> u64 {
+    PENDING.load(Ordering::Relaxed)
+}
+
 /// How many uploads have been queued: work submitted now reads what the
 /// first that many upload.
 pub(crate) fn generation() -> u64 {

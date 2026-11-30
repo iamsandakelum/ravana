@@ -564,6 +564,11 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 .\ravana.exe run
 ```
 
+Every five seconds the log says what holds memory: the game's own memory,
+the PC textures and the video memory blocks they sit in, upload memory and
+command lists, beside the card's use against its budget. `memory=debug` adds
+a walk over the process's memory that names its largest private allocations.
+
 Two more switches help with graphics reports:
 
 - `RAVANA_CAPTURE=150,300,900` saves the frames the game shows at those counts
@@ -571,8 +576,9 @@ Two more switches help with graphics reports:
   compared frame by frame. `RAVANA_CAPTURE_EVERY=30` keeps every 30th frame
   as well, and the log says when the screen first shows more than one colour.
 - `RAVANA_DRED=1` makes the graphics card keep a record of its work, so that
-  if the graphics device is ever lost the log says which work was in flight
-  and which memory the card faulted on.
+  if the graphics device is ever lost the log says whether it hung or
+  faulted, how far each list of work in flight had come, and the memory the
+  card faulted on, if any.
 - `RAVANA_SAVES=<folder>` keeps the run's saves in that folder instead of your
   own, so a test run neither changes your progress nor depends on it.
 - `RAVANA_PRESS=A@12,A@20` presses the controller's A button 12 and 20 seconds

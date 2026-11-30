@@ -110,6 +110,27 @@ static PLACED: AtomicU64 = AtomicU64::new(0);
 /// Microseconds spent making the placed ones.
 static PLACED_MICROS: AtomicU64 = AtomicU64::new(0);
 
+/// PC textures alive: committed ones and their bytes, then placed ones and
+/// theirs.
+static LIVE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// PC textures alive, as [`LIVE`] holds them.
+pub(crate) fn live() -> [u64; 4] {
+    LIVE.each_ref().map(|count| count.load(Ordering::Relaxed))
+}
+
+/// Counts a PC texture of `bytes` made, or let go when not `made`.
+fn count_live(placed: bool, bytes: u64, made: bool) {
+    let at = if placed { 2 } else { 0 };
+    for (index, amount) in [(at, 1), (at + 1, bytes)] {
+        if made {
+            LIVE[index].fetch_add(amount, Ordering::Relaxed);
+        } else {
+            LIVE[index].fetch_sub(amount, Ordering::Relaxed);
+        }
+    }
+}
+
 /// What making PC textures took since it was last counted.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Made {
@@ -159,6 +180,8 @@ pub(crate) struct HostTexture {
     casts: &'static [u32],
     /// The piece of a block it is placed in; `None` when committed.
     piece: Option<vram::Piece>,
+    /// Bytes of video memory it takes.
+    bytes: u64,
     /// The groups of shader-visible views made of it.
     groups: Mutex<Vec<Group>>,
     /// The colour twin shaders write instead of it, made the first time
@@ -283,6 +306,7 @@ impl Drop for HostTexture {
             crate::group::empty(group.key, &group.slots);
             crate::views::release(group.slots);
         }
+        count_live(self.piece.is_some(), self.bytes, false);
         if let Some(piece) = self.piece.take() {
             vram::give_back(piece);
         }
@@ -343,12 +367,16 @@ fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
         return None;
     }
     TWINS.fetch_add(1, Ordering::Relaxed);
+    let bytes =
+        unsafe { device.GetResourceAllocationInfo2(0, 1, &raw const twin, None) }.SizeInBytes;
+    count_live(false, bytes, true);
     Some(Arc::new(HostTexture {
         resource: resource?,
         console: depth.console,
         typed: depth.typed,
         casts: &[],
         piece: None,
+        bytes,
         groups: Mutex::new(Vec::new()),
         twin: OnceLock::new(),
     }))
@@ -589,12 +617,15 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
     {
         PLACED.fetch_add(1, Ordering::Relaxed);
         PLACED_MICROS.fetch_add(micros_since(placing), Ordering::Relaxed);
+        let bytes = piece.len();
+        count_live(true, bytes, true);
         return Some(Arc::new(HostTexture {
             resource,
             console: desc.format,
             typed,
             casts,
             piece: Some(piece),
+            bytes,
             groups: Mutex::new(Vec::new()),
             twin: OnceLock::new(),
         }));
@@ -627,15 +658,21 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
         made => made,
     };
     match (made, resource) {
-        (Ok(()), Some(resource)) => Some(Arc::new(HostTexture {
-            resource,
-            console: desc.format,
-            typed,
-            casts,
-            piece: None,
-            groups: Mutex::new(Vec::new()),
-            twin: OnceLock::new(),
-        })),
+        (Ok(()), Some(resource)) => {
+            let bytes =
+                unsafe { device.GetResourceAllocationInfo2(0, 1, &raw const pc, None) }.SizeInBytes;
+            count_live(false, bytes, true);
+            Some(Arc::new(HostTexture {
+                resource,
+                console: desc.format,
+                typed,
+                casts,
+                piece: None,
+                bytes,
+                groups: Mutex::new(Vec::new()),
+                twin: OnceLock::new(),
+            }))
+        }
         (made, _) => {
             tracing::warn!(
                 target: "d3d12",

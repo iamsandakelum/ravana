@@ -1,7 +1,12 @@
 //! The memory figures that say which budget ran out: the PC's free memory
 //! and commit, this process's, and the card's use against what Windows
 //! grants it, logged with every heartbeat, where memory was refused and
-//! when the device is lost.
+//! when the device is lost; and with every heartbeat, what holds it: the
+//! game's own memory, the process heap, PC textures, the blocks they are
+//! placed in, upload memory and command lists.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::E_OUTOFMEMORY;
 
@@ -34,6 +39,83 @@ pub(crate) fn figures() -> String {
         ));
     }
     fields.join("  ")
+}
+
+/// Where the game's own memory figures come from: what it committed, its
+/// physical pages and its general allocator's blocks, in bytes.
+static TITLE_MEMORY: OnceLock<fn() -> [usize; 3]> = OnceLock::new();
+
+/// Takes `figures` as where the game's own memory figures come from.
+pub(crate) fn use_title_memory(figures: fn() -> [usize; 3]) {
+    let _ = TITLE_MEMORY.set(figures);
+}
+
+/// What holds memory now, as log fields.
+pub(crate) fn held() -> String {
+    let mib = |bytes: u64| bytes >> 20;
+    let [committed, physical, heap] = TITLE_MEMORY
+        .get()
+        .map_or([0; 3], |figures| figures())
+        .map(|bytes| bytes as u64);
+    let [textures, texture_bytes, placed, placed_bytes] = crate::texture::live();
+    let blocks = crate::vram::held();
+    let (pages, large) = crate::ring::made();
+    let (allocators, lists) = crate::pool::made();
+    let process_heap = ravana_sys::memory::process_heap()
+        .map_or_else(String::new, |(used, committed)| {
+            format!("  process_heap_mib={} of {}", mib(used), mib(committed))
+        });
+    format!(
+        "game_mib=committed {} pages {} heap {}{process_heap}  textures=committed {textures} ({} MiB) placed {placed} ({} MiB)  blocks={} ({} spare) {} MiB used  upload_mib={}  uploads_queued={}  own_mib={}  lists={lists} allocators={allocators}",
+        mib(committed),
+        mib(physical),
+        mib(heap),
+        mib(texture_bytes),
+        mib(placed_bytes),
+        blocks.blocks,
+        blocks.spare,
+        mib(blocks.used),
+        mib(pages * crate::ring::PAGE + large),
+        crate::upload::pending(),
+        mib(crate::own::made()),
+    )
+}
+
+/// Logs this process's committed memory by kind and the private
+/// allocations holding the most, on a thread of its own, when `memory`
+/// is logged in detail; a walk still running is not started again.
+pub(crate) fn census() {
+    static WALKING: AtomicBool = AtomicBool::new(false);
+    if !tracing::enabled!(target: "memory", tracing::Level::DEBUG)
+        || WALKING.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name(String::from("ravana memory census"))
+        .spawn(|| {
+            let started = std::time::Instant::now();
+            let found = ravana_sys::vm::committed(8);
+            let largest: Vec<String> = found
+                .largest
+                .iter()
+                .map(|&(base, bytes)| format!("{base:#x} {} MiB", bytes >> 20))
+                .collect();
+            tracing::debug!(
+                target: "memory",
+                private_mib = found.private >> 20,
+                mapped_mib = found.mapped >> 20,
+                image_mib = found.image >> 20,
+                regions = found.regions,
+                ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                largest = largest.join(", "),
+                "committed memory by kind"
+            );
+            WALKING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        WALKING.store(false, Ordering::Release);
+    }
 }
 
 /// Whether `error` is the PC running out of memory.

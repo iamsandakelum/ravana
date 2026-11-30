@@ -650,7 +650,13 @@ fn heartbeat() {
             log_dropped(presented);
             log_submissions(presented);
             log_draws(presented);
-            tracing::info!(target: "d3d12", memory = crate::pressure::figures(), "memory in use");
+            tracing::info!(
+                target: "d3d12",
+                memory = crate::pressure::figures(),
+                held = crate::pressure::held(),
+                "memory in use"
+            );
+            crate::pressure::census();
             let freed = title::title().reclaim();
             if freed > 0 {
                 tracing::debug!(target: "d3d12", freed, "retired arenas freed");

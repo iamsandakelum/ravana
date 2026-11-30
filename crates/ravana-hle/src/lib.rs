@@ -108,6 +108,13 @@ pub fn find_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
     Some(function.addr())
 }
 
+/// The game's own memory in bytes: what it committed through Ravana, its
+/// physical pages, and the blocks of its general allocator.
+#[must_use]
+pub fn title_memory() -> [usize; 3] {
+    xmem::budget::parts()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{find, find_ordinal};
