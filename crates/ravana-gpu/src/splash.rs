@@ -7,7 +7,8 @@
 //! buffer, its frame and any plane laid over it, a look on the card tests
 //! that picture for the start screen, and the logo's draw is predicated on
 //! the same frame's verdict, so the logo is on exactly the frames that are
-//! the start screen. The verdicts also come back a few frames later,
+//! the start screen, one whose prompts the game leaves out for a frame
+//! included. The verdicts also come back a few frames later,
 //! without a wait, to tell when the screen was first seen. From then the first press of A
 //! or Y the game takes, Enter included, fades the logo out over 150 ms; a
 //! picture that stops being the start screen without one frees it after

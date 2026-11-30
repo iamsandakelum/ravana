@@ -6,7 +6,8 @@
 //! Every pixel above the bottom 7% of the picture must be the slate's colour
 //! to within 2 a channel, and the right half of that bottom band must hold
 //! one lit pixel of the prompts' white text for every 4096 of the
-//! picture's.
+//! picture's. Once the start screen was seen, the bare slate passes too, as
+//! the game leaves its prompts out for a frame when it lays them out again.
 //! The look counts both on the card, a thread a pixel, and a single thread
 //! then writes the verdict where the logo's draw is predicated on it.
 
@@ -23,16 +24,16 @@ const BAND: u32 = 7;
 /// The least each channel of a pixel of the prompts' white text holds.
 pub(super) const WHITE: u32 = 240;
 
-/// Where the verdict starts in the tally buffer: whether the picture is
-/// the start screen, 64 bits, then the tiles with stray pixels and the lit
+/// Where the verdict starts in the tally buffer: whether the logo goes over
+/// the picture, 64 bits, then the tiles with stray pixels and the lit
 /// pixels, 32 bits each.
 pub(super) const VERDICT_AT: u64 = 8;
 
 /// Bytes of a verdict.
 pub(super) const VERDICT_BYTES: u64 = 16;
 
-/// Bytes of the tally buffer: the two counts the look adds to, then the
-/// verdict.
+/// Bytes of the tally buffer: the two counts the look adds to, the verdict,
+/// then whether the start screen was ever seen.
 pub(super) const TALLY_BYTES: u64 = 32;
 
 /// Pixels across and down a tile of the look, a group of its threads.
@@ -52,7 +53,8 @@ pub(super) fn need(width: u32, height: u32) -> u32 {
 /// What the look made of a picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct Verdict {
-    /// Whether it is the start screen.
+    /// Whether the logo goes over it: the start screen, or the bare slate
+    /// once that was seen.
     pub(super) found: bool,
     /// Tiles with a pixel above the band that is not the slate.
     pub(super) strays: u32,
@@ -122,7 +124,8 @@ impl Constants {
 
 /// The look and the verdict: each thread of a tile tests one pixel of the
 /// picture, the tile adds what it found once, and a single thread then
-/// writes the verdict and clears the counts for the next picture.
+/// writes the verdict, keeps whether the start screen was seen and clears
+/// the counts for the next picture.
 pub(super) const LOOK: &str = r"
 cbuffer Splash : register(b0) {
     uint4 area;
@@ -170,9 +173,12 @@ void look(uint3 id : SV_DispatchThreadID, uint flat : SV_GroupIndex) {
 [numthreads(1, 1, 1)]
 void judge() {
     uint2 counts = tally.Load2(0);
-    uint found = (counts.x == 0 && counts.y >= need) ? 1 : 0;
-    tally.Store4(0, uint4(0, 0, found, 0));
+    uint seen = tally.Load(24);
+    uint start = (counts.x == 0 && counts.y >= need) ? 1 : 0;
+    uint shows = (counts.x == 0 && (start | seen) != 0) ? 1 : 0;
+    tally.Store4(0, uint4(0, 0, shows, 0));
     tally.Store2(16, counts);
+    tally.Store(24, seen | start);
 }
 ";
 

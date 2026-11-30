@@ -331,9 +331,11 @@ fn verdict(bench: &mut Bench, kit: &Kit, width: u32, height: u32, pixels: &[[u8;
     kit.verdict(0).unwrap()
 }
 
-/// The start screen is found; a frame without prompts, with prompts on the
-/// left, with one stray pixel just above the band or in the last column,
-/// or black, is not; a slate within its slack still is.
+/// Until the start screen is seen, a frame without prompts, with prompts on
+/// the left, or black is not it; the start screen is, and once it was the
+/// bare slate passes too, while a frame with one stray pixel just above the
+/// band or in the last column, or black, does not; a slate within its
+/// slack still does.
 #[test]
 fn finds_the_start_screen() {
     let Some(card) = crate::host::card() else {
@@ -344,6 +346,16 @@ fn finds_the_start_screen() {
     let (width, height) = (384, 216);
     let at = |x: u32, y: u32| usize::try_from(y * width + x).unwrap();
     let screen = start_screen(width, height);
+    let bare = vec![SLATE; screen.len()];
+    let mut left = bare.clone();
+    for (x, y) in (10..50).flat_map(|x| (band(height) + 3..band(height) + 13).map(move |y| (x, y)))
+    {
+        left[at(x, y)] = TEXT;
+    }
+    let black = vec![[0, 0, 0, 255]; screen.len()];
+    for unseen in [&bare, &left, &black] {
+        assert!(!verdict(&mut bench, &kit, width, height, unseen).found);
+    }
     let found = verdict(&mut bench, &kit, width, height, &screen);
     assert_eq!(
         found,
@@ -353,14 +365,7 @@ fn finds_the_start_screen() {
             lit: 400,
         }
     );
-    let bare = vec![SLATE; screen.len()];
-    assert!(!verdict(&mut bench, &kit, width, height, &bare).found);
-    let mut left = bare.clone();
-    for (x, y) in (10..50).flat_map(|x| (band(height) + 3..band(height) + 13).map(move |y| (x, y)))
-    {
-        left[at(x, y)] = TEXT;
-    }
-    assert!(!verdict(&mut bench, &kit, width, height, &left).found);
+    assert!(verdict(&mut bench, &kit, width, height, &bare).found);
     for (x, y) in [
         (10, band(height) - 1),
         (width - 1, 0),
@@ -377,7 +382,6 @@ fn finds_the_start_screen() {
     let mut close = screen.clone();
     close[at(5, 5)] = [34, 30, 46, 255];
     assert!(verdict(&mut bench, &kit, width, height, &close).found);
-    let black = vec![[0, 0, 0, 255]; screen.len()];
     assert!(!verdict(&mut bench, &kit, width, height, &black).found);
 }
 
@@ -490,8 +494,8 @@ fn ground(x: u32, y: u32, prompts: bool) -> [u8; 4] {
 /// Over a buffer showing the start screen the logo's full pixels are white,
 /// its edges the coverage blended over the slate in linear light to within
 /// a level and far from a blend of the encoded values, the rest of the
-/// buffer and every alpha untouched; over one without the prompts nothing
-/// is drawn.
+/// buffer and every alpha untouched; over one without the prompts it is
+/// drawn the same once the start screen was seen, and not at all before.
 #[test]
 fn draws_the_logo_over_the_start_screen() {
     let Some(card) = crate::host::card() else {
@@ -553,8 +557,20 @@ fn draws_the_logo_over_the_start_screen() {
         "edges {} levels from the blend of encoded values",
         gamma / samples
     );
+    let held = drawn_over(&mut bench, &kit, &mut logo, false, rect);
+    for (at, (pixel, first)) in held.iter().zip(&pixels).enumerate() {
+        let at = u32::try_from(at).unwrap();
+        let (x, y) = (at % TARGET.0, at / TARGET.0);
+        let want = if ground(x, y, true) == TEXT {
+            SLATE
+        } else {
+            *first
+        };
+        assert_eq!(*pixel, want, "held at {x}, {y}");
+    }
+    let unseen = Kit::new(card.device(), 1).unwrap();
     let (mut again, _) = make_logo(card.device(), 1024).unwrap();
-    let untouched = drawn_over(&mut bench, &kit, &mut again, false, rect);
+    let untouched = drawn_over(&mut bench, &unseen, &mut again, false, rect);
     assert!(untouched.iter().all(|pixel| *pixel == SLATE));
 }
 
