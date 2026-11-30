@@ -115,3 +115,22 @@ pub(crate) fn host() -> Option<&'static Host> {
     })
     .as_ref()
 }
+
+/// Keeps the calling thread, which frames wait for and `what` names, on
+/// the processor's fastest cores and ahead of ordinary threads, so neither
+/// a slow core nor a busy program beside the game delays it.
+pub(crate) fn keep_on_fast_cores(what: &str) {
+    let sets = ravana_sys::cpu::performance_sets().unwrap_or_default();
+    let placed = ravana_sys::cpu::keep_current_thread_on(&sets).is_ok();
+    let raised =
+        ravana_sys::cpu::set_current_thread_priority(ravana_sys::cpu::Priority::AboveNormal)
+            .is_ok();
+    tracing::debug!(
+        target: "d3d12",
+        what,
+        fast_cores = sets.len(),
+        placed,
+        raised,
+        "a thread frames wait for runs on the fastest cores, ahead of ordinary threads"
+    );
+}

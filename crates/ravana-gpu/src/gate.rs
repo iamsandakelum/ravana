@@ -604,6 +604,7 @@ fn busy() -> bool {
 /// values the GPU cannot and finishes probes, looking every [`POLL_MS`]
 /// while anything is watched.
 fn watch(wake: Wake) {
+    crate::host::keep_on_fast_cores("gates");
     loop {
         let timeout = if busy() { POLL_MS } else { INFINITE };
         let _ = unsafe { WaitForSingleObject(wake.0, timeout) };

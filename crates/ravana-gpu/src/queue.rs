@@ -606,7 +606,20 @@ fn heartbeat() {
             let rate = f64::from(presented) / since.elapsed().as_secs_f64();
             frames.1 = Some((Instant::now(), count));
             drop(frames);
-            tracing::info!(target: "d3d12", frames = count, fps = format_args!("{rate:.1}"), "frames presented");
+            let (presents, shown) = crate::present::frame_times();
+            let ms = |micros: u32| format!("{:.2}", f64::from(micros) / 1000.0);
+            tracing::info!(
+                target: "d3d12",
+                frames = count,
+                fps = format_args!("{rate:.1}"),
+                frame_ms_p50 = ms(presents.p50),
+                frame_ms_p99 = ms(presents.p99),
+                frame_ms_max = ms(presents.largest),
+                shown_ms_p50 = ms(shown.p50),
+                shown_ms_p99 = ms(shown.p99),
+                shown = shown.count,
+                "frames presented"
+            );
             log_dropped(presented);
             log_submissions(presented);
             log_draws(presented);

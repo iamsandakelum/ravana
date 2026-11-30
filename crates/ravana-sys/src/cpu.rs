@@ -163,6 +163,30 @@ pub fn efficiency_sets() -> SysResult<Vec<u32>> {
         .collect())
 }
 
+/// The CPU set ids of the logical processors on the fastest cores of a
+/// processor that mixes core kinds; empty on a processor of one kind, where
+/// any core will do.
+///
+/// # Errors
+///
+/// Returns an error when Windows cannot report the CPU sets.
+pub fn performance_sets() -> SysResult<Vec<u32>> {
+    let sets = cpu_sets()?;
+    let fastest = sets
+        .iter()
+        .map(|&(_, class)| class)
+        .max()
+        .unwrap_or_default();
+    if sets.iter().all(|&(_, class)| class == fastest) {
+        return Ok(Vec::new());
+    }
+    Ok(sets
+        .into_iter()
+        .filter(|&(_, class)| class == fastest)
+        .map(|(id, _)| id)
+        .collect())
+}
+
 /// Keeps the calling thread on the CPU sets `sets`; any processor when
 /// `sets` is empty.
 ///
