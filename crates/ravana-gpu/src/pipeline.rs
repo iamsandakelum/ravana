@@ -6,6 +6,7 @@
 //! zero; the pipeline follows them.
 
 mod cache;
+mod derive;
 mod describe;
 mod library;
 mod make;
@@ -579,6 +580,44 @@ pub(crate) unsafe extern "system" fn create_stream(
     }
     let description = unsafe { describe::stream(desc) };
     unsafe { create(Method::Stream, description, iid, out) }
+}
+
+/// Device method 0x1b8 `(base, count, parts, iid, out)`: the pipeline
+/// state of pipeline `base` with `count` parts of its fixed-function state
+/// changed, each 332 bytes at `parts`.
+///
+/// # Safety
+///
+/// `base` is null or a pipeline state of Ravana's; `parts` is null or
+/// points to `count` parts; `out` is null or room for a pointer.
+pub(crate) unsafe extern "system" fn derive(
+    _device: *mut c_void,
+    base: *const c_void,
+    count: u32,
+    parts: *const u8,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    let _timer = workers::CallTimer::start();
+    let Some(base) = (unsafe { pipeline_of(base) }) else {
+        return E_INVALIDARG;
+    };
+    let count = usize::try_from(count).unwrap_or(0).min(derive::MOST_PARTS);
+    if count > 0 && parts.is_null() {
+        return E_INVALIDARG;
+    }
+    let bytes = if count == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(parts, count * derive::PART) }
+    };
+    let description = base
+        .description()
+        .ok_or(Why::Described(
+            "a derived pipeline of a pipeline never built",
+        ))
+        .and_then(|description| derive::derived(description, bytes));
+    unsafe { create(Method::Derived, description, iid, out) }
 }
 
 /// The pipeline's `GetInformationX(kind, options, blob)`: the console
