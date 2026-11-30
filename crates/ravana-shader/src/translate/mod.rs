@@ -281,8 +281,9 @@ pub(crate) fn translate_folded(
 }
 
 /// How each half of `program`'s waves of 64 can run on a PC wave of its
-/// own: a compute program whose groups are whole waves of 64 and whose
-/// halves nothing ties together; or why not, before translating.
+/// own: a compute program whose groups are whole waves of 64, or one wave
+/// partly filled, and whose halves nothing ties together; or why not,
+/// before translating.
 fn halves(
     program: &Program,
     instructions: &[Instruction],
@@ -291,7 +292,7 @@ fn halves(
     match (&program.io, program.stage) {
         (StageIo::Compute(dispatch), Stage::Cs) if program.wave64 => {
             let threads: u32 = dispatch.threads.iter().product();
-            if threads.is_multiple_of(64) {
+            if threads.is_multiple_of(64) || threads < 64 {
                 let group = places::Group {
                     threads: dispatch.threads,
                     coordinates: dispatch.thread_id_vgprs(),
@@ -1148,22 +1149,30 @@ impl<'a> Translator<'a> {
         [host_threads, 1, 1]
     }
 
-    /// The lanes of a compute program whose groups are whole waves of 64,
-    /// each half running on a PC wave of its own, `flat` its thread's index
-    /// in the group; the PC thread-group size.
+    /// The lanes of a compute program whose groups are whole waves of 64, or
+    /// one wave partly filled, each half running on a PC wave of its own,
+    /// `flat` its thread's index in the group; the PC thread-group size. A
+    /// half's word of `EXEC` holds the lanes its PC wave runs.
     fn split_lanes(&mut self, dispatch: &Dispatch, flat: Value) -> [u32; 3] {
         self.halves = 1;
         let thirty_two = self.int(32);
         let bit = self.binary(Binary::And, flat, thirty_two);
         let zero = self.int(0);
         self.upper = Some(self.compare(Predicate::Ne, bit, zero));
-        let every = self.int(u32::MAX);
+        let total: u32 = dispatch.threads.iter().product();
+        let whole = total.is_multiple_of(64);
+        let every = if whole {
+            self.int(u32::MAX)
+        } else {
+            let yes = self.module.bool(true);
+            self.ballot(yes)
+        };
         self.set_scalar(EXEC_LO, every);
         self.set_scalar(EXEC_HI, every);
         self.thread_ids(dispatch, flat, 0);
-        self.exec_full = true;
+        self.exec_full = whole;
         self.active = [None, None];
-        [dispatch.threads.iter().product(), 1, 1]
+        [total, 1, 1]
     }
 
     /// Writes the thread IDs of console thread `thread` into the vector

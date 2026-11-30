@@ -1677,16 +1677,16 @@ impl Reached {
 
 /// The instructions that use the data share where a lane of the other
 /// half may have used it since a barrier in a way that conflicts: a read
-/// after a write, a write after either. In a group of one wave, `alone`, a
-/// barrier between the halves goes before each; elsewhere the halves cannot
-/// run apart.
+/// after a write, a write after either. In a group of one wave, whole or
+/// partly filled, `alone`, a barrier between the halves goes before each;
+/// elsewhere the halves cannot run apart.
 fn shared_memory(
     instructions: &[Instruction],
     blocks: &[BasicBlock],
     reached: (&[Option<Place>], Group),
 ) -> Result<Vec<usize>, &'static str> {
     let (places, group) = reached;
-    let alone = group.threads.iter().product::<u32>() == 64;
+    let alone = group.threads.iter().product::<u32>() <= 64;
     let mut entries: Vec<Option<Shared>> = vec![None; blocks.len()];
     if let Some(first) = entries.first_mut() {
         *first = Some(Shared::default());
@@ -2451,7 +2451,7 @@ mod tests {
         let split = translate(&program, &signatures).unwrap();
         assert_eq!(split.threads, [threads, 1, 1], "split");
         let folded = translate_folded(&program, &signatures).unwrap();
-        assert_eq!(folded.threads, [threads / 2, 1, 1], "folded");
+        assert_eq!(folded.threads, [threads.div_ceil(64) * 32, 1, 1], "folded");
         let Ok(mut gpu) = Gpu::new() else {
             return;
         };
@@ -2723,6 +2723,20 @@ mod tests {
             0,
             &|thread| 6 + 7 + odd(thread),
         );
+    }
+
+    /// A group of one wave partly filled runs split, its halves' words of
+    /// `EXEC` holding the lanes the group starts.
+    #[test]
+    fn runs_waves_partly_filled() {
+        let want = |thread: u32| {
+            let first = if thread < 20 { 6 } else { 0 };
+            let odd = if thread % 2 == 1 { 100 } else { 1000 };
+            first + 7 + odd
+        };
+        for threads in [1, 25, 48] {
+            check(&branches(&[], &seven()), threads, 0, &want);
+        }
     }
 
     /// A loop runs on in a half while the other half's lanes are done.
