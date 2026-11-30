@@ -304,7 +304,7 @@ fn expect<'a>(
 fn stage_info(translated: &Translated, parameter: u32, digest: [u8; 16]) -> StageInfo {
     let (recipe, skipped) = Recipe::of(&translated.layout);
     if !skipped.is_empty() {
-        workers::note_skipped(&skipped);
+        workers::note_skipped(&skipped, &digest);
     }
     StageInfo {
         parameter,

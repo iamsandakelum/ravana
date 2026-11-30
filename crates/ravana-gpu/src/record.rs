@@ -333,8 +333,12 @@ impl Recorder {
 
     /// Writes the GPU's timestamp at title address `va` once the work
     /// before is done: a timestamp query resolved into the arena holding
-    /// `va`. Whether it could.
+    /// `va`, which must be 8-byte aligned as resolves are. Whether it
+    /// could.
     fn write_timestamp(&mut self, va: u64) -> bool {
+        if !va.is_multiple_of(8) {
+            return false;
+        }
         let Some((heap, index)) = query::stamp() else {
             return false;
         };
