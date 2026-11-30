@@ -1435,7 +1435,7 @@ fn entry_states(
     trades: &mut Vec<(usize, Trade)>,
 ) -> Result<Vec<Option<State>>, &'static str> {
     let (places, group) = reached;
-    let trading = group.threads.iter().product::<u32>() == 64;
+    let trading = trading(group);
     let mut entries: Vec<Option<State>> = vec![None; blocks.len()];
     if let Some(first) = entries.first_mut() {
         *first = Some(State::START);
@@ -2286,6 +2286,41 @@ pub(super) struct Plan {
     /// The offsets of the lane reads of lanes a lane write surely wrote, in
     /// order, which take the value written.
     pub(super) written: Vec<u32>,
+    /// Whether the upper half starts no lane and none is turned on: the
+    /// lower half's PC wave holds every register as the console does and
+    /// runs alone.
+    pub(super) alone: bool,
+}
+
+/// Whether the halves of a group shaped `group` can trade: it is one wave
+/// whose upper half starts a lane, so that a PC wave runs each half.
+fn trading(group: Group) -> bool {
+    let threads: u32 = group.threads.iter().product();
+    threads > 32 && threads <= 64
+}
+
+/// Whether a wave of 64 whose upper half starts no lane, running
+/// `instructions` in `blocks`, never turns one of its lanes on, and reads
+/// none of them but those a lane write surely `written`: its lower half's
+/// PC wave then holds every register as the console does.
+fn alone(instructions: &[Instruction], blocks: &[BasicBlock], written: &[usize]) -> bool {
+    let high = bit(u16::from(EXEC_LO) + 1);
+    let entries = zeros::known_zeros(instructions, blocks, high).entries;
+    blocks.iter().zip(entries).all(|(block, mut known)| {
+        (block.start..block.end).all(|index| {
+            let instruction = &instructions[index];
+            let kept = known & high != 0;
+            let read = match lane_access(instruction) {
+                Some((false, _, lanes)) => {
+                    (lanes.is_power_of_two() && lanes.trailing_zeros() < 32)
+                        || written.binary_search(&index).is_ok()
+                }
+                _ => true,
+            };
+            known = zeros::scalars_after(instruction, known);
+            kept && read
+        })
+    })
 }
 
 /// How a wave of 64 running `instructions`, in `blocks`, can run as two PC
@@ -2296,17 +2331,31 @@ pub(super) fn plan(
     blocks: &[BasicBlock],
     group: Group,
 ) -> Result<Plan, &'static str> {
-    let trading = group.threads.iter().product::<u32>() == 64;
+    let threads: u32 = group.threads.iter().product();
+    let trading = trading(group);
     let spilled = spills(instructions);
     let held: Vec<u8> = (0..=u8::MAX)
         .filter(|&register| covers(spilled, vgprs(register, 1)))
         .collect();
+    let written = written(instructions, blocks, &held);
+    let offsets = |indices: &[usize]| -> Vec<u32> {
+        indices
+            .iter()
+            .map(|&index| instructions[index].offset)
+            .collect()
+    };
+    if threads <= 32 && alone(instructions, blocks, &written) {
+        return Ok(Plan {
+            written: offsets(&written),
+            alone: true,
+            ..Plan::default()
+        });
+    }
     let uses = instructions
         .iter()
         .map(|instruction| usage(instruction, trading, spilled))
         .collect::<Result<Vec<_>, _>>()?;
     let places = places::places(instructions, blocks, group);
-    let written = written(instructions, blocks, &held);
     let code = Code {
         instructions,
         blocks,
@@ -2329,18 +2378,13 @@ pub(super) fn plan(
     }
     trades.sort_unstable_by_key(|&(index, _)| index);
     Ok(Plan {
-        barriers: barriers
-            .into_iter()
-            .map(|index| instructions[index].offset)
-            .collect(),
+        barriers: offsets(&barriers),
         trades: trades
             .into_iter()
             .map(|(index, trade)| (instructions[index].offset, trade))
             .collect(),
-        written: written
-            .into_iter()
-            .map(|index| instructions[index].offset)
-            .collect(),
+        written: offsets(&written),
+        alone: false,
     })
 }
 
@@ -2723,6 +2767,30 @@ mod tests {
             0,
             &|thread| 6 + 7 + odd(thread),
         );
+    }
+
+    /// A lower half alone, its upper half starting no lane and turning none
+    /// on, takes lane masks as numbers as the console does.
+    #[test]
+    fn runs_a_lower_half_alone() {
+        let mut code = Code::default();
+        code.put(&[
+            offset(),
+            vop1("v_mov_b32", 1, inline(0)),
+            vopc("v_cmp_gt_u32", inline(20), 0),
+            sop1("s_and_saveexec_b64", 4, VCC),
+            sop1("s_bcnt1_i32_b64", 2, EXEC),
+            vop1("v_mov_b32", 1, 2),
+            sop2("s_or_b64", EXEC, EXEC, 4),
+        ]);
+        code.put(&result());
+        let words = code.done();
+        assert_eq!(refused(&words), Some("lane masks taken as numbers"));
+        for threads in [25, 32] {
+            check(&words, threads, 0, &|thread| {
+                if thread < 20 { 20 } else { 0 }
+            });
+        }
     }
 
     /// A group of one wave partly filled runs split, its halves' words of

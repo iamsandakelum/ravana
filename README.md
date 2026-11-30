@@ -556,11 +556,12 @@ Finally it runs the game's start-up code as normal.
 - **Content-addressed descriptors.** Console resource descriptors are resolved
   on the graphics card from their contents, so copying them costs nothing.
 - **Exact wave translation.** Console shaders keep their own control flow.
-  Where nothing ties the two halves of a 64-wide wave together, a compute
-  program runs each half as a 32-wide PC wave of its own (367 programs so
-  far); elsewhere each PC lane carries two console lanes. Work a program can
-  never use, such as the empty upper half of a pixel wave, is folded away
-  before the driver sees it.
+  A compute program runs each half of a 64-wide wave as a 32-wide PC wave of
+  its own, even where the halves are tied together: they trade what they
+  share through group memory, so every result is the console's (940 of the
+  1,154 such programs); elsewhere each PC lane carries two console lanes.
+  Work a program can never use, such as the empty upper half of a pixel
+  wave, is folded away before the driver sees it.
 - **No mid-game compiles.** Every pipeline the game can create is built ahead
   of time from the game's own pipeline cache.
 </details>

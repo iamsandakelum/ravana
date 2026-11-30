@@ -185,6 +185,9 @@ pub(crate) struct Translator<'a> {
     /// The offsets of the lane reads of lanes a lane write surely wrote, in
     /// order.
     written: Vec<u32>,
+    /// Whether the lower half of each wave of 64 runs alone, holding every
+    /// register as the console does, its upper half starting no lane.
+    alone: bool,
     /// The group-shared array the halves trade through, once made.
     traded: Option<Value>,
     /// This PC lane's index in its wave.
@@ -336,6 +339,7 @@ fn translate_with(
         translator.barriers.clone_from(&plan.barriers);
         translator.trades.clone_from(&plan.trades);
         translator.written.clone_from(&plan.written);
+        translator.alone = plan.alone;
     }
     translator.far_jumps = (0..instructions.len())
         .filter(|&at| {
@@ -439,6 +443,7 @@ impl<'a> Translator<'a> {
             barriers: Vec::new(),
             trades: Vec::new(),
             written: Vec::new(),
+            alone: false,
             traded: None,
             lane: undef,
             context: undef,
