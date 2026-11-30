@@ -580,8 +580,8 @@ fn build_pipeline(
 const CHECK_WORKERS: usize = 16;
 
 /// Validates and builds a pipeline of every program in `kept` on this PC's
-/// graphics card, on several threads, vertex and mesh programs with a plain
-/// pixel program; a report of those refused.
+/// graphics card, on several threads sharing one device, vertex and mesh
+/// programs with a plain pixel program; a report of those refused.
 ///
 /// # Errors
 ///
@@ -597,8 +597,8 @@ fn check_pipelines(kept: &[(String, Kind, Vec<u8>)]) -> Result<String> {
         .map_or(4, NonZero::get)
         .div_ceil(2)
         .clamp(1, CHECK_WORKERS);
+    let gpu = ravana_d3d::Gpu::new().context("creating a Direct3D 12 device")?;
     let check = || -> Result<()> {
-        let gpu = ravana_d3d::Gpu::new().context("creating a Direct3D 12 device")?;
         while let Some((name, kind, container)) = kept.get(next.fetch_add(1, Ordering::Relaxed)) {
             match ravana_d3d::validate_dxil(container) {
                 Some(Ok(())) => {

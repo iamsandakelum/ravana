@@ -73,7 +73,17 @@ impl Drop for Turn {
     }
 }
 
-/// A device on the high-performance adapter with one direct queue.
+/// The completion event's handle, which any thread may wait on or close.
+#[derive(Debug)]
+struct Event(HANDLE);
+
+unsafe impl Send for Event {}
+
+unsafe impl Sync for Event {}
+
+/// A device on the high-performance adapter with one direct queue. Threads
+/// may share one to make pipelines on it at once: only its making thread's
+/// turn at the card stands for them.
 #[derive(Debug)]
 pub struct Gpu {
     /// The device.
@@ -89,7 +99,7 @@ pub struct Gpu {
     /// Last value signalled on the fence.
     fence_value: u64,
     /// Event set when the fence reaches a value.
-    event: HANDLE,
+    event: Event,
     /// Queue timestamp ticks per second.
     timestamp_frequency: u64,
     /// This thread's turn at the card, given up after everything above.
@@ -157,7 +167,7 @@ impl Gpu {
             list,
             fence,
             fence_value: 0,
-            event,
+            event: Event(event),
             timestamp_frequency,
             _turn: turn,
         })
@@ -194,9 +204,9 @@ impl Gpu {
         })?;
         check("SetEventOnCompletion", unsafe {
             self.fence
-                .SetEventOnCompletion(self.fence_value, self.event)
+                .SetEventOnCompletion(self.fence_value, self.event.0)
         })?;
-        let waited = unsafe { WaitForSingleObject(self.event, RUN_LIMIT_MS) };
+        let waited = unsafe { WaitForSingleObject(self.event.0, RUN_LIMIT_MS) };
         if waited != WAIT_OBJECT_0 {
             return Err(D3dError::Timeout(RUN_LIMIT_MS / 1000));
         }
@@ -211,7 +221,7 @@ impl Drop for Gpu {
     /// late completion would set whatever came to hold the handle next.
     fn drop(&mut self) {
         if unsafe { self.fence.GetCompletedValue() } >= self.fence_value {
-            let _ = unsafe { CloseHandle(self.event) };
+            let _ = unsafe { CloseHandle(self.event.0) };
         }
     }
 }
@@ -222,6 +232,15 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::Gpu;
+
+    /// Compiles only for a type threads may share.
+    fn shared<T: Send + Sync>() {}
+
+    /// A device can be shared by threads making pipelines on it.
+    #[test]
+    fn threads_share_a_device() {
+        shared::<Gpu>();
+    }
 
     /// Devices made on several threads at once take turns: no two threads'
     /// devices live at the same time, while one thread may hold several.
