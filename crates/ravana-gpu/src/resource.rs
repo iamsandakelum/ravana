@@ -1044,6 +1044,9 @@ pub(crate) unsafe fn host_texture(resource: *mut c_void) -> Option<Arc<HostTextu
                 let layout = Texture::new(&desc, crate::pipes()).ok();
                 let bytes = layout.as_ref().map_or(0, |layout| layout.size);
                 let linear = layout.is_some_and(|layout| layout.swizzle == Swizzle::LINEAR);
+                if linear {
+                    describe_linear(&desc, state.address, bytes);
+                }
                 crate::refresh::note(
                     resource,
                     std::ptr::from_ref(state).addr(),
@@ -1071,6 +1074,40 @@ pub(crate) unsafe fn made_texture(resource: *mut c_void) -> Option<Arc<HostTextu
     }
     let state = unsafe { Object::<ResourceState>::get(resource) };
     state.host.get().and_then(Option::clone)
+}
+
+/// Linear textures described in the log so far.
+static LINEAR_DESCRIBED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many linear textures are described in the log.
+const LINEAR_LOGGED: u64 = 64;
+
+/// Logs linear texture `desc`, `bytes` long at `address`, the first
+/// [`LINEAR_LOGGED`] times: its shape, how its ends sit in their pages and
+/// the memory it lies in, which tell how its writes can be followed.
+fn describe_linear(desc: &TextureDesc, address: u64, bytes: u64) {
+    if LINEAR_DESCRIBED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= LINEAR_LOGGED {
+        return;
+    }
+    let region = usize::try_from(address)
+        .ok()
+        .and_then(|at| ravana_sys::vm::query(at).ok());
+    tracing::info!(
+        target: "d3d12",
+        address = format_args!("{address:#x}"),
+        bytes,
+        width = desc.width,
+        height = desc.height,
+        depth_or_array = desc.depth_or_array,
+        mips = desc.mips,
+        format = desc.format,
+        head = address & 0xFFF,
+        tail = (address + bytes) & 0xFFF,
+        kind = region.map_or(0, |region| region.kind),
+        protect = format_args!("{:#x}", region.map_or(0, |region| region.protect)),
+        allocation = format_args!("{:#x}", region.map_or(0, |region| region.allocation_base)),
+        "a linear texture, which the CPU writes"
+    );
 }
 
 /// The PC texture behind the texture at `resource` when the GPU writes it:
