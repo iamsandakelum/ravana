@@ -9,11 +9,13 @@
 
 use ravana_d3d::{Gpu, InputKind, TexelFormat, Texture, TextureView};
 
+use super::image::ORDER_BY_VIEWS;
 use super::run::{
     BASE, EXEC, Image, LITERAL, NULL, draw, entry, inline, opcode, smem, sop1, sop2, sopp, v, vop1,
     vop2, vopc,
 };
 use super::{Translation, translate};
+use crate::container::{Container, Tag};
 use crate::isa::Encoding;
 use crate::native::{Output, PixelInput, Program, Stage, StageIo, Usage, Vertex, VertexInput};
 use crate::signature::{Signature, SignatureElement, Signatures};
@@ -401,6 +403,21 @@ fn section_with(words: &[u32]) -> Result<Translation, super::Refusal> {
 
 /// The scalar field of `VCC`'s low word.
 const VCC_LO: u32 = 106;
+
+/// The features part's flag of rasterizer ordered views.
+const ORDERED_VIEWS: u64 = 0x1000;
+
+/// A section makes rasterizer ordered views only while ordering by views
+/// is on: game memory read in it, as the console's sections read their
+/// descriptors, as much as the images it writes.
+#[test]
+fn sections_order_views_only_while_ordering_by_views_is_on() {
+    let translation = section_with(&smem("s_load_dwordx2", 24, 2, NULL, 0)).unwrap();
+    let container = Container::parse(&translation.container).unwrap();
+    let part = container.part(Tag::SFI0).unwrap();
+    let features = u64::from_le_bytes(part[..8].try_into().unwrap());
+    assert_eq!(features & ORDERED_VIEWS != 0, ORDER_BY_VIEWS);
+}
 
 /// `EXEC` saved in `s[20:21]` and narrowed to the comparison's lanes, then
 /// a branch over the `skipped` instructions that lanes take one by one,
