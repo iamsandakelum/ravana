@@ -424,14 +424,15 @@ per BCPack read the game makes (its options, sizes and file), which
 - [x] Console audio hardware: the audio co-processor, compressed audio streams and the effects processor
 - [x] The game's own libraries, loaded and started by Ravana
 - [x] Console game services, offline and all Ravana's own: task queues, one signed-in player, saves, local storage on drive `S:`, the game's installation and its parts, networking, display and narration
-- [x] The game runs its frame loop at a steady 30 frames per second (nothing drawn yet)
+- [x] The game runs its frame loop at a steady 30 frames per second
 
 **Graphics**
 - [ ] **Console Direct3D 12 translated to PC Direct3D 12** ← next
   - [x] The game's graphics memory opened on the card where it lies, with a page directory shaders read through
   - [x] Texture views, buffer views and samplers written the way translated shaders read them
   - [x] The game's pipelines built from its own pipeline pack on background threads, without the game waiting
-  - [ ] The game's command lists recorded and run on the card
+  - [x] The game's command lists recorded and run on the card: its start screen is drawn, at 30 frames per second
+  - [ ] Textures the game places in its own memory without a resource, and pipelines it derives from others
 - [x] Every shader the game ships read and its console graphics code decoded, with nothing unknown (`ravana shaders`)
 - [x] PC shader programs written entirely by Ravana (no Microsoft compiler needed), accepted by Direct3D 12 and run on the graphics card
 - [ ] Shader recompiler: console GPU code to PC shaders (99.7 % of the game's programs so far)
