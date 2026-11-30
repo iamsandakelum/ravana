@@ -731,6 +731,7 @@ And two for shader and streaming reports:
   - [x] A draw never holds a frame longer than the rest of it for a pipeline still being built; passes over the whole screen wait up to 10 s and dispatches up to 3 s a frame, well under the game's own 30 s limit
   - [x] The game's command lists recorded and run on the card: its start screen is drawn, at 30 frames per second
   - [x] Textures the game places in its own memory without a resource, and pipelines it derives from others
+  - [x] Textures reach the card on a copy queue of their own, read from the game's memory by workers of their own while the game runs on; a playing video's frames are copied by the card straight from where the game decodes them, found changed by a sample of each, and a texture streamed in a level at a time shows each level as it arrives
 - [x] Every shader the game ships read and its console graphics code decoded, with nothing unknown (`ravana shaders`)
 - [x] PC shader programs written entirely by Ravana (no Microsoft compiler needed), accepted by Direct3D 12 and run on the graphics card
 - [ ] Shader recompiler: console GPU code to PC shaders (99.7 % of the game's programs so far)

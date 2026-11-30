@@ -124,6 +124,7 @@ pub(crate) fn prepare() {
                 ravana_core::vitals::card_from(card_memory);
                 crate::removal::watch();
                 crate::ring::warm(host.device());
+                crate::staging::warm();
                 crate::own::warm();
                 crate::title::attach(host.device());
             }

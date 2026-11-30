@@ -438,6 +438,10 @@ unsafe extern "system" fn copy_page_mappings(
         .collect();
     let title = title::title();
     let plan = title.remap(&batches, pool, pool_pages);
+    for &(destination, ranges) in &batches {
+        let pages: u64 = ranges.iter().map(|range| u64::from(range.count)).sum();
+        crate::partial::remapped(destination, pages << crate::directory::PAGE_BITS);
+    }
     let queue = unsafe { Object::<QueueState>::get(this) };
     let pages = plan.pages();
     let refused = plan.refused();
@@ -743,11 +747,14 @@ pub(crate) fn log_heartbeat(window: crate::beat::Window) {
             unreadable = uploaded.unreadable,
             unchanged = uploaded.unchanged,
             skipped = uploaded.skipped,
-            trusted = uploaded.trusted,
+            sampled = uploaded.sampled,
+            partial = uploaded.partial,
+            waiting = crate::partial::waiting(),
             ms = uploaded.micros / 1000,
             "textures uploaded"
         );
     }
+    crate::transfer::log(presented);
 }
 
 /// Logs the submissions to the PC's queues over the last `frames` frames:
