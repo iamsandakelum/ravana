@@ -108,6 +108,7 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             again,
             most,
             seconds,
+            all,
         } => warm::command(
             &config,
             warm::Options {
@@ -115,6 +116,7 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
                 again: *again,
                 most: *most,
                 limit: seconds.map(std::time::Duration::from_secs),
+                all: *all,
             },
         ),
         Command::Census { list } => {

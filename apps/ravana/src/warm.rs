@@ -1,7 +1,10 @@
 //! `ravana warm`: the game's pipelines built on this PC ahead of play, so
 //! that the game finds them in the graphics driver's cache instead of
-//! waiting for them; those earlier play waited for first, then those it drew
-//! with in the most runs, so a warm cut short has built what matters. The driver keeps what it builds by program and card,
+//! waiting for them. Only those earlier play drew with or waited for are
+//! built unless every one is asked for: a few thousand of the pack's tens of
+//! thousands and the many more the game derives. Those waited for come first,
+//! then those drawn with in the most runs, so a warm cut short has built what
+//! matters. The driver keeps what it builds by program and card,
 //! so the builds run in processes started as the prepared game image: each
 //! builds a run of the records of the game's pipeline pack, one after
 //! another, and tells of each on its output. A process that crashes or
@@ -84,6 +87,9 @@ pub(crate) struct Options {
     pub(crate) most: Option<usize>,
     /// Gives out records for at most this long.
     pub(crate) limit: Option<Duration>,
+    /// Builds every record of the pack and every derived pipeline, not only
+    /// those earlier play drew with or waited for.
+    pub(crate) all: bool,
 }
 
 /// What a warm did.
@@ -409,7 +415,9 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         until: options.limit.map(|limit| Instant::now() + limit),
     };
     let keys = greet(&shared, graphics + compute)?;
-    let (order, asked) = Order::read(config, &derived).sorted(pending, &keys, graphics + compute);
+    let (mut order, asked) =
+        Order::read(config, &derived).sorted(pending, &keys, graphics + compute);
+    let shown = scope(&mut order, asked, (before, total), options.all, &shared);
     *lock(&shared.queue) = runs(&order, asked);
     run_workers(&shared, &[panel.line(0), panel.line(1)], jobs);
     if let Some(why) = lock(&shared.failed).take() {
@@ -423,7 +431,7 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
     memory.sort_unstable();
     Ok(Outcome {
         started: true,
-        total: total as u64,
+        total: shown,
         before,
         built: shared.built.load(Ordering::Relaxed),
         refused: shared.refused.load(Ordering::Relaxed),
@@ -431,6 +439,27 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         taken: began.elapsed(),
         memory,
     })
+}
+
+/// The count the panel shows: every record when `all` is asked, `total`
+/// of them; otherwise `order` cut to its first `asked` records, those
+/// earlier play drew with or waited for, with the panel's stage and the
+/// count left told what that leaves, `before` of them built before.
+fn scope(
+    order: &mut Vec<usize>,
+    asked: usize,
+    (before, total): (u64, usize),
+    all: bool,
+    shared: &Shared<'_>,
+) -> u64 {
+    if all {
+        return total as u64;
+    }
+    order.truncate(asked);
+    shared.stage.begin(before + asked as u64);
+    shared.stage.reach(before);
+    shared.left.store(asked as u64, Ordering::Relaxed);
+    before + asked as u64
 }
 
 /// Shows on `stage` the pack of the archive at `archive` kept at `pack`:

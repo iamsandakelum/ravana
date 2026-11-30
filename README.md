@@ -279,8 +279,10 @@ game starts, so the game never waits for them while you play. A live panel shows
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
-The first time takes about a quarter of an hour; later starts skip it, and if
-you close it, it picks up where it stopped. Then the game starts, and the window becomes its panel:
+Only the pipelines earlier play drew with or waited for are built, a few
+thousand, so it takes a minute or two; the very first run has none yet, and the
+game builds what it draws as it goes. If you close it, it picks up where it
+stopped. Then the game starts, and the window becomes its panel:
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
@@ -340,7 +342,7 @@ move on.
 | Command | What it does |
 |---|---|
 | `ravana run [--no-warm] [--verbose] [--plain]` | Starts the game with Ravana underneath, as `ravana` with no command does, with its live panel in the window and the full log saved to a file. Pipelines not yet built on this PC are built first; `--no-warm` starts at once and leaves them to be built while the game plays. `--verbose` shows the log's lines above the panel, `--plain` shows them instead of it |
-| `ravana warm [--jobs <n>] [--for <seconds>] [--most <n>] [--again]` | Builds the game's pipelines ahead of play, with a live panel, and picks up where an earlier one stopped. `--jobs` sets how many build at once. `--for` and `--most` stop it after a time or a number of pipelines, to warm a little at a time; `--again` builds every one again |
+| `ravana warm [--all] [--jobs <n>] [--for <seconds>] [--most <n>] [--again]` | Builds ahead of play the pipelines earlier play drew with or waited for, with a live panel, and picks up where an earlier one stopped. `--all` builds every pipeline the game has instead, which takes hours. `--jobs` sets how many build at once. `--for` and `--most` stop it after a time or a number of pipelines, to warm a little at a time; `--again` builds every one again |
 | `ravana doctor` | Checks your PC and your dump. Changes nothing |
 | `ravana paths` | Shows where Ravana reads the game and where it keeps its own files |
 | `ravana controls [--defaults]` | Prints every key of every situation and what it presses on the controller, with your changes from `[controls]` (or without them) |

@@ -2,12 +2,15 @@
 //! `ravana warm`, so that what it builds ahead of play grows with what the
 //! game has asked for. Each is written once: the keys already in the file
 //! are read first, on the writer's own thread, and what is noted meanwhile
-//! waits for it.
+//! waits for it. The game derives far more pipelines than it ever draws
+//! with, so a run keeps only those earlier play drew with or waited for of
+//! what the file held, and writes the file again when that drops any.
+//! `ravana warm`'s own processes write nothing.
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
@@ -29,11 +32,14 @@ fn file() -> Option<PathBuf> {
 }
 
 /// The writer's end of the queue, its thread started the first time; `None`
-/// without a file to write to.
+/// without a file to write to, and in `ravana warm`'s processes.
 fn queue() -> Option<&'static Sender<Derivation>> {
     static QUEUE: OnceLock<Option<Sender<Derivation>>> = OnceLock::new();
     QUEUE
         .get_or_init(|| {
+            if std::env::var_os("RAVANA_WARM").is_some() {
+                return None;
+            }
             let path = file()?;
             let (sender, receiver) = channel();
             std::thread::Builder::new()
@@ -57,19 +63,61 @@ pub(crate) fn note(key: &Key, base: &Key, parts: &[u8]) {
     }
 }
 
-/// The writer: reads the keys in the file at `path`, cutting off an entry
-/// cut short, then adds each derivation from `queue` not in it yet,
-/// writing every [`WRITE_EVERY`].
+/// The keys of the pipelines earlier play drew with or waited for.
+fn earlier() -> HashSet<Key> {
+    super::history::USED
+        .earlier_keys()
+        .union(super::history::WAITED.earlier_keys())
+        .copied()
+        .collect()
+}
+
+/// The derivations of `entries` whose pipelines are among `drawn`.
+fn drawn_of(entries: Vec<Derivation>, drawn: &HashSet<Key>) -> Vec<Derivation> {
+    entries
+        .into_iter()
+        .filter(|derivation| drawn.contains(&derivation.key))
+        .collect()
+}
+
+/// Writes `kept` to the file at `path` in place of what it held, through a
+/// file beside it, so a run that stops halfway leaves the old one whole.
+fn rewrite(path: &Path, kept: &[Derivation]) -> std::io::Result<()> {
+    let mut bytes = Vec::new();
+    for derivation in kept {
+        derived::encode(derivation, &mut bytes);
+    }
+    let aside = path.with_extension("bin.new");
+    std::fs::write(&aside, &bytes)?;
+    std::fs::rename(&aside, path)
+}
+
+/// The writer: reads the derivations in the file at `path`, keeps those
+/// earlier play drew with or waited for and writes the file again when
+/// that drops any or an entry was cut short, then adds each derivation from
+/// `queue` not in it yet, writing every [`WRITE_EVERY`].
 fn write(path: &PathBuf, queue: &Receiver<Derivation>) {
     let bytes = std::fs::read(path).unwrap_or_default();
     let (entries, end) = derived::decode(&bytes);
-    if end < bytes.len()
-        && let Ok(file) = OpenOptions::new().write(true).open(path)
-    {
-        let _ = file.set_len(end as u64);
-    }
-    let mut known: HashSet<Key> = entries.into_iter().map(|entry| entry.key).collect();
+    let whole = end == bytes.len();
     drop(bytes);
+    let read = entries.len();
+    let kept = drawn_of(entries, &earlier());
+    if kept.len() < read || !whole {
+        match rewrite(path, &kept) {
+            Ok(()) => tracing::info!(
+                target: "pipelines",
+                kept = kept.len(),
+                dropped = read - kept.len(),
+                "derived pipelines kept: those earlier play drew with or waited for"
+            ),
+            Err(error) => {
+                tracing::warn!(target: "pipelines", %error, "the derived pipelines are not written down");
+                return;
+            }
+        }
+    }
+    let mut known: HashSet<Key> = kept.into_iter().map(|entry| entry.key).collect();
     let mut pending = Vec::new();
     let mut added = 0_usize;
     loop {
@@ -97,5 +145,35 @@ fn write(path: &PathBuf, queue: &Receiver<Derivation>) {
         if over {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use ravana_shader::pack::derived::Derivation;
+
+    use super::drawn_of;
+
+    /// A derivation of the pipeline whose key starts with `first`.
+    fn derivation(first: u8) -> Derivation {
+        let mut key = [0_u8; 32];
+        key[0] = first;
+        Derivation {
+            key,
+            base: [9; 32],
+            parts: Vec::new(),
+        }
+    }
+
+    /// Only derivations of pipelines earlier play drew with are kept, in
+    /// their order.
+    #[test]
+    fn keeps_only_pipelines_drawn_before() {
+        let drawn: HashSet<[u8; 32]> = [derivation(1).key, derivation(3).key].into_iter().collect();
+        let kept = drawn_of(vec![derivation(1), derivation(2), derivation(3)], &drawn);
+        let firsts: Vec<u8> = kept.iter().map(|entry| entry.key[0]).collect();
+        assert_eq!(firsts, [1, 3]);
     }
 }
