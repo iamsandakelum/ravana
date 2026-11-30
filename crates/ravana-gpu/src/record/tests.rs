@@ -359,6 +359,101 @@ fn copies_between_title_memory() {
     }
 }
 
+/// Clears of unordered-access views of buffers write the value over the
+/// title memory the view covers, raw or typed, on direct and compute
+/// lists.
+#[test]
+fn clears_buffer_views() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::title::attach_for_tests(host.device());
+    let views: [([u32; 10], u32); 2] = [
+        ([39, 1, 0, 0, 64, 0, 0, 0, 1, 0], 7),
+        ([42, 1, 0, 0, 64, 0, 0, 0, 0, 0], 9),
+    ];
+    for kind in [0, 2] {
+        for (desc, value) in views {
+            let memory = crate::own::copy(&[0xFF; 256], 256).unwrap();
+            let buffer = crate::resource::buffer_for_tests(memory, 256);
+            assert!(crate::title::title().wait_open(std::time::Duration::from_secs(10)));
+            let slot = Box::new([0_u32; 8]);
+            let at = std::ptr::from_ref(slot.as_ref()).expose_provenance() as u64;
+            unsafe {
+                crate::descriptor::create_unordered_access_view(
+                    std::ptr::null_mut(),
+                    buffer,
+                    std::ptr::null_mut(),
+                    &raw const desc,
+                    at,
+                );
+            }
+            let list = console_list(kind);
+            let values = [value, 0, 0, 0];
+            unsafe {
+                calls::clear_unordered_uint(
+                    list,
+                    at,
+                    at,
+                    buffer,
+                    &raw const values,
+                    0,
+                    std::ptr::null(),
+                );
+            };
+            run(list, kind);
+            let cleared =
+                std::ptr::with_exposed_provenance::<[u32; 64]>(usize::try_from(memory).unwrap());
+            assert!(
+                unsafe { cleared.read_volatile() }
+                    .iter()
+                    .all(|&word| word == value)
+            );
+        }
+    }
+}
+
+/// A clear of an unordered-access view of a texture reaches the PC
+/// texture through the view's group, every texel.
+#[test]
+fn clears_texture_views() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let device = host.device().clone();
+    crate::title::attach_for_tests(&device);
+    let target = crate::resource::target_for_tests(SIZE, SIZE, TARGET_FORMAT);
+    assert!(!target.is_null());
+    let slot = Box::new([0_u32; 8]);
+    let at = std::ptr::from_ref(slot.as_ref()).expose_provenance() as u64;
+    unsafe {
+        crate::descriptor::create_unordered_access_view(
+            std::ptr::null_mut(),
+            target,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            at,
+        );
+    }
+    let list = console_list(0);
+    barrier(
+        list,
+        &texture_barrier(target, [0, 0x1000], [0x8000_0000, 0x10], [0, 3]),
+    );
+    let values = [0.25_f32; 4];
+    unsafe {
+        calls::clear_unordered_float(list, at, at, target, &raw const values, 0, std::ptr::null());
+    };
+    barrier(
+        list,
+        &texture_barrier(target, [0x1000, 0x200], [0x10, 0x800], [3, 7]),
+    );
+    run(list, 0);
+    let texture = unsafe { crate::resource::host_texture(target) }.unwrap();
+    let texels = read_back(&device, texture.resource());
+    assert!(texels.iter().all(|&texel| (texel - 0.25).abs() < 1e-6));
+}
+
 /// Rectangle lists drawn through a console list land in the PC texture
 /// behind the console render target exactly as drawn directly: every
 /// state call, the vertex buffer in title memory, the target's record,

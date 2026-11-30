@@ -14,6 +14,7 @@ mod indirect;
 mod query;
 #[cfg(test)]
 mod tests;
+mod unordered;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,6 +35,7 @@ pub(crate) use self::draw::{
     COMPUTE, DRAW_TIMES, Dropped, GRAPHICS, IndexView, VertexView, counts as draw_counts,
 };
 pub(crate) use self::query::counts as query_counts;
+pub(crate) use self::unordered::{Values, counts as unordered_counts};
 use crate::fence::Fence;
 use crate::gate::{self, AddressFence, Gate, compare};
 use crate::pool::{self, Kind};
@@ -121,6 +123,9 @@ pub(crate) struct Recorder {
     bound: Bound,
     /// The run of draws going on in a traced frame.
     run: Option<checkpoint::Run>,
+    /// The predicate the list's work runs under: the arena bytes it reads
+    /// and the operation, since `SetPredication`.
+    predicate: Option<(title::Resolved, u32)>,
 }
 
 impl Recorder {
@@ -137,6 +142,7 @@ impl Recorder {
             state: State::default(),
             bound: Bound::default(),
             run: None,
+            predicate: None,
         }
     }
 
@@ -152,6 +158,9 @@ impl Recorder {
                 tracing::warn!(target: "d3d12", %error, "a PC list would not reset");
                 self.spare.push(list);
                 return None;
+            }
+            if let Some(predicate) = self.predicate {
+                query::predicate(&list, Some(predicate));
             }
             self.open = Some(list);
             self.bound = Bound::default();
@@ -212,6 +221,7 @@ impl Recorder {
         self.ring.give_back(stamp);
         self.wait = None;
         self.run = None;
+        self.predicate = None;
     }
 
     /// Gives everything back for good, to be used again once the GPU has

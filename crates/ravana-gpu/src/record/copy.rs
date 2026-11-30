@@ -7,13 +7,13 @@
 //! is dropped and counted.
 
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use std::mem::ManuallyDrop;
-
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BOX, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT,
-    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_BOX, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOLVE_MODE_AVERAGE,
+    D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     ID3D12Resource,
 };
@@ -230,6 +230,73 @@ impl Recorder {
     pub(crate) fn copy_memory_x(&mut self, destination: u64, source: u64, bytes: u64) {
         let recorded = self.copy_memory(destination, source, bytes);
         count(recorded);
+    }
+
+    /// `ResolveSubresource(destination, its subresource, source, its
+    /// subresource, format)`: between the PC textures behind both, the
+    /// source clipped to the destination when it is larger; whether it
+    /// was recorded.
+    ///
+    /// # Safety
+    ///
+    /// Both are null or resources of Ravana's.
+    pub(crate) unsafe fn resolve(
+        &mut self,
+        destination: *mut c_void,
+        to: u32,
+        source: *mut c_void,
+        from: u32,
+        format: u32,
+    ) -> bool {
+        let textures = (
+            unsafe { crate::resource::host_texture(destination) },
+            unsafe { crate::resource::host_texture(source) },
+        );
+        let (Some(target), Some(samples)) = textures else {
+            count(false);
+            return false;
+        };
+        let format = DXGI_FORMAT(target.view_format(format).cast_signed());
+        let (wide, high) = (unsafe { target.resource().GetDesc() }, unsafe {
+            samples.resource().GetDesc()
+        });
+        let clipped = RECT {
+            left: 0,
+            top: 0,
+            right: i32::try_from(wide.Width.min(high.Width)).unwrap_or(i32::MAX),
+            bottom: i32::try_from(wide.Height.min(high.Height)).unwrap_or(i32::MAX),
+        };
+        let whole = wide.Width == high.Width && wide.Height == high.Height;
+        let recorded = self.list().is_some_and(|list| {
+            if whole {
+                unsafe {
+                    list.ResolveSubresource(
+                        target.resource(),
+                        to,
+                        samples.resource(),
+                        from,
+                        format,
+                    );
+                };
+            } else {
+                unsafe {
+                    list.ResolveSubresourceRegion(
+                        target.resource(),
+                        to,
+                        0,
+                        0,
+                        samples.resource(),
+                        from,
+                        Some(&raw const clipped),
+                        format,
+                        D3D12_RESOLVE_MODE_AVERAGE,
+                    );
+                }
+            }
+            true
+        });
+        count(recorded);
+        recorded
     }
 
     /// `CopyResource(destination, source)`: buffers whole between their

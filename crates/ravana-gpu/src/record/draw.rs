@@ -445,7 +445,7 @@ pub(crate) fn pc_topology(console: u32, drawn: Topology) -> Option<D3D_PRIMITIVE
 /// # Safety
 ///
 /// `values` is null or points to `count` readable values.
-unsafe fn read_all<T: Copy>(values: *const T, count: u32, most: usize) -> Vec<T> {
+pub(super) unsafe fn read_all<T: Copy>(values: *const T, count: u32, most: usize) -> Vec<T> {
     if values.is_null() {
         return Vec::new();
     }
@@ -784,7 +784,10 @@ impl Recorder {
 
     /// The PC list with the views, samplers and the root signature of bind
     /// point `point` set.
-    fn ready_list(&mut self, point: usize) -> Result<ID3D12GraphicsCommandList7, Dropped> {
+    pub(super) fn ready_list(
+        &mut self,
+        point: usize,
+    ) -> Result<ID3D12GraphicsCommandList7, Dropped> {
         let views = crate::title::title().views().ok_or(Dropped::Device)?;
         let samplers = crate::sampler::samplers().ok_or(Dropped::Device)?;
         let roots = roots().ok_or(Dropped::Device)?;

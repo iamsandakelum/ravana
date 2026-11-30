@@ -200,6 +200,17 @@ impl HostTexture {
         groups.push(Group { key, slots });
         Some(first)
     }
+
+    /// What the group of views whose first slot is `first` shows, when it
+    /// is one of this texture's.
+    pub(crate) fn group_key(&self, first: u32) -> Option<crate::group::Key> {
+        self.groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|group| group.slots.start == first)
+            .map(|group| group.key)
+    }
 }
 
 impl Drop for HostTexture {
