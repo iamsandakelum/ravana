@@ -7,9 +7,12 @@ pub mod guard;
 pub mod logging;
 pub mod memory;
 pub mod output;
+pub mod panel;
 pub mod progress;
+pub mod relay;
 pub mod screen;
 pub mod stats;
+pub mod vitals;
 
 pub use config::{Config, ConfigOverrides};
 pub use console::Console;

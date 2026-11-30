@@ -16,6 +16,10 @@ mod threads;
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use ravana_core::logging::{Lines, LogOptions};
+use ravana_core::relay;
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -32,6 +36,10 @@ type TlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
 /// The game's TLS callbacks, once bootstrap has bound its imports.
 static TLS_CALLBACKS: OnceLock<(usize, Vec<usize>)> = OnceLock::new();
 
+/// How long the launcher's relay is given to take the last events before
+/// the process ends.
+const RELAY_DEADLINE: Duration = Duration::from_millis(500);
+
 /// Entry of the prepared game executable: binds its imports, runs its TLS
 /// callbacks and calls its original entry point, then ends the process with
 /// the game's exit code.
@@ -44,6 +52,7 @@ pub extern "system" fn rv_bootstrap() -> u32 {
             1
         }
     };
+    relay::flush(RELAY_DEADLINE);
     unsafe { ExitProcess(code) }
 }
 
@@ -144,12 +153,26 @@ fn mount_drives() {
     ravana_hle::mount(&game, &temp, &home.join("data"));
 }
 
-/// Starts logging to the file the launcher named, if any.
+/// Starts logging to the file the launcher named, if any, and to the
+/// launcher's live panel through the pipe it handed down, else to the
+/// console.
 fn init_logging() {
+    let start = Instant::now();
     let file = std::env::var_os("RAVANA_LOG_FILE").map(std::path::PathBuf::from);
-    let _ = ravana_core::logging::init(&ravana_core::logging::LogOptions {
+    let lines = match std::env::var(relay::ENV) {
+        Ok(value) => value
+            .parse()
+            .ok()
+            .and_then(ravana_sys::process::inherited_pipe)
+            .and_then(|pipe| relay::start(pipe, start))
+            .map_or(Lines::Nowhere, Lines::Relay),
+        Err(_) => Lines::Console,
+    };
+    let _ = ravana_core::logging::init(&LogOptions {
         default_filter: "info",
         file: file.as_deref(),
+        lines,
+        start,
     });
 }
 

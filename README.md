@@ -254,7 +254,7 @@ play. A live panel shows how far it is:
 │ RAVANA · warming pipelines                NVIDIA GeForce RTX 5070 Laptop GPU │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ √ pack        ━━━━━━━━━━━━━━━━━━━━━━ 100%              393.1 MiB       2.1 s │
-│ ● pipelines   ━━━━━━━━━━╸───────────  47%        13,237 / 28,164        18/s │
+│ ● pipelines   ━━━━━━━━━━╸───────────  46%        13,237 / 28,164        18/s │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ built 13,180 · queued 14,927 · refused 57 · set aside 0                      │
 │ workers ■■■■■■■■■■■□□□□□  11 of 16 building · free memory 13.9 GiB           │

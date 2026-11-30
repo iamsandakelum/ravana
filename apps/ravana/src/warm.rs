@@ -457,15 +457,7 @@ fn run_workers(shared: &Shared<'_>, lines: &[Arc<Line>; 2], jobs: usize) {
 
 /// The live panel on standard error, when it is a console.
 fn surface() -> Option<Surface> {
-    if !std::io::stderr().is_terminal() {
-        return None;
-    }
-    ravana_sys::console::enable_colour();
-    ravana_sys::console::restore_on_interrupt();
-    Some(Surface {
-        colour: std::env::var_os("NO_COLOR").is_none(),
-        width: ravana_sys::console::width,
-    })
+    crate::terminal::surface()
 }
 
 /// Where the pack of the archive at `archive` is kept unpacked: in Ravana's

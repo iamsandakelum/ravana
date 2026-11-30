@@ -14,6 +14,7 @@ mod paths;
 mod report;
 mod run;
 mod shaders;
+mod terminal;
 mod units;
 mod warm;
 mod zip;

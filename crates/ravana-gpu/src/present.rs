@@ -1175,6 +1175,7 @@ impl Presenter {
         } else {
             None
         };
+        ravana_core::vitals::presented(since);
         {
             let mut times = lock(&FRAME_TIMES);
             times.0.extend(since);
