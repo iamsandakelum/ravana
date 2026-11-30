@@ -1,25 +1,30 @@
 //! The game's window. The game makes an ordinary Windows window with the
-//! default window procedure and pumps its messages itself. Ravana fits that
-//! window to the screen at the game's shape, paints it black until frames
-//! arrive, ends the game properly when it is closed, and hands the window to
-//! whoever presents the frames.
+//! default window procedure and pumps its messages itself. Ravana shows that
+//! window full screen and borderless on its display, so frames can go to
+//! the display without the desktop composing them, or fits it to the screen
+//! at the game's shape with `RAVANA_WINDOWED=1`; Alt+Enter switches between
+//! the two. It paints the window black until frames arrive, ends the game
+//! properly when it is closed, and hands the window to whoever presents the
+//! frames.
 
 use std::ffi::{c_char, c_void};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HDC, MONITOR_DEFAULTTOPRIMARY,
-    MONITORINFO, MonitorFromPoint,
+    BLACK_BRUSH, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HDC, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CW_USEDEFAULT, CallWindowProcA, CallWindowProcW, CreateWindowExA,
-    CreateWindowExW, GWLP_WNDPROC, GetClientRect, HMENU, SetWindowLongPtrA, SetWindowLongPtrW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_ERASEBKGND, WNDPROC,
+    CreateWindowExW, GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetWindowLongPtrW, GetWindowRect,
+    HMENU, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SetWindowLongPtrA,
+    SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_ERASEBKGND,
+    WM_SYSCHAR, WM_SYSKEYDOWN, WNDPROC, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCSTR, PCWSTR};
 
@@ -39,6 +44,31 @@ static LISTENER: OnceLock<fn(usize)> = OnceLock::new();
 
 /// The client size of a window made without one.
 const DEFAULT_SIZE: (i32, i32) = (1920, 1080);
+
+/// The Enter key, as `WM_SYSKEYDOWN` names it.
+const ENTER: usize = 0x0D;
+
+/// The bit of a key message's flags set while Alt is held.
+const ALT_HELD: isize = 1 << 29;
+
+/// The bit of a key message's flags set when the key was down already.
+const REPEATED: isize = 1 << 30;
+
+/// Whether the game's window fills its display.
+static FULL_SCREEN: AtomicBool = AtomicBool::new(false);
+
+/// The game's window as a window on the desktop: its style and place, to
+/// go back to from full screen.
+#[derive(Debug, Clone, Copy)]
+struct Windowed {
+    /// The style.
+    style: isize,
+    /// The place, frame included.
+    place: RECT,
+}
+
+/// The game's window on the desktop, while it fills its display.
+static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 
 /// A window procedure.
 type Procedure = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
@@ -177,6 +207,102 @@ unsafe fn adopt(window: HWND, wide: bool) {
     }
 }
 
+/// Whether the game's window starts on the desktop: `RAVANA_WINDOWED=1`.
+fn starts_windowed() -> bool {
+    std::env::var_os("RAVANA_WINDOWED").is_some_and(|value| value == "1")
+}
+
+/// Whether the game's window fills its display.
+pub fn full_screen() -> bool {
+    FULL_SCREEN.load(Ordering::Acquire)
+}
+
+/// The whole of the display `window` is on.
+fn display_of(window: HWND) -> Option<RECT> {
+    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(0),
+        ..MONITORINFO::default()
+    };
+    unsafe { GetMonitorInfoW(monitor, &raw mut info) }
+        .as_bool()
+        .then_some(info.rcMonitor)
+}
+
+/// The style bits of `style`, as a window long.
+fn long(style: WINDOW_STYLE) -> isize {
+    isize::try_from(style.0).unwrap_or(0)
+}
+
+/// Puts `window` at `at` with style `style`.
+fn put(window: HWND, style: isize, at: RECT) {
+    unsafe { SetWindowLongPtrW(window, GWL_STYLE, style) };
+    let moved = unsafe {
+        SetWindowPos(
+            window,
+            Some(HWND_TOP),
+            at.left,
+            at.top,
+            at.right - at.left,
+            at.bottom - at.top,
+            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )
+    };
+    if let Err(error) = moved {
+        tracing::warn!(target: "window", %error, "the game's window could not be moved");
+    }
+}
+
+/// Makes `window` fill its display without a frame, keeping where it was
+/// on the desktop.
+fn enter_full_screen(window: HWND) {
+    let Some(screen) = display_of(window) else {
+        return;
+    };
+    let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) };
+    let mut was = RECT::default();
+    if unsafe { GetWindowRect(window, &raw mut was) }.is_err() {
+        return;
+    }
+    *WINDOWED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Windowed { style, place: was });
+    put(window, long(WS_POPUP) | (style & long(WS_VISIBLE)), screen);
+    FULL_SCREEN.store(true, Ordering::Release);
+    tracing::info!(
+        target: "window",
+        width = screen.right - screen.left,
+        height = screen.bottom - screen.top,
+        "the game's window fills its display"
+    );
+}
+
+/// Puts `window` back on the desktop where it was.
+fn leave_full_screen(window: HWND) {
+    let Some(windowed) = WINDOWED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    else {
+        return;
+    };
+    let visible = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } & long(WS_VISIBLE);
+    put(
+        window,
+        (windowed.style & !long(WS_VISIBLE)) | visible,
+        windowed.place,
+    );
+    FULL_SCREEN.store(false, Ordering::Release);
+    tracing::info!(target: "window", "the game's window is on the desktop");
+}
+
+/// Switches `window` between filling its display and the desktop.
+fn switch(window: HWND) {
+    if full_screen() {
+        leave_full_screen(window);
+    } else {
+        enter_full_screen(window);
+    }
+}
+
 /// Whether a window with `parent` is the game's main window, still to be
 /// made.
 fn is_main(parent: *mut c_void) -> bool {
@@ -232,6 +358,9 @@ unsafe extern "system" fn create_window_narrow(
     };
     if main {
         unsafe { adopt(window, false) };
+        if !starts_windowed() {
+            enter_full_screen(window);
+        }
     }
     window.0
 }
@@ -285,6 +414,9 @@ unsafe extern "system" fn create_window_wide(
     };
     if main {
         unsafe { adopt(window, true) };
+        if !starts_windowed() {
+            enter_full_screen(window);
+        }
     }
     window.0
 }
@@ -302,8 +434,9 @@ unsafe fn erase(window: HWND, context: HDC) {
     }
 }
 
-/// Ravana's window procedure: closing ends the game as on the console, and
-/// the background is black; the rest goes to the game's procedure.
+/// Ravana's window procedure: closing ends the game as on the console, the
+/// background is black, and Alt+Enter switches between full screen and the
+/// desktop; the rest goes to the game's procedure.
 ///
 /// # Safety
 ///
@@ -323,6 +456,13 @@ unsafe extern "system" fn window_procedure(
             unsafe { erase(window, HDC(std::ptr::with_exposed_provenance_mut(wparam.0))) };
             return LRESULT(1);
         }
+        WM_SYSKEYDOWN if wparam.0 == ENTER && lparam.0 & ALT_HELD != 0 => {
+            if lparam.0 & REPEATED == 0 {
+                switch(window);
+            }
+            return LRESULT(0);
+        }
+        WM_SYSCHAR if wparam.0 == ENTER && lparam.0 & ALT_HELD != 0 => return LRESULT(0),
         _ => {}
     }
     let previous =

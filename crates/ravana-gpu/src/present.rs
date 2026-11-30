@@ -1,9 +1,16 @@
-//! Frames shown in the game's window: a swap chain on the PC's graphics
-//! device, driven by the game's own presents from a thread of its own, so
-//! the game's render thread never waits on the display. Each frame shows
-//! the PC texture behind the game's front buffer, drawn through its source
-//! rectangle into its place on the screen, scaled to fit and bordered in
-//! black.
+//! Frames shown in the game's window: a flip-model swap chain on the PC's
+//! graphics device, driven by the game's own presents from a thread of its
+//! own, so the game's render thread never waits on the display. Each frame
+//! shows the PC texture behind the game's front buffer, drawn through its
+//! source rectangle into its place on the screen at the display's own
+//! resolution, scaled to fit and bordered in black. A window that fills its
+//! display lets the swap chain go to the display without the desktop
+//! composing it, and the route frames take is logged: `presented through:
+//! direct scanout` or `composed`. On a display with a variable refresh
+//! range each frame goes out as soon as it is presented, so the display
+//! refreshes when the game's own frame clock says and every frame shows for
+//! as long as the game paced it; elsewhere, and with `RAVANA_PRESENT=vsync`
+//! or once the card refuses such a present, frames wait for the refresh.
 //!
 //! The GPU keeps the order: the game's queue signals when a frame's work is
 //! done, the presenter's queue waits for that before drawing the frame and
@@ -47,16 +54,19 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_FRAME_PRESENTATION_MODE_COMPOSED, DXGI_FRAME_STATISTICS, DXGI_FRAME_STATISTICS_MEDIA,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory1, IDXGIFactory2, IDXGISwapChain2,
-    IDXGISwapChain3,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory2, IDXGIFactory5,
+    IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChainMedia,
 };
+use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::System::Threading::{
     CreateEventW, INFINITE, WaitForSingleObject, WaitForSingleObjectEx,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 use windows::core::Interface;
 
 use crate::host;
@@ -72,6 +82,66 @@ const DISPLAY_WAIT_MS: u32 = 1000;
 /// How long the presenter waits for the game's queue to submit a frame's
 /// signal before it draws the frame as it is.
 const SIGNAL_WAIT: Duration = Duration::from_secs(2);
+
+/// Presents between looks at the route frames take to the display, and
+/// before the first.
+const ROUTE_EVERY: u32 = 150;
+
+/// The times between presents and between frames the display showed, in
+/// microseconds, since the heartbeat last took them.
+static FRAME_TIMES: Mutex<(Vec<u32>, Vec<u32>)> = Mutex::new((Vec::new(), Vec::new()));
+
+/// How times spread: how many, the median, the 99th percentile and the
+/// largest, in microseconds.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Spread {
+    /// How many.
+    pub(crate) count: usize,
+    /// The median.
+    pub(crate) p50: u32,
+    /// The 99th percentile.
+    pub(crate) p99: u32,
+    /// The largest.
+    pub(crate) largest: u32,
+}
+
+/// How `times` spread, sorting them.
+fn spread(times: &mut [u32]) -> Spread {
+    times.sort_unstable();
+    let at = |fraction: usize| {
+        times
+            .get((times.len() * fraction).div_ceil(100).saturating_sub(1))
+            .copied()
+            .unwrap_or(0)
+    };
+    Spread {
+        count: times.len(),
+        p50: at(50),
+        p99: at(99),
+        largest: times.last().copied().unwrap_or(0),
+    }
+}
+
+/// How the times between presents and between frames the display showed
+/// spread since the last call.
+pub(crate) fn frame_times() -> (Spread, Spread) {
+    let mut times = lock(&FRAME_TIMES);
+    let presents = spread(&mut times.0);
+    let shown = spread(&mut times.1);
+    times.0.clear();
+    times.1.clear();
+    (presents, shown)
+}
+
+/// Ticks of the performance counter per second.
+fn ticks_per_second() -> u64 {
+    static TICKS: OnceLock<u64> = OnceLock::new();
+    *TICKS.get_or_init(|| {
+        let mut ticks = 0_i64;
+        let _ = unsafe { QueryPerformanceFrequency(&raw mut ticks) };
+        u64::try_from(ticks).unwrap_or(0).max(1)
+    })
+}
 
 /// The colour shown until the game's frames are.
 const BLANK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -92,7 +162,18 @@ Corner vs(uint id : SV_VertexID) {
     return corner;
 }
 float4 ps(Corner corner) : SV_Target {
-    return float4(frame.SampleLevel(smooth, corner.uv, 0.0).rgb, 1.0);
+    float2 size;
+    frame.GetDimensions(size.x, size.y);
+    float2 step = max(abs(ddx(corner.uv)), abs(ddy(corner.uv)));
+    if (step.x * size.x <= 1.0 && step.y * size.y <= 1.0) {
+        return float4(frame.SampleLevel(smooth, corner.uv, 0.0).rgb, 1.0);
+    }
+    float2 quarter = step * 0.25;
+    float3 sum = frame.SampleLevel(smooth, corner.uv + float2(-quarter.x, -quarter.y), 0.0).rgb
+        + frame.SampleLevel(smooth, corner.uv + float2(quarter.x, -quarter.y), 0.0).rgb
+        + frame.SampleLevel(smooth, corner.uv + float2(-quarter.x, quarter.y), 0.0).rgb
+        + frame.SampleLevel(smooth, corner.uv + float2(quarter.x, quarter.y), 0.0).rgb;
+    return float4(sum * 0.25, 1.0);
 }
 ";
 
@@ -241,6 +322,7 @@ pub(crate) fn frame(shown: Option<Shown>, value: Option<u64>) {
 /// The presenter's thread: one frame shown for each the game finishes,
 /// skipping those it falls behind on.
 fn serve(window: usize) {
+    host::keep_on_fast_cores("present");
     let window = HWND(std::ptr::with_exposed_provenance_mut(window));
     let mut presenter = match Presenter::new(window) {
         Ok(presenter) => presenter,
@@ -346,6 +428,63 @@ struct Presenter {
     holding: bool,
     /// The last order value the presenter's queue signalled done.
     released: u64,
+    /// Whether frames may go to the display between its refreshes.
+    tearing: Tearing,
+    /// The variable refresh range of the display frames go to, in hertz,
+    /// when it has one.
+    range: Option<(u32, u32)>,
+    /// The factory, to name the display frames go to.
+    factory: IDXGIFactory1,
+    /// When the last frame was presented.
+    last: Option<Instant>,
+    /// The present count and time of the last frame the display showed, as
+    /// DXGI reports them.
+    shown: (u32, i64),
+    /// Presents since the route frames take was last looked at.
+    since_route: u32,
+    /// The route last logged: whether straight to the display, and the
+    /// display.
+    route: Option<(bool, String)>,
+}
+
+/// Whether frames may go to the display between its refreshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tearing {
+    /// The swap chain cannot, or `RAVANA_PRESENT=vsync` asks it not to.
+    Never,
+    /// It may.
+    Allowed,
+    /// The card refused a present asking for it, so none asks any more.
+    Refused,
+}
+
+/// The swap chain's flags: waitable, and showing frames between refreshes
+/// where `tearing` says it may.
+fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    let waitable = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+    if tearing {
+        DXGI_SWAP_CHAIN_FLAG(waitable | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0)
+    } else {
+        DXGI_SWAP_CHAIN_FLAG(waitable)
+    }
+}
+
+/// Whether `factory`'s swap chains may show frames between refreshes, as
+/// variable refresh and showing frames at once need.
+fn allows_tearing(factory: &IDXGIFactory2) -> bool {
+    let Ok(factory) = factory.cast::<IDXGIFactory5>() else {
+        return false;
+    };
+    let mut allowed = windows::core::BOOL::default();
+    let size = u32::try_from(size_of::<windows::core::BOOL>()).unwrap_or(0);
+    let answered = unsafe {
+        factory.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut allowed).cast(),
+            size,
+        )
+    };
+    answered.is_ok() && allowed.as_bool()
 }
 
 /// What draws a frame into a buffer.
@@ -544,9 +683,13 @@ impl Presenter {
         let queue: ID3D12CommandQueue =
             unsafe { device.CreateCommandQueue(&raw const queue_desc) }?;
         let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }?;
+        let listed: IDXGIFactory1 = factory.cast()?;
+        crate::display::log(&listed);
         let size = client_size(window);
         let size = (size.0.max(1), size.1.max(1));
-        let flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        let tearing = allows_tearing(&factory);
+        let vsync = std::env::var_os("RAVANA_PRESENT").is_some_and(|value| value == "vsync");
+        let flags = chain_flags(tearing);
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: size.0,
             Height: size.1,
@@ -609,12 +752,24 @@ impl Presenter {
             blit: None,
             holding: false,
             released: 0,
+            tearing: if tearing && !vsync {
+                Tearing::Allowed
+            } else {
+                Tearing::Never
+            },
+            range: None,
+            factory: listed,
+            last: None,
+            shown: (0, 0),
+            since_route: 0,
+            route: None,
         };
         presenter.blit = Blit::new(&presenter.device)
             .inspect_err(|error| tracing::warn!(target: "d3d12", error, "frames cannot be drawn into the window; they stay black"))
             .ok();
         presenter.make_targets()?;
-        tracing::info!(target: "d3d12", width = size.0, height = size.1, "frames are shown in the game's window");
+        tracing::info!(target: "d3d12", width = size.0, height = size.1, tearing, vsync, "frames are shown in the game's window");
+        presenter.note_route();
         Ok(presenter)
     }
 
@@ -845,9 +1000,144 @@ impl Presenter {
         if let Some(pending) = self.pending.get_mut(index) {
             *pending = self.signalled;
         }
-        unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) }.ok()?;
+        self.show()?;
         self.holding = false;
+        self.count_present();
         Ok(())
+    }
+
+    /// Presents the buffer drawn: at once on a display with a variable
+    /// refresh range, where the swap chain may, else at the next refresh.
+    /// A present at once the card refuses is made at the refresh, and none
+    /// is asked at once again.
+    fn show(&mut self) -> windows::core::Result<()> {
+        if self.tearing == Tearing::Allowed && self.range.is_some() {
+            let shown = unsafe { self.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) }.ok();
+            if shown.is_ok() {
+                return Ok(());
+            }
+            if let Err(error) = &shown {
+                tracing::warn!(target: "d3d12", %error, "vrr: off, the card refused a frame shown at once; frames wait for the refresh from now on");
+            }
+            self.tearing = Tearing::Refused;
+        }
+        unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) }.ok()
+    }
+
+    /// Counts a present: the time since the one before, the time between
+    /// the frames the display showed since, and now and then the route
+    /// frames take to the display.
+    fn count_present(&mut self) {
+        let now = Instant::now();
+        let since = self
+            .last
+            .replace(now)
+            .map(|last| u32::try_from(now.duration_since(last).as_micros()).unwrap_or(u32::MAX));
+        let mut statistics = DXGI_FRAME_STATISTICS::default();
+        let shown = if unsafe { self.swap_chain.GetFrameStatistics(&raw mut statistics) }.is_ok() {
+            let (count, time) = self.shown;
+            self.shown = (statistics.PresentCount, statistics.SyncQPCTime);
+            let frames = u64::from(statistics.PresentCount.saturating_sub(count));
+            let ticks = u64::try_from(statistics.SyncQPCTime - time).unwrap_or(0);
+            (count != 0 && frames > 0 && ticks > 0).then(|| {
+                u32::try_from(ticks * 1_000_000 / ticks_per_second() / frames).unwrap_or(u32::MAX)
+            })
+        } else {
+            None
+        };
+        {
+            let mut times = lock(&FRAME_TIMES);
+            times.0.extend(since);
+            times.1.extend(shown);
+        }
+        self.since_route += 1;
+        if self.since_route >= ROUTE_EVERY {
+            self.since_route = 0;
+            self.note_route();
+        }
+    }
+
+    /// Logs the route frames take to the display when it changes: straight
+    /// out of the swap chain, which needs the display on the adapter that
+    /// draws, a window filling it, and frames the desktop does not compose;
+    /// or composed by the desktop first.
+    fn note_route(&mut self) {
+        let Ok(output) = (unsafe { self.swap_chain.GetContainingOutput() }) else {
+            return;
+        };
+        let Ok(desc) = (unsafe { output.GetDesc() }) else {
+            return;
+        };
+        let device = crate::display::text(&desc.DeviceName);
+        let own = unsafe { self.device.GetAdapterLuid() };
+        let same_adapter = unsafe { output.GetParent::<IDXGIAdapter1>() }
+            .ok()
+            .and_then(|adapter| unsafe { adapter.GetDesc1() }.ok())
+            .is_some_and(|adapter| {
+                adapter.AdapterLuid.LowPart == own.LowPart
+                    && adapter.AdapterLuid.HighPart == own.HighPart
+            });
+        let mut window = RECT::default();
+        let fills = unsafe { GetWindowRect(self.window, &raw mut window) }.is_ok()
+            && window == desc.DesktopCoordinates;
+        let mut media = DXGI_FRAME_STATISTICS_MEDIA::default();
+        let composition = self
+            .swap_chain
+            .cast::<IDXGISwapChainMedia>()
+            .ok()
+            .and_then(|swap_chain| {
+                unsafe { swap_chain.GetFrameStatisticsMedia(&raw mut media) }.ok()
+            })
+            .map(|()| media.CompositionMode.0);
+        let direct =
+            same_adapter && fills && composition != Some(DXGI_FRAME_PRESENTATION_MODE_COMPOSED.0);
+        if self
+            .route
+            .as_ref()
+            .is_some_and(|(was, at)| *was == direct && *at == device)
+        {
+            return;
+        }
+        let screen = crate::display::named(&self.factory, &device).unwrap_or_default();
+        self.note_variable_refresh(screen.range.filter(|(lowest, highest)| lowest < highest));
+        let route = if direct { "direct scanout" } else { "composed" };
+        tracing::info!(
+            target: "d3d12",
+            display = screen.name,
+            device,
+            adapter = screen.adapter,
+            width = screen.size.0,
+            height = screen.size.1,
+            refresh_hz = screen.refresh,
+            variable_hz = ?screen.range.map(|(lowest, highest)| format!("{lowest}-{highest}")),
+            same_adapter,
+            fills,
+            composition = ?composition,
+            "presented through: {route}"
+        );
+        self.route = Some((direct, device));
+    }
+
+    /// Takes `range` as the variable refresh range of the display frames go
+    /// to, and logs whether frames go out at once to make use of it.
+    fn note_variable_refresh(&mut self, range: Option<(u32, u32)>) {
+        if self.route.is_some() && range == self.range {
+            return;
+        }
+        self.range = range;
+        match (range, self.tearing) {
+            (Some((lowest, highest)), Tearing::Allowed) => {
+                tracing::info!(target: "d3d12", "vrr: on (range {lowest}-{highest})");
+            }
+            (Some((lowest, highest)), _) => tracing::info!(
+                target: "d3d12",
+                "vrr: off; the display has a range of {lowest}-{highest} Hz, but frames wait for its refresh"
+            ),
+            (None, _) => tracing::info!(
+                target: "d3d12",
+                "vrr: off; the display gives no variable refresh range"
+            ),
+        }
     }
 }
 

@@ -66,7 +66,7 @@ const KNOWN: [(u64, &str); 7] = [
     ),
     (
         0x247_AF2D,
-        "the game's UI target pool was sized for an output other than 2560x1440",
+        "the game's UI pool had more than 2 MiB left after its UI targets: their size differs from the console's",
     ),
 ];
 

@@ -31,11 +31,14 @@ const GRAPHICS_DRIVERS_KEY: &str = r"SYSTEM\CurrentControlSet\Control\GraphicsDr
 /// The process memory Ravana budgets for the title and itself together.
 const RAM_BUDGET: u64 = 12 << 30;
 
-/// Installed memory below which a warning is given.
-const RAM_COMFORTABLE: u64 = 24 << 30;
+/// Installed memory below which a warning is given: what Windows reports
+/// of a 32 GB machine, after the hardware's own reservations.
+const RAM_COMFORTABLE: u64 = 30 << 30;
 
-/// Installed memory below which Ravana cannot keep its budget.
-const RAM_MINIMUM: u64 = 16 << 30;
+/// Installed memory below which the game and Windows do not fit together:
+/// what Windows reports of a 24 GB machine. The game uses about 14 GB on
+/// Ravana today.
+const RAM_MINIMUM: u64 = 22 << 30;
 
 /// The mesh shader tier value of tier 1.
 const MESH_SHADER_TIER_1: i32 = 10;

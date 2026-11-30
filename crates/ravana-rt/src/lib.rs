@@ -65,6 +65,7 @@ fn bootstrap() -> Result<u32, String> {
     mount_drives();
     crash::install();
     cpu::install();
+    run_ahead();
     stacks::schedule();
     let module = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
     let image = LoadedImage::new(module.0.cast::<u8>().cast_const());
@@ -91,6 +92,23 @@ fn bootstrap() -> Result<u32, String> {
     tracing::info!("entering the game");
     let entry = image.address(boot.entry);
     Ok(call_entry(entry))
+}
+
+/// Puts the process ahead of ordinary programs before the game's first
+/// thread: above normal priority, never slowed by Windows while its window
+/// is behind another, and timers of one millisecond. A busy program at
+/// normal priority otherwise starves the game's streaming thread, and its
+/// short waits round up to ticks of 15.6 ms.
+fn run_ahead() {
+    let above = ravana_sys::process::run_above_normal().is_ok();
+    let full_speed = ravana_sys::process::keep_full_speed().is_ok();
+    let timers = ravana_sys::process::fine_timers();
+    tracing::info!(
+        above_normal = above,
+        full_speed,
+        one_ms_timers = timers,
+        "the game runs ahead of other programs"
+    );
 }
 
 /// Maps the console's drives: `G:` to the game folder the launcher named and

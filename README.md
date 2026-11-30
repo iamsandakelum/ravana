@@ -2,17 +2,38 @@
 
 **Play your own Xbox Series copy of a supported game natively on a Windows PC.**
 
+<p align="center">
+  <img alt="Runs on Windows 11" src="https://img.shields.io/badge/Windows%2011-native-0078D4?style=for-the-badge&logo=windows11&logoColor=white">
+  <img alt="Direct3D 12, shader model 6.7" src="https://img.shields.io/badge/Direct3D%2012-shader%20model%206.7-107C10?style=for-the-badge">
+  <img alt="Built for NVIDIA RTX" src="https://img.shields.io/badge/NVIDIA%20RTX-40%20and%2050%20series-76B900?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-5C2D91?style=for-the-badge">
+  <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-107C10?style=for-the-badge&logo=xbox&logoColor=white">
+  <img alt="4K output" src="https://img.shields.io/badge/Output-3840%C3%972160-1F6FEB?style=for-the-badge">
+  <img alt="Hybrid processors" src="https://img.shields.io/badge/Hybrid%20CPUs-P%20and%20E%20cores-0071C5?style=for-the-badge">
+  <img alt="Works offline" src="https://img.shields.io/badge/Works-offline-2EA043?style=for-the-badge">
+  <img alt="One program" src="https://img.shields.io/badge/One%20program-ravana.exe-6F42C1?style=for-the-badge">
+  <img alt="Licence GPL-3.0 or later" src="https://img.shields.io/badge/Licence-GPL--3.0--or--later-A42E2B?style=for-the-badge">
+</p>
+<p align="center">
+  <img alt="G-Sync and VRR, in progress" src="https://img.shields.io/badge/G--Sync%20%2F%20VRR-in%20progress-D29922?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="Keyboard and mouse with key prompts, in progress" src="https://img.shields.io/badge/Keyboard%20%26%20mouse-key%20prompts%20in%20progress-D29922?style=for-the-badge">
+  <img alt="DLSS 4 Super Resolution and DLAA, planned" src="https://img.shields.io/badge/DLSS%204-Super%20Resolution%20%C2%B7%20DLAA-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="DLSS Frame Generation 2x, and Multi Frame Generation 3x and 4x on RTX 50, planned" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20%C2%B7%203%C3%97%20%C2%B7%204%C3%97-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="FSR 3.1, planned" src="https://img.shields.io/badge/FSR%203.1-planned-6E7681?style=for-the-badge&logo=amd&logoColor=white">
+</p>
+<p align="center"><sub>Green works today · amber is in progress · grey is planned. Frame Generation 3× and 4× need an RTX 50 card; generated frames are an extra on top of the game's own 30, never a way to reach it.</sub></p>
+
 Ravana is a single program, `ravana.exe`. You point it at your own dump of the
 game and it runs the game directly on your PC, with no virtual machine and no
 cloud streaming.
 
 > [!IMPORTANT]
 > **Ravana is in early development and nothing is playable yet.** Today the game
-> boots completely on Ravana: it signs in its player, opens its saves, streams
-> its data and runs its own frame loop at a steady 30 frames per second.
-> Nothing is drawn on screen yet: the game's pipelines and textures are already
-> made on the graphics card, and translating its drawing commands is under way.
-> [Status](#status) lists exactly what works.
+> boots completely on Ravana and draws its start screen exactly as the console
+> does, at a steady 30 frames per second. A controller or the keyboard takes it
+> on to its loading screen, where it stops for now while a texture size is put
+> right. [Status](#status) lists exactly what works.
 
 > [!NOTE]
 > Ravana contains no game files and never will. You need your own legally
@@ -80,16 +101,91 @@ being comfortably playable:
 
 ## What you need
 
-| | Minimum | Recommended |
-|---|---|---|
-| **Windows** | Windows 11, 64-bit | Latest Windows 11 |
-| **Graphics** | Direct3D 12 card with shader model 6.7, mesh shaders and resource binding tier 3 | NVIDIA GeForce RTX 40 or 50 series, 8 GB or more |
-| **Processor** | x86-64 with AVX2 | Recent 8-core or larger |
-| **Memory** | 16 GB | 32 GB |
-| **Storage** | Room for your dump plus a few GB for Ravana's shader cache | An NVMe SSD |
-| **The game** | Your own dump of the supported Xbox Series build, version 1.0.2.1 | |
+| | Minimum | Recommended | Tested on |
+|---|---|---|---|
+| **Windows** | Windows 11, 64-bit (build 22000 or newer) | Windows 11 with this month's updates | Windows 11 Pro 26H2, build 26300 |
+| **Graphics card** | Direct3D 12 with shader model 6.7, mesh shaders, resource binding tier 3, enhanced barriers, Resizable BAR, and in-place heaps over memory (`ID3D12Device13`); 8 GB of video memory | NVIDIA GeForce RTX 40 or 50 series with 8 GB or more and a current Game Ready driver | NVIDIA GeForce RTX 5070 Laptop GPU, 8 GB, driver 621.40 |
+| **Processor** | 64-bit with AVX2, FMA3, BMI2, F16C and MOVBE | 8 or more fast cores, like the console's 8 | Intel Core i9-14900HX: 8 performance and 16 efficiency cores |
+| **Memory (RAM)** | 24 GB | 32 GB | 32 GB |
+| **Page file** | 12 GB of free commit while playing; a system-managed page file gives this | System-managed, on an SSD | System-managed, 91 GB commit limit |
+| **Storage** | 209 GB for your dump, plus 2 GB for Ravana's caches | An NVMe SSD for both | NVMe SSD |
+| **Display** | Any display the graphics card drives | A variable-refresh display (G-SYNC or G-SYNC Compatible), so 30 frames per second never judder | 3440x1440 at 100 Hz, variable refresh 48 to 100 Hz |
+| **Gaming laptops** | Plugged in | Plugged in, with a MUX switch or Advanced Optimus, so the NVIDIA card drives the display directly | Advanced Optimus: frames go straight to the display |
+| **The game** | Your own dump of the supported Xbox Series build, version 1.0.2.1 | The same, with the BCPack tables imported (`ravana get bcpack`) | Version 1.0.2.1, tables imported |
 
-`ravana doctor` checks all of this for you; see below.
+<details>
+<summary><b>Why these numbers</b></summary>
+
+- **Memory.** The console gives the game 13.5 GB. On Ravana it uses about
+  14 GB today, and Windows needs its share beside it, so 16 GB machines run out.
+  Ravana's target is 12 GB, and `ravana doctor` watches it.
+- **Graphics features.** Every one of them is used on every frame: the console's
+  shader programs are recompiled for shader model 6.7, the game draws its world
+  with mesh shaders, and its graphics memory is opened on the card in place
+  rather than copied. Cards from AMD and Intel that offer the same features
+  should work, but only NVIDIA cards are tested so far.
+- **Processor instructions.** The game's own code runs directly on your
+  processor and uses AVX2 and its companions. A few instructions only AMD
+  processors have are rewritten by Ravana on Intel processors, once each.
+- **Storage.** The game streams its world from disk as you play. An NVMe SSD
+  keeps that as quick as the console's own drive.
+- **Display.** The game runs at a steady 30 frames per second. On a display
+  whose refresh rate is not a multiple of 30, each frame would be held for an
+  uneven number of refreshes; variable refresh shows every frame for exactly
+  33.3 ms. For FreeSync displays, turn on G-SYNC Compatible in the NVIDIA
+  Control Panel (Display, Set up G-SYNC, enable for full screen mode).
+- **Laptops.** On battery, laptops slow their processor and graphics card down.
+  With a MUX switch or Advanced Optimus, Ravana's full screen lets the NVIDIA
+  card drive the display itself, which is faster and smoother.
+
+</details>
+
+`ravana doctor` checks every line of this table on your PC. Its report on the
+PC above:
+
+<details>
+<summary><b>Sample <code>ravana doctor</code> report</b></summary>
+
+```text
+System
+  [ ok ] Windows                    Windows 11 Pro 26H2 (build 26300.10075)
+  [info] Processor                  Intel(R) Core(TM) i9-14900HX: 32 logical processors, 16 on performance cores and 16 on efficiency cores; the title's hot threads are kept on performance cores
+  [ ok ] Required instructions      AVX2, FMA3, BMI2, F16C, MOVBE
+  [info] AMD-only instructions      CLZERO, MONITORX/MWAITX, RDPRU, SSE4a absent; Ravana patches each such instruction once, where it first faults
+  [ ok ] Memory                     31.6 GiB installed, 16.6 GiB available; Ravana's budget is 12.0 GiB for the title and itself
+  [ ok ] Commit                     91.4 GiB limit, 17.8 GiB available
+  [ ok ] Power                      on mains power
+
+Graphics
+  [info] Adapter 0                  NVIDIA GeForce RTX 5070 Laptop GPU (NVIDIA), 7.7 GiB video memory, driver 32.0.16.2140 (release 621.40)
+  [ ok ] Render adapter             NVIDIA GeForce RTX 5070 Laptop GPU
+  [ ok ] Shader model               6.8 (translated shaders need 6.7)
+  [ ok ] Mesh shaders               tier value 10 (the world is drawn with mesh shaders)
+  [ ok ] Resource binding           tier 3 (directly indexed descriptor heaps need 3)
+  [info] Wave size                  32-32 lanes; console programs written for 64 lanes are lowered
+  [ ok ] Heaps over file mappings   the title's graphics memory is opened as GPU heaps in place (ID3D12Device3)
+  [ ok ] Heaps over address ranges  finer-grained in-place heaps (ID3D12Device13)
+  [ ok ] Resizable BAR              usable: the CPU writes video memory directly (GPU upload heaps)
+  [ ok ] Enhanced barriers          supported
+  [info] Video memory budget        7.0 GiB of 7.7 GiB granted to this process (Ravana keeps the title within it)
+
+Displays
+  [info] \\.\DISPLAY5               3440x1440 driven by NVIDIA GeForce RTX 5070 Laptop GPU
+  [ ok ] Display path               NVIDIA GeForce RTX 5070 Laptop GPU drives a display directly (MUX on the discrete GPU)
+
+Game dump
+  [info] Game folder                D:\Games\your dump (read-only: Ravana never writes here)
+  [ ok ] Title                      the supported title (version 1.0.2.1)
+  [ ok ] Executable                 Xbox Series retail (master) 1.0.2.1
+
+Ravana home
+  [ ok ] Home                       C:\Users\you\AppData\Local\Ravana (caches, saves and logs go here)
+  [ ok ] BCPack tables              imported and verified
+
+Everything Ravana checks is in order.
+```
+
+</details>
 
 ## Getting started
 
@@ -156,11 +252,22 @@ starts it, and shows a live log in the same window:
    10.010  INFO   d3d12      frames presented  frames=300  fps=30.0
 ```
 
+The game opens full screen on the display its window starts on, at that
+display's own resolution, and its frames go straight to the screen from the
+graphics card that draws them. Press <kbd>Alt</kbd>+<kbd>Enter</kbd> to put it
+in a window and again to go back.
+
 That is where development stands today. Every request the game makes on the
-way in is answered (`stubbed=0`), and the frame counter shows it running its
-own frame loop at 30 frames per second. Nothing appears on screen yet: the
-game's pipelines and textures are already made on the graphics card while it
-runs, and translating its drawing commands is what is being built now.
+way in is answered (`stubbed=0`), the frame counter shows it running its own
+frame loop at 30 frames per second, and its start screen is drawn and shown.
+The log names each display, the route frames take to it (`presented through:
+direct scanout` or `composed`) and how even the frames are.
+
+On a display with variable refresh (G-SYNC, or FreeSync with G-SYNC Compatible
+turned on in the NVIDIA Control Panel) each frame is shown for exactly as long
+as the game paces it, 33.3 ms at 30 frames per second. Ravana shows each frame
+the moment it is ready there, so if variable refresh is off for the display
+the picture tears: see [Troubleshooting](#troubleshooting).
 
 > [!TIP]
 > Tired of typing `--game-dir`? Put it in a [settings file](#settings) once.
@@ -210,6 +317,8 @@ place wins:
 | Console | `--console` | `RAVANA_CONSOLE` | `[game] console` |
 | Settings file | `--config` | `RAVANA_CONFIG` | |
 | Log detail | | `RAVANA_LOG`, for example `info,storage=debug` | |
+| Start in a window | | `RAVANA_WINDOWED=1` | |
+| Wait for each refresh even on a variable-refresh display | | `RAVANA_PRESENT=vsync` | |
 
 ## Controls
 
@@ -403,6 +512,7 @@ When the game stops, Ravana says why in plain words and keeps the full log in
 | *crashed: access violation* | The game read memory that was not there | Same as above. The log names the last thing Ravana did |
 | *a library the game needs was not found* | A Windows component is missing | Run `ravana doctor` |
 | *no game folder configured* | Ravana does not know where your dump is | Pass `--game-dir` or set it in `ravana.toml` |
+| The picture tears | Your display has a variable refresh range (the log says `vrr: on`), so each frame goes out the moment it is ready, but the graphics card is not using variable refresh on it | For a FreeSync display on an NVIDIA card, turn on G-SYNC Compatible in the NVIDIA Control Panel (*Display* > *Set up G-SYNC*: enable it for full screen and for the selected display). Or set `RAVANA_PRESENT=vsync` to wait for each refresh instead |
 
 For a detailed log, set `RAVANA_LOG` before running:
 
@@ -457,6 +567,7 @@ And two for shader and streaming reports:
 - [x] The game's own libraries, loaded and started by Ravana
 - [x] Console game services, offline and all Ravana's own: task queues, one signed-in player, saves, local storage on drive `S:`, the game's installation and its parts, networking, display and narration
 - [x] The game runs its frame loop at a steady 30 frames per second
+- [x] The game keeps its pace beside other busy programs: it runs above normal priority, Windows never slows it while its window is behind another, and its short waits use 1 ms timers
 
 **Graphics**
 - [ ] **Console Direct3D 12 translated to PC Direct3D 12** ← next
@@ -464,11 +575,14 @@ And two for shader and streaming reports:
   - [x] Texture views, buffer views and samplers written the way translated shaders read them
   - [x] The game's pipelines built from its own pipeline pack on background threads, without the game waiting
   - [x] The game's command lists recorded and run on the card: its start screen is drawn, at 30 frames per second
-  - [ ] Textures the game places in its own memory without a resource, and pipelines it derives from others
+  - [x] Textures the game places in its own memory without a resource, and pipelines it derives from others
 - [x] Every shader the game ships read and its console graphics code decoded, with nothing unknown (`ravana shaders`)
 - [x] PC shader programs written entirely by Ravana (no Microsoft compiler needed), accepted by Direct3D 12 and run on the graphics card
 - [ ] Shader recompiler: console GPU code to PC shaders (99.7 % of the game's programs so far)
-- [ ] True fullscreen presentation on the discrete GPU
+- [x] True fullscreen presentation on the discrete GPU
+  - [x] Borderless full screen on the game's display at its own resolution, <kbd>Alt</kbd>+<kbd>Enter</kbd> for a window
+  - [x] Frames straight to the display from the discrete GPU, the route logged
+  - [x] Every display named with its refresh range, frame times measured as presented and as shown
 
 **Platform**
 - [x] The console's texture packing, BCPack, unpacked bit for bit for every format the game uses, once you import its tables

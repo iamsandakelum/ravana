@@ -21,7 +21,8 @@ const MORE_DATA: i32 = 0x887A_0003_u32.cast_signed();
 const AMD: u32 = 0x1002;
 
 /// The display mode the game is offered: 1440p, the Series X's own render
-/// size, so the game does not build a 4K output only to have it scaled.
+/// size. It does not set the game's output: the game still makes 3840x2160
+/// front buffers, which the presenter scales to the display.
 const MODE_SIZE: (u32, u32) = (2560, 1440);
 
 /// The refresh rate offered: 60 Hz, which keeps the game on its 30 fps
