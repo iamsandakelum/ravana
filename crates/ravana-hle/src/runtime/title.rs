@@ -49,7 +49,7 @@ const OFFERED: [u32; 20] = [
 ];
 
 /// The game's manifest, read once.
-pub(super) fn manifest() -> Option<&'static Manifest> {
+pub(crate) fn manifest() -> Option<&'static Manifest> {
     static MANIFEST: OnceLock<Option<Manifest>> = OnceLock::new();
     MANIFEST
         .get_or_init(|| {
