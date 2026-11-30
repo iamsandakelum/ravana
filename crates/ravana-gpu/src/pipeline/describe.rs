@@ -80,17 +80,24 @@ pub(crate) enum Method {
     DeserializeCompute,
     /// `CreatePipelineState`.
     Stream,
+    /// Device method 0x1b8: a pipeline made from another with parts of its
+    /// state changed.
+    Derived,
 }
+
+/// How many methods make pipelines.
+pub(crate) const METHODS: usize = 7;
 
 impl Method {
     /// Every method, in table order.
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; METHODS] = [
         Self::Graphics,
         Self::Compute,
         Self::DeserializeGraphics,
         Self::ComputeX,
         Self::DeserializeCompute,
         Self::Stream,
+        Self::Derived,
     ];
 
     /// Its place in [`Method::ALL`].
@@ -102,6 +109,7 @@ impl Method {
             Self::ComputeX => 3,
             Self::DeserializeCompute => 4,
             Self::Stream => 5,
+            Self::Derived => 6,
         }
     }
 
@@ -110,7 +118,9 @@ impl Method {
     pub(crate) const fn runs(self) -> Kind {
         match self {
             Self::Compute | Self::ComputeX | Self::DeserializeCompute => Kind::Compute,
-            Self::Graphics | Self::DeserializeGraphics | Self::Stream => Kind::Vertex,
+            Self::Graphics | Self::DeserializeGraphics | Self::Stream | Self::Derived => {
+                Kind::Vertex
+            }
         }
     }
 
@@ -123,6 +133,7 @@ impl Method {
             Self::ComputeX => 0x1f0,
             Self::DeserializeCompute => 0x218,
             Self::Stream => 0x2b0,
+            Self::Derived => 0x1b8,
         }
     }
 }
