@@ -9,12 +9,16 @@ use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_1;
 use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-    IDXGIAdapter4, IDXGIFactory6,
+    DXGI_MEMORY_SEGMENT_GROUP, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter4,
+    IDXGIFactory6,
 };
 
 /// The PC's graphics device.
 #[derive(Debug)]
 pub(crate) struct Host {
+    /// The adapter it runs on.
+    adapter: IDXGIAdapter4,
     /// The device.
     device: ID3D12Device,
     /// What it supports.
@@ -62,9 +66,25 @@ impl Host {
             return Err(windows::core::Error::from(E_FAIL));
         }
         Ok(Self {
+            adapter,
             device,
             capabilities,
         })
+    }
+
+    /// Bytes in use and the budget Windows grants, of the card's own
+    /// memory and of the system memory it reaches.
+    pub(crate) fn video_memory(&self) -> Option<[(u64, u64); 2]> {
+        let query = |group: DXGI_MEMORY_SEGMENT_GROUP| {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            unsafe { self.adapter.QueryVideoMemoryInfo(0, group, &raw mut info) }
+                .ok()
+                .map(|()| (info.CurrentUsage, info.Budget))
+        };
+        Some([
+            query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?,
+            query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?,
+        ])
     }
 
     /// What the device supports.

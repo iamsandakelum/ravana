@@ -67,6 +67,7 @@ fn report(device: &ID3D12Device) {
     tracing::error!(
         target: "d3d12",
         reason = format_args!("{reason:#010x}"),
+        memory = crate::pressure::figures(),
         "the graphics device was lost"
     );
     let Ok(records) = device.cast::<ID3D12DeviceRemovedExtendedData>() else {
