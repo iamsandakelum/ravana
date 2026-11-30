@@ -962,30 +962,50 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
             let listing = isa::listing(&program.patched_code(), program.wave64)
                 .with_context(|| format!("decoding {name}"))?;
             let _ = writeln!(out, "{listing}");
-            match translate::translate(program, &signatures) {
-                Ok(translation) => {
-                    let folder = config.cache_dir().join("translated");
-                    config.create_dir(&folder)?;
-                    let file: String = name
-                        .chars()
-                        .map(|character| {
-                            if character.is_ascii_alphanumeric() {
-                                character
-                            } else {
-                                '_'
-                            }
-                        })
-                        .collect();
-                    let path = folder.join(format!("{file}_{}.dxil", program.stage.name()));
-                    std::fs::write(&path, &translation.container)
-                        .with_context(|| format!("writing {}", path.display()))?;
-                    let _ = writeln!(out, "  translated: {}\n", path.display());
-                }
-                Err(refusal) => {
-                    let _ = writeln!(out, "  not translated: {refusal}\n");
-                }
-            }
+            out.push_str(&translated(config, &name, program, &signatures)?);
         }
     }
+    Ok(out)
+}
+
+/// What translating `program`, of the shader `name`, gives: where its PC
+/// program went, and whether its waves of 64 run their halves apart; or
+/// why it is not translated.
+///
+/// # Errors
+///
+/// Returns an error when the PC program cannot be written.
+fn translated(
+    config: &Config,
+    name: &str,
+    program: &Program,
+    signatures: &Signatures,
+) -> Result<String> {
+    let translation = match translate::translate(program, signatures) {
+        Ok(translation) => translation,
+        Err(refusal) => return Ok(format!("  not translated: {refusal}\n\n")),
+    };
+    let folder = config.cache_dir().join("translated");
+    config.create_dir(&folder)?;
+    let file: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = folder.join(format!("{file}_{}.dxil", program.stage.name()));
+    std::fs::write(&path, &translation.container)
+        .with_context(|| format!("writing {}", path.display()))?;
+    let mut out = format!("  translated: {}\n", path.display());
+    if program.wave64 && program.stage == Stage::Cs {
+        let halves = translate::halves_tied(program, signatures)
+            .map_or_else(|| String::from("apart"), |why| format!("together: {why}"));
+        let _ = writeln!(out, "  halves of a wave: {halves}");
+    }
+    out.push('\n');
     Ok(out)
 }

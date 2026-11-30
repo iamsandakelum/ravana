@@ -186,11 +186,15 @@ impl Logic {
     }
 
     /// Whether its result holds a condition both halves hold alike, where
-    /// each source does as `held` says.
+    /// each source does as `held` says: `EXEC` without such a mask holds
+    /// the opposite condition.
     fn uniform(self, held: impl Fn(u16) -> bool) -> bool {
-        self.words == 2
-            && matches!(self.gate, Gate::And | Gate::Or | Gate::Choose | Gate::Copy)
-            && self.sources.into_iter().all(held)
+        let gated = match self.gate {
+            Gate::And | Gate::Or | Gate::Choose | Gate::Copy => true,
+            Gate::AndNot => self.sources[0] == u16::from(EXEC_LO),
+            _ => false,
+        };
+        self.words == 2 && gated && self.sources.into_iter().all(held)
     }
 
     /// Whether, writing `EXEC`, it only clears lanes.
@@ -249,10 +253,17 @@ fn usage(instruction: &Instruction) -> Result<Use, &'static str> {
         Encoding::Mubuf | Encoding::Mtbuf => {
             numbers(span(u16::from(byte(second, 16, 5)) * 4, 4) | source(half(second, 24, 8), 1))
         }
-        Encoding::Mimg => numbers(
-            span(u16::from(byte(second, 16, 5)) * 4, 8)
-                | span(u16::from(byte(second, 21, 5)) * 4, 4),
-        ),
+        Encoding::Mimg => {
+            let filtered = ["image_sample", "image_gather", "image_get_lod"]
+                .iter()
+                .any(|prefix| op.name.starts_with(prefix));
+            let sampler = if filtered {
+                span(u16::from(byte(second, 21, 5)) * 4, 4)
+            } else {
+                0
+            };
+            numbers(span(u16::from(byte(second, 16, 5)) * 4, 8) | sampler)
+        }
         Encoding::Global | Encoding::Scratch => {
             let address = byte(second, 16, 7);
             let count = if instruction.encoding == Encoding::Global {
@@ -489,13 +500,11 @@ fn smem(name: &str, word: u32, second: u32) -> Result<Use, &'static str> {
 fn short(instruction: &Instruction, op: &Op) -> Use {
     let [word, second, ..] = instruction.words;
     let field = half(word, 0, 9);
-    let size = op
-        .uses
-        .iter()
-        .find(|ty| ty.encoded())
-        .map_or(1, |ty| ty.dwords(true));
+    let first = op.uses.iter().find(|ty| ty.encoded());
+    let size = first.map_or(1, |ty| ty.dwords(true));
     let sdwa = field == 249;
     let mut numbers = match field {
+        _ if first.is_none() => 0,
         249 if bits(second, 23, 1) != 0 => span(byte(second, 0, 8).into(), 1),
         233 | 234 | 249 | 250 => 0,
         _ => source(field, size),
@@ -1220,10 +1229,12 @@ struct Shared {
 }
 
 /// The instructions that use the data share where a lane of the other
-/// half may have used it since a barrier, one using it in a way that
-/// conflicts: a read after a write, a write after either. In a group of
-/// one wave, `alone`, a barrier between the halves goes before each;
-/// elsewhere the halves cannot run apart.
+/// half may have used it since a barrier in a way that conflicts: a read
+/// after a write, a write after a read, and in a group of one wave,
+/// `alone`, a write after a write too. There a barrier between the halves
+/// goes before each; elsewhere the halves cannot run apart, but for writes
+/// after writes, which other lanes' writes to the same place would make a
+/// race of in the program itself.
 fn shared_memory(
     instructions: &[Instruction],
     blocks: &[BasicBlock],
@@ -1246,7 +1257,8 @@ fn shared_memory(
                 continue;
             }
             let (reads, writes) = sharing(&instructions[index]);
-            let conflict = (reads && state.written) || (writes && (state.read || state.written));
+            let conflict =
+                (reads && state.written) || (writes && (state.read || (alone && state.written)));
             if conflict || barriers[index] {
                 if !alone {
                     return Err("data share uses by lanes of a wave with no barrier between");
@@ -1899,6 +1911,15 @@ mod tests {
         alike.put(&[vop1("v_mov_b32", 1, inline(1))]);
         alike.label(1);
         assert_eq!(refused(&alike.done()), None);
+        let mut twice = Code::default();
+        twice.put(&[offset()]);
+        twice.put(&ds("ds_write_b32", 3, [0, 0], 0, 0));
+        twice.put(&ds("ds_write_b32", 3, [0, 0], 0, 128));
+        twice.put(&[sopp("s_waitcnt", 0), sopp("s_barrier", 0)]);
+        twice.put(&ds("ds_read_b32", 3, [0, 0], 1, 0));
+        let twice = twice.done();
+        assert_eq!(refused(&twice), None);
+        assert_eq!(planned(&twice, true).map(|plan| plan.barriers.len()), Ok(1));
         let mut lanes = Code::default();
         lanes.put(&[vopc("v_cmp_gt_u32", inline(20), 0)]);
         lanes.branch("s_cbranch_vccz", 1);
