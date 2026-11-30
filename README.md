@@ -156,11 +156,22 @@ starts it, and shows a live log in the same window:
    10.010  INFO   d3d12      frames presented  frames=300  fps=30.0
 ```
 
+The game opens full screen on the display its window starts on, at that
+display's own resolution, and its frames go straight to the screen from the
+graphics card that draws them. Press <kbd>Alt</kbd>+<kbd>Enter</kbd> to put it
+in a window and again to go back.
+
 That is where development stands today. Every request the game makes on the
-way in is answered (`stubbed=0`), and the frame counter shows it running its
-own frame loop at 30 frames per second. Nothing appears on screen yet: the
-game's pipelines and textures are already made on the graphics card while it
-runs, and translating its drawing commands is what is being built now.
+way in is answered (`stubbed=0`), the frame counter shows it running its own
+frame loop at 30 frames per second, and its start screen is drawn and shown.
+The log names each display, the route frames take to it (`presented through:
+direct scanout` or `composed`) and how even the frames are.
+
+On a display with variable refresh (G-SYNC, or FreeSync with G-SYNC Compatible
+turned on in the NVIDIA Control Panel) each frame is shown for exactly as long
+as the game paces it, 33.3 ms at 30 frames per second. Ravana shows each frame
+the moment it is ready there, so if variable refresh is off for the display
+the picture tears: see [Troubleshooting](#troubleshooting).
 
 > [!TIP]
 > Tired of typing `--game-dir`? Put it in a [settings file](#settings) once.
@@ -210,6 +221,8 @@ place wins:
 | Console | `--console` | `RAVANA_CONSOLE` | `[game] console` |
 | Settings file | `--config` | `RAVANA_CONFIG` | |
 | Log detail | | `RAVANA_LOG`, for example `info,storage=debug` | |
+| Start in a window | | `RAVANA_WINDOWED=1` | |
+| Wait for each refresh even on a variable-refresh display | | `RAVANA_PRESENT=vsync` | |
 
 ## Optional extras
 
@@ -379,6 +392,7 @@ When the game stops, Ravana says why in plain words and keeps the full log in
 | *crashed: access violation* | The game read memory that was not there | Same as above. The log names the last thing Ravana did |
 | *a library the game needs was not found* | A Windows component is missing | Run `ravana doctor` |
 | *no game folder configured* | Ravana does not know where your dump is | Pass `--game-dir` or set it in `ravana.toml` |
+| The picture tears | Your display has a variable refresh range (the log says `vrr: on`), so each frame goes out the moment it is ready, but the graphics card is not using variable refresh on it | For a FreeSync display on an NVIDIA card, turn on G-SYNC Compatible in the NVIDIA Control Panel (*Display* > *Set up G-SYNC*: enable it for full screen and for the selected display). Or set `RAVANA_PRESENT=vsync` to wait for each refresh instead |
 
 For a detailed log, set `RAVANA_LOG` before running:
 
@@ -437,11 +451,14 @@ And two for shader and streaming reports:
   - [x] Texture views, buffer views and samplers written the way translated shaders read them
   - [x] The game's pipelines built from its own pipeline pack on background threads, without the game waiting
   - [x] The game's command lists recorded and run on the card: its start screen is drawn, at 30 frames per second
-  - [ ] Textures the game places in its own memory without a resource, and pipelines it derives from others
+  - [x] Textures the game places in its own memory without a resource, and pipelines it derives from others
 - [x] Every shader the game ships read and its console graphics code decoded, with nothing unknown (`ravana shaders`)
 - [x] PC shader programs written entirely by Ravana (no Microsoft compiler needed), accepted by Direct3D 12 and run on the graphics card
 - [ ] Shader recompiler: console GPU code to PC shaders (99.7 % of the game's programs so far)
-- [ ] True fullscreen presentation on the discrete GPU
+- [x] True fullscreen presentation on the discrete GPU
+  - [x] Borderless full screen on the game's display at its own resolution, <kbd>Alt</kbd>+<kbd>Enter</kbd> for a window
+  - [x] Frames straight to the display from the discrete GPU, the route logged
+  - [x] Every display named with its refresh range, frame times measured as presented and as shown
 
 **Platform**
 - [x] The console's texture packing, BCPack, unpacked bit for bit for every format the game uses, once you import its tables

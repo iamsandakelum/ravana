@@ -11,6 +11,7 @@ mod capture;
 mod descriptor;
 mod device;
 mod directory;
+mod display;
 mod dxgi;
 mod features;
 mod fence;
