@@ -230,10 +230,12 @@ extern "system" fn unknown_1b8(
                     std::ptr::with_exposed_provenance::<[u32; 16]>(address).read_unaligned()
                 })
         });
+        let callers = crate::watch::callers();
         tracing::warn!(
             target: "d3d12",
             arguments = format_args!("{arguments:#x?}"),
             memory = format_args!("{memory:08x?}"),
+            callers = format_args!("{callers:#x?}"),
             "device method 0x1b8, which Ravana does not know, was called"
         );
     }

@@ -55,6 +55,7 @@ mod upload;
 mod view;
 mod views;
 mod vram;
+mod watch;
 mod xg;
 
 use std::sync::OnceLock;

@@ -59,7 +59,8 @@ pub(crate) fn note_descriptor(slot: u64, call: &'static str, words: [u32; 4]) {
         return;
     }
     if let Some(frame) = frame() {
-        tracing::debug!(target: "d3d12", frame, slot = format_args!("{slot:#x}"), call, words = format_args!("{words:08x?}"), "traced descriptor write");
+        let callers = crate::watch::callers();
+        tracing::debug!(target: "d3d12", frame, slot = format_args!("{slot:#x}"), call, words = format_args!("{words:08x?}"), callers = format_args!("{callers:#x?}"), "traced descriptor write");
     }
     let mut writes = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
     let page = writes
@@ -195,6 +196,12 @@ pub(crate) fn presented(number: u64) -> Option<Traced> {
         0
     };
     let traced = FRAME.swap(next, Ordering::Relaxed) == number;
+    if !traced {
+        crate::watch::report();
+    }
+    if next != 0 {
+        crate::watch::watch_wanted();
+    }
     traced.then(|| Traced {
         touched: std::mem::take(&mut *touched()),
         checkpoints: std::mem::take(&mut *checkpoints()),

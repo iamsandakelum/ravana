@@ -373,6 +373,13 @@ unsafe fn texture_view(
     let first = host.group(key, || {
         let views = ready_views()?;
         GROUPS.fetch_add(1, Ordering::Relaxed);
+        if !crate::capture::wanted().is_empty() && unsafe { resource::written_texture(resource) }.is_some() {
+            static NAMED: AtomicU64 = AtomicU64::new(0);
+            if NAMED.fetch_add(1, Ordering::Relaxed) < 64 {
+                let callers = crate::watch::callers();
+                tracing::debug!(target: "d3d12", resource = format_args!("{:#x}", resource.addr()), writable, format, width = texture.Width, height = texture.Height, callers = format_args!("{callers:#x?}"), "a view group of a texture the GPU draws");
+            }
+        }
         if writable {
             let slots = views::reserve(1)?;
             let pc = group::unordered_access_desc(group::unordered_access_view(&shape, format));
