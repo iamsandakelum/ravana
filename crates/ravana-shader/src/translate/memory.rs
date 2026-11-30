@@ -71,6 +71,19 @@ pub(super) struct BufferPlace {
     within: Value,
     /// The scalar register's byte offset, added to the base.
     scalar_offset: Value,
+    /// The game address of the access.
+    pub(super) address: Value,
+}
+
+/// How a buffer or global atomic changes memory.
+#[derive(Debug, Clone, Copy)]
+enum MemoryAtomic {
+    /// By the PC's atomic operation of this code.
+    Direct(u32),
+    /// By comparing and swapping.
+    CompareSwap,
+    /// To the float minimum or, with `true`, maximum of memory and data.
+    Float(bool),
 }
 
 /// A data share atomic, by what it makes of the old value.
@@ -195,6 +208,58 @@ impl Translator<'_> {
                 handle, offset, undef, slots[0], slots[1], slots[2], slots[3], mask, alignment,
             ],
         );
+    }
+
+    /// Replaces the dword at `offset` of view `handle` by what `change`
+    /// makes of it, compare-and-exchanging until no other lane wrote the
+    /// dword in between; the dword as it was.
+    pub(super) fn swap_dword(
+        &mut self,
+        handle: Value,
+        offset: Value,
+        change: impl FnOnce(&mut Self, Value) -> Value,
+    ) -> Value {
+        let types = self.types;
+        let guess = self
+            .load_dwords(handle, offset, 1)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| self.int(0));
+        let start = self.block;
+        let header = self.module.block();
+        let done = self.module.block();
+        self.module.jump(start, header);
+        self.ssa.connect(start, header);
+        self.block = header;
+        let old = self.module.phi(header, types.int);
+        let new = change(self, old);
+        let undef = self.module.undef(types.int);
+        let parameters = [
+            types.handle,
+            types.int,
+            types.int,
+            types.int,
+            types.int,
+            types.int,
+        ];
+        let seen = self.call(
+            Operation::AtomicCompareExchange,
+            types.int,
+            types.int,
+            &parameters,
+            &[handle, offset, undef, undef, old, new],
+        );
+        let stored = self.compare(Predicate::Eq, seen, old);
+        let tail = self.block;
+        self.module.branch(tail, stored, done, header);
+        self.module.incoming(old, guess, start);
+        self.module.incoming(old, seen, tail);
+        self.ssa.connect(tail, header);
+        self.ssa.connect(tail, done);
+        self.ssa.seal(&mut self.module, header);
+        self.ssa.seal(&mut self.module, done);
+        self.block = done;
+        old
     }
 
     /// Runs `body` only in lanes where `condition` holds, in blocks of its
@@ -380,6 +445,9 @@ impl Translator<'_> {
         if instruction.encoding == Encoding::Global && self.narrow_global(instruction, name) {
             return Ok(());
         }
+        if instruction.encoding == Encoding::Mubuf && self.narrow_buffer(instruction, name)? {
+            return Ok(());
+        }
         let load = name.contains("load_dword");
         let store = name.contains("store_dword");
         if !load && !store {
@@ -446,12 +514,13 @@ impl Translator<'_> {
             offset,
             within,
             scalar_offset,
+            address,
         })
     }
 
     /// Whether a buffer's descriptor binds it to nothing, so untyped
     /// accesses neither read nor write: its format is 0.
-    fn unbound(&mut self, descriptor: &Descriptor) -> Value {
+    pub(super) fn unbound(&mut self, descriptor: &Descriptor) -> Value {
         let zero = self.int(0);
         self.compare(Predicate::Eq, descriptor.format, zero)
     }
@@ -579,10 +648,10 @@ impl Translator<'_> {
         }
     }
 
-    /// One half's buffer or global atomic on 32-bit integers, giving the
-    /// memory's old value to the data register, or to the destination for
-    /// global ones, when asked. Lanes out of a buffer's range neither change
-    /// memory nor read it, and get zero.
+    /// One half's buffer or global atomic on 32-bit integers or floats,
+    /// giving the memory's old value to the data register, or to the
+    /// destination for global ones, when asked. Lanes out of a buffer's
+    /// range neither change memory nor read it, and get zero.
     fn memory_atomic(
         &mut self,
         instruction: &Instruction,
@@ -592,17 +661,19 @@ impl Translator<'_> {
         let stem = name
             .trim_start_matches("buffer_atomic_")
             .trim_start_matches("global_atomic_");
-        let code = match stem {
-            "add" | "sub" => Some(0),
-            "and" => Some(1),
-            "or" => Some(2),
-            "xor" => Some(3),
-            "smin" => Some(4),
-            "smax" => Some(5),
-            "umin" => Some(6),
-            "umax" => Some(7),
-            "swap" => Some(8),
-            "cmpswap" => None,
+        let atomic = match stem {
+            "add" | "sub" => MemoryAtomic::Direct(0),
+            "and" => MemoryAtomic::Direct(1),
+            "or" => MemoryAtomic::Direct(2),
+            "xor" => MemoryAtomic::Direct(3),
+            "smin" => MemoryAtomic::Direct(4),
+            "smax" => MemoryAtomic::Direct(5),
+            "umin" => MemoryAtomic::Direct(6),
+            "umax" => MemoryAtomic::Direct(7),
+            "swap" => MemoryAtomic::Direct(8),
+            "cmpswap" => MemoryAtomic::CompareSwap,
+            "fmin" => MemoryAtomic::Float(false),
+            "fmax" => MemoryAtomic::Float(true),
             _ => return Err(Refusal::Opcode(name)),
         };
         let (first, second) = (instruction.words[0], instruction.words[1]);
@@ -640,10 +711,10 @@ impl Translator<'_> {
         } else {
             value
         };
-        let compare = if code.is_none() {
-            Some(self.vgpr(data.wrapping_add(1), half))
+        let compare = if matches!(atomic, MemoryAtomic::CompareSwap) {
+            self.vgpr(data.wrapping_add(1), half)
         } else {
-            None
+            value
         };
         let active = self.active(half);
         let condition = self.binary(Binary::And, active, inside);
@@ -658,8 +729,8 @@ impl Translator<'_> {
         ];
         let old = self.guarded_value(condition, types.int, |translator| {
             let undef = translator.module.undef(types.int);
-            match (code, compare) {
-                (Some(code), _) => {
+            match atomic {
+                MemoryAtomic::Direct(code) => {
                     let code = translator.int(code);
                     translator.call(
                         Operation::AtomicBinOp,
@@ -669,15 +740,17 @@ impl Translator<'_> {
                         &[handle, code, start, undef, undef, value],
                     )
                 }
-                (None, compare) => {
-                    let compare = compare.unwrap_or(undef);
-                    translator.call(
-                        Operation::AtomicCompareExchange,
-                        types.int,
-                        types.int,
-                        &parameters,
-                        &[handle, start, undef, undef, compare, value],
-                    )
+                MemoryAtomic::CompareSwap => translator.call(
+                    Operation::AtomicCompareExchange,
+                    types.int,
+                    types.int,
+                    &parameters,
+                    &[handle, start, undef, undef, compare, value],
+                ),
+                MemoryAtomic::Float(max) => {
+                    translator.swap_dword(handle, start, |translator, old| {
+                        translator.float_pick(old, value, max)
+                    })
                 }
             }
         });

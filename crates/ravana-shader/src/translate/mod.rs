@@ -18,6 +18,7 @@ mod io;
 mod lanes;
 mod memory;
 mod mesh;
+mod minmax;
 mod pixel;
 mod places;
 mod rect;

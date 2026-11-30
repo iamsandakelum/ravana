@@ -1,13 +1,14 @@
-//! Global memory accesses of bytes and 16-bit values.
+//! Global and buffer accesses of bytes and 16-bit values.
 //!
 //! A load reads the dword holding the value, and the next one where a
 //! 16-bit value straddles two, then puts the value in its register zero or
 //! sign extended, or for the `d16` forms in one half of it, extended to 16
 //! bits, the other half kept. A store merges the value into its dwords by
 //! compare-and-swap, so bytes other lanes write in the same dwords stay as
-//! they write them.
+//! they write them. A buffer access its buffer's range check drops loads
+//! zero and stores nothing.
 
-use super::Translator;
+use super::{Refusal, Translator};
 use crate::dxil::{Binary, Cast, Predicate, Value};
 use crate::isa::{Instruction, byte};
 
@@ -22,7 +23,7 @@ enum Part {
     High,
 }
 
-/// A global access of a byte or a 16-bit value.
+/// An access of a byte or a 16-bit value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Narrow {
     /// The bits moved: 8 or 16.
@@ -36,7 +37,8 @@ struct Narrow {
 }
 
 impl Narrow {
-    /// The access opcode `name` makes; `None` for others.
+    /// The access the global or buffer opcode `name` makes; `None` for
+    /// others.
     fn of(name: &str) -> Option<Self> {
         let access = |width, signed, store, part| Self {
             width,
@@ -44,7 +46,10 @@ impl Narrow {
             store,
             part,
         };
-        Some(match name.strip_prefix("global_")? {
+        let stem = name
+            .strip_prefix("global_")
+            .or_else(|| name.strip_prefix("buffer_"))?;
+        Some(match stem {
             "load_ubyte" => access(8, false, false, Part::Whole),
             "load_sbyte" => access(8, true, false, Part::Whole),
             "load_ushort" => access(16, false, false, Part::Whole),
@@ -76,14 +81,57 @@ impl Translator<'_> {
         let Some(access) = Narrow::of(name) else {
             return false;
         };
+        let second = instruction.words[1];
         for half in 0..self.halves {
+            let address = self.global_address(instruction, half);
             if access.store {
-                self.store_narrow(instruction, access, half);
+                let value = self.vgpr(byte(second, 8, 8), half);
+                let active = self.active(half);
+                self.write_narrow(address, value, access, active);
             } else {
-                self.load_narrow(instruction, access, half);
+                let value = self.read_narrow(address, access);
+                self.put_narrow(byte(second, 24, 8), half, access, value);
             }
         }
         true
+    }
+
+    /// Lowers a buffer access of a byte or a 16-bit value; whether `name`
+    /// is one. Its data register is the one it loads into or stores.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of a buffer access Ravana does not carry out.
+    pub(super) fn narrow_buffer(
+        &mut self,
+        instruction: &Instruction,
+        name: &str,
+    ) -> Result<bool, Refusal> {
+        let Some(access) = Narrow::of(name) else {
+            return Ok(false);
+        };
+        let data = byte(instruction.words[1], 8, 8);
+        for half in 0..self.halves {
+            let place = self.buffer_place(instruction, half)?;
+            let size = self.int(access.width / 8);
+            let beyond = self.out_of_range(&place, size);
+            let unbound = self.unbound(&place.descriptor);
+            let outside = self.binary(Binary::Or, beyond, unbound);
+            if access.store {
+                let value = self.vgpr(data, half);
+                let active = self.active(half);
+                let yes = self.module.bool(true);
+                let inside = self.binary(Binary::Xor, outside, yes);
+                let condition = self.binary(Binary::And, active, inside);
+                self.write_narrow(place.address, value, access, condition);
+            } else {
+                let value = self.read_narrow(place.address, access);
+                let zero = self.int(0);
+                let value = self.select(outside, zero, value);
+                self.put_narrow(data, half, access, value);
+            }
+        }
+        Ok(true)
     }
 
     /// The view holding the dword of game address `address`, that dword's
@@ -106,10 +154,9 @@ impl Translator<'_> {
         self.compare(Predicate::Eq, shift, last)
     }
 
-    /// One half's load of a byte or 16-bit value.
-    fn load_narrow(&mut self, instruction: &Instruction, access: Narrow, half: u8) {
-        let destination = byte(instruction.words[1], 24, 8);
-        let address = self.global_address(instruction, half);
+    /// The byte or 16-bit value `access` reads at game address `address`,
+    /// zero or sign extended to 32 bits.
+    fn read_narrow(&mut self, address: Value, access: Narrow) -> Value {
         let (handle, start, shift) = self.dword_of(address);
         let low = self.load_dword(handle, start);
         let mut value = self.binary(Binary::LShr, low, shift);
@@ -131,6 +178,13 @@ impl Translator<'_> {
             let raised = self.binary(Binary::Shl, value, unused);
             value = self.binary(Binary::AShr, raised, unused);
         }
+        value
+    }
+
+    /// Puts the loaded value `value` in register `destination` of `half`:
+    /// whole, or extended to 16 bits in the half `access` names, the other
+    /// half kept.
+    fn put_narrow(&mut self, destination: u8, half: u8, access: Narrow, value: Value) {
         let result = if access.part == Part::Whole {
             value
         } else {
@@ -157,29 +211,28 @@ impl Translator<'_> {
         loaded.first().copied().unwrap_or_else(|| self.int(0))
     }
 
-    /// One half's store of a byte or 16-bit value, in active lanes.
-    fn store_narrow(&mut self, instruction: &Instruction, access: Narrow, half: u8) {
-        let data = byte(instruction.words[1], 8, 8);
-        let mut value = self.vgpr(data, half);
+    /// Stores the byte or 16-bit value `access` takes from the register
+    /// value `value` at game address `address`, in lanes where `condition`
+    /// holds.
+    fn write_narrow(&mut self, address: Value, value: Value, access: Narrow, condition: Value) {
+        let mut value = value;
         if access.part == Part::High {
             let sixteen = self.int(16);
             value = self.binary(Binary::LShr, value, sixteen);
         }
         let ones = self.int(access.mask());
         let value = self.binary(Binary::And, value, ones);
-        let address = self.global_address(instruction, half);
         let (handle, start, shift) = self.dword_of(address);
         let mask = self.binary(Binary::Shl, ones, shift);
         let every = self.int(u32::MAX);
         let keep = self.binary(Binary::Xor, mask, every);
         let bits = self.binary(Binary::Shl, value, shift);
-        let active = self.active(half);
-        self.guarded(active, |translator| {
+        self.guarded(condition, |translator| {
             translator.merge_dword(handle, start, keep, bits);
         });
         if access.width == 16 {
             let straddles = self.straddles(shift);
-            let condition = self.binary(Binary::And, active, straddles);
+            let condition = self.binary(Binary::And, condition, straddles);
             let four = self.int(4);
             let next = self.binary(Binary::Add, start, four);
             let eight = self.int(8);
@@ -195,11 +248,16 @@ impl Translator<'_> {
 #[cfg(test)]
 mod tests {
     use crate::translate::run::{
-        BASE, LITERAL, addresses, compute, global, inline, run, sopp, store, stored, v, vop1, vop2,
+        BASE, LITERAL, addresses, compute, global, inline, mubuf, run, sopp, store, stored, v,
+        vop1, vop2,
     };
 
     /// The byte offset of the bytes the loads read.
     const SOURCE: u32 = 4096;
+
+    /// The bytes of the buffers the buffer accesses go through: lanes from
+    /// 20 on reach past them.
+    const RECORDS: u32 = 61;
 
     /// The byte offset of the bytes the stores write.
     const TARGET: u32 = 6144;
@@ -341,6 +399,108 @@ mod tests {
                     "{name}, wave of {lanes}"
                 );
             }
+        }
+    }
+
+    /// The descriptor of a raw buffer of [`RECORDS`] bytes at byte `offset`
+    /// of the test memory.
+    const fn descriptor(offset: u32) -> [u32; 4] {
+        [BASE + offset, 0, RECORDS, 3 << 28 | 20 << 12]
+    }
+
+    /// The bytes access `name` moves.
+    fn size(name: &str) -> usize {
+        if name.contains("short") { 2 } else { 1 }
+    }
+
+    /// What load `name` leaves in a register preset to [`PRESET`] when its
+    /// buffer's range check drops it: zero, in the register's half for the
+    /// `d16` forms.
+    fn dropped(name: &str) -> u32 {
+        if name.ends_with("_d16_hi") {
+            PRESET & 0xFFFF
+        } else if name.ends_with("_d16") {
+            PRESET & 0xFFFF_0000
+        } else {
+            0
+        }
+    }
+
+    /// Buffer loads and stores of bytes and 16-bit values move what the
+    /// global ones do, at every alignment, while they fit in their buffer;
+    /// past its end loads give zero and stores leave memory alone.
+    #[test]
+    fn moves_bytes_and_shorts_through_buffers() {
+        let lanes: usize = 32;
+        let mut words = addresses().to_vec();
+        words.extend([
+            vop2("v_mul_u32_u24", 5, inline(3), v(0)),
+            vop2("v_mul_u32_u24", 20, LITERAL, v(0)),
+            0x0103_0507,
+            vop2("v_add_nc_u32", 20, LITERAL, v(20)),
+            0x89AB_CDEF,
+        ]);
+        for (register, name) in (10..).zip(LOADS) {
+            words.extend([vop1("v_mov_b32", register, LITERAL), PRESET]);
+            let buffer = name.replace("global_", "buffer_");
+            words.extend(mubuf(&buffer, 5, register, 4, false));
+        }
+        words.push(sopp("s_waitcnt", 0));
+        for (slot, register) in (0..).zip(10..20) {
+            words.extend(store(register, slot));
+        }
+        for (first, name) in (8..).step_by(4).zip(STORES) {
+            let buffer = name.replace("global_", "buffer_");
+            words.extend(mubuf(&buffer, 5, 20, first, false));
+        }
+        words.push(sopp("s_endpgm", 0));
+        let mut memory = vec![0_u32; 2048];
+        for (at, word) in memory.iter_mut().enumerate().skip(1024).take(64) {
+            let first = 4 * (at - 1024);
+            *word = u32::from_le_bytes([0, 1, 2, 3].map(|byte| source(first + byte)));
+        }
+        for word in memory.iter_mut().skip(1536).take(256) {
+            *word = u32::MAX;
+        }
+        let mut user = vec![BASE, 0, 0, 0];
+        user.extend(descriptor(SOURCE));
+        for region in 0..4 {
+            user.extend(descriptor(TARGET + 256 * region));
+        }
+        let Some(result) = run(&compute(&words, false, 32, 0), 1, &user, &memory) else {
+            return;
+        };
+        let fits = |name: &str, lane: usize| 3 * lane + size(name) <= RECORDS as usize;
+        for (slot, name) in LOADS.into_iter().enumerate() {
+            let expected: Vec<u32> = (0..lanes)
+                .map(|lane| {
+                    if fits(name, lane) {
+                        loaded(name, lane)
+                    } else {
+                        dropped(name)
+                    }
+                })
+                .collect();
+            assert_eq!(stored(&result, slot, lanes), &expected[..], "{name}");
+        }
+        let bytes: Vec<u8> = result[1536..1792]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        for (region, name) in STORES.into_iter().enumerate() {
+            let mut expected = vec![0xFF_u8; 256];
+            for lane in (0..lanes).filter(|&lane| fits(name, lane)) {
+                let value = stored_value(lane).to_le_bytes();
+                let written: &[u8] = match name {
+                    "global_store_byte" => &value[..1],
+                    "global_store_short" => &value[..2],
+                    "global_store_byte_d16_hi" => &value[2..3],
+                    _ => &value[2..4],
+                };
+                expected[3 * lane..3 * lane + written.len()].copy_from_slice(written);
+            }
+            let written = &bytes[256 * region..256 * (region + 1)];
+            assert_eq!(written, &expected[..], "{name} through a buffer");
         }
     }
 }
