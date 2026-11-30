@@ -325,7 +325,7 @@ which it chose and why (`vrr: not needed`, `vrr: on` or `vrr: off`).
 | Command | What it does |
 |---|---|
 | `ravana run [--no-warm]` | Starts the game with Ravana underneath. The log shows in the window and is saved to a file. Pipelines not yet built on this PC are built first; `--no-warm` starts at once and leaves them to be built while the game plays |
-| `ravana warm [--jobs <n>] [--again]` | Builds the game's pipelines ahead of play, with a live panel, and picks up where an earlier one stopped. `--jobs` sets how many build at once (two thirds of your processor's threads by default); `--again` builds every one again |
+| `ravana warm [--jobs <n>] [--for <seconds>] [--most <n>] [--again]` | Builds the game's pipelines ahead of play, with a live panel, and picks up where an earlier one stopped. It runs as many builds at once as your processor's threads and free memory allow (up to two thirds of the threads, leaving 4 GB of RAM free); `--jobs` sets fewer or more. `--for` and `--most` stop it after a time or a number of pipelines, to warm a little at a time; `--again` builds every one again |
 | `ravana doctor` | Checks your PC and your dump. Changes nothing |
 | `ravana paths` | Shows where Ravana reads the game and where it keeps its own files |
 | `ravana get dlss` · `fsr` · `d3d12` | Downloads an [optional extra](#optional-extras) from its maker |
@@ -736,15 +736,19 @@ rounding mode and cross-lane operations) become PC programs, and every one of
 them passes Microsoft's validator.
 
 The game's pipelines: at boot it asks for about 71,000 of them through four
-different calls. Ravana answers each call in microseconds (32 µs at the 99th
-percentile), then builds the pipelines on four efficiency-core threads, plus
-one more for anything the game is about to draw with, from the game's own
-pipeline pack. Translations are kept on disk for the next start. About 52,000
-are built in the first 15 seconds once the driver has seen them before, but
-the first build of a large compute pipeline can take seconds, which is why
-`ravana warm` builds every pipeline before first play. While the game plays,
-building waits whenever it would leave less than 2 GB of memory free to commit,
-and builds one at a time when less than 1 GB of RAM is free.
+different calls, and draws with a few thousand. Ravana answers each call in
+microseconds (32 µs at the 99th percentile). In the game's own process it
+builds ahead only the pipelines earlier runs drew with, on four efficiency-core
+threads plus one more for anything the game is about to draw with; the rest
+are built the moment a draw first asks, from the driver's cache that
+`ravana warm` fills in processes of their own. Building all 52,000 the game
+asks for at its start inside its process held about 4 GB of RAM. Translations
+are kept on disk for the next start. The first build of a large compute
+pipeline can take seconds, which is why `ravana warm` builds every pipeline
+before first play. While the game plays, building ahead waits whenever it
+would leave less than 2 GB of memory free to commit or less than 1 GB of RAM
+free, counting 640 MB for each build running: in `ravana warm` 99 builds in 100
+took under 500 MB, the largest 591 MB.
 
 ---
 

@@ -1,15 +1,23 @@
 //! Pipelines built ahead of play by a process the launcher starts as the
 //! prepared game image, so that the graphics driver keeps what it builds
-//! under the game's own program: the launcher names a run of the records of
-//! the game's pipeline pack, which it has unpacked to a file, and hears of
-//! each on standard output.
+//! under the game's own program: the launcher names records of the game's
+//! pipeline pack, which it has unpacked to a file, and hears of each on
+//! standard output; or it asks for every pack record's key, to order them by
+//! what earlier play drew with.
 //!
 //! ```text
 //! warm <records>                      the pack's records, first of all
+//! key <record> <key>                  each pack record's key, when asked
 //! at <record>                         building it now
-//! made <record> <ms> built <key>      built; the first 8 bytes of its key
-//! made <record> <ms> refused <why>    the PC has no pipeline for it
-//! made <record> <ms> declined <why>   the game makes it another way
+//! made <record> <ms> <mib> built <key>      built; the first 8 bytes of its key
+//! made <record> <ms> <mib> refused <why>    the PC has no pipeline for it
+//! made <record> <ms> <mib> declined <why>   the game makes it another way
+//! ```
+//!
+//! `<mib>` is the physical memory the build took at its most beyond what
+//! the process held before it, as a thread looking every 10 ms saw it.
+//!
+//! ```text
 //! ```
 //!
 //! Records count the pack's graphics records first, then its compute ones,
@@ -19,8 +27,9 @@
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::os::windows::ffi::OsStrExt as _;
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use ravana_shader::pack::derived::{self, Derivation};
 use ravana_shader::pack::{self, Pack};
@@ -200,10 +209,70 @@ fn derivations() -> Vec<Derivation> {
         .map_or_else(Vec::new, |bytes| derived::decode(&bytes).0)
 }
 
-/// The first record and the count `spec` names as `<first>+<count>`.
-fn parse(spec: &str) -> Option<(usize, usize)> {
-    let (first, count) = spec.trim().split_once('+')?;
-    Some((first.parse().ok()?, count.parse().ok()?))
+/// How often the process's memory is looked at while it builds.
+const LOOK_EVERY: Duration = Duration::from_millis(10);
+
+/// The most physical memory the process has held since it was last reset,
+/// kept up to date by a thread of its own.
+fn peak_watch() -> Arc<AtomicU64> {
+    let most = Arc::new(AtomicU64::new(0));
+    let watched = Arc::clone(&most);
+    let _ = std::thread::Builder::new()
+        .name(String::from("ravana warm memory"))
+        .spawn(move || {
+            loop {
+                watched.fetch_max(ravana_sys::memory::process().working_set, Ordering::Relaxed);
+                std::thread::sleep(LOOK_EVERY);
+            }
+        });
+    most
+}
+
+/// What the launcher asks of a process.
+#[derive(Debug, PartialEq, Eq)]
+enum Request {
+    /// Tell every pack record's key.
+    Keys,
+    /// Build these records, in this order.
+    Build(Vec<usize>),
+}
+
+/// The request `spec` names: `keys`, `<first>+<count>`, or records listed
+/// with commas.
+fn parse(spec: &str) -> Option<Request> {
+    let spec = spec.trim();
+    if spec == "keys" {
+        return Some(Request::Keys);
+    }
+    if let Some((first, count)) = spec.split_once('+') {
+        let (first, count): (usize, usize) = (first.parse().ok()?, count.parse().ok()?);
+        return Some(Request::Build((first..first.checked_add(count)?).collect()));
+    }
+    spec.split(',')
+        .map(|record| record.trim().parse().ok())
+        .collect::<Option<Vec<usize>>>()
+        .map(Request::Build)
+}
+
+/// Tells `out` the key of every pack record of `pack` that has one; false
+/// when whoever asked stopped listening.
+fn tell_keys(pack: &Pack<'_>, out: &mut impl std::io::Write) -> bool {
+    let graphics = pack.graphics().map(|record| {
+        let words = graphics_words(&record);
+        unsafe { describe::deserialized_graphics(words.as_ptr().cast()) }
+    });
+    let compute = pack.compute().map(|record| {
+        let words = compute_words(&record);
+        unsafe { describe::deserialized_compute(words.as_ptr().cast()) }
+    });
+    for (record, description) in graphics.chain(compute).enumerate() {
+        if let Ok(description) = description
+            && writeln!(out, "key {record} {}", cache::hex(&description.key)).is_err()
+        {
+            return false;
+        }
+    }
+    out.flush().is_ok()
 }
 
 /// `text` on one line.
@@ -217,8 +286,7 @@ fn one_line(text: &str) -> String {
 /// stopped listening, 2 when the request cannot be read and 3 when the
 /// pack cannot be.
 pub(crate) fn run(spec: &str) -> u32 {
-    let (Some((first, count)), Some(path)) = (parse(spec), std::env::var_os("RAVANA_WARM_PACK"))
-    else {
+    let (Some(request), Some(path)) = (parse(spec), std::env::var_os("RAVANA_WARM_PACK")) else {
         return 2;
     };
     let wide: Vec<u16> = path.encode_wide().chain([0]).collect();
@@ -237,42 +305,56 @@ pub(crate) fn run(spec: &str) -> u32 {
     {
         return 1;
     }
+    let records = match request {
+        Request::Keys => return u32::from(!tell_keys(&pack, &mut out)),
+        Request::Build(records) => records,
+    };
     let _ = library::wait();
     let derivations = derivations();
     let bases = Bases::new(&pack, &derivations);
-    let mut graphics_records = pack.graphics().skip(first);
-    let mut compute_records = pack.compute().skip(first.saturating_sub(counts.graphics));
-    let everything = total + derivations.len();
-    for index in first..first.saturating_add(count).min(everything) {
+    let peak = peak_watch();
+    for index in records {
         if writeln!(out, "at {index}")
             .and_then(|()| out.flush())
             .is_err()
         {
             return 1;
         }
+        let before = ravana_sys::memory::process().working_set;
+        peak.store(before, Ordering::Relaxed);
         let started = Instant::now();
         let outcome = if index < counts.graphics {
-            graphics_records.next().map(|record| graphics(&record))
+            pack.graphics().nth(index).map(|record| graphics(&record))
         } else if index < total {
-            compute_records.next().map(|record| compute(&record))
+            pack.compute()
+                .nth(index - counts.graphics)
+                .map(|record| compute(&record))
         } else {
             derivations
                 .get(index - total)
                 .map(|derivation| bases.build(derivation))
         };
-        let Some(outcome) = outcome else {
-            break;
-        };
+        let outcome = outcome.unwrap_or_else(|| Outcome::Declined(String::from("no such record")));
         let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let most = peak
+            .load(Ordering::Relaxed)
+            .max(ravana_sys::memory::process().working_set);
+        let mib = most.saturating_sub(before) >> 20;
         let told = match outcome {
-            Outcome::Built(key) => {
-                writeln!(out, "made {index} {ms:.1} built {}", cache::hex(&key[..8]))
-            }
+            Outcome::Built(key) => writeln!(
+                out,
+                "made {index} {ms:.1} {mib} built {}",
+                cache::hex(&key[..8])
+            ),
             Outcome::Refused(why) => {
-                writeln!(out, "made {index} {ms:.1} refused {}", one_line(&why))
+                writeln!(out, "made {index} {ms:.1} {mib} refused {}", one_line(&why))
             }
             Outcome::Declined(why) => {
-                writeln!(out, "made {index} {ms:.1} declined {}", one_line(&why))
+                writeln!(
+                    out,
+                    "made {index} {ms:.1} {mib} declined {}",
+                    one_line(&why)
+                )
             }
         };
         if told.and_then(|()| out.flush()).is_err() {
@@ -284,15 +366,18 @@ pub(crate) fn run(spec: &str) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{one_line, parse};
+    use super::{Request, one_line, parse};
 
-    /// Requests read as a first record and a count.
+    /// Requests read as keys, a first record and a count, or a list.
     #[test]
     fn reads_requests() {
-        assert_eq!(parse("120+40"), Some((120, 40)));
-        assert_eq!(parse(" 0+1\n"), Some((0, 1)));
-        assert_eq!(parse("12"), None);
+        assert_eq!(parse("keys"), Some(Request::Keys));
+        assert_eq!(parse("120+3"), Some(Request::Build(vec![120, 121, 122])));
+        assert_eq!(parse(" 0+1\n"), Some(Request::Build(vec![0])));
+        assert_eq!(parse("7,3,30000"), Some(Request::Build(vec![7, 3, 30_000])));
+        assert_eq!(parse("12"), Some(Request::Build(vec![12])));
         assert_eq!(parse("a+1"), None);
+        assert_eq!(parse("1,x"), None);
     }
 
     /// Reasons fit on one line.
