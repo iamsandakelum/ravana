@@ -8,6 +8,7 @@
 mod cache;
 mod derive;
 mod describe;
+mod history;
 mod keep;
 mod library;
 mod make;
@@ -21,7 +22,6 @@ mod recipe;
 pub(crate) mod rect_tests;
 mod root;
 mod state;
-mod waited;
 mod warm;
 mod why;
 mod workers;
@@ -245,6 +245,12 @@ impl Kind for CommandSignatureState {
 pub(crate) fn prepare() {
     library::start();
     workers::start();
+    let _ = std::thread::Builder::new()
+        .name(String::from("ravana pipeline history"))
+        .spawn(|| {
+            let _ = history::WAITED.earlier_keys();
+            let _ = history::USED.earlier_keys();
+        });
 }
 
 /// The pipeline the game's pipeline state `object` stands for.

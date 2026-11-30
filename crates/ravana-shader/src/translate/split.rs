@@ -352,7 +352,8 @@ fn used(instruction: &Instruction) -> Result<Use, &'static str> {
             } else {
                 0
             };
-            numbers(span(u16::from(byte(second, 16, 5)) * 4, 8) | sampler)
+            let resource = if bits(word, 15, 1) == 0 { 8 } else { 4 };
+            numbers(span(u16::from(byte(second, 16, 5)) * 4, resource) | sampler)
         }
         Encoding::Global | Encoding::Scratch => {
             let address = byte(second, 16, 7);
@@ -2029,21 +2030,21 @@ impl Code<'_> {
             }
         }
         let entry = area.known | 1 << area.tested;
-        let mut states: Vec<Option<(Zeros, Set, Saved)>> = vec![None; self.blocks.len()];
-        states[area.start] = Some((entry, Set::MAX, Saved::default()));
+        let mut states: Vec<Option<(zeros::State, Set, Saved)>> = vec![None; self.blocks.len()];
+        states[area.start] = Some((zeros::State::scalars(entry), Set::MAX, Saved::default()));
         let mut pending = vec![area.start];
         while let Some(at) = pending.pop() {
-            let Some((mut known, mut kept, mut saved)) = states[at] else {
+            let Some((mut known, mut kept, mut saved)) = states[at].clone() else {
                 continue;
             };
             let block = &self.blocks[at];
             for index in block.start..block.end {
                 let instruction = &self.instructions[index];
-                if vector(instruction) && !has(known, area.own.into()) {
+                if vector(instruction) && !has(known.scalars, area.own.into()) {
                     return Err("regions a half may skip that turn its lanes on");
                 }
-                let after = zeros::scalars_after(instruction, known);
-                let held = keep(&self.uses[index], known, after, entry, kept);
+                let after = zeros::after(instruction, known.clone());
+                let held = keep(&self.uses[index], known.scalars, after.scalars, entry, kept);
                 (saved, kept) = saved.after(instruction, kept, held);
                 known = after;
             }
@@ -2054,10 +2055,11 @@ impl Code<'_> {
                     }
                     continue;
                 }
-                let merged = states[next].map_or((known, kept, saved), |(zeros, same, lanes)| {
-                    (zeros & known, same & kept, lanes.meet(saved))
-                });
-                if states[next] != Some(merged) {
+                let merged = states[next].as_ref().map_or_else(
+                    || (known.clone(), kept, saved),
+                    |(zeros, same, lanes)| (zeros.meet(&known), same & kept, lanes.meet(saved)),
+                );
+                if states[next].as_ref() != Some(&merged) {
                     states[next] = Some(merged);
                     pending.push(next);
                 }
@@ -3481,5 +3483,64 @@ mod tests {
         check(&code.done(), 128, 0, &|thread| {
             if thread < 20 { 77 } else { 0 }
         });
+    }
+
+    /// An image instruction taking a 128-bit descriptor reads its four
+    /// registers only: a lane mask in the four after them stays one, where
+    /// a 256-bit descriptor would read it as a number.
+    #[test]
+    fn reads_only_the_registers_of_short_image_descriptors() {
+        let words = |short: bool| {
+            let mut code = Code::default();
+            code.put(&[
+                vopc("v_cmp_gt_u32", inline(20), 0),
+                sop1("s_mov_b64", 12, VCC),
+                0xF000_0F08 | u32::from(short) << 15,
+                0x0002_0200,
+                sop1("s_mov_b64", EXEC, 12),
+            ]);
+            code.done()
+        };
+        assert_eq!(planned(&words(true), true).err(), None);
+        assert_eq!(
+            planned(&words(false), true).err(),
+            Some("lane masks taken as numbers")
+        );
+    }
+
+    /// A half with no lanes in a region that parks the saved `EXEC` in the
+    /// lanes of a register and takes it back keeps its lanes off: the
+    /// region needs no tie, where a restore not known zero would.
+    #[test]
+    fn follows_zeros_parked_in_lanes_through_skipped_regions() {
+        let words = |kept: bool| {
+            let mut code = Code::default();
+            code.put(&[
+                vopc("v_cmp_gt_u32", inline(20), 0),
+                sop1("s_and_saveexec_b64", 2, VCC),
+            ]);
+            code.branch("s_cbranch_execz", 1);
+            code.put(&[sop1("s_mov_b64", 4, EXEC)]);
+            code.put(&vop3("v_writelane_b32", 10, [4, inline(0), 0], 0));
+            code.put(&vop3("v_writelane_b32", 10, [5, inline(1), 0], 0));
+            code.put(&[sop1("s_mov_b64", 4, inline(-1))]);
+            if kept {
+                code.put(&vop3("v_readlane_b32", 4, [v(10), inline(0), 0], 0));
+                code.put(&vop3("v_readlane_b32", 5, [v(10), inline(1), 0], 0));
+            }
+            code.put(&[sop1("s_mov_b64", EXEC, 4), vop1("v_mov_b32", 1, inline(1))]);
+            code.label(1);
+            code.put(&[sop1("s_mov_b64", EXEC, 2)]);
+            code.done()
+        };
+        let tied = |kept: bool| {
+            planned(&words(kept), true)
+                .unwrap()
+                .trades
+                .iter()
+                .any(|&(_, trade)| matches!(trade, Trade::Branch(_)))
+        };
+        assert!(!tied(true));
+        assert!(tied(false));
     }
 }
