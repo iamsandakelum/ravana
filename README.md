@@ -15,14 +15,14 @@
   <img alt="Licence GPL-3.0 or later" src="https://img.shields.io/badge/Licence-GPL--3.0--or--later-A42E2B?style=for-the-badge">
 </p>
 <p align="center">
-  <img alt="G-Sync and VRR, in progress" src="https://img.shields.io/badge/G--Sync%20%2F%20VRR-in%20progress-D29922?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="G-Sync and VRR, supported" src="https://img.shields.io/badge/G--Sync%20%2F%20VRR-supported-2EA043?style=for-the-badge&logo=nvidia&logoColor=white">
   <img alt="Keyboard and mouse with key prompts, in progress" src="https://img.shields.io/badge/Keyboard%20%26%20mouse-key%20prompts%20in%20progress-D29922?style=for-the-badge">
-  <img alt="DLSS 4 Super Resolution and DLAA, planned" src="https://img.shields.io/badge/DLSS%204-Super%20Resolution%20%C2%B7%20DLAA-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
-  <img alt="DLSS Frame Generation 2x, and Multi Frame Generation 3x and 4x on RTX 50, planned" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20%C2%B7%203%C3%97%20%C2%B7%204%C3%97-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="DLSS 4 (310.9) Super Resolution and DLAA, planned" src="https://img.shields.io/badge/DLSS%204%20(310.9)-Super%20Resolution%20%C2%B7%20DLAA-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="DLSS Frame Generation 2x on RTX 40 and 50, Multi Frame Generation 3x to 6x on RTX 50, planned" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20%C2%B7%203%C3%97%20%C2%B7%204%C3%97%20%C2%B7%205%C3%97%20%C2%B7%206%C3%97-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
   <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
   <img alt="FSR 3.1, planned" src="https://img.shields.io/badge/FSR%203.1-planned-6E7681?style=for-the-badge&logo=amd&logoColor=white">
 </p>
-<p align="center"><sub>Green works today · amber is in progress · grey is planned. Frame Generation 3× and 4× need an RTX 50 card; generated frames are an extra on top of the game's own 30, never a way to reach it.</sub></p>
+<p align="center"><sub>Green works today · amber is in progress · grey is planned. DLSS Super Resolution and DLAA run on every RTX card, Frame Generation 2× on RTX 40 and 50 cards, and Multi Frame Generation 3× to 6× on RTX 50 cards; generated frames are an extra on top of the game's own 30, never a way to reach it.</sub></p>
 
 Ravana is a single program, `ravana.exe`. You point it at your own dump of the
 game and it runs the game directly on your PC, with no virtual machine and no
@@ -322,13 +322,49 @@ place wins:
 
 ## Controls
 
-The game sees one controller, always connected. It is every Xbox controller
-Windows sees (any pad XInput lists), and the keyboard and mouse, all at once:
-use whichever is in your hands, or both.
+> [!NOTE]
+> **Full keyboard and mouse controls are being built.** What works today is a
+> temporary map, shown at the end of this section, that presses the controller's
+> buttons from a few keys so you can get through the first screens. Everything
+> below it is what Ravana is building; each part moves to "works today" as it
+> lands.
+
+Xbox controllers work today: the game sees one controller, always connected,
+made of every controller Windows sees and the keyboard and mouse, all at once.
+
+### What keyboard and mouse players get
+
+- **Keys that follow what you are doing**, the way players of the series' PC
+  releases expect: on foot, in a fight, driving, riding, flying, sailing,
+  swimming, on the phone, on the weapon and radio wheels, and in menus. The same
+  key does the natural thing in each: <kbd>W</kbd> walks on foot and accelerates
+  in a car, <kbd>Space</kbd> jumps on foot and pulls the handbrake in a car.
+- **True one-to-one mouse aim.** The mouse turns the camera itself, through the
+  game's own camera, with no pretend thumbstick, no acceleration and no dead
+  zone, and with separate sensitivity for walking, aiming and driving.
+- **The mouse in menus.** A pointer on the pause menu, the map and dialogs, with
+  the wheel to scroll and zoom.
+- **Every key yours to change.** Every action can be rebound for each situation,
+  with a warning when two actions share a key, in Ravana's F1 menu. A page in
+  the game's own settings menu, in the game's own look, is being looked into.
+- **Prompts that show your keys.** Every on-screen hint shows the key you bound,
+  drawn as a keycap in the game's own style, and switches back to controller
+  buttons the moment you pick up a controller.
+
+### Default keys (being built)
+
+| | Keys |
+|---|---|
+| **On foot** | <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> move · <kbd>Shift</kbd> sprint · <kbd>Space</kbd> jump · <kbd>Ctrl</kbd> crouch · <kbd>F</kbd> enter a vehicle · <kbd>Q</kbd> take cover · <kbd>R</kbd> reload · <kbd>E</kbd> interact |
+| **Weapons** | Left mouse fire · Right mouse aim · <kbd>Tab</kbd> weapon wheel · mouse wheel next or previous weapon |
+| **Driving** | <kbd>W</kbd> accelerate · <kbd>S</kbd> brake and reverse · <kbd>A</kbd> <kbd>D</kbd> steer · <kbd>Space</kbd> handbrake · <kbd>F</kbd> get out · <kbd>E</kbd> horn · <kbd>H</kbd> headlights · <kbd>Q</kbd> radio wheel |
+| **Everywhere** | <kbd>C</kbd> look behind · <kbd>V</kbd> camera view · <kbd>↑</kbd> phone · <kbd>Esc</kbd> pause · <kbd>M</kbd> map |
+
+### What works today (temporary)
 
 The keyboard and mouse count only while the game's window has the focus:
 
-| Key | Does what the controller's … does |
+| Key | Presses the controller's |
 |---|---|
 | <kbd>Enter</kbd> or <kbd>Space</kbd> | A |
 | <kbd>Esc</kbd> or <kbd>Backspace</kbd> | B |
@@ -339,10 +375,6 @@ The keyboard and mouse count only while the game's window has the focus:
 | Arrow keys | D-pad |
 | <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> | Left stick |
 | Moving the mouse | Right stick |
-
-This is the first step of full keyboard and mouse support. One-to-one mouse
-aim, rebinding every key, and on-screen prompts that show your keys come
-next.
 
 ## Optional extras
 
