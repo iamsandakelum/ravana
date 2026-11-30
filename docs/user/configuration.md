@@ -15,7 +15,9 @@ the first in this list wins:
 
 - the file named by `--config <file>`;
 - the file named by the `RAVANA_CONFIG` environment variable;
-- `ravana.toml` in the folder you run `ravana.exe` from.
+- `ravana.toml` in the folder you run `ravana.exe` from;
+- `ravana.toml` beside `ravana.exe`;
+- `ravana.toml` in Ravana's home, `%LOCALAPPDATA%\Ravana`.
 
 A file named with `--config` or `RAVANA_CONFIG` that does not exist is an
 error, not a silent fallback, so a typo does not quietly run with other
@@ -33,6 +35,10 @@ console = "series-x"            # or "series-s"
 output = "auto"                 # or "2160p", "1440p", "1080p"
 ```
 
+A `[controls]` table holds your key bindings; the README's
+[Controls](../../README.md#controls) section describes it. Changes to it apply
+while the game runs.
+
 Use single quotes around Windows paths. In TOML, double-quoted strings treat
 `\` as an escape character, and `"D:\Games"` will not parse.
 
@@ -43,18 +49,33 @@ instead of being ignored.
 
 | Setting | Flag | Environment | File | Default |
 |---|---|---|---|---|
-| Game folder | `--game-dir <folder>` | `RAVANA_GAME_DIR` | `[paths] game_dir` | none: Ravana asks for it |
+| Game folder | `--game-dir <folder>` | `RAVANA_GAME_DIR` | `[paths] game_dir` | the folder `ravana.exe` is in, or the current folder, when it holds the game |
 | Ravana's home | `--home <folder>` | `RAVANA_HOME` | `[paths] home` | `%LOCALAPPDATA%\Ravana` |
-| Settings file | `--config <file>` | `RAVANA_CONFIG` | | `ravana.toml` in the current folder |
+| Settings file | `--config <file>` | `RAVANA_CONFIG` | | the first `ravana.toml` found, as above |
 | Console | `--console <name>` | `RAVANA_CONSOLE` | `[game] console` | `series-x` |
 | Output size | | `RAVANA_OUTPUT` | `[game] output` | `auto` |
 | Windowed start | | `RAVANA_WINDOWED=1` | | full screen |
 | Wait for refresh | | `RAVANA_PRESENT=vsync` | | automatic |
 | Saves folder | | `RAVANA_SAVES` | | `<home>\data\saves` |
+| Start-screen logo | | `RAVANA_LOGO=0` leaves it out | | shown |
+| Keys | | | `[controls]` | the series' PC keys |
 
 ### Game folder
 
 The folder that holds the game's executable and its archives, as you dumped it.
+The simplest setup is to put `ravana.exe` in it and double-click it. Ravana
+looks in this order, and takes the first that applies:
+
+1. `--game-dir`, then `RAVANA_GAME_DIR`;
+2. the folder `ravana.exe` is in;
+3. the current folder;
+4. `[paths] game_dir` in `ravana.toml`.
+
+Places 2 and 3 count only when they hold the game: its `MicrosoftGame.Config`
+and the program it names. A folder you name in 1 or 4 that does not hold the
+game is an error, never passed over. `ravana paths`, `ravana doctor` and the
+run's banner say where the folder came from.
+
 Ravana only ever reads it. It prepares a copy of the executable in its own cache
 and runs that, and the game itself cannot write to this folder either: its
 writes go to Ravana's home.
