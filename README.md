@@ -682,6 +682,7 @@ And two for shader and streaming reports:
   - [x] Borderless full screen on the game's display at its own resolution, <kbd>Alt</kbd>+<kbd>Enter</kbd> for a window
   - [x] Frames straight to the display from the discrete GPU, the route logged
   - [x] The game's output at the size the display takes (2160p, 1440p or 1080p), shown pixel for pixel, with its menus and HUD laid over it as the console's display does
+  - [x] The game keeps its own pace while its window can't be seen: minimised, behind the lock screen or on a display that is off
   - [x] Every display named with its refresh range, frame times measured as presented and as shown
 
 **Platform**
