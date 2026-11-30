@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC, D3D12_PIPELINE_STATE_STREAM_DESC,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
-    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
@@ -182,10 +182,11 @@ pub(crate) fn host_state(
     alpha_factors: bool,
 ) -> Result<HostState, Why> {
     let topology = match (kind, state.topology) {
-        (Kind::Mesh, _) | (_, Topology::Triangle) => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        (Kind::Mesh, _) | (_, Topology::Triangle | Topology::Rectangle) => {
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+        }
         (_, Topology::Line) => D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE,
         (_, Topology::Point) => D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
-        (_, Topology::Rectangle) => return Err(Why::State("rectangle lists")),
         (_, Topology::Quad) => return Err(Why::State("quad lists")),
         (_, Topology::Patch) => return Err(Why::State("patches")),
         (_, Topology::Undefined | Topology::Other(_)) => {
@@ -303,8 +304,21 @@ impl Stream {
     }
 }
 
-/// The graphics pipeline of `main`, a vertex or mesh program as `kind`
-/// says, with pixel program `pixel` and `state`.
+/// The PC programs of a graphics pipeline.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Programs<'a> {
+    /// The vertex or mesh program.
+    pub(crate) main: &'a [u8],
+    /// Which of the two it is.
+    pub(crate) kind: Kind,
+    /// The geometry program completing rectangle lists.
+    pub(crate) geometry: Option<&'a [u8]>,
+    /// The pixel program.
+    pub(crate) pixel: Option<&'a [u8]>,
+}
+
+/// The graphics pipeline of `programs` with `state`; rectangle lists only
+/// with a geometry program completing them.
 ///
 /// # Errors
 ///
@@ -312,11 +326,20 @@ impl Stream {
 pub(crate) fn graphics(
     device: &ID3D12Device,
     roots: &Roots,
-    main: &[u8],
-    kind: Kind,
-    pixel: Option<&[u8]>,
+    programs: Programs<'_>,
     state: &GraphicsState,
 ) -> Result<ID3D12PipelineState, Why> {
+    let Programs {
+        main,
+        kind,
+        geometry,
+        pixel,
+    } = programs;
+    if state.topology == Topology::Rectangle && kind != Kind::Mesh && geometry.is_none() {
+        return Err(Why::State(
+            "rectangle lists unless a geometry program completes them",
+        ));
+    }
     let host = host_state(state, kind, alpha_factors_supported(device))?;
     let device: ID3D12Device2 = device.cast().map_err(|error| Why::Host(error.message()))?;
     let mut stream = Stream::default();
@@ -330,6 +353,9 @@ pub(crate) fn graphics(
         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS
     };
     stream.push(main_type, bytecode(main));
+    if let Some(geometry) = geometry {
+        stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, bytecode(geometry));
+    }
     if let Some(pixel) = pixel {
         stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, bytecode(pixel));
     }
@@ -390,7 +416,7 @@ pub(crate) mod tests {
     use ravana_shader::signature::{Signature, SignatureElement, Signatures};
     use ravana_shader::translate::translate;
 
-    use super::{graphics, host_state, pc_format, target_format};
+    use super::{Programs, graphics, host_state, pc_format, target_format};
     use crate::pipeline::root::Roots;
     use crate::pipeline::state::tests::{metadata, packet};
     use crate::pipeline::state::{Topology, from_registers};
@@ -485,31 +511,41 @@ pub(crate) mod tests {
         ]);
         let mut state = from_registers(&image, &metadata()).unwrap();
         state.depth_format = 118;
-        let made = graphics(
-            host.device(),
-            &roots,
-            &vertex,
-            Kind::Vertex,
-            Some(&pixel),
-            &state,
-        );
+        let programs = Programs {
+            main: &vertex,
+            kind: Kind::Vertex,
+            geometry: None,
+            pixel: Some(&pixel),
+        };
+        let made = graphics(host.device(), &roots, programs, &state);
         assert!(made.is_ok(), "{made:?}");
         let depthless = graphics(
             host.device(),
             &roots,
-            &vertex,
-            Kind::Vertex,
-            None,
+            Programs {
+                pixel: None,
+                ..programs
+            },
             &crate::pipeline::state::GraphicsState {
                 depth_format: 0,
-                ..state
+                ..state.clone()
             },
         );
         assert!(depthless.is_ok(), "{depthless:?}");
+        let rectangles = crate::pipeline::state::GraphicsState {
+            topology: Topology::Rectangle,
+            ..state
+        };
+        assert_eq!(
+            graphics(host.device(), &roots, programs, &rectangles).err(),
+            Some(Why::State(
+                "rectangle lists unless a geometry program completes them"
+            ))
+        );
     }
 
     /// Integer targets and targets without a format do not blend, 16-bit
-    /// depth biases scale to 24 bits, and rectangle lists are refused.
+    /// depth biases scale to 24 bits, and rectangle lists draw triangles.
     #[test]
     fn host_state_fixes() {
         let blend = 1 << 30 | 4 | 5 << 8;
@@ -537,8 +573,8 @@ pub(crate) mod tests {
         assert_eq!(mesh.inputs.len(), 0);
         state.topology = Topology::Rectangle;
         assert_eq!(
-            host_state(&state, Kind::Vertex, true).err(),
-            Some(Why::State("rectangle lists"))
+            host_state(&state, Kind::Vertex, true).unwrap().topology,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
         );
         assert_eq!((pc_format(119), pc_format(28)), (46, 28));
         assert_eq!(target_format(28), 28);

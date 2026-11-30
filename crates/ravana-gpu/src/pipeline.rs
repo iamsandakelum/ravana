@@ -22,6 +22,8 @@ mod pso;
     expect(dead_code, reason = "the list recorder fills contexts")
 )]
 mod recipe;
+#[cfg(test)]
+mod rect_tests;
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "the list recorder binds root signatures")

@@ -162,6 +162,10 @@ fn build(description: &Description, timing: &mut Timing) -> Result<Built, Why> {
         .collect::<Result<Vec<_>, _>>();
     timing.programs = started.elapsed();
     let translated = translated?;
+    let started = Instant::now();
+    let geometry = rectangles(description, &translated);
+    timing.programs += started.elapsed();
+    let geometry = geometry?;
     let host = crate::host::host().ok_or(Why::Device)?;
     let roots = root::roots().ok_or(Why::Device)?;
     let first = translated.first().ok_or(Why::Described("no program"))?;
@@ -181,9 +185,12 @@ fn build(description: &Description, timing: &mut Timing) -> Result<Built, Why> {
         (Some(state), _) => pso::graphics(
             host.device(),
             roots,
-            &first.dxil,
-            first.kind,
-            translated.get(1).map(|pixel| pixel.dxil.as_slice()),
+            pso::Programs {
+                main: &first.dxil,
+                kind: first.kind,
+                geometry: geometry.as_deref(),
+                pixel: translated.get(1).map(|pixel| pixel.dxil.as_slice()),
+            },
             state,
         ),
         (None, _) => Err(Why::Described("no fixed-function state")),
@@ -203,6 +210,34 @@ fn build(description: &Description, timing: &mut Timing) -> Result<Built, Why> {
             .as_ref()
             .map_or(Topology::Undefined, |state| state.topology),
     })
+}
+
+/// The geometry program completing the rectangles of a vertex pipeline
+/// drawing rectangle lists, from its stages' programs `translated`; none
+/// for other pipelines.
+///
+/// # Errors
+///
+/// Returns why there is none for a pipeline that needs one.
+fn rectangles(
+    description: &Description,
+    translated: &[Arc<Translated>],
+) -> Result<Option<Vec<u8>>, Why> {
+    let drawn = description
+        .state
+        .as_ref()
+        .is_some_and(|state| state.topology == Topology::Rectangle);
+    if description.kind != Kind::Vertex || !drawn {
+        return Ok(None);
+    }
+    let (Some(source), Some(vertex)) = (description.stages.first(), translated.first()) else {
+        return Err(Why::Described("no program"));
+    };
+    let console = program::outputs(source)?;
+    let pixel = translated.get(1).map(|pixel| pixel.dxil.as_slice());
+    ravana_shader::translate::rectangles(&vertex.dxil, &console, pixel)
+        .map(Some)
+        .map_err(|refusal| Why::Translation(refusal.to_string()))
 }
 
 /// The root parameters of a pipeline whose first program is
