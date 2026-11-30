@@ -121,8 +121,9 @@ impl Gpu {
     ///
     /// # Errors
     ///
-    /// Returns an error when recording, submission or the wait fails, and
-    /// [`D3dError::Timeout`] when the GPU has not finished in time.
+    /// Returns an error when recording, submission or the wait fails or the
+    /// device was lost doing the work, and [`D3dError::Timeout`] when the
+    /// GPU has not finished in time.
     pub fn run(&mut self, record: impl FnOnce(&mut Commands<'_>)) -> D3dResult<()> {
         check("Reset", unsafe { self.allocator.Reset() })?;
         check("Reset", unsafe { self.list.Reset(&self.allocator, None) })?;
@@ -142,7 +143,9 @@ impl Gpu {
         if waited != WAIT_OBJECT_0 {
             return Err(D3dError::Timeout(RUN_LIMIT_MS / 1000));
         }
-        Ok(())
+        check("GetDeviceRemovedReason", unsafe {
+            self.device.GetDeviceRemovedReason()
+        })
     }
 }
 
