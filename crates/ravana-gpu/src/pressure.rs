@@ -2,8 +2,9 @@
 //! and commit, this process's, and the card's use against what Windows
 //! grants it, logged with every heartbeat, where memory was refused and
 //! when the device is lost; and with every heartbeat, what holds it: the
-//! game's own memory, the process heap, PC textures, the blocks they are
-//! placed in, upload memory and command lists.
+//! game's own memory, PC textures, the blocks they are placed in, upload
+//! memory and command lists, and the process heap when `memory` is logged
+//! in detail.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,10 +64,7 @@ pub(crate) fn held() -> String {
     let blocks = crate::vram::held();
     let (pages, large) = crate::ring::made();
     let (allocators, lists) = crate::pool::made();
-    let process_heap = ravana_sys::memory::process_heap()
-        .map_or_else(String::new, |(used, committed)| {
-            format!("  process_heap_mib={} of {}", mib(used), mib(committed))
-        });
+    let process_heap = heap_field(process_heap());
     format!(
         "game_mib=committed {} pages {} heap {}  storage_scratch_mib={}{process_heap}  textures=committed {textures} ({} MiB) placed {placed} ({} MiB)  blocks={} ({} spare) {} MiB used  upload_mib={}  uploads_queued={}  own_mib={}  lists={lists} allocators={allocators}",
         mib(committed),
@@ -82,6 +80,23 @@ pub(crate) fn held() -> String {
         crate::upload::pending(),
         mib(crate::own::made()),
     )
+}
+
+/// The bytes the process heap has handed out and committed, only when
+/// `memory` is logged in detail: Windows walks the whole heap for them under
+/// its lock, 50 to 70 ms for the game's 600 MiB, and any thread that
+/// allocates or frees a large block meanwhile waits for the walk.
+pub(crate) fn process_heap() -> Option<(u64, u64)> {
+    tracing::enabled!(target: "memory", tracing::Level::DEBUG)
+        .then(ravana_sys::memory::process_heap)
+        .flatten()
+}
+
+/// The process heap's `figures` as a log field; empty without them.
+fn heap_field(figures: Option<(u64, u64)>) -> String {
+    figures.map_or_else(String::new, |(used, committed)| {
+        format!("  process_heap_mib={} of {}", used >> 20, committed >> 20)
+    })
 }
 
 /// Logs this process's committed memory by kind and the private
@@ -124,4 +139,73 @@ pub(crate) fn census() {
 /// Whether `error` is the PC running out of memory.
 pub(crate) fn out_of_memory(error: &windows::core::Error) -> bool {
     error.code() == E_OUTOFMEMORY
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::Interest;
+    use tracing::{Event, Metadata, Subscriber};
+
+    use super::{heap_field, held, process_heap};
+
+    /// Takes every event on the thread it is set for, as logging `memory`
+    /// in detail would.
+    #[derive(Debug)]
+    struct Detail;
+
+    impl Subscriber for Detail {
+        /// Asks on each thread, so other tests' threads stay without it.
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+            Interest::sometimes()
+        }
+
+        /// Takes everything.
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+
+        /// Gives every span the same id.
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        /// Keeps nothing.
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        /// Keeps nothing.
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        /// Keeps nothing.
+        fn event(&self, _: &Event<'_>) {}
+
+        /// Keeps nothing.
+        fn enter(&self, _: &Id) {}
+
+        /// Keeps nothing.
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// The process heap is read only when memory is logged in detail, and
+    /// its field reads as before when it is.
+    #[test]
+    fn the_process_heap_is_read_only_in_detail() {
+        assert_eq!(process_heap(), None);
+        assert!(!held().contains("process_heap"), "{}", held());
+        assert_eq!(
+            heap_field(Some((587 << 20, 654 << 20))),
+            "  process_heap_mib=587 of 654"
+        );
+        assert_eq!(heap_field(None), "");
+    }
+
+    /// With memory logged in detail, the memory line names the process
+    /// heap again.
+    #[test]
+    fn the_process_heap_is_read_in_detail() {
+        tracing::subscriber::with_default(Detail, || {
+            assert!(process_heap().is_some_and(|(used, committed)| used <= committed));
+            assert!(held().contains("  process_heap_mib="), "{}", held());
+        });
+    }
 }

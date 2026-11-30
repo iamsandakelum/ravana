@@ -6,6 +6,7 @@
 
 mod arena;
 mod barrier;
+mod beat;
 mod calls;
 mod capture;
 mod descriptor;
@@ -42,6 +43,7 @@ mod ring;
 mod sampler;
 mod signature;
 mod slab;
+mod splash;
 mod stats;
 mod submit;
 #[cfg(test)]
@@ -108,6 +110,12 @@ pub fn configure(console: Console) {
 /// output. The process's exit code.
 pub fn warm(spec: &str) -> u32 {
     pipeline::warm(spec)
+}
+
+/// Tells the logo on the start screen that the game took a press of A,
+/// which leaves that screen.
+pub fn start_screen_left() {
+    splash::pressed();
 }
 
 /// The console whose GPU the device describes.
