@@ -229,6 +229,52 @@ pub struct Adapter {
     pub capabilities: Option<Capabilities>,
 }
 
+/// The size in pixels of the main display, the one whose part of the
+/// desktop starts at its origin, without making a device; `None` when no
+/// adapter drives it.
+#[must_use]
+pub fn main_display() -> Option<(u32, u32)> {
+    let factory: IDXGIFactory6 =
+        unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
+    (0_u32..)
+        .map_while(|index| unsafe { factory.EnumAdapters1(index) }.ok())
+        .flat_map(|adapter| {
+            (0_u32..).map_while(move |index| unsafe { adapter.EnumOutputs(index) }.ok())
+        })
+        .filter_map(|output| unsafe { output.GetDesc() }.ok())
+        .find(|description| {
+            let area = description.DesktopCoordinates;
+            description.AttachedToDesktop.as_bool() && area.left == 0 && area.top == 0
+        })
+        .and_then(|description| {
+            let area = description.DesktopCoordinates;
+            Some((
+                u32::try_from(area.right - area.left).ok()?,
+                u32::try_from(area.bottom - area.top).ok()?,
+            ))
+        })
+}
+
+/// The name and driver of the adapter DXGI ranks first for high
+/// performance, which Ravana makes its device on, without making a device.
+///
+/// # Errors
+///
+/// Returns an error when DXGI cannot create a factory or finds no adapter.
+pub fn preferred_adapter() -> D3dResult<(String, Option<DriverVersion>)> {
+    let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
+        .map_err(|source| D3dError::new("CreateDXGIFactory2", source))?;
+    let adapter: IDXGIAdapter4 =
+        unsafe { factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }
+            .map_err(|source| D3dError::new("EnumAdapterByGpuPreference", source))?;
+    let description =
+        unsafe { adapter.GetDesc3() }.map_err(|source| D3dError::new("GetDesc3", source))?;
+    Ok((
+        wide_text(&description.Description),
+        driver_version(&adapter),
+    ))
+}
+
 /// Every adapter, in DXGI's high-performance order.
 ///
 /// # Errors
@@ -426,7 +472,7 @@ fn wide_text(units: &[u16]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DriverVersion, Vendor, adapters};
+    use super::{DriverVersion, Vendor, adapters, main_display};
 
     /// The packed driver version splits into its four parts and NVIDIA's
     /// release number.
@@ -449,5 +495,13 @@ mod tests {
     #[test]
     fn this_machine_has_adapters() {
         assert_ne!(adapters().unwrap().len(), 0);
+    }
+
+    /// A main display, where there is one, has a size.
+    #[test]
+    fn main_display_has_a_size() {
+        if let Some((width, height)) = main_display() {
+            assert!(width > 0 && height > 0);
+        }
     }
 }

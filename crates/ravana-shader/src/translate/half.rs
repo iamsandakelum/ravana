@@ -9,9 +9,10 @@
 //!
 //! Sums, differences, products and fused multiply-adds of 16-bit floats
 //! are rounded once from their exact values, in every rounding mode, by way
-//! of 32-bit floats rounded to odd. Mixed-precision fused results and
-//! interpolation round twice, to nearest or toward zero only, and can
-//! differ from the console's single rounding by one unit in the last place.
+//! of 32-bit floats rounded to odd. So are mixed-precision fused results
+//! and interpolation, whose 32-bit fused sum is rounded to odd where it
+//! falls on a 16-bit float or halfway between two, from the exact error of
+//! the fused multiply-add.
 
 use super::cfg::BasicBlock;
 use super::vector::{Destination, Form};
@@ -217,15 +218,112 @@ impl Translator<'_> {
         )
     }
 
-    /// The fused result `value`, already rounded to 32 bits, as a 16-bit
-    /// float in the low bits, rounded to nearest or toward zero as the
-    /// program's mode says; rounding twice, it can differ from the console's
-    /// single rounding by one unit in the last place.
-    pub(super) fn narrowed(&mut self, value: Value) -> Result<Value, Refusal> {
-        if matches!(self.round16, Some(UP | DOWN)) {
-            return Err(Refusal::Feature("fused 16-bit results rounded up or down"));
-        }
+    /// The fused `a·b + c` of 32-bit floats as a 16-bit float in the low
+    /// bits, clamped when `clamp` and rounded once from its exact value as
+    /// the program's mode says, as the console's mixed-precision and
+    /// interpolation results are. An exact zero is -0 rounding down unless
+    /// the product and `c` are both +0.
+    pub(super) fn fused_half(
+        &mut self,
+        [a, b, c]: [Value; 3],
+        clamp: bool,
+    ) -> Result<Value, Refusal> {
+        let value = self.fused_to_odd(a, b, c);
+        let value = if self.round16 == Some(DOWN) {
+            let [a, b, c] = [a, b, c].map(|value| self.float_bits(value));
+            let product = self.binary(Binary::Xor, a, b);
+            let signs = self.binary(Binary::Or, product, c);
+            self.zero_down(value, signs)
+        } else {
+            value
+        };
+        let value = self.clamped(value, clamp);
         self.narrowed_by(value, self.round16)
+    }
+
+    /// `value`, a sum whose addends' sign bits are in `signs`, with an exact
+    /// zero signed as rounding down signs it: -0 unless both addends are +0.
+    fn zero_down(&mut self, value: Value, signs: Value) -> Value {
+        let zero = self.module.f32(0);
+        let is_zero = self.compare(Predicate::Oeq, value, zero);
+        let sign = self.int(0x8000_0000);
+        let negative = self.binary(Binary::And, signs, sign);
+        let signed_zero = self.float_of(negative);
+        self.select(is_zero, signed_zero, value)
+    }
+
+    /// The fused `a·b + c` rounded to odd where that matters for 16 bits:
+    /// the fused sum, moved a step toward the exact value where it fell on
+    /// a 16-bit float or halfway between two without being exact, so that
+    /// rounding it to 16 bits in any mode rounds the exact value once.
+    /// Which way it was inexact, if at all, is the sign of the exact error
+    /// worked out from error-free transformations (Boldo and Muller's
+    /// `ErrFma`), in lanes whose sum fell so only; exact while that error
+    /// stays in the 32-bit normal range.
+    fn fused_to_odd(&mut self, a: Value, b: Value, c: Value) -> Value {
+        let types = self.types;
+        let sum = self.fused(a, b, c);
+        let bits = self.float_bits(sum);
+        let tail_mask = self.int(0xFFF);
+        let tail = self.binary(Binary::And, bits, tail_mask);
+        let none = self.int(0);
+        let even_tail = self.compare(Predicate::Eq, tail, none);
+        let magnitude_mask = self.int(0x7FFF_FFFF);
+        let magnitude = self.binary(Binary::And, bits, magnitude_mask);
+        let nonzero = self.compare(Predicate::Ne, magnitude, none);
+        let close = self.binary(Binary::And, even_tail, nonzero);
+        let odd = self.guarded_values(close, &[types.int], |translator| {
+            let error = translator.fused_error([a, b, c], sum);
+            vec![translator.odd_bits(sum, error)]
+        });
+        let chosen = self.select(close, odd[0], bits);
+        self.float_of(chosen)
+    }
+
+    /// The error of the fused `sum` of `a·b + c`, rounded: the exact error's
+    /// sign, and zero only where the sum is exact. The product's error comes
+    /// exactly from a fused multiply-add, then sums of two floats and their
+    /// errors bring in `c` (Boldo and Muller's `ErrFma`).
+    fn fused_error(&mut self, [a, b, c]: [Value; 3], sum: Value) -> Value {
+        let product = self.binary(Binary::FMul, a, b);
+        let negated = self.negative(product);
+        let product_error = self.fused(a, b, negated);
+        let (low, low_error) = self.two_sum(c, product_error);
+        let (high, high_error) = self.two_sum(product, low);
+        let gap = self.binary(Binary::FSub, high, sum);
+        let rest = self.binary(Binary::FAdd, gap, high_error);
+        self.binary(Binary::FAdd, rest, low_error)
+    }
+
+    /// The sum of floats `x` and `y`, rounded to nearest, and its exact
+    /// error (Knuth's `TwoSum`).
+    fn two_sum(&mut self, x: Value, y: Value) -> (Value, Value) {
+        let sum = self.binary(Binary::FAdd, x, y);
+        let y_part = self.binary(Binary::FSub, sum, x);
+        let x_part = self.binary(Binary::FSub, sum, y_part);
+        let x_error = self.binary(Binary::FSub, x, x_part);
+        let y_error = self.binary(Binary::FSub, y, y_part);
+        (sum, self.binary(Binary::FAdd, x_error, y_error))
+    }
+
+    /// The bits of the float `sum`, of an exact value off it by an error of
+    /// the sign of `error`, rounded to odd: `sum` where `error` is zero,
+    /// else whichever of `sum` and its neighbour on the error's side is odd.
+    fn odd_bits(&mut self, sum: Value, error: Value) -> Value {
+        let zero = self.module.f32(0);
+        let inexact = self.compare(Predicate::One, error, zero);
+        let sum_bits = self.float_bits(sum);
+        let error_bits = self.float_bits(error);
+        let signs = self.binary(Binary::Xor, sum_bits, error_bits);
+        let sign = self.int(0x8000_0000);
+        let differ = self.binary(Binary::And, signs, sign);
+        let none = self.int(0);
+        let below = self.compare(Predicate::Ne, differ, none);
+        let one = self.int(1);
+        let lowered = self.binary(Binary::Sub, sum_bits, one);
+        let truncated = self.select(below, lowered, sum_bits);
+        let odd = self.binary(Binary::Or, truncated, one);
+        self.select(inexact, odd, sum_bits)
     }
 
     /// The float `value` as a 16-bit float in the low bits, rounded once by
@@ -278,26 +376,8 @@ impl Translator<'_> {
     /// any mode rounds the exact sum. Exact for the floats and products of
     /// 16-bit floats, whose sums' errors are never denormal.
     fn odd_sum(&mut self, x: Value, y: Value) -> Value {
-        let sum = self.binary(Binary::FAdd, x, y);
-        let y_part = self.binary(Binary::FSub, sum, x);
-        let x_part = self.binary(Binary::FSub, sum, y_part);
-        let x_error = self.binary(Binary::FSub, x, x_part);
-        let y_error = self.binary(Binary::FSub, y, y_part);
-        let error = self.binary(Binary::FAdd, x_error, y_error);
-        let zero = self.module.f32(0);
-        let inexact = self.compare(Predicate::One, error, zero);
-        let sum_bits = self.float_bits(sum);
-        let error_bits = self.float_bits(error);
-        let signs = self.binary(Binary::Xor, sum_bits, error_bits);
-        let sign = self.int(0x8000_0000);
-        let differ = self.binary(Binary::And, signs, sign);
-        let none = self.int(0);
-        let below = self.compare(Predicate::Ne, differ, none);
-        let one = self.int(1);
-        let lowered = self.binary(Binary::Sub, sum_bits, one);
-        let truncated = self.select(below, lowered, sum_bits);
-        let odd = self.binary(Binary::Or, truncated, one);
-        let bits = self.select(inexact, odd, sum_bits);
+        let (sum, error) = self.two_sum(x, y);
+        let bits = self.odd_bits(sum, error);
         self.float_of(bits)
     }
 
@@ -335,15 +415,10 @@ impl Translator<'_> {
             self.binary(Binary::FAdd, x, y)
         };
         let value = if mode == Some(DOWN) {
-            let zero = self.module.f32(0);
-            let is_zero = self.compare(Predicate::Oeq, value, zero);
             let x_bits = self.float_bits(x);
             let y_bits = self.float_bits(y);
             let either = self.binary(Binary::Or, x_bits, y_bits);
-            let sign = self.int(0x8000_0000);
-            let negative = self.binary(Binary::And, either, sign);
-            let signed_zero = self.float_of(negative);
-            self.select(is_zero, signed_zero, value)
+            self.zero_down(value, either)
         } else {
             value
         };
@@ -521,13 +596,13 @@ impl Translator<'_> {
                     ];
                     *operand = self.mixed_operand(source, modifiers, half, literal)?;
                 }
-                let [a, b, c] = operands;
-                let sum = self.fused(a, b, c);
-                let sum = self.clamped(sum, clamp);
                 if name == "v_fma_mix_f32" {
+                    let [a, b, c] = operands;
+                    let sum = self.fused(a, b, c);
+                    let sum = self.clamped(sum, clamp);
                     self.float_bits(sum)
                 } else {
-                    let narrowed = self.narrowed(sum)?;
+                    let narrowed = self.fused_half(operands, clamp)?;
                     let old = self.vgpr(destination, half);
                     self.with_word(old, narrowed, name == "v_fma_mixhi_f16")
                 }
@@ -1294,7 +1369,7 @@ mod tests {
             let c = f32::from_bits(input[32 + lane]);
             let fused = single(low).mul_add(single(high), c);
             assert_eq!(memory[64 + lane], fused.to_bits(), "mix {lane}");
-            let mixed = 0x5555_0000 | u32::from(narrow(f64::from(fused), true));
+            let mixed = 0x5555_0000 | rounded_mixed(single(low), single(high), c, 0);
             assert_eq!(memory[96 + lane], mixed, "mixlo {lane}");
             let sums = u32::from(narrow(a + a, true)) | u32::from(narrow(b + b, true)) << 16;
             assert_eq!(memory[128 + lane], sums, "pk_add {lane}");
@@ -1756,6 +1831,34 @@ mod tests {
         rounded_sum(wide(x).mul_add(wide(y), wide(z)), signs, mode)
     }
 
+    /// The 16-bit result in mode `mode` of the fused `a·b + c` of 32-bit
+    /// floats, rounded once: the exact product plus `c`, rounded to odd in
+    /// an `f64` from its sum and that sum's error, rounds to 16 bits as the
+    /// exact value does.
+    fn rounded_mixed(a: f32, b: f32, c: f32, mode: u32) -> u32 {
+        let product = f64::from(a) * f64::from(b);
+        let addend = f64::from(c);
+        let sum = product + addend;
+        let addend_part = sum - product;
+        let product_part = sum - addend_part;
+        let error = (product - product_part) + (addend - addend_part);
+        let signs = [
+            a.is_sign_negative() != b.is_sign_negative(),
+            c.is_sign_negative(),
+        ];
+        let odd = if error != 0.0 && sum.to_bits() & 1 == 0 {
+            let away = (error > 0.0) == (sum > 0.0);
+            f64::from_bits(if away {
+                sum.to_bits() + 1
+            } else {
+                sum.to_bits() - 1
+            })
+        } else {
+            sum
+        };
+        rounded_sum(odd, signs, mode)
+    }
+
     /// The 16-bit float `bits` clamped to 0 to 1, -0 giving +0.
     fn clamped_half(bits: u32) -> u32 {
         let bits = u16::try_from(bits).unwrap();
@@ -1811,6 +1914,31 @@ mod tests {
         (0x3E00, 0x4200, 0x4900),
         (0x0001, 0x3800, 0x0000),
         (0x2E66, 0x2E66, 0x1400),
+    ];
+
+    /// Triples of 32-bit floats `a`, `b`, `c` whose fused `a·b + c` rounds
+    /// to 16 bits once differently than by way of 32 bits in some mode:
+    /// sums that rounding to 32 bits puts on a 16-bit tie or float from
+    /// either side, through the addend or the product's own error, past the
+    /// largest half and between denormal halves, exact zeros, and an exact
+    /// sum below every half.
+    const MIXED: [(u32, u32, u32); 16] = [
+        (0x3F80_1000, 0x3F80_0000, 0x3080_0000),
+        (0x3F80_3000, 0x3F80_0000, 0xB080_0000),
+        (0x3F80_0800, 0x3F80_0800, 0x0000_0000),
+        (0x3F80_0000, 0x3F80_0000, 0x3080_0000),
+        (0x3F80_0000, 0x3F80_0000, 0xB080_0000),
+        (0xBF80_1000, 0x3F80_0000, 0xB080_0000),
+        (0x3F80_0000, 0x3F80_0000, 0xBF80_0000),
+        (0x8000_0000, 0x3F80_0000, 0x8000_0000),
+        (0x477F_F000, 0x3F80_0000, 0x3080_0000),
+        (0x477F_F000, 0x3F80_0000, 0xB080_0000),
+        (0x33C0_0000, 0x3F80_0000, 0xA680_0000),
+        (0x4049_0FDB, 0x402D_F854, 0x3F80_0000),
+        (0x3F80_0001, 0x3F80_0001, 0xBF80_0002),
+        (0x4B00_0000, 0x3400_0000, 0x3A00_0001),
+        (0xC2F6_E979, 0x3E20_0000, 0x4120_0000),
+        (0x3F00_0000, 0xBF00_0000, 0x3E80_0000),
     ];
 
     /// The case lanes from `lane` on read in the high halves.
@@ -1946,6 +2074,57 @@ mod tests {
                     );
                     low | high << 16
                 },
+            ],
+        );
+    }
+
+    /// Mixed-precision fused results of 32-bit floats round once from their
+    /// exact values in every rounding mode, keeping the other half.
+    #[test]
+    fn rounds_mixed_results_once_in_every_mode() {
+        let slot = |pick: fn((u32, u32, u32)) -> u32| -> [u32; SLOT] {
+            std::array::from_fn(|lane| pick(MIXED[lane % MIXED.len()]))
+        };
+        let (a, b, c) = (
+            slot(|case| case.0),
+            slot(|case| case.1),
+            slot(|case| case.2),
+        );
+        let words = in_every_mode(
+            3,
+            &[
+                &|register| {
+                    vop3p(
+                        "v_fma_mixlo_f16",
+                        register,
+                        [v(1), v(2), v(3)],
+                        [0, 0],
+                        [0, 0],
+                    )
+                    .to_vec()
+                },
+                &|register| {
+                    vop3p(
+                        "v_fma_mixhi_f16",
+                        register,
+                        [v(1), v(2), v(3)],
+                        [0, 0],
+                        [0, 0],
+                    )
+                    .to_vec()
+                },
+            ],
+        );
+        let rounded = |lane: usize, mode: u32| {
+            let float = |slot: &[u32; SLOT]| f32::from_bits(slot[lane]);
+            rounded_mixed(float(&a), float(&b), float(&c), mode)
+        };
+        check_modes(
+            words,
+            &[a, b, c],
+            &[
+                &|lane, mode| b[lane] & 0xFFFF_0000 | rounded(lane, mode),
+                &|lane, mode| b[lane] & 0xFFFF | rounded(lane, mode) << 16,
             ],
         );
     }

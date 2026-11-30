@@ -8,11 +8,13 @@
 mod cache;
 mod derive;
 mod describe;
+mod history;
 mod keep;
 mod library;
 mod make;
 #[cfg(test)]
 mod pack_build;
+mod played;
 mod program;
 mod pso;
 mod recipe;
@@ -20,7 +22,8 @@ mod recipe;
 pub(crate) mod rect_tests;
 mod root;
 mod state;
-mod waited;
+mod stored;
+mod warm;
 mod why;
 mod workers;
 
@@ -46,6 +49,7 @@ use self::program::Source;
 pub(crate) use self::recipe::{RootInputs, SPILL_DWORDS, StageInfo};
 pub(crate) use self::root::{ConsoleRoot, roots};
 pub(crate) use self::state::Topology;
+pub(crate) use self::warm::run as warm;
 use self::why::Why;
 
 /// The root signature's method table.
@@ -242,6 +246,12 @@ impl Kind for CommandSignatureState {
 pub(crate) fn prepare() {
     library::start();
     workers::start();
+    let _ = std::thread::Builder::new()
+        .name(String::from("ravana pipeline history"))
+        .spawn(|| {
+            let _ = history::WAITED.earlier_keys();
+            let _ = history::USED.earlier_keys();
+        });
 }
 
 /// The pipeline the game's pipeline state `object` stands for.
@@ -292,6 +302,12 @@ pub(crate) unsafe extern "system" fn create_root_signature(
     }
     let object = Object::create(&ROOT_TABLE, RootSignatureState { blob, root });
     unsafe { hand_over::<RootSignatureState>(object, iid, out) }
+}
+
+/// The name the game's shader archive gives the program of `digest`, once
+/// the archive is read, when its record has one.
+pub(crate) fn program_name(digest: &[u8; 16]) -> Option<&'static str> {
+    library::ready()?.name(digest)
 }
 
 /// A pipeline state standing for `pipeline`, for tests of lists.
@@ -641,6 +657,9 @@ pub(crate) unsafe extern "system" fn derive(
             "a derived pipeline of a pipeline never built",
         ))
         .and_then(|description| derive::derived(description, bytes));
+    if let Ok(description) = &description {
+        played::note(&description.key, base.key(), bytes);
+    }
     unsafe { create(Method::Derived, description, iid, out) }
 }
 

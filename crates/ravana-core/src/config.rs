@@ -1,5 +1,5 @@
 //! Configuration: the game directory, Ravana's home with its cache, data and
-//! logs, and the console a run imitates.
+//! logs, the console a run imitates and the output the game makes.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use crate::console::Console;
 use crate::guard;
+use crate::output::Output;
 use crate::{CoreError, CoreResult};
 
 /// Values given on the command line, which take precedence over everything.
@@ -34,6 +35,8 @@ pub struct Config {
     pub source: Option<PathBuf>,
     /// The console the game is told it runs on.
     pub console: Console,
+    /// The output the game makes its picture at.
+    pub output: Output,
 }
 
 /// The shape of `ravana.toml`.
@@ -58,6 +61,8 @@ struct FileConfig {
 struct FileGame {
     /// The console to imitate.
     console: Option<Console>,
+    /// The output the game makes its picture at.
+    output: Option<Output>,
 }
 
 /// The `[paths]` table of `ravana.toml`.
@@ -103,7 +108,8 @@ impl Config {
     /// # Errors
     ///
     /// Returns [`CoreError::NoHome`] when no home directory can be determined
-    /// and [`CoreError::Environment`] for an unknown `RAVANA_CONSOLE`.
+    /// and [`CoreError::Environment`] for an unknown `RAVANA_CONSOLE` or
+    /// `RAVANA_OUTPUT`.
     fn resolve(
         overrides: &ConfigOverrides,
         file: Option<(PathBuf, FileConfig)>,
@@ -126,6 +132,18 @@ impl Config {
                     None => game.console.unwrap_or_default(),
                 },
             };
+        let output = match environment("RAVANA_OUTPUT").filter(|value| !value.is_empty()) {
+            Some(value) => {
+                value
+                    .to_string_lossy()
+                    .parse()
+                    .map_err(|reason| CoreError::Environment {
+                        variable: "RAVANA_OUTPUT",
+                        reason,
+                    })?
+            }
+            None => game.output.unwrap_or_default(),
+        };
         let game_dir = overrides
             .game_dir
             .clone()
@@ -147,6 +165,7 @@ impl Config {
             home,
             source,
             console,
+            output,
         })
     }
 
@@ -232,6 +251,7 @@ mod tests {
 
     use super::{Config, ConfigOverrides, FileConfig, FileGame, FilePaths, first_file, places};
     use crate::console::Console;
+    use crate::output::Output;
 
     /// An environment with only `LOCALAPPDATA` set.
     fn local_app_data(key: &str) -> Option<OsString> {
@@ -259,12 +279,14 @@ mod tests {
             },
             game: FileGame {
                 console: Some(Console::SeriesS),
+                output: Some(Output::P1080),
             },
             _controls: None,
         };
         let environment = |key: &str| match key {
             "RAVANA_GAME_DIR" => Some(OsString::from("env-game")),
             "RAVANA_HOME" => Some(OsString::from("env-home")),
+            "RAVANA_OUTPUT" => Some(OsString::from("1440p")),
             _ => None,
         };
         let overrides = ConfigOverrides {
@@ -277,6 +299,22 @@ mod tests {
         assert_eq!(config.game_dir, Some(PathBuf::from("env-game")));
         assert_eq!(config.source, Some(PathBuf::from("ravana.toml")));
         assert_eq!(config.console, Console::SeriesS);
+        assert_eq!(config.output, Output::P1440);
+    }
+
+    /// The output is the display's own unless set, and a bad environment
+    /// value is an error.
+    #[test]
+    fn output_resolution() {
+        let config = Config::resolve(&ConfigOverrides::default(), None, local_app_data).unwrap();
+        assert_eq!(config.output, Output::Auto);
+        let environment = |key: &str| match key {
+            "RAVANA_OUTPUT" => Some(OsString::from("720p")),
+            other => local_app_data(other),
+        };
+        assert!(Config::resolve(&ConfigOverrides::default(), None, environment).is_err());
+        let file = toml::from_str::<FileConfig>("[game]\noutput = \"1080p\"\n").unwrap();
+        assert_eq!(file.game.output, Some(Output::P1080));
     }
 
     /// The console defaults to Series X, and a bad environment value is an

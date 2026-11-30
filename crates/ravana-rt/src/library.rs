@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -35,6 +36,8 @@ struct Library {
     name: String,
     /// Where it is mapped.
     base: usize,
+    /// The addresses it spans.
+    span: Range<usize>,
     /// Its entry point, if it has one.
     entry: Option<usize>,
     /// Its TLS callbacks.
@@ -100,6 +103,7 @@ impl Loading {
         self.order.push(Library {
             name: name.to_owned(),
             base: image.base_address(),
+            span: image.span(),
             entry: (boot.entry != 0).then(|| image.address(boot.entry)),
             callbacks: image.tls_callbacks(&boot)?,
         });
@@ -162,6 +166,15 @@ pub(crate) fn start() {
         .map(|library| library.name.as_str())
         .collect();
     tracing::info!(libraries = ?names, "the game's libraries started");
+}
+
+/// The addresses the started libraries span.
+pub(crate) fn spans() -> impl Iterator<Item = Range<usize>> {
+    LIBRARIES
+        .get()
+        .into_iter()
+        .flatten()
+        .map(|library| library.span.clone())
 }
 
 /// Tells every started library of a thread starting or ending.

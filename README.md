@@ -8,7 +8,7 @@
   <img alt="Built for NVIDIA RTX" src="https://img.shields.io/badge/NVIDIA%20RTX-40%20and%2050%20series-76B900?style=for-the-badge&logo=nvidia&logoColor=white">
   <img alt="DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-5C2D91?style=for-the-badge">
   <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-107C10?style=for-the-badge&logo=xbox&logoColor=white">
-  <img alt="4K output" src="https://img.shields.io/badge/Output-3840%C3%972160-1F6FEB?style=for-the-badge">
+  <img alt="2160p, 1440p or 1080p output, as the display takes" src="https://img.shields.io/badge/Output-2160p%20%C2%B7%201440p%20%C2%B7%201080p-1F6FEB?style=for-the-badge">
   <img alt="Hybrid processors" src="https://img.shields.io/badge/Hybrid%20CPUs-P%20and%20E%20cores-0071C5?style=for-the-badge">
   <img alt="Works offline" src="https://img.shields.io/badge/Works-offline-2EA043?style=for-the-badge">
   <img alt="One program" src="https://img.shields.io/badge/One%20program-ravana.exe-6F42C1?style=for-the-badge">
@@ -138,6 +138,17 @@ being comfortably playable:
   means turning on G-SYNC Compatible in the NVIDIA Control Panel (Display, Set
   up G-SYNC, enable for full screen mode); where the Control Panel will not
   allow it, set the display to 60 or 120 Hz instead.
+- **Output size.** Like a Series X plugged into your display, the game makes
+  its picture at the size the display takes: 2160p on a 4K display, 1440p on
+  a 1440p or 1600p one, ultrawides included, and 1080p on smaller ones. Its
+  scene keeps the Series X's 2560 by 1440 at 1440p and 2160p, and below 2160p
+  its menus and HUD are drawn at 4K and laid over the picture, as the
+  console's display does. The picture is 16:9 and is shown pixel for pixel,
+  centred, with black bars where the display's shape differs: above and below
+  on a 16:10 display, at the sides on an ultrawide one. On a 1440p-class
+  display that is sharper than 2160p, where the game would scale its scene up
+  to 4K only for Ravana to scale it back down, and it runs at least as fast.
+  `output` in `ravana.toml` picks one size for every display.
 - **Laptops.** On battery, laptops slow their processor and graphics card down.
   With a MUX switch or Advanced Optimus, Ravana's full screen lets the NVIDIA
   card drive the display itself, which is faster and smoother.
@@ -159,6 +170,7 @@ System
   [ ok ] Memory                     31.6 GiB installed, 16.6 GiB available; Ravana's budget is 12.0 GiB for the title and itself
   [ ok ] Commit                     91.4 GiB limit, 17.8 GiB available
   [ ok ] Power                      on mains power
+  [ ok ] Sound                      plays through Speakers (Realtek(R) Audio)
 
 Graphics
   [info] Adapter 0                  NVIDIA GeForce RTX 5070 Laptop GPU (NVIDIA), 7.7 GiB video memory, driver 32.0.16.2140 (release 621.40)
@@ -221,6 +233,7 @@ It doesn't need to be next to the game.
 `doctor` only reads. It reports:
 - your Windows version, processor and memory;
 - what your graphics card supports, and which card is driving your display;
+- which playback device the game's sound goes to;
 - whether your dump is the supported build.
 
 Anything that needs attention is marked.
@@ -231,8 +244,30 @@ Anything that needs attention is marked.
 .\ravana.exe --game-dir "D:\Games\MyDump" run
 ```
 
-Ravana prepares a working copy of the game's program in its own cache folder,
-starts it, and shows a live log in the same window:
+Ravana prepares a working copy of the game's program in its own cache folder.
+The first time, and again after a new graphics driver, it builds the game's
+pipelines before the game starts, so the game never waits for them while you
+play. A live panel shows how far it is:
+
+```text
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA · warming pipelines                NVIDIA GeForce RTX 5070 Laptop GPU │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ pack        ━━━━━━━━━━━━━━━━━━━━━━ 100%              393.1 MiB       2.1 s │
+│ ● pipelines   ━━━━━━━━━━╸───────────  47%        13,237 / 28,164        18/s │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ built 13,180 · queued 14,927 · refused 57 · set aside 0                      │
+│ workers ■■■■■■■■■■■□□□□□  11 of 16 building · free memory 13.9 GiB           │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 2:31 elapsed · about 13:49 left                                      #13,238 │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+The first time it takes about a quarter of an hour, since the driver compiles
+every pipeline of the game's pack; later starts skip it, and if you close it, it
+picks up where it stopped. The pipelines the game makes from those while it
+plays are written down as it does, and the next `ravana warm` builds them too. Then the game starts, with a live log in
+the same window:
 
 ```text
 ╭─────────────────────────────────────────────────────────────╮
@@ -243,6 +278,7 @@ starts it, and shows a live log in the same window:
 │ game        D:\Games\MyDump                                 │
 │ libraries   amd_fidelityfx_loader_xbox.dll, …               │
 │ log         %LOCALAPPDATA%\Ravana\logs\game-….log           │
+│ sound       Speakers (Realtek(R) Audio)                     │
 ╰─────────────────────────────────────────────────────────────╯
     0.000  INFO   ravana_rt  runtime started  console=Xbox Series X
     0.039  INFO   ravana_rt  imports bound; running TLS callbacks  ravana=107  libraries=72  host=408  stubbed=0
@@ -258,8 +294,14 @@ starts it, and shows a live log in the same window:
 
 The game opens full screen on the display its window starts on, at that
 display's own resolution, and its frames go straight to the screen from the
-graphics card that draws them. Press <kbd>Alt</kbd>+<kbd>Enter</kbd> to put it
-in a window and again to go back.
+graphics card that draws them. Like a Series X plugged into that display, the
+game makes its picture at the size the display takes (2160p, 1440p or 1080p),
+and it is shown pixel for pixel, centred, with black bars where the display's
+shape differs. Press <kbd>Alt</kbd>+<kbd>Enter</kbd> to put it in a window and
+again to go back. The window's title names the game, then "(PC Port by
+Ravana)", the output, the graphics card, the resolution and refresh rate, and
+the display, for example "… (PC Port by Ravana) - 1440p output - NVIDIA GeForce
+RTX 5070 Laptop GPU on 2560x1600 @ 240 Hz at ASUS ROG Strix G16 display".
 
 That is where development stands today. Every request the game makes on the
 way in is answered (`stubbed=0`), the frame counter shows it running its own
@@ -282,7 +324,8 @@ which it chose and why (`vrr: not needed`, `vrr: on` or `vrr: off`).
 
 | Command | What it does |
 |---|---|
-| `ravana run` | Starts the game with Ravana underneath. The log shows in the window and is saved to a file |
+| `ravana run [--no-warm]` | Starts the game with Ravana underneath. The log shows in the window and is saved to a file. Pipelines not yet built on this PC are built first; `--no-warm` starts at once and leaves them to be built while the game plays |
+| `ravana warm [--jobs <n>] [--for <seconds>] [--most <n>] [--again]` | Builds the game's pipelines ahead of play, with a live panel, and picks up where an earlier one stopped. It runs as many builds at once as your processor's threads and free memory allow (up to two thirds of the threads, leaving 4 GB of RAM free); `--jobs` sets fewer or more. `--for` and `--most` stop it after a time or a number of pipelines, to warm a little at a time; `--again` builds every one again |
 | `ravana doctor` | Checks your PC and your dump. Changes nothing |
 | `ravana paths` | Shows where Ravana reads the game and where it keeps its own files |
 | `ravana controls [--defaults]` | Prints every key of every situation and what it presses on the controller, with your changes from `[controls]` (or without them) |
@@ -313,6 +356,7 @@ game_dir = 'D:\Games\MyDump'      # your dump
 
 [game]
 console = "series-x"              # or "series-s"
+output = "auto"                   # or "2160p", "1440p", "1080p"
 ```
 
 Unknown keys are refused with a clear message rather than silently ignored.
@@ -324,6 +368,7 @@ place wins:
 | Game folder | `--game-dir` | `RAVANA_GAME_DIR` | `[paths] game_dir` |
 | Ravana's folder | `--home` | `RAVANA_HOME` | `[paths] home` |
 | Console | `--console` | `RAVANA_CONSOLE` | `[game] console` |
+| Output size | | `RAVANA_OUTPUT` | `[game] output` |
 | Settings file | `--config` | `RAVANA_CONFIG` | |
 | Log detail | | `RAVANA_LOG`, for example `info,storage=debug` | |
 | Start in a window | | `RAVANA_WINDOWED=1` | |
@@ -634,6 +679,8 @@ When the game stops, Ravana says why in plain words and keeps the full log in
 | *crashed: access violation* | The game read memory that was not there | Same as above. The log names the last thing Ravana did |
 | *a library the game needs was not found* | A Windows component is missing | Run `ravana doctor` |
 | *no game folder configured* | Ravana does not know where your dump is | Pass `--game-dir` or set it in `ravana.toml` |
+| The game stops at the story's loading screen, and the banner says `sound NONE` | Windows has no playback device, and the game's sound code waits for one for ever | Plug in or turn on any output in Windows' *Sound* settings (a virtual one will do), then start again |
+| Every start builds pipelines again | The graphics driver keeps a limited cache and drops the oldest | In the NVIDIA Control Panel set *Shader Cache Size* to *Unlimited* (*Manage 3D settings*), then run `ravana warm` once |
 | The picture tears | Your display runs at a rate that is not a multiple of 30 Hz and has a variable refresh range (the log says `vrr: on`), so each frame goes out the moment it is ready, but the graphics card is not using variable refresh on it | Set the display to 60 or 120 Hz (Windows' *Display* settings, *Advanced display*), which needs nothing else. Or, for a FreeSync display on an NVIDIA card, turn on G-SYNC Compatible in the NVIDIA Control Panel (*Display* > *Set up G-SYNC*: enable it for full screen and for the selected display). Or set `RAVANA_PRESENT=vsync` to wait for each refresh, which judders a little instead |
 
 For a detailed log, set `RAVANA_LOG` before running:
@@ -643,15 +690,25 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 .\ravana.exe run
 ```
 
-Two more switches help with graphics reports:
+Every five seconds the log says what holds memory: the game's own memory,
+the PC textures and the video memory blocks they sit in, upload memory and
+command lists, beside the card's use against its budget. `memory=debug` adds
+a walk over the process's memory that names its largest private allocations.
+
+More switches help with graphics reports and test runs:
 
 - `RAVANA_CAPTURE=150,300,900` saves the frames the game shows at those counts
   as PNG files beside the log, and logs a hash of each so two runs can be
   compared frame by frame. `RAVANA_CAPTURE_EVERY=30` keeps every 30th frame
   as well, and the log says when the screen first shows more than one colour.
 - `RAVANA_DRED=1` makes the graphics card keep a record of its work, so that
-  if the graphics device is ever lost the log says which work was in flight
-  and which memory the card faulted on.
+  if the graphics device is ever lost the log says whether it hung or
+  faulted, how far each list of work in flight had come, and the memory the
+  card faulted on, if any.
+- `RAVANA_GPU_TIMES=1` times every draw and dispatch on the graphics card,
+  and the log names the programs the card's time goes to, the busiest first,
+  with their milliseconds a frame, by the digest `ravana shaders --show`
+  takes.
 - `RAVANA_SAVES=<folder>` keeps the run's saves in that folder instead of your
   own, so a test run neither changes your progress nor depends on it.
 - `RAVANA_PRESS=A@12,A@20` presses the controller's A button 12 and 20 seconds
@@ -698,7 +755,7 @@ And two for shader and streaming reports:
 - [x] Crash reports that name the game address and known causes
 - [x] Console texture layouts: the GPU's tiling for every mode on both consoles, and the console's texture computer
 - [x] The console processor's own instructions the PC's lacks: cache-line zeroing, and AMD's bit-field instructions, rewritten to run natively where the game runs them often
-- [x] Console audio hardware: the audio co-processor, compressed audio streams and the effects processor
+- [x] Console audio hardware: the audio co-processor, its Opus and XMA2 audio streams (XMA2 through Ravana's own decoder, with room for hundreds of voices on one efficiency core) and the effects processor
 - [x] The game's own libraries, loaded and started by Ravana
 - [x] Console game services, offline and all Ravana's own: task queues, one signed-in player, saves, local storage on drive `S:`, the game's installation and its parts, networking, display and narration
 - [x] The game runs its frame loop at a steady 30 frames per second
@@ -709,6 +766,8 @@ And two for shader and streaming reports:
   - [x] The game's graphics memory opened on the card where it lies, with a page directory shaders read through
   - [x] Texture views, buffer views and samplers written the way translated shaders read them
   - [x] The game's pipelines built from its own pipeline pack on background threads, without the game waiting
+  - [x] Every pipeline built ahead of play (`ravana warm`, and on a first `ravana run`), in processes that run as the game's own program so the driver keeps them for it
+  - [x] A draw never holds a frame longer than the rest of it for a pipeline still being built; passes over the whole screen wait up to 10 s and dispatches up to 3 s a frame, well under the game's own 30 s limit
   - [x] The game's command lists recorded and run on the card: its start screen is drawn, at 30 frames per second
   - [x] Textures the game places in its own memory without a resource, and pipelines it derives from others
 - [x] Every shader the game ships read and its console graphics code decoded, with nothing unknown (`ravana shaders`)
@@ -717,6 +776,8 @@ And two for shader and streaming reports:
 - [x] True fullscreen presentation on the discrete GPU
   - [x] Borderless full screen on the game's display at its own resolution, <kbd>Alt</kbd>+<kbd>Enter</kbd> for a window
   - [x] Frames straight to the display from the discrete GPU, the route logged
+  - [x] The game's output at the size the display takes (2160p, 1440p or 1080p), shown pixel for pixel, with its menus and HUD laid over it as the console's display does
+  - [x] The game keeps its own pace while its window can't be seen: minimised, behind the lock screen or on a display that is off
   - [x] Every display named with its refresh range, frame times measured as presented and as shown
 
 **Platform**
@@ -771,14 +832,21 @@ rounding mode and cross-lane operations) become PC programs, and every one of
 them passes Microsoft's validator.
 
 The game's pipelines: at boot it asks for about 71,000 of them through four
-different calls. Ravana answers each call in microseconds (32 µs at the 99th
-percentile), then builds the pipelines on four efficiency-core threads, plus
-one more for anything the game is about to draw with, from the game's own
-pipeline pack. Translations are kept on disk for the next start. About 52,000
-are built in the first 15 seconds once the driver has seen them before, but
-the first build of a large compute pipeline can take seconds, which is why
-every pipeline will be built before first play. Building pauses whenever free
-memory drops under 4 GB.
+different calls, and draws with a few thousand. Ravana answers each call in
+microseconds (32 µs at the 99th percentile). In the game's own process it
+builds ahead only the pipelines earlier runs drew with, on four efficiency-core
+threads plus one more for anything the game is about to draw with; the rest
+are built the moment a draw first asks, from the driver's cache that
+`ravana warm` fills in processes of their own. Building all 52,000 the game
+asks for at its start inside its process held about 4 GB of RAM. Translations
+are kept on disk for the next start, and pipelines the driver took 100 ms or
+more to build go into a pipeline library in Ravana's cache, which the next start
+loads at once even when the driver's own cache has let them go. The first build of a large compute
+pipeline can take seconds, which is why `ravana warm` builds every pipeline
+before first play. While the game plays, building ahead waits whenever it
+would leave less than 2 GB of memory free to commit or less than 1 GB of RAM
+free, counting 640 MB for each build running: in `ravana warm` 99 builds in 100
+took under 500 MB, the largest 591 MB.
 
 ---
 
@@ -859,7 +927,7 @@ Finally it runs the game's start-up code as normal.
 | `crates/ravana-rt` | Runtime library inside the game's process | Working |
 | `crates/ravana-hle` | Console system services and the game runtime's services | Working for the whole boot |
 | `crates/ravana-input` | The console's input system: controllers through XInput, and the keyboard and mouse placed on the game's own actions, situation by situation | Working; one-to-one aim and prompts next |
-| `crates/ravana-audio` | The console's audio hardware: co-processor, compressed streams, effects | Answers the game; sound output next |
+| `crates/ravana-audio` | The console's audio hardware: co-processor, Opus and XMA2 decoding, effects | Decodes the game's audio; sound output next |
 | `crates/ravana-gpu` | Console Direct3D 12: the game's memory on the card, views, textures, pipelines, presentation | Pipelines and textures made; command lists next |
 | `crates/ravana-shader` | The console GPU's shaders: archives, containers, native programs, machine code decoder and disassembler; PC programs written as DXIL | Decodes every program; translates 99.7 % of them |
 | `crates/ravana-formats` | The console GPU's texture tiling and formats, and BCPack unpacking | Done for textures |

@@ -3,18 +3,26 @@
 //! a staging buffer laid out as the PC copies textures, and copies that into
 //! the PC texture on a copy queue of its own, on a thread of its own, so
 //! the game's threads never wait for it.
+//!
+//! A texture the CPU writes is read and digested at most once a presented
+//! frame; the frame's later jobs for it leave it as that check found or
+//! made it, so a write after the check reaches the card a frame later. A
+//! plane whose checks found it changed frames in a row, a playing video's,
+//! is uploaded unchecked for a while and digested while its copy runs.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ravana_formats::{Plane, Texture, TextureDesc};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_STATE_GENERIC_READ,
-    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue,
     ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
@@ -25,6 +33,19 @@ use windows::core::{Interface, PCWSTR};
 
 use crate::host::host;
 use crate::texture::HostTexture;
+
+/// Checks in a row that must find a plane changed before it is taken for a
+/// playing video's.
+const PLAYING: u32 = 4;
+
+/// Frames a playing video's plane is then uploaded unchecked.
+const TRUSTED_FRAMES: u64 = 30;
+
+/// The staging buffer grows in whole steps of this many bytes.
+const STAGING_STEP: u64 = 1 << 20;
+
+/// Frames between sweeps of the tracks of textures no longer noted.
+const SWEEP_FRAMES: u64 = 1800;
 
 /// Textures uploaded since they were last counted.
 static UPLOADED: AtomicU64 = AtomicU64::new(0);
@@ -50,6 +71,14 @@ static UNREADABLE: AtomicU64 = AtomicU64::new(0);
 /// changed since their last upload, since they were last counted.
 static UNCHANGED: AtomicU64 = AtomicU64::new(0);
 
+/// Jobs for textures the CPU writes left out because a check earlier in
+/// their frame had found them unchanged or uploaded them, since they were
+/// last counted.
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Playing videos' planes uploaded unchecked, since they were last counted.
+static TRUSTED: AtomicU64 = AtomicU64::new(0);
+
 /// Microseconds the upload thread spent on uploads since they were last
 /// counted.
 static UPLOAD_MICROS: AtomicU64 = AtomicU64::new(0);
@@ -65,6 +94,10 @@ pub(crate) struct Uploaded {
     pub(crate) unreadable: u64,
     /// Textures the CPU writes left as they were, their bytes unchanged.
     pub(crate) unchanged: u64,
+    /// Jobs left out as their frame's check had served them.
+    pub(crate) skipped: u64,
+    /// Video planes uploaded unchecked.
+    pub(crate) trusted: u64,
     /// Microseconds the upload thread spent.
     pub(crate) micros: u64,
 }
@@ -81,6 +114,135 @@ struct Job {
     /// The game's texture, held until its memory has been read; `None` for
     /// memory that is not a game's resource.
     held: Option<crate::resource::Held>,
+    /// Frames presented when it was queued: the frame its work belongs to.
+    frame: u64,
+}
+
+/// What a job for a texture the CPU writes does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    /// Nothing: a check earlier in its frame found the texture unchanged or
+    /// uploaded it.
+    Skip,
+    /// Reads the texture and uploads it unless its digest is the last
+    /// upload's.
+    Check,
+    /// Reads and uploads it, digesting it while the copy runs.
+    Trust,
+}
+
+/// What a check or an unchecked upload found of a texture's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// The last upload's.
+    Unchanged,
+    /// Others, now uploaded.
+    Changed,
+}
+
+/// What the upload thread tracks of one texture the CPU writes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Track {
+    /// The frame whose later jobs are left out.
+    served: Option<u64>,
+    /// Checks in a row that found it changed.
+    changes: u32,
+    /// The frame its trust ends at: frames before it upload it unchecked.
+    trusted_until: u64,
+}
+
+impl Track {
+    /// What a job of frame `frame` does; `plane` for a texture of one level
+    /// and slice, as a video's planes are, and `uploaded` once it has been.
+    /// Every job checks before the first present.
+    fn plan(&self, frame: u64, plane: bool, uploaded: bool) -> Plan {
+        if !uploaded || frame == 0 {
+            Plan::Check
+        } else if self.served == Some(frame) {
+            Plan::Skip
+        } else if plane && frame < self.trusted_until {
+            Plan::Trust
+        } else {
+            Plan::Check
+        }
+    }
+
+    /// Notes what a job of frame `frame` found; `first` for the texture's
+    /// first upload, after which its frame's later jobs check again, as the
+    /// CPU fills a texture just made. A plane changed at [`PLAYING`] checks
+    /// in a row is trusted for the next [`TRUSTED_FRAMES`] frames, unless an
+    /// upload finds it unchanged.
+    fn note(&mut self, frame: u64, plane: bool, found: Found, first: bool) {
+        if frame == 0 {
+            return;
+        }
+        if first {
+            *self = Self::default();
+        } else {
+            self.served = Some(frame);
+        }
+        match found {
+            Found::Unchanged => {
+                self.changes = 0;
+                self.trusted_until = 0;
+            }
+            Found::Changed if frame < self.trusted_until => {}
+            Found::Changed => {
+                self.changes = self.changes.saturating_add(1);
+                if plane && self.changes >= PLAYING {
+                    self.changes = 0;
+                    self.trusted_until = frame + 1 + TRUSTED_FRAMES;
+                }
+            }
+        }
+    }
+}
+
+/// Whether `desc` has one level and one slice, as a video's planes do.
+const fn single(desc: &TextureDesc) -> bool {
+    desc.mips == 1 && desc.depth_or_array <= 1
+}
+
+/// What the upload thread keeps from job to job besides its copy queue.
+#[derive(Debug, Default)]
+struct Seen {
+    /// Room for the bytes of the texture read, kept for the next.
+    bytes: Vec<u8>,
+    /// What it tracks of each texture the CPU writes, by the game
+    /// resource's address.
+    tracks: HashMap<usize, Track>,
+    /// The frame the tracks were last swept in.
+    swept: u64,
+}
+
+impl Seen {
+    /// What `job` does with the texture of game resource `resource`, which
+    /// the CPU writes, and which was uploaded before when `uploaded`.
+    fn plan(&self, resource: *mut c_void, job: &Job, uploaded: bool) -> Plan {
+        self.tracks
+            .get(&resource.addr())
+            .copied()
+            .unwrap_or_default()
+            .plan(job.frame, single(&job.desc), uploaded)
+    }
+
+    /// Notes what `job` found of the texture of `resource`; `first` for its
+    /// first upload. Every [`SWEEP_FRAMES`] the tracks of textures no longer
+    /// noted go.
+    fn note(&mut self, resource: *mut c_void, job: &Job, found: Found, first: bool) {
+        if job.frame >= self.swept + SWEEP_FRAMES {
+            self.swept = job.frame;
+            self.tracks.retain(|&kept, _| {
+                crate::refresh::cpu_written(std::ptr::without_provenance_mut(kept))
+            });
+        }
+        self.tracks.entry(resource.addr()).or_default().note(
+            job.frame,
+            single(&job.desc),
+            found,
+            first,
+        );
+    }
 }
 
 /// The uploads waiting, and woken as they arrive.
@@ -144,10 +306,16 @@ pub(crate) fn enqueue(
         desc,
         address,
         held,
+        frame: crate::vram::frames(),
     });
     QUEUED.fetch_add(1, Ordering::AcqRel);
     drop(jobs);
     waiting.arrived.notify_one();
+}
+
+/// Uploads queued and not yet done.
+pub(crate) fn pending() -> u64 {
+    PENDING.load(Ordering::Relaxed)
 }
 
 /// How many uploads have been queued: work submitted now reads what the
@@ -168,6 +336,8 @@ pub(crate) fn uploaded() -> Uploaded {
         bytes: UPLOADED_BYTES.swap(0, Ordering::Relaxed),
         unreadable: UNREADABLE.swap(0, Ordering::Relaxed),
         unchanged: UNCHANGED.swap(0, Ordering::Relaxed),
+        skipped: SKIPPED.swap(0, Ordering::Relaxed),
+        trusted: TRUSTED.swap(0, Ordering::Relaxed),
         micros: UPLOAD_MICROS.swap(0, Ordering::Relaxed),
     }
 }
@@ -185,6 +355,52 @@ struct Copier {
     fence: ID3D12Fence,
     /// The last value signalled.
     value: u64,
+    /// Set when the fence reaches a value waited for; with none, the wait
+    /// blocks in the fence itself.
+    event: HANDLE,
+    /// Where textures are detiled for their copies; `None` before the
+    /// first and once the device is lost.
+    staging: Option<Staging>,
+}
+
+/// Upload memory kept mapped for the copies.
+#[derive(Debug)]
+struct Staging {
+    /// The buffer.
+    buffer: ID3D12Resource,
+    /// Its bytes.
+    bytes: u64,
+    /// Its CPU address, write-combined.
+    cpu: *mut u8,
+}
+
+impl Staging {
+    /// A buffer of `bytes` bytes, mapped.
+    fn new(bytes: u64) -> Option<Self> {
+        let buffer = staging(bytes)?;
+        let read = D3D12_RANGE { Begin: 0, End: 0 };
+        let mut cpu = std::ptr::null_mut();
+        unsafe { buffer.Map(0, Some(&raw const read), Some(&raw mut cpu)) }.ok()?;
+        if cpu.is_null() {
+            return None;
+        }
+        Some(Self {
+            buffer,
+            bytes,
+            cpu: cpu.cast(),
+        })
+    }
+}
+
+/// The staging buffer in `slot`, replaced by one of whole
+/// [`STAGING_STEP`]s when it holds fewer than `total` bytes; the old one
+/// goes first.
+fn grown(slot: &mut Option<Staging>, total: u64) -> Option<&Staging> {
+    if slot.as_ref().is_none_or(|staging| staging.bytes < total) {
+        drop(slot.take());
+        *slot = Staging::new(total.max(1).next_multiple_of(STAGING_STEP));
+    }
+    slot.as_ref()
 }
 
 impl Copier {
@@ -204,19 +420,30 @@ impl Copier {
                 .ok()?;
         unsafe { list.Close() }.ok()?;
         let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.unwrap_or_default();
         Some(Self {
             queue,
             allocator,
             list,
             fence,
             value: 0,
+            event,
+            staging: None,
         })
     }
 
-    /// Records `job`'s copies from a staging buffer it detiles `tiled`,
-    /// the bytes of `plane`, into; runs them and waits. The bytes uploaded,
-    /// or `None` when the job cannot be done.
+    /// Runs `job`'s copies as [`Copier::send`] does and waits for them.
     fn upload(&mut self, job: &Job, plane: &Plane, tiled: &[u8]) -> Option<u64> {
+        let bytes = self.send(job, plane, tiled)?;
+        self.wait();
+        Some(bytes)
+    }
+
+    /// Records `job`'s copies from the staging buffer it detiles `tiled`,
+    /// the bytes of `plane`, into, and runs them; [`Copier::wait`] waits
+    /// for them. The bytes uploaded, or `None` when the job cannot be done.
+    fn send(&mut self, job: &Job, plane: &Plane, tiled: &[u8]) -> Option<u64> {
+        self.wait();
         let device = host()?.device();
         let texture = job.texture.resource();
         let desc = unsafe { texture.GetDesc() };
@@ -247,12 +474,9 @@ impl Copier {
                 Some(&raw mut total),
             );
         }
-        let staging = staging(total)?;
-        let mut mapped = std::ptr::null_mut();
-        unsafe { staging.Map(0, None, Some(&raw mut mapped)) }.ok()?;
-        let linear = unsafe {
-            std::slice::from_raw_parts_mut(mapped.cast::<u8>(), usize::try_from(total).ok()?)
-        };
+        let staging = grown(&mut self.staging, total)?;
+        let linear =
+            unsafe { std::slice::from_raw_parts_mut(staging.cpu, usize::try_from(total).ok()?) };
         for (index, (footprint, &height)) in (0_u32..).zip(footprints.iter().zip(&rows)) {
             let (mip, slice) = (index % mips, if volume { 0 } else { index / mips });
             let offset = usize::try_from(footprint.Offset).ok()?;
@@ -266,9 +490,12 @@ impl Copier {
                     .detile(tiled, mip, slice, target, row_pitch, depth_pitch)
             {
                 tracing::debug!(target: "d3d12", ?error, mip, slice, "a texture level Ravana cannot detile");
+                let depth = usize::try_from(footprint.Footprint.Depth).ok()?;
+                if let Some(level) = target.get_mut(..depth_pitch * depth) {
+                    level.fill(0);
+                }
             }
         }
-        unsafe { staging.Unmap(0, None) };
         unsafe { self.allocator.Reset() }.ok()?;
         unsafe { self.list.Reset(&self.allocator, None) }.ok()?;
         for (index, footprint) in (0_u32..).zip(&footprints) {
@@ -280,7 +507,7 @@ impl Copier {
                 },
             };
             let source = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::ManuallyDrop::new(Some(staging.clone())),
+                pResource: std::mem::ManuallyDrop::new(Some(staging.buffer.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: *footprint,
@@ -304,22 +531,27 @@ impl Copier {
         unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };
         self.value += 1;
         unsafe { self.queue.Signal(&self.fence, self.value) }.ok()?;
-        self.wait();
         Some(total)
     }
 
-    /// Waits until the queue has run everything signalled.
-    fn wait(&self) {
-        if unsafe { self.fence.GetCompletedValue() } >= self.value {
-            return;
+    /// Waits until the queue has run everything signalled. Once the device
+    /// is lost, which completes the fence to `u64::MAX`, the staging buffer
+    /// goes, as memory waiting on a lost device's fences does.
+    fn wait(&mut self) {
+        while self.completed() < self.value {
+            if unsafe { self.fence.SetEventOnCompletion(self.value, self.event) }.is_err() {
+                break;
+            }
+            let _ = unsafe { WaitForSingleObject(self.event, INFINITE) };
         }
-        let Ok(event) = (unsafe { CreateEventW(None, false, false, PCWSTR::null()) }) else {
-            return;
-        };
-        if unsafe { self.fence.SetEventOnCompletion(self.value, event) }.is_ok() {
-            let _ = unsafe { WaitForSingleObject(event, INFINITE) };
+        if self.completed() == u64::MAX {
+            self.staging = None;
         }
-        let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+    }
+
+    /// The value the queue has reached.
+    fn completed(&self) -> u64 {
+        unsafe { self.fence.GetCompletedValue() }
     }
 }
 
@@ -368,42 +600,86 @@ fn staging(bytes: u64) -> Option<ID3D12Resource> {
 }
 
 /// The console layout of `job`'s texture and the bytes of its first plane,
-/// read from title memory; `None` when it has no layout or cannot be read,
-/// the latter counted.
-fn read_job(job: &Job) -> Option<(Texture, Vec<u8>)> {
+/// read from title memory into `room`, which keeps its size for the next
+/// job; `None` when it has no layout or cannot be read, the latter counted.
+fn read_job<'a>(job: &Job, room: &'a mut Vec<u8>) -> Option<(Texture, &'a [u8])> {
     let console = Texture::new(&job.desc, crate::pipes()).ok()?;
     let plane = console.planes.first()?;
-    let mut tiled = vec![0_u8; usize::try_from(plane.layout.size).ok()?];
-    if !read_title(job.address + plane.offset, &mut tiled) {
+    let size = usize::try_from(plane.layout.size).ok()?;
+    if room.len() < size {
+        room.resize(size, 0);
+    }
+    let tiled = room.get_mut(..size)?;
+    if !read_title(job.address + plane.offset, tiled) {
         UNREADABLE.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    Some((console, tiled))
+    Some((console, &*tiled))
 }
 
 /// Reads `job`'s texture and uploads it with `copier`, unless the CPU
-/// writes it and its bytes are those last uploaded to it; the bytes
-/// uploaded.
-fn carry_out(copier: &mut Copier, job: &Job) -> Option<u64> {
-    let (console, tiled) = read_job(job)?;
-    let plane = console.planes.first()?;
+/// writes it and its bytes are those last uploaded to it, or a check
+/// earlier in the job's frame served it ([`Track`]); the bytes uploaded.
+fn carry_out(copier: &mut Copier, seen: &mut Seen, job: &Job) -> Option<u64> {
     let watched = job
         .held
         .as_ref()
         .map(crate::resource::Held::resource)
         .filter(|&resource| crate::refresh::cpu_written(resource));
-    let digest = watched.map(|_| digest(&tiled));
-    if let Some(resource) = watched
-        && crate::refresh::uploaded(resource) == digest
-    {
-        UNCHANGED.fetch_add(1, Ordering::Relaxed);
+    let last = watched.and_then(crate::refresh::uploaded);
+    let plan = watched.map_or(Plan::Check, |resource| {
+        seen.plan(resource, job, last.is_some())
+    });
+    if plan == Plan::Skip {
+        SKIPPED.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let bytes = copier.upload(job, plane, &tiled)?;
+    let (console, tiled) = read_job(job, &mut seen.bytes)?;
+    let plane = console.planes.first()?;
+    if let (Plan::Trust, Some(resource)) = (plan, watched) {
+        let (bytes, found) = upload_unchecked(copier, job, plane, tiled, resource, last)?;
+        seen.note(resource, job, found, false);
+        return Some(bytes);
+    }
+    let digest = watched.map(|_| digest(tiled));
+    if let Some(resource) = watched
+        && last == digest
+    {
+        UNCHANGED.fetch_add(1, Ordering::Relaxed);
+        seen.note(resource, job, Found::Unchanged, false);
+        return None;
+    }
+    let bytes = copier.upload(job, plane, tiled)?;
     if let (Some(resource), Some(digest)) = (watched, digest) {
         crate::refresh::set_uploaded(resource, digest);
+        seen.note(resource, job, Found::Changed, last.is_none());
     }
     Some(bytes)
+}
+
+/// Uploads `tiled`, the bytes of a playing video's `plane`, unchecked, and
+/// digests them while the copy runs, noting the digest as the upload to
+/// `resource`'s. The bytes uploaded, and whether they differ from those of
+/// the upload before, whose digest was `last`.
+fn upload_unchecked(
+    copier: &mut Copier,
+    job: &Job,
+    plane: &Plane,
+    tiled: &[u8],
+    resource: *mut c_void,
+    last: Option<u64>,
+) -> Option<(u64, Found)> {
+    let bytes = copier.send(job, plane, tiled)?;
+    let now = digest(tiled);
+    copier.wait();
+    crate::refresh::set_uploaded(resource, now);
+    TRUSTED.fetch_add(1, Ordering::Relaxed);
+    let found = if last == Some(now) {
+        Found::Unchanged
+    } else {
+        Found::Changed
+    };
+    Some((bytes, found))
 }
 
 /// A digest of `bytes` that tells whether they changed: four lanes of
@@ -441,6 +717,7 @@ fn serve() {
         tracing::error!(target: "d3d12", "no copy queue for texture uploads");
         return;
     };
+    let mut seen = Seen::default();
     let waiting = waiting();
     loop {
         let job = {
@@ -459,7 +736,7 @@ fn serve() {
         if let Some(held) = &job.held {
             crate::refresh::started(held.resource());
         }
-        if let Some(bytes) = carry_out(&mut copier, &job) {
+        if let Some(bytes) = carry_out(&mut copier, &mut seen, &job) {
             UPLOADED.fetch_add(1, Ordering::Relaxed);
             UPLOADED_BYTES.fetch_add(bytes, Ordering::Relaxed);
         }
@@ -493,7 +770,7 @@ mod tests {
     };
     use windows::core::Interface;
 
-    use super::{drain, enqueue};
+    use super::{Found, Plan, Track, drain, enqueue};
     use crate::host::host;
 
     /// Level 0 of the PC texture `texture`, row by row, `row_bytes` a row.
@@ -624,5 +901,135 @@ mod tests {
         drain();
         let read = read_back(made.resource(), 64 * 4, 32).unwrap();
         assert_eq!(read, rows);
+    }
+
+    /// Two different 4K planes of a byte a texel, uploaded one after the
+    /// other through the one staging buffer, each reach their own texture.
+    #[test]
+    fn uploads_planes_back_to_back() {
+        let Some(_card) = crate::host::card() else {
+            return;
+        };
+        let desc = TextureDesc {
+            dimension: Dimension::D2,
+            width: 3840,
+            height: 2160,
+            depth_or_array: 1,
+            mips: 1,
+            format: 61,
+            samples: 1,
+            layout: ravana_formats::texture::LAYOUT_ROW_MAJOR,
+            flags: 0,
+        };
+        let console = Texture::new(&desc, crate::pipes()).unwrap();
+        let plane = console.planes.first().unwrap();
+        let planes: Vec<(Vec<u8>, Vec<u8>)> = [3_u32, 5]
+            .iter()
+            .map(|&step| {
+                let rows: Vec<u8> = (0..3840 * 2160_u32)
+                    .map(|at| u8::try_from((at * step + at / 3840) % 251).unwrap())
+                    .collect();
+                let mut tiled = vec![0_u8; usize::try_from(console.size).unwrap()];
+                plane
+                    .layout
+                    .tile(&mut tiled, 0, 0, &rows, 3840, 3840 * 2160)
+                    .unwrap();
+                (rows, tiled)
+            })
+            .collect();
+        let made: Vec<_> = planes
+            .iter()
+            .map(|_| crate::texture::make(&desc, 0).unwrap())
+            .collect();
+        for (texture, (_, tiled)) in made.iter().zip(&planes) {
+            enqueue(
+                std::sync::Arc::clone(texture),
+                desc,
+                tiled.as_ptr() as u64,
+                None,
+            );
+        }
+        drain();
+        for (texture, (rows, _)) in made.iter().zip(&planes) {
+            let read = read_back(texture.resource(), 3840, 2160).unwrap();
+            assert!(read == *rows, "a plane read back other bytes");
+        }
+    }
+
+    /// A check serves the rest of its frame: once it found the texture
+    /// unchanged or uploaded it, the frame's later jobs are left out, and
+    /// the next frame checks again.
+    #[test]
+    fn checks_once_a_frame() {
+        let mut check = Track::default();
+        assert_eq!(check.plan(7, false, true), Plan::Check);
+        check.note(7, false, Found::Unchanged, false);
+        assert_eq!(check.plan(7, false, true), Plan::Skip);
+        assert_eq!(check.plan(8, false, true), Plan::Check);
+        check.note(8, false, Found::Changed, false);
+        assert_eq!(check.plan(8, false, true), Plan::Skip);
+        assert_eq!(check.plan(9, false, true), Plan::Check);
+    }
+
+    /// Jobs before the first present and for a texture never uploaded
+    /// always check, and so does the job after a texture's first upload,
+    /// as the CPU may still be filling it.
+    #[test]
+    fn checks_new_textures_again() {
+        let mut check = Track::default();
+        check.note(0, true, Found::Unchanged, false);
+        assert_eq!(check.plan(0, true, true), Plan::Check);
+        check.note(3, true, Found::Changed, false);
+        assert_eq!(check.plan(3, true, false), Plan::Check);
+        check.note(3, true, Found::Changed, true);
+        assert_eq!(check.plan(3, true, true), Plan::Check);
+        check.note(3, true, Found::Changed, false);
+        assert_eq!(check.plan(3, true, true), Plan::Skip);
+    }
+
+    /// A plane changed at four checks in a row is uploaded unchecked once a
+    /// frame for the next thirty frames, then checked again.
+    #[test]
+    fn trusts_a_playing_video() {
+        let mut check = Track::default();
+        for frame in 1..=4 {
+            assert_eq!(check.plan(frame, true, true), Plan::Check);
+            check.note(frame, true, Found::Changed, false);
+        }
+        for frame in 5..=34 {
+            assert_eq!(check.plan(frame, true, true), Plan::Trust);
+            check.note(frame, true, Found::Changed, false);
+            assert_eq!(check.plan(frame, true, true), Plan::Skip);
+        }
+        assert_eq!(check.plan(35, true, true), Plan::Check);
+    }
+
+    /// An unchecked upload that finds the plane unchanged ends the trust;
+    /// a texture of more levels or slices is never trusted, nor is one
+    /// plane of a ring of three, which changes at every third check.
+    #[test]
+    fn trusts_only_planes_changing_every_frame() {
+        let mut check = Track::default();
+        for frame in 1..=5 {
+            check.note(frame, true, Found::Changed, false);
+        }
+        assert_eq!(check.plan(6, true, true), Plan::Trust);
+        check.note(6, true, Found::Unchanged, false);
+        assert_eq!(check.plan(7, true, true), Plan::Check);
+        let mut levels = Track::default();
+        for frame in 1..=8 {
+            levels.note(frame, false, Found::Changed, false);
+        }
+        assert_eq!(levels.plan(9, false, true), Plan::Check);
+        let mut ring = Track::default();
+        for frame in 1..=30 {
+            assert_eq!(ring.plan(frame, true, true), Plan::Check);
+            let found = if frame % 3 == 0 {
+                Found::Changed
+            } else {
+                Found::Unchanged
+            };
+            ring.note(frame, true, found, false);
+        }
     }
 }

@@ -1,0 +1,8 @@
+#!/bin/sh
+subject=$(sed -n '/^[^#]/{p;q}' "$1")
+case "$subject" in
+"Merge branch '"* | "Merge branches '"* | "Merge commit '"* | "Merge remote-tracking branch '"* | "Merge tag '"*)
+	echo "commit-msg: say what this merge brings in, not \"$subject\"" >&2
+	exit 1
+	;;
+esac

@@ -307,6 +307,44 @@ fn dispatches_bind_their_contexts() {
     run(list, 2);
 }
 
+/// With calls timed, a console list's dispatches are read as the program
+/// they ran once the GPU has passed the list and the game let it go.
+#[test]
+fn times_dispatches_by_program() {
+    let Some(host) = crate::host::card() else {
+        return;
+    };
+    crate::title::attach_for_tests(host.device());
+    super::timing::time_for_tests();
+    let label = super::timing::Label {
+        call: "dispatch",
+        programs: [u128::from_be_bytes([0x5B; 16]), 0],
+    };
+    let before = super::timing::taken_for_tests(&label).map_or(0, |taken| taken.calls);
+    let pso = crate::pipeline::object_for_tests(crate::pipeline::compute_pipeline_for_tests());
+    let root = root_of(&crate::pipeline::root_words_for_tests());
+    let list = console_list(2);
+    let constants = [7_u32, 9];
+    unsafe { calls::set_compute_root(list, root) };
+    unsafe { calls::set_compute_constants(list, 3, 2, constants.as_ptr(), 0) };
+    unsafe { calls::set_pipeline(list, pso) };
+    for _ in 0..3 {
+        unsafe { calls::dispatch(list, 1, 1, 1) };
+    }
+    run(list, 2);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { std::mem::transmute(method(list, 2)) };
+    assert_eq!(unsafe { release(list) }, 0);
+    super::timing::collect();
+    let taken = super::timing::taken_for_tests(&label).unwrap();
+    assert!(
+        taken.calls >= before + 3,
+        "{} dispatches timed",
+        taken.calls
+    );
+    assert!(taken.nanos > 0 && taken.longest <= taken.nanos);
+}
+
 /// A dispatch of a program that reads its root parameters from a spill
 /// table, as the console's driver hands them past the user-data registers,
 /// reads the root arguments the list set: the program writes the 16 root

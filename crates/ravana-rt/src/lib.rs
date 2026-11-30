@@ -1,15 +1,18 @@
 //! Ravana's runtime library. The prepared game executable imports
 //! [`rv_bootstrap`] and enters through it: the runtime binds the game's
 //! original imports, runs its TLS callbacks and then calls its real entry
-//! point.
+//! point. Threads the game or its libraries start are told to them as they
+//! start, and every thread as it ends.
 
 mod bind;
 mod cpu;
 mod crash;
 mod image;
 mod library;
+mod output;
 mod stacks;
 mod stubs;
+mod threads;
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -58,10 +61,15 @@ fn bootstrap() -> Result<u32, String> {
     ravana_hle::configure(console);
     ravana_hle::on_graphics_memory(ravana_gpu::memory_event);
     ravana_gpu::configure(console);
+    if let Ok(spec) = std::env::var("RAVANA_WARM") {
+        return Ok(ravana_gpu::warm(&spec));
+    }
     let (alloc, free) = ravana_hle::game_allocator();
     ravana_gpu::use_allocator(alloc, free);
+    ravana_gpu::use_game_memory(ravana_hle::memory_held);
     ravana_hle::on_window(window_made);
     ravana_hle::on_window_message(ravana_input::window_message);
+    ravana_gpu::on_screen(ravana_hle::shown_on);
     tracing::info!(console = console.name(), "runtime started");
     mount_drives();
     crash::install();
@@ -92,6 +100,12 @@ fn bootstrap() -> Result<u32, String> {
         "imports bound; running TLS callbacks"
     );
     library::start();
+    output::apply(image, console);
+    threads::know(
+        std::iter::once(image.span())
+            .chain(library::spans())
+            .collect(),
+    );
     let callbacks = image.tls_callbacks(&boot)?;
     let _ = TLS_CALLBACKS.set((image.base_address(), callbacks.clone()));
     run_tls_callbacks(image.base_address(), &callbacks, DLL_PROCESS_ATTACH);
@@ -176,13 +190,18 @@ fn call_entry(entry: usize) -> u32 {
     unsafe { start() }
 }
 
-/// Forwards thread start and end notices to the game's TLS callbacks, which
-/// the prepared image detached from the operating system's loader.
+/// Forwards thread notices to the game's libraries and TLS callbacks, which
+/// the prepared images detached from the operating system's loader: a
+/// thread's start when the game or one of its libraries started it, and
+/// every thread's end.
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(_module: HMODULE, reason: u32, _reserved: *mut c_void) -> i32 {
-    if (reason == DLL_THREAD_ATTACH || reason == DLL_THREAD_DETACH)
-        && let Some((base, callbacks)) = TLS_CALLBACKS.get()
-    {
+    let told = match reason {
+        DLL_THREAD_ATTACH => threads::started_by_game(),
+        DLL_THREAD_DETACH => true,
+        _ => false,
+    };
+    if told && let Some((base, callbacks)) = TLS_CALLBACKS.get() {
         library::thread_notice(reason);
         run_tls_callbacks(*base, callbacks, reason);
     }

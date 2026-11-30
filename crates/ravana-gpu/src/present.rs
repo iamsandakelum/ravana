@@ -3,7 +3,10 @@
 //! own, so the game's render thread never waits on the display. Each frame
 //! shows the PC texture behind the game's front buffer, drawn through its
 //! source rectangle into its place on the screen at the display's own
-//! resolution, scaled to fit and bordered in black. A window that fills its
+//! resolution, scaled to fit and bordered in black. A game that presents its
+//! interface as a plane of its own has it drawn over the frame the same way,
+//! its colour taken as premultiplied by its alpha, as the console's display
+//! blends it. A window that fills its
 //! display lets the swap chain go to the display without the desktop
 //! composing it, and the route frames take is logged: `presented through:
 //! direct scanout` or `composed`. Where the display's refresh rate is a
@@ -13,7 +16,9 @@
 //! goes out as soon as it is presented, so the display refreshes when the
 //! game's own frame clock says; with `RAVANA_PRESENT=vsync`, once the card
 //! refuses such a present, or on a display without the range, frames wait
-//! for the refresh and stay for an uneven number of refreshes.
+//! for the refresh and stay for an uneven number of refreshes. Whoever
+//! listens is told the card and the display frames go to, and again when
+//! the display or its mode changes.
 //!
 //! The GPU keeps the order: the game's queue signals when a frame's work is
 //! done, the presenter's queue waits for that before drawing the frame and
@@ -21,19 +26,31 @@
 //! be drawn before the work that follows, so a front buffer is never drawn
 //! from while the game renders into it again, and a frame the presenter
 //! skips never holds either queue.
+//!
+//! A window nobody can see takes no frames: minimised, behind the lock
+//! screen, or on a display that is off. A frame the display has not taken
+//! within [`DISPLAY_WAIT_MS`] of being drawn, twice in a row, or a present
+//! Windows calls occluded, makes the window unseen: frames are then neither
+//! drawn nor presented and nothing waits for the display, so the game keeps
+//! its own frame clock. Each frame looks again without waiting, and frames
+//! are shown again once the display takes them and a test present finds
+//! the window visible.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
+use ravana_core::Screen;
+use windows::Win32::Foundation::{
+    CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HWND, RECT, WAIT_OBJECT_0,
+};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D_ROOT_SIGNATURE_VERSION_1, D3D12_BLEND_DESC, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD,
-    D3D12_BLEND_ZERO, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
-    D3D12_COMPARISON_FUNC_NEVER, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CULL_MODE_NONE,
-    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    D3D_ROOT_SIGNATURE_VERSION_1, D3D12_BLEND, D3D12_BLEND_DESC, D3D12_BLEND_INV_SRC_ALPHA,
+    D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD, D3D12_BLEND_ZERO, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_QUEUE_DESC, D3D12_COMPARISON_FUNC_NEVER, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_CULL_MODE_NONE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_RANGE,
     D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_FENCE_FLAG_NONE, D3D12_FILL_MODE_SOLID,
     D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_GPU_DESCRIPTOR_HANDLE,
@@ -59,8 +76,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
     DXGI_FRAME_PRESENTATION_MODE_COMPOSED, DXGI_FRAME_STATISTICS, DXGI_FRAME_STATISTICS_MEDIA,
-    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_PRESENT_TEST,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory2, IDXGIFactory5,
     IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChainMedia,
@@ -70,7 +87,7 @@ use windows::Win32::System::Threading::{
     CreateEventW, INFINITE, WaitForSingleObject, WaitForSingleObjectEx,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
-use windows::core::Interface;
+use windows::core::{HRESULT, Interface};
 
 use crate::host;
 use crate::sync::Signalled;
@@ -79,8 +96,13 @@ use crate::texture::HostTexture;
 /// Buffers the swap chain cycles through.
 const BUFFERS: u32 = 3;
 
-/// How long a present waits for the display at most, in milliseconds.
-const DISPLAY_WAIT_MS: u32 = 1000;
+/// How long a present waits for the display to take the frame before,
+/// once that frame is drawn, in milliseconds.
+const DISPLAY_WAIT_MS: u32 = 100;
+
+/// Frames in a row the display may leave untaken before the window counts
+/// as unseen.
+const UNTAKEN_BEFORE_UNSEEN: u32 = 2;
 
 /// How long the presenter waits for the game's queue to submit a frame's
 /// signal before it draws the frame as it is.
@@ -149,9 +171,10 @@ fn ticks_per_second() -> u64 {
 /// The colour shown until the game's frames are.
 const BLANK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
-/// The programs that draw a frame into a buffer: a triangle covering the
-/// viewport, sampling the frame through the rectangle `region` gives in
-/// texture coordinates.
+/// The programs that draw a plane into a buffer: a triangle covering the
+/// viewport, sampling the plane through the rectangle `region` gives in
+/// texture coordinates, four samples averaged where it is shown smaller.
+/// The frame is drawn opaque; the interface keeps its alpha to be blended.
 const BLIT: &str = r"
 cbuffer Region : register(b0) { float4 region; };
 Texture2D<float4> frame : register(t0);
@@ -164,31 +187,46 @@ Corner vs(uint id : SV_VertexID) {
     corner.uv = region.xy + at * (region.zw - region.xy);
     return corner;
 }
-float4 ps(Corner corner) : SV_Target {
+float4 sampled(float2 uv) {
     float2 size;
     frame.GetDimensions(size.x, size.y);
-    float2 step = max(abs(ddx(corner.uv)), abs(ddy(corner.uv)));
+    float2 step = max(abs(ddx(uv)), abs(ddy(uv)));
     if (step.x * size.x <= 1.0 && step.y * size.y <= 1.0) {
-        return float4(frame.SampleLevel(smooth, corner.uv, 0.0).rgb, 1.0);
+        return frame.SampleLevel(smooth, uv, 0.0);
     }
     float2 quarter = step * 0.25;
-    float3 sum = frame.SampleLevel(smooth, corner.uv + float2(-quarter.x, -quarter.y), 0.0).rgb
-        + frame.SampleLevel(smooth, corner.uv + float2(quarter.x, -quarter.y), 0.0).rgb
-        + frame.SampleLevel(smooth, corner.uv + float2(-quarter.x, quarter.y), 0.0).rgb
-        + frame.SampleLevel(smooth, corner.uv + float2(quarter.x, quarter.y), 0.0).rgb;
-    return float4(sum * 0.25, 1.0);
+    float4 sum = frame.SampleLevel(smooth, uv + float2(-quarter.x, -quarter.y), 0.0)
+        + frame.SampleLevel(smooth, uv + float2(quarter.x, -quarter.y), 0.0)
+        + frame.SampleLevel(smooth, uv + float2(-quarter.x, quarter.y), 0.0)
+        + frame.SampleLevel(smooth, uv + float2(quarter.x, quarter.y), 0.0);
+    return sum * 0.25;
+}
+float4 ps(Corner corner) : SV_Target {
+    return float4(sampled(corner.uv).rgb, 1.0);
+}
+float4 ps_over(Corner corner) : SV_Target {
+    return sampled(corner.uv);
 }
 ";
 
-/// A frame to show: the PC texture behind the game's front buffer, the
-/// rectangle of it shown in texels, and its place on the screen as
-/// fractions of the window.
+/// A frame to show: the game's frame, the plane behind its front buffer,
+/// and the plane of its interface over it when it presents one.
 #[derive(Debug, Clone)]
 pub(crate) struct Shown {
-    /// The front buffer's PC texture.
-    pub(crate) texture: Arc<HostTexture>,
+    /// The game's frame.
+    pub(crate) frame: Layer,
     /// The front buffer, as an address, for traces.
     pub(crate) resource: u64,
+    /// The interface over the frame, when the game presents it apart.
+    pub(crate) over: Option<Layer>,
+}
+
+/// A plane to show: a PC texture, the rectangle of it shown in texels, and
+/// its place on the screen as fractions of the window.
+#[derive(Debug, Clone)]
+pub(crate) struct Layer {
+    /// The PC texture.
+    pub(crate) texture: Arc<HostTexture>,
     /// Left, top, right and bottom of the part shown; the whole when `None`.
     pub(crate) source: Option<[i32; 4]>,
     /// Left, top, right and bottom of its place; the whole window when
@@ -220,6 +258,12 @@ static FRAMES: (Mutex<Frames>, Condvar) = (
 
 /// Whether the presenter runs, so the game's queues may wait for it.
 static LIVE: AtomicBool = AtomicBool::new(false);
+
+/// Who is told where frames are shown.
+static SCREEN_LISTENER: OnceLock<fn(&Screen)> = OnceLock::new();
+
+/// Where frames were last said to be shown.
+static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
 
 /// The fences that order the game's frames with the presenter's draws.
 #[derive(Debug)]
@@ -304,6 +348,32 @@ pub(crate) fn start(window: usize) {
             tracing::error!(target: "d3d12", %error, "no thread to show frames");
         }
     });
+}
+
+/// Has `listener` told where frames are shown each time the card, the
+/// display or its mode changes, and at once when frames are shown already.
+/// Only the first listener counts.
+pub(crate) fn on_screen(listener: fn(&Screen)) {
+    if SCREEN_LISTENER.set(listener).is_err() {
+        return;
+    }
+    let last = lock(&SCREEN);
+    if let Some(screen) = last.as_ref() {
+        listener(screen);
+    }
+}
+
+/// Tells the listener frames are shown on `screen` now, unless they were
+/// already.
+fn tell_screen(screen: Screen) {
+    let mut last = lock(&SCREEN);
+    if last.as_ref() == Some(&screen) {
+        return;
+    }
+    if let Some(listener) = SCREEN_LISTENER.get() {
+        listener(&screen);
+    }
+    *last = Some(screen);
 }
 
 /// Tells the presenter the game has finished a frame showing `shown`, or
@@ -429,6 +499,8 @@ struct Presenter {
     blit: Option<Blit>,
     /// Whether a frame-latency slot was taken that no present gave back.
     holding: bool,
+    /// Whether the window can be seen.
+    sight: Sight,
     /// The last order value the presenter's queue signalled done.
     released: u64,
     /// Whether frames may go to the display between its refreshes.
@@ -444,9 +516,22 @@ struct Presenter {
     shown: (u32, i64),
     /// Presents since the route frames take was last looked at.
     since_route: u32,
+    /// The graphics card's name.
+    card: String,
     /// The route last logged: whether straight to the display, and the
     /// display.
     route: Option<(bool, String)>,
+}
+
+/// Whether the window can be seen, and how many frames in a row the
+/// display has not taken in time.
+#[derive(Debug, Default, Clone, Copy)]
+struct Sight {
+    /// Whether the window cannot be seen, so frames are not shown and
+    /// nothing waits for the display.
+    unseen: bool,
+    /// Frames in a row the display has not taken in time.
+    untaken: u32,
 }
 
 /// How frames go to the display.
@@ -516,13 +601,18 @@ fn allows_tearing(factory: &IDXGIFactory2) -> bool {
     answered.is_ok() && allowed.as_bool()
 }
 
+/// Planes a frame shows at most: the game's frame and its interface.
+const PLANES: usize = 2;
+
 /// What draws a frame into a buffer.
 struct Blit {
-    /// The root signature: the rectangle's four constants, then the frame.
+    /// The root signature: the rectangle's four constants, then the plane.
     root: ID3D12RootSignature,
-    /// The pipeline.
+    /// The pipeline that draws the frame.
     pipeline: ID3D12PipelineState,
-    /// One frame view per buffer, visible to shaders.
+    /// The pipeline that blends the interface over it.
+    over: ID3D12PipelineState,
+    /// One view per plane of each buffer, visible to shaders.
     views: ID3D12DescriptorHeap,
     /// Bytes between views.
     view_size: usize,
@@ -535,56 +625,14 @@ impl Blit {
             ravana_d3d::compile_hlsl(BLIT, "vs", "vs_5_1").map_err(|error| error.to_string())?;
         let pixel =
             ravana_d3d::compile_hlsl(BLIT, "ps", "ps_5_1").map_err(|error| error.to_string())?;
+        let over = ravana_d3d::compile_hlsl(BLIT, "ps_over", "ps_5_1")
+            .map_err(|error| error.to_string())?;
         let root = blit_root(device)?;
-        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-            pRootSignature: ManuallyDrop::new(Some(root.clone())),
-            VS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: vertex.as_ptr().cast(),
-                BytecodeLength: vertex.len(),
-            },
-            PS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: pixel.as_ptr().cast(),
-                BytecodeLength: pixel.len(),
-            },
-            BlendState: {
-                let mut blend = D3D12_BLEND_DESC::default();
-                blend.RenderTarget[0].RenderTargetWriteMask = 0xF;
-                blend.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
-                blend.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO;
-                blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
-                blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
-                blend.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
-                blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
-                blend
-            },
-            SampleMask: u32::MAX,
-            RasterizerState: D3D12_RASTERIZER_DESC {
-                FillMode: D3D12_FILL_MODE_SOLID,
-                CullMode: D3D12_CULL_MODE_NONE,
-                DepthClipEnable: true.into(),
-                ..Default::default()
-            },
-            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-            NumRenderTargets: 1,
-            RTVFormats: std::array::from_fn(|index| {
-                if index == 0 {
-                    DXGI_FORMAT_R8G8B8A8_UNORM
-                } else {
-                    DXGI_FORMAT_UNKNOWN
-                }
-            }),
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            ..Default::default()
-        };
-        let pipeline = unsafe { device.CreateGraphicsPipelineState(&raw const desc) };
-        drop(ManuallyDrop::into_inner(desc.pRootSignature));
-        let pipeline = pipeline.map_err(|error| error.to_string())?;
+        let pipeline = blit_pipeline(device, &root, &vertex, &pixel, D3D12_BLEND_ZERO)?;
+        let over = blit_pipeline(device, &root, &vertex, &over, D3D12_BLEND_INV_SRC_ALPHA)?;
         let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: BUFFERS,
+            NumDescriptors: BUFFERS * u32::try_from(PLANES).unwrap_or(1),
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         };
@@ -598,10 +646,70 @@ impl Blit {
         Ok(Self {
             root,
             pipeline,
+            over,
             views,
             view_size,
         })
     }
+}
+
+/// A pipeline on `device` drawing with `vertex` and `pixel` under `root`,
+/// adding the colour it draws to what the buffer holds scaled by
+/// `behind`: zero to cover it, one less the drawn alpha to blend over it.
+fn blit_pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    vertex: &[u8],
+    pixel: &[u8],
+    behind: D3D12_BLEND,
+) -> Result<ID3D12PipelineState, String> {
+    let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        VS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: vertex.as_ptr().cast(),
+            BytecodeLength: vertex.len(),
+        },
+        PS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: pixel.as_ptr().cast(),
+            BytecodeLength: pixel.len(),
+        },
+        BlendState: {
+            let mut blend = D3D12_BLEND_DESC::default();
+            blend.RenderTarget[0].BlendEnable = (behind != D3D12_BLEND_ZERO).into();
+            blend.RenderTarget[0].RenderTargetWriteMask = 0xF;
+            blend.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+            blend.RenderTarget[0].DestBlend = behind;
+            blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+            blend.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+            blend.RenderTarget[0].DestBlendAlpha = behind;
+            blend.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            blend
+        },
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: 1,
+        RTVFormats: std::array::from_fn(|index| {
+            if index == 0 {
+                DXGI_FORMAT_R8G8B8A8_UNORM
+            } else {
+                DXGI_FORMAT_UNKNOWN
+            }
+        }),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    let pipeline = unsafe { device.CreateGraphicsPipelineState(&raw const desc) };
+    drop(ManuallyDrop::into_inner(desc.pRootSignature));
+    pipeline.map_err(|error| error.to_string())
 }
 
 /// The blit's root signature: four constants for the vertex program, one
@@ -780,6 +888,7 @@ impl Presenter {
             flags,
             blit: None,
             holding: false,
+            sight: Sight::default(),
             released: 0,
             tearing: if tearing && !vsync {
                 Tearing::Allowed
@@ -791,6 +900,7 @@ impl Presenter {
             last: None,
             shown: (0, 0),
             since_route: 0,
+            card: host.name().to_owned(),
             route: None,
         };
         presenter.blit = Blit::new(&presenter.device)
@@ -867,20 +977,39 @@ impl Presenter {
         self.released = value;
     }
 
-    /// Draws `shown` into buffer `index`, the target the list renders to.
+    /// Draws `shown` into buffer `index`, the target the list renders to:
+    /// the frame, then the interface blended over it.
+    fn draw(&self, shown: &Shown, index: usize) {
+        let Some(blit) = &self.blit else {
+            return;
+        };
+        self.draw_layer(blit, &shown.frame, index, 0, &blit.pipeline);
+        if let Some(over) = &shown.over {
+            self.draw_layer(blit, over, index, 1, &blit.over);
+        }
+    }
+
+    /// Draws `layer` with `pipeline` into buffer `index`, the target the
+    /// list renders to, through the view of the buffer's plane `depth`: 0
+    /// for the frame, 1 for the interface.
     #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         reason = "texture and window sizes are far below 2^24"
     )]
-    fn draw(&self, shown: &Shown, index: usize) {
-        let Some(blit) = &self.blit else {
-            return;
-        };
-        let texture = shown.texture.resource();
+    fn draw_layer(
+        &self,
+        blit: &Blit,
+        layer: &Layer,
+        index: usize,
+        depth: usize,
+        pipeline: &ID3D12PipelineState,
+    ) {
+        let slot = index * PLANES + depth;
+        let texture = layer.texture.resource();
         let desc = unsafe { texture.GetDesc() };
         let (width, height) = (u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height);
-        let [left, top, right, bottom] = shown
+        let [left, top, right, bottom] = layer
             .source
             .filter(|&[left, top, right, bottom]| {
                 0 <= left
@@ -891,7 +1020,7 @@ impl Presenter {
                     && u32::try_from(bottom).is_ok_and(|bottom| bottom <= height)
             })
             .unwrap_or([0, 0, width.cast_signed(), height.cast_signed()]);
-        let place = shown
+        let place = layer
             .place
             .filter(|&[left, top, right, bottom]| {
                 [left, top, right, bottom]
@@ -901,7 +1030,7 @@ impl Presenter {
                     && top < bottom
             })
             .unwrap_or([0.0, 0.0, 1.0, 1.0]);
-        let format = shown.texture.view_format(0);
+        let format = layer.texture.view_format(0);
         let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT(format.cast_signed()),
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -920,10 +1049,10 @@ impl Presenter {
         let cpu = unsafe { blit.views.GetCPUDescriptorHandleForHeapStart() };
         let gpu = unsafe { blit.views.GetGPUDescriptorHandleForHeapStart() };
         let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: cpu.ptr + index * blit.view_size,
+            ptr: cpu.ptr + slot * blit.view_size,
         };
         let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: gpu.ptr + (index * blit.view_size) as u64,
+            ptr: gpu.ptr + (slot * blit.view_size) as u64,
         };
         unsafe {
             self.device
@@ -951,7 +1080,7 @@ impl Presenter {
         let target = self.target(index);
         let list = &self.list;
         unsafe { list.SetGraphicsRootSignature(&blit.root) };
-        unsafe { list.SetPipelineState(&blit.pipeline) };
+        unsafe { list.SetPipelineState(pipeline) };
         unsafe { list.SetDescriptorHeaps(&[Some(blit.views.clone())]) };
         unsafe { list.SetGraphicsRoot32BitConstants(0, 4, region.as_ptr().cast(), 0) };
         unsafe { list.SetGraphicsRootDescriptorTable(1, gpu) };
@@ -963,18 +1092,28 @@ impl Presenter {
     }
 
     /// Shows one frame, `shown` drawn into it when there is one, once the
-    /// game's work on the frame of order value `value` is done. A minimised
-    /// window shows nothing and takes no frame-latency slot; a slot taken
-    /// by a frame that failed is used by the next one.
+    /// game's work on the frame of order value `value` is done. A window
+    /// that cannot be seen shows nothing; a minimised one takes no
+    /// frame-latency slot, and a slot taken by a frame that failed or was
+    /// not shown is used by the next one.
     fn present(&mut self, shown: Option<&Shown>, value: Option<u64>) -> windows::core::Result<()> {
         let size = client_size(self.window);
         if size.0 == 0 || size.1 == 0 {
+            self.see(false);
             return Ok(());
         }
         if !self.holding {
-            let _ = unsafe { WaitForSingleObjectEx(self.waitable, DISPLAY_WAIT_MS, true) };
+            if !self.take_slot() {
+                return Ok(());
+            }
             self.holding = true;
         }
+        if self.sight.unseen
+            && unsafe { self.swap_chain.Present(0, DXGI_PRESENT_TEST) } == DXGI_STATUS_OCCLUDED
+        {
+            return Ok(());
+        }
+        self.see(true);
         if size != self.size {
             self.resize(size)?;
         }
@@ -1015,13 +1154,15 @@ impl Presenter {
         }
         unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };
         if let Some(shown) = shown {
-            crate::capture::shown(
-                &self.device,
-                &self.queue,
-                shown.texture.resource(),
-                shown.texture.view_format(0),
-                value,
-            );
+            let (texture, format) = if shown.over.is_some() {
+                (buffer, DXGI_FORMAT_R8G8B8A8_UNORM.0.cast_unsigned())
+            } else {
+                (
+                    shown.frame.texture.resource(),
+                    shown.frame.texture.view_format(0),
+                )
+            };
+            crate::capture::shown(&self.device, &self.queue, texture, format, value);
         }
         self.release(value);
         self.signalled += 1;
@@ -1029,28 +1170,71 @@ impl Presenter {
         if let Some(pending) = self.pending.get_mut(index) {
             *pending = self.signalled;
         }
-        self.show()?;
+        let status = self.show()?;
         self.holding = false;
+        if status == DXGI_STATUS_OCCLUDED {
+            self.see(false);
+        }
         self.count_present();
         Ok(())
     }
 
+    /// Takes a frame-latency slot: once the frame before is drawn, waits
+    /// for the display to take it, at most [`DISPLAY_WAIT_MS`], or not at
+    /// all while the window cannot be seen. Whether a slot was taken; the
+    /// display leaving frames untaken [`UNTAKEN_BEFORE_UNSEEN`] times in a
+    /// row makes the window unseen.
+    fn take_slot(&mut self) -> bool {
+        let wait = if self.sight.unseen {
+            0
+        } else {
+            let _ = self.wait_for(self.signalled);
+            DISPLAY_WAIT_MS
+        };
+        let taken = unsafe { WaitForSingleObjectEx(self.waitable, wait, true) } == WAIT_OBJECT_0;
+        if taken {
+            self.sight.untaken = 0;
+        } else if !self.sight.unseen {
+            self.sight.untaken += 1;
+            if self.sight.untaken >= UNTAKEN_BEFORE_UNSEEN {
+                self.see(false);
+            }
+        }
+        taken
+    }
+
+    /// Notes whether the window can be seen, and logs each change. The
+    /// time it was unseen is not counted between frames.
+    fn see(&mut self, visible: bool) {
+        if self.sight.unseen != visible {
+            return;
+        }
+        self.sight.unseen = !visible;
+        self.sight.untaken = 0;
+        self.last = None;
+        self.shown = (0, 0);
+        if visible {
+            tracing::info!(target: "d3d12", "the window is visible again");
+        } else {
+            tracing::info!(target: "d3d12", "the window can't be seen: frames keep the game's pace without the display");
+        }
+    }
+
     /// Presents the buffer drawn: at once where the pacing says, else at
-    /// the next refresh. A present at once the card refuses is made at the
-    /// refresh, and none is asked at once again.
-    fn show(&mut self) -> windows::core::Result<()> {
+    /// the next refresh; the present's status. A present at once the card
+    /// refuses is made at the refresh, and none is asked at once again.
+    fn show(&mut self) -> windows::core::Result<HRESULT> {
         if self.tearing == Tearing::Allowed && self.pacing == Some(Pacing::AtOnce) {
-            let shown = unsafe { self.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) }.ok();
+            let shown = unsafe { self.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) };
             if shown.is_ok() {
-                return Ok(());
+                return Ok(shown);
             }
-            if let Err(error) = &shown {
-                tracing::warn!(target: "d3d12", %error, "vrr: off, the card refused a frame shown at once; frames wait for the refresh from now on");
-            }
+            tracing::warn!(target: "d3d12", error = %windows::core::Error::from(shown), "vrr: off, the card refused a frame shown at once; frames wait for the refresh from now on");
             self.tearing = Tearing::Refused;
             self.pacing = Some(Pacing::Uneven);
         }
-        unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) }.ok()
+        let shown = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };
+        shown.ok().map(|()| shown)
     }
 
     /// Counts a present: the time since the one before, the time between
@@ -1122,6 +1306,7 @@ impl Presenter {
             same_adapter && fills && composition != Some(DXGI_FRAME_PRESENTATION_MODE_COMPOSED.0);
         let screen = crate::display::named(&self.factory, &device).unwrap_or_default();
         self.choose_pacing(&screen);
+        self.note_screen(&device, desc.DesktopCoordinates, &screen.name);
         if self
             .route
             .as_ref()
@@ -1145,6 +1330,22 @@ impl Presenter {
             "presented through: {route}"
         );
         self.route = Some((direct, device));
+    }
+
+    /// Tells whoever listens where frames are shown when the card, the
+    /// display or its mode changed: on display `device`, covering `area` of
+    /// the desktop and named `name` in its EDID.
+    fn note_screen(&self, device: &str, area: RECT, name: &str) {
+        tell_screen(Screen {
+            card: self.card.clone(),
+            device: device.to_owned(),
+            name: name.to_owned(),
+            size: (
+                u32::try_from(area.right - area.left).unwrap_or(0),
+                u32::try_from(area.bottom - area.top).unwrap_or(0),
+            ),
+            refresh: crate::display::refresh(device),
+        });
     }
 
     /// Chooses how frames go to `screen`, the display frames go to, at the
@@ -1201,7 +1402,48 @@ impl Drop for Presenter {
 
 #[cfg(test)]
 mod tests {
-    use super::fitted;
+    use std::sync::Mutex;
+
+    use ravana_core::Screen;
+
+    use super::{fitted, lock, on_screen, tell_screen};
+
+    /// The screens the listener was told of.
+    static TOLD: Mutex<Vec<Screen>> = Mutex::new(Vec::new());
+
+    /// A listener noting each screen it is told of.
+    fn note(screen: &Screen) {
+        lock(&TOLD).push(screen.clone());
+    }
+
+    /// A listener that comes too late, noting an empty screen if told.
+    fn late(_: &Screen) {
+        lock(&TOLD).push(Screen::default());
+    }
+
+    /// The listener is told where frames were last shown as it starts
+    /// listening, then of each change once; only the first listener is.
+    #[test]
+    fn tells_where_frames_are_shown_once_each() {
+        let panel = Screen {
+            card: String::from("A Graphics Card"),
+            device: String::from(r"\\.\DISPLAY1"),
+            name: String::from("A Panel"),
+            size: (2560, 1600),
+            refresh: 240,
+        };
+        let slower = Screen {
+            refresh: 60,
+            ..panel.clone()
+        };
+        tell_screen(panel.clone());
+        on_screen(note);
+        on_screen(late);
+        tell_screen(panel.clone());
+        tell_screen(slower.clone());
+        tell_screen(slower.clone());
+        assert_eq!(*lock(&TOLD), [panel, slower]);
+    }
 
     /// Frames wait for the refresh where it is a whole multiple of the
     /// game's rate, go out at once where it is not but the display has a

@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12PipelineState;
 use windows::core::{GUID, Interface};
 
 use super::make::Pipeline;
+use super::warm::{compute_words, graphics_words};
 use super::{
     PipelineState, deserialize_compute, deserialize_graphics, library, pipeline_of, workers,
 };
@@ -24,35 +25,6 @@ fn game_pack() -> Option<Vec<u8>> {
     let directory = std::env::var_os("RAVANA_GAME_DIR")?;
     let archive = std::fs::read(std::path::Path::new(&directory).join("shaders.rpf")).ok()?;
     pack::find(&archive).ok()
-}
-
-/// The address and size of `bytes` as a description's pair.
-fn pair(bytes: &[u8]) -> [u64; 2] {
-    [bytes.as_ptr() as u64, bytes.len() as u64]
-}
-
-/// The `DeserializeGraphicsPipelineStateX` description of `record`.
-fn graphics_words(record: &pack::Graphics<'_>) -> [u64; 33] {
-    let mut words = [0_u64; 33];
-    words[1..3].copy_from_slice(&pair(record.packet));
-    words[3..5].copy_from_slice(&pair(record.metadata));
-    for (slot, stage) in record.stages.iter().enumerate() {
-        if let Some(stage) = stage {
-            words[5 + 4 * slot..7 + 4 * slot].copy_from_slice(&pair(stage.code));
-            words[7 + 4 * slot..9 + 4 * slot].copy_from_slice(&pair(stage.metadata));
-        }
-    }
-    words
-}
-
-/// The `DeserializeComputePipelineStateX` description of `record`.
-fn compute_words(record: &pack::Compute<'_>) -> [u64; 9] {
-    let mut words = [0_u64; 9];
-    words[1..3].copy_from_slice(&pair(record.packet));
-    words[3..5].copy_from_slice(&pair(record.metadata));
-    words[5..7].copy_from_slice(&pair(record.stage.code));
-    words[7..9].copy_from_slice(&pair(record.stage.metadata));
-    words
 }
 
 /// What became of a set of the game's pipelines.

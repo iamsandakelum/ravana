@@ -16,6 +16,7 @@ mod report;
 mod run;
 mod shaders;
 mod units;
+mod warm;
 mod zip;
 
 use std::process::ExitCode;
@@ -71,7 +72,7 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             print!("{}", paths::render(&config));
             Ok(ExitCode::SUCCESS)
         }
-        Command::Run => run::run(&config),
+        Command::Run { no_warm } => run::run(&config, !no_warm),
         Command::Controls { defaults } => {
             print!(
                 "{}",
@@ -79,6 +80,20 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        Command::Warm {
+            jobs,
+            again,
+            most,
+            seconds,
+        } => warm::command(
+            &config,
+            warm::Options {
+                jobs: *jobs,
+                again: *again,
+                most: *most,
+                limit: seconds.map(std::time::Duration::from_secs),
+            },
+        ),
         Command::Census { list } => {
             print!("{}", census::render(&config, *list)?);
             Ok(ExitCode::SUCCESS)
