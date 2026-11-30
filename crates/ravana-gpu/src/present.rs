@@ -148,14 +148,11 @@ fn spread(times: &mut [u32]) -> Spread {
 }
 
 /// How the times between presents and between frames the display showed
-/// spread since the last call.
+/// spread since the last call; the presenter's lock is held only to take
+/// them.
 pub(crate) fn frame_times() -> (Spread, Spread) {
-    let mut times = lock(&FRAME_TIMES);
-    let presents = spread(&mut times.0);
-    let shown = spread(&mut times.1);
-    times.0.clear();
-    times.1.clear();
-    (presents, shown)
+    let (mut presents, mut shown) = std::mem::take(&mut *lock(&FRAME_TIMES));
+    (spread(&mut presents), spread(&mut shown))
 }
 
 /// Ticks of the performance counter per second.

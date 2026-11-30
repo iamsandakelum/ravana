@@ -6,6 +6,7 @@
 
 mod arena;
 mod barrier;
+mod beat;
 mod calls;
 mod capture;
 mod descriptor;
