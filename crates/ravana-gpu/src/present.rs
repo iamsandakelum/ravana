@@ -6,11 +6,14 @@
 //! resolution, scaled to fit and bordered in black. A window that fills its
 //! display lets the swap chain go to the display without the desktop
 //! composing it, and the route frames take is logged: `presented through:
-//! direct scanout` or `composed`. On a display with a variable refresh
-//! range each frame goes out as soon as it is presented, so the display
-//! refreshes when the game's own frame clock says and every frame shows for
-//! as long as the game paced it; elsewhere, and with `RAVANA_PRESENT=vsync`
-//! or once the card refuses such a present, frames wait for the refresh.
+//! direct scanout` or `composed`. Where the display's refresh rate is a
+//! whole multiple of the game's frame rate, frames wait for the refresh and
+//! each stays for the same number of refreshes, which needs nothing set.
+//! Where it is not and the display has a variable refresh range, each frame
+//! goes out as soon as it is presented, so the display refreshes when the
+//! game's own frame clock says; with `RAVANA_PRESENT=vsync`, once the card
+//! refuses such a present, or on a display without the range, frames wait
+//! for the refresh and stay for an uneven number of refreshes.
 //!
 //! The GPU keeps the order: the game's queue signals when a frame's work is
 //! done, the presenter's queue waits for that before drawing the frame and
@@ -430,9 +433,8 @@ struct Presenter {
     released: u64,
     /// Whether frames may go to the display between its refreshes.
     tearing: Tearing,
-    /// The variable refresh range of the display frames go to, in hertz,
-    /// when it has one.
-    range: Option<(u32, u32)>,
+    /// How frames go to the display, once it is known.
+    pacing: Option<Pacing>,
     /// The factory, to name the display frames go to.
     factory: IDXGIFactory1,
     /// When the last frame was presented.
@@ -445,6 +447,33 @@ struct Presenter {
     /// The route last logged: whether straight to the display, and the
     /// display.
     route: Option<(bool, String)>,
+}
+
+/// How frames go to the display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pacing {
+    /// Each waits for the refresh and stays for this many: the display's
+    /// rate is that many times the game's.
+    Whole(u32),
+    /// Each goes out at once, for the display's variable refresh to show it
+    /// for as long as the game paced it.
+    AtOnce,
+    /// Each waits for the refresh and stays for an uneven number of them.
+    Uneven,
+}
+
+/// The pacing of frames at `rate` a second on a display refreshing
+/// `refresh` times a second, with the variable refresh range `range`, where
+/// frames may go out between refreshes or not.
+fn pacing(rate: f64, refresh: u32, range: Option<(u32, u32)>, between: bool) -> Pacing {
+    let refreshes = f64::from(refresh) / rate.max(1.0);
+    if let Some(whole) = (1..=refresh).find(|&count| (f64::from(count) - refreshes).abs() < 0.05) {
+        return Pacing::Whole(whole);
+    }
+    if between && range.is_some_and(|(lowest, highest)| lowest < highest) {
+        return Pacing::AtOnce;
+    }
+    Pacing::Uneven
 }
 
 /// Whether frames may go to the display between its refreshes.
@@ -757,7 +786,7 @@ impl Presenter {
             } else {
                 Tearing::Never
             },
-            range: None,
+            pacing: None,
             factory: listed,
             last: None,
             shown: (0, 0),
@@ -1006,12 +1035,11 @@ impl Presenter {
         Ok(())
     }
 
-    /// Presents the buffer drawn: at once on a display with a variable
-    /// refresh range, where the swap chain may, else at the next refresh.
-    /// A present at once the card refuses is made at the refresh, and none
-    /// is asked at once again.
+    /// Presents the buffer drawn: at once where the pacing says, else at
+    /// the next refresh. A present at once the card refuses is made at the
+    /// refresh, and none is asked at once again.
     fn show(&mut self) -> windows::core::Result<()> {
-        if self.tearing == Tearing::Allowed && self.range.is_some() {
+        if self.tearing == Tearing::Allowed && self.pacing == Some(Pacing::AtOnce) {
             let shown = unsafe { self.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) }.ok();
             if shown.is_ok() {
                 return Ok(());
@@ -1020,6 +1048,7 @@ impl Presenter {
                 tracing::warn!(target: "d3d12", %error, "vrr: off, the card refused a frame shown at once; frames wait for the refresh from now on");
             }
             self.tearing = Tearing::Refused;
+            self.pacing = Some(Pacing::Uneven);
         }
         unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) }.ok()
     }
@@ -1091,6 +1120,8 @@ impl Presenter {
             .map(|()| media.CompositionMode.0);
         let direct =
             same_adapter && fills && composition != Some(DXGI_FRAME_PRESENTATION_MODE_COMPOSED.0);
+        let screen = crate::display::named(&self.factory, &device).unwrap_or_default();
+        self.choose_pacing(&screen);
         if self
             .route
             .as_ref()
@@ -1098,8 +1129,6 @@ impl Presenter {
         {
             return;
         }
-        let screen = crate::display::named(&self.factory, &device).unwrap_or_default();
-        self.note_variable_refresh(screen.range.filter(|(lowest, highest)| lowest < highest));
         let route = if direct { "direct scanout" } else { "composed" };
         tracing::info!(
             target: "d3d12",
@@ -1118,25 +1147,46 @@ impl Presenter {
         self.route = Some((direct, device));
     }
 
-    /// Takes `range` as the variable refresh range of the display frames go
-    /// to, and logs whether frames go out at once to make use of it.
-    fn note_variable_refresh(&mut self, range: Option<(u32, u32)>) {
-        if self.route.is_some() && range == self.range {
+    /// Chooses how frames go to `screen`, the display frames go to, at the
+    /// game's frame rate, and logs the choice and why when it changes.
+    fn choose_pacing(&mut self, screen: &crate::display::Display) {
+        let rate = crate::frame::rate();
+        let chosen = pacing(
+            rate,
+            screen.refresh,
+            screen.range,
+            self.tearing == Tearing::Allowed,
+        );
+        if self.pacing == Some(chosen) {
             return;
         }
-        self.range = range;
-        match (range, self.tearing) {
-            (Some((lowest, highest)), Tearing::Allowed) => {
-                tracing::info!(target: "d3d12", "vrr: on (range {lowest}-{highest})");
+        self.pacing = Some(chosen);
+        let refresh = screen.refresh;
+        match chosen {
+            Pacing::Whole(refreshes) => tracing::info!(
+                target: "d3d12",
+                "vrr: not needed; {refresh} Hz is {refreshes} refreshes a frame at {rate:.0} fps, so each frame waits for the refresh and shows evenly"
+            ),
+            Pacing::AtOnce => {
+                let (lowest, highest) = screen.range.unwrap_or_default();
+                tracing::info!(
+                    target: "d3d12",
+                    "vrr: on (range {lowest}-{highest}); {refresh} Hz is not a whole number of refreshes a frame at {rate:.0} fps, so each frame goes out at once"
+                );
             }
-            (Some((lowest, highest)), _) => tracing::info!(
-                target: "d3d12",
-                "vrr: off; the display has a range of {lowest}-{highest} Hz, but frames wait for its refresh"
-            ),
-            (None, _) => tracing::info!(
-                target: "d3d12",
-                "vrr: off; the display gives no variable refresh range"
-            ),
+            Pacing::Uneven => {
+                let why = match (self.tearing, screen.range) {
+                    (Tearing::Never, _) => {
+                        "frames wait for the refresh (RAVANA_PRESENT=vsync, or the swap chain cannot do otherwise)"
+                    }
+                    (Tearing::Refused, _) => "the card refused a frame shown at once",
+                    (Tearing::Allowed, _) => "the display gives no variable refresh range",
+                };
+                tracing::info!(
+                    target: "d3d12",
+                    "vrr: off; {refresh} Hz is not a whole number of refreshes a frame at {rate:.0} fps and {why}, so frames stay for an uneven number of refreshes"
+                );
+            }
         }
     }
 }
@@ -1152,6 +1202,20 @@ impl Drop for Presenter {
 #[cfg(test)]
 mod tests {
     use super::fitted;
+
+    /// Frames wait for the refresh where it is a whole multiple of the
+    /// game's rate, go out at once where it is not but the display has a
+    /// variable range and the swap chain may, and are uneven otherwise.
+    #[test]
+    fn paces_frames_to_the_display() {
+        use super::{Pacing, pacing};
+        assert_eq!(pacing(30.0, 60, Some((48, 100)), true), Pacing::Whole(2));
+        assert_eq!(pacing(30.0, 240, Some((48, 240)), true), Pacing::Whole(8));
+        assert_eq!(pacing(30.0, 59, None, true), Pacing::Whole(2));
+        assert_eq!(pacing(30.0, 100, Some((48, 100)), true), Pacing::AtOnce);
+        assert_eq!(pacing(30.0, 100, Some((48, 100)), false), Pacing::Uneven);
+        assert_eq!(pacing(30.0, 144, None, true), Pacing::Uneven);
+    }
 
     /// A frame keeps its shape: centred with borders on the long sides,
     /// inside its place.
