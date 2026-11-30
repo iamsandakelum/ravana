@@ -46,6 +46,10 @@ struct FileConfig {
     /// The `[game]` table.
     #[serde(default)]
     game: FileGame,
+    /// The `[controls]` table, which the input system reads from the same
+    /// file; accepted here and left to it.
+    #[serde(default, rename = "controls")]
+    _controls: Option<toml::Table>,
 }
 
 /// The `[game]` table of `ravana.toml`.
@@ -85,14 +89,10 @@ impl Config {
         let file = match explicit {
             Some(path) if path.is_file() => Some(read_file(&path)?),
             Some(path) => return Err(CoreError::MissingConfig(path)),
-            None => {
-                let local = PathBuf::from("ravana.toml");
-                if local.is_file() {
-                    Some(read_file(&local)?)
-                } else {
-                    None
-                }
-            }
+            None => match first_file(&places(&environment), |path| path.is_file()) {
+                Some(path) => Some(read_file(&path)?),
+                None => None,
+            },
         };
         Self::resolve(overrides, file, environment)
     }
@@ -178,6 +178,29 @@ impl Config {
     }
 }
 
+/// Where a `ravana.toml` is looked for when none is named, in order: the
+/// working directory, beside the running program, and Ravana's default
+/// home.
+fn places(environment: &impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let name = "ravana.toml";
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|program| program.parent().map(|folder| folder.join(name)));
+    let home = non_empty(environment("LOCALAPPDATA")).map(|base| base.join("Ravana").join(name));
+    std::iter::once(PathBuf::from(name))
+        .chain(beside)
+        .chain(home)
+        .collect()
+}
+
+/// The first of `places` that `exists` says is a file, made absolute.
+fn first_file(places: &[PathBuf], exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    places
+        .iter()
+        .find(|place| exists(place))
+        .map(|place| std::path::absolute(place).unwrap_or_else(|_| place.clone()))
+}
+
 /// Reads and parses a configuration file.
 ///
 /// # Errors
@@ -207,7 +230,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use super::{Config, ConfigOverrides, FileConfig, FileGame, FilePaths};
+    use super::{Config, ConfigOverrides, FileConfig, FileGame, FilePaths, first_file, places};
     use crate::console::Console;
 
     /// An environment with only `LOCALAPPDATA` set.
@@ -237,6 +260,7 @@ mod tests {
             game: FileGame {
                 console: Some(Console::SeriesS),
             },
+            _controls: None,
         };
         let environment = |key: &str| match key {
             "RAVANA_GAME_DIR" => Some(OsString::from("env-game")),
@@ -286,10 +310,35 @@ mod tests {
         assert!(Config::resolve(&ConfigOverrides::default(), None, |_| None).is_err());
     }
 
-    /// Unknown keys in the file are rejected rather than silently ignored.
+    /// Unknown keys in the file are rejected rather than silently ignored;
+    /// the `[controls]` table is the input system's and is let through.
     #[test]
     fn unknown_keys_are_rejected() {
         assert!(toml::from_str::<FileConfig>("[paths]\ngame = 'x'\n").is_err());
         assert!(toml::from_str::<FileConfig>("[paths]\ngame_dir = 'x'\n").is_ok());
+        let controls = "[controls]\nprompts = 'auto'\n[controls.on_foot]\njump = ['Space']\n";
+        assert!(toml::from_str::<FileConfig>(controls).is_ok());
+    }
+
+    /// The working directory comes first, then the program's folder, then
+    /// Ravana's default home; the one found is made absolute.
+    #[test]
+    fn looks_in_order() {
+        let found = places(&local_app_data);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0], PathBuf::from("ravana.toml"));
+        assert_eq!(
+            found[2],
+            PathBuf::from("C:\\Users\\u\\AppData\\Local")
+                .join("Ravana")
+                .join("ravana.toml")
+        );
+        assert_eq!(
+            first_file(&found, |path| path == found[2]),
+            Some(found[2].clone())
+        );
+        let picked = first_file(&found, |path| path == found[0]).unwrap();
+        assert!(picked.is_absolute() && picked.ends_with("ravana.toml"));
+        assert_eq!(first_file(&found, |_| false), None);
     }
 }
