@@ -17,6 +17,7 @@ mod lanes;
 mod memory;
 mod mesh;
 mod pixel;
+mod rect;
 mod reduce;
 mod relative;
 #[cfg(test)]
@@ -31,6 +32,7 @@ mod vertex;
 use std::collections::{HashMap, HashSet};
 
 pub use image::StaticSampler;
+pub use rect::rectangles;
 
 use crate::container::Tag;
 use crate::dxil::container::{self as output, BoundResource, Kind, Validation};

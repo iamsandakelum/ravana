@@ -171,6 +171,15 @@ fn signatures_of(container: &Container<'_>) -> Result<Signatures, Why> {
     })
 }
 
+/// The console output signature of `source`'s stage, from its container.
+///
+/// # Errors
+///
+/// Returns why the container or its program does not read.
+pub(crate) fn outputs(source: &StageSource) -> Result<Signature, Why> {
+    program_of(source).map(|(_, signatures)| signatures.output)
+}
+
 /// The native program of `source`'s stage and its container's signatures.
 ///
 /// # Errors
