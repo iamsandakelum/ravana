@@ -134,7 +134,8 @@ fn ravana_function(dll: &str, symbol: &Symbol) -> Option<usize> {
         Symbol::Name(name) => ravana_hle::find(dll, name)
             .or_else(|| ravana_gpu::find(dll, name))
             .or_else(|| ravana_audio::find(dll, name)),
-        Symbol::Ordinal(ordinal) => ravana_hle::find_ordinal(dll, *ordinal),
+        Symbol::Ordinal(ordinal) => ravana_hle::find_ordinal(dll, *ordinal)
+            .or_else(|| ravana_input::find_ordinal(dll, *ordinal)),
     }
 }
 
