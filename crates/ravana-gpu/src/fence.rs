@@ -9,7 +9,7 @@
 use std::cell::OnceCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
@@ -22,6 +22,7 @@ use crate::object::{
     missing_slots, query, table, unreference,
 };
 use crate::slab::{self, CHUNKS, PER_CHUNK, SLOT};
+use crate::sync::Signalled;
 use crate::timeline::Stamp;
 
 /// How long a blocking wait for a value goes before it is logged.
@@ -75,7 +76,7 @@ impl Kind for FenceState {
 #[derive(Debug, Default)]
 struct Extra {
     /// The PC fence, once something needed it.
-    host: Mutex<Option<ID3D12Fence>>,
+    host: Mutex<Option<Arc<Signalled>>>,
     /// The last value a queue or the CPU was asked to write.
     asked: AtomicU64,
     /// Whether a fence lives in the slot.
@@ -170,21 +171,23 @@ impl Fence {
 
     /// Its PC fence, made the first time, starting at the value now; `None`
     /// without a device.
-    pub(crate) fn host(self) -> Option<ID3D12Fence> {
+    pub(crate) fn host(self) -> Option<Arc<Signalled>> {
         let mut host = lock(&self.extra.host);
         if let Some(fence) = host.as_ref() {
-            return Some(fence.clone());
+            return Some(Arc::clone(fence));
         }
         let device = crate::host::host()?.device();
+        let value = self.value();
         let made: windows::core::Result<ID3D12Fence> =
-            unsafe { device.CreateFence(self.value(), D3D12_FENCE_FLAG_NONE) };
+            unsafe { device.CreateFence(value, D3D12_FENCE_FLAG_NONE) };
         let fence = made
             .inspect_err(
                 |error| tracing::error!(target: "d3d12", %error, "no PC fence for a fence"),
             )
             .ok()?;
-        *host = Some(fence.clone());
-        Some(fence)
+        let signalled = Signalled::new(fence, value);
+        *host = Some(Arc::clone(&signalled));
+        Some(signalled)
     }
 
     /// Sets the value to `value` from the CPU: memory first, then the PC
@@ -193,13 +196,15 @@ impl Fence {
         self.extra.asked.store(value, Ordering::Release);
         let host = lock(&self.extra.host);
         self.object.value.store(value, Ordering::Release);
-        if let Some(fence) = host.as_ref()
-            && let Err(error) = unsafe { fence.Signal(value) }
-        {
-            tracing::warn!(target: "d3d12", %error, "a PC fence would not take a value");
+        if let Some(fence) = host.as_ref() {
+            if let Err(error) = unsafe { fence.fence().Signal(value) } {
+                tracing::warn!(target: "d3d12", %error, "a PC fence would not take a value");
+            }
+            fence.submitted(value);
         }
         drop(host);
         self.reach(value);
+        crate::gate::wake_if_held();
     }
 
     /// Sets the value in memory to `value`, which its PC fence already has,
@@ -377,9 +382,9 @@ unsafe extern "system" fn set_event_on_completion(
         return S_OK;
     }
     match fence.host() {
-        Some(host) if event.0.is_null() => block_on_host(fence, &host, value),
+        Some(host) if event.0.is_null() => block_on_host(fence, host.fence(), value),
         Some(host) => {
-            if let Err(error) = unsafe { host.SetEventOnCompletion(value, event) } {
+            if let Err(error) = unsafe { host.fence().SetEventOnCompletion(value, event) } {
                 tracing::warn!(target: "d3d12", %error, "a PC fence would not take an event");
             }
         }
@@ -483,8 +488,9 @@ mod tests {
         let Some(host) = named.host() else {
             return;
         };
-        assert_eq!(unsafe { host.GetCompletedValue() }, 3);
+        assert_eq!(unsafe { host.fence().GetCompletedValue() }, 3);
         unsafe { signal(fence, 8) };
-        assert_eq!(unsafe { host.GetCompletedValue() }, 8);
+        assert_eq!(unsafe { host.fence().GetCompletedValue() }, 8);
+        assert!(host.on_its_way(8));
     }
 }

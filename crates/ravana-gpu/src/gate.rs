@@ -4,14 +4,16 @@
 //! write Ravana cannot see, such as a plain store by the CPU, is caught by
 //! the gate thread: while a GPU wait on an address is pending it reads the
 //! address, and signals the fence itself once the memory already satisfies
-//! the wait. Any other comparison holds the queue's later work on the CPU
-//! (a gate) until the memory satisfies it. A console fence whose value the
-//! GPU cannot write has it written by the gate thread once its PC fence
-//! gets there. The gate thread sleeps while there is nothing to watch.
+//! the wait; until a signal of the value is on its way the wait waits in
+//! the queue's line, not on the GPU. Any other comparison holds the
+//! queue's later work on the CPU (a gate) until the memory satisfies it. A
+//! console fence whose value the GPU cannot write has it written by the
+//! gate thread once its PC fence gets there. The gate thread sleeps while
+//! there is nothing to watch.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use windows::Win32::Foundation::HANDLE;
@@ -21,6 +23,7 @@ use windows::core::PCWSTR;
 
 use crate::fence::Fence;
 use crate::host::host;
+use crate::sync::Signalled;
 
 /// Compare codes of the console's waits, in the PC's comparison order.
 pub(crate) mod compare {
@@ -130,7 +133,7 @@ pub(crate) struct AddressFence {
     /// Whether its values are 8 bytes rather than 4.
     wide: bool,
     /// The PC fence.
-    host: ID3D12Fence,
+    host: Arc<Signalled>,
     /// The highest value signalled.
     signalled: AtomicU64,
     /// The highest value a GPU wait waits for.
@@ -139,7 +142,7 @@ pub(crate) struct AddressFence {
 
 impl AddressFence {
     /// The PC fence.
-    pub(crate) fn host(&self) -> &ID3D12Fence {
+    pub(crate) fn host(&self) -> &Arc<Signalled> {
         &self.host
     }
 
@@ -161,7 +164,7 @@ impl AddressFence {
     /// memory already satisfies it; whether it did.
     fn rescue(&self) -> bool {
         let wanted = self.wanted.load(Ordering::Acquire);
-        let reached = unsafe { self.host.GetCompletedValue() };
+        let reached = unsafe { self.host.fence().GetCompletedValue() };
         if reached >= wanted || reached == u64::MAX {
             return false;
         }
@@ -171,16 +174,17 @@ impl AddressFence {
         if memory < wanted || !self.advance(memory) {
             return false;
         }
-        if unsafe { self.host.Signal(memory) }.is_err() {
+        if unsafe { self.host.fence().Signal(memory) }.is_err() {
             return false;
         }
+        self.host.submitted(memory);
         RESCUES.fetch_add(1, Ordering::Relaxed);
         true
     }
 
     /// Whether a GPU wait on it is still pending.
     fn pending(&self) -> bool {
-        let reached = unsafe { self.host.GetCompletedValue() };
+        let reached = unsafe { self.host.fence().GetCompletedValue() };
         reached != u64::MAX && reached < self.wanted.load(Ordering::Acquire)
     }
 }
@@ -218,7 +222,7 @@ pub(crate) fn address_fence_for(va: u64, wide: bool) -> Option<&'static AddressF
     let fence: &'static AddressFence = Box::leak(Box::new(AddressFence {
         va,
         wide,
-        host,
+        host: Signalled::new(host, initial),
         signalled: AtomicU64::new(initial),
         wanted: AtomicU64::new(0),
     }));
@@ -358,6 +362,14 @@ fn thread() -> Option<Wake> {
             .ok()?;
         Some(wake)
     })
+}
+
+/// Wakes the gate thread when a queue's work waits in line, so a step
+/// waiting for a signal goes as soon as the signal is submitted.
+pub(crate) fn wake_if_held() {
+    if crate::submit::held() {
+        wake();
+    }
 }
 
 /// Wakes the gate thread.

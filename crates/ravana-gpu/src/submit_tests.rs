@@ -4,8 +4,12 @@
 //! the PC's device and skip without one; none opens a section on it.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use ravana_core::memory::{Event, Section as Shown};
+use ravana_sys::section::Section;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
@@ -22,6 +26,7 @@ use crate::gate::{Gate, compare};
 use crate::pool::{self, Kind};
 use crate::ring::Cursor;
 use crate::submit::{self, HostQueue, Step, Target};
+use crate::sync::Signalled;
 use crate::timeline::Stamp;
 
 /// The PC's device, or `None` to skip.
@@ -68,14 +73,15 @@ fn target(buffer: &ID3D12Resource, offset: u64) -> Target {
 }
 
 /// A PC fence at zero.
-fn pc_fence(device: &ID3D12Device) -> ID3D12Fence {
-    unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap()
+fn pc_fence(device: &ID3D12Device) -> Arc<Signalled> {
+    let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    Signalled::new(fence, 0)
 }
 
 /// Waits up to two seconds for `fence` to reach `value`; whether it did.
-fn reaches(fence: &ID3D12Fence, value: u64) -> bool {
+fn reaches(fence: &Signalled, value: u64) -> bool {
     let started = Instant::now();
-    while unsafe { fence.GetCompletedValue() } < value {
+    while unsafe { fence.fence().GetCompletedValue() } < value {
         if started.elapsed() > Duration::from_secs(2) {
             return false;
         }
@@ -90,10 +96,10 @@ fn read(cpu: *mut u8) -> u64 {
 }
 
 /// The step that writes `value` at `target` and signals `fence`.
-fn value(fence: &ID3D12Fence, target: &Target, value: u64, previous: u64) -> Step {
+fn value(fence: &Arc<Signalled>, target: &Target, value: u64, previous: u64) -> Step {
     Step::Value {
         fence: None,
-        host: fence.clone(),
+        host: Arc::clone(fence),
         target: Some(target.clone()),
         value,
         previous,
@@ -142,11 +148,66 @@ fn queues_wait_for_each_other() {
         value(&done, &target(&buffer, 0), 9, 0),
     ]);
     std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(unsafe { done.GetCompletedValue() }, 0);
+    assert_eq!(unsafe { done.fence().GetCompletedValue() }, 0);
     assert_eq!(read(cpu), 0);
     compute.submit([Step::Signal(ready, 1)]);
     assert!(reaches(&done, 9));
     assert_eq!(read(cpu), 9);
+}
+
+/// A queue's wait for a signal not yet submitted waits in its line on the
+/// CPU, not on the GPU: opening an arena meanwhile, which pins its memory
+/// and waits for the GPU to move on, finishes, and the signal submitted
+/// after it lets the waiting work go.
+#[test]
+fn waits_for_later_signals_never_hold_the_gpu() {
+    let Some(device) = device() else {
+        return;
+    };
+    let compute = HostQueue::new(2, 0).unwrap();
+    let direct = HostQueue::new(0, 0).unwrap();
+    let (buffer, cpu) = readable(&device, 1 << 16);
+    let ready = pc_fence(&device);
+    let done = pc_fence(&device);
+    direct.submit([
+        Step::Wait(Arc::clone(&ready), 1),
+        value(&done, &target(&buffer, 0), 7, 0),
+    ]);
+    let opened = Arc::new(AtomicBool::new(false));
+    let opening = Arc::clone(&opened);
+    let pc = device.clone();
+    std::thread::spawn(move || {
+        let bytes: u64 = 512 << 20;
+        let section = Section::new(usize::try_from(bytes).unwrap()).unwrap();
+        let memory = crate::title::Title::new();
+        memory.follow(&Event::Mapped {
+            va: 0x7_0000_0000,
+            bytes,
+            section: Shown {
+                id: 1,
+                handle: section.raw_handle().0.addr(),
+                bytes,
+            },
+            offset: 0,
+            class: None,
+        });
+        memory.attach(&pc).unwrap();
+        memory.open_pending();
+        opening.store(true, Ordering::Release);
+        drop(section);
+    });
+    let started = Instant::now();
+    while !opened.load(Ordering::Acquire) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "opening an arena waited on the GPU behind a wait for a later signal"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(read(cpu), 0);
+    compute.submit([Step::Signal(ready, 1)]);
+    assert!(reaches(&done, 7));
+    assert_eq!(read(cpu), 7);
 }
 
 /// A gate holds the queue's later work on the CPU until memory satisfies
@@ -169,7 +230,7 @@ fn gates_hold_later_work() {
     queue.submit([Step::Gate(gate), value(&done, &target(&buffer, 8), 4, 0)]);
     assert!(submit::held());
     std::thread::sleep(Duration::from_millis(30));
-    assert_eq!(unsafe { done.GetCompletedValue() }, 0);
+    assert_eq!(unsafe { done.fence().GetCompletedValue() }, 0);
     memory.store(3, Ordering::Release);
     assert!(reaches(&done, 4));
     assert_eq!(read(cpu.wrapping_add(8)), 4);
@@ -269,7 +330,7 @@ fn lists_signal_and_wait_on_console_fences() {
     unsafe { execute(compute, 1, &raw const waiting) };
     let second_pc = unsafe { Fence::of(second) }.unwrap().host().unwrap();
     std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(unsafe { second_pc.GetCompletedValue() }, 0);
+    assert_eq!(unsafe { second_pc.fence().GetCompletedValue() }, 0);
     assert_eq!(unsafe { Fence::of(second) }.unwrap().value(), 0);
     unsafe { execute(graphics, 1, &raw const signalling) };
     assert!(reaches(&second_pc, 2));

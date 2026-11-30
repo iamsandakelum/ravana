@@ -232,6 +232,58 @@ pub(crate) unsafe extern "system" fn dispatch_mesh_x(
     unsafe { recording(this, record) };
 }
 
+/// `BeginQuery(heap, type, index)`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's; `heap` is null or a query heap of
+/// Ravana's.
+pub(crate) unsafe extern "system" fn begin_query(
+    this: *mut c_void,
+    heap: *const c_void,
+    kind: u32,
+    index: u32,
+) {
+    let record = |recorder: &mut Recorder| unsafe { recorder.query(heap, kind, index, false) };
+    unsafe { recording(this, record) };
+}
+
+/// `EndQuery(heap, type, index)`.
+///
+/// # Safety
+///
+/// As [`begin_query`].
+pub(crate) unsafe extern "system" fn end_query(
+    this: *mut c_void,
+    heap: *const c_void,
+    kind: u32,
+    index: u32,
+) {
+    let record = |recorder: &mut Recorder| unsafe { recorder.query(heap, kind, index, true) };
+    unsafe { recording(this, record) };
+}
+
+/// `ResolveQueryData(heap, type, first, count, buffer, offset)`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's; `heap` is null or a query heap of
+/// Ravana's; `buffer` is null or a resource of Ravana's.
+pub(crate) unsafe extern "system" fn resolve_queries(
+    this: *mut c_void,
+    heap: *const c_void,
+    kind: u32,
+    first: u32,
+    count: u32,
+    buffer: *mut c_void,
+    offset: u64,
+) {
+    let record = |recorder: &mut Recorder| unsafe {
+        recorder.resolve_queries(heap, kind, first, count, buffer, offset);
+    };
+    unsafe { recording(this, record) };
+}
+
 /// `IASetPrimitiveTopology(topology)`.
 ///
 /// # Safety
@@ -629,7 +681,7 @@ pub(crate) unsafe extern "system" fn barrier(this: *mut c_void, count: u32, grou
 
 /// Slots of the methods here, for the list's table: each slot and its
 /// method.
-pub(crate) const SLOTS: [(usize, *const ()); 48] = [
+pub(crate) const SLOTS: [(usize, *const ()); 51] = [
     (11, clear_state as *const ()),
     (12, draw_instanced as *const ()),
     (13, draw_indexed as *const ()),
@@ -643,6 +695,9 @@ pub(crate) const SLOTS: [(usize, *const ()); 48] = [
     (100, dispatch_mesh_x as *const ()),
     (129, dispatch_mesh as *const ()),
     (20, set_topology as *const ()),
+    (28, begin_query as *const ()),
+    (29, end_query as *const ()),
+    (30, resolve_queries as *const ()),
     (21, set_viewports as *const ()),
     (22, set_scissors as *const ()),
     (23, set_blend_factor as *const ()),

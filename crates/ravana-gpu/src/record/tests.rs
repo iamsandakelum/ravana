@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     D3D12_VIEWPORT, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device,
-    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource, ID3D12RootSignature,
+    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -32,6 +32,9 @@ const WAIT_MS: u32 = 10_000;
 
 /// `ExecuteCommandLists` of a queue.
 type Execute = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
+
+/// `Write64BitValueBottomOfPipeX` of a list.
+type Write = unsafe extern "system" fn(*mut c_void, u64, u64, u32, u32) -> i32;
 
 /// `Signal` of a queue.
 type Signal = unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> i32;
@@ -277,6 +280,60 @@ fn dispatches_bind_their_contexts() {
     assert_eq!(&context[..2], &constants);
     assert_eq!(context[32], crate::views::DIRECTORY_VIEW);
     run(list, 2);
+}
+
+/// Timestamps ended in a console list and resolved into a console buffer
+/// land in the title memory the buffer covers, in order.
+#[test]
+fn queries_resolve_into_title_memory() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::title::attach_for_tests(host.device());
+    let desc: [u32; 3] = [1, 2, 0];
+    let heap = made(ID3D12QueryHeap::IID, |iid, out| unsafe {
+        crate::pipeline::create_query_heap(std::ptr::null_mut(), &raw const desc, iid, out)
+    });
+    let memory = crate::own::copy(&[0xFF; 16], 256).unwrap();
+    let buffer = crate::resource::buffer_for_tests(memory, 16);
+    assert!(!buffer.is_null());
+    assert!(crate::title::title().wait_open(std::time::Duration::from_secs(10)));
+    let list = console_list(0);
+    unsafe { calls::end_query(list, heap, 2, 0) };
+    unsafe { calls::end_query(list, heap, 2, 1) };
+    unsafe { calls::resolve_queries(list, heap, 2, 0, 2, buffer, 0) };
+    run(list, 0);
+    let at = std::ptr::with_exposed_provenance::<[u64; 2]>(usize::try_from(memory).unwrap());
+    let [first, second] = unsafe { at.read_volatile() };
+    assert!(
+        first != 0 && first != u64::MAX,
+        "first timestamp {first:#x}"
+    );
+    assert!(
+        second >= first && second != u64::MAX,
+        "{first:#x} then {second:#x}"
+    );
+}
+
+/// Value writes that ask for the GPU's timestamp write it, not the value
+/// given, in order.
+#[test]
+fn timestamp_writes_take_the_gpu_clock() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::title::attach_for_tests(host.device());
+    let memory = crate::own::copy(&[0; 16], 256).unwrap();
+    assert!(crate::title::title().wait_open(std::time::Duration::from_secs(10)));
+    let list = console_list(0);
+    let write: Write = unsafe { std::mem::transmute(method(list, 72)) };
+    assert_eq!(unsafe { write(list, memory, 5, 0, 1) }, 0);
+    assert_eq!(unsafe { write(list, memory + 8, 5, 0, 1) }, 0);
+    run(list, 0);
+    let at = std::ptr::with_exposed_provenance::<[u64; 2]>(usize::try_from(memory).unwrap());
+    let [first, second] = unsafe { at.read_volatile() };
+    assert!(first != 5 && first != 0, "first timestamp {first:#x}");
+    assert!(second >= first, "{first:#x} then {second:#x}");
 }
 
 /// Copies between title memory recorded in console lists land, on every

@@ -340,39 +340,62 @@ unsafe extern "system" fn wait_x(
     unsafe { wait(this, fence, value) }
 }
 
-/// `GetTimestampFrequency`: the host's performance counter rate.
+/// `GetTimestampFrequency`: the PC queue's, which the GPU timestamps the
+/// game's queries take count in; the performance counter's rate without a
+/// PC queue.
 ///
 /// # Safety
 ///
-/// `out` is null or room for a value.
-unsafe extern "system" fn timestamp_frequency(_this: *mut c_void, out: *mut u64) -> i32 {
+/// `this` is a queue of Ravana's; `out` is null or room for a value.
+unsafe extern "system" fn timestamp_frequency(this: *mut c_void, out: *mut u64) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let mut frequency = 0_i64;
-    let _ = unsafe { QueryPerformanceFrequency(&raw mut frequency) };
-    unsafe { out.write_unaligned(frequency.cast_unsigned()) };
+    let queue = unsafe { Object::<QueueState>::get(this) };
+    let pc = queue
+        .host()
+        .and_then(|host| unsafe { host.queue().GetTimestampFrequency() }.ok());
+    let frequency = pc.unwrap_or_else(|| {
+        let mut frequency = 0_i64;
+        let _ = unsafe { QueryPerformanceFrequency(&raw mut frequency) };
+        frequency.cast_unsigned()
+    });
+    unsafe { out.write_unaligned(frequency) };
     S_OK
 }
 
-/// `GetClockCalibration(gpu, cpu)`: both clocks are the performance
-/// counter.
+/// `GetClockCalibration(gpu, cpu)`: the PC queue's GPU timestamp and the
+/// performance counter at the same moment; the performance counter for
+/// both without a PC queue.
 ///
 /// # Safety
 ///
-/// Both are null or room for a value.
+/// `this` is a queue of Ravana's; both are null or room for a value.
 unsafe extern "system" fn clock_calibration(
-    _this: *mut c_void,
+    this: *mut c_void,
     gpu: *mut u64,
     cpu: *mut u64,
 ) -> i32 {
     if gpu.is_null() || cpu.is_null() {
         return E_INVALIDARG;
     }
-    let mut now = 0_i64;
-    let _ = unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&raw mut now) };
-    unsafe { gpu.write_unaligned(now.cast_unsigned()) };
-    unsafe { cpu.write_unaligned(now.cast_unsigned()) };
+    let queue = unsafe { Object::<QueueState>::get(this) };
+    let mut times = (0_u64, 0_u64);
+    let calibrated = queue.host().is_some_and(|host| {
+        unsafe {
+            host.queue()
+                .GetClockCalibration(&raw mut times.0, &raw mut times.1)
+        }
+        .is_ok()
+    });
+    if !calibrated {
+        let mut now = 0_i64;
+        let _ =
+            unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&raw mut now) };
+        times = (now.cast_unsigned(), now.cast_unsigned());
+    }
+    unsafe { gpu.write_unaligned(times.0) };
+    unsafe { cpu.write_unaligned(times.1) };
     S_OK
 }
 
@@ -647,6 +670,7 @@ fn log_draws(frames: u32) {
     let (recorded, dropped, contexts, unresolved) = record::draw_counts();
     let [replaced, refused] = record::barrier_counts();
     let [copied, uncopied] = record::copy_counts();
+    let [queried, unqueried] = record::query_counts();
     let times = record::DRAW_TIMES.take();
     let calls = crate::list::CALL_TIMES.take();
     if frames == 0 || recorded + dropped.iter().sum::<u64>() + replaced + refused == 0 {
@@ -675,6 +699,8 @@ fn log_draws(frames: u32) {
         barriers_dropped = refused,
         copies = copied,
         copies_dropped = uncopied,
+        queries = queried,
+        queries_dropped = unqueried,
         code_kib = crate::own::made() >> 10,
         "draws and dispatches recorded"
     );

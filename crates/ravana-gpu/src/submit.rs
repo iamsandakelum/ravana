@@ -15,7 +15,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -32,6 +32,7 @@ use crate::pool::{self, Kind};
 use crate::remap::Remap;
 use crate::ring::{self, Cursor};
 use crate::stats::Histogram;
+use crate::sync::Signalled;
 use crate::timeline::{self, MOST_QUEUES, Stamp, Timeline};
 use crate::{barrier, title};
 
@@ -83,10 +84,11 @@ pub(crate) struct Target {
 pub(crate) enum Step {
     /// Runs a batch of lists.
     Execute(Vec<Option<ID3D12CommandList>>),
-    /// Waits on the GPU until a fence reaches a value.
-    Wait(ID3D12Fence, u64),
+    /// Waits until a fence reaches a value: on the GPU once a signal of
+    /// the value is on its way, in line on the CPU until then.
+    Wait(Arc<Signalled>, u64),
     /// Signals a fence once the work before is done.
-    Signal(ID3D12Fence, u64),
+    Signal(Arc<Signalled>, u64),
     /// Writes a console fence's value once the work before is done, then
     /// signals its PC fence.
     Value {
@@ -94,7 +96,7 @@ pub(crate) enum Step {
         /// there when there is no target.
         fence: Option<Fence>,
         /// Its PC fence.
-        host: ID3D12Fence,
+        host: Arc<Signalled>,
         /// Where its value is on the GPU.
         target: Option<Target>,
         /// The value.
@@ -205,6 +207,11 @@ impl HostQueue {
         self.index
     }
 
+    /// The PC queue.
+    pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
+        &self.queue
+    }
+
     /// The line, locked.
     fn line(&self) -> MutexGuard<'_, Line> {
         self.line.lock().unwrap_or_else(PoisonError::into_inner)
@@ -253,6 +260,7 @@ impl HostQueue {
     fn run_held(&self, line: &mut Line) {
         while let Some(step) = line.held.pop_front() {
             let closed = match &step {
+                Step::Wait(fence, value) => !fence.on_its_way(*value),
                 Step::Gate(gate) => !gate.open(),
                 Step::Open(generation) => !title::title().opened_through(*generation),
                 Step::Uploads(generation) => !crate::upload::done_through(*generation),
@@ -307,6 +315,14 @@ impl HostQueue {
                 uploads = generation,
                 "a queue's work has waited over two seconds for texture uploads"
             ),
+            Some(Step::Wait(fence, value)) => tracing::warn!(
+                target: "d3d12",
+                queue = self.index,
+                waiting,
+                wanted = value,
+                reached = unsafe { fence.fence().GetCompletedValue() },
+                "a queue's work has waited over two seconds for a signal nobody has submitted"
+            ),
             _ => {}
         }
     }
@@ -337,14 +353,18 @@ impl HostQueue {
                 }
             }
             Step::Wait(fence, value) => {
-                if let Err(error) = unsafe { self.queue.Wait(&fence, value) } {
+                if unsafe { fence.fence().GetCompletedValue() } < value
+                    && let Err(error) = unsafe { self.queue.Wait(fence.fence(), value) }
+                {
                     tracing::warn!(target: "d3d12", %error, "a PC queue would not wait");
                 }
             }
             Step::Signal(fence, value) => {
-                if let Err(error) = unsafe { self.queue.Signal(&fence, value) } {
+                if let Err(error) = unsafe { self.queue.Signal(fence.fence(), value) } {
                     tracing::warn!(target: "d3d12", %error, "a PC queue would not signal");
                 }
+                fence.submitted(value);
+                crate::gate::wake_if_held();
             }
             Step::Value {
                 fence,
@@ -418,7 +438,7 @@ impl HostQueue {
         &self,
         line: &mut Line,
         fence: Option<Fence>,
-        host: &ID3D12Fence,
+        host: &Signalled,
         target: Option<&Target>,
         value: u64,
         previous: u64,
@@ -430,18 +450,20 @@ impl HostQueue {
                 self.write_wide(line, target, value)
             }
         });
-        if let Err(error) = unsafe { self.queue.Signal(host, value) } {
+        if let Err(error) = unsafe { self.queue.Signal(host.fence(), value) } {
             tracing::warn!(target: "d3d12", %error, "a PC queue would not signal a fence");
         }
+        host.submitted(value);
+        crate::gate::wake_if_held();
         if written {
             VALUES[0].fetch_add(1, Ordering::Relaxed);
         } else {
             VALUES[1].fetch_add(1, Ordering::Relaxed);
             if let Some(fence) = fence {
-                crate::gate::mirror(fence, host, value);
+                crate::gate::mirror(fence, host.fence(), value);
             }
         }
-        crate::gate::probe(host, value);
+        crate::gate::probe(host.fence(), value);
     }
 
     /// Writes the low half of `value` at `target` once everything before

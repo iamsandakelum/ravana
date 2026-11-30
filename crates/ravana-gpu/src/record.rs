@@ -9,16 +9,18 @@
 mod barriers;
 mod copy;
 mod draw;
+mod query;
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_WRITEBUFFERIMMEDIATE_MODE, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,
-    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, ID3D12CommandAllocator, ID3D12CommandList, ID3D12Fence,
-    ID3D12GraphicsCommandList7,
+    D3D12_QUERY_TYPE_TIMESTAMP, D3D12_WRITEBUFFERIMMEDIATE_MODE,
+    D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT, D3D12_WRITEBUFFERIMMEDIATE_PARAMETER,
+    ID3D12CommandAllocator, ID3D12CommandList, ID3D12GraphicsCommandList7,
 };
 use windows::Win32::System::Performance::QueryPerformanceCounter;
 
@@ -28,17 +30,22 @@ use self::draw::{Bound, State};
 pub(crate) use self::draw::{
     COMPUTE, DRAW_TIMES, Dropped, GRAPHICS, IndexView, VertexView, counts as draw_counts,
 };
+pub(crate) use self::query::counts as query_counts;
 use crate::fence::Fence;
 use crate::gate::{self, AddressFence, Gate, compare};
 use crate::pool::{self, Kind};
 use crate::ring::Cursor;
 use crate::submit::{Step, Target};
+use crate::sync::Signalled;
 use crate::timeline::Stamp;
 use crate::{barrier, submit, title};
 
 /// How long a recording waits for an arena being opened when it writes
 /// into it.
 const OPEN_WAIT: Duration = Duration::from_secs(2);
+
+/// The flag of a 64-bit value write that asks for the GPU's timestamp.
+const GPU_TIMESTAMP: u32 = 1;
 
 /// The flags of a 64-bit value write that ask for a timestamp instead of
 /// the value: the GPU's clock, or the CPU's.
@@ -60,8 +67,8 @@ static STAMPED: AtomicBool = AtomicBool::new(false);
 /// What a part waits for before it runs.
 #[derive(Debug)]
 pub(crate) enum Wait {
-    /// A PC fence reaching a value, waited on by the GPU.
-    Fence(ID3D12Fence, u64),
+    /// A PC fence reaching a value.
+    Fence(Arc<Signalled>, u64),
     /// An address fence reaching a value, waited on by the GPU.
     Address(&'static AddressFence, u64),
     /// Memory the CPU watches.
@@ -258,11 +265,18 @@ impl Recorder {
         if !submit::ready() {
             return false;
         }
+        if flags & TIMESTAMP == GPU_TIMESTAMP
+            && self.kind != Kind::Copy
+            && Fence::at_value(va).is_none()
+            && self.write_timestamp(va)
+        {
+            return true;
+        }
         let value = if flags & TIMESTAMP == 0 {
             value
         } else {
             if !STAMPED.swap(true, Ordering::Relaxed) {
-                tracing::info!(target: "d3d12", flags, "the game writes timestamps from lists; they are the CPU's clock at recording");
+                tracing::info!(target: "d3d12", flags, "the game writes the CPU's clock from lists; it is taken at recording");
             }
             let mut now = 0_i64;
             let _ = unsafe { QueryPerformanceCounter(&raw mut now) };
@@ -290,6 +304,33 @@ impl Recorder {
         barrier::after_write(list);
         if let Some(fence) = gate::address_fence(va) {
             self.cut(Some(Signal::Address(fence, value)));
+        }
+        true
+    }
+
+    /// Writes the GPU's timestamp at title address `va` once the work
+    /// before is done: a timestamp query resolved into the arena holding
+    /// `va`. Whether it could.
+    fn write_timestamp(&mut self, va: u64) -> bool {
+        let Some((heap, index)) = query::stamp() else {
+            return false;
+        };
+        let Some(target) = Self::target(va, 8) else {
+            return false;
+        };
+        let Some(list) = self.list() else {
+            return false;
+        };
+        unsafe { list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, index) };
+        unsafe {
+            list.ResolveQueryData(
+                &heap,
+                D3D12_QUERY_TYPE_TIMESTAMP,
+                index,
+                1,
+                &target.buffer,
+                target.offset,
+            );
         }
         true
     }
@@ -344,10 +385,10 @@ impl Recorder {
             if let Some(wait) = &part.wait {
                 flush(steps, batch);
                 steps.push(match wait {
-                    Wait::Fence(fence, value) => Step::Wait(fence.clone(), *value),
+                    Wait::Fence(fence, value) => Step::Wait(Arc::clone(fence), *value),
                     Wait::Address(fence, value) => {
                         fence.want(*value);
-                        Step::Wait(fence.host().clone(), *value)
+                        Step::Wait(Arc::clone(fence.host()), *value)
                     }
                     Wait::Gate(gate) => Step::Gate(*gate),
                 });
@@ -360,7 +401,7 @@ impl Recorder {
                     Signal::Value(fence, value) => steps.push(value_step(*fence, *value)),
                     Signal::Address(fence, value) => {
                         if fence.advance(*value) {
-                            steps.push(Step::Signal(fence.host().clone(), *value));
+                            steps.push(Step::Signal(Arc::clone(fence.host()), *value));
                         }
                     }
                 }

@@ -22,10 +22,11 @@ mod why;
 mod workers;
 
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12CommandSignature, ID3D12PipelineState, ID3D12QueryHeap, ID3D12RootSignature,
+    D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE, ID3D12CommandSignature, ID3D12PipelineState,
+    ID3D12QueryHeap, ID3D12RootSignature,
 };
 use windows::core::{GUID, Interface};
 
@@ -123,8 +124,10 @@ impl Kind for PipelineState {
 #[derive(Debug)]
 pub(crate) struct QueryHeapState {
     /// Query type, count and node mask.
-    #[expect(dead_code, reason = "read by the query translation")]
     desc: [u32; 3],
+    /// The PC's query heap, made the first time a list uses it; `None`
+    /// inside when the PC refused it.
+    host: OnceLock<Option<ID3D12QueryHeap>>,
 }
 
 impl Kind for QueryHeapState {
@@ -536,8 +539,44 @@ pub(crate) unsafe extern "system" fn create_query_heap(
         return E_INVALIDARG;
     }
     let desc = unsafe { desc.read_unaligned() };
-    let heap = Object::create(&QUERY_TABLE, QueryHeapState { desc });
+    let heap = Object::create(
+        &QUERY_TABLE,
+        QueryHeapState {
+            desc,
+            host: OnceLock::new(),
+        },
+    );
     unsafe { hand_over::<QueryHeapState>(heap, iid, out) }
+}
+
+/// The PC's query heap behind the game's query heap `object`, made the
+/// first time with the same type and count; `None` when there is none.
+///
+/// # Safety
+///
+/// `object` is null or a query heap Ravana made.
+pub(crate) unsafe fn query_heap_of(object: *const c_void) -> Option<ID3D12QueryHeap> {
+    if object.is_null() {
+        return None;
+    }
+    let heap = unsafe { Object::<QueryHeapState>::get(object) };
+    heap.host
+        .get_or_init(|| {
+            let device = crate::host::host()?.device();
+            let desc = D3D12_QUERY_HEAP_DESC {
+                Type: D3D12_QUERY_HEAP_TYPE(heap.desc[0].cast_signed()),
+                Count: heap.desc[1].max(1),
+                NodeMask: 0,
+            };
+            let mut made: Option<ID3D12QueryHeap> = None;
+            unsafe { device.CreateQueryHeap(&raw const desc, &raw mut made) }
+                .inspect_err(|error| {
+                    tracing::warn!(target: "d3d12", %error, kind = heap.desc[0], count = heap.desc[1], "no PC query heap");
+                })
+                .ok()?;
+            made
+        })
+        .clone()
 }
 
 /// `CreateCommandSignature(desc, root signature, iid, out)`.
