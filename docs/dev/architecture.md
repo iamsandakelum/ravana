@@ -193,9 +193,9 @@ the console layout in title memory (`upload.rs`, with the tiling maths in
 `crates/ravana-formats`).
 
 > [!NOTE]
-> Video memory is the hard limit on an 8 GB card. The residency work that
-> decides which PC textures exist, at which detail, and when they are freed is
-> the subject of [Memory](memory.md).
+> Video memory is the hard limit on an 8 GB card. Which PC textures exist, at
+> which detail, and when they are freed is decided by the residency code in
+> `crates/ravana-gpu`, which keeps the card inside the budget Windows grants.
 
 ## Graphics
 
