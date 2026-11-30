@@ -634,6 +634,7 @@ fn heartbeat() {
                     of_nothing = views.unnamed,
                     unfit = views.unfit,
                     groups = views.groups,
+                    placed = views.placed,
                     "texture views written"
                 );
             }
