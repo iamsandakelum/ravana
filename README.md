@@ -2,17 +2,38 @@
 
 **Play your own Xbox Series copy of a supported game natively on a Windows PC.**
 
+<p align="center">
+  <img alt="Runs on Windows 11" src="https://img.shields.io/badge/Windows%2011-native-0078D4?style=for-the-badge&logo=windows11&logoColor=white">
+  <img alt="Direct3D 12, shader model 6.7" src="https://img.shields.io/badge/Direct3D%2012-shader%20model%206.7-107C10?style=for-the-badge">
+  <img alt="Built for NVIDIA RTX" src="https://img.shields.io/badge/NVIDIA%20RTX-40%20and%2050%20series-76B900?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-5C2D91?style=for-the-badge">
+  <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-107C10?style=for-the-badge&logo=xbox&logoColor=white">
+  <img alt="4K output" src="https://img.shields.io/badge/Output-3840%C3%972160-1F6FEB?style=for-the-badge">
+  <img alt="Hybrid processors" src="https://img.shields.io/badge/Hybrid%20CPUs-P%20and%20E%20cores-0071C5?style=for-the-badge">
+  <img alt="Works offline" src="https://img.shields.io/badge/Works-offline-2EA043?style=for-the-badge">
+  <img alt="One program" src="https://img.shields.io/badge/One%20program-ravana.exe-6F42C1?style=for-the-badge">
+  <img alt="Licence GPL-3.0 or later" src="https://img.shields.io/badge/Licence-GPL--3.0--or--later-A42E2B?style=for-the-badge">
+</p>
+<p align="center">
+  <img alt="G-Sync and VRR, in progress" src="https://img.shields.io/badge/G--Sync%20%2F%20VRR-in%20progress-D29922?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="Keyboard and mouse with key prompts, in progress" src="https://img.shields.io/badge/Keyboard%20%26%20mouse-key%20prompts%20in%20progress-D29922?style=for-the-badge">
+  <img alt="DLSS 4 Super Resolution and DLAA, planned" src="https://img.shields.io/badge/DLSS%204-Super%20Resolution%20%C2%B7%20DLAA-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="DLSS Frame Generation 2x, and Multi Frame Generation 3x and 4x on RTX 50, planned" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20%C2%B7%203%C3%97%20%C2%B7%204%C3%97-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="FSR 3.1, planned" src="https://img.shields.io/badge/FSR%203.1-planned-6E7681?style=for-the-badge&logo=amd&logoColor=white">
+</p>
+<p align="center"><sub>Green works today · amber is in progress · grey is planned. Frame Generation 3× and 4× need an RTX 50 card; generated frames are an extra on top of the game's own 30, never a way to reach it.</sub></p>
+
 Ravana is a single program, `ravana.exe`. You point it at your own dump of the
 game and it runs the game directly on your PC, with no virtual machine and no
 cloud streaming.
 
 > [!IMPORTANT]
 > **Ravana is in early development and nothing is playable yet.** Today the game
-> boots completely on Ravana: it signs in its player, opens its saves, streams
-> its data and runs its own frame loop at a steady 30 frames per second.
-> Nothing is drawn on screen yet: the game's pipelines and textures are already
-> made on the graphics card, and translating its drawing commands is under way.
-> [Status](#status) lists exactly what works.
+> boots completely on Ravana and draws its start screen exactly as the console
+> does, at a steady 30 frames per second. A controller or the keyboard takes it
+> on to its loading screen, where it stops for now while a texture size is put
+> right. [Status](#status) lists exactly what works.
 
 > [!NOTE]
 > Ravana contains no game files and never will. You need your own legally
@@ -224,6 +245,30 @@ place wins:
 | Start in a window | | `RAVANA_WINDOWED=1` | |
 | Wait for each refresh even on a variable-refresh display | | `RAVANA_PRESENT=vsync` | |
 
+## Controls
+
+The game sees one controller, always connected. It is every Xbox controller
+Windows sees (any pad XInput lists), and the keyboard and mouse, all at once:
+use whichever is in your hands, or both.
+
+The keyboard and mouse count only while the game's window has the focus:
+
+| Key | Does what the controller's … does |
+|---|---|
+| <kbd>Enter</kbd> or <kbd>Space</kbd> | A |
+| <kbd>Esc</kbd> or <kbd>Backspace</kbd> | B |
+| <kbd>X</kbd> / <kbd>Y</kbd> | X / Y |
+| <kbd>Tab</kbd> | View |
+| <kbd>P</kbd> | Menu |
+| <kbd>Q</kbd> / <kbd>E</kbd> | Left / right shoulder |
+| Arrow keys | D-pad |
+| <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> | Left stick |
+| Moving the mouse | Right stick |
+
+This is the first step of full keyboard and mouse support. One-to-one mouse
+aim, rebinding every key, and on-screen prompts that show your keys come
+next.
+
 ## Optional extras
 
 Each download adds one option, and Ravana fetches it only when you ask,
@@ -410,6 +455,9 @@ Two more switches help with graphics reports:
 - `RAVANA_DRED=1` makes the graphics card keep a record of its work, so that
   if the graphics device is ever lost the log says which work was in flight
   and which memory the card faulted on.
+- `RAVANA_PRESS=A@12,A@20` presses the controller's A button 12 and 20 seconds
+  after the game starts reading input, for runs nobody sits at; any button
+  name works (A, B, X, Y, Menu, View, Up, Down, Left, Right, LB, RB, LS, RS).
 
 And two for shader and streaming reports:
 
@@ -434,16 +482,17 @@ And two for shader and streaming reports:
 - [x] Console memory manager: virtual memory, physical memory pages, page mapping, memory budget
 - [x] Console drives `G:` and `T:`, with the game folder write-protected
 - [x] Console DirectStorage: queues, priorities, zlib decompression, every core, writes straight into game memory
-- [x] Input system (no devices connected yet)
+- [x] Input system: one controller that is your controllers, keyboard and mouse together
 - [x] Graphics device: queues, command lists, fences, resources, root signatures and the frame clock, with memory taken from the game's own allocator as on the console
 - [x] Network kept off: the game never reaches the internet, not even its crash uploader
 - [x] Crash reports that name the game address and known causes
 - [x] Console texture layouts: the GPU's tiling for every mode on both consoles, and the console's texture computer
-- [x] The console processor's own instructions the PC's lacks (cache-line zeroing)
+- [x] The console processor's own instructions the PC's lacks: cache-line zeroing, and AMD's bit-field instructions, rewritten to run natively where the game runs them often
 - [x] Console audio hardware: the audio co-processor, compressed audio streams and the effects processor
 - [x] The game's own libraries, loaded and started by Ravana
 - [x] Console game services, offline and all Ravana's own: task queues, one signed-in player, saves, local storage on drive `S:`, the game's installation and its parts, networking, display and narration
 - [x] The game runs its frame loop at a steady 30 frames per second
+- [x] The game keeps its pace beside other busy programs: it runs above normal priority, Windows never slows it while its window is behind another, and its short waits use 1 ms timers
 
 **Graphics**
 - [ ] **Console Direct3D 12 translated to PC Direct3D 12** ← next
@@ -463,7 +512,8 @@ And two for shader and streaming reports:
 **Platform**
 - [x] The console's texture packing, BCPack, unpacked bit for bit for every format the game uses, once you import its tables
 - [ ] Sound from your speakers
-- [ ] Controllers, keyboard and mouse, with prompt swapping
+- [x] Controllers through XInput, and the keyboard and mouse as a controller
+- [ ] One-to-one mouse aim, rebinding, and prompts that show your keys
 - [x] Saves, kept safe in Ravana's data folder (importing older saves is planned)
 - [ ] The store's queries (licence and add-ons) and the console's dialogs
 
@@ -531,7 +581,8 @@ memory drops under 4 GB.
 flowchart TD
     game["The game's own x86-64 code<br/>(runs directly on the CPU)"]
     rt["ravana-rt<br/>binds every import the game makes"]
-    hle["ravana-hle<br/>memory · drives · DirectStorage · input · game services"]
+    hle["ravana-hle<br/>memory · drives · DirectStorage · game services"]
+    input["ravana-input<br/>controllers, keyboard and mouse as the console's pad"]
     audio["ravana-audio<br/>the console's audio hardware"]
     gpu["ravana-gpu<br/>console Direct3D 12 and texture layouts; PC translation next"]
     formats["ravana-formats<br/>the console GPU's texture tiling · BCPack"]
@@ -540,6 +591,7 @@ flowchart TD
     sys["ravana-sys<br/>Windows"]
     game --> rt
     rt --> hle
+    rt --> input
     rt --> audio
     rt --> gpu
     gpu --> formats
@@ -580,8 +632,10 @@ Finally it runs the game's start-up code as normal.
 - **Exact wave translation.** Console shaders keep their own control flow.
   A compute program runs each half of a 64-wide wave as a 32-wide PC wave of
   its own, even where the halves are tied together: they trade what they
-  share through group memory, so every result is the console's (974 of the
-  1,154 such programs); elsewhere each PC lane carries two console lanes.
+  share through group memory, so every result is the console's (815 of the
+  1,154 such programs). Each PC lane carries two console lanes instead where
+  the halves would meet inside a loop, which is faster there, and where they
+  cannot run apart.
   Work a program can never use, such as the empty upper half of a pixel
   wave, is folded away before the driver sees it.
 - **No mid-game compiles.** Every pipeline the game can create is built ahead
@@ -595,6 +649,7 @@ Finally it runs the game's start-up code as normal.
 | `apps/ravana` | The program: `run`, `doctor`, `get`, `paths`, `census`, `shaders` | Working |
 | `crates/ravana-rt` | Runtime library inside the game's process | Working |
 | `crates/ravana-hle` | Console system services and the game runtime's services | Working for the whole boot |
+| `crates/ravana-input` | The console's input system: controllers through XInput, the keyboard and mouse as a controller | Working; mouse aim and prompts next |
 | `crates/ravana-audio` | The console's audio hardware: co-processor, compressed streams, effects | Answers the game; sound output next |
 | `crates/ravana-gpu` | Console Direct3D 12: the game's memory on the card, views, textures, pipelines, presentation | Pipelines and textures made; command lists next |
 | `crates/ravana-shader` | The console GPU's shaders: archives, containers, native programs, machine code decoder and disassembler; PC programs written as DXIL | Decodes every program; translates 99.7 % of them |

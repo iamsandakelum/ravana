@@ -9,7 +9,6 @@ mod d3d12;
 mod debug;
 mod dstorage;
 mod files;
-mod gameinput;
 mod library;
 mod lifecycle;
 mod memory;
@@ -103,7 +102,6 @@ pub fn find(dll: &str, name: &str) -> Option<usize> {
 pub fn find_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
     let module = dll.strip_suffix(".dll").unwrap_or(dll);
     let function = match module {
-        "gameinput" => gameinput::find_ordinal(ordinal),
         "ws2_32" => net::find_socket_ordinal(ordinal),
         _ => None,
     }?;
@@ -125,7 +123,6 @@ mod tests {
         assert!(find("kernel32.dll", "CreateFileW").is_some());
         assert!(find("kernel32.dll", "Sleep").is_none());
         assert!(find("user32.dll", "VirtualFree").is_none());
-        assert!(find_ordinal("gameinput.dll", 1).is_some());
         assert!(find("api-ms-win-core-file-l1-1-0.dll", "CreateFileW").is_some());
         assert!(find("api-ms-win-crt-stdio-l1-1-0.dll", "_wfopen").is_some());
         assert!(find("api-ms-win-core-sysinfo-l1-1-0.dll", "GlobalMemoryStatusEx").is_some());

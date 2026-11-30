@@ -263,7 +263,8 @@ impl Translator<'_> {
     }
 
     /// Runs `body` only in lanes where `condition` holds, in blocks of its
-    /// own; the `ty` value it gives, zero in other lanes.
+    /// own, which keep what they find of the active lanes to themselves;
+    /// the `ty` value it gives, zero in other lanes.
     pub(super) fn guarded_value(
         &mut self,
         condition: Value,
@@ -271,6 +272,7 @@ impl Translator<'_> {
         body: impl FnOnce(&mut Self) -> Value,
     ) -> Value {
         let start = self.block;
+        let active = self.active;
         let then = self.module.block();
         let rest = self.module.block();
         self.module.branch(start, condition, then, rest);
@@ -284,6 +286,7 @@ impl Translator<'_> {
         self.ssa.connect(finished, rest);
         self.ssa.seal(&mut self.module, rest);
         self.block = rest;
+        self.active = active;
         let phi = self.module.phi(rest, ty);
         let zero = self.module.null(ty);
         self.module.incoming(phi, value, finished);
@@ -292,8 +295,10 @@ impl Translator<'_> {
     }
 
     /// Runs `body` only in lanes where `condition` holds, in blocks of
-    /// their own.
+    /// their own, which keep what they find of the active lanes to
+    /// themselves.
     pub(super) fn guarded(&mut self, condition: Value, body: impl FnOnce(&mut Self)) {
+        let active = self.active;
         let then = self.module.block();
         let rest = self.module.block();
         self.module.branch(self.block, condition, then, rest);
@@ -306,6 +311,7 @@ impl Translator<'_> {
         self.ssa.connect(self.block, rest);
         self.ssa.seal(&mut self.module, rest);
         self.block = rest;
+        self.active = active;
     }
 
     /// Lowers a scalar memory load.
