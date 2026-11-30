@@ -833,6 +833,7 @@ impl Presenter {
                 &self.queue,
                 shown.texture.resource(),
                 shown.texture.view_format(0),
+                value,
             );
         }
         self.release(value);

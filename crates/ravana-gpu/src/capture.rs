@@ -42,16 +42,18 @@ fn wanted() -> &'static [u64] {
     })
 }
 
-/// Counts a frame the presenter shows, and copies `texture`, whose view
-/// format is `format`, back from `queue` when that frame is one to
-/// capture. A failure is logged; the game goes on.
+/// Copies `texture`, whose view format is `format`, back from `queue` when
+/// the frame shown is one to capture: the game's frame `order` when it
+/// numbers its frames, else the presenter's own count. A failure is
+/// logged; the game goes on.
 pub(crate) fn shown(
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
     texture: &ID3D12Resource,
     format: u32,
+    order: Option<u64>,
 ) {
-    let number = SHOWN.fetch_add(1, Ordering::Relaxed) + 1;
+    let number = order.unwrap_or_else(|| SHOWN.fetch_add(1, Ordering::Relaxed) + 1);
     if !wanted().contains(&number) {
         return;
     }
@@ -122,7 +124,8 @@ fn readback(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Re
 }
 
 /// Copies the first level of `texture` back after the work `queue` has
-/// been given, and waits for the copy.
+/// been given, and waits for the copy. Objects the copy may still use
+/// when the wait fails are kept, not freed.
 fn copy_back(
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
@@ -170,18 +173,22 @@ fn copy_back(
     drop(std::mem::ManuallyDrop::into_inner(destination.pResource));
     drop(std::mem::ManuallyDrop::into_inner(source.pResource));
     unsafe { list.Close() }?;
-    let list: ID3D12CommandList = list.cast()?;
-    unsafe { queue.ExecuteCommandLists(&[Some(list)]) };
+    let submitted: ID3D12CommandList = list.cast()?;
     let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?;
-    unsafe { queue.Signal(&fence, 1) }?;
-    let event = unsafe { CreateEventW(None, false, false, None) }?;
-    let armed = unsafe { fence.SetEventOnCompletion(1, event) };
-    if armed.is_ok() {
-        unsafe { WaitForSingleObject(event, WAIT_MS) };
-    }
-    let _ = unsafe { CloseHandle(event) };
-    armed?;
-    if unsafe { fence.GetCompletedValue() } < 1 {
+    unsafe { queue.ExecuteCommandLists(&[Some(submitted.clone())]) };
+    let signalled = unsafe { queue.Signal(&fence, 1) }.is_ok();
+    let finished = signalled
+        && unsafe { CreateEventW(None, false, false, None) }.is_ok_and(|event| {
+            let armed = unsafe { fence.SetEventOnCompletion(1, event) }.is_ok();
+            if armed {
+                unsafe { WaitForSingleObject(event, WAIT_MS) };
+            }
+            let _ = unsafe { CloseHandle(event) };
+            armed
+        })
+        && unsafe { fence.GetCompletedValue() } >= 1;
+    if !finished {
+        std::mem::forget((buffer, allocator, list, submitted, fence));
         return Err(windows::core::Error::from(E_FAIL));
     }
     let row_bytes = usize::try_from(row_size).map_err(|_| windows::core::Error::from(E_FAIL))?;
