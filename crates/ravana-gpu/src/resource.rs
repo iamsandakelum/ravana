@@ -709,7 +709,9 @@ pub(crate) unsafe extern "system" fn allocation_info2(
 
 /// The footprint of `count` descriptions `stride` bytes apart, placed one
 /// after another, writing each one's offset, alignment and size to
-/// `infos` when given.
+/// `infos` when given. The size is where the last one ends, not rounded up
+/// to the alignment: the game sizes its archive reads of a small texture by
+/// it, and its archives hold such textures in their own 4 KiB pages.
 ///
 /// # Safety
 ///
@@ -748,7 +750,7 @@ unsafe fn combined(
         alignment = alignment.max(one.alignment);
     }
     AllocationInfo {
-        size: total.next_multiple_of(alignment),
+        size: total,
         alignment,
     }
 }
@@ -1294,8 +1296,8 @@ unsafe extern "system" fn heap_properties(
 #[cfg(test)]
 mod tests {
     use super::{
-        AllocationInfo, HeapDesc, HeapProperties, PlacedFootprint, ResourceDesc, attributes,
-        footprint,
+        AllocationInfo, HeapDesc, HeapProperties, PlacedFootprint, ResourceDesc, allocation_info,
+        attributes, footprint,
     };
 
     /// A 2D texture description.
@@ -1356,6 +1358,33 @@ mod tests {
         let buffer = footprint(&target);
         let left = (64_u64 << 20) - 2 * buffer.size;
         assert!(left <= 0x1F_FFFF);
+    }
+
+    /// A small texture is answered its own size, at the 64 KiB alignment
+    /// whatever was asked, and two are placed each at its own alignment;
+    /// buffers and 64 KiB layouts keep whole 64 KiB pages.
+    #[test]
+    fn answers_small_textures_their_own_size() {
+        let answer = |descs: &[ResourceDesc]| {
+            let mut out = AllocationInfo::default();
+            let count = u32::try_from(descs.len()).unwrap();
+            unsafe {
+                allocation_info(&raw mut out, std::ptr::null_mut(), 0, count, descs.as_ptr())
+            };
+            (out.size, out.alignment)
+        };
+        let mut small = texture(32, 16, 1, 28);
+        small.alignment = 4096;
+        assert_eq!(answer(&[small]), (4096, 1 << 16));
+        assert_eq!(answer(&[small, small]), (8192, 1 << 16));
+        small.alignment = 0;
+        assert_eq!(answer(&[small]), (4096, 1 << 16));
+        let mut render = texture(3840, 2160, 1, 28);
+        render.flags = 1;
+        assert_eq!(answer(&[render]), (510 << 16, 1 << 16));
+        let mut buffer = texture(100, 1, 1, 0);
+        buffer.dimension = 1;
+        assert_eq!(answer(&[buffer]), (1 << 16, 1 << 16));
     }
 
     /// Textures take the console's layout sizes: 4 KiB standard blocks
