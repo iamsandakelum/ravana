@@ -36,6 +36,7 @@ pub(crate) use self::copy::{Location, counts as copy_counts};
 use self::draw::{Bound, State};
 pub(crate) use self::draw::{
     COMPUTE, DRAW_TIMES, Dropped, GRAPHICS, IndexView, VertexView, counts as draw_counts,
+    recorded as draws_recorded,
 };
 pub(crate) use self::query::counts as query_counts;
 pub(crate) use self::snapshot::Snapshot;

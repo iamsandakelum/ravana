@@ -8,6 +8,8 @@
 //! level 0. An element is a texel, or a 4x4 block of a block-compressed
 //! format.
 
+use std::ops::Range;
+
 use crate::patterns::Pattern;
 use crate::swizzle::{Dimension, Order, Pipes, Swizzle};
 
@@ -741,6 +743,97 @@ impl Layout {
         }
         Ok(())
     }
+
+    /// The bytes of the plane subresource `mip`, `slice` lies in apart from
+    /// the others: its rows, its blocks, or the tail block it shares with
+    /// the other small levels. `None` outside the texture and for volumes
+    /// deeper than one slice and thick modes, whose levels lie a slice or a
+    /// slab at a time.
+    pub fn span(&self, mip: u32, slice: u32) -> Option<Range<u64>> {
+        let level = self.mips.get(mip as usize)?;
+        let volume = matches!(self.desc.dimension, Dimension::D3);
+        if self.thick || (volume && (self.desc.depth > 1 || slice > 0)) || slice >= self.slices {
+            return None;
+        }
+        let base = u64::from(slice) * self.slice_size;
+        if level.tail.is_some() {
+            return Some(base..base + (1 << self.block_log2));
+        }
+        let bytes = u64::from(self.element_bytes()) * u64::from(self.desc.samples);
+        let start = base + level.offset;
+        Some(start..start + u64::from(level.pitch) * u64::from(level.rows) * bytes)
+    }
+
+    /// Calls `run(x, offset, count)` for row `y` of level `mip` at depth or
+    /// array slice `z`: for each run of `count` elements from column `x`
+    /// whose bytes follow one another in the plane from `offset`. A run
+    /// never leaves its block, so it lies in one aligned piece of memory; a
+    /// linear row is one run.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a row outside the texture.
+    pub fn row_runs(
+        &self,
+        mip: u32,
+        y: u32,
+        z: u32,
+        mut run: impl FnMut(u32, u64, u32),
+    ) -> Result<(), Error> {
+        let level = *self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        let volume = matches!(self.desc.dimension, Dimension::D3);
+        let depth_limit = if volume { level.depth } else { self.slices };
+        if y >= level.height || z >= depth_limit || level.width == 0 {
+            return Err(Error::Invalid);
+        }
+        let bytes = u64::from(self.element_bytes());
+        let Some(axes) = &self.axes else {
+            let row = u64::from(y) * u64::from(level.pitch) * bytes;
+            run(
+                0,
+                u64::from(z) * self.slice_size + level.offset + row,
+                level.width,
+            );
+            return Ok(());
+        };
+        let (tail_x, tail_y) = level.tail.map_or((0, 0), |tail| (tail.x, tail.y));
+        let [block_width, block_height, block_depth] = self.block;
+        let width_log2 = block_width.trailing_zeros();
+        let blocks_across = u64::from(level.pitch / block_width);
+        let slab = if self.thick {
+            u64::from(z / block_depth) * self.slice_size * u64::from(block_depth)
+        } else {
+            u64::from(z) * self.slice_size
+        };
+        let base = slab + level.offset;
+        let row_blocks = u64::from(y / block_height) * blocks_across;
+        let across =
+            Axes::lookup(&axes.y, y + tail_y) ^ Axes::lookup(&axes.z, z) ^ Axes::lookup(&axes.s, 0);
+        let mut current: Option<(u32, u64, u32)> = None;
+        for x in 0..level.width {
+            let column = x >> width_log2;
+            let block = base + ((row_blocks + u64::from(column)) << self.block_log2);
+            let at = block + u64::from(Axes::lookup(&axes.x, x + tail_x) ^ across);
+            match current.as_mut() {
+                Some((first, start, count))
+                    if *first >> width_log2 == column
+                        && *start + u64::from(*count) * bytes == at =>
+                {
+                    *count += 1;
+                }
+                _ => {
+                    if let Some((first, start, count)) = current {
+                        run(first, start, count);
+                    }
+                    current = Some((x, at, 1));
+                }
+            }
+        }
+        if let Some((first, start, count)) = current {
+            run(first, start, count);
+        }
+        Ok(())
+    }
 }
 
 /// Elements of a thin block of `2^block_log2` bytes across, down and deep.
@@ -1077,6 +1170,78 @@ mod tests {
                     .unwrap();
                 for row in rows.chunks(row_pitch).zip(back.chunks(row_pitch)) {
                     assert_eq!(row.0[..width * 2], row.1[..width * 2]);
+                }
+            }
+        }
+    }
+
+    /// Runs name the address of every element, block by block, in every
+    /// mode, level and slice, and spans hold every element of their
+    /// subresource and no other's.
+    #[test]
+    fn runs_match_offsets() {
+        let mut layouts = 0;
+        for number in [0, 1, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 27] {
+            for element_log2 in [0, 2, 4] {
+                let mut plane = desc(70, 33, 3, element_log2, Swizzle(number));
+                plane.depth = 3;
+                let Ok(layout) = Layout::new(&plane, Pipes::SeriesX) else {
+                    continue;
+                };
+                layouts += 1;
+                let mut owners = std::collections::HashMap::new();
+                for mip in 0..3 {
+                    let level = layout.mips[mip as usize];
+                    for z in 0..3 {
+                        let span = layout.span(mip, z).unwrap();
+                        for y in 0..level.height {
+                            let mut covered = 0;
+                            layout
+                                .row_runs(mip, y, z, |x, at, count| {
+                                    assert_eq!(x, covered, "mode {number} skips a column");
+                                    for step in 0..count {
+                                        let element = layout.offset(mip, x + step, y, z, 0);
+                                        let expected = at + u64::from(step << element_log2);
+                                        assert_eq!(element, Some(expected), "mode {number}");
+                                        assert!(span.contains(&expected), "mode {number}");
+                                        let owner = owners.entry(expected).or_insert((mip, z));
+                                        assert_eq!(*owner, (mip, z), "mode {number}");
+                                    }
+                                    covered += count;
+                                })
+                                .unwrap();
+                            assert_eq!(covered, level.width);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(layouts > 40);
+    }
+
+    /// Volumes deeper than a slice have no spans; their runs still name
+    /// every element's address.
+    #[test]
+    fn volume_runs() {
+        for number in [5, 9, 17, 21, 25, 26, 27, 24] {
+            let mut volume = desc(40, 24, 2, 2, Swizzle(number));
+            volume.dimension = Dimension::D3;
+            volume.depth = 20;
+            let layout = Layout::new(&volume, Pipes::SeriesX).unwrap();
+            assert!(layout.span(0, 0).is_none());
+            for mip in 0..2 {
+                let level = layout.mips[mip as usize];
+                for z in 0..level.depth {
+                    for y in 0..level.height {
+                        layout
+                            .row_runs(mip, y, z, |x, at, count| {
+                                for step in 0..count {
+                                    let element = layout.offset(mip, x + step, y, z, 0);
+                                    assert_eq!(element, Some(at + u64::from(step * 4)));
+                                }
+                            })
+                            .unwrap();
+                    }
                 }
             }
         }

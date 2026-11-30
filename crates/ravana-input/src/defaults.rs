@@ -1,0 +1,171 @@
+//! The keys Ravana starts with: the series' PC keys, placed on the game's
+//! own actions. A layer lists only what it does not inherit; the first key
+//! of an action is the one its prompts show.
+
+use crate::layer::Layer;
+
+/// The default keys of `layer`: its actions and their keys, by name.
+#[must_use]
+pub fn of(layer: Layer) -> &'static [(&'static str, &'static [&'static str])] {
+    match layer {
+        Layer::OnFoot => ON_FOOT,
+        Layer::Aiming => AIMING,
+        Layer::Driving => DRIVING,
+        Layer::Bicycle => BICYCLE,
+        Layer::Aircraft => AIRCRAFT,
+        Layer::Unknown => UNKNOWN,
+        Layer::Wheel => WHEEL,
+        Layer::Phone => PHONE,
+        Layer::Menu => MENU,
+        Layer::Map => MAP,
+        _ => &[],
+    }
+}
+
+/// On foot; aiming, in a passenger seat, swimming, under a parachute and
+/// in a fist fight inherit it.
+const ON_FOOT: &[(&str, &[&str])] = &[
+    ("move_forward", &["W"]),
+    ("move_back", &["S"]),
+    ("move_left", &["A"]),
+    ("move_right", &["D"]),
+    ("sprint", &["LShift", "Enter"]),
+    ("jump", &["Space"]),
+    ("duck", &["LCtrl"]),
+    ("rest", &["X"]),
+    ("enter_interact", &["F", "E"]),
+    ("cover", &["Q"]),
+    ("melee", &["R"]),
+    ("holster", &["Tab"]),
+    ("loadout", &["Tab"]),
+    ("attack", &["Mouse1"]),
+    ("aim", &["Mouse2"]),
+    ("look_behind", &["C"]),
+    ("view", &["V"]),
+    ("map", &["M"]),
+    ("pause", &["Esc", "P"]),
+    ("detonate", &["G", "Right"]),
+    ("switch_character", &["LAlt", "Right"]),
+    ("hud", &["Z", "Down"]),
+    ("hud_navigate", &["Down"]),
+    ("phone", &["Mouse3", "Up"]),
+    ("phone_scanner", &["Up"]),
+    ("radio_toggle", &["Left"]),
+    ("radio_menu", &["Left"]),
+];
+
+/// Aiming, as the game says: G throws, the wheel zooms the scope.
+const AIMING: &[(&str, &[&str])] = &[
+    ("quick_throw", &["G"]),
+    ("detonate", &["Right"]),
+    ("zoom_in", &["WheelUp", "Up"]),
+    ("zoom_out", &["WheelDown", "Down"]),
+];
+
+/// Driving a car, boat or motorbike.
+const DRIVING: &[(&str, &[&str])] = &[
+    ("accelerate", &["W"]),
+    ("brake", &["S"]),
+    ("steer_left", &["A"]),
+    ("steer_right", &["D"]),
+    ("lean_forward", &["LShift"]),
+    ("lean_back", &["LCtrl"]),
+    ("handbrake", &["Space"]),
+    ("exit", &["F"]),
+    ("horn", &["E"]),
+    ("headlights", &["H", "X"]),
+    ("vehicle_duck", &["X"]),
+    ("vehicle_menu", &["Q", "Left"]),
+    ("indicate_left", &["Left"]),
+    ("indicate_right", &["Right"]),
+    ("ilo", &["Up"]),
+];
+
+/// Riding a bicycle; what it shares with driving is inherited.
+const BICYCLE: &[(&str, &[&str])] = &[
+    ("pedal", &["W"]),
+    ("pedal_fast", &["CapsLock"]),
+    ("brake_rear", &["S"]),
+    ("brake", &["S"]),
+    ("brake_front", &["Q"]),
+    ("bunnyhop", &["Space"]),
+    ("dismount", &["F"]),
+    ("bell", &["E"]),
+];
+
+/// Flying; what it shares with driving is inherited.
+const AIRCRAFT: &[(&str, &[&str])] = &[
+    ("throttle_up", &["W"]),
+    ("throttle_down", &["S"]),
+    ("yaw_left", &["A"]),
+    ("yaw_right", &["D"]),
+    ("pitch_forward", &["Num8", "I"]),
+    ("pitch_back", &["Num5", "K"]),
+    ("roll_left", &["Num4", "J"]),
+    ("roll_right", &["Num6", "L"]),
+    ("attack", &["Mouse1", "Space"]),
+    ("landing_gear", &["G"]),
+    ("radio_toggle", &["Left"]),
+];
+
+/// A situation Ravana cannot read: the keys on foot, and Backspace to go
+/// back in menus.
+const UNKNOWN: &[(&str, &[&str])] = &[("back", &["Backspace"])];
+
+/// The weapon and radio wheels: the mouse wheel steps through items, and
+/// the mouse buttons do nothing.
+const WHEEL: &[(&str, &[&str])] = &[
+    ("next_item", &["WheelDown"]),
+    ("previous_item", &["WheelUp"]),
+    ("ignore", &["Mouse1", "Mouse2"]),
+];
+
+/// The phone.
+const PHONE: &[(&str, &[&str])] = &[
+    ("select", &["Enter", "Mouse1"]),
+    ("back", &["Backspace", "Esc", "Mouse2"]),
+    ("option", &["Space", "Mouse3"]),
+    ("extra", &["Delete"]),
+    ("up", &["Up"]),
+    ("down", &["Down"]),
+    ("left", &["Left"]),
+    ("right", &["Right"]),
+];
+
+/// Menus and the front end.
+const MENU: &[(&str, &[&str])] = &[
+    ("accept", &["Enter", "Mouse1"]),
+    ("back", &["Esc", "Backspace", "Mouse2"]),
+    ("option", &["Space"]),
+    ("extra", &["Tab"]),
+    ("tab_left", &["Q"]),
+    ("tab_right", &["E"]),
+    ("page_left", &["PageDown"]),
+    ("page_right", &["PageUp"]),
+    ("press_left_stick", &["LShift"]),
+    ("press_right_stick", &["LCtrl"]),
+    ("pause", &["P"]),
+    ("select", &["CapsLock"]),
+    ("up", &["Up"]),
+    ("down", &["Down"]),
+    ("left", &["Left"]),
+    ("right", &["Right"]),
+    ("move_forward", &["W"]),
+    ("move_back", &["S"]),
+    ("move_left", &["A"]),
+    ("move_right", &["D"]),
+    ("scroll_up", &["WheelUp"]),
+    ("scroll_down", &["WheelDown"]),
+    ("scroll_left", &["WheelLeft"]),
+    ("scroll_right", &["WheelRight"]),
+];
+
+/// The full map: as menus, with the wheel on the triggers, the middle
+/// button for the extra option, and Home and End where the wheel was.
+const MAP: &[(&str, &[&str])] = &[
+    ("extra", &["Tab", "Mouse3"]),
+    ("page_left", &["PageDown", "WheelDown"]),
+    ("page_right", &["PageUp", "WheelUp"]),
+    ("scroll_up", &["Home"]),
+    ("scroll_down", &["End"]),
+];

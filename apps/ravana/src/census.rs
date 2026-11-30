@@ -22,13 +22,10 @@ struct Imported {
 ///
 /// # Errors
 ///
-/// Returns an error when the game folder is not configured or an image
-/// cannot be read or parsed.
+/// Returns an error when no folder holding the game was named or found, or
+/// an image cannot be read or parsed.
 pub(crate) fn render(config: &Config, list: bool) -> Result<String> {
-    let directory = config
-        .game_dir
-        .as_deref()
-        .context("no game folder configured: pass --game-dir")?;
+    let directory = crate::locate::game_dir(config)?;
     let executable = manifest::read(directory)?.executable;
     let shipped = dlls_in(directory)?;
     let mut images = vec![directory.join(&executable)];

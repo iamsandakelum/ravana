@@ -373,7 +373,7 @@ pub(crate) fn log() {
     let [game_committed, _, game_heap, _] = crate::pressure::game_memory();
     let pipelines = crate::pipeline::built();
     let pipelines_bytes = pipelines * PIPELINE_BYTES;
-    let staging = crate::upload::staging_bytes();
+    let staging = crate::staging::held().0;
     let (allocators, lists) = crate::pool::made();
     tracing::info!(
         target: "d3d12",
@@ -394,6 +394,9 @@ pub(crate) fn log() {
         allocators,
         lists,
         unattributed_mib = signed_mib(process.private, charged + staging + heap + pipelines_bytes),
+        unattributed_pct = (process.private.saturating_sub(charged + staging + heap + pipelines_bytes) * 100)
+            .checked_div(process.private)
+            .unwrap_or(0),
         "memory by kind"
     );
     crate::residency::log();

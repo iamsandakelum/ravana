@@ -454,7 +454,7 @@ impl Title {
                 ..
             } => {
                 self.mapped(va, bytes, section, offset);
-                crate::refresh::touched(va, bytes);
+                crate::partial::mapping(|| crate::refresh::touched(va, bytes));
             }
             Event::Unmapped { va, bytes } => self.unmapped(va, bytes),
             Event::Released { section } => self.released(section),
@@ -706,6 +706,7 @@ impl Title {
     /// through Ravana's views of the sections behind it, a page at a time,
     /// so memory the game keeps from the CPU reads too; false when a page is
     /// not mapped to a section.
+    #[cfg(test)]
     pub(crate) fn read(&self, va: u64, out: &mut [u8]) -> bool {
         let mut done = 0;
         while done < out.len() {
@@ -728,6 +729,26 @@ impl Title {
             }
             done += take;
         }
+        true
+    }
+
+    /// Keeps the arena of section `id` until queue `index` has passed
+    /// `value` when its section is already gone; whether the arena is
+    /// still there, in use or retired. Work that reads an arena takes its
+    /// value before this, so an arena retired after then waits for it too.
+    pub(crate) fn keep(&self, id: u64, index: usize, value: u64) -> bool {
+        let mut book = self.book();
+        if book.arenas.contains_key(&id) {
+            return true;
+        }
+        let Some(retired) = book
+            .retired
+            .iter_mut()
+            .find(|retired| retired.arena.id() == id)
+        else {
+            return false;
+        };
+        retired.stamp.mark(index, value);
         true
     }
 

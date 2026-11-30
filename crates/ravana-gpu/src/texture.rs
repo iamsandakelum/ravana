@@ -215,6 +215,12 @@ impl Formats {
     pub(crate) fn casts_to(&self, format: u32) -> bool {
         self.casts.contains(&format)
     }
+
+    /// Whether its PC textures are made castable, which keeps them out of
+    /// blocks.
+    pub(crate) const fn castable(&self) -> bool {
+        !self.casts.is_empty()
+    }
 }
 
 /// When a new PC texture's memory may be shown in a slot lists already on
@@ -265,10 +271,21 @@ pub(crate) struct HostTexture {
     /// Whether a view shows it or work reads it directly, so its uploads
     /// are waited for by the work submitted after them.
     shown: AtomicBool,
+    /// Times work came to use it directly: a fill nothing waits for queued
+    /// before the last is left out.
+    promotions: AtomicU64,
+    /// Fills nothing waits for, queued or running.
+    background: AtomicU64,
+    /// Whether a fill of it has started.
+    started: AtomicBool,
+    /// The copy queue's ticket its last fill's copies end in.
+    ticket: AtomicU64,
     /// The colour twin shaders write instead of it, made the first time
     /// one of its written views is; `None` inside for textures that need
     /// none or cannot have one.
     twin: OnceLock<Option<Arc<HostTexture>>>,
+    /// What its uploads keep from one to the next.
+    uploads: crate::copies::Kept,
 }
 
 /// Typeless depth formats whose colour twin takes the same format: 16-bit
@@ -281,6 +298,17 @@ impl HostTexture {
         &self.resource
     }
 
+    /// What its uploads keep from one to the next.
+    pub(crate) const fn uploads(&self) -> &crate::copies::Kept {
+        &self.uploads
+    }
+
+    /// Whether it lies in a piece of a block, whose memory another texture
+    /// may have held before.
+    pub(crate) const fn placed(&self) -> bool {
+        self.piece.is_some()
+    }
+
     /// Bytes of video memory it takes.
     pub(crate) const fn bytes(&self) -> u64 {
         self.bytes
@@ -291,9 +319,11 @@ impl HostTexture {
         self.base
     }
 
-    /// The block it is placed in, `None` when committed.
-    pub(crate) fn block(&self) -> Option<usize> {
-        self.piece.as_ref().map(vram::Piece::block)
+    /// The shelf and block it is placed in, `None` when committed.
+    pub(crate) fn block(&self) -> Option<(vram::Shelf, usize)> {
+        self.piece
+            .as_ref()
+            .map(|piece| (piece.shelf(), piece.block()))
     }
 
     /// Whether it has been filled once.
@@ -301,9 +331,16 @@ impl HostTexture {
         self.filled.load(Ordering::Acquire)
     }
 
-    /// Notes it filled; whether this is the first time.
-    pub(crate) fn fill(&self) -> bool {
+    /// Notes it filled by copies ending in the copy queue's `ticket`;
+    /// whether this is the first time.
+    pub(crate) fn fill(&self, ticket: u64) -> bool {
+        self.ticket.fetch_max(ticket, Ordering::AcqRel);
         !self.filled.swap(true, Ordering::AcqRel)
+    }
+
+    /// Whether the copies of its fills so far have run.
+    pub(crate) fn copied(&self) -> bool {
+        crate::transfer::ticket_passed(self.ticket.load(Ordering::Acquire))
     }
 
     /// Whether a view shows it or work reads it directly.
@@ -314,6 +351,41 @@ impl HostTexture {
     /// Notes it shown: its uploads are waited for from now on.
     pub(crate) fn show(&self) {
         self.shown.store(true, Ordering::Release);
+    }
+
+    /// Notes it used directly by work: shown, and the fills nothing waits
+    /// for queued until now left out. Whether it was shown before, and
+    /// whether any such fill is queued or running, which a fill waited for
+    /// then stands in for.
+    pub(crate) fn promote(&self) -> (bool, bool) {
+        let was = self.shown.swap(true, Ordering::AcqRel);
+        self.promotions.fetch_add(1, Ordering::AcqRel);
+        (was, self.background.load(Ordering::Acquire) > 0)
+    }
+
+    /// Times work came to use it directly.
+    pub(crate) fn promotions(&self) -> u64 {
+        self.promotions.load(Ordering::Acquire)
+    }
+
+    /// Counts a fill nothing waits for queued, or one done when not
+    /// `queued`.
+    pub(crate) fn background_fill(&self, queued: bool) {
+        if queued {
+            self.background.fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.background.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Notes that a fill of it starts.
+    pub(crate) fn start_fill(&self) {
+        self.started.store(true, Ordering::Release);
+    }
+
+    /// Whether a fill of it has started.
+    pub(crate) fn fill_started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
     }
 
     /// Whether lists already on the card may meet its memory: a mapping
@@ -446,7 +518,6 @@ fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
         unsafe { device.GetResourceAllocationInfo2(0, 1, &raw const twin, None) }.SizeInBytes;
     count_live(false, bytes, true);
     crate::ledger::add(Kind::Twins, bytes, false);
-    crate::budget::made(bytes);
     Some(Arc::new(HostTexture {
         resource: resource?,
         formats: Formats {
@@ -460,7 +531,12 @@ fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
         mapping: Mapping::new(allocation),
         filled: AtomicBool::new(true),
         shown: AtomicBool::new(true),
+        promotions: AtomicU64::new(0),
+        background: AtomicU64::new(0),
+        started: AtomicBool::new(false),
+        ticket: AtomicU64::new(0),
         twin: OnceLock::new(),
+        uploads: crate::copies::Kept::default(),
     }))
 }
 
@@ -832,7 +908,12 @@ fn create(
         mapping: Mapping::new(allocation),
         filled: AtomicBool::new(false),
         shown: AtomicBool::new(false),
+        promotions: AtomicU64::new(0),
+        background: AtomicU64::new(0),
+        started: AtomicBool::new(false),
+        ticket: AtomicU64::new(0),
         twin: OnceLock::new(),
+        uploads: crate::copies::Kept::default(),
     };
     if !targets && formats.casts.is_empty() {
         match vram::place(&device, pc, layout, None, how.shelf, how.ripe) {
@@ -882,7 +963,6 @@ fn create(
             let bytes = unsafe { device.GetResourceAllocationInfo2(0, 1, pc, None) }.SizeInBytes;
             count_live(false, bytes, true);
             crate::ledger::add(kind, bytes, false);
-            crate::budget::made(bytes);
             note_committed(&resource, pc, formats.casts.len(), bytes);
             Ok(Arc::new(texture(resource, None, bytes, allocation)))
         }

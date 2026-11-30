@@ -1,0 +1,408 @@
+//! Which layers of keys are in effect, from what the game shows: a menu,
+//! the map, a wheel, or what the player is doing. Only signals known to
+//! mean a menu take every key; the rest only free the mouse. A base
+//! layer must hold a moment before keys follow it, so a flicker of the
+//! game's state never moves them; menus and wheels apply at once.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::layer::{Layer, Stack};
+
+/// Microseconds on the input system's clock.
+pub type Micros = u64;
+
+/// How long a new base layer must hold before keys follow it.
+const SETTLE: Micros = 50_000;
+
+/// A vehicle's kind, as far as keys care.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vehicle {
+    /// A car, boat, motorbike or anything else driven.
+    Road,
+    /// A bicycle.
+    Bicycle,
+    /// A plane, helicopter or blimp.
+    Aircraft,
+}
+
+/// Where the player sits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Seat {
+    /// In no vehicle.
+    #[default]
+    None,
+    /// Driving `Vehicle`.
+    Driver(Vehicle),
+    /// In a vehicle someone else drives.
+    Passenger,
+}
+
+/// What the game shows, read at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[expect(clippy::struct_excessive_bools, reason = "each a flag the game keeps")]
+pub struct Signals {
+    /// The front end runs.
+    pub frontend: bool,
+    /// A local player exists.
+    pub player: bool,
+    /// The game is paused for the player, a menu or the system.
+    pub paused: bool,
+    /// A further pause holds the game.
+    pub extra_pause: bool,
+    /// A modal screen is open.
+    pub modal: bool,
+    /// The pause menu shows.
+    pub pause_menu: bool,
+    /// A shop shows.
+    pub shop_menu: bool,
+    /// The full map shows.
+    pub map: bool,
+    /// The weapon, equipment or radio wheel shows.
+    pub quick_select: bool,
+    /// The phone shows.
+    pub cellphone: bool,
+    /// The home menu shows.
+    pub home_menu: bool,
+    /// The credits show.
+    pub credits: bool,
+    /// Where the player sits.
+    pub seat: Seat,
+}
+
+/// The layers in effect, and whether the mouse is freed though the keys
+/// stay with the game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Context {
+    /// The layers.
+    pub stack: Stack,
+    /// A screen the game pauses for that is not known to be a menu: the
+    /// mouse is freed and does not look, the keys stay.
+    pub soft_menu: bool,
+}
+
+impl Default for Context {
+    /// On foot, before anything is read.
+    fn default() -> Self {
+        Self {
+            stack: Stack::Base(Layer::OnFoot, None),
+            soft_menu: false,
+        }
+    }
+}
+
+/// The base layer for `seat`.
+fn base(seat: Seat) -> Layer {
+    match seat {
+        Seat::None => Layer::OnFoot,
+        Seat::Driver(Vehicle::Road) => Layer::Driving,
+        Seat::Driver(Vehicle::Bicycle) => Layer::Bicycle,
+        Seat::Driver(Vehicle::Aircraft) => Layer::Aircraft,
+        Seat::Passenger => Layer::Passenger,
+    }
+}
+
+/// The context `signals` give, Ravana's own text entry and menu first:
+/// the map over the pause menu; menus on the front end, with no player,
+/// paused, or with the pause menu or a shop shown; the wheel over the
+/// base layer; a soft menu for modal screens and further pauses.
+#[must_use]
+pub fn derive(signals: &Signals, text_entry: bool, overlay: bool) -> Context {
+    let exclusive = |layer| Context {
+        stack: Stack::Exclusive(layer),
+        soft_menu: false,
+    };
+    if overlay {
+        return exclusive(Layer::Overlay);
+    }
+    if text_entry {
+        return exclusive(Layer::TextEntry);
+    }
+    if signals.player && !signals.frontend && signals.map {
+        return exclusive(Layer::Map);
+    }
+    if signals.frontend
+        || !signals.player
+        || signals.paused
+        || signals.pause_menu
+        || signals.shop_menu
+    {
+        return exclusive(Layer::Menu);
+    }
+    let overlay = signals.quick_select.then_some(Layer::Wheel);
+    Context {
+        stack: Stack::Base(base(signals.seat), overlay),
+        soft_menu: !signals.quick_select && (signals.modal || signals.extra_pause),
+    }
+}
+
+/// Follows the context over time: settles base layers, keeps the last
+/// context when the game cannot be read, and counts changes.
+#[derive(Debug, Clone)]
+pub struct Tracker {
+    /// The context in effect.
+    current: Context,
+    /// A base layer seen, and since when, not yet in effect.
+    pending: Option<(Layer, Micros)>,
+    /// Changes so far.
+    changes: u32,
+}
+
+impl Tracker {
+    /// A tracker starting in `context`.
+    #[must_use]
+    pub const fn new(context: Context) -> Self {
+        Self {
+            current: context,
+            pending: None,
+            changes: 0,
+        }
+    }
+
+    /// The context in effect.
+    #[must_use]
+    pub const fn current(&self) -> Context {
+        self.current
+    }
+
+    /// Changes so far.
+    #[must_use]
+    pub const fn changes(&self) -> u32 {
+        self.changes
+    }
+
+    /// Takes the context `wanted` at `now`, or nothing when the game could
+    /// not be read; the context in effect when it changed.
+    pub fn update(&mut self, wanted: Option<Context>, now: Micros) -> Option<Context> {
+        let wanted = wanted?;
+        let settled = match (self.current.stack, wanted.stack) {
+            (Stack::Base(old, _), Stack::Base(new, overlay)) if old != new => match self.pending {
+                Some((layer, since)) if layer == new && now.saturating_sub(since) >= SETTLE => {
+                    self.pending = None;
+                    Context {
+                        stack: Stack::Base(new, overlay),
+                        soft_menu: wanted.soft_menu,
+                    }
+                }
+                Some((layer, _)) if layer == new => Context {
+                    stack: Stack::Base(old, overlay),
+                    soft_menu: wanted.soft_menu,
+                },
+                _ => {
+                    self.pending = Some((new, now));
+                    Context {
+                        stack: Stack::Base(old, overlay),
+                        soft_menu: wanted.soft_menu,
+                    }
+                }
+            },
+            _ => {
+                self.pending = None;
+                wanted
+            }
+        };
+        if settled == self.current {
+            return None;
+        }
+        self.current = settled;
+        self.changes = self.changes.wrapping_add(1);
+        Some(settled)
+    }
+}
+
+/// The context in effect, packed: the stack's index, the soft-menu bit,
+/// and the count of changes.
+static WORD: AtomicU64 = AtomicU64::new(0);
+
+/// Publishes `context`, the `changes`th, for every reader.
+pub fn publish(context: Context, changes: u32) {
+    let word = u64::try_from(context.stack.index()).unwrap_or(0)
+        | (u64::from(context.soft_menu) << 8)
+        | (u64::from(changes) << 32);
+    WORD.store(word, Ordering::Release);
+}
+
+/// The context in effect and the count of its changes, as published.
+#[must_use]
+pub fn current() -> (Context, u32) {
+    let word = WORD.load(Ordering::Acquire);
+    let index = usize::try_from(word & 0xFF).unwrap_or(0);
+    let stack = Stack::all()
+        .get(index)
+        .copied()
+        .unwrap_or(Stack::Base(Layer::OnFoot, None));
+    let changes = u32::try_from(word >> 32).unwrap_or(0);
+    (
+        Context {
+            stack,
+            soft_menu: word & 0x100 != 0,
+        },
+        changes,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Context, Seat, Signals, Tracker, Vehicle, current, derive, publish};
+    use crate::layer::{Layer, Stack};
+
+    /// Signals in game: a player, nothing shown.
+    fn playing() -> Signals {
+        Signals {
+            player: true,
+            ..Signals::default()
+        }
+    }
+
+    /// The front end, no player, pauses, the pause menu and shops take
+    /// every key; the map outranks the pause menu.
+    #[test]
+    fn menus_take_every_key() {
+        let menu = Stack::Exclusive(Layer::Menu);
+        assert_eq!(derive(&Signals::default(), false, false).stack, menu);
+        let frontend = Signals {
+            frontend: true,
+            ..playing()
+        };
+        assert_eq!(derive(&frontend, false, false).stack, menu);
+        for signals in [
+            Signals {
+                paused: true,
+                ..playing()
+            },
+            Signals {
+                pause_menu: true,
+                ..playing()
+            },
+            Signals {
+                shop_menu: true,
+                ..playing()
+            },
+        ] {
+            assert_eq!(derive(&signals, false, false).stack, menu);
+        }
+        let map = Signals {
+            map: true,
+            pause_menu: true,
+            paused: true,
+            ..playing()
+        };
+        assert_eq!(
+            derive(&map, false, false).stack,
+            Stack::Exclusive(Layer::Map)
+        );
+        assert_eq!(
+            derive(&frontend, true, false).stack,
+            Stack::Exclusive(Layer::TextEntry)
+        );
+        assert_eq!(
+            derive(&frontend, true, true).stack,
+            Stack::Exclusive(Layer::Overlay)
+        );
+    }
+
+    /// Signals not known to mean a menu only free the mouse; the phone,
+    /// the home menu and the credits change nothing yet.
+    #[test]
+    fn unproven_signals_keep_keys() {
+        for signals in [
+            Signals {
+                modal: true,
+                ..playing()
+            },
+            Signals {
+                extra_pause: true,
+                ..playing()
+            },
+        ] {
+            let context = derive(&signals, false, false);
+            assert_eq!(context.stack, Stack::Base(Layer::OnFoot, None));
+            assert!(context.soft_menu);
+        }
+        for signals in [
+            Signals {
+                cellphone: true,
+                ..playing()
+            },
+            Signals {
+                home_menu: true,
+                ..playing()
+            },
+            Signals {
+                credits: true,
+                ..playing()
+            },
+        ] {
+            assert_eq!(derive(&signals, false, false), Context::default());
+        }
+    }
+
+    /// The seat picks the base layer, and the wheel goes over it.
+    #[test]
+    fn seats_and_wheel() {
+        let seated = |seat| derive(&Signals { seat, ..playing() }, false, false).stack;
+        assert_eq!(
+            seated(Seat::Driver(Vehicle::Road)),
+            Stack::Base(Layer::Driving, None)
+        );
+        assert_eq!(
+            seated(Seat::Driver(Vehicle::Aircraft)),
+            Stack::Base(Layer::Aircraft, None)
+        );
+        assert_eq!(
+            seated(Seat::Driver(Vehicle::Bicycle)),
+            Stack::Base(Layer::Bicycle, None)
+        );
+        assert_eq!(seated(Seat::Passenger), Stack::Base(Layer::Passenger, None));
+        let wheel = Signals {
+            quick_select: true,
+            modal: true,
+            ..playing()
+        };
+        let context = derive(&wheel, false, false);
+        assert_eq!(
+            context.stack,
+            Stack::Base(Layer::OnFoot, Some(Layer::Wheel))
+        );
+        assert!(!context.soft_menu);
+    }
+
+    /// A new base layer takes effect after it held 50 ms; menus at once;
+    /// an unreadable game keeps the last context.
+    #[test]
+    fn settles_base_layers() {
+        let mut tracker = Tracker::new(Context::default());
+        let driving = Context {
+            stack: Stack::Base(Layer::Driving, None),
+            soft_menu: false,
+        };
+        assert_eq!(tracker.update(Some(driving), 0), None);
+        assert_eq!(tracker.update(Some(driving), 30_000), None);
+        assert_eq!(tracker.update(Some(driving), 50_000), Some(driving));
+        assert_eq!(tracker.update(None, 60_000), None);
+        let menu = Context {
+            stack: Stack::Exclusive(Layer::Menu),
+            soft_menu: false,
+        };
+        assert_eq!(tracker.update(Some(menu), 61_000), Some(menu));
+        assert_eq!(tracker.current(), menu);
+        let on_foot = Context::default();
+        assert_eq!(tracker.update(Some(on_foot), 70_000), Some(on_foot));
+        assert_eq!(tracker.update(Some(driving), 80_000), None);
+        assert_eq!(tracker.update(Some(on_foot), 90_000), None);
+        assert_eq!(tracker.update(Some(driving), 100_000), None);
+        assert_eq!(tracker.update(Some(driving), 149_000), None);
+        assert_eq!(tracker.update(Some(driving), 150_000), Some(driving));
+        assert_eq!(tracker.changes(), 4);
+    }
+
+    /// The published word reads back.
+    #[test]
+    fn publishes_a_word() {
+        let wheel = Context {
+            stack: Stack::Base(Layer::Driving, Some(Layer::Wheel)),
+            soft_menu: true,
+        };
+        publish(wheel, 7);
+        assert_eq!(current(), (wheel, 7));
+    }
+}

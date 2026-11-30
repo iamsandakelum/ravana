@@ -17,7 +17,7 @@ pub(crate) fn render(config: &Config) -> String {
     let _ = writeln!(
         out,
         "game (read-only)  {}",
-        shown(config.game_dir.as_deref())
+        crate::locate::described(config)
     );
     let _ = writeln!(out, "home              {}", config.home.display());
     let _ = writeln!(out, "  cache           {}", config.cache_dir().display());

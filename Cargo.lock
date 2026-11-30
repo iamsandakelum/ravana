@@ -398,12 +398,14 @@ dependencies = [
  "ravana-core",
  "ravana-d3d",
  "ravana-formats",
+ "ravana-input",
  "ravana-loader",
  "ravana-pe",
  "ravana-shader",
  "ravana-sys",
  "ravana-title",
  "sha2",
+ "tempfile",
  "zlib-rs",
 ]
 
@@ -489,6 +491,9 @@ dependencies = [
 name = "ravana-input"
 version = "1.0.0"
 dependencies = [
+ "ravana-sys",
+ "ravana-title",
+ "toml",
  "tracing",
  "windows",
 ]

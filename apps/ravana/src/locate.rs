@@ -1,0 +1,367 @@
+//! Where the game is. A folder named with `--game-dir` or `RAVANA_GAME_DIR`
+//! comes first; then the folder ravana.exe is in and the current folder,
+//! each only when it holds the game; then `[paths] game_dir` in
+//! `ravana.toml`. A named folder that does not hold the game is an error
+//! that says so, never a reason to look further.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use ravana_core::config::GameFrom;
+use ravana_core::{Config, ConfigOverrides};
+use ravana_title::dump;
+
+/// How to show Ravana the game, in one line.
+const FIX: &str =
+    "put ravana.exe in the game's folder, or name the folder with --game-dir or in ravana.toml";
+
+/// The places the game is looked for in when no folder is named on the
+/// command line or in the environment.
+#[derive(Debug)]
+pub(crate) struct Places {
+    /// ravana.exe's own path.
+    pub(crate) program: Option<PathBuf>,
+    /// The current folder.
+    pub(crate) current: Option<PathBuf>,
+}
+
+impl Places {
+    /// This process's: its executable's path and its current folder.
+    pub(crate) fn here() -> Self {
+        Self {
+            program: std::env::current_exe().ok(),
+            current: std::env::current_dir().ok(),
+        }
+    }
+
+    /// The folders to look in, in order, with where each is; the current
+    /// folder only once when it is ravana.exe's.
+    fn folders(&self) -> Vec<(&Path, GameFrom)> {
+        let program = self.program.as_deref().and_then(Path::parent);
+        let current = self
+            .current
+            .as_deref()
+            .filter(|folder| program != Some(*folder));
+        program
+            .map(|folder| (folder, GameFrom::Program))
+            .into_iter()
+            .chain(current.map(|folder| (folder, GameFrom::Current)))
+            .collect()
+    }
+}
+
+/// The configuration, with the game looked for in this process's
+/// [`Places`], and its folders made absolute so that the processes Ravana
+/// starts in the game folder read them as this one does.
+///
+/// # Errors
+///
+/// Returns an error when the configuration cannot be read or a folder
+/// cannot be made absolute.
+pub(crate) fn load(overrides: &ConfigOverrides) -> Result<Config> {
+    let mut config = Config::load(overrides)?;
+    settle(&mut config, &Places::here());
+    absolute(&mut config)?;
+    Ok(config)
+}
+
+/// Puts into `config` the first of the `places` folders that holds the
+/// game, unless a folder is named on the command line or in the
+/// environment; one named in the configuration file comes after them.
+pub(crate) fn settle(config: &mut Config, places: &Places) {
+    if matches!(
+        config.game_from,
+        Some(GameFrom::CommandLine | GameFrom::Environment)
+    ) {
+        return;
+    }
+    let found = places
+        .folders()
+        .into_iter()
+        .find(|(folder, _)| dump::check(folder).is_ok());
+    if let Some((folder, from)) = found {
+        config.game_dir = Some(folder.to_path_buf());
+        config.game_from = Some(from);
+    }
+}
+
+/// Makes the game folder and Ravana's home of `config` absolute, against the
+/// current folder.
+///
+/// # Errors
+///
+/// Returns an error when the current folder cannot be read.
+fn absolute(config: &mut Config) -> Result<()> {
+    let made = |path: &Path| {
+        std::path::absolute(path).with_context(|| format!("finding {}", path.display()))
+    };
+    config.game_dir = config.game_dir.as_deref().map(made).transpose()?;
+    config.home = made(&config.home)?;
+    Ok(())
+}
+
+/// The game folder of `config`, checked to hold the game, for a command
+/// that needs it.
+///
+/// # Errors
+///
+/// Returns an error saying how to show Ravana the game when none was
+/// found, or why the folder named does not hold it.
+pub(crate) fn game_dir(config: &Config) -> Result<&Path> {
+    let Some(folder) = config.game_dir.as_deref() else {
+        bail!(missing(&Places::here()));
+    };
+    if let Err(why) = dump::check(folder) {
+        bail!(
+            "{}, {}, does not hold the game: {why}",
+            folder.display(),
+            origin(config)
+        );
+    }
+    Ok(folder)
+}
+
+/// Why no game was found in `places`, and how to show Ravana the game.
+fn missing(places: &Places) -> String {
+    let mut text = String::from("no game found.");
+    for (folder, from) in places.folders() {
+        if let Err(why) = dump::check(folder) {
+            let _ = write!(text, "\n  {}, {from}: {why}", folder.display());
+        }
+    }
+    text.push_str(
+        "\nPut ravana.exe in the game's folder, the one with MicrosoftGame.Config, and start it \
+         there,\nor name that folder with --game-dir \"<folder>\", or with game_dir under [paths] \
+         in ravana.toml.",
+    );
+    text
+}
+
+/// Where the game folder of `config` came from, in words.
+pub(crate) fn origin(config: &Config) -> String {
+    config
+        .game_from
+        .as_ref()
+        .map_or_else(|| String::from("named nowhere"), ToString::to_string)
+}
+
+/// The game folder of `config` and where it came from, as the run's banner
+/// shows it.
+pub(crate) fn shown(config: &Config) -> String {
+    config.game_dir.as_deref().map_or_else(
+        || String::from("none found"),
+        |folder| format!("{} ({})", folder.display(), origin(config)),
+    )
+}
+
+/// The game folder of `config`, where it came from and whether it holds
+/// the game, or how to show Ravana the game when none was found.
+pub(crate) fn described(config: &Config) -> String {
+    let Some(folder) = config.game_dir.as_deref() else {
+        return format!("none found: {FIX}");
+    };
+    match dump::check(folder) {
+        Ok(_) => format!("{} ({})", folder.display(), origin(config)),
+        Err(why) => format!(
+            "{} ({}; it does not hold the game: {why})",
+            folder.display(),
+            origin(config)
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use ravana_core::config::GameFrom;
+    use ravana_core::{Config, Console, CoreError, Output};
+    use ravana_title::dump::TITLE_ID;
+    use ravana_title::manifest::FILE_NAME;
+
+    use super::{Places, absolute, described, game_dir, missing, settle, shown};
+
+    /// Makes `folder` hold a minimal game: a manifest and an empty
+    /// executable.
+    fn hold_game(folder: &Path) {
+        let manifest = format!(
+            "<Game><Identity Name=\"T\" Version=\"1.0.0.0\" /><TitleId>{TITLE_ID}</TitleId>\
+             <Executable Name=\"game.exe\" /></Game>"
+        );
+        std::fs::write(folder.join(FILE_NAME), manifest).unwrap();
+        std::fs::write(folder.join("game.exe"), b"").unwrap();
+    }
+
+    /// A configuration naming `named` as the game folder, its home in
+    /// `home`.
+    fn config(named: Option<(&Path, GameFrom)>, home: &Path) -> Config {
+        let (game_dir, game_from) = named
+            .map(|(folder, from)| (folder.to_path_buf(), from))
+            .unzip();
+        Config {
+            game_dir,
+            game_from,
+            home: home.to_path_buf(),
+            source: None,
+            console: Console::default(),
+            output: Output::default(),
+        }
+    }
+
+    /// Places with ravana.exe in `program` and `current` as the current
+    /// folder.
+    fn places(program: &Path, current: &Path) -> Places {
+        Places {
+            program: Some(program.join("ravana.exe")),
+            current: Some(current.to_path_buf()),
+        }
+    }
+
+    /// With nothing named, the game in ravana.exe's folder is found, and
+    /// said to be found there.
+    #[test]
+    fn found_beside_the_program() {
+        let game = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        hold_game(game.path());
+        let mut found = config(None, elsewhere.path());
+        settle(&mut found, &places(game.path(), elsewhere.path()));
+        assert_eq!(found.game_dir.as_deref(), Some(game.path()));
+        assert_eq!(found.game_from, Some(GameFrom::Program));
+        assert_eq!(game_dir(&found).unwrap(), game.path());
+        assert!(shown(&found).ends_with("(the folder ravana.exe is in)"));
+    }
+
+    /// The current folder counts after ravana.exe's, and only when it
+    /// holds the game.
+    #[test]
+    fn found_in_the_current_folder() {
+        let game = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        hold_game(game.path());
+        hold_game(other.path());
+        let mut found = config(None, tools.path());
+        settle(&mut found, &places(tools.path(), game.path()));
+        assert_eq!(found.game_dir.as_deref(), Some(game.path()));
+        assert_eq!(found.game_from, Some(GameFrom::Current));
+        let mut both = config(None, tools.path());
+        settle(&mut both, &places(other.path(), game.path()));
+        assert_eq!(both.game_dir.as_deref(), Some(other.path()));
+        assert_eq!(both.game_from, Some(GameFrom::Program));
+        let mut none = config(None, tools.path());
+        settle(&mut none, &places(tools.path(), tools.path()));
+        assert_eq!((none.game_dir, none.game_from), (None, None));
+    }
+
+    /// A folder named on the command line or in the environment comes
+    /// first, and when it does not hold the game that is the error: the
+    /// game beside ravana.exe is not taken instead.
+    #[test]
+    fn named_folders_come_first() {
+        let game = tempfile::tempdir().unwrap();
+        let wrong = tempfile::tempdir().unwrap();
+        hold_game(game.path());
+        for from in [GameFrom::CommandLine, GameFrom::Environment] {
+            let mut named = config(Some((wrong.path(), from.clone())), game.path());
+            settle(&mut named, &places(game.path(), game.path()));
+            assert_eq!(named.game_dir.as_deref(), Some(wrong.path()));
+            assert_eq!(named.game_from, Some(from.clone()));
+            let error = game_dir(&named).unwrap_err().to_string();
+            assert!(error.contains(&format!("{from}, does not hold the game")));
+            assert!(error.ends_with(&format!("it has no {FILE_NAME}")));
+            assert!(described(&named).contains("it does not hold the game"));
+        }
+    }
+
+    /// The game beside ravana.exe comes before the configuration file's
+    /// folder, which is kept when neither place holds the game.
+    #[test]
+    fn the_file_comes_last() {
+        let game = tempfile::tempdir().unwrap();
+        let listed = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        hold_game(game.path());
+        hold_game(listed.path());
+        let file = GameFrom::File(PathBuf::from("ravana.toml"));
+        let mut beside = config(Some((listed.path(), file.clone())), tools.path());
+        settle(&mut beside, &places(game.path(), tools.path()));
+        assert_eq!(beside.game_dir.as_deref(), Some(game.path()));
+        assert_eq!(beside.game_from, Some(GameFrom::Program));
+        let mut kept = config(Some((listed.path(), file.clone())), tools.path());
+        settle(&mut kept, &places(tools.path(), tools.path()));
+        assert_eq!(kept.game_dir.as_deref(), Some(listed.path()));
+        assert_eq!(kept.game_from, Some(file));
+        assert!(described(&kept).ends_with("(named in ravana.toml)"));
+    }
+
+    /// With no game anywhere, the error names each place looked in and says
+    /// how to show Ravana the game.
+    #[test]
+    fn nothing_found_says_how_to_fix_it() {
+        let tools = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let text = missing(&places(tools.path(), home.path()));
+        assert!(text.starts_with("no game found."));
+        assert!(text.contains(&format!(
+            "{}, the folder ravana.exe is in: it has no {FILE_NAME}",
+            tools.path().display()
+        )));
+        assert!(text.contains(&format!("{}, the current folder", home.path().display())));
+        assert!(text.contains("Put ravana.exe in the game's folder"));
+        assert!(text.contains("--game-dir") && text.contains("ravana.toml"));
+        let once = missing(&places(tools.path(), tools.path()));
+        assert_eq!(once.matches("the current folder").count(), 0);
+        assert!(described(&config(None, home.path())).starts_with("none found: put ravana.exe"));
+    }
+
+    /// The write guard refuses the folder found beside ravana.exe exactly as
+    /// it refuses a named one: nothing of Ravana's is made in it, and a
+    /// home inside it is refused too.
+    #[test]
+    fn the_guard_refuses_the_found_folder() {
+        let game = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        hold_game(game.path());
+        let mut found = config(None, &game.path().join("Ravana"));
+        settle(&mut found, &places(game.path(), game.path()));
+        assert_eq!(found.game_from, Some(GameFrom::Program));
+        for refused in [
+            found.cache_dir(),
+            found.logs_dir(),
+            game.path().to_path_buf(),
+        ] {
+            assert!(matches!(
+                found.create_dir(&refused),
+                Err(CoreError::InsideGameDirectory { .. })
+            ));
+        }
+        assert!(!game.path().join("Ravana").exists());
+        let named = config(Some((game.path(), GameFrom::CommandLine)), elsewhere.path());
+        for each in [&found, &named] {
+            assert!(
+                ravana_core::guard::ensure_writable(
+                    &game.path().join("data"),
+                    each.game_dir.as_deref()
+                )
+                .is_err()
+            );
+        }
+        assert!(found.create_dir(&elsewhere.path().join("cache")).is_ok());
+    }
+
+    /// Relative folders are made absolute, so the game, which starts in its
+    /// own folder, reads them as the launcher does.
+    #[test]
+    fn folders_are_made_absolute() {
+        let mut relative = config(
+            Some((Path::new("dump"), GameFrom::CommandLine)),
+            Path::new("home"),
+        );
+        absolute(&mut relative).unwrap();
+        let current = std::env::current_dir().unwrap();
+        assert_eq!(relative.game_dir, Some(current.join("dump")));
+        assert_eq!(relative.home, current.join("home"));
+    }
+}

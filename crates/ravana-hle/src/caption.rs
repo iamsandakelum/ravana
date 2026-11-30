@@ -249,13 +249,16 @@ impl Caption {
         let asked = asked.saturating_add(1);
         let target = describe(&screen);
         if target.is_some() || asked == LOOKUPS {
-            let text = name::title(
-                self.game(),
-                self.output(),
-                Some(&place(&screen, target.as_ref())),
-            );
+            let place = place(&screen, target.as_ref());
+            let text = name::title(self.game(), self.output(), Some(&place));
             if self.retitle(text.clone()) {
-                tracing::info!(target: "window", title = %text, "the game's window is titled");
+                tracing::info!(
+                    target: "window",
+                    title = %text,
+                    mode = %place.mode(),
+                    display = %place.display,
+                    "the game's window is titled"
+                );
             }
         }
         target.is_none().then_some(Unnamed { screen, asked })

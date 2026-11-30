@@ -793,12 +793,17 @@ fn report(pool: &'static Pool, idle: bool) {
     {
         return;
     }
+    let pipelines = make::count();
+    ravana_core::vitals::pipelines(
+        u64::try_from(pipelines.saturating_sub(queued)).unwrap_or(u64::MAX),
+        u64::try_from(queued).unwrap_or(u64::MAX),
+    );
     let [made, kept, refused] = program::counts();
     let memory = ravana_sys::memory::process();
     let free = ravana_sys::memory::status().ok();
     tracing::info!(
         target: "pipelines",
-        pipelines = make::count(),
+        pipelines,
         built = total(&STATS.built),
         refused = total(&STATS.refused),
         declined = total(&STATS.declined),

@@ -4,9 +4,12 @@
 //! card's use 256 MiB under the budget itself and leaves the PC 1.5 GiB of
 //! commit, as the card's memory is charged to the process's commit one to
 //! one; textures are admitted no faster than 64 MiB a tenth of a second,
-//! nor while their fills already queued weigh 256 MiB. Windows makes
-//! memory resident past the budget on this card when asked, so the line
-//! has to be held here.
+//! those that grow no faster than 32 MiB beside them, nor while their fills
+//! already queued weigh 256 MiB. Windows makes memory resident past the
+//! budget on this card when asked, so the line has to be held here. Past
+//! the line, small textures of a texture's smallest levels are still
+//! admitted while what Ravana holds stays under 97 hundredths of the
+//! budget, so the views of new textures show them rather than nothing.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,8 +25,14 @@ const COMMIT_SPARE: u64 = 1536 * MIB;
 /// The least bytes new memory is weighed as: a block's.
 const LEAST: u64 = 64 * MIB;
 
-/// Bytes admitted per window of [`WINDOW_MS`].
-const ALLOWANCE: u64 = 64 * MIB;
+/// Bytes admitted per window of [`WINDOW_MS`]: for first showings,
+/// returns and work, and for textures that grow.
+const ALLOWANCE: [u64; 2] = [64 * MIB, 32 * MIB];
+
+/// The share of the budget, in hundredths, small textures made for want of
+/// room fill what Ravana holds up to: past the budget, the system moves the
+/// card's memory into the PC's.
+const SMALL_PERCENT: u64 = 97;
 
 /// The length of an allowance's window.
 const WINDOW_MS: u64 = 100;
@@ -99,12 +108,12 @@ impl Refusal {
 /// Refusals by [`Refusal`], and forced admissions, since the start.
 static REFUSED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-/// The window of the allowance being spent, in tenths of a second from
-/// the start plus 1, and the bytes admitted in it.
-static WINDOW: AtomicU64 = AtomicU64::new(0);
+/// The window of each allowance being spent, in tenths of a second from
+/// the start plus 1.
+static WINDOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Bytes admitted in [`WINDOW`].
-static SPENT: AtomicU64 = AtomicU64::new(0);
+/// Bytes admitted in each [`WINDOW`].
+static SPENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The line, in percent of the budget, that `RAVANA_VRAM_LINE_PERCENT`
 /// sets (50 to 97); `None` when it sets none.
@@ -193,8 +202,9 @@ pub(crate) fn admit(
     figures: &Figures,
     now_ms: u64,
 ) -> Result<(), Refusal> {
+    let allowance = usize::from(ask == Ask::Growth);
     let tested = test(bytes, block, ask, figures).and_then(|()| {
-        if spend(bytes, now_ms, ask == Ask::Forced) {
+        if spend(bytes, now_ms, ask == Ask::Forced, allowance) {
             Ok(())
         } else {
             Err(Refusal::Paced)
@@ -244,18 +254,58 @@ fn test(bytes: u64, block: Block, ask: Ask, figures: &Figures) -> Result<(), Ref
     Ok(())
 }
 
-/// Takes `bytes` from the allowance of the window at `now_ms`, whether or
-/// not it has them when `anyway`; whether it had.
-fn spend(bytes: u64, now_ms: u64, anyway: bool) -> bool {
+/// Takes `bytes` from allowance `which` of the window at `now_ms`, whether
+/// or not it has them when `anyway`; whether it had.
+fn spend(bytes: u64, now_ms: u64, anyway: bool, which: usize) -> bool {
+    let (Some(window_of), Some(spent), Some(&allowance)) =
+        (WINDOW.get(which), SPENT.get(which), ALLOWANCE.get(which))
+    else {
+        return anyway;
+    };
     let window = now_ms / WINDOW_MS + 1;
-    if WINDOW.swap(window, Ordering::AcqRel) != window {
-        SPENT.store(0, Ordering::Release);
+    if window_of.swap(window, Ordering::AcqRel) != window {
+        spent.store(0, Ordering::Release);
     }
-    SPENT
+    spent
         .try_update(Ordering::AcqRel, Ordering::Acquire, |spent| {
-            (anyway || spent + bytes <= ALLOWANCE || spent == 0).then_some(spent + bytes)
+            (anyway || spent + bytes <= allowance || spent == 0).then_some(spent + bytes)
         })
         .is_ok()
+}
+
+/// Whether a small texture of `bytes` from `block`, made for want of room,
+/// may be made now with the card and the PC at `figures`, `now_ms`
+/// milliseconds from the start: what Ravana holds stays under
+/// [`SMALL_PERCENT`] of the budget, new memory within the budget and
+/// commit, within the allowance of first showings.
+///
+/// # Errors
+///
+/// The first test that failed, uncounted.
+pub(crate) fn admit_small(
+    bytes: u64,
+    block: Block,
+    figures: &Figures,
+    now_ms: u64,
+) -> Result<(), Refusal> {
+    if figures.budget > 0 && figures.held + bytes > figures.budget / 100 * SMALL_PERCENT {
+        return Err(Refusal::Line);
+    }
+    if block != Block::Fits {
+        let weighed = bytes.max(LEAST);
+        if figures.budget > 0 && figures.used + weighed > figures.budget.saturating_sub(CARD_SPARE)
+        {
+            return Err(Refusal::Real);
+        }
+        if figures.commit < COMMIT_SPARE + bytes {
+            return Err(Refusal::Commit);
+        }
+    }
+    if spend(bytes, now_ms, false, 0) {
+        Ok(())
+    } else {
+        Err(Refusal::Paced)
+    }
 }
 
 /// Whether `bytes` of new card memory fit now: under the card's budget
@@ -279,7 +329,7 @@ pub(crate) fn refused() -> [u64; 6] {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ask, Block, Figures, MIB, Refusal, reserve, test};
+    use super::{Ask, Block, Figures, MIB, Refusal, admit_small, reserve, test};
 
     /// A card of `budget` MiB holding `held` MiB, its use the same, with
     /// plenty of commit and no backlog.
@@ -351,6 +401,22 @@ mod tests {
         );
         figures.held = 9000 * MIB;
         assert_eq!(test(MIB, Block::New, Ask::Forced, &figures), Ok(()));
+    }
+
+    /// Small textures pass the line, up to 97 hundredths of the budget.
+    #[test]
+    fn small_textures_pass_the_line_up_to_the_budget() {
+        let figures = card(7123, 6500);
+        assert_eq!(
+            test(MIB, Block::Fits, Ask::FirstShow, &figures),
+            Err(Refusal::Line)
+        );
+        assert_eq!(admit_small(MIB, Block::Fits, &figures, 1_000_000), Ok(()));
+        let full = card(7123, 7000);
+        assert_eq!(
+            admit_small(MIB, Block::Fits, &full, 2_000_000),
+            Err(Refusal::Line)
+        );
     }
 
     /// The room kept for targets grows with them, between 256 MiB and

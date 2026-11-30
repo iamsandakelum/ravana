@@ -1,0 +1,383 @@
+//! Tests of the state machine against a game that reads the pad twice a
+//! frame at 30 frames a second, as the game does.
+
+use super::{Delivery, Event, Mapper};
+use crate::bindings::Table;
+use crate::context::{Context, Micros};
+use crate::key::Key;
+use crate::layer::{Layer, Stack};
+use crate::pad::{self, Pad};
+use crate::settings::{Aim, Controls, parse};
+
+/// A step of the input thread.
+const STEP: Micros = 4_000;
+
+/// A frame of the game.
+const FRAME: Micros = 33_333;
+
+/// The mapper with a game reading what it publishes.
+struct Run {
+    /// The mapper.
+    mapper: Mapper,
+    /// The keys.
+    table: Table,
+    /// The situation.
+    context: Context,
+    /// The input thread's clock.
+    now: Micros,
+    /// The newest reading published.
+    sequence: u64,
+    /// The pad published last.
+    last: Pad,
+    /// When the game reads next.
+    next_read: Micros,
+    /// What the game has read.
+    delivery: Delivery,
+    /// Whether the game reads at all.
+    reading: bool,
+    /// Every pad published, with when.
+    pads: Vec<(Micros, Pad)>,
+}
+
+impl Run {
+    /// A run with the default keys in `stack`.
+    fn new(stack: Stack) -> Self {
+        Self::with(stack, &Controls::default())
+    }
+
+    /// A run with `controls` in `stack`.
+    fn with(stack: Stack, controls: &Controls) -> Self {
+        let mut run = Self {
+            mapper: Mapper::default(),
+            table: Table::build(controls).unwrap(),
+            context: Context {
+                stack,
+                soft_menu: false,
+            },
+            now: 1_000_000,
+            sequence: 1,
+            last: Pad::default(),
+            next_read: 1_000_000,
+            delivery: Delivery::default(),
+            reading: true,
+            pads: Vec::new(),
+        };
+        run.step(&[]);
+        run
+    }
+
+    /// One step with `events`.
+    fn step(&mut self, events: &[Event]) -> Pad {
+        if self.reading && self.now >= self.next_read {
+            self.delivery = Delivery {
+                sequence: self.sequence,
+                at: self.now,
+            };
+            self.next_read += FRAME;
+        }
+        let pad = self
+            .mapper
+            .step(events, self.context, &self.table, self.now, self.delivery);
+        if pad != self.last {
+            self.sequence += 1;
+            self.last = pad;
+        }
+        self.mapper.stamp(self.sequence);
+        self.pads.push((self.now, pad));
+        self.now += STEP;
+        pad
+    }
+
+    /// Steps for `micros` with no events.
+    fn wait(&mut self, micros: Micros) {
+        let until = self.now + micros;
+        while self.now < until {
+            self.step(&[]);
+        }
+    }
+
+    /// Moves to `stack`.
+    fn switch(&mut self, stack: Stack) {
+        self.context.stack = stack;
+    }
+
+    /// The times `bit` went down in the pads published, and for how long
+    /// each time.
+    fn presses(&self, bit: u32) -> Vec<Micros> {
+        let mut presses = Vec::new();
+        let mut since = None;
+        for (at, pad) in &self.pads {
+            match (pad.buttons & bit != 0, since) {
+                (true, None) => since = Some(*at),
+                (false, Some(start)) => {
+                    presses.push(at - start);
+                    since = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(start) = since {
+            presses.push(self.now - start);
+        }
+        presses
+    }
+}
+
+/// Whether `value` is `wanted`, as the mapper sets it.
+fn is(value: f32, wanted: f32) -> bool {
+    (value - wanted).abs() < 1e-6
+}
+
+/// The key named `name`.
+fn key(name: &str) -> Key {
+    Key::named(name).unwrap()
+}
+
+/// Down and up of `name` in one step.
+fn tap(name: &str) -> [Event; 2] {
+    [Event::Down(key(name)), Event::Up(key(name))]
+}
+
+/// On foot, no overlay.
+const ON_FOOT: Stack = Stack::Base(Layer::OnFoot, None);
+
+/// Driving, no overlay.
+const DRIVING: Stack = Stack::Base(Layer::Driving, None);
+
+/// A tap shorter than a step lands once, held until the game has read
+/// it on two frames.
+#[test]
+fn short_taps_land_once() {
+    let mut run = Run::new(ON_FOOT);
+    run.step(&tap("Space"));
+    run.wait(400_000);
+    let presses = run.presses(pad::X);
+    assert_eq!(presses.len(), 1, "{presses:?}");
+    assert!((45_000..200_000).contains(&presses[0]), "{presses:?}");
+}
+
+/// Space held from on foot into the driver's seat jumps and then lets go:
+/// no handbrake until it is pressed again.
+#[test]
+fn held_buttons_do_not_change_meaning() {
+    let mut run = Run::new(ON_FOOT);
+    run.step(&[Event::Down(key("Space"))]);
+    run.wait(200_000);
+    run.switch(DRIVING);
+    run.wait(400_000);
+    assert_eq!(run.presses(pad::A), Vec::<Micros>::new());
+    assert_eq!(run.last.buttons & pad::X, 0);
+    run.step(&[Event::Up(key("Space"))]);
+    run.step(&[Event::Down(key("Space"))]);
+    run.wait(200_000);
+    assert_eq!(run.last.buttons & pad::A, pad::A);
+}
+
+/// W held into the driver's seat stops walking and accelerates.
+#[test]
+fn held_w_becomes_throttle() {
+    let mut run = Run::new(ON_FOOT);
+    let walking = run.step(&[Event::Down(key("W"))]);
+    assert_eq!((walking.left_y, walking.right_trigger), (1.0, 0.0));
+    run.switch(DRIVING);
+    run.wait(200_000);
+    assert_eq!((run.last.left_y, run.last.right_trigger), (0.0, 1.0));
+}
+
+/// Alt pressed with Tab, Enter or F4 never reaches the game: arming stops,
+/// and Enter is swallowed.
+#[test]
+fn alt_shortcuts_stay_out() {
+    let mut run = Run::new(ON_FOOT);
+    run.step(&[Event::Down(key("LAlt"))]);
+    run.wait(60_000);
+    run.step(&[Event::Down(key("Enter"))]);
+    run.wait(600_000);
+    run.step(&[Event::Up(key("Enter")), Event::Up(key("LAlt"))]);
+    run.wait(200_000);
+    assert_eq!(run.presses(pad::RIGHT), Vec::<Micros>::new());
+    assert_eq!(run.presses(pad::A), Vec::<Micros>::new());
+    let mut quick = Run::new(ON_FOOT);
+    quick.step(&[Event::Down(key("LAlt"))]);
+    quick.wait(100_000);
+    quick.step(&[Event::Down(key("Tab"))]);
+    quick.step(&[Event::Up(key("LAlt")), Event::Up(key("Tab"))]);
+    quick.wait(400_000);
+    assert_eq!(quick.presses(pad::RIGHT), Vec::<Micros>::new());
+    assert_eq!(quick.presses(pad::LEFT_SHOULDER), Vec::<Micros>::new());
+}
+
+/// A slow Alt+Tab, Alt held past arming, never makes a short press of
+/// the d-pad's right, which would detonate: the hold it started finishes,
+/// even through the loss of focus.
+#[test]
+fn slow_alt_tab_never_taps() {
+    let mut run = Run::new(ON_FOOT);
+    run.step(&[Event::Down(key("LAlt"))]);
+    run.wait(200_000);
+    run.step(&[Event::Down(key("Tab"))]);
+    run.mapper.release_all();
+    run.wait(1_000_000);
+    let presses = run.presses(pad::RIGHT);
+    assert_eq!(presses.len(), 1);
+    assert!(presses[0] >= 500_000, "{presses:?}");
+    assert_eq!(run.presses(pad::LEFT_SHOULDER), Vec::<Micros>::new());
+}
+
+/// A plain tap of Alt does nothing.
+#[test]
+fn alt_tapped_does_nothing() {
+    let mut run = Run::new(ON_FOOT);
+    run.step(&[Event::Down(key("LAlt"))]);
+    run.wait(80_000);
+    run.step(&[Event::Up(key("LAlt"))]);
+    run.wait(300_000);
+    assert_eq!(run.presses(pad::RIGHT), Vec::<Micros>::new());
+}
+
+/// Q held a whole second still taps cover, well short of the game's hold
+/// time; X held briefly still rests, held for the hold time.
+#[test]
+fn taps_and_holds_keep_their_length() {
+    let mut run = Run::new(ON_FOOT);
+    run.step(&[Event::Down(key("Q"))]);
+    run.wait(1_000_000);
+    run.step(&[Event::Up(key("Q"))]);
+    let cover = run.presses(pad::RIGHT_SHOULDER);
+    assert_eq!(cover.len(), 1);
+    assert!(cover[0] < 200_000, "{cover:?}");
+    run.step(&tap("X"));
+    run.wait(1_000_000);
+    let rest = run.presses(pad::LEFT_STICK);
+    assert_eq!(rest.len(), 1);
+    assert!(rest[0] >= 500_000, "{rest:?}");
+}
+
+/// A passenger fires with the right trigger alone.
+#[test]
+fn passenger_fires_with_the_trigger() {
+    let mut run = Run::new(Stack::Base(Layer::Passenger, None));
+    run.step(&[Event::Down(Key::mouse(1))]);
+    run.wait(100_000);
+    assert_eq!(run.last.right_trigger, 1.0);
+    assert_eq!(run.last.buttons, 0);
+}
+
+/// Focus lost lets go of every key at once, but a long press already
+/// started finishes.
+#[test]
+fn focus_loss_finishes_holds() {
+    let mut run = Run::new(ON_FOOT);
+    run.step(&[Event::Down(key("W")), Event::Down(key("X"))]);
+    run.wait(100_000);
+    run.mapper.release_all();
+    let after = run.step(&[]);
+    assert_eq!(after.left_y, 0.0);
+    assert_eq!(after.buttons & pad::LEFT_STICK, pad::LEFT_STICK);
+    run.wait(1_000_000);
+    assert_eq!(run.last, Pad::default());
+}
+
+/// Keys held into a menu do nothing there until pressed again.
+#[test]
+fn menus_need_fresh_keys() {
+    let mut run = Run::new(ON_FOOT);
+    run.step(&[Event::Down(key("W"))]);
+    run.switch(Stack::Exclusive(Layer::Menu));
+    run.wait(200_000);
+    assert_eq!(run.last, Pad::default());
+    run.step(&[Event::Up(key("W"))]);
+    run.step(&[Event::Down(key("W"))]);
+    assert_eq!(run.last.left_y, 1.0);
+}
+
+/// Wheel notches in menus scroll the right stick once each, sideways with
+/// Shift; notches the game never reads expire.
+#[test]
+fn notches_scroll_menus() {
+    let mut run = Run::new(Stack::Exclusive(Layer::Menu));
+    run.step(&[Event::Notch(Key::WHEEL_DOWN), Event::Notch(Key::WHEEL_DOWN)]);
+    run.wait(600_000);
+    let downs = run
+        .pads
+        .windows(2)
+        .filter(|pair| is(pair[0].1.right_y, 0.0) && is(pair[1].1.right_y, -1.0))
+        .count();
+    assert_eq!(downs, 2);
+    run.step(&[Event::Down(key("LShift"))]);
+    run.step(&[Event::Notch(Key::WHEEL_UP)]);
+    run.wait(200_000);
+    assert!(run.pads.iter().any(|(_, pad)| is(pad.right_x, -1.0)));
+    let mut stalled = Run::new(Stack::Exclusive(Layer::Menu));
+    stalled.reading = false;
+    let notches = [Event::Notch(Key::WHEEL_DOWN); 8];
+    stalled.step(&notches);
+    stalled.wait(1_500_000);
+    let pulses = stalled
+        .pads
+        .windows(2)
+        .filter(|pair| is(pair[0].1.right_y, 0.0) && is(pair[1].1.right_y, -1.0))
+        .count();
+    assert_eq!(pulses, 1);
+}
+
+/// A notch on a trigger the keys hold lets it go first, so the game sees
+/// a new pull.
+#[test]
+fn notches_release_held_triggers() {
+    let mut run = Run::new(Stack::Base(Layer::Driving, Some(Layer::Wheel)));
+    run.step(&[Event::Down(key("W"))]);
+    run.wait(200_000);
+    assert_eq!(run.last.right_trigger, 1.0);
+    run.step(&[Event::Notch(Key::WHEEL_DOWN)]);
+    run.wait(400_000);
+    let pulls = run
+        .pads
+        .windows(2)
+        .filter(|pair| is(pair[0].1.right_trigger, 0.0) && is(pair[1].1.right_trigger, 1.0))
+        .count();
+    assert_eq!(pulls, 2);
+    assert_eq!(run.last.right_trigger, 1.0);
+}
+
+/// Toggle aim: a click aims until the next click, and a menu ends it.
+#[test]
+fn toggle_aim() {
+    let (mut controls, problems) = parse("[controls]\naim = \"toggle\"\n");
+    assert_eq!(problems, Vec::new());
+    controls.settings.aim = Aim::Toggle;
+    let mut run = Run::with(ON_FOOT, &controls);
+    run.step(&tap("Mouse2"));
+    run.wait(500_000);
+    assert_eq!(run.last.left_trigger, 1.0);
+    run.step(&tap("Mouse2"));
+    run.wait(300_000);
+    assert_eq!(run.last.left_trigger, 0.0);
+    run.step(&tap("Mouse2"));
+    run.wait(200_000);
+    run.switch(Stack::Exclusive(Layer::Menu));
+    run.wait(300_000);
+    assert_eq!(run.last.left_trigger, 0.0);
+}
+
+/// Keys pushing the left stick two ways reach the rim on foot and its
+/// corner in vehicles; walking halves it.
+#[test]
+fn sticks_from_keys() {
+    let mut run = Run::new(ON_FOOT);
+    let diagonal = run.step(&[Event::Down(key("W")), Event::Down(key("D"))]);
+    assert!((diagonal.left_x - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    let mut driving = Run::new(DRIVING);
+    let both = driving.step(&[Event::Down(key("D")), Event::Down(key("LShift"))]);
+    assert_eq!((both.left_x, both.left_y), (1.0, 1.0));
+    let walking = built_walk();
+    assert_eq!(walking.left_y, 0.5);
+}
+
+/// The pad of W held with a walk key bound and held.
+fn built_walk() -> Pad {
+    let (controls, problems) = parse("[controls.on_foot]\nwalk = [\"CapsLock\"]\n");
+    assert_eq!(problems, Vec::new());
+    let mut run = Run::with(ON_FOOT, &controls);
+    run.step(&[Event::Down(key("CapsLock")), Event::Down(key("W"))])
+}

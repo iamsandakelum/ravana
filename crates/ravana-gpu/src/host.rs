@@ -134,8 +134,10 @@ pub(crate) fn prepare() {
                     ms = started.elapsed().as_millis(),
                     "the PC's graphics device is ready"
                 );
+                ravana_core::vitals::card_from(card_memory);
                 crate::removal::watch();
                 crate::ring::warm(host.device());
+                crate::staging::warm();
                 crate::own::warm();
                 crate::title::attach(host.device());
                 crate::residency::start();
@@ -144,6 +146,12 @@ pub(crate) fn prepare() {
     if let Err(error) = spawned {
         tracing::error!(target: "d3d12", %error, "no thread to make the graphics device");
     }
+}
+
+/// The card's own memory in use and the budget Windows grants of it, in
+/// bytes.
+fn card_memory() -> Option<(u64, u64)> {
+    host().and_then(Host::video_memory).map(|[local, _]| local)
 }
 
 /// The PC's graphics device, made the first time; `None` when there is

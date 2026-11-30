@@ -6,11 +6,15 @@
 
 mod arena;
 mod barrier;
+mod beat;
 mod budget;
+mod cadence;
 mod calls;
 mod capture;
+mod copies;
 mod descriptor;
 mod device;
+mod digest;
 mod directory;
 mod display;
 mod dxgi;
@@ -28,6 +32,8 @@ mod memory;
 mod names;
 mod object;
 mod own;
+mod pages;
+mod partial;
 mod pipeline;
 mod placed;
 mod pool;
@@ -45,6 +51,8 @@ mod ring;
 mod sampler;
 mod signature;
 mod slab;
+mod splash;
+mod staging;
 mod stats;
 mod submit;
 #[cfg(test)]
@@ -57,6 +65,7 @@ mod title;
 #[cfg(test)]
 mod title_tests;
 mod trace;
+mod transfer;
 mod upload;
 mod view;
 mod views;
@@ -111,6 +120,12 @@ pub fn configure(console: Console) {
 /// output. The process's exit code.
 pub fn warm(spec: &str) -> u32 {
     pipeline::warm(spec)
+}
+
+/// Tells the logo on the start screen that the game took a press of A,
+/// which leaves that screen.
+pub fn start_screen_left() {
+    splash::pressed();
 }
 
 /// The console whose GPU the device describes.

@@ -4,7 +4,8 @@
 //! slices, which cube views also read, a volume and a 1D array), placed
 //! 64 KiB apart at the start of a heap of 64 MiB of its own: a view torn
 //! between the guard and a real texture reads no further than the heap for
-//! any texture of up to [`super::residence::GUARD_COVER`] texels. Each view
+//! any texture the guard stands in for, as only textures that take 1 MiB
+//! less than the heap are ([`super::residence::guard_covers`]). Each view
 //! of the guard reads what a view of a texture of zeros would through the
 //! group's component mapping.
 
@@ -123,7 +124,6 @@ fn make() -> Option<Guard> {
     }
     super::fence::ensure_mapped(allocation);
     crate::ledger::add(crate::ledger::Kind::Guard, BYTES, false);
-    crate::budget::made(BYTES);
     Some(Guard {
         _heap: heap,
         textures,

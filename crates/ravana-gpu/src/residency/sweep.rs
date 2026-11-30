@@ -1,12 +1,15 @@
 //! Letting PC textures go. A texture whose views now show the guard goes
-//! once the GPU has passed the work submitted until then. A filled texture
-//! whose first held page has been unmapped for six seconds, and that no
-//! view or copy used for as long, was streamed out by the game: it goes,
-//! and comes back when its memory does. When the card stays over its
-//! budget, textures go until what Ravana holds is back a twentieth of the
-//! budget under the line: first those whose memory is unmapped, then those
-//! in the emptiest blocks, as only empty blocks give memory back, the least
-//! lately used first.
+//! once the GPU has passed the work submitted until then. A texture whose
+//! first held page has been unmapped for six seconds, and that no view or
+//! copy used for as long, was streamed out by the game: it goes, and comes
+//! back when its memory does. While textures wait for room and what Ravana
+//! holds is over the line, textures no view or copy used for ten seconds
+//! give up their larger levels for small ones, the least lately used
+//! first, until what Ravana holds is back a twentieth of the budget under
+//! the line. When the card stays over its budget, textures go until then:
+//! first those whose memory is unmapped, then those in the emptiest
+//! blocks, as only empty blocks give memory back, the least lately used
+//! first.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -14,6 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use super::residence::{Residence, Why};
 use crate::texture::HostTexture;
 use crate::timeline::Stamp;
+use crate::vram::Shelf;
 
 /// Milliseconds a texture's memory stays unmapped, and the texture unused,
 /// before it goes.
@@ -29,6 +33,19 @@ const OVER_MS: u64 = 250;
 /// The most bytes let go to make room in one sweep.
 const MOST_PER_SWEEP: u64 = 768 << 20;
 
+/// Milliseconds a texture goes unused before it may give up its larger
+/// levels for room.
+const IDLE_MS: u64 = 10_000;
+
+/// Milliseconds between passes that shrink idle textures for room.
+const SHRINK_EVERY_MS: u64 = 1000;
+
+/// The most bytes shrinking frees in one pass.
+const MOST_SHRUNK: u64 = 256 << 20;
+
+/// The fewest bytes a texture takes for shrinking it to be worth a fill.
+const LEAST_SHRUNK: u64 = 1 << 20;
+
 /// Milliseconds between reports of textures let go to make room.
 const REPORT_MS: u64 = 5000;
 
@@ -42,6 +59,9 @@ static LISTED: Mutex<(Vec<Weak<Residence>>, usize)> = Mutex::new((Vec::new(), 0)
 /// milliseconds plus 1; 0 while it is not.
 static OVER_SINCE: AtomicU64 = AtomicU64::new(0);
 
+/// When idle textures last shrank for room, in milliseconds plus 1.
+static SHRUNK_AT: AtomicU64 = AtomicU64::new(0);
+
 /// When textures let go to make room were last reported, in milliseconds
 /// plus 1.
 static REPORTED: AtomicU64 = AtomicU64::new(0);
@@ -50,14 +70,14 @@ static REPORTED: AtomicU64 = AtomicU64::new(0);
 static RETIRED_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Lets `textures` go once the GPU has passed `stamp`.
-pub(crate) fn retire(textures: Vec<Arc<HostTexture>>, stamp: Stamp) {
+pub(crate) fn retire(textures: Vec<Arc<HostTexture>>, stamp: &Stamp) {
     if textures.is_empty() {
         return;
     }
     RETIRED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .push((textures, stamp));
+        .push((textures, *stamp));
 }
 
 /// Lets go of the textures whose stamp the GPU has passed, outside the
@@ -101,15 +121,17 @@ pub(super) fn list(residence: &Arc<Residence>) {
         .push(Arc::downgrade(residence));
 }
 
-/// The next residences to look at, at most `count`, the sweep's place
-/// moved on past them and those gone dropped from the list. No residence's
-/// lock is taken under the list's: they take the list's under theirs.
+/// The next residences to look at, at most `count` and each once, the
+/// sweep's place moved on past them and those gone dropped from the list.
+/// No residence's lock is taken under the list's: they take the list's
+/// under theirs.
 fn next(count: usize) -> Vec<Arc<Residence>> {
     let mut listed = LISTED.lock().unwrap_or_else(PoisonError::into_inner);
     let (all, at) = &mut *listed;
     let mut taken = Vec::new();
     let mut looked = 0;
-    while looked < count && !all.is_empty() {
+    let most = count.min(all.len());
+    while looked < most && !all.is_empty() {
         if *at >= all.len() {
             *at = 0;
         }
@@ -135,8 +157,9 @@ fn every() -> Vec<Arc<Residence>> {
         .collect()
 }
 
-/// One sweep at `now` milliseconds: lets streamed-out textures go, and
-/// textures to make room while the card has been over its budget for
+/// One sweep at `now` milliseconds: lets streamed-out textures go, shrinks
+/// idle ones while textures wait for room over the line, and lets textures
+/// go to make room while the card has been over its budget for
 /// [`OVER_MS`]. Whether the card is over its budget.
 pub(super) fn sweep(now: u64) -> bool {
     for residence in next(LOOKS) {
@@ -148,6 +171,7 @@ pub(super) fn sweep(now: u64) -> bool {
     let over = card.budget > 0 && card.used > card.budget;
     if !over {
         OVER_SINCE.store(0, Ordering::Relaxed);
+        shrink_idle(now, card.budget);
         return false;
     }
     let since = OVER_SINCE.load(Ordering::Relaxed);
@@ -162,6 +186,55 @@ pub(super) fn sweep(now: u64) -> bool {
     true
 }
 
+/// The bytes what Ravana holds, with the room kept for render targets, is
+/// over a twentieth of the budget `budget` under the line, at most `most`.
+fn excess(budget: u64, most: u64) -> u64 {
+    let figures = super::room::figures();
+    let goal = super::room::line(budget).saturating_sub(budget / 20);
+    (figures.held + figures.reserve)
+        .saturating_sub(goal)
+        .min(most)
+}
+
+/// While textures wait for room and what Ravana holds is over the line,
+/// once every [`SHRINK_EVERY_MS`]: textures of [`LEAST_SHRUNK`] or more
+/// unused for [`IDLE_MS`] give up their larger levels, the least lately
+/// used first, until that frees [`excess`], at most [`MOST_SHRUNK`].
+fn shrink_idle(now: u64, budget: u64) {
+    let last = SHRUNK_AT.load(Ordering::Relaxed);
+    if super::queued() == 0 || (last != 0 && now + 1 < last + SHRINK_EVERY_MS) {
+        return;
+    }
+    let figures = super::room::figures();
+    if budget == 0 || figures.held + figures.reserve <= figures.line {
+        return;
+    }
+    SHRUNK_AT.store(now + 1, Ordering::Relaxed);
+    let mut wanted = excess(budget, MOST_SHRUNK);
+    let idle_before = now.saturating_sub(IDLE_MS);
+    let mut idle: Vec<(u64, Arc<Residence>)> = every()
+        .into_iter()
+        .filter_map(|residence| {
+            let look = residence.victim(now)?;
+            (look.used <= idle_before && look.bytes >= LEAST_SHRUNK)
+                .then_some((look.used, residence))
+        })
+        .collect();
+    idle.sort_by_key(|&(used, _)| used);
+    for (_, residence) in idle {
+        if wanted == 0 {
+            break;
+        }
+        wanted = wanted.saturating_sub(residence.shrink(now, idle_before));
+    }
+}
+
+/// Bytes free in each block of the shelves of textures that may be let
+/// go, by shelf and the block's place.
+fn free_blocks() -> [(Shelf, Vec<u64>); 2] {
+    [Shelf::Plain, Shelf::SmallPlain].map(|shelf| (shelf, crate::vram::free_by_block(shelf)))
+}
+
 /// Lets textures go until what Ravana holds is a twentieth of the budget
 /// `budget` under the line, at most [`MOST_PER_SWEEP`]: those whose memory
 /// is unmapped first, then those in the emptiest blocks, the least lately
@@ -173,15 +246,17 @@ fn make_room(now: u64, budget: u64) {
     if excess == 0 {
         return;
     }
-    let free = crate::vram::free_by_block();
+    let free = free_blocks();
+    let free_in = |(shelf, block): (Shelf, usize)| {
+        free.iter()
+            .find(|(of, _)| *of == shelf)
+            .and_then(|(_, blocks)| blocks.get(block).copied())
+    };
     let mut victims: Vec<(bool, u64, u64, Arc<Residence>)> = every()
         .into_iter()
         .filter_map(|residence| {
             let look = residence.victim(now)?;
-            let block_free = look
-                .block
-                .and_then(|block| free.get(block).copied())
-                .unwrap_or(crate::vram::BLOCK);
+            let block_free = look.block.and_then(free_in).unwrap_or(crate::vram::BLOCK);
             Some((!look.unmapped, u64::MAX - block_free, look.used, residence))
         })
         .collect();

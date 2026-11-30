@@ -298,6 +298,7 @@ impl Form {
 impl Translator<'_> {
     /// `value` as lane `lane` of the PC wave holds it.
     pub(super) fn read_lane_at(&mut self, value: Value, lane: Value) -> Value {
+        self.crossed |= self.interlocking;
         let int = self.types.int;
         self.call(
             Operation::WaveReadLaneAt,
@@ -510,6 +511,7 @@ impl Translator<'_> {
 
     /// `value` as the lane of its quad `plan` names holds it.
     fn read_quad(&mut self, value: Value, plan: QuadPlan) -> Value {
+        self.crossed |= self.interlocking;
         let int = self.types.int;
         let byte = self.types.byte;
         match plan {

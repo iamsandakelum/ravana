@@ -130,6 +130,7 @@ unsafe extern "system" fn handler(pointers: *mut EXCEPTION_POINTERS) -> i32 {
         let _ = writeln!(report, "  #{index:<2} {}", place(*frame));
     }
     tracing::error!(target: "crash", "{}", report.trim_end());
+    ravana_input::release_cursor();
     CONTINUE_SEARCH
 }
 

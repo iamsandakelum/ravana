@@ -1,11 +1,13 @@
 //! Video memory blocks PC textures are placed in: 64 MiB heaps handed out
 //! in pieces, cut from the fullest block a piece fits in, so a texture is
 //! made in microseconds instead of the third of a millisecond a committed
-//! one takes, and blocks empty as a whole. Every texture is placed at a
-//! multiple of 64 KiB, which the card maps whole; with
-//! `RAVANA_SMALL_TEXTURES=1` small ones are placed at 4 KiB, in blocks of
-//! their own. Textures that may be let go live apart from those kept for
-//! good. Render targets and depth buffers are committed.
+//! one takes, and blocks empty as a whole. Textures are placed at a
+//! multiple of 64 KiB, which the card maps whole, and small ones, whose
+//! first level takes 64 KiB or less, at 4 KiB in blocks of their own, as
+//! the card maps a block in pages of one size or the other; with
+//! `RAVANA_SMALL_TEXTURES=0` small ones are placed at 64 KiB too. Textures
+//! that may be let go live apart from those kept for good. Render targets
+//! and depth buffers are committed.
 //!
 //! A block is made not resident and made resident by Windows on a thread
 //! of its own, which keeps spare blocks ahead of need; it is cut only once
@@ -71,10 +73,10 @@ pub(crate) fn counts() -> [u64; 4] {
 }
 
 /// Whether small textures are placed at 4 KiB, in blocks of their own:
-/// `RAVANA_SMALL_TEXTURES=1`.
+/// unless `RAVANA_SMALL_TEXTURES=0`.
 fn small_textures() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RAVANA_SMALL_TEXTURES").is_some_and(|value| value == "1"))
+    *ON.get_or_init(|| std::env::var_os("RAVANA_SMALL_TEXTURES").is_none_or(|value| value != "0"))
 }
 
 /// The blocks a piece is cut from.
@@ -84,22 +86,40 @@ pub(crate) enum Shelf {
     Plain,
     /// Those of textures placed at 64 KiB kept for good.
     Kept,
-    /// Those of textures placed at 4 KiB.
-    Small,
+    /// Those of small textures placed at 4 KiB that may be let go.
+    SmallPlain,
+    /// Those of small textures placed at 4 KiB kept for good.
+    SmallKept,
 }
 
 impl Shelf {
     /// Every shelf.
-    const ALL: [Self; 3] = [Self::Plain, Self::Kept, Self::Small];
+    const ALL: [Self; 4] = [Self::Plain, Self::Kept, Self::SmallPlain, Self::SmallKept];
 
     /// Empty blocks its pool keeps made ahead of need: two for textures
-    /// that come and go, and for small ones while they are placed apart;
-    /// none for those kept, which come mostly with the game's start.
-    fn spares(self) -> usize {
+    /// that come and go and one for small ones; none for those kept, which
+    /// come mostly with the game's start.
+    const fn spares(self) -> usize {
         match self {
             Self::Plain => 2,
-            Self::Small if small_textures() => 2,
-            Self::Kept | Self::Small => 0,
+            Self::SmallPlain => 1,
+            Self::Kept | Self::SmallKept => 0,
+        }
+    }
+
+    /// The shelf of small textures beside this one.
+    const fn small(self) -> Self {
+        match self {
+            Self::Plain | Self::SmallPlain => Self::SmallPlain,
+            Self::Kept | Self::SmallKept => Self::SmallKept,
+        }
+    }
+
+    /// The alignment its pieces are placed at.
+    const fn alignment(self) -> u64 {
+        match self {
+            Self::Plain | Self::Kept => 64 << 10,
+            Self::SmallPlain | Self::SmallKept => 4 << 10,
         }
     }
 }
@@ -147,6 +167,11 @@ impl Piece {
     /// Its bytes.
     pub(crate) const fn len(&self) -> u64 {
         self.bytes.end - self.bytes.start
+    }
+
+    /// The blocks it is cut from.
+    pub(crate) const fn shelf(&self) -> Shelf {
+        self.shelf
     }
 
     /// The allocation to see mapped before a view shows it; 0 for none.
@@ -343,7 +368,7 @@ impl Pool {
 }
 
 /// The pools, by [`Shelf`].
-static POOLS: [Mutex<Pool>; 3] = [const { Mutex::new(Pool::new()) }; 3];
+static POOLS: [Mutex<Pool>; 4] = [const { Mutex::new(Pool::new()) }; 4];
 
 /// Woken when a pool took a spare block or found no ripe room.
 static TAKEN: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
@@ -548,7 +573,7 @@ fn footprint(
     Some(if small {
         Footprint {
             desc: asked,
-            shelf: Shelf::Small,
+            shelf: shelf.small(),
             size: least,
             alignment: little,
             waste: 0,
@@ -673,31 +698,35 @@ pub(crate) fn place(
     }
 }
 
-/// Bytes a texture of `desc` takes placed in a block; `None` when it is
-/// not placed: too large, multisampled, a render target or depth, or
-/// refused by the card.
-pub(crate) fn placed_size(device: &ID3D12Device10, desc: &D3D12_RESOURCE_DESC1) -> Option<u64> {
+/// Bytes a texture of `desc` asked for on `shelf` takes placed in a block,
+/// and the shelf it goes to; `None` when it is not placed: too large,
+/// multisampled, a render target or depth, or refused by the card.
+pub(crate) fn placed_size(
+    device: &ID3D12Device10,
+    desc: &D3D12_RESOURCE_DESC1,
+    shelf: Shelf,
+) -> Option<(u64, Shelf)> {
     if desc.SampleDesc.Count > 1 || desc.Flags.0 & TARGET_OR_DEPTH != 0 {
         return None;
     }
-    let footprint = footprint(device, desc, Shelf::Plain, small_textures())?;
-    (footprint.size <= LARGEST).then_some(footprint.size)
+    let footprint = footprint(device, desc, shelf, small_textures())?;
+    (footprint.size <= LARGEST).then_some((footprint.size, footprint.shelf))
 }
 
-/// Whether a ripe block of the shelf textures that come and go has a free
-/// range `size` bytes at 64 KiB fit in, so placing one takes no new memory.
-pub(crate) fn fits_ripe(size: u64) -> bool {
-    let mut pool = pool(Shelf::Plain);
+/// Whether a ripe block of `shelf` has a free range `size` bytes fit in,
+/// so placing a texture there takes no new memory.
+pub(crate) fn fits_ripe(size: u64, shelf: Shelf) -> bool {
+    let mut pool = pool(shelf);
     pool.blocks.iter_mut().flatten().any(|block| {
         block.settle();
-        block.fits(size, 64 << 10).is_some() && block.ripe(false)
+        block.fits(size, shelf.alignment()).is_some() && block.ripe(false)
     })
 }
 
-/// Bytes free in each block of the shelf textures that come and go, by
-/// the block's place; a block given back counts as empty.
-pub(crate) fn free_by_block() -> Vec<u64> {
-    let mut pool = pool(Shelf::Plain);
+/// Bytes free in each block of `shelf`, by the block's place; a block given
+/// back counts as empty.
+pub(crate) fn free_by_block(shelf: Shelf) -> Vec<u64> {
+    let mut pool = pool(shelf);
     pool.blocks
         .iter_mut()
         .map(|block| {
@@ -778,10 +807,11 @@ mod tests {
         }
     }
 
-    /// Textures are placed at 64 KiB, small ones too, with what 4 KiB would
-    /// save counted; asked to, the card places small ones at 4 KiB.
+    /// Small textures are placed at 4 KiB on a small shelf beside the one
+    /// asked for, others at 64 KiB; at 64 KiB a small one counts what 4 KiB
+    /// would save.
     #[test]
-    fn textures_place_at_64_kib() {
+    fn small_textures_place_at_4_kib() {
         let Some(card) = crate::host::card() else {
             return;
         };
@@ -790,13 +820,26 @@ mod tests {
         let plain = footprint(&device, &desc, Shelf::Plain, false).unwrap();
         assert_eq!((plain.shelf, plain.alignment), (Shelf::Plain, 64 << 10));
         let small = footprint(&device, &desc, Shelf::Plain, true).unwrap();
-        assert_eq!((small.shelf, small.alignment), (Shelf::Small, 4 << 10));
+        assert_eq!((small.shelf, small.alignment), (Shelf::SmallPlain, 4 << 10));
+        let kept = footprint(&device, &desc, Shelf::Kept, true).unwrap();
+        assert_eq!(kept.shelf, Shelf::SmallKept);
         assert!(small.size < plain.size);
         assert_eq!(plain.waste, plain.size - small.size);
         assert_eq!(small.waste, 0);
         let (texture, piece) = place(&device, &desc, 0, None, Shelf::Kept, false).unwrap();
+        assert_eq!(piece.shelf(), Shelf::SmallKept);
+        assert_eq!(piece.bytes.start % (4 << 10), 0);
+        assert_eq!(piece.len(), small.size);
+        drop(texture);
+        give_back(piece, &Stamp::default());
+        let large = D3D12_RESOURCE_DESC1 {
+            Width: 1024,
+            Height: 1024,
+            ..desc
+        };
+        let (texture, piece) = place(&device, &large, 0, None, Shelf::Plain, false).unwrap();
+        assert_eq!(piece.shelf(), Shelf::Plain);
         assert_eq!(piece.bytes.start % (64 << 10), 0);
-        assert_eq!(piece.len(), plain.size);
         drop(texture);
         give_back(piece, &Stamp::default());
     }

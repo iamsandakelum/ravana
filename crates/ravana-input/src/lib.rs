@@ -1,17 +1,71 @@
 //! The console's input system for the game. The game sees one gamepad,
-//! always connected, which is the PC's controllers through XInput and,
-//! while one of the game's windows has the focus, the keyboard and mouse as
-//! a pad of their own, all merged; `RAVANA_PRESS` adds presses at set times
-//! for runs nobody sits at.
+//! always connected: the PC's controllers through XInput and the keyboard
+//! and mouse, merged. Keys follow what the game shows, layer by layer,
+//! from one table of the game's own actions with the series' PC keys as
+//! defaults, which `[controls]` in `ravana.toml` changes, live;
+//! `RAVANA_PRESS` adds presses at set times for runs nobody sits at.
 
+pub mod action;
+pub mod bindings;
+pub mod capture;
+pub mod context;
+pub mod defaults;
+pub mod device;
+pub mod game;
 mod gameinput;
 #[cfg(not(test))]
 mod host;
-pub mod keys;
+pub mod icon;
+pub mod key;
+pub mod layer;
+pub mod layout;
+pub mod mapper;
+pub mod motion;
 pub mod pad;
 pub mod press;
+pub mod settings;
+pub mod trace;
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::SystemTime;
+
+pub use capture::{release as release_cursor, window_message};
 pub use pad::Pad;
+
+use crate::bindings::Table;
+use crate::game::Live;
+use crate::settings::Problem;
+
+/// The game, read through its build's globals, once known.
+static GAME: OnceLock<Live> = OnceLock::new();
+
+/// The game's window, as an address; 0 until made.
+static WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+/// The controls file watched for changes, and what was last seen of it.
+#[derive(Debug, Default)]
+struct Watched {
+    /// The file.
+    path: Option<PathBuf>,
+    /// When it was last changed, as last seen.
+    modified: Option<SystemTime>,
+}
+
+/// The controls file watched.
+static WATCHED: Mutex<Watched> = Mutex::new(Watched {
+    path: None,
+    modified: None,
+});
+
+/// Has `listener` told of the buttons the game sees pressed on the pad:
+/// each time it takes a reading newer than those it took before, the
+/// buttons that reading holds that the one before did not. Only the first
+/// listener counts.
+pub fn on_press(listener: fn(u32)) {
+    gameinput::on_press(listener);
+}
 
 /// The address of Ravana's implementation of the export with `ordinal`
 /// imported from `dll`, if Ravana has one.
@@ -23,9 +77,123 @@ pub fn find_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
     gameinput::find_ordinal(ordinal).map(<*const ()>::addr)
 }
 
+/// The table the `[controls]` of `text`, a whole `ravana.toml`, builds.
+///
+/// # Errors
+///
+/// Returns every mistake, each with where it is.
+pub fn controls(text: &str) -> Result<Table, Vec<Problem>> {
+    let (controls, problems) = settings::parse(text);
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+    Table::build(&controls)
+}
+
+/// Readies input for the game at `base`, whose executable hashes to
+/// `build`: its situations are read when Ravana knows the build, and the
+/// keys come from the file `RAVANA_CONFIG` names, watched for changes.
+pub fn install(base: usize, build: Option<&str>) {
+    if let Some(sites) = build.and_then(ravana_title::sites::input) {
+        let _ = GAME.set(Live::new(base, sites));
+        tracing::info!(target: "input", "keys follow the game's situations");
+    } else {
+        tracing::warn!(
+            target: "input",
+            "this build's situations are unknown to Ravana; keys stay as on foot"
+        );
+    }
+    keep_shortcuts_out();
+    let path = std::env::var_os("RAVANA_CONFIG").map(PathBuf::from);
+    {
+        let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+        watched.path = path;
+    }
+    reload(true);
+}
+
+/// Where the Sticky Keys setting is kept while Ravana runs: in its home's
+/// cache.
+#[must_use]
+pub fn accessibility_record(home: &std::path::Path) -> PathBuf {
+    home.join("cache").join("accessibility.toml")
+}
+
+/// Turns the Sticky Keys shortcut off for the run, unless
+/// `RAVANA_KEEP_ACCESSIBILITY=1`; the launcher puts it back.
+fn keep_shortcuts_out() {
+    let keep = std::env::var_os("RAVANA_KEEP_ACCESSIBILITY").is_some_and(|value| value == "1");
+    let Some(home) = std::env::var_os("RAVANA_HOME").map(PathBuf::from) else {
+        return;
+    };
+    if !keep && ravana_sys::accessibility::shortcut_off(&accessibility_record(&home)) {
+        tracing::info!(target: "input", "the Sticky Keys shortcut is off while the game runs");
+    }
+}
+
+/// Has input know the game's window, as an address.
+pub fn use_window(window: usize) {
+    WINDOW.store(window, Ordering::Release);
+}
+
+/// The game's window, once made.
+#[cfg(not(test))]
+pub(crate) fn game_window() -> Option<usize> {
+    let window = WINDOW.load(Ordering::Acquire);
+    (window != 0).then_some(window)
+}
+
+/// The game, read through its build's globals, when the build is known.
+#[cfg(not(test))]
+pub(crate) fn game_view() -> Option<&'static Live> {
+    GAME.get()
+}
+
+/// Applies the controls file if it changed since last applied, or
+/// `first`; a file with mistakes leaves the keys as they were.
+pub(crate) fn reload(first: bool) {
+    let path = {
+        let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(path) = watched.path.clone() else {
+            if first {
+                tracing::info!(target: "input", "controls: the defaults");
+            }
+            return;
+        };
+        let modified = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        if !first && modified == watched.modified {
+            return;
+        }
+        watched.modified = modified;
+        path
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::warn!(target: "input", path = %path.display(), %error, "controls: the file cannot be read; the keys stay as they were");
+            return;
+        }
+    };
+    match controls(&text) {
+        Ok(table) => {
+            let changes = table.changes();
+            let generation = bindings::publish(table);
+            tracing::info!(target: "input", changes, generation, "controls: the defaults with the file's changes");
+        }
+        Err(problems) => {
+            for problem in problems {
+                tracing::warn!(target: "input", path = %path.display(), "controls: {}", problem.describe(&text));
+            }
+            tracing::warn!(target: "input", "controls: the file has mistakes; the keys stay as they were");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::find_ordinal;
+    use super::{controls, find_ordinal};
 
     /// The library's one export resolves by ordinal, and only it.
     #[test]
@@ -34,5 +202,15 @@ mod tests {
         assert!(find_ordinal("gameinput", 1).is_some());
         assert!(find_ordinal("gameinput.dll", 2).is_none());
         assert!(find_ordinal("xmem.dll", 1).is_none());
+    }
+
+    /// A file's controls build a table, or are refused with every
+    /// mistake.
+    #[test]
+    fn builds_controls() {
+        let table = controls("[controls.menu]\naccept = [\"Enter\", \"K\"]\n").unwrap();
+        assert_eq!(table.changes(), 1);
+        let problems = controls("[controls]\nprompts = 'loud'\n").err().unwrap();
+        assert_eq!(problems.len(), 1);
     }
 }

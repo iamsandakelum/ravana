@@ -131,8 +131,20 @@ impl Arena {
 
     /// Copies `out.len()` bytes from byte `offset` of the section into
     /// `out`; false when they lie past its end.
+    #[cfg(test)]
     pub(crate) fn read(&self, offset: u64, out: &mut [u8]) -> bool {
         usize::try_from(offset).is_ok_and(|offset| self.view.read(offset, out))
+    }
+
+    /// Where the CPU reads the `bytes` bytes from byte `offset` of the
+    /// section, through Ravana's own view of it; `None` past its end.
+    pub(crate) fn at(&self, offset: u64, bytes: u64) -> Option<*const u8> {
+        let end = offset.checked_add(bytes)?;
+        if end > self.view.size() as u64 {
+            return None;
+        }
+        let offset = usize::try_from(offset).ok()?;
+        Some(self.view.as_ptr().cast_const().wrapping_add(offset))
     }
 
     /// The section's id.
