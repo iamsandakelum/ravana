@@ -75,16 +75,29 @@ impl Host {
     /// Bytes in use and the budget Windows grants, of the card's own
     /// memory and of the system memory it reaches.
     pub(crate) fn video_memory(&self) -> Option<[(u64, u64); 2]> {
-        let query = |group: DXGI_MEMORY_SEGMENT_GROUP| {
-            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-            unsafe { self.adapter.QueryVideoMemoryInfo(0, group, &raw mut info) }
-                .ok()
-                .map(|()| (info.CurrentUsage, info.Budget))
-        };
+        let local = self.memory(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
+        let shared = self.memory(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?;
         Some([
-            query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?,
-            query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?,
+            (local.CurrentUsage, local.Budget),
+            (shared.CurrentUsage, shared.Budget),
         ])
+    }
+
+    /// What Windows says of memory group `group` for this process: its
+    /// use, budget, and what could be and is reserved of it.
+    pub(crate) fn memory(
+        &self,
+        group: DXGI_MEMORY_SEGMENT_GROUP,
+    ) -> Option<DXGI_QUERY_VIDEO_MEMORY_INFO> {
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        unsafe { self.adapter.QueryVideoMemoryInfo(0, group, &raw mut info) }
+            .ok()
+            .map(|()| info)
+    }
+
+    /// The adapter the device runs on.
+    pub(crate) const fn adapter(&self) -> &IDXGIAdapter4 {
+        &self.adapter
     }
 
     /// What the device supports.
@@ -115,6 +128,7 @@ pub(crate) fn prepare() {
                 crate::ring::warm(host.device());
                 crate::own::warm();
                 crate::title::attach(host.device());
+                crate::residency::start();
             }
         });
     if let Err(error) = spawned {

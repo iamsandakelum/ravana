@@ -203,6 +203,11 @@ impl Views {
         self.count
     }
 
+    /// Bytes of the heap.
+    pub(crate) fn bytes(&self) -> u64 {
+        u64::from(self.count) * self.stride as u64
+    }
+
     /// The heap, to bind before programs that index it.
     pub(crate) fn heap(&self) -> &ID3D12DescriptorHeap {
         &self.heap

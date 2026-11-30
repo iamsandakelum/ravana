@@ -656,6 +656,7 @@ fn heartbeat() {
                 held = crate::pressure::held(),
                 "memory in use"
             );
+            crate::ledger::log();
             crate::pressure::census();
             let freed = title::title().reclaim();
             if freed > 0 {

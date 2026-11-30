@@ -52,13 +52,20 @@ pub(crate) fn use_game_memory(figures: fn() -> [usize; 4]) {
     let _ = GAME_MEMORY.set(figures);
 }
 
+/// The memory held on the game's side now, in bytes: what the game
+/// committed, its physical pages, its general allocator's blocks and the
+/// storage workers' buffers.
+pub(crate) fn game_memory() -> [u64; 4] {
+    GAME_MEMORY
+        .get()
+        .map_or([0; 4], |figures| figures())
+        .map(|bytes| bytes as u64)
+}
+
 /// What holds memory now, as log fields.
 pub(crate) fn held() -> String {
     let mib = |bytes: u64| bytes >> 20;
-    let [committed, physical, heap, storage] = GAME_MEMORY
-        .get()
-        .map_or([0; 4], |figures| figures())
-        .map(|bytes| bytes as u64);
+    let [committed, physical, heap, storage] = game_memory();
     let [textures, texture_bytes, placed, placed_bytes] = crate::texture::live();
     let blocks = crate::vram::held();
     let (pages, large) = crate::ring::made();

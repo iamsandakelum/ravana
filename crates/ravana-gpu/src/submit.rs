@@ -460,6 +460,7 @@ impl HostQueue {
     fn run_own(&self, line: &mut Line, list: &ID3D12GraphicsCommandList7) -> bool {
         if let Err(error) = unsafe { list.Close() } {
             let memory = if crate::pressure::out_of_memory(&error) {
+                crate::ledger::out_of_memory(&error);
                 crate::pressure::figures()
             } else {
                 String::new()

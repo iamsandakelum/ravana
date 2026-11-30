@@ -670,6 +670,11 @@ fn total(counts: &[AtomicU64; METHODS]) -> u64 {
         .sum()
 }
 
+/// Pipelines built in the game's process so far.
+pub(crate) fn built() -> u64 {
+    total(&STATS.built)
+}
+
 /// What each method has made so far, those it was called for: calls, new
 /// pipelines, declined, built and refused, and build times.
 fn by_method() -> String {

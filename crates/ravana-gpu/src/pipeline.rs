@@ -50,6 +50,7 @@ pub(crate) use self::root::{ConsoleRoot, roots};
 pub(crate) use self::state::Topology;
 pub(crate) use self::warm::run as warm;
 use self::why::Why;
+pub(crate) use self::workers::built;
 
 /// The root signature's method table.
 static ROOT_TABLE: Table = Table(table(

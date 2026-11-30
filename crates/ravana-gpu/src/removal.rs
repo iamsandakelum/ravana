@@ -95,6 +95,7 @@ fn report(device: &ID3D12Device) {
         memory = crate::pressure::figures(),
         "the graphics device was lost"
     );
+    crate::ledger::lost();
     let Ok(records) = device.cast::<ID3D12DeviceRemovedExtendedData>() else {
         return;
     };

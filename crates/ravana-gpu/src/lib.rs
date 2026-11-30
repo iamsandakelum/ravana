@@ -6,6 +6,7 @@
 
 mod arena;
 mod barrier;
+mod budget;
 mod calls;
 mod capture;
 mod descriptor;
@@ -21,6 +22,7 @@ mod frame;
 mod gate;
 mod group;
 mod host;
+mod ledger;
 mod list;
 mod memory;
 mod names;
@@ -37,6 +39,7 @@ mod record;
 mod refresh;
 mod remap;
 mod removal;
+mod residency;
 mod resource;
 mod ring;
 mod sampler;

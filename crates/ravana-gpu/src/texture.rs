@@ -27,6 +27,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
 
 use crate::host::host;
+use crate::ledger::Kind;
 use crate::vram;
 
 /// Resource flag: the texture is a render target.
@@ -182,6 +183,8 @@ pub(crate) struct HostTexture {
     piece: Option<vram::Piece>,
     /// Bytes of video memory it takes.
     bytes: u64,
+    /// What it holds, as the memory ledger counts it.
+    kind: Kind,
     /// The groups of shader-visible views made of it.
     groups: Mutex<Vec<Group>>,
     /// The colour twin shaders write instead of it, made the first time
@@ -307,6 +310,7 @@ impl Drop for HostTexture {
             crate::views::release(group.slots);
         }
         count_live(self.piece.is_some(), self.bytes, false);
+        crate::ledger::sub(self.kind, self.bytes, self.piece.is_some());
         if let Some(piece) = self.piece.take() {
             vram::give_back(piece);
         }
@@ -363,6 +367,7 @@ fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
         )
     };
     if let Err(error) = made {
+        crate::ledger::out_of_memory(&error);
         tracing::warn!(target: "d3d12", %error, format = desc.Format.0, width = desc.Width, height = desc.Height, "a depth texture shaders write has no colour twin");
         return None;
     }
@@ -370,6 +375,7 @@ fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
     let bytes =
         unsafe { device.GetResourceAllocationInfo2(0, 1, &raw const twin, None) }.SizeInBytes;
     count_live(false, bytes, true);
+    crate::ledger::add(Kind::Twins, bytes, false);
     Some(Arc::new(HostTexture {
         resource: resource?,
         console: depth.console,
@@ -377,6 +383,7 @@ fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
         casts: &[],
         piece: None,
         bytes,
+        kind: Kind::Twins,
         groups: Mutex::new(Vec::new()),
         twin: OnceLock::new(),
     }))
@@ -579,6 +586,18 @@ pub(crate) const fn written_on_gpu(flags: u32) -> bool {
     flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED_ACCESS) != 0
 }
 
+/// What the PC texture of a texture with console resource flags `flags`
+/// holds, as the memory ledger counts it.
+const fn kind_of(flags: u32) -> Kind {
+    if flags & (RENDER_TARGET | DEPTH_STENCIL) != 0 {
+        Kind::Targets
+    } else if flags & UNORDERED_ACCESS != 0 {
+        Kind::Written
+    } else {
+        Kind::Textures
+    }
+}
+
 /// Makes the PC texture of console texture `desc`, starting in PC layout
 /// `layout`; `None` when the PC cannot make it, which is logged.
 pub(crate) fn make(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
@@ -610,6 +629,7 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
         .map(|&format| DXGI_FORMAT(format.cast_signed()))
         .collect();
     let castable = (!castable.is_empty()).then_some(castable.as_slice());
+    let kind = kind_of(desc.flags);
     let placing = std::time::Instant::now();
     if !targets
         && casts.is_empty()
@@ -619,6 +639,7 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
         PLACED_MICROS.fetch_add(micros_since(placing), Ordering::Relaxed);
         let bytes = piece.len();
         count_live(true, bytes, true);
+        crate::ledger::add(kind, bytes, true);
         return Some(Arc::new(HostTexture {
             resource,
             console: desc.format,
@@ -626,6 +647,7 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
             casts,
             piece: Some(piece),
             bytes,
+            kind,
             groups: Mutex::new(Vec::new()),
             twin: OnceLock::new(),
         }));
@@ -662,6 +684,7 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
             let bytes =
                 unsafe { device.GetResourceAllocationInfo2(0, 1, &raw const pc, None) }.SizeInBytes;
             count_live(false, bytes, true);
+            crate::ledger::add(kind, bytes, false);
             Some(Arc::new(HostTexture {
                 resource,
                 console: desc.format,
@@ -669,11 +692,15 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
                 casts,
                 piece: None,
                 bytes,
+                kind,
                 groups: Mutex::new(Vec::new()),
                 twin: OnceLock::new(),
             }))
         }
         (made, _) => {
+            if let Err(error) = &made {
+                crate::ledger::out_of_memory(error);
+            }
             tracing::warn!(
                 target: "d3d12",
                 error = ?made.err(),

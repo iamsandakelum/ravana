@@ -1,13 +1,113 @@
-//! Physical memory and commit figures.
+//! Physical memory and commit figures, and how far the pagefiles can still
+//! grow the commit limit.
 
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Memory::{GetProcessHeap, HEAP_SUMMARY, HeapSummary};
 use windows::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::core::PCWSTR;
 
+use crate::wide::to_wide;
 use crate::{SysError, SysResult};
+
+/// Bytes in a GiB.
+const GIB: u64 = 1 << 30;
+
+/// The key that lists the machine's pagefiles.
+const MEMORY_MANAGEMENT: &str =
+    r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
+
+/// Free space a pagefile's growth leaves on its volume.
+const DISK_KEPT: u64 = 8 * GIB;
+
+/// One of the machine's pagefiles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pagefile {
+    /// The root of its volume, as `C:\`.
+    pub root: String,
+    /// The most it may grow to in bytes, when set by hand; `None` when
+    /// Windows manages its size.
+    pub most: Option<u64>,
+}
+
+/// The machine's pagefiles as the registry lists them; empty when the list
+/// cannot be read.
+#[must_use]
+pub fn pagefiles() -> Vec<Pagefile> {
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| String::from("C:"));
+    crate::registry::read_strings(MEMORY_MANAGEMENT, "PagingFiles")
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|entry| parse_pagefile(entry, &drive))
+        .collect()
+}
+
+/// One `PagingFiles` entry, `<path> [<initial MB> <most MB>]`: no most or
+/// a most of 0 means Windows manages its size, and the drive `?:` is
+/// `system_drive`'s.
+fn parse_pagefile(entry: &str, system_drive: &str) -> Option<Pagefile> {
+    let mut words = entry.split_whitespace();
+    let letter = match words.next()?.as_bytes() {
+        [b'?', b':', ..] => *system_drive.as_bytes().first()?,
+        [letter, b':', ..] => *letter,
+        _ => return None,
+    };
+    let most = words
+        .nth(1)
+        .and_then(|most| most.parse::<u64>().ok())
+        .filter(|&most| most > 0)
+        .map(|most| most << 20);
+    letter.is_ascii_alphabetic().then(|| Pagefile {
+        root: format!("{}:\\", char::from(letter.to_ascii_uppercase())),
+        most,
+    })
+}
+
+/// The size and free space of the volume at `root`, in bytes.
+fn volume(root: &str) -> Option<(u64, u64)> {
+    let wide = to_wide(root);
+    let mut free = 0_u64;
+    let mut total = 0_u64;
+    unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(wide.as_ptr()),
+            Some(&raw mut free),
+            Some(&raw mut total),
+            None,
+        )
+    }
+    .ok()?;
+    Some((total, free))
+}
+
+/// How far the commit limit can still grow, in bytes, `status` being the
+/// figures now: each pagefile up to its most, or one Windows manages up to
+/// three times the memory (at least 4 GiB) and an eighth of its volume,
+/// less the pagefiles' size now, and no more than the free space of their
+/// volumes less 8 GiB each.
+#[must_use]
+pub fn pagefile_growth(status: &MemoryStatus) -> u64 {
+    let mut most = 0_u64;
+    let mut room = 0_u64;
+    let mut roots: Vec<String> = Vec::new();
+    for file in pagefiles() {
+        let Some((total, free)) = volume(&file.root) else {
+            continue;
+        };
+        most += file
+            .most
+            .unwrap_or_else(|| (3 * status.total_physical).max(4 * GIB).min(total / 8));
+        if !roots.contains(&file.root) {
+            room += free.saturating_sub(DISK_KEPT);
+            roots.push(file.root);
+        }
+    }
+    let now = status.commit_limit.saturating_sub(status.total_physical);
+    most.saturating_sub(now).min(room)
+}
 
 /// The machine's memory figures, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +194,43 @@ pub fn process() -> ProcessMemory {
 
 #[cfg(test)]
 mod tests {
-    use super::{process, status};
+    use super::{Pagefile, pagefile_growth, parse_pagefile, process, status};
+
+    /// Entries name their volume and their most, or none for a size
+    /// Windows manages.
+    #[test]
+    fn pagefile_entries_parse() {
+        let file = |root: &str, most: Option<u64>| Pagefile {
+            root: String::from(root),
+            most,
+        };
+        assert_eq!(
+            parse_pagefile(r"?:\pagefile.sys", "C:"),
+            Some(file(r"C:\", None))
+        );
+        assert_eq!(
+            parse_pagefile(r"d:\pagefile.sys 0 0", "C:"),
+            Some(file(r"D:\", None))
+        );
+        assert_eq!(
+            parse_pagefile(r"C:\pagefile.sys 16384 49152", "C:"),
+            Some(file(r"C:\", Some(49152 << 20)))
+        );
+        assert_eq!(
+            parse_pagefile(r"e:\pagefile.sys 4096", "C:"),
+            Some(file(r"E:\", None))
+        );
+        assert_eq!(parse_pagefile("", "C:"), None);
+        assert_eq!(parse_pagefile("pagefile.sys", "C:"), None);
+        assert_eq!(parse_pagefile(r"1:\pagefile.sys", "C:"), None);
+    }
+
+    /// The pagefiles' growth never exceeds what their volumes could hold.
+    #[test]
+    fn growth_is_bounded() {
+        let figures = status().unwrap();
+        assert!(pagefile_growth(&figures) < 1 << 50);
+    }
 
     /// The process has private memory and a working set.
     #[test]

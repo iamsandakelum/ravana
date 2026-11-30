@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 /// Bytes of one block.
-const BLOCK: u64 = 64 << 20;
+pub(crate) const BLOCK: u64 = 64 << 20;
 
 /// The largest piece handed out; larger textures are committed.
 const LARGEST: u64 = BLOCK / 2;
@@ -250,8 +250,12 @@ fn block(device: &ID3D12Device10, targets: bool) -> Option<Block> {
     };
     let mut heap: Option<ID3D12Heap> = None;
     unsafe { device.CreateHeap(&raw const desc, &raw mut heap) }
-        .inspect_err(|error| tracing::warn!(target: "d3d12", %error, "no block of texture memory"))
+        .inspect_err(|error| {
+            crate::ledger::out_of_memory(error);
+            tracing::warn!(target: "d3d12", %error, "no block of texture memory");
+        })
         .ok()?;
+    crate::budget::made(BLOCK);
     Some(Block {
         heap: heap?,
         free: std::iter::once(0..BLOCK).collect(),

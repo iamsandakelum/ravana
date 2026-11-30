@@ -590,10 +590,20 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 
 Every five seconds the log says what holds memory: the game's own memory,
 the PC textures and the video memory blocks they sit in, upload memory and
-command lists, beside the card's use against its budget. `memory=debug` adds
-a walk over the process's memory that names its largest private allocations.
+command lists, beside the card's use against its budget. Two more lines split
+it by kind: the card's memory by what it holds (render targets, depth twins,
+textures shaders write, the other textures, their blocks and Ravana's own,
+the rest being the driver's), and the process's memory by what it is spent on
+(the card's memory, the game's memory pinned for the card, uploads, the
+process heap and pipelines). `memory=debug` adds a walk over the process's
+memory that names its largest private allocations.
 
-Two more switches help with graphics reports:
+This helps with memory reports:
+
+- `RAVANA_VRAM_BUDGET_MB=4096` counts the card's budget as no more than
+  that (2048 at least), to see how a smaller card would fare.
+
+These help with graphics reports:
 
 - `RAVANA_CAPTURE=150,300,900` saves the frames the game shows at those counts
   as PNG files beside the log, and logs a hash of each so two runs can be

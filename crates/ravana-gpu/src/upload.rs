@@ -83,6 +83,9 @@ static TRUSTED: AtomicU64 = AtomicU64::new(0);
 /// counted.
 static UPLOAD_MICROS: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes of the staging buffer kept for the copies.
+static STAGING_BYTES: AtomicU64 = AtomicU64::new(0);
+
 /// What uploads did since they were last counted.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Uploaded {
@@ -318,6 +321,11 @@ pub(crate) fn pending() -> u64 {
     PENDING.load(Ordering::Relaxed)
 }
 
+/// Bytes of upload memory kept for the copies.
+pub(crate) fn staging_bytes() -> u64 {
+    STAGING_BYTES.load(Ordering::Relaxed)
+}
+
 /// How many uploads have been queued: work submitted now reads what the
 /// first that many upload.
 pub(crate) fn generation() -> u64 {
@@ -399,6 +407,10 @@ fn grown(slot: &mut Option<Staging>, total: u64) -> Option<&Staging> {
     if slot.as_ref().is_none_or(|staging| staging.bytes < total) {
         drop(slot.take());
         *slot = Staging::new(total.max(1).next_multiple_of(STAGING_STEP));
+        STAGING_BYTES.store(
+            slot.as_ref().map_or(0, |staging| staging.bytes),
+            Ordering::Relaxed,
+        );
     }
     slot.as_ref()
 }
