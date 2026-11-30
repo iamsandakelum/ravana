@@ -38,7 +38,8 @@ game's own code on your PC.
 <a href="#faq">FAQ</a> ·
 <a href="#troubleshooting">Troubleshooting</a> ·
 <a href="#status">Status</a> ·
-<a href="#for-developers">For developers</a>
+<a href="#for-developers">For developers</a> ·
+<a href="docs/README.md">Documentation</a>
 
 </div>
 
@@ -764,6 +765,11 @@ that are slow to build are kept on disk so the next start loads them at once.
 ---
 
 ## For developers
+
+The [documentation](docs/README.md) goes deeper: the
+[architecture](docs/dev/architecture.md), the
+[shader translator and pipelines](docs/dev/shaders.md), and
+[diagnostics](docs/dev/diagnostics.md).
 
 ### How it works
 
