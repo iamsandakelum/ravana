@@ -572,7 +572,10 @@ Two more switches help with graphics reports:
   own, so a test run neither changes your progress nor depends on it.
 - `RAVANA_PRESS=A@12,A@20` presses the controller's A button 12 and 20 seconds
   after the game starts reading input, for runs nobody sits at; any button
-  name works (A, B, X, Y, Menu, View, Up, Down, Left, Right, LB, RB, LS, RS).
+  name works (A, B, X, Y, Menu, View, Up, Down, Left, Right, LB, RB, LS, RS),
+  `LS-Up` or `RS-Down` (any direction) pushes a stick fully, `LT` and `RT`
+  pull a trigger, and `+seconds` holds longer than the usual fifth of a
+  second: `RS-Down@87+1.5`.
 
 And two for shader and streaming reports:
 
