@@ -12,6 +12,7 @@ mod copy;
 mod draw;
 mod indirect;
 mod query;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 mod unordered;
@@ -27,7 +28,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::System::Performance::QueryPerformanceCounter;
 
 pub(crate) use self::barriers::{
-    Group, Legacy, counts as barrier_counts, initial_layout, layout_of_state,
+    Group, Legacy, counts as barrier_counts, initial_layout, layout_of_state, twin_copies,
 };
 pub(crate) use self::copy::{Location, counts as copy_counts};
 use self::draw::{Bound, State};
@@ -35,6 +36,7 @@ pub(crate) use self::draw::{
     COMPUTE, DRAW_TIMES, Dropped, GRAPHICS, IndexView, VertexView, counts as draw_counts,
 };
 pub(crate) use self::query::counts as query_counts;
+pub(crate) use self::snapshot::Snapshot;
 pub(crate) use self::unordered::{Values, counts as unordered_counts};
 use crate::fence::Fence;
 use crate::gate::{self, AddressFence, Gate, compare};
@@ -333,8 +335,12 @@ impl Recorder {
 
     /// Writes the GPU's timestamp at title address `va` once the work
     /// before is done: a timestamp query resolved into the arena holding
-    /// `va`. Whether it could.
+    /// `va`, which must be 8-byte aligned as resolves are. Whether it
+    /// could.
     fn write_timestamp(&mut self, va: u64) -> bool {
+        if !va.is_multiple_of(8) {
+            return false;
+        }
         let Some((heap, index)) = query::stamp() else {
             return false;
         };

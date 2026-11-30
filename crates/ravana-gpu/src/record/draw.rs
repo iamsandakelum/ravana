@@ -29,6 +29,7 @@ use crate::pipeline::{
 };
 use crate::stats::Histogram;
 use crate::target::View;
+use ravana_shader::native::{RootKind, RootParameter};
 
 /// The graphics bind point.
 pub(crate) const GRAPHICS: usize = 0;
@@ -75,6 +76,95 @@ pub(super) type Call = (&'static str, [i64; 5]);
 /// and mesh dispatch, not compute dispatches.
 fn name_draws(name: &str) -> bool {
     name != "dispatch"
+}
+
+/// What root parameter `parameter` of a program gives it under `root`, for
+/// traces: the descriptor at the start of a table range, the address of a
+/// root view, or the constants; `None` for samplers the program builds.
+fn describe_read(root: &Root, parameter: &RootParameter) -> Option<String> {
+    let slot = usize::from(parameter.slot);
+    let argument = root.arguments.get(slot).copied().unwrap_or(0);
+    match parameter.kind {
+        RootKind::Table => {
+            let at = argument.wrapping_add(u64::from(parameter.table_offset) * 4);
+            Some(format!(
+                "r{} table {slot} at {at:#x}: {}",
+                parameter.base_register,
+                describe_descriptor(at)
+            ))
+        }
+        RootKind::Descriptor => Some(format!(
+            "r{} view {slot} at {argument:#x}{}",
+            parameter.base_register,
+            if crate::title::title().resolve(argument, 4).is_some() {
+                ""
+            } else {
+                " outside the arenas"
+            }
+        )),
+        RootKind::Constants => {
+            let base = root
+                .console()
+                .and_then(|console| console.param(parameter.slot))
+                .map_or(0, |param| usize::from(param.constant_base));
+            let count = usize::try_from(parameter.dwords).unwrap_or(0);
+            let values = root.constants.get(base..base + count).unwrap_or(&[]);
+            Some(format!("constants {slot}: {values:08x?}"))
+        }
+        RootKind::ResourceHeap => Some(String::from("the resource heap")),
+        RootKind::SamplerHeap => Some(String::from("the sampler heap")),
+        RootKind::StaticSampler | RootKind::Other(_) => None,
+    }
+}
+
+/// What the 32-byte descriptor at title address `at` is, for traces: the
+/// texture its T#'s group shows, a view of nothing, the memory of a V#, or
+/// its words when it is neither.
+fn describe_descriptor(at: u64) -> String {
+    let readable = usize::try_from(at).is_ok_and(|address| ravana_sys::vm::readable(address, 32));
+    if !readable {
+        return String::from("unreadable");
+    }
+    let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
+    if words == [0; 8] {
+        return format!("all zero; {}", crate::trace::descriptor_history(at));
+    }
+    if let Some((group, writable)) = crate::group::named(&words) {
+        if group
+            < crate::group::NULL_GROUPS + u32::try_from(crate::group::NULL_VIEWS.len()).unwrap_or(0)
+        {
+            return String::from("a view of nothing");
+        }
+        let access = if writable { "written" } else { "read" };
+        return crate::trace::group(group).map_or_else(
+            || format!("group {group} {access}, not noted"),
+            |shown| {
+                format!(
+                    "group {group} {access}: texture {:#x} format {} {}x{} {}",
+                    shown.resource,
+                    shown.format,
+                    shown.size[0],
+                    shown.size[1],
+                    if shown.written {
+                        "drawn by the GPU"
+                    } else {
+                        "uploaded"
+                    }
+                )
+            },
+        );
+    }
+    match crate::view::extent([words[0], words[1], words[2], words[3]]) {
+        Some((base, bytes, typed)) => format!(
+            "buffer {base:#x} {bytes} bytes {typed:?}{}",
+            if crate::title::title().resolve(base, bytes).is_some() {
+                ""
+            } else {
+                " outside the arenas"
+            }
+        ),
+        None => format!("words {words:08x?}"),
+    }
 }
 
 /// `bytes` in lowercase hexadecimal.
@@ -311,7 +401,37 @@ impl Default for Root {
     }
 }
 
+impl State {
+    /// The root signature and arguments of bind point `point`.
+    pub(super) fn root(&self, point: usize) -> &Root {
+        &self.roots[point.min(COMPUTE)]
+    }
+
+    /// The pipeline set.
+    pub(super) fn pipeline(&self) -> Option<&Arc<Pipeline>> {
+        self.pipeline.as_ref()
+    }
+
+    /// The index buffer set.
+    pub(super) fn index_view(&self) -> IndexView {
+        self.index
+    }
+
+    /// Vertex buffer `slot`, if one is set there.
+    pub(super) fn vertex_view(&self, slot: usize) -> Option<VertexView> {
+        self.vertices[..self.vertex_count]
+            .get(slot)
+            .copied()
+            .filter(|view| view.va != 0)
+    }
+}
+
 impl Root {
+    /// Root parameter `slot`'s table start or view address.
+    pub(super) fn argument(&self, slot: usize) -> u64 {
+        self.arguments.get(slot).copied().unwrap_or(0)
+    }
+
     /// The game's root signature, if Ravana read it.
     fn console(&self) -> Option<&ConsoleRoot> {
         unsafe { console_root_of(std::ptr::with_exposed_provenance(self.signature)) }
@@ -983,6 +1103,7 @@ impl Recorder {
     ) {
         let started = Instant::now();
         let traced = crate::trace::frame();
+        let snapshot = traced.is_some().then_some(call);
         let drawing = name_draws(call.0);
         let run = traced.filter(|_| drawing).and_then(|_| self.run_key());
         if traced.is_some() && drawing {
@@ -990,6 +1111,9 @@ impl Recorder {
         }
         let dropped = match ready(self) {
             Ok(list) => {
+                if let Some(call) = snapshot {
+                    self.snapshot(&list, call);
+                }
                 record(&list);
                 RECORDED.fetch_add(1, Ordering::Relaxed);
                 None
@@ -1054,6 +1178,29 @@ impl Recorder {
                     .map(|stage| hex(&stage.digest))
                     .collect()
             });
+        let reads: Vec<String> = state
+            .pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.built())
+            .and_then(|built| built.as_ref().ok())
+            .map_or_else(Vec::new, |built| {
+                let point = if name_draws(name) { GRAPHICS } else { COMPUTE };
+                built
+                    .stages
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(index, stage)| {
+                        stage
+                            .layout
+                            .iter()
+                            .filter_map(move |parameter| {
+                                describe_read(&state.roots[point], parameter)
+                                    .map(|read| format!("stage {index} {read}"))
+                            })
+                            .collect::<Vec<String>>()
+                    })
+                    .collect()
+            });
         let viewport = state.viewports[..state.viewport_count]
             .first()
             .map(|at| [at.TopLeftX, at.TopLeftY, at.Width, at.Height]);
@@ -1074,6 +1221,7 @@ impl Recorder {
             viewport = ?viewport,
             scissor = ?scissor,
             topology = state.topology,
+            reads = ?reads,
             "traced draw"
         );
         if dropped.is_none() && name_draws(name) {

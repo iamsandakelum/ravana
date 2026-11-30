@@ -4,10 +4,12 @@
 //! and every texture it draws, clears or copies into is copied back once
 //! its work is done and saved beside the frame itself.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::capture::Pending;
+use crate::record::Snapshot;
 use crate::texture::HostTexture;
 
 /// Textures one frame's copies keep at most.
@@ -24,6 +26,109 @@ static TOUCHED: Mutex<Vec<Touched>> = Mutex::new(Vec::new());
 
 /// The copies made within the traced frame's lists.
 static CHECKPOINTS: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
+
+/// What the traced frame's draws read, copied by the GPU.
+static SNAPSHOTS: Mutex<Vec<Snapshot>> = Mutex::new(Vec::new());
+
+/// Snapshots one frame keeps at most.
+const MOST_SNAPSHOTS: usize = 64;
+
+/// Descriptor writes Ravana made, by 4 KiB page, while frames are to be
+/// traced: the slot, the call that wrote it and its first words.
+static WRITES: Mutex<Option<HashMap<u64, Vec<Write>>>> = Mutex::new(None);
+
+/// A descriptor write: the slot, the call that made it and its first
+/// words.
+type Write = (u64, &'static str, [u32; 4]);
+
+/// Writes kept per page.
+const WRITES_PER_PAGE: usize = 64;
+
+/// Keeps `snapshot`, what a draw of the traced frame read.
+pub(crate) fn snapshot(snapshot: Snapshot) {
+    let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if snapshots.len() < MOST_SNAPSHOTS {
+        snapshots.push(snapshot);
+    }
+}
+
+/// Notes that `call` wrote the descriptor at `slot`, starting with `words`,
+/// while frames are to be traced.
+pub(crate) fn note_descriptor(slot: u64, call: &'static str, words: [u32; 4]) {
+    if crate::capture::wanted().is_empty() {
+        return;
+    }
+    if let Some(frame) = frame() {
+        let callers = crate::watch::callers();
+        tracing::debug!(target: "d3d12", frame, slot = format_args!("{slot:#x}"), call, words = format_args!("{words:08x?}"), callers = format_args!("{callers:#x?}"), "traced descriptor write");
+    }
+    let mut writes = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+    let page = writes
+        .get_or_insert_with(HashMap::new)
+        .entry(slot >> 12)
+        .or_default();
+    if page.len() >= WRITES_PER_PAGE {
+        page.remove(0);
+    }
+    page.push((slot, call, words));
+}
+
+/// The descriptor writes noted at `slot`, and how many others its page
+/// had, for traces.
+pub(crate) fn descriptor_history(slot: u64) -> String {
+    let writes = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(page) = writes.as_ref().and_then(|map| map.get(&(slot >> 12))) else {
+        return String::from("no descriptor written in its page");
+    };
+    let here: Vec<String> = page
+        .iter()
+        .filter(|write| write.0 == slot)
+        .map(|write| format!("{} {:08x?}", write.1, write.2))
+        .collect();
+    format!("written here: {here:?}; {} writes in its page", page.len())
+}
+
+/// What each group of texture views shows, by its first slot, kept while
+/// frames are to be traced.
+static GROUPS: Mutex<Option<HashMap<u32, Shown>>> = Mutex::new(None);
+
+/// What a group of texture views shows: the console texture, as an
+/// address, the views' PC format, the texture's size, and whether the GPU
+/// writes it rather than Ravana uploading it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Shown {
+    /// The console texture, as an address.
+    pub(crate) resource: u64,
+    /// The views' PC format.
+    pub(crate) format: u32,
+    /// The texture's width and height.
+    pub(crate) size: [u32; 2],
+    /// Whether the GPU writes it.
+    pub(crate) written: bool,
+}
+
+/// Notes that the group of views from slot `first` shows `shown`, when
+/// frames are to be traced.
+pub(crate) fn note_group(first: u32, shown: Shown) {
+    if crate::capture::wanted().is_empty() {
+        return;
+    }
+    GROUPS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(first, shown);
+}
+
+/// What the group of views from slot `first` shows, if it was noted.
+pub(crate) fn group(first: u32) -> Option<Shown> {
+    GROUPS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()?
+        .get(&first)
+        .copied()
+}
 
 /// A texture a traced frame wrote.
 #[derive(Debug, Clone)]
@@ -69,21 +174,38 @@ pub(crate) fn frame() -> Option<u64> {
     }
 }
 
+/// What a traced frame left: the textures it touched, the copies made
+/// within its lists, and what its draws read.
+#[derive(Debug)]
+pub(crate) struct Traced {
+    /// The textures it drew, cleared or copied into.
+    pub(crate) touched: Vec<Touched>,
+    /// The copies of its runs of draws.
+    pub(crate) checkpoints: Vec<Pending>,
+    /// What its draws read.
+    pub(crate) snapshots: Vec<Snapshot>,
+}
+
 /// The game presented its frame `number`: the frame after it is traced
-/// when it is one to capture. Returns what frame `number` touched and the
-/// copies made within its lists, when it was traced.
-pub(crate) fn presented(number: u64) -> Option<(Vec<Touched>, Vec<Pending>)> {
+/// when it is one to capture. Returns what frame `number` left, when it
+/// was traced.
+pub(crate) fn presented(number: u64) -> Option<Traced> {
     let next = if crate::capture::wanted().contains(&(number + 1)) {
         number + 1
     } else {
         0
     };
     let traced = FRAME.swap(next, Ordering::Relaxed) == number;
-    traced.then(|| {
-        (
-            std::mem::take(&mut *touched()),
-            std::mem::take(&mut *checkpoints()),
-        )
+    if !traced {
+        crate::watch::report();
+    }
+    if next != 0 {
+        crate::watch::watch_wanted();
+    }
+    traced.then(|| Traced {
+        touched: std::mem::take(&mut *touched()),
+        checkpoints: std::mem::take(&mut *checkpoints()),
+        snapshots: std::mem::take(&mut *SNAPSHOTS.lock().unwrap_or_else(PoisonError::into_inner)),
     })
 }
 

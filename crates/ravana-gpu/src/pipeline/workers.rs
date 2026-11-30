@@ -36,7 +36,9 @@ const LISTED: usize = 16;
 /// game's own needs come first.
 const FREE_FLOOR_MIB: u64 = 4096;
 
-/// The free physical memory below which no background worker builds.
+/// The free commit below which no background worker builds: with the
+/// arenas pinning most of the PC's memory, free physical memory stays low
+/// while commit is what building pipelines takes.
 const LOW_FLOOR: u64 = 2048 << 20;
 
 /// Whether a background worker is building while memory is short.
@@ -79,12 +81,15 @@ fn free_floor() -> u64 {
 /// Waits while free physical memory or free commit is below
 /// [`free_floor`], and once waiting until [`RESUME_MARGIN`] more is free,
 /// logging when background building slows and resumes. While at least
-/// [`LOW_FLOOR`] is free one worker at a time goes on, with the right it
-/// returns.
+/// [`LOW_FLOOR`] of commit is free one worker at a time goes on, however
+/// little physical memory is, with the right it returns.
 fn wait_for_memory() -> Option<LowBuilder> {
     loop {
-        let free = ravana_sys::memory::status().map_or(u64::MAX, |status| {
-            status.available_physical.min(status.commit_available)
+        let (free, commit) = ravana_sys::memory::status().map_or((u64::MAX, u64::MAX), |status| {
+            (
+                status.available_physical.min(status.commit_available),
+                status.commit_available,
+            )
         });
         let floor = if SHORT_OF_MEMORY.load(Ordering::Acquire) {
             free_floor() + RESUME_MARGIN
@@ -102,7 +107,7 @@ fn wait_for_memory() -> Option<LowBuilder> {
         if !short {
             return None;
         }
-        if free >= LOW_FLOOR
+        if commit >= LOW_FLOOR
             && LOW_BUILDER
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
@@ -313,16 +318,22 @@ fn note(why: &Why, example: &str) {
     }
 }
 
-/// Logs root parameters a program's recipe leaves out, once per kind.
-pub(crate) fn note_skipped(skipped: &[RootParameter]) {
-    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// How many programs whose root parameters a recipe leaves out are named
+/// in the log.
+const SKIPPED_NAMED: usize = 16;
+
+/// Logs root parameters the recipe of the program of container `digest`
+/// leaves out, for the first few programs.
+pub(crate) fn note_skipped(skipped: &[RootParameter], digest: &[u8; 16]) {
+    static SEEN: Mutex<Vec<[u8; 16]>> = Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if seen.len() >= SKIPPED_NAMED || seen.contains(digest) {
+        return;
+    }
+    seen.push(*digest);
+    let program = format!("{:032x}", u128::from_be_bytes(*digest));
     for parameter in skipped {
-        let kind = format!("{:?}", parameter.kind);
-        if !seen.contains(&kind) {
-            tracing::warn!(target: "pipelines", kind, user_data = parameter.user_data, dwords = parameter.dwords, "a root parameter no context carries");
-            seen.push(kind);
-        }
+        tracing::warn!(target: "pipelines", program, kind = ?parameter.kind, user_data = parameter.user_data, dwords = parameter.dwords, slot = parameter.slot, "a root parameter no context carries");
     }
 }
 

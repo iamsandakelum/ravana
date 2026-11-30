@@ -271,6 +271,8 @@ pub(crate) struct StageInfo {
     /// The digest of its program's container, which names the program in
     /// traces and the translation cache.
     pub(crate) digest: [u8; 16],
+    /// Where its root parameters arrive, for traces of what it reads.
+    pub(crate) layout: Arc<[RootParameter]>,
 }
 
 impl StageInfo {
@@ -286,6 +288,7 @@ impl StageInfo {
             code: Arc::from(Vec::new()),
             code_address: OnceLock::new(),
             digest: [0; 16],
+            layout: Arc::from(Vec::new()),
         }
     }
 
@@ -430,6 +433,7 @@ pub(crate) mod tests {
             code: Arc::from(vec![0_u8; 8]),
             code_address: OnceLock::new(),
             digest: [0; 16],
+            layout: Arc::from(Vec::new()),
         };
         let root = console_root();
         let inputs = RootInputs {

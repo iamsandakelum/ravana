@@ -4,6 +4,7 @@
 //! after; slots Ravana has not written log their offset and fail.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12Device1, ID3D12Device2, ID3D12Device3, ID3D12Device4, ID3D12Device5,
@@ -13,8 +14,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::{GUID, IUnknown, Interface};
 
 use crate::object::{
-    E_INVALIDARG, E_NOINTERFACE, E_POINTER, Object, S_FALSE, S_OK, SLOTS, Table, fixed_count, kind,
-    missing_slots,
+    E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, Object, S_FALSE, S_OK, SLOTS, Table,
+    fixed_count, kind, missing_slots,
 };
 use crate::{descriptor, features, fence, frame, list, pipeline, queue, resource, sampler, target};
 
@@ -91,6 +92,7 @@ static TABLE: Table = Table({
     slots[81] = frame::statistics as *const ();
     slots[86] = pipeline::create_stream as *const ();
     slots[108] = resource::allocation_info2 as *const ();
+    slots[55] = unknown_1b8 as *const ();
     slots[127] = resource::create_committed3 as *const ();
     slots[133] = resource::create_at_address as *const ();
     slots
@@ -203,6 +205,41 @@ extern "system" fn removed_reason(_this: *mut c_void) -> i32 {
 /// Methods that only configure console debugging: accepted.
 extern "system" fn accept(_this: *mut c_void) -> i32 {
     S_OK
+}
+
+/// Device method 0x1b8, which Ravana does not know: the first call's
+/// arguments, and the first words where each points when it is readable,
+/// are logged; it fails as methods Ravana lacks do.
+extern "system" fn unknown_1b8(
+    _this: *mut c_void,
+    first: u64,
+    second: u64,
+    third: u64,
+    fourth: u64,
+    fifth: u64,
+    sixth: u64,
+) -> i32 {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        let arguments = [first, second, third, fourth, fifth, sixth];
+        let memory = arguments.map(|argument| {
+            usize::try_from(argument)
+                .ok()
+                .filter(|&address| ravana_sys::vm::readable(address, 64))
+                .map(|address| unsafe {
+                    std::ptr::with_exposed_provenance::<[u32; 16]>(address).read_unaligned()
+                })
+        });
+        let callers = crate::watch::callers();
+        tracing::warn!(
+            target: "d3d12",
+            arguments = format_args!("{arguments:#x?}"),
+            memory = format_args!("{memory:08x?}"),
+            callers = format_args!("{callers:#x?}"),
+            "device method 0x1b8, which Ravana does not know, was called"
+        );
+    }
+    E_NOTIMPL
 }
 
 #[cfg(test)]

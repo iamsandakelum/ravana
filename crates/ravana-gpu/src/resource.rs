@@ -1136,6 +1136,48 @@ pub(crate) fn target_for_tests(width: u32, height: u32, format: u32) -> *mut c_v
     }
 }
 
+/// A console 16-bit depth texture of `width` by `height` texels that
+/// shaders may read, committed, for tests of lists.
+#[cfg(test)]
+pub(crate) fn depth_for_tests(width: u32, height: u32) -> *mut c_void {
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width: u64::from(width),
+        height,
+        depth_or_array: 1,
+        mips: 1,
+        format: 55,
+        samples: 1,
+        quality: 0,
+        layout: 0,
+        flags: 2,
+    };
+    let heap = HeapProperties {
+        kind: 1,
+        ..HeapProperties::default()
+    };
+    let iid = <ID3D12Resource as Interface>::IID;
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let made = unsafe {
+        create_committed(
+            std::ptr::null_mut(),
+            &raw const heap,
+            0,
+            &raw const desc,
+            0,
+            std::ptr::null(),
+            &raw const iid,
+            &raw mut out,
+        )
+    };
+    if made == S_OK {
+        out
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
 /// A console buffer of `bytes` over memory at title address `address`,
 /// as the game makes one over memory it mapped, for tests of lists.
 #[cfg(test)]
