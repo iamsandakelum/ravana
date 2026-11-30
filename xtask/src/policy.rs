@@ -31,8 +31,12 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Binary files the repository carries on purpose, by path: the program's
-/// icon. They still keep to the size limit and the forbidden signatures.
-const ALLOWED_BINARIES: &[&str] = &["apps/ravana/ravana.ico"];
+/// icon and the logo shown on the game's start screen, both Ravana's own.
+/// They still keep to the size limit and the forbidden signatures.
+const ALLOWED_BINARIES: &[&str] = &[
+    "apps/ravana/ravana.ico",
+    "crates/ravana-gpu/src/splash/logo.png",
+];
 
 /// Leading signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
@@ -189,6 +193,20 @@ mod tests {
         assert_eq!(check("apps/ravana/ravana.ico", &icon), none);
         assert_ne!(check("assets/other.ico", &icon), none);
         assert_ne!(check("apps/ravana/ravana.ico", b"MZ\x90\x00"), none);
+    }
+
+    /// The logo is allowed by its path alone, and still refused when it
+    /// carries a forbidden signature.
+    #[test]
+    fn logo_is_allowed_by_path() {
+        let logo = [0x89_u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let none: Vec<String> = Vec::new();
+        assert_eq!(check("crates/ravana-gpu/src/splash/logo.png", &logo), none);
+        assert_ne!(check("crates/ravana-gpu/src/splash/other.png", &logo), none);
+        assert_ne!(
+            check("crates/ravana-gpu/src/splash/logo.png", b"MZ\x90\x00"),
+            none
+        );
     }
 
     /// A binary signature is refused even under an allowed extension.

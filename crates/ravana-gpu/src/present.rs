@@ -61,9 +61,9 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_FRAME_PRESENTATION_MODE_COMPOSED, DXGI_FRAME_STATISTICS, DXGI_FRAME_STATISTICS_MEDIA,
     DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
-    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory2, IDXGIFactory5,
-    IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChainMedia,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, DXGI_USAGE_SHADER_INPUT, IDXGIAdapter1, IDXGIFactory1,
+    IDXGIFactory2, IDXGIFactory5, IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChainMedia,
 };
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::System::Threading::{
@@ -73,6 +73,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 use windows::core::Interface;
 
 use crate::host;
+use crate::splash::Splash;
 use crate::sync::Signalled;
 use crate::texture::HostTexture;
 
@@ -367,7 +368,7 @@ fn client_size(window: HWND) -> (u32, u32) {
 
 /// A barrier moving all of `resource` from `before` to `after`. It does not
 /// hold a reference of its own to the resource.
-fn transition(
+pub(crate) fn transition(
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
@@ -427,6 +428,8 @@ struct Presenter {
     /// What draws frames into the buffers; `None` when it could not be
     /// made, and frames stay black.
     blit: Option<Blit>,
+    /// Ravana's logo over the game's start screen, until it is over.
+    splash: Option<Splash>,
     /// Whether a frame-latency slot was taken that no present gave back.
     holding: bool,
     /// The last order value the presenter's queue signalled done.
@@ -485,6 +488,24 @@ enum Tearing {
     Allowed,
     /// The card refused a present asking for it, so none asks any more.
     Refused,
+}
+
+/// A swap chain of `desc` in `window`, shown from `queue`, its buffers
+/// readable by programs too where the card allows it, as the logo on the
+/// start screen reads them.
+fn chain(
+    factory: &IDXGIFactory2,
+    queue: &ID3D12CommandQueue,
+    window: HWND,
+    desc: &DXGI_SWAP_CHAIN_DESC1,
+) -> windows::core::Result<IDXGISwapChain3> {
+    let readable = DXGI_SWAP_CHAIN_DESC1 {
+        BufferUsage: DXGI_USAGE(desc.BufferUsage.0 | DXGI_USAGE_SHADER_INPUT.0),
+        ..*desc
+    };
+    unsafe { factory.CreateSwapChainForHwnd(queue, window, &raw const readable, None, None) }
+        .or_else(|_| unsafe { factory.CreateSwapChainForHwnd(queue, window, desc, None, None) })?
+        .cast()
 }
 
 /// The swap chain's flags: waitable, and showing frames between refreshes
@@ -679,7 +700,12 @@ fn blit_root(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     clippy::cast_precision_loss,
     reason = "window sizes are far below 2^24"
 )]
-fn fitted(width: f32, height: f32, buffer: (u32, u32), place: [f32; 4]) -> D3D12_VIEWPORT {
+pub(crate) fn fitted(
+    width: f32,
+    height: f32,
+    buffer: (u32, u32),
+    place: [f32; 4],
+) -> D3D12_VIEWPORT {
     let (buffer_width, buffer_height) = (buffer.0 as f32, buffer.1 as f32);
     let area = [
         place[0] * buffer_width,
@@ -733,9 +759,7 @@ impl Presenter {
             Flags: flags.0.cast_unsigned(),
             ..Default::default()
         };
-        let swap_chain: IDXGISwapChain3 =
-            unsafe { factory.CreateSwapChainForHwnd(&queue, window, &raw const desc, None, None) }?
-                .cast()?;
+        let swap_chain = chain(&factory, &queue, window, &desc)?;
         let parent: IDXGIFactory1 = unsafe { swap_chain.GetParent() }?;
         let _ = unsafe { parent.MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER) };
         let latency: IDXGISwapChain2 = swap_chain.cast()?;
@@ -779,6 +803,7 @@ impl Presenter {
             size,
             flags,
             blit: None,
+            splash: None,
             holding: false,
             released: 0,
             tearing: if tearing && !vsync {
@@ -796,6 +821,7 @@ impl Presenter {
         presenter.blit = Blit::new(&presenter.device)
             .inspect_err(|error| tracing::warn!(target: "d3d12", error, "frames cannot be drawn into the window; they stay black"))
             .ok();
+        presenter.splash = Splash::new(&presenter.device, BUFFERS as usize);
         presenter.make_targets()?;
         tracing::info!(target: "d3d12", width = size.0, height = size.1, tearing, vsync, "frames are shown in the game's window");
         presenter.note_route();
@@ -867,16 +893,15 @@ impl Presenter {
         self.released = value;
     }
 
-    /// Draws `shown` into buffer `index`, the target the list renders to.
+    /// Draws `shown` into buffer `index`, the target the list renders to;
+    /// where it went, when it was drawn.
     #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         reason = "texture and window sizes are far below 2^24"
     )]
-    fn draw(&self, shown: &Shown, index: usize) {
-        let Some(blit) = &self.blit else {
-            return;
-        };
+    fn draw(&self, shown: &Shown, index: usize) -> Option<D3D12_VIEWPORT> {
+        let blit = self.blit.as_ref()?;
         let texture = shown.texture.resource();
         let desc = unsafe { texture.GetDesc() };
         let (width, height) = (u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height);
@@ -960,6 +985,21 @@ impl Presenter {
         unsafe { list.OMSetRenderTargets(1, Some(&raw const target), false, None) };
         unsafe { list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
         unsafe { list.DrawInstanced(3, 1, 0, 0) };
+        Some(viewport)
+    }
+
+    /// Lets the logo on the start screen read what buffer `index`'s last
+    /// frame found and free what the card is done with, before the buffer
+    /// is recorded again for the game's frame `order`; the logo goes once
+    /// it is over.
+    fn before_splash(&mut self, index: usize, order: Option<u64>) {
+        let Some(splash) = self.splash.as_mut() else {
+            return;
+        };
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        if !splash.before(index, completed, order) {
+            self.splash = None;
+        }
     }
 
     /// Shows one frame, `shown` drawn into it when there is one, once the
@@ -981,6 +1021,7 @@ impl Presenter {
         let index = unsafe { self.swap_chain.GetCurrentBackBufferIndex() } as usize;
         let missing = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
         self.wait_for(self.pending.get(index).copied().unwrap_or(0))?;
+        self.before_splash(index, value);
         let allocator = self.allocators.get(index).ok_or_else(missing)?;
         unsafe { allocator.Reset() }?;
         unsafe { self.list.Reset(allocator, None) }?;
@@ -996,8 +1037,11 @@ impl Presenter {
             self.list
                 .ClearRenderTargetView(self.target(index), &BLANK, None);
         };
-        if let Some(shown) = shown {
-            self.draw(shown, index);
+        if let Some(shown) = shown
+            && let Some(viewport) = self.draw(shown, index)
+            && let Some(splash) = self.splash.as_mut()
+        {
+            splash.record(&self.list, index, buffer, &viewport, self.signalled + 1);
         }
         unsafe {
             self.list.ResourceBarrier(&[transition(
@@ -1020,6 +1064,7 @@ impl Presenter {
                 &self.queue,
                 shown.texture.resource(),
                 shown.texture.view_format(0),
+                buffer,
                 value,
             );
         }

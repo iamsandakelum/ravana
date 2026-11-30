@@ -13,6 +13,14 @@ pub mod press;
 
 pub use pad::Pad;
 
+/// Has `listener` told of the buttons the game sees pressed on the pad:
+/// each time it takes a reading newer than those it took before, the
+/// buttons that reading holds that the one before did not. Only the first
+/// listener counts.
+pub fn on_press(listener: fn(u32)) {
+    gameinput::on_press(listener);
+}
+
 /// The address of Ravana's implementation of the export with `ordinal`
 /// imported from `dll`, if Ravana has one.
 pub fn find_ordinal(dll: &str, ordinal: u16) -> Option<usize> {

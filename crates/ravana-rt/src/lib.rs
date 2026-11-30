@@ -57,6 +57,7 @@ fn bootstrap() -> Result<u32, String> {
         .unwrap_or_default();
     ravana_hle::configure(console);
     ravana_hle::on_graphics_memory(ravana_gpu::memory_event);
+    ravana_input::on_press(left_start_screen);
     ravana_gpu::configure(console);
     if let Ok(spec) = std::env::var("RAVANA_WARM") {
         return Ok(ravana_gpu::warm(&spec));
@@ -95,6 +96,14 @@ fn bootstrap() -> Result<u32, String> {
     tracing::info!("entering the game");
     let entry = image.address(boot.entry);
     Ok(call_entry(entry))
+}
+
+/// Tells the logo on the start screen of each press of A or Y the game
+/// takes, which leave that screen.
+fn left_start_screen(buttons: u32) {
+    if buttons & (ravana_input::pad::A | ravana_input::pad::Y) != 0 {
+        ravana_gpu::start_screen_left();
+    }
 }
 
 /// Puts the process ahead of ordinary programs before the game's first

@@ -286,8 +286,11 @@ in a window and again to go back.
 That is where development stands today. Every request the game makes on the
 way in is answered (`stubbed=0`), the frame counter shows it running its own
 frame loop at 30 frames per second, and its start screen is drawn and shown.
-The log names each display, the route frames take to it (`presented through:
-direct scanout` or `composed`) and how even the frames are.
+While it waits for you to press Enter or pick an account, Ravana's logo fills
+the empty space above the prompts, drawn over the game's own picture; it is
+gone, with all its memory, the moment you move on. The log names each display,
+the route frames take to it (`presented through: direct scanout` or
+`composed`) and how even the frames are.
 
 At a refresh rate that is a multiple of 30 (60, 90, 120 or 240 Hz) every frame
 stays on screen for exactly 33.3 ms with nothing to set: each one waits for the
@@ -348,6 +351,7 @@ place wins:
 | Log detail | | `RAVANA_LOG`, for example `info,storage=debug` | |
 | Start in a window | | `RAVANA_WINDOWED=1` | |
 | Wait for each refresh even on a variable-refresh display | | `RAVANA_PRESENT=vsync` | |
+| No Ravana logo on the start screen | | `RAVANA_LOGO=0` | |
 
 ## Controls
 
