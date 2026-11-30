@@ -12,6 +12,11 @@
 //! at a branch on `EXEC` being zero or on a mask of a condition both halves
 //! hold alike, what it skips or runs apart keeps its lanes off, meets no
 //! barrier, and changes nothing it reads after.
+//!
+//! In a group of one wave the halves also trade: words of masks a count
+//! reads, lanes' values, turns at one place of the data share, and whether
+//! a mask a branch tests is zero over the wave, so that both take a branch
+//! no half could skip alone as the console does.
 
 use super::cfg::{BasicBlock, Exit};
 use super::places::{self, Group, Place};
@@ -1302,18 +1307,22 @@ fn placed(instruction: &Instruction) -> Vectors {
     )
 }
 
-/// Refuses a data share instruction putting values where lanes of both
-/// halves may put theirs, `state` holding before it, unless every active
-/// lane puts the same, or the lanes' places, `place`, are apart in a group
-/// shaped `group`.
+/// Whether the halves take turns at a data share instruction putting
+/// values where lanes of both may put theirs, `state` holding before it:
+/// unless every active lane puts the same, or the lanes' places, `place`,
+/// are apart in a group shaped `group`; or why they cannot run apart, in a
+/// group of more than one wave, where they cannot take turns.
 fn same_place(
     instruction: &Instruction,
     state: State,
     place: Option<Place>,
     group: Group,
-) -> Result<(), &'static str> {
+    trading: bool,
+) -> Result<bool, &'static str> {
     if covers(state.alike, placed(instruction)) || place.is_some_and(|place| place.apart(group)) {
-        Ok(())
+        Ok(false)
+    } else if trading {
+        Ok(true)
     } else {
         Err("data share writes lanes of both halves may make to the same place")
     }
@@ -1334,6 +1343,13 @@ pub(super) enum Trade {
     First,
     /// The value of the lane a scalar names.
     Lane,
+    /// Turns at the data share: the lower half's lanes put their values
+    /// first, then the upper's, as the console's higher lanes land last.
+    Order,
+    /// Whether the pair from this field, which a branch tests, is zero over
+    /// the whole wave, each half's word traded, so that the halves take
+    /// the branch as the console does.
+    Branch(u8),
 }
 
 /// What the halves trade at `instruction`, used as `found` says, `state`
@@ -1395,15 +1411,27 @@ fn traded(
     }
 }
 
+/// What the plan holds so far: the lane reads of lanes surely written, by
+/// instruction, and the pair each branch the halves take as the console
+/// does tests, by block.
+#[derive(Debug, Clone, Copy)]
+struct Decided<'d> {
+    /// The lane reads of lanes surely written, in order.
+    written: &'d [usize],
+    /// The pair each tied branch tests, by its block.
+    tied: &'d [Option<u8>],
+}
+
 /// What a wave may hold where each block starts, `None` where nothing
 /// comes; or why the halves cannot run apart. A half takes the way of a
-/// branch on `EXEC` not being zero only with lanes active.
+/// branch on `EXEC` not being zero only with lanes active, unless the
+/// halves take it tied, as the console does.
 fn entry_states(
     instructions: &[Instruction],
     blocks: &[BasicBlock],
     uses: &[Use],
     reached: (&[Option<Place>], Group),
-    written: &[usize],
+    decided: Decided<'_>,
     trades: &mut Vec<(usize, Trade)>,
 ) -> Result<Vec<Option<State>>, &'static str> {
     let (places, group) = reached;
@@ -1425,7 +1453,8 @@ fn entry_states(
             (Exit::Branch { fall, .. }, "s_cbranch_execz") => Some(fall),
             (Exit::Branch { taken, .. }, "s_cbranch_execnz") => Some(taken),
             _ => None,
-        };
+        }
+        .filter(|_| decided.tied[at].is_none());
         for next in block.successors() {
             let mut arriving = state;
             if guarded == Some(next) {
@@ -1443,12 +1472,14 @@ fn entry_states(
             continue;
         };
         for index in block.start..block.end {
-            let surely = written.binary_search(&index).is_ok();
+            let surely = decided.written.binary_search(&index).is_ok();
             if let Some(trade) = traded(&instructions[index], &uses[index], state, trading, surely)?
             {
                 trades.push((index, trade));
             }
-            same_place(&instructions[index], state, places[index], group)?;
+            if same_place(&instructions[index], state, places[index], group, trading)? {
+                trades.push((index, Trade::Order));
+            }
             state = step(&instructions[index], &uses[index], state)?;
         }
     }
@@ -1646,16 +1677,16 @@ impl Reached {
 
 /// The instructions that use the data share where a lane of the other
 /// half may have used it since a barrier in a way that conflicts: a read
-/// after a write, a write after either. In a group of one wave, `alone`, a
-/// barrier between the halves goes before each; elsewhere the halves cannot
-/// run apart.
+/// after a write, a write after either. In a group of one wave, whole or
+/// partly filled, `alone`, a barrier between the halves goes before each;
+/// elsewhere the halves cannot run apart.
 fn shared_memory(
     instructions: &[Instruction],
     blocks: &[BasicBlock],
     reached: (&[Option<Place>], Group),
 ) -> Result<Vec<usize>, &'static str> {
     let (places, group) = reached;
-    let alone = group.threads.iter().product::<u32>() == 64;
+    let alone = group.threads.iter().product::<u32>() <= 64;
     let mut entries: Vec<Option<Shared>> = vec![None; blocks.len()];
     if let Some(first) = entries.first_mut() {
         *first = Some(Shared::default());
@@ -1904,8 +1935,6 @@ struct Code<'c> {
     /// The lanes of each of them a lane read may read from where each block
     /// starts on.
     lanes: Vec<Vec<u64>>,
-    /// The blocks a half may skip or run apart from the console.
-    apart: Vec<bool>,
 }
 
 /// Where a half with no lanes active may run apart from the console: from
@@ -1929,11 +1958,12 @@ struct Region {
 
 impl Code<'_> {
     /// Whether `instruction`, run in a region a half may skip, may change
-    /// what the half sees though its lanes are inactive.
+    /// what the half sees though its lanes are inactive: a barrier, or a
+    /// lane write of a register others read. Modes are not among them: the
+    /// translation knows each place's mode from the program alone.
     fn blocking(&self, instruction: &Instruction) -> bool {
         match instruction.name() {
-            "s_barrier" | "s_setreg_b32" | "s_setreg_imm32_b32" | "s_round_mode"
-            | "s_denorm_mode" => true,
+            "s_barrier" => true,
             "v_writelane_b32" => {
                 let register = byte(instruction.words[0], 0, 8);
                 self.spills[usize::from(register / 128)] >> (register % 128) & 1 == 0
@@ -1967,7 +1997,7 @@ impl Code<'_> {
     /// Refuses a region unless the console, running it with the half's
     /// lanes inactive, changes nothing the half sees; a region may end the
     /// program where the half, skipping it, ends it too.
-    fn region(&mut self, area: Region) -> Result<(), &'static str> {
+    fn region(&self, area: Region) -> Result<(), &'static str> {
         if area.start == area.join {
             return Ok(());
         }
@@ -1976,7 +2006,6 @@ impl Code<'_> {
             if !inside[number] {
                 continue;
             }
-            self.apart[number] = true;
             if block.exit == Exit::End && !self.ends(area.join) {
                 return Err("programs ending where a half may skip");
             }
@@ -1991,7 +2020,7 @@ impl Code<'_> {
                 .iter()
                 .any(|instruction| self.blocking(instruction));
             if blocking {
-                return Err("barriers, lane writes and modes where a half may skip");
+                return Err("barriers and lane writes where a half may skip");
             }
             let overwrites = self.instructions[block.start..block.end]
                 .iter()
@@ -2038,17 +2067,18 @@ impl Code<'_> {
         Ok(())
     }
 
-    /// Refuses the regions from `starts` until `join` unless each half, with
-    /// no lanes active there, sees in them only what it would see skipping
-    /// them, `known` zero where they start and `after` the tags at `join`.
+    /// The blocks of the regions from `starts` until `join`, where each half,
+    /// with no lanes active there, sees in them only what it would see
+    /// skipping them, `known` zero where they start and `after` the tags at
+    /// `join`; or why not.
     fn regions(
-        &mut self,
+        &self,
         starts: &[usize],
         join: usize,
         known: Zeros,
         after: Tags,
         mask: u8,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Vec<usize>, &'static str> {
         for own in [EXEC_LO, EXEC_LO + 1] {
             let other = if own == EXEC_LO {
                 after.high & !after.low
@@ -2066,7 +2096,181 @@ impl Code<'_> {
                 })?;
             }
         }
-        Ok(())
+        let inside = starts
+            .iter()
+            .fold(vec![false; self.blocks.len()], |mut all, &start| {
+                for (block, within) in region(self.blocks, start, join).into_iter().enumerate() {
+                    all[block] |= within;
+                }
+                all
+            });
+        Ok((0..inside.len()).filter(|&block| inside[block]).collect())
+    }
+
+    /// The branches the halves may not take alike, with `states` where each
+    /// block starts: each with the blocks a half may run apart from the
+    /// console in, or why not, and the pair the halves trade to take it
+    /// tied where they can, as `trading` says; or why the halves cannot run
+    /// apart.
+    fn ways(&self, states: &[Option<State>], trading: bool) -> Result<Vec<Way>, &'static str> {
+        let zeros = zeros::known_zeros(self.instructions, self.blocks, 0).entries;
+        let mut ways = Vec::new();
+        for (number, block) in self.blocks.iter().enumerate() {
+            let (Exit::Branch { taken, fall }, Some(mut state)) = (block.exit, states[number])
+            else {
+                continue;
+            };
+            let mut known = zeros[number];
+            for at in block.start..block.end {
+                state = step(&self.instructions[at], &self.uses[at], state)?;
+                known = zeros::scalars_after(&self.instructions[at], known);
+            }
+            let branch = &self.instructions[block.end - 1];
+            let tags_at = |at: usize| states[at].map_or_default(|state| state.tags);
+            let apart = match divergence(branch, state.tags, taken, fall) {
+                Ok(Branch::Alike) => continue,
+                Ok(Branch::Skip {
+                    nonzero,
+                    zero,
+                    mask,
+                }) => self.regions(&[nonzero], zero, known, tags_at(zero), mask),
+                Ok(Branch::Either { taken, fall }) => join(self.blocks, taken, fall)
+                    .ok_or("branches whose ways never meet")
+                    .and_then(|meeting| {
+                        self.regions(&[taken, fall], meeting, known, tags_at(meeting), EXEC_LO)
+                    }),
+                Err(why) => Err(why),
+            };
+            ways.push(Way {
+                block: number,
+                apart,
+                field: deciding(branch, state.tags).filter(|_| trading),
+            });
+        }
+        Ok(ways)
+    }
+}
+
+/// A branch the halves may not take alike.
+#[derive(Debug, Clone)]
+struct Way {
+    /// Its block.
+    block: usize,
+    /// The blocks a half may run apart from the console in, or why not.
+    apart: Result<Vec<usize>, &'static str>,
+    /// The low word of the pair the halves trade to take it tied, where
+    /// they can.
+    field: Option<u8>,
+}
+
+/// The low word of the pair whose words decide `branch`, `tags` holding
+/// before it, by whether it is zero over the whole wave; `None` where no
+/// pair the halves hold their own words of does.
+fn deciding(branch: &Instruction, tags: Tags) -> Option<u8> {
+    match (branch.name(), tags.test) {
+        ("s_cbranch_execz" | "s_cbranch_execnz", _)
+        | ("s_cbranch_scc0" | "s_cbranch_scc1", Test::Exec) => Some(EXEC_LO),
+        ("s_cbranch_vccz" | "s_cbranch_vccnz", _) => Some(VCC_LO),
+        ("s_cbranch_scc0" | "s_cbranch_scc1", Test::Masked(field)) => Some(field),
+        _ => None,
+    }
+}
+
+/// Where the halves of a wave meet: what they trade and the barriers
+/// between them, by instruction, and the pair each branch they take tied
+/// tests, by block.
+struct Ties {
+    /// What they trade.
+    trades: Vec<(usize, Trade)>,
+    /// The barriers between them.
+    barriers: Vec<usize>,
+    /// The pair each tied branch tests.
+    tied: Vec<Option<u8>>,
+}
+
+/// Where the halves of a wave meet, `reached` the data share places in a
+/// group of the shape it gives, `trading` where the group is one wave, with
+/// the lane reads of lanes surely `written`: tied, each branch whose region
+/// a half could not run apart in or that holds a trade, a barrier or a
+/// branch tied, until none more is; or why the halves cannot run apart.
+fn ties(
+    code: &Code<'_>,
+    reached: (&[Option<Place>], Group),
+    trading: bool,
+    written: &[usize],
+) -> Result<Ties, &'static str> {
+    let (instructions, blocks) = (code.instructions, code.blocks);
+    let mut tied: Vec<Option<u8>> = vec![None; blocks.len()];
+    let decided = Decided {
+        written,
+        tied: &tied,
+    };
+    let states = entry_states(
+        instructions,
+        blocks,
+        &code.uses,
+        reached,
+        decided,
+        &mut Vec::new(),
+    )?;
+    let barriers = shared_memory(instructions, blocks, reached)?;
+    let ways = code.ways(&states, trading)?;
+    for way in &ways {
+        if let Err(why) = way.apart {
+            tied[way.block] = Some(way.field.ok_or(why)?);
+        }
+    }
+    let block_of = |index: usize| blocks.partition_point(|block| block.start <= index) - 1;
+    let mut barred = vec![false; blocks.len()];
+    for &index in &barriers {
+        barred[block_of(index)] = true;
+    }
+    loop {
+        let mut trades = Vec::new();
+        let decided = Decided {
+            written,
+            tied: &tied,
+        };
+        entry_states(
+            instructions,
+            blocks,
+            &code.uses,
+            reached,
+            decided,
+            &mut trades,
+        )?;
+        let mut points = vec![false; blocks.len()];
+        for &(index, _) in &trades {
+            points[block_of(index)] = true;
+        }
+        for (block, field) in tied.iter().enumerate() {
+            points[block] |= field.is_some();
+        }
+        let mut more = false;
+        for way in &ways {
+            let Ok(inside) = &way.apart else {
+                continue;
+            };
+            if tied[way.block].is_some() {
+                continue;
+            }
+            let why = if inside.iter().any(|&block| barred[block]) {
+                "data share uses where a half may skip"
+            } else if inside.iter().any(|&block| points[block]) {
+                "trades between halves where a half may skip"
+            } else {
+                continue;
+            };
+            tied[way.block] = Some(way.field.ok_or(why)?);
+            more = true;
+        }
+        if !more {
+            return Ok(Ties {
+                trades,
+                barriers,
+                tied,
+            });
+        }
     }
 }
 
@@ -2103,17 +2307,7 @@ pub(super) fn plan(
         .collect::<Result<Vec<_>, _>>()?;
     let places = places::places(instructions, blocks, group);
     let written = written(instructions, blocks, &held);
-    let mut trades = Vec::new();
-    let states = entry_states(
-        instructions,
-        blocks,
-        &uses,
-        (&places, group),
-        &written,
-        &mut trades,
-    )?;
-    let barriers = shared_memory(instructions, blocks, (&places, group))?;
-    let mut code = Code {
+    let code = Code {
         instructions,
         blocks,
         live: liveness(blocks, &uses),
@@ -2121,41 +2315,17 @@ pub(super) fn plan(
         spills: spilled,
         lanes: lanes_live(instructions, blocks, &held),
         held,
-        apart: vec![false; blocks.len()],
     };
-    let zeros = zeros::known_zeros(instructions, blocks, 0).entries;
-    for (number, block) in blocks.iter().enumerate() {
-        let (Exit::Branch { taken, fall }, Some(mut state)) = (block.exit, states[number]) else {
-            continue;
-        };
-        let mut known = zeros[number];
-        for at in block.start..block.end {
-            state = step(&instructions[at], &code.uses[at], state)?;
-            known = zeros::scalars_after(&instructions[at], known);
+    let reached = (places.as_slice(), group);
+    let Ties {
+        mut trades,
+        barriers,
+        tied,
+    } = ties(&code, reached, trading, &written)?;
+    for (block, field) in tied.iter().enumerate() {
+        if let Some(field) = *field {
+            trades.push((blocks[block].end - 1, Trade::Branch(field)));
         }
-        let tags_at = |at: usize| states[at].map_or_default(|state| state.tags);
-        match divergence(&instructions[block.end - 1], state.tags, taken, fall)? {
-            Branch::Alike => {}
-            Branch::Skip {
-                nonzero,
-                zero,
-                mask,
-            } => {
-                code.regions(&[nonzero], zero, known, tags_at(zero), mask)?;
-            }
-            Branch::Either { taken, fall } => {
-                let meeting = join(blocks, taken, fall).ok_or("branches whose ways never meet")?;
-                code.regions(&[taken, fall], meeting, known, tags_at(meeting), EXEC_LO)?;
-            }
-        }
-    }
-    let block_of = |index: usize| blocks.partition_point(|block| block.start <= index) - 1;
-    if barriers.iter().any(|&index| code.apart[block_of(index)]) {
-        return Err("data share uses where a half may skip");
-    }
-    trades.retain(|&(index, trade)| trade != Trade::Lane || !code.apart[block_of(index)]);
-    if trades.iter().any(|&(index, _)| code.apart[block_of(index)]) {
-        return Err("trades between halves where a half may skip");
     }
     trades.sort_unstable_by_key(|&(index, _)| index);
     Ok(Plan {
@@ -2178,7 +2348,7 @@ pub(super) fn plan(
 mod tests {
     use ravana_d3d::Gpu;
 
-    use super::{Group, Plan, plan};
+    use super::{Group, Plan, Trade, plan};
     use crate::isa;
     use crate::signature::Signatures;
     use crate::translate::cfg;
@@ -2281,7 +2451,7 @@ mod tests {
         let split = translate(&program, &signatures).unwrap();
         assert_eq!(split.threads, [threads, 1, 1], "split");
         let folded = translate_folded(&program, &signatures).unwrap();
-        assert_eq!(folded.threads, [threads / 2, 1, 1], "folded");
+        assert_eq!(folded.threads, [threads.div_ceil(64) * 32, 1, 1], "folded");
         let Ok(mut gpu) = Gpu::new() else {
             return;
         };
@@ -2530,6 +2700,45 @@ mod tests {
         });
     }
 
+    /// Branches a half could not skip apart from the console, in a group of
+    /// one wave: both halves take them as the console does, trading whether
+    /// either has lanes, there reading what it changes, meeting at its
+    /// barrier and turning lanes on as it does.
+    #[test]
+    fn ties_branches_a_half_cannot_skip() {
+        let odd = |thread: u32| if thread % 2 == 1 { 100 } else { 1000 };
+        let first = |thread: u32| if thread < 20 { 6 } else { 0 };
+        check(&branches(&[], &[]), 64, 0, &|thread| {
+            first(thread) + 1 + odd(thread)
+        });
+        check(
+            &branches(&[sopp("s_barrier", 0)], &seven()),
+            64,
+            0,
+            &|thread| first(thread) + 7 + odd(thread),
+        );
+        check(
+            &branches(&[sop1("s_mov_b64", EXEC, inline(-1))], &seven()),
+            64,
+            0,
+            &|thread| 6 + 7 + odd(thread),
+        );
+    }
+
+    /// A group of one wave partly filled runs split, its halves' words of
+    /// `EXEC` holding the lanes the group starts.
+    #[test]
+    fn runs_waves_partly_filled() {
+        let want = |thread: u32| {
+            let first = if thread < 20 { 6 } else { 0 };
+            let odd = if thread % 2 == 1 { 100 } else { 1000 };
+            first + 7 + odd
+        };
+        for threads in [1, 25, 48] {
+            check(&branches(&[], &seven()), threads, 0, &want);
+        }
+    }
+
     /// A loop runs on in a half while the other half's lanes are done.
     #[test]
     fn loops_as_long_as_each_half_needs() {
@@ -2584,6 +2793,36 @@ mod tests {
         check(&code.done(), 128, 512, &|thread| thread ^ 32);
     }
 
+    /// Code where every lane puts a value at one place of the data share,
+    /// 3 in the lower half of each wave and 7 in the upper, then reads it.
+    fn one_place() -> Vec<u32> {
+        let mut code = Code::default();
+        code.put(&[
+            offset(),
+            vopc("v_cmp_gt_u32", inline(32), 0),
+            vop1("v_mov_b32", 5, inline(0)),
+        ]);
+        code.put(&vop3("v_cndmask_b32", 4, [inline(7), inline(3), VCC], 0));
+        code.put(&ds("ds_write_b32", 5, [4, 0], 0, 0));
+        code.put(&[sopp("s_waitcnt", 0)]);
+        code.put(&ds("ds_read_b32", 5, [0, 0], 1, 0));
+        code.put(&[sopp("s_waitcnt", 0)]);
+        code.put(&result());
+        code.done()
+    }
+
+    /// Lanes of both halves of one wave putting values at one place take
+    /// turns, the upper's landing last as on the console; in a group of
+    /// more waves they cannot.
+    #[test]
+    fn takes_turns_at_one_place() {
+        assert_eq!(
+            refused(&one_place()),
+            Some("data share writes lanes of both halves may make to the same place")
+        );
+        check(&one_place(), 64, 4, &|_| 7);
+    }
+
     /// The programs above run split; what ties a wave's halves together
     /// keeps it on one PC wave.
     #[test]
@@ -2603,7 +2842,7 @@ mod tests {
         let barrier = branches(&[sopp("s_barrier", 0)], &seven());
         assert_eq!(
             refused(&barrier),
-            Some("barriers, lane writes and modes where a half may skip")
+            Some("barriers and lane writes where a half may skip")
         );
         let lit = branches(&[sop1("s_mov_b64", EXEC, inline(-1))], &seven());
         assert_eq!(
@@ -2647,7 +2886,8 @@ mod tests {
 
     /// Lanes that meet in the data share with no barrier between, or put
     /// values that differ where lanes of the other half may put theirs,
-    /// keep a wave on one PC wave.
+    /// keep a wave on one PC wave; in a group of one wave, the halves take
+    /// a branch around such a meeting tied.
     #[test]
     fn keeps_waves_whole_where_the_data_share_meets() {
         let mut shared = Code::default();
@@ -2700,8 +2940,8 @@ mod tests {
         inside.label(1);
         inside.put(&[sop2("s_or_b64", EXEC, EXEC, 4)]);
         assert_eq!(
-            planned(&inside.done(), true),
-            Err("data share uses where a half may skip")
+            planned(&inside.done(), true).map(|plan| plan.trades),
+            Ok(vec![(20, Trade::Branch(126))])
         );
     }
 
@@ -2739,8 +2979,8 @@ mod tests {
         together.put(&ds("ds_write_b32", 6, [0, 0], 0, 0));
         together.put(&[sopp("s_endpgm", 0)]);
         assert_eq!(
-            planned(&together.done(), true),
-            Err("data share writes lanes of both halves may make to the same place")
+            planned(&together.done(), true).map(|plan| plan.trades),
+            Ok(vec![(8, Trade::Order)])
         );
         let mut own = Code::default();
         own.put(&[offset()]);

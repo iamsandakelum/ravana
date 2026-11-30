@@ -9,8 +9,8 @@
 //! its first page and runs on in the same view, so memory a buffer covers
 //! must be contiguous in one view.
 
-use super::{Refusal, Translator};
-use crate::dxil::op::Operation;
+use super::{Refusal, Translator, split};
+use crate::dxil::op::{BARRIER_GROUP_SHARED, Operation};
 use crate::dxil::{Atomic, Binary, Cast, Predicate, Type, Value};
 use crate::isa::{Encoding, Instruction, Op, bits, byte, half};
 
@@ -735,10 +735,38 @@ impl Translator<'_> {
             "ds_permute_b32" => return Err(Refusal::Opcode(name)),
             _ => {}
         }
+        if let (Some(split::Trade::Order), Some(upper)) = (self.trade(), self.upper) {
+            return self.data_share_in_turn(instruction, name, upper);
+        }
         for half in 0..self.halves {
             self.data_share_half(instruction, name, half)?;
         }
         Ok(())
+    }
+
+    /// Lowers a data share instruction whose lanes in both halves of a wave
+    /// may reach the same place, each half on a PC wave of its own, `upper`
+    /// telling which: the lower half's first, then, past a barrier, the
+    /// upper's, as the console's higher lanes land last.
+    fn data_share_in_turn(
+        &mut self,
+        instruction: &Instruction,
+        name: &'static str,
+        upper: Value,
+    ) -> Result<(), Refusal> {
+        let yes = self.module.bool(true);
+        let lower = self.binary(Binary::Xor, upper, yes);
+        let mut first = Ok(());
+        self.guarded(lower, |translator| {
+            first = translator.data_share_half(instruction, name, 0);
+        });
+        first?;
+        self.barrier(BARRIER_GROUP_SHARED);
+        let mut second = Ok(());
+        self.guarded(upper, |translator| {
+            second = translator.data_share_half(instruction, name, 0);
+        });
+        second
     }
 
     /// One half's data share instruction.
