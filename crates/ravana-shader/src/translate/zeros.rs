@@ -89,17 +89,25 @@ fn pair(field: u16, literal: u32, zeros: Zeros) -> [bool; 2] {
 /// What is known to be zero at a point: scalar registers, and lanes of
 /// vector registers that scalar registers were parked in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct State {
+pub(super) struct State {
     /// The scalar registers.
-    scalars: Zeros,
+    pub(super) scalars: Zeros,
     /// The vector registers and lanes, written from zeros by
     /// `v_writelane_b32` and not written since, in order.
     lanes: Vec<(u8, u8)>,
 }
 
 impl State {
+    /// What is known where only the scalar registers `scalars` are.
+    pub(super) const fn scalars(scalars: Zeros) -> Self {
+        Self {
+            scalars,
+            lanes: Vec::new(),
+        }
+    }
+
     /// What both `self` and `other` know.
-    fn meet(&self, other: &Self) -> Self {
+    pub(super) fn meet(&self, other: &Self) -> Self {
         Self {
             scalars: self.scalars & other.scalars,
             lanes: self
@@ -201,7 +209,7 @@ fn constant_lane(field: u16, literal: u32) -> Option<u8> {
 /// What is known after `instruction`, `state` before it: lanes of vector
 /// registers it writes are forgotten, `v_writelane_b32` parks what it
 /// knows of a scalar in a lane, and `v_readlane_b32` takes it back.
-fn after(instruction: &Instruction, mut state: State) -> State {
+pub(super) fn after(instruction: &Instruction, mut state: State) -> State {
     let [word, second, ..] = instruction.words;
     let literal = instruction.literal();
     match instruction.name() {
