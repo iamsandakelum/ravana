@@ -1357,6 +1357,11 @@ pub(super) enum Trade {
     /// the whole wave, each half's word traded, so that the halves take
     /// the branch as the console does.
     Branch(u8),
+    /// Whether the pair from this field, which a branch tests, is zero over
+    /// every wave of the group, each half of each wave giving whether its
+    /// word is, so that every wave takes the branch alike: one with no lanes
+    /// running a region it sees nothing of, so as to meet the others there.
+    Group(u8),
 }
 
 /// What the halves trade at `instruction`, used as `found` says, `state`
@@ -2174,10 +2179,11 @@ fn deciding(branch: &Instruction, tags: Tags) -> Option<u8> {
 
 /// Refuses a group of several waves unless every wave comes alike to each
 /// place where the halves of a wave meet, `trades` and `barriers`: there a
-/// barrier for the halves of one wave holds every wave of the group.
+/// barrier for the halves of one wave holds every wave of the group. The
+/// branches `grouped` every wave takes alike.
 fn meeting(
     code: &Code<'_>,
-    group: Group,
+    (group, grouped): (Group, &[bool]),
     trades: &[(usize, Trade)],
     barriers: &[usize],
 ) -> Result<(), &'static str> {
@@ -2191,7 +2197,7 @@ fn meeting(
         code.instructions,
         code.blocks,
         (&reads, &writes),
-        group.alike,
+        (group.alike, grouped),
     );
     let blocks = code.blocks;
     let block_of = |index: usize| blocks.partition_point(|block| block.start <= index) - 1;
@@ -2205,7 +2211,9 @@ fn meeting(
                 Trade::First => "reads of a wave's first lane where its lanes may differ",
                 Trade::Lane => "lane reads by scalar registers",
                 Trade::Order => "data share writes lanes of both halves may make to the same place",
-                Trade::Branch(_) => "branches on lane masks of conditions the halves may not share",
+                Trade::Branch(_) | Trade::Group(_) => {
+                    "branches on lane masks of conditions the halves may not share"
+                }
             });
         }
     }
@@ -2222,13 +2230,18 @@ struct Ties {
     barriers: Vec<usize>,
     /// The pair each tied branch tests.
     tied: Vec<Option<u8>>,
+    /// Whether each tied branch goes the whole group's way.
+    grouped: Vec<bool>,
 }
 
 /// Where the halves of a wave meet, `reached` the data share places in a
-/// group of the shape it gives, `trading` where the group is one wave, with
+/// group of the shape it gives, `trading` where the halves can trade, with
 /// the lane reads of lanes surely `written`: tied, each branch whose region
 /// a half could not run apart in or that holds a trade, a barrier or a
-/// branch tied, until none more is; or why the halves cannot run apart.
+/// branch tied, until none more is; or why the halves cannot run apart. In
+/// a group of several waves, a branch tied for what its region holds goes
+/// the whole group's way, its region being one a wave with no lanes sees
+/// nothing of.
 fn ties(
     code: &Code<'_>,
     reached: (&[Option<Place>], Group),
@@ -2237,6 +2250,8 @@ fn ties(
 ) -> Result<Ties, &'static str> {
     let (instructions, blocks) = (code.instructions, code.blocks);
     let mut tied: Vec<Option<u8>> = vec![None; blocks.len()];
+    let mut grouped = vec![false; blocks.len()];
+    let many = reached.1.threads.iter().product::<u32>() > 64;
     let decided = Decided {
         written,
         tied: &tied,
@@ -2280,23 +2295,24 @@ fn ties(
         let open = ways.iter().filter(|way| tied[way.block].is_none());
         let failing = open
             .clone()
-            .filter_map(|way| way.apart.as_ref().err().map(|&why| (way, why)));
+            .filter_map(|way| way.apart.as_ref().err().map(|&why| (way, why, false)));
         let crowded = open.filter_map(|way| {
             let inside = way.apart.as_ref().ok()?;
             if inside.iter().any(|&block| barred[block]) {
-                Some((way, "data share uses where a half may skip"))
+                Some((way, "data share uses where a half may skip", many))
             } else if inside.iter().any(|&block| points[block]) {
-                Some((way, "trades between halves where a half may skip"))
+                Some((way, "trades between halves where a half may skip", many))
             } else {
                 None
             }
         });
         let mut stuck = None;
         let mut more = false;
-        for (way, why) in failing.chain(crowded).collect::<Vec<_>>() {
+        for (way, why, group) in failing.chain(crowded).collect::<Vec<_>>() {
             match way.field {
                 Some(field) => {
                     tied[way.block] = Some(field);
+                    grouped[way.block] = group;
                     more = true;
                 }
                 None => {
@@ -2311,6 +2327,7 @@ fn ties(
                     trades,
                     barriers,
                     tied,
+                    grouped,
                 }),
             };
         }
@@ -2412,15 +2429,21 @@ pub(super) fn plan(
         mut trades,
         barriers,
         tied,
+        grouped,
     } = ties(&code, reached, trading, &written)?;
     for (block, field) in tied.iter().enumerate() {
         if let Some(field) = *field {
-            trades.push((blocks[block].end - 1, Trade::Branch(field)));
+            let trade = if grouped[block] {
+                Trade::Group(field)
+            } else {
+                Trade::Branch(field)
+            };
+            trades.push((blocks[block].end - 1, trade));
         }
     }
     trades.sort_unstable_by_key(|&(index, _)| index);
     if threads > 64 {
-        meeting(&code, group, &trades, &barriers)?;
+        meeting(&code, (group, &grouped), &trades, &barriers)?;
     }
     Ok(Plan {
         barriers: offsets(&barriers),
@@ -2900,6 +2923,53 @@ mod tests {
         }
     }
 
+    /// A group of two waves meets in the data share inside an if only its
+    /// first wave enters: every wave takes the if as the group does, the
+    /// second running it with no lanes, so that both come to the barrier
+    /// between the halves of the first.
+    #[test]
+    fn groups_ifs_holding_meetings() {
+        let mut code = Code::default();
+        code.put(&[
+            offset(),
+            vop1("v_mov_b32", 1, inline(0)),
+            vop1("v_mov_b32", 7, inline(7)),
+        ]);
+        code.put(&ds("ds_write_b32", 3, [7, 0], 0, 0));
+        code.put(&[
+            sopp("s_waitcnt", 0),
+            sopp("s_barrier", 0),
+            vopc("v_cmp_gt_u32", inline(40), 0),
+            sop1("s_and_saveexec_b64", 4, VCC),
+        ]);
+        code.branch("s_cbranch_execz", 1);
+        code.put(&[vop2("v_add_nc_u32", 6, LITERAL, 0), 100]);
+        code.put(&ds("ds_write_b32", 3, [6, 0], 0, 0));
+        code.put(&[vop2("v_xor_b32", 5, LITERAL, 3), 128]);
+        code.put(&ds("ds_read_b32", 5, [0, 0], 1, 0));
+        code.put(&[sopp("s_waitcnt", 0)]);
+        code.label(1);
+        code.put(&[sop2("s_or_b64", EXEC, EXEC, 4)]);
+        code.put(&result());
+        let words = code.done();
+        let grouped = planned(&words, false).map(|plan| {
+            plan.trades
+                .iter()
+                .any(|&(_, trade)| matches!(trade, Trade::Group(_)))
+        });
+        assert_eq!(grouped, Ok(true));
+        check(&words, 128, 512, &|thread| {
+            let partner = thread ^ 32;
+            if thread >= 40 {
+                0
+            } else if partner < 40 {
+                partner + 100
+            } else {
+                7
+            }
+        });
+    }
+
     /// A loop runs on in a half while the other half's lanes are done.
     #[test]
     fn loops_as_long_as_each_half_needs() {
@@ -3068,9 +3138,9 @@ mod tests {
     }
 
     /// Lanes that meet in the data share with no barrier between meet
-    /// behind a barrier where every wave of the group comes; the halves of
-    /// a group of one wave take a branch around such a meeting tied, and in
-    /// a group of more waves it keeps the waves whole.
+    /// behind a barrier where every wave of the group comes; a branch
+    /// around such a meeting goes the whole wave's way in a group of one
+    /// wave, and the whole group's in a group of more.
     #[test]
     fn keeps_waves_whole_where_the_data_share_meets() {
         let mut shared = Code::default();
@@ -3131,8 +3201,8 @@ mod tests {
             Ok(vec![(20, Trade::Branch(126))])
         );
         assert_eq!(
-            refused(&inside),
-            Some("data share uses by lanes of a wave with no barrier between")
+            planned(&inside, false).map(|plan| plan.trades),
+            Ok(vec![(20, Trade::Group(126))])
         );
     }
 
