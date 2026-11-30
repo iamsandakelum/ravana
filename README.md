@@ -305,7 +305,7 @@ which it chose and why (`vrr: not needed`, `vrr: on` or `vrr: off`).
 | Command | What it does |
 |---|---|
 | `ravana run [--no-warm]` | Starts the game with Ravana underneath. The log shows in the window and is saved to a file. Pipelines not yet built on this PC are built first; `--no-warm` starts at once and leaves them to be built while the game plays |
-| `ravana warm [--jobs <n>] [--again]` | Builds the game's pipelines ahead of play, with a live panel, and picks up where an earlier one stopped. `--jobs` sets how many build at once (two thirds of your processor's threads by default); `--again` builds every one again |
+| `ravana warm [--jobs <n>] [--for <seconds>] [--most <n>] [--again]` | Builds the game's pipelines ahead of play, with a live panel, and picks up where an earlier one stopped. It runs as many builds at once as your processor's threads and free memory allow (up to two thirds of the threads, leaving 4 GB of RAM free); `--jobs` sets fewer or more. `--for` and `--most` stop it after a time or a number of pipelines, to warm a little at a time; `--again` builds every one again |
 | `ravana doctor` | Checks your PC and your dump. Changes nothing |
 | `ravana paths` | Shows where Ravana reads the game and where it keeps its own files |
 | `ravana get dlss` · `fsr` · `d3d12` | Downloads an [optional extra](#optional-extras) from its maker |

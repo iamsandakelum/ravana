@@ -7,9 +7,15 @@
 //! ```text
 //! warm <records>                      the pack's records, first of all
 //! at <record>                         building it now
-//! made <record> <ms> built <key>      built; the first 8 bytes of its key
-//! made <record> <ms> refused <why>    the PC has no pipeline for it
-//! made <record> <ms> declined <why>   the game makes it another way
+//! made <record> <ms> <mib> built <key>      built; the first 8 bytes of its key
+//! made <record> <ms> <mib> refused <why>    the PC has no pipeline for it
+//! made <record> <ms> <mib> declined <why>   the game makes it another way
+//! ```
+//!
+//! `<mib>` is the physical memory the build took at its most beyond what
+//! the process held before it, as a thread looking every 10 ms saw it.
+//!
+//! ```text
 //! ```
 //!
 //! Records count the pack's graphics records first, then its compute ones,
@@ -19,8 +25,9 @@
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::os::windows::ffi::OsStrExt as _;
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use ravana_shader::pack::derived::{self, Derivation};
 use ravana_shader::pack::{self, Pack};
@@ -200,6 +207,25 @@ fn derivations() -> Vec<Derivation> {
         .map_or_else(Vec::new, |bytes| derived::decode(&bytes).0)
 }
 
+/// How often the process's memory is looked at while it builds.
+const LOOK_EVERY: Duration = Duration::from_millis(10);
+
+/// The most physical memory the process has held since it was last reset,
+/// kept up to date by a thread of its own.
+fn peak_watch() -> Arc<AtomicU64> {
+    let most = Arc::new(AtomicU64::new(0));
+    let watched = Arc::clone(&most);
+    let _ = std::thread::Builder::new()
+        .name(String::from("ravana warm memory"))
+        .spawn(move || {
+            loop {
+                watched.fetch_max(ravana_sys::memory::process().working_set, Ordering::Relaxed);
+                std::thread::sleep(LOOK_EVERY);
+            }
+        });
+    most
+}
+
 /// The first record and the count `spec` names as `<first>+<count>`.
 fn parse(spec: &str) -> Option<(usize, usize)> {
     let (first, count) = spec.trim().split_once('+')?;
@@ -243,6 +269,7 @@ pub(crate) fn run(spec: &str) -> u32 {
     let mut graphics_records = pack.graphics().skip(first);
     let mut compute_records = pack.compute().skip(first.saturating_sub(counts.graphics));
     let everything = total + derivations.len();
+    let peak = peak_watch();
     for index in first..first.saturating_add(count).min(everything) {
         if writeln!(out, "at {index}")
             .and_then(|()| out.flush())
@@ -250,6 +277,8 @@ pub(crate) fn run(spec: &str) -> u32 {
         {
             return 1;
         }
+        let before = ravana_sys::memory::process().working_set;
+        peak.store(before, Ordering::Relaxed);
         let started = Instant::now();
         let outcome = if index < counts.graphics {
             graphics_records.next().map(|record| graphics(&record))
@@ -264,15 +293,25 @@ pub(crate) fn run(spec: &str) -> u32 {
             break;
         };
         let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let most = peak
+            .load(Ordering::Relaxed)
+            .max(ravana_sys::memory::process().working_set);
+        let mib = most.saturating_sub(before) >> 20;
         let told = match outcome {
-            Outcome::Built(key) => {
-                writeln!(out, "made {index} {ms:.1} built {}", cache::hex(&key[..8]))
-            }
+            Outcome::Built(key) => writeln!(
+                out,
+                "made {index} {ms:.1} {mib} built {}",
+                cache::hex(&key[..8])
+            ),
             Outcome::Refused(why) => {
-                writeln!(out, "made {index} {ms:.1} refused {}", one_line(&why))
+                writeln!(out, "made {index} {ms:.1} {mib} refused {}", one_line(&why))
             }
             Outcome::Declined(why) => {
-                writeln!(out, "made {index} {ms:.1} declined {}", one_line(&why))
+                writeln!(
+                    out,
+                    "made {index} {ms:.1} {mib} declined {}",
+                    one_line(&why)
+                )
             }
         };
         if told.and_then(|()| out.flush()).is_err() {

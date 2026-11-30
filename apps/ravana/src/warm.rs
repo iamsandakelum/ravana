@@ -8,6 +8,7 @@
 //! until the translator, the driver, the card or the game changes.
 
 use std::collections::{HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, IsTerminal as _, Read as _, Write as _};
 use std::os::windows::process::CommandExt as _;
@@ -39,6 +40,14 @@ const COMMIT_FLOOR: u64 = 2 << 30;
 /// Commit one process may take while it builds, in bytes.
 const PER_PROCESS: u64 = 1 << 30;
 
+/// Free physical memory kept beside the processes, in bytes, so the rest
+/// of the PC stays responsive.
+const PHYSICAL_FLOOR: u64 = 4 << 30;
+
+/// Physical memory one process holds while it builds, in bytes: 16 of
+/// them held 18 GB.
+const PROCESS_RAM: u64 = 1_152 << 20;
+
 /// The most processes building at once.
 const MOST_JOBS: usize = 16;
 
@@ -69,6 +78,10 @@ pub(crate) struct Options {
     pub(crate) jobs: Option<usize>,
     /// Builds again those built or set aside before.
     pub(crate) again: bool,
+    /// Gives out at most this many records.
+    pub(crate) most: Option<usize>,
+    /// Gives out records for at most this long.
+    pub(crate) limit: Option<Duration>,
 }
 
 /// What a warm did.
@@ -88,6 +101,8 @@ struct Outcome {
     set_aside: u64,
     /// How long it took.
     taken: Duration,
+    /// The physical memory builds took at their most, in MiB, sorted.
+    memory: Vec<u32>,
 }
 
 impl Outcome {
@@ -98,13 +113,26 @@ impl Outcome {
         if !self.started {
             return format!("Pipelines: {ready} of {total} ready for this game, driver and card.");
         }
-        format!(
+        let mut summary = format!(
             "Pipelines: {} built, {} refused, {} set aside in {}; {ready} of {total} ready.",
             progress::grouped(self.built),
             progress::grouped(self.refused),
             progress::grouped(self.set_aside),
             progress::duration(self.taken)
-        )
+        );
+        if let Some(&most) = self.memory.last() {
+            let at = |share: usize| {
+                progress::bytes(u64::from(self.memory[(self.memory.len() - 1) * share / 100]) << 20)
+            };
+            let _ = write!(
+                summary,
+                " Memory a build took: half took under {}, 99 in 100 under {}, the most {}.",
+                at(50),
+                at(99),
+                progress::bytes(u64::from(most) << 20)
+            );
+        }
+        summary
     }
 }
 
@@ -180,6 +208,8 @@ struct Shared<'a> {
     set_aside: AtomicU64,
     /// Records not yet told of.
     left: AtomicU64,
+    /// The physical memory each build took at its most, in MiB.
+    memory: Mutex<Vec<u32>>,
     /// The marks of records told of.
     marks: Mutex<File>,
     /// The marks of records set aside.
@@ -192,6 +222,12 @@ struct Shared<'a> {
     fruitless: AtomicUsize,
     /// Why the warm stopped, when a worker could not go on.
     failed: Mutex<Option<String>>,
+    /// Records given out so far.
+    handed: AtomicUsize,
+    /// The most records to give out.
+    most: usize,
+    /// When to stop giving out records.
+    until: Option<Instant>,
 }
 
 impl Shared<'_> {
@@ -204,10 +240,20 @@ impl Shared<'_> {
 
     /// The next run of records, unless a worker stopped the warm.
     fn next(&self) -> Option<(usize, usize)> {
-        if lock(&self.failed).is_some() {
+        if lock(&self.failed).is_some() || self.until.is_some_and(|until| Instant::now() >= until) {
             return None;
         }
-        lock(&self.queue).pop_front()
+        let mut queue = lock(&self.queue);
+        let left = self
+            .most
+            .saturating_sub(self.handed.load(Ordering::Acquire));
+        let (first, count) = queue.pop_front().filter(|_| left > 0)?;
+        let given = count.min(left);
+        if given < count {
+            queue.push_front((first + given, count - given));
+        }
+        self.handed.fetch_add(given, Ordering::AcqRel);
+        Some((first, given))
     }
 
     /// Puts the run of `count` records from `first` back first in line.
@@ -222,8 +268,10 @@ impl Shared<'_> {
         lock(&self.failed).get_or_insert(why);
     }
 
-    /// Records what became of `record`.
-    fn told(&self, record: usize, outcome: &str, rest: &str) {
+    /// Records what became of `record`, which took `mib` of memory at its
+    /// most.
+    fn told(&self, record: usize, mib: u32, outcome: &str, rest: &str) {
+        lock(&self.memory).push(mib);
         let counter = if outcome == "built" {
             &self.built
         } else {
@@ -293,15 +341,7 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         2,
         surface(),
     );
-    if known.is_none() {
-        unpack(&archive, &pack, &panel.stage(0))?;
-    } else {
-        let stage = panel.stage(0);
-        let size = std::fs::metadata(&pack).map_or(0, |meta| meta.len());
-        stage.begin(size);
-        stage.reach(size);
-        stage.finish();
-    }
+    ready_pack(&archive, &pack, known.is_some(), &panel.stage(0))?;
     let header = read_header(&pack)?;
     let (graphics, compute) = ravana_shader::pack::record_counts(&header)
         .with_context(|| format!("reading {}", pack.display()))?;
@@ -332,12 +372,16 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         refused: AtomicU64::new(0),
         set_aside: AtomicU64::new(0),
         left: AtomicU64::new(pending.len() as u64),
+        memory: Mutex::new(Vec::new()),
         marks: Mutex::new(append(&marks_path, options.again)?),
         bad: Mutex::new(append(&bad_path, options.again)?),
         stage: Arc::clone(&stage),
         group: ravana_sys::process::Group::new().context("grouping the build processes")?,
         fruitless: AtomicUsize::new(0),
         failed: Mutex::new(None),
+        handed: AtomicUsize::new(0),
+        most: options.most.unwrap_or(usize::MAX),
+        until: options.limit.map(|limit| Instant::now() + limit),
     };
     greet(&shared, graphics + compute)?;
     run_workers(&shared, &[panel.line(0), panel.line(1)], jobs);
@@ -348,6 +392,8 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
     }
     stage.finish();
     let _ = panel.finish();
+    let mut memory = std::mem::take(&mut *lock(&shared.memory));
+    memory.sort_unstable();
     Ok(Outcome {
         started: true,
         total: total as u64,
@@ -356,7 +402,25 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         refused: shared.refused.load(Ordering::Relaxed),
         set_aside: shared.set_aside.load(Ordering::Relaxed),
         taken: began.elapsed(),
+        memory,
     })
+}
+
+/// Shows on `stage` the pack of the archive at `archive` kept at `pack`:
+/// unpacked now unless it is `kept` already.
+///
+/// # Errors
+///
+/// Returns an error when it cannot be unpacked.
+fn ready_pack(archive: &Path, pack: &Path, kept: bool, stage: &Stage) -> Result<()> {
+    if !kept {
+        return unpack(archive, pack, stage);
+    }
+    let size = std::fs::metadata(pack).map_or(0, |meta| meta.len());
+    stage.begin(size);
+    stage.reach(size);
+    stage.finish();
+    Ok(())
 }
 
 /// Runs `jobs` workers until no records are left, keeping the panel's
@@ -625,6 +689,8 @@ struct Ended {
     /// Whether it crashed or hung, rather than ending well or being ended
     /// from outside.
     crashed: bool,
+    /// Whether it was ended because the warm's time was up.
+    late: bool,
     /// How it ended, in words, when not well.
     why: String,
 }
@@ -651,15 +717,22 @@ fn build(shared: &Shared<'_>, index: usize, first: usize, count: usize) -> Resul
         .context("no output from the game image")?;
     let child = Mutex::new(child);
     let heard = Mutex::new(Instant::now());
-    let (over, hung) = (AtomicBool::new(false), AtomicBool::new(false));
+    let (over, hung, late) = (
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+    );
     let mut told = 0;
     let mut at = None;
     std::thread::scope(|scope| {
         scope.spawn(|| {
             while !over.load(Ordering::Acquire) {
                 std::thread::park_timeout(Duration::from_millis(500));
-                if lock(&heard).elapsed() > HUSH {
-                    hung.store(true, Ordering::Release);
+                let silent = lock(&heard).elapsed() > HUSH;
+                let due = shared.until.is_some_and(|until| Instant::now() >= until);
+                if silent || due {
+                    hung.store(silent, Ordering::Release);
+                    late.store(due, Ordering::Release);
                     let _ = lock(&child).kill();
                     return;
                 }
@@ -686,8 +759,10 @@ fn build(shared: &Shared<'_>, index: usize, first: usize, count: usize) -> Resul
                     );
                 }
                 (Some("made"), Some(record)) => {
-                    let outcome = words.nth(1).unwrap_or("refused");
-                    shared.told(record, outcome, words.next().unwrap_or_default());
+                    let mib = words.nth(1).and_then(|mib| mib.parse().ok()).unwrap_or(0);
+                    let tail = words.next().unwrap_or("refused");
+                    let (outcome, rest) = tail.split_once(' ').unwrap_or((tail, ""));
+                    shared.told(record, mib, outcome, rest);
                     told += 1;
                     at = None;
                 }
@@ -714,16 +789,25 @@ fn build(shared: &Shared<'_>, index: usize, first: usize, count: usize) -> Resul
         told,
         at,
         crashed,
+        late: late.load(Ordering::Acquire),
         why,
     })
 }
 
-/// Whether free commit leaves room for one more process beside those
-/// running.
+/// Whether free commit and free physical memory leave room for one more
+/// process beside those running.
 fn room(shared: &Shared<'_>) -> bool {
     let running = shared.running.load(Ordering::Acquire) as u64;
     ravana_sys::memory::status()
-        .is_ok_and(|status| status.commit_available >= COMMIT_FLOOR + PER_PROCESS * (running + 1))
+        .is_ok_and(|status| fits(status.commit_available, status.available_physical, running))
+}
+
+/// Whether `commit` of free commit and `physical` of free physical memory
+/// leave room for one more process beside `running` ones, each counted at
+/// what one takes.
+const fn fits(commit: u64, physical: u64, running: u64) -> bool {
+    commit >= COMMIT_FLOOR + PER_PROCESS * (running + 1)
+        && physical >= PHYSICAL_FLOOR + PROCESS_RAM * (running + 1)
 }
 
 /// Worker `index`: gives runs of records to processes until none are
@@ -748,7 +832,7 @@ fn work(shared: &Shared<'_>, index: usize) {
                 return;
             }
         };
-        if ended.told == 0 && ended.at.is_none() {
+        if ended.told == 0 && ended.at.is_none() && !ended.late {
             if shared.fruitless.fetch_add(1, Ordering::AcqRel) + 1 >= MOST_FRUITLESS {
                 shared.put_back(first, count);
                 shared.fail(format!(
@@ -848,7 +932,7 @@ fn show(shared: &Shared<'_>, lines: &[Arc<Line>; 2]) {
 mod tests {
     use std::collections::VecDeque;
 
-    use super::{CHUNK, Outcome, crashed, runs};
+    use super::{CHUNK, Outcome, crashed, fits, runs};
 
     /// Records fall into runs of consecutive ones, none longer than a
     /// process takes.
@@ -860,6 +944,19 @@ mod tests {
             VecDeque::from([(0, CHUNK), (CHUNK, 5), (300, 2), (305, 1)])
         );
         assert!(runs(&[]).is_empty());
+    }
+
+    /// A process starts only while it leaves the PC at least 4 GiB of free
+    /// memory and 2 GiB of commit, counting those running at what one
+    /// takes.
+    #[test]
+    fn processes_leave_memory_free() {
+        let gib = 1_u64 << 30;
+        assert!(fits(40 * gib, 24 * gib, 0));
+        assert!(fits(40 * gib, 24 * gib, 8));
+        assert!(!fits(40 * gib, 24 * gib, 18));
+        assert!(!fits(40 * gib, 5 * gib, 0));
+        assert!(!fits(2 * gib, 24 * gib, 0));
     }
 
     /// Crashes are exception statuses; Ctrl+C's and ordinary codes are not.
@@ -884,10 +981,22 @@ mod tests {
             refused: 600,
             set_aside: 63,
             taken: std::time::Duration::from_secs(462),
+            memory: Vec::new(),
         };
         assert_eq!(
             outcome.summary(),
             "Pipelines: 44,000 built, 600 refused, 63 set aside in 7:42; 84,600 of 84,663 ready."
+        );
+        let measured = Outcome {
+            memory: (1..=100).collect(),
+            ..outcome
+        };
+        assert!(
+            measured.summary().ends_with(
+                "half took under 50.0 MiB, 99 in 100 under 99.0 MiB, the most 100.0 MiB."
+            ),
+            "{}",
+            measured.summary()
         );
         let idle = Outcome {
             total: 10,
