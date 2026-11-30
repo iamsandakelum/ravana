@@ -8,7 +8,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE, ID3D12QueryHeap,
+    D3D12_PREDICATION_OP, D3D12_PREDICATION_OP_EQUAL_ZERO, D3D12_QUERY_HEAP_DESC,
+    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE, ID3D12GraphicsCommandList7, ID3D12QueryHeap,
 };
 
 use super::Recorder;
@@ -67,7 +68,61 @@ pub(crate) const fn result_bytes(kind: u32) -> u64 {
     }
 }
 
+/// Puts the work recorded into `list` from now on under `predicate`, the
+/// arena bytes it reads and the operation, or under none.
+pub(super) fn predicate(
+    list: &ID3D12GraphicsCommandList7,
+    predicate: Option<(crate::title::Resolved, u32)>,
+) {
+    match predicate {
+        Some((bytes, operation)) => unsafe {
+            list.SetPredication(
+                bytes.buffer,
+                bytes.offset,
+                D3D12_PREDICATION_OP(operation.cast_signed()),
+            );
+        },
+        None => unsafe {
+            list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        },
+    }
+}
+
 impl Recorder {
+    /// `SetPredication(buffer, offset, operation)`: the list's later work
+    /// runs as the 8 bytes at `offset` of `buffer`'s memory say, read
+    /// through the arena holding them, until another predicate or none;
+    /// whether it was recorded.
+    ///
+    /// # Safety
+    ///
+    /// `buffer` is null or a resource of Ravana's.
+    pub(crate) unsafe fn set_predication(
+        &mut self,
+        buffer: *mut c_void,
+        offset: u64,
+        operation: u32,
+    ) -> bool {
+        let wanted = if buffer.is_null() {
+            None
+        } else {
+            let start = unsafe { crate::resource::buffer_address(buffer) }
+                .and_then(|start| start.checked_add(offset));
+            let Some(bytes) =
+                start.and_then(|start| crate::title::title().resolve_opened(start, 8))
+            else {
+                return false;
+            };
+            Some((bytes, operation))
+        };
+        self.predicate = wanted;
+        let Some(list) = self.list() else {
+            return false;
+        };
+        predicate(list, wanted);
+        true
+    }
+
     /// `BeginQuery(heap, type, index)`, or `EndQuery` when `end`.
     ///
     /// # Safety

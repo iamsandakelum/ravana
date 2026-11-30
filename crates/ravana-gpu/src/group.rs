@@ -192,6 +192,15 @@ pub(crate) fn empty(key: Key, slots: &std::ops::Range<u32>) {
     }
 }
 
+/// The group a T# Ravana wrote names, and whether its view is writable;
+/// `None` for the words of anything else.
+pub(crate) const fn named(words: &[u32; 8]) -> Option<(u32, bool)> {
+    if words[6] >> 28 != TAG {
+        return None;
+    }
+    Some((words[7], (words[6] >> 27) & 1 != 0))
+}
+
 /// The T# of a view of nothing of console `dimension`, writable or not: it
 /// names the matching group of views of nothing.
 pub(crate) const fn null_words(dimension: u32, writable: bool) -> [u32; 8] {

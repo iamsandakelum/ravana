@@ -14,8 +14,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE, D3D12_SUBRESOURCE_FOOTPRINT,
     D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_VIEWPORT, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device,
-    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource, ID3D12RootSignature,
+    D3D12_VIEWPORT, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue,
+    ID3D12CommandSignature, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap,
+    ID3D12Resource, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -358,6 +359,101 @@ fn copies_between_title_memory() {
     }
 }
 
+/// Clears of unordered-access views of buffers write the value over the
+/// title memory the view covers, raw or typed, on direct and compute
+/// lists.
+#[test]
+fn clears_buffer_views() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::title::attach_for_tests(host.device());
+    let views: [([u32; 10], u32); 2] = [
+        ([39, 1, 0, 0, 64, 0, 0, 0, 1, 0], 7),
+        ([42, 1, 0, 0, 64, 0, 0, 0, 0, 0], 9),
+    ];
+    for kind in [0, 2] {
+        for (desc, value) in views {
+            let memory = crate::own::copy(&[0xFF; 256], 256).unwrap();
+            let buffer = crate::resource::buffer_for_tests(memory, 256);
+            assert!(crate::title::title().wait_open(std::time::Duration::from_secs(10)));
+            let slot = Box::new([0_u32; 8]);
+            let at = std::ptr::from_ref(slot.as_ref()).expose_provenance() as u64;
+            unsafe {
+                crate::descriptor::create_unordered_access_view(
+                    std::ptr::null_mut(),
+                    buffer,
+                    std::ptr::null_mut(),
+                    &raw const desc,
+                    at,
+                );
+            }
+            let list = console_list(kind);
+            let values = [value, 0, 0, 0];
+            unsafe {
+                calls::clear_unordered_uint(
+                    list,
+                    at,
+                    at,
+                    buffer,
+                    &raw const values,
+                    0,
+                    std::ptr::null(),
+                );
+            };
+            run(list, kind);
+            let cleared =
+                std::ptr::with_exposed_provenance::<[u32; 64]>(usize::try_from(memory).unwrap());
+            assert!(
+                unsafe { cleared.read_volatile() }
+                    .iter()
+                    .all(|&word| word == value)
+            );
+        }
+    }
+}
+
+/// A clear of an unordered-access view of a texture reaches the PC
+/// texture through the view's group, every texel.
+#[test]
+fn clears_texture_views() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let device = host.device().clone();
+    crate::title::attach_for_tests(&device);
+    let target = crate::resource::target_for_tests(SIZE, SIZE, TARGET_FORMAT);
+    assert!(!target.is_null());
+    let slot = Box::new([0_u32; 8]);
+    let at = std::ptr::from_ref(slot.as_ref()).expose_provenance() as u64;
+    unsafe {
+        crate::descriptor::create_unordered_access_view(
+            std::ptr::null_mut(),
+            target,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            at,
+        );
+    }
+    let list = console_list(0);
+    barrier(
+        list,
+        &texture_barrier(target, [0, 0x1000], [0x8000_0000, 0x10], [0, 3]),
+    );
+    let values = [0.25_f32; 4];
+    unsafe {
+        calls::clear_unordered_float(list, at, at, target, &raw const values, 0, std::ptr::null());
+    };
+    barrier(
+        list,
+        &texture_barrier(target, [0x1000, 0x200], [0x10, 0x800], [3, 7]),
+    );
+    run(list, 0);
+    let texture = unsafe { crate::resource::host_texture(target) }.unwrap();
+    let texels = read_back(&device, texture.resource());
+    assert!(texels.iter().all(|&texel| (texel - 0.25).abs() < 1e-6));
+}
+
 /// Rectangle lists drawn through a console list land in the PC texture
 /// behind the console render target exactly as drawn directly: every
 /// state call, the vertex buffer in title memory, the target's record,
@@ -367,9 +463,78 @@ fn draws_through_console_lists() {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let device = host.device().clone();
-    crate::title::attach_for_tests(&device);
-    let pipeline = crate::pipeline::rectangle_pipeline_for_tests(&device).unwrap();
+    let texels = draw_rectangles(host.device(), |list, vertices| unsafe {
+        calls::draw_instanced(list, vertices, 1, 0, 0);
+    });
+    assert_rectangles(&texels);
+}
+
+/// Indirect draws read their arguments and count in place in title
+/// memory: with a count of two the second command draws the rectangles,
+/// with a count of one only the first, which draws nothing, runs.
+#[test]
+fn execute_indirect_from_title_memory() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::title::attach_for_tests(host.device());
+    let argument = [0_u32; 4];
+    let desc = Signature {
+        stride: 16,
+        count: 1,
+        arguments: std::ptr::from_ref(&argument).expose_provenance() as u64,
+        node_mask: 0,
+    };
+    let signature = made(ID3D12CommandSignature::IID, |iid, out| unsafe {
+        crate::pipeline::create_command_signature(
+            std::ptr::null_mut(),
+            std::ptr::from_ref(&desc).cast(),
+            std::ptr::null_mut(),
+            iid,
+            out,
+        )
+    });
+    for (count, drawn) in [(2_u32, true), (1, false)] {
+        let texels = draw_rectangles(host.device(), |list, vertices| {
+            let commands: Vec<u8> = [0, 1, 0, 0, vertices, 1, 0, 0]
+                .iter()
+                .flat_map(|word: &u32| word.to_le_bytes())
+                .collect();
+            let arguments = crate::own::copy(&commands, 256).unwrap();
+            let counts = crate::own::copy(&count.to_le_bytes(), 256).unwrap();
+            let arguments = crate::resource::buffer_for_tests(arguments, 32);
+            let counts = crate::resource::buffer_for_tests(counts, 4);
+            assert!(crate::title::title().wait_open(std::time::Duration::from_secs(10)));
+            unsafe { calls::execute_indirect(list, signature, 2, arguments, 0, counts, 0) };
+        });
+        if drawn {
+            assert_rectangles(&texels);
+        } else {
+            assert!(texels.iter().all(|&texel| (texel - CLEAR).abs() < 1e-5));
+        }
+    }
+}
+
+/// A console command signature description: the bytes between commands,
+/// the arguments of each, their 16-byte descriptions, and the node mask.
+#[repr(C)]
+struct Signature {
+    /// Bytes between commands.
+    stride: u32,
+    /// Arguments per command.
+    count: u32,
+    /// The arguments' descriptions, as an address.
+    arguments: u64,
+    /// The node mask.
+    node_mask: u32,
+}
+
+/// Draws rectangle lists into a fresh console render target through a
+/// console list in which `draw`, given the list and the vertices of the
+/// rectangles, records the draw; the target's texels once the GPU ran it.
+fn draw_rectangles(device: &ID3D12Device, draw: impl FnOnce(*mut c_void, u32)) -> Vec<f32> {
+    crate::title::attach_for_tests(device);
+    let pipeline = crate::pipeline::rectangle_pipeline_for_tests(device).unwrap();
     let pso = crate::pipeline::object_for_tests(pipeline);
     let root = empty_root();
     let target = crate::resource::target_for_tests(SIZE, SIZE, TARGET_FORMAT);
@@ -400,11 +565,15 @@ fn draws_through_console_lists() {
     let colour = [CLEAR; 4];
     unsafe { calls::clear_target(list, record_address, &raw const colour, 0, std::ptr::null()) };
     let vertex_count = u32::try_from(RECTANGLES.len() * 3).unwrap();
-    unsafe { calls::draw_instanced(list, vertex_count, 1, 0, 0) };
+    draw(list, vertex_count);
     barrier(list, &to_copy);
     run(list, 0);
     let texture = unsafe { crate::resource::host_texture(target) }.unwrap();
-    let texels = read_back(&device, texture.resource());
+    read_back(device, texture.resource())
+}
+
+/// Checks that `texels` hold the rectangles the rectangle tests draw.
+fn assert_rectangles(texels: &[f32]) {
     for y in 0..SIZE {
         for x in 0..SIZE {
             let at = usize::try_from((y * SIZE + x) * 4).unwrap();
