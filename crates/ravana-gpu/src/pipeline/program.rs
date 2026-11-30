@@ -123,6 +123,9 @@ fn make(source: &StageSource) -> Result<Translated, Why> {
     let (program, signatures) = program_of(source)?;
     let result = translate::translate(&program, &signatures)
         .map(|translation| {
+            if !translation.endless.is_empty() {
+                tracing::warn!(target: "pipelines", program = format_args!("{:032x}", u128::from_be_bytes(source.digest)), at = ?translation.endless, "a program's code goes round a loop forever on one path, which would hang the console; the PC ends it there");
+            }
             let reads_code = reads_code(&program);
             Translated {
                 dxil: translation.container,

@@ -7,6 +7,7 @@
 //! compute program whose halves nothing ties together, on two PC waves of
 //! 32, one for each half.
 
+mod bvh;
 mod bytes;
 mod cfg;
 mod double;
@@ -125,6 +126,9 @@ pub struct Translation {
     /// The samplers it builds from constants, in the order of their
     /// context slots.
     pub samplers: Vec<StaticSampler>,
+    /// The console offsets of its jumps back into loops no branch leaves,
+    /// where the console's waves would go round forever and the PC's end.
+    pub endless: Vec<u32>,
 }
 
 /// The types the translation uses.
@@ -421,6 +425,11 @@ fn translate_with(
         threads,
         split: split.is_some(),
         samplers,
+        endless: blocks
+            .iter()
+            .filter(|block| block.endless)
+            .map(|block| instructions[block.end - 1].offset)
+            .collect(),
     })
 }
 

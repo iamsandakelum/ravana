@@ -2,7 +2,9 @@
 //! start, each ending at a branch, at the end of the program, or before an
 //! instruction a branch lands on; and what makes their control flow
 //! reducible, as DXIL requires, where the console's compiler entered a loop
-//! in the middle.
+//! in the middle. A loop no branch leaves, which would hang the console's
+//! card, ends the program where it would go round again, as DXIL wants a
+//! way out of every loop.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -38,6 +40,9 @@ pub(crate) struct BasicBlock {
     pub(crate) exit: Exit,
     /// The blocks that come to it.
     pub(crate) predecessors: Vec<usize>,
+    /// Whether it ends the program in place of going round again a loop no
+    /// branch leaves.
+    pub(crate) endless: bool,
 }
 
 impl BasicBlock {
@@ -90,7 +95,8 @@ pub(crate) fn join(blocks: &[BasicBlock], a: usize, b: usize) -> Option<usize> {
 }
 
 /// The blocks of `instructions`, decoded and ordered by offset; the first
-/// block is the entry.
+/// block is the entry, and a loop no branch leaves ends where it would go
+/// round again.
 pub(crate) fn blocks(instructions: &[Instruction]) -> Vec<BasicBlock> {
     let index_of = |target: isize| {
         instructions
@@ -152,6 +158,7 @@ pub(crate) fn blocks(instructions: &[Instruction]) -> Vec<BasicBlock> {
             end,
             exit,
             predecessors: Vec::new(),
+            endless: false,
         });
     }
     for number in 0..found.len() {
@@ -159,7 +166,52 @@ pub(crate) fn blocks(instructions: &[Instruction]) -> Vec<BasicBlock> {
             found[successor].predecessors.push(number);
         }
     }
+    unhang(&mut found);
     found
+}
+
+/// Ends the program in a block of each loop no branch leaves, one that
+/// jumps back to where the loop is entered if one does: a fallback for
+/// code that, as its bytes say, would go round forever and hang the
+/// console's card (the last far jumps of three ray-tracing programs land
+/// 8 bytes before where their copies land), so the game never runs it.
+/// [`Translation::endless`](super::Translation::endless) names such jumps,
+/// which the runtime logs once per program.
+fn unhang(blocks: &mut [BasicBlock]) {
+    let edges: Vec<Vec<usize>> = blocks.iter().map(BasicBlock::successors).collect();
+    let found = components(&vec![true; blocks.len()], &edges);
+    let mut component_of = vec![0; blocks.len()];
+    for (number, component) in found.iter().enumerate() {
+        for &node in component {
+            component_of[node] = number;
+        }
+    }
+    for (number, component) in found.iter().enumerate() {
+        let closed = component.iter().all(|&node| {
+            !edges[node].is_empty() && edges[node].iter().all(|&next| component_of[next] == number)
+        });
+        if !closed {
+            continue;
+        }
+        let entered = |node: usize| {
+            node == 0
+                || blocks[node]
+                    .predecessors
+                    .iter()
+                    .any(|&from| component_of[from] != number)
+        };
+        let cut = component
+            .iter()
+            .copied()
+            .filter(|&node| matches!(blocks[node].exit, Exit::Fall(_) | Exit::Jump(_)))
+            .max_by_key(|&node| entered(edges[node][0]));
+        if let Some(node) = cut {
+            let next = edges[node][0];
+            blocks[next].predecessors.retain(|&from| from != node);
+            blocks[node].exit = Exit::End;
+            blocks[node].endless = true;
+        }
+    }
 }
 
 /// The prologue, as the predecessor of the first block.
@@ -345,9 +397,12 @@ fn components(inside: &[bool], edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
 mod tests {
     use super::{Exit, PROLOGUE, blocks, reducible};
     use crate::isa::decode;
+    use crate::signature::Signatures;
     use crate::translate::run::{
-        LITERAL, addresses, compute, inline, run, sop1, sop2, sopc, sopp, store, v, vop1, vop2,
+        LITERAL, addresses, compute, inline, results, run, sop1, sop2, sopc, sopp, store, stored,
+        v, vop1, vop2,
     };
+    use crate::translate::translate;
 
     /// A program counting to three in a loop that a far jump closes, then
     /// jumping far over code that would undo the count, storing it.
@@ -463,5 +518,68 @@ mod tests {
             assert!(reducible.redirected.contains_key(&edge), "{edge:?}");
         }
         assert!(!reducible.redirected.contains_key(&(PROLOGUE, 0)));
+    }
+
+    /// Stores 7 to slot 0 and ends when `s2` is not 1, else goes round a
+    /// loop no branch leaves, adding 1 and storing to slot 1 each time.
+    fn never_left() -> Vec<u32> {
+        let mut words = addresses().to_vec();
+        words.extend([
+            vop1("v_mov_b32", 1, inline(7)),
+            sopc("s_cmp_eq_u32", 2, inline(1)),
+            sopp("s_cbranch_scc0", 1),
+            sopp("s_branch", 3),
+        ]);
+        words.extend(store(1, 0));
+        words.push(sopp("s_endpgm", 0));
+        words.push(vop2("v_add_nc_u32", 1, inline(1), v(1)));
+        words.extend(store(1, 1));
+        words.push(sopp("s_branch", 0xFFF8));
+        words
+    }
+
+    /// The jump back into a loop no branch leaves ends the program instead,
+    /// and only the block before the loop comes to its entry.
+    #[test]
+    fn ends_loops_never_left() {
+        let code: Vec<u8> = never_left()
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let found = blocks(&decode(&code).unwrap());
+        let exits: Vec<Exit> = found.iter().map(|block| block.exit).collect();
+        assert_eq!(
+            exits,
+            [
+                Exit::Branch { taken: 2, fall: 1 },
+                Exit::Jump(3),
+                Exit::End,
+                Exit::End
+            ]
+        );
+        assert_eq!(found[1].predecessors, [0]);
+    }
+
+    /// The program validates and runs as on the console up to the loop,
+    /// where the wave goes round once and ends.
+    #[test]
+    fn runs_up_to_a_loop_never_left() {
+        let program = compute(&never_left(), false, 32, 0);
+        let translation = translate(&program, &Signatures::default()).unwrap();
+        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
+            assert_eq!(verdict, Ok(()));
+        }
+        for (entered, expected) in [(0, [7, 0]), (1, [0, 8])] {
+            let Some(memory) = results(&never_left(), false, &[entered]) else {
+                return;
+            };
+            for (slot, value) in expected.into_iter().enumerate() {
+                assert!(
+                    stored(&memory, slot, 32).iter().all(|&got| got == value),
+                    "s2 = {entered}, slot {slot}: {:?}",
+                    stored(&memory, slot, 32)
+                );
+            }
+        }
     }
 }

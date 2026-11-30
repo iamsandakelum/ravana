@@ -152,21 +152,21 @@ pub(super) struct PendingSampler {
 
 /// An image instruction's fields.
 #[derive(Debug, Clone)]
-struct Fields {
+pub(super) struct Fields {
     /// The dimension.
     dimension: u32,
     /// The channels read or written.
-    dmask: u32,
+    pub(super) dmask: u32,
     /// The instruction's first two dwords, for its flag bits.
     words: [u32; 2],
     /// The first data register.
-    data: u8,
+    pub(super) data: u8,
     /// The first register of the image descriptor.
-    resource: u8,
+    pub(super) resource: u8,
     /// The first register of the sampler descriptor.
     sampler: u8,
     /// The address registers, in order.
-    addresses: Vec<u8>,
+    pub(super) addresses: Vec<u8>,
 }
 
 impl Fields {
@@ -216,17 +216,17 @@ impl Fields {
     }
 
     /// Whether addresses are 16-bit, two to a register.
-    const fn a16(&self) -> bool {
+    pub(super) const fn a16(&self) -> bool {
         bits(self.words[1], 30, 1) != 0
     }
 
     /// Whether data is 16-bit, two to a register.
-    const fn d16(&self) -> bool {
+    pub(super) const fn d16(&self) -> bool {
         bits(self.words[1], 31, 1) != 0
     }
 
     /// Whether it takes a 128-bit image descriptor.
-    const fn r128(&self) -> bool {
+    pub(super) const fn r128(&self) -> bool {
         bits(self.words[0], 15, 1) != 0
     }
 
@@ -424,10 +424,10 @@ impl Translator<'_> {
         op: &Op,
     ) -> Result<(), Refusal> {
         let name = op.name;
-        if name.starts_with("image_bvh") {
-            return Err(Refusal::Opcode(name));
-        }
         let fields = Fields::decode(instruction);
+        if name.starts_with("image_bvh") {
+            return self.lower_node_test(&fields, name);
+        }
         if fields.status() {
             return Err(Refusal::Feature("image status"));
         }
