@@ -5,12 +5,13 @@
 //! the console's layout: its own word exact, the other zero in `EXEC` and
 //! in the masks its lanes make. That gives the console's results when
 //! nothing ties the halves together: no lane reads the other half, no mask
-//! is taken as a number, no lane reads the data share where another may
-//! have written since a barrier (the console's compiler drops barriers
-//! when a group is one wave), and where a half with no lanes active skips
-//! work the console still runs, at a branch on `EXEC` being zero, that work
-//! keeps the half's lanes off, meets no barrier, and changes nothing the
-//! half reads after it.
+//! is taken as a number, and no lane meets the data share another half's
+//! lane used since a barrier, except in a group of one wave, whose barriers
+//! the console's compiler drops: a barrier between the halves goes there.
+//! Where a half with no lanes active may go another way than the console,
+//! at a branch on `EXEC` being zero or on a mask of a condition both halves
+//! hold alike, what it skips or runs apart keeps its lanes off, meets no
+//! barrier, and changes nothing it reads after.
 
 use super::cfg::{BasicBlock, Exit};
 use super::zeros::{self, Zeros};
@@ -19,6 +20,9 @@ use crate::isa::{Encoding, Instruction, Op, TIED, Ty, bits, byte, half};
 /// Scalar register fields, a bit each, the condition code in the place of
 /// `NULL`, which holds nothing.
 type Set = u128;
+
+/// Vector registers, a bit each.
+type Vectors = [u128; 2];
 
 /// The register field of `VCC`'s low word.
 const VCC_LO: u8 = 106;
@@ -37,6 +41,9 @@ const EXEC: Set = 3 << EXEC_LO;
 
 /// The source field value of the inline integer 0.
 const ZERO: u16 = 128;
+
+/// The source field value of the inline integer -1.
+const MINUS_ONE: u16 = 193;
 
 /// The bit of field `field`; none for `NULL` and fields past the registers.
 const fn bit(field: u16) -> Set {
@@ -110,8 +117,36 @@ struct Use {
     clobbers: Set,
     /// The pair, from its low word, it writes a lane mask of its own to.
     made: Option<u8>,
+    /// Whether that mask holds a condition both halves hold alike: set in
+    /// every active lane where it holds, zero where it does not.
+    uniform: bool,
+    /// Whether, writing `EXEC`, it only clears lanes.
+    narrows: bool,
+    /// Whether it saves `EXEC` in the pair it makes.
+    saves: bool,
+    /// The vector registers a plain comparison making a lane mask reads.
+    compare: Option<Vectors>,
     /// Its word-wise form, when it has one.
     logic: Option<Logic>,
+}
+
+/// What a word-wise operation does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// `and`.
+    And,
+    /// `or`.
+    Or,
+    /// `xor`.
+    Xor,
+    /// The first and not the second.
+    AndNot,
+    /// A choice by the condition code.
+    Choose,
+    /// A move.
+    Copy,
+    /// The others: complements and conditional moves.
+    Other,
 }
 
 /// A word-wise operation: each word of the result from that word of the
@@ -124,19 +159,8 @@ struct Logic {
     sources: [u16; 2],
     /// The words: 1 or 2.
     words: u8,
-    /// Which source a word of the result equals where the other's is zero.
-    keeps: Keeps,
-}
-
-/// Which source a word-wise result equals where the other's word is zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Keeps {
-    /// Either: `or` and `xor`.
-    Either,
-    /// The first: `andn2`.
-    First,
-    /// Neither.
-    Neither,
+    /// What it does.
+    gate: Gate,
 }
 
 impl Logic {
@@ -154,11 +178,31 @@ impl Logic {
             source == ZERO || source == SCC.into() || (source < 128 && has(zeros, source + word))
         };
         let [a, b] = self.sources;
-        match self.keeps {
-            Keeps::Either => (a == base && zero(b)) || (b == base && zero(a)),
-            Keeps::First => a == base && zero(b),
-            Keeps::Neither => false,
+        match self.gate {
+            Gate::Or | Gate::Xor => (a == base && zero(b)) || (b == base && zero(a)),
+            Gate::AndNot => a == base && zero(b),
+            _ => false,
         }
+    }
+
+    /// Whether its result holds a condition both halves hold alike, where
+    /// each source does as `held` says.
+    fn uniform(self, held: impl Fn(u16) -> bool) -> bool {
+        self.words == 2
+            && matches!(self.gate, Gate::And | Gate::Or | Gate::Choose | Gate::Copy)
+            && self.sources.into_iter().all(held)
+    }
+
+    /// Whether, writing `EXEC`, it only clears lanes.
+    fn narrows(self) -> bool {
+        let exec = u16::from(EXEC_LO);
+        self.destination == EXEC_LO
+            && self.words == 2
+            && match self.gate {
+                Gate::And => self.sources.contains(&exec),
+                Gate::AndNot => self.sources[0] == exec,
+                _ => false,
+            }
     }
 }
 
@@ -194,6 +238,7 @@ fn usage(instruction: &Instruction) -> Result<Use, &'static str> {
             others: match op.name {
                 "s_cbranch_scc0" | "s_cbranch_scc1" => 1 << SCC,
                 "s_cbranch_execz" | "s_cbranch_execnz" => EXEC,
+                "s_cbranch_vccz" | "s_cbranch_vccnz" => span(VCC_LO.into(), 2),
                 _ => 0,
             },
             ..Use::default()
@@ -229,7 +274,6 @@ fn usage(instruction: &Instruction) -> Result<Use, &'static str> {
 /// Refuses an instruction that ties the halves of a wave together.
 fn crossing(instruction: &Instruction, name: &str) -> Result<(), &'static str> {
     let refusal = match name {
-        "v_readfirstlane_b32" => "reads of a wave's first lane",
         "ds_bpermute_b32" | "ds_permute_b32" => "lane permutes over a wave",
         "ds_append" | "ds_consume" | "ds_ordered_count" => "wave counters",
         "s_sendmsg" | "s_sendmsghalt" | "s_ttracedata" => "messages",
@@ -237,7 +281,6 @@ fn crossing(instruction: &Instruction, name: &str) -> Result<(), &'static str> {
         "buffer_gl0_inv" | "buffer_gl1_inv" | "s_dcache_inv" | "s_gl1_inv" | "s_dcache_wb" => {
             "cache invalidations"
         }
-        "s_cbranch_vccz" | "s_cbranch_vccnz" => "branches on VCC",
         "v_readlane_b32" if half(instruction.words[1], 9, 9) < 128 => {
             "lane reads by scalar registers"
         }
@@ -265,10 +308,13 @@ fn sop2(op: &Op, word: u32) -> Use {
     let words = defined(op);
     let writes = span(destination.into(), words) | condition(op);
     let stem = op.name.trim_end_matches("_b32").trim_end_matches("_b64");
-    let keeps = match stem {
-        "s_or" | "s_xor" => Keeps::Either,
-        "s_andn2" => Keeps::First,
-        "s_and" | "s_orn2" | "s_nand" | "s_nor" | "s_xnor" | "s_cselect" => Keeps::Neither,
+    let gate = match stem {
+        "s_and" => Gate::And,
+        "s_or" => Gate::Or,
+        "s_xor" => Gate::Xor,
+        "s_andn2" => Gate::AndNot,
+        "s_cselect" => Gate::Choose,
+        "s_orn2" | "s_nand" | "s_nor" | "s_xnor" => Gate::Other,
         _ => {
             return Use {
                 numbers: reads | tested(op),
@@ -283,17 +329,19 @@ fn sop2(op: &Op, word: u32) -> Use {
     } else {
         0
     };
+    let logic = Logic {
+        destination,
+        sources: [a, b],
+        words,
+        gate,
+    };
     Use {
         others: reads | tested(op),
         pairs,
         writes,
         clobbers: writes,
-        logic: Some(Logic {
-            destination,
-            sources: [a, b],
-            words,
-            keeps,
-        }),
+        narrows: logic.narrows(),
+        logic: Some(logic),
         ..Use::default()
     }
 }
@@ -313,50 +361,58 @@ fn sop1(op: &Op, word: u32) -> Use {
     let target = span(destination.into(), words);
     if name.ends_with("exec_b64") {
         let writes = target | EXEC | condition(op);
+        let narrows = matches!(
+            name,
+            "s_and_saveexec_b64" | "s_andn1_saveexec_b64" | "s_andn1_wrexec_b64"
+        );
         return Use {
             others: reads | EXEC,
             pairs: bit(a) | bit(EXEC_LO.into()),
             writes,
             clobbers: writes,
             made: (destination != SCC).then_some(destination),
+            uniform: narrows,
+            narrows,
+            saves: true,
             ..Use::default()
         };
     }
-    let conditional = name.starts_with("s_cmov");
-    let logic = matches!(
-        name.trim_end_matches("_b32").trim_end_matches("_b64"),
-        "s_mov" | "s_not" | "s_wqm" | "s_cmov"
-    );
-    if !logic {
-        let old = if name.starts_with("s_bitset") {
-            target
-        } else {
-            0
-        };
-        let writes = target | condition(op);
-        return Use {
-            numbers: reads | old | tested(op),
-            writes,
-            clobbers: writes,
-            ..Use::default()
-        };
-    }
-    let (writes, sources, old) = if conditional {
+    let gate = match name.trim_end_matches("_b32").trim_end_matches("_b64") {
+        "s_mov" => Gate::Copy,
+        "s_not" | "s_wqm" | "s_cmov" => Gate::Other,
+        _ => {
+            let old = if name.starts_with("s_bitset") {
+                target
+            } else {
+                0
+            };
+            let writes = target | condition(op);
+            return Use {
+                numbers: reads | old | tested(op),
+                writes,
+                clobbers: writes,
+                ..Use::default()
+            };
+        }
+    };
+    let (writes, sources, old) = if name.starts_with("s_cmov") {
         (condition(op), [a, destination.into()], target)
     } else {
         (target | condition(op), [a, ZERO], 0)
+    };
+    let logic = Logic {
+        destination,
+        sources,
+        words,
+        gate,
     };
     Use {
         others: reads | old | tested(op),
         pairs: if words == 2 { bit(a) } else { 0 },
         writes,
         clobbers: writes | target,
-        logic: Some(Logic {
-            destination,
-            sources,
-            words,
-            keeps: Keeps::Neither,
-        }),
+        narrows: logic.narrows(),
+        logic: Some(logic),
         ..Use::default()
     }
 }
@@ -380,7 +436,7 @@ fn sopk(op: &Op, word: u32) -> Result<Use, &'static str> {
                     destination: register,
                     sources: [ZERO, register.into()],
                     words: 1,
-                    keeps: Keeps::Neither,
+                    gate: Gate::Other,
                 }),
                 ..Use::default()
             });
@@ -461,12 +517,20 @@ fn short(instruction: &Instruction, op: &Op) -> Use {
         _ => None,
     }
     .filter(|&pair| pair != SCC);
-    let writes = made.map_or(0, |pair| span(pair.into(), 2))
-        | if op.defs.first() == Some(&Ty::Exec) {
-            EXEC
-        } else {
-            0
-        };
+    let exec = op.defs.first() == Some(&Ty::Exec);
+    let scalar = if op.name == "v_readfirstlane_b32" {
+        span(byte(word, 17, 8).into(), 1)
+    } else {
+        0
+    };
+    let writes = made.map_or(0, |pair| span(pair.into(), 2)) | if exec { EXEC } else { 0 } | scalar;
+    let plain = !matches!(field, 233 | 234 | 249 | 250);
+    let compare =
+        (instruction.encoding == Encoding::Vopc && plain && op.defs == [Ty::Mask]).then(|| {
+            let mut reads = registers(field, size);
+            reads = union(reads, vgprs(byte(word, 9, 8), size));
+            reads
+        });
     Use {
         numbers,
         others,
@@ -474,12 +538,16 @@ fn short(instruction: &Instruction, op: &Op) -> Use {
         writes,
         clobbers: writes,
         made,
+        narrows: exec,
+        compare,
         ..Use::default()
     }
 }
 
 /// A long vector instruction's use: scalar sources by number, or as masks
-/// where they are, and the scalars or masks it writes.
+/// where they are, and the scalars or masks it writes. A comparison of
+/// scalars and constants alone makes a mask of a condition both halves
+/// hold alike.
 fn long(instruction: &Instruction, op: &Op) -> Use {
     let [word, second, ..] = instruction.words;
     let count = op
@@ -489,8 +557,10 @@ fn long(instruction: &Instruction, op: &Op) -> Use {
         .count()
         .saturating_sub(usize::from(TIED.contains(&op.name)));
     let mut found = Use::default();
+    let mut reads: Vectors = [0; 2];
     for (index, ty) in (0_u32..).zip(op.uses.iter().filter(|ty| ty.encoded()).take(count)) {
         let field = half(second, 9 * index, 9);
+        reads = union(reads, registers(field, ty.dwords(true)));
         if *ty == Ty::Mask {
             found.others |= source(field, 2);
             found.pairs |= bit(field);
@@ -508,15 +578,275 @@ fn long(instruction: &Instruction, op: &Op) -> Use {
         _ => None,
     }
     .filter(|&pair| pair != SCC);
+    found.compare = (op.defs == [Ty::Mask]).then_some(reads);
     found.writes = found.made.map_or(0, |pair| span(pair.into(), 2));
     if op.defs.first() == Some(&Ty::Exec) {
         found.writes |= EXEC;
+        found.narrows = true;
     }
-    if op.name == "v_readlane_b32" {
+    if matches!(op.name, "v_readlane_b32" | "v_readfirstlane_b32") {
         found.writes |= span(destination.into(), 1);
     }
     found.clobbers = found.writes;
     found
+}
+
+/// `count` vector registers from `first`.
+fn vgprs(first: u8, count: u8) -> Vectors {
+    let mut set: Vectors = [0; 2];
+    for register in u16::from(first)..(u16::from(first) + u16::from(count)).min(256) {
+        set[usize::from(register / 128)] |= 1 << (register % 128);
+    }
+    set
+}
+
+/// The vector registers source field `field` names, `count` from it.
+fn registers(field: u16, count: u8) -> Vectors {
+    u8::try_from(field.saturating_sub(256))
+        .ok()
+        .filter(|_| field >= 256)
+        .map_or([0; 2], |first| vgprs(first, count))
+}
+
+/// The vector registers in `a` or `b`.
+const fn union(a: Vectors, b: Vectors) -> Vectors {
+    [a[0] | b[0], a[1] | b[1]]
+}
+
+/// The vector registers in `a` but not `b`.
+const fn minus(a: Vectors, b: Vectors) -> Vectors {
+    [a[0] & !b[0], a[1] & !b[1]]
+}
+
+/// Whether `set` holds every register of `needed`.
+const fn covers(set: Vectors, needed: Vectors) -> bool {
+    needed[0] & !set[0] == 0 && needed[1] & !set[1] == 0
+}
+
+/// The registers a load of `name` fills: whole dwords, or a dword a byte
+/// or 16-bit value fills extended; `None` for others.
+fn loaded(name: &str) -> Option<u8> {
+    if name.contains("d16") || name.contains("lds") {
+        return None;
+    }
+    Some(match name.rsplit('_').next()? {
+        "dword" | "ubyte" | "sbyte" | "ushort" | "sshort" | "x" | "b32" | "u8" | "i8" | "u16"
+        | "i16" => 1,
+        "dwordx2" | "xy" | "b64" => 2,
+        "dwordx3" | "xyz" | "b96" => 3,
+        "dwordx4" | "xyzw" | "b128" => 4,
+        _ => return None,
+    })
+}
+
+/// The vector registers an instruction reads and writes, where what it
+/// writes is the same in every active lane whenever what it reads is:
+/// arithmetic on values and on lane masks of conditions both halves hold
+/// alike, and loads from such addresses; `None` for the rest.
+fn alike_operands(instruction: &Instruction, op: &Op, tags: Tags) -> Option<(Vectors, Vectors)> {
+    let [word, second, ..] = instruction.words;
+    let name = op.name;
+    let bound = [
+        "v_mbcnt",
+        "v_permlane",
+        "v_movrel",
+        "v_interp",
+        "v_readlane",
+        "v_readfirstlane",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+        || name == "v_writelane_b32";
+    let width = |ty: Option<&Ty>| ty.filter(|ty| ty.encoded()).map_or(0, |ty| ty.dwords(true));
+    match instruction.encoding {
+        Encoding::Vop1 | Encoding::Vop2 if !bound => {
+            let field = half(word, 0, 9);
+            if matches!(field, 233 | 234 | 249 | 250)
+                || (op.uses.contains(&Ty::Mask) && !tags.held(VCC_LO.into()))
+            {
+                return None;
+            }
+            let mut uses = op.uses.iter().filter(|ty| ty.encoded());
+            let mut reads = registers(field, width(uses.next()));
+            let destination = byte(word, 17, 8);
+            if instruction.encoding == Encoding::Vop2 {
+                reads = union(reads, vgprs(byte(word, 9, 8), width(uses.next()).max(1)));
+            }
+            let size = width(op.defs.first());
+            if TIED.contains(&name) {
+                reads = union(reads, vgprs(destination, size));
+            }
+            Some((reads, vgprs(destination, size)))
+        }
+        Encoding::Vop3 | Encoding::Vop3p if !bound => {
+            let count = op
+                .uses
+                .iter()
+                .filter(|ty| ty.encoded())
+                .count()
+                .saturating_sub(usize::from(TIED.contains(&name)));
+            let mut reads: Vectors = [0; 2];
+            for (index, ty) in (0_u32..).zip(op.uses.iter().filter(|ty| ty.encoded()).take(count)) {
+                let field = half(second, 9 * index, 9);
+                if *ty == Ty::Mask {
+                    if !tags.held(field) {
+                        return None;
+                    }
+                } else {
+                    reads = union(reads, registers(field, ty.dwords(true)));
+                }
+            }
+            let destination = byte(word, 0, 8);
+            let size = match op.defs.first() {
+                Some(Ty::Mask | Ty::Exec) | None => 0,
+                ty => width(ty),
+            };
+            if TIED.contains(&name) {
+                reads = union(reads, vgprs(destination, size));
+            }
+            Some((reads, vgprs(destination, size)))
+        }
+        Encoding::Ds if name.starts_with("ds_read") && !name.contains("addtid") => {
+            let size = if name.starts_with("ds_read2") {
+                2 * loaded(name)?
+            } else {
+                loaded(name)?
+            };
+            Some((
+                vgprs(byte(second, 0, 8), 1),
+                vgprs(byte(second, 24, 8), size),
+            ))
+        }
+        Encoding::Mubuf | Encoding::Mtbuf
+            if name.contains("load") && bits(word, 16, 1) == 0 && bits(second, 23, 1) == 0 =>
+        {
+            let addresses = byte(word, 12, 1) + byte(word, 13, 1);
+            Some((
+                vgprs(byte(second, 0, 8), addresses),
+                vgprs(byte(second, 8, 8), loaded(name)?),
+            ))
+        }
+        Encoding::Global if name.starts_with("global_load") => {
+            let addresses = if byte(second, 16, 7) >= 125 { 2 } else { 1 };
+            Some((
+                vgprs(byte(second, 0, 8), addresses),
+                vgprs(byte(second, 24, 8), loaded(name)?),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The vector registers `instruction` may read or write, and more.
+fn vectors(instruction: &Instruction) -> Vectors {
+    let [word, second, ..] = instruction.words;
+    let mut set: Vectors = [0; 2];
+    let mut add = |first: u8, count: u8| {
+        for register in u16::from(first)..(u16::from(first) + u16::from(count)).min(256) {
+            set[usize::from(register / 128)] |= 1 << (register % 128);
+        }
+    };
+    let fields = |field: u16| {
+        u8::try_from(field.saturating_sub(256))
+            .ok()
+            .filter(|_| field >= 256)
+    };
+    let name = instruction.name();
+    let scalar_result = matches!(name, "v_readlane_b32" | "v_readfirstlane_b32");
+    match instruction.encoding {
+        Encoding::Vop3 if name == "v_writelane_b32" => add(byte(word, 0, 8), 1),
+        Encoding::Vop3 if name == "v_readlane_b32" => {
+            if let Some(register) = fields(half(second, 0, 9)) {
+                add(register, 1);
+            }
+        }
+        Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc => {
+            let field = half(word, 0, 9);
+            if matches!(field, 233 | 234 | 249 | 250) {
+                add(byte(second, 0, 8), 2);
+            } else if let Some(register) = fields(field) {
+                add(register, 2);
+            }
+            if instruction.encoding != Encoding::Vop1 {
+                add(byte(word, 9, 8), 2);
+            }
+            if instruction.encoding != Encoding::Vopc && !scalar_result {
+                add(byte(word, 17, 8), 2);
+            }
+        }
+        Encoding::Vop3 | Encoding::Vop3p => {
+            if !scalar_result {
+                add(byte(word, 0, 8), 2);
+            }
+            for index in 0..3 {
+                if let Some(register) = fields(half(second, 9 * index, 9)) {
+                    add(register, 2);
+                }
+            }
+        }
+        Encoding::Vintrp => {
+            add(byte(word, 18, 8), 1);
+            add(byte(word, 0, 8), 1);
+        }
+        Encoding::Ds => {
+            add(byte(second, 0, 8), 1);
+            add(byte(second, 8, 8), 4);
+            add(byte(second, 16, 8), 4);
+            add(byte(second, 24, 8), 4);
+        }
+        Encoding::Mubuf | Encoding::Mtbuf => {
+            add(byte(second, 0, 8), 2);
+            add(byte(second, 8, 8), 5);
+        }
+        Encoding::Mimg => {
+            add(byte(second, 0, 8), 4);
+            add(byte(second, 8, 8), 5);
+            for extra in instruction.words().iter().skip(2) {
+                for part in 0..4 {
+                    add(byte(*extra, 8 * part, 8), 1);
+                }
+            }
+        }
+        Encoding::Flat | Encoding::Global | Encoding::Scratch => {
+            add(byte(second, 0, 8), 2);
+            add(byte(second, 8, 8), 4);
+            add(byte(second, 24, 8), 4);
+        }
+        Encoding::Exp => {
+            for part in 0..4 {
+                add(byte(second, 8 * part, 8), 1);
+            }
+        }
+        _ => {}
+    }
+    set
+}
+
+/// The vector registers only `v_writelane_b32` writes and only
+/// `v_readlane_b32` reads: scalars kept in lanes, which the translation
+/// holds as scalars and takes back only where written on every path.
+fn spills(instructions: &[Instruction]) -> Vectors {
+    let mut lanes: Vectors = [0; 2];
+    let mut others: Vectors = [0; 2];
+    for instruction in instructions {
+        let [word, second, ..] = instruction.words;
+        let register = match instruction.name() {
+            "v_writelane_b32" => Some(byte(word, 0, 8)),
+            "v_readlane_b32" => u8::try_from(half(second, 0, 9).saturating_sub(256)).ok(),
+            _ => None,
+        };
+        let touched = vectors(instruction);
+        let own = register.map_or([0; 2], |register| {
+            let mut set: Vectors = [0; 2];
+            set[usize::from(register / 128)] = 1 << (register % 128);
+            set
+        });
+        for part in 0..2 {
+            lanes[part] |= own[part];
+            others[part] |= touched[part] & !own[part];
+        }
+    }
+    [lanes[0] & !others[0], lanes[1] & !others[1]]
 }
 
 /// What the scalar registers may hold at a point, as the halves see them.
@@ -526,6 +856,9 @@ struct Tags {
     low: Set,
     /// The registers that may hold a lane mask's high word.
     high: Set,
+    /// The low words of the pairs holding a mask of a condition both halves
+    /// hold alike: set in every active lane where it holds, zero where not.
+    uniform: Set,
     /// What the condition code may hold.
     test: Test,
 }
@@ -538,6 +871,8 @@ enum Test {
     Number,
     /// Whether `EXEC` is not zero.
     Exec,
+    /// Whether a mask of a condition both halves hold alike is not zero.
+    Uniform,
     /// Something else of lane masks.
     Masks,
 }
@@ -547,6 +882,7 @@ impl Tags {
     const START: Self = Self {
         low: 1 << EXEC_LO,
         high: 1 << (EXEC_LO + 1),
+        uniform: 0,
         test: Test::Number,
     };
 
@@ -555,6 +891,7 @@ impl Tags {
         Self {
             low: self.low | other.low,
             high: self.high | other.high,
+            uniform: self.uniform & other.uniform,
             test: if self.test == other.test {
                 self.test
             } else {
@@ -575,11 +912,22 @@ impl Tags {
         };
         self
     }
+
+    /// Whether source field `field` holds a mask of a condition both halves
+    /// hold alike: `EXEC`, zero, all ones, or a pair so tagged.
+    fn held(self, field: u16) -> bool {
+        matches!(field, ZERO | MINUS_ONE) || field == u16::from(EXEC_LO) || has(self.uniform, field)
+    }
 }
 
 /// The tags after `instruction`, used as `found` says, `tags` before it; or
 /// why it ties the halves together.
-fn tag(instruction: &Instruction, found: &Use, tags: Tags) -> Result<Tags, &'static str> {
+fn tag(
+    instruction: &Instruction,
+    found: &Use,
+    tags: Tags,
+    alike: Vectors,
+) -> Result<Tags, &'static str> {
     if found.numbers & (tags.low | tags.high) != 0 {
         return Err("lane masks taken as numbers");
     }
@@ -593,6 +941,7 @@ fn tag(instruction: &Instruction, found: &Use, tags: Tags) -> Result<Tags, &'sta
     let mut next = Tags {
         low: tags.low & !found.writes,
         high: tags.high & !found.writes,
+        uniform: tags.uniform & !(found.clobbers | found.clobbers >> 1),
         test: tags.test,
     };
     let sets = found.writes & 1 << SCC != 0;
@@ -608,13 +957,19 @@ fn tag(instruction: &Instruction, found: &Use, tags: Tags) -> Result<Tags, &'sta
         if has(next.high, EXEC_LO.into()) || has(next.low, u16::from(EXEC_LO) + 1) {
             return Err("lane mask words moved across halves");
         }
+        let uniform = logic.uniform(|field| tags.held(field));
+        if uniform {
+            next.uniform |= bit(logic.destination.into());
+        }
         if sets {
             next.test = if logic.destination == EXEC_LO && logic.words == 2 {
                 Test::Exec
-            } else if tagged {
-                Test::Masks
-            } else {
+            } else if !tagged {
                 Test::Number
+            } else if uniform {
+                Test::Uniform
+            } else {
+                Test::Masks
             };
         }
     } else if sets {
@@ -627,10 +982,16 @@ fn tag(instruction: &Instruction, found: &Use, tags: Tags) -> Result<Tags, &'sta
     if let Some(pair) = found.made {
         let pair = u16::from(pair);
         next = next.with(pair, true, false).with(pair + 1, false, true);
+        if found.uniform || found.compare.is_some_and(|reads| covers(alike, reads)) {
+            next.uniform |= bit(pair);
+        }
     }
     if found.writes & EXEC != 0 {
-        if !sets && next.test == Test::Exec {
-            next.test = Test::Masks;
+        if !found.narrows {
+            next.uniform = 0;
+            if !sets && matches!(next.test, Test::Exec | Test::Uniform) {
+                next.test = Test::Masks;
+            }
         }
         next = next
             .with(EXEC_LO.into(), true, false)
@@ -639,31 +1000,162 @@ fn tag(instruction: &Instruction, found: &Use, tags: Tags) -> Result<Tags, &'sta
     Ok(next)
 }
 
-/// The tags where each block starts, `None` where nothing comes; or why
-/// the halves cannot run apart.
-fn entry_tags(
+/// What a wave may hold at a point, as the halves see it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct State {
+    /// What the scalar registers may hold.
+    tags: Tags,
+    /// `EXEC`'s low word and the low words of pairs whose word of a half's
+    /// lanes is surely not zero, where the half runs on a PC wave alone.
+    nonzero: Set,
+    /// The vector registers every active lane holds alike.
+    alike: Vectors,
+}
+
+impl State {
+    /// Where a program starts: every lane active.
+    const START: Self = Self {
+        tags: Tags::START,
+        nonzero: 1 << EXEC_LO,
+        alike: [0; 2],
+    };
+
+    /// What either `self` or `other` may hold.
+    fn join(self, other: Self) -> Self {
+        Self {
+            tags: self.tags.join(other.tags),
+            nonzero: self.nonzero & other.nonzero,
+            alike: [
+                self.alike[0] & other.alike[0],
+                self.alike[1] & other.alike[1],
+            ],
+        }
+    }
+}
+
+/// The pairs whose half's word is surely not zero after `instruction`,
+/// used as `found` says, `nonzero` before it: copies and saves of such
+/// masks, and unions with them.
+fn nonzero_after(instruction: &Instruction, found: &Use, nonzero: Set) -> Set {
+    let held = |field: u16| field == MINUS_ONE || has(nonzero, field);
+    let exec = has(nonzero, EXEC_LO.into());
+    let mut next = nonzero & !(found.clobbers | found.clobbers >> 1);
+    if let Some(logic) = found.logic
+        && logic.words == 2
+    {
+        let [a, b] = logic.sources;
+        let kept = match logic.gate {
+            Gate::Copy => held(a),
+            Gate::Or => held(a) || held(b),
+            _ => false,
+        };
+        if kept {
+            next |= bit(logic.destination.into());
+        }
+    } else if let (true, Some(pair)) = (found.saves, found.made) {
+        if exec {
+            next |= bit(pair.into());
+        }
+        let source = half(instruction.words[0], 0, 8);
+        if instruction.name() == "s_or_saveexec_b64" && (exec || held(source)) {
+            next |= bit(EXEC_LO.into());
+        }
+    }
+    next
+}
+
+/// What a wave may hold after `instruction`, used as `found` says, `state`
+/// before it; or why it ties the halves together.
+fn step(instruction: &Instruction, found: &Use, state: State) -> Result<State, &'static str> {
+    let tags = tag(instruction, found, state.tags, state.alike)?;
+    let mut alike = state.alike;
+    if let Some((reads, writes)) = instruction
+        .op()
+        .and_then(|op| alike_operands(instruction, op, state.tags))
+    {
+        alike = minus(alike, writes);
+        if covers(state.alike, reads) {
+            alike = union(alike, writes);
+        }
+    } else {
+        let (first, count) = zeros::vector_writes(instruction);
+        alike = minus(alike, vgprs(first, count));
+    }
+    if found.writes & EXEC != 0 && !found.narrows {
+        alike = [0; 2];
+    }
+    Ok(State {
+        tags,
+        nonzero: nonzero_after(instruction, found, state.nonzero),
+        alike,
+    })
+}
+
+/// Refuses a read of the first active lane, `state` holding before it,
+/// unless a half running alone surely has a lane active there and every
+/// active lane of the wave holds the value alike.
+fn first_lane(instruction: &Instruction, state: State) -> Result<(), &'static str> {
+    if instruction.name() != "v_readfirstlane_b32" {
+        return Ok(());
+    }
+    let field = if instruction.encoding == Encoding::Vop1 {
+        half(instruction.words[0], 0, 9)
+    } else {
+        half(instruction.words[1], 0, 9)
+    };
+    let alike = !matches!(field, 233 | 234 | 249 | 250) && covers(state.alike, registers(field, 1));
+    if alike && has(state.nonzero, EXEC_LO.into()) {
+        Ok(())
+    } else {
+        Err("reads of a wave's first lane where its lanes may differ")
+    }
+}
+
+/// What a wave may hold where each block starts, `None` where nothing
+/// comes; or why the halves cannot run apart. A half takes the way of a
+/// branch on `EXEC` not being zero only with lanes active.
+fn entry_states(
     instructions: &[Instruction],
     blocks: &[BasicBlock],
     uses: &[Use],
-) -> Result<Vec<Option<Tags>>, &'static str> {
-    let mut entries: Vec<Option<Tags>> = vec![None; blocks.len()];
+) -> Result<Vec<Option<State>>, &'static str> {
+    let mut entries: Vec<Option<State>> = vec![None; blocks.len()];
     if let Some(first) = entries.first_mut() {
-        *first = Some(Tags::START);
+        *first = Some(State::START);
     }
     let mut pending = vec![0_usize];
     while let Some(at) = pending.pop() {
-        let (Some(block), Some(Some(mut tags))) = (blocks.get(at), entries.get(at).copied()) else {
+        let (Some(block), Some(Some(mut state))) = (blocks.get(at), entries.get(at).copied())
+        else {
             continue;
         };
         for index in block.start..block.end {
-            tags = tag(&instructions[index], &uses[index], tags)?;
+            state = step(&instructions[index], &uses[index], state)?;
         }
+        let guarded = match (block.exit, instructions[block.end - 1].name()) {
+            (Exit::Branch { fall, .. }, "s_cbranch_execz") => Some(fall),
+            (Exit::Branch { taken, .. }, "s_cbranch_execnz") => Some(taken),
+            _ => None,
+        };
         for next in block.successors() {
-            let merged = entries[next].map_or(tags, |known| known.join(tags));
+            let mut arriving = state;
+            if guarded == Some(next) {
+                arriving.nonzero |= bit(EXEC_LO.into());
+            }
+            let merged = entries[next].map_or(arriving, |known| known.join(arriving));
             if entries[next] != Some(merged) {
                 entries[next] = Some(merged);
                 pending.push(next);
             }
+        }
+    }
+    for (block, entry) in blocks.iter().zip(&entries) {
+        let Some(mut state) = *entry else {
+            continue;
+        };
+        for index in block.start..block.end {
+            first_lane(&instructions[index], state)?;
+            state = step(&instructions[index], &uses[index], state)?;
         }
     }
     Ok(entries)
@@ -696,76 +1188,139 @@ fn liveness(blocks: &[BasicBlock], uses: &[Use]) -> Vec<Set> {
     live
 }
 
-/// Refuses data share reads that may follow a write by another lane with
-/// no barrier between.
-fn shared_memory(instructions: &[Instruction], blocks: &[BasicBlock]) -> Result<(), &'static str> {
-    let mut written: Vec<Option<bool>> = vec![None; blocks.len()];
-    if let Some(first) = written.first_mut() {
-        *first = Some(false);
+/// Whether `instruction` reads the data share, and whether it writes it.
+fn sharing(instruction: &Instruction) -> (bool, bool) {
+    let name = instruction.name();
+    match instruction.encoding {
+        Encoding::Ds => {
+            if matches!(
+                name,
+                "ds_swizzle_b32" | "ds_nop" | "ds_bpermute_b32" | "ds_permute_b32"
+            ) {
+                (false, false)
+            } else if name.starts_with("ds_read") {
+                (true, false)
+            } else {
+                (name.contains("_rtn"), true)
+            }
+        }
+        Encoding::Mubuf => (false, bits(instruction.words[0], 16, 1) != 0),
+        Encoding::Global | Encoding::Scratch => (false, bits(instruction.words[0], 13, 1) != 0),
+        _ => (false, false),
     }
+}
+
+/// What lanes did with the data share since the last barrier, on some path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Shared {
+    /// Whether one read it.
+    read: bool,
+    /// Whether one wrote it.
+    written: bool,
+}
+
+/// The instructions that use the data share where a lane of the other
+/// half may have used it since a barrier, one using it in a way that
+/// conflicts: a read after a write, a write after either. In a group of
+/// one wave, `alone`, a barrier between the halves goes before each;
+/// elsewhere the halves cannot run apart.
+fn shared_memory(
+    instructions: &[Instruction],
+    blocks: &[BasicBlock],
+    alone: bool,
+) -> Result<Vec<usize>, &'static str> {
+    let mut entries: Vec<Option<Shared>> = vec![None; blocks.len()];
+    if let Some(first) = entries.first_mut() {
+        *first = Some(Shared::default());
+    }
+    let mut barriers = vec![false; instructions.len()];
     let mut pending = vec![0_usize];
     while let Some(at) = pending.pop() {
-        let (Some(block), Some(Some(mut dirty))) = (blocks.get(at), written.get(at).copied())
+        let (Some(block), Some(Some(mut state))) = (blocks.get(at), entries.get(at).copied())
         else {
             continue;
         };
-        for instruction in &instructions[block.start..block.end] {
-            let name = instruction.name();
-            let shared = instruction.encoding == Encoding::Ds
-                && !matches!(name, "ds_swizzle_b32" | "ds_nop");
-            let reads = shared && (name.starts_with("ds_read") || name.contains("_rtn"));
-            let loads = matches!(instruction.encoding, Encoding::Mubuf)
-                && bits(instruction.words[0], 16, 1) != 0;
-            if name == "s_barrier" {
-                dirty = false;
-            } else if reads && dirty {
-                return Err("data share reads after writes with no barrier");
-            } else if (shared && !name.starts_with("ds_read")) || loads {
-                dirty = true;
+        for index in block.start..block.end {
+            if instructions[index].name() == "s_barrier" {
+                state = Shared::default();
+                continue;
             }
+            let (reads, writes) = sharing(&instructions[index]);
+            let conflict = (reads && state.written) || (writes && (state.read || state.written));
+            if conflict || barriers[index] {
+                if !alone {
+                    return Err("data share uses by lanes of a wave with no barrier between");
+                }
+                barriers[index] = true;
+                state = Shared::default();
+            }
+            state.read |= reads;
+            state.written |= writes;
         }
         for next in block.successors() {
-            let merged = written[next].map_or(dirty, |known| known || dirty);
-            if written[next] != Some(merged) {
-                written[next] = Some(merged);
+            let merged = entries[next].map_or(state, |known| Shared {
+                read: known.read || state.read,
+                written: known.written || state.written,
+            });
+            if entries[next] != Some(merged) {
+                entries[next] = Some(merged);
                 pending.push(next);
             }
         }
     }
-    Ok(())
+    Ok((0..instructions.len())
+        .filter(|&index| barriers[index])
+        .collect())
 }
 
-/// The blocks `branch` goes to where `EXEC` is not zero, then where it is,
-/// the condition code holding `test`; `None` for a branch both halves take
-/// alike.
+/// How the halves take a conditional branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Branch {
+    /// Alike.
+    Alike,
+    /// On `EXEC` being zero: a half with no lanes active goes to `zero`,
+    /// where the console may run from `nonzero` until it comes there too.
+    Skip {
+        /// Where `EXEC` is not zero.
+        nonzero: usize,
+        /// Where it is.
+        zero: usize,
+    },
+    /// On a mask of a condition both halves hold alike: alike where a half
+    /// has lanes active, else either way, until both ways meet.
+    Either {
+        /// The branch's target.
+        taken: usize,
+        /// The next block.
+        fall: usize,
+    },
+}
+
+/// How the halves take `branch`, `tags` holding where it is.
 fn divergence(
     branch: &Instruction,
-    test: Test,
+    tags: Tags,
     taken: usize,
     fall: usize,
-) -> Result<Option<(usize, usize)>, &'static str> {
-    Ok(match (branch.name(), test) {
-        ("s_cbranch_execz", _) | ("s_cbranch_scc0", Test::Exec) => Some((fall, taken)),
-        ("s_cbranch_execnz", _) | ("s_cbranch_scc1", Test::Exec) => Some((taken, fall)),
-        ("s_cbranch_scc0" | "s_cbranch_scc1", Test::Number) => None,
-        _ => return Err("branches on lane masks other than EXEC"),
+) -> Result<Branch, &'static str> {
+    let vcc = span(VCC_LO.into(), 2);
+    let masked = (tags.low | tags.high) & vcc != 0;
+    let uniform = has(tags.uniform, VCC_LO.into());
+    Ok(match (branch.name(), tags.test) {
+        ("s_cbranch_execz", _) | ("s_cbranch_scc0", Test::Exec) => Branch::Skip {
+            nonzero: fall,
+            zero: taken,
+        },
+        ("s_cbranch_execnz", _) | ("s_cbranch_scc1", Test::Exec) => Branch::Skip {
+            nonzero: taken,
+            zero: fall,
+        },
+        ("s_cbranch_scc0" | "s_cbranch_scc1", Test::Number) => Branch::Alike,
+        ("s_cbranch_scc0" | "s_cbranch_scc1", Test::Uniform) => Branch::Either { taken, fall },
+        ("s_cbranch_vccz" | "s_cbranch_vccnz", _) if uniform && !masked => Branch::Alike,
+        ("s_cbranch_vccz" | "s_cbranch_vccnz", _) if uniform => Branch::Either { taken, fall },
+        _ => return Err("branches on lane masks of conditions the halves may not share"),
     })
-}
-
-/// A branch where a half with no lanes active may skip what the console
-/// runs: from `nonzero` until `zero`, which the half goes to.
-#[derive(Debug, Clone, Copy)]
-struct Skip {
-    /// The block the console goes to.
-    nonzero: usize,
-    /// The block the half goes to, and the console after the region.
-    zero: usize,
-    /// The field of the half's word of `EXEC`.
-    own: u8,
-    /// The registers known zero at the branch.
-    known: Zeros,
-    /// The registers the half reads after the region, as it reads them.
-    needed: Set,
 }
 
 /// The blocks reached from `start` without going through `stop`.
@@ -780,6 +1335,30 @@ fn region(blocks: &[BasicBlock], start: usize, stop: usize) -> Vec<bool> {
         pending.extend(blocks[at].successors());
     }
     inside
+}
+
+/// Whether every path from `start` comes to `join` without ending.
+fn closes(blocks: &[BasicBlock], start: usize, join: usize) -> bool {
+    let inside = region(blocks, start, join);
+    blocks
+        .iter()
+        .zip(&inside)
+        .filter(|&(_, &inside)| inside)
+        .all(|(block, _)| {
+            block.exit != Exit::End
+                && block
+                    .successors()
+                    .iter()
+                    .all(|&next| inside[next] || next == join)
+        })
+}
+
+/// The first block every path from `a` and from `b` comes to.
+fn join(blocks: &[BasicBlock], a: usize, b: usize) -> Option<usize> {
+    let (from_a, from_b) = (region(blocks, a, usize::MAX), region(blocks, b, usize::MAX));
+    (0..blocks.len())
+        .filter(|&at| from_a[at] && from_b[at])
+        .find(|&at| closes(blocks, a, at) && closes(blocks, b, at))
 }
 
 /// The registers whose value, as the half reads it, is the one at the
@@ -799,142 +1378,222 @@ fn keep(found: &Use, before: Zeros, after: Zeros, entry: Zeros, kept: Set) -> Se
         })
 }
 
-/// Refuses a region a half may skip unless the console, running it with
-/// the half's lanes inactive, changes nothing the half sees.
-fn skipped(
-    instructions: &[Instruction],
-    blocks: &[BasicBlock],
-    uses: &[Use],
-    skip: Skip,
-) -> Result<(), &'static str> {
-    let inside = region(blocks, skip.nonzero, skip.zero);
-    for (block, _) in blocks.iter().zip(&inside).filter(|&(_, &inside)| inside) {
-        if block.exit == Exit::End {
-            return Err("programs ending where a half may skip");
-        }
-        if block
-            .successors()
-            .iter()
-            .any(|&next| !inside[next] && next != skip.zero)
-        {
-            return Err("regions a half may skip left elsewhere");
-        }
-        let blocking = instructions[block.start..block.end]
-            .iter()
-            .any(|instruction| {
-                matches!(
-                    instruction.name(),
-                    "s_barrier"
-                        | "v_writelane_b32"
-                        | "s_setreg_b32"
-                        | "s_setreg_imm32_b32"
-                        | "s_round_mode"
-                        | "s_denorm_mode"
-                )
-            });
-        if blocking {
-            return Err("barriers, lane writes and modes where a half may skip");
+/// A program as the checks of its branches see it.
+struct Code<'c> {
+    /// Its instructions.
+    instructions: &'c [Instruction],
+    /// Its blocks.
+    blocks: &'c [BasicBlock],
+    /// How each instruction uses the scalar registers.
+    uses: Vec<Use>,
+    /// The registers live where each block starts.
+    live: Vec<Set>,
+    /// The vector registers holding scalars in lanes.
+    spills: Vectors,
+    /// The blocks a half may skip or run apart from the console.
+    apart: Vec<bool>,
+}
+
+/// Where a half with no lanes active may run apart from the console: from
+/// `start` until `join`.
+#[derive(Debug, Clone, Copy)]
+struct Region {
+    /// Where it starts.
+    start: usize,
+    /// Where it ends, a block outside it every way out of it comes to.
+    join: usize,
+    /// The field of the half's word of `EXEC`.
+    own: u8,
+    /// The registers known zero where it starts.
+    known: Zeros,
+    /// The registers the half reads after it, as it reads them.
+    needed: Set,
+}
+
+impl Code<'_> {
+    /// Whether `instruction`, run in a region a half may skip, may change
+    /// what the half sees though its lanes are inactive.
+    fn blocking(&self, instruction: &Instruction) -> bool {
+        match instruction.name() {
+            "s_barrier" | "s_setreg_b32" | "s_setreg_imm32_b32" | "s_round_mode"
+            | "s_denorm_mode" => true,
+            "v_writelane_b32" => {
+                let register = byte(instruction.words[0], 0, 8);
+                self.spills[usize::from(register / 128)] >> (register % 128) & 1 == 0
+            }
+            _ => false,
         }
     }
-    let entry = skip.known | 1 << skip.own;
-    let mut states: Vec<Option<(Zeros, Set)>> = vec![None; blocks.len()];
-    states[skip.nonzero] = Some((entry, Set::MAX));
-    let mut pending = vec![skip.nonzero];
-    while let Some(at) = pending.pop() {
-        let Some((mut known, mut kept)) = states[at] else {
-            continue;
-        };
-        let block = &blocks[at];
-        for index in block.start..block.end {
-            let after = zeros::scalars_after(&instructions[index], known);
-            kept = keep(&uses[index], known, after, entry, kept);
-            known = after;
-            if !has(known, skip.own.into()) {
-                return Err("regions a half may skip that turn its lanes on");
-            }
+
+    /// Refuses a region unless the console, running it with the half's
+    /// lanes inactive, changes nothing the half sees.
+    fn region(&mut self, area: Region) -> Result<(), &'static str> {
+        if area.start == area.join {
+            return Ok(());
         }
-        for next in block.successors() {
-            if next == skip.zero {
-                if skip.needed & !kept != 0 {
-                    return Err("regions a half may skip that change what it reads after");
-                }
+        let inside = region(self.blocks, area.start, area.join);
+        for (number, block) in self.blocks.iter().enumerate() {
+            if !inside[number] {
                 continue;
             }
-            let merged =
-                states[next].map_or((known, kept), |(zeros, same)| (zeros & known, same & kept));
-            if states[next] != Some(merged) {
-                states[next] = Some(merged);
-                pending.push(next);
+            self.apart[number] = true;
+            if block.exit == Exit::End {
+                return Err("programs ending where a half may skip");
+            }
+            if block
+                .successors()
+                .iter()
+                .any(|&next| !inside[next] && next != area.join)
+            {
+                return Err("regions a half may skip left elsewhere");
+            }
+            let blocking = self.instructions[block.start..block.end]
+                .iter()
+                .any(|instruction| self.blocking(instruction));
+            if blocking {
+                return Err("barriers, lane writes and modes where a half may skip");
             }
         }
+        let entry = area.known | 1 << area.own;
+        let mut states: Vec<Option<(Zeros, Set)>> = vec![None; self.blocks.len()];
+        states[area.start] = Some((entry, Set::MAX));
+        let mut pending = vec![area.start];
+        while let Some(at) = pending.pop() {
+            let Some((mut known, mut kept)) = states[at] else {
+                continue;
+            };
+            let block = &self.blocks[at];
+            for index in block.start..block.end {
+                let after = zeros::scalars_after(&self.instructions[index], known);
+                kept = keep(&self.uses[index], known, after, entry, kept);
+                known = after;
+                if !has(known, area.own.into()) {
+                    return Err("regions a half may skip that turn its lanes on");
+                }
+            }
+            for next in block.successors() {
+                if next == area.join {
+                    if area.needed & !kept != 0 {
+                        return Err("regions a half may skip that change what it reads after");
+                    }
+                    continue;
+                }
+                let merged = states[next]
+                    .map_or((known, kept), |(zeros, same)| (zeros & known, same & kept));
+                if states[next] != Some(merged) {
+                    states[next] = Some(merged);
+                    pending.push(next);
+                }
+            }
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-/// Why a wave of 64 running `instructions`, in `blocks`, cannot run as two
-/// PC waves of 32, one for each half; `None` when it can.
-pub(super) fn refusal(instructions: &[Instruction], blocks: &[BasicBlock]) -> Option<&'static str> {
-    check(instructions, blocks).err()
-}
-
-/// Checks that a wave of 64 running `instructions` can run as two PC
-/// waves of 32.
-fn check(instructions: &[Instruction], blocks: &[BasicBlock]) -> Result<(), &'static str> {
-    let uses = instructions
-        .iter()
-        .map(usage)
-        .collect::<Result<Vec<_>, _>>()?;
-    let tags = entry_tags(instructions, blocks, &uses)?;
-    shared_memory(instructions, blocks)?;
-    let live = liveness(blocks, &uses);
-    let zeros = zeros::known_zeros(instructions, blocks, 0).entries;
-    for (index, block) in blocks.iter().enumerate() {
-        let (Exit::Branch { taken, fall }, Some(mut state)) = (block.exit, tags[index]) else {
-            continue;
-        };
-        let mut known = zeros[index];
-        for at in block.start..block.end {
-            state = tag(&instructions[at], &uses[at], state)?;
-            known = zeros::scalars_after(&instructions[at], known);
-        }
-        let branch = &instructions[block.end - 1];
-        let Some((nonzero, zero)) = divergence(branch, state.test, taken, fall)? else {
-            continue;
-        };
-        if nonzero == zero {
-            continue;
-        }
-        let after = tags[zero].unwrap_or_default();
+    /// Refuses the regions from `starts` until `join` unless each half, with
+    /// no lanes active there, sees in them only what it would see skipping
+    /// them, `known` zero where they start and `after` the tags at `join`.
+    fn regions(
+        &mut self,
+        starts: &[usize],
+        join: usize,
+        known: Zeros,
+        after: Tags,
+    ) -> Result<(), &'static str> {
         for own in [EXEC_LO, EXEC_LO + 1] {
             let other = if own == EXEC_LO {
                 after.high & !after.low
             } else {
                 after.low & !after.high
             };
-            let skip = Skip {
-                nonzero,
-                zero,
-                own,
-                known,
-                needed: live[zero] & !other & !EXEC,
-            };
-            skipped(instructions, blocks, &uses, skip)?;
+            for &start in starts {
+                self.region(Region {
+                    start,
+                    join,
+                    own,
+                    known,
+                    needed: self.live[join] & !other & !EXEC,
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What running a wave of 64 as two PC waves of 32 takes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Plan {
+    /// The offsets of the instructions a barrier between the halves goes
+    /// before, in order.
+    pub(super) barriers: Vec<u32>,
+}
+
+/// How a wave of 64 running `instructions`, in `blocks`, can run as two PC
+/// waves of 32, one for each half, its group being that one wave when
+/// `alone`; or why it cannot.
+pub(super) fn plan(
+    instructions: &[Instruction],
+    blocks: &[BasicBlock],
+    alone: bool,
+) -> Result<Plan, &'static str> {
+    let uses = instructions
+        .iter()
+        .map(usage)
+        .collect::<Result<Vec<_>, _>>()?;
+    let states = entry_states(instructions, blocks, &uses)?;
+    let barriers = shared_memory(instructions, blocks, alone)?;
+    let mut code = Code {
+        instructions,
+        blocks,
+        live: liveness(blocks, &uses),
+        uses,
+        spills: spills(instructions),
+        apart: vec![false; blocks.len()],
+    };
+    let zeros = zeros::known_zeros(instructions, blocks, 0).entries;
+    for (number, block) in blocks.iter().enumerate() {
+        let (Exit::Branch { taken, fall }, Some(mut state)) = (block.exit, states[number]) else {
+            continue;
+        };
+        let mut known = zeros[number];
+        for at in block.start..block.end {
+            state = step(&instructions[at], &code.uses[at], state)?;
+            known = zeros::scalars_after(&instructions[at], known);
+        }
+        let tags_at = |at: usize| states[at].map_or_default(|state| state.tags);
+        match divergence(&instructions[block.end - 1], state.tags, taken, fall)? {
+            Branch::Alike => {}
+            Branch::Skip { nonzero, zero } => {
+                code.regions(&[nonzero], zero, known, tags_at(zero))?;
+            }
+            Branch::Either { taken, fall } => {
+                let meeting = join(blocks, taken, fall).ok_or("branches whose ways never meet")?;
+                code.regions(&[taken, fall], meeting, known, tags_at(meeting))?;
+            }
         }
     }
-    Ok(())
+    let block_of = |index: usize| blocks.partition_point(|block| block.start <= index) - 1;
+    if barriers.iter().any(|&index| code.apart[block_of(index)]) {
+        return Err("data share uses where a half may skip");
+    }
+    Ok(Plan {
+        barriers: barriers
+            .into_iter()
+            .map(|index| instructions[index].offset)
+            .collect(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use ravana_d3d::Gpu;
 
-    use super::refusal;
+    use super::{Plan, plan};
     use crate::isa;
     use crate::signature::Signatures;
     use crate::translate::cfg;
     use crate::translate::run::{
-        BASE, LITERAL, compute, dispatch, ds, global, inline, sop1, sop2, sopp, v, vop1, vop2,
-        vop3, vopc,
+        BASE, LITERAL, compute, dispatch, ds, global, inline, sop1, sop2, sopc, sopp, v, vop1,
+        vop2, vop3, vopc,
     };
     use crate::translate::{translate, translate_folded};
 
@@ -994,11 +1653,18 @@ mod tests {
         [sop1("s_mov_b32", 6, inline(7))]
     }
 
-    /// Why `words` cannot run as two PC waves of 32 per wave of 64.
-    fn refused(words: &[u32]) -> Option<&'static str> {
+    /// How `words` can run as two PC waves of 32 per wave of 64, its group
+    /// that one wave when `alone`.
+    fn planned(words: &[u32], alone: bool) -> Result<Plan, &'static str> {
         let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         let instructions = isa::decode(&code).unwrap();
-        refusal(&instructions, &cfg::blocks(&instructions))
+        plan(&instructions, &cfg::blocks(&instructions), alone)
+    }
+
+    /// Why `words` cannot run as two PC waves of 32 per wave of 64 in a
+    /// group of several waves.
+    fn refused(words: &[u32]) -> Option<&'static str> {
+        planned(words, false).err()
     }
 
     /// Code setting `v3` to each thread's byte offset.
@@ -1026,7 +1692,7 @@ mod tests {
         };
         let memory = vec![0; threads as usize];
         for (translation, form) in [(&split, "split"), (&folded, "folded")] {
-            let found = dispatch(&mut gpu, translation, 1, &[BASE, 0], &memory, &[], &[]);
+            let found = dispatch(&mut gpu, translation, 1, &[BASE, 0, 5], &memory, &[], &[]);
             for (thread, &value) in (0..threads).zip(&found) {
                 assert_eq!(value, want(thread), "{form}, thread {thread}");
             }
@@ -1187,7 +1853,7 @@ mod tests {
         shared.put(&ds("ds_read_b32", 5, [0, 0], 1, 0));
         assert_eq!(
             refused(&shared.done()),
-            Some("data share reads after writes with no barrier")
+            Some("data share uses by lanes of a wave with no barrier between")
         );
         let read = branches(&[], &[]);
         let mut counted = looping();
@@ -1212,6 +1878,162 @@ mod tests {
         let counting = [sop1("s_bcnt1_i32_b64", 2, EXEC), sopp("s_endpgm", 0)];
         assert_eq!(refused(&counting), Some("lane masks taken as numbers"));
         let first = [vop1("v_readfirstlane_b32", 2, v(0)), sopp("s_endpgm", 0)];
-        assert_eq!(refused(&first), Some("reads of a wave's first lane"));
+        assert_eq!(
+            refused(&first),
+            Some("reads of a wave's first lane where its lanes may differ")
+        );
+        let unguarded = [
+            vop1("v_mov_b32", 5, 2),
+            vopc("v_cmp_gt_u32", inline(20), 0),
+            sop1("s_and_saveexec_b64", 4, VCC),
+            vop1("v_readfirstlane_b32", 9, v(5)),
+            sopp("s_endpgm", 0),
+        ];
+        assert_eq!(
+            refused(&unguarded),
+            Some("reads of a wave's first lane where its lanes may differ")
+        );
+        let mut alike = Code::default();
+        alike.put(&[vop1("v_mov_b32", 5, 2), vopc("v_cmp_eq_u32", inline(5), 5)]);
+        alike.branch("s_cbranch_vccz", 1);
+        alike.put(&[vop1("v_mov_b32", 1, inline(1))]);
+        alike.label(1);
+        assert_eq!(refused(&alike.done()), None);
+        let mut lanes = Code::default();
+        lanes.put(&[vopc("v_cmp_gt_u32", inline(20), 0)]);
+        lanes.branch("s_cbranch_vccz", 1);
+        lanes.put(&[vop1("v_mov_b32", 1, inline(1))]);
+        lanes.label(1);
+        assert_eq!(
+            refused(&lanes.done()),
+            Some("branches on lane masks of conditions the halves may not share")
+        );
+        let mut inside = Code::default();
+        inside.put(&[
+            offset(),
+            vopc("v_cmp_gt_u32", inline(20), 0),
+            sop1("s_and_saveexec_b64", 4, VCC),
+        ]);
+        inside.branch("s_cbranch_execz", 1);
+        inside.put(&ds("ds_write_b32", 3, [0, 0], 0, 0));
+        inside.put(&ds("ds_read_b32", 3, [0, 0], 1, 0));
+        inside.label(1);
+        inside.put(&[sop2("s_or_b64", EXEC, EXEC, 4)]);
+        assert_eq!(
+            planned(&inside.done(), true),
+            Err("data share uses where a half may skip")
+        );
+    }
+
+    /// Lanes of a group of one wave meet in the data share as the console
+    /// runs them in step: a barrier between the halves goes before each use
+    /// another half's lanes may have made conflict with.
+    #[test]
+    fn meets_in_the_data_share_of_one_wave() {
+        let mut code = Code::default();
+        code.put(&[offset()]);
+        code.put(&ds("ds_write_b32", 3, [0, 0], 0, 0));
+        code.put(&[vop2("v_xor_b32", 5, LITERAL, 3), 128]);
+        code.put(&ds("ds_read_b32", 5, [0, 0], 1, 0));
+        code.put(&[
+            sopp("s_waitcnt", 0),
+            vop2("v_add_nc_u32", 2, LITERAL, v(0)),
+            1000,
+        ]);
+        code.put(&ds("ds_write_b32", 3, [2, 0], 0, 0));
+        code.put(&ds("ds_read_b32", 5, [0, 0], 4, 0));
+        code.put(&[
+            sopp("s_waitcnt", 0),
+            vop2("v_lshlrev_b32", 4, inline(16), 4),
+            vop2("v_or_b32", 1, v(4), 1),
+        ]);
+        code.put(&result());
+        let words = code.done();
+        assert_eq!(planned(&words, true).map(|plan| plan.barriers.len()), Ok(3));
+        check(&words, 64, 256, &|thread| {
+            let other = thread ^ 32;
+            other | (1000 + other) << 16
+        });
+    }
+
+    /// A branch on a mask of a condition both halves hold alike goes the
+    /// console's way where a half has lanes, and either way where not.
+    #[test]
+    fn branches_alike_on_conditions_both_halves_hold() {
+        let mut code = Code::default();
+        code.put(&[
+            offset(),
+            vop1("v_mov_b32", 1, inline(0)),
+            vopc("v_cmp_gt_u32", inline(20), 0),
+            sop1("s_and_saveexec_b64", 4, VCC),
+            sopc("s_cmp_eq_u32", 2, inline(5)),
+            sop2("s_cselect_b64", 6, EXEC, inline(0)),
+            sop2("s_and_b64", VCC, EXEC, 6),
+        ]);
+        code.branch("s_cbranch_vccz", 1);
+        code.put(&[vop2("v_add_nc_u32", 1, inline(3), 1)]);
+        code.branch("s_branch", 2);
+        code.label(1);
+        code.put(&[vop2("v_add_nc_u32", 1, inline(30), 1)]);
+        code.label(2);
+        code.put(&[sop2("s_or_b64", EXEC, EXEC, 4)]);
+        code.put(&result());
+        check(&code.done(), 128, 0, &|thread| {
+            if thread < 20 { 3 } else { 0 }
+        });
+    }
+
+    /// A read of the first active lane gives the value every active lane
+    /// holds alike, at the start and where a branch on `EXEC` left lanes.
+    #[test]
+    fn reads_values_lanes_hold_alike() {
+        let mut code = Code::default();
+        code.put(&[
+            offset(),
+            vop1("v_mov_b32", 5, 2),
+            vop2("v_add_nc_u32", 5, inline(10), 5),
+            vop1("v_readfirstlane_b32", 9, v(5)),
+            vop1("v_mov_b32", 1, 9),
+            vopc("v_cmp_gt_u32", inline(20), 0),
+            sop1("s_and_saveexec_b64", 4, VCC),
+        ]);
+        code.branch("s_cbranch_execz", 1);
+        code.put(&[
+            vop1("v_mov_b32", 6, 2),
+            vop2("v_mul_u32_u24", 6, inline(3), 6),
+            vop1("v_readfirstlane_b32", 10, v(6)),
+            vop2("v_add_nc_u32", 1, 10, 1),
+        ]);
+        code.label(1);
+        code.put(&[sop2("s_or_b64", EXEC, EXEC, 4)]);
+        code.put(&result());
+        check(&code.done(), 128, 0, &|thread| {
+            if thread < 20 { 15 + 15 } else { 15 }
+        });
+    }
+
+    /// A scalar kept in a lane where a half may skip comes back where the
+    /// half runs.
+    #[test]
+    fn keeps_scalars_in_lanes_where_a_half_skips() {
+        let mut code = Code::default();
+        code.put(&[
+            offset(),
+            vop1("v_mov_b32", 1, inline(0)),
+            vopc("v_cmp_gt_u32", inline(20), 0),
+            sop1("s_and_saveexec_b64", 4, VCC),
+        ]);
+        code.branch("s_cbranch_execz", 1);
+        code.put(&[sop1("s_mov_b32", 8, LITERAL), 77]);
+        code.put(&vop3("v_writelane_b32", 20, [8, inline(3), 0], 0));
+        code.put(&[sop1("s_mov_b32", 8, inline(0))]);
+        code.put(&vop3("v_readlane_b32", 9, [v(20), inline(3), 0], 0));
+        code.put(&[vop2("v_add_nc_u32", 1, 9, 1)]);
+        code.label(1);
+        code.put(&[sop2("s_or_b64", EXEC, EXEC, 4)]);
+        code.put(&result());
+        check(&code.done(), 128, 0, &|thread| {
+            if thread < 20 { 77 } else { 0 }
+        });
     }
 }

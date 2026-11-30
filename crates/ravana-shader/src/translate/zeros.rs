@@ -223,7 +223,7 @@ fn after(instruction: &Instruction, mut state: State) -> State {
 
 /// The vector registers `instruction` may write, the first and a count
 /// enough for its widest form.
-fn vector_writes(instruction: &Instruction) -> (u8, u8) {
+pub(super) fn vector_writes(instruction: &Instruction) -> (u8, u8) {
     let [word, second, ..] = instruction.words;
     match instruction.encoding {
         Encoding::Sop1

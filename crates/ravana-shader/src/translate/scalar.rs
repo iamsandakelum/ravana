@@ -805,6 +805,19 @@ impl Translator<'_> {
         Ok(())
     }
 
+    /// A barrier of the whole group, fencing its shared and global memory.
+    pub(super) fn group_barrier(&mut self) {
+        let types = self.types;
+        let mode = self.int(BARRIER);
+        self.call(
+            Operation::Barrier,
+            types.void,
+            types.void,
+            &[types.int],
+            &[mode],
+        );
+    }
+
     /// Lowers a SOPP instruction; branches and the end are the blocks'.
     pub(super) fn lower_control(
         &mut self,
@@ -813,17 +826,7 @@ impl Translator<'_> {
     ) -> Result<(), Refusal> {
         let name = op.name;
         match name {
-            "s_barrier" => {
-                let types = self.types;
-                let mode = self.int(BARRIER);
-                self.call(
-                    Operation::Barrier,
-                    types.void,
-                    types.void,
-                    &[types.int],
-                    &[mode],
-                );
-            }
+            "s_barrier" => self.group_barrier(),
             "s_endpgm" | "s_branch" | "s_nop" | "s_waitcnt" | "s_sleep" | "s_setprio"
             | "s_inst_prefetch" | "s_clause" | "s_waitcnt_depctr" | "s_code_end"
             | "s_icache_inv" | "s_ttracedata" | "s_setkill" => {}

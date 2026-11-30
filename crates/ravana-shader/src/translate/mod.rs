@@ -172,6 +172,9 @@ pub(crate) struct Translator<'a> {
     /// Whether this PC wave runs the upper half of a wave of 64, as an
     /// `i1`, when each half of the wave runs on a PC wave of its own.
     upper: Option<Value>,
+    /// The offsets of the instructions a barrier between the halves of a
+    /// wave goes before, in order, when each runs on a PC wave of its own.
+    barriers: Vec<u32>,
     /// This PC lane's index in its wave.
     lane: Value,
     /// The context buffer's handle.
@@ -240,12 +243,13 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
         return Err(Refusal::Feature("programs without code"));
     }
     let blocks = cfg::blocks(&instructions);
-    if splits(program, &instructions, &blocks)
-        && let Ok(translation) = translate_with(program, signatures, &instructions, &blocks, true)
+    if let Ok(plan) = halves(program, &instructions, &blocks)
+        && let Ok(translation) =
+            translate_with(program, signatures, &instructions, &blocks, Some(&plan))
     {
         return Ok(translation);
     }
-    translate_with(program, signatures, &instructions, &blocks, false)
+    translate_with(program, signatures, &instructions, &blocks, None)
 }
 
 /// Translates `program` as [`translate`] does, but with each PC lane
@@ -261,32 +265,27 @@ pub(crate) fn translate_folded(
 ) -> Result<Translation, Refusal> {
     let instructions = isa::decode(&program.patched_code())?;
     let blocks = cfg::blocks(&instructions);
-    translate_with(program, signatures, &instructions, &blocks, false)
+    translate_with(program, signatures, &instructions, &blocks, None)
 }
 
-/// Whether each half of `program`'s waves of 64 can run on a PC wave of
-/// its own: a compute program whose groups are whole waves of 64 and whose
-/// halves nothing ties together.
-fn splits(program: &Program, instructions: &[Instruction], blocks: &[BasicBlock]) -> bool {
-    tied(program, instructions, blocks).is_none()
-}
-
-/// Why each half of `program`'s waves of 64 cannot run on a PC wave of its
-/// own, before translating.
-fn tied(
+/// How each half of `program`'s waves of 64 can run on a PC wave of its
+/// own: a compute program whose groups are whole waves of 64 and whose
+/// halves nothing ties together; or why not, before translating.
+fn halves(
     program: &Program,
     instructions: &[Instruction],
     blocks: &[BasicBlock],
-) -> Option<&'static str> {
+) -> Result<split::Plan, &'static str> {
     match (&program.io, program.stage) {
         (StageIo::Compute(dispatch), Stage::Cs) if program.wave64 => {
-            if dispatch.threads.iter().product::<u32>() % 64 == 0 {
-                split::refusal(instructions, blocks)
+            let threads: u32 = dispatch.threads.iter().product();
+            if threads.is_multiple_of(64) {
+                split::plan(instructions, blocks, threads == 64)
             } else {
-                Some("groups that are not whole waves of 64")
+                Err("groups that are not whole waves of 64")
             }
         }
-        _ => Some("programs other than compute in waves of 64"),
+        _ => Err("programs other than compute in waves of 64"),
     }
 }
 
@@ -298,24 +297,27 @@ pub fn halves_tied(program: &Program, signatures: &Signatures) -> Option<String>
         return Some(String::from("code that does not decode"));
     };
     let blocks = cfg::blocks(&instructions);
-    if let Some(reason) = tied(program, &instructions, &blocks) {
-        return Some(String::from(reason));
+    match halves(program, &instructions, &blocks) {
+        Ok(plan) => translate_with(program, signatures, &instructions, &blocks, Some(&plan))
+            .err()
+            .map(|refusal| format!("halves: {refusal}")),
+        Err(reason) => Some(String::from(reason)),
     }
-    translate_with(program, signatures, &instructions, &blocks, true)
-        .err()
-        .map(|refusal| format!("halves: {refusal}"))
 }
 
 /// Translates `program`, decoded as `instructions` in `blocks`; each half
-/// of its waves of 64 on a PC wave of its own when `split`.
+/// of its waves of 64 on a PC wave of its own as `split` plans.
 fn translate_with(
     program: &Program,
     signatures: &Signatures,
     instructions: &[Instruction],
     blocks: &[BasicBlock],
-    split: bool,
+    split: Option<&split::Plan>,
 ) -> Result<Translation, Refusal> {
     let mut translator = Translator::new(program);
+    if let Some(plan) = split {
+        translator.barriers.clone_from(&plan.barriers);
+    }
     translator.far_jumps = (0..instructions.len())
         .filter(|&at| {
             instructions[at].flow() == isa::Flow::Stop
@@ -330,7 +332,7 @@ fn translate_with(
             if dispatch.rsrc2 & 1 != 0 {
                 return Err(Refusal::Feature("scratch memory"));
             }
-            translator.compute_prologue(dispatch, split)
+            translator.compute_prologue(dispatch, split.is_some())
         }
         (StageIo::Pixel { input_address, .. }, Stage::Ps) => {
             translator.kind = Kind::Pixel;
@@ -383,7 +385,7 @@ fn translate_with(
         container: translator.finish(main, threads),
         kind,
         threads,
-        split,
+        split: split.is_some(),
         samplers,
     })
 }
@@ -415,6 +417,7 @@ impl<'a> Translator<'a> {
             block,
             halves: if program.wave64 { 2 } else { 1 },
             upper: None,
+            barriers: Vec::new(),
             lane: undef,
             context: undef,
             directory: undef,
@@ -1306,6 +1309,9 @@ impl<'a> Translator<'a> {
         let op = instruction
             .op()
             .ok_or(Refusal::Opcode("an unknown opcode"))?;
+        if self.barriers.binary_search(&instruction.offset).is_ok() {
+            self.group_barrier();
+        }
         if let Some(lowered) = self.lower_stage(instruction, op) {
             return lowered;
         }

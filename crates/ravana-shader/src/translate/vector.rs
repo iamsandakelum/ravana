@@ -618,16 +618,15 @@ impl Translator<'_> {
     }
 
     /// Lowers `v_readfirstlane_b32`: the value of the first active lane, or
-    /// of lane 0 when none is, read from the half holding that lane.
+    /// of lane 0 when none is, read from the half holding that lane. A PC
+    /// wave running one half reads its own first active lane, which holds
+    /// what the wave's does where the split was planned.
     fn read_first_lane(&mut self, form: &Form) -> Result<(), Refusal> {
         let Destination::Scalar(register) = form.destination else {
             return Err(Refusal::Opcode("v_readfirstlane_b32"));
         };
-        if self.upper.is_some() {
-            return Err(Refusal::Feature("first-lane reads over a wave's halves"));
-        }
         let zero = self.int(0);
-        let low = self.scalar(EXEC_LO);
+        let low = self.mask_word(EXEC_LO, 0);
         let source = form.sources[0];
         let low_value = self.modified(source, Ty::U32, 0, form.literal)?;
         let (word, value) = if self.halves == 2 {
@@ -690,7 +689,7 @@ impl Translator<'_> {
             .and_then(|key| self.slots.get(&key).copied());
         let filled = slot.map(|(value, valid)| (self.read(value), self.read(valid)));
         if let Some((value, valid)) = filled
-            && self.module.int_value(valid) == Some(1)
+            && self.module.int_value(valid).is_some_and(|known| known != 0)
         {
             self.set_scalar(register, value);
             return Ok(());
