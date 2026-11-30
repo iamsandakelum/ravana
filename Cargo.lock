@@ -404,6 +404,7 @@ dependencies = [
  "ravana-sys",
  "ravana-title",
  "sha2",
+ "tempfile",
  "zlib-rs",
 ]
 

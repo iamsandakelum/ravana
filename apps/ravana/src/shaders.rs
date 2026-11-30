@@ -135,13 +135,9 @@ impl Tally {
 ///
 /// # Errors
 ///
-/// Returns an error when no game folder is configured.
+/// Returns an error when no folder holding the game was named or found.
 fn archive_path(config: &Config) -> Result<PathBuf> {
-    let directory = config
-        .game_dir
-        .as_deref()
-        .context("no game folder configured: pass --game-dir")?;
-    Ok(directory.join(ARCHIVE))
+    Ok(crate::locate::game_dir(config)?.join(ARCHIVE))
 }
 
 /// The live panel on standard error, when it is a console.

@@ -30,13 +30,10 @@ pub(crate) struct Prepared {
 ///
 /// # Errors
 ///
-/// Returns an error when the game folder is not configured, the image
-/// cannot be prepared or the runtime library is missing.
+/// Returns an error when no folder holding the game was named or found, the
+/// image cannot be prepared or the runtime library is missing.
 pub(crate) fn prepare_game(config: &Config) -> Result<Prepared> {
-    let game_dir = config
-        .game_dir
-        .as_deref()
-        .context("no game folder configured: pass --game-dir")?;
+    let game_dir = crate::locate::game_dir(config)?;
     let found = manifest::read(game_dir)?;
     let executable = game_dir.join(&found.executable);
     let hash = identity::hash_file(&executable)
@@ -102,7 +99,7 @@ pub(crate) fn run(config: &Config, warm: bool) -> Result<ExitCode> {
             &[
                 ("build", build),
                 ("console", config.console.name().to_owned()),
-                ("game", game_dir.display().to_string()),
+                ("game", crate::locate::shown(config)),
                 ("image", prepared.display().to_string()),
                 ("libraries", libraries.join(", ")),
                 ("log", log.display().to_string()),
@@ -117,6 +114,7 @@ pub(crate) fn run(config: &Config, warm: bool) -> Result<ExitCode> {
         .env("RAVANA_LOG_FILE", &log)
         .env("RAVANA_HOME", &config.home)
         .env("RAVANA_GAME_DIR", game_dir)
+        .env("RAVANA_GAME_FROM", crate::locate::origin(config))
         .env("RAVANA_CONSOLE", config.console.key())
         .env_remove("RAVANA_WARM");
     match output {

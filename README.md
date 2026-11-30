@@ -24,9 +24,9 @@
 </p>
 <p align="center"><sub>Green works today · amber is in progress · grey is planned. DLSS Super Resolution and DLAA run on every RTX card, Frame Generation 2× on RTX 40 and 50 cards, and Multi Frame Generation 3× to 6× on RTX 50 cards; generated frames are an extra on top of the game's own 30, never a way to reach it.</sub></p>
 
-Ravana is a single program, `ravana.exe`. You point it at your own dump of the
-game and it runs the game directly on your PC, with no virtual machine and no
-cloud streaming.
+Ravana is a single program, `ravana.exe`. Put it in your own dump of the game,
+or point it there, and it runs the game directly on your PC, with no virtual
+machine and no cloud streaming.
 
 > [!IMPORTANT]
 > **Ravana is in early development and nothing is playable yet.** Today the game
@@ -190,7 +190,7 @@ Displays
   [info] Display path               hybrid mode: the panel is driven through another adapter; Ravana's true fullscreen lets Advanced Optimus switch the MUX to NVIDIA GeForce RTX 5070 Laptop GPU
 
 Game dump
-  [info] Game folder                D:\Games\your dump (read-only: Ravana never writes here)
+  [info] Game folder                D:\Games\MyDump (the folder ravana.exe is in; read-only: Ravana never writes here)
   [ ok ] Title                      the supported title (version 1.0.2.1)
   [ ok ] Executable                 Xbox Series retail (master) 1.0.2.1
 
@@ -221,13 +221,17 @@ cd ravana
 cargo xtask dist
 ```
 
-The result is one file, `target\dist\ravana.exe`. Copy it anywhere you like.
-It doesn't need to be next to the game.
+The result is one file, `target\dist\ravana.exe`. Copy it into your dump's
+folder, the one with `MicrosoftGame.Config`, and double-click it: it finds the
+game there and starts it. Or keep it anywhere and point it at the game with
+`--game-dir` or in [`ravana.toml`](#settings). Either way Ravana writes nothing
+into that folder; everything it makes goes to `%LOCALAPPDATA%\Ravana`.
 
 ### 2. Check your PC
 
 ```powershell
-.\ravana.exe --game-dir "D:\Games\MyDump" doctor
+.\ravana.exe doctor                                # in the dump's folder
+.\ravana.exe --game-dir "D:\Games\MyDump" doctor   # anywhere else
 ```
 
 `doctor` only reads. It reports:
@@ -240,9 +244,16 @@ Anything that needs attention is marked.
 
 ### 3. Run the game
 
+Double-click `ravana.exe` in your dump's folder. In a terminal, `ravana` with no
+command does the same as `ravana run`:
+
 ```powershell
-.\ravana.exe --game-dir "D:\Games\MyDump" run
+.\ravana.exe                                       # in the dump's folder
+.\ravana.exe --game-dir "D:\Games\MyDump" run      # anywhere else
 ```
+
+Started by a double-click, its window stays open after anything that stops it,
+with the reason, until you press a key.
 
 Ravana prepares a working copy of the game's program in its own cache folder.
 The first time, and again after a new graphics driver, it builds the game's
@@ -275,7 +286,7 @@ the same window:
 ├─────────────────────────────────────────────────────────────┤
 │ build       Xbox Series retail (master) 1.0.2.1             │
 │ console     Xbox Series X                                   │
-│ game        D:\Games\MyDump                                 │
+│ game        D:\Games\MyDump (the folder ravana.exe is in)   │
 │ libraries   amd_fidelityfx_loader_xbox.dll, …               │
 │ log         %LOCALAPPDATA%\Ravana\logs\game-….log           │
 │ sound       Speakers (Realtek(R) Audio)                     │
@@ -318,13 +329,14 @@ off the picture tears, see [Troubleshooting](#troubleshooting). The log says
 which it chose and why (`vrr: not needed`, `vrr: on` or `vrr: off`).
 
 > [!TIP]
-> Tired of typing `--game-dir`? Put it in a [settings file](#settings) once.
+> Tired of typing `--game-dir`? Put `ravana.exe` in your dump's folder, or name
+> the folder in a [settings file](#settings) once.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `ravana run [--no-warm]` | Starts the game with Ravana underneath. The log shows in the window and is saved to a file. Pipelines not yet built on this PC are built first; `--no-warm` starts at once and leaves them to be built while the game plays |
+| `ravana run [--no-warm]` | Starts the game with Ravana underneath, as `ravana` with no command does. The log shows in the window and is saved to a file. Pipelines not yet built on this PC are built first; `--no-warm` starts at once and leaves them to be built while the game plays |
 | `ravana warm [--jobs <n>] [--for <seconds>] [--most <n>] [--again]` | Builds the game's pipelines ahead of play, with a live panel, and picks up where an earlier one stopped. It runs as many builds at once as your processor's threads and free memory allow (up to two thirds of the threads, leaving 4 GB of RAM free); `--jobs` sets fewer or more. `--for` and `--most` stop it after a time or a number of pipelines, to warm a little at a time; `--again` builds every one again |
 | `ravana doctor` | Checks your PC and your dump. Changes nothing |
 | `ravana paths` | Shows where Ravana reads the game and where it keeps its own files |
@@ -337,7 +349,7 @@ Every command accepts these options:
 
 | Option | Meaning |
 |---|---|
-| `--game-dir <folder>` | Your game dump |
+| `--game-dir <folder>` | Your game dump. Not needed when `ravana.exe` is in it, or you start it from there |
 | `--console series-x` or `series-s` | Which console to imitate. Series X is the default |
 | `--home <folder>` | Where Ravana keeps its cache, saves and logs |
 | `--config <file>` | A settings file other than `ravana.toml` |
@@ -362,7 +374,7 @@ place wins:
 
 | Setting | Command line | Environment variable | `ravana.toml` |
 |---|---|---|---|
-| Game folder | `--game-dir` | `RAVANA_GAME_DIR` | `[paths] game_dir` |
+| Game folder | `--game-dir` | `RAVANA_GAME_DIR` | `[paths] game_dir`, if neither the folder `ravana.exe` is in nor the current folder holds the game |
 | Ravana's folder | `--home` | `RAVANA_HOME` | `[paths] home` |
 | Console | `--console` | `RAVANA_CONSOLE` | `[game] console` |
 | Output size | | `RAVANA_OUTPUT` | `[game] output` |
@@ -370,6 +382,13 @@ place wins:
 | Log detail | | `RAVANA_LOG`, for example `info,storage=debug` | |
 | Start in a window | | `RAVANA_WINDOWED=1` | |
 | Wait for each refresh even on a variable-refresh display | | `RAVANA_PRESENT=vsync` | |
+
+After `--game-dir` and `RAVANA_GAME_DIR`, the game folder is looked for in the
+folder `ravana.exe` is in, then in the current folder, and only then taken from
+`ravana.toml`. Those two count only when they hold the game's
+`MicrosoftGame.Config` and the program it names. A folder you name that doesn't
+hold the game is an error, never passed over. `ravana paths`, `ravana doctor`,
+the run's banner and its log all say where the folder came from.
 
 ## Controls
 
@@ -494,7 +513,8 @@ start the game straight into a save.
 - **Your game folder is read-only to Ravana.** One safeguard refuses to create
   any of Ravana's folders inside it. Another sits underneath the game itself
   and refuses every write the game tries to make there, whichever way the path
-  is spelled.
+  is spelled. Both hold with `ravana.exe` inside the game folder too: nothing
+  is written beside it.
 - **Offline.** Ravana never contacts online services, and neither can the
   game: its network calls fail as on a console with no connection, so its
   crash uploader never sends anything. The console services the game signs
@@ -595,7 +615,8 @@ When the game stops, Ravana says why in plain words and keeps the full log in
 | *stopped at a breakpoint, usually a failed assertion* | The game checked something and gave up | Usually a missing feature in this early version. Keep the log for a report |
 | *crashed: access violation* | The game read memory that was not there | Same as above. The log names the last thing Ravana did |
 | *a library the game needs was not found* | A Windows component is missing | Run `ravana doctor` |
-| *no game folder configured* | Ravana does not know where your dump is | Pass `--game-dir` or set it in `ravana.toml` |
+| *no game found* | `ravana.exe` is not in your dump's folder, it wasn't started from there, and no folder is named | Put `ravana.exe` in the dump's folder (the one with `MicrosoftGame.Config`) and start it there, or pass `--game-dir`, or set `game_dir` in `ravana.toml` |
+| *does not hold the game* | The folder you named has no `MicrosoftGame.Config`, lacks the program it names, or holds another title | Name the folder that holds the game's `MicrosoftGame.Config`; the message says which place named it |
 | The game stops at the story's loading screen, and the banner says `sound NONE` | Windows has no playback device, and the game's sound code waits for one for ever | Plug in or turn on any output in Windows' *Sound* settings (a virtual one will do), then start again |
 | Every start builds pipelines again | The graphics driver keeps a limited cache and drops the oldest | In the NVIDIA Control Panel set *Shader Cache Size* to *Unlimited* (*Manage 3D settings*), then run `ravana warm` once |
 | The picture tears | Your display runs at a rate that is not a multiple of 30 Hz and has a variable refresh range (the log says `vrr: on`), so each frame goes out the moment it is ready, but the graphics card is not using variable refresh on it | Set the display to 60 or 120 Hz (Windows' *Display* settings, *Advanced display*), which needs nothing else. Or, for a FreeSync display on an NVIDIA card, turn on G-SYNC Compatible in the NVIDIA Control Panel (*Display* > *Set up G-SYNC*: enable it for full screen and for the selected display). Or set `RAVANA_PRESENT=vsync` to wait for each refresh, which judders a little instead |
@@ -644,6 +665,7 @@ And two for shader and streaming reports:
 
 **Foundations**
 - [x] PC and dump check (`ravana doctor`)
+- [x] Double-click `ravana.exe` in the dump's folder to play: it finds the game itself
 - [x] The game runs as its own process, at its console address, with Ravana's runtime inside it
 - [x] Clear, coloured live log with a start-up banner
 - [x] Live progress panel for long work: a bar, counts, speed and time left for every stage
