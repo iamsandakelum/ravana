@@ -100,11 +100,72 @@ impl Cursor<'_> {
     fn bits(&mut self, count: usize) -> Option<u32> {
         (0..count).try_fold(0_u32, |value, _| Some(value << 1 | u32::from(self.bit()?)))
     }
+}
 
-    /// The packet the cursor's next bit is in.
-    const fn packet(&self) -> usize {
-        self.position / PACKET_BITS
+/// A frame's bits gathered out of its packets, most significant first.
+#[derive(Debug)]
+struct Gathered {
+    /// Whole bytes so far.
+    data: Vec<u8>,
+    /// Bits not yet in a whole byte, in the low bits.
+    pending: u64,
+    /// How many bits `pending` holds, fewer than 8 between copies.
+    held: u32,
+    /// Bits gathered so far.
+    bits: usize,
+}
+
+impl Gathered {
+    /// Room for a frame of `bits` bits.
+    fn with_bits(bits: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(bits.div_ceil(8)),
+            pending: 0,
+            held: 0,
+            bits: 0,
+        }
     }
+
+    /// Appends the `count` bits of `input` from bit `at`, 32 at a time;
+    /// `None` when the input ends before them.
+    fn copy(&mut self, input: &[u8], at: usize, count: usize) -> Option<()> {
+        if at + count > input.len() * 8 {
+            return None;
+        }
+        let mut done = 0;
+        while done < count {
+            let take = (count - done).min(32);
+            let width = u32::try_from(take).unwrap_or(32);
+            self.pending = (self.pending << width) | u64::from(bits_at(input, at + done, take));
+            self.held += width;
+            while self.held >= 8 {
+                self.held -= 8;
+                self.data.push((self.pending >> self.held).to_le_bytes()[0]);
+            }
+            done += take;
+        }
+        self.bits += count;
+        Some(())
+    }
+
+    /// The bytes, the last padded with zero bits.
+    fn finish(mut self) -> Vec<u8> {
+        if self.held > 0 {
+            self.data
+                .push((self.pending << (8 - self.held)).to_le_bytes()[0]);
+        }
+        self.data
+    }
+}
+
+/// The `count` bits of `input` from bit `at`, at most 32; zeros past its
+/// end.
+fn bits_at(input: &[u8], at: usize, count: usize) -> u32 {
+    let rest = input.get(at / 8..).unwrap_or_default();
+    let mut window = [0_u8; 8];
+    let available = rest.len().min(8);
+    window[..available].copy_from_slice(&rest[..available]);
+    u32::try_from((u64::from_be_bytes(window) << (at % 8)) >> (64 - count)).unwrap_or(0)
 }
 
 /// The frame starting at bit `at` of `input`, the stream's packets.
@@ -121,21 +182,25 @@ pub(crate) fn read_frame(input: &[u8], at: usize) -> Option<Frame> {
     if length <= LENGTH_BITS {
         return None;
     }
-    let mut cursor = Cursor {
-        input,
-        position: at,
-    };
-    let mut data = vec![0_u8; length.div_ceil(8)];
-    let mut last = 0;
+    let mut gathered = Gathered::with_bits(length);
+    let mut position = at;
     let mut last_packet = start_packet;
-    for index in 0..length {
-        last_packet = cursor.packet();
-        last = cursor.bit()?;
-        if let Some(byte) = data.get_mut(index / 8) {
-            *byte |= last << (7 - index % 8);
+    while gathered.bits < length {
+        let count = (PACKET_BITS - position % PACKET_BITS).min(length - gathered.bits);
+        gathered.copy(input, position, count)?;
+        last_packet = position / PACKET_BITS;
+        position += count;
+        if position.is_multiple_of(PACKET_BITS) {
+            let skip =
+                header(input, position / PACKET_BITS - 1).map_or(0, |found| found.skip as usize);
+            position = (position / PACKET_BITS + skip) * PACKET_BITS + HEADER_BITS;
         }
     }
-    let end = cursor.position;
+    let data = gathered.finish();
+    let last = data
+        .get((length - 1) / 8)
+        .map_or(0, |byte| (byte >> (7 - (length - 1) % 8)) & 1);
+    let end = position;
     let next = if last_packet != start_packet {
         header(input, last_packet)
             .filter(|found| found.frames > 0)
