@@ -608,7 +608,6 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        let bytes = self.element_bytes() as usize;
         self.walk(
             mip,
             slice,
@@ -616,7 +615,7 @@ impl Layout {
             linear.len(),
             row_pitch,
             depth_pitch,
-            |at, from| {
+            |at, from, bytes| {
                 let source = linear.get(from..from + bytes).ok_or(Error::TooSmall)?;
                 let target = tiled.get_mut(at..at + bytes).ok_or(Error::TooSmall)?;
                 target.copy_from_slice(source);
@@ -640,7 +639,6 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        let bytes = self.element_bytes() as usize;
         self.walk(
             mip,
             slice,
@@ -648,7 +646,7 @@ impl Layout {
             linear.len(),
             row_pitch,
             depth_pitch,
-            |at, to| {
+            |at, to, bytes| {
                 let source = tiled.get(at..at + bytes).ok_or(Error::TooSmall)?;
                 let target = linear.get_mut(to..to + bytes).ok_or(Error::TooSmall)?;
                 target.copy_from_slice(source);
@@ -657,8 +655,10 @@ impl Layout {
         )
     }
 
-    /// Calls `copy(tiled offset, linear offset)` for every element of
-    /// subresource `mip`, `slice` after checking both buffers' sizes.
+    /// Calls `copy(tiled offset, linear offset, bytes)` for every run of
+    /// subresource `mip`, `slice` that lies together in both buffers, after
+    /// checking both buffers' sizes: a whole row of a linear plane, else
+    /// one element.
     #[expect(
         clippy::too_many_arguments,
         reason = "the two buffers' shapes and the subresource"
@@ -671,7 +671,7 @@ impl Layout {
         linear_len: usize,
         row_pitch: usize,
         depth_pitch: usize,
-        mut copy: impl FnMut(usize, usize) -> Result<(), Error>,
+        mut copy: impl FnMut(usize, usize, usize) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let level = *self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let volume = matches!(self.desc.dimension, Dimension::D3);
@@ -698,10 +698,16 @@ impl Layout {
             };
             for y in 0..level.height {
                 let row = depth * depth_pitch + y as usize * row_pitch;
+                if self.axes.is_none() {
+                    let at = self.offset(mip, 0, y, z, 0).ok_or(Error::Invalid)?;
+                    let at = usize::try_from(at).map_err(|_| Error::TooSmall)?;
+                    copy(at, row, row_bytes)?;
+                    continue;
+                }
                 for x in 0..level.width {
                     let at = self.offset(mip, x, y, z, 0).ok_or(Error::Invalid)?;
                     let at = usize::try_from(at).map_err(|_| Error::TooSmall)?;
-                    copy(at, row + x as usize * bytes)?;
+                    copy(at, row + x as usize * bytes, bytes)?;
                 }
             }
         }
@@ -934,6 +940,44 @@ mod tests {
             layout.tile(&mut tiled, 0, 0, &rows[..100], 400, 0),
             Err(Error::TooSmall)
         );
+    }
+
+    /// A linear plane's rows, copied a row at a time, land where each
+    /// element's address says, in every level and slice, and come back.
+    #[test]
+    fn linear_rows() {
+        let mut plane = desc(70, 33, 3, 1, Swizzle::LINEAR);
+        plane.depth = 2;
+        let layout = Layout::new(&plane, Pipes::SeriesX).unwrap();
+        for mip in 0..3 {
+            let level = layout.mips[mip as usize];
+            let (width, height) = (level.width as usize, level.height as usize);
+            let row_pitch = width * 2 + 6;
+            let rows: Vec<u8> = (0..row_pitch * height)
+                .map(|at| u8::try_from(at % 251).unwrap())
+                .collect();
+            for slice in 0..2 {
+                let mut tiled = vec![0_u8; usize::try_from(layout.size).unwrap()];
+                layout
+                    .tile(&mut tiled, mip, slice, &rows, row_pitch, 0)
+                    .unwrap();
+                for y in 0..level.height {
+                    for x in 0..level.width {
+                        let at = layout.offset(mip, x, y, slice, 0).unwrap();
+                        let at = usize::try_from(at).unwrap();
+                        let from = y as usize * row_pitch + x as usize * 2;
+                        assert_eq!(tiled[at..at + 2], rows[from..from + 2]);
+                    }
+                }
+                let mut back = vec![0_u8; rows.len()];
+                layout
+                    .detile(&tiled, mip, slice, &mut back, row_pitch, 0)
+                    .unwrap();
+                for row in rows.chunks(row_pitch).zip(back.chunks(row_pitch)) {
+                    assert_eq!(row.0[..width * 2], row.1[..width * 2]);
+                }
+            }
+        }
     }
 
     /// What the hardware refuses is refused.
