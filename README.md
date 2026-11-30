@@ -425,69 +425,28 @@ or logs what you type anywhere else.
 
 #### Default keys
 
-<table>
-<tr>
-<td valign="top">
+| On foot | | Driving a car, boat or motorbike | |
+|---|---|---|---|
+| Move | <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> | Accelerate · brake and reverse | <kbd>W</kbd> · <kbd>S</kbd> |
+| Sprint · jump · crouch | <kbd>Shift</kbd> · <kbd>Space</kbd> · <kbd>Ctrl</kbd> | Steer · lean | <kbd>A</kbd> <kbd>D</kbd> · <kbd>Shift</kbd> <kbd>Ctrl</kbd> |
+| Enter a vehicle, interact | <kbd>F</kbd> or <kbd>E</kbd> | Handbrake · get out | <kbd>Space</kbd> · <kbd>F</kbd> |
+| Take cover · melee | <kbd>Q</kbd> · <kbd>R</kbd> | Horn · headlights | <kbd>E</kbd> · <kbd>H</kbd> (hold <kbd>X</kbd> to duck) |
+| Fire · aim | Left mouse · right mouse | Vehicle menu (hold) | <kbd>Q</kbd> |
+| Holster (tap) · weapon wheel (hold) | <kbd>Tab</kbd> | Fire from the vehicle | Left mouse |
+| Look behind · camera view | <kbd>C</kbd> · <kbd>V</kbd> | Indicators | <kbd>←</kbd> <kbd>→</kbd> |
+| Phone · radar · detonate | Middle mouse or <kbd>↑</kbd> · <kbd>Z</kbd> · <kbd>G</kbd> | **Riding a bicycle** |  |
+| Character wheel (hold) | <kbd>Left Alt</kbd> | Pedal · rear brake · front brake | <kbd>W</kbd> · <kbd>S</kbd> · <kbd>Q</kbd> |
+| Rest | <kbd>X</kbd> | Hop · get off · bell | <kbd>Space</kbd> · <kbd>F</kbd> · <kbd>E</kbd> |
+| Pause · map | <kbd>Esc</kbd> or <kbd>P</kbd> · <kbd>M</kbd> |  |  |
+| D-pad | Arrow keys |  |  |
 
-| On foot | |
-|---|---|
-| Move | <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> |
-| Sprint · jump · crouch | <kbd>Shift</kbd> · <kbd>Space</kbd> · <kbd>Ctrl</kbd> |
-| Enter a vehicle, interact | <kbd>F</kbd> or <kbd>E</kbd> |
-| Take cover · melee | <kbd>Q</kbd> · <kbd>R</kbd> |
-| Fire · aim | Left mouse · right mouse |
-| Holster (tap) · weapon wheel (hold) | <kbd>Tab</kbd> |
-| Look behind · camera view | <kbd>C</kbd> · <kbd>V</kbd> |
-| Phone · radar · detonate | Middle mouse or <kbd>↑</kbd> · <kbd>Z</kbd> · <kbd>G</kbd> |
-| Character wheel (hold) | <kbd>Left Alt</kbd> |
-| Rest | <kbd>X</kbd> |
-| Pause · map | <kbd>Esc</kbd> or <kbd>P</kbd> · <kbd>M</kbd> |
-| D-pad | Arrow keys |
-
-</td>
-<td valign="top">
-
-| Driving a car, boat or motorbike | |
-|---|---|
-| Accelerate · brake and reverse | <kbd>W</kbd> · <kbd>S</kbd> |
-| Steer · lean | <kbd>A</kbd> <kbd>D</kbd> · <kbd>Shift</kbd> <kbd>Ctrl</kbd> |
-| Handbrake · get out | <kbd>Space</kbd> · <kbd>F</kbd> |
-| Horn · headlights | <kbd>E</kbd> · <kbd>H</kbd> (hold <kbd>X</kbd> to duck) |
-| Vehicle menu (hold) | <kbd>Q</kbd> |
-| Fire from the vehicle | Left mouse |
-| Indicators | <kbd>←</kbd> <kbd>→</kbd> |
-
-| Riding a bicycle | |
-|---|---|
-| Pedal · rear brake · front brake | <kbd>W</kbd> · <kbd>S</kbd> · <kbd>Q</kbd> |
-| Hop · get off · bell | <kbd>Space</kbd> · <kbd>F</kbd> · <kbd>E</kbd> |
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-| Flying | |
-|---|---|
-| Throttle up · down | <kbd>W</kbd> · <kbd>S</kbd> |
-| Turn left · right | <kbd>A</kbd> · <kbd>D</kbd> |
-| Pitch · roll | <kbd>Num8</kbd> <kbd>Num5</kbd> · <kbd>Num4</kbd> <kbd>Num6</kbd> (or <kbd>I</kbd> <kbd>K</kbd> · <kbd>J</kbd> <kbd>L</kbd>) |
-| Fire · landing gear | Left mouse or <kbd>Space</kbd> · <kbd>G</kbd> |
-
-</td>
-<td valign="top">
-
-| Menus | |
-|---|---|
-| Accept · back | <kbd>Enter</kbd> or left click · <kbd>Esc</kbd>, <kbd>Backspace</kbd> or right click |
-| Options | <kbd>Space</kbd> · <kbd>Tab</kbd> |
-| Tabs · pages | <kbd>Q</kbd> <kbd>E</kbd> · <kbd>Page Down</kbd> <kbd>Page Up</kbd> |
-| Move | Arrow keys or <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> |
-| Scroll | The wheel (sideways with <kbd>Shift</kbd>) |
-
-</td>
-</tr>
-</table>
+| Flying | | Menus | |
+|---|---|---|---|
+| Throttle up · down | <kbd>W</kbd> · <kbd>S</kbd> | Accept · back | <kbd>Enter</kbd> or left click · <kbd>Esc</kbd>, <kbd>Backspace</kbd> or right click |
+| Turn left · right | <kbd>A</kbd> · <kbd>D</kbd> | Options | <kbd>Space</kbd> · <kbd>Tab</kbd> |
+| Pitch · roll | <kbd>Num8</kbd> <kbd>Num5</kbd> · <kbd>Num4</kbd> <kbd>Num6</kbd> (or <kbd>I</kbd> <kbd>K</kbd> · <kbd>J</kbd> <kbd>L</kbd>) | Tabs · pages | <kbd>Q</kbd> <kbd>E</kbd> · <kbd>Page Down</kbd> <kbd>Page Up</kbd> |
+| Fire · landing gear | Left mouse or <kbd>Space</kbd> · <kbd>G</kbd> | Move | Arrow keys or <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> |
+|  |  | Scroll | The wheel (sideways with <kbd>Shift</kbd>) |
 
 Aiming has keys of its own (<kbd>G</kbd> throws, the wheel zooms a scope)
 that take over once Ravana reads when the game aims; until then aiming uses
