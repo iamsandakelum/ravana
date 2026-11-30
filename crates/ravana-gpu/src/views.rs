@@ -2,10 +2,12 @@
 //! index directly. Slot 0 is a view of nothing and slot 1 the page
 //! directory; the memory windows have a range of their own, and other
 //! owners reserve ranges past it and write views of any kind at their
-//! indices.
+//! indices. Ranges given back are handed out again only a few presented
+//! frames later, once work that read their views has finished.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -31,35 +33,88 @@ pub(crate) const FIRST_WINDOW: u32 = 32;
 pub(crate) const WINDOWS: u32 = 16_384;
 
 /// The first slot owners reserve.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "texture view groups reserve their slots")
-)]
 const FIRST_RESERVED: u32 = FIRST_WINDOW + WINDOWS;
+
+/// Presented frames a range given back waits before it is handed out
+/// again.
+const COOLING: u64 = 4;
 
 /// The most views the heap holds, when the device allows as many.
 pub(crate) const MOST_VIEWS: u32 = 1_000_000;
 
-/// The next slot [`reserve`] hands out.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "texture view groups reserve their slots")
-)]
+/// The next slot [`reserve`] hands out when no range given back fits.
 static NEXT: AtomicU32 = AtomicU32::new(FIRST_RESERVED);
 
+/// Ranges given back: those still cooling, with the frame each came back
+/// in, and those free to hand out again.
+#[derive(Debug)]
+struct Returned {
+    /// Ranges given back and the frame each came back in.
+    cooling: Vec<(Range<u32>, u64)>,
+    /// Ranges free to hand out again.
+    free: Vec<Range<u32>>,
+}
+
+impl Returned {
+    /// Takes `count` slots from a range that has cooled by frame `now`.
+    fn take(&mut self, count: u32, now: u64) -> Option<Range<u32>> {
+        let Self { cooling, free } = self;
+        cooling.retain(|(range, frame)| {
+            let cooled = now >= frame + COOLING;
+            if cooled {
+                free.push(range.clone());
+            }
+            !cooled
+        });
+        let index = free
+            .iter()
+            .position(|range| range.end - range.start >= count)?;
+        let range = free.swap_remove(index);
+        if range.end - range.start > count {
+            free.push(range.start + count..range.end);
+        }
+        Some(range.start..range.start + count)
+    }
+}
+
+/// The ranges given back.
+static RETURNED: Mutex<Returned> = Mutex::new(Returned {
+    cooling: Vec::new(),
+    free: Vec::new(),
+});
+
 /// Reserves `count` consecutive slots for an owner, past the memory
-/// windows. `None` when the heap has no room left.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "texture view groups reserve their slots")
-)]
+/// windows: a cooled range given back when one fits, else fresh slots.
+/// `None` when the heap has no room left.
 pub(crate) fn reserve(count: u32) -> Option<Range<u32>> {
+    let now = crate::vram::frames();
+    let reused = RETURNED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take(count, now);
+    if reused.is_some() {
+        return reused;
+    }
     let first = NEXT
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
             next.checked_add(count).filter(|&end| end <= MOST_VIEWS)
         })
         .ok()?;
     Some(first..first + count)
+}
+
+/// Gives `range` back, to be handed out again after [`COOLING`] presented
+/// frames.
+pub(crate) fn release(range: Range<u32>) {
+    if range.is_empty() {
+        return;
+    }
+    let now = crate::vram::frames();
+    RETURNED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .cooling
+        .push((range, now));
 }
 
 /// The shader-visible heap of resource views.
@@ -186,10 +241,6 @@ impl Views {
 
     /// Writes at `index` the shader-resource view `desc` of `resource`, or
     /// of nothing. Returns false when the heap does not hold `index`.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "texture view groups write their views")
-    )]
     pub(crate) fn shader_resource(
         &self,
         index: u32,
@@ -209,17 +260,31 @@ impl Views {
 
 #[cfg(test)]
 mod tests {
-    use super::{FIRST_RESERVED, MOST_VIEWS, reserve};
+    use super::{FIRST_RESERVED, MOST_VIEWS, Returned, reserve};
 
-    /// Reserved ranges follow one another past the windows and stop at the
+    /// Reserved ranges lie past the windows, never overlap, and stop at the
     /// heap's end.
     #[test]
-    fn reserves_consecutive_ranges() {
+    fn reserves_ranges_past_the_windows() {
         let first = reserve(8).unwrap();
         let second = reserve(4).unwrap();
-        assert!(first.start >= FIRST_RESERVED);
-        assert!(second.start >= first.end);
+        assert!(first.start >= FIRST_RESERVED && second.start >= FIRST_RESERVED);
+        assert!(second.start >= first.end || second.end <= first.start);
         assert_eq!(second.len(), 4);
         assert!(reserve(MOST_VIEWS).is_none());
+    }
+
+    /// A range given back comes out again only once it has cooled, and a
+    /// longer one is split.
+    #[test]
+    fn reuses_cooled_ranges() {
+        let mut returned = Returned {
+            cooling: vec![(100..108, 5)],
+            free: Vec::new(),
+        };
+        assert_eq!(returned.take(4, 8), None);
+        assert_eq!(returned.take(4, 9), Some(100..104));
+        assert_eq!(returned.take(4, 9), Some(104..108));
+        assert_eq!(returned.take(1, 9), None);
     }
 }

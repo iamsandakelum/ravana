@@ -14,6 +14,7 @@ mod fence;
 #[cfg(test)]
 mod fixed_tests;
 mod frame;
+mod group;
 mod host;
 mod list;
 mod memory;

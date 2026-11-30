@@ -916,6 +916,18 @@ pub(crate) unsafe fn buffer_address(resource: *mut c_void) -> Option<u64> {
     (state.desc.dimension == BUFFER).then_some(state.address)
 }
 
+/// The game's address of the resource at `resource`.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's.
+pub(crate) unsafe fn address(resource: *mut c_void) -> Option<u64> {
+    if resource.is_null() {
+        return None;
+    }
+    Some(unsafe { Object::<ResourceState>::get(resource) }.address)
+}
+
 /// The PC texture behind the texture at `resource`, made the first time;
 /// `None` for buffers and textures the PC cannot make.
 ///
