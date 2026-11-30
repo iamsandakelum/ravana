@@ -454,10 +454,19 @@ impl HostQueue {
         Some(list.clone())
     }
 
-    /// Closes and runs the list the queue recorded for itself.
-    fn run_own(&self, list: &ID3D12GraphicsCommandList7) -> bool {
+    /// Closes and runs the list the queue recorded for itself. A list that
+    /// would not close is let go, never reset again, and its allocator is
+    /// given back for a fresh one; the callers do its work another way.
+    fn run_own(&self, line: &mut Line, list: &ID3D12GraphicsCommandList7) -> bool {
         if let Err(error) = unsafe { list.Close() } {
-            tracing::warn!(target: "d3d12", %error, "a queue's own list would not close");
+            let memory = if crate::pressure::out_of_memory(&error) {
+                crate::pressure::figures()
+            } else {
+                String::new()
+            };
+            tracing::warn!(target: "d3d12", %error, memory, "a queue's own list would not close");
+            line.own.list = None;
+            line.own.uses = OWN_USES;
             return false;
         }
         let base: &ID3D12CommandList = list;
@@ -524,7 +533,7 @@ impl HostQueue {
         };
         let mode: D3D12_WRITEBUFFERIMMEDIATE_MODE = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
         unsafe { list.WriteBufferImmediate(1, &raw const parameter, Some(&raw const mode)) };
-        self.run_own(&list)
+        self.run_own(line, &list)
     }
 
     /// Copies all 8 bytes of `value` to `target` after the queue drains.
@@ -540,7 +549,7 @@ impl HostQueue {
             list.CopyBufferRegion(&target.buffer, target.offset, slice.buffer, slice.offset, 8);
         }
         self.drain(line);
-        self.run_own(&list)
+        self.run_own(line, &list)
     }
 
     /// Copies the entries of `plan` into the directory's GPU copy, in
@@ -575,7 +584,7 @@ impl HostQueue {
         barrier::before_write(&list, self.kind);
         unsafe { plan.record(&list, directory, &buffer, offset, cpu) };
         barrier::after_write(&list);
-        if !self.run_own(&list) {
+        if !self.run_own(line, &list) {
             plan.apply_now(title.directory());
         }
         if let Some(large) = large {
