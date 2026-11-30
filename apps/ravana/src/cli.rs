@@ -96,6 +96,12 @@ pub(crate) enum Command {
         /// plays.
         #[arg(long)]
         no_warm: bool,
+        /// Prints the game's log lines above the live panel.
+        #[arg(long)]
+        verbose: bool,
+        /// Prints the game's log lines instead of the live panel, as when run from a script.
+        #[arg(long)]
+        plain: bool,
     },
     /// Builds the game's pipelines on this PC ahead of play, so the driver has them when the
     /// game asks; a run built before is taken up where it stopped.

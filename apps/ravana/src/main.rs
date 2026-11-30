@@ -14,7 +14,9 @@ mod locate;
 mod paths;
 mod report;
 mod run;
+mod session;
 mod shaders;
+mod terminal;
 mod units;
 mod warm;
 mod zip;
@@ -81,7 +83,18 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             print!("{}", paths::render(&config));
             Ok(ExitCode::SUCCESS)
         }
-        Command::Run { no_warm } => run::run(&config, !no_warm),
+        Command::Run {
+            no_warm,
+            verbose,
+            plain,
+        } => run::run(
+            &config,
+            run::Options {
+                warm: !no_warm,
+                verbose: *verbose,
+                plain: *plain,
+            },
+        ),
         Command::Warm {
             jobs,
             again,

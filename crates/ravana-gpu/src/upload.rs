@@ -739,6 +739,7 @@ fn serve() {
         if let Some(bytes) = carry_out(&mut copier, &mut seen, &job) {
             UPLOADED.fetch_add(1, Ordering::Relaxed);
             UPLOADED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            ravana_core::vitals::uploaded(bytes);
         }
         let spent = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         UPLOAD_MICROS.fetch_add(spent, Ordering::Relaxed);
