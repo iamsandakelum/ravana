@@ -152,19 +152,46 @@ pub(crate) fn command(config: &Config, options: Options) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// What a warm before play did, for the run's panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ahead {
+    /// So many of the pack's pipelines are ready.
+    Ready {
+        /// Those ready.
+        ready: u64,
+        /// The pack's pipelines.
+        total: u64,
+    },
+    /// The warm could not go on.
+    Failed,
+}
+
 /// Before `ravana run` starts the game: builds the pipelines not yet built
 /// for it, on a console only, where the panel shows it. A warm that cannot
-/// go on is told of, and the game starts all the same.
-pub(crate) fn before_play(config: &Config, game: &Prepared) {
+/// go on is told of, unless `quiet`, and the game starts all the same;
+/// what the warm did, when it ran.
+pub(crate) fn before_play(config: &Config, game: &Prepared, quiet: bool) -> Option<Ahead> {
     if !std::io::stderr().is_terminal() {
-        return;
+        return None;
     }
     match warm(config, game, Options::default()) {
-        Ok(outcome) if outcome.started => eprintln!("{}\n", outcome.summary()),
-        Ok(_) => {}
-        Err(error) => eprintln!(
-            "Pipelines were not built ahead: {error:#}. They are built while the game plays.\n"
-        ),
+        Ok(outcome) => {
+            if outcome.started && !quiet {
+                eprintln!("{}\n", outcome.summary());
+            }
+            Some(Ahead::Ready {
+                ready: outcome.before + outcome.built + outcome.refused,
+                total: outcome.total,
+            })
+        }
+        Err(error) => {
+            if !quiet {
+                eprintln!(
+                    "Pipelines were not built ahead: {error:#}. They are built while the game plays.\n"
+                );
+            }
+            Some(Ahead::Failed)
+        }
     }
 }
 
@@ -724,6 +751,7 @@ fn start(shared: &Shared<'_>, records: &[usize]) -> Result<Child> {
         .env("RAVANA_GAME_DIR", &shared.game.game_dir)
         .env("RAVANA_CONSOLE", shared.config.console.key())
         .env_remove("RAVANA_LOG_FILE")
+        .env_remove(ravana_core::relay::ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
