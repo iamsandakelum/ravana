@@ -237,11 +237,93 @@ pub(super) fn vector_writes(instruction: &Instruction) -> (u8, u8) {
         Encoding::Vop1 | Encoding::Vop2 => (byte(word, 17, 8), 2),
         Encoding::Vop3 | Encoding::Vop3p => (byte(word, 0, 8), 2),
         Encoding::Vintrp => (byte(word, 18, 8), 1),
-        Encoding::Ds | Encoding::Global | Encoding::Flat | Encoding::Scratch => {
-            (byte(second, 24, 8), 4)
+        Encoding::Ds => {
+            let name = instruction.name();
+            let returns = name.starts_with("ds_read")
+                || name.contains("_rtn")
+                || matches!(
+                    name,
+                    "ds_swizzle_b32"
+                        | "ds_permute_b32"
+                        | "ds_bpermute_b32"
+                        | "ds_append"
+                        | "ds_consume"
+                        | "ds_ordered_count"
+                );
+            if returns {
+                (byte(second, 24, 8), 4)
+            } else {
+                (0, 0)
+            }
         }
-        Encoding::Mubuf | Encoding::Mtbuf | Encoding::Mimg => (byte(second, 8, 8), 5),
+        Encoding::Global | Encoding::Flat | Encoding::Scratch => {
+            let returns = bits(word, 16, 1) != 0;
+            (
+                byte(second, 24, 8),
+                returned(instruction.name(), returns, false),
+            )
+        }
+        Encoding::Mubuf | Encoding::Mtbuf => {
+            let returns = bits(word, 14, 1) != 0;
+            let status = bits(second, 23, 1) != 0;
+            (
+                byte(second, 8, 8),
+                returned(instruction.name(), returns, status),
+            )
+        }
+        Encoding::Mimg => (byte(second, 8, 8), image_returned(instruction)),
     }
+}
+
+/// The vector registers a memory instruction `name` returns to: what a
+/// load fills, or an atomic's old value where `returns`, and one more for
+/// the status `status` asks for; enough for a 16-bit form.
+fn returned(name: &str, returns: bool, status: bool) -> u8 {
+    let atomic = name.contains("atomic");
+    if name.contains("store") || (atomic && !returns) {
+        return 0;
+    }
+    let count = if atomic {
+        2
+    } else if ["x4", "xyzw", "b128"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+    {
+        4
+    } else if ["x3", "xyz", "b96"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+    {
+        3
+    } else if ["x2", "xy", "b64"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+    {
+        2
+    } else {
+        1
+    };
+    count + u8::from(status)
+}
+
+/// The vector registers an image instruction returns to: a component for
+/// each bit of its mask, four for a gather, an atomic's old value where it
+/// returns one, and one more for the status it may ask for.
+fn image_returned(instruction: &Instruction) -> u8 {
+    let name = instruction.name();
+    let word = instruction.words[0];
+    let atomic = name.starts_with("image_atomic");
+    if name.starts_with("image_store") || (atomic && bits(word, 13, 1) == 0) {
+        return 0;
+    }
+    let components = if atomic {
+        2
+    } else if name.starts_with("image_gather") {
+        4
+    } else {
+        u8::try_from(bits(word, 8, 4).count_ones()).unwrap_or(4)
+    };
+    components + u8::from(bits(word, 16, 2) != 0)
 }
 
 /// The scalar registers known to be zero after `instruction`, `zeros`

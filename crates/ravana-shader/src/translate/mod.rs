@@ -19,6 +19,7 @@ mod lanes;
 mod memory;
 mod mesh;
 mod pixel;
+mod places;
 mod rect;
 mod reduce;
 mod relative;
@@ -280,7 +281,11 @@ fn halves(
         (StageIo::Compute(dispatch), Stage::Cs) if program.wave64 => {
             let threads: u32 = dispatch.threads.iter().product();
             if threads.is_multiple_of(64) {
-                split::plan(instructions, blocks, threads == 64)
+                let group = places::Group {
+                    threads: dispatch.threads,
+                    coordinates: dispatch.thread_id_vgprs(),
+                };
+                split::plan(instructions, blocks, group)
             } else {
                 Err("groups that are not whole waves of 64")
             }
