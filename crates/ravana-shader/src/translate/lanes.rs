@@ -7,10 +7,11 @@
 //! operations, so helper lanes are read as the console reads them. The
 //! reads stay out of branches, so every PC lane takes part in each. A mesh
 //! group runs as whole PC waves, each lane carrying two console lanes, so
-//! its moves are those of a compute program. A PC vertex wave may run with
-//! fewer vertices than lanes, and lanes that do not run have no values to
-//! read, where the console's lanes enabled past the vertices compute theirs;
-//! vertex programs' moves are refused.
+//! its moves are those of a compute program. A PC pixel or vertex wave may
+//! run fewer lanes than it has, and a lane that does not run has no value
+//! to read, where the console's lane, enabled, computes one: such reads go
+//! through the lanes that run in the compiler's reductions, and are refused
+//! elsewhere while every lane is enabled.
 
 use super::vector::{Form, is_float, takes_extra_dword};
 use super::{EXEC_HI, EXEC_LO, HOST_LANES, Refusal, Translator, vgpr_variable};
@@ -30,17 +31,11 @@ const DPP8_FETCH: u16 = 234;
 /// on whether the lane then reads zero or keeps its destination.
 const INACTIVE_READS: Refusal = Refusal::Feature("reads of inactive lanes without bound control");
 
-/// Why a move in a vertex program is refused: a PC vertex wave may run
-/// fewer lanes than it has, and a lane that does not run has no value.
-const VERTEX_READS: Refusal = Refusal::Feature(
-    "reads of other lanes in vertex programs, whose PC waves may run partly filled",
-);
-
-/// Why a move in a pixel program is refused that reads another lane while
-/// every lane is enabled, outside the compiler's reductions: a lane the PC
-/// does not run has no value, where the console's computes one.
+/// Why a move in a pixel or vertex program is refused that reads another
+/// lane while every lane is enabled, outside the compiler's reductions: a
+/// lane the PC does not run has no value, where the console's computes one.
 pub(super) const ENABLED_READS: Refusal = Refusal::Feature(
-    "reads of other lanes with every lane enabled, outside reductions, in pixel programs",
+    "reads of other lanes with every lane enabled, outside reductions, in partly filled waves",
 );
 
 /// Which lane each lane `n` of a half, from 0 to 31, reads.
@@ -333,7 +328,7 @@ impl Translator<'_> {
 
     /// The execution mask of `half` when it is known while translating.
     pub(super) fn known_exec(&mut self, half: u8) -> Option<u32> {
-        if self.exec_full {
+        if self.exec_full && self.present.is_none() {
             return Some(u32::MAX);
         }
         let exec = self.scalar(if half == 0 { EXEC_LO } else { EXEC_HI });
@@ -495,7 +490,8 @@ impl Translator<'_> {
     ///
     /// # Errors
     ///
-    /// Refuses moves in vertex programs.
+    /// Refuses moves of partly filled waves the PC cannot make as the console
+    /// does.
     fn read_pattern(
         &mut self,
         value: Value,
@@ -507,7 +503,6 @@ impl Translator<'_> {
         }
         match (self.kind, pattern.quad_plan()) {
             (Kind::Pixel, Some(plan)) => Ok(self.read_quad(value, plan)),
-            (Kind::Vertex, _) => Err(VERTEX_READS),
             _ if self.present.is_some() => self.present_read(value, lane),
             _ => Ok(self.read_lane_at(value, lane)),
         }
@@ -590,7 +585,7 @@ impl Translator<'_> {
     /// # Errors
     ///
     /// Refuses reads of inactive lanes AMD's documents leave open, and reads
-    /// of other lanes in vertex programs.
+    /// of partly filled waves the PC cannot make as the console does.
     pub(super) fn moved_source(
         &mut self,
         lanes: Lanes,
@@ -682,9 +677,6 @@ impl Translator<'_> {
                 let (lane, _) = self.source_lane(pattern);
                 (self.read_pattern(value, pattern, lane)?, lane)
             } else {
-                if self.kind == Kind::Vertex {
-                    return Err(VERTEX_READS);
-                }
                 if !bound_zero && !fetch_inactive && self.known_exec(half) != Some(u32::MAX) {
                     return Err(INACTIVE_READS);
                 }
@@ -750,9 +742,6 @@ impl Translator<'_> {
     pub(super) fn backward_permute(&mut self, instruction: &Instruction) -> Result<(), Refusal> {
         if self.halves == 2 {
             return Err(Refusal::Feature("ds_bpermute_b32 in waves of 64"));
-        }
-        if self.kind == Kind::Vertex {
-            return Err(VERTEX_READS);
         }
         let [first, second, ..] = instruction.words;
         let offset = self.int(bits(first, 0, 16));

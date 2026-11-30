@@ -240,7 +240,7 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
         }
         (StageIo::Vertex(stage), Stage::Vs) => {
             translator.kind = Kind::Vertex;
-            vertex::check_lanes(&instructions)?;
+            vertex::check_lanes(&instructions, &translator.group_reads)?;
             translator.vertex_interface(signatures, stage)?;
             translator.vertex_prologue(stage)?;
             [0; 3]

@@ -10,8 +10,11 @@
 //! half a wave of 64 would carry never runs, as in a wave the console fills
 //! only partly.
 
+use std::collections::HashMap;
+
 use super::io;
 use super::memory::CODE_SLOT;
+use super::reduce::GroupRead;
 use super::{EXEC_HI, EXEC_LO, Refusal, Translator, vgpr_variable};
 use crate::dxil::Binary;
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
@@ -92,6 +95,7 @@ impl Translator<'_> {
         }
         let yes = self.module.bool(true);
         let every = self.ballot(yes);
+        self.present = Some(every);
         self.set_scalar(EXEC_LO, every);
         let zero = self.int(0);
         self.set_scalar(EXEC_HI, zero);
@@ -140,16 +144,24 @@ impl Translator<'_> {
 }
 
 /// Checks that a vertex program's lanes read no lane of the half of a wave
-/// of 64 that never runs: `v_readlane_b32` takes an inline lane below 32.
+/// of 64 that never runs: `v_readlane_b32` takes an inline lane below 32,
+/// but in the compiler's reductions, `reductions`, whose upper lanes hold
+/// the identity the console's would.
 ///
 /// # Errors
 ///
 /// Returns a [`Refusal`] for reads of other lanes.
-pub(super) fn check_lanes(instructions: &[Instruction]) -> Result<(), Refusal> {
+pub(super) fn check_lanes(
+    instructions: &[Instruction],
+    reductions: &HashMap<u32, GroupRead>,
+) -> Result<(), Refusal> {
     for instruction in instructions {
         let name = instruction.name();
         let reads_high = match name {
-            "v_readlane_b32" => !LOW_LANES.contains(&half(instruction.words[1], 9, 9)),
+            "v_readlane_b32" => {
+                !LOW_LANES.contains(&half(instruction.words[1], 9, 9))
+                    && !reductions.contains_key(&instruction.offset)
+            }
             "ds_bpermute_b32" | "ds_permute_b32" => true,
             _ => false,
         };
@@ -318,23 +330,31 @@ mod tests {
                 0x101 | lane << 9,
             ];
             let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-            check_lanes(&decode(&code).unwrap())
+            check_lanes(&decode(&code).unwrap(), &std::collections::HashMap::new())
         };
         assert_eq!(read(0x80), Ok(()));
         assert!(read(0x80 + 32).is_err());
     }
 
-    /// A move between lanes is refused in a vertex program, whose PC wave
-    /// may run with lanes that hold no values.
+    /// A move between lanes translates in a vertex program while only the
+    /// vertices are enabled, lanes the PC does not run reading as inactive,
+    /// and is refused with every lane enabled outside the compiler's
+    /// reductions, as a lane the PC does not run has no value.
     #[test]
-    fn refuses_moves_between_lanes() {
-        let mut words = vec![FETCH];
-        words.extend([
-            vop1("v_mov_b32", 8, DPP8),
-            dpp8(4, [1, 0, 3, 2, 5, 4, 7, 6]),
-        ]);
-        words.extend(export(12, [8, 5, 6, 7], true));
-        words.push(END);
+    fn moves_between_lanes_that_run() {
+        let code = |enable: bool| {
+            let mut words = vec![FETCH];
+            if enable {
+                words.push(0xBE80_25C1);
+            }
+            words.extend([
+                vop1("v_mov_b32", 8, DPP8),
+                dpp8(4, [1, 0, 3, 2, 5, 4, 7, 6]),
+            ]);
+            words.extend(export(12, [8, 5, 6, 7], true));
+            words.push(END);
+            words
+        };
         let signatures = Signatures {
             input: Signature {
                 elements: vec![element("POSITION", 0, 3, 0, 0xF)],
@@ -344,10 +364,14 @@ mod tests {
             },
             primitive: Signature::default(),
         };
+        let translation = translate(&program(&code(false), Vec::new(), 0), &signatures).unwrap();
+        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
+            assert_eq!(verdict, Ok(()));
+        }
         assert_eq!(
-            translate(&program(&words, Vec::new(), 0), &signatures),
+            translate(&program(&code(true), Vec::new(), 0), &signatures),
             Err(Refusal::Feature(
-                "reads of other lanes in vertex programs, whose PC waves may run partly filled"
+                "reads of other lanes with every lane enabled, outside reductions, in partly filled waves"
             ))
         );
     }

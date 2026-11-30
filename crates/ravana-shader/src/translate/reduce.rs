@@ -66,12 +66,14 @@ fn constant_bits(field: u16, literal: u32) -> Option<u32> {
 }
 
 /// Whether two-source operation `name` with identity `identity` makes the
-/// identity of two identities, so a group no lane of which ran holds it.
+/// identity of two identities, so a group no lane of which ran holds it,
+/// and gives the same bits whichever operand comes first. Float minimum and
+/// maximum are left out: of equal zeros of different signs they keep the
+/// second.
 fn keeps_identity(name: &str, identity: u32) -> bool {
     match name {
         "v_or_b32" | "v_and_b32" | "v_min_u32" | "v_max_u32" | "v_min_i32" | "v_max_i32" => true,
         "v_add_nc_u32" => identity == 0,
-        "v_min_f32" | "v_max_f32" => !f32::from_bits(identity).is_nan(),
         "v_add_f32" => {
             let value = f32::from_bits(identity);
             (value + value).to_bits() == identity
