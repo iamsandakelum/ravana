@@ -65,7 +65,7 @@ fn run(publish: &dyn Fn(Pad)) {
     let presses = press::asked();
     let start = Instant::now();
     let mut slots = [Slot::default(); SLOTS];
-    let mut holding = 0;
+    let mut holding = Pad::default();
     loop {
         let motion = window.map_or_else(
             || {
@@ -79,15 +79,18 @@ fn run(publish: &dyn Fn(Pad)) {
         } else {
             Pad::default()
         };
-        let buttons = press::held(&presses, start.elapsed());
-        if buttons != holding {
-            tracing::info!(target: "input", buttons = format_args!("{buttons:#x}"), "buttons pressed as asked");
-            holding = buttons;
+        let asked = press::pad(&presses, start.elapsed());
+        if asked != holding {
+            tracing::info!(
+                target: "input",
+                buttons = format_args!("{:#x}", asked.buttons),
+                left = format_args!("{:.2},{:.2}", asked.left_x, asked.left_y),
+                right = format_args!("{:.2},{:.2}", asked.right_x, asked.right_y),
+                triggers = format_args!("{:.2},{:.2}", asked.left_trigger, asked.right_trigger),
+                "pressed as asked"
+            );
+            holding = asked;
         }
-        let asked = Pad {
-            buttons,
-            ..Pad::default()
-        };
         publish(controllers(&mut slots).merged(keyboard).merged(asked));
     }
 }

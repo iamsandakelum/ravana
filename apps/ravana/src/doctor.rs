@@ -10,14 +10,12 @@ use ravana_formats::bcpack::{TABLES_FILE, TABLES_SHA256};
 use ravana_sys::cpu::{self, Extension};
 use ravana_sys::power::{self, PowerSource};
 use ravana_sys::{memory, os, registry};
+use ravana_title::dump::TITLE_ID;
 use ravana_title::{identity, manifest};
 use sha2::{Digest, Sha256};
 
 use crate::report::{Report, Section, Status};
 use crate::units::gib;
-
-/// The title id of the supported title, as its manifest states it.
-const TITLE_ID: &str = "7952987A";
 
 /// The lowest shader model the translated shaders need, as `(major, minor)`.
 const MIN_SHADER_MODEL: (u8, u8) = (6, 7);
@@ -78,6 +76,7 @@ fn system(section: &mut Section) {
     extensions(section);
     memory_status(section);
     power_source(section);
+    sound(section);
 }
 
 /// The processor's name and core layout.
@@ -195,6 +194,27 @@ fn power_source(section: &mut Section) {
             "on battery: the processor and GPU are throttled; plug in for full performance",
         ),
         PowerSource::Unknown => section.add(Status::Info, "Power", "power source unknown"),
+    }
+}
+
+/// The playback device the game's sound goes to: without one the game
+/// waits for ever at its story load.
+fn sound(section: &mut Section) {
+    match ravana_sys::audio::default_playback() {
+        Ok(Some(name)) if !name.is_empty() => {
+            section.add(Status::Pass, "Sound", format!("plays through {name}"));
+        }
+        Ok(Some(_)) => section.add(Status::Pass, "Sound", "a playback device is on"),
+        Ok(None) => section.add(
+            Status::Fail,
+            "Sound",
+            "no playback device: the game stops at its story load without one; turn one on in Windows' Sound settings (a virtual one will do)",
+        ),
+        Err(error) => section.add(
+            Status::Info,
+            "Sound",
+            format!("Windows could not say which device plays: {error}"),
+        ),
     }
 }
 
@@ -412,22 +432,24 @@ fn displays(section: &mut Section, adapters: &D3dResult<Vec<Adapter>>) {
     }
 }
 
-/// The game folder, its manifest and the identity of its executable.
+/// The game folder and where it came from, its manifest and the identity of
+/// its executable.
 fn game(section: &mut Section, config: &Config) {
     let Some(directory) = config.game_dir.as_deref() else {
         section.add(
             Status::Warn,
             "Game folder",
-            "not configured: pass --game-dir, set RAVANA_GAME_DIR, or add [paths] game_dir to \
-             ravana.toml",
+            "none found: put ravana.exe in the game's folder, or name the folder with \
+             --game-dir, RAVANA_GAME_DIR, or [paths] game_dir in ravana.toml",
         );
         return;
     };
+    let from = crate::locate::origin(config);
     if !directory.is_dir() {
         section.add(
             Status::Fail,
             "Game folder",
-            format!("{} does not exist", directory.display()),
+            format!("{} ({from}) does not exist", directory.display()),
         );
         return;
     }
@@ -435,7 +457,7 @@ fn game(section: &mut Section, config: &Config) {
         Status::Info,
         "Game folder",
         format!(
-            "{} (read-only: Ravana never writes here)",
+            "{} ({from}; read-only: Ravana never writes here)",
             directory.display()
         ),
     );

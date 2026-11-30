@@ -1,5 +1,5 @@
 //! Configuration: the game directory, Ravana's home with its cache, data and
-//! logs, and the console a run imitates.
+//! logs, the console a run imitates and the output the game makes.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use crate::console::Console;
 use crate::guard;
+use crate::output::Output;
 use crate::{CoreError, CoreResult};
 
 /// Values given on the command line, which take precedence over everything.
@@ -23,17 +24,49 @@ pub struct ConfigOverrides {
     pub console: Option<Console>,
 }
 
+/// Where the game folder came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameFrom {
+    /// Named with `--game-dir`.
+    CommandLine,
+    /// Named by `RAVANA_GAME_DIR`.
+    Environment,
+    /// Found in the folder `ravana.exe` is in.
+    Program,
+    /// Found in the current folder.
+    Current,
+    /// Named by `[paths] game_dir` in this configuration file.
+    File(PathBuf),
+}
+
+impl std::fmt::Display for GameFrom {
+    /// Where the folder came from, in words.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CommandLine => formatter.write_str("named by --game-dir"),
+            Self::Environment => formatter.write_str("named by RAVANA_GAME_DIR"),
+            Self::Program => formatter.write_str("the folder ravana.exe is in"),
+            Self::Current => formatter.write_str("the current folder"),
+            Self::File(path) => write!(formatter, "named in {}", path.display()),
+        }
+    }
+}
+
 /// The resolved locations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// The user's dump of the title, if configured. Never written to.
     pub game_dir: Option<PathBuf>,
+    /// Where `game_dir` came from; `None` without one.
+    pub game_from: Option<GameFrom>,
     /// Ravana's home; everything Ravana writes lives below it.
     pub home: PathBuf,
     /// The configuration file that was read, if any.
     pub source: Option<PathBuf>,
     /// The console the game is told it runs on.
     pub console: Console,
+    /// The output the game makes its picture at.
+    pub output: Output,
 }
 
 /// The shape of `ravana.toml`.
@@ -54,6 +87,8 @@ struct FileConfig {
 struct FileGame {
     /// The console to imitate.
     console: Option<Console>,
+    /// The output the game makes its picture at.
+    output: Option<Output>,
 }
 
 /// The `[paths]` table of `ravana.toml`.
@@ -103,7 +138,8 @@ impl Config {
     /// # Errors
     ///
     /// Returns [`CoreError::NoHome`] when no home directory can be determined
-    /// and [`CoreError::Environment`] for an unknown `RAVANA_CONSOLE`.
+    /// and [`CoreError::Environment`] for an unknown `RAVANA_CONSOLE` or
+    /// `RAVANA_OUTPUT`.
     fn resolve(
         overrides: &ConfigOverrides,
         file: Option<(PathBuf, FileConfig)>,
@@ -126,11 +162,27 @@ impl Config {
                     None => game.console.unwrap_or_default(),
                 },
             };
-        let game_dir = overrides
+        let output = match environment("RAVANA_OUTPUT").filter(|value| !value.is_empty()) {
+            Some(value) => {
+                value
+                    .to_string_lossy()
+                    .parse()
+                    .map_err(|reason| CoreError::Environment {
+                        variable: "RAVANA_OUTPUT",
+                        reason,
+                    })?
+            }
+            None => game.output.unwrap_or_default(),
+        };
+        let (game_dir, game_from) = overrides
             .game_dir
             .clone()
-            .or_else(|| non_empty(environment("RAVANA_GAME_DIR")))
-            .or(paths.game_dir);
+            .map(|dir| (dir, GameFrom::CommandLine))
+            .or_else(|| {
+                non_empty(environment("RAVANA_GAME_DIR")).map(|dir| (dir, GameFrom::Environment))
+            })
+            .or_else(|| Some((paths.game_dir?, GameFrom::File(source.clone()?))))
+            .unzip();
         let home = match overrides
             .home
             .clone()
@@ -144,9 +196,11 @@ impl Config {
         };
         Ok(Self {
             game_dir,
+            game_from,
             home,
             source,
             console,
+            output,
         })
     }
 
@@ -207,8 +261,9 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use super::{Config, ConfigOverrides, FileConfig, FileGame, FilePaths};
+    use super::{Config, ConfigOverrides, FileConfig, FileGame, FilePaths, GameFrom};
     use crate::console::Console;
+    use crate::output::Output;
 
     /// An environment with only `LOCALAPPDATA` set.
     fn local_app_data(key: &str) -> Option<OsString> {
@@ -226,6 +281,38 @@ mod tests {
         assert_eq!(config.game_dir, None);
     }
 
+    /// The game folder keeps where it was named: on the command line, in the
+    /// environment or in the file, and says so in words.
+    #[test]
+    fn game_folder_keeps_its_origin() {
+        let file = || {
+            let parsed = toml::from_str::<FileConfig>("[paths]\ngame_dir = 'file-game'\n").unwrap();
+            Some((PathBuf::from("ravana.toml"), parsed))
+        };
+        let named = |key: &str| match key {
+            "RAVANA_GAME_DIR" => Some(OsString::from("env-game")),
+            other => local_app_data(other),
+        };
+        let command_line = ConfigOverrides {
+            game_dir: Some("cli-game".into()),
+            ..Default::default()
+        };
+        let config = Config::resolve(&command_line, file(), named).unwrap();
+        assert_eq!(config.game_dir, Some(PathBuf::from("cli-game")));
+        assert_eq!(config.game_from, Some(GameFrom::CommandLine));
+        let config = Config::resolve(&ConfigOverrides::default(), file(), named).unwrap();
+        assert_eq!(config.game_dir, Some(PathBuf::from("env-game")));
+        assert_eq!(config.game_from, Some(GameFrom::Environment));
+        let config = Config::resolve(&ConfigOverrides::default(), file(), local_app_data).unwrap();
+        assert_eq!(config.game_dir, Some(PathBuf::from("file-game")));
+        let from = config.game_from.unwrap();
+        assert_eq!(from, GameFrom::File(PathBuf::from("ravana.toml")));
+        assert_eq!(from.to_string(), "named in ravana.toml");
+        assert_eq!(GameFrom::Program.to_string(), "the folder ravana.exe is in");
+        let config = Config::resolve(&ConfigOverrides::default(), None, local_app_data).unwrap();
+        assert_eq!(config.game_from, None);
+    }
+
     /// The command line beats the environment, which beats the file.
     #[test]
     fn precedence() {
@@ -236,11 +323,13 @@ mod tests {
             },
             game: FileGame {
                 console: Some(Console::SeriesS),
+                output: Some(Output::P1080),
             },
         };
         let environment = |key: &str| match key {
             "RAVANA_GAME_DIR" => Some(OsString::from("env-game")),
             "RAVANA_HOME" => Some(OsString::from("env-home")),
+            "RAVANA_OUTPUT" => Some(OsString::from("1440p")),
             _ => None,
         };
         let overrides = ConfigOverrides {
@@ -253,6 +342,22 @@ mod tests {
         assert_eq!(config.game_dir, Some(PathBuf::from("env-game")));
         assert_eq!(config.source, Some(PathBuf::from("ravana.toml")));
         assert_eq!(config.console, Console::SeriesS);
+        assert_eq!(config.output, Output::P1440);
+    }
+
+    /// The output is the display's own unless set, and a bad environment
+    /// value is an error.
+    #[test]
+    fn output_resolution() {
+        let config = Config::resolve(&ConfigOverrides::default(), None, local_app_data).unwrap();
+        assert_eq!(config.output, Output::Auto);
+        let environment = |key: &str| match key {
+            "RAVANA_OUTPUT" => Some(OsString::from("720p")),
+            other => local_app_data(other),
+        };
+        assert!(Config::resolve(&ConfigOverrides::default(), None, environment).is_err());
+        let file = toml::from_str::<FileConfig>("[game]\noutput = \"1080p\"\n").unwrap();
+        assert_eq!(file.game.output, Some(Output::P1080));
     }
 
     /// The console defaults to Series X, and a bad environment value is an

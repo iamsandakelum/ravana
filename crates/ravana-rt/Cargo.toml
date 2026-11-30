@@ -20,11 +20,13 @@ ravana-hle.workspace = true
 ravana-input.workspace = true
 ravana-loader.workspace = true
 ravana-sys.workspace = true
+ravana-title.workspace = true
 tracing.workspace = true
 
 [dependencies.windows]
 workspace = true
 features = [
+    "Wdk_System_Threading",
     "Win32_Foundation",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",

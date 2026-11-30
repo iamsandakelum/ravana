@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use windows::Win32::Foundation::HANDLE;
@@ -26,6 +27,14 @@ const WEIGHTS: [u64; 4] = [100, 10, 1, 1];
 
 /// The one engine, started on first use.
 static ENGINE: OnceLock<Engine> = OnceLock::new();
+
+/// Bytes the workers keep in buffers between requests.
+static SCRATCH_KEPT: AtomicUsize = AtomicUsize::new(0);
+
+/// Bytes the workers keep in buffers between requests.
+pub(crate) fn scratch_kept() -> usize {
+    SCRATCH_KEPT.load(Ordering::Relaxed)
+}
 
 /// A command a queue holds.
 #[derive(Debug, Clone, Copy)]
@@ -484,6 +493,7 @@ fn release_object(object: usize) {
 fn work() {
     let engine = engine();
     let mut scratch = Scratch::default();
+    let mut kept = 0;
     loop {
         let job = {
             let mut state = engine.lock();
@@ -502,6 +512,13 @@ fn work() {
             Ok(()) => S_OK,
             Err(code) => code,
         };
+        let now = scratch.settle();
+        if now >= kept {
+            SCRATCH_KEPT.fetch_add(now - kept, Ordering::Relaxed);
+        } else {
+            SCRATCH_KEPT.fetch_sub(kept - now, Ordering::Relaxed);
+        }
+        kept = now;
         let completions = {
             let mut state = engine.lock();
             state.in_flight = state.in_flight.saturating_sub(cost);

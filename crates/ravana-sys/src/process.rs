@@ -1,21 +1,24 @@
 //! Settings of the whole process: its priority class, whether Windows may
-//! slow it down, and how fine its timers are; and groups of the processes
-//! it starts, which end with it.
+//! slow it down, and how fine its timers are; groups of the processes it
+//! starts, which end with it; what a process has read and written; and
+//! pipes handed down to the processes it starts.
 
-use std::os::windows::io::AsRawHandle as _;
+use std::fs::File;
+use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
 use windows::Win32::Media::timeBeginPeriod;
+use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
 use windows::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-    PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetPriorityClass,
-    SetProcessInformation,
+    ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+    ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
 };
 
 use windows::core::PCWSTR;
@@ -118,4 +121,99 @@ pub fn keep_full_speed() -> SysResult<()> {
 pub fn fine_timers() -> bool {
     let answer = unsafe { timeBeginPeriod(1) };
     answer == 0
+}
+
+/// Bytes a process has read and written through files, pipes and devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Io {
+    /// Bytes read.
+    pub read: u64,
+    /// Bytes written.
+    pub written: u64,
+}
+
+/// What `process`, a handle with the right to query it, has read and
+/// written so far; `None` when Windows does not say.
+pub fn io_of(process: BorrowedHandle<'_>) -> Option<Io> {
+    let mut counters = IO_COUNTERS::default();
+    unsafe { GetProcessIoCounters(HANDLE(process.as_raw_handle()), &raw mut counters) }.ok()?;
+    Some(Io {
+        read: counters.ReadTransferCount,
+        written: counters.WriteTransferCount,
+    })
+}
+
+/// A copy of `handle` that the processes started from now on inherit,
+/// under the same number in them.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses the copy.
+pub fn inheritable(handle: BorrowedHandle<'_>) -> SysResult<OwnedHandle> {
+    let process = unsafe { GetCurrentProcess() };
+    let mut copy = HANDLE::default();
+    unsafe {
+        DuplicateHandle(
+            process,
+            HANDLE(handle.as_raw_handle()),
+            process,
+            &raw mut copy,
+            0,
+            true,
+            DUPLICATE_SAME_ACCESS,
+        )
+    }
+    .map_err(|source| SysError::new("DuplicateHandle", source))?;
+    Ok(unsafe { OwnedHandle::from_raw_handle(copy.0) })
+}
+
+/// The pipe this process inherited under the number `value`, to write to;
+/// `None` when it holds no pipe under that number.
+pub fn inherited_pipe(value: usize) -> Option<File> {
+    let raw = std::ptr::with_exposed_provenance_mut(value);
+    if value == 0 || unsafe { GetFileType(HANDLE(raw)) } != FILE_TYPE_PIPE {
+        return None;
+    }
+    Some(unsafe { File::from_raw_handle(raw) })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read as _, Write as _};
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
+
+    use super::{inheritable, inherited_pipe, io_of};
+
+    /// A process's reads and writes are counted.
+    #[test]
+    fn counts_reads_and_writes() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/c", "type", "Cargo.toml"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let _ = child.wait();
+        let io = io_of(child.as_handle()).unwrap();
+        assert!(io.read > 0);
+    }
+
+    /// A pipe's inheritable copy is found again by its number, and what is
+    /// written to it comes out of the pipe; other numbers hold no pipe.
+    #[test]
+    fn hands_pipes_down() {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let copy = inheritable(writer.as_handle()).unwrap();
+        let value = copy.as_raw_handle().addr();
+        let mut pipe = inherited_pipe(value).unwrap();
+        std::mem::forget(copy);
+        drop(writer);
+        pipe.write_all(b"relayed\n").unwrap();
+        drop(pipe);
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "relayed\n");
+        assert!(inherited_pipe(0).is_none());
+        let file = tempfile::tempfile().unwrap();
+        assert!(inherited_pipe(file.as_raw_handle().addr()).is_none());
+    }
 }

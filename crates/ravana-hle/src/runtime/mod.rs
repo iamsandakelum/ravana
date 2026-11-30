@@ -26,6 +26,8 @@ mod title;
 mod ui;
 mod user;
 
+pub(crate) use title::manifest;
+
 /// `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`.
 const NOT_SUPPORTED: i32 = 0x8007_0032_u32.cast_signed();
 

@@ -1,13 +1,16 @@
 //! `ravana warm`: the game's pipelines built on this PC ahead of play, so
 //! that the game finds them in the graphics driver's cache instead of
-//! waiting for them. The driver keeps what it builds by program and card,
+//! waiting for them; those earlier play waited for first, then those it drew
+//! with in the most runs, so a warm cut short has built what matters. The driver keeps what it builds by program and card,
 //! so the builds run in processes started as the prepared game image: each
 //! builds a run of the records of the game's pipeline pack, one after
 //! another, and tells of each on its output. A process that crashes or
 //! stops answering costs only the record it was at, which is set aside
 //! until the translator, the driver, the card or the game changes.
 
-use std::collections::{HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, IsTerminal as _, Read as _, Write as _};
 use std::os::windows::process::CommandExt as _;
@@ -39,6 +42,14 @@ const COMMIT_FLOOR: u64 = 2 << 30;
 /// Commit one process may take while it builds, in bytes.
 const PER_PROCESS: u64 = 1 << 30;
 
+/// Free physical memory kept beside the processes, in bytes, so the rest
+/// of the PC stays responsive.
+const PHYSICAL_FLOOR: u64 = 4 << 30;
+
+/// Physical memory one process holds while it builds, in bytes: 16 of
+/// them held 18 GB.
+const PROCESS_RAM: u64 = 1_152 << 20;
+
 /// The most processes building at once.
 const MOST_JOBS: usize = 16;
 
@@ -69,6 +80,10 @@ pub(crate) struct Options {
     pub(crate) jobs: Option<usize>,
     /// Builds again those built or set aside before.
     pub(crate) again: bool,
+    /// Gives out at most this many records.
+    pub(crate) most: Option<usize>,
+    /// Gives out records for at most this long.
+    pub(crate) limit: Option<Duration>,
 }
 
 /// What a warm did.
@@ -88,6 +103,8 @@ struct Outcome {
     set_aside: u64,
     /// How long it took.
     taken: Duration,
+    /// The physical memory builds took at their most, in MiB, sorted.
+    memory: Vec<u32>,
 }
 
 impl Outcome {
@@ -98,13 +115,26 @@ impl Outcome {
         if !self.started {
             return format!("Pipelines: {ready} of {total} ready for this game, driver and card.");
         }
-        format!(
+        let mut summary = format!(
             "Pipelines: {} built, {} refused, {} set aside in {}; {ready} of {total} ready.",
             progress::grouped(self.built),
             progress::grouped(self.refused),
             progress::grouped(self.set_aside),
             progress::duration(self.taken)
-        )
+        );
+        if let Some(&most) = self.memory.last() {
+            let at = |share: usize| {
+                progress::bytes(u64::from(self.memory[(self.memory.len() - 1) * share / 100]) << 20)
+            };
+            let _ = write!(
+                summary,
+                " Memory a build took: half took under {}, 99 in 100 under {}, the most {}.",
+                at(50),
+                at(99),
+                progress::bytes(u64::from(most) << 20)
+            );
+        }
+        summary
     }
 }
 
@@ -122,19 +152,46 @@ pub(crate) fn command(config: &Config, options: Options) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// What a warm before play did, for the run's panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ahead {
+    /// So many of the pack's pipelines are ready.
+    Ready {
+        /// Those ready.
+        ready: u64,
+        /// The pack's pipelines.
+        total: u64,
+    },
+    /// The warm could not go on.
+    Failed,
+}
+
 /// Before `ravana run` starts the game: builds the pipelines not yet built
 /// for it, on a console only, where the panel shows it. A warm that cannot
-/// go on is told of, and the game starts all the same.
-pub(crate) fn before_play(config: &Config, game: &Prepared) {
+/// go on is told of, unless `quiet`, and the game starts all the same;
+/// what the warm did, when it ran.
+pub(crate) fn before_play(config: &Config, game: &Prepared, quiet: bool) -> Option<Ahead> {
     if !std::io::stderr().is_terminal() {
-        return;
+        return None;
     }
     match warm(config, game, Options::default()) {
-        Ok(outcome) if outcome.started => eprintln!("{}\n", outcome.summary()),
-        Ok(_) => {}
-        Err(error) => eprintln!(
-            "Pipelines were not built ahead: {error:#}. They are built while the game plays.\n"
-        ),
+        Ok(outcome) => {
+            if outcome.started && !quiet {
+                eprintln!("{}\n", outcome.summary());
+            }
+            Some(Ahead::Ready {
+                ready: outcome.before + outcome.built + outcome.refused,
+                total: outcome.total,
+            })
+        }
+        Err(error) => {
+            if !quiet {
+                eprintln!(
+                    "Pipelines were not built ahead: {error:#}. They are built while the game plays.\n"
+                );
+            }
+            Some(Ahead::Failed)
+        }
     }
 }
 
@@ -166,8 +223,9 @@ struct Shared<'a> {
     pack: &'a Path,
     /// The pipelines the game derived in earlier play.
     derived: &'a Path,
-    /// Runs of records not yet given to a process: first and count.
-    queue: Mutex<VecDeque<(usize, usize)>>,
+    /// Runs of records not yet given to a process, in the order to build
+    /// them.
+    queue: Mutex<VecDeque<Vec<usize>>>,
     /// What each worker is doing.
     slots: Mutex<Vec<Slot>>,
     /// Processes running.
@@ -180,6 +238,8 @@ struct Shared<'a> {
     set_aside: AtomicU64,
     /// Records not yet told of.
     left: AtomicU64,
+    /// The physical memory each build took at its most, in MiB.
+    memory: Mutex<Vec<u32>>,
     /// The marks of records told of.
     marks: Mutex<File>,
     /// The marks of records set aside.
@@ -192,6 +252,12 @@ struct Shared<'a> {
     fruitless: AtomicUsize,
     /// Why the warm stopped, when a worker could not go on.
     failed: Mutex<Option<String>>,
+    /// Records given out so far.
+    handed: AtomicUsize,
+    /// The most records to give out.
+    most: usize,
+    /// When to stop giving out records.
+    until: Option<Instant>,
 }
 
 impl Shared<'_> {
@@ -202,18 +268,28 @@ impl Shared<'_> {
         }
     }
 
-    /// The next run of records, unless a worker stopped the warm.
-    fn next(&self) -> Option<(usize, usize)> {
-        if lock(&self.failed).is_some() {
+    /// The next run of records, unless a worker stopped the warm or it is
+    /// over its bounds.
+    fn next(&self) -> Option<Vec<usize>> {
+        if lock(&self.failed).is_some() || self.until.is_some_and(|until| Instant::now() >= until) {
             return None;
         }
-        lock(&self.queue).pop_front()
+        let mut queue = lock(&self.queue);
+        let left = self
+            .most
+            .saturating_sub(self.handed.load(Ordering::Acquire));
+        let mut run = queue.pop_front().filter(|_| left > 0)?;
+        if run.len() > left {
+            queue.push_front(run.split_off(left));
+        }
+        self.handed.fetch_add(run.len(), Ordering::AcqRel);
+        Some(run)
     }
 
-    /// Puts the run of `count` records from `first` back first in line.
-    fn put_back(&self, first: usize, count: usize) {
-        if count > 0 {
-            lock(&self.queue).push_front((first, count));
+    /// Puts `records` back first in line.
+    fn put_back(&self, records: &[usize]) {
+        if !records.is_empty() {
+            lock(&self.queue).push_front(records.to_vec());
         }
     }
 
@@ -222,8 +298,10 @@ impl Shared<'_> {
         lock(&self.failed).get_or_insert(why);
     }
 
-    /// Records what became of `record`.
-    fn told(&self, record: usize, outcome: &str, rest: &str) {
+    /// Records what became of `record`, which took `mib` of memory at its
+    /// most.
+    fn told(&self, record: usize, mib: u32, outcome: &str, rest: &str) {
+        lock(&self.memory).push(mib);
         let counter = if outcome == "built" {
             &self.built
         } else {
@@ -293,15 +371,7 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         2,
         surface(),
     );
-    if known.is_none() {
-        unpack(&archive, &pack, &panel.stage(0))?;
-    } else {
-        let stage = panel.stage(0);
-        let size = std::fs::metadata(&pack).map_or(0, |meta| meta.len());
-        stage.begin(size);
-        stage.reach(size);
-        stage.finish();
-    }
+    ready_pack(&archive, &pack, known.is_some(), &panel.stage(0))?;
     let header = read_header(&pack)?;
     let (graphics, compute) = ravana_shader::pack::record_counts(&header)
         .with_context(|| format!("reading {}", pack.display()))?;
@@ -314,32 +384,33 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
     stage.tell_tenths();
     stage.begin(total as u64);
     stage.reach((total - pending.len()) as u64);
-    let jobs = options
-        .jobs
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism().map_or(4, |threads| threads.get() * 2 / 3)
-        })
-        .clamp(1, MOST_JOBS);
+    let jobs = jobs(options.jobs);
     let shared = Shared {
         game,
         config,
         pack: &pack,
         derived: &derived,
-        queue: Mutex::new(runs(&pending)),
+        queue: Mutex::new(VecDeque::new()),
         slots: Mutex::new(vec![Slot::Idle; jobs]),
         running: AtomicUsize::new(0),
         built: AtomicU64::new(0),
         refused: AtomicU64::new(0),
         set_aside: AtomicU64::new(0),
         left: AtomicU64::new(pending.len() as u64),
+        memory: Mutex::new(Vec::new()),
         marks: Mutex::new(append(&marks_path, options.again)?),
         bad: Mutex::new(append(&bad_path, options.again)?),
         stage: Arc::clone(&stage),
         group: ravana_sys::process::Group::new().context("grouping the build processes")?,
         fruitless: AtomicUsize::new(0),
         failed: Mutex::new(None),
+        handed: AtomicUsize::new(0),
+        most: options.most.unwrap_or(usize::MAX),
+        until: options.limit.map(|limit| Instant::now() + limit),
     };
-    greet(&shared, graphics + compute)?;
+    let keys = greet(&shared, graphics + compute)?;
+    let (order, asked) = Order::read(config, &derived).sorted(pending, &keys, graphics + compute);
+    *lock(&shared.queue) = runs(&order, asked);
     run_workers(&shared, &[panel.line(0), panel.line(1)], jobs);
     if let Some(why) = lock(&shared.failed).take() {
         stage.fail();
@@ -348,6 +419,8 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
     }
     stage.finish();
     let _ = panel.finish();
+    let mut memory = std::mem::take(&mut *lock(&shared.memory));
+    memory.sort_unstable();
     Ok(Outcome {
         started: true,
         total: total as u64,
@@ -356,7 +429,35 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         refused: shared.refused.load(Ordering::Relaxed),
         set_aside: shared.set_aside.load(Ordering::Relaxed),
         taken: began.elapsed(),
+        memory,
     })
+}
+
+/// Shows on `stage` the pack of the archive at `archive` kept at `pack`:
+/// unpacked now unless it is `kept` already.
+///
+/// # Errors
+///
+/// Returns an error when it cannot be unpacked.
+fn ready_pack(archive: &Path, pack: &Path, kept: bool, stage: &Stage) -> Result<()> {
+    if !kept {
+        return unpack(archive, pack, stage);
+    }
+    let size = std::fs::metadata(pack).map_or(0, |meta| meta.len());
+    stage.begin(size);
+    stage.reach(size);
+    stage.finish();
+    Ok(())
+}
+
+/// The processes building at once: `asked`, or two thirds of the
+/// processor's threads, at most [`MOST_JOBS`].
+fn jobs(asked: Option<usize>) -> usize {
+    asked
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(4, |threads| threads.get() * 2 / 3)
+        })
+        .clamp(1, MOST_JOBS)
 }
 
 /// Runs `jobs` workers until no records are left, keeping the panel's
@@ -383,15 +484,7 @@ fn run_workers(shared: &Shared<'_>, lines: &[Arc<Line>; 2], jobs: usize) {
 
 /// The live panel on standard error, when it is a console.
 fn surface() -> Option<Surface> {
-    if !std::io::stderr().is_terminal() {
-        return None;
-    }
-    ravana_sys::console::enable_colour();
-    ravana_sys::console::restore_on_interrupt();
-    Some(Surface {
-        colour: std::env::var_os("NO_COLOR").is_none(),
-        width: ravana_sys::console::width,
-    })
+    crate::terminal::surface()
 }
 
 /// Where the pack of the archive at `archive` is kept unpacked: in Ravana's
@@ -536,34 +629,129 @@ fn append(path: &Path, fresh: bool) -> Result<File> {
         .with_context(|| format!("opening {}", path.display()))
 }
 
-/// `records`, in order, as runs of consecutive records of at most
-/// [`CHUNK`]: first and count.
-fn runs(records: &[usize]) -> VecDeque<(usize, usize)> {
-    let mut runs: VecDeque<(usize, usize)> = VecDeque::new();
-    for &record in records {
-        match runs.back_mut() {
-            Some((first, count)) if *first + *count == record && *count < CHUNK => *count += 1,
-            _ => runs.push_back((record, 1)),
-        }
-    }
-    runs
+/// Records a process builds of those earlier play asked for, so they
+/// spread over every process.
+const FIRST_CHUNK: usize = 8;
+
+/// `records`, in order, as runs of at most [`CHUNK`], the first `asked`
+/// ones in runs of [`FIRST_CHUNK`].
+fn runs(records: &[usize], asked: usize) -> VecDeque<Vec<usize>> {
+    let (first, rest) = records.split_at(asked.min(records.len()));
+    first
+        .chunks(FIRST_CHUNK)
+        .chain(rest.chunks(CHUNK))
+        .map(<[usize]>::to_vec)
+        .collect()
 }
 
-/// A process of the image building `count` records from `first`.
+/// What earlier play said of the pipelines: the keys of those draws waited
+/// for, and in how many runs a draw drew with each, from the lists the
+/// game's runs keep; and the keys of the pipelines it derived.
+#[derive(Debug, Default)]
+struct Order {
+    /// Keys draws waited for, in hex.
+    waited: HashSet<String>,
+    /// Runs that drew with each key, by key in hex.
+    used: HashMap<String, u32>,
+    /// The keys of the derived pipelines, in hex, in the file's order.
+    derived: Vec<String>,
+}
+
+impl Order {
+    /// What the game's runs kept in Ravana's cache, and the derivations in
+    /// the file at `derived`.
+    fn read(config: &Config, derived: &Path) -> Self {
+        let folder = config.cache_dir().join("pipelines");
+        let lines = |file: &str| std::fs::read_to_string(folder.join(file)).unwrap_or_default();
+        let waited = lines("waited.txt")
+            .lines()
+            .map(|line| line.trim().to_owned())
+            .collect();
+        let mut used: HashMap<String, u32> = HashMap::new();
+        for line in lines("used.txt").lines() {
+            *used.entry(line.trim().to_owned()).or_default() += 1;
+        }
+        let derived = std::fs::read(derived)
+            .map_or_else(
+                |_| Vec::new(),
+                |bytes| ravana_shader::pack::derived::decode(&bytes).0,
+            )
+            .iter()
+            .map(|derivation| hex(&derivation.key))
+            .collect();
+        Self {
+            waited,
+            used,
+            derived,
+        }
+    }
+
+    /// `records` in the order to build them: those draws waited for first,
+    /// then those drawn with in the most runs, then the rest, each in
+    /// record order; and how many earlier play asked for. The pack's `pack`
+    /// records have the keys in `keys`; the derived ones come after them.
+    fn sorted(
+        &self,
+        mut records: Vec<usize>,
+        keys: &[Option<String>],
+        pack: usize,
+    ) -> (Vec<usize>, usize) {
+        let key = |record: usize| {
+            if record < pack {
+                keys.get(record).and_then(Option::as_deref)
+            } else {
+                self.derived.get(record - pack).map(String::as_str)
+            }
+        };
+        let rank = |record: usize| {
+            let key = key(record);
+            let waited = key.is_some_and(|key| self.waited.contains(key));
+            let used = key.and_then(|key| self.used.get(key)).copied().unwrap_or(0);
+            (!waited, Reverse(used))
+        };
+        records.sort_by_cached_key(|&record| (rank(record), record));
+        let asked = records
+            .iter()
+            .take_while(|&&record| rank(record) != (true, Reverse(0)))
+            .count();
+        (records, asked)
+    }
+}
+
+/// `bytes` in lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+/// A process of the image building `records`, or telling the pack's keys
+/// when there are none.
 ///
 /// # Errors
 ///
 /// Returns an error when it cannot be started.
-fn start(shared: &Shared<'_>, first: usize, count: usize) -> Result<Child> {
+fn start(shared: &Shared<'_>, records: &[usize]) -> Result<Child> {
+    let request = if records.is_empty() {
+        String::from("keys")
+    } else {
+        records
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     let child = Command::new(&shared.game.image)
         .current_dir(&shared.game.game_dir)
-        .env("RAVANA_WARM", format!("{first}+{count}"))
+        .env("RAVANA_WARM", request)
         .env("RAVANA_WARM_PACK", shared.pack)
         .env("RAVANA_WARM_DERIVED", shared.derived)
         .env("RAVANA_HOME", &shared.config.home)
         .env("RAVANA_GAME_DIR", &shared.game.game_dir)
         .env("RAVANA_CONSOLE", shared.config.console.key())
         .env_remove("RAVANA_LOG_FILE")
+        .env_remove(ravana_core::relay::ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -574,38 +762,59 @@ fn start(shared: &Shared<'_>, first: usize, count: usize) -> Result<Child> {
     Ok(child)
 }
 
-/// Has a first process tell how many records the pack holds before the
-/// others start, so an image that cannot build pipelines stops the warm
-/// at once; `total` is the pack's records.
+/// Has a first process tell how many records the pack holds and each one's
+/// key before the others start, so an image that cannot build pipelines
+/// stops the warm at once; `total` is the pack's records. The keys, by
+/// record.
 ///
 /// # Errors
 ///
 /// Returns an error when the image does not answer, or counts the pack
 /// otherwise.
-fn greet(shared: &Shared<'_>, total: usize) -> Result<()> {
-    let mut child = start(shared, 0, 0)?;
+fn greet(shared: &Shared<'_>, total: usize) -> Result<Vec<Option<String>>> {
+    let mut child = start(shared, &[])?;
     let stdout = child
         .stdout
         .take()
         .context("no output from the game image")?;
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut line = String::new();
-        let _ = BufReader::new(stdout).read_line(&mut line);
-        let _ = sender.send(line);
+        let mut lines = BufReader::new(stdout).lines().map_while(Result::ok);
+        let _ = sender.send(lines.next().unwrap_or_default());
+        let keys: Vec<String> = lines.collect();
+        let _ = sender.send(keys.join("\n"));
     });
     let answer = receiver.recv_timeout(HELLO).unwrap_or_default();
-    let status = if answer.is_empty() {
-        let _ = child.kill();
-        None
-    } else {
-        child.wait().ok()
-    };
     let counted = answer
         .strip_prefix("warm ")
         .and_then(|count| count.trim().parse::<usize>().ok());
+    let told = if counted.is_some() {
+        receiver.recv_timeout(HELLO).ok()
+    } else {
+        None
+    };
+    let status = if told.is_some() {
+        child.wait().ok()
+    } else {
+        let _ = child.kill();
+        None
+    };
     match counted {
-        Some(count) if count == total && status.is_some_and(|status| status.success()) => Ok(()),
+        Some(count) if count == total && status.is_some_and(|status| status.success()) => {
+            let mut keys = vec![None; total];
+            for line in told.unwrap_or_default().lines() {
+                let mut words = line.split(' ');
+                if let (Some("key"), Some(Ok(record)), Some(key)) = (
+                    words.next(),
+                    words.next().map(str::parse::<usize>),
+                    words.next(),
+                ) && let Some(slot) = keys.get_mut(record)
+                {
+                    *slot = Some(key.to_owned());
+                }
+            }
+            Ok(keys)
+        }
         Some(count) => bail!(
             "the game image counts {count} pipelines in the pack where this launcher counts {total}"
         ),
@@ -625,6 +834,8 @@ struct Ended {
     /// Whether it crashed or hung, rather than ending well or being ended
     /// from outside.
     crashed: bool,
+    /// Whether it was ended because the warm's time was up.
+    late: bool,
     /// How it ended, in words, when not well.
     why: String,
 }
@@ -637,29 +848,36 @@ fn crashed(code: Option<i32>) -> bool {
         .is_some_and(|code| code >= 0xC000_0000 && code != CONTROL_C_EXIT)
 }
 
-/// Runs a process building `count` records from `first` for worker
-/// `index`, recording each it tells of; how it ended.
+/// Runs a process building `records` for worker `index`, recording each it
+/// tells of; how it ended.
 ///
 /// # Errors
 ///
 /// Returns an error when it cannot be started.
-fn build(shared: &Shared<'_>, index: usize, first: usize, count: usize) -> Result<Ended> {
-    let mut child = start(shared, first, count)?;
+fn build(shared: &Shared<'_>, index: usize, records: &[usize]) -> Result<Ended> {
+    let mut child = start(shared, records)?;
     let stdout = child
         .stdout
         .take()
         .context("no output from the game image")?;
     let child = Mutex::new(child);
     let heard = Mutex::new(Instant::now());
-    let (over, hung) = (AtomicBool::new(false), AtomicBool::new(false));
+    let (over, hung, late) = (
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+    );
     let mut told = 0;
     let mut at = None;
     std::thread::scope(|scope| {
         scope.spawn(|| {
             while !over.load(Ordering::Acquire) {
                 std::thread::park_timeout(Duration::from_millis(500));
-                if lock(&heard).elapsed() > HUSH {
-                    hung.store(true, Ordering::Release);
+                let silent = lock(&heard).elapsed() > HUSH;
+                let due = shared.until.is_some_and(|until| Instant::now() >= until);
+                if silent || due {
+                    hung.store(silent, Ordering::Release);
+                    late.store(due, Ordering::Release);
                     let _ = lock(&child).kill();
                     return;
                 }
@@ -686,8 +904,10 @@ fn build(shared: &Shared<'_>, index: usize, first: usize, count: usize) -> Resul
                     );
                 }
                 (Some("made"), Some(record)) => {
-                    let outcome = words.nth(1).unwrap_or("refused");
-                    shared.told(record, outcome, words.next().unwrap_or_default());
+                    let mib = words.nth(1).and_then(|mib| mib.parse().ok()).unwrap_or(0);
+                    let tail = words.next().unwrap_or("refused");
+                    let (outcome, rest) = tail.split_once(' ').unwrap_or((tail, ""));
+                    shared.told(record, mib, outcome, rest);
                     told += 1;
                     at = None;
                 }
@@ -714,43 +934,52 @@ fn build(shared: &Shared<'_>, index: usize, first: usize, count: usize) -> Resul
         told,
         at,
         crashed,
+        late: late.load(Ordering::Acquire),
         why,
     })
 }
 
-/// Whether free commit leaves room for one more process beside those
-/// running.
+/// Whether free commit and free physical memory leave room for one more
+/// process beside those running.
 fn room(shared: &Shared<'_>) -> bool {
     let running = shared.running.load(Ordering::Acquire) as u64;
     ravana_sys::memory::status()
-        .is_ok_and(|status| status.commit_available >= COMMIT_FLOOR + PER_PROCESS * (running + 1))
+        .is_ok_and(|status| fits(status.commit_available, status.available_physical, running))
+}
+
+/// Whether `commit` of free commit and `physical` of free physical memory
+/// leave room for one more process beside `running` ones, each counted at
+/// what one takes.
+const fn fits(commit: u64, physical: u64, running: u64) -> bool {
+    commit >= COMMIT_FLOOR + PER_PROCESS * (running + 1)
+        && physical >= PHYSICAL_FLOOR + PROCESS_RAM * (running + 1)
 }
 
 /// Worker `index`: gives runs of records to processes until none are
 /// left, setting aside the record a process ended at and handing the rest
 /// of its run on.
 fn work(shared: &Shared<'_>, index: usize) {
-    while let Some((first, count)) = shared.next() {
+    while let Some(records) = shared.next() {
         shared.slot(index, Slot::Memory);
         while !room(shared) && shared.running.load(Ordering::Acquire) > 0 {
             std::thread::sleep(Duration::from_secs(1));
         }
         shared.slot(index, Slot::Starting);
         shared.running.fetch_add(1, Ordering::AcqRel);
-        let ended = build(shared, index, first, count);
+        let ended = build(shared, index, &records);
         shared.running.fetch_sub(1, Ordering::AcqRel);
         shared.slot(index, Slot::Idle);
         let ended = match ended {
             Ok(ended) => ended,
             Err(error) => {
-                shared.put_back(first, count);
+                shared.put_back(&records);
                 shared.fail(format!("{error:#}"));
                 return;
             }
         };
-        if ended.told == 0 && ended.at.is_none() {
+        if ended.told == 0 && ended.at.is_none() && !ended.late {
             if shared.fruitless.fetch_add(1, Ordering::AcqRel) + 1 >= MOST_FRUITLESS {
-                shared.put_back(first, count);
+                shared.put_back(&records);
                 shared.fail(format!(
                     "the game image stopped before building any pipeline: {}",
                     ended.why
@@ -760,14 +989,13 @@ fn work(shared: &Shared<'_>, index: usize) {
         } else {
             shared.fruitless.store(0, Ordering::Release);
         }
-        let end = first + count;
+        let rest = records.get(ended.told..).unwrap_or_default();
         match ended.at {
             Some(record) if ended.crashed && room(shared) => {
                 shared.set_aside(record, &ended.why);
-                shared.put_back(record + 1, end - record - 1);
+                shared.put_back(rest.get(1..).unwrap_or_default());
             }
-            Some(record) => shared.put_back(record, end - record),
-            None => shared.put_back(first + ended.told, count - ended.told.min(count)),
+            _ => shared.put_back(rest),
         }
     }
     shared.slot(index, Slot::Idle);
@@ -846,20 +1074,57 @@ fn show(shared: &Shared<'_>, lines: &[Arc<Line>; 2]) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, HashSet};
 
-    use super::{CHUNK, Outcome, crashed, runs};
+    use super::{CHUNK, Order, Outcome, crashed, fits, runs};
 
-    /// Records fall into runs of consecutive ones, none longer than a
-    /// process takes.
+    /// Records fall into runs in their order, none longer than a process
+    /// takes.
     #[test]
     fn records_run_in_chunks() {
-        let records: Vec<usize> = (0..CHUNK + 5).chain([300, 301, 305]).collect();
+        let records: Vec<usize> = (0..CHUNK + 5).chain([305, 300]).collect();
+        let chunks = runs(&records, 0);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0], (0..CHUNK).collect::<Vec<_>>());
         assert_eq!(
-            runs(&records),
-            VecDeque::from([(0, CHUNK), (CHUNK, 5), (300, 2), (305, 1)])
+            chunks[1],
+            vec![CHUNK, CHUNK + 1, CHUNK + 2, CHUNK + 3, CHUNK + 4, 305, 300]
         );
-        assert!(runs(&[]).is_empty());
+        assert!(runs(&[], 0).is_empty());
+        let asked = runs(&records, 20);
+        assert_eq!(asked[0], (0..8).collect::<Vec<_>>());
+        assert_eq!(asked[2], vec![16, 17, 18, 19]);
+        assert_eq!(asked[3].len(), records.len() - 20);
+    }
+
+    /// Those draws waited for come first, then those drawn with in the most
+    /// runs, then the rest in record order; pack records by their keys, and
+    /// derived ones after them by theirs.
+    #[test]
+    fn earlier_play_orders_the_warm() {
+        let order = Order {
+            waited: HashSet::from([String::from("d1")]),
+            used: HashMap::from([(String::from("p2"), 1), (String::from("d0"), 3)]),
+            derived: vec![String::from("d0"), String::from("d1")],
+        };
+        let keys = vec![Some(String::from("p0")), None, Some(String::from("p2"))];
+        assert_eq!(
+            order.sorted(vec![0, 1, 2, 3, 4], &keys, 3),
+            (vec![4, 3, 2, 0, 1], 3)
+        );
+    }
+
+    /// A process starts only while it leaves the PC at least 4 GiB of free
+    /// memory and 2 GiB of commit, counting those running at what one
+    /// takes.
+    #[test]
+    fn processes_leave_memory_free() {
+        let gib = 1_u64 << 30;
+        assert!(fits(40 * gib, 24 * gib, 0));
+        assert!(fits(40 * gib, 24 * gib, 8));
+        assert!(!fits(40 * gib, 24 * gib, 18));
+        assert!(!fits(40 * gib, 5 * gib, 0));
+        assert!(!fits(2 * gib, 24 * gib, 0));
     }
 
     /// Crashes are exception statuses; Ctrl+C's and ordinary codes are not.
@@ -884,10 +1149,22 @@ mod tests {
             refused: 600,
             set_aside: 63,
             taken: std::time::Duration::from_secs(462),
+            memory: Vec::new(),
         };
         assert_eq!(
             outcome.summary(),
             "Pipelines: 44,000 built, 600 refused, 63 set aside in 7:42; 84,600 of 84,663 ready."
+        );
+        let measured = Outcome {
+            memory: (1..=100).collect(),
+            ..outcome
+        };
+        assert!(
+            measured.summary().ends_with(
+                "half took under 50.0 MiB, 99 in 100 under 99.0 MiB, the most 100.0 MiB."
+            ),
+            "{}",
+            measured.summary()
         );
         let idle = Outcome {
             total: 10,

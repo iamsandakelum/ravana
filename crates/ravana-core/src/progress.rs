@@ -13,6 +13,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::panel::{
+    self, COLOURED, DONE, FAILED, PLAIN, Palette, Piece, Redraw, SPINNER, WAITING, clip,
+};
+pub use crate::panel::{EMPTY, FILLED, Glyphs, Tone, bytes, duration, grouped};
+
 /// How often the panel is redrawn.
 const FRAME: Duration = Duration::from_millis(80);
 
@@ -30,27 +35,6 @@ const ROW_FIXED: usize = 54;
 
 /// The columns of a stage row's counts.
 const COUNTS: usize = 21;
-
-/// The frames of a running stage's spinner: a dot that swells and shrinks.
-/// Every glyph the panel draws is one each console font has (Consolas,
-/// Cascadia, the old console host's): a glyph a font lacks is drawn from
-/// another font at another width and pushes the frame's right edge out.
-const SPINNER: [char; 4] = ['·', '•', '●', '•'];
-
-/// The mark of a stage waiting to start.
-const WAITING: char = '·';
-
-/// The mark of a stage done.
-const DONE: char = '√';
-
-/// The mark of a stage that failed.
-const FAILED: char = '×';
-
-/// A filled cell of a row of cells, such as a busy worker.
-pub const FILLED: &str = "■";
-
-/// An empty cell of a row of cells, such as an idle worker.
-pub const EMPTY: &str = "□";
 
 /// What a stage's counts measure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,35 +235,16 @@ impl Stage {
     }
 }
 
-/// How a piece of a line is coloured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tone {
-    /// Ordinary text.
-    Plain,
-    /// Quiet text, in the frame's colour.
-    Quiet,
-    /// The colour of work under way.
-    Accent,
-    /// The colour of work done well.
-    Done,
-    /// The colour of failures.
-    Failed,
-    /// The colour of warnings.
-    Warning,
-    /// Emphasis.
-    Bold,
-}
-
 /// A line of the panel under its stages, kept up to date from any thread.
 #[derive(Debug, Default)]
 pub struct Line {
     /// Its pieces, each with its tone.
-    pieces: Mutex<Vec<(Tone, String)>>,
+    pieces: Mutex<Vec<Piece>>,
 }
 
 impl Line {
     /// Shows `pieces` on the line.
-    pub fn set(&self, pieces: Vec<(Tone, String)>) {
+    pub fn set(&self, pieces: Vec<Piece>) {
         *self.pieces.lock().unwrap_or_else(PoisonError::into_inner) = pieces;
     }
 }
@@ -291,6 +256,8 @@ pub struct Surface {
     pub colour: bool,
     /// The console's width in columns, asked every frame.
     pub width: fn() -> Option<u16>,
+    /// The glyphs its font has.
+    pub glyphs: Glyphs,
 }
 
 /// What the stages share with the thread drawing them.
@@ -417,62 +384,6 @@ impl Drop for Progress {
     }
 }
 
-/// The colour codes the panel is drawn with; empty without colour.
-#[derive(Debug, Clone, Copy)]
-struct Palette {
-    /// Ends a colour.
-    reset: &'static str,
-    /// The frame and quiet text.
-    frame: &'static str,
-    /// The title and running stages.
-    accent: &'static str,
-    /// Finished stages.
-    done: &'static str,
-    /// Failed stages.
-    failed: &'static str,
-    /// Warnings.
-    warning: &'static str,
-    /// Emphasis.
-    bold: &'static str,
-}
-
-/// The colours of a colour console.
-const COLOURED: Palette = Palette {
-    reset: "\x1b[0m",
-    frame: "\x1b[90m",
-    accent: "\x1b[36m",
-    done: "\x1b[32m",
-    failed: "\x1b[31m",
-    warning: "\x1b[33m",
-    bold: "\x1b[1m",
-};
-
-/// No colours.
-const PLAIN: Palette = Palette {
-    reset: "",
-    frame: "",
-    accent: "",
-    done: "",
-    failed: "",
-    warning: "",
-    bold: "",
-};
-
-impl Palette {
-    /// The colour of `tone`.
-    const fn of(&self, tone: Tone) -> &'static str {
-        match tone {
-            Tone::Plain => "",
-            Tone::Quiet => self.frame,
-            Tone::Accent => self.accent,
-            Tone::Done => self.done,
-            Tone::Failed => self.failed,
-            Tone::Warning => self.warning,
-            Tone::Bold => self.bold,
-        }
-    }
-}
-
 /// A stage's rate, measured over the last few seconds.
 #[derive(Debug, Default)]
 struct Meter {
@@ -504,8 +415,8 @@ impl Meter {
 /// What the drawing thread keeps between frames.
 #[derive(Debug)]
 struct Painter {
-    /// The widths of the lines drawn last, to find the panel's top again.
-    drawn: Vec<usize>,
+    /// Draws each frame over the last.
+    redraw: Redraw,
     /// Frames drawn.
     tick: usize,
     /// One meter per stage.
@@ -515,7 +426,7 @@ struct Painter {
 /// Draws the panel until asked to stop, then draws it once more.
 fn paint(shared: &Shared, surface: Surface) {
     let mut painter = Painter {
-        drawn: Vec::new(),
+        redraw: Redraw::default(),
         tick: 0,
         meters: shared.stages.iter().map(|_| Meter::default()).collect(),
     };
@@ -544,22 +455,12 @@ impl Painter {
             .map(|(stage, meter)| meter.sample(now, stage.done.load(Ordering::Relaxed)))
             .collect();
         let palette = if surface.colour { COLOURED } else { PLAIN };
-        let lines = render(shared, width, self.tick, &rates, &palette, now);
-        let mut out = String::from("\x1b[?2026h");
-        let rows: usize = self
-            .drawn
+        let lines: Vec<String> = render(shared, width, self.tick, &rates, &palette, now)
             .iter()
-            .map(|&drawn| drawn.div_ceil(columns.max(1)).max(1))
-            .sum();
-        if rows > 0 {
-            let _ = write!(out, "\x1b[{rows}F");
-        }
-        for line in &lines {
-            let _ = writeln!(out, "{line}\x1b[K");
-        }
-        out.push_str("\x1b[J\x1b[?2026l");
+            .map(|line| surface.glyphs.draw(line))
+            .collect();
+        let out = self.redraw.frame(&[], &lines, columns);
         let _ = std::io::stderr().lock().write_all(out.as_bytes());
-        self.drawn = vec![width; lines.len()];
         self.tick += 1;
     }
 }
@@ -574,42 +475,40 @@ fn render(
     now: Instant,
 ) -> Vec<String> {
     let inner = width - 4;
-    let rule = "─".repeat(width - 2);
-    let edge = |text: String| {
-        format!(
-            "{}│{} {text} {}│{}",
-            palette.frame, palette.reset, palette.frame, palette.reset
-        )
-    };
-    let mut lines = vec![format!("{}╭{rule}╮{}", palette.frame, palette.reset)];
+    let mut lines = vec![panel::top(width, palette)];
     let title = clip(&format!("RAVANA · {}", shared.title), inner);
     let detail = clip(
         &shared.detail,
         inner.saturating_sub(title.chars().count() + 2),
     );
-    let gap = inner - title.chars().count() - detail.chars().count();
-    lines.push(edge(format!(
-        "{}{}{title}{}{}{}{detail}{}",
-        palette.bold,
-        palette.accent,
-        palette.reset,
-        " ".repeat(gap),
-        palette.frame,
-        palette.reset
-    )));
-    lines.push(format!("{}├{rule}┤{}", palette.frame, palette.reset));
+    lines.push(panel::edge(
+        &panel::spread(
+            &[(Tone::Title, title)],
+            &[(Tone::Quiet, detail)],
+            inner,
+            palette,
+        ),
+        palette,
+    ));
+    lines.push(panel::rule(width, palette));
     for (stage, rate) in shared.stages.iter().zip(rates) {
-        lines.push(edge(row(stage, *rate, inner, tick, palette, now)));
+        lines.push(panel::edge(
+            &row(stage, *rate, inner, tick, palette, now),
+            palette,
+        ));
     }
     if !shared.lines.is_empty() {
-        lines.push(format!("{}├{rule}┤{}", palette.frame, palette.reset));
+        lines.push(panel::rule(width, palette));
         for line in &shared.lines {
-            lines.push(edge(styled(line, inner, palette)));
+            lines.push(panel::edge(&styled(line, inner, palette), palette));
         }
     }
-    lines.push(format!("{}├{rule}┤{}", palette.frame, palette.reset));
-    lines.push(edge(footer(shared, rates, inner, palette, now)));
-    lines.push(format!("{}╰{rule}╯{}", palette.frame, palette.reset));
+    lines.push(panel::rule(width, palette));
+    lines.push(panel::edge(
+        &footer(shared, rates, inner, palette, now),
+        palette,
+    ));
+    lines.push(panel::bottom(width, palette));
     lines
 }
 
@@ -625,12 +524,13 @@ fn row(
     let status = stage.state();
     let total = stage.total.load(Ordering::Relaxed);
     let done = stage.done.load(Ordering::Relaxed);
-    let (icon, colour) = match status {
-        State::Waiting => (WAITING, palette.frame),
-        State::Running => (SPINNER[tick % SPINNER.len()], palette.accent),
-        State::Done => (DONE, palette.done),
-        State::Failed => (FAILED, palette.failed),
+    let (icon, tone) = match status {
+        State::Waiting => (WAITING, Tone::Quiet),
+        State::Running => (SPINNER[tick % SPINNER.len()], Tone::Accent),
+        State::Done => (DONE, Tone::Done),
+        State::Failed => (FAILED, Tone::Failed),
     };
+    let colour = palette.of(tone);
     let cells = inner - ROW_FIXED;
     let fraction = match status {
         State::Done => Some(1.0),
@@ -638,7 +538,10 @@ fn row(
         _ if total == 0 => None,
         _ => Some(ratio(done, total)),
     };
-    let bar = bar(fraction, cells, tick, colour, palette);
+    let bar = fraction.map_or_else(
+        || sweep(cells, tick, tone, palette),
+        |fraction| panel::bar(fraction, cells, tone, palette),
+    );
     let percent = match (status, fraction) {
         (State::Waiting, _) | (_, None) => String::from("—"),
         (_, Some(fraction)) => format!("{}%", percentage(fraction)),
@@ -682,60 +585,27 @@ fn styled(line: &Line, inner: usize, palette: &Palette) -> String {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    let mut out = String::new();
-    let mut used = 0;
-    for (tone, text) in pieces {
-        if used >= inner {
-            break;
-        }
-        let text = clip(&text, inner - used);
-        used += text.chars().count();
-        let colour = palette.of(tone);
-        if colour.is_empty() {
-            out.push_str(&text);
-        } else {
-            let _ = write!(out, "{colour}{text}{}", palette.reset);
-        }
-    }
-    out.push_str(&" ".repeat(inner - used));
-    out
+    panel::fit(&pieces, inner, palette)
 }
 
-/// A bar of `cells` columns filled to `fraction`, or a sweeping block when
-/// the total is unknown.
-fn bar(
-    fraction: Option<f64>,
-    cells: usize,
-    tick: usize,
-    colour: &str,
-    palette: &Palette,
-) -> String {
-    let Some(fraction) = fraction else {
-        let width = (cells / 6).max(1);
-        let span = cells - width;
-        let step = tick % (2 * span.max(1));
-        let start = if step > span { 2 * span - step } else { step };
-        return format!(
-            "{}{}{colour}{}{}{}{}",
-            palette.frame,
-            "━".repeat(start),
-            "━".repeat(width),
-            palette.frame,
-            "━".repeat(cells - start - width),
-            palette.reset
-        );
-    };
-    let halves = filled_halves(fraction, cells);
-    let full = halves / 2;
-    let tip = if halves % 2 == 1 { "╸" } else { "" };
-    let rest = cells - full - tip.chars().count();
-    format!(
-        "{colour}{}{tip}{}{}{}",
-        "━".repeat(full),
-        palette.frame,
-        "━".repeat(rest),
-        palette.reset
-    )
+/// A bar of `cells` columns with a block in `tone` sweeping across it, for
+/// work whose total is not known yet.
+fn sweep(cells: usize, tick: usize, tone: Tone, palette: &Palette) -> String {
+    let width = (cells / 6).max(1).min(cells);
+    let span = cells - width;
+    let step = tick % (2 * span.max(1));
+    let start = if step > span { 2 * span - step } else { step };
+    let mut out = String::new();
+    for (tone, text) in [
+        (Tone::Quiet, "─".repeat(start)),
+        (tone, "━".repeat(width)),
+        (Tone::Quiet, "─".repeat(cells - start - width)),
+    ] {
+        if !text.is_empty() {
+            out.push_str(&palette.paint(tone, &text));
+        }
+    }
+    out
 }
 
 /// The footer, `inner` columns wide: time taken and left, warnings, and
@@ -796,19 +666,6 @@ fn footer(
     )
 }
 
-/// `text` cut to `width` columns, with an ellipsis when cut.
-fn clip(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_owned();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut cut: String = text.chars().take(width - 1).collect();
-    cut.push('…');
-    cut
-}
-
 /// `done` over `total`, at most one.
 #[expect(
     clippy::cast_precision_loss,
@@ -816,17 +673,6 @@ fn clip(text: &str, width: usize) -> String {
 )]
 fn ratio(done: u64, total: u64) -> f64 {
     (done as f64 / total as f64).clamp(0.0, 1.0)
-}
-
-/// The half cells of `cells` that `fraction` fills.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "a fraction of a short bar"
-)]
-fn filled_halves(fraction: f64, cells: usize) -> usize {
-    ((fraction.clamp(0.0, 1.0) * (2 * cells) as f64).round() as usize).min(2 * cells)
 }
 
 /// `fraction` as a whole percentage, 100 only when complete.
@@ -848,39 +694,6 @@ fn seconds_left(left: u64, rate: f64) -> Duration {
     Duration::from_secs_f64((left as f64 / rate).min(1e7))
 }
 
-/// `value` with its thousands grouped: 26,503.
-pub fn grouped(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
-}
-
-/// A byte count in the largest binary unit that keeps it above one, with
-/// one decimal: 393.2 MiB.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "byte counts are shown to one decimal"
-)]
-pub fn bytes(value: u64) -> String {
-    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
-    if value < 1024 {
-        return format!("{value} B");
-    }
-    let mut amount = value as f64 / 1024.0;
-    let mut unit = 0;
-    while amount >= 1024.0 && unit + 1 < UNITS.len() {
-        amount /= 1024.0;
-        unit += 1;
-    }
-    format!("{amount:.1} {}", UNITS[unit])
-}
-
 /// A count in `unit`.
 fn amount(unit: Unit, value: u64) -> String {
     match unit {
@@ -899,78 +712,14 @@ fn per_second(unit: Unit, rate: f64) -> String {
     format!("{}/s", amount(unit, rate.max(0.0).round() as u64))
 }
 
-/// A duration the way people read one: 0.4 s, 42 s, 3:07, 1:02:03.
-pub fn duration(value: Duration) -> String {
-    let seconds = value.as_secs();
-    if seconds < 10 {
-        format!("{}.{} s", seconds, value.subsec_millis() / 100)
-    } else if seconds < 60 {
-        format!("{seconds} s")
-    } else if seconds < 3600 {
-        format!("{}:{:02}", seconds / 60, seconds % 60)
-    } else {
-        format!(
-            "{}:{:02}:{:02}",
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64};
     use std::time::{Duration, Instant};
 
-    use super::{
-        COLOURED, DONE, EMPTY, FAILED, FILLED, Line, PLAIN, SPINNER, Shared, Stage, Tone, Unit,
-        WAITING, bytes, duration, grouped, render,
-    };
-
-    /// Whether every console font has `glyph`: ASCII and Latin-1, a few
-    /// marks of the fonts' common set, and the box drawing and block
-    /// element ranges.
-    fn in_every_console_font(glyph: char) -> bool {
-        glyph.is_ascii()
-            || ('\u{a0}'..='\u{ff}').contains(&glyph)
-            || ('\u{2500}'..='\u{259f}').contains(&glyph)
-            || matches!(
-                glyph,
-                '\u{2014}'
-                    | '\u{2022}'
-                    | '\u{2026}'
-                    | '\u{221a}'
-                    | '\u{25a0}'
-                    | '\u{25a1}'
-                    | '\u{25cf}'
-            )
-    }
-
-    #[test]
-    fn draws_only_glyphs_every_console_font_has() {
-        let marks = [WAITING, DONE, FAILED]
-            .into_iter()
-            .chain(SPINNER)
-            .chain(FILLED.chars())
-            .chain(EMPTY.chars());
-        for glyph in marks {
-            assert!(
-                in_every_console_font(glyph),
-                "{glyph:?} is missing from common console fonts"
-            );
-        }
-        let source = include_str!("progress.rs");
-        let strays: Vec<char> = source
-            .chars()
-            .filter(|&c| !in_every_console_font(c))
-            .collect();
-        assert!(
-            strays.is_empty(),
-            "glyphs outside the common set: {strays:?}"
-        );
-    }
+    use super::{COLOURED, FILLED, Glyphs, Line, PLAIN, Shared, Stage, Times, Tone, Unit, render};
+    use crate::panel::{square_glyph, stray_glyphs, visible_width};
 
     /// `line` without its colour codes.
     fn visible(line: &str) -> String {
@@ -978,7 +727,7 @@ mod tests {
         let mut escaped = false;
         for character in line.chars() {
             match (escaped, character) {
-                (false, '\x1b') => escaped = true,
+                (false, '') => escaped = true,
                 (true, 'm') => escaped = false,
                 (true, _) => {}
                 (false, other) => out.push(other),
@@ -1012,6 +761,34 @@ mod tests {
         }
     }
 
+    /// The panel draws only glyphs of the rounded set, and of the square
+    /// set once drawn in it, so no line's frame is pushed out of place.
+    #[test]
+    fn draws_only_glyphs_of_its_sets() {
+        assert_eq!(
+            stray_glyphs(include_str!("progress.rs")),
+            Vec::<char>::new()
+        );
+        let mut shared = work();
+        let cells = Arc::new(Line::default());
+        cells.set(vec![(Tone::Accent, FILLED.repeat(3) + super::EMPTY)]);
+        shared.lines = vec![cells];
+        for tick in 0..4 {
+            for line in render(
+                &shared,
+                80,
+                tick,
+                &[None, None, None],
+                &PLAIN,
+                Instant::now(),
+            ) {
+                assert_eq!(stray_glyphs(&line), Vec::<char>::new(), "{line}");
+                let square = Glyphs::Square.draw(&line);
+                assert!(square.chars().all(square_glyph), "{square}");
+            }
+        }
+    }
+
     /// Every line of the panel has the panel's width, coloured or not, at
     /// any width.
     #[test]
@@ -1029,7 +806,7 @@ mod tests {
                 );
                 assert_eq!(lines.len(), 9);
                 for line in &lines {
-                    assert_eq!(visible(line).chars().count(), width, "{line}");
+                    assert_eq!(visible_width(line), width, "{line}");
                 }
             }
         }
@@ -1047,11 +824,10 @@ mod tests {
             &PLAIN,
             Instant::now(),
         );
-        let unpacking = visible(&lines[4]);
-        assert!(unpacking.contains("48%"), "{unpacking}");
-        assert!(unpacking.contains("12,733 / 26,503"), "{unpacking}");
-        assert!(unpacking.contains("8,412/s"), "{unpacking}");
-        assert!(visible(&lines[7]).contains("2 warnings"));
+        assert!(lines[4].contains("48%"), "{}", lines[4]);
+        assert!(lines[4].contains("12,733 / 26,503"), "{}", lines[4]);
+        assert!(lines[4].contains("8,412/s"), "{}", lines[4]);
+        assert!(lines[7].contains("2 warnings"));
     }
 
     /// Lines under the stages keep the panel's width, cut when too long,
@@ -1080,25 +856,64 @@ mod tests {
             );
             assert_eq!(lines.len(), 12);
             for line in &lines {
-                assert_eq!(visible(line).chars().count(), 80, "{line}");
+                assert_eq!(visible_width(line), 80, "{line}");
             }
             assert!(visible(&lines[7]).contains("built 41,233 · refused 448"));
             assert!(visible(&lines[8]).ends_with("… │"));
         }
     }
 
-    /// Numbers read the way people write them.
+    /// The warm the README shows, part done.
+    fn warm_sample(now: Instant) -> Shared {
+        let began = now.checked_sub(Duration::from_secs(151)).unwrap_or(now);
+        let pack = Stage::new("pack", Unit::Bytes, false);
+        pack.begin(412_199_322);
+        pack.reach(412_199_322);
+        pack.finish();
+        *pack.times.lock().unwrap() = Times {
+            began: Some(began),
+            ended: Some(began + Duration::from_millis(2100)),
+        };
+        let pipelines = Stage::new("pipelines", Unit::Items, false);
+        pipelines.begin(28_164);
+        pipelines.reach(13_237);
+        pipelines.show("#13,238");
+        let counts = Arc::new(Line::default());
+        counts.set(vec![(
+            Tone::Plain,
+            String::from("built 13,180 · queued 14,927 · refused 57 · set aside 0"),
+        )]);
+        let workers = Arc::new(Line::default());
+        workers.set(vec![(
+            Tone::Plain,
+            format!(
+                "workers {}{}  11 of 16 building · free memory 13.9 GiB",
+                FILLED.repeat(11),
+                super::EMPTY.repeat(5)
+            ),
+        )]);
+        Shared {
+            title: String::from("warming pipelines"),
+            detail: String::from("NVIDIA GeForce RTX 5070 Laptop GPU"),
+            stages: vec![Arc::new(pack), Arc::new(pipelines)],
+            lines: vec![counts, workers],
+            warnings: AtomicU64::new(0),
+            began,
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    /// The README shows the warm panel exactly as it is drawn, 80 columns
+    /// wide and without colour.
     #[test]
-    fn formats_numbers() {
-        assert_eq!(grouped(0), "0");
-        assert_eq!(grouped(999), "999");
-        assert_eq!(grouped(26_503), "26,503");
-        assert_eq!(grouped(1_234_567), "1,234,567");
-        assert_eq!(bytes(512), "512 B");
-        assert_eq!(bytes(411_695_600), "392.6 MiB");
-        assert_eq!(duration(Duration::from_millis(400)), "0.4 s");
-        assert_eq!(duration(Duration::from_secs(42)), "42 s");
-        assert_eq!(duration(Duration::from_secs(187)), "3:07");
-        assert_eq!(duration(Duration::from_secs(3723)), "1:02:03");
+    fn readme_shows_the_warm_panel() {
+        let now = Instant::now();
+        let shared = warm_sample(now);
+        let block = render(&shared, 80, 2, &[None, Some(18.0)], &PLAIN, now).join("\n");
+        let readme = include_str!("../../../README.md").replace("\r\n", "\n");
+        assert!(
+            readme.contains(&block),
+            "README.md should show the warm panel as drawn:\n{block}"
+        );
     }
 }

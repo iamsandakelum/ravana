@@ -231,6 +231,11 @@ pub(crate) fn enqueue(
     waiting.arrived.notify_one();
 }
 
+/// Uploads queued and not yet done.
+pub(crate) fn pending() -> u64 {
+    PENDING.load(Ordering::Relaxed)
+}
+
 /// How many uploads have been queued: work submitted now reads what the
 /// first that many upload.
 pub(crate) fn generation() -> u64 {
@@ -432,6 +437,7 @@ fn serve() {
         if sent.bytes > 0 {
             UPLOADED.fetch_add(1, Ordering::Relaxed);
             UPLOADED_BYTES.fetch_add(sent.bytes, Ordering::Relaxed);
+            ravana_core::vitals::uploaded(sent.bytes);
         }
         if sent.handed && sent.work.copies.is_empty() {
             crate::transfer::finish_after(job.seq);

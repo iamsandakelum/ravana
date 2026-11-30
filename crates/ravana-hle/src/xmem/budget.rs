@@ -73,6 +73,16 @@ pub(crate) fn limit() -> usize {
     (optimal + standard).saturating_sub(TRANSFERRED.load(Ordering::Relaxed))
 }
 
+/// What the game uses now, in bytes: what it committed, its physical
+/// pages, and its general allocator's blocks.
+pub(crate) fn parts() -> [usize; 3] {
+    [
+        COMMITTED.load(Ordering::Relaxed),
+        physical::allocated_bytes(),
+        heap::in_use(),
+    ]
+}
+
 /// The bytes the game uses now.
 pub(crate) fn used() -> usize {
     COMMITTED

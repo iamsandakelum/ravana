@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use super::Recorder;
+use super::timing::Label;
 use crate::pipeline::{
     ConsoleRoot, Pipeline, PipelineKind, RootInputs, Topology, console_root_of, pipeline_of, roots,
 };
@@ -299,8 +300,11 @@ const REASONS: usize = 13;
 /// Draws and dispatches dropped since the last count, by reason.
 static DROPS: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
 
-/// Draws and dispatches recorded since the last count.
+/// Draws and dispatches recorded.
 static RECORDED: AtomicU64 = AtomicU64::new(0);
+
+/// [`RECORDED`] when last counted.
+static COUNTED: AtomicU64 = AtomicU64::new(0);
 
 /// Contexts written, and those a draw reused from the one before, since
 /// the last count.
@@ -338,8 +342,9 @@ pub(crate) static DRAW_TIMES: Histogram = Histogram::new();
 /// by reason, contexts written and reused, buffers not in an arena, and
 /// targets set without a current record.
 pub(crate) fn counts() -> (u64, [u64; REASONS], [u64; 2], u64, u64) {
+    let recorded = RECORDED.load(Ordering::Relaxed);
     (
-        RECORDED.swap(0, Ordering::Relaxed),
+        recorded.saturating_sub(COUNTED.swap(recorded, Ordering::Relaxed)),
         DROPS
             .each_ref()
             .map(|count| count.swap(0, Ordering::Relaxed)),
@@ -349,6 +354,11 @@ pub(crate) fn counts() -> (u64, [u64; REASONS], [u64; 2], u64, u64) {
         UNRESOLVED.swap(0, Ordering::Relaxed),
         STALE.swap(0, Ordering::Relaxed),
     )
+}
+
+/// Draws and dispatches recorded since the game started.
+pub(crate) fn recorded() -> u64 {
+    RECORDED.load(Ordering::Relaxed)
 }
 
 /// A vertex buffer as the game set it.
@@ -1097,6 +1107,19 @@ impl Recorder {
         Ok(list)
     }
 
+    /// What the call `name` with the pipeline set runs, for its time on the
+    /// card.
+    fn label(&self, name: &'static str) -> Label {
+        let stages = self
+            .state
+            .pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.built())
+            .and_then(|built| built.as_ref().ok())
+            .map_or(&[][..], |built| &built.stages[..]);
+        Label::of(name, stages)
+    }
+
     /// Records the game's `call` with `record` on the list `ready` gave,
     /// counting it, or counting why it was dropped; traced frames log it.
     pub(super) fn record_draw(
@@ -1118,7 +1141,12 @@ impl Recorder {
                 if let Some(call) = snapshot {
                     self.snapshot(&list, call);
                 }
+                let pair = self.timed.begin(&list);
                 record(&list);
+                if let Some(pair) = pair {
+                    let label = self.label(call.0);
+                    self.timed.end(&list, pair, label);
+                }
                 RECORDED.fetch_add(1, Ordering::Relaxed);
                 None
             }

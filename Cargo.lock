@@ -404,6 +404,7 @@ dependencies = [
  "ravana-sys",
  "ravana-title",
  "sha2",
+ "tempfile",
  "zlib-rs",
 ]
 
@@ -412,6 +413,7 @@ name = "ravana-audio"
 version = "1.0.0"
 dependencies = [
  "opus-pure",
+ "ravana-core",
  "ravana-sys",
  "tracing",
  "windows",
@@ -519,6 +521,7 @@ dependencies = [
  "ravana-input",
  "ravana-loader",
  "ravana-sys",
+ "ravana-title",
  "tracing",
  "windows",
 ]

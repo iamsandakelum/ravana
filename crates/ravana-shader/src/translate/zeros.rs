@@ -46,6 +46,23 @@ const fn with_pair(zeros: Zeros, register: u8, pair: [bool; 2]) -> Zeros {
     )
 }
 
+/// `zeros` without the `count` registers from `register`, which an
+/// instruction sets to values not known.
+fn forgotten(zeros: Zeros, register: u8, count: u8) -> Zeros {
+    (0..count).fold(zeros, |known, offset| {
+        with(known, register.wrapping_add(offset), false)
+    })
+}
+
+/// The registers `instruction`'s first named destination spans, two where
+/// its opcode does not say.
+fn written(instruction: &Instruction) -> u8 {
+    instruction
+        .op()
+        .and_then(|op| op.defs.iter().find(|ty| ty.encoded()))
+        .map_or(2, |ty| ty.dwords(true))
+}
+
 /// Whether the 32-bit source field `field` reads zero.
 fn single(field: u16, literal: u32, zeros: Zeros) -> bool {
     match Operand::source(field, literal) {
@@ -72,17 +89,25 @@ fn pair(field: u16, literal: u32, zeros: Zeros) -> [bool; 2] {
 /// What is known to be zero at a point: scalar registers, and lanes of
 /// vector registers that scalar registers were parked in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct State {
+pub(super) struct State {
     /// The scalar registers.
-    scalars: Zeros,
+    pub(super) scalars: Zeros,
     /// The vector registers and lanes, written from zeros by
     /// `v_writelane_b32` and not written since, in order.
     lanes: Vec<(u8, u8)>,
 }
 
 impl State {
+    /// What is known where only the scalar registers `scalars` are.
+    pub(super) const fn scalars(scalars: Zeros) -> Self {
+        Self {
+            scalars,
+            lanes: Vec::new(),
+        }
+    }
+
     /// What both `self` and `other` know.
-    fn meet(&self, other: &Self) -> Self {
+    pub(super) fn meet(&self, other: &Self) -> Self {
         Self {
             scalars: self.scalars & other.scalars,
             lanes: self
@@ -184,7 +209,7 @@ fn constant_lane(field: u16, literal: u32) -> Option<u8> {
 /// What is known after `instruction`, `state` before it: lanes of vector
 /// registers it writes are forgotten, `v_writelane_b32` parks what it
 /// knows of a scalar in a lane, and `v_readlane_b32` takes it back.
-fn after(instruction: &Instruction, mut state: State) -> State {
+pub(super) fn after(instruction: &Instruction, mut state: State) -> State {
     let [word, second, ..] = instruction.words;
     let literal = instruction.literal();
     match instruction.name() {
@@ -345,7 +370,7 @@ pub(super) fn scalars_after(instruction: &Instruction, zeros: Zeros) -> Zeros {
     match instruction.encoding {
         Encoding::Sop1 => single_source(
             name,
-            destination,
+            (destination, written(instruction)),
             half(word, 0, 8),
             instruction.literal(),
             zeros,
@@ -353,14 +378,20 @@ pub(super) fn scalars_after(instruction: &Instruction, zeros: Zeros) -> Zeros {
         Encoding::Sop2 => {
             let literal = instruction.literal();
             let (a, b) = (half(word, 0, 8), half(word, 8, 8));
-            two_sources(name, destination, [a, b], literal, zeros)
+            two_sources(
+                name,
+                (destination, written(instruction)),
+                [a, b],
+                literal,
+                zeros,
+            )
         }
         Encoding::Sopk => match name {
             "s_movk_i32" => with(zeros, destination, bits(word, 0, 16) == 0),
             "s_setreg_b32" | "s_setreg_imm32_b32" | "s_version" | "s_waitcnt_vscnt"
             | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt" => zeros,
             _ if name.starts_with("s_cmpk_") => zeros,
-            _ => with_pair(zeros, destination, [false; 2]),
+            _ => forgotten(zeros, destination, written(instruction)),
         },
         Encoding::Smem => {
             if name.contains("store") || name.contains("inv") || name.contains("_wb") {
@@ -383,8 +414,14 @@ pub(super) fn scalars_after(instruction: &Instruction, zeros: Zeros) -> Zeros {
 }
 
 /// The registers known to be zero after the SOP1 instruction `name`
-/// writing `destination` from source field `source`.
-fn single_source(name: &str, destination: u8, source: u16, literal: u32, zeros: Zeros) -> Zeros {
+/// writing `destination`, `count` registers, from source field `source`.
+fn single_source(
+    name: &str,
+    (destination, count): (u8, u8),
+    source: u16,
+    literal: u32,
+    zeros: Zeros,
+) -> Zeros {
     let exec = [has(zeros, EXEC_LO), has(zeros, EXEC_LO + 1)];
     let operand = pair(source, literal, zeros);
     let either = |a: [bool; 2], b: [bool; 2]| [a[0] || b[0], a[1] || b[1]];
@@ -425,15 +462,15 @@ fn single_source(name: &str, destination: u8, source: u16, literal: u32, zeros: 
             with_pair(zeros, destination, both(old, operand))
         }
         "s_movreld_b32" | "s_movreld_b64" => 0,
-        _ => with_pair(zeros, destination, unknown),
+        _ => forgotten(zeros, destination, count),
     }
 }
 
 /// The registers known to be zero after the SOP2 instruction `name`
-/// writing `destination` from source fields `sources`.
+/// writing `destination`, `count` registers, from source fields `sources`.
 fn two_sources(
     name: &str,
-    destination: u8,
+    (destination, count): (u8, u8),
     [first, second]: [u16; 2],
     literal: u32,
     zeros: Zeros,
@@ -463,7 +500,7 @@ fn two_sources(
     ) {
         with(zeros, destination, result[0])
     } else {
-        with_pair(zeros, destination, [false; 2])
+        forgotten(zeros, destination, count)
     }
 }
 
@@ -669,5 +706,22 @@ mod tests {
             &reads[1..],
             "only the high word's lane is known zero"
         );
+    }
+
+    /// A 32-bit operation forgets only the register it writes, and a 64-bit
+    /// one, whatever its name ends in, the pair it writes.
+    #[test]
+    fn forgets_only_what_is_written() {
+        let first = |words: [u32; 2]| {
+            let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            crate::isa::decode(&code).unwrap().remove(0)
+        };
+        let known = 0b111_u128 << 10;
+        let narrow = first([sop2("s_lshr_b32", 10, 10, inline(26)), sopp("s_endpgm", 0)]);
+        assert_eq!(super::scalars_after(&narrow, known), 0b110 << 10);
+        let wide = first([sop2("s_ashr_i64", 10, 10, inline(3)), sopp("s_endpgm", 0)]);
+        assert_eq!(super::scalars_after(&wide, known), 0b100 << 10);
+        let count = first([sop1("s_bcnt1_i32_b64", 10, 12), sopp("s_endpgm", 0)]);
+        assert_eq!(super::scalars_after(&count, known), 0b110 << 10);
     }
 }

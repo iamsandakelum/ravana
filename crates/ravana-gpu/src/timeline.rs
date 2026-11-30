@@ -9,8 +9,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
 
-/// The most PC queues Ravana tracks.
-pub(crate) const MOST_QUEUES: usize = 32;
+/// The most PC queues Ravana tracks: the game's own, the uploads' copy
+/// queue and the presenter's, with room for test processes, whose every
+/// test makes queues that live as long as the process.
+pub(crate) const MOST_QUEUES: usize = 64;
 
 /// One queue's timeline: its fence, the last value submitted to it, and the
 /// last value seen completed.

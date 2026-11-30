@@ -1,15 +1,16 @@
 //! Tests of the input system as the game sees it, the pad's state handed in
 //! as the input thread hands it.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use super::{
-    BLOCKING, CONNECTED, DEVICE, DEVICE_ID, DEVICE_NOT_FOUND, Device, E_NOTIMPL, GAMEPAD,
+    BLOCKING, CONNECTED, DEVICE, DEVICE_ID, DEVICE_NOT_FOUND, Device, E_NOTIMPL, GAMEPAD, Hub,
     READING_NOT_FOUND, Reading, create, current_reading, device_info, find_from_id, gamepad_state,
-    next_reading, previous_reading, publish, reading_release, register_device, register_reading,
-    sequence_number, temporal_reading, unregister_callback,
+    next_reading, on_press, previous_reading, publish, reading_release, register_device,
+    register_reading, sequence_number, temporal_reading, unregister_callback,
 };
 use crate::pad::{self, Pad};
 
@@ -21,6 +22,17 @@ static CALLS: AtomicU32 = AtomicU32::new(0);
 
 /// The status the last call of [`counted`] was given.
 static STATUS: AtomicU64 = AtomicU64::new(0);
+
+/// The buttons [`noted`] heard of.
+static NOTED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// A press listener keeping what it hears.
+fn noted(buttons: u32) {
+    NOTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(buttons);
+}
 
 /// A device callback that counts its calls and keeps the status given.
 extern "system" fn counted(
@@ -180,4 +192,71 @@ fn finds_the_pad() {
         unsafe { find_from_id(input(), &raw const other, &raw mut found) },
         DEVICE_NOT_FOUND
     );
+}
+
+/// Each reading taken that is newer than those taken before tells of the
+/// buttons it holds that the one taken before did not: none for the first
+/// taken, nor for a button held on, a reading taken again or an older one.
+#[test]
+fn tells_of_each_press_once() {
+    let mut hub = Hub {
+        readings: VecDeque::new(),
+        sequence: 0,
+        callbacks: Vec::new(),
+        pending: Vec::new(),
+        running: Vec::new(),
+        taken: None,
+    };
+    assert_eq!(hub.take(1, pad::A), 0);
+    assert_eq!(hub.take(2, pad::A), 0);
+    assert_eq!(hub.take(3, 0), 0);
+    assert_eq!(hub.take(5, pad::A | pad::Y), pad::A | pad::Y);
+    assert_eq!(hub.take(5, pad::A | pad::Y), 0);
+    assert_eq!(hub.take(4, pad::A), 0);
+    assert_eq!(hub.take(6, pad::A | pad::Y | pad::B), pad::B);
+}
+
+/// The listener hears once of a press the game takes, though the reading
+/// where the button went down was passed over, and not again as the game
+/// takes the reading again or walks back.
+#[test]
+fn tells_the_listener_of_presses() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    on_press(noted);
+    publish(Pad {
+        left_y: -0.25,
+        ..Pad::default()
+    });
+    let calm = newest();
+    NOTED.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    publish(Pad {
+        buttons: pad::A,
+        ..Pad::default()
+    });
+    publish(Pad {
+        buttons: pad::A,
+        left_x: 0.5,
+        ..Pad::default()
+    });
+    let pressed = newest();
+    let again = newest();
+    let mut stepped: *const c_void = std::ptr::null();
+    let back = unsafe {
+        previous_reading(
+            input(),
+            pressed,
+            GAMEPAD,
+            std::ptr::null(),
+            &raw mut stepped,
+        )
+    };
+    assert_eq!(back, 0);
+    assert_eq!(state(stepped.cast()).buttons, pad::A);
+    assert_eq!(
+        *NOTED.lock().unwrap_or_else(PoisonError::into_inner),
+        [pad::A]
+    );
+    for reading in [calm, pressed, again, stepped.cast()] {
+        unsafe { reading_release(reading) };
+    }
 }
