@@ -14,6 +14,7 @@
 //! barrier, and changes nothing it reads after.
 
 use super::cfg::{BasicBlock, Exit};
+use super::places::{self, Group, Place};
 use super::zeros::{self, Zeros};
 use crate::isa::{Encoding, Instruction, Op, TIED, Ty, bits, byte, half};
 
@@ -44,6 +45,19 @@ const ZERO: u16 = 128;
 
 /// The source field value of the inline integer -1.
 const MINUS_ONE: u16 = 193;
+
+/// Whether `instruction` acts for each active lane: a vector instruction.
+fn vector(instruction: &Instruction) -> bool {
+    !matches!(
+        instruction.encoding,
+        Encoding::Sop1
+            | Encoding::Sop2
+            | Encoding::Sopk
+            | Encoding::Sopc
+            | Encoding::Sopp
+            | Encoding::Smem
+    )
+}
 
 /// The bit of field `field`; none for `NULL` and fields past the registers.
 const fn bit(field: u16) -> Set {
@@ -122,12 +136,25 @@ struct Use {
     uniform: bool,
     /// Whether, writing `EXEC`, it only clears lanes.
     narrows: bool,
-    /// Whether it saves `EXEC` in the pair it makes.
-    saves: bool,
+    /// What it does besides reading and writing registers.
+    duty: Duty,
     /// The vector registers a plain comparison making a lane mask reads.
     compare: Option<Vectors>,
     /// Its word-wise form, when it has one.
     logic: Option<Logic>,
+}
+
+/// What an instruction does besides reading and writing registers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Duty {
+    /// Nothing more.
+    #[default]
+    Plain,
+    /// It saves `EXEC` in the pair it makes.
+    Saves,
+    /// It counts or searches a lane mask, or a word of one, that the
+    /// halves trade where they meet.
+    Counts,
 }
 
 /// What a word-wise operation does.
@@ -164,6 +191,19 @@ struct Logic {
 }
 
 impl Logic {
+    /// Whether the other half's word of its result is zero where `cleared`
+    /// says its sources' are.
+    fn clean(self, cleared: impl Fn(u16) -> bool) -> bool {
+        let [a, b] = self.sources;
+        self.words == 2
+            && match self.gate {
+                Gate::And => cleared(a) || cleared(b),
+                Gate::AndNot | Gate::Copy => cleared(a),
+                Gate::Or | Gate::Xor | Gate::Choose => cleared(a) && cleared(b),
+                Gate::Other => false,
+            }
+    }
+
     /// Whether the word it writes to `field` is the one there before, the
     /// other source's word being in `zeros`.
     fn keeps_word(self, field: u16, zeros: Zeros) -> bool {
@@ -212,7 +252,43 @@ impl Logic {
 
 /// How `instruction` uses the scalar registers, or why the halves cannot
 /// run apart where it ties them together.
-fn usage(instruction: &Instruction) -> Result<Use, &'static str> {
+fn usage(instruction: &Instruction, trading: bool) -> Result<Use, &'static str> {
+    let mut found = match used(instruction) {
+        Err("lane reads by scalar registers") if trading => {
+            long(instruction, instruction.op().ok_or("unknown opcodes")?)
+        }
+        other => other?,
+    };
+    if trading && counts_lanes(instruction.name()) {
+        found.others |= found.numbers;
+        found.numbers = 0;
+        found.duty = Duty::Counts;
+    }
+    if vector(instruction) {
+        found.others |= EXEC;
+    }
+    Ok(found)
+}
+
+/// Whether the instruction `name` counts or searches the lanes of a mask:
+/// what the halves can trade their words of to come to the console's
+/// answer.
+fn counts_lanes(name: &str) -> bool {
+    matches!(
+        name,
+        "s_ff1_i32_b64"
+            | "s_ff0_i32_b64"
+            | "s_flbit_i32_b64"
+            | "s_bcnt1_i32_b64"
+            | "s_bcnt0_i32_b64"
+            | "v_mbcnt_lo_u32_b32"
+            | "v_mbcnt_hi_u32_b32"
+    )
+}
+
+/// How `instruction` uses the scalar registers it names, or why the halves
+/// cannot run apart where it ties them together.
+fn used(instruction: &Instruction) -> Result<Use, &'static str> {
     let op = instruction.op().ok_or("unknown opcodes")?;
     crossing(instruction, op.name)?;
     let [word, second, ..] = instruction.words;
@@ -384,7 +460,7 @@ fn sop1(op: &Op, word: u32) -> Use {
             made: (destination != SCC).then_some(destination),
             uniform: narrows,
             narrows,
-            saves: true,
+            duty: Duty::Saves,
             ..Use::default()
         };
     }
@@ -868,6 +944,10 @@ struct Tags {
     /// The low words of the pairs holding a mask of a condition both halves
     /// hold alike: set in every active lane where it holds, zero where not.
     uniform: Set,
+    /// The low words of the pairs whose other half's word a PC wave running
+    /// one half holds zero: `EXEC`, the masks its lanes make, and what
+    /// combines them keeping that word zero.
+    clean: Set,
     /// What the condition code may hold.
     test: Test,
 }
@@ -882,6 +962,9 @@ enum Test {
     Exec,
     /// Whether a mask of a condition both halves hold alike is not zero.
     Uniform,
+    /// Whether the mask in the pair from this field, which a PC wave
+    /// running one half holds its own word of alone, is not zero.
+    Masked(u8),
     /// Something else of lane masks.
     Masks,
 }
@@ -892,6 +975,7 @@ impl Tags {
         low: 1 << EXEC_LO,
         high: 1 << (EXEC_LO + 1),
         uniform: 0,
+        clean: 1 << EXEC_LO,
         test: Test::Number,
     };
 
@@ -901,6 +985,7 @@ impl Tags {
             low: self.low | other.low,
             high: self.high | other.high,
             uniform: self.uniform & other.uniform,
+            clean: self.clean & other.clean,
             test: if self.test == other.test {
                 self.test
             } else {
@@ -927,6 +1012,15 @@ impl Tags {
     fn held(self, field: u16) -> bool {
         matches!(field, ZERO | MINUS_ONE) || field == u16::from(EXEC_LO) || has(self.uniform, field)
     }
+
+    /// Whether source field `field` holds a pair whose other half's word a
+    /// PC wave running one half holds zero.
+    fn cleared(self, field: u16) -> bool {
+        field == ZERO
+            || field == u16::from(SCC)
+            || field == u16::from(EXEC_LO)
+            || has(self.clean, field)
+    }
 }
 
 /// The tags after `instruction`, used as `found` says, `tags` before it; or
@@ -947,12 +1041,19 @@ fn tag(
     if found.pairs & (tags.high | tags.low >> 1) != 0 {
         return Err("lane mask words moved across halves");
     }
+    let paired = found.clobbers | found.clobbers >> 1;
     let mut next = Tags {
         low: tags.low & !found.writes,
         high: tags.high & !found.writes,
-        uniform: tags.uniform & !(found.clobbers | found.clobbers >> 1),
+        uniform: tags.uniform & !paired,
+        clean: tags.clean & !paired,
         test: tags.test,
     };
+    if let Test::Masked(field) = next.test
+        && has(paired, field.into())
+    {
+        next.test = Test::Masks;
+    }
     let sets = found.writes & 1 << SCC != 0;
     if let Some(logic) = found.logic {
         let mut tagged = false;
@@ -970,6 +1071,10 @@ fn tag(
         if uniform {
             next.uniform |= bit(logic.destination.into());
         }
+        let clean = logic.clean(|field| tags.cleared(field));
+        if clean {
+            next.clean |= bit(logic.destination.into());
+        }
         if sets {
             next.test = if logic.destination == EXEC_LO && logic.words == 2 {
                 Test::Exec
@@ -977,6 +1082,8 @@ fn tag(
                 Test::Number
             } else if uniform {
                 Test::Uniform
+            } else if clean {
+                Test::Masked(logic.destination)
             } else {
                 Test::Masks
             };
@@ -990,6 +1097,7 @@ fn tag(
     }
     if let Some(pair) = found.made {
         let pair = u16::from(pair);
+        next.clean |= bit(pair);
         next = next.with(pair, true, false).with(pair + 1, false, true);
         if found.uniform || found.compare.is_some_and(|reads| covers(alike, reads)) {
             next.uniform |= bit(pair);
@@ -1002,6 +1110,7 @@ fn tag(
                 next.test = Test::Masks;
             }
         }
+        next.clean |= bit(EXEC_LO.into());
         next = next
             .with(EXEC_LO.into(), true, false)
             .with(u16::from(EXEC_LO) + 1, false, true);
@@ -1061,7 +1170,7 @@ fn nonzero_after(instruction: &Instruction, found: &Use, nonzero: Set) -> Set {
         if kept {
             next |= bit(logic.destination.into());
         }
-    } else if let (true, Some(pair)) = (found.saves, found.made) {
+    } else if let (Duty::Saves, Some(pair)) = (found.duty, found.made) {
         if exec {
             next |= bit(pair.into());
         }
@@ -1152,32 +1261,83 @@ fn placed(instruction: &Instruction) -> Vectors {
 
 /// Refuses a data share instruction putting values where lanes of both
 /// halves may put theirs, `state` holding before it, unless every active
-/// lane puts the same.
-fn same_place(instruction: &Instruction, state: State) -> Result<(), &'static str> {
-    if covers(state.alike, placed(instruction)) {
+/// lane puts the same, or the lanes' places, `place`, are apart in a group
+/// shaped `group`.
+fn same_place(
+    instruction: &Instruction,
+    state: State,
+    place: Option<Place>,
+    group: Group,
+) -> Result<(), &'static str> {
+    if covers(state.alike, placed(instruction)) || place.is_some_and(|place| place.apart(group)) {
         Ok(())
     } else {
         Err("data share writes lanes of both halves may make to the same place")
     }
 }
 
-/// Refuses a read of the first active lane, `state` holding before it,
-/// unless a half running alone surely has a lane active there and every
-/// active lane of the wave holds the value alike.
-fn first_lane(instruction: &Instruction, state: State) -> Result<(), &'static str> {
-    if instruction.name() != "v_readfirstlane_b32" {
-        return Ok(());
+/// What the halves trade at an instruction that ties them together, where
+/// a group is one wave: a PC wave takes the other half's word of a mask,
+/// the word of a mask the half that owns it holds, the first active lane's
+/// value, or a lane's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Trade {
+    /// The other half's word of the lane mask a count or search reads.
+    Mask,
+    /// The word of a lane mask the upper half owns where set, else the
+    /// lower, as a count of lanes below reads it.
+    Word(bool),
+    /// The value of the wave's first active lane.
+    First,
+    /// The value of the lane a scalar names.
+    Lane,
+}
+
+/// What the halves trade at `instruction`, used as `found` says, `state`
+/// holding before it, where they may; or why they cannot run apart: a
+/// read of the first active lane needs nothing where a half running alone
+/// surely has a lane active and every active lane holds the value alike.
+fn traded(
+    instruction: &Instruction,
+    found: &Use,
+    state: State,
+    trading: bool,
+) -> Result<Option<Trade>, &'static str> {
+    let name = instruction.name();
+    let tags = state.tags;
+    let masked = |field: u16| (has(tags.low, field), has(tags.high, field));
+    if found.duty == Duty::Counts {
+        if instruction.encoding == Encoding::Sop1 {
+            let field = half(instruction.words[0], 0, 8);
+            let (low, high) = (masked(field), masked(field + 1));
+            return Ok((low.0 || low.1 || high.0 || high.1).then_some(Trade::Mask));
+        }
+        return match masked(half(instruction.words[1], 0, 9)) {
+            (false, false) => Ok(None),
+            (low, false) => Ok(Some(Trade::Word(!low))),
+            (false, true) => Ok(Some(Trade::Word(true))),
+            (true, true) => Err("lane mask words moved across halves"),
+        };
     }
-    let field = if instruction.encoding == Encoding::Vop1 {
-        half(instruction.words[0], 0, 9)
-    } else {
-        half(instruction.words[1], 0, 9)
-    };
-    let alike = !matches!(field, 233 | 234 | 249 | 250) && covers(state.alike, registers(field, 1));
-    if alike && has(state.nonzero, EXEC_LO.into()) {
-        Ok(())
-    } else {
-        Err("reads of a wave's first lane where its lanes may differ")
+    match name {
+        "v_readfirstlane_b32" => {
+            let field = if instruction.encoding == Encoding::Vop1 {
+                half(instruction.words[0], 0, 9)
+            } else {
+                half(instruction.words[1], 0, 9)
+            };
+            let alike =
+                !matches!(field, 233 | 234 | 249 | 250) && covers(state.alike, registers(field, 1));
+            if alike && has(state.nonzero, EXEC_LO.into()) {
+                Ok(None)
+            } else if trading {
+                Ok(Some(Trade::First))
+            } else {
+                Err("reads of a wave's first lane where its lanes may differ")
+            }
+        }
+        "v_readlane_b32" if trading => Ok(Some(Trade::Lane)),
+        _ => Ok(None),
     }
 }
 
@@ -1188,7 +1348,11 @@ fn entry_states(
     instructions: &[Instruction],
     blocks: &[BasicBlock],
     uses: &[Use],
+    reached: (&[Option<Place>], Group),
+    trades: &mut Vec<(usize, Trade)>,
 ) -> Result<Vec<Option<State>>, &'static str> {
+    let (places, group) = reached;
+    let trading = group.threads.iter().product::<u32>() == 64;
     let mut entries: Vec<Option<State>> = vec![None; blocks.len()];
     if let Some(first) = entries.first_mut() {
         *first = Some(State::START);
@@ -1224,8 +1388,10 @@ fn entry_states(
             continue;
         };
         for index in block.start..block.end {
-            first_lane(&instructions[index], state)?;
-            same_place(&instructions[index], state)?;
+            if let Some(trade) = traded(&instructions[index], &uses[index], state, trading)? {
+                trades.push((index, trade));
+            }
+            same_place(&instructions[index], state, places[index], group)?;
             state = step(&instructions[index], &uses[index], state)?;
         }
     }
@@ -1288,6 +1454,40 @@ struct Shared {
     read: bool,
     /// Whether one wrote it.
     written: bool,
+    /// The places lanes used it at.
+    reached: Reached,
+}
+
+/// Where lanes used the data share.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Reached {
+    /// Nowhere.
+    #[default]
+    Nowhere,
+    /// Within the places of one sum of coordinates.
+    At(Place),
+    /// Anywhere.
+    Anywhere,
+}
+
+impl Reached {
+    /// Where lanes used it, `self` and then at `place`.
+    fn and(self, place: Option<Place>) -> Self {
+        match (self, place) {
+            (Self::Nowhere, Some(place)) => Self::At(place),
+            (Self::At(known), Some(place)) => known.with(place).map_or(Self::Anywhere, Self::At),
+            _ => Self::Anywhere,
+        }
+    }
+
+    /// Where lanes used it on either of two paths.
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Nowhere, known) | (known, Self::Nowhere) => known,
+            (Self::At(a), Self::At(b)) => a.with(b).map_or(Self::Anywhere, Self::At),
+            _ => Self::Anywhere,
+        }
+    }
 }
 
 /// The instructions that use the data share where a lane of the other
@@ -1298,8 +1498,10 @@ struct Shared {
 fn shared_memory(
     instructions: &[Instruction],
     blocks: &[BasicBlock],
-    alone: bool,
+    reached: (&[Option<Place>], Group),
 ) -> Result<Vec<usize>, &'static str> {
+    let (places, group) = reached;
+    let alone = group.threads.iter().product::<u32>() == 64;
     let mut entries: Vec<Option<Shared>> = vec![None; blocks.len()];
     if let Some(first) = entries.first_mut() {
         *first = Some(Shared::default());
@@ -1317,8 +1519,15 @@ fn shared_memory(
                 continue;
             }
             let (reads, writes) = sharing(&instructions[index]);
+            let place = if reads || writes { places[index] } else { None };
+            let reaching = if reads || writes {
+                state.reached.and(place)
+            } else {
+                state.reached
+            };
+            let apart = matches!(reaching, Reached::At(place) if place.apart(group));
             let conflict = (reads && state.written) || (writes && (state.read || state.written));
-            if conflict || barriers[index] {
+            if (conflict && !apart) || barriers[index] {
                 if !alone {
                     return Err("data share uses by lanes of a wave with no barrier between");
                 }
@@ -1327,11 +1536,15 @@ fn shared_memory(
             }
             state.read |= reads;
             state.written |= writes;
+            if reads || writes {
+                state.reached = state.reached.and(place);
+            }
         }
         for next in block.successors() {
             let merged = entries[next].map_or(state, |known| Shared {
                 read: known.read || state.read,
                 written: known.written || state.written,
+                reached: known.reached.join(state.reached),
             });
             if entries[next] != Some(merged) {
                 entries[next] = Some(merged);
@@ -1349,13 +1562,16 @@ fn shared_memory(
 enum Branch {
     /// Alike.
     Alike,
-    /// On `EXEC` being zero: a half with no lanes active goes to `zero`,
-    /// where the console may run from `nonzero` until it comes there too.
+    /// On `EXEC`, or another mask a half holds its own word of alone, being
+    /// zero: a half whose word is zero goes to `zero`, where the console may
+    /// run from `nonzero` until it comes there too.
     Skip {
-        /// Where `EXEC` is not zero.
+        /// Where the mask is not zero.
         nonzero: usize,
         /// Where it is.
         zero: usize,
+        /// The pair holding the mask, by its low word.
+        mask: u8,
     },
     /// On a mask of a condition both halves hold alike: alike where a half
     /// has lanes active, else either way, until both ways meet.
@@ -1381,10 +1597,22 @@ fn divergence(
         ("s_cbranch_execz", _) | ("s_cbranch_scc0", Test::Exec) => Branch::Skip {
             nonzero: fall,
             zero: taken,
+            mask: EXEC_LO,
         },
         ("s_cbranch_execnz", _) | ("s_cbranch_scc1", Test::Exec) => Branch::Skip {
             nonzero: taken,
             zero: fall,
+            mask: EXEC_LO,
+        },
+        ("s_cbranch_scc0", Test::Masked(mask)) => Branch::Skip {
+            nonzero: fall,
+            zero: taken,
+            mask,
+        },
+        ("s_cbranch_scc1", Test::Masked(mask)) => Branch::Skip {
+            nonzero: taken,
+            zero: fall,
+            mask,
         },
         ("s_cbranch_scc0" | "s_cbranch_scc1", Test::Number) => Branch::Alike,
         ("s_cbranch_scc0" | "s_cbranch_scc1", Test::Uniform) => Branch::Either { taken, fall },
@@ -1475,6 +1703,9 @@ struct Region {
     join: usize,
     /// The field of the half's word of `EXEC`.
     own: u8,
+    /// The field of the half's word of the mask the branch tested, zero
+    /// where the region starts.
+    tested: u8,
     /// The registers known zero where it starts.
     known: Zeros,
     /// The registers the half reads after it, as it reads them.
@@ -1496,8 +1727,19 @@ impl Code<'_> {
         }
     }
 
+    /// Whether block `at` ends the program doing nothing a half could be
+    /// seen to do: no lane's work and no barrier.
+    fn ends(&self, at: usize) -> bool {
+        let block = &self.blocks[at];
+        block.exit == Exit::End
+            && self.instructions[block.start..block.end]
+                .iter()
+                .all(|instruction| !vector(instruction) && instruction.name() != "s_barrier")
+    }
+
     /// Refuses a region unless the console, running it with the half's
-    /// lanes inactive, changes nothing the half sees.
+    /// lanes inactive, changes nothing the half sees; a region may end the
+    /// program where the half, skipping it, ends it too.
     fn region(&mut self, area: Region) -> Result<(), &'static str> {
         if area.start == area.join {
             return Ok(());
@@ -1508,7 +1750,7 @@ impl Code<'_> {
                 continue;
             }
             self.apart[number] = true;
-            if block.exit == Exit::End {
+            if block.exit == Exit::End && !self.ends(area.join) {
                 return Err("programs ending where a half may skip");
             }
             if block
@@ -1525,7 +1767,7 @@ impl Code<'_> {
                 return Err("barriers, lane writes and modes where a half may skip");
             }
         }
-        let entry = area.known | 1 << area.own;
+        let entry = area.known | 1 << area.tested;
         let mut states: Vec<Option<(Zeros, Set)>> = vec![None; self.blocks.len()];
         states[area.start] = Some((entry, Set::MAX));
         let mut pending = vec![area.start];
@@ -1535,12 +1777,13 @@ impl Code<'_> {
             };
             let block = &self.blocks[at];
             for index in block.start..block.end {
-                let after = zeros::scalars_after(&self.instructions[index], known);
-                kept = keep(&self.uses[index], known, after, entry, kept);
-                known = after;
-                if !has(known, area.own.into()) {
+                let instruction = &self.instructions[index];
+                if vector(instruction) && !has(known, area.own.into()) {
                     return Err("regions a half may skip that turn its lanes on");
                 }
+                let after = zeros::scalars_after(instruction, known);
+                kept = keep(&self.uses[index], known, after, entry, kept);
+                known = after;
             }
             for next in block.successors() {
                 if next == area.join {
@@ -1569,6 +1812,7 @@ impl Code<'_> {
         join: usize,
         known: Zeros,
         after: Tags,
+        mask: u8,
     ) -> Result<(), &'static str> {
         for own in [EXEC_LO, EXEC_LO + 1] {
             let other = if own == EXEC_LO {
@@ -1581,8 +1825,9 @@ impl Code<'_> {
                     start,
                     join,
                     own,
+                    tested: mask + (own - EXEC_LO),
                     known,
-                    needed: self.live[join] & !other & !EXEC,
+                    needed: self.live[join] & !other,
                 })?;
             }
         }
@@ -1596,22 +1841,28 @@ pub(super) struct Plan {
     /// The offsets of the instructions a barrier between the halves goes
     /// before, in order.
     pub(super) barriers: Vec<u32>,
+    /// The offsets of the instructions the halves trade at, in order, and
+    /// what they trade.
+    pub(super) trades: Vec<(u32, Trade)>,
 }
 
 /// How a wave of 64 running `instructions`, in `blocks`, can run as two PC
-/// waves of 32, one for each half, its group being that one wave when
-/// `alone`; or why it cannot.
+/// waves of 32, one for each half, in a group shaped `group`; or why it
+/// cannot.
 pub(super) fn plan(
     instructions: &[Instruction],
     blocks: &[BasicBlock],
-    alone: bool,
+    group: Group,
 ) -> Result<Plan, &'static str> {
+    let trading = group.threads.iter().product::<u32>() == 64;
     let uses = instructions
         .iter()
-        .map(usage)
+        .map(|instruction| usage(instruction, trading))
         .collect::<Result<Vec<_>, _>>()?;
-    let states = entry_states(instructions, blocks, &uses)?;
-    let barriers = shared_memory(instructions, blocks, alone)?;
+    let places = places::places(instructions, blocks, group);
+    let mut trades = Vec::new();
+    let states = entry_states(instructions, blocks, &uses, (&places, group), &mut trades)?;
+    let barriers = shared_memory(instructions, blocks, (&places, group))?;
     let mut code = Code {
         instructions,
         blocks,
@@ -1633,12 +1884,16 @@ pub(super) fn plan(
         let tags_at = |at: usize| states[at].map_or_default(|state| state.tags);
         match divergence(&instructions[block.end - 1], state.tags, taken, fall)? {
             Branch::Alike => {}
-            Branch::Skip { nonzero, zero } => {
-                code.regions(&[nonzero], zero, known, tags_at(zero))?;
+            Branch::Skip {
+                nonzero,
+                zero,
+                mask,
+            } => {
+                code.regions(&[nonzero], zero, known, tags_at(zero), mask)?;
             }
             Branch::Either { taken, fall } => {
                 let meeting = join(blocks, taken, fall).ok_or("branches whose ways never meet")?;
-                code.regions(&[taken, fall], meeting, known, tags_at(meeting))?;
+                code.regions(&[taken, fall], meeting, known, tags_at(meeting), EXEC_LO)?;
             }
         }
     }
@@ -1646,10 +1901,19 @@ pub(super) fn plan(
     if barriers.iter().any(|&index| code.apart[block_of(index)]) {
         return Err("data share uses where a half may skip");
     }
+    trades.retain(|&(index, trade)| trade != Trade::Lane || !code.apart[block_of(index)]);
+    if trades.iter().any(|&(index, _)| code.apart[block_of(index)]) {
+        return Err("trades between halves where a half may skip");
+    }
+    trades.sort_unstable_by_key(|&(index, _)| index);
     Ok(Plan {
         barriers: barriers
             .into_iter()
             .map(|index| instructions[index].offset)
+            .collect(),
+        trades: trades
+            .into_iter()
+            .map(|(index, trade)| (instructions[index].offset, trade))
             .collect(),
     })
 }
@@ -1658,7 +1922,7 @@ pub(super) fn plan(
 mod tests {
     use ravana_d3d::Gpu;
 
-    use super::{Plan, plan};
+    use super::{Group, Plan, plan};
     use crate::isa;
     use crate::signature::Signatures;
     use crate::translate::cfg;
@@ -1729,7 +1993,11 @@ mod tests {
     fn planned(words: &[u32], alone: bool) -> Result<Plan, &'static str> {
         let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         let instructions = isa::decode(&code).unwrap();
-        plan(&instructions, &cfg::blocks(&instructions), alone)
+        let group = Group {
+            threads: [if alone { 64 } else { 128 }, 1, 1],
+            coordinates: 1,
+        };
+        plan(&instructions, &cfg::blocks(&instructions), group)
     }
 
     /// Why `words` cannot run as two PC waves of 32 per wave of 64 in a
@@ -1846,6 +2114,155 @@ mod tests {
         code.done()
     }
 
+    /// A loop whose lanes leave it one by one, kept in a mask of the lanes
+    /// remaining started from `remaining`, each half running three rounds
+    /// in its lower lanes and one in its upper.
+    fn remaining(start: u32) -> Vec<u32> {
+        let mut code = Code::default();
+        code.put(&[
+            offset(),
+            vop1("v_mov_b32", 1, inline(0)),
+            vop1("v_mov_b32", 2, inline(0)),
+            vop2("v_lshrrev_b32", 5, inline(5), 0),
+            vop2("v_and_b32", 5, inline(1), 5),
+            vop2("v_lshlrev_b32", 5, inline(1), 5),
+            vop2("v_sub_nc_u32", 5, inline(3), 5),
+            sop1("s_mov_b64", 12, EXEC),
+            sop1("s_mov_b64", 10, start),
+        ]);
+        code.label(1);
+        code.put(&[
+            sop2("s_and_b64", EXEC, 12, 10),
+            vop2("v_add_nc_u32", 2, inline(1), 2),
+            vop2("v_add_nc_u32", 1, v(0), 1),
+            vopc("v_cmpx_le_u32", v(5), 2),
+            sop2("s_andn2_b64", 10, 10, EXEC),
+        ]);
+        code.branch("s_cbranch_scc1", 1);
+        code.put(&[sop1("s_mov_b64", EXEC, 12)]);
+        code.put(&result());
+        code.done()
+    }
+
+    /// Code setting `v5` to each lane's place in its wave of 64.
+    fn lane_numbers() -> Vec<u32> {
+        let mut words = vop3("v_mbcnt_lo_u32_b32", 5, [inline(-1), inline(0), 0], 0).to_vec();
+        words.extend(vop3("v_mbcnt_hi_u32_b32", 5, [inline(-1), v(5), 0], 0));
+        words
+    }
+
+    /// The wave's first active lane, found by a count over `EXEC`, works
+    /// for the others, which take its result as the console's do, though
+    /// it is in the other half.
+    #[test]
+    fn trades_the_first_lane() {
+        let mut code = Code::default();
+        code.put(&[offset(), vop1("v_mov_b32", 1, inline(0))]);
+        code.put(&lane_numbers());
+        code.put(&[
+            vopc("v_cmp_le_u32", inline(40), 0),
+            sop1("s_and_saveexec_b64", 20, VCC),
+            sop1("s_ff1_i32_b64", 7, EXEC),
+            sop1("s_mov_b64", 18, EXEC),
+            vopc("v_cmpx_eq_u32", 7, 5),
+        ]);
+        code.branch("s_cbranch_execz", 1);
+        code.put(&[vop1("v_mov_b32", 6, 7)]);
+        code.label(1);
+        code.put(&[
+            sop1("s_mov_b64", EXEC, 18),
+            vop1("v_readfirstlane_b32", 9, v(6)),
+            vop1("v_mov_b32", 1, 9),
+            sop2("s_or_b64", EXEC, EXEC, 20),
+        ]);
+        code.put(&result());
+        check(&code.done(), 64, 0, &|thread| {
+            if thread >= 40 { 40 } else { 0 }
+        });
+    }
+
+    /// Lanes count those active below them over the whole wave, and the
+    /// first gives all the wave's count.
+    #[test]
+    fn trades_counts_of_lanes() {
+        let mut code = Code::default();
+        code.put(&[
+            offset(),
+            vop1("v_mov_b32", 1, inline(0)),
+            vopc("v_cmp_gt_u32", inline(50), 0),
+            sop1("s_and_saveexec_b64", 20, VCC),
+            sop1("s_mov_b64", 12, EXEC),
+            sop1("s_bcnt1_i32_b64", 8, 12),
+        ]);
+        code.put(&vop3("v_mbcnt_lo_u32_b32", 7, [12, inline(0), 0], 0));
+        code.put(&vop3("v_mbcnt_hi_u32_b32", 7, [13, v(7), 0], 0));
+        code.put(&[
+            vopc("v_cmp_eq_u32", inline(0), 7),
+            sop1("s_and_saveexec_b64", 22, VCC),
+        ]);
+        code.branch("s_cbranch_execz", 1);
+        code.put(&[vop1("v_mov_b32", 8, 8)]);
+        code.label(1);
+        code.put(&[
+            sop1("s_mov_b64", EXEC, 22),
+            vop1("v_readfirstlane_b32", 9, v(8)),
+            vop2("v_add_nc_u32", 1, 9, 7),
+            sop2("s_or_b64", EXEC, EXEC, 20),
+        ]);
+        code.put(&result());
+        check(&code.done(), 64, 0, &|thread| {
+            if thread < 50 { 50 + thread } else { 0 }
+        });
+    }
+
+    /// A lane a scalar names gives its value to every lane, from either
+    /// half.
+    #[test]
+    fn trades_a_lane() {
+        let mut code = Code::default();
+        code.put(&[offset(), sop1("s_mov_b32", 10, inline(37))]);
+        code.put(&vop3("v_readlane_b32", 11, [v(0), 10, 0], 0));
+        code.put(&[vop1("v_mov_b32", 1, 11)]);
+        code.put(&result());
+        check(&code.done(), 64, 0, &|_| 37);
+    }
+
+    /// A half with no lanes left ends the program where the console goes on
+    /// for the other half's.
+    #[test]
+    fn ends_where_a_half_has_no_lanes() {
+        let mut code = Code::default();
+        code.put(&[
+            offset(),
+            vop1("v_mov_b32", 1, inline(7)),
+            vopc("v_cmp_gt_u32", inline(20), 0),
+            sop1("s_and_saveexec_b64", 4, VCC),
+        ]);
+        code.branch("s_cbranch_execz", 1);
+        code.branch("s_branch", 2);
+        code.label(1);
+        code.put(&[sopp("s_endpgm", 0)]);
+        code.label(2);
+        code.put(&result());
+        check(&code.done(), 128, 0, &|thread| {
+            if thread < 20 { 7 } else { 0 }
+        });
+    }
+
+    /// A loop runs on in a half while the other half's lanes are done, as
+    /// the lanes remaining say.
+    #[test]
+    fn loops_while_lanes_remain() {
+        assert_eq!(
+            refused(&remaining(inline(-1))),
+            Some("branches on lane masks of conditions the halves may not share")
+        );
+        check(&remaining(EXEC), 128, 0, &|thread| {
+            let rounds = if (thread >> 5) & 1 == 1 { 1 } else { 3 };
+            rounds * thread
+        });
+    }
+
     /// Branches that leave one half of a wave with no lanes skip as the
     /// console runs them, each half on a PC wave of its own.
     #[test]
@@ -1897,8 +2314,8 @@ mod tests {
     #[test]
     fn shares_across_halves_after_a_barrier() {
         let mut code = Code::default();
-        code.put(&[offset(), vop1("v_mov_b32", 7, inline(7))]);
-        code.put(&ds("ds_write_b32", 3, [7, 0], 0, 0));
+        code.put(&[offset()]);
+        code.put(&ds("ds_write_b32", 3, [0, 0], 0, 0));
         code.put(&[
             sopp("s_waitcnt", 0),
             sopp("s_barrier", 0),
@@ -1908,7 +2325,7 @@ mod tests {
         code.put(&ds("ds_read_b32", 5, [0, 0], 1, 0));
         code.put(&[sopp("s_waitcnt", 0)]);
         code.put(&result());
-        check(&code.done(), 128, 512, &|_| 7);
+        check(&code.done(), 128, 512, &|thread| thread ^ 32);
     }
 
     /// The programs above run split; what ties a wave's halves together
@@ -1995,7 +2412,7 @@ mod tests {
         let twice = twice.done();
         assert_eq!(
             refused(&twice),
-            Some("data share writes lanes of both halves may make to the same place")
+            Some("data share uses by lanes of a wave with no barrier between")
         );
         let mut same = Code::default();
         same.put(&[
@@ -2016,13 +2433,14 @@ mod tests {
         let mut inside = Code::default();
         inside.put(&[
             offset(),
-            vop1("v_mov_b32", 7, inline(7)),
+            vop2("v_xor_b32", 5, LITERAL, 3),
+            128,
             vopc("v_cmp_gt_u32", inline(20), 0),
             sop1("s_and_saveexec_b64", 4, VCC),
         ]);
         inside.branch("s_cbranch_execz", 1);
-        inside.put(&ds("ds_write_b32", 3, [7, 0], 0, 0));
-        inside.put(&ds("ds_read_b32", 3, [0, 0], 1, 0));
+        inside.put(&ds("ds_write_b32", 3, [0, 0], 0, 0));
+        inside.put(&ds("ds_read_b32", 5, [0, 0], 1, 0));
         inside.label(1);
         inside.put(&[sop2("s_or_b64", EXEC, EXEC, 4)]);
         assert_eq!(
@@ -2037,16 +2455,16 @@ mod tests {
     #[test]
     fn meets_in_the_data_share_of_one_wave() {
         let mut code = Code::default();
-        code.put(&[
-            offset(),
-            vop1("v_mov_b32", 7, inline(7)),
-            vop1("v_mov_b32", 8, inline(9)),
-        ]);
-        code.put(&ds("ds_write_b32", 3, [7, 0], 0, 0));
+        code.put(&[offset()]);
+        code.put(&ds("ds_write_b32", 3, [0, 0], 0, 0));
         code.put(&[vop2("v_xor_b32", 5, LITERAL, 3), 128]);
         code.put(&ds("ds_read_b32", 5, [0, 0], 1, 0));
-        code.put(&[sopp("s_waitcnt", 0)]);
-        code.put(&ds("ds_write_b32", 3, [8, 0], 0, 0));
+        code.put(&[
+            sopp("s_waitcnt", 0),
+            vop2("v_add_nc_u32", 2, LITERAL, v(0)),
+            1000,
+        ]);
+        code.put(&ds("ds_write_b32", 3, [2, 0], 0, 0));
         code.put(&ds("ds_read_b32", 5, [0, 0], 4, 0));
         code.put(&[
             sopp("s_waitcnt", 0),
@@ -2056,15 +2474,24 @@ mod tests {
         code.put(&result());
         let words = code.done();
         assert_eq!(planned(&words, true).map(|plan| plan.barriers.len()), Ok(3));
-        check(&words, 64, 256, &|_| 7 | 9 << 16);
-        let mut apart = Code::default();
-        apart.put(&[offset()]);
-        apart.put(&ds("ds_write_b32", 3, [0, 0], 0, 0));
-        apart.put(&[sopp("s_endpgm", 0)]);
+        check(&words, 64, 256, &|thread| {
+            let other = thread ^ 32;
+            other | (1000 + other) << 16
+        });
+        let mut together = Code::default();
+        together.put(&[offset(), vop1("v_mov_b32", 6, inline(0))]);
+        together.put(&ds("ds_write_b32", 6, [0, 0], 0, 0));
+        together.put(&[sopp("s_endpgm", 0)]);
         assert_eq!(
-            planned(&apart.done(), true),
+            planned(&together.done(), true),
             Err("data share writes lanes of both halves may make to the same place")
         );
+        let mut own = Code::default();
+        own.put(&[offset()]);
+        own.put(&ds("ds_write_b32", 3, [0, 0], 0, 0));
+        own.put(&ds("ds_read_b32", 3, [0, 0], 1, 0));
+        own.put(&[sopp("s_endpgm", 0)]);
+        assert_eq!(planned(&own.done(), false), Ok(Plan::default()));
     }
 
     /// A branch on a mask of a condition both halves hold alike goes the

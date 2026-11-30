@@ -122,8 +122,7 @@ pub(crate) enum Dropped {
     Refused,
     /// A compute pipeline for a draw or the other way round.
     Mismatch,
-    /// A mesh dispatch of more than one row of groups, or with its
-    /// arguments in memory, not run yet.
+    /// A mesh dispatch of more than one row of groups, not run yet.
     Mesh,
     /// The root signature is not one Ravana read.
     NoRoot,
@@ -137,11 +136,16 @@ pub(crate) enum Dropped {
     Device,
     /// A dispatch counted in threads.
     Threads,
+    /// An indirect command signature Ravana does not run: one that changes
+    /// root arguments, or one the PC refused.
+    Signature,
+    /// Indirect arguments or their count outside the open arenas.
+    Arguments,
 }
 
 impl Dropped {
     /// Every reason, in the order of [`DROPS`].
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; REASONS] = [
         Self::NoPipeline,
         Self::Building,
         Self::Refused,
@@ -153,6 +157,8 @@ impl Dropped {
         Self::Memory,
         Self::Device,
         Self::Threads,
+        Self::Signature,
+        Self::Arguments,
     ];
 
     /// Its name, for logs.
@@ -169,6 +175,8 @@ impl Dropped {
             Self::Memory => "memory",
             Self::Device => "device",
             Self::Threads => "threads",
+            Self::Signature => "signature",
+            Self::Arguments => "arguments",
         }
     }
 
@@ -186,6 +194,8 @@ impl Dropped {
             Self::Memory => 8,
             Self::Device => 9,
             Self::Threads => 10,
+            Self::Signature => 11,
+            Self::Arguments => 12,
         }
     }
 
@@ -197,8 +207,11 @@ impl Dropped {
     }
 }
 
+/// How many reasons a draw or dispatch is dropped for.
+const REASONS: usize = 13;
+
 /// Draws and dispatches dropped since the last count, by reason.
-static DROPS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static DROPS: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
 
 /// Draws and dispatches recorded since the last count.
 static RECORDED: AtomicU64 = AtomicU64::new(0);
@@ -238,7 +251,7 @@ pub(crate) static DRAW_TIMES: Histogram = Histogram::new();
 /// What draws and dispatches did since the last count: recorded, dropped
 /// by reason, contexts written and reused, buffers not in an arena, and
 /// targets set without a current record.
-pub(crate) fn counts() -> (u64, [u64; 11], [u64; 2], u64, u64) {
+pub(crate) fn counts() -> (u64, [u64; REASONS], [u64; 2], u64, u64) {
     (
         RECORDED.swap(0, Ordering::Relaxed),
         DROPS
@@ -432,7 +445,7 @@ pub(crate) fn pc_topology(console: u32, drawn: Topology) -> Option<D3D_PRIMITIVE
 /// # Safety
 ///
 /// `values` is null or points to `count` readable values.
-unsafe fn read_all<T: Copy>(values: *const T, count: u32, most: usize) -> Vec<T> {
+pub(super) unsafe fn read_all<T: Copy>(values: *const T, count: u32, most: usize) -> Vec<T> {
     if values.is_null() {
         return Vec::new();
     }
@@ -706,13 +719,13 @@ impl Recorder {
 
     /// The PC list with everything a draw needs applied; why not when it
     /// cannot be drawn.
-    fn ready_graphics(&mut self) -> Result<ID3D12GraphicsCommandList7, Dropped> {
+    pub(super) fn ready_graphics(&mut self) -> Result<ID3D12GraphicsCommandList7, Dropped> {
         self.ready_drawing(PipelineKind::Vertex)
     }
 
     /// The PC list with everything a mesh dispatch needs applied; why not
     /// when it cannot be dispatched.
-    fn ready_mesh(&mut self) -> Result<ID3D12GraphicsCommandList7, Dropped> {
+    pub(super) fn ready_mesh(&mut self) -> Result<ID3D12GraphicsCommandList7, Dropped> {
         self.ready_drawing(PipelineKind::Mesh)
     }
 
@@ -771,7 +784,10 @@ impl Recorder {
 
     /// The PC list with the views, samplers and the root signature of bind
     /// point `point` set.
-    fn ready_list(&mut self, point: usize) -> Result<ID3D12GraphicsCommandList7, Dropped> {
+    pub(super) fn ready_list(
+        &mut self,
+        point: usize,
+    ) -> Result<ID3D12GraphicsCommandList7, Dropped> {
         let views = crate::title::title().views().ok_or(Dropped::Device)?;
         let samplers = crate::sampler::samplers().ok_or(Dropped::Device)?;
         let roots = roots().ok_or(Dropped::Device)?;
@@ -924,7 +940,7 @@ impl Recorder {
 
     /// The PC list with everything a dispatch needs applied; why not when
     /// it cannot be dispatched.
-    fn ready_compute(&mut self) -> Result<ID3D12GraphicsCommandList7, Dropped> {
+    pub(super) fn ready_compute(&mut self) -> Result<ID3D12GraphicsCommandList7, Dropped> {
         let pipeline = self.state.pipeline.clone().ok_or(Dropped::NoPipeline)?;
         let built = pipeline
             .wait_for(BUILD_WAIT)
@@ -959,7 +975,7 @@ impl Recorder {
 
     /// Records the game's `call` with `record` on the list `ready` gave,
     /// counting it, or counting why it was dropped; traced frames log it.
-    fn record_draw(
+    pub(super) fn record_draw(
         &mut self,
         call: Call,
         ready: fn(&mut Self) -> Result<ID3D12GraphicsCommandList7, Dropped>,

@@ -706,6 +706,7 @@ fn log_draws(frames: u32) {
     let [replaced, refused] = record::barrier_counts();
     let [copied, uncopied] = record::copy_counts();
     let [queried, unqueried] = record::query_counts();
+    let [cleared, uncleared] = record::unordered_counts();
     let times = record::DRAW_TIMES.take();
     let calls = crate::list::CALL_TIMES.take();
     if frames == 0 || recorded + dropped.iter().sum::<u64>() + replaced + refused == 0 {
@@ -737,6 +738,8 @@ fn log_draws(frames: u32) {
         copies_dropped = uncopied,
         queries = queried,
         queries_dropped = unqueried,
+        unordered_clears = cleared,
+        unordered_clears_dropped = uncleared,
         code_kib = crate::own::made() >> 10,
         "draws and dispatches recorded"
     );

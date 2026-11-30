@@ -2,7 +2,7 @@
 //! registers, the condition code, the execution mask, and program control.
 
 use super::memory::CODE_SLOT;
-use super::{EXEC_LO, Refusal, SCC, Translator};
+use super::{EXEC_LO, Refusal, SCC, Translator, split};
 use crate::dxil::op::{BARRIER_GROUP_SHARED, Operation};
 use crate::dxil::{Binary, Cast, Predicate, Value};
 use crate::isa::{Encoding, Instruction, Op, Ty, bits, byte, half};
@@ -72,7 +72,11 @@ impl Translator<'_> {
         let uses = operand_types(op);
         let wide = op.defs.first().is_some_and(|&ty| is_wide(ty));
         let first = uses.first().copied().unwrap_or(Ty::U32);
-        let a = self.source(half(word, 0, 8), first, 0, literal)?;
+        let a = if self.trade() == Some(split::Trade::Mask) {
+            self.whole_mask(byte(word, 0, 8))
+        } else {
+            self.source(half(word, 0, 8), first, 0, literal)?
+        };
         if instruction.encoding == Encoding::Sop1 {
             return self.lower_single(op, destination, a, is_wide(first), wide);
         }
@@ -810,8 +814,13 @@ impl Translator<'_> {
 
     /// A barrier of the whole group, fencing its shared and global memory.
     pub(super) fn group_barrier(&mut self) {
+        self.barrier(BARRIER);
+    }
+
+    /// A barrier of the whole group in mode `mode`.
+    pub(super) fn barrier(&mut self, mode: u32) {
         let types = self.types;
-        let mode = self.int(BARRIER);
+        let mode = self.int(mode);
         self.call(
             Operation::Barrier,
             types.void,

@@ -148,12 +148,43 @@ pub(crate) fn typed(
     ])
 }
 
-/// The V# of a constant buffer view of `bytes` bytes at `location`.
+/// A typed buffer view's DXGI format and element bytes.
+pub(crate) type Element = (u32, u32);
+
+/// Where buffer V# `words` points: its first byte in title memory, its
+/// bytes, and for a typed view its format and element bytes; `None` for
+/// an empty V#.
+pub(crate) fn extent(words: [u32; 4]) -> Option<(u64, u64, Option<Element>)> {
+    let base = u64::from(words[0]) | u64::from(words[1] & 0xFFFF) << 32;
+    let stride = (words[1] >> 16) & 0x3FFF;
+    let count = u64::from(words[2]);
+    if base == 0 || count == 0 {
+        return None;
+    }
+    match words[3] {
+        RAW => Some((base, count, None)),
+        STRUCTURED => Some((base, count * u64::from(stride.max(1)), None)),
+        last => {
+            let id = (last >> 12) & 0x7F;
+            let &(format, _, _, bytes) = FORMATS.iter().find(|&&(_, known, ..)| known == id)?;
+            Some((base, count * u64::from(bytes), Some((format, bytes))))
+        }
+    }
+}
+
+/// Bytes of a constant buffer's register: the element a program indexing
+/// one by register (`idxen`) steps by.
+const CONSTANT_REGISTER: u32 = 16;
+
+/// The V# of a constant buffer view of `bytes` bytes at `location`: raw
+/// range checks, with a stride of one register, since the console's
+/// programs index constant arrays by register.
 pub(crate) fn constant(location: u64, bytes: u32) -> [u32; 4] {
     if location == 0 {
         return [0; 4];
     }
-    raw(location, bytes)
+    let [low, high] = address_words(location, CONSTANT_REGISTER);
+    [low, high, bytes, RAW]
 }
 
 /// The V# of a buffer view of `count` elements from element `first` of the
@@ -180,7 +211,25 @@ pub(crate) fn buffer(
 
 #[cfg(test)]
 mod tests {
-    use super::{IDENTITY, buffer, constant, typed};
+    use super::{IDENTITY, buffer, constant, extent, typed};
+
+    /// A V#'s extent reads back what it was made of.
+    #[test]
+    fn reads_extents() {
+        assert_eq!(
+            extent(buffer(0x2000, [4, 0, 16, 0], true, 0, IDENTITY)),
+            Some((0x2010, 64, None))
+        );
+        assert_eq!(
+            extent(buffer(0x2000, [1, 0, 3, 48], false, 0, IDENTITY)),
+            Some((0x2030, 144, None))
+        );
+        assert_eq!(
+            extent(typed(0x1_2345_6700, 0, 42, 64, IDENTITY).unwrap()),
+            Some((0x1_2345_6700, 256, Some((42, 4))))
+        );
+        assert_eq!(extent([0; 4]), None);
+    }
 
     /// The words match AMD's driver for each kind of view.
     #[test]
@@ -199,7 +248,10 @@ mod tests {
             buffer(0x2000, [1, 0, 3, 48], false, 0, IDENTITY),
             [0x2030, 0x0030_0000, 3, 0x1101_4FAC]
         );
-        assert_eq!(constant(0x7_0000_0100, 256), [0x100, 7, 256, 0x3101_4FAC]);
+        assert_eq!(
+            constant(0x7_0000_0100, 256),
+            [0x100, 0x0010_0007, 256, 0x3101_4FAC]
+        );
         assert_eq!(constant(0, 256), [0; 4]);
         assert!(typed(0, 0, 29, 1, IDENTITY).is_none());
     }

@@ -10,7 +10,9 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_VIEWPORT};
 
 use crate::list::{drop_call, recording};
-use crate::record::{COMPUTE, GRAPHICS, Group, IndexView, Legacy, Location, Recorder, VertexView};
+use crate::record::{
+    COMPUTE, GRAPHICS, Group, IndexView, Legacy, Location, Recorder, Values, VertexView,
+};
 
 /// Whether a forced depth order and a partial sample mask have been
 /// logged.
@@ -211,8 +213,9 @@ pub(crate) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y:
     unsafe { recording(this, record) };
 }
 
-/// `DispatchMeshX(x, flags, arguments, payload)`: arguments in memory are
-/// not run yet.
+/// `DispatchMeshX(x, flags, arguments, payload)`: `x` groups, or with the
+/// group counts at title address `arguments`, an indirect mesh dispatch
+/// read from there.
 ///
 /// # Safety
 ///
@@ -224,11 +227,35 @@ pub(crate) unsafe extern "system" fn dispatch_mesh_x(
     arguments: u64,
     _payload: u64,
 ) {
-    if arguments != 0 {
-        crate::record::Dropped::Mesh.count();
-        return;
-    }
-    let record = |recorder: &mut Recorder| recorder.dispatch_mesh(x, 1, 1);
+    let record = |recorder: &mut Recorder| {
+        if arguments == 0 {
+            recorder.dispatch_mesh(x, 1, 1);
+        } else {
+            recorder.dispatch_mesh_at(arguments);
+        }
+    };
+    unsafe { recording(this, record) };
+}
+
+/// `ExecuteIndirect(signature, most, arguments, offset, counts, count
+/// offset)`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's; `signature` is null or a command signature
+/// of Ravana's; both buffers are null or resources of Ravana's.
+pub(crate) unsafe extern "system" fn execute_indirect(
+    this: *mut c_void,
+    signature: *mut c_void,
+    most: u32,
+    arguments: *mut c_void,
+    offset: u64,
+    counts: *mut c_void,
+    count_offset: u64,
+) {
+    let record = |recorder: &mut Recorder| unsafe {
+        recorder.execute_indirect(signature, most, arguments, offset, counts, count_offset);
+    };
     unsafe { recording(this, record) };
 }
 
@@ -584,6 +611,119 @@ pub(crate) unsafe extern "system" fn clear_depth(
     }
 }
 
+/// `ClearUnorderedAccessViewUint(view, view, resource, values, count,
+/// rectangles)`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's; the views are 0 or descriptor slots;
+/// `resource` is null or a resource of Ravana's; `values` is null or four
+/// integers; `rectangles` is null or points to `count` rectangles.
+pub(crate) unsafe extern "system" fn clear_unordered_uint(
+    this: *mut c_void,
+    gpu: u64,
+    cpu: u64,
+    resource: *mut c_void,
+    values: *const [u32; 4],
+    count: u32,
+    rectangles: *const RECT,
+) {
+    let values = if values.is_null() {
+        [0; 4]
+    } else {
+        unsafe { values.read_unaligned() }
+    };
+    let record = |recorder: &mut Recorder| unsafe {
+        recorder.clear_unordered(
+            [gpu, cpu],
+            resource,
+            Values::Uint(values),
+            count,
+            rectangles,
+        )
+    };
+    if !unsafe { recording(this, record) } {
+        drop_call(53);
+    }
+}
+
+/// `ClearUnorderedAccessViewFloat(view, view, resource, values, count,
+/// rectangles)`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's; the views are 0 or descriptor slots;
+/// `resource` is null or a resource of Ravana's; `values` is null or four
+/// floats; `rectangles` is null or points to `count` rectangles.
+pub(crate) unsafe extern "system" fn clear_unordered_float(
+    this: *mut c_void,
+    gpu: u64,
+    cpu: u64,
+    resource: *mut c_void,
+    values: *const [f32; 4],
+    count: u32,
+    rectangles: *const RECT,
+) {
+    let values = if values.is_null() {
+        [0.0; 4]
+    } else {
+        unsafe { values.read_unaligned() }
+    };
+    let record = |recorder: &mut Recorder| unsafe {
+        recorder.clear_unordered(
+            [gpu, cpu],
+            resource,
+            Values::Float(values),
+            count,
+            rectangles,
+        )
+    };
+    if !unsafe { recording(this, record) } {
+        drop_call(54);
+    }
+}
+
+/// `ResolveSubresource(destination, its subresource, source, its
+/// subresource, format)`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's; both are null or resources of Ravana's.
+pub(crate) unsafe extern "system" fn resolve(
+    this: *mut c_void,
+    destination: *mut c_void,
+    to: u32,
+    source: *mut c_void,
+    from: u32,
+    format: u32,
+) {
+    let record = |recorder: &mut Recorder| unsafe {
+        recorder.resolve(destination, to, source, from, format)
+    };
+    if !unsafe { recording(this, record) } {
+        drop_call(19);
+    }
+}
+
+/// `SetPredication(buffer, offset, operation)`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's; `buffer` is null or a resource of
+/// Ravana's.
+pub(crate) unsafe extern "system" fn set_predication(
+    this: *mut c_void,
+    buffer: *mut c_void,
+    offset: u64,
+    operation: u32,
+) {
+    let record =
+        |recorder: &mut Recorder| unsafe { recorder.set_predication(buffer, offset, operation) };
+    if !unsafe { recording(this, record) } {
+        drop_call(31);
+    }
+}
+
 /// `ClearRenderTargetView(target, colour, count, rectangles)`.
 ///
 /// # Safety
@@ -681,7 +821,7 @@ pub(crate) unsafe extern "system" fn barrier(this: *mut c_void, count: u32, grou
 
 /// Slots of the methods here, for the list's table: each slot and its
 /// method.
-pub(crate) const SLOTS: [(usize, *const ()); 51] = [
+pub(crate) const SLOTS: [(usize, *const ()); 56] = [
     (11, clear_state as *const ()),
     (12, draw_instanced as *const ()),
     (13, draw_indexed as *const ()),
@@ -694,6 +834,11 @@ pub(crate) const SLOTS: [(usize, *const ()); 51] = [
     (62, copy_memory as *const ()),
     (100, dispatch_mesh_x as *const ()),
     (129, dispatch_mesh as *const ()),
+    (61, execute_indirect as *const ()),
+    (53, clear_unordered_uint as *const ()),
+    (54, clear_unordered_float as *const ()),
+    (19, resolve as *const ()),
+    (31, set_predication as *const ()),
     (20, set_topology as *const ()),
     (28, begin_query as *const ()),
     (29, end_query as *const ()),

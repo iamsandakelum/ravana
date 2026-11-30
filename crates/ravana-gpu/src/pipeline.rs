@@ -25,6 +25,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_SIGNATURE_DESC, D3D12_INDIRECT_ARGUMENT_DESC, D3D12_INDIRECT_ARGUMENT_TYPE,
     D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE, ID3D12CommandSignature, ID3D12PipelineState,
     ID3D12QueryHeap, ID3D12RootSignature,
 };
@@ -144,8 +145,83 @@ impl Kind for QueryHeapState {
 #[derive(Debug)]
 pub(crate) struct CommandSignatureState {
     /// Bytes per indirect command.
-    #[expect(dead_code, reason = "read by the indirect draw translation")]
     stride: u32,
+    /// What each command does, when it is one draw, dispatch or mesh
+    /// dispatch and nothing else: the PC's argument type.
+    kind: Option<u32>,
+    /// The PC's command signature, made the first time a list uses it;
+    /// `None` inside when the PC refused it.
+    host: OnceLock<Option<ID3D12CommandSignature>>,
+}
+
+/// Argument types of indirect commands the PC runs as they are: draws,
+/// indexed draws, dispatches and mesh dispatches.
+const INDIRECT_KINDS: [u32; 4] = [0, 1, 2, 10];
+
+/// The console's single-pass dispatch, which runs as a PC dispatch.
+const SINGLE_PASS_DISPATCH: u32 = 105;
+
+/// The PC argument type of indirect mesh dispatches.
+pub(crate) const DISPATCH_MESH: u32 = 10;
+
+/// Bytes of one indirect mesh dispatch's arguments.
+const MESH_ARGUMENTS: u32 = 12;
+
+/// The PC's command signature of commands of one argument of PC type
+/// `kind`, `stride` bytes apart; `None` when the PC refuses it, which is
+/// logged.
+fn pc_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+    let device = crate::host::host()?.device();
+    let argument = D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind.cast_signed()),
+        ..Default::default()
+    };
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: stride,
+        NumArgumentDescs: 1,
+        pArgumentDescs: &raw const argument,
+        NodeMask: 0,
+    };
+    let mut made: Option<ID3D12CommandSignature> = None;
+    unsafe { device.CreateCommandSignature(&raw const desc, None, &raw mut made) }
+        .inspect_err(|error| {
+            tracing::warn!(target: "d3d12", %error, kind, stride, "no PC command signature");
+        })
+        .ok()?;
+    made
+}
+
+/// The PC's command signature behind the game's command signature
+/// `object`, made the first time, with what its commands do (draw 0,
+/// indexed draw 1, dispatch 2, mesh dispatch 10) and the bytes between
+/// them. `None` for signatures that change root arguments, which contexts
+/// made on the CPU cannot follow, and when the PC refuses it.
+///
+/// # Safety
+///
+/// `object` is null or a command signature Ravana made.
+pub(crate) unsafe fn command_signature_of(
+    object: *const c_void,
+) -> Option<(ID3D12CommandSignature, u32, u32)> {
+    if object.is_null() {
+        return None;
+    }
+    let signature = unsafe { Object::<CommandSignatureState>::get(object) };
+    let kind = signature.kind?;
+    let host = signature
+        .host
+        .get_or_init(|| pc_signature(kind, signature.stride))
+        .clone()?;
+    Some((host, kind, signature.stride))
+}
+
+/// The PC's command signature of single indirect mesh dispatches, as
+/// `DispatchMeshX` takes its group counts from memory; made the first
+/// time.
+pub(crate) fn mesh_signature() -> Option<ID3D12CommandSignature> {
+    static MESH: OnceLock<Option<ID3D12CommandSignature>> = OnceLock::new();
+    MESH.get_or_init(|| pc_signature(DISPATCH_MESH, MESH_ARGUMENTS))
+        .clone()
 }
 
 impl Kind for CommandSignatureState {
@@ -596,7 +672,36 @@ pub(crate) unsafe extern "system" fn create_command_signature(
         return E_INVALIDARG;
     }
     let stride = unsafe { desc.read_unaligned() };
-    let signature = Object::create(&SIGNATURE_TABLE, CommandSignatureState { stride });
+    let count = unsafe { desc.wrapping_add(1).read_unaligned() };
+    let arguments = unsafe {
+        desc.cast::<u8>()
+            .wrapping_add(8)
+            .cast::<u64>()
+            .read_unaligned()
+    };
+    let kinds: Vec<u32> = (0..usize::try_from(count.min(16)).unwrap_or(0))
+        .filter_map(|index| {
+            let at = usize::try_from(arguments).ok()?.checked_add(index * 16)?;
+            (at != 0)
+                .then(|| unsafe { std::ptr::with_exposed_provenance::<u32>(at).read_unaligned() })
+        })
+        .collect();
+    let kind = match kinds.as_slice() {
+        [SINGLE_PASS_DISPATCH] => Some(2),
+        &[kind] if INDIRECT_KINDS.contains(&kind) => Some(kind),
+        _ => {
+            tracing::info!(target: "d3d12", ?kinds, stride, "a command signature Ravana does not run: indirect commands of it are dropped");
+            None
+        }
+    };
+    let signature = Object::create(
+        &SIGNATURE_TABLE,
+        CommandSignatureState {
+            stride,
+            kind,
+            host: OnceLock::new(),
+        },
+    );
     unsafe { hand_over::<CommandSignatureState>(signature, iid, out) }
 }
 

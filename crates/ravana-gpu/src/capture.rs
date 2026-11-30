@@ -6,8 +6,10 @@
 //! are kept the same way, copied in the game's queue right after the
 //! frame's work, and so is each render target at the end of every run of
 //! draws one pipeline makes into it, copied from within the game's lists.
+//! With `RAVANA_CAPTURE_EVERY=n` every n-th frame presented is kept as well,
+//! frame alone, and the first one that is not all one colour is logged.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -49,6 +51,21 @@ const CHECKPOINT_FRAMES: u64 = 2;
 /// Frames shown so far, as the presenter counts them.
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a captured frame has shown more than one colour yet.
+static SHOWN_SOMETHING: AtomicBool = AtomicBool::new(false);
+
+/// Frames between captures of the presented frame alone, from
+/// `RAVANA_CAPTURE_EVERY`; zero for none.
+fn every() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("RAVANA_CAPTURE_EVERY")
+            .ok()
+            .and_then(|every| every.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
 /// The frame counts to capture, from `RAVANA_CAPTURE`.
 pub(crate) fn wanted() -> &'static [u64] {
     static WANTED: OnceLock<Vec<u64>> = OnceLock::new();
@@ -76,7 +93,8 @@ pub(crate) fn shown(
     order: Option<u64>,
 ) {
     let number = order.unwrap_or_else(|| SHOWN.fetch_add(1, Ordering::Relaxed) + 1);
-    if !wanted().contains(&number) {
+    let periodic = every() > 0 && number.is_multiple_of(every());
+    if !wanted().contains(&number) && !periodic {
         return;
     }
     match copy_back(device, queue, texture, format, number) {
@@ -250,6 +268,9 @@ fn save(frame: &Frame) {
             .pixels
             .chunks_exact(size)
             .all(|pixel| frame.pixels.get(..size) == Some(pixel));
+    if frame.label.is_none() && !uniform && !SHOWN_SOMETHING.swap(true, Ordering::Relaxed) {
+        tracing::info!(target: "d3d12", frame = frame.number, "the screen shows more than one colour for the first time");
+    }
     let name = match &frame.label {
         None => format!("frame-{}-{}.png", std::process::id(), frame.number),
         Some((resource, how)) => format!(
