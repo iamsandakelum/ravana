@@ -383,7 +383,8 @@ mod tests {
     use crate::signature::{Signature, SignatureElement, Signatures};
     use crate::translate::geometry::tests::{geometry_program, geometry_words};
     use crate::translate::run::{
-        DPP8, LITERAL, dpp8, ds, inline, plain_pixel, sop1, sop2, sopc, sopp, v, vop1, vop3,
+        DPP8, LITERAL, dpp8, ds, inline, ordered_pixel, plain_pixel, sop1, sop2, sopc, sopp, v,
+        vop1, vop3,
     };
     use crate::translate::{Refusal, Translation, translate};
 
@@ -495,7 +496,8 @@ mod tests {
         }
     }
 
-    /// The driver takes the program in a pipeline with a pixel program.
+    /// The driver takes the program in a pipeline with a pixel program, one
+    /// writing through rasterizer ordered views in an ordered section too.
     /// Skipped without a Direct3D 12 device.
     #[test]
     fn builds_a_pipeline() {
@@ -508,15 +510,17 @@ mod tests {
             kind: ravana_d3d::InputKind::Float,
             columns: 4,
         }];
-        ravana_d3d::GraphicsProgram::vertex(
-            &gpu,
-            &passthrough().container,
-            &plain_pixel(),
-            &inputs,
-            &[ravana_d3d::RootParameter::Cbv(0)],
-            true,
-        )
-        .unwrap();
+        for pixel in [plain_pixel(), ordered_pixel()] {
+            ravana_d3d::GraphicsProgram::vertex(
+                &gpu,
+                &passthrough().container,
+                &pixel,
+                &inputs,
+                &[ravana_d3d::RootParameter::Cbv(0)],
+                true,
+            )
+            .unwrap();
+        }
     }
 
     /// A read of a lane of the half a vertex wave of 32 lacks is refused;

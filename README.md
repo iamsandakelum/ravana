@@ -669,13 +669,12 @@ NVIDIA cards run 32-wide waves, so Ravana translates each program exactly,
 running two console lanes on each PC lane where needed. `ravana shaders` reads
 all of them from the game's 393 MB archive and decodes their 26,084 programs,
 44 million instructions with not one unknown, in under a second on all cores.
-Translation is nearly complete: 26,074 of the 26,084 programs (compute,
-pixel, vertex, mesh and geometry, with texture sampling and gathers at any
-level, image loads, stores and atomics, the console's ray-tracing node tests,
-16-bit and 64-bit maths in every rounding mode and cross-lane operations)
-become PC programs, and every one of them passes Microsoft's validator. The 10
-left ask for primitive-ordered shading, which this graphics card cannot run
-yet; `ravana shaders` lists them.
+Translation is complete: all 26,084 programs (compute, pixel, vertex, mesh
+and geometry, with texture sampling and gathers at any level, image loads,
+stores and atomics, the console's ray-tracing node tests, primitive-ordered
+shading through rasterizer ordered views, 16-bit and 64-bit maths in every
+rounding mode and cross-lane operations) become PC programs, and every one of
+them passes Microsoft's validator.
 
 The game's pipelines: at boot it asks for about 71,000 of them through four
 different calls. Ravana answers each call in microseconds (32 µs at the 99th
