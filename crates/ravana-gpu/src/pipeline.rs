@@ -41,7 +41,7 @@ pub(crate) use self::describe::Kind as PipelineKind;
 use self::describe::{Description, Method};
 pub(crate) use self::make::Pipeline;
 use self::program::Source;
-pub(crate) use self::recipe::RootInputs;
+pub(crate) use self::recipe::{RootInputs, SPILL_DWORDS, StageInfo};
 pub(crate) use self::root::{ConsoleRoot, roots};
 pub(crate) use self::state::Topology;
 use self::why::Why;
@@ -322,6 +322,28 @@ pub(crate) fn compute_pipeline_for_tests() -> Arc<Pipeline> {
     make::intern(Method::DeserializeCompute, description).0
 }
 
+/// A compute pipeline whose program reads a root view at user data 16
+/// and 16 root constants at user data 20 through its spill table, and
+/// writes the constants where the view points, built; for tests of lists.
+#[cfg(test)]
+pub(crate) fn spilling_pipeline_for_tests() -> Arc<Pipeline> {
+    let description = Description {
+        kind: describe::Kind::Compute,
+        key: [0xC9; 32],
+        stages: vec![program::StageSource {
+            stage: ravana_shader::native::Stage::Cs,
+            digest: [0x5C; 16],
+            source: Source::Archive,
+            fallback: Some(Arc::new(make::tests::spilling_parts())),
+        }],
+        state: None,
+    };
+    let pipeline = make::intern(Method::DeserializeCompute, description).0;
+    let built = pipeline.wait().as_ref().map(|built| built.stages.len());
+    assert_eq!(built.ok(), Some(1), "the spilling pipeline builds");
+    pipeline
+}
+
 /// The words of a console root signature: a table, then four constants,
 /// then a root constant buffer view, then two constants.
 #[cfg(test)]
@@ -358,8 +380,8 @@ pub(crate) fn rectangle_pipeline_for_tests(
     let built = make::Built {
         pipeline,
         stages: vec![
-            recipe::StageInfo::plain(root::VERTEX),
-            recipe::StageInfo::plain(root::PIXEL),
+            StageInfo::plain(root::VERTEX),
+            StageInfo::plain(root::PIXEL),
         ],
         topology: Topology::Rectangle,
     };

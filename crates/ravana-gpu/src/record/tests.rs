@@ -283,6 +283,51 @@ fn dispatches_bind_their_contexts() {
     run(list, 2);
 }
 
+/// A dispatch of a program that reads its root parameters from a spill
+/// table, as the console's driver hands them past the user-data registers,
+/// reads the root arguments the list set: the program writes the 16 root
+/// constants where the root view points.
+#[test]
+fn dispatches_read_spilled_parameters() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::title::attach_for_tests(host.device());
+    let pso = crate::pipeline::object_for_tests(crate::pipeline::spilling_pipeline_for_tests());
+    let root = root_of(&[
+        crate::signature::MAGIC,
+        2,
+        0,
+        2,
+        0,
+        4,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        16,
+    ]);
+    let memory = crate::own::copy(&[0; 64], 256).unwrap();
+    assert!(crate::title::title().wait_open(std::time::Duration::from_secs(10)));
+    let list = console_list(2);
+    let constants: [u32; 16] = std::array::from_fn(|index| 0x100 + u32::try_from(index).unwrap());
+    unsafe { calls::set_compute_root(list, root) };
+    unsafe { calls::set_compute_argument(list, 0, memory) };
+    unsafe { calls::set_compute_constants(list, 1, 16, constants.as_ptr(), 0) };
+    unsafe { calls::set_pipeline(list, pso) };
+    unsafe { calls::dispatch(list, 1, 1, 1) };
+    let context =
+        unsafe { crate::list::recording(list, |recorder| recorder.compute_context()) }.unwrap();
+    assert_ne!(context[0], 0, "the context names the spill table");
+    run(list, 2);
+    let at = std::ptr::with_exposed_provenance::<[u32; 16]>(usize::try_from(memory).unwrap());
+    assert_eq!(unsafe { at.read_volatile() }, constants);
+}
+
 /// Timestamps ended in a console list and resolved into a console buffer
 /// land in the title memory the buffer covers, in order.
 #[test]

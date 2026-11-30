@@ -6,7 +6,8 @@
 //! ```text
 //! "RVTC", u32 version, u8 status (0 translated, 1 refused)
 //! refused     u32 length, the reason
-//! translated  u8 kind, u8 reads code, u16 0, u32 samplers, 5 words each
+//! translated  u8 kind, u8 reads code, u8 the user-data dword spilled
+//!             parameters start at (0 for none), u8 0, u32 samplers, 5 words each
 //!             (4 sampler words, compare), u32 parameters, 6 words each (root
 //!             kind, table offset, dwords, base register, user data, slot),
 //!             u32 code bytes, the code, u32 PC program bytes, the program
@@ -26,7 +27,7 @@ use crate::pipeline::program::Translated;
 const MAGIC: [u8; 4] = *b"RVTC";
 
 /// The layout version of cache files.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// The folder translations of this translator are kept in, made the first
 /// time; `None` when Ravana has no home to write to.
@@ -164,7 +165,7 @@ fn encode(result: &Result<Translated, String>) -> Vec<u8> {
             out.extend([
                 kind_code(translated.kind),
                 u8::from(translated.reads_code),
-                0,
+                translated.spill_from,
                 0,
             ]);
             out.extend(length(translated.samplers.len()));
@@ -239,6 +240,7 @@ fn decode(bytes: &[u8]) -> Option<Result<Translated, String>> {
     let head = reader.take(4)?;
     let kind = kind_of(*head.first()?)?;
     let reads_code = *head.get(1)? != 0;
+    let spill_from = *head.get(2)?;
     let samplers = (0..reader.length()?)
         .map(|_| {
             Some(StaticSampler {
@@ -275,6 +277,7 @@ fn decode(bytes: &[u8]) -> Option<Result<Translated, String>> {
         layout,
         reads_code,
         code,
+        spill_from,
     }))
 }
 
@@ -310,6 +313,7 @@ mod tests {
             }],
             reads_code: true,
             code: Arc::from(vec![0xAA_u8; 12]),
+            spill_from: 16,
         };
         let kept = Ok(translated);
         let bytes = encode(&kept);

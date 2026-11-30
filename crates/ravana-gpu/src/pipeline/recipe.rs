@@ -6,6 +6,12 @@
 //! the directory's heap index at 32, its code's address at 34 and 35, and
 //! from 36 the sampler heap indices of the samplers it builds from
 //! constants.
+//!
+//! A program whose root parameters lie past its stage's user-data
+//! registers reads them, as the console's driver spills them, from a table
+//! in title memory whose address user-data dwords 0 and 1 hold: the
+//! parameter at user-data dword `n` at table dword `n` less the stage's
+//! registers. The recipe fills that table too.
 
 use std::sync::{Arc, OnceLock};
 
@@ -31,6 +37,9 @@ pub(crate) const SAMPLER_SLOTS: usize = 28;
 
 /// The most operations a recipe has.
 const MOST_OPS: usize = 32;
+
+/// The most dwords a spill table holds.
+pub(crate) const SPILL_DWORDS: usize = 64;
 
 /// One step of a recipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,44 +112,66 @@ enum Need {
     Unplaced,
 }
 
-/// How a program's user data is filled.
+/// How a program's user data and spill table are filled.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Recipe {
-    /// The steps.
+    /// The steps into user data.
     ops: Vec<Op>,
+    /// The steps into the spill table, their dwords counted from its start.
+    spills: Vec<Op>,
+    /// The dwords of the spill table; 0 for a program without one.
+    spill_dwords: usize,
 }
 
 impl Recipe {
     /// The recipe of a program whose root parameters arrive as `layout`,
-    /// and the parameters it leaves out because they cannot be placed or
-    /// are of a kind not known. A layout lists every range of a table, each
-    /// naming the table's one user-data dword; they make one step.
-    pub(crate) fn of(layout: &[RootParameter]) -> (Self, Vec<RootParameter>) {
-        let mut ops = Vec::new();
+    /// those from user-data dword `spill_from` on (none when 0) through its
+    /// spill table, and the parameters it leaves out because they cannot be
+    /// placed or are of a kind not known. A layout lists every range of a
+    /// table, each naming the table's one user-data dword; they make one
+    /// step.
+    pub(crate) fn of(layout: &[RootParameter], spill_from: u8) -> (Self, Vec<RootParameter>) {
+        let mut recipe = Self::default();
         let mut skipped = Vec::new();
         for &parameter in layout {
-            match Self::need(parameter) {
-                Need::Step(op) if ops.contains(&op) => {}
-                Need::Step(op) if ops.len() < MOST_OPS => ops.push(op),
+            let spilled = spill_from > 0 && parameter.user_data >= spill_from;
+            let (placed, room, steps) = if spilled {
+                let placed = RootParameter {
+                    user_data: parameter.user_data - spill_from,
+                    ..parameter
+                };
+                (placed, SPILL_DWORDS, &mut recipe.spills)
+            } else {
+                (parameter, USER_DWORDS, &mut recipe.ops)
+            };
+            match Self::need(placed, room) {
+                Need::Step(op) if steps.contains(&op) => {}
+                Need::Step(op) if steps.len() < MOST_OPS => {
+                    if spilled {
+                        recipe.spill_dwords = recipe.spill_dwords.max(end(op));
+                    }
+                    steps.push(op);
+                }
                 Need::Nothing => {}
                 Need::Step(_) | Need::Unplaced => skipped.push(parameter),
             }
         }
-        (Self { ops }, skipped)
+        (recipe, skipped)
     }
 
-    /// What `parameter` needs.
-    fn need(parameter: RootParameter) -> Need {
-        Self::op(parameter).unwrap_or(Need::Unplaced)
+    /// What `parameter` needs when its dwords must lie below `room`.
+    fn need(parameter: RootParameter, room: usize) -> Need {
+        Self::op(parameter, room).unwrap_or(Need::Unplaced)
     }
 
-    /// What `parameter` needs, `None` when it cannot be placed.
-    fn op(parameter: RootParameter) -> Option<Need> {
+    /// What `parameter` needs, `None` when it cannot be placed below
+    /// `room`.
+    fn op(parameter: RootParameter, room: usize) -> Option<Need> {
         let user = parameter.user_data;
         let fits = |dwords: u32| {
             u32::from(user)
                 .checked_add(dwords)
-                .is_some_and(|end| end <= u32::try_from(USER_DWORDS).unwrap_or(0))
+                .is_some_and(|end| end <= u32::try_from(room).unwrap_or(0))
         };
         let slot = parameter.slot;
         match parameter.kind {
@@ -163,60 +194,88 @@ impl Recipe {
         }
     }
 
-    /// Its steps.
+    /// Its steps into user data.
     #[cfg(test)]
     pub(crate) fn ops(&self) -> &[Op] {
         &self.ops
     }
 
+    /// Whether its program reads a spill table.
+    pub(crate) const fn spills(&self) -> bool {
+        self.spill_dwords > 0
+    }
+
     /// Fills `user` from `inputs`. Dwords no step writes are left as they
     /// are, zero in a fresh context.
     pub(crate) fn run(&self, inputs: &RootInputs<'_>, user: &mut [u32; USER_DWORDS]) {
-        let argument = |slot: u8| {
-            inputs
-                .arguments
-                .get(usize::from(slot))
-                .copied()
-                .unwrap_or(0)
-        };
-        for &op in &self.ops {
-            match op {
-                Op::Constants {
-                    user: at,
-                    slot,
-                    offset,
-                    count,
-                } => {
-                    let base = inputs
-                        .root
-                        .param(slot)
-                        .map_or(0, |param| usize::from(param.constant_base));
-                    let start = base + usize::from(offset);
-                    let at = usize::from(at);
-                    for index in 0..usize::from(count) {
-                        if let (Some(slot), Some(&value)) = (
-                            user.get_mut(at + index),
-                            inputs.constants.get(start + index),
-                        ) {
-                            *slot = value;
-                        }
+        fill(&self.ops, inputs, user);
+    }
+
+    /// Fills `table` with the spill table from `inputs`; the dwords it
+    /// holds, 0 for a program without one.
+    pub(crate) fn spill(&self, inputs: &RootInputs<'_>, table: &mut [u32; SPILL_DWORDS]) -> usize {
+        fill(&self.spills, inputs, table);
+        self.spill_dwords
+    }
+}
+
+/// The dword past the last that `op` writes.
+const fn end(op: Op) -> usize {
+    match op {
+        Op::Constants { user, count, .. } => user as usize + count as usize,
+        Op::Address { user, .. } => user as usize + 2,
+        Op::Table { user, .. } | Op::ViewHeap { user } | Op::SamplerHeap { user } => {
+            user as usize + 1
+        }
+    }
+}
+
+/// Runs `steps` on `inputs` into `user`.
+fn fill(steps: &[Op], inputs: &RootInputs<'_>, user: &mut [u32]) {
+    let argument = |slot: u8| {
+        inputs
+            .arguments
+            .get(usize::from(slot))
+            .copied()
+            .unwrap_or(0)
+    };
+    for &op in steps {
+        match op {
+            Op::Constants {
+                user: at,
+                slot,
+                offset,
+                count,
+            } => {
+                let base = inputs
+                    .root
+                    .param(slot)
+                    .map_or(0, |param| usize::from(param.constant_base));
+                let start = base + usize::from(offset);
+                let at = usize::from(at);
+                for index in 0..usize::from(count) {
+                    if let (Some(slot), Some(&value)) = (
+                        user.get_mut(at + index),
+                        inputs.constants.get(start + index),
+                    ) {
+                        *slot = value;
                     }
                 }
-                Op::Address { user: at, slot } => {
-                    let address = argument(slot);
-                    put(user, at, low(address));
-                    put(user, at + 1, high(address));
-                }
-                Op::Table { user: at, slot } => put(user, at, low(argument(slot))),
-                Op::ViewHeap { user: at } => put(user, at, low(inputs.view_heap)),
-                Op::SamplerHeap { user: at } => put(user, at, low(inputs.sampler_heap)),
             }
+            Op::Address { user: at, slot } => {
+                let address = argument(slot);
+                put(user, at, low(address));
+                put(user, at + 1, high(address));
+            }
+            Op::Table { user: at, slot } => put(user, at, low(argument(slot))),
+            Op::ViewHeap { user: at } => put(user, at, low(inputs.view_heap)),
+            Op::SamplerHeap { user: at } => put(user, at, low(inputs.sampler_heap)),
         }
     }
 }
 
 /// Writes `value` to `user[at]`, if there is such a dword.
-fn put(user: &mut [u32; USER_DWORDS], at: u8, value: u32) {
+fn put(user: &mut [u32], at: u8, value: u32) {
     if let Some(slot) = user.get_mut(usize::from(at)) {
         *slot = value;
     }
@@ -303,15 +362,22 @@ impl StageInfo {
     }
 
     /// The stage's context for a draw or dispatch: the recipe run on
-    /// `inputs`, then the tail with `code_address`, the address of a copy
-    /// of [`StageInfo::code`] in title memory.
+    /// `inputs`, with `spill_address`, the title address of the spill
+    /// table it filled, in user-data dwords 0 and 1 when the program reads
+    /// one; then the tail with `code_address`, the address of a copy of
+    /// [`StageInfo::code`] in title memory.
     pub(crate) fn context(
         &self,
         inputs: &RootInputs<'_>,
         code_address: u64,
+        spill_address: u64,
     ) -> [u32; CONTEXT_DWORDS] {
         let mut user = [0; USER_DWORDS];
         self.recipe.run(inputs, &mut user);
+        if self.recipe.spills() {
+            user[0] = low(spill_address);
+            user[1] = high(spill_address);
+        }
         let mut context = [0; CONTEXT_DWORDS];
         context[..USER_DWORDS].copy_from_slice(&user);
         context[USER_DWORDS..].copy_from_slice(&self.tail);
@@ -378,7 +444,7 @@ pub(crate) mod tests {
             parameter(RootKind::Descriptor, 31, 2, 2, 0),
             parameter(RootKind::Other(9), 10, 0, 1, 0),
         ];
-        let (recipe, skipped) = Recipe::of(&layout);
+        let (recipe, skipped) = Recipe::of(&layout, 0);
         assert_eq!(recipe.ops().len(), 6);
         assert_eq!(skipped.len(), 2);
         assert_eq!(recipe.ops()[0], Op::Table { user: 0, slot: 0 });
@@ -439,7 +505,7 @@ pub(crate) mod tests {
             view_heap: 0,
             sampler_heap: 0,
         };
-        let context = stage.context(&inputs, 0x1_2000_0040);
+        let context = stage.context(&inputs, 0x1_2000_0040, 0);
         assert_eq!(context[32], 1);
         assert_eq!(context[33], 0);
         assert_eq!((context[34], context[35]), (0x2000_0040, 1));
@@ -448,6 +514,43 @@ pub(crate) mod tests {
             reads_code: false,
             ..stage
         };
-        assert_eq!(quiet.context(&inputs, 0x1_2000_0040)[34], 0);
+        assert_eq!(quiet.context(&inputs, 0x1_2000_0040, 0)[34], 0);
+    }
+
+    /// Parameters from the spill start on fill the spill table, counted
+    /// from its start, and the context names the table; others stay in
+    /// user data.
+    #[test]
+    fn spills_past_the_registers() {
+        let layout = [
+            parameter(RootKind::Constants, 2, 3, 2, 0),
+            parameter(RootKind::Descriptor, 16, 2, 2, 0),
+            parameter(RootKind::Constants, 20, 1, 4, 0),
+        ];
+        let (recipe, skipped) = Recipe::of(&layout, 16);
+        assert_eq!(skipped, []);
+        assert!(recipe.spills());
+        let root = console_root();
+        let mut arguments = [0_u64; 64];
+        arguments[2] = 0xAB_CDEF_0123;
+        let constants: [u32; 64] = std::array::from_fn(|index| 100 + u32::try_from(index).unwrap());
+        let inputs = RootInputs {
+            root: &root,
+            arguments: &arguments,
+            constants: &constants,
+            view_heap: 0,
+            sampler_heap: 0,
+        };
+        let mut table = [0; super::SPILL_DWORDS];
+        assert_eq!(recipe.spill(&inputs, &mut table), 8);
+        assert_eq!(&table[..8], &[0xCDEF_0123, 0xAB, 0, 0, 100, 101, 102, 103]);
+        let stage = StageInfo {
+            recipe,
+            ..StageInfo::plain(0)
+        };
+        let context = stage.context(&inputs, 0, 0x1_2000_0040);
+        assert_eq!(&context[..4], &[0x2000_0040, 1, 104, 105]);
+        let (quiet, _) = Recipe::of(&layout, 0);
+        assert!(!quiet.spills());
     }
 }
