@@ -520,6 +520,7 @@ dependencies = [
  "ravana-input",
  "ravana-loader",
  "ravana-sys",
+ "ravana-title",
  "tracing",
  "windows",
 ]

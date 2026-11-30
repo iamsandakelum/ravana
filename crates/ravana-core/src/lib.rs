@@ -6,9 +6,11 @@ mod error;
 pub mod guard;
 pub mod logging;
 pub mod memory;
+pub mod output;
 pub mod progress;
 pub mod stats;
 
 pub use config::{Config, ConfigOverrides};
 pub use console::Console;
 pub use error::{CoreError, CoreResult};
+pub use output::Output;

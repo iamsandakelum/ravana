@@ -8,6 +8,7 @@ mod cpu;
 mod crash;
 mod image;
 mod library;
+mod output;
 mod stacks;
 mod stubs;
 
@@ -90,6 +91,7 @@ fn bootstrap() -> Result<u32, String> {
         "imports bound; running TLS callbacks"
     );
     library::start();
+    output::apply(image, console);
     let callbacks = image.tls_callbacks(&boot)?;
     let _ = TLS_CALLBACKS.set((image.base_address(), callbacks.clone()));
     run_tls_callbacks(image.base_address(), &callbacks, DLL_PROCESS_ATTACH);

@@ -8,7 +8,7 @@
   <img alt="Built for NVIDIA RTX" src="https://img.shields.io/badge/NVIDIA%20RTX-40%20and%2050%20series-76B900?style=for-the-badge&logo=nvidia&logoColor=white">
   <img alt="DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-5C2D91?style=for-the-badge">
   <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-107C10?style=for-the-badge&logo=xbox&logoColor=white">
-  <img alt="4K output" src="https://img.shields.io/badge/Output-3840%C3%972160-1F6FEB?style=for-the-badge">
+  <img alt="2160p, 1440p or 1080p output, as the display takes" src="https://img.shields.io/badge/Output-2160p%20%C2%B7%201440p%20%C2%B7%201080p-1F6FEB?style=for-the-badge">
   <img alt="Hybrid processors" src="https://img.shields.io/badge/Hybrid%20CPUs-P%20and%20E%20cores-0071C5?style=for-the-badge">
   <img alt="Works offline" src="https://img.shields.io/badge/Works-offline-2EA043?style=for-the-badge">
   <img alt="One program" src="https://img.shields.io/badge/One%20program-ravana.exe-6F42C1?style=for-the-badge">
@@ -138,6 +138,15 @@ being comfortably playable:
   means turning on G-SYNC Compatible in the NVIDIA Control Panel (Display, Set
   up G-SYNC, enable for full screen mode); where the Control Panel will not
   allow it, set the display to 60 or 120 Hz instead.
+- **Output size.** Like a Series X plugged into your display, the game makes
+  its picture at the size the display takes: 2160p on a 4K display, 1440p on
+  a 1440p or 1600p one, ultrawides included, and 1080p on smaller ones. Its
+  scene keeps the Series X's 2560 by 1440 at 1440p and 2160p, and below 2160p
+  its menus and HUD are drawn at 4K and laid over the picture, as the
+  console's display does. The picture is 16:9 and is shown pixel for pixel,
+  centred, with black bars where the display's shape differs: above and below
+  on a 16:10 display, at the sides on an ultrawide one. `output` in
+  `ravana.toml` picks one size for every display.
 - **Laptops.** On battery, laptops slow their processor and graphics card down.
   With a MUX switch or Advanced Optimus, Ravana's full screen lets the NVIDIA
   card drive the display itself, which is faster and smoother.
@@ -283,8 +292,11 @@ the same window:
 
 The game opens full screen on the display its window starts on, at that
 display's own resolution, and its frames go straight to the screen from the
-graphics card that draws them. Press <kbd>Alt</kbd>+<kbd>Enter</kbd> to put it
-in a window and again to go back.
+graphics card that draws them. Like a Series X plugged into that display, the
+game makes its picture at the size the display takes (2160p, 1440p or 1080p),
+and it is shown pixel for pixel, centred, with black bars where the display's
+shape differs. Press <kbd>Alt</kbd>+<kbd>Enter</kbd> to put it in a window and
+again to go back.
 
 That is where development stands today. Every request the game makes on the
 way in is answered (`stubbed=0`), the frame counter shows it running its own
@@ -336,6 +348,7 @@ game_dir = 'D:\Games\MyDump'      # your dump
 
 [game]
 console = "series-x"              # or "series-s"
+output = "auto"                   # or "2160p", "1440p", "1080p"
 ```
 
 Unknown keys are refused with a clear message rather than silently ignored.
@@ -347,6 +360,7 @@ place wins:
 | Game folder | `--game-dir` | `RAVANA_GAME_DIR` | `[paths] game_dir` |
 | Ravana's folder | `--home` | `RAVANA_HOME` | `[paths] home` |
 | Console | `--console` | `RAVANA_CONSOLE` | `[game] console` |
+| Output size | | `RAVANA_OUTPUT` | `[game] output` |
 | Settings file | `--config` | `RAVANA_CONFIG` | |
 | Log detail | | `RAVANA_LOG`, for example `info,storage=debug` | |
 | Start in a window | | `RAVANA_WINDOWED=1` | |
@@ -662,6 +676,7 @@ And two for shader and streaming reports:
 - [x] True fullscreen presentation on the discrete GPU
   - [x] Borderless full screen on the game's display at its own resolution, <kbd>Alt</kbd>+<kbd>Enter</kbd> for a window
   - [x] Frames straight to the display from the discrete GPU, the route logged
+  - [x] The game's output at the size the display takes (2160p, 1440p or 1080p), shown pixel for pixel, with its menus and HUD laid over it as the console's display does
   - [x] Every display named with its refresh range, frame times measured as presented and as shown
 
 **Platform**
