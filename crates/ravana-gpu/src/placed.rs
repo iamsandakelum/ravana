@@ -1,9 +1,12 @@
 //! Textures the game places in its own memory and views with no resource
-//! (`CreatePlacedRaw*ViewX`): Ravana makes a resource of its own over the
-//! memory, once for each address and description, so the texture is made,
-//! uploaded, refreshed when the memory changes, and viewed like any texture
-//! the game makes. The description's padding words are left out of the
-//! key, so stack garbage there never makes a texture again.
+//! (`CreatePlacedRaw*ViewX`). Where a texture the GPU writes starts at the
+//! view's address with the same size, the view shows that texture, since
+//! the title's memory under it goes stale; elsewhere Ravana makes a
+//! resource of its own over the memory, once for each address and
+//! description, so the texture is made, uploaded, refreshed when the
+//! memory changes, and viewed like any texture the game makes. The
+//! description's padding words are left out of the key, so stack garbage
+//! there never makes a texture again.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -23,6 +26,10 @@ const PADDING: [usize; 2] = [1, 13];
 /// How many placed textures are described in the log.
 const LOGGED: u64 = 16;
 
+/// How many placed views of textures the GPU writes in another format are
+/// described in the log.
+const HIDDEN_LOGGED: u64 = 8;
+
 /// A placed texture's address and description, padding left out.
 type Key = (u64, [u32; 14]);
 
@@ -30,24 +37,106 @@ type Key = (u64, [u32; 14]);
 /// as addresses.
 static PLACED: Mutex<Option<HashMap<Key, usize>>> = Mutex::new(None);
 
+/// A texture the GPU writes: its resource, and where the resource keeps
+/// its state, as addresses.
+#[derive(Debug, Clone, Copy)]
+struct Written {
+    /// The resource.
+    resource: usize,
+    /// Its state.
+    state: usize,
+}
+
+/// The textures the GPU writes, by the title address each starts at.
+static WRITTEN: Mutex<Option<HashMap<u64, Vec<Written>>>> = Mutex::new(None);
+
 /// Placed textures made so far.
 static MADE: AtomicU64 = AtomicU64::new(0);
 
-/// The resource of Ravana's over the texture of description `desc` the
-/// game placed at title address `address`, made the first time; `None`
-/// when no resource can be made of it.
-pub(crate) fn resource(desc: [u32; 14], address: u64) -> Option<*mut c_void> {
+/// Placed views shown through a texture the GPU writes, so far.
+static ALIASED: AtomicU64 = AtomicU64::new(0);
+
+/// Placed views of textures the GPU writes in a format their PC texture
+/// cannot show, so far.
+static HIDDEN: AtomicU64 = AtomicU64::new(0);
+
+/// Placed textures and views so far.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Placed {
+    /// Textures made over the game's memory.
+    pub(crate) made: u64,
+    /// Views shown through a texture the GPU writes.
+    pub(crate) aliased: u64,
+    /// Views of textures the GPU writes in a format their PC texture
+    /// cannot show.
+    pub(crate) hidden: u64,
+}
+
+/// The placed textures and views so far.
+pub(crate) fn counts() -> Placed {
+    Placed {
+        made: MADE.load(Ordering::Relaxed),
+        aliased: ALIASED.load(Ordering::Relaxed),
+        hidden: HIDDEN.load(Ordering::Relaxed),
+    }
+}
+
+/// Notes `resource`, a texture the GPU writes keeping its state at
+/// `state`, as starting at title address `address`.
+pub(crate) fn note_written(address: u64, resource: *mut c_void, state: usize) {
+    let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+    written
+        .get_or_insert_with(HashMap::new)
+        .entry(address)
+        .or_default()
+        .push(Written {
+            resource: resource.expose_provenance(),
+            state,
+        });
+}
+
+/// Forgets the texture the GPU writes that keeps its state at `state` and
+/// starts at title address `address`.
+pub(crate) fn forget_written(address: u64, state: usize) {
+    let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(map) = written.as_mut() else {
+        return;
+    };
+    if let Some(list) = map.get_mut(&address) {
+        list.retain(|entry| entry.state != state);
+        if list.is_empty() {
+            map.remove(&address);
+        }
+    }
+}
+
+/// The resource a placed view of console format `format` shows of the
+/// texture of description `desc` the game placed at title address
+/// `address`: a texture the GPU writes there at that size, or else one of
+/// Ravana's over the memory, made the first time.
+///
+/// # Errors
+///
+/// Returns why the view shows nothing.
+pub(crate) fn resource(
+    desc: [u32; 14],
+    address: u64,
+    format: u32,
+) -> Result<*mut c_void, &'static str> {
     if address == 0 {
-        return None;
+        return Err("it has no address");
     }
     let mut key = desc;
     for word in PADDING {
         key[word] = 0;
     }
+    if let Some(shown) = written_at(&key, address, format) {
+        return shown;
+    }
     let mut placed = PLACED.lock().unwrap_or_else(PoisonError::into_inner);
     let map = placed.get_or_insert_with(HashMap::new);
     if let Some(&resource) = map.get(&(address, key)) {
-        return Some(std::ptr::with_exposed_provenance_mut(resource));
+        return Ok(std::ptr::with_exposed_provenance_mut(resource));
     }
     let iid = ID3D12Resource::IID;
     let aligned = aligned(&key);
@@ -64,7 +153,7 @@ pub(crate) fn resource(desc: [u32; 14], address: u64) -> Option<*mut c_void> {
         )
     };
     if made != S_OK || out.is_null() {
-        return None;
+        return Err("Ravana cannot make it");
     }
     map.insert((address, key), out.expose_provenance());
     if MADE.fetch_add(1, Ordering::Relaxed) < LOGGED {
@@ -85,7 +174,55 @@ pub(crate) fn resource(desc: [u32; 14], address: u64) -> Option<*mut c_void> {
             "a placed texture"
         );
     }
-    Some(out)
+    Ok(out)
+}
+
+/// What a placed view of console format `format` shows of description
+/// `key` at `address` when a texture the GPU writes starts there at the
+/// same size: that texture when its PC texture shows the format, else
+/// nothing; `None` when no such texture starts there.
+fn written_at(
+    key: &[u32; 14],
+    address: u64,
+    format: u32,
+) -> Option<Result<*mut c_void, &'static str>> {
+    let written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let found = written.as_ref()?.get(&address)?;
+    let width = u64::from(key[4]) | u64::from(key[5]) << 32;
+    let mut sized = None;
+    for entry in found {
+        let resource = std::ptr::with_exposed_provenance_mut::<c_void>(entry.resource);
+        let Some(host) = (unsafe { crate::resource::host_texture(resource) }) else {
+            continue;
+        };
+        let pc = unsafe { host.resource().GetDesc() };
+        if pc.Width != width
+            || pc.Height != key[6]
+            || u32::from(pc.DepthOrArraySize) != key[7] & 0xFFFF
+        {
+            continue;
+        }
+        if host.shows(format) {
+            ALIASED.fetch_add(1, Ordering::Relaxed);
+            return Some(Ok(resource));
+        }
+        sized = Some(pc.Format.0);
+    }
+    let own = sized?;
+    if HIDDEN.fetch_add(1, Ordering::Relaxed) < HIDDEN_LOGGED {
+        tracing::debug!(
+            target: "d3d12",
+            address = format_args!("{address:#x}"),
+            width,
+            height = key[6],
+            format,
+            gpu_format = own,
+            "a placed view of a texture the GPU writes in a format its PC texture cannot show"
+        );
+    }
+    Some(Err(
+        "the GPU writes it in a format its PC texture cannot show",
+    ))
 }
 
 /// Description `desc` in 8-byte words, aligned as a [`ResourceDesc`].
@@ -93,14 +230,57 @@ fn aligned(desc: &[u32; 14]) -> [u64; 7] {
     std::array::from_fn(|index| u64::from(desc[index * 2]) | u64::from(desc[index * 2 + 1]) << 32)
 }
 
-/// Placed textures made so far.
-pub(crate) fn made() -> u64 {
-    MADE.load(Ordering::Relaxed)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::ffi::c_void;
+
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+    use windows::core::Interface;
+
     use super::resource;
+    use crate::resource::ResourceState;
+
+    /// A 64x64 2D texture of console format `format` with resource flags
+    /// `flags`, its padding words holding garbage.
+    const fn texture(format: u32, flags: u32) -> [u32; 14] {
+        [
+            3,
+            0xDEAD,
+            0,
+            0,
+            64,
+            0,
+            64,
+            1 | 1 << 16,
+            format,
+            1,
+            0,
+            0,
+            flags,
+            0xBEEF,
+        ]
+    }
+
+    /// A texture the GPU writes made at title address `address` from
+    /// description `desc`.
+    fn written(address: u64, desc: [u32; 14]) -> *mut c_void {
+        let iid = ID3D12Resource::IID;
+        let aligned = super::aligned(&desc);
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let made = unsafe {
+            crate::resource::create_at_address(
+                std::ptr::null_mut(),
+                address,
+                aligned.as_ptr().cast(),
+                0,
+                std::ptr::null(),
+                &raw const iid,
+                &raw mut out,
+            )
+        };
+        assert_eq!(made, crate::object::S_OK);
+        out
+    }
 
     /// One resource stands for each placed texture whatever its padding
     /// words hold, and a placed view of it names a group of views.
@@ -111,27 +291,12 @@ mod tests {
         };
         crate::title::attach_for_tests(host.device());
         let memory = crate::own::copy(&vec![0; 65_536], 65_536).unwrap();
-        let desc: [u32; 14] = [
-            3,
-            0xDEAD,
-            0,
-            0,
-            64,
-            0,
-            64,
-            1 | 1 << 16,
-            28,
-            1,
-            0,
-            0,
-            0,
-            0xBEEF,
-        ];
-        let first = resource(desc, memory).unwrap();
+        let desc = texture(28, 0);
+        let first = resource(desc, memory, 28).unwrap();
         let mut padded = desc;
         padded[1] = 7;
         padded[13] = 9;
-        assert_eq!(resource(padded, memory), Some(first));
+        assert_eq!(resource(padded, memory, 28), Ok(first));
         let low = u32::try_from(memory & 0xFFFF_FFFF).unwrap();
         let high = u32::try_from(memory >> 32).unwrap();
         let view: [u32; 16] = [28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, low, high, 0, 0, 0, 0];
@@ -150,5 +315,23 @@ mod tests {
         assert!(
             crate::group::named(&slot).is_some_and(|(group, written)| group >= nothing && !written)
         );
+    }
+
+    /// A placed view over a texture the GPU writes at the same size shows
+    /// that texture in a format of its family, nothing in another, and
+    /// Ravana's own texture once it is gone.
+    #[test]
+    fn shows_textures_the_gpu_writes() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        crate::title::attach_for_tests(host.device());
+        let memory = crate::own::copy(&vec![0; 65_536], 65_536).unwrap();
+        let gpu = written(memory, texture(42, 4));
+        assert_eq!(resource(texture(41, 0), memory, 41), Ok(gpu));
+        assert!(resource(texture(67, 0), memory, 67).is_err());
+        assert_eq!(unsafe { crate::object::release::<ResourceState>(gpu) }, 0);
+        let own = resource(texture(41, 0), memory, 41).unwrap();
+        assert!(unsafe { crate::resource::written_texture(own) }.is_none());
     }
 }

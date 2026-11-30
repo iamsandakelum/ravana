@@ -225,7 +225,7 @@ static UNFIT: AtomicU64 = AtomicU64::new(0);
 /// How many views the card would not take are described in the log.
 const UNFIT_LOGGED: u64 = 16;
 
-/// Placed views of textures Ravana could not make, since the start.
+/// Placed views of textures that show nothing, since the start.
 static PLACED_TEXTURES: AtomicU64 = AtomicU64::new(0);
 
 /// How many placed views of textures are described in the log.
@@ -242,8 +242,8 @@ pub(crate) struct TextureViews {
     pub(crate) groups: u64,
     /// Of those of nothing, the views the card would not take.
     pub(crate) unfit: u64,
-    /// Textures made over memory the game placed them in itself.
-    pub(crate) placed: u64,
+    /// Placed textures and views.
+    pub(crate) placed: crate::placed::Placed,
 }
 
 /// The texture views written so far.
@@ -253,7 +253,7 @@ pub(crate) fn texture_views() -> TextureViews {
         unnamed: UNNAMED.load(Ordering::Relaxed),
         groups: GROUPS.load(Ordering::Relaxed),
         unfit: UNFIT.load(Ordering::Relaxed),
-        placed: crate::placed::made(),
+        placed: crate::placed::counts(),
     }
 }
 
@@ -532,8 +532,8 @@ fn placed_address(view: &[u32; 16]) -> u64 {
 
 /// Writes at `destination` the T# of placed view `view`, writable or not,
 /// of the texture of resource description `resource` the game placed at the
-/// view's address, through the resource Ravana makes over it; a view of
-/// nothing, noted, when there is none.
+/// view's address, through the resource the view shows; a view of nothing,
+/// noted, when there is none.
 ///
 /// # Safety
 ///
@@ -545,15 +545,24 @@ unsafe fn write_placed_texture(
     writable: bool,
     destination: u64,
 ) {
-    let made = (!resource.is_null())
-        .then(|| unsafe { resource.read_unaligned() })
-        .and_then(|desc| crate::placed::resource(desc, placed_address(view)));
-    if let Some(made) = made {
-        let mut desc = [0_u32; 10];
-        desc.copy_from_slice(&view[..10]);
-        unsafe { write_texture_view(made, &desc, writable, destination) };
-        return;
-    }
+    let shown = if resource.is_null() {
+        Err("it comes with no description")
+    } else {
+        crate::placed::resource(
+            unsafe { resource.read_unaligned() },
+            placed_address(view),
+            view[0],
+        )
+    };
+    let why = match shown {
+        Ok(shown) => {
+            let mut desc = [0_u32; 10];
+            desc.copy_from_slice(&view[..10]);
+            unsafe { write_texture_view(shown, &desc, writable, destination) };
+            return;
+        }
+        Err(why) => why,
+    };
     if PLACED_TEXTURES.fetch_add(1, Ordering::Relaxed) < PLACED_LOGGED {
         tracing::warn!(
             target: "d3d12",
@@ -561,7 +570,8 @@ unsafe fn write_placed_texture(
             format = view[0],
             address = format_args!("{:#x}", placed_address(view)),
             writable,
-            "a placed view of a texture Ravana cannot make; it shows nothing"
+            why,
+            "a placed view of a texture shows nothing"
         );
     }
     if destination != 0 {

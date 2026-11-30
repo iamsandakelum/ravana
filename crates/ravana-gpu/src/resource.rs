@@ -236,10 +236,13 @@ pub(crate) struct ResourceState {
 }
 
 impl Drop for ResourceState {
-    /// Lets go of the heap of a placed resource, and stops following the
-    /// texture's memory.
+    /// Lets go of the heap of a placed resource, stops following the
+    /// texture's memory, and forgets a texture the GPU writes.
     fn drop(&mut self) {
         crate::refresh::forget(std::ptr::from_ref(self).addr());
+        if texture::written_on_gpu(self.desc.flags) {
+            crate::placed::forget_written(self.address, std::ptr::from_ref(self).addr());
+        }
         if let Backing::Placed(heap) = self.backing {
             let _ = unsafe { release::<HeapState>(heap as *mut c_void) };
         }
@@ -406,7 +409,8 @@ pub(crate) unsafe fn read_desc(desc: *const ResourceDesc) -> Option<ResourceDesc
 }
 
 /// Makes a resource over `address`; a texture the GPU writes gets its PC
-/// texture now, in PC layout `layout`.
+/// texture now, in PC layout `layout`, and is noted at its address for
+/// placed views of the memory.
 ///
 /// # Safety
 ///
@@ -428,6 +432,7 @@ unsafe fn make(
     {
         let _ = host.set(texture::make(&texture, layout));
     }
+    let written = host.get().is_some_and(Option::is_some);
     let state = ResourceState {
         desc,
         address,
@@ -437,6 +442,10 @@ unsafe fn make(
         host,
     };
     let resource = Object::create(&RESOURCE_TABLE, state);
+    if written {
+        let state = unsafe { Object::<ResourceState>::get(resource) };
+        crate::placed::note_written(address, resource, std::ptr::from_ref(state).addr());
+    }
     unsafe { hand_over::<ResourceState>(resource, iid, out) }
 }
 
