@@ -340,10 +340,9 @@ fn in_order(wave64: bool) -> Option<usize> {
 /// With its ordered section, every pixel of every layer finds the layer
 /// before it last at its pixel: the sections run at each pixel in the
 /// order of the primitives, though pixels of several layers share a wave.
-/// Run by hand: it needs the rasterizer ordered views this card hangs on,
-/// off until that is understood.
+/// Run by hand, as it runs ordered views on the card.
 #[test]
-#[ignore = "needs rasterizer ordered views, off while this card hangs on them"]
+#[ignore = "runs rasterizer ordered views on the card; run by hand"]
 fn ordered_sections_keep_the_order_of_primitives_in_waves_of_32() {
     if let Some(wrong) = in_order(false) {
         assert_eq!(wrong, 0);
@@ -353,7 +352,7 @@ fn ordered_sections_keep_the_order_of_primitives_in_waves_of_32() {
 /// As in waves of 32, in waves of 64 whose lanes the PC carries one to a
 /// pixel. Run by hand, as in waves of 32.
 #[test]
-#[ignore = "needs rasterizer ordered views, off while this card hangs on them"]
+#[ignore = "runs rasterizer ordered views on the card; run by hand"]
 fn ordered_sections_keep_the_order_of_primitives_in_waves_of_64() {
     if let Some(wrong) = in_order(true) {
         assert_eq!(wrong, 0);
@@ -409,10 +408,13 @@ const ORDERED_VIEWS: u64 = 0x1000;
 
 /// A section makes rasterizer ordered views only while ordering by views
 /// is on: game memory read in it, as the console's sections read their
-/// descriptors, as much as the images it writes.
+/// descriptors, as much as the images it writes. What it reads goes out
+/// with the pixel, so the read stays in the program.
 #[test]
 fn sections_order_views_only_while_ordering_by_views_is_on() {
-    let translation = section_with(&smem("s_load_dwordx2", 24, 2, NULL, 0)).unwrap();
+    let mut words = smem("s_load_dwordx2", 24, 2, NULL, 0).to_vec();
+    words.push(vop1("v_mov_b32", 2, 24));
+    let translation = section_with(&words).unwrap();
     let container = Container::parse(&translation.container).unwrap();
     let part = container.part(Tag::SFI0).unwrap();
     let features = u64::from_le_bytes(part[..8].try_into().unwrap());

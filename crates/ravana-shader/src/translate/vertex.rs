@@ -388,7 +388,7 @@ mod tests {
         DPP8, LITERAL, dpp8, ds, inline, ordered_pixel, plain_pixel, sop1, sop2, sopc, sopp, v,
         vop1, vop3,
     };
-    use crate::translate::{Refusal, Translation, translate};
+    use crate::translate::{ORDERED_SPACE, ORDERED_SPACES, Refusal, Translation, translate};
 
     /// `s_swappc_b64 s[4:5], s[4:5]`: the call of the fetch program.
     const FETCH: u32 = 0xBE84_2104;
@@ -499,7 +499,8 @@ mod tests {
     }
 
     /// The driver takes the program in a pipeline with a pixel program, one
-    /// writing through rasterizer ordered views in an ordered section too.
+    /// writing through rasterizer ordered views in an ordered section too,
+    /// under a root signature with the table of ordered views as the PC's.
     /// Skipped without a Direct3D 12 device.
     #[test]
     fn builds_a_pipeline() {
@@ -512,13 +513,20 @@ mod tests {
             kind: ravana_d3d::InputKind::Float,
             columns: 4,
         }];
+        let parameters = [
+            ravana_d3d::RootParameter::Cbv(0),
+            ravana_d3d::RootParameter::HeapViews {
+                first: ORDERED_SPACE,
+                count: ORDERED_SPACES,
+            },
+        ];
         for pixel in [plain_pixel(), ordered_pixel()] {
             ravana_d3d::GraphicsProgram::vertex(
                 &gpu,
                 &passthrough().container,
                 &pixel,
                 &inputs,
-                &[ravana_d3d::RootParameter::Cbv(0)],
+                &parameters,
                 true,
             )
             .unwrap();

@@ -26,7 +26,8 @@ use windows::core::Interface;
 use super::Recorder;
 use super::timing::Label;
 use crate::pipeline::{
-    ConsoleRoot, Pipeline, PipelineKind, RootInputs, Topology, console_root_of, pipeline_of, roots,
+    ConsoleRoot, ORDERED, Pipeline, PipelineKind, RootInputs, Topology, console_root_of,
+    pipeline_of, roots,
 };
 use crate::stats::Histogram;
 use crate::target::View;
@@ -513,6 +514,9 @@ pub(crate) struct Bound {
     heaps: bool,
     /// Whether the graphics and compute root signatures are set.
     roots: [bool; 2],
+    /// Whether the graphics table of ordered views points at the view
+    /// heap set.
+    ordered: bool,
     /// The PC pipeline set, as an address.
     pipeline: usize,
     /// The primitive topology set.
@@ -534,6 +538,7 @@ impl Default for Bound {
         Self {
             heaps: false,
             roots: [false; 2],
+            ordered: false,
             pipeline: 0,
             topology: -1,
             dirty: dirty::ALL,
@@ -921,6 +926,7 @@ impl Recorder {
                 ]);
             }
             self.bound.heaps = true;
+            self.bound.ordered = false;
         }
         if !self.bound.roots[point] {
             if point == COMPUTE {
@@ -929,8 +935,14 @@ impl Recorder {
             } else {
                 unsafe { list.SetGraphicsRootSignature(&roots.graphics) };
                 self.bound.contexts = [None; 3];
+                self.bound.ordered = false;
             }
             self.bound.roots[point] = true;
+        }
+        if point == GRAPHICS && !self.bound.ordered {
+            let start = unsafe { views.heap().GetGPUDescriptorHandleForHeapStart() };
+            unsafe { list.SetGraphicsRootDescriptorTable(ORDERED, start) };
+            self.bound.ordered = true;
         }
         Ok(list)
     }

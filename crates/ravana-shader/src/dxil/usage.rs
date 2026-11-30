@@ -29,11 +29,16 @@ pub enum Need {
     HeapAtomic64,
     /// Views whose accesses at a pixel come in primitive order.
     RasterizerOrdered,
+    /// More than eight views for writing bound by register: a table of
+    /// them over the whole heap.
+    ManyViews,
+    /// Raw or structured buffers bound by register.
+    BoundBuffers,
 }
 
 impl Need {
     /// Every need.
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 13] = [
         Self::Int64,
         Self::Doubles,
         Self::Wave,
@@ -45,6 +50,8 @@ impl Need {
         Self::TypedAtomic64,
         Self::HeapAtomic64,
         Self::RasterizerOrdered,
+        Self::ManyViews,
+        Self::BoundBuffers,
     ];
 
     /// Its bit in a [`Usage`].
@@ -66,6 +73,8 @@ impl Need {
             Self::TypedAtomic64 => 0x800_0000,
             Self::HeapAtomic64 => 0x1_0000_0000,
             Self::RasterizerOrdered => 0x4_0000,
+            Self::ManyViews => 0x8000,
+            Self::BoundBuffers => 0x10,
         }
     }
 
@@ -83,6 +92,8 @@ impl Need {
             Self::TypedAtomic64 => 0x40_0000,
             Self::HeapAtomic64 => 0x1000_0000,
             Self::RasterizerOrdered => 0x1000,
+            Self::ManyViews => 0x8,
+            Self::BoundBuffers => 0,
         }
     }
 }
@@ -92,6 +103,13 @@ const RAW_BUFFER: u32 = 11;
 
 /// The flag of a handle's kind that makes it rasterizer ordered.
 const ORDERED: i64 = 1 << 13;
+
+/// The resource class of views for writing in a binding.
+const UAV_CLASS: i64 = 1;
+
+/// How many views for writing a program may bind by register without
+/// declaring more.
+const MANY_VIEWS: i64 = 8;
 
 /// The kind code of a structured buffer's handle.
 const STRUCTURED_BUFFER: u32 = 12;
@@ -162,6 +180,12 @@ impl Module {
                 {
                     usage.add(Need::RasterizerOrdered);
                 }
+                if name == "dx.op.annotateHandle" && self.bound_buffer(arguments) {
+                    usage.add(Need::BoundBuffers);
+                }
+                if name == "dx.op.createHandleFromBinding" && self.binds_many_views(arguments) {
+                    usage.add(Need::ManyViews);
+                }
                 if name == "dx.op.createHandleFromHeap" {
                     let sampler = arguments.get(2).and_then(|&value| self.int_value(value));
                     usage.add(if sampler.is_some_and(|value| value != 0) {
@@ -188,6 +212,43 @@ impl Module {
         };
         self.properties_kind(arguments)
             .is_some_and(|kind| kind & 0x1000 != 0)
+    }
+
+    /// Whether an `annotateHandle` call with `arguments` makes a raw or
+    /// structured buffer of a handle bound by register.
+    fn bound_buffer(&self, arguments: &[Value]) -> bool {
+        let raw = self
+            .properties_kind(arguments)
+            .and_then(|kind| u32::try_from(kind & 0xFF).ok())
+            .is_some_and(|kind| matches!(kind, RAW_BUFFER | STRUCTURED_BUFFER));
+        let bound = match arguments.get(1).and_then(|&handle| self.op_of(handle)) {
+            Some(Op::Call(Value::Function(function), _)) => {
+                self.functions[*function as usize].name == "dx.op.createHandleFromBinding"
+            }
+            _ => false,
+        };
+        raw && bound
+    }
+
+    /// Whether a `createHandleFromBinding` call with `arguments` binds a
+    /// range of more than eight views for writing.
+    fn binds_many_views(&self, arguments: &[Value]) -> bool {
+        let Some(&Value::Constant(at)) = arguments.get(1) else {
+            return false;
+        };
+        let Some((_, Constant::Aggregate(fields))) = self.constants.get(at as usize) else {
+            return false;
+        };
+        let field = |index: usize| {
+            fields
+                .get(index)
+                .and_then(|&value| self.int_value(value))
+                .map(|value| value & 0xFFFF_FFFF)
+        };
+        matches!(
+            (field(0), field(1), field(3)),
+            (Some(lower), Some(upper), Some(UAV_CLASS)) if upper >= lower + MANY_VIEWS
+        )
     }
 
     /// The kind and flags an `annotateHandle` call with `arguments` gives.

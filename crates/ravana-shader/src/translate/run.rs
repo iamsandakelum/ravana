@@ -12,7 +12,7 @@ use ravana_d3d::{
 use super::image::SAMPLER_SLOT;
 use super::memory::DIRECTORY_SLOT;
 use super::scalar::POPS_PACKER;
-use super::{CONTEXT_BYTES, StaticSampler, Translation, translate};
+use super::{CONTEXT_BYTES, ORDERED_SPACE, ORDERED_SPACES, StaticSampler, Translation, translate};
 use crate::isa::Encoding;
 use crate::native::{Dispatch, Program, Stage, StageIo};
 use crate::signature::{Signature, SignatureElement, Signatures};
@@ -646,12 +646,16 @@ pub(crate) fn draw(
 ) {
     let [vertex, pixel] = stages;
     let bound = bind(gpu, &stages, (user, memory), images, &[]);
+    let ordered = RootParameter::HeapViews {
+        first: ORDERED_SPACE,
+        count: ORDERED_SPACES,
+    };
     let program = GraphicsProgram::vertex(
         gpu,
         &vertex.container,
         &pixel.container,
         inputs,
-        &[RootParameter::Cbv(0)],
+        &[RootParameter::Cbv(0), ordered],
         true,
     )
     .unwrap();
@@ -659,11 +663,20 @@ pub(crate) fn draw(
     let buffer = Buffer::committed(gpu, MemoryKind::Upload, bytes, false).unwrap();
     assert!(buffer.write(0, vertices));
     let count = u32::try_from(vertices.len()).unwrap() / stride;
+    let offsets: Vec<u32> = inputs
+        .iter()
+        .scan(0, |at, input| {
+            let offset = *at;
+            *at += 4 * u32::from(input.columns);
+            Some(offset)
+        })
+        .collect();
     gpu.run(|commands| {
         commands.use_heaps(&bound.views, &bound.samplers);
         commands.use_graphics(&program);
         commands.graphics_root_cbv(0, &bound.context);
-        commands.draw_triangles(&buffer, stride, count, [size, size]);
+        commands.graphics_root_heap(1, &bound.views);
+        commands.draw_triangles((&buffer, stride, &offsets), count, [size, size]);
     })
     .unwrap();
 }

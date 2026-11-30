@@ -735,9 +735,9 @@ all of them from the game's 393 MB archive and decodes their 26,084 programs,
 Translation is complete: all 26,084 programs (compute, pixel, vertex, mesh
 and geometry, with texture sampling and gathers at any level, image loads,
 stores and atomics, the console's ray-tracing node tests, primitive-ordered
-shading (its ordering held back for now, as it hangs the card), 16-bit
-and 64-bit maths in every rounding mode and cross-lane operations) become PC
-programs, and every one of them passes Microsoft's validator.
+shading through rasterizer ordered views, 16-bit and 64-bit maths in every
+rounding mode and cross-lane operations) become PC programs, and every one of
+them passes Microsoft's validator.
 
 The game's pipelines: at boot it asks for about 71,000 of them through four
 different calls, and draws with a few thousand. Ravana answers each call in

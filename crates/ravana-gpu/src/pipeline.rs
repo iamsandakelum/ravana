@@ -46,7 +46,7 @@ use self::describe::{Description, Method};
 pub(crate) use self::make::{Pipeline, next_frame, take_frame_wait};
 use self::program::Source;
 pub(crate) use self::recipe::{RootInputs, SPILL_DWORDS, StageInfo};
-pub(crate) use self::root::{ConsoleRoot, roots};
+pub(crate) use self::root::{ConsoleRoot, ORDERED, roots};
 pub(crate) use self::state::Topology;
 pub(crate) use self::warm::run as warm;
 use self::why::Why;

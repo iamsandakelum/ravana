@@ -34,7 +34,6 @@
 
 use super::{EXEC_LO, Refusal, Translator};
 use crate::dxil::op::Operation;
-use crate::dxil::op::properties::RASTERIZER_ORDERED;
 use crate::dxil::{Binary, Block, Cast, Predicate, Replaced, Value};
 use crate::isa::{Instruction, Op, bits, byte};
 
@@ -110,10 +109,11 @@ const SAMPLER: u32 = 14;
 const UAV: u32 = 0x1000;
 
 /// Whether the views an ordered section writes are made rasterizer
-/// ordered. Off while this PC's card hangs drawing them: the section's
-/// accesses go to plain views, which may leave overlapping pixels out of
-/// order but never stop the card.
-pub(super) const ORDER_BY_VIEWS: bool = false;
+/// ordered, taken through the tables of the ordered register spaces: this
+/// card hangs on ordered views taken from the heap by index. Off, the
+/// section's accesses go to plain views, which may leave overlapping
+/// pixels out of order.
+pub(super) const ORDER_BY_VIEWS: bool = true;
 
 /// The property flag of a comparison sampler.
 const COMPARISON: u32 = 0x8000;
@@ -617,6 +617,9 @@ impl Translator<'_> {
     /// A handle to heap descriptor `index`, of the sampler heap when
     /// `sampler`, with resource properties `properties`.
     fn heap_handle(&mut self, index: Value, sampler: bool, properties: [u32; 2]) -> Value {
+        if ORDER_BY_VIEWS && self.ordering && properties[0] & UAV != 0 {
+            return self.ordered_handle(index, false, properties);
+        }
         let handle = self.created_handle(index, sampler);
         self.annotated(handle, properties)
     }
@@ -636,13 +639,8 @@ impl Translator<'_> {
         )
     }
 
-    /// `handle` with resource properties `properties`; a view for writing
-    /// made in an ordered section is rasterizer ordered when
-    /// [`ORDER_BY_VIEWS`] says so.
-    fn annotated(&mut self, handle: Value, mut properties: [u32; 2]) -> Value {
-        if ORDER_BY_VIEWS && self.ordering && properties[0] & UAV != 0 {
-            properties[0] |= RASTERIZER_ORDERED;
-        }
+    /// `handle` with resource properties `properties`.
+    fn annotated(&mut self, handle: Value, properties: [u32; 2]) -> Value {
         let types = self.types;
         let props = self.module.properties_type();
         let [kind, shape] = properties.map(|value| self.int(value));
