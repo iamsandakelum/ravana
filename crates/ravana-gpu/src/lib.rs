@@ -111,8 +111,8 @@ pub fn warm(spec: &str) -> u32 {
     pipeline::warm(spec)
 }
 
-/// Tells the logo on the start screen that the game took a press of A or
-/// Y, which leave that screen.
+/// Tells the logo on the start screen that the game took a press of A,
+/// which leaves that screen.
 pub fn start_screen_left() {
     splash::pressed();
 }

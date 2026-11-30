@@ -306,9 +306,9 @@ RTX 5070 Laptop GPU on 2560x1600 @ 240 Hz at ASUS ROG Strix G16 display".
 That is where development stands today. Every request the game makes on the
 way in is answered (`stubbed=0`), the frame counter shows it running its own
 frame loop at 30 frames per second, and its start screen is drawn and shown.
-While it waits for you to press Enter or pick an account, Ravana's logo fills
-the empty space above the prompts, drawn over the game's own picture; it is
-gone, with all its memory, the moment you move on. The log names each display,
+While it waits for you to press Enter, Ravana's logo is drawn above the
+prompts, over the game's own picture; it is gone, with all its memory, the
+moment you move on. The log names each display,
 the route frames take to it (`presented through: direct scanout` or
 `composed`) and how even the frames are.
 

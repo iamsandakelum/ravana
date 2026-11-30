@@ -10,7 +10,7 @@
 //! the start screen, one whose prompts the game leaves out for a frame
 //! included. The verdicts also come back a few frames later,
 //! without a wait, to tell when the screen was first seen. From then the first press of A
-//! or Y the game takes, Enter included, fades the logo out over 150 ms; a
+//! the game takes, Enter included, fades the logo out over 150 ms; a
 //! picture that stops being the start screen without one frees it after
 //! six frames; and when the game draws its world without the screen ever
 //! showing, the look stops. The programs and the logo are made on helper
@@ -40,10 +40,10 @@ use self::gpu::{Kit, Logo};
 use self::place::Rect;
 use self::state::{Phase, State, Why};
 
-/// Presses of A or Y the game has taken from the pad.
+/// Presses of A the game has taken from the pad.
 static PRESSES: AtomicU64 = AtomicU64::new(0);
 
-/// Counts a press of A or Y the game took.
+/// Counts a press of A the game took.
 pub(crate) fn pressed() {
     PRESSES.fetch_add(1, Ordering::Relaxed);
 }
@@ -59,7 +59,7 @@ enum Made {
 /// What a frame recorded, kept until its verdict is read back.
 #[derive(Debug, Clone, Copy)]
 struct Slot {
-    /// Presses of A or Y by then.
+    /// Presses of A by then.
     presses: u64,
     /// Where the logo goes in it.
     spot: Rect,
