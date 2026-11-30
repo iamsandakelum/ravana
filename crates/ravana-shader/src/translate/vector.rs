@@ -700,7 +700,8 @@ impl Translator<'_> {
     /// Lowers `v_readlane_b32`: a vector register's value in a lane a
     /// scalar names, read from the half holding that lane. A lane that
     /// `v_writelane_b32` filled, the register written no other way since,
-    /// gives the value written, whether or not the PC runs that lane.
+    /// gives the value written, whether or not the PC runs that lane: where
+    /// that is known while lowering, or the split plan says so.
     fn read_lane(&mut self, form: &Form) -> Result<(), Refusal> {
         let Destination::Scalar(register) = form.destination else {
             return Err(Refusal::Opcode("v_readlane_b32"));
@@ -724,7 +725,8 @@ impl Translator<'_> {
             .and_then(|key| self.slots.get(&key).copied());
         let filled = slot.map(|(value, valid)| (self.read(value), self.read(valid)));
         if let Some((value, valid)) = filled
-            && self.module.int_value(valid).is_some_and(|known| known != 0)
+            && (self.written.binary_search(&self.at).is_ok()
+                || self.module.int_value(valid).is_some_and(|known| known != 0))
         {
             self.set_scalar(register, value);
             return Ok(());

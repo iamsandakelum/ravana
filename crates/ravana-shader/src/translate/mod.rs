@@ -182,6 +182,9 @@ pub(crate) struct Translator<'a> {
     /// The offsets of the instructions the halves trade at, in order, and
     /// what they trade.
     trades: Vec<(u32, split::Trade)>,
+    /// The offsets of the lane reads of lanes a lane write surely wrote, in
+    /// order.
+    written: Vec<u32>,
     /// The group-shared array the halves trade through, once made.
     traded: Option<Value>,
     /// This PC lane's index in its wave.
@@ -331,6 +334,7 @@ fn translate_with(
     if let Some(plan) = split {
         translator.barriers.clone_from(&plan.barriers);
         translator.trades.clone_from(&plan.trades);
+        translator.written.clone_from(&plan.written);
     }
     translator.far_jumps = (0..instructions.len())
         .filter(|&at| {
@@ -433,6 +437,7 @@ impl<'a> Translator<'a> {
             upper: None,
             barriers: Vec::new(),
             trades: Vec::new(),
+            written: Vec::new(),
             traded: None,
             lane: undef,
             context: undef,
