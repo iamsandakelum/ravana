@@ -1,0 +1,799 @@
+//! The game's own pad layouts: for each layout the player can choose in
+//! its settings and each situation it knows, what every place on the pad
+//! does tapped and held, as the game's controls data lists them.
+
+use crate::action::Control;
+
+/// A place on the pad the layouts name: a button, a trigger or a stick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// The View button.
+    View,
+    /// The left shoulder button.
+    LeftShoulder,
+    /// The left trigger.
+    LeftTrigger,
+    /// The d-pad's up.
+    Up,
+    /// The d-pad's left.
+    Left,
+    /// The d-pad's down.
+    Down,
+    /// The d-pad's right.
+    Right,
+    /// The left stick, pressed.
+    LeftStickPress,
+    /// The left stick.
+    LeftStick,
+    /// The Menu button.
+    Menu,
+    /// The right shoulder button.
+    RightShoulder,
+    /// The right trigger.
+    RightTrigger,
+    /// The Y button.
+    Y,
+    /// The X button.
+    X,
+    /// The B button.
+    B,
+    /// The A button.
+    A,
+    /// The right stick, pressed.
+    RightStickPress,
+    /// The right stick.
+    RightStick,
+}
+
+impl Place {
+    /// The control it is, unless it is a stick.
+    #[must_use]
+    pub const fn control(self) -> Option<Control> {
+        let control = match self {
+            Self::View => Control::View,
+            Self::LeftShoulder => Control::LeftShoulder,
+            Self::LeftTrigger => Control::LeftTrigger,
+            Self::Up => Control::Up,
+            Self::Left => Control::Left,
+            Self::Down => Control::Down,
+            Self::Right => Control::Right,
+            Self::LeftStickPress => Control::LeftStickPress,
+            Self::Menu => Control::Menu,
+            Self::RightShoulder => Control::RightShoulder,
+            Self::RightTrigger => Control::RightTrigger,
+            Self::Y => Control::Y,
+            Self::X => Control::X,
+            Self::B => Control::B,
+            Self::A => Control::A,
+            Self::RightStickPress => Control::RightStickPress,
+            Self::LeftStick | Self::RightStick => return None,
+        };
+        Some(control)
+    }
+}
+
+/// What one place does in one situation: its action tapped and its
+/// action held, by the game's names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cell {
+    /// The place.
+    pub place: Place,
+    /// Its action tapped.
+    pub tap: Option<&'static str>,
+    /// Its action held.
+    pub hold: Option<&'static str>,
+}
+
+/// A cell of `place`.
+const fn cell(place: Place, tap: Option<&'static str>, hold: Option<&'static str>) -> Cell {
+    Cell { place, tap, hold }
+}
+
+/// The layouts the game offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Layout {
+    /// The standard layout.
+    #[default]
+    Standard,
+    /// The experimental layout.
+    Experimental,
+    /// The experimental layout for the left-handed.
+    LeftHanded,
+}
+
+impl Layout {
+    /// The layout `name` names in `ravana.toml`.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "standard" => Some(Self::Standard),
+            "experimental" => Some(Self::Experimental),
+            "experimental-left" => Some(Self::LeftHanded),
+            _ => None,
+        }
+    }
+}
+
+/// The situations the game's layouts tell apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Situation {
+    /// On foot.
+    OnFoot,
+    /// On foot, aiming.
+    OnFootAim,
+    /// Driving a car, boat or motorbike.
+    Vehicle,
+    /// Riding a bicycle.
+    Bicycle,
+    /// Flying.
+    Aircraft,
+    /// In a fist fight.
+    Melee,
+    /// Swimming.
+    Swimming,
+    /// Under a parachute.
+    Parachute,
+}
+
+/// What every place does in `situation` under `layout`.
+#[must_use]
+pub const fn cells(layout: Layout, situation: Situation) -> &'static [Cell] {
+    match (layout, situation) {
+        (Layout::Standard, Situation::OnFoot) => STANDARD_ON_FOOT,
+        (Layout::Standard, Situation::OnFootAim) => STANDARD_ON_FOOT_AIM,
+        (Layout::Standard, Situation::Vehicle) => STANDARD_VEHICLE,
+        (Layout::Standard, Situation::Bicycle) => STANDARD_BICYCLE,
+        (Layout::Standard, Situation::Aircraft) => STANDARD_AIRCRAFT,
+        (Layout::Standard, Situation::Melee) => STANDARD_MELEE,
+        (Layout::Standard, Situation::Swimming) => STANDARD_SWIMMING,
+        (Layout::Standard, Situation::Parachute) => STANDARD_PARACHUTE,
+        (Layout::Experimental, Situation::OnFoot) => EXPERIMENTAL_ON_FOOT,
+        (Layout::Experimental, Situation::OnFootAim) => EXPERIMENTAL_ON_FOOT_AIM,
+        (Layout::Experimental, Situation::Vehicle) => EXPERIMENTAL_VEHICLE,
+        (Layout::Experimental, Situation::Bicycle) => EXPERIMENTAL_BICYCLE,
+        (Layout::Experimental, Situation::Aircraft) => EXPERIMENTAL_AIRCRAFT,
+        (Layout::Experimental, Situation::Melee) => EXPERIMENTAL_MELEE,
+        (Layout::Experimental, Situation::Swimming) => EXPERIMENTAL_SWIMMING,
+        (Layout::Experimental, Situation::Parachute) => EXPERIMENTAL_PARACHUTE,
+        (Layout::LeftHanded, Situation::OnFoot) => LEFT_HANDED_ON_FOOT,
+        (Layout::LeftHanded, Situation::OnFootAim) => LEFT_HANDED_ON_FOOT_AIM,
+        (Layout::LeftHanded, Situation::Vehicle) => LEFT_HANDED_VEHICLE,
+        (Layout::LeftHanded, Situation::Bicycle) => LEFT_HANDED_BICYCLE,
+        (Layout::LeftHanded, Situation::Aircraft) => LEFT_HANDED_AIRCRAFT,
+        (Layout::LeftHanded, Situation::Melee) => LEFT_HANDED_MELEE,
+        (Layout::LeftHanded, Situation::Swimming) => LEFT_HANDED_SWIMMING,
+        (Layout::LeftHanded, Situation::Parachute) => LEFT_HANDED_PARACHUTE,
+    }
+}
+
+/// The cell of `place` in `situation` under `layout`, if it is listed.
+#[must_use]
+pub fn cell_at(layout: Layout, situation: Situation, place: Place) -> Option<&'static Cell> {
+    cells(layout, situation)
+        .iter()
+        .find(|cell| cell.place == place)
+}
+
+/// The standard layout, on foot.
+const STANDARD_ON_FOOT: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::LeftTrigger, None, Some("AIM")),
+    cell(Place::Up, Some("PHONE"), Some("PHONE_SCANNER")),
+    cell(Place::Left, Some("RADIO_TOGGLE"), Some("RADIO_MENU")),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(Place::Right, Some("DETONATE"), Some("SWITCH_CHARACTER")),
+    cell(Place::LeftStickPress, Some("DUCK"), Some("REST")),
+    cell(Place::LeftStick, Some("MOVE"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, Some("COVER"), None),
+    cell(Place::RightTrigger, Some("ATTACK"), None),
+    cell(Place::Y, Some("ENTER_INTERACT"), None),
+    cell(Place::X, Some("JUMP"), None),
+    cell(Place::B, Some("MELEE"), None),
+    cell(Place::A, Some("SPRINT"), None),
+    cell(Place::RightStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The standard layout, on foot while aiming.
+const STANDARD_ON_FOOT_AIM: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::LeftTrigger, None, Some("AIM")),
+    cell(Place::Up, Some("SCOPE_ZOOM_IN"), None),
+    cell(Place::Left, Some("SWITCH_SHOULDER"), None),
+    cell(Place::Down, Some("SCOPE_ZOOM_OUT"), None),
+    cell(Place::Right, Some("DETONATE"), None),
+    cell(Place::LeftStickPress, Some("DUCK_AIM"), None),
+    cell(Place::LeftStick, Some("MOVE"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, Some("COVER"), Some("QUICK_THROW")),
+    cell(Place::RightTrigger, Some("ATTACK"), None),
+    cell(Place::Y, Some("QUICK_SWAP"), None),
+    cell(Place::X, Some("JUMP"), None),
+    cell(Place::B, Some("MELEE"), None),
+    cell(Place::A, Some("SPRINT"), None),
+    cell(Place::RightStickPress, Some("ACCURATE_AIM"), None),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The standard layout, driving a car, boat or motorbike.
+const STANDARD_VEHICLE: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::LeftTrigger, Some("VEHICLE_BRAKE"), None),
+    cell(Place::Up, Some("PHONE"), Some("VEHICLE_ILO")),
+    cell(
+        Place::Left,
+        Some("VEHICLE_INDICATE_LEFT"),
+        Some("VEHICLE_MENU"),
+    ),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(
+        Place::Right,
+        Some("VEHICLE_INDICATE_RIGHT"),
+        Some("SWITCH_CHARACTER"),
+    ),
+    cell(Place::LeftStickPress, Some("VEHICLE_HORN"), None),
+    cell(Place::LeftStick, Some("VEHICLE_TURN"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, Some("ATTACK"), None),
+    cell(Place::RightTrigger, Some("VEHICLE_ACCELERATE"), None),
+    cell(Place::Y, Some("VEHICLE_EXIT"), None),
+    cell(Place::X, Some("VEHICLE_HEADLIGHTS"), Some("VEHICLE_DUCK")),
+    cell(Place::B, Some("MELEE"), None),
+    cell(Place::A, Some("VEHICLE_HANDBRAKE"), None),
+    cell(Place::RightStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The standard layout, riding a bicycle.
+const STANDARD_BICYCLE: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::LeftTrigger, Some("CYCLE_BRAKE_REAR"), None),
+    cell(Place::Up, None, Some("VEHICLE_ILO")),
+    cell(Place::Left, None, None),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(Place::Right, None, Some("SWITCH_CHARACTER")),
+    cell(Place::LeftStickPress, Some("CYCLE_BRAKE_BELL"), None),
+    cell(Place::LeftStick, Some("CYCLE_TURN"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, Some("ATTACK"), None),
+    cell(Place::RightTrigger, Some("CYCLE_BRAKE_FRONT"), None),
+    cell(Place::Y, Some("CYCLE_DISMOUNT"), None),
+    cell(Place::X, Some("CYCLE_BUNNYHOP"), None),
+    cell(Place::B, Some("MELEE"), None),
+    cell(Place::A, Some("CYCLE_PEDAL_SPRINT"), None),
+    cell(Place::RightStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The standard layout, flying.
+const STANDARD_AIRCRAFT: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, None, Some("LOADOUT")),
+    cell(Place::LeftTrigger, Some("AIRCRAFT_THROTTLE_DOWN"), None),
+    cell(Place::Up, Some("PHONE"), None),
+    cell(Place::Left, Some("RADIO_TOGGLE"), Some("VEHICLE_MENU")),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(
+        Place::Right,
+        Some("SWITCH_CHARACTER"),
+        Some("SWITCH_CHARACTER"),
+    ),
+    cell(Place::LeftStickPress, Some("AIRCRAFT_UNDERCARRIAGE"), None),
+    cell(Place::LeftStick, Some("AIRCRAFT_PITCH_ROLL"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, Some("ATTACK"), None),
+    cell(Place::RightTrigger, Some("AIRCRAFT_THROTTLE_UP"), None),
+    cell(Place::Y, Some("VEHICLE_EXIT"), None),
+    cell(Place::X, Some("AIRCRAFT_YAW_LEFT"), None),
+    cell(Place::B, Some("AIRCRAFT_YAW_RIGHT"), None),
+    cell(Place::A, None, None),
+    cell(Place::RightStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The standard layout, in a fist fight.
+const STANDARD_MELEE: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, None, None),
+    cell(Place::LeftTrigger, None, Some("MELEE_LOCK_ON")),
+    cell(Place::Up, None, None),
+    cell(Place::Left, None, None),
+    cell(Place::Down, None, None),
+    cell(Place::Right, None, None),
+    cell(Place::LeftStickPress, None, None),
+    cell(Place::LeftStick, Some("MOVE"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, None, None),
+    cell(Place::RightTrigger, Some("MELEE_GRAPPLE"), None),
+    cell(Place::Y, None, None),
+    cell(Place::X, Some("MELEE_DODGE"), None),
+    cell(Place::B, Some("MELEE_ATTACK"), None),
+    cell(Place::A, None, None),
+    cell(Place::RightStickPress, None, None),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The standard layout, swimming.
+const STANDARD_SWIMMING: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::LeftTrigger, None, Some("SWIM_STRAFE")),
+    cell(Place::Up, None, None),
+    cell(Place::Left, Some("RADIO_TOGGLE"), Some("RADIO_MENU")),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(Place::Right, None, Some("SWITCH_CHARACTER")),
+    cell(Place::LeftStickPress, None, None),
+    cell(Place::LeftStick, Some("MOVE"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, Some("SWIM_DIVE"), None),
+    cell(Place::RightTrigger, Some("ATTACK"), None),
+    cell(Place::Y, None, None),
+    cell(Place::X, Some("SWIM_SURFACE"), None),
+    cell(Place::B, Some("MELEE"), None),
+    cell(Place::A, Some("SWIM_SPEED"), None),
+    cell(Place::RightStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The standard layout, under a parachute.
+const STANDARD_PARACHUTE: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::LeftTrigger, Some("PARACHUTE_LEFT"), None),
+    cell(Place::Up, Some("PHONE"), Some("PHONE_SCANNER")),
+    cell(Place::Left, Some("RADIO_TOGGLE"), Some("RADIO_MENU")),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(Place::Right, None, Some("SWITCH_CHARACTER")),
+    cell(Place::LeftStickPress, None, None),
+    cell(Place::LeftStick, Some("PARACHUTE_TURN"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, Some("ATTACK"), None),
+    cell(Place::RightTrigger, Some("PARACHUTE_RIGHT"), None),
+    cell(Place::Y, Some("PARACHUTE_DETACH"), None),
+    cell(Place::X, None, None),
+    cell(Place::B, None, None),
+    cell(Place::A, Some("PARACHUTE_OPEN"), None),
+    cell(Place::RightStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The experimental layout, on foot.
+const EXPERIMENTAL_ON_FOOT: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::LeftTrigger, None, Some("AIM")),
+    cell(Place::Up, Some("PHONE"), Some("PHONE_SCANNER")),
+    cell(Place::Left, Some("RADIO_TOGGLE"), Some("RADIO_MENU")),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(Place::Right, Some("DETONATE"), Some("SWITCH_CHARACTER")),
+    cell(Place::LeftStickPress, Some("SPRINT"), None),
+    cell(Place::LeftStick, Some("MOVE"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, Some("COVER"), None),
+    cell(Place::RightTrigger, Some("ATTACK"), None),
+    cell(Place::Y, Some("ENTER_INTERACT"), None),
+    cell(Place::X, Some("MELEE"), None),
+    cell(Place::B, Some("DUCK"), Some("REST")),
+    cell(Place::A, Some("JUMP"), None),
+    cell(Place::RightStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The experimental layout, on foot while aiming.
+const EXPERIMENTAL_ON_FOOT_AIM: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::LeftTrigger, None, Some("AIM")),
+    cell(Place::Up, Some("SCOPE_ZOOM_IN"), None),
+    cell(Place::Left, Some("SWITCH_SHOULDER"), None),
+    cell(Place::Down, Some("SCOPE_ZOOM_OUT"), None),
+    cell(Place::Right, Some("DETONATE"), None),
+    cell(Place::LeftStickPress, Some("SPRINT"), None),
+    cell(Place::LeftStick, Some("MOVE"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, Some("COVER"), Some("QUICK_THROW")),
+    cell(Place::RightTrigger, Some("ATTACK"), None),
+    cell(Place::Y, Some("QUICK_SWAP"), None),
+    cell(Place::X, Some("MELEE"), None),
+    cell(Place::B, Some("DUCK_AIM"), None),
+    cell(Place::A, None, None),
+    cell(Place::RightStickPress, Some("ACCURATE_AIM"), None),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The experimental layout, driving a car, boat or motorbike.
+const EXPERIMENTAL_VEHICLE: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::LeftTrigger, Some("VEHICLE_BRAKE"), None),
+    cell(Place::Up, Some("PHONE"), Some("VEHICLE_ILO")),
+    cell(
+        Place::Left,
+        Some("VEHICLE_INDICATE_LEFT"),
+        Some("VEHICLE_MENU"),
+    ),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(
+        Place::Right,
+        Some("VEHICLE_INDICATE_RIGHT"),
+        Some("SWITCH_CHARACTER"),
+    ),
+    cell(Place::LeftStickPress, Some("VEHICLE_HORN"), None),
+    cell(Place::LeftStick, Some("VEHICLE_TURN"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, Some("ATTACK"), None),
+    cell(Place::RightTrigger, Some("VEHICLE_ACCELERATE"), None),
+    cell(Place::Y, Some("VEHICLE_EXIT"), None),
+    cell(Place::X, Some("MELEE"), None),
+    cell(Place::B, Some("VEHICLE_HEADLIGHTS"), Some("VEHICLE_DUCK")),
+    cell(Place::A, Some("VEHICLE_HANDBRAKE"), None),
+    cell(Place::RightStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The experimental layout, riding a bicycle.
+const EXPERIMENTAL_BICYCLE: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::LeftTrigger, Some("CYCLE_BRAKE"), None),
+    cell(Place::Up, Some("PHONE"), Some("VEHICLE_ILO")),
+    cell(Place::Left, None, None),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(Place::Right, None, Some("SWITCH_CHARACTER")),
+    cell(Place::LeftStickPress, Some("CYCLE_BRAKE_BELL"), None),
+    cell(Place::LeftStick, Some("CYCLE_TURN"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, Some("ATTACK"), None),
+    cell(Place::RightTrigger, Some("CYCLE_PEDAL"), None),
+    cell(Place::Y, Some("CYCLE_DISMOUNT"), None),
+    cell(Place::X, Some("MELEE"), None),
+    cell(Place::B, Some("CYCLE_BUNNYHOP"), None),
+    cell(Place::A, Some("CYCLE_SPRINT"), None),
+    cell(Place::RightStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The experimental layout, flying.
+const EXPERIMENTAL_AIRCRAFT: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::LeftTrigger, Some("AIRCRAFT_THROTTLE_DOWN"), None),
+    cell(Place::Up, Some("PHONE"), None),
+    cell(Place::Left, Some("RADIO_TOGGLE"), Some("VEHICLE_MENU")),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(Place::Right, None, Some("SWITCH_CHARACTER")),
+    cell(Place::LeftStickPress, Some("AIRCRAFT_UNDERCARRIAGE"), None),
+    cell(Place::LeftStick, Some("AIRCRAFT_PITCH_ROLL"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, Some("ATTACK"), None),
+    cell(Place::RightTrigger, Some("AIRCRAFT_THROTTLE_UP"), None),
+    cell(Place::Y, Some("VEHICLE_EXIT"), None),
+    cell(Place::X, Some("AIRCRAFT_YAW_LEFT"), None),
+    cell(Place::B, Some("AIRCRAFT_YAW_RIGHT"), None),
+    cell(Place::A, None, None),
+    cell(Place::RightStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The experimental layout, swimming.
+const EXPERIMENTAL_SWIMMING: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::LeftTrigger, None, Some("SWIM_STRAFE")),
+    cell(Place::Up, None, None),
+    cell(Place::Left, Some("RADIO_TOGGLE"), Some("RADIO_MENU")),
+    cell(Place::Right, None, Some("SWITCH_CHARACTER")),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(Place::LeftStickPress, Some("SWIM_SPEED"), None),
+    cell(Place::LeftStick, Some("MOVE"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, Some("SWIM_DIVE"), None),
+    cell(Place::RightTrigger, Some("ATTACK"), None),
+    cell(Place::Y, None, None),
+    cell(Place::X, Some("MELEE"), None),
+    cell(Place::B, None, None),
+    cell(Place::A, Some("SWIM_SURFACE"), None),
+    cell(Place::RightStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The experimental layout, in a fist fight.
+const EXPERIMENTAL_MELEE: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, None, None),
+    cell(Place::LeftTrigger, None, Some("MELEE_LOCK_ON")),
+    cell(Place::Up, None, None),
+    cell(Place::Left, None, None),
+    cell(Place::Right, None, None),
+    cell(Place::LeftStickPress, None, None),
+    cell(Place::LeftStick, Some("MOVE"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, None, None),
+    cell(Place::RightTrigger, Some("MELEE_GRAPPLE"), None),
+    cell(Place::Y, None, None),
+    cell(Place::X, Some("MELEE_ATTACK"), None),
+    cell(Place::B, None, None),
+    cell(Place::A, Some("MELEE_DODGE"), None),
+    cell(Place::RightStickPress, None, None),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The experimental layout, under a parachute.
+const EXPERIMENTAL_PARACHUTE: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::LeftTrigger, Some("PARACHUTE_LEFT"), None),
+    cell(Place::Up, Some("PHONE"), Some("PHONE_SCANNER")),
+    cell(Place::Left, Some("RADIO_TOGGLE"), Some("RADIO_MENU")),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(Place::Right, None, Some("SWITCH_CHARACTER")),
+    cell(Place::LeftStickPress, None, None),
+    cell(Place::LeftStick, Some("PARACHUTE_TURN"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, Some("ATTACK"), None),
+    cell(Place::RightTrigger, Some("PARACHUTE_RIGHT"), None),
+    cell(Place::Y, Some("PARACHUTE_DETACH"), None),
+    cell(Place::X, None, None),
+    cell(Place::B, None, None),
+    cell(Place::A, Some("PARACHUTE_OPEN"), None),
+    cell(Place::RightStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::RightStick, Some("LOOK"), None),
+];
+
+/// The experimental left-handed layout, on foot.
+const LEFT_HANDED_ON_FOOT: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::RightShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::RightTrigger, None, Some("AIM")),
+    cell(Place::Up, Some("PHONE"), Some("PHONE_SCANNER")),
+    cell(Place::Left, Some("RADIO_TOGGLE"), Some("RADIO_MENU")),
+    cell(Place::Down, Some("HUD"), Some("HUD")),
+    cell(Place::Right, Some("DETONATE"), Some("SWITCH_CHARACTER")),
+    cell(Place::RightStickPress, Some("SPRINT"), None),
+    cell(Place::RightStick, Some("MOVE"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::LeftShoulder, Some("COVER"), None),
+    cell(Place::LeftTrigger, Some("ATTACK"), None),
+    cell(Place::Y, Some("ENTER_INTERACT"), None),
+    cell(Place::X, Some("MELEE"), None),
+    cell(Place::B, Some("DUCK"), Some("REST")),
+    cell(Place::A, Some("JUMP"), None),
+    cell(Place::LeftStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::LeftStick, Some("LOOK"), None),
+];
+
+/// The experimental left-handed layout, on foot while aiming.
+const LEFT_HANDED_ON_FOOT_AIM: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::RightShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::RightTrigger, Some("AIM"), Some("AIM")),
+    cell(Place::Up, Some("SCOPE_ZOOM_IN"), None),
+    cell(Place::Left, Some("SWITCH_SHOULDER"), None),
+    cell(Place::Down, Some("SCOPE_ZOOM_OUT"), None),
+    cell(Place::Right, Some("DETONATE"), None),
+    cell(Place::RightStickPress, Some("SPRINT"), None),
+    cell(Place::RightStick, Some("MOVE"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::LeftShoulder, Some("COVER"), Some("QUICK_THROW")),
+    cell(Place::LeftTrigger, Some("ATTACK"), None),
+    cell(Place::Y, Some("QUICK_SWAP"), None),
+    cell(Place::X, Some("MELEE"), None),
+    cell(Place::B, Some("DUCK_AIM"), None),
+    cell(Place::A, None, None),
+    cell(Place::LeftStickPress, Some("ACCURATE_AIM"), None),
+    cell(Place::LeftStick, Some("LOOK"), None),
+];
+
+/// The experimental left-handed layout, driving a car, boat or motorbike.
+const LEFT_HANDED_VEHICLE: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::RightShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::RightTrigger, Some("VEHICLE_BRAKE"), None),
+    cell(Place::Up, Some("PHONE"), Some("VEHICLE_ILO")),
+    cell(
+        Place::Left,
+        Some("VEHICLE_INDICATE_LEFT"),
+        Some("VEHICLE_MENU"),
+    ),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(
+        Place::Right,
+        Some("VEHICLE_INDICATE_RIGHT"),
+        Some("SWITCH_CHARACTER"),
+    ),
+    cell(Place::RightStickPress, Some("VEHICLE_HORN"), None),
+    cell(Place::RightStick, Some("VEHICLE_TURN"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::LeftShoulder, Some("ATTACK"), None),
+    cell(Place::LeftTrigger, Some("VEHICLE_ACCELERATE"), None),
+    cell(Place::Y, Some("VEHICLE_EXIT"), None),
+    cell(Place::X, Some("MELEE"), None),
+    cell(Place::B, Some("VEHICLE_HEADLIGHTS"), Some("VEHICLE_DUCK")),
+    cell(Place::A, Some("VEHICLE_HANDBRAKE"), None),
+    cell(Place::LeftStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::LeftStick, Some("LOOK"), None),
+];
+
+/// The experimental left-handed layout, riding a bicycle.
+const LEFT_HANDED_BICYCLE: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::RightShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::RightTrigger, Some("CYCLE_BRAKE"), None),
+    cell(Place::Up, None, Some("VEHICLE_ILO")),
+    cell(Place::Left, None, None),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(Place::Right, None, Some("SWITCH_CHARACTER")),
+    cell(Place::RightStickPress, Some("CYCLE_SPRINT"), None),
+    cell(Place::RightStick, Some("CYCLE_TURN"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::LeftShoulder, Some("ATTACK"), None),
+    cell(Place::LeftTrigger, Some("CYCLE_PEDAL"), None),
+    cell(Place::Y, Some("CYCLE_DISMOUNT"), None),
+    cell(Place::X, Some("MELEE"), None),
+    cell(Place::B, Some("CYCLE_BUNNYHOP"), None),
+    cell(Place::A, Some("CYCLE_BRAKE_BELL"), None),
+    cell(Place::LeftStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::LeftStick, Some("LOOK"), None),
+];
+
+/// The experimental left-handed layout, flying.
+const LEFT_HANDED_AIRCRAFT: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::RightShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::RightTrigger, Some("AIRCRAFT_THROTTLE_DOWN"), None),
+    cell(Place::Up, Some("PHONE"), None),
+    cell(Place::Left, Some("RADIO_TOGGLE"), Some("VEHICLE_MENU")),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(Place::Right, None, Some("SWITCH_CHARACTER")),
+    cell(Place::RightStickPress, Some("AIRCRAFT_UNDERCARRIAGE"), None),
+    cell(Place::RightStick, Some("AIRCRAFT_PITCH_ROLL"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::LeftShoulder, Some("ATTACK"), None),
+    cell(Place::LeftTrigger, Some("AIRCRAFT_THROTTLE_UP"), None),
+    cell(Place::Y, Some("VEHICLE_EXIT"), None),
+    cell(Place::X, Some("AIRCRAFT_YAW_LEFT"), None),
+    cell(Place::B, Some("AIRCRAFT_YAW_RIGHT"), None),
+    cell(Place::A, None, None),
+    cell(Place::LeftStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::LeftStick, Some("LOOK"), None),
+];
+
+/// The experimental left-handed layout, in a fist fight.
+const LEFT_HANDED_MELEE: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::LeftShoulder, None, None),
+    cell(Place::LeftTrigger, Some("MELEE_GRAPPLE"), None),
+    cell(Place::Up, None, None),
+    cell(Place::Left, None, None),
+    cell(Place::Right, None, None),
+    cell(Place::LeftStickPress, None, None),
+    cell(Place::LeftStick, Some("LOOK"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::RightShoulder, None, None),
+    cell(Place::RightTrigger, None, Some("MELEE_LOCK_ON")),
+    cell(Place::Y, None, None),
+    cell(Place::X, Some("MELEE_ATTACK"), None),
+    cell(Place::B, None, None),
+    cell(Place::A, Some("MELEE_DODGE"), None),
+    cell(Place::RightStickPress, None, None),
+    cell(Place::RightStick, Some("MOVE"), None),
+];
+
+/// The experimental left-handed layout, swimming.
+const LEFT_HANDED_SWIMMING: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::RightShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(
+        Place::RightTrigger,
+        Some("SWIM_STRAFE"),
+        Some("SWIM_STRAFE"),
+    ),
+    cell(Place::Up, None, None),
+    cell(Place::Left, None, Some("RADIO_MENU")),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(Place::Right, None, Some("SWITCH_CHARACTER")),
+    cell(Place::RightStickPress, Some("SWIM_SPEED"), None),
+    cell(Place::RightStick, Some("MOVE"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::LeftShoulder, Some("SWIM_DIVE"), None),
+    cell(Place::LeftTrigger, Some("ATTACK"), None),
+    cell(Place::Y, None, None),
+    cell(Place::X, Some("MELEE"), None),
+    cell(Place::B, None, None),
+    cell(Place::A, Some("SWIM_SURFACE"), None),
+    cell(
+        Place::LeftStickPress,
+        Some("LOOK_BEHIND"),
+        Some("LOOK_BEHIND"),
+    ),
+    cell(Place::LeftStick, Some("LOOK"), None),
+];
+
+/// The experimental left-handed layout, under a parachute.
+const LEFT_HANDED_PARACHUTE: &[Cell] = &[
+    cell(Place::View, Some("TOUCHPAD_CONDITIONAL"), None),
+    cell(Place::RightShoulder, Some("HOLSTER"), Some("LOADOUT")),
+    cell(Place::RightTrigger, Some("PARACHUTE_LEFT"), None),
+    cell(Place::Up, Some("PHONE"), Some("PHONE_SCANNER")),
+    cell(Place::Left, Some("RADIO_TOGGLE"), Some("RADIO_MENU")),
+    cell(Place::Down, Some("HUD"), Some("HUD_NAVIGATE")),
+    cell(Place::Right, None, Some("SWITCH_CHARACTER")),
+    cell(Place::RightStickPress, None, None),
+    cell(Place::RightStick, Some("PARACHUTE_TURN"), None),
+    cell(Place::Menu, Some("PAUSE"), None),
+    cell(Place::LeftShoulder, Some("ATTACK"), None),
+    cell(Place::LeftTrigger, Some("PARACHUTE_RIGHT"), None),
+    cell(Place::Y, Some("PARACHUTE_DETACH"), None),
+    cell(Place::X, None, None),
+    cell(Place::B, None, None),
+    cell(Place::A, Some("PARACHUTE_OPEN"), None),
+    cell(Place::LeftStickPress, None, Some("LOOK_BEHIND")),
+    cell(Place::LeftStick, Some("LOOK"), None),
+];
+#[cfg(test)]
+mod tests {
+    use super::{Layout, Place, Situation, cell_at, cells};
+
+    /// Every situation of every layout lists each place at most once.
+    #[test]
+    fn places_are_unique() {
+        for layout in [Layout::Standard, Layout::Experimental, Layout::LeftHanded] {
+            for situation in [
+                Situation::OnFoot,
+                Situation::OnFootAim,
+                Situation::Vehicle,
+                Situation::Bicycle,
+                Situation::Aircraft,
+                Situation::Melee,
+                Situation::Swimming,
+                Situation::Parachute,
+            ] {
+                let cells = cells(layout, situation);
+                assert!(cells.len() >= 17);
+                for (index, cell) in cells.iter().enumerate() {
+                    assert!(
+                        cells[index + 1..]
+                            .iter()
+                            .all(|other| other.place != cell.place)
+                    );
+                }
+            }
+        }
+    }
+
+    /// A few cells, as the game's data has them.
+    #[test]
+    fn known_cells() {
+        let at = |situation, place| cell_at(Layout::Standard, situation, place).unwrap();
+        assert_eq!(at(Situation::OnFoot, Place::A).tap, Some("SPRINT"));
+        assert_eq!(
+            at(Situation::OnFoot, Place::LeftShoulder).hold,
+            Some("LOADOUT")
+        );
+        assert_eq!(
+            at(Situation::OnFootAim, Place::RightShoulder).hold,
+            Some("QUICK_THROW")
+        );
+        assert_eq!(
+            at(Situation::Vehicle, Place::A).tap,
+            Some("VEHICLE_HANDBRAKE")
+        );
+        assert_eq!(at(Situation::Vehicle, Place::X).hold, Some("VEHICLE_DUCK"));
+        assert_eq!(
+            at(Situation::Aircraft, Place::B).tap,
+            Some("AIRCRAFT_YAW_RIGHT")
+        );
+        assert_eq!(
+            at(Situation::Parachute, Place::A).tap,
+            Some("PARACHUTE_OPEN")
+        );
+        assert_eq!(at(Situation::OnFoot, Place::RightStickPress).tap, None);
+        let left = cell_at(Layout::LeftHanded, Situation::OnFoot, Place::RightStick).unwrap();
+        assert_eq!(left.tap, Some("MOVE"));
+    }
+}

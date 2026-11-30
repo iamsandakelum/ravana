@@ -136,7 +136,7 @@ pub(crate) fn touched(va: u64, bytes: u64) {
             let Some(noted) = index.textures.get_mut(&key) else {
                 continue;
             };
-            if noted.queued {
+            if noted.queued || !crate::partial::admit(key, va, bytes) {
                 continue;
             }
             if let Some(reference) = unsafe { crate::resource::Held::try_new(key as *mut c_void) } {
@@ -153,6 +153,7 @@ pub(crate) fn touched(va: u64, bytes: u64) {
 pub(crate) fn submitted() {
     let mut held = Vec::new();
     {
+        let due = crate::cadence::served();
         let mut index = index();
         let Index {
             textures,
@@ -163,7 +164,7 @@ pub(crate) fn submitted() {
             let Some(noted) = textures.get_mut(&key) else {
                 continue;
             };
-            if noted.queued {
+            if noted.queued || !due.due(key) {
                 continue;
             }
             if let Some(reference) = unsafe { crate::resource::Held::try_new(key as *mut c_void) } {

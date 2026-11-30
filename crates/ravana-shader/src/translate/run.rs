@@ -1,12 +1,12 @@
-//! Runs translated compute programs on this PC's graphics card in tests.
-//! Console machine code is assembled by opcode name, translated, and
-//! dispatched with a context, a page directory, one buffer of game memory
-//! at [`BASE`] and any textures and samplers a test gives, so results can be
+//! Runs translated programs on this PC's graphics card in tests. Console
+//! machine code is assembled by opcode name, translated, and dispatched or
+//! drawn with a context, a page directory, one buffer of game memory at
+//! [`BASE`] and any textures and samplers a test gives, so results can be
 //! checked against the console's.
 
 use ravana_d3d::{
-    Buffer, ComputeProgram, DescriptorHeap, Gpu, MemoryKind, RootParameter, SamplerHeap,
-    SamplerState, Texture, TextureView,
+    Buffer, ComputeProgram, DescriptorHeap, Gpu, GraphicsProgram, MemoryKind, RootParameter,
+    SamplerHeap, SamplerState, Texture, TextureView, VertexInput,
 };
 
 use super::image::SAMPLER_SLOT;
@@ -412,13 +412,13 @@ pub(crate) fn ordered_pixel() -> Vec<u8> {
 const EXITING_WAVE: u32 = 239;
 
 /// The scalar field of `EXEC`'s low dword.
-const EXEC: u32 = 126;
+pub(crate) const EXEC: u32 = 126;
 
 /// The scalar field of `VCC`'s low dword.
 const VCC: u32 = 106;
 
 /// The scalar field of the null register.
-const NULL: u32 = 125;
+pub(crate) const NULL: u32 = 125;
 
 /// A coherent image instruction `name` of four channels from `v2`, at the
 /// texel `v[0:1]` of the two-dimensional image whose descriptor is in
@@ -469,7 +469,7 @@ pub(crate) fn ordered_words(section: Option<bool>, after: bool) -> Vec<u32> {
 /// wave ID in `s1` is taken into `s16`: the rest of it taken apart, the
 /// packer named, and the wait for the waves holding earlier primitives at
 /// the wave's pixels.
-fn entry() -> [u32; 22] {
+pub(crate) fn entry() -> [u32; 22] {
     [
         sop2("s_bfe_u32", 17, 1, LITERAL),
         0x000A_0000,
@@ -584,6 +584,21 @@ pub(crate) fn execute(
     dispatch(gpu, &translation, groups, user, memory, images, samplers)
 }
 
+/// What a translated program runs with: game memory, its context and the
+/// heaps of views and samplers.
+struct Bound {
+    /// The game memory at [`BASE`].
+    memory: Buffer,
+    /// The page directory, which the heap of views names.
+    _directory: Buffer,
+    /// The context.
+    context: Buffer,
+    /// The heap of views.
+    views: DescriptorHeap,
+    /// The heap of samplers.
+    samplers: SamplerHeap,
+}
+
 /// Runs `translation` on `gpu` as [`execute`] runs a program.
 pub(crate) fn dispatch(
     gpu: &mut Gpu,
@@ -594,6 +609,77 @@ pub(crate) fn dispatch(
     images: &[Image<'_>],
     samplers: &[(u32, SamplerState)],
 ) -> Vec<u32> {
+    let bound = bind(gpu, &[translation], (user, memory), images, samplers);
+    let pipeline =
+        ComputeProgram::from_dxil(gpu, &translation.container, &[RootParameter::Cbv(0)], true)
+            .unwrap();
+    gpu.run(|commands| {
+        commands.use_heaps(&bound.views, &bound.samplers);
+        commands.use_program(&pipeline);
+        commands.root_cbv(0, &bound.context);
+        commands.dispatch(groups, 1, 1);
+    })
+    .unwrap();
+    let mut bytes = vec![0; memory.len() * 4];
+    assert!(bound.memory.read(0, &mut bytes));
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .collect()
+}
+
+/// Draws the triangles of `vertices`, `stride` bytes each, over `size` by
+/// `size` pixels with the translated vertex and pixel programs `stages`
+/// and the vertex layout `inputs`, as [`execute`] runs a program, with no
+/// render target bound: what the pixel program writes to `images` is what
+/// it leaves.
+pub(crate) fn draw(
+    gpu: &mut Gpu,
+    stages: [&Translation; 2],
+    inputs: &[VertexInput],
+    (vertices, stride): (&[u8], u32),
+    size: u32,
+    (user, memory): (&[u32], &[u32]),
+    images: &[Image<'_>],
+) {
+    let [vertex, pixel] = stages;
+    let bound = bind(gpu, &stages, (user, memory), images, &[]);
+    let program = GraphicsProgram::vertex(
+        gpu,
+        &vertex.container,
+        &pixel.container,
+        inputs,
+        &[RootParameter::Cbv(0)],
+        true,
+    )
+    .unwrap();
+    let bytes = u64::try_from(vertices.len()).unwrap();
+    let buffer = Buffer::committed(gpu, MemoryKind::Upload, bytes, false).unwrap();
+    assert!(buffer.write(0, vertices));
+    let count = u32::try_from(vertices.len()).unwrap() / stride;
+    gpu.run(|commands| {
+        commands.use_heaps(&bound.views, &bound.samplers);
+        commands.use_graphics(&program);
+        commands.graphics_root_cbv(0, &bound.context);
+        commands.draw_triangles(&buffer, stride, count, [size, size]);
+    })
+    .unwrap();
+}
+
+/// The memory, context and heaps the `translations` run with: their user
+/// registers holding `user`, `memory` placed at [`BASE`], `images` in the
+/// resource heap and `samplers` in the sampler heap at their indices, and
+/// the samplers the programs build from constants made as
+/// [`static_state`] says.
+fn bind(
+    gpu: &Gpu,
+    translations: &[&Translation],
+    (user, memory): (&[u32], &[u32]),
+    images: &[Image<'_>],
+    samplers: &[(u32, SamplerState)],
+) -> Bound {
     let pages = (memory.len() * 4).div_ceil(1 << 16).max(1);
     let memory_buffer = buffer_of(gpu, memory, pages << 16, true);
     let first_page = (BASE >> 16) as usize;
@@ -620,31 +706,22 @@ pub(crate) fn dispatch(
     for &(index, state) in samplers {
         sampler_heap.sampler(gpu, index, state).unwrap();
     }
-    for (&sampler, slot) in translation.samplers.iter().zip(0_u32..) {
+    let made = translations
+        .iter()
+        .flat_map(|translation| translation.samplers.iter());
+    for (&sampler, slot) in made.zip(0_u32..) {
         sampler_heap
             .sampler(gpu, STATIC_SAMPLERS + slot, static_state(sampler))
             .unwrap();
         context[(SAMPLER_SLOT + slot) as usize] = STATIC_SAMPLERS + slot;
     }
-    let context = buffer_of(gpu, &context, CONTEXT_BYTES as usize, false);
-    let pipeline =
-        ComputeProgram::from_dxil(gpu, &translation.container, &[RootParameter::Cbv(0)], true)
-            .unwrap();
-    gpu.run(|commands| {
-        commands.use_heaps(&heap, &sampler_heap);
-        commands.use_program(&pipeline);
-        commands.root_cbv(0, &context);
-        commands.dispatch(groups, 1, 1);
-    })
-    .unwrap();
-    let mut bytes = vec![0; memory.len() * 4];
-    assert!(memory_buffer.read(0, &mut bytes));
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|word| u32::from_le_bytes(*word))
-        .collect()
+    Bound {
+        memory: memory_buffer,
+        _directory: directory,
+        context: buffer_of(gpu, &context, CONTEXT_BYTES as usize, false),
+        views: heap,
+        samplers: sampler_heap,
+    }
 }
 
 /// The addressing flag of a buffer operation whose vector address holds a

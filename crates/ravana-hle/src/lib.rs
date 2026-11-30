@@ -27,7 +27,7 @@ use ravana_core::Console;
 
 pub use caption::shown_on;
 pub use vfs::mount;
-pub use window::{full_screen, on_window};
+pub use window::{full_screen, on_window, on_window_message};
 pub use xmem::events::on_graphics_memory;
 
 /// Win32 `TRUE`.

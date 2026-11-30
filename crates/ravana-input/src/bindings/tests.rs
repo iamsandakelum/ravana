@@ -1,0 +1,428 @@
+//! Tests of the table: the defaults, inheritance, outputs, prompts and
+//! the promises every table keeps.
+
+use std::fmt::Write as _;
+
+use super::{Output, Table, current, publish};
+use crate::action::{self, ALL_CONTROLS, Control, Kind, Stick};
+use crate::key::Key;
+use crate::layer::{BASES, Layer, Stack, ViewButton};
+use crate::layout::{self, Layout, Place};
+use crate::settings::{Controls, parse};
+
+/// The key named `name`.
+fn key(name: &str) -> Key {
+    Key::named(name).unwrap()
+}
+
+/// The table `text`'s `[controls]` builds.
+fn built(text: &str) -> Table {
+    let (controls, problems) = parse(text);
+    assert_eq!(problems, Vec::new());
+    Table::build(&controls).unwrap()
+}
+
+/// The mistakes `text`'s `[controls]` makes, as described.
+fn refused(text: &str) -> Vec<String> {
+    let (controls, mut problems) = parse(text);
+    if problems.is_empty() {
+        problems = Table::build(&controls).err().unwrap_or_default();
+    }
+    problems
+        .iter()
+        .map(|problem| problem.describe(text))
+        .collect()
+}
+
+/// Every table checked keeps I1: each key a prompt shows reaches the
+/// control with an output that covers the kind asked.
+fn assert_sound(table: &Table) {
+    for stack in Stack::all() {
+        for control in ALL_CONTROLS {
+            for kind in [Kind::Tap, Kind::Hold] {
+                for shown in table.keycaps(stack, control, kind).iter() {
+                    if shown == Key::MOTION {
+                        continue;
+                    }
+                    let slot = table.slot(stack, shown).unwrap();
+                    assert_eq!(
+                        slot.output.covers(kind),
+                        Some(control),
+                        "{stack:?} {control:?} {kind:?} shows {}",
+                        shown.name()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The defaults build under every layout and View setting and keep I1;
+/// under the standard layout they keep I2: every press the game's layout
+/// gives a meaning in each base layer has a key, each stick every way,
+/// and in menus every control has one.
+#[test]
+fn defaults_are_sound_and_complete() {
+    for layout in [Layout::Standard, Layout::Experimental, Layout::LeftHanded] {
+        for view in [ViewButton::Camera, ViewButton::Map] {
+            let mut controls = Controls::default();
+            controls.settings.layout = layout;
+            controls.settings.view_button = view;
+            let table = Table::build(&controls).unwrap();
+            assert_sound(&table);
+            for control in ALL_CONTROLS {
+                for kind in [Kind::Tap, Kind::Hold] {
+                    for menu in [Layer::Menu, Layer::Map] {
+                        let shown = table.keycaps(Stack::Exclusive(menu), control, kind).first();
+                        assert!(shown.is_some(), "{menu:?} {control:?} {kind:?} has no key");
+                    }
+                }
+            }
+        }
+    }
+    let table = Table::build(&Controls::default()).unwrap();
+    for base in BASES {
+        let Some(situation) = base.situation() else {
+            continue;
+        };
+        let stack = Stack::Base(base, None);
+        for cell in layout::cells(Layout::Standard, situation) {
+            let needs: Vec<(Control, Kind)> = if let Some(control) = cell.place.control() {
+                [(cell.tap, Kind::Tap), (cell.hold, Kind::Hold)]
+                    .into_iter()
+                    .filter(|(meaning, _)| meaning.and_then(action::named).is_some())
+                    .map(|(_, kind)| (control, kind))
+                    .collect()
+            } else {
+                let side = if cell.place == Place::LeftStick {
+                    Stick::Left
+                } else {
+                    Stick::Right
+                };
+                Control::directions(side)
+                    .into_iter()
+                    .map(|control| (control, Kind::Tap))
+                    .collect()
+            };
+            for (control, kind) in needs {
+                assert!(
+                    table.keycaps(stack, control, kind).first().is_some(),
+                    "{base:?} {control:?} {kind:?} has no key"
+                );
+            }
+        }
+    }
+}
+
+/// The series' PC keys on foot: a tap where the button means something
+/// else held, a hold where it means something else tapped, the button
+/// itself where the key has all its meanings.
+#[test]
+fn on_foot_outputs() {
+    let table = built("");
+    let on_foot = |name| table.output(Layer::OnFoot, key(name));
+    assert_eq!(on_foot("Q"), Some(Output::Tap(Control::RightShoulder)));
+    assert_eq!(on_foot("LCtrl"), Some(Output::Tap(Control::LeftStickPress)));
+    assert_eq!(
+        on_foot("X"),
+        Some(Output::HoldOnly(Control::LeftStickPress))
+    );
+    assert_eq!(on_foot("Tab"), Some(Output::Button(Control::LeftShoulder)));
+    assert_eq!(on_foot("LAlt"), Some(Output::HoldOnly(Control::Right)));
+    assert_eq!(on_foot("G"), Some(Output::Tap(Control::Right)));
+    assert_eq!(on_foot("Right"), Some(Output::Button(Control::Right)));
+    assert_eq!(
+        on_foot("Mouse2"),
+        Some(Output::Button(Control::LeftTrigger))
+    );
+    assert_eq!(
+        on_foot("Mouse1"),
+        Some(Output::Button(Control::RightTrigger))
+    );
+    assert_eq!(on_foot("C"), Some(Output::Button(Control::RightStickPress)));
+    assert_eq!(on_foot("W"), Some(Output::Axis(Control::LeftStickUp)));
+    assert_eq!(on_foot("Mouse3"), Some(Output::Tap(Control::Up)));
+    assert_eq!(on_foot("M"), Some(Output::Button(Control::Menu)));
+    assert_eq!(on_foot("Esc"), Some(Output::Button(Control::Menu)));
+    assert_eq!(on_foot("H"), None);
+}
+
+/// Driving, flying, a bicycle and a passenger seat, as the defaults say.
+#[test]
+fn vehicle_outputs() {
+    let table = built("");
+    let driving = |name| table.output(Layer::Driving, key(name));
+    assert_eq!(driving("W"), Some(Output::Button(Control::RightTrigger)));
+    assert_eq!(driving("Space"), Some(Output::Button(Control::A)));
+    assert_eq!(driving("H"), Some(Output::Tap(Control::X)));
+    assert_eq!(driving("X"), Some(Output::Button(Control::X)));
+    assert_eq!(driving("Q"), Some(Output::HoldOnly(Control::Left)));
+    assert_eq!(
+        driving("Mouse1"),
+        Some(Output::Button(Control::RightShoulder))
+    );
+    assert_eq!(driving("Mouse2"), None);
+    assert_eq!(driving("LShift"), Some(Output::Axis(Control::LeftStickUp)));
+    assert_eq!(driving("Tab"), Some(Output::Button(Control::LeftShoulder)));
+    let aircraft = |name| table.output(Layer::Aircraft, key(name));
+    assert_eq!(aircraft("A"), Some(Output::Button(Control::X)));
+    assert_eq!(aircraft("Num8"), Some(Output::Axis(Control::LeftStickUp)));
+    assert_eq!(
+        aircraft("Space"),
+        Some(Output::Button(Control::RightShoulder))
+    );
+    assert_eq!(aircraft("LAlt"), Some(Output::Button(Control::Right)));
+    assert_eq!(aircraft("G"), Some(Output::Button(Control::LeftStickPress)));
+    let bicycle = |name| table.output(Layer::Bicycle, key(name));
+    assert_eq!(bicycle("W"), Some(Output::Button(Control::A)));
+    assert_eq!(bicycle("Q"), Some(Output::Button(Control::RightTrigger)));
+    assert_eq!(bicycle("E"), Some(Output::Button(Control::LeftStickPress)));
+    let passenger = |name| table.output(Layer::Passenger, key(name));
+    assert_eq!(
+        passenger("Mouse1"),
+        Some(Output::Button(Control::RightTrigger))
+    );
+    assert_eq!(passenger("W"), Some(Output::Axis(Control::LeftStickUp)));
+}
+
+/// Layers close to being on foot press the same buttons with the same
+/// keys: Shift swims fast and opens the parachute; Q dives and fires
+/// under the parachute; aiming keeps Q a tap and G throws.
+#[test]
+fn inheritance() {
+    let table = built("");
+    assert_eq!(
+        table.output(Layer::Swimming, key("LShift")),
+        Some(Output::Button(Control::A))
+    );
+    assert_eq!(
+        table.output(Layer::Parachute, key("LShift")),
+        Some(Output::Button(Control::A))
+    );
+    assert_eq!(
+        table.output(Layer::Parachute, key("Q")),
+        Some(Output::Button(Control::RightShoulder))
+    );
+    assert_eq!(
+        table.output(Layer::Parachute, key("Mouse1")),
+        Some(Output::Button(Control::RightTrigger))
+    );
+    assert_eq!(
+        table.output(Layer::Aiming, key("Q")),
+        Some(Output::Tap(Control::RightShoulder))
+    );
+    assert_eq!(
+        table.output(Layer::Aiming, key("G")),
+        Some(Output::HoldOnly(Control::RightShoulder))
+    );
+    assert_eq!(table.output(Layer::Aiming, key("LAlt")), None);
+    assert_eq!(
+        table.output(Layer::Melee, key("Space")),
+        Some(Output::Button(Control::X))
+    );
+    let changed =
+        built("[controls.on_foot]\njump = [\"C\"]\nlook_behind = [\"V\"]\nview = [\"B\"]\n");
+    assert_eq!(
+        changed.output(Layer::Swimming, key("C")),
+        Some(Output::Button(Control::X))
+    );
+    assert_eq!(
+        changed.output(Layer::Aiming, key("C")),
+        Some(Output::Button(Control::X))
+    );
+    assert_eq!(changed.output(Layer::Swimming, key("Space")), None);
+}
+
+/// Prompts show the first key of the action of exactly that press, and
+/// the mouse for the stick the camera reads.
+#[test]
+fn prompt_keys() {
+    let table = built("");
+    let on_foot = Stack::Base(Layer::OnFoot, None);
+    let shown = |stack, control, kind| table.keycap(stack, control, Some(kind)).map(Key::name);
+    assert_eq!(shown(on_foot, Control::A, Kind::Tap), Some("LShift"));
+    assert_eq!(shown(on_foot, Control::Y, Kind::Tap), Some("F"));
+    assert_eq!(shown(on_foot, Control::Right, Kind::Tap), Some("G"));
+    assert_eq!(shown(on_foot, Control::Right, Kind::Hold), Some("LAlt"));
+    assert_eq!(
+        shown(on_foot, Control::LeftShoulder, Kind::Hold),
+        Some("Tab")
+    );
+    assert_eq!(
+        shown(on_foot, Control::RightTrigger, Kind::Tap),
+        Some("Mouse1")
+    );
+    assert_eq!(
+        table.keycap(on_foot, Control::RightStickLeft, Some(Kind::Tap)),
+        Some(Key::MOTION)
+    );
+    let driving = Stack::Base(Layer::Driving, None);
+    assert_eq!(
+        shown(driving, Control::RightShoulder, Kind::Tap),
+        Some("Mouse1")
+    );
+    assert_eq!(shown(driving, Control::A, Kind::Hold), Some("Space"));
+    let menu = Stack::Exclusive(Layer::Menu);
+    assert_eq!(shown(menu, Control::A, Kind::Tap), Some("Enter"));
+    assert_eq!(shown(menu, Control::Y, Kind::Tap), Some("Tab"));
+    assert_eq!(shown(menu, Control::X, Kind::Tap), Some("Space"));
+    assert_eq!(
+        shown(menu, Control::RightStickDown, Kind::Tap),
+        Some("WheelDown")
+    );
+}
+
+/// I4: a prompt of unknown kind shows a key only where tap and hold have
+/// the same one.
+#[test]
+fn unknown_kind_is_honest() {
+    let table = built("");
+    let on_foot = Stack::Base(Layer::OnFoot, None);
+    assert_eq!(
+        table.keycap(on_foot, Control::LeftShoulder, None),
+        Some(key("Tab"))
+    );
+    assert_eq!(table.keycap(on_foot, Control::Right, None), None);
+    assert_eq!(
+        table.keycap(on_foot, Control::RightTrigger, None),
+        Some(key("Mouse1"))
+    );
+}
+
+/// An overlay's keys win and hide the base layer's: in the wheel the
+/// mouse buttons do nothing and the wheel steps through items.
+#[test]
+fn overlays_shadow() {
+    let table = built("");
+    let wheel = Stack::Base(Layer::OnFoot, Some(Layer::Wheel));
+    assert_eq!(
+        table.slot(wheel, key("Mouse1")).map(|slot| slot.output),
+        Some(Output::Nothing)
+    );
+    assert_eq!(
+        table
+            .slot(wheel, key("W"))
+            .map(|slot| (slot.output, slot.layer)),
+        Some((Output::Axis(Control::LeftStickUp), Layer::OnFoot))
+    );
+    assert_eq!(
+        table.keycap(wheel, Control::RightTrigger, Some(Kind::Tap)),
+        Some(Key::WHEEL_DOWN)
+    );
+    assert_eq!(
+        table.slot(Stack::Exclusive(Layer::TextEntry), key("W")),
+        None
+    );
+}
+
+/// Enter and Esc stay in menus whatever the file says: kept after the
+/// keys given, and refused for anything else.
+#[test]
+fn menu_fallbacks() {
+    let table = built("[controls.menu]\naccept = [\"K\"]\nback = []\n");
+    let menu = Stack::Exclusive(Layer::Menu);
+    let accept: Vec<Key> = table.keycaps(menu, Control::A, Kind::Tap).iter().collect();
+    assert_eq!(accept, vec![key("K"), key("Enter")]);
+    assert_eq!(
+        table.slot(menu, key("Esc")).map(|slot| slot.output),
+        Some(Output::Button(Control::B))
+    );
+    let refusals = refused("[controls.menu]\noption = [\"Enter\"]\n");
+    assert_eq!(refusals.len(), 1);
+    assert!(refusals[0].starts_with("line 2, column 11: Enter always does accept"));
+}
+
+/// Unknown actions, keys doing two things, Ravana's keys and holds on
+/// the wheel are refused with where they are.
+#[test]
+fn refusals() {
+    let typo = refused("[controls.driving]\nhandbrak = [\"Space\"]\n");
+    assert_eq!(
+        typo,
+        vec![
+            "line 2, column 1: \"handbrak\" is not an action of driving (did you mean \"handbrake\"?)"
+        ]
+    );
+    let twice = refused("[controls.on_foot]\njump = [\"Q\"]\n");
+    assert_eq!(twice.len(), 1);
+    assert!(twice[0].starts_with("line 2, column 9: Q does two things in on_foot"));
+    let reserved = refused("[controls.on_foot]\njump = [\"F1\"]\n");
+    assert!(reserved[0].contains("F1 is Ravana's own key"));
+    let wheel = refused("[controls.on_foot]\nrest = [\"WheelUp\"]\n");
+    assert!(wheel[0].contains("WheelUp cannot hold"));
+    let empty = refused("[controls.text_entry]\nwhatever = [\"A\"]\n");
+    assert!(empty[0].contains("text_entry has no actions"));
+}
+
+/// A changed key counts as a change and leaves the rest as they were.
+#[test]
+fn changes_are_counted() {
+    let table = built("[controls.menu]\naccept = [\"Enter\", \"K\"]\n");
+    assert_eq!(table.changes(), 1);
+    assert_eq!(
+        table.output(Layer::Menu, key("K")),
+        Some(Output::Button(Control::A))
+    );
+    assert_eq!(built("").changes(), 0);
+}
+
+/// I1 holds for tables built from random changes, whenever they build.
+#[test]
+fn random_changes_stay_sound() {
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % u64::try_from(below).unwrap()).unwrap()
+    };
+    let keys: Vec<Key> = Key::all().collect();
+    let layers = [
+        Layer::OnFoot,
+        Layer::Aiming,
+        Layer::Driving,
+        Layer::Aircraft,
+        Layer::Swimming,
+        Layer::Wheel,
+        Layer::Menu,
+        Layer::Map,
+    ];
+    let reference = built("");
+    let mut sound = 0;
+    for _ in 0..300 {
+        let mut text = String::new();
+        for _ in 0..3 {
+            let layer = layers[next(layers.len())];
+            let actions = reference.actions(layer);
+            let action = actions[next(actions.len())].name;
+            let count = next(3) + 1;
+            let names: Vec<String> = (0..count)
+                .map(|_| format!("\"{}\"", keys[next(keys.len())].name()))
+                .collect();
+            let _ = writeln!(
+                text,
+                "[controls.{}]\n{action} = [{}]",
+                layer.name(),
+                names.join(", ")
+            );
+        }
+        let (controls, problems) = parse(&text);
+        if !problems.is_empty() {
+            continue;
+        }
+        if let Ok(table) = Table::build(&controls) {
+            assert_sound(&table);
+            sound += 1;
+        }
+    }
+    assert!(sound > 10, "only {sound} random tables built");
+}
+
+/// Published tables take turns and carry their generation.
+#[test]
+fn publishes() {
+    let first = publish(built(""));
+    let second = publish(built("[controls.menu]\naccept = [\"Enter\", \"K\"]\n"));
+    assert!(second > first);
+    assert!(current().generation() >= second);
+}

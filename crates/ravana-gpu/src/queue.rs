@@ -6,9 +6,8 @@
 //! a PC device, work is complete as soon as it is submitted.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue;
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
@@ -439,6 +438,10 @@ unsafe extern "system" fn copy_page_mappings(
         .collect();
     let title = title::title();
     let plan = title.remap(&batches, pool, pool_pages);
+    for &(destination, ranges) in &batches {
+        let pages: u64 = ranges.iter().map(|range| u64::from(range.count)).sum();
+        crate::partial::remapped(destination, pages << crate::directory::PAGE_BITS);
+    }
     let queue = unsafe { Object::<QueueState>::get(this) };
     let pages = plan.pages();
     let refused = plan.refused();
@@ -634,15 +637,8 @@ fn described(layer: &crate::present::Layer) -> String {
     )
 }
 
-/// Seconds between two heartbeat lines.
-const HEARTBEAT: Duration = Duration::from_secs(5);
-
 /// How many of the busiest dropped list calls a heartbeat names.
 const DROPPED_SHOWN: usize = 12;
-
-/// Frames presented so far, and when and at how many frames the last
-/// heartbeat was.
-static FRAMES: Mutex<(u64, Option<(Instant, u64)>)> = Mutex::new((0, None));
 
 /// The longest a frame's draws and dispatches waited for pipelines since
 /// the last heartbeat, in microseconds.
@@ -661,7 +657,8 @@ fn f64_of(value: u64) -> f64 {
     value as f64
 }
 
-/// Counts a present and logs the frame rate every [`HEARTBEAT`].
+/// Counts a present for the pipeline waits and the heartbeat, which the
+/// heartbeat's own thread logs (`crate::beat`).
 fn heartbeat() {
     crate::pipeline::next_frame();
     record::collect_times();
@@ -670,93 +667,94 @@ fn heartbeat() {
     if waited > 0 {
         FRAMES_WAITING.fetch_add(1, Ordering::Relaxed);
     }
-    let mut frames = FRAMES.lock().unwrap_or_else(PoisonError::into_inner);
-    frames.0 += 1;
-    let count = frames.0;
-    match frames.1 {
-        None => frames.1 = Some((Instant::now(), count)),
-        Some((since, at)) if since.elapsed() >= HEARTBEAT => {
-            let presented = u32::try_from(count - at).unwrap_or(u32::MAX);
-            let rate = f64::from(presented) / since.elapsed().as_secs_f64();
-            frames.1 = Some((Instant::now(), count));
-            drop(frames);
-            let (presents, shown) = crate::present::frame_times();
-            let wait_most = FRAME_WAIT_MOST.swap(0, Ordering::Relaxed);
-            let waiting = FRAMES_WAITING.swap(0, Ordering::Relaxed);
-            let ms = |micros: u32| format!("{:.2}", f64::from(micros) / 1000.0);
-            tracing::info!(
-                target: "d3d12",
-                frames = count,
-                fps = format_args!("{rate:.1}"),
-                frame_ms_p50 = ms(presents.p50),
-                frame_ms_p99 = ms(presents.p99),
-                frame_ms_max = ms(presents.largest),
-                shown_ms_p50 = ms(shown.p50),
-                shown_ms_p99 = ms(shown.p99),
-                shown = shown.count,
-                pipeline_wait_ms_most = format_args!("{:.1}", f64_of(wait_most) / 1000.0),
-                frames_waiting = waiting,
-                "frames presented"
-            );
-            log_dropped(presented);
-            log_submissions(presented);
-            log_draws(presented);
-            record::log_times(presented);
-            tracing::info!(
-                target: "d3d12",
-                memory = crate::pressure::figures(),
-                held = crate::pressure::held(),
-                "memory in use"
-            );
-            crate::pressure::census();
-            let freed = title::title().reclaim();
-            if freed > 0 {
-                tracing::debug!(target: "d3d12", freed, "retired arenas freed");
-            }
-            let made = crate::texture::made();
-            if made.textures > 0 {
-                tracing::info!(
-                    target: "d3d12",
-                    textures = made.textures,
-                    ms = made.micros / 1000,
-                    slowest_ms = made.slowest / 1000,
-                    device_wait_ms = made.waited / 1000,
-                    placed = made.placed,
-                    placed_us = made.placed_micros,
-                    "PC textures made"
-                );
-            }
-            let views = crate::descriptor::texture_views();
-            if views.named + views.unnamed > 0 {
-                tracing::info!(
-                    target: "d3d12",
-                    named = views.named,
-                    of_nothing = views.unnamed,
-                    unfit = views.unfit,
-                    groups = views.groups,
-                    placed = views.placed.made,
-                    placed_aliased = views.placed.aliased,
-                    placed_hidden = views.placed.hidden,
-                    "texture views written"
-                );
-            }
-            let uploaded = crate::upload::uploaded();
-            if uploaded.textures + uploaded.unreadable + uploaded.unchanged + uploaded.skipped > 0 {
-                tracing::info!(
-                    target: "d3d12",
-                    textures = uploaded.textures,
-                    mib = uploaded.bytes >> 20,
-                    unreadable = uploaded.unreadable,
-                    unchanged = uploaded.unchanged,
-                    skipped = uploaded.skipped,
-                    trusted = uploaded.trusted,
-                    ms = uploaded.micros / 1000,
-                    "textures uploaded"
-                );
-            }
-        }
-        Some(_) => {}
+    crate::beat::presented();
+}
+
+/// Logs the heartbeat of `window` on the heartbeat's thread: the frame
+/// rate and times, list calls dropped, submissions, draws, memory in use and
+/// textures. It also frees the retired arenas that are due, which is safe
+/// from any thread: `Title::reclaim` holds the book's lock and frees only
+/// what the queues, the opener and the grace have passed.
+pub(crate) fn log_heartbeat(window: crate::beat::Window) {
+    let presented = window.presented;
+    let (presents, shown) = crate::present::frame_times();
+    let wait_most = FRAME_WAIT_MOST.swap(0, Ordering::Relaxed);
+    let waiting = FRAMES_WAITING.swap(0, Ordering::Relaxed);
+    let ms = |micros: u32| format!("{:.2}", f64::from(micros) / 1000.0);
+    tracing::info!(
+        target: "d3d12",
+        frames = window.frames,
+        fps = format_args!("{:.1}", window.rate),
+        frame_ms_p50 = ms(presents.p50),
+        frame_ms_p99 = ms(presents.p99),
+        frame_ms_max = ms(presents.largest),
+        shown_ms_p50 = ms(shown.p50),
+        shown_ms_p99 = ms(shown.p99),
+        shown = shown.count,
+        pipeline_wait_ms_most = format_args!("{:.1}", f64_of(wait_most) / 1000.0),
+        frames_waiting = waiting,
+        heartbeat_us = window.took,
+        "frames presented"
+    );
+    log_dropped(presented);
+    log_submissions(presented);
+    log_draws(presented);
+    record::log_times(presented);
+    tracing::info!(
+        target: "d3d12",
+        memory = crate::pressure::figures(),
+        held = crate::pressure::held(),
+        "memory in use"
+    );
+    crate::pressure::census();
+    let freed = title::title().reclaim();
+    if freed > 0 {
+        tracing::debug!(target: "d3d12", freed, "retired arenas freed");
     }
+    let made = crate::texture::made();
+    if made.textures > 0 {
+        tracing::info!(
+            target: "d3d12",
+            textures = made.textures,
+            ms = made.micros / 1000,
+            slowest_ms = made.slowest / 1000,
+            device_wait_ms = made.waited / 1000,
+            placed = made.placed,
+            placed_us = made.placed_micros,
+            "PC textures made"
+        );
+    }
+    let views = crate::descriptor::texture_views();
+    if views.named + views.unnamed > 0 {
+        tracing::info!(
+            target: "d3d12",
+            named = views.named,
+            of_nothing = views.unnamed,
+            unfit = views.unfit,
+            groups = views.groups,
+            placed = views.placed.made,
+            placed_aliased = views.placed.aliased,
+            placed_hidden = views.placed.hidden,
+            "texture views written"
+        );
+    }
+    let uploaded = crate::upload::uploaded();
+    if uploaded.textures + uploaded.unreadable + uploaded.unchanged + uploaded.skipped > 0 {
+        tracing::info!(
+            target: "d3d12",
+            textures = uploaded.textures,
+            mib = uploaded.bytes >> 20,
+            unreadable = uploaded.unreadable,
+            unchanged = uploaded.unchanged,
+            skipped = uploaded.skipped,
+            sampled = uploaded.sampled,
+            partial = uploaded.partial,
+            waiting = crate::partial::waiting(),
+            ms = uploaded.micros / 1000,
+            "textures uploaded"
+        );
+    }
+    crate::transfer::log(presented);
 }
 
 /// Logs the submissions to the PC's queues over the last `frames` frames:

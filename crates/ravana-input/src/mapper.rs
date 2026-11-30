@@ -1,0 +1,560 @@
+//! Keys and mouse buttons to the pad, step by step: what each key does
+//! comes from the table for the layers in effect, and every press is held
+//! until the game has read it, so a tap shorter than the game's frame
+//! still lands once. A key held into another situation keeps only what
+//! still makes sense there; a long press, once started, always finishes.
+
+use crate::action::{ALL_CONTROLS, CONTROLS, Control, Stick};
+use crate::bindings::{Output, Table};
+use crate::context::{Context, Micros};
+use crate::key::{self, KEYS, Key};
+use crate::layer::{Layer, Stack};
+use crate::pad::Pad;
+use crate::settings::Aim;
+
+/// What the game has read of the pad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Delivery {
+    /// The newest reading it has read.
+    pub sequence: u64,
+    /// When it last read one.
+    pub at: Micros,
+}
+
+/// Something a key did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// A key or mouse button went down, or repeats while held.
+    Down(Key),
+    /// A key or mouse button went up.
+    Up(Key),
+    /// The wheel turned one notch.
+    Notch(Key),
+}
+
+/// The least a change of a control stays before the next.
+const SEEN_LEAST: Micros = 45_000;
+
+/// How much later than its first read the game must read again before a
+/// change counts as seen: a later frame's read.
+const SEEN_LATER: Micros = 25_000;
+
+/// The longest a change waits for the game to read it.
+const SEEN_MOST: Micros = 500_000;
+
+/// How long Alt is held before it presses anything.
+const ALT_ARM: Micros = 150_000;
+
+/// A frame of the game at 30 frames a second, rounded up.
+const FRAME: Micros = 34_000;
+
+/// How long a press waits its turn before it is dropped.
+const OWED_LIFE: Micros = 300_000;
+
+/// Presses one control can owe at most.
+const OWED_MOST: u8 = 6;
+
+/// How long after a left click Alt never presses the d-pad's right.
+const AFTER_FIRE: Micros = 2_000_000;
+
+/// A change of a control that the game must read before the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Change {
+    /// When it was made.
+    made: Micros,
+    /// The first reading that holds it, once published.
+    reading: Option<u64>,
+    /// When the game was first seen to have read that reading.
+    read: Option<Micros>,
+    /// Whether it counts as seen already.
+    settled: bool,
+}
+
+impl Change {
+    /// A change that counts as seen.
+    const SETTLED: Self = Self {
+        made: 0,
+        reading: None,
+        read: None,
+        settled: true,
+    };
+
+    /// A change made at `now`.
+    const fn at(now: Micros) -> Self {
+        Self {
+            made: now,
+            reading: None,
+            read: None,
+            settled: false,
+        }
+    }
+
+    /// Whether the game has seen it by `now`: it read the reading holding
+    /// it and read again a frame later, and the change is at least 45 ms
+    /// old; or it is half a second old.
+    fn seen(&mut self, now: Micros, delivery: Delivery) -> bool {
+        if self.settled || now.saturating_sub(self.made) >= SEEN_MOST {
+            self.settled = true;
+            return true;
+        }
+        let Some(reading) = self.reading else {
+            return false;
+        };
+        if delivery.sequence < reading {
+            return false;
+        }
+        let read = *self.read.get_or_insert(delivery.at);
+        self.settled = now.saturating_sub(self.made) >= SEEN_LEAST
+            && delivery.at.saturating_sub(read) >= SEEN_LATER;
+        self.settled
+    }
+}
+
+/// One control of the pad: down or up, with the presses it owes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Presser {
+    /// Whether it is down.
+    down: bool,
+    /// Its last change.
+    change: Change,
+    /// Presses owed: taps, notches, and the press that starts a hold.
+    owed: u8,
+    /// When the oldest press owed was asked for.
+    owed_since: Micros,
+    /// The earliest it may come up.
+    hold_until: Micros,
+    /// Whether it must come up for a press owed though something holds
+    /// it, so the game sees a new press.
+    lift: bool,
+}
+
+impl Presser {
+    /// A control up and settled.
+    const IDLE: Self = Self {
+        down: false,
+        change: Change::SETTLED,
+        owed: 0,
+        owed_since: 0,
+        hold_until: 0,
+        lift: false,
+    };
+
+    /// Owes one more press, asked for at `now`.
+    fn owe(&mut self, now: Micros) {
+        if self.owed == 0 {
+            self.owed_since = now;
+        }
+        self.owed = (self.owed + 1).min(OWED_MOST);
+    }
+
+    /// Moves on to `now`, `held` saying whether something holds it down.
+    fn advance(&mut self, held: bool, now: Micros, delivery: Delivery) {
+        if self.owed > 0 && now.saturating_sub(self.owed_since) > OWED_LIFE {
+            self.owed = 0;
+            self.lift = false;
+        }
+        if self.owed > 0 && held && self.down {
+            self.lift = true;
+        }
+        if self.down {
+            let free = self.lift || (!held && now >= self.hold_until);
+            if free && self.change.seen(now, delivery) {
+                self.down = false;
+                self.lift = false;
+                self.change = Change::at(now);
+            }
+        } else if (held || self.owed > 0) && self.change.seen(now, delivery) {
+            self.down = true;
+            self.change = Change::at(now);
+            if self.owed > 0 {
+                self.owed -= 1;
+                self.owed_since = now;
+            }
+        }
+    }
+}
+
+/// A key's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyState {
+    /// Whether it is down.
+    down: bool,
+    /// The situation it went down in.
+    epoch: u32,
+    /// What it does, chosen when it went down.
+    output: Option<Output>,
+    /// When it acts, while Alt waits to act; `None` once it acted.
+    arms_at: Option<Micros>,
+    /// Whether it still pushes sticks and triggers after the situation
+    /// changed under it.
+    analog: bool,
+}
+
+impl KeyState {
+    /// A key up.
+    const UP: Self = Self {
+        down: false,
+        epoch: 0,
+        output: None,
+        arms_at: None,
+        analog: false,
+    };
+}
+
+/// The keys' state machine.
+#[derive(Debug, Clone)]
+pub struct Mapper {
+    /// Every key.
+    keys: Vec<KeyState>,
+    /// Every control.
+    pressers: [Presser; CONTROLS],
+    /// The situation's count: base layer changes and menus opening or
+    /// closing.
+    epoch: u32,
+    /// The layers in effect.
+    stack: Stack,
+    /// The control the aim key toggled on.
+    aiming: Option<Control>,
+    /// When the left mouse button last went down.
+    fired: Option<Micros>,
+}
+
+impl Default for Mapper {
+    /// Nothing held.
+    fn default() -> Self {
+        Self {
+            keys: vec![KeyState::UP; KEYS],
+            pressers: [Presser::IDLE; CONTROLS],
+            epoch: 0,
+            stack: Stack::Exclusive(Layer::Menu),
+            aiming: None,
+            fired: None,
+        }
+    }
+}
+
+/// What a stack is, as far as held keys care: its base layer, and
+/// whether it takes every key.
+const fn situation(stack: Stack) -> (Layer, bool) {
+    match stack {
+        Stack::Base(base, _) => (base, false),
+        Stack::Exclusive(layer) => (layer, true),
+    }
+}
+
+/// Whether `output` pushes a stick or pulls a trigger, which keys held
+/// into a new situation keep doing.
+const fn analog(output: Output) -> bool {
+    matches!(
+        output,
+        Output::Axis(_) | Output::Button(Control::LeftTrigger | Control::RightTrigger)
+    )
+}
+
+impl Mapper {
+    /// Steps to `now` through `events`, in the situation `context` with
+    /// the keys of `table`; the pad the keys make.
+    pub fn step(
+        &mut self,
+        events: &[Event],
+        context: Context,
+        table: &Table,
+        now: Micros,
+        delivery: Delivery,
+    ) -> Pad {
+        self.follow(context.stack);
+        for event in events {
+            match *event {
+                Event::Down(key) => self.down(key, table, now),
+                Event::Up(key) => self.up(key),
+                Event::Notch(key) => self.notch(key, table, now),
+            }
+        }
+        self.arm(now, table.settings().hold_time);
+        let mut held = [false; CONTROLS];
+        let mut sticks = [(0_i32, 0_i32); 2];
+        let mut walk = false;
+        for (index, state) in self.keys.iter().enumerate() {
+            if !state.down || state.arms_at.is_some() {
+                continue;
+            }
+            let output = if state.epoch == self.epoch {
+                state.output
+            } else if state.analog {
+                Key::from_index(index)
+                    .and_then(|key| table.slot(self.stack, key))
+                    .map(|slot| slot.output)
+                    .filter(|output| analog(*output))
+            } else {
+                None
+            };
+            match output {
+                Some(Output::Button(control) | Output::HoldOnly(control)) => {
+                    held[control.index()] = true;
+                }
+                Some(Output::Axis(control)) => {
+                    if let Some((side, (x, y))) = control.stick() {
+                        let at = usize::from(side == Stick::Right);
+                        sticks[at].0 += i32::from(x);
+                        sticks[at].1 += i32::from(y);
+                    }
+                }
+                Some(Output::Walk) => walk = true,
+                _ => {}
+            }
+        }
+        if let Some(control) = self.aiming {
+            held[control.index()] = true;
+        }
+        for (presser, held) in self.pressers.iter_mut().zip(held) {
+            presser.advance(held, now, delivery);
+        }
+        self.pad(sticks, walk)
+    }
+
+    /// Notes the stack in effect: a new base layer, or a menu opening or
+    /// closing, starts a new situation, in which keys held must go down
+    /// again to press buttons, and keys held into a menu do nothing.
+    fn follow(&mut self, stack: Stack) {
+        if stack == self.stack {
+            return;
+        }
+        let before = situation(self.stack);
+        let after = situation(stack);
+        let overlay = |stack| match stack {
+            Stack::Base(_, overlay) => overlay,
+            Stack::Exclusive(_) => None,
+        };
+        if overlay(stack) == Some(Layer::Wheel) && overlay(self.stack) != Some(Layer::Wheel) {
+            self.aiming = None;
+        }
+        self.stack = stack;
+        for presser in &mut self.pressers {
+            presser.owed = 0;
+            presser.lift = false;
+        }
+        if before == after {
+            return;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        self.aiming = None;
+        for state in &mut self.keys {
+            state.analog = state.down && !after.1;
+            if state.arms_at.is_some() {
+                state.arms_at = None;
+                state.output = None;
+            }
+        }
+    }
+
+    /// Whether either Alt is down.
+    fn alt_down(&self) -> bool {
+        [key::LALT, key::RALT]
+            .iter()
+            .any(|alt| self.keys[alt.index()].down)
+    }
+
+    /// A key went down at `now`.
+    fn down(&mut self, key: Key, table: &Table, now: Micros) {
+        let index = key.index();
+        if self.keys.get(index).is_none_or(|state| state.down) {
+            return;
+        }
+        let alt = self.alt_down();
+        if alt && [key::TAB, key::ENTER, key::F4, key::ESC, key::SPACE].contains(&key) {
+            for state in &mut self.keys {
+                if state.arms_at.is_some() {
+                    state.arms_at = None;
+                    state.output = None;
+                }
+            }
+        }
+        if key == Key::mouse(1) {
+            self.fired = Some(now);
+        }
+        let swallowed = alt && [key::TAB, key::ENTER, key::F4].contains(&key);
+        let slot = table.slot(self.stack, key).filter(|_| !swallowed);
+        let action = slot.and_then(|slot| table.actions(slot.layer).get(slot.action));
+        if action.is_some_and(|action| action.name == "sprint") {
+            self.aiming = None;
+        }
+        let toggles = table.settings().aim == Aim::Toggle
+            && action.is_some_and(|action| action.name == "aim");
+        let output = slot.map(|slot| slot.output);
+        self.keys[index] = KeyState {
+            down: true,
+            epoch: self.epoch,
+            output: if toggles { None } else { output },
+            arms_at: None,
+            analog: true,
+        };
+        if toggles {
+            if let Some(control) = output.and_then(Output::control) {
+                if self.aiming.is_some() {
+                    self.aiming = None;
+                } else {
+                    self.aiming = Some(control);
+                    self.pressers[control.index()].owe(now);
+                }
+            }
+            return;
+        }
+        let hold = table.settings().hold_time;
+        match output {
+            Some(Output::Button(_) | Output::Tap(_) | Output::HoldOnly(_)) if key.is_alt() => {
+                self.keys[index].arms_at = Some(now + ALT_ARM);
+            }
+            Some(output) => self.act(output, now, hold),
+            None => {}
+        }
+    }
+
+    /// Starts what `output` does at `now`, a hold lasting `hold` seconds
+    /// at least.
+    fn act(&mut self, output: Output, now: Micros, hold: f32) {
+        match output {
+            Output::Button(control) | Output::Tap(control) => {
+                self.pressers[control.index()].owe(now);
+            }
+            Output::HoldOnly(control) => {
+                let presser = &mut self.pressers[control.index()];
+                presser.owe(now);
+                presser.hold_until = presser.hold_until.max(now + micros(hold) + FRAME);
+            }
+            Output::Axis(_) | Output::Walk | Output::Nothing => {}
+        }
+    }
+
+    /// Acts for the keys Alt held long enough, a hold lasting `hold`
+    /// seconds at least; never presses the d-pad's right while aiming or
+    /// just after firing.
+    fn arm(&mut self, now: Micros, hold: f32) {
+        let aiming = self.keys[Key::mouse(2).index()].down;
+        let fired = self
+            .fired
+            .is_some_and(|fired| now.saturating_sub(fired) < AFTER_FIRE);
+        let mut due = Vec::new();
+        for state in &mut self.keys {
+            if state.arms_at.is_some_and(|at| now >= at) {
+                state.arms_at = None;
+                if let Some(output) = state.output {
+                    if output.control() == Some(Control::Right) && (aiming || fired) {
+                        state.output = None;
+                    } else {
+                        due.push(output);
+                    }
+                }
+            }
+        }
+        for output in due {
+            self.act(output, now, hold);
+        }
+    }
+
+    /// A key went up.
+    fn up(&mut self, key: Key) {
+        if let Some(state) = self.keys.get_mut(key.index()) {
+            if state.arms_at.is_some() {
+                state.output = None;
+            }
+            *state = KeyState {
+                down: false,
+                arms_at: None,
+                ..*state
+            };
+        }
+    }
+
+    /// The wheel turned a notch of `key` at `now`: a press of what the
+    /// key does, owed; with Shift held in menus, sideways.
+    fn notch(&mut self, key: Key, table: &Table, now: Micros) {
+        let menu = matches!(self.stack, Stack::Exclusive(Layer::Menu | Layer::Map));
+        let shifted = [key::LSHIFT, key::RSHIFT]
+            .iter()
+            .any(|shift| self.keys[shift.index()].down);
+        let key = match key {
+            Key::WHEEL_UP if menu && shifted => Key::WHEEL_LEFT,
+            Key::WHEEL_DOWN if menu && shifted => Key::WHEEL_RIGHT,
+            other => other,
+        };
+        let Some(control) = table
+            .slot(self.stack, key)
+            .and_then(|slot| slot.output.control())
+        else {
+            return;
+        };
+        self.pressers[control.index()].owe(now);
+    }
+
+    /// Lets go of every key, as when the window loses the focus; a long
+    /// press started still finishes.
+    pub fn release_all(&mut self) {
+        self.keys.fill(KeyState::UP);
+        self.aiming = None;
+    }
+
+    /// Notes that the pad published last is in the reading `sequence`:
+    /// the changes made for it wait for the game to read that.
+    pub fn stamp(&mut self, sequence: u64) {
+        for presser in &mut self.pressers {
+            if presser.change.reading.is_none() {
+                presser.change.reading = Some(sequence);
+            }
+        }
+    }
+
+    /// The pad: buttons and triggers down, and the sticks the keys and
+    /// owed presses push, halved by walking on the left; two ways at once
+    /// reach the rim where the layer wants a round stick.
+    fn pad(&self, sticks: [(i32, i32); 2], walk: bool) -> Pad {
+        let mut pad = Pad::default();
+        let mut pushed = sticks;
+        for control in ALL_CONTROLS {
+            if !self.pressers[control.index()].down {
+                continue;
+            }
+            if let Some(bit) = control.button() {
+                pad.buttons |= bit;
+            } else if let Some((side, (x, y))) = control.stick() {
+                let at = usize::from(side == Stick::Right);
+                pushed[at].0 += i32::from(x);
+                pushed[at].1 += i32::from(y);
+            } else if control == Control::LeftTrigger {
+                pad.left_trigger = 1.0;
+            } else {
+                pad.right_trigger = 1.0;
+            }
+        }
+        let round = situation(self.stack).0.round_stick();
+        let unit = |value: i32| f32::from(i8::try_from(value.signum()).unwrap_or(0));
+        let rim = |(x, y): (i32, i32)| {
+            let (x, y) = (unit(x), unit(y));
+            if round && x != 0.0 && y != 0.0 {
+                (
+                    x * std::f32::consts::FRAC_1_SQRT_2,
+                    y * std::f32::consts::FRAC_1_SQRT_2,
+                )
+            } else {
+                (x, y)
+            }
+        };
+        let scale = if walk { 0.5 } else { 1.0 };
+        let (left_x, left_y) = rim(pushed[0]);
+        (pad.left_x, pad.left_y) = (left_x * scale, left_y * scale);
+        (pad.right_x, pad.right_y) = rim(pushed[1]);
+        pad
+    }
+}
+
+/// `seconds` as microseconds.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a hold of a few seconds"
+)]
+fn micros(seconds: f32) -> Micros {
+    (seconds.max(0.0) * 1_000_000.0) as Micros
+}
+
+#[cfg(test)]
+mod tests;

@@ -10,6 +10,9 @@
 //! copied from within the game's lists.
 //! With `RAVANA_CAPTURE_EVERY=n` every n-th frame presented is kept as well,
 //! frame alone, and the first one that is not all one colour is logged.
+//! A frame kept alone has the swap chain's buffer it was drawn into kept
+//! too, as the screen showed it, Ravana's own drawing over the frame
+//! included.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -57,6 +60,9 @@ static SHOWN: AtomicU64 = AtomicU64::new(0);
 /// Whether a captured frame has shown more than one colour yet.
 static SHOWN_SOMETHING: AtomicBool = AtomicBool::new(false);
 
+/// The format of the swap chain's buffers.
+const SCREEN_FORMAT: u32 = 28;
+
 /// Frames between captures of the presented frame alone, from
 /// `RAVANA_CAPTURE_EVERY`; zero for none.
 fn every() -> u64 {
@@ -86,13 +92,15 @@ pub(crate) fn wanted() -> &'static [u64] {
 
 /// Copies `texture`, whose view format is `format`, back from `queue` when
 /// the frame shown is one to capture: the game's frame `order` when it
-/// numbers its frames, else the presenter's own count. A failure is
-/// logged; the game goes on.
+/// numbers its frames, else the presenter's own count; `screen`, the swap
+/// chain's buffer the frame was drawn into when `texture` is not it, is
+/// copied too. A failure is logged; the game goes on.
 pub(crate) fn shown(
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
     texture: &ID3D12Resource,
     format: u32,
+    screen: Option<&ID3D12Resource>,
     order: Option<u64>,
 ) {
     let number = order.unwrap_or_else(|| SHOWN.fetch_add(1, Ordering::Relaxed) + 1);
@@ -100,17 +108,26 @@ pub(crate) fn shown(
     if !wanted().contains(&number) && !periodic {
         return;
     }
-    match copy_back(device, queue, texture, format, number) {
-        Ok(frame) => {
-            let spawned = std::thread::Builder::new()
-                .name(String::from("ravana capture"))
-                .spawn(move || save(&frame));
-            if let Err(error) = spawned {
-                tracing::warn!(target: "d3d12", %error, "no thread to save a captured frame");
+    let frame = copy_back(device, queue, texture, format, number);
+    let shown = screen.map(|screen| {
+        copy_back(device, queue, screen, SCREEN_FORMAT, number).map(|frame| Frame {
+            screen: true,
+            ..frame
+        })
+    });
+    for copied in std::iter::once(frame).chain(shown) {
+        match copied {
+            Ok(frame) => {
+                let spawned = std::thread::Builder::new()
+                    .name(String::from("ravana capture"))
+                    .spawn(move || save(&frame));
+                if let Err(error) = spawned {
+                    tracing::warn!(target: "d3d12", %error, "no thread to save a captured frame");
+                }
             }
-        }
-        Err(error) => {
-            tracing::warn!(target: "d3d12", frame = number, %error, "the frame could not be captured");
+            Err(error) => {
+                tracing::warn!(target: "d3d12", frame = number, %error, "the frame could not be captured");
+            }
         }
     }
 }
@@ -123,6 +140,8 @@ struct Frame {
     /// What it is when it is a texture the frame wrote, not the frame:
     /// the console resource and what the copy shows.
     label: Option<(u64, String)>,
+    /// Whether it is the swap chain's buffer the frame was drawn into.
+    screen: bool,
     /// Width in pixels.
     width: u32,
     /// Height in pixels.
@@ -253,6 +272,7 @@ fn copy_back(
     Ok(Frame {
         number,
         label: None,
+        screen: false,
         width: u32::try_from(desc.Width).unwrap_or(0),
         height: desc.Height,
         format,
@@ -271,10 +291,15 @@ fn save(frame: &Frame) {
             .pixels
             .chunks_exact(size)
             .all(|pixel| frame.pixels.get(..size) == Some(pixel));
-    if frame.label.is_none() && !uniform && !SHOWN_SOMETHING.swap(true, Ordering::Relaxed) {
+    if frame.label.is_none()
+        && !frame.screen
+        && !uniform
+        && !SHOWN_SOMETHING.swap(true, Ordering::Relaxed)
+    {
         tracing::info!(target: "d3d12", frame = frame.number, "the screen shows more than one colour for the first time");
     }
     let name = match &frame.label {
+        None if frame.screen => format!("frame-{}-{}-screen.png", std::process::id(), frame.number),
         None => format!("frame-{}-{}.png", std::process::id(), frame.number),
         Some((resource, how)) => format!(
             "frame-{}-{}-{resource:x}-{how}.png",
@@ -300,7 +325,8 @@ fn save(frame: &Frame) {
             hash = &hash.as_str()[..16],
             uniform,
             png = ?written,
-            "frame captured"
+            "{}",
+            if frame.screen { "screen captured" } else { "frame captured" }
         );
         return;
     };
@@ -403,6 +429,7 @@ impl Pending {
         Ok(Frame {
             number,
             label: Some((self.resource, self.how.clone())),
+            screen: false,
             width: self.footprint.Footprint.Width,
             height: self.footprint.Footprint.Height,
             format: self.format,
@@ -780,6 +807,7 @@ mod tests {
         let frame = Frame {
             number: 1,
             label: None,
+            screen: false,
             width: 2,
             height: 1,
             format: 24,

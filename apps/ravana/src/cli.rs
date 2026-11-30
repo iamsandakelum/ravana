@@ -1,13 +1,20 @@
 //! Command line definition.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
+use clap::error::ErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ravana_core::{ConfigOverrides, Console};
 
 /// Runs your own Xbox Series dump of the title natively on Windows.
 #[derive(Debug, Parser)]
-#[command(name = "ravana", version)]
+#[command(
+    name = "ravana",
+    version,
+    override_usage = "ravana [OPTIONS] [COMMAND]",
+    after_help = "With no command, ravana runs the game, as `ravana run` does."
+)]
 pub(crate) struct Cli {
     /// Where the game and Ravana's own data are.
     #[command(flatten)]
@@ -20,7 +27,8 @@ pub(crate) struct Cli {
 /// Locations that override the environment and the configuration file.
 #[derive(Debug, Args)]
 pub(crate) struct PathArgs {
-    /// The folder of your game dump, holding `game_scarlett_master.exe`. Never written to.
+    /// The folder of your game dump, holding `game_scarlett_master.exe` (default: the folder
+    /// ravana.exe is in, else the current one, when it holds the game). Never written to.
     #[arg(long, global = true, value_name = "DIR")]
     pub(crate) game_dir: Option<PathBuf>,
     /// Ravana's home for caches, saves and logs (default: %LOCALAPPDATA%\Ravana).
@@ -32,6 +40,38 @@ pub(crate) struct PathArgs {
     /// The console to imitate: series-x (default) or series-s.
     #[arg(long, global = true, value_name = "CONSOLE")]
     pub(crate) console: Option<Console>,
+}
+
+/// Parses this process's command line; with no command, as `run`.
+///
+/// # Errors
+///
+/// Returns clap's error, or the help or version text it shows instead.
+pub(crate) fn parse() -> Result<Cli, clap::Error> {
+    parse_from(std::env::args_os())
+}
+
+/// Parses `args`, the program's name first; when they give no command, they
+/// are read again with `run` after the program's name.
+///
+/// # Errors
+///
+/// Returns clap's error, or the help or version text it shows instead.
+fn parse_from(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Error> {
+    let args: Vec<OsString> = args.into_iter().collect();
+    match Cli::try_parse_from(&args) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) =>
+        {
+            let mut rest = args.into_iter();
+            let program = rest.next().unwrap_or_else(|| OsString::from("ravana"));
+            Cli::try_parse_from([program, OsString::from("run")].into_iter().chain(rest))
+        }
+        parsed => parsed,
+    }
 }
 
 impl PathArgs {
@@ -56,6 +96,12 @@ pub(crate) enum Command {
         /// plays.
         #[arg(long)]
         no_warm: bool,
+        /// Prints the game's log lines above the live panel.
+        #[arg(long)]
+        verbose: bool,
+        /// Prints the game's log lines instead of the live panel, as when run from a script.
+        #[arg(long)]
+        plain: bool,
     },
     /// Builds the game's pipelines on this PC ahead of play, so the driver has them when the
     /// game asks; a run built before is taken up where it stopped.
@@ -77,6 +123,12 @@ pub(crate) enum Command {
     Doctor,
     /// Shows where Ravana reads the game and where it writes its own data.
     Paths,
+    /// Prints every key of every situation and what it presses, with the changes in `[controls]`.
+    Controls {
+        /// Prints the default keys, ignoring `[controls]`.
+        #[arg(long)]
+        defaults: bool,
+    },
     /// Lists what the game executable and the DLLs beside it import.
     Census {
         /// Also list every imported function.
@@ -116,4 +168,38 @@ pub(crate) enum Download {
     D3d12,
     /// Microsoft's BCPack decoder tables (rANS models, rank tables, BC7 control words, per-format dictionaries), imported from FILE and checked by SHA-256.
     Bcpack,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::{Command, parse_from};
+
+    /// `args` as a command line.
+    fn line(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    /// No command means `run` with its defaults, with or without options;
+    /// a command given is kept, and a bad option is still an error.
+    #[test]
+    fn no_command_means_run() {
+        let bare = parse_from(line(&["ravana"])).unwrap();
+        assert!(matches!(bare.command, Command::Run { no_warm: false, .. }));
+        assert_eq!(bare.paths.game_dir, None);
+        let named = parse_from(line(&["ravana", "--game-dir", r"D:\Games\MyDump"])).unwrap();
+        assert!(matches!(named.command, Command::Run { no_warm: false, .. }));
+        assert_eq!(
+            named.paths.game_dir,
+            Some(PathBuf::from(r"D:\Games\MyDump"))
+        );
+        let doctor = parse_from(line(&["ravana", "doctor"])).unwrap();
+        assert!(matches!(doctor.command, Command::Doctor));
+        let warm = parse_from(line(&["ravana", "run", "--no-warm"])).unwrap();
+        assert!(matches!(warm.command, Command::Run { no_warm: true, .. }));
+        assert!(parse_from(line(&["ravana", "--bogus"])).is_err());
+        assert!(parse_from(line(&["ravana", "--no-warm"])).is_err());
+    }
 }

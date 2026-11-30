@@ -8,20 +8,21 @@
 
 mod census;
 mod cli;
+mod controls;
 mod doctor;
 mod get;
+mod locate;
 mod paths;
 mod report;
 mod run;
+mod session;
 mod shaders;
+mod terminal;
 mod units;
 mod warm;
 mod zip;
 
 use std::process::ExitCode;
-
-use clap::Parser;
-use ravana_core::Config;
 
 use crate::cli::{Cli, Command};
 use crate::report::Status;
@@ -38,16 +39,28 @@ static NvOptimusEnablement: u32 = 1;
 #[allow(non_upper_case_globals, reason = "name required by the driver")]
 static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
-/// Parses the command line, runs the chosen command and reports a failure.
+/// Parses the command line, runs the chosen command, `run` when none is
+/// given, and reports a failure. Started on a console of its own, as a
+/// double click starts it, a failure keeps the window open until a key is
+/// pressed, so what went wrong can be read.
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(&cli) {
-        Ok(code) => code,
-        Err(error) => {
+    let alone = ravana_sys::launch::own_console();
+    let code = match cli::parse() {
+        Ok(cli) => run(&cli).unwrap_or_else(|error| {
             eprintln!("ravana: {error:#}");
             ExitCode::FAILURE
+        }),
+        Err(error) => {
+            let _ = error.print();
+            ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
         }
+    };
+    if alone && code != ExitCode::SUCCESS {
+        eprint!("\nPress any key to close.");
+        ravana_sys::launch::wait_for_key();
+        eprintln!();
     }
+    code
 }
 
 /// Runs the command `cli` names and returns the process exit code.
@@ -56,7 +69,7 @@ fn main() -> ExitCode {
 ///
 /// Returns an error when the configuration cannot be resolved.
 fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
-    let config = Config::load(&cli.paths.overrides())?;
+    let config = locate::load(&cli.paths.overrides())?;
     match &cli.command {
         Command::Doctor => {
             let report = doctor::run(&config);
@@ -71,7 +84,25 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             print!("{}", paths::render(&config));
             Ok(ExitCode::SUCCESS)
         }
-        Command::Run { no_warm } => run::run(&config, !no_warm),
+        Command::Run {
+            no_warm,
+            verbose,
+            plain,
+        } => run::run(
+            &config,
+            run::Options {
+                warm: !no_warm,
+                verbose: *verbose,
+                plain: *plain,
+            },
+        ),
+        Command::Controls { defaults } => {
+            print!(
+                "{}",
+                controls::render(&controls::table(&config, *defaults)?)
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Warm {
             jobs,
             again,

@@ -170,6 +170,7 @@ impl Translator<'_> {
         self.present = Some(every);
         self.set_scalar(EXEC_LO, every);
         self.set_scalar(EXEC_HI, zero);
+        self.lower_only = true;
         self.exec_full = true;
         self.active = [None, None];
     }

@@ -1,14 +1,17 @@
-//! Safe recording of compute, copy and query commands.
+//! Safe recording of compute, draw, copy and query commands.
 
 use std::mem::ManuallyDrop;
 
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
     D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER,
-    D3D12_TEXTURE_COPY_LOCATION, ID3D12GraphicsCommandList,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT,
+    ID3D12GraphicsCommandList,
 };
 
-use crate::{Buffer, ComputeProgram, DescriptorHeap, SamplerHeap, Timestamps};
+use crate::{Buffer, ComputeProgram, DescriptorHeap, GraphicsProgram, SamplerHeap, Timestamps};
 
 /// A command list being recorded by [`crate::Gpu::run`].
 #[derive(Debug)]
@@ -32,6 +35,63 @@ impl<'list> Commands<'list> {
     pub fn use_program(&mut self, program: &ComputeProgram) {
         unsafe { self.list.SetComputeRootSignature(program.root_signature()) };
         unsafe { self.list.SetPipelineState(program.pipeline()) };
+    }
+
+    /// Binds a graphics program and its root signature.
+    pub fn use_graphics(&mut self, program: &GraphicsProgram) {
+        unsafe { self.list.SetGraphicsRootSignature(program.root_signature()) };
+        unsafe { self.list.SetPipelineState(program.pipeline()) };
+    }
+
+    /// Binds `buffer` as the graphics root constant buffer view at `index`.
+    pub fn graphics_root_cbv(&mut self, index: u32, buffer: &Buffer) {
+        unsafe {
+            self.list
+                .SetGraphicsRootConstantBufferView(index, buffer.gpu_address());
+        }
+    }
+
+    /// Draws the first `vertices` vertices of `buffer`, `stride` bytes each,
+    /// as a list of triangles over `width` by `height` pixels with no render
+    /// target bound, so what the pixel programs write to views is all they
+    /// leave.
+    pub fn draw_triangles(
+        &mut self,
+        buffer: &Buffer,
+        stride: u32,
+        vertices: u32,
+        [width, height]: [u32; 2],
+    ) {
+        let view = D3D12_VERTEX_BUFFER_VIEW {
+            BufferLocation: buffer.gpu_address(),
+            SizeInBytes: u32::try_from(buffer.size()).unwrap_or(u32::MAX),
+            StrideInBytes: stride,
+        };
+        let float = |pixels: u32| f32::from(u16::try_from(pixels).unwrap_or(u16::MAX));
+        let viewport = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: float(width),
+            Height: float(height),
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let edge = |pixels: u32| i32::try_from(pixels).unwrap_or(i32::MAX);
+        let scissor = RECT {
+            left: 0,
+            top: 0,
+            right: edge(width),
+            bottom: edge(height),
+        };
+        unsafe {
+            self.list
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        }
+        unsafe { self.list.IASetVertexBuffers(0, Some(&[view])) };
+        unsafe { self.list.RSSetViewports(&[viewport]) };
+        unsafe { self.list.RSSetScissorRects(&[scissor]) };
+        unsafe { self.list.OMSetRenderTargets(0, None, false, None) };
+        unsafe { self.list.DrawInstanced(vertices, 1, 0, 0) };
     }
 
     /// Sets 32-bit root constants at root parameter `index`.

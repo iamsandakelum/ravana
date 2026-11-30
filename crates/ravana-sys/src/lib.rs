@@ -1,16 +1,19 @@
 //! Windows system API wrappers.
 
+pub mod accessibility;
 pub mod audio;
 pub mod console;
 pub mod cpu;
 pub mod display;
 mod error;
 pub mod file;
+pub mod launch;
 pub mod machine;
 pub mod memory;
 pub mod net;
 pub mod os;
 pub mod power;
+pub mod probe;
 pub mod process;
 pub mod registry;
 pub mod section;

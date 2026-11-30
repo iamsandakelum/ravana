@@ -1,7 +1,10 @@
-//! Title-specific code: build identity, manifest, and the changes that
-//! give the game another output size.
+//! Title-specific code: build identity, manifest, the changes that
+//! give the game another output size, and where a build keeps what
+//! Ravana reads.
 
+pub mod dump;
 pub mod identity;
 pub mod layout;
 pub mod manifest;
 pub mod output;
+pub mod sites;
