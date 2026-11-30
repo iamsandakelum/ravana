@@ -16,8 +16,10 @@ const CHUNK: usize = 16 << 10;
 /// Bytes of each piece a sample takes.
 const SAMPLE: usize = 64;
 
-/// Bytes from one piece of a sample to the next.
-const SAMPLE_EVERY: u64 = 4 << 10;
+/// Bytes from one piece of a sample to the next: a little over 4 KiB and
+/// a multiple of no row pitch a plane is laid out at, so the pieces fall
+/// at every column in turn.
+const SAMPLE_EVERY: u64 = 65 * SAMPLE as u64;
 
 /// Where one run of pages lies.
 #[derive(Debug, Clone, Copy)]
@@ -236,9 +238,9 @@ impl Pages {
         }
     }
 
-    /// The digest of a sample of `[start, end)`: the first 64 bytes of
-    /// every 4 KiB, zeros where nothing shows. A plane written whole, as a
-    /// video's frame is, changes it; a few bytes written elsewhere may not.
+    /// The digest of a sample of `[start, end)`: 64 bytes of every 4160,
+    /// zeros where nothing shows. A plane written whole, as a video's frame
+    /// is, changes it; a few bytes written elsewhere may not.
     pub(crate) fn sample(&self, start: u64, end: u64) -> u64 {
         let mut digest = Digest::new();
         let mut piece = [0_u8; SAMPLE];
@@ -352,8 +354,8 @@ mod tests {
         assert!(unsafe { pages.copy(va + 70_000, out.as_mut_ptr(), out.len()) });
         assert_eq!(out, bytes[70_000..71_000]);
         let pieces: Vec<u8> = bytes
-            .chunks(4096)
-            .flat_map(|page| page.iter().take(64).copied())
+            .chunks(4160)
+            .flat_map(|step| step.iter().take(64).copied())
             .collect();
         let end = va + bytes.len() as u64;
         assert_eq!(pages.sample(va, end), digest(&pieces));

@@ -11,10 +11,12 @@
 //! four of its changes in a row, each within four frames of the last, as a
 //! playing video's planes, which are written whole, show every one, a look
 //! goes by the sample alone: the same sample is the same texture, another
-//! is a change, uploaded at once. Every eighth
-//! frame such a texture is also read whole once its look is done, so no
-//! submission waits for that; a change the sample did not show ends the
-//! trust, and the next look reads it whole again.
+//! is a change, uploaded at once. Every eighth frame such a texture is also
+//! read whole once its look is done, so no submission waits for that; a
+//! change the sample did not show ends the trust, and the next look reads
+//! it whole again. A texture that went by its sample before does again
+//! after thirty looks in a row found it unchanged, as a video's planes stay
+//! once it ends.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -33,6 +35,10 @@ const CLOSE_FRAMES: u64 = 4;
 
 /// Frames between whole reads of a texture whose looks go by its sample.
 const RECHECK_FRAMES: u64 = 8;
+
+/// Looks in a row that must find a texture unchanged before one that went
+/// by its sample before does again.
+const QUIET_LOOKS: u32 = 30;
 
 /// What a job for a texture the CPU writes does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +62,10 @@ struct Seen {
     shown: u32,
     /// The frame of the last change its sample showed.
     shown_at: u64,
+    /// Looks in a row that found it unchanged.
+    quiet: u32,
+    /// Whether its looks went by its sample before.
+    trusted: bool,
     /// Its sample and digest when it was last read whole, and the frame.
     whole: Option<(u64, u64, u64)>,
 }
@@ -127,7 +137,7 @@ impl Served {
         let seen = self.frames.get(&key).copied().unwrap_or_default();
         Trust {
             sample: seen.sample,
-            sampled: seen.shown >= SHOWN,
+            sampled: seen.shown >= SHOWN || (seen.trusted && seen.quiet >= QUIET_LOOKS),
             recheck: seen
                 .whole
                 .is_none_or(|(_, _, at)| frame >= at + RECHECK_FRAMES),
@@ -139,7 +149,8 @@ impl Served {
     /// texture changed since its last upload. A change the sample showed
     /// counts towards going by it, after one shown [`CLOSE_FRAMES`] before
     /// at most; one it did not, or a whole read unlike the last with the
-    /// same sample, starts the count again.
+    /// same sample, starts the count again, and any change the count of
+    /// looks that found it unchanged.
     fn looked(&mut self, key: usize, frame: u64, sample: u64, whole: Option<u64>, changed: bool) {
         let seen = self.frames.entry(key).or_default();
         if changed {
@@ -151,6 +162,9 @@ impl Served {
                 1
             };
             seen.shown_at = frame;
+            seen.quiet = 0;
+        } else {
+            seen.quiet = seen.quiet.saturating_add(1);
         }
         if let Some(digest) = whole {
             if seen
@@ -158,9 +172,11 @@ impl Served {
                 .is_some_and(|(before, was, _)| before == sample && was != digest)
             {
                 seen.shown = 0;
+                seen.quiet = 0;
             }
             seen.whole = Some((sample, digest, frame));
         }
+        seen.trusted |= seen.shown >= SHOWN;
         seen.sample = Some(sample);
     }
 }
@@ -263,7 +279,8 @@ mod tests {
     /// its sample once it showed four changes, unchanged looks between
     /// them; it is read whole every eighth frame, and a change the sample
     /// missed, or a change it did not show, ends the trust, as do changes
-    /// far apart.
+    /// far apart; once trusted, thirty unchanged looks in a row trust it
+    /// again, and a texture never trusted stays read whole.
     #[test]
     fn looks_go_by_the_sample_once_it_shows_changes() {
         let mut served = Served::default();
@@ -282,6 +299,12 @@ mod tests {
         assert!(served.trust(1, 20).recheck);
         served.looked(1, 20, sample, Some(sample * 7 + 1), false);
         assert!(!served.trust(1, 21).sampled);
+        for frame in 21..50 {
+            served.looked(1, frame, sample, None, false);
+            assert!(!served.trust(1, frame + 1).sampled);
+        }
+        served.looked(1, 50, sample, None, false);
+        assert!(served.trust(1, 51).sampled);
         let mut text = Served::default();
         for frame in 1..=8 {
             text.looked(2, frame, 5, Some(frame), true);
@@ -291,6 +314,10 @@ mod tests {
         for change in 1..=8 {
             rare.looked(3, change * 6, change, Some(change), true);
             assert!(!rare.trust(3, change * 6 + 1).sampled);
+        }
+        for frame in 49..100 {
+            rare.looked(3, frame, 8, None, false);
+            assert!(!rare.trust(3, frame + 1).sampled);
         }
     }
 }
