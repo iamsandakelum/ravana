@@ -10,8 +10,10 @@ authors.workspace = true
 
 [dependencies]
 ravana-core.workspace = true
+ravana-formats.workspace = true
 ravana-sys.workspace = true
 ravana-title.workspace = true
+sha2.workspace = true
 tracing.workspace = true
 zlib-rs.workspace = true
 

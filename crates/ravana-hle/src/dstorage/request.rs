@@ -2,13 +2,16 @@
 //! them on the way, and where they go. Sources are files or memory;
 //! destinations are addresses or physical pages named by number; zlib data
 //! is inflated straight into the destination when it is one run of memory.
+//! BCPack data is unpacked into whole blocks, after inflating when it is
+//! zlib too, as the console's hardware does.
 
 use std::ffi::{CStr, c_char, c_void};
 
 use ravana_core::memory::Event;
+use ravana_formats::bcpack::{self, Packing, Tables};
 use zlib_rs::{InflateConfig, ReturnCode, decompress_slice};
 
-use super::FileState;
+use super::{FileState, packed};
 use crate::com::{E_INVALIDARG, E_NOTIMPL, Shared, from_io};
 use crate::xmem::events;
 use crate::xmem::physical::{self, PAGE};
@@ -24,7 +27,7 @@ const BCPACK: u64 = 0xF << 1;
 const PAGE_DESTINATION: u64 = 1 << 21;
 
 /// Request option: the source is memory, not a file.
-const MEMORY_SOURCE: u64 = 1 << 22;
+pub(super) const MEMORY_SOURCE: u64 = 1 << 22;
 
 /// Every option Ravana carries out.
 const KNOWN_OPTIONS: u64 = ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE;
@@ -88,7 +91,12 @@ pub(crate) struct Scratch {
     source: Vec<u8>,
     /// Output for destinations that are not one run of memory.
     output: Vec<u8>,
+    /// Inflated BCPack data.
+    intermediate: Vec<u8>,
 }
+
+/// Where the BCPack tables come from: Ravana's data folder, or a test's.
+type TablesFrom = fn() -> Option<&'static Tables>;
 
 /// Carries out `request`, and tells the graphics layer what it wrote at an
 /// address.
@@ -97,7 +105,10 @@ pub(crate) struct Scratch {
 ///
 /// Returns the HRESULT the game's status entry receives.
 pub(crate) fn execute(request: &Request, scratch: &mut Scratch) -> Result<(), i32> {
-    carry_out(request, scratch)?;
+    if request.options & BCPACK != 0 {
+        packed::note(request);
+    }
+    carry_out(request, scratch, packed::tables)?;
     if request.options & PAGE_DESTINATION == 0 {
         events::emit(&Event::Written {
             va: request.destination.addr() as u64,
@@ -130,24 +141,25 @@ fn pages_written(request: &Request) -> Option<(Vec<usize>, usize, usize)> {
     Some((numbers, offset, length))
 }
 
-/// Moves `request`'s bytes from its source to its destination.
+/// Moves `request`'s bytes from its source to its destination, with the
+/// BCPack tables `tables` gives.
 ///
 /// # Errors
 ///
 /// Returns the HRESULT the game's status entry receives.
-fn carry_out(request: &Request, scratch: &mut Scratch) -> Result<(), i32> {
+fn carry_out(request: &Request, scratch: &mut Scratch, tables: TablesFrom) -> Result<(), i32> {
     let options = request.options;
     if options & !KNOWN_OPTIONS != 0 {
         return Err(failed(request, E_NOTIMPL, "unsupported request options"));
-    }
-    if options & BCPACK != 0 {
-        return Err(failed(request, E_NOTIMPL, "BCPack data is not decoded yet"));
     }
     if request.source.is_null() || request.destination.is_null() {
         return Err(failed(request, E_INVALIDARG, "no source or destination"));
     }
     let destination = destination(request)
         .ok_or_else(|| failed(request, E_INVALIDARG, "the destination pages are unknown"))?;
+    if options & BCPACK != 0 {
+        return unpack(request, &destination, scratch, tables);
+    }
     if options & ZLIB == 0 {
         let length = usize::try_from(request.source_size).unwrap_or(usize::MAX);
         if request.source_size > request.destination_size {
@@ -159,7 +171,7 @@ fn carry_out(request: &Request, scratch: &mut Scratch) -> Result<(), i32> {
         }
         return copy(request, &destination, length, scratch);
     }
-    let Scratch { source, output } = scratch;
+    let Scratch { source, output, .. } = scratch;
     let input = read_source(request, source)?;
     let wanted = usize::try_from(request.destination_size).unwrap_or(usize::MAX);
     match destination.as_slice() {
@@ -175,6 +187,64 @@ fn carry_out(request: &Request, scratch: &mut Scratch) -> Result<(), i32> {
             scatter(&output[..written], runs);
         }
     }
+    Ok(())
+}
+
+/// Unpacks `request`'s BCPack data, inflated first into its intermediate
+/// room when it is zlib too, into the destination runs.
+///
+/// # Errors
+///
+/// Returns the HRESULT the game's status entry receives:
+/// [`E_NOTIMPL`] for BC2 and when the tables are not imported.
+fn unpack(
+    request: &Request,
+    destination: &[(usize, usize)],
+    scratch: &mut Scratch,
+    tables: TablesFrom,
+) -> Result<(), i32> {
+    let number = u8::try_from((request.options & BCPACK) >> 1).unwrap_or(0);
+    let Some(format) = Packing::from_number(number) else {
+        return Err(failed(
+            request,
+            E_NOTIMPL,
+            &format!("BCPack data of BC{number}"),
+        ));
+    };
+    let Some(tables) = tables() else {
+        tracing::debug!(target: "storage", name = request.label(), "a BCPack request failed: no tables");
+        return Err(E_NOTIMPL);
+    };
+    let Scratch {
+        source,
+        output,
+        intermediate,
+    } = scratch;
+    let mut input = read_source(request, source)?;
+    if request.options & ZLIB != 0 {
+        intermediate.clear();
+        intermediate.resize(
+            usize::try_from(request.intermediate_size).unwrap_or(usize::MAX),
+            0,
+        );
+        let written =
+            inflate(input, intermediate).map_err(|code| failed(request, code, "inflating"))?;
+        input = &intermediate[..written];
+    }
+    let decode = |out: &mut [u8]| {
+        bcpack::unpack(format, input, out, tables)
+            .map_err(|error| failed(request, INVALID_DATA, &error.to_string()))
+    };
+    if let [(address, length)] = destination {
+        return decode(unsafe { std::slice::from_raw_parts_mut(*address as *mut u8, *length) });
+    }
+    output.clear();
+    output.resize(
+        usize::try_from(request.destination_size).unwrap_or(usize::MAX),
+        0,
+    );
+    decode(output)?;
+    scatter(output, destination);
     Ok(())
 }
 
@@ -301,47 +371,4 @@ fn failed(request: &Request, code: i32, why: &str) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Request, Scratch, execute, inflate};
-
-    /// The request is the console's 0x48 bytes.
-    #[test]
-    fn layout() {
-        assert_eq!(size_of::<Request>(), 0x48);
-    }
-
-    /// A zlib stream inflates; damage is reported.
-    #[test]
-    fn inflates_zlib() {
-        let packed = [
-            0x78, 0x9C, 0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00, 0x06, 0x2C, 0x02, 0x15,
-        ];
-        let mut out = [0_u8; 16];
-        assert_eq!(inflate(&packed, &mut out), Ok(5));
-        assert_eq!(&out[..5], b"hello");
-        assert!(inflate(&packed[..6], &mut out).is_err());
-    }
-
-    /// A memory-to-memory zlib request writes its destination.
-    #[test]
-    fn memory_request() {
-        let packed: [u8; 13] = [
-            0x78, 0x9C, 0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00, 0x06, 0x2C, 0x02, 0x15,
-        ];
-        let mut out = [0_u8; 5];
-        let request = Request {
-            options: 1 | (1 << 22),
-            destination: out.as_mut_ptr().cast(),
-            page_offset: 0,
-            destination_size: 5,
-            source: packed.as_ptr().cast(),
-            offset: 0,
-            source_size: 13,
-            intermediate_size: 0,
-            tag: 0,
-            name: std::ptr::null(),
-        };
-        execute(&request, &mut Scratch::default()).unwrap();
-        assert_eq!(&out, b"hello");
-    }
-}
+mod tests;

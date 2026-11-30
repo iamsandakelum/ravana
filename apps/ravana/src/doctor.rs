@@ -6,6 +6,7 @@ use std::path::Path;
 use ravana_core::Config;
 use ravana_d3d::D3dResult;
 use ravana_d3d::probe::{self, Adapter, Capabilities, Vendor};
+use ravana_formats::bcpack::{TABLES_FILE, TABLES_SHA256};
 use ravana_sys::cpu::{self, Extension};
 use ravana_sys::power::{self, PowerSource};
 use ravana_sys::{memory, os, registry};
@@ -26,13 +27,6 @@ const WINDOWS_11_FIRST_BUILD: u32 = 22_000;
 
 /// The registry key holding the hardware-accelerated GPU scheduling switch.
 const GRAPHICS_DRIVERS_KEY: &str = r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
-
-/// Where the BCPack format tables are expected, below Ravana's data directory.
-const BCPACK_TABLES: &str = r"formats\bcpack-tables.bin";
-
-/// The SHA-256 of the BCPack format tables Ravana's decoder is written against.
-const BCPACK_TABLES_SHA256: &str =
-    "1f1d4760419202bb5672f0c428ce51e456b5d08fbaec8f371d043fd94e01c36b";
 
 /// The process memory Ravana budgets for the title and itself together.
 const RAM_BUDGET: u64 = 12 << 30;
@@ -495,17 +489,17 @@ fn home(section: &mut Section, config: &Config) {
         ),
         Err(error) => section.add(Status::Fail, "Home", error.to_string()),
     }
-    bcpack_tables(section, &config.data_dir().join(BCPACK_TABLES));
+    bcpack_tables(section, &config.data_dir().join(TABLES_FILE));
 }
 
-/// Whether the BCPack format tables are installed and unaltered.
+/// Whether the BCPack decoder tables are imported and unaltered.
 fn bcpack_tables(section: &mut Section, path: &Path) {
     let Ok(bytes) = std::fs::read(path) else {
         section.add(
             Status::Warn,
             "BCPack tables",
             format!(
-                "not installed at {}; needed for streamed textures, fetched and verified by setup",
+                "not imported at {}; streamed textures need them: ravana get bcpack FILE",
                 path.display()
             ),
         );
@@ -517,8 +511,8 @@ fn bcpack_tables(section: &mut Section, path: &Path) {
             let _ = write!(text, "{byte:02x}");
             text
         });
-    if digest == BCPACK_TABLES_SHA256 {
-        section.add(Status::Pass, "BCPack tables", "installed and verified");
+    if digest.eq_ignore_ascii_case(TABLES_SHA256) {
+        section.add(Status::Pass, "BCPack tables", "imported and verified");
     } else {
         section.add(
             Status::Fail,

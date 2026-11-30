@@ -1,8 +1,9 @@
 //! `ravana get`: fetches optional third-party runtime files from their
-//! makers into Ravana's data folder. Nothing here is needed to play at the
-//! console's settings; each download adds one option. Every file is checked
-//! before it is kept: against a known SHA-256 where one is pinned, and
-//! always against its maker's code signature.
+//! makers into Ravana's data folder; each download adds one option. Every
+//! file is checked before it is kept: against a known SHA-256 where one is
+//! pinned, and always against its maker's code signature. The BCPack
+//! decoder tables, which streamed textures need, are imported from a file
+//! the user has, and checked by SHA-256.
 
 use std::fmt::Write as _;
 use std::os::windows::ffi::OsStrExt;
@@ -10,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use ravana_core::Config;
+use ravana_formats::bcpack::{TABLES_FILE, TABLES_SHA256};
 use sha2::{Digest, Sha256};
 
 use crate::cli::Download;
@@ -59,17 +61,55 @@ const AGILITY_CORE: &str = "8A23D826B25B4329522FF451CB52B7F2B34D7F2913CFEB878371
 /// Bytes read from an archive's end to find its directory.
 const TAIL: u64 = 2 << 20;
 
-/// Fetches `what` into Ravana's data folder.
+/// Fetches `what` into Ravana's data folder, or imports it from `file`.
 ///
 /// # Errors
 ///
-/// Returns an error when a download fails or a file fails its checks.
-pub(crate) fn run(config: &Config, what: Download) -> Result<()> {
+/// Returns an error when a download or the import fails or a file fails
+/// its checks.
+pub(crate) fn run(config: &Config, what: Download, file: Option<&Path>) -> Result<()> {
+    ensure!(
+        file.is_none() || what == Download::Bcpack,
+        "only bcpack is imported from a file"
+    );
     match what {
         Download::Dlss => dlss(config),
         Download::Fsr => fsr(config),
         Download::D3d12 => agility(config),
+        Download::Bcpack => bcpack(config, file),
     }
+}
+
+/// Imports Microsoft's BCPack decoder tables from `file` into the data
+/// folder, when it is the file Ravana's decoder is written against.
+///
+/// # Errors
+///
+/// Returns an error when no file is named, it cannot be read or kept, or
+/// it is not the file Ravana knows.
+fn bcpack(config: &Config, file: Option<&Path>) -> Result<()> {
+    let file = file.context("name the table file: ravana get bcpack FILE")?;
+    let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let hash = sha256(&bytes);
+    ensure!(
+        hash == TABLES_SHA256,
+        "{} is not the BCPack table file Ravana knows ({} bytes, SHA-256 {hash}); not imported",
+        file.display(),
+        bytes.len()
+    );
+    let folder = config.data_dir();
+    config.create_dir(&folder)?;
+    let target = folder.join(TABLES_FILE);
+    let partial = target.with_extension("part");
+    std::fs::write(&partial, &bytes).with_context(|| format!("writing {}", partial.display()))?;
+    std::fs::rename(&partial, &target).with_context(|| format!("keeping {}", target.display()))?;
+    println!("BCPack decoder tables, from {}:", file.display());
+    println!(
+        "  {TABLES_FILE:<44} {:>6} KB  SHA-256 checked",
+        bytes.len() / 1024
+    );
+    println!("  in {}", folder.display());
+    Ok(())
 }
 
 /// The folder a download goes into, made if needed.

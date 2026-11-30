@@ -1,7 +1,9 @@
 //! Console data layouts: how the console GPU tiles textures in memory and
-//! what each format stores. The graphics device and the console's texture
-//! layout library both size and address textures here.
+//! what each format stores, and the BCPack packing of block-compressed
+//! textures. The graphics device and the console's texture layout library
+//! both size and address textures here; storage requests unpack BCPack.
 
+pub mod bcpack;
 pub mod format;
 pub mod layout;
 mod patterns;

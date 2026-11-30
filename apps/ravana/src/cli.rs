@@ -70,15 +70,18 @@ pub(crate) enum Command {
         #[arg(long)]
         check: bool,
     },
-    /// Downloads optional files from their makers: dlss, fsr or d3d12.
+    /// Downloads optional files from their makers (dlss, fsr, d3d12), or imports one you have (bcpack FILE).
     Get {
-        /// What to download.
+        /// What to get.
         #[arg(value_enum)]
         what: Download,
+        /// The file to import, for bcpack.
+        #[arg(value_name = "FILE")]
+        file: Option<PathBuf>,
     },
 }
 
-/// Optional third-party files `ravana get` fetches.
+/// Optional third-party files `ravana get` fetches or imports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Download {
     /// NVIDIA DLSS Super Resolution and Frame Generation (through Streamline).
@@ -87,4 +90,6 @@ pub(crate) enum Download {
     Fsr,
     /// Microsoft's Direct3D 12 Agility runtime, for older Windows builds.
     D3d12,
+    /// Microsoft's BCPack decoder tables (rANS models, rank tables, BC7 control words, per-format dictionaries), imported from FILE and checked by SHA-256.
+    Bcpack,
 }
