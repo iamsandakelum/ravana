@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     D3D12_VIEWPORT, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device,
-    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource, ID3D12RootSignature,
+    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -33,6 +33,9 @@ const WAIT_MS: u32 = 10_000;
 /// `ExecuteCommandLists` of a queue.
 type Execute = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
 
+/// `Write64BitValueBottomOfPipeX` of a list.
+type Write = unsafe extern "system" fn(*mut c_void, u64, u64, u32, u32) -> i32;
+
 /// `Signal` of a queue.
 type Signal = unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> i32;
 
@@ -49,24 +52,7 @@ fn method(this: *mut c_void, slot: usize) -> *const () {
 
 /// A console root signature with no parameters.
 fn empty_root() -> *mut c_void {
-    let blob: Vec<u8> = [crate::signature::MAGIC, 2, 0, 0, 0]
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect();
-    let iid = ID3D12RootSignature::IID;
-    let mut root: *mut c_void = std::ptr::null_mut();
-    let made = unsafe {
-        crate::pipeline::create_root_signature(
-            std::ptr::null_mut(),
-            0,
-            blob.as_ptr(),
-            blob.len(),
-            &raw const iid,
-            &raw mut root,
-        )
-    };
-    assert_eq!(made, 0);
-    root
+    root_of(&[crate::signature::MAGIC, 2, 0, 0, 0])
 }
 
 /// A console object made by `create` with interface `iid`.
@@ -255,6 +241,99 @@ fn run(list: *mut c_void, kind: u32) {
     let waited = unsafe { WaitForSingleObject(event, WAIT_MS) };
     let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
     assert_eq!(waited, WAIT_OBJECT_0, "the GPU did not finish the list");
+}
+
+/// A console root signature made of `words`.
+fn root_of(words: &[u32]) -> *mut c_void {
+    let blob: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    made(ID3D12RootSignature::IID, |iid, out| unsafe {
+        crate::pipeline::create_root_signature(
+            std::ptr::null_mut(),
+            0,
+            blob.as_ptr(),
+            blob.len(),
+            iid,
+            out,
+        )
+    })
+}
+
+/// A dispatch through a console list binds a context holding the root
+/// constants where the program's recipe puts them and the directory's
+/// view after the user data, and the GPU runs the list.
+#[test]
+fn dispatches_bind_their_contexts() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::title::attach_for_tests(host.device());
+    let pso = crate::pipeline::object_for_tests(crate::pipeline::compute_pipeline_for_tests());
+    let root = root_of(&crate::pipeline::root_words_for_tests());
+    let list = console_list(2);
+    let constants = [7_u32, 9];
+    unsafe { calls::set_compute_root(list, root) };
+    unsafe { calls::set_compute_constants(list, 3, 2, constants.as_ptr(), 0) };
+    unsafe { calls::set_pipeline(list, pso) };
+    unsafe { calls::dispatch(list, 1, 1, 1) };
+    let context =
+        unsafe { crate::list::recording(list, |recorder| recorder.compute_context()) }.unwrap();
+    assert_eq!(&context[..2], &constants);
+    assert_eq!(context[32], crate::views::DIRECTORY_VIEW);
+    run(list, 2);
+}
+
+/// Timestamps ended in a console list and resolved into a console buffer
+/// land in the title memory the buffer covers, in order.
+#[test]
+fn queries_resolve_into_title_memory() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::title::attach_for_tests(host.device());
+    let desc: [u32; 3] = [1, 2, 0];
+    let heap = made(ID3D12QueryHeap::IID, |iid, out| unsafe {
+        crate::pipeline::create_query_heap(std::ptr::null_mut(), &raw const desc, iid, out)
+    });
+    let memory = crate::own::copy(&[0xFF; 16], 256).unwrap();
+    let buffer = crate::resource::buffer_for_tests(memory, 16);
+    assert!(!buffer.is_null());
+    assert!(crate::title::title().wait_open(std::time::Duration::from_secs(10)));
+    let list = console_list(0);
+    unsafe { calls::end_query(list, heap, 2, 0) };
+    unsafe { calls::end_query(list, heap, 2, 1) };
+    unsafe { calls::resolve_queries(list, heap, 2, 0, 2, buffer, 0) };
+    run(list, 0);
+    let at = std::ptr::with_exposed_provenance::<[u64; 2]>(usize::try_from(memory).unwrap());
+    let [first, second] = unsafe { at.read_volatile() };
+    assert!(
+        first != 0 && first != u64::MAX,
+        "first timestamp {first:#x}"
+    );
+    assert!(
+        second >= first && second != u64::MAX,
+        "{first:#x} then {second:#x}"
+    );
+}
+
+/// Value writes that ask for the GPU's timestamp write it, not the value
+/// given, in order.
+#[test]
+fn timestamp_writes_take_the_gpu_clock() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::title::attach_for_tests(host.device());
+    let memory = crate::own::copy(&[0; 16], 256).unwrap();
+    assert!(crate::title::title().wait_open(std::time::Duration::from_secs(10)));
+    let list = console_list(0);
+    let write: Write = unsafe { std::mem::transmute(method(list, 72)) };
+    assert_eq!(unsafe { write(list, memory, 5, 0, 1) }, 0);
+    assert_eq!(unsafe { write(list, memory + 8, 5, 0, 1) }, 0);
+    run(list, 0);
+    let at = std::ptr::with_exposed_provenance::<[u64; 2]>(usize::try_from(memory).unwrap());
+    let [first, second] = unsafe { at.read_volatile() };
+    assert!(first != 5 && first != 0, "first timestamp {first:#x}");
+    assert!(second >= first, "{first:#x} then {second:#x}");
 }
 
 /// Copies between title memory recorded in console lists land, on every

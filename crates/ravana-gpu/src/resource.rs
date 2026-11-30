@@ -1055,6 +1055,43 @@ pub(crate) fn target_for_tests(width: u32, height: u32, format: u32) -> *mut c_v
     }
 }
 
+/// A console buffer of `bytes` over memory at title address `address`,
+/// as the game makes one over memory it mapped, for tests of lists.
+#[cfg(test)]
+pub(crate) fn buffer_for_tests(address: u64, bytes: u64) -> *mut c_void {
+    let desc = ResourceDesc {
+        dimension: BUFFER,
+        alignment: 0,
+        width: bytes,
+        height: 1,
+        depth_or_array: 1,
+        mips: 1,
+        format: 0,
+        samples: 1,
+        quality: 0,
+        layout: 1,
+        flags: 0,
+    };
+    let iid = <ID3D12Resource as Interface>::IID;
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let made = unsafe {
+        make(
+            desc,
+            address,
+            HeapProperties::default(),
+            0,
+            Backing::Address,
+            &raw const iid,
+            &raw mut out,
+        )
+    };
+    if made == S_OK {
+        out
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
 /// `GetGPUVirtualAddress`.
 ///
 /// # Safety

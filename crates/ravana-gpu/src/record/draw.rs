@@ -49,6 +49,11 @@ const VIEWPORT_SLOTS: usize = 16;
 /// Bytes between a range of render-target records.
 const TARGET_RECORD: u64 = 128;
 
+/// How long a draw or dispatch waits for its pipeline to be built before
+/// it is dropped, so a build that never ends cannot hold the game for
+/// ever.
+const BUILD_WAIT: Duration = Duration::from_secs(30);
+
 /// How long a draw waits for the arena holding a buffer it reads.
 const OPEN_WAIT: Duration = Duration::from_millis(500);
 
@@ -92,6 +97,8 @@ mod dirty {
 pub(crate) enum Dropped {
     /// No pipeline was set.
     NoPipeline,
+    /// The pipeline was still being built after [`BUILD_WAIT`].
+    Building,
     /// The pipeline could not be built.
     Refused,
     /// A compute pipeline for a draw or the other way round.
@@ -115,8 +122,9 @@ pub(crate) enum Dropped {
 
 impl Dropped {
     /// Every reason, in the order of [`DROPS`].
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::NoPipeline,
+        Self::Building,
         Self::Refused,
         Self::Mismatch,
         Self::Mesh,
@@ -132,6 +140,7 @@ impl Dropped {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::NoPipeline => "no_pipeline",
+            Self::Building => "building",
             Self::Refused => "refused",
             Self::Mismatch => "mismatch",
             Self::Mesh => "mesh",
@@ -148,15 +157,16 @@ impl Dropped {
     const fn index(self) -> usize {
         match self {
             Self::NoPipeline => 0,
-            Self::Refused => 1,
-            Self::Mismatch => 2,
-            Self::Mesh => 3,
-            Self::NoRoot => 4,
-            Self::Topology => 5,
-            Self::Code => 6,
-            Self::Memory => 7,
-            Self::Device => 8,
-            Self::Threads => 9,
+            Self::Building => 1,
+            Self::Refused => 2,
+            Self::Mismatch => 3,
+            Self::Mesh => 4,
+            Self::NoRoot => 5,
+            Self::Topology => 6,
+            Self::Code => 7,
+            Self::Memory => 8,
+            Self::Device => 9,
+            Self::Threads => 10,
         }
     }
 
@@ -169,7 +179,7 @@ impl Dropped {
 }
 
 /// Draws and dispatches dropped since the last count, by reason.
-static DROPS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static DROPS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// Draws and dispatches recorded since the last count.
 static RECORDED: AtomicU64 = AtomicU64::new(0);
@@ -187,7 +197,7 @@ pub(crate) static DRAW_TIMES: Histogram = Histogram::new();
 
 /// What draws and dispatches did since the last count: recorded, dropped
 /// by reason, contexts written and reused, and buffers not in an arena.
-pub(crate) fn counts() -> (u64, [u64; 10], [u64; 2], u64) {
+pub(crate) fn counts() -> (u64, [u64; 11], [u64; 2], u64) {
     (
         RECORDED.swap(0, Ordering::Relaxed),
         DROPS
@@ -651,7 +661,11 @@ impl Recorder {
     /// applied: the input assembler only for vertex pipelines.
     fn ready_drawing(&mut self, kind: PipelineKind) -> Result<ID3D12GraphicsCommandList7, Dropped> {
         let pipeline = self.state.pipeline.clone().ok_or(Dropped::NoPipeline)?;
-        let built = pipeline.wait().as_ref().map_err(|_| refused(&pipeline))?;
+        let built = pipeline
+            .wait_for(BUILD_WAIT)
+            .ok_or(Dropped::Building)?
+            .as_ref()
+            .map_err(|_| refused(&pipeline))?;
         if pipeline.kind() != kind {
             return Err(Dropped::Mismatch);
         }
@@ -846,11 +860,21 @@ impl Recorder {
         Ok(())
     }
 
+    /// The context the compute parameter has bound, for tests.
+    #[cfg(test)]
+    pub(crate) fn compute_context(&self) -> Option<[u32; 64]> {
+        self.bound.compute.map(|(_, context)| context)
+    }
+
     /// The PC list with everything a dispatch needs applied; why not when
     /// it cannot be dispatched.
     fn ready_compute(&mut self) -> Result<ID3D12GraphicsCommandList7, Dropped> {
         let pipeline = self.state.pipeline.clone().ok_or(Dropped::NoPipeline)?;
-        let built = pipeline.wait().as_ref().map_err(|_| refused(&pipeline))?;
+        let built = pipeline
+            .wait_for(BUILD_WAIT)
+            .ok_or(Dropped::Building)?
+            .as_ref()
+            .map_err(|_| refused(&pipeline))?;
         if pipeline.kind() != PipelineKind::Compute {
             return Err(Dropped::Mismatch);
         }

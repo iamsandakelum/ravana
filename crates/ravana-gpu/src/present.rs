@@ -14,6 +14,7 @@
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
@@ -58,6 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::Interface;
 
 use crate::host;
+use crate::sync::Signalled;
 use crate::texture::HostTexture;
 
 /// Buffers the swap chain cycles through.
@@ -65,6 +67,10 @@ const BUFFERS: u32 = 3;
 
 /// How long a present waits for the display at most, in milliseconds.
 const DISPLAY_WAIT_MS: u32 = 1000;
+
+/// How long the presenter waits for the game's queue to submit a frame's
+/// signal before it draws the frame as it is.
+const SIGNAL_WAIT: Duration = Duration::from_secs(2);
 
 /// The colour shown until the game's frames are.
 const BLANK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -132,9 +138,9 @@ static LIVE: AtomicBool = AtomicBool::new(false);
 #[derive(Debug)]
 pub(crate) struct Order {
     /// Signalled by the game's queue once a frame's work is done.
-    finished: ID3D12Fence,
+    finished: Arc<Signalled>,
     /// Signalled by the presenter's queue once it is done with a frame.
-    drawn: ID3D12Fence,
+    drawn: Arc<Signalled>,
     /// The last order value handed out.
     next: AtomicU64,
 }
@@ -146,14 +152,29 @@ impl Order {
     }
 
     /// The fence the game's queue signals once a frame's work is done.
-    pub(crate) fn finished(&self) -> &ID3D12Fence {
+    pub(crate) fn finished(&self) -> &Arc<Signalled> {
         &self.finished
     }
 
     /// The fence the presenter's queue signals once it is done with a
     /// frame.
-    pub(crate) fn drawn(&self) -> &ID3D12Fence {
+    pub(crate) fn drawn(&self) -> &Arc<Signalled> {
         &self.drawn
+    }
+
+    /// Waits on the CPU, up to [`SIGNAL_WAIT`], until the game's queue has
+    /// submitted the signal that frame `value`'s work is done, so the
+    /// presenter's queue never waits on the GPU for a signal still to come;
+    /// whether it has.
+    fn await_finished(&self, value: u64) -> bool {
+        let started = Instant::now();
+        while !self.finished.on_its_way(value) {
+            if started.elapsed() >= SIGNAL_WAIT {
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(250));
+        }
+        true
     }
 }
 
@@ -172,8 +193,8 @@ pub(crate) fn order() -> Option<&'static Order> {
             let drawn: ID3D12Fence =
                 unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
             Some(Order {
-                finished,
-                drawn,
+                finished: Signalled::new(finished, 0),
+                drawn: Signalled::new(drawn, 0),
                 next: AtomicU64::new(0),
             })
         })
@@ -650,8 +671,12 @@ impl Presenter {
         if value <= self.released {
             return;
         }
-        let _ = unsafe { self.queue.Wait(&order.finished, value) };
-        let _ = unsafe { self.queue.Signal(&order.drawn, value) };
+        if order.await_finished(value) {
+            let _ = unsafe { self.queue.Wait(order.finished.fence(), value) };
+        }
+        let _ = unsafe { self.queue.Signal(order.drawn.fence(), value) };
+        order.drawn.submitted(value);
+        crate::gate::wake_if_held();
         self.released = value;
     }
 
@@ -796,8 +821,10 @@ impl Presenter {
         }
         unsafe { self.list.Close() }?;
         let list: ID3D12CommandList = self.list.cast()?;
-        if let (Some(value), Some(order)) = (value, order()) {
-            unsafe { self.queue.Wait(&order.finished, value) }?;
+        if let (Some(value), Some(order)) = (value, order())
+            && order.await_finished(value)
+        {
+            unsafe { self.queue.Wait(order.finished.fence(), value) }?;
         }
         unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };
         if let Some(shown) = shown {

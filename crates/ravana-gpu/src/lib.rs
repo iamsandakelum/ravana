@@ -42,6 +42,7 @@ mod stats;
 mod submit;
 #[cfg(test)]
 mod submit_tests;
+mod sync;
 mod target;
 mod texture;
 mod timeline;
