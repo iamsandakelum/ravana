@@ -8,6 +8,7 @@ pub mod memory;
 pub mod net;
 pub mod os;
 pub mod power;
+pub mod process;
 pub mod registry;
 pub mod section;
 pub mod trust;
