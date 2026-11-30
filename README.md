@@ -240,11 +240,11 @@ play. A live panel shows how far it is:
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA · warming pipelines                NVIDIA GeForce RTX 5070 Laptop GPU │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ ✓ pack        ━━━━━━━━━━━━━━━━━━━━━━ 100%              393.1 MiB       2.1 s │
-│ ⠸ pipelines   ━━━━━━━━━━╸───────────  47%        13,237 / 28,164        18/s │
+│ √ pack        ━━━━━━━━━━━━━━━━━━━━━━ 100%              393.1 MiB       2.1 s │
+│ ● pipelines   ━━━━━━━━━━╸───────────  47%        13,237 / 28,164        18/s │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ built 13,180 · queued 14,927 · refused 57 · set aside 0                      │
-│ workers ▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱  11 of 16 building · free memory 13.9 GiB           │
+│ workers ■■■■■■■■■■■□□□□□  11 of 16 building · free memory 13.9 GiB           │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 2:31 elapsed · about 13:49 left                                      #13,238 │
 ╰──────────────────────────────────────────────────────────────────────────────╯
@@ -281,7 +281,10 @@ the same window:
 The game opens full screen on the display its window starts on, at that
 display's own resolution, and its frames go straight to the screen from the
 graphics card that draws them. Press <kbd>Alt</kbd>+<kbd>Enter</kbd> to put it
-in a window and again to go back.
+in a window and again to go back. The window's title names the game, then
+"(PC Port by Ravana)", the graphics card, the resolution and refresh rate, and
+the display, for example "… (PC Port by Ravana) - NVIDIA GeForce RTX 5070
+Laptop GPU on 2560x1600 @ 240 Hz at ASUS ROG Strix G16 display".
 
 That is where development stands today. Every request the game makes on the
 way in is answered (`stubbed=0`), the frame counter shows it running its own

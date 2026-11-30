@@ -13,7 +13,9 @@
 //! goes out as soon as it is presented, so the display refreshes when the
 //! game's own frame clock says; with `RAVANA_PRESENT=vsync`, once the card
 //! refuses such a present, or on a display without the range, frames wait
-//! for the refresh and stay for an uneven number of refreshes.
+//! for the refresh and stay for an uneven number of refreshes. Whoever
+//! listens is told the card and the display frames go to, and again when
+//! the display or its mode changes.
 //!
 //! The GPU keeps the order: the game's queue signals when a frame's work is
 //! done, the presenter's queue waits for that before drawing the frame and
@@ -27,6 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use ravana_core::Screen;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::{
@@ -221,6 +224,12 @@ static FRAMES: (Mutex<Frames>, Condvar) = (
 /// Whether the presenter runs, so the game's queues may wait for it.
 static LIVE: AtomicBool = AtomicBool::new(false);
 
+/// Who is told where frames are shown.
+static SCREEN_LISTENER: OnceLock<fn(&Screen)> = OnceLock::new();
+
+/// Where frames were last said to be shown.
+static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
+
 /// The fences that order the game's frames with the presenter's draws.
 #[derive(Debug)]
 pub(crate) struct Order {
@@ -304,6 +313,32 @@ pub(crate) fn start(window: usize) {
             tracing::error!(target: "d3d12", %error, "no thread to show frames");
         }
     });
+}
+
+/// Has `listener` told where frames are shown each time the card, the
+/// display or its mode changes, and at once when frames are shown already.
+/// Only the first listener counts.
+pub(crate) fn on_screen(listener: fn(&Screen)) {
+    if SCREEN_LISTENER.set(listener).is_err() {
+        return;
+    }
+    let last = lock(&SCREEN);
+    if let Some(screen) = last.as_ref() {
+        listener(screen);
+    }
+}
+
+/// Tells the listener frames are shown on `screen` now, unless they were
+/// already.
+fn tell_screen(screen: Screen) {
+    let mut last = lock(&SCREEN);
+    if last.as_ref() == Some(&screen) {
+        return;
+    }
+    if let Some(listener) = SCREEN_LISTENER.get() {
+        listener(&screen);
+    }
+    *last = Some(screen);
 }
 
 /// Tells the presenter the game has finished a frame showing `shown`, or
@@ -444,6 +479,8 @@ struct Presenter {
     shown: (u32, i64),
     /// Presents since the route frames take was last looked at.
     since_route: u32,
+    /// The graphics card's name.
+    card: String,
     /// The route last logged: whether straight to the display, and the
     /// display.
     route: Option<(bool, String)>,
@@ -791,6 +828,7 @@ impl Presenter {
             last: None,
             shown: (0, 0),
             since_route: 0,
+            card: host.name().to_owned(),
             route: None,
         };
         presenter.blit = Blit::new(&presenter.device)
@@ -1122,6 +1160,7 @@ impl Presenter {
             same_adapter && fills && composition != Some(DXGI_FRAME_PRESENTATION_MODE_COMPOSED.0);
         let screen = crate::display::named(&self.factory, &device).unwrap_or_default();
         self.choose_pacing(&screen);
+        self.note_screen(&device, desc.DesktopCoordinates, &screen.name);
         if self
             .route
             .as_ref()
@@ -1145,6 +1184,22 @@ impl Presenter {
             "presented through: {route}"
         );
         self.route = Some((direct, device));
+    }
+
+    /// Tells whoever listens where frames are shown when the card, the
+    /// display or its mode changed: on display `device`, covering `area` of
+    /// the desktop and named `name` in its EDID.
+    fn note_screen(&self, device: &str, area: RECT, name: &str) {
+        tell_screen(Screen {
+            card: self.card.clone(),
+            device: device.to_owned(),
+            name: name.to_owned(),
+            size: (
+                u32::try_from(area.right - area.left).unwrap_or(0),
+                u32::try_from(area.bottom - area.top).unwrap_or(0),
+            ),
+            refresh: crate::display::refresh(device),
+        });
     }
 
     /// Chooses how frames go to `screen`, the display frames go to, at the
@@ -1201,7 +1256,48 @@ impl Drop for Presenter {
 
 #[cfg(test)]
 mod tests {
-    use super::fitted;
+    use std::sync::Mutex;
+
+    use ravana_core::Screen;
+
+    use super::{fitted, lock, on_screen, tell_screen};
+
+    /// The screens the listener was told of.
+    static TOLD: Mutex<Vec<Screen>> = Mutex::new(Vec::new());
+
+    /// A listener noting each screen it is told of.
+    fn note(screen: &Screen) {
+        lock(&TOLD).push(screen.clone());
+    }
+
+    /// A listener that comes too late, noting an empty screen if told.
+    fn late(_: &Screen) {
+        lock(&TOLD).push(Screen::default());
+    }
+
+    /// The listener is told where frames were last shown as it starts
+    /// listening, then of each change once; only the first listener is.
+    #[test]
+    fn tells_where_frames_are_shown_once_each() {
+        let panel = Screen {
+            card: String::from("A Graphics Card"),
+            device: String::from(r"\\.\DISPLAY1"),
+            name: String::from("A Panel"),
+            size: (2560, 1600),
+            refresh: 240,
+        };
+        let slower = Screen {
+            refresh: 60,
+            ..panel.clone()
+        };
+        tell_screen(panel.clone());
+        on_screen(note);
+        on_screen(late);
+        tell_screen(panel.clone());
+        tell_screen(slower.clone());
+        tell_screen(slower.clone());
+        assert_eq!(*lock(&TOLD), [panel, slower]);
+    }
 
     /// Frames wait for the refresh where it is a whole multiple of the
     /// game's rate, go out at once where it is not but the display has a

@@ -19,6 +19,8 @@ use windows::Win32::Graphics::Dxgi::{
 pub(crate) struct Host {
     /// The adapter it runs on.
     adapter: IDXGIAdapter4,
+    /// The adapter's name, such as `NVIDIA GeForce RTX 5070 Laptop GPU`.
+    name: String,
     /// The device.
     device: ID3D12Device,
     /// What it supports.
@@ -37,7 +39,9 @@ impl Host {
             .iter()
             .position(|&unit| unit == 0)
             .unwrap_or(description.Description.len());
-        let name = String::from_utf16_lossy(&description.Description[..length]);
+        let name = String::from_utf16_lossy(&description.Description[..length])
+            .trim()
+            .to_owned();
         crate::removal::enable_records();
         let mut device: Option<ID3D12Device> = None;
         unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &raw mut device) }?;
@@ -67,9 +71,15 @@ impl Host {
         }
         Ok(Self {
             adapter,
+            name,
             device,
             capabilities,
         })
+    }
+
+    /// The adapter's name.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 
     /// Bytes in use and the budget Windows grants, of the card's own

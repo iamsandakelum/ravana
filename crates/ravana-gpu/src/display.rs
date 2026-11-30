@@ -52,7 +52,7 @@ pub(crate) fn text(units: &[u16]) -> String {
 }
 
 /// The current refresh rate of display device `device`, in hertz.
-fn refresh(device: &str) -> u32 {
+pub(crate) fn refresh(device: &str) -> u32 {
     let mut mode = DEVMODEW {
         dmSize: u16::try_from(size_of::<DEVMODEW>()).unwrap_or(0),
         ..Default::default()

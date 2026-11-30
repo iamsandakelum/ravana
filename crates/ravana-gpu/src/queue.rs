@@ -682,13 +682,15 @@ fn heartbeat() {
                 );
             }
             let uploaded = crate::upload::uploaded();
-            if uploaded.textures + uploaded.unreadable + uploaded.unchanged > 0 {
+            if uploaded.textures + uploaded.unreadable + uploaded.unchanged + uploaded.skipped > 0 {
                 tracing::info!(
                     target: "d3d12",
                     textures = uploaded.textures,
                     mib = uploaded.bytes >> 20,
                     unreadable = uploaded.unreadable,
                     unchanged = uploaded.unchanged,
+                    skipped = uploaded.skipped,
+                    trusted = uploaded.trusted,
                     ms = uploaded.micros / 1000,
                     "textures uploaded"
                 );
