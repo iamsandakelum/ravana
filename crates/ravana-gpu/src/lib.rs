@@ -50,6 +50,7 @@ mod timeline;
 mod title;
 #[cfg(test)]
 mod title_tests;
+mod trace;
 mod upload;
 mod view;
 mod views;

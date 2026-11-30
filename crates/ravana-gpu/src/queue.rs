@@ -461,9 +461,10 @@ unsafe extern "system" fn copy_page_mappings(
 
 /// `PresentX(planes, plane parameters, parameters)`: the presenter shows
 /// the first plane's texture once the queue has done the frame's work, and
-/// the queue's next frame waits until the presenter is done with the one
-/// before. Every few seconds the frames presented and their rate are
-/// logged, so a game that runs can be told from one that waits.
+/// the queue's later work waits until the presenter is done with the frame
+/// before. The frame's signal comes first, so a frame the presenter skips
+/// never holds the queue. Every few seconds the frames presented and their
+/// rate are logged, so a game that runs can be told from one that waits.
 ///
 /// # Safety
 ///
@@ -489,11 +490,15 @@ unsafe extern "system" fn present(
     let value = match (queue.host(), crate::present::order()) {
         (Some(host), Some(order)) => {
             let value = order.next();
+            if let Some(touched) = crate::trace::presented(value) {
+                log_traced(value, shown.as_ref(), &touched);
+                crate::capture::touched(host, value, touched);
+            }
             let mut steps = Vec::with_capacity(2);
+            steps.push(Step::Signal(order.finished().clone(), value));
             if value > 1 {
                 steps.push(Step::Wait(order.drawn().clone(), value - 1));
             }
-            steps.push(Step::Signal(order.finished().clone(), value));
             host.submit(steps);
             Some(value)
         }
@@ -501,6 +506,32 @@ unsafe extern "system" fn present(
     };
     crate::present::frame(shown, value);
     S_OK
+}
+
+/// Logs what the traced frame `number` wrote, and whether the front buffer
+/// it presents, `shown`, is among it.
+fn log_traced(
+    number: u64,
+    shown: Option<&crate::present::Shown>,
+    touched: &[crate::trace::Touched],
+) {
+    let front = shown.map(|shown| shown.resource);
+    let written = touched
+        .iter()
+        .find(|touched| Some(touched.resource) == front)
+        .map(|touched| touched.how);
+    let textures: Vec<String> = touched
+        .iter()
+        .map(|touched| format!("{:#x} {}", touched.resource, touched.how))
+        .collect();
+    tracing::debug!(
+        target: "d3d12",
+        frame = number,
+        front = ?front.map(|front| format!("{front:#x}")),
+        front_written = ?written,
+        ?textures,
+        "a traced frame was presented"
+    );
 }
 
 /// One plane of `PresentX`: what it shows and where.
@@ -544,6 +575,7 @@ unsafe fn shown(plane: *const Plane) -> Option<crate::present::Shown> {
     let screen = (!plane.place.is_null()).then(|| unsafe { plane.place.read_unaligned() });
     Some(crate::present::Shown {
         texture,
+        resource: resource.addr() as u64,
         source,
         place: screen,
     })
@@ -667,7 +699,7 @@ fn log_submissions(frames: u32) {
 /// reason, contexts written and reused, buffers not in an arena, and
 /// barriers replaced or dropped for forms the PC does not take.
 fn log_draws(frames: u32) {
-    let (recorded, dropped, contexts, unresolved) = record::draw_counts();
+    let (recorded, dropped, contexts, unresolved, stale) = record::draw_counts();
     let [replaced, refused] = record::barrier_counts();
     let [copied, uncopied] = record::copy_counts();
     let [queried, unqueried] = record::query_counts();
@@ -695,6 +727,7 @@ fn log_draws(frames: u32) {
         contexts_written = contexts[0],
         contexts_reused = contexts[1],
         unresolved_buffers = unresolved,
+        targets_unknown = stale,
         barriers_replaced = replaced,
         barriers_dropped = refused,
         copies = copied,

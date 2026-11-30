@@ -24,7 +24,9 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::System::Performance::QueryPerformanceCounter;
 
-pub(crate) use self::barriers::{Group, Legacy, counts as barrier_counts};
+pub(crate) use self::barriers::{
+    Group, Legacy, counts as barrier_counts, initial_layout, layout_of_state,
+};
 pub(crate) use self::copy::{Location, counts as copy_counts};
 use self::draw::{Bound, State};
 pub(crate) use self::draw::{
@@ -87,8 +89,9 @@ pub(crate) enum Signal {
 /// A closed PC list, what comes before it and what follows it.
 #[derive(Debug)]
 pub(crate) struct Part {
-    /// The list.
-    list: ID3D12GraphicsCommandList7,
+    /// The list; `None` when its work was lost, as a list that would not
+    /// open or close, while its wait and signal still hold.
+    list: Option<ID3D12GraphicsCommandList7>,
     /// What it waits for.
     wait: Option<Wait>,
     /// What follows it.
@@ -154,22 +157,25 @@ impl Recorder {
     }
 
     /// Closes the PC list being recorded, or an empty one, into a part
-    /// with the wait before it and `signal` after it.
+    /// with the wait before it and `signal` after it. A list that would
+    /// not open or close loses its work, never the wait and signal, which
+    /// other queues and the game count on.
     fn cut(&mut self, signal: Option<Signal>) {
-        if self.list().is_none() {
-            return;
-        }
-        let Some(list) = self.open.take() else {
-            return;
-        };
-        if let Err(error) = unsafe { list.Close() } {
+        let opened = self.list().is_some();
+        let list = self.open.take().filter(|_| opened).and_then(|list| {
+            if let Err(error) = unsafe { list.Close() } {
+                BROKEN.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(target: "d3d12", %error, "a PC list would not close; its work is lost, its waits and signals kept");
+                self.spare.push(list);
+                return None;
+            }
+            Some(list)
+        });
+        if list.is_some() {
+            PARTS.fetch_add(1, Ordering::Relaxed);
+        } else if !opened {
             BROKEN.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(target: "d3d12", %error, "a PC list would not close; its part is dropped");
-            self.spare.push(list);
-            self.wait = None;
-            return;
         }
-        PARTS.fetch_add(1, Ordering::Relaxed);
         self.parts.push(Part {
             list,
             wait: self.wait.take(),
@@ -193,8 +199,8 @@ impl Recorder {
             let _ = unsafe { list.Close() };
             self.spare.push(list);
         }
-        for part in self.parts.drain(..) {
-            pool::give_list(self.kind, part.list, stamp);
+        for list in self.parts.drain(..).filter_map(|part| part.list) {
+            pool::give_list(self.kind, list, stamp);
         }
         if let Some(allocator) = self.allocator.take() {
             pool::give_allocator(self.kind, allocator, stamp);
@@ -355,7 +361,7 @@ impl Recorder {
                 Some(host) => Wait::Fence(host, reference),
                 None => return false,
             },
-            (compare::GREATER_EQUAL, None) => match gate::address_fence_for(va, wide) {
+            (compare::GREATER_EQUAL, None) if wide => match gate::address_fence_for(va, wide) {
                 Some(fence) => Wait::Address(fence, reference),
                 None => return false,
             },
@@ -393,8 +399,10 @@ impl Recorder {
                     Wait::Gate(gate) => Step::Gate(*gate),
                 });
             }
-            let list: &ID3D12CommandList = &part.list;
-            batch.push(Some(list.clone()));
+            if let Some(list) = &part.list {
+                let list: &ID3D12CommandList = list;
+                batch.push(Some(list.clone()));
+            }
             if let Some(signal) = &part.signal {
                 flush(steps, batch);
                 match signal {

@@ -7,9 +7,10 @@
 //!
 //! The GPU keeps the order: the game's queue signals when a frame's work is
 //! done, the presenter's queue waits for that before drawing the frame and
-//! signals once it has, and the game's queue waits for that before it
-//! finishes the next frame, so a front buffer is never drawn from while the
-//! game renders into it again.
+//! signals once it has, and the game's queue waits for the frame before to
+//! be drawn before the work that follows, so a front buffer is never drawn
+//! from while the game renders into it again, and a frame the presenter
+//! skips never holds either queue.
 
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -102,6 +103,8 @@ float4 ps(Corner corner) : SV_Target {
 pub(crate) struct Shown {
     /// The front buffer's PC texture.
     pub(crate) texture: Arc<HostTexture>,
+    /// The front buffer, as an address, for traces.
+    pub(crate) resource: u64,
     /// Left, top, right and bottom of the part shown; the whole when `None`.
     pub(crate) source: Option<[i32; 4]>,
     /// Left, top, right and bottom of its place; the whole window when

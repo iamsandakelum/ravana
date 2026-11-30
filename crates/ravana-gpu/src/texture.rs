@@ -12,11 +12,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ravana_formats::{Dimension, TextureDesc};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_LAYOUT_COMMON, D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT,
-    D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL, D3D12_FORMAT_SUPPORT1_RENDER_TARGET,
-    D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION, D3D12_RESOURCE_FLAGS,
-    ID3D12Device10, ID3D12Resource,
+    D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT_COMMON, D3D12_FEATURE_DATA_FORMAT_SUPPORT,
+    D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL,
+    D3D12_FORMAT_SUPPORT1_RENDER_TARGET, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC1,
+    D3D12_RESOURCE_DIMENSION, D3D12_RESOURCE_FLAGS, ID3D12Device10, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
@@ -365,13 +365,13 @@ pub(crate) const fn written_on_gpu(flags: u32) -> bool {
     flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED_ACCESS) != 0
 }
 
-/// Makes the PC texture of console texture `desc`; `None` when the PC
-/// cannot make it, which is logged.
-pub(crate) fn make(desc: &TextureDesc) -> Option<Arc<HostTexture>> {
+/// Makes the PC texture of console texture `desc`, starting in PC layout
+/// `layout`; `None` when the PC cannot make it, which is logged.
+pub(crate) fn make(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
     let started = std::time::Instant::now();
     let ready = host().is_some();
     WAIT_MICROS.fetch_add(micros_since(started), Ordering::Relaxed);
-    let made = if ready { create(desc) } else { None };
+    let made = if ready { create(desc, layout) } else { None };
     let spent = micros_since(started);
     MADE.fetch_add(1, Ordering::Relaxed);
     MAKE_MICROS.fetch_add(spent, Ordering::Relaxed);
@@ -381,15 +381,16 @@ pub(crate) fn make(desc: &TextureDesc) -> Option<Arc<HostTexture>> {
 
 /// Makes the PC texture of console texture `desc`, as [`make`] says.
 /// Render targets and depth buffers are committed: placed ones must be
-/// cleared or discarded before their first use.
-fn create(desc: &TextureDesc) -> Option<Arc<HostTexture>> {
+/// cleared or discarded before their first use. A layout the PC refuses
+/// for the texture gives way to the common layout.
+fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
     let host = host()?;
     let pc = pc_desc(desc, support)?;
     let device: ID3D12Device10 = host.device().cast().ok()?;
     let typed = typed_format(desc.format, pc_flags(desc.flags), support);
     let placing = std::time::Instant::now();
     let targets = pc.Flags.0.cast_unsigned() & (RENDER_TARGET | DEPTH_STENCIL) != 0;
-    if !targets && let Some((resource, piece)) = vram::place(&device, &pc) {
+    if !targets && let Some((resource, piece)) = vram::place(&device, &pc, layout) {
         PLACED.fetch_add(1, Ordering::Relaxed);
         PLACED_MICROS.fetch_add(micros_since(placing), Ordering::Relaxed);
         return Some(Arc::new(HostTexture {
@@ -404,18 +405,28 @@ fn create(desc: &TextureDesc) -> Option<Arc<HostTexture>> {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
-    let mut resource: Option<ID3D12Resource> = None;
-    let made = unsafe {
-        device.CreateCommittedResource3(
-            &raw const heap,
-            D3D12_HEAP_FLAG_NONE,
-            &raw const pc,
-            D3D12_BARRIER_LAYOUT_COMMON,
-            None,
-            None,
-            None,
-            &raw mut resource,
-        )
+    let commit = |layout: D3D12_BARRIER_LAYOUT| {
+        let mut resource: Option<ID3D12Resource> = None;
+        let made = unsafe {
+            device.CreateCommittedResource3(
+                &raw const heap,
+                D3D12_HEAP_FLAG_NONE,
+                &raw const pc,
+                layout,
+                None,
+                None,
+                None,
+                &raw mut resource,
+            )
+        };
+        (made, resource)
+    };
+    let (made, resource) = match commit(D3D12_BARRIER_LAYOUT(layout.cast_signed())) {
+        (Err(error), _) if layout != 0 => {
+            tracing::debug!(target: "d3d12", %error, layout, format = desc.format, flags = format_args!("{:#x}", desc.flags), "a texture starts in the common layout, not the game's");
+            commit(D3D12_BARRIER_LAYOUT_COMMON)
+        }
+        made => made,
     };
     match (made, resource) {
         (Ok(()), Some(resource)) => Some(Arc::new(HostTexture {
@@ -508,7 +519,7 @@ mod tests {
             (texture(1920, 1080, 40, 2), 39),
             (texture(64, 64, 10, 4), 9),
         ] {
-            let made = make(&desc).unwrap();
+            let made = make(&desc, 0).unwrap();
             let desc = unsafe { made.resource().GetDesc() };
             assert_eq!(desc.Format.0, format);
         }

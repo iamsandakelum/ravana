@@ -212,6 +212,11 @@ impl HostQueue {
         &self.queue
     }
 
+    /// The kind of list it runs.
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
+    }
+
     /// The line, locked.
     fn line(&self) -> MutexGuard<'_, Line> {
         self.line.lock().unwrap_or_else(PoisonError::into_inner)

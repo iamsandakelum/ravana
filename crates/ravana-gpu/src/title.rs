@@ -355,12 +355,13 @@ impl Title {
                 drop(book);
             }
             opened += 1;
+            let bytes = arena.bytes();
             let mut queue = self.queue();
             queue.waiting -= 1;
             self.done.fetch_add(1, Ordering::AcqRel);
             if let Some(run) = queue.run.as_mut() {
                 run.1 += 1;
-                run.2 += arena.bytes();
+                run.2 += bytes;
             }
             self.idle.notify_all();
             crate::gate::wake();

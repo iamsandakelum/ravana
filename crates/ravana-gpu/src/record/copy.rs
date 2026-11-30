@@ -151,6 +151,7 @@ impl Recorder {
         }
         let to = unsafe { destination.read_unaligned() };
         let from = unsafe { source.read_unaligned() };
+        let (to_side, from_side) = ((to.resource, to.kind), (from.resource, from.kind));
         let sides = (unsafe { pc_location(&to) }, unsafe { pc_location(&from) });
         let (Some(to), Some(from)) = sides else {
             if let Some(side) = sides.0 {
@@ -179,6 +180,9 @@ impl Recorder {
         release(to);
         release(from);
         count(recorded);
+        if let Some(frame) = crate::trace::frame() {
+            trace_copy(frame, [to_side, from_side], recorded);
+        }
     }
 
     /// Copies `bytes` from title address `source` to title address
@@ -263,6 +267,28 @@ impl Recorder {
             }
         };
         count(recorded);
+        if let Some(frame) = crate::trace::frame() {
+            let sides = [destination, source].map(|resource| (resource.addr() as u64, 0));
+            trace_copy(frame, sides, recorded);
+        }
+    }
+}
+
+/// Logs a copy of the traced frame `frame` between `sides`, each a
+/// console resource and 0 for a texture or 1 for a buffer footprint, and
+/// notes a texture it wrote.
+#[cold]
+fn trace_copy(frame: u64, [to, from]: [(u64, u32); 2], recorded: bool) {
+    tracing::debug!(
+        target: "d3d12",
+        frame,
+        to = format_args!("{:#x}/{}", to.0, to.1),
+        from = format_args!("{:#x}/{}", from.0, from.1),
+        recorded,
+        "traced copy"
+    );
+    if recorded && to.1 == 0 {
+        crate::trace::touch(to.0, 0, "copied");
     }
 }
 
