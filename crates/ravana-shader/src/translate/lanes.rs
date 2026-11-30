@@ -5,7 +5,13 @@
 //! operation when the move stays in a pixel program's quad, and otherwise
 //! by a wave read. Pixel programs take their helper lanes into wave
 //! operations, so helper lanes are read as the console reads them. The
-//! reads stay out of branches, so every PC lane takes part in each.
+//! reads stay out of branches, so every PC lane takes part in each. A mesh
+//! group runs as whole PC waves, each lane carrying two console lanes, so
+//! its moves are those of a compute program. A PC pixel or vertex wave may
+//! run fewer lanes than it has, and a lane that does not run has no value
+//! to read, where the console's lane, enabled, computes one: such reads go
+//! through the lanes that run in the compiler's reductions, and are refused
+//! elsewhere while every lane is enabled.
 
 use super::vector::{Form, is_float, takes_extra_dword};
 use super::{EXEC_HI, EXEC_LO, HOST_LANES, Refusal, Translator, vgpr_variable};
@@ -24,6 +30,13 @@ const DPP8_FETCH: u16 = 234;
 /// without bound control or fetching inactive lanes: AMD's documents differ
 /// on whether the lane then reads zero or keeps its destination.
 const INACTIVE_READS: Refusal = Refusal::Feature("reads of inactive lanes without bound control");
+
+/// Why a move in a pixel or vertex program is refused that reads another
+/// lane while every lane is enabled, outside the compiler's reductions: a
+/// lane the PC does not run has no value, where the console's computes one.
+pub(super) const ENABLED_READS: Refusal = Refusal::Feature(
+    "reads of other lanes with every lane enabled, outside reductions, in partly filled waves",
+);
 
 /// Which lane each lane `n` of a half, from 0 to 31, reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,9 +308,27 @@ impl Translator<'_> {
         )
     }
 
+    /// `value` as lane `lane` of a wave the PC may run partly filled holds
+    /// it: in the compiler's reductions, by way of the lanes the PC runs;
+    /// elsewhere as the lane holds it, refused while every lane is enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ENABLED_READS`] for a read outside the reductions while
+    /// every lane is enabled.
+    pub(super) fn present_read(&mut self, value: Value, lane: Value) -> Result<Value, Refusal> {
+        if let Some(read) = self.group_reads.get(&self.at).copied() {
+            return Ok(self.group_read(value, lane, read));
+        }
+        if self.known_exec(0) == Some(u32::MAX) {
+            return Err(ENABLED_READS);
+        }
+        Ok(self.read_lane_at(value, lane))
+    }
+
     /// The execution mask of `half` when it is known while translating.
-    fn known_exec(&mut self, half: u8) -> Option<u32> {
-        if self.exec_full {
+    pub(super) fn known_exec(&mut self, half: u8) -> Option<u32> {
+        if self.exec_full && self.present.is_none() {
             return Some(u32::MAX);
         }
         let exec = self.scalar(if half == 0 { EXEC_LO } else { EXEC_HI });
@@ -338,6 +369,7 @@ impl Translator<'_> {
         let old = self.vgpr(register, half);
         let new = self.select(enable, value, old);
         self.write(vgpr_variable(register, half), new);
+        self.forget_slots(register);
     }
 
     /// The bit of `mask` this lane's `index` names.
@@ -458,7 +490,8 @@ impl Translator<'_> {
     ///
     /// # Errors
     ///
-    /// Refuses moves in vertex and mesh programs.
+    /// Refuses moves of partly filled waves the PC cannot make as the console
+    /// does.
     fn read_pattern(
         &mut self,
         value: Value,
@@ -470,10 +503,8 @@ impl Translator<'_> {
         }
         match (self.kind, pattern.quad_plan()) {
             (Kind::Pixel, Some(plan)) => Ok(self.read_quad(value, plan)),
-            (Kind::Compute, _) | (Kind::Pixel, None) => Ok(self.read_lane_at(value, lane)),
-            _ => Err(Refusal::Feature(
-                "reads of other lanes in vertex and mesh programs",
-            )),
+            _ if self.present.is_some() => self.present_read(value, lane),
+            _ => Ok(self.read_lane_at(value, lane)),
         }
     }
 
@@ -554,7 +585,7 @@ impl Translator<'_> {
     /// # Errors
     ///
     /// Refuses reads of inactive lanes AMD's documents leave open, and reads
-    /// of other lanes in vertex and mesh programs.
+    /// of partly filled waves the PC cannot make as the console does.
     pub(super) fn moved_source(
         &mut self,
         lanes: Lanes,
@@ -646,16 +677,16 @@ impl Translator<'_> {
                 let (lane, _) = self.source_lane(pattern);
                 (self.read_pattern(value, pattern, lane)?, lane)
             } else {
-                if !matches!(self.kind, Kind::Compute | Kind::Pixel) {
-                    return Err(Refusal::Feature(
-                        "lane permutes by scalar registers in vertex and mesh programs",
-                    ));
-                }
                 if !bound_zero && !fetch_inactive && self.known_exec(half) != Some(u32::MAX) {
                     return Err(INACTIVE_READS);
                 }
                 let lane = self.row_lane(low, high, across);
-                (self.read_lane_at(value, lane), lane)
+                let read = if self.present.is_some() {
+                    self.present_read(value, lane)?
+                } else {
+                    self.read_lane_at(value, lane)
+                };
+                (read, lane)
             };
             let fetched = if fetch_inactive {
                 self.module.bool(true)
@@ -712,11 +743,6 @@ impl Translator<'_> {
         if self.halves == 2 {
             return Err(Refusal::Feature("ds_bpermute_b32 in waves of 64"));
         }
-        if !matches!(self.kind, Kind::Compute | Kind::Pixel) {
-            return Err(Refusal::Feature(
-                "ds_bpermute_b32 in vertex and mesh programs",
-            ));
-        }
         let [first, second, ..] = instruction.words;
         let offset = self.int(bits(first, 0, 16));
         let address = self.vgpr(byte(second, 0, 8), 0);
@@ -727,7 +753,11 @@ impl Translator<'_> {
         let index = self.binary(Binary::LShr, byte_address, two);
         let last = self.int(HOST_LANES - 1);
         let lane = self.binary(Binary::And, index, last);
-        let read = self.read_lane_at(data, lane);
+        let read = if self.present.is_some() {
+            self.present_read(data, lane)?
+        } else {
+            self.read_lane_at(data, lane)
+        };
         let valid = self.exec_bit(0, lane);
         let zero = self.int(0);
         let moved = self.select(valid, read, zero);
@@ -743,7 +773,7 @@ mod tests {
     use crate::signature::Signatures;
     use crate::translate::run::{
         DPP8, DPP8_FETCH, DPP16, LITERAL, SLOT, addresses, compute, dpp8, dpp16, ds, inline,
-        results, sop1, sopp, store, stored, v, vop1, vop2, vop3, vopc,
+        results, sop1, sopc, sopp, store, stored, v, vop1, vop2, vop3, vopc,
     };
     use crate::translate::{Refusal, translate};
 
@@ -1276,6 +1306,47 @@ mod tests {
                     stored(&memory, slot, lanes),
                     &vec![values[lane]; lanes][..],
                     "read {slot}, wave of {lanes}"
+                );
+            }
+        }
+    }
+
+    /// Lanes `v_writelane_b32` fills read back what it wrote, in either
+    /// half, after another write to the lane, and where only one way of a
+    /// branch wrote it; a register written otherwise since reads its lane.
+    #[test]
+    fn reads_back_lanes_written() {
+        for wave64 in [false, true] {
+            let lanes = if wave64 { 64 } else { 32 };
+            let far = if wave64 { 40 } else { 9 };
+            let mut words = prologue();
+            words.extend(vop3("v_writelane_b32", 20, [2, inline(3), 0], 0));
+            words.extend(vop3("v_writelane_b32", 20, [3, inline(far), 0], 0));
+            words.extend(vop3("v_writelane_b32", 20, [4, inline(3), 0], 0));
+            words.extend(vop3("v_readlane_b32", 12, [v(20), inline(3), 0], 0));
+            words.extend(vop3("v_readlane_b32", 13, [v(20), inline(far), 0], 0));
+            words.extend([
+                sopc("s_cmp_eq_u32", 2, inline(0)),
+                sopp("s_cbranch_scc1", 2),
+            ]);
+            words.extend(vop3("v_writelane_b32", 21, [5, inline(7), 0], 0));
+            words.extend(vop3("v_readlane_b32", 14, [v(21), inline(7), 0], 0));
+            words.push(vop2("v_add_nc_u32", 20, inline(1), v(20)));
+            words.extend(vop3("v_readlane_b32", 15, [v(20), inline(3), 0], 0));
+            for (slot, register) in (0..).zip(12..16) {
+                words.push(vop1("v_mov_b32", 30, register));
+                words.extend(store(30, slot));
+            }
+            words.push(sopp("s_endpgm", 0));
+            let user = [0xAAAA, 0xBBBB, 0xCCCC, 0xDDDD];
+            let Some(memory) = results(&words, wave64, &user) else {
+                return;
+            };
+            for (slot, value) in [0xCCCC, 0xBBBB, 0xDDDD, 0xCCCD].into_iter().enumerate() {
+                assert_eq!(
+                    stored(&memory, slot, lanes),
+                    &vec![value; lanes][..],
+                    "slot {slot}, wave of {lanes}"
                 );
             }
         }

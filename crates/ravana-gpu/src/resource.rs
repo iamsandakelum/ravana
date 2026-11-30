@@ -916,6 +916,32 @@ pub(crate) unsafe fn buffer_address(resource: *mut c_void) -> Option<u64> {
     (state.desc.dimension == BUFFER).then_some(state.address)
 }
 
+/// A reference to one of the game's resources, which keeps its memory
+/// alive while work reads it, given back when dropped.
+#[derive(Debug)]
+pub(crate) struct Held(*mut c_void);
+
+unsafe impl Send for Held {}
+
+impl Held {
+    /// Takes a reference to `resource`.
+    ///
+    /// # Safety
+    ///
+    /// `resource` is a live resource of Ravana's.
+    unsafe fn new(resource: *mut c_void) -> Self {
+        unsafe { add_ref::<ResourceState>(resource) };
+        Self(resource)
+    }
+}
+
+impl Drop for Held {
+    /// Gives the reference back.
+    fn drop(&mut self) {
+        unsafe { release::<ResourceState>(self.0) };
+    }
+}
+
 /// The game's address of the resource at `resource`.
 ///
 /// # Safety
@@ -945,7 +971,8 @@ pub(crate) unsafe fn host_texture(resource: *mut c_void) -> Option<Arc<HostTextu
             let desc = texture_desc(&state.desc)?;
             let made = texture::make(&desc)?;
             if !texture::written_on_gpu(desc.flags) {
-                upload::enqueue(Arc::clone(&made), desc, state.address);
+                let held = unsafe { Held::new(resource) };
+                upload::enqueue(Arc::clone(&made), desc, state.address, Some(held));
             }
             Some(made)
         })

@@ -10,12 +10,17 @@
 //! the console's would.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_SHADER_RESOURCE_VIEW_DESC,
     D3D12_UNORDERED_ACCESS_VIEW_DESC,
 };
 
 /// The tag Ravana puts in the top nibble of word 6 of its T#s.
 const TAG: u32 = 0xA;
+
+/// The identity component mapping of a shader-resource view.
+const IDENTITY: u32 = 0x1688;
 
 /// DXGI formats of unsigned integers, whose views are class 1.
 const UNSIGNED: [u32; 13] = [3, 7, 12, 17, 22, 25, 30, 36, 42, 47, 50, 57, 62];
@@ -113,6 +118,128 @@ pub(crate) struct Shape {
     pub(crate) slices: u32,
     /// The plane shown.
     pub(crate) plane: u32,
+    /// The lowest level the view samples, as the bits of an `f32`.
+    pub(crate) min_lod: u32,
+}
+
+/// What makes a group: the view's shape, its PC format and component
+/// mapping, and whether it is writable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Key {
+    /// The view's shape.
+    pub(crate) shape: Shape,
+    /// The PC format of its views.
+    pub(crate) format: u32,
+    /// The component mapping.
+    pub(crate) mapping: u32,
+    /// Whether it is writable.
+    pub(crate) writable: bool,
+}
+
+/// The first slot of the groups of views of nothing, one per kind of group,
+/// which T#s of nothing name.
+pub(crate) const NULL_GROUPS: u32 = 2;
+
+/// The views of the groups of nothing from [`NULL_GROUPS`] on, and whether
+/// each is writable: 2D, cube and its faces, 3D, 1D and multisampled read
+/// views, then 2D, 3D and 1D written views.
+pub(crate) const NULL_VIEWS: [([u32; 10], bool); 9] = [
+    ([28, 5, 0x1688, 0, 0, 1, 0, 1, 0, 0], false),
+    ([28, 10, 0x1688, 0, 0, 1, 0, 1, 0, 0], false),
+    ([28, 5, 0x1688, 0, 0, 1, 0, 6, 0, 0], false),
+    ([28, 8, 0x1688, 0, 0, 1, 0, 0, 0, 0], false),
+    ([28, 3, 0x1688, 0, 0, 1, 0, 1, 0, 0], false),
+    ([28, 7, 0x1688, 0, 0, 1, 0, 0, 0, 0], false),
+    ([42, 5, 0, 0, 1, 0, 0, 0, 0, 0], true),
+    ([42, 8, 0, 0, 1, 0, 0, 0, 0, 0], true),
+    ([42, 3, 0, 0, 1, 0, 0, 0, 0, 0], true),
+];
+
+/// The group of views of nothing a view of console `dimension` names,
+/// writable or not.
+pub(crate) const fn null_group(dimension: u32, writable: bool) -> u32 {
+    let offset = match (writable, dimension) {
+        (true, dimension::TEXTURE_3D) => 7,
+        (true, dimension::TEXTURE_1D | dimension::TEXTURE_1D_ARRAY) => 8,
+        (true, _) => 6,
+        (false, dimension::TEXTURE_CUBE | dimension::TEXTURE_CUBE_ARRAY) => 1,
+        (false, dimension::TEXTURE_3D) => 3,
+        (false, dimension::TEXTURE_1D | dimension::TEXTURE_1D_ARRAY) => 4,
+        (false, dimension::TEXTURE_2D_MS | dimension::TEXTURE_2D_MS_ARRAY) => 5,
+        (false, _) => 0,
+    };
+    NULL_GROUPS + offset
+}
+
+/// Writes views of nothing over `slots`, the group `key` named, so that a
+/// copy of its T# the game still holds reads nothing once the texture is
+/// gone, not freed memory.
+pub(crate) fn empty(key: Key, slots: &std::ops::Range<u32>) {
+    let Some(views) = crate::title::title().views() else {
+        return;
+    };
+    let first = null_group(key.shape.dimension, key.writable) - NULL_GROUPS;
+    for (index, at) in slots.clone().zip(first..) {
+        let Some(&(words, writable)) = usize::try_from(at).ok().and_then(|at| NULL_VIEWS.get(at))
+        else {
+            continue;
+        };
+        if writable {
+            views.unordered(index, None, &unordered_access_desc(words));
+        } else {
+            views.shader_resource(index, None, &shader_resource_desc(words));
+        }
+    }
+}
+
+/// The T# of a view of nothing of console `dimension`, writable or not: it
+/// names the matching group of views of nothing.
+pub(crate) const fn null_words(dimension: u32, writable: bool) -> [u32; 8] {
+    let writes = if writable { 1 } else { 0 };
+    [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        TAG << 28 | writes << 27,
+        null_group(dimension, writable),
+    ]
+}
+
+/// The description, as the game would give it, of the view D3D12 makes of
+/// all of texture `texture` when it is given none, writable or not.
+pub(crate) fn default_view(texture: &D3D12_RESOURCE_DESC, writable: bool) -> [u32; 10] {
+    let layers = u32::from(texture.DepthOrArraySize).max(1);
+    let all = u32::MAX;
+    let (kind, union): (u32, [u32; 6]) = if texture.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+    {
+        if writable {
+            (dimension::TEXTURE_3D, [0, 0, all, 0, 0, 0])
+        } else {
+            (dimension::TEXTURE_3D, [0, all, 0, 0, 0, 0])
+        }
+    } else if texture.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
+        if writable {
+            (dimension::TEXTURE_1D_ARRAY, [0, 0, layers, 0, 0, 0])
+        } else {
+            (dimension::TEXTURE_1D_ARRAY, [0, all, 0, layers, 0, 0])
+        }
+    } else if texture.SampleDesc.Count > 1 {
+        (dimension::TEXTURE_2D_MS_ARRAY, [0, layers, 0, 0, 0, 0])
+    } else if writable {
+        (dimension::TEXTURE_2D_ARRAY, [0, 0, layers, 0, 0, 0])
+    } else {
+        (dimension::TEXTURE_2D_ARRAY, [0, all, 0, layers, 0, 0])
+    };
+    if writable {
+        [0, kind, union[0], union[1], union[2], union[3], 0, 0, 0, 0]
+    } else {
+        [
+            0, kind, IDENTITY, 0, union[0], union[1], union[2], union[3], union[4], union[5],
+        ]
+    }
 }
 
 impl Shape {
@@ -120,17 +247,19 @@ impl Shape {
     /// game gives it) of a texture of `layers` slices.
     pub(crate) fn of_shader_resource(desc: &[u32; 10], layers: u32) -> Option<Self> {
         let union = &desc[4..];
-        let (mip, levels, first, slices, plane) = match desc[1] {
+        let (mip, levels, first, slices, plane, min_lod) = match desc[1] {
             dimension::TEXTURE_1D | dimension::TEXTURE_3D | dimension::TEXTURE_CUBE => {
-                (union[0], union[1], 0, 1, 0)
+                (union[0], union[1], 0, 1, 0, union[2])
             }
             dimension::TEXTURE_1D_ARRAY | dimension::TEXTURE_CUBE_ARRAY => {
-                (union[0], union[1], union[2], union[3], 0)
+                (union[0], union[1], union[2], union[3], 0, union[4])
             }
-            dimension::TEXTURE_2D => (union[0], union[1], 0, 1, union[2]),
-            dimension::TEXTURE_2D_ARRAY => (union[0], union[1], union[2], union[3], union[4]),
-            dimension::TEXTURE_2D_MS => (0, 1, 0, 1, 0),
-            dimension::TEXTURE_2D_MS_ARRAY => (0, 1, union[0], union[1], 0),
+            dimension::TEXTURE_2D => (union[0], union[1], 0, 1, union[2], union[3]),
+            dimension::TEXTURE_2D_ARRAY => {
+                (union[0], union[1], union[2], union[3], union[4], union[5])
+            }
+            dimension::TEXTURE_2D_MS => (0, 1, 0, 1, 0, 0),
+            dimension::TEXTURE_2D_MS_ARRAY => (0, 1, union[0], union[1], 0, 0),
             _ => return None,
         };
         let slices = if slices == u32::MAX {
@@ -145,6 +274,7 @@ impl Shape {
             first,
             slices,
             plane,
+            min_lod,
         })
     }
 
@@ -174,6 +304,7 @@ impl Shape {
             first,
             slices,
             plane,
+            min_lod: 0,
         })
     }
 
@@ -213,10 +344,11 @@ pub(crate) fn shader_resource_views(shape: &Shape, format: u32, mapping: u32) ->
         ]
     };
     let slices = shape.slices.max(1);
+    let clamp = shape.min_lod;
     match shape.dimension {
         dimension::TEXTURE_1D | dimension::TEXTURE_1D_ARRAY => vec![with(
             dimension::TEXTURE_1D_ARRAY,
-            [shape.mip, shape.levels, shape.first, slices, 0, 0],
+            [shape.mip, shape.levels, shape.first, slices, clamp, 0],
         )],
         dimension::TEXTURE_2D_MS | dimension::TEXTURE_2D_MS_ARRAY => {
             vec![with(
@@ -226,7 +358,7 @@ pub(crate) fn shader_resource_views(shape: &Shape, format: u32, mapping: u32) ->
         }
         dimension::TEXTURE_3D => vec![with(
             dimension::TEXTURE_3D,
-            [shape.mip, shape.levels, 0, 0, 0, 0],
+            [shape.mip, shape.levels, clamp, 0, 0, 0],
         )],
         dimension::TEXTURE_CUBE | dimension::TEXTURE_CUBE_ARRAY => {
             let cubes = if shape.dimension == dimension::TEXTURE_CUBE {
@@ -237,17 +369,24 @@ pub(crate) fn shader_resource_views(shape: &Shape, format: u32, mapping: u32) ->
             vec![
                 with(
                     dimension::TEXTURE_CUBE_ARRAY,
-                    [shape.mip, shape.levels, shape.first, cubes, 0, 0],
+                    [shape.mip, shape.levels, shape.first, cubes, clamp, 0],
                 ),
                 with(
                     dimension::TEXTURE_2D_ARRAY,
-                    [shape.mip, shape.levels, shape.first, 6 * cubes, 0, 0],
+                    [shape.mip, shape.levels, shape.first, 6 * cubes, 0, clamp],
                 ),
             ]
         }
         _ => vec![with(
             dimension::TEXTURE_2D_ARRAY,
-            [shape.mip, shape.levels, shape.first, slices, shape.plane, 0],
+            [
+                shape.mip,
+                shape.levels,
+                shape.first,
+                slices,
+                shape.plane,
+                clamp,
+            ],
         )],
     }
 }
@@ -325,6 +464,79 @@ pub(crate) fn words(
     ]
 }
 
+/// Typeless formats of two planes, depth and stencil, whose views may show
+/// plane 1.
+const TWO_PLANES: [u32; 2] = [19, 44];
+
+/// Why a view cannot be made of a PC texture as the card would take it, or
+/// `None` when it can: `texture` is the PC texture, `format` the view's PC
+/// format, `family` the typeless format of a format's family, and `typed`
+/// whether the card writes a format through typed views.
+pub(crate) fn unfit(
+    texture: &D3D12_RESOURCE_DESC,
+    shape: &Shape,
+    format: u32,
+    writable: bool,
+    family: impl Fn(u32) -> Option<u32>,
+    typed: impl Fn(u32) -> bool,
+) -> Option<&'static str> {
+    let flags = texture.Flags.0;
+    let own = u32::try_from(texture.Format.0).unwrap_or(0);
+    if writable && flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+        return Some("a written view of a texture shaders never write");
+    }
+    if !writable && flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0 {
+        return Some("a read view of a texture shaders never read");
+    }
+    if writable && !typed(format) {
+        return Some("a written view in a format the card cannot write");
+    }
+    if format != own && family(format) != Some(own) {
+        return Some("a view format outside the texture's family");
+    }
+    let wanted = match shape.dimension {
+        dimension::TEXTURE_1D | dimension::TEXTURE_1D_ARRAY => D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+        dimension::TEXTURE_3D => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        _ => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    };
+    if texture.Dimension != wanted {
+        return Some("a view of another dimension than the texture's");
+    }
+    let multisampled = matches!(
+        shape.dimension,
+        dimension::TEXTURE_2D_MS | dimension::TEXTURE_2D_MS_ARRAY
+    );
+    if multisampled != (texture.SampleDesc.Count > 1) {
+        return Some("a view that does not match the texture's samples");
+    }
+    let mips = u32::from(texture.MipLevels).max(1);
+    let levels_fit = shape.levels == u32::MAX
+        || (shape.levels >= 1
+            && shape
+                .mip
+                .checked_add(shape.levels)
+                .is_some_and(|end| end <= mips));
+    if shape.mip >= mips || !levels_fit {
+        return Some("a view of levels the texture does not have");
+    }
+    let layers = u32::from(texture.DepthOrArraySize).max(1);
+    let faces = if shape.cube() { 6 } else { 1 };
+    let slices_fit = wanted == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        || (shape.slices >= 1
+            && shape
+                .slices
+                .checked_mul(faces)
+                .and_then(|count| count.checked_add(shape.first))
+                .is_some_and(|end| end <= layers));
+    if !slices_fit {
+        return Some("a view of slices the texture does not have");
+    }
+    if shape.plane > u32::from(TWO_PLANES.contains(&own)) {
+        return Some("a view of a plane the texture does not have");
+    }
+    None
+}
+
 /// The format a writable view of `format` takes: pairs of 32-bit values as
 /// unsigned integers, the form 64-bit image atomics need; the rest as they
 /// are.
@@ -361,9 +573,16 @@ mod tests {
         DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32_UINT,
     };
 
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R32_TYPELESS,
+    };
+
     use super::{
-        Shape, class, readable, shader_resource_desc, shader_resource_views, unordered_access_desc,
-        unordered_access_view, words, writable,
+        Shape, class, readable, shader_resource_desc, shader_resource_views, unfit,
+        unordered_access_desc, unordered_access_view, words, writable,
     };
 
     /// A 2D texture description of `width` by `height`, `layers` slices
@@ -422,6 +641,65 @@ mod tests {
         assert_eq!(class(43), 2);
         assert_eq!(class(41), 0);
         assert_eq!(readable(40), 41);
+    }
+
+    /// The family of `format` among the few the tests use.
+    fn family(format: u32) -> Option<u32> {
+        match format {
+            28 | 29 => Some(27),
+            40..=43 => Some(39),
+            _ => None,
+        }
+    }
+
+    /// T#s of nothing name a group of views of nothing of their kind, and
+    /// a default view shows the whole texture.
+    #[test]
+    fn names_views_of_nothing_and_defaults() {
+        use super::{NULL_GROUPS, NULL_VIEWS, default_view, null_group, null_words};
+        assert_eq!(null_group(4, false), NULL_GROUPS);
+        assert_eq!(null_group(10, false), NULL_GROUPS + 1);
+        assert_eq!(NULL_VIEWS[1].0[1], 10);
+        assert_eq!(NULL_VIEWS[2].0[7], 6);
+        assert_eq!(
+            NULL_VIEWS[usize::try_from(null_group(8, true) - NULL_GROUPS).unwrap()].0[1],
+            8
+        );
+        assert!(NULL_VIEWS[usize::try_from(null_group(5, true) - NULL_GROUPS).unwrap()].1);
+        let words = null_words(4, true);
+        assert_eq!(words[7], null_group(4, true));
+        assert_eq!(words[6] >> 27, 0xA << 1 | 1);
+        let whole = default_view(&texture(64, 64, 3, 5), false);
+        let shape = Shape::of_shader_resource(&whole, 3).unwrap();
+        assert_eq!((shape.levels, shape.first, shape.slices), (u32::MAX, 0, 3));
+        let written = default_view(&texture(64, 64, 3, 5), true);
+        let shape = Shape::of_unordered_access(&written, 3).unwrap();
+        assert_eq!((shape.mip, shape.slices), (0, 3));
+    }
+
+    /// Views are checked against the PC texture as the card would.
+    #[test]
+    fn refuses_views_the_card_would_not_take() {
+        let mut colour = texture(64, 64, 1, 4);
+        colour.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        let read =
+            Shape::of_shader_resource(&[28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0], 1).unwrap();
+        assert_eq!(unfit(&colour, &read, 28, false, family, |_| true), None);
+        assert!(unfit(&colour, &read, 41, false, family, |_| true).is_some());
+        let deep = Shape::of_shader_resource(&[28, 4, 0x1688, 0, 2, 3, 0, 0, 0, 0], 1).unwrap();
+        assert!(unfit(&colour, &deep, 28, false, family, |_| true).is_some());
+        let written = Shape::of_unordered_access(&[28, 4, 0, 0, 0, 0, 0, 0, 0, 0], 1).unwrap();
+        assert!(unfit(&colour, &written, 28, true, family, |_| true).is_some());
+        colour.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        assert_eq!(unfit(&colour, &written, 28, true, family, |_| true), None);
+        assert!(unfit(&colour, &written, 29, true, family, |format| format != 29).is_some());
+        let mut depth = texture(64, 64, 1, 1);
+        depth.Format = DXGI_FORMAT_R32_TYPELESS;
+        depth.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        let plain = Shape::of_shader_resource(&[41, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0], 1).unwrap();
+        assert!(unfit(&depth, &plain, 41, false, family, |_| true).is_some());
+        let cube = Shape::of_shader_resource(&[28, 9, 0x1688, 0, 0, 1, 0, 0, 0, 0], 1).unwrap();
+        assert!(unfit(&colour, &cube, 28, false, family, |_| true).is_some());
     }
 
     /// View words become PC descriptions field by field, and writable pairs

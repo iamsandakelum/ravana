@@ -158,10 +158,8 @@ pub(crate) struct HostTexture {
 /// A group of shader-visible views made of a texture.
 #[derive(Debug)]
 struct Group {
-    /// The console view it shows.
-    view: [u32; 10],
-    /// Whether it is writable.
-    writable: bool,
+    /// What it shows.
+    key: crate::group::Key,
     /// Its slots.
     slots: Range<u32>,
 }
@@ -186,28 +184,20 @@ impl HostTexture {
         }
     }
 
-    /// The first slot of the group of views showing console view `desc`,
-    /// writable or not, made by `make` the first time.
+    /// The first slot of the group of views `key` names, made by `make` the
+    /// first time.
     pub(crate) fn group(
         &self,
-        desc: &[u32; 10],
-        writable: bool,
+        key: crate::group::Key,
         make: impl FnOnce() -> Option<Range<u32>>,
     ) -> Option<u32> {
         let mut groups = self.groups.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(group) = groups
-            .iter()
-            .find(|group| group.view == *desc && group.writable == writable)
-        {
+        if let Some(group) = groups.iter().find(|group| group.key == key) {
             return Some(group.slots.start);
         }
         let slots = make()?;
         let first = slots.start;
-        groups.push(Group {
-            view: *desc,
-            writable,
-            slots,
-        });
+        groups.push(Group { key, slots });
         Some(first)
     }
 }
@@ -223,6 +213,7 @@ impl Drop for HostTexture {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         for group in groups {
+            crate::group::empty(group.key, &group.slots);
             crate::views::release(group.slots);
         }
         if let Some(piece) = self.piece.take() {
@@ -286,6 +277,11 @@ fn support(format: u32) -> u8 {
             << 3;
     slot.store(code, Ordering::Relaxed);
     code
+}
+
+/// Whether the card writes `format` through typed views.
+pub(crate) fn typed_writes(format: u32) -> bool {
+    support(format) & 8 != 0
 }
 
 /// The typed PC format of a texture of console `format` and PC `flags`,
@@ -376,13 +372,16 @@ pub(crate) fn make(desc: &TextureDesc) -> Option<Arc<HostTexture>> {
 }
 
 /// Makes the PC texture of console texture `desc`, as [`make`] says.
+/// Render targets and depth buffers are committed: placed ones must be
+/// cleared or discarded before their first use.
 fn create(desc: &TextureDesc) -> Option<Arc<HostTexture>> {
     let host = host()?;
     let pc = pc_desc(desc, support)?;
     let device: ID3D12Device10 = host.device().cast().ok()?;
     let typed = typed_format(desc.format, pc_flags(desc.flags), support);
     let placing = std::time::Instant::now();
-    if let Some((resource, piece)) = vram::place(&device, &pc) {
+    let targets = pc.Flags.0.cast_unsigned() & (RENDER_TARGET | DEPTH_STENCIL) != 0;
+    if !targets && let Some((resource, piece)) = vram::place(&device, &pc) {
         PLACED.fetch_add(1, Ordering::Relaxed);
         PLACED_MICROS.fetch_add(micros_since(placing), Ordering::Relaxed);
         return Some(Arc::new(HostTexture {

@@ -52,6 +52,13 @@ impl Translator<'_> {
         }
         let word = instruction.words[0];
         let destination = byte(word, 16, 7);
+        if op.name == "s_setpc_b64" {
+            return if self.far_jumps.contains(&instruction.offset) {
+                Ok(())
+            } else {
+                Err(Refusal::Feature("jumps to addresses made at run time"))
+            };
+        }
         if op.name == "s_getpc_b64" {
             let low = self.context_dword(CODE_SLOT);
             let high = self.context_dword(CODE_SLOT + 1);

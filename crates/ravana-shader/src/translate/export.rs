@@ -7,10 +7,11 @@
 //! Parameter `N` goes to the stage data's output with parameter `N`, whose
 //! row is the register in the console's output signature. A parameter of
 //! 16-bit values packs two to a dword: its row's values, then those of its
-//! partner, the next 16-bit register no output names, each register
+//! partner, the registers of 16-bit values pairing in order, each register
 //! starting on a dword. The PC signature gives such registers one column a
-//! dword, so values pass between stages as the raw dwords the console
-//! moves. Lanes inactive at an export write nothing.
+//! dword, and the partner the columns left of four, so values pass between
+//! stages as the raw dwords the console moves. Lanes inactive at an export
+//! write nothing.
 
 use super::io::{self, Place};
 use super::{EXEC_HI, EXEC_LO, Refusal, Translator};
@@ -191,18 +192,16 @@ fn distance_places(outputs: &[Element], control: u32) -> Result<[Option<Place>; 
 }
 
 /// The parameter of stage data output `output` among `outputs`, the PC
-/// signature, made from the console's `console`; `named` holds the rows
-/// outputs name and `claimed` the partner rows already taken.
+/// signature, whose packed 16-bit registers pair as `pairs` says.
 ///
 /// # Errors
 ///
-/// Returns a [`Refusal`] for outputs not translated yet.
+/// Returns a [`Refusal`] for outputs not translated yet, and for a packed
+/// register the console's pairing does not start a pair with.
 fn parameter(
     output: Output,
     outputs: &[Element],
-    console: &Signature,
-    named: &[u8],
-    claimed: &mut Vec<u32>,
+    pairs: &[(u32, Option<u32>)],
 ) -> Result<Parameter, Refusal> {
     if !matches!(
         output.usage,
@@ -217,33 +216,16 @@ fn parameter(
     }
     let row = u32::from(output.row);
     let mut dwords = [None; 4];
-    if output.packed {
-        let first = io::row_dwords(outputs, row);
-        let partner = console
-            .elements
-            .iter()
-            .filter(|element| io::is_half(element))
-            .filter_map(|element| element.register)
-            .filter(|&register| {
-                register > row
-                    && !claimed.contains(&register)
-                    && u8::try_from(register).is_ok_and(|register| !named.contains(&register))
-            })
-            .min();
-        if let Some(partner) = partner {
-            claimed.push(partner);
-        }
-        for (dword, slot) in (0_u8..).zip(dwords.iter_mut()) {
-            *slot = if dword < first {
-                io::place(outputs, row, dword)
-            } else {
-                partner.and_then(|partner| io::place(outputs, partner, dword - first))
-            };
-        }
+    let partner = if output.packed {
+        Some(io::partner(pairs, row)?)
     } else {
-        for (dword, slot) in (0_u8..).zip(dwords.iter_mut()) {
-            *slot = io::place(outputs, row, dword);
-        }
+        None
+    };
+    for (dword, slot) in (0_u8..).zip(dwords.iter_mut()) {
+        *slot = match partner {
+            Some(partner) => io::packed_place(outputs, row, partner, dword),
+            None => io::place(outputs, row, dword),
+        };
     }
     Ok(Parameter {
         number: output.parameter,
@@ -273,18 +255,17 @@ impl Translator<'_> {
             .map(|output| u32::from(output.row))
             .collect();
         io::pack_halves(&mut elements, console, &unpacked)?;
-        let named: Vec<u8> = outputs.iter().map(|output| output.row).collect();
-        let mut ordered: Vec<Output> = outputs.to_vec();
-        ordered.sort_by_key(|output| output.row);
-        let mut claimed = Vec::new();
+        let pairs = io::pairs(console, &unpacked);
+        io::widen_partners(&mut elements, &pairs);
         let mut parameters: Vec<Parameter> = Vec::with_capacity(outputs.len());
-        for output in ordered {
-            let made = parameter(output, &elements, console, &named, &mut claimed)?;
+        for &output in outputs {
+            let made = parameter(output, &elements, &pairs)?;
             if parameters.iter().any(|other| other.number == made.number) {
                 return Err(Refusal::Feature("a parameter two outputs name"));
             }
             parameters.push(made);
         }
+        self.interface.pairs = pairs;
         if control & MISC_VECTOR != 0 {
             return Err(Refusal::Feature("the miscellaneous position vector"));
         }
@@ -614,8 +595,10 @@ mod tests {
         }
     }
 
-    /// A packed parameter takes its row's dwords, then its partner's: the
-    /// next 16-bit row no output names, past rows of other kinds.
+    /// A packed parameter takes its row's dwords, then its partner's: 16-bit
+    /// rows pair in order, past rows of other kinds and those of one value
+    /// a dword, and the partner takes the dwords its row leaves; a row of
+    /// the pairing's second is refused as a parameter's first.
     #[test]
     fn packs_parameters() {
         let signature = Signature {
@@ -623,12 +606,16 @@ mod tests {
                 console("SV_Position", 1, 3, 0, 0xF),
                 console("COLOR", 0, 6, 1, 0b0011),
                 console("TEXCOORD", 0, 3, 2, 0xF),
-                console("TEXCOORD", 0, 6, 3, 0b0111),
-                console("TEXCOORD", 0, 6, 4, 0b1111),
+                console("TEXCOORD", 1, 6, 3, 0b0111),
+                console("TEXCOORD", 2, 6, 4, 0b1111),
+                console("TEXCOORD", 3, 6, 5, 0b0111),
             ],
         };
         let mut outputs = io::elements(&signature, Interpolation::Constant).unwrap();
-        io::pack_halves(&mut outputs, &signature, &[]).unwrap();
+        io::pack_halves(&mut outputs, &signature, &[4]).unwrap();
+        let pairs = io::pairs(&signature, &[4]);
+        assert_eq!(pairs, [(1, Some(3)), (5, None)]);
+        io::widen_partners(&mut outputs, &pairs);
         let output = |row, parameter| Output {
             usage: Usage::Generic,
             row,
@@ -636,14 +623,27 @@ mod tests {
             half: true,
             packed: true,
         };
-        let named = [1, 2, 4];
-        let mut claimed = Vec::new();
-        let packed = parameter(output(1, 0), &outputs, &signature, &named, &mut claimed).unwrap();
+        let packed = parameter(output(1, 0), &outputs, &pairs).unwrap();
         let place = |element, column| Some(Place { element, column });
-        assert_eq!(packed.dwords, [place(1, 0), place(3, 0), place(3, 1), None]);
-        assert_eq!(claimed, [3]);
-        let alone = parameter(output(4, 1), &outputs, &signature, &named, &mut claimed).unwrap();
-        assert_eq!(alone.dwords, [place(4, 0), place(4, 1), None, None]);
+        assert_eq!(
+            packed.dwords,
+            [place(1, 0), place(3, 0), place(3, 1), place(3, 2)]
+        );
+        let alone = parameter(output(5, 1), &outputs, &pairs).unwrap();
+        assert_eq!(alone.dwords, [place(5, 0), place(5, 1), None, None]);
+        let unpacked = Output {
+            packed: false,
+            ..output(4, 2)
+        };
+        let single = parameter(unpacked, &outputs, &pairs).unwrap();
+        assert_eq!(
+            single.dwords,
+            [place(4, 0), place(4, 1), place(4, 2), place(4, 3)]
+        );
+        assert_eq!(
+            parameter(output(3, 3), &outputs, &pairs),
+            Err(io::PAIRED_OTHERWISE)
+        );
     }
 
     /// Clip distances fill the combined distances the control enables, in

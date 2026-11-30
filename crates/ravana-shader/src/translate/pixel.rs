@@ -14,7 +14,7 @@
 //! says the console does.
 
 use super::half::NEAREST;
-use super::io::{self, Place};
+use super::io::{self, PAIRED_OTHERWISE, Place};
 use super::{EXEC_HI, EXEC_LO, Refusal, Translator, vgpr_variable};
 use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
@@ -75,6 +75,16 @@ impl Translator<'_> {
             .map(|input| u32::from(input.row))
             .collect();
         io::pack_halves(&mut inputs, &signatures.input, &unpacked)?;
+        let pairs = io::pairs(&signatures.input, &unpacked);
+        for input in self.pixel_inputs().iter().filter(|input| input.packed) {
+            let named = (input.second_row != input.row).then_some(u32::from(input.second_row));
+            let partner = io::partner(&pairs, u32::from(input.row))?;
+            if named.is_some() && named != partner {
+                return Err(PAIRED_OTHERWISE);
+            }
+        }
+        io::widen_partners(&mut inputs, &pairs);
+        self.interface.pairs = pairs;
         if address & 0xF00 != 0 && io::find(&inputs, Semantic::Position, 0).is_none() {
             let row = io::free_row(&inputs);
             inputs.push(Element {
@@ -228,8 +238,9 @@ impl Translator<'_> {
             register += count;
         }
         let types = self.types;
-        let helper = self.call(Operation::IsHelperLane, types.bit, types.bit, &[], &[]);
         let yes = self.module.bool(true);
+        self.present = Some(self.ballot(yes));
+        let helper = self.call(Operation::IsHelperLane, types.bit, types.bit, &[], &[]);
         let live = self.binary(Binary::Xor, helper, yes);
         let mask = self.ballot(live);
         self.set_scalar(EXEC_LO, mask);
@@ -262,21 +273,19 @@ impl Translator<'_> {
     /// The PC place of dword `channel` of attribute `attribute`. A packed
     /// pair of 16-bit registers takes the dwords of its first register,
     /// then those of its second, each holding two values: a first register
-    /// of two values leaves the second starting at dword 1.
+    /// of two values leaves the second starting at dword 1. The stage data
+    /// names the second register only at times; the registers pair in
+    /// order, as the vertex and mesh programs' outputs do.
     pub(super) fn attribute_place(&self, attribute: u8, channel: u8) -> Result<Place, Refusal> {
         let input = self.attribute_input(attribute)?;
-        let (row, dword) = if input.packed && input.second_row != input.row {
-            let first = io::row_dwords(&self.interface.inputs, u32::from(input.row));
-            if channel < first {
-                (input.row, channel)
-            } else {
-                (input.second_row, channel - first)
-            }
+        let row = u32::from(input.row);
+        let place = if input.packed {
+            let partner = io::partner(&self.interface.pairs, row)?;
+            io::packed_place(&self.interface.inputs, row, partner, channel)
         } else {
-            (input.row, channel)
+            io::place(&self.interface.inputs, row, channel)
         };
-        io::place(&self.interface.inputs, u32::from(row), dword)
-            .ok_or(Refusal::Feature("an attribute the signature does not list"))
+        place.ok_or(Refusal::Feature("an attribute the signature does not list"))
     }
 
     /// The bits of the attribute at `place` at vertex `vertex`, as an `i32`.
@@ -598,8 +607,9 @@ mod tests {
     use super::{EARLY_DEPTH_FLAG, Translator};
     use crate::native::{PixelInput, Program, Stage, StageIo, Usage};
     use crate::signature::{Signature, SignatureElement, Signatures};
+    use crate::translate::io::PAIRED_OTHERWISE;
     use crate::translate::io::Place;
-    use crate::translate::run::{DPP16, dpp16, vop1};
+    use crate::translate::run::{DPP16, dpp16, sopp, v, vop1, vop3};
     use crate::translate::{Refusal, translate};
 
     /// A pixel program of `words` with `inputs`, `SPI_PS_INPUT_ADDR` value
@@ -752,42 +762,109 @@ mod tests {
         }
     }
 
+    /// Signatures reading the console's 16-bit elements `inputs`.
+    fn reading(inputs: Vec<SignatureElement>) -> Signatures {
+        Signatures {
+            input: Signature { elements: inputs },
+            output: Signature {
+                elements: vec![target(0)],
+            },
+            primitive: Signature::default(),
+        }
+    }
+
+    /// The places of `dwords` of attributes as `inputs` and `signatures`
+    /// give them.
+    fn places_of(
+        inputs: Vec<PixelInput>,
+        signatures: &Signatures,
+        dwords: &[(u8, u8)],
+    ) -> Vec<Result<Place, Refusal>> {
+        let program = pixel(&[], inputs, 2, 0);
+        let mut translator = Translator::new(&program);
+        translator.pixel_interface(signatures, 2).unwrap();
+        dwords
+            .iter()
+            .map(|&(attribute, dword)| translator.attribute_place(attribute, dword))
+            .collect()
+    }
+
     /// A packed pair's second register starts after the dwords of its
     /// first: dword 1 after a first register of two 16-bit values, dword 2
-    /// after one of three or four.
+    /// after one of three or four; the second register takes the dwords of
+    /// four its first leaves.
     #[test]
     fn places_packed_attributes() {
-        let program = pixel(&[], vec![packed(0, 0, 1), packed(1, 2, 3)], 2, 0);
-        let signatures = Signatures {
-            input: Signature {
-                elements: vec![
-                    half("TEXCOORD", 0, 0b0011),
-                    half("TEXCOORD", 1, 0b1111),
-                    half("TEXCOORD", 2, 0b0111),
-                    half("TEXCOORD", 3, 0b0111),
-                ],
-            },
-            output: Signature::default(),
-            primitive: Signature::default(),
-        };
-        let mut translator = Translator::new(&program);
-        translator.pixel_interface(&signatures, 2).unwrap();
-        let place = |element, column| Place { element, column };
-        let places: Vec<Place> = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (1, 3)]
-            .into_iter()
-            .map(|(attribute, dword)| translator.attribute_place(attribute, dword).unwrap())
-            .collect();
+        let signatures = reading(vec![
+            half("TEXCOORD", 0, 0b0011),
+            half("TEXCOORD", 1, 0b1111),
+            half("TEXCOORD", 2, 0b0111),
+            half("TEXCOORD", 3, 0b0111),
+        ]);
+        let place = |element, column| Ok(Place { element, column });
+        let dwords = [(0, 0), (0, 1), (0, 2), (0, 3), (1, 1), (1, 2), (1, 3)];
         assert_eq!(
-            places,
+            places_of(vec![packed(0, 0, 1), packed(1, 2, 3)], &signatures, &dwords),
             [
                 place(0, 0),
                 place(1, 0),
                 place(1, 1),
+                place(1, 2),
                 place(2, 1),
                 place(3, 0),
                 place(3, 1)
             ]
         );
-        assert!(translator.attribute_place(0, 3).is_err());
+    }
+
+    /// A packed attribute whose stage data names no second register reads
+    /// the one the registers' pairing gives it, past a row of two elements;
+    /// a register left alone has no dwords past its own, and a second
+    /// register the pairing does not give is refused.
+    #[test]
+    fn pairs_registers_the_stage_data_leaves_out() {
+        let mut shared = half("TEXCOORD", 0, 0b1100);
+        shared.index = 8;
+        let signatures = reading(vec![
+            half("TEXCOORD", 0, 0b0011),
+            shared,
+            half("TEXCOORD", 1, 0b1111),
+            half("TEXCOORD", 2, 0b0111),
+        ]);
+        let place = |element, column| Ok(Place { element, column });
+        let unlisted = Err(Refusal::Feature("an attribute the signature does not list"));
+        let dwords = [(0, 1), (0, 2), (0, 3), (1, 1), (1, 2)];
+        assert_eq!(
+            places_of(vec![packed(0, 0, 0), packed(1, 2, 2)], &signatures, &dwords),
+            [place(1, 0), place(2, 0), place(2, 1), place(3, 1), unlisted]
+        );
+        let program = pixel(&[], vec![packed(0, 0, 2)], 2, 0);
+        assert_eq!(
+            Translator::new(&program).pixel_interface(&signatures, 2),
+            Err(PAIRED_OTHERWISE)
+        );
+    }
+
+    /// The interpolation of a packed attribute's dword past its first
+    /// register reads the second register the pairing gives, and the
+    /// runtime's validator takes the program.
+    #[test]
+    fn interpolates_the_partner_register() {
+        let slot = 0x100 | 2 << 6;
+        let mut words = vop3("v_interp_p1ll_f16", 2, [slot, v(0), 0], 0).to_vec();
+        words.extend(vop3("v_interp_p2_f16", 3, [slot, v(1), v(2)], 0));
+        words.extend([0xF800_180F, 0x0303_0302, sopp("s_endpgm", 0)]);
+        let mut shared = half("TEXCOORD", 0, 0b1100);
+        shared.index = 8;
+        let signatures = reading(vec![
+            half("TEXCOORD", 0, 0b0011),
+            shared,
+            half("TEXCOORD", 1, 0b1111),
+        ]);
+        let program = pixel(&words, vec![packed(0, 0, 0)], 2, 0);
+        let translation = translate(&program, &signatures).unwrap();
+        if let Some(verdict) = ravana_d3d::validate_dxil(&translation.container) {
+            assert_eq!(verdict, Ok(()));
+        }
     }
 }

@@ -110,7 +110,7 @@ fn dwords_of(name: &str) -> u32 {
 impl Translator<'_> {
     /// The view handle and byte offset of game memory at the `i64`
     /// `address`; `varying` when lanes may differ.
-    fn locate(&mut self, address: Value, varying: bool) -> (Value, Value) {
+    pub(super) fn locate(&mut self, address: Value, varying: bool) -> (Value, Value) {
         let types = self.types;
         let shift = self.long(PAGE_BITS);
         let page = self.binary(Binary::LShr, address, shift);
@@ -377,6 +377,9 @@ impl Translator<'_> {
             }
             return Ok(());
         }
+        if instruction.encoding == Encoding::Global && self.narrow_global(instruction, name) {
+            return Ok(());
+        }
         let load = name.contains("load_dword");
         let store = name.contains("store_dword");
         if !load && !store {
@@ -528,27 +531,32 @@ impl Translator<'_> {
     }
 
     /// Where one half's global access lands: the view and the byte offset
-    /// in it. Both `off` encodings of the scalar base give a 64-bit vector
-    /// address.
+    /// in it.
     fn global_place(&mut self, instruction: &Instruction, half: u8) -> (Value, Value) {
+        let address = self.global_address(instruction, half);
+        self.locate(address, true)
+    }
+
+    /// The 64-bit game address one half's global access names. Both `off`
+    /// encodings of the scalar base give a 64-bit vector address.
+    pub(super) fn global_address(&mut self, instruction: &Instruction, half: u8) -> Value {
         let (first, second) = (instruction.words[0], instruction.words[1]);
         let address_register = byte(second, 0, 8);
         let scalar_register = byte(second, 16, 7);
         let immediate = i64::from((bits(first, 0, 12).cast_signed() << 20) >> 20);
         let long = self.types.long;
-        let (address, varying) = if matches!(scalar_register, NO_REGISTER | NO_BASE) {
+        let address = if matches!(scalar_register, NO_REGISTER | NO_BASE) {
             let low = self.vgpr(address_register, half);
             let high = self.vgpr(address_register.wrapping_add(1), half);
-            (self.join(low, high), true)
+            self.join(low, high)
         } else {
             let base = self.scalar_pair(scalar_register);
             let offset = self.vgpr(address_register, half);
             let offset = self.cast(Cast::ZExt, offset, long);
-            (self.binary(Binary::Add, base, offset), true)
+            self.binary(Binary::Add, base, offset)
         };
         let immediate = self.long(immediate.cast_unsigned());
-        let address = self.binary(Binary::Add, address, immediate);
-        self.locate(address, varying)
+        self.binary(Binary::Add, address, immediate)
     }
 
     /// One half's global load or store.

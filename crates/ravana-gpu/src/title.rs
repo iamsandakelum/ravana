@@ -239,7 +239,13 @@ impl Title {
             let Some(arena) = next else {
                 break;
             };
-            arena.open(&host.device, &host.views);
+            if !arena.retired() && arena.open(&host.device) {
+                let book = self.book();
+                if !arena.retired() {
+                    arena.write_windows(&host.views);
+                }
+                drop(book);
+            }
             opened += 1;
             let mut queue = self.queue();
             queue.waiting -= 1;
@@ -415,6 +421,7 @@ impl Title {
         let Some(arena) = book.arenas.remove(&id) else {
             return;
         };
+        arena.retire();
         for window in arena.windows() {
             if let Some(slot) = self.window_slot(window) {
                 slot.store(std::ptr::null_mut(), Ordering::Release);
