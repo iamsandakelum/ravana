@@ -4,7 +4,11 @@
 //! of 512 samples per channel. A frame starts with its length in bits and
 //! ends with a bit saying whether another frame starts after it in the same
 //! packet; a frame that runs past its packet goes on after the header of the
-//! stream's next packet.
+//! stream's next packet. A frame is followed in its packet only where both
+//! its last bit and the header's count say so, and one that ran past its
+//! packet by the header's count of bits that finish it: the edges of the
+//! game's streams hold data that is no frame, which either alone would read
+//! on into.
 
 /// Bytes of a packet.
 pub(crate) const PACKET_BYTES: usize = 2048;
@@ -132,15 +136,19 @@ pub(crate) fn read_frame(input: &[u8], at: usize) -> Option<Frame> {
         }
     }
     let end = cursor.position;
-    let more_in_packet = last == 1 && last_packet == start_packet;
     let next = if last_packet != start_packet {
         header(input, last_packet)
             .filter(|found| found.frames > 0)
             .map_or_else(
                 || next_packet_first_frame(input, last_packet),
-                |_| Some(end),
+                |found| {
+                    Some(last_packet * PACKET_BITS + HEADER_BITS + found.first_frame_bit as usize)
+                },
             )
-    } else if more_in_packet && end / PACKET_BITS == start_packet {
+    } else if last == 1
+        && end / PACKET_BITS == start_packet
+        && !last_to_start(input, start_packet, at)
+    {
         Some(end)
     } else {
         next_packet_first_frame(input, start_packet)
@@ -151,6 +159,34 @@ pub(crate) fn read_frame(input: &[u8], at: usize) -> Option<Frame> {
         bits: length,
         next: next.filter(|&position| position / 8 < input.len()),
     })
+}
+
+/// Whether the frame at bit `at` is the last of those packet `index`'s
+/// header counts as starting in it, found by walking its frames from the
+/// first; a walk that does not land on `at` counts as the last.
+fn last_to_start(input: &[u8], index: usize, at: usize) -> bool {
+    let Some(packet) = header(input, index) else {
+        return true;
+    };
+    let mut frame = index * PACKET_BITS + HEADER_BITS + packet.first_frame_bit as usize;
+    let mut started = 1;
+    while frame < at {
+        match length_at(input, frame) {
+            Some(length) if length > LENGTH_BITS => frame += length,
+            _ => return true,
+        }
+        started += 1;
+    }
+    frame != at || started >= packet.frames
+}
+
+/// The length field of a frame at bit `at` that lies inside one packet.
+fn length_at(input: &[u8], at: usize) -> Option<usize> {
+    let &[high, middle, low] = input.get(at / 8..at / 8 + 3)? else {
+        return None;
+    };
+    let window = (u32::from(high) << 16) | (u32::from(middle) << 8) | u32::from(low);
+    Some(((window >> (9 - at % 8)) & 0x7FFF) as usize)
 }
 
 /// The first frame of the stream's packets after packet `index`.
@@ -211,5 +247,31 @@ mod tests {
         assert_eq!(third.bits, 200);
         assert_eq!(third.next, None);
         assert_eq!(read_frame(&bytes, 8), None);
+    }
+
+    /// A frame is followed in its packet only where its last bit and the
+    /// header's count both say so, else in the next packet; a frame that
+    /// ran on into the next packet is followed where that header says.
+    #[test]
+    fn frames_follow_where_bit_and_header_agree() {
+        let mut bytes = vec![0_u8; 3 * PACKET_BYTES];
+        put(&mut bytes, 0, 32, 1 << 26 | 1 << 8);
+        put(&mut bytes, 32, 15, 100);
+        put(&mut bytes, 32 + 99, 1, 1);
+        put(&mut bytes, 132, 15, 30_000);
+        put(&mut bytes, 16_384, 32, 1 << 26 | 1 << 8);
+        put(&mut bytes, 16_416, 15, 16_400);
+        put(&mut bytes, 32_768, 32, 1 << 26 | 50 << 11 | 1 << 8);
+        assert_eq!(read_frame(&bytes, 32).unwrap().next, Some(16_416));
+        assert_eq!(
+            read_frame(&bytes, 16_416).unwrap().next,
+            Some(32_768 + 32 + 50)
+        );
+        let mut quiet = vec![0_u8; 2 * PACKET_BYTES];
+        put(&mut quiet, 0, 32, 2 << 26 | 1 << 8);
+        put(&mut quiet, 32, 15, 100);
+        put(&mut quiet, 16_384, 32, 1 << 26 | 1 << 8);
+        put(&mut quiet, 16_416, 15, 200);
+        assert_eq!(read_frame(&quiet, 32).unwrap().next, Some(16_416));
     }
 }
