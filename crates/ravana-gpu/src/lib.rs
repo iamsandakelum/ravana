@@ -75,11 +75,11 @@ pub fn use_window(window: usize) {
     present::start(window);
 }
 
-/// Takes `figures` as the game's own memory in bytes, for the memory line:
-/// what it committed, its physical pages and its general allocator's
-/// blocks.
-pub fn use_title_memory(figures: fn() -> [usize; 3]) {
-    pressure::use_title_memory(figures);
+/// Takes `figures` as the memory held on the game's side in bytes, for the
+/// memory line: what the game committed, its physical pages, its general
+/// allocator's blocks and the storage workers' buffers.
+pub fn use_game_memory(figures: fn() -> [usize; 4]) {
+    pressure::use_game_memory(figures);
 }
 
 /// The console the game is told it runs on, once configured.

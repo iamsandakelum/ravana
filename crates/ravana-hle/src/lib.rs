@@ -108,11 +108,13 @@ pub fn find_ordinal(dll: &str, ordinal: u16) -> Option<usize> {
     Some(function.addr())
 }
 
-/// The game's own memory in bytes: what it committed through Ravana, its
-/// physical pages, and the blocks of its general allocator.
+/// Memory held on the game's side, in bytes: what the game committed
+/// through Ravana, its physical pages and the blocks of its general
+/// allocator, then the buffers the storage workers keep between reads.
 #[must_use]
-pub fn title_memory() -> [usize; 3] {
-    xmem::budget::parts()
+pub fn memory_held() -> [usize; 4] {
+    let [committed, physical, heap] = xmem::budget::parts();
+    [committed, physical, heap, dstorage::scratch_kept()]
 }
 
 #[cfg(test)]

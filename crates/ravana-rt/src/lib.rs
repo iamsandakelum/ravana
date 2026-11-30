@@ -63,7 +63,7 @@ fn bootstrap() -> Result<u32, String> {
     }
     let (alloc, free) = ravana_hle::game_allocator();
     ravana_gpu::use_allocator(alloc, free);
-    ravana_gpu::use_title_memory(ravana_hle::title_memory);
+    ravana_gpu::use_game_memory(ravana_hle::memory_held);
     ravana_hle::on_window(ravana_gpu::use_window);
     tracing::info!(console = console.name(), "runtime started");
     mount_drives();

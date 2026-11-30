@@ -41,21 +41,23 @@ pub(crate) fn figures() -> String {
     fields.join("  ")
 }
 
-/// Where the game's own memory figures come from: what it committed, its
-/// physical pages and its general allocator's blocks, in bytes.
-static TITLE_MEMORY: OnceLock<fn() -> [usize; 3]> = OnceLock::new();
+/// Where the figures of memory held on the game's side come from: what
+/// the game committed, its physical pages, its general allocator's blocks
+/// and the storage workers' buffers, in bytes.
+static GAME_MEMORY: OnceLock<fn() -> [usize; 4]> = OnceLock::new();
 
-/// Takes `figures` as where the game's own memory figures come from.
-pub(crate) fn use_title_memory(figures: fn() -> [usize; 3]) {
-    let _ = TITLE_MEMORY.set(figures);
+/// Takes `figures` as where the figures of memory held on the game's side
+/// come from.
+pub(crate) fn use_game_memory(figures: fn() -> [usize; 4]) {
+    let _ = GAME_MEMORY.set(figures);
 }
 
 /// What holds memory now, as log fields.
 pub(crate) fn held() -> String {
     let mib = |bytes: u64| bytes >> 20;
-    let [committed, physical, heap] = TITLE_MEMORY
+    let [committed, physical, heap, storage] = GAME_MEMORY
         .get()
-        .map_or([0; 3], |figures| figures())
+        .map_or([0; 4], |figures| figures())
         .map(|bytes| bytes as u64);
     let [textures, texture_bytes, placed, placed_bytes] = crate::texture::live();
     let blocks = crate::vram::held();
@@ -66,10 +68,11 @@ pub(crate) fn held() -> String {
             format!("  process_heap_mib={} of {}", mib(used), mib(committed))
         });
     format!(
-        "game_mib=committed {} pages {} heap {}{process_heap}  textures=committed {textures} ({} MiB) placed {placed} ({} MiB)  blocks={} ({} spare) {} MiB used  upload_mib={}  uploads_queued={}  own_mib={}  lists={lists} allocators={allocators}",
+        "game_mib=committed {} pages {} heap {}  storage_scratch_mib={}{process_heap}  textures=committed {textures} ({} MiB) placed {placed} ({} MiB)  blocks={} ({} spare) {} MiB used  upload_mib={}  uploads_queued={}  own_mib={}  lists={lists} allocators={allocators}",
         mib(committed),
         mib(physical),
         mib(heap),
+        mib(storage),
         mib(texture_bytes),
         mib(placed_bytes),
         blocks.blocks,
