@@ -358,11 +358,16 @@ fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
 /// 32-bit integers, and shaders sample the same memory as R9G9B9E5.
 const CASTS: [(u32, &[u32]); 1] = [(39, &[67])];
 
-/// Whether the card casts a texture to formats of its size outside its
-/// family, as it is made to.
+/// Whether textures are made castable to formats of their size outside
+/// their family: only with `RAVANA_CAST_FORMATS=1`, and only where the card
+/// casts. Off by default: the device was lost soon after the game's first
+/// castable texture was filled.
 pub(crate) fn relaxed_casting() -> bool {
     static RELAXED: OnceLock<bool> = OnceLock::new();
     *RELAXED.get_or_init(|| {
+        if std::env::var_os("RAVANA_CAST_FORMATS").is_none_or(|value| value != "1") {
+            return false;
+        }
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
         let size = u32::try_from(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>()).unwrap_or(0);
         let answered = host().is_some_and(|host| {
@@ -381,6 +386,8 @@ pub(crate) fn relaxed_casting() -> bool {
 
 /// The PC formats outside its family that views of a colour texture made
 /// in PC description `desc` may take, where the card casts; none for depth.
+/// Only committed textures take them: a texture's place in a block is
+/// sized without them, and a castable texture placed there faults the card.
 fn casts(desc: &D3D12_RESOURCE_DESC1) -> &'static [u32] {
     let format = desc.Format.0.cast_unsigned();
     if desc.Flags.0.cast_unsigned() & DEPTH_STENCIL != 0 || !relaxed_casting() {
@@ -566,15 +573,15 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
     let pc = pc_desc(desc, support)?;
     let device: ID3D12Device10 = host.device().cast().ok()?;
     let typed = typed_format(desc.format, pc_flags(desc.flags), support);
-    let casts = casts(&pc);
+    let targets = pc.Flags.0.cast_unsigned() & (RENDER_TARGET | DEPTH_STENCIL) != 0;
+    let casts = if targets { casts(&pc) } else { &[] };
     let castable: Vec<DXGI_FORMAT> = casts
         .iter()
         .map(|&format| DXGI_FORMAT(format.cast_signed()))
         .collect();
     let castable = (!castable.is_empty()).then_some(castable.as_slice());
     let placing = std::time::Instant::now();
-    let targets = pc.Flags.0.cast_unsigned() & (RENDER_TARGET | DEPTH_STENCIL) != 0;
-    if !targets && let Some((resource, piece)) = vram::place(&device, &pc, layout, castable) {
+    if !targets && let Some((resource, piece)) = vram::place(&device, &pc, layout, None) {
         PLACED.fetch_add(1, Ordering::Relaxed);
         PLACED_MICROS.fetch_add(micros_since(placing), Ordering::Relaxed);
         return Some(Arc::new(HostTexture {
@@ -719,9 +726,9 @@ mod tests {
         }
     }
 
-    /// A 32-bit colour texture shaders write, placed or a render target,
-    /// takes R9G9B9E5 views where the card casts, and the card accepts one;
-    /// a depth buffer takes none.
+    /// A 32-bit colour render target shaders write takes R9G9B9E5 views
+    /// where the card casts, and the card accepts one; a texture placed in a
+    /// block and a depth buffer take none.
     #[test]
     fn views_32_bit_textures_as_shared_exponent() {
         let Some(host) = crate::host::host() else {
@@ -739,8 +746,9 @@ mod tests {
             })
         }
         .unwrap();
-        for flags in [4, 1 | 4] {
-            let made = make(&texture(64, 64, 42, flags), 0).unwrap();
+        assert!(!make(&texture(64, 64, 42, 4), 0).unwrap().shows(67));
+        {
+            let made = make(&texture(64, 64, 42, 1 | 4), 0).unwrap();
             assert!(made.shows(67));
             assert_eq!(made.view_format(67), 67);
             assert!(!made.shows(28));

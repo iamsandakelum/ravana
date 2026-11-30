@@ -485,6 +485,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ravana-input"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "ravana-loader"
 version = "0.1.0"
 dependencies = [
@@ -508,7 +516,9 @@ dependencies = [
  "ravana-core",
  "ravana-gpu",
  "ravana-hle",
+ "ravana-input",
  "ravana-loader",
+ "ravana-sys",
  "tracing",
  "windows",
 ]

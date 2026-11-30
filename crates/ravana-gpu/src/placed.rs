@@ -327,7 +327,7 @@ mod tests {
         };
         crate::title::attach_for_tests(host.device());
         let memory = crate::own::copy(&vec![0; 65_536], 65_536).unwrap();
-        let gpu = written(memory, texture(42, 4));
+        let gpu = written(memory, texture(42, 5));
         assert_eq!(resource(texture(41, 0), memory, 41), Ok(gpu));
         if crate::texture::relaxed_casting() {
             assert_eq!(resource(texture(67, 0), memory, 67), Ok(gpu));

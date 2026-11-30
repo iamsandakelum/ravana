@@ -7,10 +7,17 @@
 //! - `MONITORX` arms an address monitor for `MWAITX`: nothing to do;
 //! - `MWAITX` waits for the monitored line or a timeout: the thread yields,
 //!   so a spin-wait built on it still gives the processor away;
-//! - `RDPRU` reads a processor counter: the time-stamp counter stands in.
+//! - `RDPRU` reads a processor counter: the time-stamp counter stands in;
+//! - SSE4a's `EXTRQ`, `INSERTQ`, `MOVNTSS` and `MOVNTSD` are done on the
+//!   faulting thread's registers ([`sse4a`]), and the busy ones among them
+//!   are rewritten into jumps to the same work in SSE2 ([`rewrite`]).
 //!
-//! The game's code is never rewritten, so no other thread can run
-//! half-patched bytes.
+//! Nothing else in the game's code is rewritten.
+
+mod rewrite;
+mod sse4a;
+#[cfg(test)]
+mod testing;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -20,6 +27,9 @@ use windows::Win32::System::Diagnostics::Debug::{
 
 /// `EXCEPTION_ILLEGAL_INSTRUCTION`.
 const ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
+
+/// `EXCEPTION_BREAKPOINT`.
+const BREAKPOINT: u32 = 0x8000_0003;
 
 /// Keep searching for a handler.
 const CONTINUE_SEARCH: i32 = 0;
@@ -163,7 +173,31 @@ unsafe fn zero_line(address: u64) {
     unsafe { line.write_bytes(0, LINE_BYTES) };
 }
 
-/// Answers a fault of a console instruction by doing its work.
+/// The 16 bytes of code at `address`, those on a following page that
+/// cannot be read left zero.
+///
+/// # Safety
+///
+/// `address` is a faulting instruction's, so its page can be read: the
+/// processor fetched it.
+unsafe fn code_at(address: u64) -> [u8; 16] {
+    let mut code = [0; 16];
+    let Ok(start) = usize::try_from(address) else {
+        return code;
+    };
+    let on_page = 0x1000 - (start & 0xFFF);
+    let count = if on_page >= code.len() || ravana_sys::vm::readable(start + on_page, 1) {
+        code.len()
+    } else {
+        on_page
+    };
+    unsafe { std::ptr::copy_nonoverlapping(start as *const u8, code.as_mut_ptr(), count) };
+    code
+}
+
+/// Answers a fault of a console instruction by doing its work, and the
+/// breakpoint of an instruction being rewritten by going on to its
+/// trampoline.
 ///
 /// # Safety
 ///
@@ -176,14 +210,27 @@ unsafe extern "system" fn handler(pointers: *mut EXCEPTION_POINTERS) -> i32 {
     if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
         return CONTINUE_SEARCH;
     }
-    let code = unsafe { (*pointers.ExceptionRecord).ExceptionCode.0 }.cast_unsigned();
-    if code != ILLEGAL_INSTRUCTION {
-        return CONTINUE_SEARCH;
-    }
+    let record = unsafe { &*pointers.ExceptionRecord };
     let context = unsafe { &mut *pointers.ContextRecord };
-    let at = context.Rip as *const [u8; 12];
-    let bytes = unsafe { at.read_unaligned() };
+    match record.ExceptionCode.0.cast_unsigned() {
+        BREAKPOINT => rewrite::breakpoint(context, record.ExceptionAddress.addr() as u64),
+        ILLEGAL_INSTRUCTION => unsafe { console_instruction(context) },
+        _ => CONTINUE_SEARCH,
+    }
+}
+
+/// Does the work of the console instruction at `context`'s instruction
+/// pointer and steps past it, or leaves the fault to other handlers.
+///
+/// # Safety
+///
+/// `context` is a thread's that faulted on an illegal instruction.
+unsafe fn console_instruction(context: &mut CONTEXT) -> i32 {
     let site = context.Rip;
+    let code = unsafe { code_at(site) };
+    let Some(bytes) = code.first_chunk::<12>() else {
+        return CONTINUE_SEARCH;
+    };
     let opcode = [bytes[0], bytes[1], bytes[2]];
     if opcode == MONITORX {
         context.Rip = site + 3;
@@ -205,9 +252,9 @@ unsafe extern "system" fn handler(pointers: *mut EXCEPTION_POINTERS) -> i32 {
         return CONTINUE_EXECUTION;
     }
     if opcode != CLZERO {
-        return CONTINUE_SEARCH;
+        return unsafe { rewrite::answer(context, &code) };
     }
-    if let Some(found) = zeroing_loop(&bytes) {
+    if let Some(found) = zeroing_loop(bytes) {
         let end = register(context, found.end);
         let mut cursor = context.Rax;
         unsafe { zero_line(cursor) };
