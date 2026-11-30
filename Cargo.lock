@@ -462,6 +462,7 @@ dependencies = [
  "ravana-sys",
  "tracing",
  "windows",
+ "zlib-rs",
 ]
 
 [[package]]

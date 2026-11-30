@@ -7,6 +7,7 @@
 mod arena;
 mod barrier;
 mod calls;
+mod capture;
 mod descriptor;
 mod device;
 mod directory;

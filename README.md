@@ -368,6 +368,15 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 .\ravana.exe run
 ```
 
+Two more switches help with graphics reports:
+
+- `RAVANA_CAPTURE=150,300,900` saves the frames the game shows at those counts
+  as PNG files beside the log, and logs a hash of each so two runs can be
+  compared frame by frame.
+- `RAVANA_DRED=1` makes the graphics card keep a record of its work, so that
+  if the graphics device is ever lost the log says which work was in flight
+  and which memory the card faulted on.
+
 ## Status
 
 **Foundations**

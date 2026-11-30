@@ -105,7 +105,8 @@ impl Directory {
     }
 
     /// Writes the entry of page `page` in the GPU's copy alone, if it is
-    /// attached: one 8-byte store, which the GPU sees whole.
+    /// attached: one 8-byte store, which the GPU sees whole, fenced so it
+    /// leaves this core's write-combining buffer before the caller goes on.
     pub(crate) fn set_copy(&self, page: usize, entry: u64) {
         let copy = self.copy.load(Ordering::Acquire);
         if copy.is_null() || page >= PAGES {
@@ -113,6 +114,7 @@ impl Directory {
         }
         let slot = copy.wrapping_add(page);
         unsafe { slot.write_volatile(entry) };
+        unsafe { std::arch::x86_64::_mm_sfence() };
     }
 
     /// Attaches the GPU's copy at `copy`, the CPU's mapping of [`BYTES`]

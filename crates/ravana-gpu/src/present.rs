@@ -800,6 +800,14 @@ impl Presenter {
             unsafe { self.queue.Wait(&order.finished, value) }?;
         }
         unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };
+        if let Some(shown) = shown {
+            crate::capture::shown(
+                &self.device,
+                &self.queue,
+                shown.texture.resource(),
+                shown.texture.view_format(0),
+            );
+        }
         self.release(value);
         self.signalled += 1;
         unsafe { self.queue.Signal(&self.fence, self.signalled) }?;

@@ -1,6 +1,6 @@
 //! A Direct3D 12 device with one direct queue that runs work to completion.
 
-use windows::Win32::Foundation::{CloseHandle, E_POINTER, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, E_POINTER, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
@@ -11,12 +11,16 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
     IDXGIAdapter4, IDXGIFactory6,
 };
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, PCWSTR};
 
 use crate::commands::Commands;
 use crate::error::check;
 use crate::{D3dError, D3dResult};
+
+/// The longest [`Gpu::run`] waits for the GPU, in milliseconds: work that
+/// takes longer fails instead of holding its caller for ever.
+pub(crate) const RUN_LIMIT_MS: u32 = 60_000;
 
 /// A device on the high-performance adapter with one direct queue.
 #[derive(Debug)]
@@ -112,11 +116,13 @@ impl Gpu {
         self.timestamp_frequency
     }
 
-    /// Records commands with `record`, executes them and waits until they finish.
+    /// Records commands with `record`, executes them and waits until they
+    /// finish, for a minute at most.
     ///
     /// # Errors
     ///
-    /// Returns an error when recording, submission or the wait fails.
+    /// Returns an error when recording, submission or the wait fails, and
+    /// [`D3dError::Timeout`] when the GPU has not finished in time.
     pub fn run(&mut self, record: impl FnOnce(&mut Commands<'_>)) -> D3dResult<()> {
         check("Reset", unsafe { self.allocator.Reset() })?;
         check("Reset", unsafe { self.list.Reset(&self.allocator, None) })?;
@@ -132,7 +138,10 @@ impl Gpu {
             self.fence
                 .SetEventOnCompletion(self.fence_value, self.event)
         })?;
-        let _ = unsafe { WaitForSingleObject(self.event, INFINITE) };
+        let waited = unsafe { WaitForSingleObject(self.event, RUN_LIMIT_MS) };
+        if waited != WAIT_OBJECT_0 {
+            return Err(D3dError::Timeout(RUN_LIMIT_MS / 1000));
+        }
         Ok(())
     }
 }
