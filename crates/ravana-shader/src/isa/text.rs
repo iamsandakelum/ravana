@@ -21,13 +21,13 @@ pub(crate) const TIED: [&str; 10] = [
 ];
 
 /// Vector opcodes whose destination is a scalar register.
-const SCALAR_RESULT: [&str; 2] = ["v_readlane_b32", "v_readfirstlane_b32"];
+pub(super) const SCALAR_RESULT: [&str; 2] = ["v_readlane_b32", "v_readfirstlane_b32"];
 
 /// The scalar register field value that names no register.
-const NULL: u8 = 125;
+pub(super) const NULL: u8 = 125;
 
 /// The other scalar base field value that means none: `exec_hi`.
-const EXEC_HI: u8 = 127;
+pub(super) const EXEC_HI: u8 = 127;
 
 /// Image dimensions, by the `dim` field.
 const DIMENSIONS: [&str; 8] = [
@@ -72,7 +72,7 @@ impl Line {
 }
 
 /// The types of `list` that have fields of their own.
-fn encoded(list: &'static [Ty]) -> impl Iterator<Item = Ty> {
+pub(super) fn encoded(list: &'static [Ty]) -> impl Iterator<Item = Ty> {
     list.iter().copied().filter(|ty| ty.encoded())
 }
 
@@ -104,7 +104,7 @@ fn bit_list(value: u32, count: u32) -> String {
 }
 
 /// The dwords one element of a memory opcode's data takes.
-fn element_dwords(name: &str) -> u8 {
+pub(super) fn element_dwords(name: &str) -> u8 {
     if name.contains("b128") || name.contains("dwordx4") {
         4
     } else if name.contains("b96") || name.contains("dwordx3") {
@@ -121,7 +121,7 @@ fn element_dwords(name: &str) -> u8 {
 }
 
 /// The dwords of data a buffer, flat or global opcode moves.
-fn data_dwords(name: &str) -> u8 {
+pub(super) fn data_dwords(name: &str) -> u8 {
     let components: u8 = if name.ends_with("xyzw") {
         4
     } else if name.ends_with("xyz") {
@@ -155,7 +155,7 @@ fn scalar_dwords(name: &str) -> u8 {
 
 /// The address dwords of an image opcode that takes 32-bit addresses in
 /// one block, or `None` when the opcode's form is not worked out here.
-fn image_addresses(name: &str, dimension: u32) -> Option<u8> {
+pub(super) fn image_addresses(name: &str, dimension: u32) -> Option<u8> {
     const COORDINATES: [u8; 8] = [1, 2, 3, 3, 2, 3, 3, 4];
     const GRADIENTS: [u8; 8] = [2, 4, 6, 4, 2, 4, 4, 4];
     let coordinates = *COORDINATES.get(dimension as usize)?;
@@ -182,6 +182,62 @@ fn image_addresses(name: &str, dimension: u32) -> Option<u8> {
         };
     }
     Some(count)
+}
+
+/// The operands of a data share opcode.
+pub(super) struct Shared {
+    /// The dwords of an element.
+    pub(super) element: u8,
+    /// Whether it moves two elements, at two offsets.
+    pub(super) paired: bool,
+    /// Whether it returns data.
+    pub(super) returns: bool,
+    /// Whether it takes no address.
+    pub(super) alone: bool,
+    /// How many data operands it reads.
+    pub(super) data: u8,
+}
+
+/// The operands of data share opcode `name`.
+pub(super) fn shared(name: &str) -> Shared {
+    let paired = ["read2", "write2", "wrxchg2"]
+        .iter()
+        .any(|form| name.contains(form));
+    let reads = name.starts_with("ds_read");
+    let data = if reads
+        || matches!(
+            name,
+            "ds_swizzle_b32" | "ds_append" | "ds_consume" | "ds_nop"
+        ) {
+        0
+    } else if paired
+        || ["cmpst", "mskor", "cmpswap"]
+            .iter()
+            .any(|form| name.contains(form))
+    {
+        2
+    } else {
+        1
+    };
+    Shared {
+        element: element_dwords(name),
+        paired,
+        returns: reads
+            || name.contains("_rtn_")
+            || matches!(
+                name,
+                "ds_swizzle_b32"
+                    | "ds_permute_b32"
+                    | "ds_bpermute_b32"
+                    | "ds_append"
+                    | "ds_consume"
+                    | "ds_ordered_count"
+            ),
+        alone: matches!(name, "ds_append" | "ds_consume" | "ds_nop")
+            || name.starts_with("ds_gws")
+            || name.contains("addtid"),
+        data,
+    }
 }
 
 /// The text of a DPP16 control dword.
@@ -676,41 +732,13 @@ impl Instruction {
     /// DS: local and global data share.
     fn data_share(&self, line: &mut Line, op: &Op) {
         let (first, second) = (self.words[0], self.words[1]);
-        let name = op.name;
-        let element = element_dwords(name);
-        let paired = ["read2", "write2", "wrxchg2"]
-            .iter()
-            .any(|form| name.contains(form));
-        let reads = name.starts_with("ds_read");
-        let alone = matches!(name, "ds_append" | "ds_consume" | "ds_nop")
-            || name.starts_with("ds_gws")
-            || name.contains("addtid");
-        let returns = reads
-            || name.contains("_rtn_")
-            || matches!(
-                name,
-                "ds_swizzle_b32"
-                    | "ds_permute_b32"
-                    | "ds_bpermute_b32"
-                    | "ds_append"
-                    | "ds_consume"
-                    | "ds_ordered_count"
-            );
-        let data = if reads
-            || matches!(
-                name,
-                "ds_swizzle_b32" | "ds_append" | "ds_consume" | "ds_nop"
-            ) {
-            0
-        } else if paired
-            || ["cmpst", "mskor", "cmpswap"]
-                .iter()
-                .any(|form| name.contains(form))
-        {
-            2
-        } else {
-            1
-        };
+        let Shared {
+            element,
+            paired,
+            returns,
+            alone,
+            data,
+        } = shared(op.name);
         if returns {
             let width = if paired { 2 * element } else { element };
             line.operand(Operand::Vgpr(byte(second, 24, 8)).sized(width));
@@ -718,7 +746,7 @@ impl Instruction {
         if !alone {
             line.operand(Operand::Vgpr(byte(second, 0, 8)).sized(1));
         }
-        for index in 0..data {
+        for index in 0..u32::from(data) {
             line.operand(Operand::Vgpr(byte(second, 8 + 8 * index, 8)).sized(element));
         }
         if paired {
