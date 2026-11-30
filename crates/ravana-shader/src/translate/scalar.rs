@@ -786,6 +786,9 @@ impl Translator<'_> {
             | "s_waitcnt_lgkmcnt" => {}
             "s_setreg_b32" | "s_setreg_imm32_b32" => {
                 let hardware = bits(word, 0, 6);
+                if hardware == POPS_PACKER {
+                    return Err(Refusal::Feature("primitive-ordered shading"));
+                }
                 if !matches!(hardware, 1 | 20 | 21) {
                     return Err(Refusal::Feature("writes of hardware registers"));
                 }
@@ -856,6 +859,9 @@ impl Translator<'_> {
 /// 64-bit ones kept.
 const DENORMALS: u32 = 0xC;
 
+/// The hardware register enabling primitive-ordered shading.
+const POPS_PACKER: u32 = 25;
+
 /// The predicate of scalar comparison `name`.
 fn scalar_predicate(name: &str) -> Option<Predicate> {
     let signed = name.ends_with("_i32");
@@ -883,7 +889,25 @@ fn scalar_predicate(name: &str) -> Option<Predicate> {
 mod tests {
     use crate::signature::Signatures;
     use crate::translate::run::{addresses, compute, results, sop1, sopp, store, stored, vop1};
-    use crate::translate::translate;
+    use crate::translate::{Refusal, translate};
+
+    /// Primitive-ordered shading, enabled through its hardware register, is
+    /// refused by name; other hardware registers as writes.
+    #[test]
+    fn refuses_primitive_ordered_shading() {
+        let refusal = |register: u32| {
+            let words = [0xBA80_1000 | register, 1, sopp("s_endpgm", 0)];
+            translate(&compute(&words, false, 32, 0), &Signatures::default()).err()
+        };
+        assert_eq!(
+            refusal(25),
+            Some(Refusal::Feature("primitive-ordered shading"))
+        );
+        assert_eq!(
+            refusal(26),
+            Some(Refusal::Feature("writes of hardware registers"))
+        );
+    }
 
     /// Every quad of `mask` with a bit set, all set.
     fn whole_quads(mask: u32) -> u32 {

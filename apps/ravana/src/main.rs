@@ -85,8 +85,8 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             print!("{}", shaders::show(&config, name)?);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Get { what } => {
-            get::run(&config, *what)?;
+        Command::Get { what, file } => {
+            get::run(&config, *what, file.as_deref())?;
             Ok(ExitCode::SUCCESS)
         }
     }

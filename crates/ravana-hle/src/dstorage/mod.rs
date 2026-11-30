@@ -7,6 +7,7 @@
 //! involved.
 
 mod engine;
+mod packed;
 mod request;
 
 use std::ffi::{CStr, c_char, c_void};

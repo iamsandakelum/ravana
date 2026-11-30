@@ -173,6 +173,7 @@ runs, and translating its drawing commands is what is being built now.
 | `ravana doctor` | Checks your PC and your dump. Changes nothing |
 | `ravana paths` | Shows where Ravana reads the game and where it keeps its own files |
 | `ravana get dlss` · `fsr` · `d3d12` | Downloads an [optional extra](#optional-extras) from its maker |
+| `ravana get bcpack <file>` | Imports the [BCPack decoder tables](#optional-extras) the game's streamed textures need, from a file you have. Nothing is downloaded |
 | `ravana census [--list]` | For the curious: lists what the game's program and libraries ask of the system |
 | `ravana shaders [--show <name>]` | Reads every shader the game ships and decodes its console graphics code, with a live progress panel. `--show` prints the code of the shaders whose name contains the text, or whose digest (as the logs name programs) starts with it, with their inputs and outputs. Changes nothing |
 
@@ -212,15 +213,32 @@ place wins:
 
 ## Optional extras
 
-Nothing below is needed to play at the console's own settings. Each download
-adds one option, and Ravana fetches it only when you ask, straight from the
-company that makes it.
+Each download adds one option, and Ravana fetches it only when you ask,
+straight from the company that makes it. None of the downloads is needed to
+play at the console's own settings; the BCPack tables are, and they are
+imported, never downloaded.
 
 | Command | What you get | From | Size | Checked by |
 |---|---|---|---|---|
 | `ravana get dlss` | NVIDIA DLSS upscaling and frame generation, for RTX cards | NVIDIA's GitHub (Streamline v2.14.16) | ~67 MB | NVIDIA's signature on every file |
 | `ravana get fsr` | AMD FSR 3.1 upscaling and frame generation, for any card | AMD's GitHub (FidelityFX SDK v2.4.0) | ~83 MB | Known SHA-256 hashes and AMD's signature |
 | `ravana get d3d12` | Microsoft's newer Direct3D 12 runtime, only for older Windows builds | nuget.org (Agility SDK 1.614.1) | ~3 MB | Known SHA-256 hashes and Microsoft's signature |
+| `ravana get bcpack <file>` | Microsoft's BCPack decoder tables: rANS models, rank tables, BC7 control words and per-format dictionaries | A file you already have; nothing is downloaded | 76 KB | Its known SHA-256 hash |
+
+The game streams textures packed as BCPack, the console's lossless texture
+packing, and Ravana unpacks them bit for bit as the console's hardware does,
+with Microsoft's decoder tables. The tables are Microsoft's data, not part of
+Ravana, so you import your own copy once; Ravana keeps it only when its
+SHA-256 hash matches the one it knows. Until then those texture reads fail,
+and the log says so once. `ravana doctor` tells you whether the tables are in
+place.
+
+```text
+> ravana get bcpack D:\Files\bcpack-tables.bin
+BCPack decoder tables, from D:\Files\bcpack-tables.bin:
+  bcpack-tables.bin                                76 KB  SHA-256 checked
+  in %LOCALAPPDATA%\Ravana\data
+```
 
 ```text
 > ravana get dlss
@@ -231,8 +249,9 @@ NVIDIA DLSS through Streamline v2.14.16, from NVIDIA's GitHub:
   in %LOCALAPPDATA%\Ravana\data\redist\nvidia-streamline-v2.14.16
 ```
 
-Files go into `%LOCALAPPDATA%\Ravana\data\redist`. Each maker's licence is
-saved beside its files. A file that fails a check is deleted, never used.
+Downloads go into `%LOCALAPPDATA%\Ravana\data\redist`, the BCPack tables into
+`data` itself. Each maker's licence is saved beside its files. A file that fails
+a check is deleted, never used.
 
 > [!NOTE]
 > Generated frames from DLSS or FSR frame generation never count toward
@@ -271,7 +290,7 @@ start the game straight into a save.
   | Folder | What's in it | Safe to delete? |
   |---|---|---|
   | `cache` | Prepared program copy, translated shaders, pipeline cache, scratch space | Yes. It is rebuilt when needed |
-  | `data` | Saves (`saves`), the game's own stored settings (`storage`), optional downloads (`redist`) | Only if you no longer want your saves |
+  | `data` | Saves (`saves`), the game's own stored settings (`storage`), optional downloads (`redist`), the BCPack tables you imported | Only if you no longer want your saves |
   | `logs` | Run logs and crash reports | Yes |
 
 - **To remove Ravana completely,** delete `ravana.exe` and that folder.
@@ -372,10 +391,15 @@ Two more switches help with graphics reports:
 
 - `RAVANA_CAPTURE=150,300,900` saves the frames the game shows at those counts
   as PNG files beside the log, and logs a hash of each so two runs can be
-  compared frame by frame.
+  compared frame by frame. `RAVANA_CAPTURE_EVERY=30` keeps every 30th frame
+  as well, and the log says when the screen first shows more than one colour.
 - `RAVANA_DRED=1` makes the graphics card keep a record of its work, so that
   if the graphics device is ever lost the log says which work was in flight
   and which memory the card faulted on.
+
+And one for texture streaming: `RAVANA_STORAGE_RECORD=<file>` writes one line
+per BCPack read the game makes (its options, sizes and file), which
+`cargo test` replays against your dump when `RAVANA_GAME_DIR` is set too.
 
 ## Status
 
@@ -414,7 +438,7 @@ Two more switches help with graphics reports:
 - [ ] True fullscreen presentation on the discrete GPU
 
 **Platform**
-- [ ] Texture decompression format used by the console
+- [x] The console's texture packing, BCPack, unpacked bit for bit for every format the game uses, once you import its tables
 - [ ] Sound from your speakers
 - [ ] Controllers, keyboard and mouse, with prompt swapping
 - [x] Saves, kept safe in Ravana's data folder (importing older saves is planned)
@@ -487,7 +511,7 @@ flowchart TD
     hle["ravana-hle<br/>memory · drives · DirectStorage · input · game services"]
     audio["ravana-audio<br/>the console's audio hardware"]
     gpu["ravana-gpu<br/>console Direct3D 12 and texture layouts; PC translation next"]
-    formats["ravana-formats<br/>the console GPU's texture tiling"]
+    formats["ravana-formats<br/>the console GPU's texture tiling · BCPack"]
     shader["ravana-shader<br/>console GPU code to DXIL"]
     d3d["ravana-d3d<br/>PC Direct3D 12"]
     sys["ravana-sys<br/>Windows"]
@@ -550,7 +574,7 @@ Finally it runs the game's start-up code as normal.
 | `crates/ravana-audio` | The console's audio hardware: co-processor, compressed streams, effects | Answers the game; sound output next |
 | `crates/ravana-gpu` | Console Direct3D 12: the game's memory on the card, views, textures, pipelines, presentation | Pipelines and textures made; command lists next |
 | `crates/ravana-shader` | The console GPU's shaders: archives, containers, native programs, machine code decoder and disassembler; PC programs written as DXIL | Decodes every program; translates 99.7 % of them |
-| `crates/ravana-formats` | The console GPU's texture tiling and formats | Done for textures |
+| `crates/ravana-formats` | The console GPU's texture tiling and formats, and BCPack unpacking | Done for textures |
 | `crates/ravana-loader` | Prepares the game's executable | Done |
 | `crates/ravana-pe` | Read-only PE32+ parsing | Done |
 | `crates/ravana-sys` | Windows: memory, sections, files, HTTPS, signatures, processor | Growing |
@@ -587,7 +611,8 @@ All of these are enforced by `cargo xtask ci`:
 Ravana contains no code, data or assets from the game, the console or its
 platform, and it is not affiliated with or endorsed by the game's publisher,
 Microsoft, NVIDIA or AMD. Optional downloads come directly from their makers
-under their own licences, which are saved beside the files.
+under their own licences, which are saved beside the files. Microsoft's BCPack
+decoder tables are not part of Ravana either: you import your own copy.
 
 The GPU tiling tables in `crates/ravana-formats` come from AMD's open-source
 address library, under the MIT licence; its notice is kept in those files.

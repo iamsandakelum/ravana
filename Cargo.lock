@@ -397,6 +397,7 @@ dependencies = [
  "clap",
  "ravana-core",
  "ravana-d3d",
+ "ravana-formats",
  "ravana-loader",
  "ravana-pe",
  "ravana-shader",
@@ -448,6 +449,9 @@ dependencies = [
 [[package]]
 name = "ravana-formats"
 version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "ravana-gpu"
@@ -470,8 +474,10 @@ name = "ravana-hle"
 version = "0.1.0"
 dependencies = [
  "ravana-core",
+ "ravana-formats",
  "ravana-sys",
  "ravana-title",
+ "sha2",
  "tempfile",
  "tracing",
  "windows",
