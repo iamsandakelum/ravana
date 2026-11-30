@@ -145,8 +145,10 @@ being comfortably playable:
   its menus and HUD are drawn at 4K and laid over the picture, as the
   console's display does. The picture is 16:9 and is shown pixel for pixel,
   centred, with black bars where the display's shape differs: above and below
-  on a 16:10 display, at the sides on an ultrawide one. `output` in
-  `ravana.toml` picks one size for every display.
+  on a 16:10 display, at the sides on an ultrawide one. On a 1440p-class
+  display that is sharper than 2160p, where the game would scale its scene up
+  to 4K only for Ravana to scale it back down, and it runs at least as fast.
+  `output` in `ravana.toml` picks one size for every display.
 - **Laptops.** On battery, laptops slow their processor and graphics card down.
   With a MUX switch or Advanced Optimus, Ravana's full screen lets the NVIDIA
   card drive the display itself, which is faster and smoother.

@@ -309,6 +309,8 @@ impl Drop for HostTexture {
         count_live(self.piece.is_some(), self.bytes, false);
         if let Some(piece) = self.piece.take() {
             vram::give_back(piece);
+        } else {
+            tracing::debug!(target: "textures", texture = format_args!("{:#x}", self.resource.as_raw().addr()), bytes = self.bytes, "a committed PC texture let go");
         }
     }
 }
@@ -593,6 +595,24 @@ pub(crate) fn make(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> 
     made
 }
 
+/// Logs `resource`, a committed PC texture of `pc` with `casts` cast
+/// formats taking `bytes`, for a census of the committed textures.
+fn note_committed(resource: &ID3D12Resource, pc: &D3D12_RESOURCE_DESC1, casts: usize, bytes: u64) {
+    tracing::debug!(
+        target: "textures",
+        texture = format_args!("{:#x}", resource.as_raw().addr()),
+        width = pc.Width,
+        height = pc.Height,
+        depth = pc.DepthOrArraySize,
+        mips = pc.MipLevels,
+        format = pc.Format.0,
+        flags = format_args!("{:#x}", pc.Flags.0),
+        casts,
+        bytes,
+        "a committed PC texture"
+    );
+}
+
 /// Makes the PC texture of console texture `desc`, as [`make`] says.
 /// Render targets and depth buffers are committed: placed ones must be
 /// cleared or discarded before their first use. So are castable textures,
@@ -662,6 +682,7 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
             let bytes =
                 unsafe { device.GetResourceAllocationInfo2(0, 1, &raw const pc, None) }.SizeInBytes;
             count_live(false, bytes, true);
+            note_committed(&resource, &pc, casts.len(), bytes);
             Some(Arc::new(HostTexture {
                 resource,
                 console: desc.format,
