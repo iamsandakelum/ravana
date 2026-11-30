@@ -10,7 +10,7 @@
 
 use std::ops::Range;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use ravana_sys::section::{Section, View};
@@ -97,6 +97,8 @@ pub(crate) struct Arena {
     placed: OnceLock<Option<Placed>>,
     /// Microseconds opening it took.
     open_micros: AtomicU64,
+    /// Whether its section is gone, set under the title's book lock.
+    retired: AtomicBool,
 }
 
 impl Arena {
@@ -120,6 +122,7 @@ impl Arena {
             tier: Tier::L0,
             placed: OnceLock::new(),
             open_micros: AtomicU64::new(0),
+            retired: AtomicBool::new(false),
         })
     }
 
@@ -181,9 +184,8 @@ impl Arena {
         )
     }
 
-    /// Opens the arena on `device`, once, and writes its windows into
-    /// `views`. Returns whether it is open.
-    pub(crate) fn open(&self, device: &ID3D12Device, views: &Views) -> bool {
+    /// Opens the arena on `device`, once. Returns whether it is open.
+    pub(crate) fn open(&self, device: &ID3D12Device) -> bool {
         self.placed
             .get_or_init(|| {
                 let started = Instant::now();
@@ -198,20 +200,39 @@ impl Arena {
                         );
                     })
                     .ok()?;
-                for window in 0..self.windows {
-                    let (first, elements) = self.window(window);
-                    views.raw(
-                        self.first_window + window,
-                        Some(&placed.buffer),
-                        first,
-                        elements,
-                    );
-                }
                 let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 self.open_micros.store(micros.max(1), Ordering::Relaxed);
                 Some(placed)
             })
             .is_some()
+    }
+
+    /// Writes its windows into `views`, once it is open. The caller holds
+    /// the title's book lock and has checked that it is not retired.
+    pub(crate) fn write_windows(&self, views: &Views) {
+        let Some(placed) = self.placed() else {
+            return;
+        };
+        for window in 0..self.windows {
+            let (first, elements) = self.window(window);
+            views.raw(
+                self.first_window + window,
+                Some(&placed.buffer),
+                first,
+                elements,
+            );
+        }
+    }
+
+    /// Marks its section gone: it is not opened, nor its windows written,
+    /// after this. Called under the title's book lock.
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    /// Whether its section is gone.
+    pub(crate) fn retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
 
     /// The heap and buffer, once opened.

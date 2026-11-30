@@ -203,6 +203,30 @@ pub(super) fn arena_at(bytes: usize, va: u64) -> Option<(Gpu, Title, Section)> {
     Some((gpu, memory, section))
 }
 
+/// A section released before its arena is opened is never opened, and its
+/// windows stay views of nothing for the next section to take.
+#[test]
+fn released_sections_are_not_opened() {
+    let Ok(gpu) = Gpu::new() else {
+        return;
+    };
+    let memory = Title::new();
+    let section = Section::new(STEP).unwrap();
+    memory.follow(&Event::Mapped {
+        va: 1 << 36,
+        bytes: STEP as u64,
+        section: shown(&section, 9),
+        offset: 0,
+        class: None,
+    });
+    let (arena, _) = memory.locate(page(1 << 36)).unwrap();
+    memory.follow(&Event::Released { section: 9 });
+    memory.attach(gpu.device()).unwrap();
+    memory.open_pending();
+    assert!(arena.retired());
+    assert!(arena.placed().is_none());
+}
+
 /// A program that reads or writes one dword a thread of the game's memory:
 /// through the directory at a game address (mode 0 reads, mode 1 writes),
 /// or at a view and byte offset (mode 2 reads). Each 16-byte record holds
