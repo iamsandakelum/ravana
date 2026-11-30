@@ -211,8 +211,9 @@ pub(crate) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y:
     unsafe { recording(this, record) };
 }
 
-/// `DispatchMeshX(x, flags, arguments, payload)`: arguments in memory are
-/// not run yet.
+/// `DispatchMeshX(x, flags, arguments, payload)`: `x` groups, or with the
+/// group counts at title address `arguments`, an indirect mesh dispatch
+/// read from there.
 ///
 /// # Safety
 ///
@@ -224,11 +225,35 @@ pub(crate) unsafe extern "system" fn dispatch_mesh_x(
     arguments: u64,
     _payload: u64,
 ) {
-    if arguments != 0 {
-        crate::record::Dropped::Mesh.count();
-        return;
-    }
-    let record = |recorder: &mut Recorder| recorder.dispatch_mesh(x, 1, 1);
+    let record = |recorder: &mut Recorder| {
+        if arguments == 0 {
+            recorder.dispatch_mesh(x, 1, 1);
+        } else {
+            recorder.dispatch_mesh_at(arguments);
+        }
+    };
+    unsafe { recording(this, record) };
+}
+
+/// `ExecuteIndirect(signature, most, arguments, offset, counts, count
+/// offset)`.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's; `signature` is null or a command signature
+/// of Ravana's; both buffers are null or resources of Ravana's.
+pub(crate) unsafe extern "system" fn execute_indirect(
+    this: *mut c_void,
+    signature: *mut c_void,
+    most: u32,
+    arguments: *mut c_void,
+    offset: u64,
+    counts: *mut c_void,
+    count_offset: u64,
+) {
+    let record = |recorder: &mut Recorder| unsafe {
+        recorder.execute_indirect(signature, most, arguments, offset, counts, count_offset);
+    };
     unsafe { recording(this, record) };
 }
 
@@ -681,7 +706,7 @@ pub(crate) unsafe extern "system" fn barrier(this: *mut c_void, count: u32, grou
 
 /// Slots of the methods here, for the list's table: each slot and its
 /// method.
-pub(crate) const SLOTS: [(usize, *const ()); 51] = [
+pub(crate) const SLOTS: [(usize, *const ()); 52] = [
     (11, clear_state as *const ()),
     (12, draw_instanced as *const ()),
     (13, draw_indexed as *const ()),
@@ -694,6 +719,7 @@ pub(crate) const SLOTS: [(usize, *const ()); 51] = [
     (62, copy_memory as *const ()),
     (100, dispatch_mesh_x as *const ()),
     (129, dispatch_mesh as *const ()),
+    (61, execute_indirect as *const ()),
     (20, set_topology as *const ()),
     (28, begin_query as *const ()),
     (29, end_query as *const ()),

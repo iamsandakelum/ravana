@@ -14,8 +14,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE, D3D12_SUBRESOURCE_FOOTPRINT,
     D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_VIEWPORT, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device,
-    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource, ID3D12RootSignature,
+    D3D12_VIEWPORT, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue,
+    ID3D12CommandSignature, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap,
+    ID3D12Resource, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -367,9 +368,78 @@ fn draws_through_console_lists() {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let device = host.device().clone();
-    crate::title::attach_for_tests(&device);
-    let pipeline = crate::pipeline::rectangle_pipeline_for_tests(&device).unwrap();
+    let texels = draw_rectangles(host.device(), |list, vertices| unsafe {
+        calls::draw_instanced(list, vertices, 1, 0, 0);
+    });
+    assert_rectangles(&texels);
+}
+
+/// Indirect draws read their arguments and count in place in title
+/// memory: with a count of two the second command draws the rectangles,
+/// with a count of one only the first, which draws nothing, runs.
+#[test]
+fn execute_indirect_from_title_memory() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    crate::title::attach_for_tests(host.device());
+    let argument = [0_u32; 4];
+    let desc = Signature {
+        stride: 16,
+        count: 1,
+        arguments: std::ptr::from_ref(&argument).expose_provenance() as u64,
+        node_mask: 0,
+    };
+    let signature = made(ID3D12CommandSignature::IID, |iid, out| unsafe {
+        crate::pipeline::create_command_signature(
+            std::ptr::null_mut(),
+            std::ptr::from_ref(&desc).cast(),
+            std::ptr::null_mut(),
+            iid,
+            out,
+        )
+    });
+    for (count, drawn) in [(2_u32, true), (1, false)] {
+        let texels = draw_rectangles(host.device(), |list, vertices| {
+            let commands: Vec<u8> = [0, 1, 0, 0, vertices, 1, 0, 0]
+                .iter()
+                .flat_map(|word: &u32| word.to_le_bytes())
+                .collect();
+            let arguments = crate::own::copy(&commands, 256).unwrap();
+            let counts = crate::own::copy(&count.to_le_bytes(), 256).unwrap();
+            let arguments = crate::resource::buffer_for_tests(arguments, 32);
+            let counts = crate::resource::buffer_for_tests(counts, 4);
+            assert!(crate::title::title().wait_open(std::time::Duration::from_secs(10)));
+            unsafe { calls::execute_indirect(list, signature, 2, arguments, 0, counts, 0) };
+        });
+        if drawn {
+            assert_rectangles(&texels);
+        } else {
+            assert!(texels.iter().all(|&texel| (texel - CLEAR).abs() < 1e-5));
+        }
+    }
+}
+
+/// A console command signature description: the bytes between commands,
+/// the arguments of each, their 16-byte descriptions, and the node mask.
+#[repr(C)]
+struct Signature {
+    /// Bytes between commands.
+    stride: u32,
+    /// Arguments per command.
+    count: u32,
+    /// The arguments' descriptions, as an address.
+    arguments: u64,
+    /// The node mask.
+    node_mask: u32,
+}
+
+/// Draws rectangle lists into a fresh console render target through a
+/// console list in which `draw`, given the list and the vertices of the
+/// rectangles, records the draw; the target's texels once the GPU ran it.
+fn draw_rectangles(device: &ID3D12Device, draw: impl FnOnce(*mut c_void, u32)) -> Vec<f32> {
+    crate::title::attach_for_tests(device);
+    let pipeline = crate::pipeline::rectangle_pipeline_for_tests(device).unwrap();
     let pso = crate::pipeline::object_for_tests(pipeline);
     let root = empty_root();
     let target = crate::resource::target_for_tests(SIZE, SIZE, TARGET_FORMAT);
@@ -400,11 +470,15 @@ fn draws_through_console_lists() {
     let colour = [CLEAR; 4];
     unsafe { calls::clear_target(list, record_address, &raw const colour, 0, std::ptr::null()) };
     let vertex_count = u32::try_from(RECTANGLES.len() * 3).unwrap();
-    unsafe { calls::draw_instanced(list, vertex_count, 1, 0, 0) };
+    draw(list, vertex_count);
     barrier(list, &to_copy);
     run(list, 0);
     let texture = unsafe { crate::resource::host_texture(target) }.unwrap();
-    let texels = read_back(&device, texture.resource());
+    read_back(device, texture.resource())
+}
+
+/// Checks that `texels` hold the rectangles the rectangle tests draw.
+fn assert_rectangles(texels: &[f32]) {
     for y in 0..SIZE {
         for x in 0..SIZE {
             let at = usize::try_from((y * SIZE + x) * 4).unwrap();

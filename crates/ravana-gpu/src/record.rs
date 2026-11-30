@@ -10,6 +10,7 @@ mod barriers;
 mod checkpoint;
 mod copy;
 mod draw;
+mod indirect;
 mod query;
 #[cfg(test)]
 mod tests;
