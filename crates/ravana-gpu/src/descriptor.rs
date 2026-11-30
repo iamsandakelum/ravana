@@ -196,6 +196,12 @@ const RAW_VIEW: u32 = 1;
 /// `destination` is 0 or a 32-byte descriptor slot.
 unsafe fn write_buffer_view(destination: u64, words: [u32; 4]) {
     crate::trace::note_descriptor(destination, "buffer view", words);
+    if words == [0; 4] {
+        static NOTED: AtomicU64 = AtomicU64::new(0);
+        if NOTED.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::debug!(target: "d3d12", destination = format_args!("{destination:#x}"), "a buffer view of nothing is written");
+        }
+    }
     if destination != 0 {
         let slot = [words[0], words[1], words[2], words[3], 0, 0, 0, 0];
         unsafe { std::ptr::write_unaligned(destination as *mut [u32; 8], slot) };
@@ -411,12 +417,16 @@ pub(crate) unsafe extern "system" fn create_constant_buffer_view(
     desc: *const [u32; 3],
     destination: u64,
 ) {
-    let words = if desc.is_null() {
-        [0; 4]
-    } else {
-        let [low, high, bytes] = unsafe { desc.read_unaligned() };
+    let given = (!desc.is_null()).then(|| unsafe { desc.read_unaligned() });
+    let words = given.map_or([0; 4], |[low, high, bytes]| {
         view::constant(u64::from(low) | u64::from(high) << 32, bytes)
-    };
+    });
+    if words == [0; 4] {
+        static NOTED: AtomicU64 = AtomicU64::new(0);
+        if NOTED.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::debug!(target: "d3d12", destination = format_args!("{destination:#x}"), desc = ?given, "a constant buffer view of nothing is written");
+        }
+    }
     unsafe { write_buffer_view(destination, words) };
 }
 

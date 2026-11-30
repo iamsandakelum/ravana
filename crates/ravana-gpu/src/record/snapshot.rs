@@ -23,6 +23,21 @@ const VERTEX_BYTES: u64 = 256;
 /// Bytes between the pieces in the readback buffer.
 const ALIGNMENT: u64 = 256;
 
+/// Bytes copied from before a table's start.
+const BEFORE_BYTES: u64 = 128;
+
+/// The memory the buffer V# at title address `at` names, read on the CPU:
+/// its first byte, its bytes and its element, as [`crate::view::extent`]
+/// gives them; `None` when no V# is there.
+fn described_buffer(at: u64) -> Option<(u64, u64, Option<crate::view::Element>)> {
+    let address = usize::try_from(at).ok()?;
+    if !ravana_sys::vm::readable(address, 16) {
+        return None;
+    }
+    let words = unsafe { std::ptr::with_exposed_provenance::<[u32; 4]>(address).read_unaligned() };
+    crate::view::extent(words)
+}
+
 /// One piece of a snapshot: what it is, its title address, and its offset
 /// and bytes in the readback buffer, or `None` outside the arenas.
 pub(crate) type Piece = (String, u64, Option<(u64, u64)>);
@@ -118,11 +133,28 @@ impl Recorder {
             for parameter in stage.layout.iter() {
                 let argument = root.argument(usize::from(parameter.slot));
                 match parameter.kind {
-                    RootKind::Table => add(
-                        format!("stage {index} r{} table", parameter.base_register),
-                        argument.wrapping_add(u64::from(parameter.table_offset) * 4),
-                        TABLE_BYTES,
-                    ),
+                    RootKind::Table => {
+                        let at = argument.wrapping_add(u64::from(parameter.table_offset) * 4);
+                        add(
+                            format!("stage {index} r{} table", parameter.base_register),
+                            at,
+                            TABLE_BYTES,
+                        );
+                        if parameter.table_offset == 0 {
+                            add(
+                                String::from("before the table"),
+                                argument.wrapping_sub(BEFORE_BYTES),
+                                BEFORE_BYTES,
+                            );
+                        }
+                        if let Some((base, bytes, _)) = described_buffer(at) {
+                            add(
+                                format!("stage {index} r{} buffer", parameter.base_register),
+                                base,
+                                bytes.min(VIEW_BYTES),
+                            );
+                        }
+                    }
                     RootKind::Descriptor => add(
                         format!("stage {index} r{} view", parameter.base_register),
                         argument,

@@ -58,6 +58,9 @@ pub(crate) fn note_descriptor(slot: u64, call: &'static str, words: [u32; 4]) {
     if crate::capture::wanted().is_empty() {
         return;
     }
+    if let Some(frame) = frame() {
+        tracing::debug!(target: "d3d12", frame, slot = format_args!("{slot:#x}"), call, words = format_args!("{words:08x?}"), "traced descriptor write");
+    }
     let mut writes = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
     let page = writes
         .get_or_insert_with(HashMap::new)
