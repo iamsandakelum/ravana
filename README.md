@@ -610,7 +610,9 @@ $env:RAVANA_LOG = "info,storage=debug,xmem=debug"
 Every five seconds the log says what holds memory: the game's own memory,
 the PC textures and the video memory blocks they sit in, upload memory and
 command lists, beside the card's use against its budget. `memory=debug` adds
-a walk over the process's memory that names its largest private allocations.
+a walk over the process's memory that names its largest private allocations,
+and what the process heap holds, which stops the game for a moment each time
+it is read.
 
 More switches help with graphics reports and test runs:
 

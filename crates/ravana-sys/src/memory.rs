@@ -43,7 +43,10 @@ pub fn status() -> SysResult<MemoryStatus> {
 }
 
 /// The bytes the process's default heap has handed out and the bytes it
-/// has committed; `None` when Windows does not say.
+/// has committed; `None` when Windows does not say. Windows walks the whole
+/// heap for them under its lock: a thread that allocates or frees a large
+/// block meanwhile waits for the walk, tens of milliseconds for a heap of
+/// a few hundred MiB.
 #[must_use]
 pub fn process_heap() -> Option<(u64, u64)> {
     let heap = unsafe { GetProcessHeap() }.ok()?;
@@ -111,5 +114,12 @@ mod tests {
         assert!(memory.total_physical > 0);
         assert!(memory.available_physical <= memory.total_physical);
         assert!(memory.commit_limit >= memory.total_physical);
+    }
+
+    /// The process heap has handed out no more than it committed.
+    #[test]
+    fn heap_figures() {
+        let (used, committed) = super::process_heap().unwrap();
+        assert!(used > 0 && used <= committed, "{used} of {committed}");
     }
 }
