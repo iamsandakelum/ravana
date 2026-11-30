@@ -145,7 +145,7 @@ unsafe fn texture_view(resource: *mut c_void, group: u32) -> Option<Cleared> {
     let desc = crate::group::unordered_access_desc(crate::group::unordered_access_view(
         &key.shape, key.format,
     ));
-    Some((gpu, desc, host.resource().clone()))
+    Some((gpu, desc, host.written_resource().clone()))
 }
 
 /// The view to clear behind buffer V# `words`: its elements typed when

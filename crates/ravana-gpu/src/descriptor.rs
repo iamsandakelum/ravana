@@ -320,7 +320,13 @@ unsafe fn texture_view(
 ) -> Option<[u32; 8]> {
     let address = unsafe { resource::address(resource) }?;
     let host = unsafe { resource::host_texture(resource) }?;
-    let texture = unsafe { host.resource().GetDesc() };
+    let shown = if writable {
+        host.twin()
+            .map_or_else(|| host.resource().clone(), |twin| twin.resource().clone())
+    } else {
+        host.resource().clone()
+    };
+    let texture = unsafe { shown.GetDesc() };
     let layers = u32::from(texture.DepthOrArraySize);
     let own = host.view_format(desc[0]);
     let (shape, format, mapping) = if writable {
@@ -370,7 +376,7 @@ unsafe fn texture_view(
         if writable {
             let slots = views::reserve(1)?;
             let pc = group::unordered_access_desc(group::unordered_access_view(&shape, format));
-            views.unordered(slots.start, Some(host.resource()), &pc);
+            views.unordered(slots.start, Some(&shown), &pc);
             return Some(slots);
         }
         let all = group::shader_resource_views(&shape, format, mapping);

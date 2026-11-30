@@ -740,6 +740,8 @@ fn log_draws(frames: u32) {
         queries_dropped = unqueried,
         unordered_clears = cleared,
         unordered_clears_dropped = uncleared,
+        twin_copies = record::twin_copies(),
+        twins = crate::texture::twins(),
         code_kib = crate::own::made() >> 10,
         "draws and dispatches recorded"
     );

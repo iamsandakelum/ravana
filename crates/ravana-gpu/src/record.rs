@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::System::Performance::QueryPerformanceCounter;
 
 pub(crate) use self::barriers::{
-    Group, Legacy, counts as barrier_counts, initial_layout, layout_of_state,
+    Group, Legacy, counts as barrier_counts, initial_layout, layout_of_state, twin_copies,
 };
 pub(crate) use self::copy::{Location, counts as copy_counts};
 use self::draw::{Bound, State};

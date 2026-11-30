@@ -4,11 +4,14 @@
 //! when a view first names them, filled from their console layout in title
 //! memory. A PC texture takes the typeless format of its family where one
 //! exists, so views of any format of the family can name it, as the
-//! console's views can.
+//! console's views can. The PC gives a depth texture no unordered access,
+//! which the console does, so shaders write a colour twin of it instead,
+//! copied to and from it where the game moves the texture between the two
+//! uses.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ravana_formats::{Dimension, TextureDesc};
 use windows::Win32::Graphics::Direct3D12::{
@@ -16,7 +19,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL,
     D3D12_FORMAT_SUPPORT1_RENDER_TARGET, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC1,
-    D3D12_RESOURCE_DIMENSION, D3D12_RESOURCE_FLAGS, ID3D12Device10, ID3D12Resource,
+    D3D12_RESOURCE_DIMENSION, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAGS,
+    ID3D12Device10, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
@@ -153,7 +157,15 @@ pub(crate) struct HostTexture {
     piece: Option<vram::Piece>,
     /// The groups of shader-visible views made of it.
     groups: Mutex<Vec<Group>>,
+    /// The colour twin shaders write instead of it, made the first time
+    /// one of its written views is; `None` inside for textures that need
+    /// none or cannot have one.
+    twin: OnceLock<Option<Arc<HostTexture>>>,
 }
+
+/// Typeless depth formats whose colour twin takes the same format: 16-bit
+/// and 32-bit depth without stencil.
+const TWIN_FORMATS: [i32; 2] = [53, 39];
 
 /// A group of shader-visible views made of a texture.
 #[derive(Debug)]
@@ -201,6 +213,26 @@ impl HostTexture {
         Some(first)
     }
 
+    /// The colour twin shaders write instead of this depth texture, made
+    /// the first time: the same shape and typeless format, writable, and
+    /// readable and writable on every queue in the common layout. `None`
+    /// for textures with unordered access of their own, multisampled ones,
+    /// and depth with stencil.
+    pub(crate) fn twin(&self) -> Option<&Arc<HostTexture>> {
+        self.twin.get_or_init(|| make_twin(self)).as_ref()
+    }
+
+    /// The colour twin, if one was made.
+    pub(crate) fn made_twin(&self) -> Option<&Arc<HostTexture>> {
+        self.twin.get()?.as_ref()
+    }
+
+    /// The PC texture its written views show: its twin's when it has one.
+    pub(crate) fn written_resource(&self) -> &ID3D12Resource {
+        self.made_twin()
+            .map_or(&self.resource, |twin| twin.resource())
+    }
+
     /// What the group of views whose first slot is `first` shows, when it
     /// is one of this texture's.
     pub(crate) fn group_key(&self, first: u32) -> Option<crate::group::Key> {
@@ -231,6 +263,78 @@ impl Drop for HostTexture {
             vram::give_back(piece);
         }
     }
+}
+
+/// The colour twin of depth texture `depth`, as [`HostTexture::twin`]
+/// says; a failure to make one is logged.
+fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
+    let desc = unsafe { depth.resource.GetDesc() };
+    let flags = desc.Flags.0.cast_unsigned();
+    let needs = flags & DEPTH_STENCIL != 0
+        && flags & UNORDERED_ACCESS == 0
+        && desc.SampleDesc.Count <= 1
+        && TWIN_FORMATS.contains(&desc.Format.0);
+    if !needs {
+        return None;
+    }
+    let device: ID3D12Device10 = host()?.device().cast().ok()?;
+    let twin = D3D12_RESOURCE_DESC1 {
+        Dimension: desc.Dimension,
+        Alignment: 0,
+        Width: desc.Width,
+        Height: desc.Height,
+        DepthOrArraySize: desc.DepthOrArraySize,
+        MipLevels: desc.MipLevels,
+        Format: desc.Format,
+        SampleDesc: desc.SampleDesc,
+        Layout: desc.Layout,
+        Flags: D3D12_RESOURCE_FLAGS(
+            (UNORDERED_ACCESS
+                | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+                    .0
+                    .cast_unsigned())
+            .cast_signed(),
+        ),
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    let made = unsafe {
+        device.CreateCommittedResource3(
+            &raw const heap,
+            D3D12_HEAP_FLAG_NONE,
+            &raw const twin,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            None,
+            None,
+            None,
+            &raw mut resource,
+        )
+    };
+    if let Err(error) = made {
+        tracing::warn!(target: "d3d12", %error, format = desc.Format.0, width = desc.Width, height = desc.Height, "a depth texture shaders write has no colour twin");
+        return None;
+    }
+    TWINS.fetch_add(1, Ordering::Relaxed);
+    Some(Arc::new(HostTexture {
+        resource: resource?,
+        console: depth.console,
+        typed: depth.typed,
+        piece: None,
+        groups: Mutex::new(Vec::new()),
+        twin: OnceLock::new(),
+    }))
+}
+
+/// Colour twins made so far.
+static TWINS: AtomicU64 = AtomicU64::new(0);
+
+/// Colour twins made so far.
+pub(crate) fn twins() -> u64 {
+    TWINS.load(Ordering::Relaxed)
 }
 
 /// The PC format of console format `format`.
@@ -410,6 +514,7 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
             typed,
             piece: Some(piece),
             groups: Mutex::new(Vec::new()),
+            twin: OnceLock::new(),
         }));
     }
     let heap = D3D12_HEAP_PROPERTIES {
@@ -446,6 +551,7 @@ fn create(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
             typed,
             piece: None,
             groups: Mutex::new(Vec::new()),
+            twin: OnceLock::new(),
         })),
         (made, _) => {
             tracing::warn!(

@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandSignature, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12QueryHeap,
     ID3D12Resource, ID3D12RootSignature,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, PCWSTR};
 
@@ -113,7 +113,24 @@ fn barrier(list: *mut c_void, barrier: &[u32; 16]) {
 /// Copies the PC texture `texture` back on `device` and gives its texels,
 /// four floats each, row by row.
 fn read_back(device: &ID3D12Device, texture: &ID3D12Resource) -> Vec<f32> {
-    let pitch = SIZE * 16;
+    read_back_bytes(device, texture, DXGI_FORMAT_R32G32B32A32_FLOAT, 16)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
+        .collect()
+}
+
+/// Copies the first level of PC texture `texture` back on `device`, read in
+/// `format` of `texel` bytes, and gives its rows packed tight.
+fn read_back_bytes(
+    device: &ID3D12Device,
+    texture: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    texel: u32,
+) -> Vec<u8> {
+    let row = SIZE * texel;
+    let pitch = row.next_multiple_of(256);
     let read = readback(device, u64::from(pitch * SIZE));
     let desc = D3D12_COMMAND_QUEUE_DESC {
         Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -132,7 +149,7 @@ fn read_back(device: &ID3D12Device, texture: &ID3D12Resource) -> Vec<f32> {
             PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    Format: format,
                     Width: SIZE,
                     Height: SIZE,
                     Depth: 1,
@@ -162,17 +179,24 @@ fn read_back(device: &ID3D12Device, texture: &ID3D12Resource) -> Vec<f32> {
         waited, WAIT_OBJECT_0,
         "the GPU did not finish the copy back"
     );
-    let count = usize::try_from(SIZE * SIZE * 4).unwrap();
-    let mut texels = vec![0.0_f32; count];
+    let (row, pitch) = (
+        usize::try_from(row).unwrap(),
+        usize::try_from(pitch).unwrap(),
+    );
+    let rows = usize::try_from(SIZE).unwrap();
     let mut mapped: *mut c_void = std::ptr::null_mut();
     let whole = D3D12_RANGE {
         Begin: 0,
-        End: count * 4,
+        End: pitch * rows,
     };
     unsafe { read.Map(0, Some(&raw const whole), Some(&raw mut mapped)) }.unwrap();
-    unsafe { std::ptr::copy_nonoverlapping(mapped.cast::<f32>(), texels.as_mut_ptr(), count) };
+    let mut bytes = Vec::with_capacity(row * rows);
+    for line in 0..rows {
+        let start = mapped.cast::<u8>().wrapping_add(line * pitch);
+        bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(start, row) });
+    }
     unsafe { read.Unmap(0, None) };
-    texels
+    bytes
 }
 
 /// Sets on console list `list` root signature and pipeline `objects`,
@@ -357,6 +381,56 @@ fn copies_between_title_memory() {
             std::ptr::with_exposed_provenance::<[u8; 256]>(usize::try_from(destination).unwrap());
         assert_eq!(unsafe { at.read_volatile() }.to_vec(), bytes);
     }
+}
+
+/// A depth texture shaders write gets a colour twin: a clear of a written
+/// view of it lands in the twin, and moving the texture out of unordered
+/// access copies the twin into it.
+#[test]
+fn depth_writes_go_through_a_twin() {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let device = host.device().clone();
+    crate::title::attach_for_tests(&device);
+    let depth = crate::resource::depth_for_tests(SIZE, SIZE);
+    assert!(!depth.is_null());
+    let slot = Box::new([0_u32; 8]);
+    let at = std::ptr::from_ref(slot.as_ref()).expose_provenance() as u64;
+    let desc: [u32; 10] = [56, 5, 0, 0, 1, 0, 0, 0, 0, 0];
+    unsafe {
+        crate::descriptor::create_unordered_access_view(
+            std::ptr::null_mut(),
+            depth,
+            std::ptr::null_mut(),
+            &raw const desc,
+            at,
+        );
+    }
+    let texture = unsafe { crate::resource::host_texture(depth) }.unwrap();
+    assert!(texture.made_twin().is_some());
+    let list = console_list(0);
+    barrier(
+        list,
+        &texture_barrier(depth, [1, 0x1000], [0, 0x10], [0, 3]),
+    );
+    let values = [0.5_f32; 4];
+    unsafe {
+        calls::clear_unordered_float(list, at, at, depth, &raw const values, 0, std::ptr::null());
+    };
+    barrier(
+        list,
+        &texture_barrier(depth, [0x1000, 0x200], [0x10, 0x800], [3, 7]),
+    );
+    run(list, 0);
+    let bytes = read_back_bytes(&device, texture.resource(), DXGI_FORMAT(53), 2);
+    assert!(
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|texel| (32_767..=32_768).contains(&u16::from_le_bytes(*texel)))
+    );
 }
 
 /// Clears of unordered-access views of buffers write the value over the
