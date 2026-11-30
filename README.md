@@ -174,7 +174,7 @@ runs, and translating its drawing commands is what is being built now.
 | `ravana paths` | Shows where Ravana reads the game and where it keeps its own files |
 | `ravana get dlss` · `fsr` · `d3d12` | Downloads an [optional extra](#optional-extras) from its maker |
 | `ravana census [--list]` | For the curious: lists what the game's program and libraries ask of the system |
-| `ravana shaders [--show <name>]` | Reads every shader the game ships and decodes its console graphics code, with a live progress panel. `--show` prints one shader's code. Changes nothing |
+| `ravana shaders [--show <name>]` | Reads every shader the game ships and decodes its console graphics code, with a live progress panel. `--show` prints the code of the shaders whose name contains the text, or whose digest (as the logs name programs) starts with it, with their inputs and outputs. Changes nothing |
 
 Every command accepts these options:
 
