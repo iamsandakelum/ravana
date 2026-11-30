@@ -7,6 +7,7 @@
 //! compute program whose halves nothing ties together, on two PC waves of
 //! 32, one for each half.
 
+mod bvh;
 mod bytes;
 mod cfg;
 mod double;
@@ -125,6 +126,9 @@ pub struct Translation {
     /// The samplers it builds from constants, in the order of their
     /// context slots.
     pub samplers: Vec<StaticSampler>,
+    /// The console offsets of its jumps back into loops no branch leaves,
+    /// where the console's waves would go round forever and the PC's end.
+    pub endless: Vec<u32>,
 }
 
 /// The types the translation uses.
@@ -250,6 +254,14 @@ pub(crate) struct Translator<'a> {
     next_half: Option<[Value; 2]>,
     /// The vertices a geometry program emits.
     geometry: geometry::Emitted,
+    /// The offsets of the instructions of a pixel program's ordered
+    /// section.
+    section: HashSet<u32>,
+    /// Whether the instruction being lowered is in the ordered section.
+    ordering: bool,
+    /// The scalar register a pixel program with an ordered section takes
+    /// its collision wave ID from.
+    collision: Option<u8>,
 }
 
 /// Translates `program`, whose container's signatures are `signatures`.
@@ -370,6 +382,12 @@ fn translate_with(
         }
         (StageIo::Pixel { input_address, .. }, Stage::Ps) => {
             translator.kind = Kind::Pixel;
+            translator.section = pixel::ordered_section(instructions, blocks);
+            if !translator.section.is_empty() {
+                translator.collision = Some(pixel::collision_register(instructions).ok_or(
+                    Refusal::Feature("primitive-ordered shading without a collision wave ID"),
+                )?);
+            }
             translator.module.include_helpers(main);
             translator.pixel_interface(signatures, *input_address)?;
             translator.pixel_prologue(*input_address)?;
@@ -421,6 +439,11 @@ fn translate_with(
         threads,
         split: split.is_some(),
         samplers,
+        endless: blocks
+            .iter()
+            .filter(|block| block.endless)
+            .map(|block| instructions[block.end - 1].offset)
+            .collect(),
     })
 }
 
@@ -480,6 +503,9 @@ impl<'a> Translator<'a> {
             at: 0,
             next_half: None,
             geometry: geometry::Emitted::default(),
+            section: HashSet::new(),
+            ordering: false,
+            collision: None,
         }
     }
 
@@ -1008,6 +1034,13 @@ impl<'a> Translator<'a> {
                     self.vgpr(register, half)
                 }
             }
+            Operand::Special(Special::PopsExitingWaveId) if !self.section.is_empty() => {
+                if wide {
+                    self.long(0)
+                } else {
+                    self.int(0)
+                }
+            }
             Operand::Special(special) => {
                 let flag = match special {
                     Special::Scc => self.read(SCC),
@@ -1071,7 +1104,8 @@ impl<'a> Translator<'a> {
     }
 
     /// The handle of the resource heap's descriptor `index`, a raw buffer
-    /// read and written; `varying` when lanes may differ.
+    /// read and written, rasterizer ordered in an ordered section; `varying`
+    /// when lanes may differ.
     fn heap_buffer(&mut self, index: Value, varying: bool) -> Value {
         let types = self.types;
         let flag = self.module.bool(varying);
@@ -1084,7 +1118,12 @@ impl<'a> Translator<'a> {
             &[index, no, flag],
         );
         let props = self.module.properties_type();
-        let kind = self.int(properties::RAW_BUFFER | properties::WRITABLE);
+        let ordered = if self.ordering {
+            properties::RASTERIZER_ORDERED
+        } else {
+            0
+        };
+        let kind = self.int(properties::RAW_BUFFER | properties::WRITABLE | ordered);
         let zero = self.int(0);
         let described = self.module.aggregate(props, &[kind, zero]);
         self.call(
@@ -1512,6 +1551,7 @@ impl<'a> Translator<'a> {
     /// Lowers one instruction.
     fn lower(&mut self, instruction: &Instruction) -> Result<(), Refusal> {
         self.at = instruction.offset;
+        self.ordering = self.section.contains(&instruction.offset);
         let op = instruction
             .op()
             .ok_or(Refusal::Opcode("an unknown opcode"))?;

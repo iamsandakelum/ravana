@@ -316,6 +316,9 @@ pub mod properties {
     pub const CONSTANT_BUFFER: u32 = 13;
     /// The flag of a resource the program writes.
     pub const WRITABLE: u32 = 1 << 12;
+    /// The flag of a resource for writing whose accesses at a pixel come in
+    /// the order of the primitives covering it.
+    pub const RASTERIZER_ORDERED: u32 = 1 << 13;
 }
 
 impl Module {

@@ -27,11 +27,13 @@ pub enum Need {
     TypedAtomic64,
     /// 64-bit atomics on resources from the heap.
     HeapAtomic64,
+    /// Views whose accesses at a pixel come in primitive order.
+    RasterizerOrdered,
 }
 
 impl Need {
     /// Every need.
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Int64,
         Self::Doubles,
         Self::Wave,
@@ -42,6 +44,7 @@ impl Need {
         Self::Native16,
         Self::TypedAtomic64,
         Self::HeapAtomic64,
+        Self::RasterizerOrdered,
     ];
 
     /// Its bit in a [`Usage`].
@@ -62,6 +65,7 @@ impl Need {
             Self::Native16 => 0x80_0020,
             Self::TypedAtomic64 => 0x800_0000,
             Self::HeapAtomic64 => 0x1_0000_0000,
+            Self::RasterizerOrdered => 0x4_0000,
         }
     }
 
@@ -78,12 +82,16 @@ impl Need {
             Self::Native16 => 0x4_0000,
             Self::TypedAtomic64 => 0x40_0000,
             Self::HeapAtomic64 => 0x1000_0000,
+            Self::RasterizerOrdered => 0x1000,
         }
     }
 }
 
 /// The kind code of a raw buffer's handle.
 const RAW_BUFFER: u32 = 11;
+
+/// The flag of a handle's kind that makes it rasterizer ordered.
+const ORDERED: i64 = 1 << 13;
 
 /// The kind code of a structured buffer's handle.
 const STRUCTURED_BUFFER: u32 = 12;
@@ -147,6 +155,13 @@ impl Module {
                 if self.clamps(name, arguments) {
                     usage.add(Need::TiledResources);
                 }
+                if name == "dx.op.annotateHandle"
+                    && self
+                        .properties_kind(arguments)
+                        .is_some_and(|kind| kind & ORDERED != 0)
+                {
+                    usage.add(Need::RasterizerOrdered);
+                }
                 if name == "dx.op.createHandleFromHeap" {
                     let sampler = arguments.get(2).and_then(|&value| self.int_value(value));
                     usage.add(if sampler.is_some_and(|value| value != 0) {
@@ -171,16 +186,19 @@ impl Module {
         let Some(Op::Call(_, arguments)) = handle.and_then(|&handle| self.op_of(handle)) else {
             return false;
         };
+        self.properties_kind(arguments)
+            .is_some_and(|kind| kind & 0x1000 != 0)
+    }
+
+    /// The kind and flags an `annotateHandle` call with `arguments` gives.
+    fn properties_kind(&self, arguments: &[Value]) -> Option<i64> {
         let Some(&Value::Constant(at)) = arguments.get(2) else {
-            return false;
+            return None;
         };
         let Some((_, Constant::Aggregate(fields))) = self.constants.get(at as usize) else {
-            return false;
+            return None;
         };
-        fields
-            .first()
-            .and_then(|&kind| self.int_value(kind))
-            .is_some_and(|kind| kind & 0x1000 != 0)
+        fields.first().and_then(|&kind| self.int_value(kind))
     }
 
     /// The resource kind an annotated `handle` is given, without its flags,

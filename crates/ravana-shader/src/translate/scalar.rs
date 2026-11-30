@@ -786,7 +786,13 @@ impl Translator<'_> {
             "s_setreg_b32" | "s_setreg_imm32_b32" => {
                 let hardware = bits(word, 0, 6);
                 if hardware == POPS_PACKER {
-                    return Err(Refusal::Feature("primitive-ordered shading"));
+                    return if self.section.is_empty() {
+                        Err(Refusal::Feature(
+                            "primitive-ordered shading outside pixel programs",
+                        ))
+                    } else {
+                        Ok(())
+                    };
                 }
                 if !matches!(hardware, 1 | 20 | 21) {
                     return Err(Refusal::Feature("writes of hardware registers"));
@@ -848,6 +854,9 @@ impl Translator<'_> {
             }
             _ if name.starts_with("s_cbranch_") => {}
             "s_sendmsg" if bits(instruction.words[0], 0, 4) == 0 => {}
+            "s_sendmsg"
+                if bits(instruction.words[0], 0, 4) == ORDERED_PS_DONE
+                    && !self.section.is_empty() => {}
             _ => return Err(Refusal::Opcode(name)),
         }
         Ok(())
@@ -858,8 +867,12 @@ impl Translator<'_> {
 /// 64-bit ones kept.
 const DENORMALS: u32 = 0xC;
 
-/// The hardware register enabling primitive-ordered shading.
-const POPS_PACKER: u32 = 25;
+/// The hardware register a pixel wave names its packer in as its ordered
+/// section starts.
+pub(super) const POPS_PACKER: u32 = 25;
+
+/// The message that ends a pixel wave's ordered section.
+pub(super) const ORDERED_PS_DONE: u32 = 7;
 
 /// The predicate of scalar comparison `name`.
 fn scalar_predicate(name: &str) -> Option<Predicate> {
@@ -890,17 +903,20 @@ mod tests {
     use crate::translate::run::{addresses, compute, results, sop1, sopp, store, stored, vop1};
     use crate::translate::{Refusal, translate};
 
-    /// Primitive-ordered shading, enabled through its hardware register, is
-    /// refused by name; other hardware registers as writes.
+    /// Primitive-ordered shading named through its hardware register outside
+    /// a pixel program is refused by name; other hardware registers as
+    /// writes.
     #[test]
-    fn refuses_primitive_ordered_shading() {
+    fn refuses_primitive_ordered_shading_outside_pixel_programs() {
         let refusal = |register: u32| {
             let words = [0xBA80_1000 | register, 1, sopp("s_endpgm", 0)];
             translate(&compute(&words, false, 32, 0), &Signatures::default()).err()
         };
         assert_eq!(
             refusal(25),
-            Some(Refusal::Feature("primitive-ordered shading"))
+            Some(Refusal::Feature(
+                "primitive-ordered shading outside pixel programs"
+            ))
         );
         assert_eq!(
             refusal(26),

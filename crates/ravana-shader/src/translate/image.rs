@@ -34,6 +34,7 @@
 
 use super::{EXEC_LO, Refusal, Translator};
 use crate::dxil::op::Operation;
+use crate::dxil::op::properties::RASTERIZER_ORDERED;
 use crate::dxil::{Binary, Block, Cast, Predicate, Replaced, Value};
 use crate::isa::{Instruction, Op, bits, byte};
 
@@ -152,21 +153,21 @@ pub(super) struct PendingSampler {
 
 /// An image instruction's fields.
 #[derive(Debug, Clone)]
-struct Fields {
+pub(super) struct Fields {
     /// The dimension.
     dimension: u32,
     /// The channels read or written.
-    dmask: u32,
+    pub(super) dmask: u32,
     /// The instruction's first two dwords, for its flag bits.
     words: [u32; 2],
     /// The first data register.
-    data: u8,
+    pub(super) data: u8,
     /// The first register of the image descriptor.
-    resource: u8,
+    pub(super) resource: u8,
     /// The first register of the sampler descriptor.
     sampler: u8,
     /// The address registers, in order.
-    addresses: Vec<u8>,
+    pub(super) addresses: Vec<u8>,
 }
 
 impl Fields {
@@ -216,17 +217,17 @@ impl Fields {
     }
 
     /// Whether addresses are 16-bit, two to a register.
-    const fn a16(&self) -> bool {
+    pub(super) const fn a16(&self) -> bool {
         bits(self.words[1], 30, 1) != 0
     }
 
     /// Whether data is 16-bit, two to a register.
-    const fn d16(&self) -> bool {
+    pub(super) const fn d16(&self) -> bool {
         bits(self.words[1], 31, 1) != 0
     }
 
     /// Whether it takes a 128-bit image descriptor.
-    const fn r128(&self) -> bool {
+    pub(super) const fn r128(&self) -> bool {
         bits(self.words[0], 15, 1) != 0
     }
 
@@ -424,10 +425,10 @@ impl Translator<'_> {
         op: &Op,
     ) -> Result<(), Refusal> {
         let name = op.name;
-        if name.starts_with("image_bvh") {
-            return Err(Refusal::Opcode(name));
-        }
         let fields = Fields::decode(instruction);
+        if name.starts_with("image_bvh") {
+            return self.lower_node_test(&fields, name);
+        }
         if fields.status() {
             return Err(Refusal::Feature("image status"));
         }
@@ -629,8 +630,12 @@ impl Translator<'_> {
         )
     }
 
-    /// `handle` with resource properties `properties`.
-    fn annotated(&mut self, handle: Value, properties: [u32; 2]) -> Value {
+    /// `handle` with resource properties `properties`; a view for writing
+    /// made in an ordered section is rasterizer ordered.
+    fn annotated(&mut self, handle: Value, mut properties: [u32; 2]) -> Value {
+        if self.ordering && properties[0] & UAV != 0 {
+            properties[0] |= RASTERIZER_ORDERED;
+        }
         let types = self.types;
         let props = self.module.properties_type();
         let [kind, shape] = properties.map(|value| self.int(value));
