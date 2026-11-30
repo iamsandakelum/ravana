@@ -358,11 +358,16 @@ fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
 /// 32-bit integers, and shaders sample the same memory as R9G9B9E5.
 const CASTS: [(u32, &[u32]); 1] = [(39, &[67])];
 
-/// Whether the card casts a texture to formats of its size outside its
-/// family, as it is made to.
+/// Whether textures are made castable to formats of their size outside
+/// their family: only with `RAVANA_CAST_FORMATS=1`, and only where the card
+/// casts. Off by default: the device was lost soon after the game's first
+/// castable texture was filled.
 pub(crate) fn relaxed_casting() -> bool {
     static RELAXED: OnceLock<bool> = OnceLock::new();
     *RELAXED.get_or_init(|| {
+        if std::env::var_os("RAVANA_CAST_FORMATS").is_none_or(|value| value != "1") {
+            return false;
+        }
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
         let size = u32::try_from(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>()).unwrap_or(0);
         let answered = host().is_some_and(|host| {
