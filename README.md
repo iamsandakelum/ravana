@@ -2,17 +2,38 @@
 
 **Play your own Xbox Series copy of a supported game natively on a Windows PC.**
 
+<p align="center">
+  <img alt="Runs on Windows 11" src="https://img.shields.io/badge/Windows%2011-native-0078D4?style=for-the-badge&logo=windows11&logoColor=white">
+  <img alt="Direct3D 12, shader model 6.7" src="https://img.shields.io/badge/Direct3D%2012-shader%20model%206.7-107C10?style=for-the-badge">
+  <img alt="Built for NVIDIA RTX" src="https://img.shields.io/badge/NVIDIA%20RTX-40%20and%2050%20series-76B900?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="DirectStorage with zlib and BCPack" src="https://img.shields.io/badge/DirectStorage-zlib%20%2B%20BCPack-5C2D91?style=for-the-badge">
+  <img alt="Xbox controllers" src="https://img.shields.io/badge/Xbox%20controllers-supported-107C10?style=for-the-badge&logo=xbox&logoColor=white">
+  <img alt="4K output" src="https://img.shields.io/badge/Output-3840%C3%972160-1F6FEB?style=for-the-badge">
+  <img alt="Hybrid processors" src="https://img.shields.io/badge/Hybrid%20CPUs-P%20and%20E%20cores-0071C5?style=for-the-badge">
+  <img alt="Works offline" src="https://img.shields.io/badge/Works-offline-2EA043?style=for-the-badge">
+  <img alt="One program" src="https://img.shields.io/badge/One%20program-ravana.exe-6F42C1?style=for-the-badge">
+  <img alt="Licence GPL-3.0 or later" src="https://img.shields.io/badge/Licence-GPL--3.0--or--later-A42E2B?style=for-the-badge">
+</p>
+<p align="center">
+  <img alt="G-Sync and VRR, in progress" src="https://img.shields.io/badge/G--Sync%20%2F%20VRR-in%20progress-D29922?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="Keyboard and mouse with key prompts, in progress" src="https://img.shields.io/badge/Keyboard%20%26%20mouse-key%20prompts%20in%20progress-D29922?style=for-the-badge">
+  <img alt="DLSS 4 Super Resolution and DLAA, planned" src="https://img.shields.io/badge/DLSS%204-Super%20Resolution%20%C2%B7%20DLAA-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="DLSS Frame Generation 2x, and Multi Frame Generation 3x and 4x on RTX 50, planned" src="https://img.shields.io/badge/DLSS%20Frame%20Generation-2%C3%97%20%C2%B7%203%C3%97%20%C2%B7%204%C3%97-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="NVIDIA Reflex, planned" src="https://img.shields.io/badge/NVIDIA%20Reflex-planned-6E7681?style=for-the-badge&logo=nvidia&logoColor=white">
+  <img alt="FSR 3.1, planned" src="https://img.shields.io/badge/FSR%203.1-planned-6E7681?style=for-the-badge&logo=amd&logoColor=white">
+</p>
+<p align="center"><sub>Green works today · amber is in progress · grey is planned. Frame Generation 3× and 4× need an RTX 50 card; generated frames are an extra on top of the game's own 30, never a way to reach it.</sub></p>
+
 Ravana is a single program, `ravana.exe`. You point it at your own dump of the
 game and it runs the game directly on your PC, with no virtual machine and no
 cloud streaming.
 
 > [!IMPORTANT]
 > **Ravana is in early development and nothing is playable yet.** Today the game
-> boots completely on Ravana: it signs in its player, opens its saves, streams
-> its data and runs its own frame loop at a steady 30 frames per second.
-> Nothing is drawn on screen yet: the game's pipelines and textures are already
-> made on the graphics card, and translating its drawing commands is under way.
-> [Status](#status) lists exactly what works.
+> boots completely on Ravana and draws its start screen exactly as the console
+> does, at a steady 30 frames per second. A controller or the keyboard takes it
+> on to its loading screen, where it stops for now while a texture size is put
+> right. [Status](#status) lists exactly what works.
 
 > [!NOTE]
 > Ravana contains no game files and never will. You need your own legally
