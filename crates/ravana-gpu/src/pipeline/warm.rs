@@ -1,0 +1,203 @@
+//! Pipelines built ahead of play by a process the launcher starts as the
+//! prepared game image, so that the graphics driver keeps what it builds
+//! under the game's own program: the launcher names a run of the records of
+//! the game's pipeline pack, which it has unpacked to a file, and hears of
+//! each on standard output.
+//!
+//! ```text
+//! warm <records>                      the pack's records, first of all
+//! at <record>                         building it now
+//! made <record> <ms> built <key>      built; the first 8 bytes of its key
+//! made <record> <ms> refused <why>    the PC has no pipeline for it
+//! made <record> <ms> declined <why>   the game makes it another way
+//! ```
+//!
+//! Records count the pack's graphics records first, then its compute ones.
+
+use std::io::Write as _;
+use std::os::windows::ffi::OsStrExt as _;
+use std::time::Instant;
+
+use ravana_shader::pack::{self, Pack};
+use ravana_sys::file::MappedFile;
+use ravana_sys::vm::Placement;
+
+use super::describe::{self, Description, Method};
+use super::why::Why;
+use super::{cache, checked, library, make};
+
+/// Where the pack's view may go: above anything the game would reserve.
+const VIEW_PLACEMENT: Placement = Placement {
+    lowest: 1 << 42,
+    highest: 0,
+    alignment: 0,
+    top_down: false,
+};
+
+/// The address and size of `bytes` as a description's pair.
+fn pair(bytes: &[u8]) -> [u64; 2] {
+    [bytes.as_ptr() as u64, bytes.len() as u64]
+}
+
+/// The `DeserializeGraphicsPipelineStateX` description of `record`.
+pub(crate) fn graphics_words(record: &pack::Graphics<'_>) -> [u64; 33] {
+    let mut words = [0_u64; 33];
+    words[1..3].copy_from_slice(&pair(record.packet));
+    words[3..5].copy_from_slice(&pair(record.metadata));
+    for (slot, stage) in record.stages.iter().enumerate() {
+        if let Some(stage) = stage {
+            words[5 + 4 * slot..7 + 4 * slot].copy_from_slice(&pair(stage.code));
+            words[7 + 4 * slot..9 + 4 * slot].copy_from_slice(&pair(stage.metadata));
+        }
+    }
+    words
+}
+
+/// The `DeserializeComputePipelineStateX` description of `record`.
+pub(crate) fn compute_words(record: &pack::Compute<'_>) -> [u64; 9] {
+    let mut words = [0_u64; 9];
+    words[1..3].copy_from_slice(&pair(record.packet));
+    words[3..5].copy_from_slice(&pair(record.metadata));
+    words[5..7].copy_from_slice(&pair(record.stage.code));
+    words[7..9].copy_from_slice(&pair(record.stage.metadata));
+    words
+}
+
+/// What became of a record.
+enum Outcome {
+    /// Built, with its key.
+    Built([u8; 32]),
+    /// The PC has no pipeline for it, for the reason given.
+    Refused(String),
+    /// The game makes it another way, for the reason given.
+    Declined(String),
+}
+
+/// Builds on this thread the pipeline that `method` describes as
+/// `description`.
+fn build(method: Method, description: Result<Description, Why>) -> Outcome {
+    let description = match checked(description) {
+        Ok(description) => description,
+        Err(why) => return Outcome::Declined(why.to_string()),
+    };
+    let (pipeline, _) = make::intern(method, description);
+    if let Some(description) = pipeline.take() {
+        let _ = pipeline.build(&description);
+    }
+    match pipeline.built() {
+        Some(Ok(_)) => Outcome::Built(*pipeline.key()),
+        Some(Err(why)) => Outcome::Refused(why.to_string()),
+        None => Outcome::Refused(String::from("built elsewhere and not yet done")),
+    }
+}
+
+/// Builds the graphics pipeline of `record`.
+fn graphics(record: &pack::Graphics<'_>) -> Outcome {
+    let words = graphics_words(record);
+    build(Method::DeserializeGraphics, unsafe {
+        describe::deserialized_graphics(words.as_ptr().cast())
+    })
+}
+
+/// Builds the compute pipeline of `record`.
+fn compute(record: &pack::Compute<'_>) -> Outcome {
+    let words = compute_words(record);
+    build(Method::DeserializeCompute, unsafe {
+        describe::deserialized_compute(words.as_ptr().cast())
+    })
+}
+
+/// The first record and the count `spec` names as `<first>+<count>`.
+fn parse(spec: &str) -> Option<(usize, usize)> {
+    let (first, count) = spec.trim().split_once('+')?;
+    Some((first.parse().ok()?, count.parse().ok()?))
+}
+
+/// `text` on one line.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Builds the records `spec` names as `<first>+<count>` of the pack in the
+/// file `RAVANA_WARM_PACK` names, telling standard output of each. The
+/// process's exit code: 0 when every one was tried, 1 when whoever asked
+/// stopped listening, 2 when the request cannot be read and 3 when the
+/// pack cannot be.
+pub(crate) fn run(spec: &str) -> u32 {
+    let (Some((first, count)), Some(path)) = (parse(spec), std::env::var_os("RAVANA_WARM_PACK"))
+    else {
+        return 2;
+    };
+    let wide: Vec<u16> = path.encode_wide().chain([0]).collect();
+    let Ok(file) = MappedFile::open(&wide, VIEW_PLACEMENT) else {
+        return 3;
+    };
+    let Ok(pack) = Pack::parse(file.bytes()) else {
+        return 3;
+    };
+    let counts = pack.counts();
+    let total = counts.graphics + counts.compute;
+    let mut out = std::io::stdout().lock();
+    if writeln!(out, "warm {total}")
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        return 1;
+    }
+    let _ = library::wait();
+    let mut graphics_records = pack.graphics().skip(first);
+    let mut compute_records = pack.compute().skip(first.saturating_sub(counts.graphics));
+    for index in first..first.saturating_add(count).min(total) {
+        if writeln!(out, "at {index}")
+            .and_then(|()| out.flush())
+            .is_err()
+        {
+            return 1;
+        }
+        let started = Instant::now();
+        let outcome = if index < counts.graphics {
+            graphics_records.next().map(|record| graphics(&record))
+        } else {
+            compute_records.next().map(|record| compute(&record))
+        };
+        let Some(outcome) = outcome else {
+            break;
+        };
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let told = match outcome {
+            Outcome::Built(key) => {
+                writeln!(out, "made {index} {ms:.1} built {}", cache::hex(&key[..8]))
+            }
+            Outcome::Refused(why) => {
+                writeln!(out, "made {index} {ms:.1} refused {}", one_line(&why))
+            }
+            Outcome::Declined(why) => {
+                writeln!(out, "made {index} {ms:.1} declined {}", one_line(&why))
+            }
+        };
+        if told.and_then(|()| out.flush()).is_err() {
+            return 1;
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{one_line, parse};
+
+    /// Requests read as a first record and a count.
+    #[test]
+    fn reads_requests() {
+        assert_eq!(parse("120+40"), Some((120, 40)));
+        assert_eq!(parse(" 0+1\n"), Some((0, 1)));
+        assert_eq!(parse("12"), None);
+        assert_eq!(parse("a+1"), None);
+    }
+
+    /// Reasons fit on one line.
+    #[test]
+    fn reasons_fit_one_line() {
+        assert_eq!(one_line("a\nreason  with\tspaces"), "a reason with spaces");
+    }
+}

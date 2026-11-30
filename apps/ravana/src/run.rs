@@ -10,14 +10,27 @@ use ravana_core::{Config, logging};
 use ravana_loader::{FORMAT_VERSION, RUNTIME_DLL, prepare_executable, prepare_library};
 use ravana_title::{identity, manifest};
 
-/// Prepares and starts the game, waits for it, and reports how it ended.
+/// The game made ready to start: its folder, its prepared image with the
+/// runtime beside it, and what the banner tells of them.
+#[derive(Debug, Clone)]
+pub(crate) struct Prepared {
+    /// The game's folder.
+    pub(crate) game_dir: PathBuf,
+    /// The prepared executable.
+    pub(crate) image: PathBuf,
+    /// The game's build, in words.
+    pub(crate) build: String,
+    /// The game's own libraries prepared beside it.
+    pub(crate) libraries: Vec<String>,
+}
+
+/// Prepares the game's image, its libraries and the runtime beside them.
 ///
 /// # Errors
 ///
 /// Returns an error when the game folder is not configured, the image
-/// cannot be prepared, the runtime library is missing, or the process
-/// cannot be started.
-pub(crate) fn run(config: &Config) -> Result<ExitCode> {
+/// cannot be prepared or the runtime library is missing.
+pub(crate) fn prepare_game(config: &Config) -> Result<Prepared> {
     let game_dir = config
         .game_dir
         .as_deref()
@@ -35,13 +48,42 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
         .join("images")
         .join(format!("{}-v{FORMAT_VERSION}", &hash[..16]));
     config.create_dir(&images)?;
-    let prepared = prepare(
+    let image = prepare(
         &executable,
         &images.join(&found.executable),
         &found.executable,
     )?;
     let libraries = prepare_libraries(game_dir, &executable, &images)?;
     install_runtime(&images)?;
+    Ok(Prepared {
+        game_dir: game_dir.to_path_buf(),
+        image,
+        build,
+        libraries,
+    })
+}
+
+/// Prepares and starts the game, after building the pipelines not yet
+/// built for it unless `warm` is false, waits for it, and reports how it
+/// ended.
+///
+/// # Errors
+///
+/// Returns an error when the game folder is not configured, the image
+/// cannot be prepared, the runtime library is missing, or the process
+/// cannot be started.
+pub(crate) fn run(config: &Config, warm: bool) -> Result<ExitCode> {
+    let game = prepare_game(config)?;
+    if warm {
+        crate::warm::before_play(config, &game);
+    }
+    let Prepared {
+        game_dir,
+        image: prepared,
+        build,
+        libraries,
+    } = game;
+    let game_dir = game_dir.as_path();
     config.create_dir(&config.logs_dir())?;
     let log = config
         .logs_dir()
@@ -67,6 +109,7 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
         .env("RAVANA_HOME", &config.home)
         .env("RAVANA_GAME_DIR", game_dir)
         .env("RAVANA_CONSOLE", config.console.key())
+        .env_remove("RAVANA_WARM")
         .spawn()
         .with_context(|| format!("starting {}", prepared.display()))?;
     ravana_sys::console::leave_interrupts();

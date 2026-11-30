@@ -91,7 +91,11 @@ pub(crate) fn store(digest: &[u8; 16], stage: Stage, result: &Result<Translated,
     let Some(path) = file(digest, stage) else {
         return;
     };
-    let temporary = path.with_extension(format!("{:?}.part", std::thread::current().id()));
+    let temporary = path.with_extension(format!(
+        "{}-{:?}.part",
+        std::process::id(),
+        std::thread::current().id()
+    ));
     let written = std::fs::write(&temporary, encode(result))
         .and_then(|()| std::fs::rename(&temporary, &path));
     if let Err(error) = written {

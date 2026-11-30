@@ -470,6 +470,23 @@ fn promised(pack: &[u8]) -> Option<usize> {
         .checked_add(count(0x64)?)
 }
 
+/// The graphics and compute records of the pack that `header`, its first
+/// bytes, begins.
+///
+/// # Errors
+///
+/// Returns [`ShaderError::Malformed`] when `header` is not a pack's.
+pub fn record_counts(header: &[u8]) -> Result<(usize, usize), ShaderError> {
+    if !header.starts_with(&MAGIC) {
+        return Err(ShaderError::Malformed("not a pipeline pack"));
+    }
+    let count = |at: usize| -> Result<usize, ShaderError> {
+        usize::try_from(u32_at(header, at)?)
+            .map_err(|_| ShaderError::Malformed("a pack count is out of reach"))
+    };
+    Ok((count(0x50)?, count(0x54)?))
+}
+
 /// The pack inside the archive `file`, inflated; `file` itself when it is
 /// already a pack.
 ///
@@ -511,7 +528,8 @@ pub(crate) mod tests {
     use zlib_rs::{DeflateConfig, ReturnCode, compress_bound, compress_slice};
 
     use super::{
-        GRAPHICS, HEADER, MAGIC, Pack, ShaderError, Slot, compute_program, find, stage_digest,
+        GRAPHICS, HEADER, MAGIC, Pack, ShaderError, Slot, compute_program, find, record_counts,
+        stage_digest,
     };
     use crate::native::{Stage, StageIo};
 
@@ -741,5 +759,17 @@ pub(crate) mod tests {
         for (index, minimum) in wanted.into_iter().enumerate() {
             assert!(found[index][1] >= minimum, "{index}: {:?}", found[index]);
         }
+    }
+
+    /// A pack's first bytes count its records; other bytes are refused.
+    #[test]
+    fn counts_records_from_the_header() {
+        let mut header = vec![0_u8; HEADER];
+        header[..4].copy_from_slice(&MAGIC);
+        header[0x50..0x54].copy_from_slice(&3_u32.to_le_bytes());
+        header[0x54..0x58].copy_from_slice(&2_u32.to_le_bytes());
+        assert_eq!(record_counts(&header).unwrap(), (3, 2));
+        assert!(record_counts(&header[..0x52]).is_err());
+        assert!(record_counts(b"RPF7").is_err());
     }
 }
