@@ -1,6 +1,6 @@
 //! Texture uploads. A texture the game fills from the CPU or from storage
-//! has its console layout in title memory; workers on the efficiency cores
-//! read it there and hand its copies to the copy queue
+//! has its console layout in title memory; workers of their own read it
+//! there and hand its copies to the copy queue
 //! ([`crate::transfer`]), so the game's threads never wait for them. Of
 //! the oldest jobs a worker takes the largest, so the work a submission
 //! waits for ends together. A texture is in one job at a time: a job for a
@@ -12,7 +12,8 @@
 //! that look found or made it, so a write after the look reaches the card a
 //! frame later. Its digest is taken before its copy is recorded, so a copy
 //! that reads title memory when it runs never gets older bytes than the
-//! digest says it has.
+//! digest says it has. A large one whose sample shows its changes is
+//! looked at by the sample alone.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
@@ -35,6 +36,9 @@ const LOOK: usize = 64;
 
 /// Workers at least, whatever the cores.
 const LEAST_WORKERS: usize = 2;
+
+/// Bytes from which a texture the CPU writes is also sampled at each look.
+const SAMPLED_FROM: u64 = 1 << 20;
 
 /// Textures uploaded since they were last counted.
 static UPLOADED: AtomicU64 = AtomicU64::new(0);
@@ -64,6 +68,10 @@ static UNCHANGED: AtomicU64 = AtomicU64::new(0);
 /// last counted.
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Looks at large textures the CPU writes that went by a sample alone,
+/// since they were last counted.
+static SAMPLED: AtomicU64 = AtomicU64::new(0);
+
 /// Microseconds workers spent on uploads since they were last counted.
 static UPLOAD_MICROS: AtomicU64 = AtomicU64::new(0);
 
@@ -82,6 +90,8 @@ pub(crate) struct Uploaded {
     pub(crate) unchanged: u64,
     /// Jobs left out as their frame's look had served them.
     pub(crate) skipped: u64,
+    /// Looks that went by a sample alone.
+    pub(crate) sampled: u64,
     /// Microseconds the workers spent, together.
     pub(crate) micros: u64,
 }
@@ -162,9 +172,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// How many workers upload: a third of the efficiency cores, else an
-/// eighth of the processor's threads, from [`LEAST_WORKERS`] to
-/// [`MOST_WORKERS`].
+/// How many workers upload: a third as many as the efficiency cores,
+/// else an eighth of the processor's threads, from [`LEAST_WORKERS`] to
+/// [`MOST_WORKERS`]. They run on any core: the work a submission waits for
+/// went at less than half the speed on the efficiency cores alone.
 fn workers(efficiency: usize) -> usize {
     let cores = if efficiency > 0 {
         efficiency / 3
@@ -180,14 +191,11 @@ fn waiting() -> &'static Waiting {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let waiting = WAITING.get_or_init(Waiting::default);
     STARTED.call_once(|| {
-        let efficiency: Arc<[u32]> =
-            Arc::from(ravana_sys::cpu::efficiency_sets().unwrap_or_default());
-        let count = workers(efficiency.len());
+        let count = workers(ravana_sys::cpu::efficiency_sets().map_or(0, |sets| sets.len()));
         for worker in 1..=count {
-            let sets = Arc::clone(&efficiency);
             let spawned = std::thread::Builder::new()
                 .name(format!("ravana upload {worker}"))
-                .spawn(move || serve(&sets));
+                .spawn(serve);
             if let Err(error) = spawned {
                 tracing::error!(target: "d3d12", %error, worker, "no thread to upload textures");
             }
@@ -255,6 +263,7 @@ pub(crate) fn uploaded() -> Uploaded {
         partial: PARTIAL.swap(0, Ordering::Relaxed),
         unchanged: UNCHANGED.swap(0, Ordering::Relaxed),
         skipped: SKIPPED.swap(0, Ordering::Relaxed),
+        sampled: SAMPLED.swap(0, Ordering::Relaxed),
         micros: UPLOAD_MICROS.swap(0, Ordering::Relaxed),
     }
 }
@@ -290,22 +299,34 @@ fn carry_out(room: &mut Room, job: &Job) -> Option<Sent> {
     if let Some(key) = key {
         kept.note(key, start);
     }
+    let end = start + plane.layout.size;
     room.read(start, plane.layout.size);
-    let digest = watched.map(|_| room.digest(start, start + plane.layout.size));
-    if let Some(resource) = watched
-        && last == digest
+    let sample = watched
+        .filter(|_| plane.layout.size >= SAMPLED_FROM)
+        .map(|_| room.sample(start, end));
+    if let (Some(resource), Some(sample)) = (watched, sample)
+        && last.is_some()
         && !kept.lost()
+    {
+        let trust = crate::cadence::trust(resource, job.frame);
+        if trust.sampled {
+            return by_sample(room, job, resource, plane, key, sample, trust);
+        }
+    }
+    let digest = watched.map(|_| room.digest(start, end));
+    let changed = last != digest || kept.lost();
+    if let (Some(resource), Some(sample)) = (watched, sample) {
+        crate::cadence::looked(resource, job.frame, sample, digest, changed);
+    }
+    if let Some(resource) = watched
+        && !changed
     {
         UNCHANGED.fetch_add(1, Ordering::Relaxed);
         crate::cadence::note(resource, job.frame, false);
         return None;
     }
     let sent = crate::copies::send(room, &job.texture, plane, start, watched.is_some(), key);
-    match sent.mapped {
-        Mapped::Nothing => UNREADABLE.fetch_add(1, Ordering::Relaxed),
-        Mapped::Part => PARTIAL.fetch_add(1, Ordering::Relaxed),
-        Mapped::All => 0,
-    };
+    count_mapped(&sent);
     if let (Some(resource), Some(digest)) = (watched, digest) {
         if !sent.failed {
             crate::refresh::set_uploaded(resource, digest);
@@ -313,6 +334,54 @@ fn carry_out(room: &mut Room, job: &Job) -> Option<Sent> {
         crate::cadence::note(resource, job.frame, last.is_none());
     }
     Some(sent)
+}
+
+/// A look at the large texture `job` fills, of game resource `resource`,
+/// that goes by its sample `sample` ([`crate::cadence`]): the sample of the
+/// look before leaves the texture as it is, and when a whole read is due
+/// the job is done before it, as no submission waits for that; another
+/// sample uploads the texture at once and stands for its digest.
+fn by_sample(
+    room: &mut Room,
+    job: &Job,
+    resource: *mut std::ffi::c_void,
+    plane: &ravana_formats::Plane,
+    key: Option<usize>,
+    sample: u64,
+    trust: crate::cadence::Trust,
+) -> Option<Sent> {
+    SAMPLED.fetch_add(1, Ordering::Relaxed);
+    crate::cadence::note(resource, job.frame, false);
+    let start = job.address + plane.offset;
+    if trust.sample == Some(sample) {
+        let whole = trust.recheck.then(|| {
+            crate::transfer::finish(job.seq);
+            room.digest(start, start + plane.layout.size)
+        });
+        crate::cadence::looked(resource, job.frame, sample, whole, false);
+        UNCHANGED.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let sent = crate::copies::send(room, &job.texture, plane, start, true, key);
+    count_mapped(&sent);
+    if !sent.failed {
+        crate::refresh::set_uploaded(resource, sample);
+    }
+    crate::cadence::looked(resource, job.frame, sample, None, true);
+    Some(sent)
+}
+
+/// Counts what an upload found of its texture's memory.
+fn count_mapped(sent: &Sent) {
+    match sent.mapped {
+        Mapped::Nothing => {
+            UNREADABLE.fetch_add(1, Ordering::Relaxed);
+        }
+        Mapped::Part => {
+            PARTIAL.fetch_add(1, Ordering::Relaxed);
+        }
+        Mapped::All => {}
+    }
 }
 
 /// The next job ([`Line::pick`]); a job for a texture in hand waits for
@@ -347,12 +416,9 @@ fn release(waiting: &Waiting, job: &Job) -> Option<Job> {
     next
 }
 
-/// A worker, kept on the efficiency cores `sets`: each texture in turn,
-/// its copies handed to the copy queue, done once they are there.
-fn serve(sets: &[u32]) {
-    if let Err(error) = ravana_sys::cpu::keep_current_thread_on(sets) {
-        tracing::debug!(target: "d3d12", %error, "an upload worker runs on any core");
-    }
+/// A worker: each texture in turn, its copies handed to the copy queue,
+/// done once they are there.
+fn serve() {
     let waiting = waiting();
     let mut room = Room::default();
     let mut next = None;

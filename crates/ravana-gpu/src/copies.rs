@@ -178,6 +178,11 @@ impl Room {
     pub(crate) fn digest(&mut self, start: u64, end: u64) -> u64 {
         self.pages.digest(start, end, &mut self.chunk)
     }
+
+    /// The digest of a sample of `[start, end)` ([`Pages::sample`]).
+    pub(crate) fn sample(&self, start: u64, end: u64) -> u64 {
+        self.pages.sample(start, end)
+    }
 }
 
 /// How much of a texture's memory a read found mapped.

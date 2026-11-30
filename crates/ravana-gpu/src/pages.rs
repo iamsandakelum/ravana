@@ -13,6 +13,12 @@ use crate::directory::{PAGE, PAGE_BITS};
 /// Bytes a digest copies out at a time.
 const CHUNK: usize = 16 << 10;
 
+/// Bytes of each piece a sample takes.
+const SAMPLE: usize = 64;
+
+/// Bytes from one piece of a sample to the next.
+const SAMPLE_EVERY: u64 = 4 << 10;
+
 /// Where one run of pages lies.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Lie {
@@ -230,6 +236,24 @@ impl Pages {
         }
     }
 
+    /// The digest of a sample of `[start, end)`: the first 64 bytes of
+    /// every 4 KiB, zeros where nothing shows. A plane written whole, as a
+    /// video's frame is, changes it; a few bytes written elsewhere may not.
+    pub(crate) fn sample(&self, start: u64, end: u64) -> u64 {
+        let mut digest = Digest::new();
+        let mut piece = [0_u8; SAMPLE];
+        let mut at = start;
+        while at < end {
+            let take = usize::try_from(end - at).map_or(SAMPLE, |left| left.min(SAMPLE));
+            if let Some(part) = piece.get_mut(..take) {
+                self.fill(at, part);
+                digest.feed(part);
+            }
+            at = at.saturating_add(SAMPLE_EVERY);
+        }
+        digest.finish()
+    }
+
     /// Fills `out` with the bytes from title address `va`, zeros where
     /// nothing shows.
     fn fill(&self, va: u64, out: &mut [u8]) {
@@ -327,6 +351,12 @@ mod tests {
         let mut out = vec![0_u8; 1000];
         assert!(unsafe { pages.copy(va + 70_000, out.as_mut_ptr(), out.len()) });
         assert_eq!(out, bytes[70_000..71_000]);
+        let pieces: Vec<u8> = bytes
+            .chunks(4096)
+            .flat_map(|page| page.iter().take(64).copied())
+            .collect();
+        let end = va + bytes.len() as u64;
+        assert_eq!(pages.sample(va, end), digest(&pieces));
     }
 
     /// Memory nothing shows is missing, and reads as zeros in digests.

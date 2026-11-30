@@ -694,6 +694,7 @@ fn heartbeat() {
                     unreadable = uploaded.unreadable,
                     unchanged = uploaded.unchanged,
                     skipped = uploaded.skipped,
+                    sampled = uploaded.sampled,
                     partial = uploaded.partial,
                     waiting = crate::partial::waiting(),
                     ms = uploaded.micros / 1000,
