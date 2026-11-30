@@ -21,6 +21,12 @@
 //! counts as constant where every lane sampling had it written. Gathers
 //! also take offsets made at run time, six bits an axis as on the console.
 //!
+//! The PC gathers only from a view's first level, so a gather at a level
+//! loads its four texels: the level as the sampler's clamps and nearest
+//! mip pick it, the footprint where the texture unit's eight bits of
+//! sub-texel precision put it, and each texel addressed and bordered as
+//! the sampler built from constants says.
+//!
 //! A sampler descriptor (S#) the program builds from constants becomes a
 //! sampler of the program's own, whose heap index the context holds. Other
 //! sampler descriptors carry their sampler heap index in bits 29..12 of
@@ -48,6 +54,31 @@ const SINT: u32 = 2;
 
 /// The variant flag of a view for writing.
 const WRITABLE: u32 = 4;
+
+/// The sampler address mode repeating the image.
+const WRAP: u32 = 0;
+
+/// The sampler address mode mirroring the image at every edge.
+const MIRROR: u32 = 1;
+
+/// The sampler address mode clamping to the edge texels.
+const CLAMP_EDGE: u32 = 2;
+
+/// The sampler address mode mirroring once, then clamping to the edge.
+const MIRROR_ONCE_EDGE: u32 = 3;
+
+/// The sampler address mode giving the border colour beyond the edges.
+const CLAMP_BORDER: u32 = 6;
+
+/// The sampler address mode mirroring once, then giving the border colour.
+const MIRROR_ONCE_BORDER: u32 = 7;
+
+/// The bits of sub-texel precision the texture unit snaps coordinates to.
+const SUBTEXEL_BITS: u32 = 8;
+
+/// The largest snapped coordinate, in 256ths of a texel, a gather at a
+/// level keeps: beyond it every address mode gives the same texels.
+const FIXED_LIMIT: f32 = 1_073_741_824.0;
 
 /// Every view variant, the first standing for unknown ones.
 const ANY: [u32; 6] = [
@@ -254,6 +285,71 @@ impl Sampling {
     /// Whether it has `flag`.
     const fn has(self, flag: u8) -> bool {
         self.0 & flag != 0
+    }
+}
+
+/// What a gather at a level takes from a sampler built from constants:
+/// the address modes across and down, the border colour type, and the
+/// levels of detail it clamps to, in 256ths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Gathering {
+    /// The address modes across and down.
+    modes: [u32; 2],
+    /// The border colour type: transparent black, opaque black, opaque
+    /// white, or one of a table.
+    border: u32,
+    /// The least and most level of detail, in 256ths.
+    lod_range: [u32; 2],
+}
+
+impl Gathering {
+    /// What a gather at a level takes from the S# `words`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Refusal`] for half borders, border colours of a table,
+    /// unnormalized or truncated coordinates, and level biases.
+    fn of(words: [u32; 4]) -> Result<Self, Refusal> {
+        let field = |word: u32, low: u32, width: u32| (word >> low) & ((1 << width) - 1);
+        let [first, second, third, fourth] = words;
+        let modes = [field(first, 0, 3), field(first, 3, 3)];
+        if modes.iter().any(|mode| matches!(mode, 4 | 5)) {
+            return Err(Refusal::Feature("gathers at a level with half borders"));
+        }
+        if field(first, 15, 1) != 0 || field(first, 19, 1) != 0 || field(first, 27, 1) != 0 {
+            return Err(Refusal::Feature(
+                "gathers at a level of unnormalized or truncated coordinates",
+            ));
+        }
+        if field(third, 0, 14) != 0 {
+            return Err(Refusal::Feature("gathers at a level with a level bias"));
+        }
+        let border = field(fourth, 30, 2);
+        let bordered = modes
+            .iter()
+            .any(|&mode| matches!(mode, CLAMP_BORDER | MIRROR_ONCE_BORDER));
+        if border == 3 && bordered {
+            return Err(Refusal::Feature(
+                "gathers at a level with border colours of a table",
+            ));
+        }
+        let low = field(second, 0, 12);
+        let high = if field(third, 26, 2) == 0 {
+            low
+        } else {
+            field(second, 12, 12)
+        };
+        let preclamped = field(third, 28, 1) != 0;
+        if !preclamped && (low % 256 != 0 || high % 256 != 0) {
+            return Err(Refusal::Feature(
+                "gathers at a level clamped to fractions after rounding",
+            ));
+        }
+        Ok(Self {
+            modes,
+            border,
+            lod_range: [low, high],
+        })
     }
 }
 
@@ -961,9 +1057,12 @@ impl Translator<'_> {
         let (coordinates, offset_axes, side) =
             self.sampled_coordinates(fields.dimension, coordinates)?;
         let gather = sampling.has(Sampling::GATHER);
-        let offsets = self.offsets(offset, offset_axes, half, gather)?;
         let level = level.first().map(|&bits| self.float_of(bits));
         let words = self.image_descriptor(fields.resource);
+        if let (true, Some(level)) = (gather && sampling.has(Sampling::LOD), level) {
+            return self.image_gather_level(fields, sampling, &words, coordinates, offset, level);
+        }
+        let offsets = self.offsets(offset, offset_axes, half, gather)?;
         if gather {
             return self.image_gather(fields, sampling, &words, coordinates, offsets);
         }
@@ -1070,6 +1169,24 @@ impl Translator<'_> {
         Ok(self.call(operation, types.float, result, &parameters, &arguments))
     }
 
+    /// Refuses gathers translation does not take: of several channels or
+    /// of one- and three-dimensional images.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Refusal`].
+    fn gather_checked(fields: &Fields) -> Result<(), Refusal> {
+        if fields.dmask.count_ones() != 1 {
+            return Err(Refusal::Feature("gathers of several channels"));
+        }
+        if matches!(fields.dimension, DIM_1D | DIM_1D_ARRAY | DIM_3D) {
+            return Err(Refusal::Feature(
+                "gathers of one- and three-dimensional images",
+            ));
+        }
+        Ok(())
+    }
+
     /// One half's gather of four texels at level zero, of the channel the
     /// channel mask names; the four data dwords.
     fn image_gather(
@@ -1081,21 +1198,13 @@ impl Translator<'_> {
         offsets: [Value; 3],
     ) -> Result<Vec<Value>, Refusal> {
         if sampling.has(Sampling::COMPARE)
-            || sampling.has(Sampling::LOD)
             || sampling.has(Sampling::BIAS)
             || sampling.has(Sampling::CLAMP)
             || !sampling.has(Sampling::ZERO_LOD)
         {
-            return Err(Refusal::Feature("gathers other than at level zero"));
+            return Err(Refusal::Feature("gathers other than at a given level"));
         }
-        if fields.dmask.count_ones() != 1 {
-            return Err(Refusal::Feature("gathers of several channels"));
-        }
-        if matches!(fields.dimension, DIM_1D | DIM_1D_ARRAY | DIM_3D) {
-            return Err(Refusal::Feature(
-                "gathers of one- and three-dimensional images",
-            ));
-        }
+        Self::gather_checked(fields)?;
         let channel = self.int(fields.dmask.trailing_zeros());
         let sampler = self.sampler_handle(fields.sampler, false)?;
         let kind = sampled_kind(fields.dimension);
@@ -1125,6 +1234,280 @@ impl Translator<'_> {
                 translator.sized(texels, variant, d16)
             }),
         )
+    }
+
+    /// One half's gather of four texels at the level `lod` picks, loaded,
+    /// moved by the six-bit texel offsets of `offset`: the four data
+    /// dwords.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Refusal`] for gathers comparing or of arrays and cubes,
+    /// and for samplers made at run time or with fields not translated.
+    fn image_gather_level(
+        &mut self,
+        fields: &Fields,
+        sampling: Sampling,
+        words: &[Value; 8],
+        coordinates: [Value; 4],
+        offset: Option<Value>,
+        lod: Value,
+    ) -> Result<Vec<Value>, Refusal> {
+        if sampling.has(Sampling::COMPARE) {
+            return Err(Refusal::Feature("gathers comparing at a level"));
+        }
+        Self::gather_checked(fields)?;
+        if fields.dimension != DIM_2D {
+            return Err(Refusal::Feature("gathers at a level of arrays and cubes"));
+        }
+        let mut sampler = [0; 4];
+        for (word, index) in sampler.iter_mut().zip(0_u8..) {
+            let value = self.scalar(fields.sampler.wrapping_add(index));
+            *word = self.constant_bits(value).ok_or(Refusal::Feature(
+                "gathers at a level with samplers made at run time",
+            ))?;
+        }
+        let gathering = Gathering::of(sampler)?;
+        let level = self.gather_level(lod, gathering.lod_range);
+        let channel = fields.dmask.trailing_zeros();
+        let [u, v, ..] = coordinates;
+        let [across, down] = [0, 1].map(|axis| match offset {
+            Some(word) => {
+                let raise = self.int(26 - 8 * axis);
+                let raised = self.binary(Binary::Shl, word, raise);
+                let twenty_six = self.int(26);
+                self.binary(Binary::AShr, raised, twenty_six)
+            }
+            None => self.int(0),
+        });
+        let d16 = fields.d16();
+        Ok(
+            self.per_variant(words, &[FLOAT, UINT, SINT], 4, |translator, variant| {
+                let handle = translator.view_handle(words, variant, TEXTURE_2D_ARRAY, 0);
+                let (level, [width, height]) = translator.level_size(handle, level);
+                let columns = translator.footprint(u, width, across);
+                let rows = translator.footprint(v, height, down);
+                let columns =
+                    columns.map(|column| translator.addressed(gathering.modes[0], column, width));
+                let rows = rows.map(|row| translator.addressed(gathering.modes[1], row, height));
+                let border = translator.border(gathering.border, channel, variant);
+                let texels = [(0, 1), (1, 1), (1, 0), (0, 0)].map(|(column, row)| {
+                    translator.gathered_texel(
+                        handle,
+                        [level, border],
+                        [columns[column], rows[row]],
+                        variant,
+                        channel,
+                    )
+                });
+                translator.sized(texels.to_vec(), variant, d16)
+            }),
+        )
+    }
+
+    /// The level a gather at level of detail `lod` reads, the PC view's
+    /// first being 0: the nearest to `lod` clamped to `range`, in 256ths.
+    fn gather_level(&mut self, lod: Value, [low, high]: [u32; 2]) -> Value {
+        let float = self.types.float;
+        let fixed = |value: u32| f32::from(u16::try_from(value).unwrap_or(u16::MAX)) / 256.0;
+        let low = self.module.f32(fixed(low).to_bits());
+        let high = self.module.f32(fixed(high).to_bits());
+        let raised = self.call(Operation::FMax, float, float, &[float, float], &[lod, low]);
+        let clamped = self.call(
+            Operation::FMin,
+            float,
+            float,
+            &[float, float],
+            &[raised, high],
+        );
+        let half = self.module.f32(0.5_f32.to_bits());
+        let lifted = self.binary(Binary::FAdd, clamped, half);
+        let ceiling = self.call(Operation::RoundPi, float, float, &[float], &[lifted]);
+        let int = self.types.int;
+        let whole = self.cast(Cast::FpToSi, ceiling, int);
+        let one = self.int(1);
+        self.binary(Binary::Sub, whole, one)
+    }
+
+    /// Level `level` of the view `handle` clamped to its levels, and the
+    /// level's width and height.
+    fn level_size(&mut self, handle: Value, level: Value) -> (Value, [Value; 2]) {
+        let types = self.types;
+        let dimensions = self.module.dimensions_type();
+        let zero = self.int(0);
+        let first = self.call(
+            Operation::GetDimensions,
+            types.void,
+            dimensions,
+            &[types.handle, types.int],
+            &[handle, zero],
+        );
+        let levels = self.module.extract(self.block, first, 3);
+        let one = self.int(1);
+        let last = self.binary(Binary::Sub, levels, one);
+        let below = self.int_operation(Operation::IMin, level, last);
+        let level = self.int_operation(Operation::IMax, below, zero);
+        let size = self.call(
+            Operation::GetDimensions,
+            types.void,
+            dimensions,
+            &[types.handle, types.int],
+            &[handle, level],
+        );
+        let width = self.module.extract(self.block, size, 0);
+        let height = self.module.extract(self.block, size, 1);
+        (level, [width, height])
+    }
+
+    /// The two texel coordinates a gather's footprint spans along one axis
+    /// of `size` texels, at normalized coordinate `coordinate` moved by
+    /// `offset` texels: the texel below `coordinate · size - 0.5`, snapped
+    /// to [`SUBTEXEL_BITS`] bits of fraction, and the one after it.
+    fn footprint(&mut self, coordinate: Value, size: Value, offset: Value) -> [Value; 2] {
+        let types = self.types;
+        let size = self.cast(Cast::UiToFp, size, types.float);
+        let scaled = self.binary(Binary::FMul, coordinate, size);
+        let half = self.module.f32(0.5_f32.to_bits());
+        let shifted = self.binary(Binary::FSub, scaled, half);
+        let steps = self.module.f32(256.0_f32.to_bits());
+        let fixed = self.binary(Binary::FMul, shifted, steps);
+        let low = self.module.f32((-FIXED_LIMIT).to_bits());
+        let high = self.module.f32(FIXED_LIMIT.to_bits());
+        let float = types.float;
+        let raised = self.call(
+            Operation::FMax,
+            float,
+            float,
+            &[float, float],
+            &[fixed, low],
+        );
+        let clamped = self.call(
+            Operation::FMin,
+            float,
+            float,
+            &[float, float],
+            &[raised, high],
+        );
+        let rounded = self.call(Operation::RoundNe, float, float, &[float], &[clamped]);
+        let whole = self.cast(Cast::FpToSi, rounded, types.int);
+        let bits = self.int(SUBTEXEL_BITS);
+        let texel = self.binary(Binary::AShr, whole, bits);
+        let first = self.binary(Binary::Add, texel, offset);
+        let one = self.int(1);
+        let second = self.binary(Binary::Add, first, one);
+        [first, second]
+    }
+
+    /// Texel coordinate `coordinate` of an axis of `size` texels as address
+    /// mode `mode` places it, and whether it lies inside the image where
+    /// the mode gives the border colour beyond.
+    fn addressed(&mut self, mode: u32, coordinate: Value, size: Value) -> (Value, Option<Value>) {
+        let zero = self.int(0);
+        let one = self.int(1);
+        let below = self.compare(Predicate::SLt, coordinate, zero);
+        let all = self.int(u32::MAX);
+        let flipped = self.binary(Binary::Xor, coordinate, all);
+        let mirrored_once = self.select(below, flipped, coordinate);
+        let last = self.binary(Binary::Sub, size, one);
+        let positive = self.int_operation(Operation::IMax, size, one);
+        match mode {
+            WRAP => {
+                let rest = self.binary(Binary::SRem, coordinate, positive);
+                let negative = self.compare(Predicate::SLt, rest, zero);
+                let lifted = self.binary(Binary::Add, rest, positive);
+                (self.select(negative, lifted, rest), None)
+            }
+            MIRROR => {
+                let period = self.binary(Binary::Shl, positive, one);
+                let rest = self.binary(Binary::SRem, coordinate, period);
+                let negative = self.compare(Predicate::SLt, rest, zero);
+                let lifted = self.binary(Binary::Add, rest, period);
+                let place = self.select(negative, lifted, rest);
+                let back = self.binary(Binary::Sub, period, one);
+                let mirrored = self.binary(Binary::Sub, back, place);
+                let beyond = self.compare(Predicate::SGe, place, positive);
+                (self.select(beyond, mirrored, place), None)
+            }
+            CLAMP_EDGE | MIRROR_ONCE_EDGE => {
+                let start = if mode == CLAMP_EDGE {
+                    coordinate
+                } else {
+                    mirrored_once
+                };
+                let below = self.int_operation(Operation::IMin, start, last);
+                (self.int_operation(Operation::IMax, below, zero), None)
+            }
+            _ => {
+                let start = if mode == CLAMP_BORDER {
+                    coordinate
+                } else {
+                    mirrored_once
+                };
+                let inside = self.compare(Predicate::ULt, start, size);
+                (start, Some(inside))
+            }
+        }
+    }
+
+    /// Channel `channel` of the border colour of type `border` as view
+    /// variant `variant` returns it: transparent black, opaque black or
+    /// opaque white.
+    fn border(&mut self, border: u32, channel: u32, variant: u32) -> Value {
+        let lit = match border {
+            1 => channel == 3,
+            2 => true,
+            _ => false,
+        };
+        let one = if variant & 3 == FLOAT {
+            1.0_f32.to_bits()
+        } else {
+            1
+        };
+        self.int(if lit { one } else { 0 })
+    }
+
+    /// The bits of channel `channel` of the texel at `place` of level
+    /// `level` of the view `handle` of variant `variant`, or `border` where
+    /// either coordinate lies beyond a bordered edge.
+    fn gathered_texel(
+        &mut self,
+        handle: Value,
+        [level, border]: [Value; 2],
+        place: [(Value, Option<Value>); 2],
+        variant: u32,
+        channel: u32,
+    ) -> Value {
+        let types = self.types;
+        let float = variant & 3 == FLOAT;
+        let overload = if float { types.float } else { types.int };
+        let result = self.module.result_type(overload);
+        let undef = self.module.undef(types.int);
+        let zero = self.int(0);
+        let [(x, inside_x), (y, inside_y)] = place;
+        let loaded = self.call(
+            Operation::TextureLoad,
+            overload,
+            result,
+            &[
+                types.handle,
+                types.int,
+                types.int,
+                types.int,
+                types.int,
+                types.int,
+                types.int,
+                types.int,
+            ],
+            &[handle, level, x, y, zero, undef, undef, undef],
+        );
+        let channels = self.result_bits(loaded, float);
+        let value = channels[channel as usize];
+        let inside = match (inside_x, inside_y) {
+            (Some(a), Some(b)) => Some(self.binary(Binary::And, a, b)),
+            (Some(one), None) | (None, Some(one)) => Some(one),
+            (None, None) => None,
+        };
+        inside.map_or(value, |inside| self.select(inside, value, border))
     }
 
     /// One half's level query: the clamped and unclamped levels a sample
@@ -1719,6 +2102,227 @@ mod tests {
                 "gather {lane}"
             );
         }
+    }
+
+    /// The value of texel (`x`, `y`) of level `level` of the gathered
+    /// test texture.
+    fn level_texel(level: i32, x: i32, y: i32) -> f32 {
+        let value = 100 * level + 10 * y + x;
+        f32::from(i16::try_from(value).unwrap()) + 0.25
+    }
+
+    /// The samplers the test of gathers at a level builds from constants:
+    /// the game's, bordered in transparent black; repeating across and
+    /// mirroring down; clamped across and mirrored once down, bordered in
+    /// opaque white.
+    const LEVEL_SAMPLERS: [[u32; 4]; 3] = [
+        [0x1B6, 0x00C0_0000, 0x1850_0000, 0],
+        [0x8, 0x00C0_0000, 0x1850_0000, 0],
+        [0x3A, 0x00C0_0000, 0x1850_0000, 0x8000_0000],
+    ];
+
+    /// What a gather at level of detail `lod` with sampler `words` reads at
+    /// normalized `coordinates` moved by `offsets` texels from the test
+    /// texture of 8 by 8 texels and four levels.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "levels and snapped coordinates are small whole numbers"
+    )]
+    fn gathered_at_level(
+        words: [u32; 4],
+        coordinates: [f32; 2],
+        lod: f32,
+        offsets: [i32; 2],
+    ) -> [u32; 4] {
+        let level = ((lod.clamp(0.0, 12.0) + 0.5).ceil() - 1.0).clamp(0.0, 3.0) as i32;
+        let size = 8 >> level;
+        let whole = f32::from(u8::try_from(size).unwrap());
+        let footprint = |coordinate: f32, offset: i32| {
+            let fixed = ((coordinate * whole - 0.5) * 256.0).round_ties_even() as i32;
+            let first = (fixed >> 8) + offset;
+            [first, first + 1]
+        };
+        let address = |coordinate: i32, mode: u32| -> Option<i32> {
+            let once = if coordinate < 0 {
+                -1 - coordinate
+            } else {
+                coordinate
+            };
+            match mode {
+                0 => Some(coordinate.rem_euclid(size)),
+                1 => {
+                    let place = coordinate.rem_euclid(2 * size);
+                    Some(if place >= size {
+                        2 * size - 1 - place
+                    } else {
+                        place
+                    })
+                }
+                2 => Some(coordinate.clamp(0, size - 1)),
+                6 => (0..size).contains(&coordinate).then_some(coordinate),
+                7 => (0..size).contains(&once).then_some(once),
+                _ => None,
+            }
+        };
+        let border = if words[3] >> 30 == 2 { 1.0_f32 } else { 0.0 };
+        let modes = [words[0] & 7, (words[0] >> 3) & 7];
+        let columns = footprint(coordinates[0], offsets[0]);
+        let rows = footprint(coordinates[1], offsets[1]);
+        [(0, 1), (1, 1), (1, 0), (0, 0)].map(|(column, row)| {
+            let x = address(columns[column], modes[0]);
+            let y = address(rows[row], modes[1]);
+            match (x, y) {
+                (Some(x), Some(y)) => level_texel(level, x, y),
+                _ => border,
+            }
+            .to_bits()
+        })
+    }
+
+    /// The coordinates, level of detail and offsets lane `lane` of the
+    /// test of gathers at a level uses: texel centres made as the game
+    /// makes them, some a unit in the last place short, some beyond the
+    /// edges, with levels of detail whole, fractional and out of range.
+    fn level_lane(lane: u8) -> ([f32; 2], f32, [i32; 2]) {
+        let level = lane % 4;
+        let size = 8_u8 >> level;
+        let texel = |step: u8| f32::from((lane * step) % (size + 2)) - 1.0;
+        let centre = |texel: f32| (texel + 0.5) * (1.0 / f32::from(size));
+        let mut u = centre(texel(3));
+        let v = centre(texel(5));
+        if lane % 2 == 1 && u > 0.0 {
+            u = f32::from_bits(u.to_bits() - 1);
+        }
+        if lane == 23 {
+            u = 2.3;
+        }
+        let lods = [1.4, 1.6, 2.5, 9.0, -1.0, 0.49, 0.51, 3.5];
+        let lod = if lane < 24 {
+            f32::from(level)
+        } else {
+            lods[usize::from(lane - 24)]
+        };
+        let offsets = [i32::from(lane % 3) - 1, 1 - 2 * i32::from(lane % 2)];
+        ([u, v], lod, offsets)
+    }
+
+    /// Gathers at a level load the four texels of the level the level of
+    /// detail picks, nearest and clamped, the footprint snapped to eight
+    /// bits of sub-texel precision and each texel addressed as the
+    /// sampler built from constants says, the border colour beyond
+    /// bordered edges; offsets move the footprint.
+    #[test]
+    fn gathers_at_levels() {
+        let Ok(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let texture =
+            Texture::with_levels(&gpu, TexelFormat::R32Float, [8, 8, 1], 4, false).unwrap();
+        for level in 0..4_i32 {
+            let size = 8 >> level;
+            let texels: Vec<u32> = (0..size * size)
+                .map(|at| level_texel(level, at % size, at / size).to_bits())
+                .collect();
+            let level = u32::try_from(level).unwrap();
+            texture
+                .upload_level(&mut gpu, level, &bytes(&texels))
+                .unwrap();
+        }
+        let mut inputs = vec![0_u32; 128];
+        for lane in 0..32_u8 {
+            let ([u, v], lod, [x, y]) = level_lane(lane);
+            let offset = (x.cast_unsigned() & 0x3F) | (y.cast_unsigned() & 0x3F) << 8;
+            let at = 4 * usize::from(lane);
+            inputs[at..at + 4].copy_from_slice(&[u.to_bits(), v.to_bits(), lod.to_bits(), offset]);
+        }
+        let flat = [DIM_2D, 1];
+        let mut parts: Vec<Vec<u32>> = vec![
+            vec![vop2("v_lshlrev_b32", 6, inline(4), v(0))],
+            global("global_load_dwordx4", 6, 0, 0, 1, 0, false).to_vec(),
+        ];
+        for (sampler, register) in LEVEL_SAMPLERS.iter().zip([16, 20, 24]) {
+            for (word, at) in sampler.iter().zip(0..) {
+                parts.push(scalar_literal(register + at, *word).to_vec());
+            }
+        }
+        parts.extend([
+            vec![sopp("s_waitcnt", 0)],
+            mimg("image_gather4_l", 8, &[1, 2, 3], [4, 16], flat, false),
+            mimg("image_gather4_l", 12, &[1, 2, 3], [4, 20], flat, false),
+            mimg("image_gather4_l", 16, &[1, 2, 3], [4, 24], flat, false),
+            mimg("image_gather4_l_o", 20, &[4, 1, 2, 3], [4, 16], flat, false),
+            vec![sopp("s_waitcnt", 0)],
+            vec![vop2("v_lshlrev_b32", 5, inline(6), v(0))],
+        ]);
+        for (data, offset) in [(8, 512), (12, 528), (16, 544), (20, 560)] {
+            parts.push(global("global_store_dwordx4", 5, data, 0, 0, offset, false).to_vec());
+        }
+        parts.push(vec![sopp("s_endpgm", 0)]);
+        let code: Vec<u32> = parts.concat();
+        let user = assemble(&[&[BASE, 0, 0, 0], &descriptor(3, FLOAT)]);
+        let images = [Image {
+            index: 3,
+            texture: &texture,
+            view: TextureView::Array,
+            writable: false,
+        }];
+        let program = compute(&code, false, 32, 0);
+        let memory = execute(
+            &mut gpu,
+            &program,
+            1,
+            &user,
+            &[inputs, vec![0; 512]].concat(),
+            &images,
+            &[],
+        );
+        for lane in 0..32_u8 {
+            let (coordinates, lod, offsets) = level_lane(lane);
+            let at = 128 + 16 * usize::from(lane);
+            for (gather, sampler) in [0, 1, 2].into_iter().zip(LEVEL_SAMPLERS) {
+                let wanted = gathered_at_level(sampler, coordinates, lod, [0, 0]);
+                let got = &memory[at + 4 * gather..at + 4 * gather + 4];
+                assert_eq!(got, &wanted, "lane {lane} sampler {gather}");
+            }
+            let wanted = gathered_at_level(LEVEL_SAMPLERS[0], coordinates, lod, offsets);
+            assert_eq!(&memory[at + 12..at + 16], &wanted, "lane {lane} offsets");
+        }
+    }
+
+    /// Gathers at a level with samplers made at run time or with half
+    /// borders are refused.
+    #[test]
+    fn refuses_gathers_at_levels_it_cannot_make() {
+        let gather = |sampler: Option<u32>| {
+            let mut parts: Vec<Vec<u32>> = Vec::new();
+            if let Some(word) = sampler {
+                for (value, at) in [word, 0, 0x1850_0000, 0].into_iter().zip(0..) {
+                    parts.push(scalar_literal(16 + at, value).to_vec());
+                }
+            }
+            parts.push(mimg(
+                "image_gather4_l",
+                8,
+                &[1, 2, 3],
+                [4, 16],
+                [DIM_2D, 1],
+                false,
+            ));
+            parts.push(vec![sopp("s_endpgm", 0)]);
+            let program = compute(&parts.concat(), false, 32, 0);
+            translate(&program, &Signatures::default()).err()
+        };
+        assert_eq!(gather(Some(0x1B6)), None);
+        assert_eq!(
+            gather(None),
+            Some(Refusal::Feature(
+                "gathers at a level with samplers made at run time"
+            ))
+        );
+        assert_eq!(
+            gather(Some(0x124)),
+            Some(Refusal::Feature("gathers at a level with half borders"))
+        );
     }
 
     /// Cube coordinates made by the console's cube instructions sample the

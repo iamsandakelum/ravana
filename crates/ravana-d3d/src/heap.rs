@@ -284,7 +284,7 @@ impl DescriptorHeap {
                 D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
                         MostDetailedMip: 0,
-                        MipLevels: 1,
+                        MipLevels: texture.levels(),
                         FirstArraySlice: 0,
                         ArraySize: layers,
                         PlaneSlice: 0,
@@ -297,7 +297,7 @@ impl DescriptorHeap {
                 D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
                         MostDetailedMip: 0,
-                        MipLevels: 1,
+                        MipLevels: texture.levels(),
                         First2DArrayFace: 0,
                         NumCubes: layers / 6,
                         ResourceMinLODClamp: 0.0,
