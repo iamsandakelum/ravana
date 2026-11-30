@@ -1,5 +1,5 @@
-//! Textures of one level: arrays of two-dimensional layers, a cube's six
-//! faces among them, filled and read back through buffers.
+//! Textures: arrays of two-dimensional layers, a cube's six faces among
+//! them, of one level or more, filled and read back through buffers.
 
 use std::mem::ManuallyDrop;
 use windows::Win32::Graphics::Direct3D12::{
@@ -18,6 +18,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
 
 use crate::error::check;
 use crate::{Buffer, D3dError, D3dResult, Gpu, MemoryKind};
+
+/// The alignment of each subresource's place in a buffer copy.
+const PLACEMENT: u64 = 512;
 
 /// A texel format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +65,7 @@ impl TexelFormat {
     }
 }
 
-/// An array of two-dimensional layers of one level.
+/// An array of two-dimensional layers, of one level or more.
 #[derive(Debug)]
 pub struct Texture {
     /// The resource.
@@ -75,6 +78,8 @@ pub struct Texture {
     height: u32,
     /// Layers.
     layers: u32,
+    /// Levels, each half the size of the one before.
+    levels: u32,
 }
 
 impl Texture {
@@ -84,10 +89,22 @@ impl Texture {
     /// # Errors
     ///
     /// Returns an error when the runtime refuses the texture.
-    pub fn new(
+    pub fn new(gpu: &Gpu, format: TexelFormat, size: [u32; 3], unordered: bool) -> D3dResult<Self> {
+        Self::with_levels(gpu, format, size, 1, unordered)
+    }
+
+    /// A texture of `layers` layers of `levels` levels, the first `width`
+    /// by `height` texels and each next half the one before, which programs
+    /// read and, when `unordered`, write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime refuses the texture.
+    pub fn with_levels(
         gpu: &Gpu,
         format: TexelFormat,
         [width, height, layers]: [u32; 3],
+        levels: u32,
         unordered: bool,
     ) -> D3dResult<Self> {
         let properties = D3D12_HEAP_PROPERTIES {
@@ -106,7 +123,7 @@ impl Texture {
             Width: u64::from(width),
             Height: height,
             DepthOrArraySize: u16::try_from(layers).map_err(|_| D3dError::Range("layers"))?,
-            MipLevels: 1,
+            MipLevels: u16::try_from(levels).map_err(|_| D3dError::Range("levels"))?,
             Format: format.dxgi(),
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
@@ -132,6 +149,7 @@ impl Texture {
             width,
             height,
             layers,
+            levels,
         })
     }
 
@@ -145,35 +163,56 @@ impl Texture {
         self.layers
     }
 
+    /// Its levels.
+    pub fn levels(&self) -> u32 {
+        self.levels
+    }
+
     /// The resource.
     pub(crate) fn resource(&self) -> &ID3D12Resource {
         &self.resource
     }
 
-    /// Where each layer sits in a buffer copy, and the buffer's size.
-    fn footprints(&self, gpu: &Gpu) -> (Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, u64) {
+    /// Where each layer of level `level` sits in a buffer copy, and the
+    /// buffer's size.
+    fn footprints(&self, gpu: &Gpu, level: u32) -> (Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, u64) {
         let desc = unsafe { self.resource.GetDesc() };
-        let count = self.layers as usize;
-        let mut layouts = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count];
+        let mut layouts = Vec::with_capacity(self.layers as usize);
         let mut total = 0;
-        unsafe {
-            gpu.device().GetCopyableFootprints(
-                &raw const desc,
-                0,
-                self.layers,
-                0,
-                Some(layouts.as_mut_ptr()),
-                None,
-                None,
-                Some(&raw mut total),
-            );
+        for layer in 0..self.layers {
+            let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut size = 0;
+            unsafe {
+                gpu.device().GetCopyableFootprints(
+                    &raw const desc,
+                    level + layer * self.levels,
+                    1,
+                    total,
+                    Some(&raw mut layout),
+                    None,
+                    None,
+                    Some(&raw mut size),
+                );
+            }
+            layouts.push(layout);
+            total = (layout.Offset + size).next_multiple_of(PLACEMENT);
         }
         (layouts, total)
     }
 
-    /// Bytes in one tightly packed row.
-    fn row_bytes(&self) -> usize {
-        (self.width * self.format.bytes()) as usize
+    /// Texels across a row of level `level`.
+    fn level_width(&self, level: u32) -> u32 {
+        (self.width >> level).max(1)
+    }
+
+    /// Rows of level `level`.
+    fn level_height(&self, level: u32) -> u32 {
+        (self.height >> level).max(1)
+    }
+
+    /// Bytes in one tightly packed row of level `level`.
+    fn row_bytes(&self, level: u32) -> usize {
+        (self.level_width(level) * self.format.bytes()) as usize
     }
 
     /// Copies `texels`, rows packed tightly and layers in order, into the
@@ -184,17 +223,26 @@ impl Texture {
     /// Returns an error when the staging buffer or the copy fails, or
     /// [`D3dError::Range`] when `texels` is not the texture's size.
     pub fn upload(&self, gpu: &mut Gpu, texels: &[u8]) -> D3dResult<()> {
-        let row = self.row_bytes();
-        let rows = (self.height * self.layers) as usize;
-        if texels.len() != row * rows {
+        self.upload_level(gpu, 0, texels)
+    }
+
+    /// Copies `texels`, rows packed tightly and layers in order, into
+    /// level `level` of the texture.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the staging buffer or the copy fails, or
+    /// [`D3dError::Range`] when `texels` is not the level's size.
+    pub fn upload_level(&self, gpu: &mut Gpu, level: u32, texels: &[u8]) -> D3dResult<()> {
+        let row = self.row_bytes(level);
+        let height = self.level_height(level);
+        let rows = (height * self.layers) as usize;
+        if level >= self.levels || texels.len() != row * rows {
             return Err(D3dError::Range("texel data"));
         }
-        let (layouts, total) = self.footprints(gpu);
+        let (layouts, total) = self.footprints(gpu, level);
         let staging = Buffer::committed(gpu, MemoryKind::Upload, total, false)?;
-        for (layout, layer) in layouts
-            .iter()
-            .zip(texels.chunks(row * self.height as usize))
-        {
+        for (layout, layer) in layouts.iter().zip(texels.chunks(row * height as usize)) {
             for (line, bytes) in (0_u64..).zip(layer.chunks(row)) {
                 let offset = layout.Offset + line * u64::from(layout.Footprint.RowPitch);
                 let offset = usize::try_from(offset).map_err(|_| D3dError::Range("offset"))?;
@@ -206,7 +254,7 @@ impl Texture {
         gpu.run(|commands| {
             for (layout, layer) in layouts.iter().zip(0_u32..) {
                 commands.copy_region(
-                    subresource(&self.resource, layer),
+                    subresource(&self.resource, level + layer * self.levels),
                     placed(staging.resource(), *layout),
                 );
             }
@@ -219,17 +267,17 @@ impl Texture {
     ///
     /// Returns an error when the read-back buffer or the copy fails.
     pub fn download(&self, gpu: &mut Gpu) -> D3dResult<Vec<u8>> {
-        let (layouts, total) = self.footprints(gpu);
+        let (layouts, total) = self.footprints(gpu, 0);
         let readback = Buffer::committed(gpu, MemoryKind::Readback, total, false)?;
         gpu.run(|commands| {
             for (layout, layer) in layouts.iter().zip(0_u32..) {
                 commands.copy_region(
                     placed(readback.resource(), *layout),
-                    subresource(&self.resource, layer),
+                    subresource(&self.resource, layer * self.levels),
                 );
             }
         })?;
-        let row = self.row_bytes();
+        let row = self.row_bytes(0);
         let mut texels = vec![0; row * (self.height * self.layers) as usize];
         let mut lines = texels.chunks_mut(row);
         for layout in &layouts {
@@ -246,13 +294,13 @@ impl Texture {
     }
 }
 
-/// The copy location of layer `layer` of `resource`.
-fn subresource(resource: &ID3D12Resource, layer: u32) -> D3D12_TEXTURE_COPY_LOCATION {
+/// The copy location of subresource `index` of `resource`.
+fn subresource(resource: &ID3D12Resource, index: u32) -> D3D12_TEXTURE_COPY_LOCATION {
     D3D12_TEXTURE_COPY_LOCATION {
         pResource: ManuallyDrop::new(Some(resource.clone())),
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: layer,
+            SubresourceIndex: index,
         },
     }
 }

@@ -292,7 +292,7 @@ impl Translator<'_> {
     }
 
     /// The `i32` DXIL operation `operation` of `a` and `b`.
-    fn int_operation(&mut self, operation: Operation, a: Value, b: Value) -> Value {
+    pub(super) fn int_operation(&mut self, operation: Operation, a: Value, b: Value) -> Value {
         let int = self.types.int;
         self.call(operation, int, int, &[int, int], &[a, b])
     }
