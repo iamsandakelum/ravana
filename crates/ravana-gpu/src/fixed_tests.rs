@@ -474,6 +474,7 @@ fn vertices_and_indices(gpu: &mut Gpu, memory: &Title, views: (&View, &View), ba
 /// arguments and count, copy source and destination, query resolve target
 /// and immediate value target.
 #[test]
+#[ignore = "opens a section on the graphics card, whose commit the driver keeps until reboot"]
 fn cross_adapter_buffer_uses() {
     let first_base = 1_u64 << 35;
     let second_base = first_base + 64 * PAGE;

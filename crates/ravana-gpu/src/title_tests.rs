@@ -287,6 +287,7 @@ fn pokes(gpu: &mut Gpu, memory: &Title, mode: u32, records: &[[u32; 4]]) -> Vec<
 /// through the directory, and shaders' writes through the directory reach
 /// the CPU at the game's address, page after page.
 #[test]
+#[ignore = "opens a section on the graphics card, whose commit the driver keeps until reboot"]
 fn arena_coherence() {
     let Ok(mut gpu) = Gpu::new() else {
         return;
@@ -382,6 +383,7 @@ fn overlap_program() -> Vec<u32> {
 /// starting just before 256 MiB, where the first window ends, read the
 /// CPU's bytes on both sides of it: the window's overlap holds them.
 #[test]
+#[ignore = "opens a section on the graphics card, whose commit the driver keeps until reboot"]
 fn window_overlap_reads_across_pages() {
     let bytes = 600 << 20;
     let base = 1_u64 << 32;
@@ -485,6 +487,7 @@ fn window_overlap_reads_across_pages() {
     clippy::print_stdout,
     reason = "what the driver does past the limit is the measurement"
 )]
+#[ignore = "opens a section on the graphics card, whose commit the driver keeps until reboot"]
 fn raw_view_element_limit() {
     let limit = 1_u64 << 27;
     assert!((WINDOW + OVERLAP) / 4 < limit);
@@ -563,6 +566,7 @@ pub(super) fn transition(
 /// the second the new, because the remap's directory writes run in the
 /// list's order while the twin took them at the call.
 #[test]
+#[ignore = "opens a section on the graphics card, whose commit the driver keeps until reboot"]
 fn remap_in_queue_order() {
     let Ok(mut gpu) = Gpu::new() else {
         return;
@@ -651,6 +655,7 @@ void main() { io.Store(12, buffers[NonUniformResourceIndex(index)].Load(at)); }
 /// A slot reserved past the windows holds a shader-resource view written
 /// through the heap's owner, which programs then read.
 #[test]
+#[ignore = "opens a section on the graphics card, whose commit the driver keeps until reboot"]
 fn views_hold_reserved_views() {
     let Some((mut gpu, memory, section)) = arena_at(4 * STEP, 1 << 36) else {
         return;
