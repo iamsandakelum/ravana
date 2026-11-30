@@ -20,6 +20,7 @@ mod recipe;
 pub(crate) mod rect_tests;
 mod root;
 mod state;
+mod waited;
 mod why;
 mod workers;
 
@@ -40,7 +41,7 @@ use crate::object::{
 
 pub(crate) use self::describe::Kind as PipelineKind;
 use self::describe::{Description, Method};
-pub(crate) use self::make::Pipeline;
+pub(crate) use self::make::{Pipeline, take_frame_wait};
 use self::program::Source;
 pub(crate) use self::recipe::{RootInputs, SPILL_DWORDS, StageInfo};
 pub(crate) use self::root::{ConsoleRoot, roots};

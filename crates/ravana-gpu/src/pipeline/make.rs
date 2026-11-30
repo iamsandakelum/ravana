@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,16 @@ pub(crate) struct Timing {
     pub(crate) programs: Duration,
     /// Making the PC pipeline.
     pub(crate) pipeline: Duration,
+}
+
+/// Microseconds draws and dispatches have waited for pipelines since the
+/// last [`take_frame_wait`].
+static FRAME_WAIT: AtomicU64 = AtomicU64::new(0);
+
+/// The microseconds draws and dispatches waited for pipelines since the
+/// last call: a frame's, called once a frame.
+pub(crate) fn take_frame_wait() -> u64 {
+    FRAME_WAIT.swap(0, Ordering::Relaxed)
 }
 
 /// A pipeline the game made.
@@ -141,7 +151,8 @@ impl Pipeline {
 
     /// The built pipeline or why there is none, waiting up to `timeout`
     /// for a worker to finish it, ahead of every pipeline nothing waits
-    /// for; `None` when it is still being built then.
+    /// for; `None` when it is still being built then. The time waited
+    /// counts towards the frame's.
     pub(crate) fn wait_for(self: &Arc<Self>, timeout: Duration) -> Option<&Result<Built, Why>> {
         if let Some(built) = self.built.get() {
             return Some(built);
@@ -151,16 +162,19 @@ impl Pipeline {
         }
         let started = Instant::now();
         let mut pause = Duration::from_micros(50);
-        loop {
+        let built = loop {
             if let Some(built) = self.built.get() {
-                return Some(built);
+                break Some(built);
             }
             if started.elapsed() >= timeout {
-                return None;
+                break None;
             }
             std::thread::sleep(pause);
             pause = (pause * 2).min(Duration::from_millis(2));
-        }
+        };
+        let waited = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        FRAME_WAIT.fetch_add(waited, Ordering::Relaxed);
+        built
     }
 
     /// Whether a draw or dispatch waits for it.
