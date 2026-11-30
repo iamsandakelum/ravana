@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 opus-pure.workspace = true
+ravana-core.workspace = true
 ravana-sys.workspace = true
 tracing.workspace = true
 

@@ -1,6 +1,7 @@
 //! The memory figures that say which budget ran out: the PC's free memory
 //! and commit, this process's, and the card's use against what Windows
-//! grants it, logged where memory was refused and when the device is lost.
+//! grants it, logged with every heartbeat, where memory was refused and
+//! when the device is lost.
 
 use windows::Win32::Foundation::E_OUTOFMEMORY;
 

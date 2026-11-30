@@ -412,6 +412,7 @@ name = "ravana-audio"
 version = "1.0.0"
 dependencies = [
  "opus-pure",
+ "ravana-core",
  "ravana-sys",
  "tracing",
  "windows",

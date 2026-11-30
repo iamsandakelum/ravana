@@ -10,6 +10,7 @@
 use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 
+use crate::stats::{self, Kind};
 use crate::{E_INVALIDARG, E_OUTOFMEMORY, E_POINTER, S_OK};
 
 /// Kind: convolution.
@@ -230,6 +231,7 @@ pub(crate) unsafe extern "system" fn submit(
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
+    let _timing = stats::time(Kind::Dsp);
     let stream = unsafe { &mut *stream };
     let output = unsafe { (*command).output };
     if !output.is_null() {
