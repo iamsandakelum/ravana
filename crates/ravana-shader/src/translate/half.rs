@@ -46,10 +46,12 @@ const INVERSE_TWO_PI_WIDENED: u32 = 0x3E23_0000;
 const EXTRA_DWORD: [u32; 4] = [233, 234, 249, 250];
 
 /// Opcodes of the VOP3 encoding that take operand and destination halves.
-const SELECTS_HALVES: [&str; 7] = [
+const SELECTS_HALVES: [&str; 9] = [
     "v_pack_b32_f16",
     "v_fma_f16",
     "v_med3_f16",
+    "v_min3_f16",
+    "v_max3_f16",
     "v_lshrrev_b16",
     "v_lshlrev_b16",
     "v_add_nc_u16",
@@ -824,6 +826,12 @@ impl Translator<'_> {
                 let median = self.half_median(operand(0)?, operand(1)?, operand(2)?);
                 return self.clamped_word(median, clamp);
             }
+            "v_min3_f16" | "v_max3_f16" => {
+                let larger = name == "v_max3_f16";
+                let first = self.half_extreme(operand(0)?, operand(1)?, larger);
+                let picked = self.half_extreme(first, operand(2)?, larger);
+                return self.clamped_word(picked, clamp);
+            }
             _ => {}
         }
         let floats: Vec<Value> = words.iter().map(|&word| self.widened(word)).collect();
@@ -933,7 +941,7 @@ impl HalfShape {
             negate: false,
         };
         let count = match name {
-            "v_fma_f16" | "v_fmac_f16" | "v_med3_f16" => 3,
+            "v_fma_f16" | "v_fmac_f16" | "v_med3_f16" | "v_min3_f16" | "v_max3_f16" => 3,
             "v_cvt_f16_f32" | "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_exp_f16"
             | "v_log_f16" | "v_trunc_f16" | "v_floor_f16" | "v_ceil_f16" | "v_rndne_f16"
             | "v_sin_f16" | "v_cos_f16" => 1,
@@ -2253,5 +2261,81 @@ mod tests {
                 "{words:x?}"
             );
         }
+    }
+
+    /// The least and greatest of three 16-bit floats are the ISA's: the
+    /// least or greatest of the first two, then of that and the third, so
+    /// NaNs and zeros of both signs pick as `v_min_f16` and `v_max_f16` do;
+    /// halves, modifiers and clamping apply as elsewhere.
+    #[test]
+    fn takes_three_way_extremes() {
+        let values: [u16; 16] = [
+            0x7E00, 0x7C01, 0xFC01, 0x0000, 0x8000, 0x7C00, 0xFC00, 0x0001, 0x8001, 0x3800, 0xB800,
+            0x3C00, 0xBC00, 0x4000, 0x3BFF, 0xC400,
+        ];
+        let x: [u32; SLOT] = std::array::from_fn(|lane| {
+            let low = values[lane % values.len()];
+            let high = values[(lane * 5 + 3) % values.len()];
+            u32::from(low) | u32::from(high) << 16
+        });
+        let old = filled(&[0x1234_5678, 0x8765_4321, 0xFFFF_FFFF]);
+        let modified = |words: [u32; 2], absolute: u32, negate: u32, clamp: bool| {
+            vec![
+                words[0] | absolute << 8 | u32::from(clamp) << 15,
+                words[1] | negate << 29,
+            ]
+        };
+        let operations: [Vec<u32>; 6] = [
+            vop3("v_min3_f16", 0, [v(1), 243, v(1)], 0b0100).to_vec(),
+            vop3("v_max3_f16", 0, [v(1), 242, v(1)], 0b0100).to_vec(),
+            vop3("v_max3_f16", 0, [v(1), v(1), 240], 0b0010).to_vec(),
+            vop3("v_min3_f16", 0, [v(1), v(1), 241], 0b1001).to_vec(),
+            modified(
+                vop3("v_min3_f16", 0, [v(1), 242, v(1)], 0b0100),
+                0b100,
+                0b001,
+                false,
+            ),
+            modified(vop3("v_max3_f16", 0, [v(1), 243, v(1)], 0b0100), 0, 0, true),
+        ];
+        let mut words = slot_prologue(2);
+        for (register, operation) in (16..).zip(&operations) {
+            words.push(vop1("v_mov_b32", register, v(2)));
+            let mut operation = operation.clone();
+            operation[0] |= register;
+            words.extend(operation);
+        }
+        for register in 16..22 {
+            words.extend(store_slot(register, register - 14));
+        }
+        let low = |lane: usize| word_of(x[lane], false);
+        let high = |lane: usize| word_of(x[lane], true);
+        let three =
+            |a: u16, b: u16, c: u16, larger: bool| extreme(extreme(a, b, larger), c, larger);
+        let place = |lane: usize, bits: u16| old[lane] & 0xFFFF_0000 | u32::from(bits);
+        check_slots(
+            words,
+            &[x, old],
+            &[],
+            &[
+                &|lane| place(lane, three(low(lane), 0xBC00, high(lane), false)),
+                &|lane| place(lane, three(low(lane), 0x3C00, high(lane), true)),
+                &|lane| place(lane, three(low(lane), high(lane), 0x3800, true)),
+                &|lane| {
+                    let bits = three(high(lane), low(lane), 0xB800, false);
+                    old[lane] & 0xFFFF | u32::from(bits) << 16
+                },
+                &|lane| {
+                    place(
+                        lane,
+                        three(low(lane) ^ 0x8000, 0x3C00, high(lane) & 0x7FFF, false),
+                    )
+                },
+                &|lane| {
+                    let bits = three(low(lane), 0xBC00, high(lane), true);
+                    old[lane] & 0xFFFF_0000 | clamped_half(u32::from(bits))
+                },
+            ],
+        );
     }
 }

@@ -1215,46 +1215,10 @@ impl Translator<'_> {
     /// clears by `bits`, compare-and-exchanging until no other lane wrote
     /// the dword in between.
     pub(super) fn merge_dword(&mut self, handle: Value, offset: Value, keep: Value, bits: Value) {
-        let types = self.types;
-        let guess = self
-            .load_dwords(handle, offset, 1)
-            .into_iter()
-            .next()
-            .unwrap_or(bits);
-        let start = self.block;
-        let header = self.module.block();
-        let done = self.module.block();
-        self.module.jump(start, header);
-        self.ssa.connect(start, header);
-        self.block = header;
-        let old = self.module.phi(header, types.int);
-        let kept = self.binary(Binary::And, old, keep);
-        let new = self.binary(Binary::Or, kept, bits);
-        let undef = self.module.undef(types.int);
-        let parameters = [
-            types.handle,
-            types.int,
-            types.int,
-            types.int,
-            types.int,
-            types.int,
-        ];
-        let seen = self.call(
-            Operation::AtomicCompareExchange,
-            types.int,
-            types.int,
-            &parameters,
-            &[handle, offset, undef, undef, old, new],
-        );
-        let stored = self.compare(Predicate::Eq, seen, old);
-        self.module.branch(header, stored, done, header);
-        self.module.incoming(old, guess, start);
-        self.module.incoming(old, seen, header);
-        self.ssa.connect(header, header);
-        self.ssa.connect(header, done);
-        self.ssa.seal(&mut self.module, header);
-        self.ssa.seal(&mut self.module, done);
-        self.block = done;
+        self.swap_dword(handle, offset, |translator, old| {
+            let kept = translator.binary(Binary::And, old, keep);
+            translator.binary(Binary::Or, kept, bits)
+        });
     }
 }
 

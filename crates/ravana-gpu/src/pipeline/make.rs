@@ -305,7 +305,7 @@ fn expect<'a>(
 /// What a stage's context needs, for `translated`, the program of the
 /// container of `digest`, bound at root parameter `parameter`.
 fn stage_info(translated: &Translated, parameter: u32, digest: [u8; 16]) -> StageInfo {
-    let (recipe, skipped) = Recipe::of(&translated.layout);
+    let (recipe, skipped) = Recipe::of(&translated.layout, translated.spill_from);
     if !skipped.is_empty() {
         workers::note_skipped(&skipped, &digest);
     }
@@ -421,6 +421,64 @@ pub(crate) mod tests {
         }
     }
 
+    /// A metadata record of a resource of `kind` (0 view, 2 constants, 3
+    /// writable view) reaching the program as root kind `root` (0
+    /// constants, 1 descriptor) of `dwords` dwords at user-data dword
+    /// `user`, from root slot `slot`.
+    fn resource(kind: u8, root: u8, dwords: u8, user: u8, slot: u8) -> Vec<u8> {
+        let mut record = vec![0_u8; 32];
+        record[0] = 0x41;
+        record[4] = kind;
+        record[5] = root;
+        record[0x14] = dwords;
+        record[0x15] = user;
+        record[0x16] = slot;
+        record
+    }
+
+    /// A compute program's parts, in one wave of 32, that reads a root
+    /// view at user data 16 and 16 root constants at user data 20 as the
+    /// console's driver spills them, from the table whose address its
+    /// first two user registers hold, and writes the constants where the
+    /// view points.
+    pub(crate) fn spilling_parts() -> ComputeParts {
+        let mut packet = vec![0_u8; 0x1c];
+        packet[0x0c..0x12].copy_from_slice(&[32, 0, 1, 0, 1, 0]);
+        packet[0x12] = 1 << 4;
+        packet[0x18..0x1c].copy_from_slice(&(4_u32 << 1).to_le_bytes());
+        let mut words: Vec<u32> = vec![
+            0x8703_FF01,
+            0x0000_00FF,
+            0xBE82_0300,
+            0xF404_0101,
+            0xFA00_0000,
+            0xF410_0201,
+            0xFA00_0010,
+            0xBF8C_C07F,
+            0x7E04_0280,
+        ];
+        for index in 0..16 {
+            words.extend([0x7E02_0208 + index, 0xDC70_8000 + 4 * index, 0x0004_0102]);
+        }
+        words.push(0xBF81_0000);
+        let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let dwords = u32::try_from(words.len()).unwrap();
+        let mut metadata: Vec<u8> = [0x403_u32, 0x4c, dwords, 0, 0, 0x40]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        metadata.extend(resource(3, 1, 4, 16, 0));
+        metadata.extend(resource(2, 0, 16, 20, 1));
+        let mut digest = vec![0x43_u8, 0, 0, 0];
+        digest.resize(32, 0);
+        metadata.extend(digest);
+        ComputeParts {
+            packet,
+            code,
+            metadata,
+        }
+    }
+
     /// A compute pipeline made from a stage's own parts is built by a
     /// worker when a dispatch waits for it, with what its context needs.
     /// Skipped without a Direct3D 12 device.
@@ -473,7 +531,7 @@ pub(crate) mod tests {
             view_heap: 0,
             sampler_heap: 0,
         };
-        let context = stage.context(&inputs, 0);
+        let context = stage.context(&inputs, 0, 0);
         assert_eq!(&context[..2], &[0xAB, 0xCD]);
         assert_eq!(context[32], 1);
     }

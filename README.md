@@ -175,7 +175,7 @@ runs, and translating its drawing commands is what is being built now.
 | `ravana get dlss` · `fsr` · `d3d12` | Downloads an [optional extra](#optional-extras) from its maker |
 | `ravana get bcpack <file>` | Imports the [BCPack decoder tables](#optional-extras) the game's streamed textures need, from a file you have. Nothing is downloaded |
 | `ravana census [--list]` | For the curious: lists what the game's program and libraries ask of the system |
-| `ravana shaders [--show <name>]` | Reads every shader the game ships and decodes its console graphics code, with a live progress panel. `--show` prints the code of the shaders whose name contains the text, or whose digest (as the logs name programs) starts with it, with their inputs and outputs. Changes nothing |
+| `ravana shaders [--show <name>]` | Reads every shader the game ships and decodes its console graphics code, with a live progress panel. `--show` prints the code of the shaders whose name contains the text, or whose digest (as the logs name programs) starts with it, with their inputs and outputs; programs a run kept with `RAVANA_KEEP_PROGRAMS=1` are found by digest too. Changes nothing |
 
 Every command accepts these options:
 
@@ -397,9 +397,14 @@ Two more switches help with graphics reports:
   if the graphics device is ever lost the log says which work was in flight
   and which memory the card faulted on.
 
-And one for texture streaming: `RAVANA_STORAGE_RECORD=<file>` writes one line
-per BCPack read the game makes (its options, sizes and file), which
-`cargo test` replays against your dump when `RAVANA_GAME_DIR` is set too.
+And two for shader and streaming reports:
+
+- `RAVANA_KEEP_PROGRAMS=1` keeps every program the game hands over that its
+  shader archive lacks, under `%LOCALAPPDATA%\Ravana\cache\programs`, where
+  `ravana shaders --show <digest>` finds it by the digest the log names.
+- `RAVANA_STORAGE_RECORD=<file>` writes one line per BCPack read the game makes
+  (its options, sizes and file), which `cargo test` replays against your dump
+  when `RAVANA_GAME_DIR` is set too.
 
 ## Status
 
@@ -556,11 +561,12 @@ Finally it runs the game's start-up code as normal.
 - **Content-addressed descriptors.** Console resource descriptors are resolved
   on the graphics card from their contents, so copying them costs nothing.
 - **Exact wave translation.** Console shaders keep their own control flow.
-  Where nothing ties the two halves of a 64-wide wave together, a compute
-  program runs each half as a 32-wide PC wave of its own (367 programs so
-  far); elsewhere each PC lane carries two console lanes. Work a program can
-  never use, such as the empty upper half of a pixel wave, is folded away
-  before the driver sees it.
+  A compute program runs each half of a 64-wide wave as a 32-wide PC wave of
+  its own, even where the halves are tied together: they trade what they
+  share through group memory, so every result is the console's (974 of the
+  1,154 such programs); elsewhere each PC lane carries two console lanes.
+  Work a program can never use, such as the empty upper half of a pixel
+  wave, is folded away before the driver sees it.
 - **No mid-game compiles.** Every pipeline the game can create is built ahead
   of time from the game's own pipeline cache.
 </details>
