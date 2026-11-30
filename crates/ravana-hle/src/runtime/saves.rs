@@ -5,9 +5,11 @@
 //! update is all or nothing, as on the console: the new file is written
 //! aside and flushed, the previous one kept as the backup, and one rename
 //! puts the new one in place. A damaged file falls back to its backup. The
-//! asynchronous calls do their disk work on Ravana's threads.
+//! asynchronous calls do their disk work on Ravana's threads. With
+//! `RAVANA_SAVES` set, a run keeps its saves in that folder instead, so
+//! test runs never touch the player's own.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{OsString, c_char, c_void};
 use std::io::Write as _;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -450,6 +452,14 @@ fn valid_container(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
 }
 
+/// The folder all saves go under: `asked`, the `RAVANA_SAVES` of the run,
+/// when it names one, else `saves` in Ravana's data folder `data`.
+fn saves_root(asked: Option<OsString>, data: &Path) -> PathBuf {
+    asked
+        .filter(|folder| !folder.is_empty())
+        .map_or_else(|| data.join("saves"), PathBuf::from)
+}
+
 /// A provider: the folder of one configuration's containers.
 #[derive(Debug)]
 struct Provider {
@@ -476,8 +486,7 @@ impl Provider {
                 }
             })
             .collect();
-        let root = data
-            .join("saves")
+        let root = saves_root(std::env::var_os("RAVANA_SAVES"), &data)
             .join(format!("{title:08X}"))
             .join(format!("{:016X}", user::XUID))
             .join(folder);
@@ -1198,8 +1207,8 @@ mod tests {
         BLOB_NOT_FOUND, BUFFER_TOO_SMALL, BlobInfo, CONTAINERS, ContainerInfo,
         INVALID_CONTAINER_NAME, PROVIDERS, Provider, Saved, backup, close_container,
         close_provider, close_update, container_info, create_container, create_update,
-        enumerate_blobs, enumerate_containers, load, read_async, read_blobs, read_result, stem,
-        store, submit_async, submit_result, valid_container, write_blob,
+        enumerate_blobs, enumerate_containers, load, read_async, read_blobs, read_result,
+        saves_root, stem, store, submit_async, submit_result, valid_container, write_blob,
     };
     use crate::com::S_OK;
 
@@ -1210,6 +1219,19 @@ mod tests {
             display: "One".into(),
             blobs: vec![("a".into(), vec![1, 2, 3]), ("b".into(), Vec::new())],
         }
+    }
+
+    /// `RAVANA_SAVES` names the folder saves go under; unset or empty, they
+    /// go under the data folder's `saves`.
+    #[test]
+    fn saves_go_where_the_run_asks() {
+        let data = std::path::Path::new(r"C:\data");
+        assert_eq!(saves_root(None, data), data.join("saves"));
+        assert_eq!(saves_root(Some("".into()), data), data.join("saves"));
+        assert_eq!(
+            saves_root(Some(r"D:\test-saves\fresh".into()), data),
+            std::path::PathBuf::from(r"D:\test-saves\fresh")
+        );
     }
 
     /// Files round-trip; a damaged file falls back to its backup.

@@ -294,6 +294,44 @@ impl Translator<'_> {
         phi
     }
 
+    /// Runs `body` only in lanes where `condition` holds, in blocks of its
+    /// own, which keep what they find of the active lanes to themselves;
+    /// the values of types `types` it gives, zero in other lanes.
+    pub(super) fn guarded_values(
+        &mut self,
+        condition: Value,
+        types: &[Type],
+        body: impl FnOnce(&mut Self) -> Vec<Value>,
+    ) -> Vec<Value> {
+        let start = self.block;
+        let active = self.active;
+        let then = self.module.block();
+        let rest = self.module.block();
+        self.module.branch(start, condition, then, rest);
+        self.ssa.connect(start, then);
+        self.ssa.connect(start, rest);
+        self.ssa.seal(&mut self.module, then);
+        self.block = then;
+        let values = body(self);
+        let finished = self.block;
+        self.module.jump(finished, rest);
+        self.ssa.connect(finished, rest);
+        self.ssa.seal(&mut self.module, rest);
+        self.block = rest;
+        self.active = active;
+        types
+            .iter()
+            .zip(&values)
+            .map(|(&ty, &value)| {
+                let phi = self.module.phi(rest, ty);
+                let zero = self.module.null(ty);
+                self.module.incoming(phi, value, finished);
+                self.module.incoming(phi, zero, start);
+                phi
+            })
+            .collect()
+    }
+
     /// Runs `body` only in lanes where `condition` holds, in blocks of
     /// their own, which keep what they find of the active lanes to
     /// themselves.

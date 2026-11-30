@@ -529,10 +529,11 @@ your choice and is off by default.
 <details>
 <summary><b>What about ray tracing?</b></summary>
 
-The game ray traces some of its lighting with its own shaders. Ravana will
-either run it, accelerated, or switch to the game's own non-ray-traced lighting
-if that can be done without visual glitches. The choice will be made from
-side-by-side comparisons with the console.
+The game ray traces some of its lighting with its own shaders, and Ravana
+runs them: the console's ray-tracing instructions are translated like the rest
+of its code. Whether to keep ray tracing on, or switch to the game's own
+non-ray-traced lighting where that can be done without visual glitches, will
+be decided from side-by-side comparisons with the console.
 </details>
 
 <details>
@@ -592,6 +593,8 @@ Two more switches help with graphics reports:
 - `RAVANA_DRED=1` makes the graphics card keep a record of its work, so that
   if the graphics device is ever lost the log says which work was in flight
   and which memory the card faulted on.
+- `RAVANA_SAVES=<folder>` keeps the run's saves in that folder instead of your
+  own, so a test run neither changes your progress nor depends on it.
 - `RAVANA_PRESS=A@12,A@20` presses the controller's A button 12 and 20 seconds
   after the game starts reading input, for runs nobody sits at; any button
   name works (A, B, X, Y, Menu, View, Up, Down, Left, Right, LB, RB, LS, RS).
@@ -692,13 +695,12 @@ NVIDIA cards run 32-wide waves, so Ravana translates each program exactly,
 running two console lanes on each PC lane where needed. `ravana shaders` reads
 all of them from the game's 393 MB archive and decodes their 26,084 programs,
 44 million instructions with not one unknown, in under a second on all cores.
-Translation is nearly complete: 26,010 of the 26,084 programs (compute,
-pixel, vertex, mesh and geometry, with texture sampling and gathers at any
-level, image loads, stores and atomics, 16-bit and 64-bit maths in every
+Translation is complete: all 26,084 programs (compute, pixel, vertex, mesh
+and geometry, with texture sampling and gathers at any level, image loads,
+stores and atomics, the console's ray-tracing node tests, primitive-ordered
+shading through rasterizer ordered views, 16-bit and 64-bit maths in every
 rounding mode and cross-lane operations) become PC programs, and every one of
-them passes Microsoft's validator. The 74 left are 64 that trace rays with the
-console's own ray-tracing instructions and 10 that ask for primitive-ordered
-shading, which this graphics card cannot run yet; `ravana shaders` lists them.
+them passes Microsoft's validator.
 
 The game's pipelines: at boot it asks for about 71,000 of them through four
 different calls. Ravana answers each call in microseconds (32 µs at the 99th
