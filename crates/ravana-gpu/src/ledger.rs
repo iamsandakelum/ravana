@@ -369,7 +369,7 @@ pub(crate) fn log() {
     );
     let process = ravana_sys::memory::process();
     let status = ravana_sys::memory::status().ok();
-    let heap = ravana_sys::memory::process_heap().map_or(0, |(_, committed)| committed);
+    let heap = crate::pressure::process_heap().map_or(0, |(_, committed)| committed);
     let [game_committed, _, game_heap, _] = crate::pressure::game_memory();
     let pipelines = crate::pipeline::built();
     let pipelines_bytes = pipelines * PIPELINE_BYTES;
