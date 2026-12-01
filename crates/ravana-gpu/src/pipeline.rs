@@ -364,9 +364,11 @@ const LEFT_OUT: &str =
     "CS_DefragHeap_ComputeRelocations,CS_IndirectApplyDiffusionInScattering_HeatHaze";
 
 /// Whether the program of `digest` is left out, its draws and dispatches
-/// dropped: [`LEFT_OUT`]'s, or those `RAVANA_LEAVE_OUT` names instead, a
-/// comma-separated list of parts of program names or digests (`none` for
-/// none), to find what a pass costs or breaks.
+/// dropped and its pipelines never built: [`LEFT_OUT`]'s, or those
+/// `RAVANA_LEAVE_OUT` names instead, a comma-separated list of parts of
+/// program names or digests (`none` for none), to find what a pass costs or
+/// breaks; and those that shade the hits of rays that meet nothing
+/// ([`shades_no_hits`]).
 pub(crate) fn left_out(digest: &[u8; 16]) -> bool {
     static NAMES: OnceLock<Vec<String>> = OnceLock::new();
     names_program(
@@ -381,7 +383,21 @@ pub(crate) fn left_out(digest: &[u8; 16]) -> bool {
             }
         }),
         digest,
-    )
+    ) || shades_no_hits(digest)
+}
+
+/// Whether the program of `digest` shades where rays hit the game's
+/// ray-tracing structures while none are built, so every ray misses: the
+/// `CS_RaytracingResolve` program of each material, a thousand or so, each
+/// taking the driver seconds to build for nothing to shade.
+/// `RAVANA_RT_RESOLVE=1` keeps them.
+fn shades_no_hits(digest: &[u8; 16]) -> bool {
+    static SKIPPED: OnceLock<bool> = OnceLock::new();
+    let skipped = *SKIPPED.get_or_init(|| {
+        !ravana_shader::rays_meet_structures()
+            && std::env::var_os("RAVANA_RT_RESOLVE").is_none_or(|value| value != "1")
+    });
+    skipped && program_name(digest).is_some_and(|name| name.contains("CS_RaytracingResolve"))
 }
 
 /// Whether `RAVANA_DEPTH_ALWAYS`, a comma-separated list of parts of program

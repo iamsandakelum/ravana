@@ -989,12 +989,9 @@ impl Recorder {
             .wait_within()
             .ok_or(Dropped::Building)?
             .as_ref()
-            .map_err(|_| refused(&pipeline))?;
+            .map_err(|why| unbuilt(why.is_left_out(), &pipeline))?;
         if pipeline.kind() != kind {
             return Err(Dropped::Mismatch);
-        }
-        if built.stages.iter().any(|stage| stage.left_out) {
-            return Err(Dropped::LeftOut);
         }
         let topology = if kind == PipelineKind::Mesh {
             None
@@ -1222,16 +1219,13 @@ impl Recorder {
             .wait_within()
             .ok_or(Dropped::Building)?
             .as_ref()
-            .map_err(|_| refused(&pipeline))?;
+            .map_err(|why| unbuilt(why.is_left_out(), &pipeline))?;
         if pipeline.kind() != PipelineKind::Compute {
             return Err(Dropped::Mismatch);
         }
         let stage = built.stages.first().ok_or(Dropped::Refused)?;
         if stage.builder && !crate::pipeline::builder_runs() {
             return Err(Dropped::Builder);
-        }
-        if stage.left_out {
-            return Err(Dropped::LeftOut);
         }
         let context = {
             let root = &self.state.roots[COMPUTE];
@@ -1705,6 +1699,17 @@ impl Recorder {
             );
         }
         true
+    }
+}
+
+/// The reason a draw or dispatch naming `pipeline`, which has no PC
+/// pipeline, is dropped for: a program of it is left out when `left_out`,
+/// else it could not be built.
+fn unbuilt(left_out: bool, pipeline: &Pipeline) -> Dropped {
+    if left_out {
+        Dropped::LeftOut
+    } else {
+        refused(pipeline)
     }
 }
 

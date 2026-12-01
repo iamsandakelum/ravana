@@ -589,6 +589,13 @@ impl Pipeline {
 ///
 /// Returns why there is none.
 fn build(description: &Description, timing: &mut Timing) -> Result<Built, Why> {
+    if description
+        .stages
+        .iter()
+        .any(|stage| super::left_out(&stage.digest))
+    {
+        return Err(Why::LeftOut);
+    }
     let started = Instant::now();
     let translated = description
         .stages
@@ -734,7 +741,6 @@ fn stage_info(translated: &Translated, parameter: u32, digest: [u8; 16]) -> Stag
         layout: Arc::from(translated.layout.as_slice()),
         group: translated.group,
         builder: translated.kind == ProgramKind::Compute && translated.spill_from != 0,
-        left_out: super::left_out(&digest),
         ambient: translated.kind == ProgramKind::Compute && crate::ambient::follows(&digest),
     }
 }

@@ -25,6 +25,9 @@ pub(crate) enum Why {
     Huge(usize),
     /// There is no PC device.
     Device,
+    /// A program of it is left out, so its draws and dispatches are dropped
+    /// and nothing of it is built.
+    LeftOut,
 }
 
 impl Why {
@@ -39,7 +42,13 @@ impl Why {
             Self::Host(_) => "host",
             Self::Huge(_) => "huge",
             Self::Device => "device",
+            Self::LeftOut => "left out",
         }
+    }
+
+    /// Whether a program of the pipeline is left out.
+    pub(crate) const fn is_left_out(&self) -> bool {
+        matches!(self, Self::LeftOut)
     }
 }
 
@@ -62,6 +71,7 @@ impl fmt::Display for Why {
                 bytes >> 20
             ),
             Self::Device => formatter.write_str("there is no PC graphics device"),
+            Self::LeftOut => formatter.write_str("a program of it is left out"),
         }
     }
 }

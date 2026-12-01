@@ -355,6 +355,8 @@ struct Stats {
     built: [AtomicU64; METHODS],
     /// Pipelines with no PC pipeline, per method.
     refused: [AtomicU64; METHODS],
+    /// Pipelines not built because a program of theirs is left out.
+    left_out: AtomicU64,
     /// Why pipelines were refused or declined: count and an example.
     reasons: Mutex<Option<HashMap<String, (u64, String)>>>,
     /// Time spent on programs per pipeline.
@@ -378,6 +380,7 @@ static STATS: Stats = Stats {
     declined: [const { AtomicU64::new(0) }; METHODS],
     built: [const { AtomicU64::new(0) }; METHODS],
     refused: [const { AtomicU64::new(0) }; METHODS],
+    left_out: AtomicU64::new(0),
     reasons: Mutex::new(None),
     programs: Histogram::new(),
     pipelines: [const { Histogram::new() }; METHODS],
@@ -695,6 +698,9 @@ fn finished(pipeline: &Pipeline, description: &Description, timing: Timing) {
             STATS.pipelines[method].add(timing.pipeline);
             STATS.built[method].fetch_add(1, Ordering::Relaxed);
         }
+        Some(Err(why)) if why.is_left_out() => {
+            STATS.left_out.fetch_add(1, Ordering::Relaxed);
+        }
         Some(Err(why)) => {
             STATS.refused[method].fetch_add(1, Ordering::Relaxed);
             note(why, &example(pipeline, description));
@@ -807,6 +813,7 @@ fn report(pool: &'static Pool, idle: bool) {
         built = total(&STATS.built),
         refused = total(&STATS.refused),
         declined = total(&STATS.declined),
+        left_out = STATS.left_out.load(Ordering::Relaxed),
         queued,
         programs = format_args!("{made} translated, {kept} from disk, {refused} refused, ms p50 {:.1} p90 {:.1} max {:.1}", STATS.programs.quantile(0.5), STATS.programs.quantile(0.9), STATS.programs.most_ms()),
         memory_mib = format_args!("private {} working set {}", memory.private >> 20, memory.working_set >> 20),
