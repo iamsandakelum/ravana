@@ -13,6 +13,7 @@ mod output;
 mod stacks;
 mod stubs;
 mod threads;
+mod watchdog;
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -110,6 +111,7 @@ fn bootstrap() -> Result<u32, String> {
     );
     library::start();
     output::apply(image, console);
+    watchdog::quiet(image);
     threads::know(
         std::iter::once(image.span())
             .chain(library::spans())

@@ -86,6 +86,7 @@ Set them in the environment before `ravana run`. They are read once, at start.
 | `RAVANA_INPUT_TRACE=1` | Logs each change of input situation and why, every pad change the keys make and how long the game took to read it, device changes, and the screens shown. `=2` adds the game's own menu and pointer values. Keys are never logged by name. |
 | `RAVANA_STORAGE_RECORD=<file>` | Writes one line per BCPack read the game makes: its options, sizes and file. `cargo test` replays the record against your dump when `RAVANA_GAME_DIR` is also set. |
 | `RAVANA_KEEP_PROGRAMS=1` | Keeps every program the game hands over that its shader archive lacks, under `cache\programs`, so `ravana shaders --show <digest>` can find it. |
+| `RAVANA_TITLE_WATCHDOG=1` | Leaves the game's hang watchdog running. It ends the game with a write to address 0 (`+0x23cf683`) when its main loop has not ticked for 30 s, which on a PC happens while a scene streams in at a frame a second. By default Ravana sets its quit flag (bit 0 of `+0x71b6340`) every half second, only in the build the trap was found in. |
 
 ### Pipelines
 
@@ -101,8 +102,8 @@ Set them in the environment before `ravana run`. They are read once, at start.
 | `RAVANA_LIBRARY_MIB` | 512 | The pipeline library's size cap |
 | `RAVANA_HUGE_PIPELINES` | off | `1` builds pipelines whose PC programs take more than 4 MiB. The driver takes minutes and gigabytes of memory over each (over ten minutes and 10 GB for the largest), so they are left out and their draws and dispatches go without them |
 
-The waits exist because the game ends itself when its frames stop for 30 s. An
-ordinary draw never waits more than the rest of its frame; the game draws it
+The waits keep frames, sound and the game's clocks moving while pipelines
+build. An ordinary draw never waits more than the rest of its frame; the game draws it
 again in the next one. A pipeline the driver takes longer than its budget to
 build is waited for once and then built in the background while frames go on
 without it, instead of holding back every frame until it is done.
