@@ -170,12 +170,14 @@ unsafe fn in_arena(buffer: *mut c_void, offset: u64, bytes: u64) -> Option<Resol
     crate::title::title().resolve_opened(start, bytes)
 }
 
-/// Whether each indirect call waits for the work before it and sees its
-/// writes before its arguments are fetched (`RAVANA_INDIRECT_WAIT`, on
-/// unless `0`): the game's barriers before them do not name that fetch.
+/// Whether each indirect call also waits for all the work before it and
+/// sees its writes before its arguments are fetched (`RAVANA_INDIRECT_WAIT=1`):
+/// the game's own barriers name that fetch already
+/// ([`super::barriers`]), and a wait before every call keeps the card from
+/// running any two of the thousands a frame makes together.
 fn wait_before() -> bool {
     static WAIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WAIT.get_or_init(|| std::env::var_os("RAVANA_INDIRECT_WAIT").is_none_or(|value| value != "0"))
+    *WAIT.get_or_init(|| std::env::var_os("RAVANA_INDIRECT_WAIT").is_some_and(|value| value == "1"))
 }
 
 /// Records into `list` up to `most` commands of `signature` read from

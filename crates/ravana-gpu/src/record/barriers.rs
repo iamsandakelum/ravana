@@ -736,9 +736,56 @@ fn global_of(kind: Kind, global: Global) -> Global {
             kept => kept,
         }
     });
+    widened(
+        kind,
+        Global {
+            sync: global.sync.map(|sync| sync & SYNC_MASK),
+            access,
+        },
+    )
+}
+
+/// `global` also holding the fetch of indirect calls' arguments when it
+/// follows shader or copy writes: the console's command processor reads
+/// arguments in order after the game's barrier, while the PC fetches them
+/// apart and only waits where a barrier names that fetch. So the game's own
+/// barriers, placed where its passes write the arguments, order them, and
+/// indirect calls need no barrier of their own, which would make the card
+/// finish all work before each of them.
+fn widened(kind: Kind, global: Global) -> Global {
+    let [before, after] = global.access;
+    let [sync_before, sync_after] = global.sync;
+    let no_access = D3D12_BARRIER_ACCESS_NO_ACCESS.0.cast_unsigned();
+    let common = D3D12_BARRIER_ACCESS_COMMON.0.cast_unsigned();
+    let writes = before == common || before & (UNORDERED | COPY_WRITES) != 0;
+    let all = D3D12_BARRIER_SYNC_ALL.0.cast_unsigned();
+    let none = D3D12_BARRIER_SYNC_NONE.0.cast_unsigned();
+    if kind == Kind::Copy
+        || !writes
+        || before == no_access
+        || after == no_access
+        || sync_before == none
+        || sync_after == none
+    {
+        return global;
+    }
     Global {
-        sync: global.sync.map(|sync| sync & SYNC_MASK),
-        access,
+        sync: [
+            sync_before,
+            if sync_after == all {
+                all
+            } else {
+                sync_after | EXECUTE_INDIRECT
+            },
+        ],
+        access: [
+            before,
+            if after == common {
+                common
+            } else {
+                after | INDIRECT_ARGUMENTS
+            },
+        ],
     }
 }
 
@@ -1316,7 +1363,7 @@ mod tests {
                 access: [0x8, 0x80],
             },
         );
-        assert_eq!(drawn.access, [0, 0x10]);
+        assert_eq!(drawn.access, [0, 0x10 | 0x200]);
         let copy = global_of(
             Kind::Copy,
             Global {
@@ -1326,6 +1373,38 @@ mod tests {
         );
         assert_eq!(copy.access, [0x8000_0000, 0x400]);
         assert_eq!(global_of(Kind::Direct, FULL), FULL);
+    }
+
+    /// A barrier after shader writes also holds the fetch of indirect
+    /// calls' arguments, so the calls need no barrier of their own; one
+    /// after reads only, one waiting for nothing, and copy queues' keep what
+    /// the game gave.
+    #[test]
+    fn barriers_after_writes_hold_argument_fetches() {
+        let culled = global_of(
+            Kind::Compute,
+            Global {
+                sync: [0x80, 0x80],
+                access: [0x10, 0x80],
+            },
+        );
+        assert_eq!(culled.sync, [0x80, 0x80 | 0x800]);
+        assert_eq!(culled.access, [0x10, 0x10 | 0x200]);
+        let read = Global {
+            sync: [0x80, 0x80],
+            access: [0x1, 0x2],
+        };
+        assert_eq!(global_of(Kind::Direct, read).sync, [0x80, 0x80]);
+        let unblocking = Global {
+            sync: [0x80, 0],
+            access: [0x10, 0x8000_0000],
+        };
+        assert_eq!(global_of(Kind::Direct, unblocking).sync, [0x80, 0]);
+        let copied = Global {
+            sync: [0x200, 0x200],
+            access: [0x400, 0x400],
+        };
+        assert_eq!(global_of(Kind::Copy, copied), copied);
     }
 
     /// The legacy states stand for the enhanced barrier's parts of the
