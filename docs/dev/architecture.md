@@ -239,18 +239,32 @@ A target is a reserved texture mapped onto the tiles of its pages, so targets
 still share card memory exactly where they share the console's. A page with
 no tile reads zeros to shaders, as a page of a whole mirror nothing wrote did;
 the card's copies fault on such pages, so copies only ever reach pages whose
-tiles are mapped first. The game's three pools took 1.8 of the 3 GB a whole
-mirror each did.
+tiles are mapped first. The mappings go to a queue of their own that waits
+for nothing, and each queue waits on the GPU for every mapping sent so far
+before its next submission runs. Mappings sent to whichever queue happened to
+submit first let another queue's copy reach a page before its tile, and the
+device was lost. The game's three pools took 1.8 of the 3 GB a whole mirror
+each did.
 
 > [!NOTE]
 > Video memory is the hard limit on an 8 GB card. Which PC textures exist, at
 > which detail, and when they are freed is decided by the residency code in
 > `crates/ravana-gpu`, which keeps the card inside the budget Windows grants.
 
-A texture that waits for room is read as zeros until it arrives. A texture with
+A texture that waits for room reads mid grey until it arrives: a grey albedo
+and a flat normal look far less wrong than black. A texture with
 a chain of levels can show a small copy of its smallest levels meanwhile; a
 texture of a single level cannot. Those are the lookup tables and noise the
 lighting reads, so they never wait: each is made whole at its first view.
+
+What counts as used is what shaders actually sample (`sampled.rs`). The game
+makes views of textures it then never reads, and reads others every frame
+through views made long ago, so the views alone cannot tell the residency
+what to keep. Every translated program sets a bit, in a bitmap of one bit per
+resource view, for each view group it reads; the check comes first, so a bit
+already set costs a load and no atomic. Once a presented frame a graphics
+queue copies the bitmap back and clears it, and when the GPU has passed that
+copy, the textures behind the set bits count as used then.
 
 ## Graphics
 

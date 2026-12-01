@@ -3,10 +3,16 @@
 //! every queue has passed the work recorded with them: an allocator so it
 //! can be reset, and a list because a submission held behind a gate runs
 //! it later than the game's own submission returned.
+//!
+//! An allocator keeps the memory of the most any list ever recorded into it
+//! for as long as it lives, so one that took a loading screen's commands
+//! holds them for the run: an allocator coming back after [`RENEW_AFTER`]
+//! is let go and a new one lent in its place.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_FLAG_NONE, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE,
@@ -22,8 +28,18 @@ use crate::timeline::Stamp;
 /// GPU has passed, so one held back by a stalled queue blocks none.
 pub(crate) const LOOK_AHEAD: usize = 8;
 
+/// How long an allocator serves before it is let go for a new one.
+const RENEW_AFTER: Duration = Duration::from_secs(30);
+
 /// Allocators made so far, for the heartbeat.
 static ALLOCATORS_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Allocators let go for new ones so far.
+static ALLOCATORS_RENEWED: AtomicU64 = AtomicU64::new(0);
+
+/// When each allocator alive was made, by its address.
+static MADE: LazyLock<Mutex<HashMap<usize, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Lists made so far, for the heartbeat.
 static LISTS_MADE: AtomicU64 = AtomicU64::new(0);
@@ -107,10 +123,20 @@ pub(crate) fn allocator(kind: Kind) -> Option<ID3D12CommandAllocator> {
             .map(|(allocator, _)| allocator)
     };
     if let Some(allocator) = reused {
-        match unsafe { allocator.Reset() } {
-            Ok(()) => return Some(allocator),
-            Err(error) => {
-                tracing::warn!(target: "d3d12", %error, "a command allocator would not reset");
+        let address = allocator.as_raw() as usize;
+        let old = lock(&MADE)
+            .get(&address)
+            .is_some_and(|made| made.elapsed() >= RENEW_AFTER);
+        if old {
+            lock(&MADE).remove(&address);
+            drop(allocator);
+            ALLOCATORS_RENEWED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            match unsafe { allocator.Reset() } {
+                Ok(()) => return Some(allocator),
+                Err(error) => {
+                    tracing::warn!(target: "d3d12", %error, "a command allocator would not reset");
+                }
             }
         }
     }
@@ -120,6 +146,7 @@ pub(crate) fn allocator(kind: Kind) -> Option<ID3D12CommandAllocator> {
     match made {
         Ok(allocator) => {
             ALLOCATORS_MADE.fetch_add(1, Ordering::Relaxed);
+            lock(&MADE).insert(allocator.as_raw() as usize, Instant::now());
             Some(allocator)
         }
         Err(error) => {
@@ -171,6 +198,11 @@ pub(crate) fn give_list(kind: Kind, list: ID3D12GraphicsCommandList7, stamp: &St
     if let Some(pool) = LISTS.get(kind.index()) {
         lock(pool).push_back((list, *stamp));
     }
+}
+
+/// Allocators let go for new ones so far.
+pub(crate) fn renewed() -> u64 {
+    ALLOCATORS_RENEWED.load(Ordering::Relaxed)
 }
 
 /// Allocators and lists made so far.

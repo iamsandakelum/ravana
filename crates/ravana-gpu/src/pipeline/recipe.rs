@@ -300,6 +300,7 @@ pub(crate) fn tail(
 ) -> [u32; CONTEXT_DWORDS - USER_DWORDS] {
     let mut tail = [0; CONTEXT_DWORDS - USER_DWORDS];
     tail[0] = crate::views::DIRECTORY_VIEW;
+    tail[1] = crate::views::SAMPLED_VIEW;
     for (slot, sampler) in tail
         .iter_mut()
         .skip(SAMPLERS)
@@ -527,7 +528,7 @@ pub(crate) mod tests {
         };
         let context = stage.context(&inputs, 0x1_2000_0040, 0);
         assert_eq!(context[32], 1);
-        assert_eq!(context[33], 0);
+        assert_eq!(context[33], crate::views::SAMPLED_VIEW);
         assert_eq!((context[34], context[35]), (0x2000_0040, 1));
         assert_eq!((context[36], context[37], context[38]), (10, 11, 0));
         let quiet = StageInfo {

@@ -675,6 +675,7 @@ impl Title {
             0,
             u32::try_from(directory::BYTES / 4).unwrap_or(0),
         );
+        crate::sampled::attach(device, &views);
         let host = Host {
             device: device.clone(),
             views,

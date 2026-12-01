@@ -251,6 +251,11 @@ pub(crate) struct Translator<'a> {
     context: Value,
     /// The handle of the memory directory.
     directory: Value,
+    /// The handle of the sampled bitmap ([`memory::SAMPLED_SLOT`]).
+    sampled: Value,
+    /// The blocks and view group indices marked sampled already, so a
+    /// block marks each index once.
+    marked: Vec<(Block, Value)>,
     /// Whether `EXEC` holds the lanes present and no others, so vector
     /// writes need no mask.
     exec_full: bool,
@@ -556,6 +561,8 @@ impl<'a> Translator<'a> {
             lane: undef,
             context: undef,
             directory: undef,
+            sampled: undef,
+            marked: Vec::new(),
             exec_full: false,
             rounds: usize::MAX,
             active: [None, None],
@@ -1410,6 +1417,8 @@ impl<'a> Translator<'a> {
         self.lane = self.call(Operation::WaveGetLaneIndex, types.void, types.int, &[], &[]);
         let index = self.context_dword(memory::DIRECTORY_SLOT);
         self.directory = self.heap_buffer(index, false);
+        let index = self.context_dword(memory::SAMPLED_SLOT);
+        self.sampled = self.heap_buffer(index, false);
         self.rounds = self.ssa.variable(types.int);
         let none = self.int(0);
         self.write(self.rounds, none);

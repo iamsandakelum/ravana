@@ -1110,6 +1110,9 @@ impl Residence {
         };
         let slots = crate::views::reserve(u32::try_from(count_of).ok()?)?;
         crate::descriptor::count_group();
+        if !key.writable {
+            lock_slots().insert(slots.start, Arc::downgrade(self));
+        }
         if let Some(writes) = writes {
             let texture = inner.textures.last()?;
             texture.map();
@@ -1626,6 +1629,34 @@ impl Residence {
     }
 }
 
+/// Read groups' residences by the groups' first slots.
+type BySlot = std::collections::HashMap<u32, std::sync::Weak<Residence>>;
+
+/// The residences of read groups by their first slot: what the sampled
+/// bitmap names ([`crate::sampled`]).
+static SLOTS: std::sync::LazyLock<Mutex<BySlot>> =
+    std::sync::LazyLock::new(|| Mutex::new(BySlot::new()));
+
+/// [`SLOTS`], locked.
+fn lock_slots() -> MutexGuard<'static, BySlot> {
+    SLOTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Notes a use now of every residence whose read group starts at one of
+/// `slots`.
+pub(super) fn sampled(slots: &[u32]) {
+    let found: Vec<Arc<Residence>> = {
+        let map = lock_slots();
+        slots
+            .iter()
+            .filter_map(|slot| map.get(slot)?.upgrade())
+            .collect()
+    };
+    for residence in found {
+        residence.touch();
+    }
+}
+
 impl Drop for Residence {
     /// Writes views of nothing over its groups' slots and gives them back,
     /// leaves the residency thread's count of those queued, and keeps its
@@ -1636,10 +1667,13 @@ impl Drop for Residence {
         if inner.lists.queued {
             super::left_queue();
         }
+        let mut slots = lock_slots();
         for group in std::mem::take(&mut inner.groups) {
+            slots.remove(&group.slots.start);
             group::empty(group.key, &group.slots);
             crate::views::release(group.slots);
         }
+        drop(slots);
         sweep::retire_released(std::mem::take(&mut inner.textures));
     }
 }

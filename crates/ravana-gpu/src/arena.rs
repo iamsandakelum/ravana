@@ -264,12 +264,12 @@ impl Arena {
         }
         let buffer = sparse.buffer().clone();
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let _ = self.sparse.set(sparse);
         let _ = self.card.set(Placed {
             buffer,
             _heap: None,
             gpu,
         });
-        let _ = self.sparse.set(sparse);
         for (first, count) in self.needed_runs() {
             self.back(first, count);
         }

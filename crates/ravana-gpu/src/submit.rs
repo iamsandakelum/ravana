@@ -27,6 +27,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
     ID3D12GraphicsCommandList7, ID3D12Resource,
 };
+use windows::core::HSTRING;
 
 use crate::fence::Fence;
 use crate::gate::Gate;
@@ -280,6 +281,10 @@ impl HostQueue {
             tracing::error!(target: "d3d12", most = MOST_QUEUES, "too many queues to follow");
             return None;
         };
+        if !one_queue() {
+            let name = HSTRING::from(format!("{kind:?} queue {index}"));
+            let _ = unsafe { queue.SetName(&name) };
+        }
         let made: &'static Self = Box::leak(Box::new(Self {
             index,
             queue,
@@ -322,8 +327,9 @@ impl HostQueue {
         let generation = title::title().generation();
         let uploads = crate::upload::generation();
         let mut line = self.line();
-        self.send_guarded(&mut line);
         let value = self.timeline.next();
+        self.send_guarded(&mut line);
+        self.send_sampled(&mut line, value);
         let was_held = !line.held.is_empty();
         if !title::title().opened_through(generation) {
             line.held.push_back(Step::Open(generation));
@@ -513,6 +519,13 @@ impl HostQueue {
         }
         if own.list.is_none() {
             own.list = pool::list(self.kind);
+            if let Some(list) = own.list.as_ref() {
+                let name = HSTRING::from(format!(
+                    "{:?} queue {}, its own list",
+                    self.kind, self.index
+                ));
+                let _ = unsafe { list.SetName(&name) };
+            }
         }
         let (Some(allocator), Some(list)) = (own.allocator.as_ref(), own.list.as_ref()) else {
             return None;
@@ -706,6 +719,24 @@ impl HostQueue {
                 ring::keep_large(large, &stamp);
             }
         }
+    }
+
+    /// Copies the sampled bitmap back and clears it, once a presented
+    /// frame, ahead of this submission's work, whose timeline value is
+    /// `value`, on a graphics queue; and tells the residency what the
+    /// bitmaps the GPU has finished say ([`crate::sampled`]).
+    fn send_sampled(&self, line: &mut Line, value: u64) {
+        if self.kind == Kind::Direct
+            && crate::sampled::due()
+            && let Some(list) = self.own_list(line)
+        {
+            if crate::sampled::record(&list, self.index, value) {
+                self.run_own(line, &list);
+            } else {
+                let _ = unsafe { list.Close() };
+            }
+        }
+        crate::sampled::note();
     }
 
     /// Copies the entries of `plan` into the directory's GPU copy, in

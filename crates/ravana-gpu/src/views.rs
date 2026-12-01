@@ -1,6 +1,8 @@
 //! The shader-visible heap of resource views that translated programs
-//! index directly. Slot 0 is a view of nothing and slot 1 the page
-//! directory; the memory windows have a range of their own, and other
+//! index directly. Slot 0 is a view of nothing, slot 1 the page directory,
+//! slots 2 to 10 the groups of views of nothing T#s of nothing name
+//! ([`crate::group::NULL_GROUPS`]) and slot 31 the sampled bitmap; the
+//! memory windows have a range of their own, and other
 //! owners reserve ranges past it and write views of any kind at their
 //! indices. Ranges given back are handed out again only once the GPU has
 //! passed the work submitted until then, and the next fit after the last
@@ -30,6 +32,11 @@ pub(crate) const NULL_VIEW: u32 = 0;
 /// The page directory's view, whose index every translated program reads
 /// from context dword 32.
 pub(crate) const DIRECTORY_VIEW: u32 = 1;
+
+/// The sampled bitmap's view ([`crate::sampled`]), whose index every
+/// translated program reads from context dword 33: past the groups of
+/// views of nothing, the last slot before the windows.
+pub(crate) const SAMPLED_VIEW: u32 = 31;
 
 /// The first memory window's slot.
 pub(crate) const FIRST_WINDOW: u32 = 32;
@@ -321,8 +328,27 @@ impl Views {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{FIRST_RESERVED, MOST_VIEWS, Returned, reserve};
+    use super::{
+        DIRECTORY_VIEW, FIRST_RESERVED, FIRST_WINDOW, MOST_VIEWS, NULL_VIEW, Returned,
+        SAMPLED_VIEW, reserve,
+    };
+    use crate::group::{NULL_GROUPS, NULL_VIEWS};
     use crate::timeline::Stamp;
+
+    /// The fixed slots before the windows never share a slot: a view
+    /// written over another's slot is read by programs as the wrong kind of
+    /// view, which the card faults on.
+    #[test]
+    fn fixed_slots_lie_apart() {
+        let nothing = NULL_GROUPS..NULL_GROUPS + u32::try_from(NULL_VIEWS.len()).unwrap();
+        for slot in [NULL_VIEW, DIRECTORY_VIEW, SAMPLED_VIEW] {
+            assert!(!nothing.contains(&slot), "slot {slot}");
+            assert!(slot < FIRST_WINDOW, "slot {slot}");
+        }
+        assert!(nothing.end <= FIRST_WINDOW);
+        assert_ne!(NULL_VIEW, DIRECTORY_VIEW);
+        assert_ne!(DIRECTORY_VIEW, SAMPLED_VIEW);
+    }
 
     /// `ranges` given back, free at once.
     fn returned(ranges: &[std::ops::Range<u32>]) -> Returned {

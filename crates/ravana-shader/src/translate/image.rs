@@ -685,6 +685,9 @@ impl Translator<'_> {
             let step = self.int(step);
             self.binary(Binary::Add, words[7], step)
         };
+        if variant & WRITABLE == 0 {
+            self.mark_sampled(words[7]);
+        }
         let writable = if variant & WRITABLE == 0 { 0 } else { UAV };
         let component = match variant & 3 {
             UINT => 5,

@@ -8,8 +8,8 @@
 //!
 //! Logs stay small. A place in the code that logs the same line over and
 //! over is held back after a burst of 64 lines to four a second, and the
-//! next line it logs says how many were left out (`RAVANA_LOG_ALL=1`, or a
-//! trace asked for with `RAVANA_TRACE`, keeps every line). A log file takes
+//! next line it logs says how many were left out (`RAVANA_LOG_ALL=1` keeps
+//! every line, as a traced frame's draws want). A log file takes
 //! 512 MiB at most, and before a run the logs folder keeps only the newest
 //! ten game logs and 4 GiB of files ([`prune`]).
 
@@ -96,13 +96,10 @@ thread_local! {
     static LEFT_OUT: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Whether every line is kept: `RAVANA_LOG_ALL` set to anything but 0, or a
-/// trace asked for with `RAVANA_TRACE`.
+/// Whether every line is kept: `RAVANA_LOG_ALL` set to anything but 0.
 fn keeps_all() -> bool {
-    static ALL: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var_os("RAVANA_LOG_ALL").is_some_and(|value| value != "0")
-            || std::env::var_os("RAVANA_TRACE").is_some()
-    });
+    static ALL: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("RAVANA_LOG_ALL").is_some_and(|value| value != "0"));
     *ALL
 }
 

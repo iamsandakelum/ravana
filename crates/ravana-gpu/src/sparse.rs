@@ -12,23 +12,30 @@
 //! mirror. A page without a tile reads zeros and drops writes, as a page of
 //! a whole mirror nothing wrote held zeros, to shaders: the card's copies
 //! fault on such pages, so copies only ever reach pages with tiles, mapped
-//! before the copy runs. The mappings go to the queue ahead of the work of
-//! the next submission ([`apply`]).
+//! before the copy runs. The mappings go to a queue of their own, which
+//! waits for nothing, and every queue waits on the GPU for the mappings
+//! sent so far ahead of its next submission's work ([`apply`]): mappings
+//! sent to whichever queue came first let another queue's copies run
+//! before them.
 //! `RAVANA_SPARSE_MIRRORS=0` makes whole mirrors as before.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_LAYOUT, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_PACKED_MIP_INFO, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
+    D3D12_BARRIER_LAYOUT, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_COMMAND_QUEUE_FLAG_NONE, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_FENCE_FLAG_NONE,
+    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_PACKED_MIP_INFO, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
     D3D12_SUBRESOURCE_TILING, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
     D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_RANGE_FLAGS,
     D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE, ID3D12CommandQueue, ID3D12Device,
-    ID3D12Device10, ID3D12Heap, ID3D12Resource,
+    ID3D12Device10, ID3D12Fence, ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::{Interface as _, w};
 
 use crate::arena::Arena;
 
@@ -87,6 +94,59 @@ struct Update {
 /// Mappings waiting for the queue, oldest first.
 static PENDING: Mutex<Vec<Update>> = Mutex::new(Vec::new());
 
+/// What the mapping queue was sent.
+#[derive(Debug, Default)]
+struct Sent {
+    /// The fence value of the last batch of mappings.
+    value: u64,
+    /// The value each queue last waited for, by the queue's address.
+    waited: HashMap<usize, u64>,
+    /// The resources of each batch, kept until the fence passes its value.
+    kept: VecDeque<(u64, Vec<ID3D12Resource>)>,
+}
+
+/// The queue the mappings go to, which waits for nothing, so a queue
+/// waiting on its fence waits only for mappings.
+#[derive(Debug)]
+struct Mapper {
+    /// The queue.
+    queue: ID3D12CommandQueue,
+    /// Its fence, signalled after each batch.
+    fence: ID3D12Fence,
+    /// What it was sent.
+    sent: Mutex<Sent>,
+}
+
+unsafe impl Send for Mapper {}
+
+unsafe impl Sync for Mapper {}
+
+/// The mapping queue, made with the first sparse mirror; `None` when the
+/// card refuses it, and the mappings then go to the queue that needs them.
+static MAPPER: OnceLock<Option<Mapper>> = OnceLock::new();
+
+/// Makes the mapping queue on `device`, once.
+fn make_mapper(device: &ID3D12Device) {
+    MAPPER.get_or_init(|| {
+        let desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+            NodeMask: 0,
+        };
+        let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&raw const desc) }
+            .inspect_err(|error| tracing::warn!(target: "d3d12", %error, "no queue of their own for tile mappings; they go to the queue that needs them"))
+            .ok()?;
+        let _ = unsafe { queue.SetName(w!("tile mappings")) };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        Some(Mapper {
+            queue,
+            fence,
+            sent: Mutex::new(Sent::default()),
+        })
+    });
+}
+
 /// A mirror of one arena made a tile at a time.
 #[derive(Debug)]
 pub(crate) struct Sparse {
@@ -103,6 +163,7 @@ impl Sparse {
     /// A sparse mirror of `arena`, its reserved buffer made on `device`;
     /// `None` when the card refuses it.
     pub(crate) fn new(device: &ID3D12Device, arena: &'static Arena) -> Option<&'static Self> {
+        make_mapper(device);
         let desc =
             crate::arena::buffer_desc(arena.bytes(), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let mut buffer: Option<ID3D12Resource> = None;
@@ -142,6 +203,8 @@ impl Sparse {
     /// Gives the arena's pages `[first, first + count)` a tile where they
     /// have none, mapped into the buffer ahead of the next submission's
     /// work; the runs of pages that got one now, as `(first page, count)`.
+    /// The tiles are noted with the waiting mappings locked, so whoever
+    /// sees a page backed and then applies the mappings maps it first.
     pub(crate) fn back(
         &'static self,
         device: &ID3D12Device,
@@ -155,6 +218,7 @@ impl Sparse {
             return Vec::new();
         }
         let mut pool = lock(&self.pool);
+        let mut pending = lock(&PENDING);
         let mut runs: Vec<Run> = Vec::new();
         let mut fresh: Vec<(u64, u64)> = Vec::new();
         for page in first..end {
@@ -187,15 +251,16 @@ impl Sparse {
                 _ => fresh.push((page, 1)),
             }
         }
-        drop(pool);
         if !runs.is_empty() {
-            lock(&PENDING).push(Update {
+            pending.push(Update {
                 resource: self.buffer.clone(),
                 mirror: self,
                 tilings: Vec::new(),
                 runs,
             });
         }
+        drop(pending);
+        drop(pool);
         fresh
     }
 
@@ -472,60 +537,91 @@ pub(crate) fn needed(va: u64, bytes: u64) {
     }
 }
 
-/// Maps on `queue` every mapping waiting, ahead of whatever is submitted
-/// after: the call that comes first in each submission. A resource's runs
-/// in one heap go in one call.
+/// Sends every mapping waiting to the mapping queue, then has `queue` wait
+/// on the GPU for all mappings sent so far, through any queue's call: the
+/// call that comes first in each submission, and before copies into a
+/// mirror's tiles. Without the mapping queue they go to `queue` itself.
 pub(crate) fn apply(queue: &ID3D12CommandQueue) {
+    let Some(Some(mapper)) = MAPPER.get() else {
+        for update in std::mem::take(&mut *lock(&PENDING)) {
+            map(queue, &update);
+        }
+        return;
+    };
+    let mut sent = lock(&mapper.sent);
     let pending = std::mem::take(&mut *lock(&PENDING));
-    for update in pending {
-        let mut heaps: Vec<u32> = update
+    if !pending.is_empty() {
+        for update in &pending {
+            map(&mapper.queue, update);
+        }
+        let value = sent.value + 1;
+        if unsafe { mapper.queue.Signal(&mapper.fence, value) }.is_ok() {
+            sent.value = value;
+            let resources = pending.into_iter().map(|update| update.resource).collect();
+            sent.kept.push_back((value, resources));
+        }
+    }
+    let done = unsafe { mapper.fence.GetCompletedValue() };
+    while sent.kept.front().is_some_and(|&(value, _)| value <= done) {
+        sent.kept.pop_front();
+    }
+    let value = sent.value;
+    let waited = sent.waited.entry(queue.as_raw() as usize).or_insert(0);
+    if *waited < value && unsafe { queue.Wait(&mapper.fence, value) }.is_ok() {
+        *waited = value;
+    }
+}
+
+/// Maps on `queue` the runs of `update`, a resource's runs in one heap in
+/// one call.
+fn map(queue: &ID3D12CommandQueue, update: &Update) {
+    let mut heaps: Vec<u32> = update
+        .runs
+        .iter()
+        .map(|&(_, at, _)| at / HEAP_TILES)
+        .collect();
+    heaps.sort_unstable();
+    heaps.dedup();
+    for index in heaps {
+        let Some(heap) = update.mirror.heap(index) else {
+            continue;
+        };
+        let runs: Vec<Run> = update
             .runs
             .iter()
-            .map(|&(_, at, _)| at / HEAP_TILES)
+            .copied()
+            .filter(|&(_, at, _)| at / HEAP_TILES == index)
             .collect();
-        heaps.sort_unstable();
-        heaps.dedup();
-        for index in heaps {
-            let Some(heap) = update.mirror.heap(index) else {
-                continue;
-            };
-            let runs: Vec<Run> = update
-                .runs
-                .iter()
-                .copied()
-                .filter(|&(_, at, _)| at / HEAP_TILES == index)
-                .collect();
-            let starts: Vec<D3D12_TILED_RESOURCE_COORDINATE> = runs
-                .iter()
-                .map(|&(from, _, _)| coordinate(from, &update.tilings))
-                .collect();
-            let sizes: Vec<D3D12_TILE_REGION_SIZE> = runs
-                .iter()
-                .map(|&(_, _, n)| D3D12_TILE_REGION_SIZE {
-                    NumTiles: n,
-                    ..Default::default()
-                })
-                .collect();
-            let flags: Vec<D3D12_TILE_RANGE_FLAGS> = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
-            let places: Vec<u32> = runs.iter().map(|&(_, at, _)| at % HEAP_TILES).collect();
-            let counts: Vec<u32> = runs.iter().map(|&(_, _, n)| n).collect();
-            let Ok(regions) = u32::try_from(runs.len()) else {
-                continue;
-            };
-            unsafe {
-                queue.UpdateTileMappings(
-                    &update.resource,
-                    regions,
-                    Some(starts.as_ptr()),
-                    Some(sizes.as_ptr()),
-                    &heap,
-                    regions,
-                    Some(flags.as_ptr()),
-                    Some(places.as_ptr()),
-                    Some(counts.as_ptr()),
-                    D3D12_TILE_MAPPING_FLAG_NONE,
-                );
-            }
+        let starts: Vec<D3D12_TILED_RESOURCE_COORDINATE> = runs
+            .iter()
+            .map(|&(from, _, _)| coordinate(from, &update.tilings))
+            .collect();
+        let sizes: Vec<D3D12_TILE_REGION_SIZE> = runs
+            .iter()
+            .map(|&(_, _, n)| D3D12_TILE_REGION_SIZE {
+                NumTiles: n,
+                ..Default::default()
+            })
+            .collect();
+        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
+        let places: Vec<u32> = runs.iter().map(|&(_, at, _)| at % HEAP_TILES).collect();
+        let counts: Vec<u32> = runs.iter().map(|&(_, _, n)| n).collect();
+        let Ok(regions) = u32::try_from(runs.len()) else {
+            continue;
+        };
+        unsafe {
+            queue.UpdateTileMappings(
+                &update.resource,
+                regions,
+                Some(starts.as_ptr()),
+                Some(sizes.as_ptr()),
+                &heap,
+                regions,
+                Some(flags.as_ptr()),
+                Some(places.as_ptr()),
+                Some(counts.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
         }
     }
 }

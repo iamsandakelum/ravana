@@ -392,6 +392,7 @@ pub(crate) fn log() {
         pipelines,
         pipelines_est_mib = mib(pipelines_bytes),
         allocators,
+        allocators_renewed = crate::pool::renewed(),
         lists,
         unattributed_mib = signed_mib(process.private, charged + staging + heap + pipelines_bytes),
         unattributed_pct = (process.private.saturating_sub(charged + staging + heap + pipelines_bytes) * 100)

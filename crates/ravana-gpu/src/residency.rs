@@ -467,6 +467,13 @@ pub(crate) fn release_after(textures: Vec<Arc<HostTexture>>, stamp: &Stamp) {
 }
 
 /// Notes `residence`, of a texture the GPU writes, for the census of how
+/// Notes that shaders sampled the view groups starting at heap indices
+/// `slots` in a frame the GPU has finished: their textures count as used
+/// now, as views written of them do.
+pub(crate) fn sampled(slots: &[u32]) {
+    residence::sampled(slots);
+}
+
 /// those textures share the console's memory.
 pub(crate) fn note_written(residence: &Arc<Residence>) {
     sweep::note_written(residence);
@@ -721,6 +728,8 @@ pub(crate) fn log() {
         unfilled = counted(Counter::Unfilled),
         evicted_unmapped = counted(Counter::EvictedUnmapped),
         evicted_room = counted(Counter::EvictedRoom),
+        sampled_frames = crate::sampled::counts()[0],
+        sampled_groups = crate::sampled::counts()[1],
         evicted_mib = mib(counted(Counter::EvictedBytes)),
         returned = counted(Counter::Returned),
         retired,

@@ -17,6 +17,15 @@ use crate::isa::{Encoding, Instruction, Op, bits, byte, half};
 /// The context dword holding the directory's resource heap index.
 pub(super) const DIRECTORY_SLOT: u32 = 32;
 
+/// The context dword holding the resource heap index of the sampled
+/// bitmap: a bit per resource heap index, set by the programs that read
+/// the view group starting there, so Ravana knows which textures are in
+/// use.
+pub(super) const SAMPLED_SLOT: u32 = 33;
+
+/// The DXIL code of an atomic `or`.
+const ATOMIC_OR: u32 = 2;
+
 /// The context dwords holding the game memory address of the program's
 /// code, low half first: programs read constant tables placed after their
 /// code relative to `s_getpc_b64`.
@@ -154,6 +163,54 @@ impl Translator<'_> {
         let page_mask = self.int(0xFFFF);
         let within = self.binary(Binary::And, low, page_mask);
         (handle, self.binary(Binary::Add, base, within))
+    }
+
+    /// Notes in the sampled bitmap that the view group at resource heap
+    /// index `index` was read: its bit is set with an atomic only while it
+    /// is clear, and once a block for the same index.
+    pub(super) fn mark_sampled(&mut self, index: Value) {
+        let block = self.block;
+        if self.marked.contains(&(block, index)) {
+            return;
+        }
+        self.marked.push((block, index));
+        let types = self.types;
+        let five = self.int(5);
+        let word = self.binary(Binary::LShr, index, five);
+        let four = self.int(4);
+        let offset = self.binary(Binary::Mul, word, four);
+        let low_bits = self.int(31);
+        let low = self.binary(Binary::And, index, low_bits);
+        let one = self.int(1);
+        let bit = self.binary(Binary::Shl, one, low);
+        let sampled = self.sampled;
+        let zero = self.int(0);
+        let loaded = self
+            .load_dwords(sampled, offset, 1)
+            .into_iter()
+            .next()
+            .unwrap_or(zero);
+        let held = self.binary(Binary::And, loaded, bit);
+        let clear = self.compare(Predicate::Eq, held, zero);
+        let parameters = [
+            types.handle,
+            types.int,
+            types.int,
+            types.int,
+            types.int,
+            types.int,
+        ];
+        let _ = self.guarded_value(clear, types.int, |translator| {
+            let undef = translator.module.undef(types.int);
+            let code = translator.int(ATOMIC_OR);
+            translator.call(
+                Operation::AtomicBinOp,
+                types.int,
+                types.int,
+                &parameters,
+                &[sampled, code, offset, undef, undef, bit],
+            )
+        });
     }
 
     /// Loads `count` dwords, at most four, at `offset` of view `handle`.

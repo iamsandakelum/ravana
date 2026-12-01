@@ -52,6 +52,7 @@ mod removal;
 mod residency;
 mod resource;
 mod ring;
+mod sampled;
 mod sampler;
 mod signature;
 mod slab;

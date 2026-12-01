@@ -218,6 +218,7 @@ fn stopped(list: &D3D12_AUTO_BREADCRUMB_NODE, done: u32) {
         .take(done as usize)
         .filter(|&&operation| is_work(operation))
         .count();
+    let stop = done as usize;
     tracing::error!(
         target: "d3d12",
         queue = text(PCSTR(list.pCommandQueueDebugNameA)),
@@ -227,6 +228,8 @@ fn stopped(list: &D3D12_AUTO_BREADCRUMB_NODE, done: u32) {
         work_done,
         last_done = at(done.checked_sub(1)),
         stopped_at = at(Some(done)),
+        first = operations(history, 0..8),
+        around = operations(history, stop.saturating_sub(4)..stop.saturating_add(4)),
         "a list the device did not finish"
     );
     let markers = history
@@ -286,6 +289,18 @@ fn wide(text: PCWSTR) -> String {
         return String::new();
     }
     unsafe { text.to_string() }.unwrap_or_default()
+}
+
+/// The names of the operations of `history` in `range`, in order.
+fn operations(history: &[D3D12_AUTO_BREADCRUMB_OP], range: std::ops::Range<usize>) -> String {
+    let end = range.end.min(history.len());
+    history
+        .get(range.start.min(end)..end)
+        .unwrap_or_default()
+        .iter()
+        .map(|&operation| operation_name(operation))
+        .collect::<Vec<_>>()
+        .join(" > ")
 }
 
 /// Whether `operation` draws, dispatches, copies or builds.
