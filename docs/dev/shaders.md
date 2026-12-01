@@ -247,5 +247,10 @@ gigabytes of memory, so run it on a machine you are not using for anything else.
 
 `ravana shaders --show <text>` prints the machine code of the programs whose name
 contains the text, or whose digest (as the logs name programs) starts with it.
+It also translates each one and says where the PC program's size went: the PC
+instructions each console opcode emitted, the costliest first, counted before
+the module is folded (casts between integer and float registers, which cost
+the card nothing, included). Pair it with `RAVANA_GPU_TIMES=1`, whose log names
+the programs the card's time goes to, to see why a pass is slow.
 
 All 26,084 programs in the supported build translate and validate.

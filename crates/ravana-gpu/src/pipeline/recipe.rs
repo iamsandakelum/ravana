@@ -340,9 +340,9 @@ pub(crate) struct StageInfo {
     /// builder: a compute program that reads its root parameters from a
     /// spilled table, as only the builder's do.
     pub(crate) builder: bool,
-    /// Whether its program resolves the diffuse light the stand-in sets
-    /// after it ([`crate::ambient::follows`]).
-    pub(crate) ambient: bool,
+    /// The part its program plays for the stand-in for the diffuse light,
+    /// which runs after it ([`crate::ambient::role`]).
+    pub(crate) ambient: Option<crate::ambient::Role>,
 }
 
 impl StageInfo {
@@ -361,7 +361,7 @@ impl StageInfo {
             layout: Arc::from(Vec::new()),
             group: [0; 3],
             builder: false,
-            ambient: false,
+            ambient: None,
         }
     }
 
@@ -516,7 +516,7 @@ pub(crate) mod tests {
             layout: Arc::from(Vec::new()),
             group: [0; 3],
             builder: false,
-            ambient: false,
+            ambient: None,
         };
         let root = console_root();
         let inputs = RootInputs {

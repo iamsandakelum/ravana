@@ -315,6 +315,19 @@ sequenceDiagram
   (minimised, behind the lock screen, or on a display that is off) takes no
   frames, and the game keeps its own clock until the window is visible again.
 
+The game lights rooms with rays it traces through structures its own builder
+makes on the GPU. The builder hung this laptop's card, so it is off, and the
+rays find nothing: the program that resolves the screen probes' diffuse light
+would leave rooms black where no lamp or the sun reaches. Ravana records a few
+passes of its own after the game's programs (`ambient.rs`). After the program
+that keeps the light visible surfaces send out, it averages that light over
+64 by 36 cells of the picture and keeps a slow mean of it. After the resolve,
+it places the cells in the room from the scene's depth, gathers their light at
+160 by 90 points of the picture as a mean and a direction per colour, and
+raises each texel's light to what the points around it at its depth send
+along its normal, darker in creases. The game's own light is kept between once
+and four times that estimate, so a lamp still lights what is near it.
+
 ## Shaders and pipelines
 
 The game ships its shaders as RDNA2 (GFX10.3) machine code inside its shader

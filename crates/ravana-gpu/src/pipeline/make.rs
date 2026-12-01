@@ -741,7 +741,11 @@ fn stage_info(translated: &Translated, parameter: u32, digest: [u8; 16]) -> Stag
         layout: Arc::from(translated.layout.as_slice()),
         group: translated.group,
         builder: translated.kind == ProgramKind::Compute && translated.spill_from != 0,
-        ambient: translated.kind == ProgramKind::Compute && crate::ambient::follows(&digest),
+        ambient: if translated.kind == ProgramKind::Compute {
+            crate::ambient::role(&digest)
+        } else {
+            None
+        },
     }
 }
 

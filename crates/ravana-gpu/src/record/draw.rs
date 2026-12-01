@@ -418,6 +418,10 @@ impl Dropped {
 /// How many reasons a draw or dispatch is dropped for.
 const REASONS: usize = 15;
 
+/// The heap index past the groups of views of nothing: a T# naming a group
+/// before it names nothing.
+const NOTHING: u32 = crate::group::NULL_GROUPS + 9;
+
 /// Draws and dispatches dropped since the last count, by reason.
 static DROPS: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
 
@@ -1328,23 +1332,55 @@ impl Recorder {
         }
     }
 
-    /// After a dispatch recorded into `list`: when its program resolves the
-    /// diffuse light the stand-in sets ([`crate::ambient`]), the stand-in
-    /// is recorded over the light it wrote, and the compute state is set
-    /// again before the next dispatch.
+    /// After a dispatch recorded into `list`: when its program is one the
+    /// stand-in for the diffuse light follows ([`crate::ambient`]), the
+    /// stand-in's passes are recorded over the image it wrote, and the
+    /// compute state is set again before the next dispatch.
     fn after_dispatch(&mut self, list: &ID3D12GraphicsCommandList7) {
-        let follows = self
+        let role = self
             .state
             .pipeline
             .as_ref()
             .and_then(|pipeline| pipeline.built())
             .and_then(|built| built.as_ref().ok())
             .and_then(|built| built.stages.first())
-            .is_some_and(|stage| stage.ambient);
-        if !follows {
+            .and_then(|stage| stage.ambient);
+        let Some(role) = role else {
+            return;
+        };
+        let Some(image) = self.compute_view(role.image()) else {
+            return;
+        };
+        let Some((group, true)) = crate::group::named(&image) else {
+            return;
+        };
+        if group < NOTHING || crate::group::class_of(&image) != role.class() {
             return;
         }
-        let (slot, dword) = crate::ambient::LIGHT;
+        let [width, height] = crate::group::extent(&image);
+        let depth = (role == crate::ambient::Role::Resolve)
+            .then(|| self.compute_view(crate::ambient::DEPTH))
+            .flatten()
+            .and_then(|words| match crate::group::named(&words) {
+                Some((depth, false)) if depth >= NOTHING && crate::group::class_of(&words) == 0 => {
+                    Some((depth, crate::group::extent(&words)))
+                }
+                _ => None,
+            });
+        let views = crate::ambient::Views {
+            image: (group, [width, height, (image[4] & 0x1FFF) + 1]),
+            depth,
+        };
+        if crate::ambient::record(list, role, views) {
+            self.bound.roots[COMPUTE] = false;
+            self.bound.pipeline = 0;
+            self.bound.compute = None;
+        }
+    }
+
+    /// The T# at dword `dword` of the table the bound compute root
+    /// parameter `slot` names, when it can be read.
+    fn compute_view(&self, (slot, dword): (usize, u64)) -> Option<[u32; 8]> {
         let table = self.state.roots[COMPUTE]
             .arguments
             .get(slot)
@@ -1354,17 +1390,9 @@ impl Recorder {
         if table == 0
             || !usize::try_from(at).is_ok_and(|address| ravana_sys::vm::readable(address, 32))
         {
-            return;
+            return None;
         }
-        let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
-        let Some((group, true)) = crate::group::named(&words) else {
-            return;
-        };
-        if crate::ambient::record(list, group, crate::group::extent(&words)) {
-            self.bound.roots[COMPUTE] = false;
-            self.bound.pipeline = 0;
-            self.bound.compute = None;
-        }
+        Some(unsafe { (at as *const [u32; 8]).read_unaligned() })
     }
 
     /// The textures the bound compute pipeline's tables give it written

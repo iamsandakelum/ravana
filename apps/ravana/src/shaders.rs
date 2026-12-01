@@ -1353,7 +1353,8 @@ fn translated(
     signatures: &Signatures,
     card: Option<&(ravana_d3d::Gpu, Vec<u8>)>,
 ) -> Result<String> {
-    let translation = match translate::translate(program, signatures) {
+    let (translated, tally) = translate::translate_tallied(program, signatures);
+    let translation = match translated {
         Ok(translation) => translation,
         Err(refusal) => return Ok(format!("  not translated: {refusal}\n\n")),
     };
@@ -1377,6 +1378,18 @@ fn translated(
         path.display(),
         bytes(translation.container.len() as u64)
     );
+    let emitted: usize = tally.iter().map(|&(_, _, pc)| pc).sum();
+    let _ = writeln!(
+        out,
+        "  PC instructions emitted by console opcode, {emitted} in all, before folding:"
+    );
+    for &(opcode, count, pc) in tally.iter().take(16) {
+        let _ = writeln!(
+            out,
+            "    {pc:>7}  {opcode} x{count} ({} each)",
+            pc / count.max(1)
+        );
+    }
     if let Some((gpu, pixel)) = card {
         let started = std::time::Instant::now();
         let built = build_pipeline(gpu, translation.kind, &translation.container, pixel);

@@ -33,6 +33,7 @@ mod scalar;
 mod sdwa;
 mod split;
 mod ssa;
+mod tally;
 mod typed;
 mod uniform;
 mod vector;
@@ -355,6 +356,20 @@ pub fn translate(program: &Program, signatures: &Signatures) -> Result<Translati
     translate_with(program, signatures, &instructions, &blocks, None)
 }
 
+/// The PC instructions a translation emitted by console opcode: the
+/// opcode, its instructions in the program and the PC instructions they
+/// took, largest first, before the module is folded.
+pub type Tally = Vec<(&'static str, usize, usize)>;
+
+/// Translates `program` as [`translate`] does, and counts by console
+/// opcode the PC instructions the translation emitted.
+pub fn translate_tallied(
+    program: &Program,
+    signatures: &Signatures,
+) -> (Result<Translation, Refusal>, Tally) {
+    tally::tallied(|| translate(program, signatures))
+}
+
 /// Translates `program` as [`translate`] does, but with each PC lane
 /// carrying both halves of a wave of 64.
 ///
@@ -428,6 +443,7 @@ fn translate_with(
     blocks: &[BasicBlock],
     split: Option<&split::Plan>,
 ) -> Result<Translation, Refusal> {
+    tally::restart();
     let mut translator = Translator::new(program);
     if let Some(plan) = split {
         translator.barriers.clone_from(&plan.barriers);
@@ -1646,7 +1662,12 @@ impl<'a> Translator<'a> {
             self.round16 = modes.get(node).copied().flatten();
             self.pin_zeros(zeros.get(node).copied().unwrap_or_default());
             for instruction in &instructions[block.start..block.end] {
+                let before = self.module.instructions.len();
                 self.lower(instruction)?;
+                tally::note(
+                    instruction.name(),
+                    self.module.instructions.len().saturating_sub(before),
+                );
             }
             self.lower_exit(&mut flow, node, block, &instructions[block.end - 1])?;
         }

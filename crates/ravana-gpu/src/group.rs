@@ -201,6 +201,12 @@ pub(crate) const fn named(words: &[u32; 8]) -> Option<(u32, bool)> {
     Some((words[7], (words[6] >> 27) & 1 != 0))
 }
 
+/// The numeric class of the view a T# Ravana wrote names, as [`words`]
+/// puts it: 0 for float, 1 for unsigned and 2 for signed integers.
+pub(crate) const fn class_of(words: &[u32; 8]) -> u32 {
+    (words[6] >> 25) & 3
+}
+
 /// The width and height of the first level of the texture a T# Ravana
 /// wrote describes, as [`words`] puts them.
 pub(crate) const fn extent(words: &[u32; 8]) -> [u32; 2] {
