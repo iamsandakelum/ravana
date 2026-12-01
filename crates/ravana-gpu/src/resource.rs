@@ -979,6 +979,20 @@ pub(crate) unsafe fn buffer_address(resource: *mut c_void) -> Option<u64> {
     (state.desc.dimension == BUFFER).then_some(state.address)
 }
 
+/// The title memory a texture `resource` lies in, for traces; `None` for
+/// a buffer or anything not Ravana's.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's.
+pub(crate) unsafe fn texture_address(resource: *mut c_void) -> Option<u64> {
+    if resource.is_null() {
+        return None;
+    }
+    let state = unsafe { Object::<ResourceState>::get(resource) };
+    (state.desc.dimension != BUFFER).then_some(state.address)
+}
+
 /// A reference to one of the game's resources, which keeps its memory
 /// alive while work reads it, given back when dropped.
 #[derive(Debug)]

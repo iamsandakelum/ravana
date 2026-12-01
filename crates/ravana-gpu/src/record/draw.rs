@@ -185,6 +185,46 @@ fn describe_descriptor(at: u64) -> String {
     }
 }
 
+/// The most texels of a render target whose title memory a traced draw
+/// logs.
+const TINY_TEXELS: u64 = 4;
+
+/// Logs, in traced frame `frame`, the first 16 bytes of the title memory
+/// of render target `resource` when it is tiny: what the game's CPU left
+/// there, such as a first exposure it seeds, which the PC texture of a
+/// texture the GPU writes does not take.
+#[cold]
+fn log_tiny_target(frame: u64, resource: u64) {
+    let console = std::ptr::with_exposed_provenance_mut(usize::try_from(resource).unwrap_or(0));
+    let Some(texture) = (unsafe { crate::residency::current(console) }) else {
+        return;
+    };
+    let desc = unsafe { texture.resource().GetDesc() };
+    if desc.Width.saturating_mul(u64::from(desc.Height)) > TINY_TEXELS {
+        return;
+    }
+    let Some(address) = (unsafe { crate::resource::texture_address(console) }) else {
+        return;
+    };
+    if !usize::try_from(address).is_ok_and(|at| ravana_sys::vm::readable(at, 16)) {
+        return;
+    }
+    let words = unsafe {
+        std::ptr::with_exposed_provenance::<[f32; 4]>(usize::try_from(address).unwrap_or(0))
+            .read_unaligned()
+    };
+    tracing::info!(
+        target: "d3d12",
+        frame,
+        resource = format_args!("{resource:#x}"),
+        address = format_args!("{address:#x}"),
+        size = format_args!("{}x{}", desc.Width, desc.Height),
+        format = desc.Format.0,
+        ?words,
+        "a tiny target's title memory holds"
+    );
+}
+
 /// `bytes` in lowercase hexadecimal.
 fn hex(bytes: &[u8]) -> String {
     bytes
@@ -1358,6 +1398,7 @@ impl Recorder {
         if dropped.is_none() && name_draws(name) {
             for view in &state.targets[..state.target_count] {
                 crate::trace::touch(view.resource, view.format, "drawn");
+                log_tiny_target(frame, view.resource);
             }
             if let Some(view) = state.depth {
                 crate::trace::touch(view.resource, view.format, "depth");
