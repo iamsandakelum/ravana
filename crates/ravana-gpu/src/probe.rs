@@ -107,7 +107,7 @@ fn resolves(memory: &Title, page: usize) -> bool {
     let Some((arena, offset)) = memory.locate(page) else {
         return false;
     };
-    let Some(placed) = arena.placed() else {
+    let Some(placed) = arena.gpu_side() else {
         return false;
     };
     memory
@@ -194,7 +194,7 @@ pub(crate) fn pass(gpu: &mut Gpu, memory: &Title, pages: &[usize]) -> Result<Out
         );
         let opened = memory
             .locate(page)
-            .is_some_and(|(arena, _)| arena.placed().is_some());
+            .is_some_and(|(arena, _)| arena.gpu_side().is_some());
         if opened && !resolves(memory, page) {
             outcome.unresolved += 1;
         }

@@ -644,6 +644,7 @@ impl HostQueue {
                 unsafe {
                     list.CopyBufferRegion(card.buffer(), 0, place.buffer(), 0, arena.bytes());
                 }
+                arena.sent_whole();
             }
         }
         for (arena, runs) in &send.runs {

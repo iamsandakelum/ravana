@@ -224,7 +224,11 @@ each 4 KiB page faults into Ravana's handler, which notes the page and makes it
 writable, and before each submission the written pages are made read-only
 again and sent to the card ahead of the submission's work. Fixed-function
 writes the CPU reads back (copies into buffers, query resolves, values and
-fences written at the end of the pipe) land in the PC's memory as well.
+fences written at the end of the pipe) land in the PC's memory as well,
+through small heaps over just the 2 MiB blocks they write. Once the pool has
+gone up to the card whole and every queue is past the work that could still
+name its PC side, the heap over that side is released: its 2.2 GB are no
+longer pinned, and Windows pages them like any other memory.
 
 > [!NOTE]
 > Video memory is the hard limit on an 8 GB card. Which PC textures exist, at

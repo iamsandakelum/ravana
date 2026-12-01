@@ -7,11 +7,19 @@
 //! window's last page stays inside it, as programs locate an access by its
 //! first byte. The page directory names a window and an offset in it for
 //! every page the game maps.
+//!
+//! An arena that comes to live on the card keeps its heap only until its
+//! whole memory has gone up to the mirror and every queue has passed the
+//! work that could still name it; the heap is released then, so its pages
+//! are the PC's to page again (evicting it is not enough: the driver keeps
+//! the pages of a heap opened on existing memory locked until it goes).
+//! What fixed-function work writes for the CPU to read back lands through
+//! small heaps over just the blocks it writes.
 
 use std::ops::Range;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use ravana_core::memory::Class;
 use ravana_sys::section::{Section, View};
@@ -26,6 +34,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DE
 use windows::core::Interface;
 
 use crate::directory::{self, offset_of, view_of};
+use crate::timeline::Stamp;
 use crate::views::Views;
 
 /// Bytes of a window: where one raw view starts after the previous one.
@@ -34,6 +43,18 @@ pub(crate) const WINDOW: u64 = 256 << 20;
 /// Bytes a window reaches past its end, so an access starting in its last
 /// page stays inside it.
 pub(crate) const OVERLAP: u64 = 64 << 10;
+
+/// Bytes of the blocks a heap beside the mirror covers.
+const BESIDE: u64 = 2 << 20;
+
+/// How long after its whole memory went up to the mirror an arena's heap
+/// is kept, for work recorded before that names it.
+const RELEASE_GRACE: Duration = Duration::from_secs(2);
+
+/// Locks `mutex`, poisoned or not.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Where the views arenas are opened from go: above every address the game
 /// is given.
@@ -111,8 +132,9 @@ pub(crate) struct Arena {
     /// Where its memory lives.
     tier: Tier,
     /// The heap and buffer, once opened on the device; `None` when the
-    /// device refused them.
-    placed: OnceLock<Option<Placed>>,
+    /// device refused them. Kept apart so they can be released while the
+    /// arena lives on ([`Arena::release_when_done`]).
+    placed: OnceLock<Option<&'static Placed>>,
     /// The buffer over its mirror on the card, once shaders reach its
     /// memory there ([`Arena::live_on_card`]).
     card: OnceLock<Placed>,
@@ -122,6 +144,15 @@ pub(crate) struct Arena {
     retired: AtomicBool,
     /// The classes it was shown with, a bit each ([`class_bit`]).
     classes: AtomicU8,
+    /// Small heaps over parts of the section, opened once it lives on the
+    /// card for fixed-function work that writes what the CPU reads back:
+    /// each its first byte, the byte past it, and the heap.
+    besides: Mutex<Vec<(u64, u64, &'static Placed)>>,
+    /// When its whole memory went up to the mirror, and the stamp of every
+    /// queue taken once [`RELEASE_GRACE`] had passed since.
+    sent_whole: Mutex<(Option<Instant>, Option<Stamp>)>,
+    /// Whether the heap over the whole section is released.
+    released: AtomicBool,
     /// Ravana's whole view of the section, above the game's addresses: the
     /// heap is opened from it and the CPU reads the memory through it,
     /// even where the game keeps it from the CPU. Dropped after the heap.
@@ -153,6 +184,9 @@ impl Arena {
             open_micros: AtomicU64::new(0),
             retired: AtomicBool::new(false),
             classes: AtomicU8::new(0),
+            besides: Mutex::new(Vec::new()),
+            sent_whole: Mutex::new((None, None)),
+            released: AtomicBool::new(false),
             view,
         })
     }
@@ -206,6 +240,95 @@ impl Arena {
     /// Whether its memory lives on the card.
     pub(crate) fn on_card(&self) -> bool {
         self.card.get().is_some()
+    }
+
+    /// Notes that its whole memory went up to the mirror in work submitted
+    /// now.
+    pub(crate) fn sent_whole(&self) {
+        let mut sent = lock(&self.sent_whole);
+        if sent.0.is_none() {
+            sent.0 = Some(Instant::now());
+        }
+    }
+
+    /// Releases the heap over the whole section once its memory lives on
+    /// the card, went up to the mirror whole, [`RELEASE_GRACE`] passed and
+    /// every queue passed the work submitted by then: nothing reaches the
+    /// section through that heap any more, and its pages are pinned no
+    /// more. Returns whether it was released now.
+    pub(crate) fn release_when_done(&self) -> bool {
+        if !self.on_card() || self.released.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(&Some(placed)) = self.placed.get() else {
+            return false;
+        };
+        let mut sent = lock(&self.sent_whole);
+        let Some(when) = sent.0 else {
+            return false;
+        };
+        if when.elapsed() < RELEASE_GRACE {
+            return false;
+        }
+        let Some(stamp) = sent.1 else {
+            sent.1 = Some(Stamp::now());
+            return false;
+        };
+        if !stamp.passed() {
+            return false;
+        }
+        self.released.store(true, Ordering::Release);
+        drop(unsafe { Box::from_raw(std::ptr::from_ref(placed).cast_mut()) });
+        crate::ledger::arena(self.bytes, false);
+        true
+    }
+
+    /// Where fixed-function work writes `[offset, offset + bytes)` of the
+    /// section in the PC's memory while it lives on the card, for the CPU to
+    /// read: a small heap over the blocks of [`BESIDE`] bytes holding it,
+    /// opened the first time and kept. The buffer, the offset in it and the
+    /// GPU address.
+    pub(crate) fn beside(
+        &self,
+        device: &ID3D12Device,
+        offset: u64,
+        bytes: u64,
+    ) -> Option<(&'static ID3D12Resource, u64, u64)> {
+        let end = offset.checked_add(bytes.max(1))?;
+        if end > self.bytes {
+            return None;
+        }
+        let mut besides = lock(&self.besides);
+        if let Some(&(start, _, placed)) = besides
+            .iter()
+            .find(|&&(start, stop, _)| start <= offset && end <= stop)
+        {
+            return Some((
+                placed.buffer(),
+                offset - start,
+                placed.gpu() + offset - start,
+            ));
+        }
+        let start = offset & !(BESIDE - 1);
+        let stop = end.next_multiple_of(BESIDE).min(self.bytes);
+        let at = self
+            .view
+            .as_ptr()
+            .cast_const()
+            .wrapping_add(usize::try_from(start).ok()?);
+        let placed = place_at(device, at, stop - start)
+            .inspect_err(|error| {
+                tracing::warn!(target: "d3d12", section = self.id, offset, %error, "no heap beside memory living on the card; the CPU will not see what the GPU writes there");
+            })
+            .ok()?;
+        crate::ledger::arena(stop - start, true);
+        let placed: &'static Placed = Box::leak(Box::new(placed));
+        besides.push((start, stop, placed));
+        Some((
+            placed.buffer(),
+            offset - start,
+            placed.gpu() + offset - start,
+        ))
     }
 
     /// Where the GPU reaches its memory: the buffer over its mirror on the
@@ -322,7 +445,7 @@ impl Arena {
                 let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 self.open_micros.store(micros.max(1), Ordering::Relaxed);
                 crate::ledger::arena(self.bytes, true);
-                Some(placed)
+                Some(&*Box::leak(Box::new(placed)))
             })
             .is_some()
     }
@@ -355,9 +478,13 @@ impl Arena {
         self.retired.load(Ordering::Acquire)
     }
 
-    /// The heap and buffer, once opened.
+    /// The heap and buffer over the whole section, once opened and until
+    /// released.
     pub(crate) fn placed(&self) -> Option<&Placed> {
-        self.placed.get().and_then(Option::as_ref)
+        if self.released.load(Ordering::Acquire) {
+            return None;
+        }
+        self.placed.get().copied().flatten()
     }
 
     /// Writes the view of nothing over its windows.
@@ -369,10 +496,16 @@ impl Arena {
 }
 
 impl Drop for Arena {
-    /// Counts its memory no longer pinned, when it was open.
+    /// Lets its heap go and counts its memory no longer pinned, when it was
+    /// open and not released, and lets the heaps beside its mirror go.
     fn drop(&mut self) {
-        if self.placed().is_some() {
+        if let Some(placed) = self.placed() {
             crate::ledger::arena(self.bytes, false);
+            drop(unsafe { Box::from_raw(std::ptr::from_ref(placed).cast_mut()) });
+        }
+        for (start, stop, placed) in std::mem::take(&mut *lock(&self.besides)) {
+            crate::ledger::arena(stop - start, false);
+            drop(unsafe { Box::from_raw(std::ptr::from_ref(placed).cast_mut()) });
         }
     }
 }
@@ -390,10 +523,20 @@ pub(crate) fn place(
     view: &View,
     bytes: u64,
 ) -> windows::core::Result<Placed> {
+    place_at(device, view.as_ptr().cast_const(), bytes)
+}
+
+/// Opens the `bytes` of a view of Ravana's own from `at` on, a multiple of
+/// 64 KiB from a 64 KiB line, as a heap on `device`, and places a buffer
+/// over all of it that shaders read and write.
+///
+/// # Errors
+///
+/// As [`place`].
+fn place_at(device: &ID3D12Device, at: *const u8, bytes: u64) -> windows::core::Result<Placed> {
     let size = usize::try_from(bytes).map_err(|_| windows::core::Error::from(E_FAIL))?;
     let opener: ID3D12Device13 = device.cast()?;
-    let heap: ID3D12Heap =
-        unsafe { opener.OpenExistingHeapFromAddress1(view.as_ptr().cast_const().cast(), size) }?;
+    let heap: ID3D12Heap = unsafe { opener.OpenExistingHeapFromAddress1(at.cast(), size) }?;
     let desc = buffer_desc(
         bytes,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
@@ -476,5 +619,82 @@ mod tests {
         );
         assert!(Arena::windows_for(0).is_none());
         assert_eq!(Arena::windows_for(WINDOW + 1), Some(2));
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        /// Windows' system information query.
+        fn NtQuerySystemInformation(
+            class: u32,
+            info: *mut u64,
+            bytes: u32,
+            written: *mut u32,
+        ) -> i32;
+    }
+
+    /// MiB of the PC's pages on no process's hands once this process's
+    /// working set is emptied and Windows had a moment: zeroed, free,
+    /// modified and standby pages. Pages a driver holds locked are on none
+    /// of these lists. `None` when Windows does not say.
+    fn pages_let_go() -> Option<u64> {
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        let process = unsafe { GetCurrentProcess() };
+        let _ = unsafe { SetProcessWorkingSetSize(process, usize::MAX, usize::MAX) };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut lists = [0_u64; 22];
+        let status = unsafe {
+            NtQuerySystemInformation(0x50, lists.as_mut_ptr(), 22 * 8, std::ptr::null_mut())
+        };
+        (status >= 0)
+            .then(|| (lists[0] + lists[1] + lists[2] + lists[5..13].iter().sum::<u64>()) >> 8)
+    }
+
+    /// Measures whether an opened arena's heap lets its pages go back on
+    /// Windows' lists, where locked pages never are, when it is evicted and
+    /// when it is released: 1 GiB written, then the lists read with the
+    /// heap resident, evicted, and released. On the RTX 5070 Laptop's
+    /// driver opening locked 1,060 MiB, evicting gave none of it back and
+    /// releasing gave back 1,023: releasing is what unpins. Run by hand on
+    /// the card.
+    #[test]
+    #[ignore = "a measurement on the card"]
+    #[expect(
+        clippy::print_stderr,
+        reason = "the measurement is what the test is for"
+    )]
+    #[expect(
+        clippy::used_underscore_binding,
+        reason = "the test evicts the heap an arena only keeps"
+    )]
+    fn releasing_an_opened_heap_lets_its_pages_go() {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
+        use windows::core::Interface;
+        let Some(card) = crate::host::card() else {
+            return;
+        };
+        let bytes: u64 = 1 << 30;
+        let section = Section::new(usize::try_from(bytes).unwrap()).unwrap();
+        let arena = Arena::new(0x6A_0100, section, bytes, 950).unwrap();
+        for at in (0..usize::try_from(bytes).unwrap()).step_by(4096) {
+            let page = arena.view.as_ptr().wrapping_add(at);
+            unsafe { page.write_volatile(1) };
+        }
+        let written = pages_let_go();
+        let placed = super::place(card.device(), &arena.view, bytes).unwrap();
+        let resident = pages_let_go();
+        let pageable: ID3D12Pageable = placed._heap.cast().unwrap();
+        unsafe { card.device().Evict(&[Some(pageable.clone())]) }.unwrap();
+        let evicted = pages_let_go();
+        drop(pageable);
+        drop(placed);
+        let released = pages_let_go();
+        eprintln!(
+            "MiB of pages on Windows' lists: {written:?} written, {resident:?} with the heap resident, {evicted:?} evicted, {released:?} released"
+        );
+        assert!(
+            released
+                .zip(resident)
+                .is_none_or(|(released, resident)| released > resident + 512)
+        );
     }
 }

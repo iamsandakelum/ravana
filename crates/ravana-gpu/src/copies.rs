@@ -524,6 +524,9 @@ impl Upload<'_> {
         if !at.is_multiple_of(staging::ALIGNMENT) {
             return None;
         }
+        if arena.on_card() {
+            return None;
+        }
         let placed = arena.placed()?;
         Some(Copy {
             texture: self.texture.resource().clone(),

@@ -290,8 +290,9 @@ impl Title {
 
     /// Where `[va, va + bytes)` lies in the PC's memory when the arena
     /// holding it lives on the card: fixed-function work writing it writes
-    /// there too, so the game's CPU reads what it wrote (results it reads
-    /// back, values it waits on). `None` for memory not living on the card.
+    /// there too, through a small heap over the blocks holding it, so the
+    /// game's CPU reads what it wrote (results it reads back, values it
+    /// waits on). `None` for memory not living on the card.
     pub(crate) fn resolve_beside(&self, va: u64, bytes: u64) -> Option<Resolved> {
         let resolved = self.resolve(va, bytes)?;
         let page = usize::try_from(va >> PAGE_BITS).ok()?;
@@ -299,11 +300,12 @@ impl Title {
         if !arena.on_card() {
             return None;
         }
-        let placed: &'static Placed = arena.placed()?;
+        let device = &self.host.get()?.device;
+        let (buffer, offset, gpu) = arena.beside(device, resolved.offset, bytes)?;
         Some(Resolved {
-            buffer: placed.buffer(),
-            offset: resolved.offset,
-            gpu: placed.gpu() + resolved.offset,
+            buffer,
+            offset,
+            gpu,
         })
     }
 
@@ -346,6 +348,18 @@ impl Title {
     /// then. Returns how many it freed.
     pub(crate) fn reclaim(&self) -> usize {
         let mut book = self.book();
+        if self.host.get().is_some() {
+            for arena in book.arenas.values() {
+                if arena.release_when_done() {
+                    tracing::info!(
+                        target: "d3d12",
+                        section = arena.id(),
+                        mib = arena.bytes() >> 20,
+                        "memory living on the card is no longer pinned in the PC's: its heap there is released"
+                    );
+                }
+            }
+        }
         let mut freed = 0;
         while let Some(retired) = book.retired.front() {
             let ready = retired.since.elapsed() >= RETIRED_GRACE
@@ -630,7 +644,7 @@ impl Title {
         let Some(shown) = self.window_arena(index) else {
             return 0;
         };
-        if shown.placed().is_none() {
+        if shown.gpu_side().is_none() {
             return 0;
         }
         let start = u64::from(index.saturating_sub(shown.windows().start)) * arena::WINDOW;
@@ -815,7 +829,7 @@ impl Title {
         let opened = book
             .arenas
             .values()
-            .filter(|arena| arena.placed().is_some())
+            .filter(|arena| arena.gpu_side().is_some())
             .count();
         let writes = self.directory.writes();
         let (rate, due) = match book.reported {
