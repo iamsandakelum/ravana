@@ -21,6 +21,7 @@ use ravana_shader::archive::{self, Record};
 use ravana_shader::container::{Container, Tag};
 use ravana_shader::dxil::container::Kind;
 use ravana_shader::isa::{self, Encoding};
+use ravana_shader::kept;
 use ravana_shader::native::{self, Program, Stage, StageIo};
 use ravana_shader::pack::{self, Pack};
 use ravana_shader::signature::{Signature, SignatureElement, Signatures};
@@ -455,6 +456,125 @@ pub(crate) fn census(config: &Config, check: bool) -> Result<String> {
         out.push_str(&check_pipelines(&tally.kept)?);
     }
     Ok(out)
+}
+
+/// The file among the kept programs saying every program of the archive
+/// is kept, and how many.
+const ALL_KEPT: &str = "all-kept.txt";
+
+/// What translating the archive's programs ahead of play did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ahead {
+    /// Programs translated now.
+    pub(crate) made: u64,
+    /// Programs kept before.
+    pub(crate) kept: u64,
+    /// Programs the translator does not take, now or before.
+    pub(crate) refused: u64,
+}
+
+/// Translates every program of the archive at `archive` that is not kept
+/// under `cache` yet, on every core, and keeps it where the runtime reads
+/// it, counting its containers on `stage`. Once every program is kept, a
+/// mark says so and later calls only read it.
+///
+/// # Errors
+///
+/// Returns an error when the archive cannot be read or the mark written.
+pub(crate) fn keep_all(archive: &Path, cache: &Path, stage: &progress::Stage) -> Result<Ahead> {
+    let mark = cache.join(kept::SHADERS).join(ALL_KEPT);
+    if mark.is_file() {
+        stage.begin(1);
+        stage.finish();
+        return Ok(Ahead::default());
+    }
+    let data = std::fs::read(archive).with_context(|| format!("reading {}", archive.display()))?;
+    let records: Vec<Record<'_>> = archive::records(&data).collect();
+    stage.begin(records.len() as u64);
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
+    let ahead = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK)
+                    .spawn_scoped(scope, || keep_some(&records, &next, cache, stage))
+                    .ok()
+            })
+            .collect();
+        workers
+            .into_iter()
+            .filter_map(|worker| worker.join().ok())
+            .fold(Ahead::default(), |all, one| Ahead {
+                made: all.made + one.made,
+                kept: all.kept + one.kept,
+                refused: all.refused + one.refused,
+            })
+    });
+    stage.finish();
+    std::fs::create_dir_all(cache.join(kept::SHADERS))
+        .and_then(|()| {
+            std::fs::write(
+                &mark,
+                format!(
+                    "{}
+",
+                    ahead.made + ahead.kept
+                ),
+            )
+        })
+        .with_context(|| format!("writing {}", mark.display()))?;
+    Ok(ahead)
+}
+
+/// Translates and keeps the programs of the records `next` hands out until
+/// none are left, as [`keep_all`] does; what it did.
+fn keep_some(
+    records: &[Record<'_>],
+    next: &AtomicUsize,
+    cache: &Path,
+    stage: &progress::Stage,
+) -> Ahead {
+    let mut ahead = Ahead::default();
+    while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
+        if let Ok(container) = record.unpack() {
+            keep_container(&container, cache, &mut ahead);
+        }
+        stage.advance(1);
+    }
+    ahead
+}
+
+/// Translates and keeps each program of `bytes`, a container, not kept
+/// under `cache` yet, counting what it did in `ahead`.
+fn keep_container(bytes: &[u8], cache: &Path, ahead: &mut Ahead) {
+    let digest = kept::digest_of(bytes);
+    let Ok(container) = Container::parse(bytes) else {
+        return;
+    };
+    let Ok(signatures) = kept::signatures_of(&container) else {
+        return;
+    };
+    let programs = [Tag::DXIL, Tag::STAT, Tag::ACCC]
+        .into_iter()
+        .find_map(|tag| container.part(tag))
+        .map(native::programs)
+        .transpose()
+        .unwrap_or_default()
+        .unwrap_or_default();
+    for program in &programs {
+        if kept::file(cache, &digest, program.stage).is_file() {
+            ahead.kept += 1;
+            continue;
+        }
+        let result = kept::make(program, &signatures).map(|(made, _)| made);
+        if result.is_err() {
+            ahead.refused += 1;
+        } else {
+            ahead.made += 1;
+        }
+        let _ = kept::store(cache, &digest, program.stage, &result);
+    }
 }
 
 /// A pixel program writing zero to render target 0, translated from

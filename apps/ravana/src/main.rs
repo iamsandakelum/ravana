@@ -117,6 +117,7 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
                 most: *most,
                 limit: seconds.map(std::time::Duration::from_secs),
                 all: *all,
+                early: false,
             },
         ),
         Command::Census { list } => {

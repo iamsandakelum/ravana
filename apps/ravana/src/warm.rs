@@ -90,6 +90,9 @@ pub(crate) struct Options {
     /// Builds every record of the pack and every derived pipeline, not only
     /// those earlier play drew with or waited for.
     pub(crate) all: bool,
+    /// Builds only the pipelines earlier play waited for, as a start of the
+    /// game does: the game builds the others it draws with while it plays.
+    pub(crate) early: bool,
 }
 
 /// What a warm did.
@@ -180,7 +183,11 @@ pub(crate) fn before_play(config: &Config, game: &Prepared, quiet: bool) -> Opti
     if !std::io::stderr().is_terminal() {
         return None;
     }
-    match warm(config, game, Options::default()) {
+    let early = Options {
+        early: true,
+        ..Options::default()
+    };
+    match warm(config, game, early) {
         Ok(outcome) => {
             if outcome.started && !quiet {
                 eprintln!("{}\n", outcome.summary());
@@ -246,6 +253,8 @@ struct Shared<'a> {
     left: AtomicU64,
     /// The physical memory each build took at its most, in MiB.
     memory: Mutex<Vec<u32>>,
+    /// What the records are built for, which their marks start with.
+    fingerprint: String,
     /// The marks of records told of.
     marks: Mutex<File>,
     /// The marks of records set aside.
@@ -316,7 +325,11 @@ impl Shared<'_> {
         counter.fetch_add(1, Ordering::Relaxed);
         self.left.fetch_sub(1, Ordering::Relaxed);
         self.stage.advance(1);
-        let _ = writeln!(lock(&self.marks), "{record} {outcome} {rest}");
+        let _ = writeln!(
+            lock(&self.marks),
+            "{} {record} {outcome} {rest}",
+            self.fingerprint
+        );
     }
 
     /// Sets `record` aside for `why`.
@@ -324,7 +337,7 @@ impl Shared<'_> {
         self.set_aside.fetch_add(1, Ordering::Relaxed);
         self.left.fetch_sub(1, Ordering::Relaxed);
         self.stage.advance(1);
-        let _ = writeln!(lock(&self.bad), "{record} {why}");
+        let _ = writeln!(lock(&self.bad), "{} {record} {why}", self.fingerprint);
     }
 }
 
@@ -347,15 +360,9 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
     let played =
         std::fs::read(&derived).map_or(0, |bytes| ravana_shader::pack::derived::count(&bytes));
     let (card, fingerprint) = fingerprint(game, &pack);
-    let folder = config.cache_dir().join("pipelines").join("warm");
+    let folder = config.cache_dir().join("pipelines");
     config.create_dir(&folder)?;
-    let marks_path = folder.join(format!("{fingerprint}.done"));
-    let bad_path = folder.join(format!("{fingerprint}.bad"));
-    let (done, bad) = if options.again {
-        (HashSet::new(), HashSet::new())
-    } else {
-        (records_in(&marks_path), records_in(&bad_path))
-    };
+    let ((marks_path, bad_path), (done, bad)) = marks_of(&folder, &fingerprint, options.again);
     let known = read_header(&pack)
         .ok()
         .and_then(|header| ravana_shader::pack::record_counts(&header).ok());
@@ -373,11 +380,16 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
     let panel = Progress::start_with_lines(
         "warming pipelines",
         card,
-        &[("pack", Unit::Bytes), ("pipelines", Unit::Items)],
+        &[
+            ("shaders", Unit::Items),
+            ("pack", Unit::Bytes),
+            ("pipelines", Unit::Items),
+        ],
         2,
         surface(),
     );
-    ready_pack(&archive, &pack, known.is_some(), &panel.stage(0))?;
+    crate::shaders::keep_all(&archive, &config.cache_dir(), &panel.stage(0))?;
+    ready_pack(&archive, &pack, known.is_some(), &panel.stage(1))?;
     let header = read_header(&pack)?;
     let (graphics, compute) = ravana_shader::pack::record_counts(&header)
         .with_context(|| format!("reading {}", pack.display()))?;
@@ -386,7 +398,7 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         .filter(|record| !done.contains(record) && !bad.contains(record))
         .collect();
     let before = (0..total).filter(|record| done.contains(record)).count() as u64;
-    let stage = panel.stage(1);
+    let stage = panel.stage(2);
     stage.tell_tenths();
     stage.begin(total as u64);
     stage.reach((total - pending.len()) as u64);
@@ -404,6 +416,7 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         set_aside: AtomicU64::new(0),
         left: AtomicU64::new(pending.len() as u64),
         memory: Mutex::new(Vec::new()),
+        fingerprint: fingerprint.clone(),
         marks: Mutex::new(append(&marks_path, options.again)?),
         bad: Mutex::new(append(&bad_path, options.again)?),
         stage: Arc::clone(&stage),
@@ -415,8 +428,9 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         until: options.limit.map(|limit| Instant::now() + limit),
     };
     let keys = greet(&shared, graphics + compute)?;
-    let (mut order, asked) =
+    let (mut order, waited, asked) =
         Order::read(config, &derived).sorted(pending, &keys, graphics + compute);
+    let asked = if options.early { waited } else { asked };
     let shown = scope(&mut order, asked, (before, total), options.all, &shared);
     *lock(&shared.queue) = runs(&order, asked);
     run_workers(&shared, &[panel.line(0), panel.line(1)], jobs);
@@ -631,12 +645,37 @@ fn fingerprint(game: &Prepared, pack: &Path) -> (String, String) {
     (card, format!("{hash:016x}"))
 }
 
-/// The records a marks file at `path` names, each line's first word.
-fn records_in(path: &Path) -> HashSet<usize> {
+/// The files under `folder` the marks of built and set-aside records go
+/// in, and the records they name for `fingerprint`; none when `again`.
+fn marks_of(
+    folder: &Path,
+    fingerprint: &str,
+    again: bool,
+) -> ((PathBuf, PathBuf), (HashSet<usize>, HashSet<usize>)) {
+    let marks = folder.join("warm-done.txt");
+    let bad = folder.join("warm-bad.txt");
+    let found = if again {
+        (HashSet::new(), HashSet::new())
+    } else {
+        (
+            records_in(&marks, fingerprint),
+            records_in(&bad, fingerprint),
+        )
+    };
+    ((marks, bad), found)
+}
+
+/// The records a marks file at `path` names for `fingerprint`: each line
+/// is the fingerprint it was built for, then the record.
+fn records_in(path: &Path, fingerprint: &str) -> HashSet<usize> {
     std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
-        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next()? == fingerprint).then_some(())?;
+            words.next()?.parse().ok()
+        })
         .collect()
 }
 
@@ -692,7 +731,7 @@ impl Order {
     fn read(config: &Config, derived: &Path) -> Self {
         let folder = config.cache_dir().join("pipelines");
         let lines = |file: &str| std::fs::read_to_string(folder.join(file)).unwrap_or_default();
-        let waited = lines("waited.txt")
+        let waited = lines("early-pipelines.txt")
             .lines()
             .map(|line| line.trim().to_owned())
             .collect();
@@ -717,14 +756,15 @@ impl Order {
 
     /// `records` in the order to build them: those draws waited for first,
     /// then those drawn with in the most runs, then the rest, each in
-    /// record order; and how many earlier play asked for. The pack's `pack`
-    /// records have the keys in `keys`; the derived ones come after them.
+    /// record order; how many draws waited for; and how many earlier play
+    /// asked for. The pack's `pack` records have the keys in `keys`; the
+    /// derived ones come after them.
     fn sorted(
         &self,
         mut records: Vec<usize>,
         keys: &[Option<String>],
         pack: usize,
-    ) -> (Vec<usize>, usize) {
+    ) -> (Vec<usize>, usize, usize) {
         let key = |record: usize| {
             if record < pack {
                 keys.get(record).and_then(Option::as_deref)
@@ -739,11 +779,15 @@ impl Order {
             (!waited, Reverse(used))
         };
         records.sort_by_cached_key(|&record| (rank(record), record));
+        let waited = records
+            .iter()
+            .take_while(|&&record| !rank(record).0)
+            .count();
         let asked = records
             .iter()
             .take_while(|&&record| rank(record) != (true, Reverse(0)))
             .count();
-        (records, asked)
+        (records, waited, asked)
     }
 }
 
@@ -1139,7 +1183,7 @@ mod tests {
         let keys = vec![Some(String::from("p0")), None, Some(String::from("p2"))];
         assert_eq!(
             order.sorted(vec![0, 1, 2, 3, 4], &keys, 3),
-            (vec![4, 3, 2, 0, 1], 3)
+            (vec![4, 3, 2, 0, 1], 1, 3)
         );
     }
 

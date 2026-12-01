@@ -29,6 +29,36 @@ pub(crate) struct Prepared {
     pub(crate) libraries: Vec<String>,
 }
 
+/// What the translator made: cleared, with the translated programs, when a
+/// build translates them differently.
+const BUILT_FOR_TRANSLATOR: [&str; 4] = [
+    "pipelines/warm-done.txt",
+    "pipelines/warm-bad.txt",
+    "pipelines/warm",
+    "pipelines/library",
+];
+
+/// Clears from Ravana's cache what another translator made, keeping the
+/// game's book of pipelines, and names the list of pipelines play waited
+/// for as the cache now names it.
+fn renew_cache(config: &Config) {
+    let cache = config.cache_dir();
+    let pipelines = cache.join("pipelines");
+    let early = pipelines.join("early-pipelines.txt");
+    let waited = pipelines.join("waited.txt");
+    if waited.is_file() && !early.exists() {
+        let _ = std::fs::rename(&waited, &early);
+    }
+    match ravana_shader::kept::renew(&cache, &BUILT_FOR_TRANSLATOR) {
+        Ok(Some(freed)) => eprintln!(
+            "This build translates shaders differently: the old translations ({} MB) were cleared and are made again.",
+            freed / 1_000_000
+        ),
+        Ok(None) => {}
+        Err(error) => eprintln!("The old shader cache was not cleared: {error}."),
+    }
+}
+
 /// Prepares the game's image, its libraries and the runtime beside them.
 ///
 /// # Errors
@@ -36,6 +66,7 @@ pub(crate) struct Prepared {
 /// Returns an error when no folder holding the game was named or found, the
 /// image cannot be prepared or the runtime library is missing.
 pub(crate) fn prepare_game(config: &Config) -> Result<Prepared> {
+    renew_cache(config);
     let game_dir = crate::locate::game_dir(config)?;
     let found = manifest::read(game_dir)?;
     let executable = game_dir.join(&found.executable);

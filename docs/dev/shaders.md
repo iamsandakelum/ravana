@@ -160,14 +160,25 @@ flowchart TD
 
 | Cache | Location | Keyed by |
 |---|---|---|
-| translated programs | `cache\shaders\<fingerprint>\` | the translator's fingerprint, then the container digest and stage |
+| translated programs | `cache\shaders\00` … `ff\` | the container digest and stage, filed by the digest's first byte |
+| translator mark | `cache	ranslator.txt` | the translator the programs and pipelines were made by |
 | pipeline library | `cache\pipelines\library\` | a hash of the PC pipeline's content |
-| play history | `cache\pipelines\` | which pipelines earlier runs drew with |
+| warm records | `cache\pipelines\warm-done.txt`, `warm-bad.txt` | lines of the warm's fingerprint and a pipeline record |
+| play history | `cache\pipelines\early-pipelines.txt`, `used.txt` | which pipelines earlier runs waited for and drew with |
 
 The translator fingerprint is a hash of the translator's own source code, taken
-at build time (`crates/ravana-shader/build.rs`), so a build of Ravana whose
-translator differs never reads another's translations. Refusals are cached too: a program the translator does not take is
-not retried every run.
+at build time (`crates/ravana-shader/build.rs`). `translator.txt` names the one
+the cache was made by; when `ravana run` or `ravana warm` finds another, it
+deletes the translated programs and everything built from them (the pipeline
+library and the warm records) and keeps the play history, so the next warm
+rebuilds exactly what play needs. Refusals are cached too: a program the
+translator does not take is not retried every run.
+
+`ravana warm`, and a `ravana run` started from a console, first translate every
+program the game ships on every core (`apps/ravana/src/shaders.rs`
+`keep_all`), writing `shadersll-kept.txt` once all are kept, then build the
+pipelines play waited for (`early-pipelines.txt`); `ravana warm` alone also
+builds those it drew with. The game builds the rest while it plays.
 
 > [!TIP]
 > Deleting `cache\shaders` is always safe; programs are translated again as they

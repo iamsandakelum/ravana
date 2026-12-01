@@ -5,6 +5,7 @@ pub mod archive;
 pub mod container;
 pub mod dxil;
 pub mod isa;
+pub mod kept;
 pub mod native;
 pub mod pack;
 pub mod signature;

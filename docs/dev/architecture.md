@@ -325,8 +325,9 @@ refuses any write inside the game folder or the source tree.
 | Path under the home | Contents | Safe to delete |
 |---|---|---|
 | `cache\images\` | prepared executables, the game's prepared DLLs and the runtime | yes, rebuilt on the next run |
-| `cache\shaders\<fingerprint>\` | translated programs, one file per container stage | yes, translated again on demand |
-| `cache\pipelines\` | the pipeline library, warm records and what earlier runs drew with | yes, but the next runs build pipelines again |
+| `cache	ranslator.txt` | the translator the cache's programs were made by | yes, the cache is then made again |
+| `cache\shaders\00` … `ff\` | translated programs, one file per container stage | yes, translated again on the next warm |
+| `cache\pipelines\` | the pipeline library, warm records (`warm-done.txt`, `warm-bad.txt`) and what earlier runs waited for and drew with (`early-pipelines.txt`, `used.txt`) | yes, but the next runs build pipelines again |
 | `data\saves\` | the game's saves | **no** |
 | `data\storage\` | the game's persistent local storage (its drive `S:`) | no |
 | `data\redist\` | optional vendor files fetched by `ravana get` | yes |

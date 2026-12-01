@@ -36,7 +36,7 @@ pub(crate) struct List {
 
 /// The pipelines draws and dispatches waited for, built first.
 pub(crate) static WAITED: List = List {
-    file: "waited.txt",
+    file: "early-pipelines.txt",
     read_note: "pipelines earlier runs waited for are built first",
     counted: false,
     earlier: OnceLock::new(),
