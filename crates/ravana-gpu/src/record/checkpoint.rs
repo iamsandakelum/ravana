@@ -100,6 +100,9 @@ impl Recorder {
         let Some(run) = self.run.take() else {
             return;
         };
+        if !crate::pipeline::captured(&run.program.to_be_bytes()) {
+            return;
+        }
         let console =
             std::ptr::with_exposed_provenance_mut(usize::try_from(run.resource).unwrap_or(0));
         let Some(texture) = (unsafe { crate::residency::current(console) }) else {
@@ -140,6 +143,9 @@ impl Recorder {
     /// while the trace takes it, so a frame shows what its compute passes
     /// left too.
     pub(super) fn checkpoint_written(&mut self, written: &[(u64, u32, u32)], program: u128) {
+        if !crate::pipeline::captured(&program.to_be_bytes()) {
+            return;
+        }
         for &(resource, format, width) in written {
             let console =
                 std::ptr::with_exposed_provenance_mut(usize::try_from(resource).unwrap_or(0));

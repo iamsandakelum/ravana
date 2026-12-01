@@ -330,19 +330,20 @@ pub(crate) fn builder_runs() -> bool {
     on
 }
 
-/// Whether `RAVANA_LEAVE_OUT`, a comma-separated list of parts of program
-/// names or digests, names the program of `digest`: its draws and
-/// dispatches are then left out, to find what a pass costs or breaks.
-pub(crate) fn left_out(digest: &[u8; 16]) -> bool {
-    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
-    let names = NAMES.get_or_init(|| {
-        std::env::var("RAVANA_LEAVE_OUT")
-            .unwrap_or_default()
-            .split(',')
-            .map(|name| name.trim().to_ascii_lowercase())
-            .filter(|name| !name.is_empty())
-            .collect()
-    });
+/// The parts of program names or digests the comma-separated list in
+/// environment variable `variable` holds, lowercased.
+fn listed(variable: &str) -> Vec<String> {
+    std::env::var(variable)
+        .unwrap_or_default()
+        .split(',')
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Whether `names`, parts of program names or digests, name the program
+/// of `digest`.
+fn names_program(names: &[String], digest: &[u8; 16]) -> bool {
     if names.is_empty() {
         return false;
     }
@@ -353,6 +354,23 @@ pub(crate) fn left_out(digest: &[u8; 16]) -> bool {
     names
         .iter()
         .any(|wanted| hex.starts_with(wanted.as_str()) || name.contains(wanted.as_str()))
+}
+
+/// Whether `RAVANA_LEAVE_OUT`, a comma-separated list of parts of program
+/// names or digests, names the program of `digest`: its draws and
+/// dispatches are then left out, to find what a pass costs or breaks.
+pub(crate) fn left_out(digest: &[u8; 16]) -> bool {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    names_program(NAMES.get_or_init(|| listed("RAVANA_LEAVE_OUT")), digest)
+}
+
+/// Whether a captured frame copies what the program of `digest` drew or
+/// wrote: every program's, unless `RAVANA_CAPTURE_ONLY` lists parts of
+/// program names or digests, and then only those it names.
+pub(crate) fn captured(digest: &[u8; 16]) -> bool {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| listed("RAVANA_CAPTURE_ONLY"));
+    names.is_empty() || names_program(names, digest)
 }
 
 /// The name the game's shader archive gives the program of `digest`, once
