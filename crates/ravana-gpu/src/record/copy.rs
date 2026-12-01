@@ -54,6 +54,46 @@ fn log_dropped(call: &'static str, sides: impl FnOnce() -> String) {
     }
 }
 
+/// The most bytes of a read back's first row a traced frame logs.
+const READ_BACK_BYTES: u64 = 96;
+
+/// Logs, in traced frame `frame`, the floats the first row of read back
+/// destination `location` holds as the copy is recorded: what the GPU last
+/// left there for the game's CPU, such as its exposure metering.
+#[cold]
+fn log_read_back(frame: u64, location: &Location) {
+    let [format, width, height, _, pitch] = location.footprint;
+    let console =
+        std::ptr::with_exposed_provenance_mut(usize::try_from(location.resource).unwrap_or(0));
+    let Some(start) = (unsafe { crate::resource::buffer_address(console) }) else {
+        return;
+    };
+    let address = start + location.offset;
+    let bytes = u64::from(pitch).min(READ_BACK_BYTES) & !3;
+    let readable = usize::try_from(address)
+        .is_ok_and(|at| ravana_sys::vm::readable(at, usize::try_from(bytes).unwrap_or(0)));
+    if !readable || bytes == 0 {
+        return;
+    }
+    let floats: Vec<f32> = (0..bytes / 4)
+        .map(|index| unsafe {
+            std::ptr::with_exposed_provenance::<f32>(
+                usize::try_from(address + index * 4).unwrap_or(0),
+            )
+            .read_unaligned()
+        })
+        .collect();
+    tracing::info!(
+        target: "d3d12",
+        frame,
+        address = format_args!("{address:#x}"),
+        format,
+        size = format_args!("{width}x{height}"),
+        ?floats,
+        "a read back holds"
+    );
+}
+
 /// Copy side `location` as a dropped copy's log line tells it, `found`
 /// when Ravana has its PC side.
 fn describe(location: &Location, found: bool) -> String {
@@ -206,6 +246,12 @@ impl Recorder {
         }
         let to = unsafe { destination.read_unaligned() };
         let from = unsafe { source.read_unaligned() };
+        if to.kind == 1
+            && from.kind == 0
+            && let Some(frame) = crate::trace::frame()
+        {
+            log_read_back(frame, &to);
+        }
         let (to_side, from_side) = ((to.resource, to.kind), (from.resource, from.kind));
         let sides = (unsafe { pc_location(&to, true) }, unsafe {
             pc_location(&from, false)
