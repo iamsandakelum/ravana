@@ -20,9 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_LAYOUT, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC1, ID3D12Device10,
-    ID3D12Device12, ID3D12Heap, ID3D12Resource,
+    D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT_COMMON, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_ALLOCATION_INFO,
+    D3D12_RESOURCE_DESC1, ID3D12Device10, ID3D12Device12, ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
@@ -161,7 +161,9 @@ fn allocation(
 /// The PC texture `pc`, starting in `layout` and castable to `castable`,
 /// of a texture the GPU writes that takes `bytes` of the game's memory at
 /// `address`, placed in its arena's mirror at the texture's offset there;
-/// `None` when it is made apart.
+/// `None` when it is made apart. A layout the card refuses for the texture
+/// (the game starts depth textures in the layout of shader writes) gives
+/// way to the common one, as for textures made apart.
 pub(crate) fn place(
     device: &ID3D12Device10,
     pc: &D3D12_RESOURCE_DESC1,
@@ -203,9 +205,24 @@ pub(crate) fn place(
     if new {
         crate::title::title().live_on_card(arena, &heap);
     }
-    let mut resource: Option<ID3D12Resource> = None;
-    let made = unsafe {
-        device.CreatePlacedResource2(&heap, offset, pc, layout, None, castable, &raw mut resource)
+    let placed = |layout: D3D12_BARRIER_LAYOUT| {
+        let mut resource: Option<ID3D12Resource> = None;
+        let made = unsafe {
+            device.CreatePlacedResource2(
+                &heap,
+                offset,
+                pc,
+                layout,
+                None,
+                castable,
+                &raw mut resource,
+            )
+        };
+        (made, resource)
+    };
+    let (made, resource) = match placed(layout) {
+        (Err(_), _) if layout != D3D12_BARRIER_LAYOUT_COMMON => placed(D3D12_BARRIER_LAYOUT_COMMON),
+        made => made,
     };
     match (made, resource) {
         (Ok(()), Some(resource)) => {
@@ -215,7 +232,21 @@ pub(crate) fn place(
         }
         (made, _) => {
             if let Err(error) = made {
-                tracing::debug!(target: "d3d12", %error, "the card refused a texture in a mirror; it is made apart");
+                tracing::debug!(
+                    target: "d3d12",
+                    %error,
+                    format = pc.Format.0,
+                    dimension = pc.Dimension.0,
+                    size = format_args!("{}x{}x{}", pc.Width, pc.Height, pc.DepthOrArraySize),
+                    levels = pc.MipLevels,
+                    flags = format_args!("{:#x}", pc.Flags.0),
+                    layout = layout.0,
+                    castable = castable.map_or(0, <[DXGI_FORMAT]>::len),
+                    offset = format_args!("{offset:#x}"),
+                    bytes = info.SizeInBytes,
+                    alignment = info.Alignment,
+                    "the card refused a texture in a mirror; it is made apart"
+                );
             }
             apart(Apart::Refused);
             None
