@@ -15,7 +15,7 @@
 //! included.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, E_FAIL};
@@ -75,6 +75,66 @@ fn every() -> u64 {
     })
 }
 
+/// Draws and dispatches a frame records at least to be a frame of the
+/// world.
+const WORLD_DRAWS: u64 = 1000;
+
+/// Frames of the world captured at most with `RAVANA_CAPTURE_WORLD`.
+const MOST_WORLD: usize = 24;
+
+/// Frames of the world presented so far.
+static WORLD_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Frames to capture found while playing, with `RAVANA_CAPTURE_WORLD`.
+static FOUND: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Frames of the world between captures, from `RAVANA_CAPTURE_WORLD`;
+/// zero for none.
+fn world_every() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("RAVANA_CAPTURE_WORLD")
+            .ok()
+            .and_then(|every| every.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Whether any frame is to be captured, by count or as a frame of the
+/// world.
+pub(crate) fn capturing() -> bool {
+    !wanted().is_empty() || world_every() > 0
+}
+
+/// Whether the game's frame `number` is one to capture.
+pub(crate) fn is_wanted(number: u64) -> bool {
+    wanted().contains(&number)
+        || FOUND
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&number)
+}
+
+/// Notes that the game presented frame `number` having recorded `draws`
+/// draws and dispatches: with `RAVANA_CAPTURE_WORLD=n`, the frame after
+/// every n-th frame of at least [`WORLD_DRAWS`] is captured, up to
+/// [`MOST_WORLD`] of them, whatever count the world starts at.
+pub(crate) fn presented(number: u64, draws: u64) {
+    let every = world_every();
+    if every == 0 || draws < WORLD_DRAWS {
+        return;
+    }
+    let seen = WORLD_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if !seen.is_multiple_of(every) {
+        return;
+    }
+    let mut found = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
+    if found.len() < MOST_WORLD {
+        found.push(number + 1);
+        tracing::info!(target: "d3d12", frame = number + 1, draws, "a frame of the world is to be captured");
+    }
+}
+
 /// The frame counts to capture, from `RAVANA_CAPTURE`.
 pub(crate) fn wanted() -> &'static [u64] {
     static WANTED: OnceLock<Vec<u64>> = OnceLock::new();
@@ -105,7 +165,7 @@ pub(crate) fn shown(
 ) {
     let number = order.unwrap_or_else(|| SHOWN.fetch_add(1, Ordering::Relaxed) + 1);
     let periodic = every() > 0 && number.is_multiple_of(every());
-    if !wanted().contains(&number) && !periodic {
+    if !is_wanted(number) && !periodic {
         return;
     }
     let frame = copy_back(device, queue, texture, format, number);

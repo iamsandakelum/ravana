@@ -86,7 +86,7 @@ pub(crate) fn snapshot(snapshot: Snapshot) {
 /// Notes that `call` wrote the descriptor at `slot`, starting with `words`,
 /// while frames are to be traced.
 pub(crate) fn note_descriptor(slot: u64, call: &'static str, words: [u32; 4]) {
-    if crate::capture::wanted().is_empty() {
+    if !crate::capture::capturing() {
         return;
     }
     if let Some(frame) = frame() {
@@ -141,7 +141,7 @@ pub(crate) struct Shown {
 /// Notes that the group of views from slot `first` shows `shown`, when
 /// frames are to be traced.
 pub(crate) fn note_group(first: u32, shown: Shown) {
-    if crate::capture::wanted().is_empty() {
+    if !crate::capture::capturing() {
         return;
     }
     GROUPS
@@ -283,7 +283,7 @@ pub(crate) struct Traced {
 /// when it is one to capture. Returns what frame `number` left, when it
 /// was traced.
 pub(crate) fn presented(number: u64) -> Option<Traced> {
-    let next = if crate::capture::wanted().contains(&(number + 1)) {
+    let next = if crate::capture::is_wanted(number + 1) {
         number + 1
     } else {
         0

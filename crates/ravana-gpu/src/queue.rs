@@ -499,6 +499,11 @@ unsafe extern "system" fn present(
     let value = match (queue.host(), crate::present::order()) {
         (Some(host), Some(order)) => {
             let value = order.next();
+            let recorded = record::draws_recorded();
+            crate::capture::presented(
+                value,
+                recorded - DRAWS_AT_PRESENT.swap(recorded, Ordering::Relaxed),
+            );
             if let Some(traced) = crate::trace::presented(value) {
                 log_traced(value, shown.as_ref(), &traced.touched);
                 crate::capture::touched(host, value, traced.touched);
@@ -569,6 +574,9 @@ const _: () = assert!(size_of::<Plane>() == 72);
 
 /// The number of planes the game presented last.
 static PLANES: AtomicU32 = AtomicU32::new(0);
+
+/// Draws and dispatches recorded when the game last presented.
+static DRAWS_AT_PRESENT: AtomicU64 = AtomicU64::new(0);
 
 /// What the `planes` planes at `plane` show: the first plane's first
 /// resource, and the second's over it when it has one of its own, each when
