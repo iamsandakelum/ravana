@@ -71,6 +71,7 @@ Set them in the environment before `ravana run`. They are read once, at start.
 | `RAVANA_CAPTURE_EVERY=30` | Keeps every 30th frame as well, frame only, and logs the first one that is not a single colour. |
 | `RAVANA_GPU_TIMES=1` | Times every draw and dispatch with GPU timestamps and logs, each heartbeat, the programs the card's time went to, busiest first, by the digest `ravana shaders --show` takes. A call's time runs from the end of the work before it to its own end, so calls that overlap share their time. |
 | `RAVANA_DRED=1` | Turns on Device Removed Extended Data before the device is made. If the device is lost, the log says whether it hung or faulted, how far every list in flight got, the page the card faulted on, and `the work a list stopped in`: the program of the last draw or dispatch each unfinished list began, by its archive name or digest. Every draw and dispatch is marked for that, which costs CPU time per call. |
+| `RAVANA_SHARED_TARGETS=0` | Makes every texture the GPU writes in card memory of its own. By default, those lying on pages of the game's pool of targets share one block of card memory as large as the pool, each at its own offset, as they share the console's: the heartbeat's `textures the GPU writes in mirrors of the game's memory` line counts them and those made apart, and why. |
 | `RAVANA_RT_BUILDER=1` | Runs the console's ray-tracing structure builder. It is off by default because its stages hung this laptop's GPU on the way into the world; with it off, the game's rays meet the structures the game ships, and none it builds while it plays. |
 | `RAVANA_PROBE=memory` | Once the game has booted, a compute pass reads random mapped pages through the page directory, exactly as translated programs do, and checksums them against the CPU's view of the same memory. |
 | `RAVANA_WATCH=<address>` | Write-protects one page of title memory while frames are traced and logs each write to it, with the writing instruction and the game's return addresses, to find which of the game's code fills a buffer. |
@@ -96,6 +97,7 @@ Set them in the environment before `ravana run`. They are read once, at start.
 | `RAVANA_COMPUTE_WAIT_MS` | 3000 | The same for dispatches |
 | `RAVANA_LIBRARY_KEEP_MS` | 100 | How slow a driver build must be to go into the pipeline library |
 | `RAVANA_LIBRARY_MIB` | 512 | The pipeline library's size cap |
+| `RAVANA_HUGE_PIPELINES` | off | `1` builds pipelines whose PC programs take more than 4 MiB. The driver takes minutes and gigabytes of memory over each (over ten minutes and 10 GB for the largest), so they are left out and their draws and dispatches go without them |
 
 The waits exist because the game ends itself when its frames stop for 30 s. An
 ordinary draw never waits more than the rest of its frame; the game draws it

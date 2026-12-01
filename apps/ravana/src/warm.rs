@@ -36,6 +36,11 @@ const CHUNK: usize = 200;
 /// How long a process may go without a word before it is taken to hang.
 const HUSH: Duration = Duration::from_secs(180);
 
+/// The longest one record may take to build before its process is taken
+/// to hang, however often it says it is still building: the slowest the
+/// driver has taken is a few minutes.
+const LONGEST_BUILD: Duration = Duration::from_mins(20);
+
 /// How long the first process may take to say it builds pipelines at all.
 const HELLO: Duration = Duration::from_secs(60);
 
@@ -67,9 +72,10 @@ const MOST_FRUITLESS: usize = 3;
 const SLOW: Duration = Duration::from_secs(5);
 
 /// The file under the cache's pipelines folder that keeps how long the
-/// driver took to build each slow pipeline, by key, so that a later warm
-/// starts those first, each in a process of its own, and no process is
-/// left with several of them at the end.
+/// driver took to build each slow pipeline and the memory it took, by
+/// key, so that a later warm starts those first, each in a process of its
+/// own once the PC has the memory free, and no process is left with
+/// several of them at the end.
 const SLOW_FILE: &str = "slow-pipelines.txt";
 
 /// How long a build must take to be kept in [`SLOW_FILE`], in
@@ -273,6 +279,12 @@ struct Shared<'a> {
     slow: Mutex<File>,
     /// Every record's key, once the first process told them.
     keys: OnceLock<Vec<Option<String>>>,
+    /// The memory earlier warms saw slow records take to build, in bytes,
+    /// by record.
+    heavy: OnceLock<HashMap<usize, u64>>,
+    /// The memory the processes building those now are counted to take
+    /// beyond an ordinary one's, in bytes.
+    reserved: AtomicU64,
     /// The panel's stage of records.
     stage: Arc<Stage>,
     /// Ends the processes with this one.
@@ -340,7 +352,7 @@ impl Shared<'_> {
                 .and_then(|keys| keys.get(record))
                 .and_then(Option::as_deref)
         {
-            let _ = writeln!(lock(&self.slow), "{key} {ms}");
+            let _ = writeln!(lock(&self.slow), "{key} {ms} {mib}");
         }
         let counter = if built { &self.built } else { &self.refused };
         counter.fetch_add(1, Ordering::Relaxed);
@@ -459,6 +471,8 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         bad: Mutex::new(append(&bad_path, options.again)?),
         slow: Mutex::new(append(&folder.join(SLOW_FILE), false)?),
         keys: OnceLock::new(),
+        heavy: OnceLock::new(),
+        reserved: AtomicU64::new(0),
         stage: Arc::clone(&stage),
         group: ravana_sys::process::Group::new().context("grouping the build processes")?,
         fruitless: AtomicUsize::new(0),
@@ -503,7 +517,8 @@ fn line_up(
     let asked = if options.early { waited } else { asked };
     let shown = scope(&mut order, asked, (before, total), options.all, shared);
     let slow = earlier.slow_records(&order[..asked.min(order.len())], keys, pack);
-    *lock(&shared.queue) = runs(&order, asked, &slow);
+    *lock(&shared.queue) = runs(&order, asked, &slow.keys().copied().collect());
+    let _ = shared.heavy.set(slow);
     shown
 }
 
@@ -790,8 +805,8 @@ struct Order {
     /// The keys of the derived pipelines, in hex, in the file's order.
     derived: Vec<String>,
     /// The longest an earlier warm took to build each slow pipeline, in
-    /// milliseconds, by key in hex.
-    slow: HashMap<String, u32>,
+    /// milliseconds, and the most memory it took, in MiB, by key in hex.
+    slow: HashMap<String, (u32, u32)>,
 }
 
 impl Order {
@@ -816,12 +831,14 @@ impl Order {
             .iter()
             .map(|derivation| hex(&derivation.key))
             .collect();
-        let mut slow: HashMap<String, u32> = HashMap::new();
+        let mut slow: HashMap<String, (u32, u32)> = HashMap::new();
         for line in lines(SLOW_FILE).lines() {
             let mut words = line.split_whitespace();
             if let (Some(key), Some(Ok(ms))) = (words.next(), words.next().map(str::parse::<u32>)) {
-                let longest = slow.entry(key.to_owned()).or_default();
+                let mib = words.next().and_then(|mib| mib.parse().ok()).unwrap_or(0);
+                let (longest, most) = slow.entry(key.to_owned()).or_default();
                 *longest = (*longest).max(ms);
+                *most = (*most).max(mib);
             }
         }
         Self {
@@ -855,20 +872,20 @@ impl Order {
             .collect()
     }
 
-    /// Those of `records` an earlier warm took long to build; the pack's
-    /// `pack` records have the keys in `keys`.
+    /// Those of `records` an earlier warm took long to build, with the
+    /// memory their builds took at most, in bytes; the pack's `pack`
+    /// records have the keys in `keys`.
     fn slow_records(
         &self,
         records: &[usize],
         keys: &[Option<String>],
         pack: usize,
-    ) -> HashSet<usize> {
+    ) -> HashMap<usize, u64> {
         records
             .iter()
-            .copied()
-            .filter(|&record| {
-                self.key(record, keys, pack)
-                    .is_some_and(|key| self.slow.contains_key(key))
+            .filter_map(|&record| {
+                let (_, mib) = self.slow.get(self.key(record, keys, pack)?)?;
+                Some((record, u64::from(*mib) << 20))
             })
             .collect()
     }
@@ -888,7 +905,9 @@ impl Order {
             let key = self.key(record, keys, pack);
             let waited = key.is_some_and(|key| self.waited.contains(key));
             let used = key.and_then(|key| self.used.get(key)).copied().unwrap_or(0);
-            let slow = key.and_then(|key| self.slow.get(key)).copied().unwrap_or(0);
+            let slow = key
+                .and_then(|key| self.slow.get(key))
+                .map_or(0, |&(ms, _)| ms);
             let unasked = !waited && used == 0;
             (!waited, unasked, Reverse(slow), Reverse(used))
         };
@@ -1049,7 +1068,9 @@ fn build(shared: &Shared<'_>, index: usize, records: &[usize]) -> Result<Ended> 
         .context("no output from the game image")?;
     let child = Mutex::new(child);
     let heard = Mutex::new(Instant::now());
-    let (over, hung, late) = (
+    let building = Mutex::new(None::<Instant>);
+    let (over, hung, stuck, late) = (
+        AtomicBool::new(false),
         AtomicBool::new(false),
         AtomicBool::new(false),
         AtomicBool::new(false),
@@ -1061,9 +1082,11 @@ fn build(shared: &Shared<'_>, index: usize, records: &[usize]) -> Result<Ended> 
             while !over.load(Ordering::Acquire) {
                 std::thread::park_timeout(Duration::from_millis(500));
                 let silent = lock(&heard).elapsed() > HUSH;
+                let long = lock(&building).is_some_and(|since| since.elapsed() > LONGEST_BUILD);
                 let due = shared.until.is_some_and(|until| Instant::now() >= until);
-                if silent || due {
-                    hung.store(silent, Ordering::Release);
+                if silent || long || due {
+                    hung.store(silent || long, Ordering::Release);
+                    stuck.store(long, Ordering::Release);
                     late.store(due, Ordering::Release);
                     let _ = lock(&child).kill();
                     return;
@@ -1079,6 +1102,7 @@ fn build(shared: &Shared<'_>, index: usize, records: &[usize]) -> Result<Ended> 
             ) {
                 (Some("at"), Some(record)) => {
                     at = Some(record);
+                    *lock(&building) = Some(Instant::now());
                     shared
                         .stage
                         .show(&format!("#{}", progress::grouped(record as u64)));
@@ -1101,6 +1125,7 @@ fn build(shared: &Shared<'_>, index: usize, records: &[usize]) -> Result<Ended> 
                     shared.told(record, ms, mib, outcome, rest);
                     told += 1;
                     at = None;
+                    *lock(&building) = None;
                 }
                 _ => {}
             }
@@ -1116,7 +1141,12 @@ fn build(shared: &Shared<'_>, index: usize, records: &[usize]) -> Result<Ended> 
                 .ok()
                 .and_then(std::process::ExitStatus::code),
         );
-    let why = if hung {
+    let why = if stuck.load(Ordering::Acquire) {
+        format!(
+            "building one pipeline for over {} minutes",
+            LONGEST_BUILD.as_secs() / 60
+        )
+    } else if hung {
         format!("silent for {} s", HUSH.as_secs())
     } else {
         status.map_or_else(|error| error.to_string(), |status| status.to_string())
@@ -1131,19 +1161,39 @@ fn build(shared: &Shared<'_>, index: usize, records: &[usize]) -> Result<Ended> 
 }
 
 /// Whether free commit and free physical memory leave room for one more
-/// process beside those running.
-fn room(shared: &Shared<'_>) -> bool {
+/// process beside those running, which will take `extra` bytes beyond an
+/// ordinary one, as do those counted in the shared reserve.
+fn room(shared: &Shared<'_>, extra: u64) -> bool {
     let running = shared.running.load(Ordering::Acquire) as u64;
-    ravana_sys::memory::status()
-        .is_ok_and(|status| fits(status.commit_available, status.available_physical, running))
+    let extra = extra + shared.reserved.load(Ordering::Acquire);
+    ravana_sys::memory::status().is_ok_and(|status| {
+        fits(
+            status.commit_available,
+            status.available_physical,
+            running,
+            extra,
+        )
+    })
 }
 
 /// Whether `commit` of free commit and `physical` of free physical memory
 /// leave room for one more process beside `running` ones, each counted at
-/// what one takes.
-const fn fits(commit: u64, physical: u64, running: u64) -> bool {
-    commit >= COMMIT_FLOOR + PER_PROCESS * (running + 1)
-        && physical >= PHYSICAL_FLOOR + PROCESS_RAM * (running + 1)
+/// what one takes, and `extra` bytes more.
+const fn fits(commit: u64, physical: u64, running: u64, extra: u64) -> bool {
+    commit >= COMMIT_FLOOR + PER_PROCESS * (running + 1) + extra
+        && physical >= PHYSICAL_FLOOR + PROCESS_RAM * (running + 1) + extra
+}
+
+/// The memory beyond an ordinary process's that a process building
+/// `records` takes: the most an earlier warm saw one of them take.
+fn heavy_of(shared: &Shared<'_>, records: &[usize]) -> u64 {
+    shared.heavy.get().map_or(0, |heavy| {
+        records
+            .iter()
+            .filter_map(|record| heavy.get(record))
+            .max()
+            .map_or(0, |&bytes| bytes.saturating_sub(PROCESS_RAM))
+    })
 }
 
 /// Worker `index`: gives runs of records to processes until none are
@@ -1152,12 +1202,15 @@ const fn fits(commit: u64, physical: u64, running: u64) -> bool {
 fn work(shared: &Shared<'_>, index: usize) {
     while let Some(records) = shared.next() {
         shared.slot(index, Slot::Memory);
-        while !room(shared) && shared.running.load(Ordering::Acquire) > 0 {
+        let extra = heavy_of(shared, &records);
+        while !room(shared, extra) && shared.running.load(Ordering::Acquire) > 0 {
             std::thread::sleep(Duration::from_secs(1));
         }
         shared.slot(index, Slot::Starting);
         shared.running.fetch_add(1, Ordering::AcqRel);
+        shared.reserved.fetch_add(extra, Ordering::AcqRel);
         let ended = build(shared, index, &records);
+        shared.reserved.fetch_sub(extra, Ordering::AcqRel);
         shared.running.fetch_sub(1, Ordering::AcqRel);
         shared.slot(index, Slot::Idle);
         let ended = match ended {
@@ -1182,7 +1235,7 @@ fn work(shared: &Shared<'_>, index: usize) {
         }
         let rest = records.get(ended.told..).unwrap_or_default();
         match ended.at {
-            Some(record) if ended.crashed && room(shared) => {
+            Some(record) if ended.crashed && room(shared, 0) => {
                 shared.set_aside(record, &ended.why);
                 shared.put_back(rest.get(1..).unwrap_or_default());
             }
@@ -1323,9 +1376,9 @@ mod tests {
             used: HashMap::from([(String::from("p2"), 1), (String::from("p3"), 1)]),
             derived: Vec::new(),
             slow: HashMap::from([
-                (String::from("p1"), 4000),
-                (String::from("p3"), 1500),
-                (String::from("p4"), 9000),
+                (String::from("p1"), (4000, 9000)),
+                (String::from("p3"), (1500, 0)),
+                (String::from("p4"), (9000, 1)),
             ]),
         };
         let keys: Vec<Option<String>> = (0..5).map(|key| Some(format!("p{key}"))).collect();
@@ -1334,7 +1387,7 @@ mod tests {
         assert_eq!((waited, asked), (2, 4));
         assert_eq!(
             order.slow_records(&records[..asked], &keys, 5),
-            HashSet::from([1, 3])
+            HashMap::from([(1, 9000 << 20), (3, 0)])
         );
         assert_eq!(order.every_key(&keys).len(), 5);
     }
@@ -1345,11 +1398,13 @@ mod tests {
     #[test]
     fn processes_leave_memory_free() {
         let gib = 1_u64 << 30;
-        assert!(fits(40 * gib, 24 * gib, 0));
-        assert!(fits(40 * gib, 24 * gib, 8));
-        assert!(!fits(40 * gib, 24 * gib, 18));
-        assert!(!fits(40 * gib, 5 * gib, 0));
-        assert!(!fits(2 * gib, 24 * gib, 0));
+        assert!(fits(40 * gib, 24 * gib, 0, 0));
+        assert!(fits(40 * gib, 24 * gib, 8, 0));
+        assert!(!fits(40 * gib, 24 * gib, 18, 0));
+        assert!(!fits(40 * gib, 5 * gib, 0, 0));
+        assert!(!fits(2 * gib, 24 * gib, 0, 0));
+        assert!(fits(40 * gib, 24 * gib, 0, 10 * gib));
+        assert!(!fits(40 * gib, 12 * gib, 0, 10 * gib));
     }
 
     /// Crashes are exception statuses; Ctrl+C's and ordinary codes are not.

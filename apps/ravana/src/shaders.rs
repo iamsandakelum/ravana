@@ -1001,7 +1001,7 @@ fn unknown_opcodes(tally: &Tally) -> String {
 /// Returns an error when the archive cannot be read, no shader's name
 /// contains `wanted` nor digest starts with it, or one of them does not
 /// unpack or decode.
-pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
+pub(crate) fn show(config: &Config, wanted: &str, check: bool) -> Result<String> {
     let path = archive_path(config)?;
     let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let wanted = wanted.to_ascii_lowercase();
@@ -1038,9 +1038,17 @@ pub(crate) fn show(config: &Config, wanted: &str) -> Result<String> {
     let pack = pack_bytes
         .as_deref()
         .and_then(|bytes| Pack::parse(bytes).ok());
+    let card = if check {
+        let gpu = ravana_d3d::Gpu::new().context("creating a Direct3D 12 device")?;
+        let pixel = plain_pixel().context("translating the plain pixel program")?;
+        Some((gpu, pixel))
+    } else {
+        None
+    };
     let shown = Shown {
         config,
         pack: pack.as_ref(),
+        card: card.as_ref(),
     };
     let mut out = String::new();
     for record in &matching {
@@ -1136,6 +1144,9 @@ struct Shown<'a> {
     config: &'a Config,
     /// The game's pipeline pack, when found.
     pack: Option<&'a Pack<'a>>,
+    /// The graphics card each translation is built on, with the plain pixel
+    /// program vertex and mesh programs are built with, when asked.
+    card: Option<&'a (ravana_d3d::Gpu, Vec<u8>)>,
 }
 
 impl Shown<'_> {
@@ -1205,7 +1216,13 @@ impl Shown<'_> {
             .with_context(|| format!("decoding {name}"))?;
         let _ = writeln!(out, "{listing}");
         out.push_str(&pack_compiles(self.pack, digest, program)?);
-        out.push_str(&translated(self.config, name, program, signatures)?);
+        out.push_str(&translated(
+            self.config,
+            name,
+            program,
+            signatures,
+            self.card,
+        )?);
         Ok(())
     }
 }
@@ -1334,6 +1351,7 @@ fn translated(
     name: &str,
     program: &Program,
     signatures: &Signatures,
+    card: Option<&(ravana_d3d::Gpu, Vec<u8>)>,
 ) -> Result<String> {
     let translation = match translate::translate(program, signatures) {
         Ok(translation) => translation,
@@ -1354,7 +1372,21 @@ fn translated(
     let path = folder.join(format!("{file}_{}.dxil", program.stage.name()));
     std::fs::write(&path, &translation.container)
         .with_context(|| format!("writing {}", path.display()))?;
-    let mut out = format!("  translated: {}\n", path.display());
+    let mut out = format!(
+        "  translated: {} · {} of PC program\n",
+        path.display(),
+        bytes(translation.container.len() as u64)
+    );
+    if let Some((gpu, pixel)) = card {
+        let started = std::time::Instant::now();
+        let built = build_pipeline(gpu, translation.kind, &translation.container, pixel);
+        let took = started.elapsed().as_secs_f64();
+        let _ = match built {
+            Ok(true) => writeln!(out, "  built on the card in {took:.1} s"),
+            Ok(false) => writeln!(out, "  not built alone: a pixel or geometry program"),
+            Err(error) => writeln!(out, "  the card refused it after {took:.1} s: {error:#}"),
+        };
+    }
     if program.wave64 && program.stage == Stage::Cs {
         let halves = translate::halves_tied(program, signatures)
             .map_or_else(|| String::from("apart"), |why| format!("together: {why}"));

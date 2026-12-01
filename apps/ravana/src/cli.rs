@@ -145,7 +145,8 @@ pub(crate) enum Command {
         /// with `RAVANA_KEEP_PROGRAMS=1` are found by digest too.
         #[arg(long, value_name = "NAME")]
         show: Option<String>,
-        /// Also builds a pipeline of every translated program on this PC's graphics card.
+        /// Also builds a pipeline of every translated program on this PC's graphics card;
+        /// with `--show`, of each program shown, saying how long the driver took.
         #[arg(long)]
         check: bool,
     },

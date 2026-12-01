@@ -72,6 +72,49 @@ fn allowance(wait: Wait, waited: Duration) -> Duration {
         .map_or(Duration::MAX, |most| most.saturating_sub(waited))
 }
 
+/// The bytes of PC programs from which a pipeline is huge: the driver
+/// takes minutes and gigabytes of memory to build one, more than ten
+/// minutes and 10 GB for the largest, a 14 MiB program.
+const HUGE: usize = 4 << 20;
+
+/// Whether a huge pipeline is being built now.
+static HUGE_BUILDING: AtomicBool = AtomicBool::new(false);
+
+/// The turn to build a huge pipeline, given back when dropped.
+#[derive(Debug)]
+struct HugeTurn;
+
+impl HugeTurn {
+    /// A turn to build a pipeline of `bytes` of PC programs: none needed
+    /// below [`HUGE`]; huge ones are built only with
+    /// `RAVANA_HUGE_PIPELINES=1`, one at a time, as the driver's build
+    /// starves the game and the rest of the PC of memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Why::Huge`] when it is not built.
+    fn take(bytes: usize) -> Result<Option<Self>, Why> {
+        static ALLOWED: OnceLock<bool> = OnceLock::new();
+        if bytes < HUGE {
+            return Ok(None);
+        }
+        let allowed = *ALLOWED.get_or_init(|| {
+            std::env::var_os("RAVANA_HUGE_PIPELINES").is_some_and(|value| value == "1")
+        });
+        if !allowed || HUGE_BUILDING.swap(true, Ordering::AcqRel) {
+            return Err(Why::Huge(bytes));
+        }
+        Ok(Some(Self))
+    }
+}
+
+impl Drop for HugeTurn {
+    /// Gives the turn back.
+    fn drop(&mut self) {
+        HUGE_BUILDING.store(false, Ordering::Release);
+    }
+}
+
 /// Pipelines named in the log when a draw or dispatch first went without
 /// them, at most.
 const NAMED_MOST: u64 = 64;
@@ -546,6 +589,12 @@ fn build(description: &Description, timing: &mut Timing) -> Result<Built, Why> {
     {
         return Err(Why::Program(String::from("a pixel stage of another kind")));
     }
+    let bytes = translated
+        .iter()
+        .map(|program| program.dxil.len())
+        .sum::<usize>()
+        + geometry.as_ref().map_or(0, Vec::len);
+    let _turn = HugeTurn::take(bytes)?;
     let started = Instant::now();
     let made = match (&description.state, description.kind) {
         (_, Kind::Compute) => pso::compute(host.device(), roots, &first.dxil),

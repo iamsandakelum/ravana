@@ -854,7 +854,7 @@ fn log_holds(frames: u32) {
 /// barriers replaced or dropped for forms the PC does not take.
 fn log_draws(frames: u32) {
     let (recorded, dropped, contexts, unresolved, stale) = record::draw_counts();
-    let [replaced, refused] = record::barrier_counts();
+    let [replaced, refused, undefined, discards] = record::barrier_counts();
     let [copied, uncopied] = record::copy_counts();
     let [queried, unqueried] = record::query_counts();
     let [cleared, uncleared] = record::unordered_counts();
@@ -887,6 +887,8 @@ fn log_draws(frames: u32) {
         targets_unknown = stale,
         barriers_replaced = replaced,
         barriers_dropped = refused,
+        barriers_from_undefined = undefined,
+        barriers_discarding = discards,
         copies = copied,
         copies_dropped = uncopied,
         queries = queried,

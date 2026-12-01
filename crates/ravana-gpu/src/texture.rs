@@ -757,6 +757,10 @@ pub(crate) struct How {
     /// Whether only blocks mapped for every list may be cut, the texture
     /// waiting while none has room.
     pub(crate) ripe: bool,
+    /// For a texture the GPU writes, where it lies in the game's memory and
+    /// the bytes it takes there, so that it shares card memory with those
+    /// lying on the same pages ([`crate::mirror`]).
+    pub(crate) home: Option<(u64, u64)>,
 }
 
 /// Why a PC texture was not made.
@@ -811,14 +815,32 @@ pub(crate) fn levels_from(full: &D3D12_RESOURCE_DESC1, base: u32) -> D3D12_RESOU
 
 /// Makes the PC texture of console texture `desc`, whole, starting in PC
 /// layout `layout`; `None` when the PC cannot make it, which is logged.
+#[cfg(test)]
 pub(crate) fn make(desc: &TextureDesc, layout: u32) -> Option<Arc<HostTexture>> {
+    make_at(desc, layout, None)
+}
+
+/// Makes the PC texture of console texture `desc`, whole, starting in PC
+/// layout `layout`, sharing card memory with the textures the GPU writes
+/// that lie on the same pages when `home` says where it lies in the game's
+/// memory and the bytes it takes there; `None` when the PC cannot make it,
+/// which is logged.
+pub(crate) fn make_at(
+    desc: &TextureDesc,
+    layout: u32,
+    home: Option<(u64, u64)>,
+) -> Option<Arc<HostTexture>> {
     let (formats, full) = formats(desc)?;
     let shelf = if kind_of(desc.flags) == Kind::Textures {
         vram::Shelf::Plain
     } else {
         vram::Shelf::Kept
     };
-    let how = How { shelf, ripe: false };
+    let how = How {
+        shelf,
+        ripe: false,
+        home,
+    };
     make_from(desc, formats, &full, 0, layout, how).ok()
 }
 
@@ -929,6 +951,20 @@ fn create(
             Err(vram::Unplaced::Unripe) => return Err(Unmade::Unripe),
             Err(vram::Unplaced::Never) => {}
         }
+    }
+    if base == 0
+        && let Some(home) = how.home
+        && let Some(resource) = crate::mirror::place(
+            &device,
+            pc,
+            D3D12_BARRIER_LAYOUT(layout.cast_signed()),
+            castable,
+            home,
+        )
+    {
+        count_live(false, 0, true);
+        crate::ledger::add(kind, 0, false);
+        return Ok(Arc::new(texture(resource, None, 0, fence::allocated())));
     }
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,

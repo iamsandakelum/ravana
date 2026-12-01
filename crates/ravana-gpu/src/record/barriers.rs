@@ -82,9 +82,10 @@ mod group {
     pub(super) const BUFFER: u32 = 2;
 }
 
-/// Barriers whose form the PC refused, replaced, and dropped, since the
-/// last count.
-static REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Barriers whose form the PC refused, replaced, and dropped, and the
+/// game's texture barriers from the undefined layout and those
+/// discarding, since the last count.
+static REPLACED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Copies between depth textures and their colour twins since the last
 /// count.
@@ -685,8 +686,9 @@ fn subresources_of(range: [u32; 6], resource: &ID3D12Resource) -> D3D12_BARRIER_
     }
 }
 
-/// Barriers replaced and dropped since the last count.
-pub(crate) fn counts() -> [u64; 2] {
+/// Barriers replaced and dropped since the last count, and the game's
+/// texture barriers from the undefined layout and those discarding.
+pub(crate) fn counts() -> [u64; 4] {
     REPLACED
         .each_ref()
         .map(|count| count.swap(0, Ordering::Relaxed))
@@ -777,6 +779,12 @@ impl Recorder {
             return;
         };
         let layout = layout.map(pc_layout);
+        if layout[0] == u32::MAX {
+            REPLACED[2].fetch_add(1, Ordering::Relaxed);
+        }
+        if flags & 1 != 0 {
+            REPLACED[3].fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(twin) = texture.made_twin()
             && self.twin_barrier(
                 texture.resource(),

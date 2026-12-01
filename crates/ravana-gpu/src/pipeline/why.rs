@@ -19,6 +19,10 @@ pub(crate) enum Why {
     Translation(String),
     /// The PC refuses the pipeline.
     Host(String),
+    /// Its PC programs take this many bytes, from which the driver takes
+    /// minutes and gigabytes of memory to build it: more than the game and
+    /// the PC can spare.
+    Huge(usize),
     /// There is no PC device.
     Device,
 }
@@ -33,6 +37,7 @@ impl Why {
             Self::Program(_) => "program",
             Self::Translation(_) => "translation",
             Self::Host(_) => "host",
+            Self::Huge(_) => "huge",
             Self::Device => "device",
         }
     }
@@ -50,6 +55,12 @@ impl fmt::Display for Why {
             Self::Program(what) => write!(formatter, "a program does not read: {what}"),
             Self::Translation(what) => formatter.write_str(what),
             Self::Host(what) => write!(formatter, "the PC refuses it: {what}"),
+            Self::Huge(bytes) => write!(
+                formatter,
+                "its programs take {} MiB, which the driver takes minutes and gigabytes of \
+                 memory to build; RAVANA_HUGE_PIPELINES=1 builds it",
+                bytes >> 20
+            ),
             Self::Device => formatter.write_str("there is no PC graphics device"),
         }
     }

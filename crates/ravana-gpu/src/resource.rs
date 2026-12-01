@@ -435,7 +435,8 @@ unsafe fn make(
     if texture::written_on_gpu(desc.flags)
         && let Some(texture) = texture_desc(&desc)
     {
-        let made = texture::make(&texture, layout)
+        let bytes = Texture::new(&texture, crate::pipes()).map_or(0, |laid_out| laid_out.size);
+        let made = texture::make_at(&texture, layout, Some((address, bytes)))
             .and_then(|made| Residence::new(texture, address, Some(made)))
             .map(Arc::new);
         if let Some(residence) = &made {

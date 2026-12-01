@@ -129,9 +129,10 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Shaders {
-            show: Some(name), ..
+            show: Some(name),
+            check,
         } => {
-            print!("{}", shaders::show(&config, name)?);
+            print!("{}", shaders::show(&config, name, *check)?);
             Ok(ExitCode::SUCCESS)
         }
         Command::Get { what, file } => {

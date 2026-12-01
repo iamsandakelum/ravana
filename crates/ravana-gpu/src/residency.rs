@@ -665,8 +665,10 @@ fn ask_queue(
     queue.extend(fresh);
 }
 
-/// Logs what the residences did, with the heartbeat.
+/// Logs what the residences did, with the heartbeat, and how the textures
+/// the GPU writes share card memory.
 pub(crate) fn log() {
+    crate::mirror::log();
     let mib = |bytes: u64| bytes >> 20;
     let figures = room::figures();
     let [line, real, commit, paced, backlog, forced] = room::refused();

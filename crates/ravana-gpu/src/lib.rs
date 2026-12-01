@@ -29,6 +29,7 @@ mod host;
 mod ledger;
 mod list;
 mod memory;
+mod mirror;
 mod names;
 mod object;
 mod own;

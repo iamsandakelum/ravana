@@ -12,6 +12,7 @@
 //! made <record> <ms> <mib> built <key>      built; the first 8 bytes of its key
 //! made <record> <ms> <mib> refused <why>    the PC has no pipeline for it
 //! made <record> <ms> <mib> declined <why>   the game makes it another way
+//! busy <record>                       still building it, every 30 s
 //! ```
 //!
 //! `<mib>` is the physical memory the build took at its most beyond what
@@ -228,6 +229,38 @@ fn peak_watch() -> Arc<AtomicU64> {
     most
 }
 
+/// How often a process says it is still building a record, so that the
+/// launcher, which ends a process silent for minutes, keeps one the driver
+/// takes long over.
+const BUSY_EVERY: Duration = Duration::from_secs(30);
+
+/// Starts the thread that tells standard output, every [`BUSY_EVERY`],
+/// of the record being built: the record plus 1 that the returned value
+/// holds, 0 between records.
+fn busy_beat() -> Arc<AtomicU64> {
+    let building = Arc::new(AtomicU64::new(0));
+    let told = Arc::clone(&building);
+    let _ = std::thread::Builder::new()
+        .name(String::from("ravana warm busy"))
+        .spawn(move || {
+            loop {
+                std::thread::sleep(BUSY_EVERY);
+                let record = told.load(Ordering::Relaxed);
+                if record == 0 {
+                    continue;
+                }
+                let mut out = std::io::stdout().lock();
+                if writeln!(out, "busy {}", record - 1)
+                    .and_then(|()| out.flush())
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+    building
+}
+
 /// What the launcher asks of a process.
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
@@ -298,15 +331,15 @@ pub(crate) fn run(spec: &str) -> u32 {
     };
     let counts = pack.counts();
     let total = counts.graphics + counts.compute;
-    let mut out = std::io::stdout().lock();
-    if writeln!(out, "warm {total}")
-        .and_then(|()| out.flush())
+    let stdout = std::io::stdout();
+    if writeln!(stdout.lock(), "warm {total}")
+        .and_then(|()| stdout.lock().flush())
         .is_err()
     {
         return 1;
     }
     let records = match request {
-        Request::Keys => return u32::from(!tell_keys(&pack, &mut out)),
+        Request::Keys => return u32::from(!tell_keys(&pack, &mut stdout.lock())),
         Request::Build(records) => records,
     };
     stored::turn_off();
@@ -314,13 +347,17 @@ pub(crate) fn run(spec: &str) -> u32 {
     let derivations = derivations();
     let bases = Bases::new(&pack, &derivations);
     let peak = peak_watch();
+    let building = busy_beat();
     for index in records {
+        let mut out = stdout.lock();
         if writeln!(out, "at {index}")
             .and_then(|()| out.flush())
             .is_err()
         {
             return 1;
         }
+        drop(out);
+        building.store(index as u64 + 1, Ordering::Relaxed);
         let before = ravana_sys::memory::process().working_set;
         peak.store(before, Ordering::Relaxed);
         let started = Instant::now();
@@ -336,11 +373,13 @@ pub(crate) fn run(spec: &str) -> u32 {
                 .map(|derivation| bases.build(derivation))
         };
         let outcome = outcome.unwrap_or_else(|| Outcome::Declined(String::from("no such record")));
+        building.store(0, Ordering::Relaxed);
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         let most = peak
             .load(Ordering::Relaxed)
             .max(ravana_sys::memory::process().working_set);
         let mib = most.saturating_sub(before) >> 20;
+        let mut out = stdout.lock();
         let told = match outcome {
             Outcome::Built(key) => writeln!(
                 out,

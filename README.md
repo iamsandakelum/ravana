@@ -269,22 +269,26 @@ game starts, so the game never waits for them while you play. A live panel shows
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA · warming pipelines                NVIDIA GeForce RTX 5070 Laptop GPU │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ √ pack        ━━━━━━━━━━━━━━━━━━━━━━ 100%              393.1 MiB       2.1 s │
-│ ● pipelines   ━━━━━━━━━━╸───────────  46%        13,237 / 28,164        18/s │
+│ √ shaders     ━━━━━━━━━━━━━━━━━━━━━━ 100%                 26,503        52 s │
+│ √ pack        ━━━━━━━━━━━━━━━━━━━━━━ 100%              262.8 MiB       2.1 s │
+│ ● pipelines   ━━━━━━━━━━╸───────────  46%          1,186 / 2,526         6/s │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ built 13,180 · queued 14,927 · refused 57 · set aside 0                      │
-│ workers ■■■■■■■■■■■□□□□□  11 of 16 building · free memory 13.9 GiB           │
+│ built 1,186 · queued 1,324 · refused 0 · set aside 0                         │
+│ workers ■■■■■■■■■■■■■■■■  16 of 16 building · free memory 13.9 GiB           │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ 2:31 elapsed · about 13:49 left                                      #13,238 │
+│ 4:18 elapsed · about 3:51 left                                       #41,207 │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
-First every shader the game ships is translated, on every core, a few minutes
-the first time and only when a new Ravana translates them differently; then the
-pipelines earlier play waited for are built, a few thousand. The game builds the
-rest it draws with while it plays; the very first run has none yet and builds
-what it draws as it goes. If you close it, it picks up where it stopped. Then
-the game starts, and the window becomes its panel:
+First every shader the game ships is translated on every core, about a minute
+on this laptop, and again only when a new Ravana translates them differently.
+Then the pipelines earlier play waited for are built, a few thousand, the ones
+the driver was slowest with first. A first warm takes several minutes; after
+that, pipelines the driver already holds come back in seconds. The game builds
+the rest it draws with while it plays; the very first run has none yet and
+builds what it draws as it goes, holding a frame back for any one pipeline at
+most once. If you close it, it picks up where it stopped. Then the game starts,
+and the window becomes its panel:
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮

@@ -666,6 +666,7 @@ impl Residence {
         let how = How {
             shelf: pool,
             ripe: true,
+            home: None,
         };
         texture::make_from(&self.desc, self.formats, &self.full, base, 0, how)
     }
@@ -861,6 +862,7 @@ impl Residence {
         let how = How {
             shelf: self.shelf(inner),
             ripe: false,
+            home: None,
         };
         let made = texture::make_from(&self.desc, self.formats, &self.full, 0, 0, how).ok()?;
         let _ = room::admit(

@@ -863,39 +863,48 @@ mod tests {
         }
     }
 
-    /// The warm the README shows, part done.
+    /// The warm the README shows, part done: every shader translated, the
+    /// pack unpacked, and the pipelines play waited for being built, with
+    /// the figures of a first warm on the RTX 5070 Laptop GPU.
     fn warm_sample(now: Instant) -> Shared {
-        let began = now.checked_sub(Duration::from_secs(151)).unwrap_or(now);
+        let began = now.checked_sub(Duration::from_secs(258)).unwrap_or(now);
+        let shaders = Stage::new("shaders", Unit::Items, false);
+        shaders.begin(26_503);
+        shaders.reach(26_503);
+        shaders.finish();
+        *shaders.times.lock().unwrap() = Times {
+            began: Some(began),
+            ended: Some(began + Duration::from_millis(52_400)),
+        };
         let pack = Stage::new("pack", Unit::Bytes, false);
-        pack.begin(412_199_322);
-        pack.reach(412_199_322);
+        pack.begin(275_540_780);
+        pack.reach(275_540_780);
         pack.finish();
         *pack.times.lock().unwrap() = Times {
-            began: Some(began),
-            ended: Some(began + Duration::from_millis(2100)),
+            began: Some(began + Duration::from_millis(52_400)),
+            ended: Some(began + Duration::from_millis(54_500)),
         };
         let pipelines = Stage::new("pipelines", Unit::Items, false);
-        pipelines.begin(28_164);
-        pipelines.reach(13_237);
-        pipelines.show("#13,238");
+        pipelines.begin(2_526);
+        pipelines.reach(1_186);
+        pipelines.show("#41,207");
         let counts = Arc::new(Line::default());
         counts.set(vec![(
             Tone::Plain,
-            String::from("built 13,180 · queued 14,927 · refused 57 · set aside 0"),
+            String::from("built 1,186 · queued 1,324 · refused 0 · set aside 0"),
         )]);
         let workers = Arc::new(Line::default());
         workers.set(vec![(
             Tone::Plain,
             format!(
-                "workers {}{}  11 of 16 building · free memory 13.9 GiB",
-                FILLED.repeat(11),
-                super::EMPTY.repeat(5)
+                "workers {}  16 of 16 building · free memory 13.9 GiB",
+                FILLED.repeat(16)
             ),
         )]);
         Shared {
             title: String::from("warming pipelines"),
             detail: String::from("NVIDIA GeForce RTX 5070 Laptop GPU"),
-            stages: vec![Arc::new(pack), Arc::new(pipelines)],
+            stages: vec![Arc::new(shaders), Arc::new(pack), Arc::new(pipelines)],
             lines: vec![counts, workers],
             warnings: AtomicU64::new(0),
             began,
@@ -909,7 +918,7 @@ mod tests {
     fn readme_shows_the_warm_panel() {
         let now = Instant::now();
         let shared = warm_sample(now);
-        let block = render(&shared, 80, 2, &[None, Some(18.0)], &PLAIN, now).join("\n");
+        let block = render(&shared, 80, 2, &[None, None, Some(5.8)], &PLAIN, now).join("\n");
         let readme = include_str!("../../../README.md").replace("\r\n", "\n");
         assert!(
             readme.contains(&block),

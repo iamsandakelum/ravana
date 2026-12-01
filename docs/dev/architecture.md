@@ -192,6 +192,14 @@ writes land. The others get theirs when a view first names them, filled from
 the console layout in title memory (`upload.rs`, with the tiling maths in
 `crates/ravana-formats`).
 
+The textures the GPU writes share card memory the way they share the
+console's. The game keeps a 710 MiB pool of physical pages for the targets of a
+frame and puts targets that are never alive at once on the same pages. Made
+apart on the PC they took 4 GB; instead the pool gets one heap of card memory
+as large as itself, and each target is placed in it at its own offset in the
+pool (`mirror.rs`), so two targets share card memory exactly where they share
+pages.
+
 > [!NOTE]
 > Video memory is the hard limit on an 8 GB card. Which PC textures exist, at
 > which detail, and when they are freed is decided by the residency code in
