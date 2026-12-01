@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 
 use windows::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+    HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows::core::PCWSTR;
 
@@ -67,12 +67,72 @@ pub fn read_string(subkey: &str, name: &str) -> Option<String> {
     status.is_ok().then(|| from_wide(&buffer))
 }
 
+/// The strings of multi-string value `name` under
+/// `HKEY_LOCAL_MACHINE\<subkey>`, or `None` when the key or value is
+/// missing or of another type.
+pub fn read_strings(subkey: &str, name: &str) -> Option<Vec<String>> {
+    let subkey = to_wide(subkey);
+    let name = to_wide(name);
+    let mut size = 0_u32;
+    let probe = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_MULTI_SZ,
+            None,
+            None,
+            Some(&raw mut size),
+        )
+    };
+    if probe.is_err() {
+        return None;
+    }
+    let mut buffer = vec![0_u16; usize::try_from(size).ok()?.div_ceil(2)];
+    let data = buffer.as_mut_ptr().cast::<c_void>();
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_MULTI_SZ,
+            None,
+            Some(data),
+            Some(&raw mut size),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let units = usize::try_from(size / 2).ok()?.min(buffer.len());
+    Some(
+        buffer
+            .get(..units)
+            .unwrap_or_default()
+            .split(|&unit| unit == 0)
+            .filter(|text| !text.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{read_dword, read_string};
+    use super::{read_dword, read_string, read_strings};
 
     /// The key every Windows installation has, for the tests.
     const CURRENT_VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+
+    /// The key that lists the machine's pagefiles.
+    const MEMORY_MANAGEMENT: &str =
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
+
+    /// The pagefile list reads as strings; a plain string is not one.
+    #[test]
+    fn reads_multi_strings() {
+        assert!(read_strings(MEMORY_MANAGEMENT, "PagingFiles").is_some());
+        assert_eq!(read_strings(CURRENT_VERSION, "CurrentBuildNumber"), None);
+    }
 
     /// A value every Windows installation has reads back.
     #[test]

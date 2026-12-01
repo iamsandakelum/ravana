@@ -528,6 +528,7 @@ impl Title {
             return None;
         };
         let arena: &'static Arena = Box::leak(Box::new(arena));
+        crate::ledger::census::fresh(arena.windows());
         for window in arena.windows() {
             if let Some(slot) = self.window_slot(window) {
                 slot.store(std::ptr::from_ref(arena).cast_mut(), Ordering::Release);
@@ -584,6 +585,19 @@ impl Title {
     fn window_arena(&self, index: u32) -> Option<&'static Arena> {
         let arena = self.window_slot(index)?.load(Ordering::Acquire);
         unsafe { arena.as_ref() }
+    }
+
+    /// Bytes of the arena window `index` shows that lie in that window,
+    /// once the arena is open; 0 for a window that shows none.
+    pub(crate) fn window_bytes(&self, index: u32) -> u64 {
+        let Some(shown) = self.window_arena(index) else {
+            return 0;
+        };
+        if shown.placed().is_none() {
+            return 0;
+        }
+        let start = u64::from(index.saturating_sub(shown.windows().start)) * arena::WINDOW;
+        shown.bytes().saturating_sub(start).min(arena::WINDOW)
     }
 
     /// Makes what needs the device on `device`: the views and the
@@ -676,6 +690,11 @@ impl Title {
         }
         let placed: &'static Placed = arena.placed()?;
         let offset = base + (va & (PAGE - 1));
+        let last_view = directory::view_of(self.directory.entry(last));
+        crate::ledger::census::note_views(
+            directory::view_of(entry)..last_view.saturating_add(1),
+            crate::ledger::census::Evidence::Fixed,
+        );
         Some(Resolved {
             buffer: placed.buffer(),
             offset,

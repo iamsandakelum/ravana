@@ -14,6 +14,13 @@
 //! that reads title memory when it runs never gets older bytes than the
 //! digest says it has. A large one whose sample shows its changes is
 //! looked at by the sample alone.
+//!
+//! A PC texture holds the console's levels from its first held level on,
+//! and only the bytes of those levels are read. Submissions wait for the
+//! uploads of textures a view shows or work uses; the first fill of a
+//! texture nothing shows yet runs after them, waited for by nothing, and is
+//! left out once the texture is shown, as an upload that is waited for
+//! then takes its place. The residency module is told how each fill went.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
@@ -26,6 +33,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue;
 
 use crate::cadence::Plan;
 use crate::copies::{Mapped, Room, Sent};
+use crate::residency::Filled;
 use crate::texture::HostTexture;
 
 /// Workers at most, whatever the cores.
@@ -51,6 +59,14 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 
 /// Uploads queued so far; each takes the next number.
 static QUEUED: AtomicU64 = AtomicU64::new(0);
+
+/// Uploads queued that no submission waits for and not yet started, and
+/// their bytes.
+static BACKGROUND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Uploads nothing waited for left out because their texture came to be
+/// shown, since they were last counted.
+static OUTRUN: AtomicU64 = AtomicU64::new(0);
 
 /// Textures none of whose memory is mapped, since they were last counted.
 static UNREADABLE: AtomicU64 = AtomicU64::new(0);
@@ -92,6 +108,9 @@ pub(crate) struct Uploaded {
     pub(crate) skipped: u64,
     /// Looks that went by a sample alone.
     pub(crate) sampled: u64,
+    /// Uploads nothing waited for, left out as their texture came to be
+    /// shown.
+    pub(crate) outrun: u64,
     /// Microseconds the workers spent, together.
     pub(crate) micros: u64,
 }
@@ -110,10 +129,15 @@ struct Job {
     held: Option<crate::resource::Held>,
     /// Frames presented when it was queued: the frame its work belongs to.
     frame: u64,
-    /// Its number in the order uploads were queued.
+    /// Its number in the order uploads were queued; 0 for one no
+    /// submission waits for.
     seq: u64,
     /// Texels of its first level in all its slices, which orders the work.
     size: u64,
+    /// Times work had used the texture directly when it was queued: one
+    /// nothing waits for is left out once work uses it again, which queues
+    /// one waited for in its place.
+    promotions: u64,
 }
 
 impl Job {
@@ -122,31 +146,54 @@ impl Job {
     fn key(&self) -> usize {
         Arc::as_ptr(&self.texture).addr()
     }
+
+    /// Whether a submission waits for it.
+    const fn awaited(&self) -> bool {
+        self.seq != 0
+    }
+
+    /// Whether it is one nothing waits for whose texture work used
+    /// directly since it was queued.
+    fn outrun(&self) -> bool {
+        !self.awaited() && self.texture.promotions() != self.promotions
+    }
 }
 
 /// The jobs waiting, and the textures workers have in hand.
 #[derive(Debug, Default)]
 struct Line {
-    /// The jobs, oldest first.
+    /// The jobs submissions wait for, oldest first.
     queue: VecDeque<Job>,
+    /// The jobs nothing waits for, oldest first, taken only when no other
+    /// waits.
+    background: VecDeque<Job>,
     /// Each texture a worker has in hand, with the jobs for it that wait
     /// for that worker, oldest first.
     busy: HashMap<usize, VecDeque<Job>>,
 }
 
 impl Line {
-    /// The largest of the [`LOOK`] oldest jobs whose texture no worker has
-    /// in hand, the oldest of equals; a job for a texture in hand joins
-    /// those waiting for it.
+    /// The largest of the [`LOOK`] oldest jobs submissions wait for, else
+    /// of those nothing waits for, whose texture no worker has in hand, the
+    /// oldest of equals; a job for a texture in hand joins those waiting
+    /// for it.
     fn pick(&mut self) -> Option<Job> {
         loop {
-            let (at, _) = self
-                .queue
+            let queue = if self.queue.is_empty() {
+                &mut self.background
+            } else {
+                &mut self.queue
+            };
+            let (at, _) = queue
                 .iter()
                 .take(LOOK)
                 .enumerate()
                 .max_by_key(|&(at, job)| (job.size, std::cmp::Reverse(at)))?;
-            let job = self.queue.remove(at)?;
+            let job = queue.remove(at)?;
+            if !job.awaited() {
+                BACKGROUND[0].fetch_sub(1, Ordering::Relaxed);
+                BACKGROUND[1].fetch_sub(job.texture.bytes(), Ordering::Relaxed);
+            }
             match self.busy.entry(job.key()) {
                 Entry::Occupied(mut parked) => parked.get_mut().push_back(job),
                 Entry::Vacant(free) => {
@@ -205,7 +252,9 @@ fn waiting() -> &'static Waiting {
 }
 
 /// Queues the upload of `texture` from the console layout `desc` at
-/// `address`, keeping the game's texture `held` until it is read.
+/// `address`, keeping the game's texture `held` until it is read: waited
+/// for by the work submitted after it when the texture is shown, else run
+/// after every upload that is.
 pub(crate) fn enqueue(
     texture: Arc<HostTexture>,
     desc: TextureDesc,
@@ -214,9 +263,19 @@ pub(crate) fn enqueue(
 ) {
     let waiting = waiting();
     PENDING.fetch_add(1, Ordering::AcqRel);
+    let awaited = texture.shown();
+    if !awaited {
+        texture.background_fill(true);
+    }
+    let promotions = texture.promotions();
+    let bytes = texture.bytes();
     let mut line = lock(&waiting.line);
-    let seq = QUEUED.fetch_add(1, Ordering::AcqRel) + 1;
-    line.queue.push_back(Job {
+    let seq = if awaited {
+        QUEUED.fetch_add(1, Ordering::AcqRel) + 1
+    } else {
+        0
+    };
+    let job = Job {
         texture,
         desc,
         address,
@@ -226,7 +285,15 @@ pub(crate) fn enqueue(
         size: u64::from(desc.width)
             * u64::from(desc.height)
             * u64::from(desc.depth_or_array.max(1)),
-    });
+        promotions,
+    };
+    if awaited {
+        line.queue.push_back(job);
+    } else {
+        BACKGROUND[0].fetch_add(1, Ordering::Relaxed);
+        BACKGROUND[1].fetch_add(bytes, Ordering::Relaxed);
+        line.background.push_back(job);
+    }
     drop(line);
     waiting.arrived.notify_one();
 }
@@ -234,6 +301,14 @@ pub(crate) fn enqueue(
 /// Uploads queued and not yet done.
 pub(crate) fn pending() -> u64 {
     PENDING.load(Ordering::Relaxed)
+}
+
+/// Uploads nothing waits for, queued and not yet started, and their bytes.
+pub(crate) fn background() -> (u64, u64) {
+    (
+        BACKGROUND[0].load(Ordering::Relaxed),
+        BACKGROUND[1].load(Ordering::Relaxed),
+    )
 }
 
 /// How many uploads have been queued: work submitted now reads what the
@@ -269,6 +344,7 @@ pub(crate) fn uploaded() -> Uploaded {
         unchanged: UNCHANGED.swap(0, Ordering::Relaxed),
         skipped: SKIPPED.swap(0, Ordering::Relaxed),
         sampled: SAMPLED.swap(0, Ordering::Relaxed),
+        outrun: OUTRUN.swap(0, Ordering::Relaxed),
         micros: UPLOAD_MICROS.swap(0, Ordering::Relaxed),
     }
 }
@@ -283,14 +359,16 @@ fn carry_out(room: &mut Room, job: &Job) -> Option<Sent> {
         .as_ref()
         .map(crate::resource::Held::resource)
         .filter(|&resource| crate::refresh::cpu_written(resource));
-    let last = watched.and_then(crate::refresh::uploaded);
+    let kept = job.texture.uploads();
+    let last = watched
+        .and_then(crate::refresh::uploaded)
+        .filter(|_| kept.uploaded());
     if let Some(resource) = watched
         && crate::cadence::plan(resource, job.frame, last.is_some()) == Plan::Skip
     {
         SKIPPED.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let kept = job.texture.uploads();
     let made;
     let console = if watched.is_some() {
         kept.layout(&job.desc)?
@@ -400,7 +478,7 @@ fn take(waiting: &Waiting) -> Job {
         drop(line);
         crate::transfer::idle();
         line = lock(&waiting.line);
-        if line.queue.is_empty() {
+        if line.queue.is_empty() && line.background.is_empty() {
             line = waiting
                 .arrived
                 .wait(line)
@@ -421,8 +499,48 @@ fn release(waiting: &Waiting, job: &Job) -> Option<Job> {
     next
 }
 
+/// Carries `job` out and hands its copies to the copy queue: how its fill
+/// went, a fill that copied naming the batch ticket its copies end in.
+fn upload(room: &mut Room, job: &Job) -> Filled {
+    let uploaded = job.texture.uploads().uploaded();
+    let Some(sent) = carry_out(room, job) else {
+        if job.awaited() {
+            crate::transfer::finish(job.seq);
+        }
+        return if uploaded {
+            Filled::Copied(0)
+        } else {
+            Filled::Failed
+        };
+    };
+    if sent.bytes > 0 {
+        UPLOADED.fetch_add(1, Ordering::Relaxed);
+        UPLOADED_BYTES.fetch_add(sent.bytes, Ordering::Relaxed);
+        ravana_core::vitals::uploaded(sent.bytes);
+    }
+    let failed = sent.failed;
+    let unread = sent.mapped == Mapped::Nothing;
+    let ticket = if sent.handed && sent.work.copies.is_empty() {
+        if job.awaited() {
+            crate::transfer::finish_after(job.seq);
+        }
+        crate::transfer::latest()
+    } else {
+        crate::transfer::add(sent.work, &job.texture, job.awaited().then_some(job.seq))
+    };
+    if failed {
+        Filled::Failed
+    } else if unread {
+        Filled::Unread
+    } else {
+        Filled::Copied(ticket)
+    }
+}
+
 /// A worker: each texture in turn, its copies handed to the copy queue,
-/// done once they are there.
+/// done once they are there, the residency module told how each fill of a
+/// game's texture went. A job nothing waits for whose texture was shown
+/// since it was queued is left out.
 fn serve() {
     let waiting = waiting();
     let mut room = Room::default();
@@ -433,16 +551,17 @@ fn serve() {
         if let Some(held) = &job.held {
             crate::refresh::started(held.resource());
         }
-        let sent = carry_out(&mut room, &job).unwrap_or_default();
-        if sent.bytes > 0 {
-            UPLOADED.fetch_add(1, Ordering::Relaxed);
-            UPLOADED_BYTES.fetch_add(sent.bytes, Ordering::Relaxed);
-            ravana_core::vitals::uploaded(sent.bytes);
-        }
-        if sent.handed && sent.work.copies.is_empty() {
-            crate::transfer::finish_after(job.seq);
+        if job.outrun() {
+            OUTRUN.fetch_add(1, Ordering::Relaxed);
         } else {
-            crate::transfer::add(sent.work, &job.texture, Some(job.seq));
+            job.texture.start_fill();
+            let outcome = upload(&mut room, &job);
+            if let Some(held) = &job.held {
+                unsafe { crate::residency::uploaded(held.resource(), &job.texture, outcome) };
+            }
+        }
+        if !job.awaited() {
+            job.texture.background_fill(false);
         }
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         UPLOAD_MICROS.fetch_add(micros, Ordering::Relaxed);

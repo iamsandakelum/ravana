@@ -90,7 +90,7 @@ impl Label {
 
     /// Its programs as the log names them, each after its name in the
     /// game's shader archive when it has one.
-    fn named(&self) -> String {
+    pub(crate) fn named(&self) -> String {
         self.programs
             .iter()
             .filter(|&&program| program != 0)

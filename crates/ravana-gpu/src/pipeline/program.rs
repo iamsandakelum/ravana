@@ -37,6 +37,9 @@ pub(crate) struct Translated {
     /// table in title memory holds from its first dword, the table's address
     /// in user-data dwords 0 and 1; 0 when it spills none.
     pub(crate) spill_from: u8,
+    /// The console's thread-group size of a compute program, which turns a
+    /// dispatch counted in threads into groups; zeros for other kinds.
+    pub(crate) group: [u32; 3],
 }
 
 /// The parts of a compute pipeline the game passed, for a stage whose
@@ -139,6 +142,10 @@ fn make(source: &StageSource) -> Result<Translated, Why> {
                     Arc::from(Vec::new())
                 },
                 spill_from: spill_from(&program),
+                group: match &program.io {
+                    StageIo::Compute(dispatch) => dispatch.threads,
+                    _ => [0; 3],
+                },
             }
         })
         .map_err(|refusal| refusal.to_string());

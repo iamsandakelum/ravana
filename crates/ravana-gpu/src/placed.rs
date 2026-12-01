@@ -192,7 +192,7 @@ fn written_at(
     let mut sized = None;
     for entry in found {
         let resource = std::ptr::with_exposed_provenance_mut::<c_void>(entry.resource);
-        let Some(host) = (unsafe { crate::resource::host_texture(resource) }) else {
+        let Some(host) = (unsafe { crate::resource::written_texture(resource) }) else {
             continue;
         };
         let pc = unsafe { host.resource().GetDesc() };

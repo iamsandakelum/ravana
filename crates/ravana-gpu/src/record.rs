@@ -137,6 +137,9 @@ pub(crate) struct Recorder {
     predicate: Option<(title::Resolved, u32)>,
     /// Its draws and dispatches timed on the card.
     timed: timing::Timed,
+    /// PC textures its work reads or writes directly, kept until the GPU
+    /// has passed it.
+    kept: Vec<Arc<crate::texture::HostTexture>>,
 }
 
 impl Recorder {
@@ -156,6 +159,7 @@ impl Recorder {
             run: None,
             predicate: None,
             timed: timing::Timed::default(),
+            kept: Vec::new(),
         }
     }
 
@@ -175,6 +179,7 @@ impl Recorder {
             if let Some(predicate) = self.predicate {
                 query::predicate(&list, Some(predicate));
             }
+            crate::removal::opened(&list);
             self.open = Some(list);
             self.bound = Bound::default();
         }
@@ -237,9 +242,18 @@ impl Recorder {
         self.ring.give_back(stamp);
         self.spills.give_back(stamp);
         self.timed.retire(stamp);
+        crate::residency::release_after(std::mem::take(&mut self.kept), stamp);
         self.wait = None;
         self.run = None;
         self.predicate = None;
+    }
+
+    /// Keeps `texture`, which the recording's work reads or writes
+    /// directly, until the GPU has passed that work.
+    fn keep(&mut self, texture: &Arc<crate::texture::HostTexture>) {
+        if !self.kept.iter().any(|kept| Arc::ptr_eq(kept, texture)) {
+            self.kept.push(Arc::clone(texture));
+        }
     }
 
     /// Gives everything back for good, to be used again once the GPU has

@@ -711,6 +711,7 @@ the extra lines go to the log file and the panel stays as it is.
   - [x] The game's command lists recorded and run on the card: the intro video, the start screen and the setup screens at 30 frames per second
   - [x] Textures the game places in its own memory without a resource, and pipelines it derives from others
   - [x] Textures uploaded by background workers on a copy queue of their own, so the game never waits on them
+  - [ ] Textures made only once the game has loaded them, holding only the levels the game shows, a small copy shown while the card is full, and let go when the game streams them out, so the card stays within its budget
 - [x] Every shader the game ships read and its console graphics code decoded, with nothing unknown (`ravana shaders`)
 - [x] PC shader programs written entirely by Ravana (no Microsoft compiler needed), accepted by Direct3D 12 and run on the graphics card
 - [x] Shader recompiler: every one of the game's GPU programs becomes a PC shader

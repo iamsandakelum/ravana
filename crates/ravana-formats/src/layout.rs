@@ -564,6 +564,33 @@ impl Layout {
         }
     }
 
+    /// Bytes from the plane's start that level `first` and the smaller ones
+    /// take, as the smaller a level is the nearer the start it lies: the
+    /// end of the largest of them, or the tail block for levels in the
+    /// tail. The whole plane for level 0, and where slices, depth or
+    /// samples follow each other.
+    pub fn bytes_from(&self, first: u32) -> u64 {
+        let whole = first == 0
+            || first >= self.desc.mips
+            || self.slices != 1
+            || self.thick
+            || self.desc.samples != 1
+            || matches!(self.desc.dimension, Dimension::D3);
+        if whole {
+            return self.size;
+        }
+        let bytes = u64::from(self.element_bytes());
+        self.mips
+            .iter()
+            .skip(first as usize)
+            .map(|level| match level.tail {
+                Some(_) => 1 << self.block_log2,
+                None => level.offset + u64::from(level.pitch) * u64::from(level.rows) * bytes,
+            })
+            .max()
+            .map_or(self.size, |end| end.min(self.size))
+    }
+
     /// The byte offset from the plane's start of element `(x, y)` of level
     /// `mip`, at array slice or depth `z` and sample `sample`; `None`
     /// outside the texture.
@@ -659,8 +686,9 @@ impl Layout {
 
     /// Calls `copy(tiled offset, linear offset, bytes)` for every run of
     /// subresource `mip`, `slice` that lies together in both buffers, after
-    /// checking both buffers' sizes: a whole row of a linear plane, else
-    /// one element.
+    /// checking both buffers' sizes, the tiled one holding at least the
+    /// levels from `mip` on: a whole row of a linear plane, else one
+    /// element.
     #[expect(
         clippy::too_many_arguments,
         reason = "the two buffers' shapes and the subresource"
@@ -689,7 +717,7 @@ impl Layout {
         }
         let needed =
             (depths - 1) * depth_pitch + (level.height as usize - 1) * row_pitch + row_bytes;
-        if linear_len < needed || (tiled_len as u64) < self.size {
+        if linear_len < needed || (tiled_len as u64) < self.bytes_from(mip) {
             return Err(Error::TooSmall);
         }
         for depth in 0..depths {
@@ -964,6 +992,80 @@ mod tests {
         let next = layout.mips[3].tail.unwrap();
         assert_eq!((next.offset, next.x, next.y), (16 << 10, 0, 64));
         assert!(layout.mips[8].tail.is_some());
+    }
+
+    /// Each level detiled from the bytes from it on reads what it reads
+    /// from the whole plane, in every swizzle mode the game's textures use.
+    #[test]
+    fn detile_prefix_equals_whole() {
+        for swizzle in [
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_R_X,
+        ] {
+            for (pipes, element_log2) in [(Pipes::SeriesX, 3), (Pipes::SeriesS, 2)] {
+                let layout =
+                    Layout::new(&desc(1024, 512, 11, element_log2, swizzle), pipes).unwrap();
+                let tiled: Vec<u8> = (0..layout.size)
+                    .map(|at| (at.wrapping_mul(2_654_435_761) >> 13).to_le_bytes()[0])
+                    .collect();
+                for mip in 1..11 {
+                    let level = layout.mips[usize::try_from(mip).unwrap()];
+                    let row = usize::try_from(level.width).unwrap() << element_log2;
+                    let rows = usize::try_from(level.height).unwrap();
+                    let mut whole = vec![0; row * rows];
+                    let mut prefix = vec![1; row * rows];
+                    let held = usize::try_from(layout.bytes_from(mip)).unwrap();
+                    layout
+                        .detile(&tiled, mip, 0, &mut whole, row, row * rows)
+                        .unwrap();
+                    layout
+                        .detile(&tiled[..held], mip, 0, &mut prefix, row, row * rows)
+                        .unwrap();
+                    assert_eq!(whole, prefix, "{swizzle:?} level {mip}");
+                }
+            }
+        }
+    }
+
+    /// The bytes from a level hold every element of it and of the smaller
+    /// levels, the tail block alone for levels in the tail, and the whole
+    /// plane from level 0 or for arrays.
+    #[test]
+    fn bytes_from_covers_levels_from() {
+        let layout =
+            Layout::new(&desc(256, 256, 9, 2, Swizzle::SW_64KB_S), Pipes::SeriesX).unwrap();
+        assert_eq!(layout.bytes_from(0), layout.size);
+        assert_eq!(layout.bytes_from(1), 128 << 10);
+        assert_eq!(layout.bytes_from(2), 64 << 10);
+        assert_eq!(layout.bytes_from(8), 64 << 10);
+        let mut compressed = desc(1024, 1024, 11, 3, Swizzle::SW_64KB_S);
+        compressed.block = 4;
+        for (plane, mips) in [
+            (compressed, 11),
+            (desc(300, 200, 9, 2, Swizzle::SW_4KB_S), 9),
+        ] {
+            let layout = Layout::new(&plane, Pipes::SeriesX).unwrap();
+            let bytes = u64::from(layout.element_bytes());
+            for first in 1..mips {
+                let held = layout.bytes_from(first);
+                assert!(held <= layout.bytes_from(first - 1));
+                for mip in first..mips {
+                    let level = layout.mips[mip as usize];
+                    for y in 0..level.height {
+                        for x in 0..level.width {
+                            let at = layout.offset(mip, x, y, 0, 0).unwrap();
+                            assert!(at + bytes <= held, "level {mip} past level {first}'s bytes");
+                        }
+                    }
+                }
+            }
+        }
+        let mut array = desc(256, 256, 9, 2, Swizzle::SW_64KB_S);
+        array.depth = 3;
+        let layout = Layout::new(&array, Pipes::SeriesX).unwrap();
+        assert_eq!(layout.bytes_from(2), layout.size);
     }
 
     /// Every element of every level and slice has its own address inside

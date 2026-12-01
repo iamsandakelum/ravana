@@ -223,6 +223,7 @@ impl Arena {
                     .ok()?;
                 let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 self.open_micros.store(micros.max(1), Ordering::Relaxed);
+                crate::ledger::arena(self.bytes, true);
                 Some(placed)
             })
             .is_some()
@@ -265,6 +266,15 @@ impl Arena {
     pub(crate) fn close_windows(&self, views: &Views) {
         for index in self.windows() {
             views.raw(index, None, 0, 0);
+        }
+    }
+}
+
+impl Drop for Arena {
+    /// Counts its memory no longer pinned, when it was open.
+    fn drop(&mut self) {
+        if self.placed().is_some() {
+            crate::ledger::arena(self.bytes, false);
         }
     }
 }

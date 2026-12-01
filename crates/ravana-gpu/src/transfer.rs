@@ -104,6 +104,8 @@ struct Open {
     textures: Vec<Arc<HostTexture>>,
     /// The uploads done once it is signalled.
     seqs: Vec<u64>,
+    /// The ticket of the last work added to it.
+    ticket: u64,
     /// When its first copy came.
     since: Option<Instant>,
     /// Bytes of upload memory it fills.
@@ -138,6 +140,8 @@ struct Flight {
     sent: Instant,
     /// Bytes it copies.
     bytes: u64,
+    /// The ticket of the last work added to it.
+    ticket: u64,
 }
 
 /// The copy queue and the batches on it.
@@ -189,6 +193,12 @@ impl Frontier {
 
 /// Every upload up to this one is done.
 static THROUGH: AtomicU64 = AtomicU64::new(0);
+
+/// Tickets handed to work added to batches, in the order the batches run.
+static TICKETS: AtomicU64 = AtomicU64::new(0);
+
+/// Every ticket up to this one is in a batch the copy queue has passed.
+static PASSED_TICKETS: AtomicU64 = AtomicU64::new(0);
 
 /// The highest batch value of the uploads done through [`THROUGH`].
 static VALUE: AtomicU64 = AtomicU64::new(0);
@@ -371,6 +381,7 @@ impl Transfer {
             textures,
             seqs,
             bytes,
+            ticket,
             ..
         } = batch;
         let value = self.timeline.next();
@@ -436,6 +447,7 @@ impl Transfer {
             _textures: textures,
             sent: Instant::now(),
             bytes,
+            ticket,
         });
         finish_all(&seqs, if signalled { value } else { 0 });
     }
@@ -472,6 +484,7 @@ impl Transfer {
             }
         }
         for batch in done {
+            PASSED_TICKETS.fetch_max(batch.ticket, Ordering::AcqRel);
             count(counter::DONE_BYTES, batch.bytes);
             count(counter::DONE_MICROS, micros_since(batch.sent));
             drop(batch);
@@ -578,8 +591,10 @@ pub(crate) fn finish(seq: u64) {
 /// `seq`, when given, is done once that batch is signalled. Without a copy
 /// queue the work is dropped and the upload done at once. What the calling
 /// thread wrote to upload memory leaves its core's write-combining buffers
-/// first, as only it can make them.
-pub(crate) fn add(work: Work, texture: &Arc<HostTexture>, seq: Option<u64>) {
+/// first, as only it can make them. The ticket [`ticket_passed`] takes to
+/// tell when the copies have run: the latest handed out, 0 when nothing
+/// was added.
+pub(crate) fn add(work: Work, texture: &Arc<HostTexture>, seq: Option<u64>) -> u64 {
     if work.staged_bytes > 0 {
         crate::directory::publish();
     }
@@ -587,13 +602,13 @@ pub(crate) fn add(work: Work, texture: &Arc<HostTexture>, seq: Option<u64>) {
         if let Some(seq) = seq {
             finish(seq);
         }
-        return;
+        return 0;
     };
     if work.copies.is_empty() {
         if let Some(seq) = seq {
             finish(seq);
         }
-        return;
+        return 0;
     }
     count(counter::ARENA, work.arena_bytes);
     count(counter::STAGED, work.staged_bytes);
@@ -606,11 +621,30 @@ pub(crate) fn add(work: Work, texture: &Arc<HostTexture>, seq: Option<u64>) {
     open.pieces.extend(work.pieces);
     open.textures.push(Arc::clone(texture));
     open.seqs.extend(seq);
+    let ticket = TICKETS.fetch_add(1, Ordering::AcqRel) + 1;
+    open.ticket = ticket;
     let due = open.due();
     drop(open);
     if due {
         transfer.gathered.notify_one();
     }
+    ticket
+}
+
+/// The latest ticket handed out, which every copy added so far is covered
+/// by.
+pub(crate) fn latest() -> u64 {
+    TICKETS.load(Ordering::Acquire)
+}
+
+/// Whether the copies of the work given `ticket`, and of all work added
+/// before it, have run: always for 0, without a queue, and once copies are
+/// given up.
+pub(crate) fn ticket_passed(ticket: u64) -> bool {
+    ticket == 0
+        || LOST.load(Ordering::Acquire)
+        || transfer().is_none()
+        || PASSED_TICKETS.load(Ordering::Acquire) >= ticket
 }
 
 /// Upload `seq`, some of whose copies went out before with no number, is
@@ -717,6 +751,7 @@ pub(crate) fn wait_on(queue: &ID3D12CommandQueue) -> bool {
     let Some(transfer) = transfer() else {
         return false;
     };
+    crate::waits::waited_on(transfer.timeline.fence());
     match unsafe { queue.Wait(transfer.timeline.fence(), value) } {
         Ok(()) => {
             count(counter::GPU_WAITS, 1);

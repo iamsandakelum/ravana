@@ -105,6 +105,14 @@ const DISPLAY_WAIT_MS: u32 = 100;
 /// as unseen.
 const UNTAKEN_BEFORE_UNSEEN: u32 = 2;
 
+/// Bytes of the swap chain's buffers.
+static CHAIN_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of the swap chain's buffers, at four a pixel.
+pub(crate) fn chain_bytes() -> u64 {
+    CHAIN_BYTES.load(Ordering::Relaxed)
+}
+
 /// How long the presenter waits for the game's queue to submit a frame's
 /// signal before it draws the frame as it is.
 const SIGNAL_WAIT: Duration = Duration::from_secs(2);
@@ -954,6 +962,15 @@ impl Presenter {
             };
             self.buffers.push(buffer);
         }
+        let bytes = self
+            .buffers
+            .iter()
+            .map(|buffer| {
+                let desc = unsafe { buffer.GetDesc() };
+                desc.Width * u64::from(desc.Height) * 4
+            })
+            .sum();
+        CHAIN_BYTES.store(bytes, Ordering::Relaxed);
         Ok(())
     }
 
@@ -992,6 +1009,7 @@ impl Presenter {
             return;
         }
         if order.await_finished(value) {
+            crate::waits::waited_on(order.finished.fence());
             let _ = unsafe { self.queue.Wait(order.finished.fence(), value) };
         }
         let _ = unsafe { self.queue.Signal(order.drawn.fence(), value) };
@@ -1192,6 +1210,7 @@ impl Presenter {
         if let (Some(value), Some(order)) = (value, order())
             && order.await_finished(value)
         {
+            crate::waits::waited_on(order.finished.fence());
             unsafe { self.queue.Wait(order.finished.fence(), value) }?;
         }
         unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };

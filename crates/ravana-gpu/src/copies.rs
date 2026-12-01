@@ -10,7 +10,9 @@
 //! upload. Of a texture not all of whose memory is mapped, only the levels
 //! that are mapped and its own are copied, smallest first, up to the first
 //! that is not ([`crate::partial`]); on the first upload of a texture into
-//! memory another texture held before, the rest are copied from zeros.
+//! memory another texture held before, the rest are copied from zeros. A
+//! PC texture that holds the console's levels from a base on is copied
+//! from those levels, its own level 0 from the base.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -92,6 +94,14 @@ impl Kept {
     /// Whether a batch of its copies was lost since its last upload.
     pub(crate) fn lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
+    }
+
+    /// Whether it has been uploaded once.
+    pub(crate) fn uploaded(&self) -> bool {
+        self.digests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
     }
 
     /// Notes the game resource `key` behind it and where its memory
@@ -237,6 +247,8 @@ struct Upload<'a> {
     footprints: &'a Footprints,
     /// The plane's first byte in title memory.
     start: u64,
+    /// The first console level the PC texture holds.
+    held_from: u32,
     /// The copies gathered.
     work: Work,
     /// Bytes copied, those handed over included.
@@ -263,7 +275,8 @@ pub(crate) fn send(
         return Sent::default();
     };
     let layout = &plane.layout;
-    let nominal = start + layout.size;
+    let base = texture.base();
+    let nominal = start + layout.bytes_from(base);
     let all = room.pages.mapped(start, nominal);
     let end = if all {
         nominal
@@ -294,6 +307,7 @@ pub(crate) fn send(
         layout,
         footprints,
         start,
+        held_from: base,
         work: Work::default(),
         bytes: 0,
         handed: false,
@@ -339,14 +353,18 @@ impl Upload<'_> {
     /// while they are mapped and end by `end`; whether any was copied.
     fn subresources(&mut self, end: u64, how: How, digests: &mut [Option<u64>]) -> bool {
         let How { whole, first, zero } = how;
-        let mips = self.footprints.mips.min(self.layout.desc.mips);
+        let mips = self
+            .footprints
+            .mips
+            .min(self.layout.desc.mips.saturating_sub(self.held_from));
         let layers = self.footprints.layers.min(self.layout.slices);
         let mut fresh = false;
         for slice in 0..layers {
             let mut mapped = true;
             for mip in (0..mips).rev() {
                 let index = mip + slice * self.footprints.mips;
-                let Some(span) = self.layout.span(mip, slice) else {
+                let level = mip + self.held_from;
+                let Some(span) = self.layout.span(level, slice) else {
                     continue;
                 };
                 let (from, to) = (self.start + span.start, self.start + span.end);
@@ -362,7 +380,7 @@ impl Upload<'_> {
                 if digest.is_some() && !first && slot.as_deref() == Some(&digest) {
                     continue;
                 }
-                let copied = self.copy(index, mip, slice);
+                let copied = self.copy(index, level, slice);
                 if let Some(slot) = slot {
                     *slot = digest.filter(|_| copied);
                 }
@@ -377,7 +395,10 @@ impl Upload<'_> {
     /// `whole`, its bytes changed; whether all of it was copied.
     fn volume(&mut self, all: bool, how: How, digests: &mut [Option<u64>]) -> bool {
         let How { whole, first, zero } = how;
-        let mips = self.footprints.mips.min(self.layout.desc.mips);
+        let mips = self
+            .footprints
+            .mips
+            .min(self.layout.desc.mips.saturating_sub(self.held_from));
         if !all {
             if zero {
                 for index in 0..mips {
@@ -392,7 +413,7 @@ impl Upload<'_> {
         }
         let mut copied = true;
         for mip in 0..mips {
-            copied &= self.copy(mip, mip, 0);
+            copied &= self.copy(mip, mip + self.held_from, 0);
         }
         if let Some(slot) = digests.first_mut() {
             *slot = digest.filter(|_| copied);
@@ -401,8 +422,8 @@ impl Upload<'_> {
         copied
     }
 
-    /// Copies subresource `index`, level `mip` of array slice `slice`, every
-    /// depth slice of a volume's; whether all of it was.
+    /// Copies subresource `index` from console level `mip` of array slice
+    /// `slice`, every depth slice of a volume's; whether all of it was.
     fn copy(&mut self, index: u32, mip: u32, slice: u32) -> bool {
         let Some(level) = self.layout.mips.get(mip as usize).copied() else {
             return false;

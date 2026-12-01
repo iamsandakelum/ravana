@@ -416,6 +416,8 @@ unsafe extern "system" fn desc(this: *mut c_void, out: *mut QueueDesc) -> *mut Q
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: the
 /// page directory's twin takes the batches' entries at the call, and its
 /// GPU copy takes them in the queue's order; without a PC queue, at once.
+/// Textures in the pages remapped are filled again, or made once they are
+/// all mapped.
 ///
 /// # Safety
 ///
@@ -445,6 +447,11 @@ unsafe extern "system" fn copy_page_mappings(
     let queue = unsafe { Object::<QueueState>::get(this) };
     let pages = plan.pages();
     let refused = plan.refused();
+    crate::ledger::census::remapped(pages);
+    for (destination, ranges) in &batches {
+        let remapped: u64 = ranges.iter().map(|range| u64::from(range.count)).sum();
+        crate::refresh::touched(*destination, remapped << crate::directory::PAGE_BITS);
+    }
     match queue.host() {
         Some(host) => {
             host.submit([Step::Remap(plan)]);
@@ -614,7 +621,8 @@ unsafe fn layer(plane: &Plane) -> Option<(u64, crate::present::Layer)> {
         return None;
     }
     let resource = unsafe { plane.resources.read_unaligned() };
-    let texture = unsafe { crate::resource::host_texture(resource) }?;
+    let texture = unsafe { crate::resource::written_texture(resource) }
+        .or_else(|| unsafe { crate::residency::presented(resource) })?;
     let source = (!plane.source.is_null()).then(|| unsafe { plane.source.read_unaligned() });
     let screen = (!plane.place.is_null()).then(|| unsafe { plane.place.read_unaligned() });
     Some((
@@ -706,6 +714,7 @@ pub(crate) fn log_heartbeat(window: crate::beat::Window) {
         held = crate::pressure::held(),
         "memory in use"
     );
+    crate::ledger::log();
     crate::pressure::census();
     let freed = title::title().reclaim();
     if freed > 0 {
@@ -726,6 +735,7 @@ pub(crate) fn log_heartbeat(window: crate::beat::Window) {
     }
     let views = crate::descriptor::texture_views();
     if views.named + views.unnamed > 0 {
+        let forecast = crate::residency::forecast();
         tracing::info!(
             target: "d3d12",
             named = views.named,
@@ -735,6 +745,10 @@ pub(crate) fn log_heartbeat(window: crate::beat::Window) {
             placed = views.placed.made,
             placed_aliased = views.placed.aliased,
             placed_hidden = views.placed.hidden,
+            from_level_1_plus = forecast.by_level.iter().skip(1).sum::<u64>(),
+            groups_by_first_level = format_args!("{:?}", forecast.by_level),
+            forecast_whole_mib = forecast.whole >> 20,
+            forecast_held_mib = forecast.held >> 20,
             "texture views written"
         );
     }
@@ -748,6 +762,7 @@ pub(crate) fn log_heartbeat(window: crate::beat::Window) {
             unchanged = uploaded.unchanged,
             skipped = uploaded.skipped,
             sampled = uploaded.sampled,
+            outrun = uploaded.outrun,
             partial = uploaded.partial,
             waiting = crate::partial::waiting(),
             ms = uploaded.micros / 1000,

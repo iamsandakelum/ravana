@@ -8,6 +8,7 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::RECT;
@@ -20,6 +21,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::Recorder;
+use crate::residency::Use;
+use crate::texture::HostTexture;
 
 /// Copies recorded, and those dropped, since the last count.
 static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -61,24 +64,36 @@ const fn compressed(format: u32) -> bool {
     matches!(format, 70..=84 | 94..=99)
 }
 
-/// The PC side of the copy side `location`: the PC texture's subresource,
-/// or the footprint in the arena holding the buffer's bytes; `None` when
-/// there is neither.
+/// The PC side of the copy side `location`, which the copy writes when
+/// `written`: the PC texture's subresource, with the PC texture, or the
+/// footprint in the arena holding the buffer's bytes; `None` when there is
+/// neither.
 ///
 /// # Safety
 ///
 /// `location`'s resource is null or a resource of Ravana's.
-unsafe fn pc_location(location: &Location) -> Option<D3D12_TEXTURE_COPY_LOCATION> {
+unsafe fn pc_location(
+    location: &Location,
+    written: bool,
+) -> Option<(D3D12_TEXTURE_COPY_LOCATION, Option<Arc<HostTexture>>)> {
     let console = std::ptr::with_exposed_provenance_mut(usize::try_from(location.resource).ok()?);
     if location.kind == 0 {
-        let texture = unsafe { crate::resource::host_texture(console) }?;
-        return Some(D3D12_TEXTURE_COPY_LOCATION {
-            pResource: ManuallyDrop::new(Some(texture.resource().clone())),
+        let index = u32::try_from(location.offset).ok()?;
+        let use_ = if written {
+            Use::Destination
+        } else {
+            let mips = u32::from(unsafe { crate::residency::full_desc(console) }?.MipLevels);
+            Use::Source(index % mips.max(1))
+        };
+        let direct = unsafe { crate::residency::now(console, use_) }?;
+        let location = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: ManuallyDrop::new(Some(direct.texture.resource().clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: u32::try_from(location.offset).ok()?,
+                SubresourceIndex: direct.subresource(index)?,
             },
-        });
+        };
+        return Some((location, Some(direct.texture)));
     }
     let [format, width, height, depth, pitch] = location.footprint;
     let rows = if compressed(format) {
@@ -89,7 +104,7 @@ unsafe fn pc_location(location: &Location) -> Option<D3D12_TEXTURE_COPY_LOCATION
     let bytes = u64::from(pitch) * u64::from(rows.max(1)) * u64::from(depth.max(1));
     let start = unsafe { crate::resource::buffer_address(console) }? + location.offset;
     let resolved = crate::title::title().resolve_opened(start, bytes)?;
-    Some(D3D12_TEXTURE_COPY_LOCATION {
+    let location = D3D12_TEXTURE_COPY_LOCATION {
         pResource: ManuallyDrop::new(Some(resolved.buffer.clone())),
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
@@ -104,7 +119,8 @@ unsafe fn pc_location(location: &Location) -> Option<D3D12_TEXTURE_COPY_LOCATION
                 },
             },
         },
-    })
+    };
+    Some((location, None))
 }
 
 /// Lets go of the resource a copy side holds.
@@ -147,17 +163,22 @@ impl Recorder {
         let to = unsafe { destination.read_unaligned() };
         let from = unsafe { source.read_unaligned() };
         let (to_side, from_side) = ((to.resource, to.kind), (from.resource, from.kind));
-        let sides = (unsafe { pc_location(&to) }, unsafe { pc_location(&from) });
-        let (Some(to), Some(from)) = sides else {
-            if let Some(side) = sides.0 {
+        let sides = (unsafe { pc_location(&to, true) }, unsafe {
+            pc_location(&from, false)
+        });
+        let (Some((to, to_texture)), Some((from, from_texture))) = sides else {
+            if let Some((side, _)) = sides.0 {
                 release(side);
             }
-            if let Some(side) = sides.1 {
+            if let Some((side, _)) = sides.1 {
                 release(side);
             }
             count(false);
             return;
         };
+        for texture in [to_texture, from_texture].iter().flatten() {
+            self.keep(texture);
+        }
         let region = (!region.is_null()).then(|| unsafe { region.read_unaligned() });
         let recorded = self.list().is_some_and(|list| {
             unsafe {
@@ -249,13 +270,20 @@ impl Recorder {
         format: u32,
     ) -> bool {
         let textures = (
-            unsafe { crate::resource::host_texture(destination) },
-            unsafe { crate::resource::host_texture(source) },
+            unsafe { crate::residency::now(destination, Use::Destination) },
+            unsafe { crate::residency::now(source, Use::Source(0)) },
         );
         let (Some(target), Some(samples)) = textures else {
             count(false);
             return false;
         };
+        self.keep(&target.texture);
+        self.keep(&samples.texture);
+        let (Some(to), Some(from)) = (target.subresource(to), samples.subresource(from)) else {
+            count(false);
+            return false;
+        };
+        let (target, samples) = (target.texture, samples.texture);
         let format = DXGI_FORMAT(target.view_format(format).cast_signed());
         let (wide, high) = (unsafe { target.resource().GetDesc() }, unsafe {
             samples.resource().GetDesc()
@@ -315,11 +343,15 @@ impl Recorder {
             self.copy_memory(to, from, bytes)
         } else {
             let textures = (
-                unsafe { crate::resource::host_texture(destination) },
-                unsafe { crate::resource::host_texture(source) },
+                unsafe { crate::residency::now(destination, Use::Destination) },
+                unsafe { crate::residency::now(source, Use::Source(0)) },
             );
+            for texture in [&textures.0, &textures.1].into_iter().flatten() {
+                self.keep(&texture.texture);
+            }
             match textures {
-                (Some(to), Some(from)) if alike(to.resource(), from.resource()) => {
+                (Some(to), Some(from)) if alike(to.texture.resource(), from.texture.resource()) => {
+                    let (to, from) = (to.texture, from.texture);
                     self.list().is_some_and(|list| {
                         unsafe { list.CopyResource(to.resource(), from.resource()) };
                         true

@@ -2,13 +2,17 @@
 //! index directly. Slot 0 is a view of nothing and slot 1 the page
 //! directory; the memory windows have a range of their own, and other
 //! owners reserve ranges past it and write views of any kind at their
-//! indices. Ranges given back are handed out again only a few presented
-//! frames later, once work that read their views has finished.
+//! indices. Ranges given back are handed out again only once the GPU has
+//! passed the work submitted until then, and the next fit after the last
+//! range handed out is taken, so a range given back waits as long as it
+//! can before a T# the game still holds names other views.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
+
+use crate::timeline::Stamp;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -36,49 +40,50 @@ pub(crate) const WINDOWS: u32 = 16_384;
 /// The first slot owners reserve.
 const FIRST_RESERVED: u32 = FIRST_WINDOW + WINDOWS;
 
-/// Presented frames a range given back waits before it is handed out
-/// again.
-const COOLING: u64 = 4;
-
 /// The most views the heap holds, when the device allows as many.
 pub(crate) const MOST_VIEWS: u32 = 1_000_000;
 
 /// The next slot [`reserve`] hands out when no range given back fits.
 static NEXT: AtomicU32 = AtomicU32::new(FIRST_RESERVED);
 
-/// Ranges given back: those still cooling, with the frame each came back
-/// in, and those free to hand out again.
+/// Ranges given back: those still cooling, with the stamp each waits for,
+/// those free to hand out again, and where the next search starts.
 #[derive(Debug)]
 struct Returned {
-    /// Ranges given back and the frame each came back in.
-    cooling: Vec<(Range<u32>, u64)>,
+    /// Ranges given back and the stamp the GPU passes before they are free.
+    cooling: Vec<(Range<u32>, Stamp)>,
     /// Ranges free to hand out again, by first slot, each joined to its
     /// neighbours.
     free: BTreeMap<u32, u32>,
+    /// The slot after the last range handed out again.
+    cursor: u32,
 }
 
 impl Returned {
-    /// Takes `count` slots from a range that has cooled by frame `now`: one
-    /// of exactly that length when there is one, else the shortest longer.
-    fn take(&mut self, count: u32, now: u64) -> Option<Range<u32>> {
+    /// Takes `count` slots from the first free range at or after the
+    /// cursor they fit in, wrapping round, once the ranges whose stamp the
+    /// GPU passed are free.
+    fn take(&mut self, count: u32) -> Option<Range<u32>> {
         let mut index = 0;
         while index < self.cooling.len() {
-            if now >= self.cooling[index].1 + COOLING {
+            if self.cooling[index].1.passed() {
                 let (range, _) = self.cooling.swap_remove(index);
                 self.give(range);
             } else {
                 index += 1;
             }
         }
-        let (&start, &end) = self
+        let fits = |(&start, &end): (&u32, &u32)| (end - start >= count).then_some((start, end));
+        let (start, end) = self
             .free
-            .iter()
-            .filter(|&(&start, &end)| end - start >= count)
-            .min_by_key(|&(&start, &end)| end - start)?;
+            .range(self.cursor..)
+            .find_map(fits)
+            .or_else(|| self.free.range(..self.cursor).find_map(fits))?;
         self.free.remove(&start);
         if end - start > count {
             self.free.insert(start + count, end);
         }
+        self.cursor = start + count;
         Some(start..start + count)
     }
 
@@ -103,17 +108,17 @@ impl Returned {
 static RETURNED: Mutex<Returned> = Mutex::new(Returned {
     cooling: Vec::new(),
     free: BTreeMap::new(),
+    cursor: 0,
 });
 
 /// Reserves `count` consecutive slots for an owner, past the memory
-/// windows: a cooled range given back when one fits, else fresh slots.
-/// `None` when the heap has no room left.
+/// windows: a range given back the GPU is done with when one fits, else
+/// fresh slots. `None` when the heap has no room left.
 pub(crate) fn reserve(count: u32) -> Option<Range<u32>> {
-    let now = crate::vram::frames();
     let reused = RETURNED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .take(count, now);
+        .take(count);
     if reused.is_some() {
         return reused;
     }
@@ -125,18 +130,36 @@ pub(crate) fn reserve(count: u32) -> Option<Range<u32>> {
     Some(first..first + count)
 }
 
-/// Gives `range` back, to be handed out again after [`COOLING`] presented
-/// frames. Its owner has written views of nothing over it first.
+/// Slots left: never reserved, or given back.
+pub(crate) fn left() -> u64 {
+    let returned = RETURNED.lock().unwrap_or_else(PoisonError::into_inner);
+    let waiting: u64 = returned
+        .cooling
+        .iter()
+        .map(|(range, _)| u64::from(range.end - range.start))
+        .chain(
+            returned
+                .free
+                .iter()
+                .map(|(&start, &end)| u64::from(end - start)),
+        )
+        .sum();
+    drop(returned);
+    u64::from(MOST_VIEWS.saturating_sub(NEXT.load(Ordering::Relaxed))) + waiting
+}
+
+/// Gives `range` back, to be handed out again once the GPU has passed
+/// the work submitted so far. Its owner has written views of nothing over
+/// it first.
 pub(crate) fn release(range: Range<u32>) {
     if range.is_empty() {
         return;
     }
-    let now = crate::vram::frames();
     RETURNED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .cooling
-        .push((range, now));
+        .push((range, Stamp::now()));
 }
 
 /// The shader-visible heap of resource views.
@@ -201,6 +224,11 @@ impl Views {
     /// How many views the heap holds.
     pub(crate) fn count(&self) -> u32 {
         self.count
+    }
+
+    /// Bytes of the heap.
+    pub(crate) fn bytes(&self) -> u64 {
+        u64::from(self.count) * self.stride as u64
     }
 
     /// The heap, to bind before programs that index it.
@@ -294,6 +322,19 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{FIRST_RESERVED, MOST_VIEWS, Returned, reserve};
+    use crate::timeline::Stamp;
+
+    /// `ranges` given back, free at once.
+    fn returned(ranges: &[std::ops::Range<u32>]) -> Returned {
+        Returned {
+            cooling: ranges
+                .iter()
+                .map(|range| (range.clone(), Stamp::default()))
+                .collect(),
+            free: BTreeMap::new(),
+            cursor: 0,
+        }
+    }
 
     /// Reserved ranges lie past the windows, never overlap, and stop at the
     /// heap's end.
@@ -307,33 +348,28 @@ mod tests {
         assert!(reserve(MOST_VIEWS).is_none());
     }
 
-    /// A range given back comes out again only once it has cooled, and a
-    /// longer one is split.
+    /// A range whose stamp has passed comes out again, a longer one split.
     #[test]
-    fn reuses_cooled_ranges() {
-        let mut returned = Returned {
-            cooling: vec![(100..108, 5)],
-            free: BTreeMap::new(),
-        };
-        assert_eq!(returned.take(4, 8), None);
-        assert_eq!(returned.take(4, 9), Some(100..104));
-        assert_eq!(returned.take(4, 9), Some(104..108));
-        assert_eq!(returned.take(1, 9), None);
+    fn slots_return_after_their_stamp() {
+        let mut cooled = returned(&[100..104, 104..108]);
+        assert_eq!(cooled.take(4), Some(100..104));
+        assert_eq!(cooled.take(4), Some(104..108));
+        assert_eq!(cooled.take(1), None);
     }
 
-    /// Ranges given back join their neighbours, and a request takes the
-    /// range that fits it best, so pairs stay whole for pairs.
+    /// Ranges given back join their neighbours, and each search starts
+    /// after the last range handed out, wrapping round, so a range given
+    /// back is handed out again as late as it can be.
     #[test]
-    fn joins_ranges_and_fits_best() {
-        let mut returned = Returned {
-            cooling: vec![(200..202, 0), (300..301, 0), (202..203, 0)],
-            free: BTreeMap::new(),
-        };
-        assert_eq!(returned.take(1, 4), Some(300..301));
-        assert_eq!(returned.take(3, 4), Some(200..203));
-        returned.cooling.push((400..402, 4));
-        returned.cooling.push((402..403, 4));
-        assert_eq!(returned.take(2, 8), Some(400..402));
-        assert_eq!(returned.take(1, 8), Some(402..403));
+    fn next_fit_reuses_oldest_last() {
+        let mut free = returned(&[200..202, 300..301, 202..203]);
+        assert_eq!(free.take(1), Some(200..201));
+        assert_eq!(free.take(1), Some(201..202));
+        assert_eq!(free.take(1), Some(202..203));
+        assert_eq!(free.take(1), Some(300..301));
+        free.cooling.push((200..203, Stamp::default()));
+        assert_eq!(free.take(2), Some(200..202));
+        assert_eq!(free.take(2), None);
+        assert_eq!(free.take(1), Some(202..203));
     }
 }

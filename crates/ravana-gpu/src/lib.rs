@@ -7,6 +7,7 @@
 mod arena;
 mod barrier;
 mod beat;
+mod budget;
 mod cadence;
 mod calls;
 mod capture;
@@ -25,6 +26,7 @@ mod frame;
 mod gate;
 mod group;
 mod host;
+mod ledger;
 mod list;
 mod memory;
 mod names;
@@ -43,6 +45,7 @@ mod record;
 mod refresh;
 mod remap;
 mod removal;
+mod residency;
 mod resource;
 mod ring;
 mod sampler;
@@ -67,6 +70,7 @@ mod upload;
 mod view;
 mod views;
 mod vram;
+mod waits;
 mod watch;
 mod xg;
 
@@ -77,6 +81,7 @@ use ravana_formats::Pipes;
 
 pub use memory::{AllocRoutine, FreeRoutine, use_allocator};
 pub use title::memory_event;
+pub use waits::release as release_waits;
 
 /// Shows the game's frames in `window`, the game's own window, as an
 /// address.

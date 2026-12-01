@@ -770,7 +770,7 @@ impl Recorder {
         }
         let console = std::ptr::with_exposed_provenance_mut(usize::try_from(resource).unwrap_or(0));
         let Some(texture) = (unsafe { crate::resource::written_texture(console) }) else {
-            if unsafe { crate::resource::made_texture(console) }.is_some() {
+            if unsafe { crate::residency::current(console) }.is_some() {
                 let kind = self.kind;
                 self.record_global_barrier(global_of(kind, global));
             }

@@ -389,6 +389,7 @@ impl HostQueue {
                 }
             }
             Step::Wait(fence, value) => {
+                crate::waits::waited_on(fence.fence());
                 if unsafe { fence.fence().GetCompletedValue() } < value
                     && let Err(error) = unsafe { self.queue.Wait(fence.fence(), value) }
                 {
@@ -465,6 +466,7 @@ impl HostQueue {
     fn run_own(&self, line: &mut Line, list: &ID3D12GraphicsCommandList7) -> bool {
         if let Err(error) = unsafe { list.Close() } {
             let memory = if crate::pressure::out_of_memory(&error) {
+                crate::ledger::out_of_memory(&error);
                 crate::pressure::figures()
             } else {
                 String::new()
@@ -485,6 +487,7 @@ impl HostQueue {
         line.drained += 1;
         let value = line.drained;
         let _ = unsafe { self.queue.Signal(&self.drain, value) };
+        crate::waits::waited_on(&self.drain);
         let _ = unsafe { self.queue.Wait(&self.drain, value) };
     }
 
