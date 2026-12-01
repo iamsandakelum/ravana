@@ -34,8 +34,18 @@ pub(crate) fn quiet(image: LoadedImage) {
     if std::env::var_os("RAVANA_TITLE_WATCHDOG").is_some_and(|value| value == "1") {
         return;
     }
-    let trap = std::ptr::with_exposed_provenance::<u8>(image.address(TRAP));
-    let found = unsafe { std::slice::from_raw_parts(trap, TRAP_BYTES.len()) };
+    let span = image.span();
+    let trap = image.address(TRAP);
+    if !span.contains(&(trap + TRAP_BYTES.len() - 1)) || !span.contains(&image.address(QUIT)) {
+        tracing::info!(target: "runtime", "the game's image is smaller than the known build's; its hang watchdog is left alone");
+        return;
+    }
+    let found = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::with_exposed_provenance::<u8>(trap),
+            TRAP_BYTES.len(),
+        )
+    };
     if found != TRAP_BYTES {
         tracing::info!(target: "runtime", "the game's hang watchdog is not where the known build has it; it is left alone");
         return;

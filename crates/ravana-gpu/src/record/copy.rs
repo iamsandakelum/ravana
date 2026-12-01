@@ -62,7 +62,8 @@ fn describe(location: &Location, found: bool) -> String {
     if location.kind == 0 {
         format!(
             "texture {:#x} subresource {} ({found})",
-            location.resource, location.offset
+            location.resource,
+            location.subresource()
         )
     } else {
         format!(
@@ -83,12 +84,21 @@ pub(crate) struct Location {
     kind: u32,
     /// Padding.
     _padding: u32,
-    /// The subresource index, or the footprint's first byte in the buffer.
+    /// The subresource index in its low half, or the footprint's first
+    /// byte in the buffer.
     offset: u64,
     /// The footprint's format, width, height, depth and row pitch.
     footprint: [u32; 5],
     /// Padding to 48 bytes.
     _tail: u32,
+}
+
+impl Location {
+    /// The subresource index of a texture side: the union's low half only,
+    /// as the game may leave what the union held before in the high half.
+    fn subresource(&self) -> u32 {
+        u32::try_from(self.offset & u64::from(u32::MAX)).unwrap_or_default()
+    }
 }
 
 /// Whether DXGI format `format` is block-compressed, four rows to a row of
@@ -111,7 +121,7 @@ unsafe fn pc_location(
 ) -> Option<(D3D12_TEXTURE_COPY_LOCATION, Option<Arc<HostTexture>>)> {
     let console = std::ptr::with_exposed_provenance_mut(usize::try_from(location.resource).ok()?);
     if location.kind == 0 {
-        let index = u32::try_from(location.offset).ok()?;
+        let index = location.subresource();
         let use_ = if written {
             Use::Destination
         } else {
@@ -478,5 +488,20 @@ mod tests {
         );
         assert_eq!(size_of::<Location>(), 48);
         assert!(compressed(71) && compressed(98) && !compressed(28));
+    }
+
+    /// A texture side's subresource is the union's low half, whatever the
+    /// game left in the high half.
+    #[test]
+    fn subresources_ignore_the_high_half() {
+        let side = Location {
+            resource: 0x31d0_1a2e0,
+            kind: 0,
+            _padding: 0,
+            offset: 0x13_0000_0005,
+            footprint: [0; 5],
+            _tail: 0,
+        };
+        assert_eq!(side.subresource(), 5);
     }
 }
