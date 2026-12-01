@@ -158,8 +158,13 @@ fn describe_descriptor(at: u64) -> String {
         return crate::trace::group(group).map_or_else(
             || format!("group {group} {access}, not noted"),
             |shown| {
+                let console = std::ptr::with_exposed_provenance_mut(
+                    usize::try_from(shown.resource).unwrap_or(0),
+                );
+                let slots =
+                    unsafe { crate::residency::shown_by(console, group) }.unwrap_or_default();
                 format!(
-                    "group {group} {access}: texture {:#x} format {} {}x{} {}",
+                    "group {group} {access}: texture {:#x} format {} {}x{} {} {slots}",
                     shown.resource,
                     shown.format,
                     shown.size[0],
@@ -1036,6 +1041,16 @@ impl Recorder {
         Ok(list)
     }
 
+    /// Forgets the graphics state set on the PC list after Ravana drew a
+    /// pass of its own there: the next draw sets the root signature, the
+    /// pipeline, the topology, the targets, viewports and scissors again.
+    pub(super) fn unbind_graphics(&mut self) {
+        self.bound.roots[GRAPHICS] = false;
+        self.bound.pipeline = 0;
+        self.bound.topology = -1;
+        self.bound.dirty |= dirty::TARGETS | dirty::VIEWPORTS | dirty::SCISSORS;
+    }
+
     /// The PC list with the views, samplers and the root signature of bind
     /// point `point` set.
     pub(super) fn ready_list(
@@ -1404,6 +1419,33 @@ impl Recorder {
         Some((target.resource, target.format, pipeline))
     }
 
+    /// The depth, stencil and depth bounds tests of the pipeline set, with
+    /// the bounds and the stencil reference set, as a traced draw logs them.
+    fn traced_tests(&self) -> Option<String> {
+        let state = &self.state;
+        let tests = state
+            .pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.built())
+            .and_then(|built| built.as_ref().ok())
+            .and_then(|built| built.tests)?;
+        Some(format!(
+            "depth {} func {} write {} stencil {} read {:#x} write {:#x} func {} pass {} fail {} bounds {} at {:?} reference {}",
+            tests.DepthEnable.0,
+            tests.DepthFunc.0,
+            tests.DepthWriteMask.0,
+            tests.StencilEnable.0,
+            tests.StencilReadMask,
+            tests.StencilWriteMask,
+            tests.FrontFace.StencilFunc.0,
+            tests.FrontFace.StencilPassOp.0,
+            tests.FrontFace.StencilFailOp.0,
+            tests.DepthBoundsTestEnable.0,
+            state.bounds,
+            state.stencil,
+        ))
+    }
+
     /// Logs `call` of the traced frame `frame`, dropped for `dropped` or
     /// not, with the state it drew with, and notes the targets it wrote.
     #[cold]
@@ -1461,9 +1503,17 @@ impl Recorder {
                     })
                     .collect()
             });
-        let viewport = state.viewports[..state.viewport_count]
-            .first()
-            .map(|at| [at.TopLeftX, at.TopLeftY, at.Width, at.Height]);
+        let tests = self.traced_tests();
+        let viewport = state.viewports[..state.viewport_count].first().map(|at| {
+            [
+                at.TopLeftX,
+                at.TopLeftY,
+                at.Width,
+                at.Height,
+                at.MinDepth,
+                at.MaxDepth,
+            ]
+        });
         let scissor = state.scissors[..state.scissor_count]
             .first()
             .map(|at| [at.left, at.top, at.right, at.bottom]);
@@ -1478,6 +1528,7 @@ impl Recorder {
             dropped = ?dropped.map(Dropped::name),
             targets = ?targets,
             depth = ?depth,
+            tests = ?tests,
             viewport = ?viewport,
             scissor = ?scissor,
             topology = state.topology,

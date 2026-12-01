@@ -19,8 +19,6 @@ use windows::Win32::Graphics::Dxgi::{
 pub(crate) struct Host {
     /// The adapter it runs on.
     adapter: IDXGIAdapter4,
-    /// The adapter's name, such as `NVIDIA GeForce RTX 5070 Laptop GPU`.
-    name: String,
     /// The device.
     device: ID3D12Device,
     /// What it supports.
@@ -71,15 +69,9 @@ impl Host {
         }
         Ok(Self {
             adapter,
-            name,
             device,
             capabilities,
         })
-    }
-
-    /// The adapter's name.
-    pub(crate) fn name(&self) -> &str {
-        &self.name
     }
 
     /// Bytes in use and the budget Windows grants, of the card's own

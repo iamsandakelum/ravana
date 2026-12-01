@@ -239,6 +239,22 @@ fn depth_stencils() -> Option<&'static Views> {
         .as_ref()
 }
 
+/// The handle of depth-stencil view `view` of PC texture `texture`, made
+/// the first time and let go with the texture's other views; `None` when
+/// there is no device or the heap is full.
+pub(crate) fn depth_view(
+    texture: &std::sync::Arc<HostTexture>,
+    view: &D3D12_DEPTH_STENCIL_VIEW_DESC,
+) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    let views = depth_stencils()?;
+    let device = host()?.device();
+    let identity = std::sync::Arc::as_ptr(texture).addr();
+    let (slot, _) = views.view(identity, words_of(view), |handle| unsafe {
+        device.CreateDepthStencilView(texture.resource(), Some(std::ptr::from_ref(view)), handle);
+    })?;
+    Some(views.handle(slot))
+}
+
 /// Frees the render-target and depth views of the texture at `texture`,
 /// in the heaps made so far.
 pub(crate) fn forget(texture: usize) {

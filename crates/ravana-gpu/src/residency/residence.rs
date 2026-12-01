@@ -231,6 +231,17 @@ fn find(inner: &Inner, key: usize) -> Option<&Arc<HostTexture>> {
     inner.textures.iter().find(|texture| id(texture) == key)
 }
 
+/// The shape of the PC view behind a written view of `shape` of `texture`:
+/// a twin has one plane, whichever plane of the depth texture it stands in
+/// for.
+fn written_shape(texture: &HostTexture, shape: Shape) -> Shape {
+    if texture.made_twin().is_some() {
+        Shape { plane: 0, ..shape }
+    } else {
+        shape
+    }
+}
+
 /// Bytes the whole of `full` takes on the card, when the card says.
 fn whole_bytes(full: &D3D12_RESOURCE_DESC1) -> Option<u64> {
     let device: ID3D12Device10 = crate::host::host()?.device().cast().ok()?;
@@ -264,11 +275,15 @@ fn class_of(desc: &TextureDesc, layout: Option<&Texture>, written: bool) -> Clas
 
 /// Whether textures of `class` like `desc`, taking `bytes` whole, wait
 /// for their memory and the gate: those filled or written by the CPU, of
-/// one sample, not volumes, that the guard covers, while the gate is on.
+/// one sample and more than one level, not volumes, that the guard covers,
+/// while the gate is on. A texture of one level has no smaller levels to
+/// stand in for it while the card has no room, and such textures are the
+/// tables and noise the lighting reads: waiting, they would read as zeros.
 fn defers(class: Class, desc: &TextureDesc, bytes: Option<u64>) -> bool {
     matches!(class, Class::Filled | Class::CpuWritten)
         && super::gate()
         && desc.samples <= 1
+        && desc.mips != 1
         && !matches!(desc.dimension, Dimension::D3)
         && bytes.is_some_and(guard_covers)
 }
@@ -924,19 +939,18 @@ impl Residence {
         }
         let kept = id(&whole);
         let views = crate::title::title().views();
-        let writes = whole
-            .twin()
-            .map_or_else(|| whole.resource().clone(), |twin| twin.resource().clone());
+        whole.twin();
         for group in &mut inner.groups {
             match group.shows {
                 Some(shows) if shows == kept => {}
                 Some(_) if group.key.writable => {
                     if let Some(views) = views {
+                        let writes = whole.written_resource(group.key.shape.plane);
                         let pc = group::unordered_access_desc(group::unordered_access_view(
-                            &group.key.shape,
+                            &written_shape(&whole, group.key.shape),
                             group.key.format,
                         ));
-                        views.unordered(group.slots.start, Some(&writes), &pc);
+                        views.unordered(group.slots.start, Some(writes), &pc);
                     }
                     group.shows = Some(kept);
                 }
@@ -987,6 +1001,7 @@ impl Residence {
         let own = self.formats.view_format(desc[0]);
         let (shape, format, mapping) = if writable {
             let shape = Shape::of_unordered_access(desc, layers)?;
+            let own = self.formats.written_format(desc[0], shape.plane);
             (shape, group::writable(own), crate::view::IDENTITY)
         } else {
             let format = group::readable(own);
@@ -1048,15 +1063,16 @@ impl Residence {
             None
         };
         let shown = written.as_ref().map(|texture| {
-            texture.twin().map_or_else(
-                || texture.resource().clone(),
-                |twin| twin.resource().clone(),
-            )
+            texture.twin();
+            texture.written_resource(shape.plane).clone()
         });
         let checked = shown
             .as_ref()
             .map_or_else(|| self.full(), |shown| unsafe { shown.GetDesc() });
-        if !crate::descriptor::fits(&self.formats, &checked, &shape, format, writable, desc) {
+        let fitted = written
+            .as_ref()
+            .map_or(shape, |texture| written_shape(texture, shape));
+        if !crate::descriptor::fits(&self.formats, &checked, &fitted, format, writable, desc) {
             return None;
         }
         let key = Key {
@@ -1097,8 +1113,10 @@ impl Residence {
         if let Some(writes) = writes {
             let texture = inner.textures.last()?;
             texture.map();
-            let pc =
-                group::unordered_access_desc(group::unordered_access_view(&key.shape, key.format));
+            let pc = group::unordered_access_desc(group::unordered_access_view(
+                &written_shape(texture, key.shape),
+                key.format,
+            ));
             views.unordered(slots.start, Some(writes), &pc);
             crate::directory::publish();
             let shows = Some(id(texture));
@@ -1401,8 +1419,27 @@ impl Residence {
         self.current()
     }
 
-    /// What the group of views whose first slot is `first` shows, with the
-    /// PC texture its writes land in, when it is one of this texture's.
+    /// What the slots of the group whose first slot is `first` show, for
+    /// traced reads: its newest PC texture, an older one, or the guard, and
+    /// how many PC textures it has.
+    pub(crate) fn shown_by(&self, first: u32) -> Option<String> {
+        let inner = self.lock();
+        let group = inner
+            .groups
+            .iter()
+            .find(|group| group.slots.start == first)?;
+        let newest = inner.textures.last().map(id);
+        let what = match group.shows {
+            None => "the guard",
+            Some(shown) if Some(shown) == newest => "the newest PC texture",
+            Some(_) => "an older PC texture",
+        };
+        Some(format!("shows {what} of {}", inner.textures.len()))
+    }
+
+    /// What the group of views whose first slot is `first` shows of the PC
+    /// texture its writes land in, with that texture, when it is one of
+    /// this texture's: a twin's views show its one plane.
     pub(crate) fn group_key(&self, first: u32) -> Option<(Key, ID3D12Resource)> {
         let inner = self.lock();
         let group = inner
@@ -1410,7 +1447,11 @@ impl Residence {
             .iter()
             .find(|group| group.slots.start == first)?;
         let texture = find(&inner, group.shows?)?;
-        Some((group.key, texture.written_resource().clone()))
+        let key = Key {
+            shape: written_shape(texture, group.key.shape),
+            ..group.key
+        };
+        Some((key, texture.written_resource(group.key.shape.plane).clone()))
     }
 
     /// Whether the sweep may let it go: deferred, never written, presented
@@ -1605,8 +1646,32 @@ impl Drop for Residence {
 
 #[cfg(test)]
 mod tests {
-    use super::{GUARD_SLACK, guard_covers};
+    use ravana_formats::{Dimension, TextureDesc};
+
+    use super::{Class, GUARD_SLACK, defers, guard_covers};
     use crate::residency::guard;
+
+    /// Filled textures with a chain of levels wait for room; those of one
+    /// level, the tables and noise lighting reads, never do.
+    #[test]
+    fn single_level_textures_never_wait() {
+        let desc = |mips| TextureDesc {
+            dimension: Dimension::D2,
+            width: 512,
+            height: 512,
+            depth_or_array: 1,
+            mips,
+            format: 71,
+            samples: 1,
+            layout: 0,
+            flags: 0,
+        };
+        let bytes = Some(1 << 20);
+        assert!(defers(Class::Filled, &desc(0), bytes));
+        assert!(defers(Class::Filled, &desc(10), bytes));
+        assert!(!defers(Class::Filled, &desc(1), bytes));
+        assert!(!defers(Class::Written, &desc(10), bytes));
+    }
 
     /// The guard covers a texture only while a torn view of it reads no
     /// further than the guard's heap, however wide its format.

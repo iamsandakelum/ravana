@@ -38,6 +38,7 @@ mod pages;
 mod partial;
 mod pipeline;
 mod placed;
+mod plane;
 mod pool;
 mod present;
 mod pressure;
@@ -96,13 +97,6 @@ pub fn use_window(window: usize) {
 /// allocator's blocks and the storage workers' buffers.
 pub fn use_game_memory(figures: fn() -> [usize; 4]) {
     pressure::use_game_memory(figures);
-}
-
-/// Has `listener` told where the game's frames are shown: the graphics card
-/// and the display, again each time the display or its mode changes. Only
-/// the first listener counts.
-pub fn on_screen(listener: fn(&ravana_core::Screen)) {
-    present::on_screen(listener);
 }
 
 /// The console the game is told it runs on, once configured.

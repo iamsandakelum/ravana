@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_NO_ACCESS,
@@ -23,19 +23,21 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_SUBRESOURCE_RANGE, D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC_ALL,
     D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_TYPE_TEXTURE, D3D12_CLEAR_VALUE,
     D3D12_COMMAND_LIST_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAGS, D3D12_TEXTURE_BARRIER,
     D3D12_TEXTURE_BARRIER_FLAGS, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12CommandAllocator, ID3D12Device4,
-    ID3D12Device10, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    ID3D12CommandAllocator, ID3D12Device4, ID3D12Device10, ID3D12GraphicsCommandList7,
+    ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
 
 use super::Recorder;
 use crate::pool::Kind;
+use crate::texture::{HostTexture, Twins};
 
 /// The sync bits the PC knows.
 const SYNC_MASK: u32 = 0x8180_FFFF;
@@ -94,9 +96,103 @@ static TWIN_COPIES: AtomicU64 = AtomicU64::new(0);
 /// The copy sync.
 const COPY_SYNC: u32 = 0x200;
 
+/// The accesses of render targets, depth buffers and resolves, which global
+/// barriers cannot name.
+const TARGET_ACCESSES: u32 = 0x8 | 0x20 | 0x40 | 0x1000 | 0x2000;
+
+/// Depth and stencil tests and writes.
+const DEPTH_SYNC: u32 = 0x20;
+
+/// Pixel shading.
+const PIXEL_SYNC: u32 = 0x10;
+
+/// Writes to a depth texture.
+const DEPTH_WRITE: u32 = 0x20;
+
+/// Shader reads.
+const SHADER_READ: u32 = 0x80;
+
 /// Whether PC layout `layout` is one of unordered access.
 const fn unordered(layout: u32) -> bool {
     matches!(layout, 3 | 20 | 26)
+}
+
+/// Records into `list` the copy of the stencil plane of depth texture
+/// `depth` into its twin `twin` (`into_twin`), or of the twin into the
+/// plane, through buffer `through`: every level and slice of the plane
+/// into the buffer, laid out as the PC lays the plane out for copies, then
+/// from the buffer into the other side, after any copy out of the buffer
+/// recorded before. The depth texture is in the copy layout of its side.
+fn copy_stencil(
+    list: &ID3D12GraphicsCommandList7,
+    depth: &ID3D12Resource,
+    twin: &ID3D12Resource,
+    through: &ID3D12Resource,
+    into_twin: bool,
+) {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let desc: D3D12_RESOURCE_DESC = unsafe { depth.GetDesc() };
+    let planes = u32::from(desc.MipLevels.max(1)) * u32::from(desc.DepthOrArraySize.max(1));
+    let mut footprints =
+        vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); usize::try_from(planes).unwrap_or(0)];
+    unsafe {
+        host.device().GetCopyableFootprints(
+            &raw const desc,
+            planes,
+            planes,
+            0,
+            Some(footprints.as_mut_ptr()),
+            None,
+            None,
+            None,
+        );
+    }
+    let (from, from_first, to, to_first) = if into_twin {
+        (depth, planes, twin, 0)
+    } else {
+        (twin, 0, depth, planes)
+    };
+    let subresource = |resource: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(resource.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: index,
+        },
+    };
+    let placed = |footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(through.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: *footprint,
+        },
+    };
+    let copy = |destination: D3D12_TEXTURE_COPY_LOCATION, source: D3D12_TEXTURE_COPY_LOCATION| {
+        unsafe { list.CopyTextureRegion(&raw const destination, 0, 0, 0, &raw const source, None) };
+        drop(ManuallyDrop::into_inner(destination.pResource));
+        drop(ManuallyDrop::into_inner(source.pResource));
+    };
+    record_global(
+        list,
+        Global {
+            sync: [COPY_SYNC, COPY_SYNC],
+            access: [0x800, 0x400],
+        },
+    );
+    for (index, footprint) in (0..planes).zip(&footprints) {
+        copy(placed(footprint), subresource(from, from_first + index));
+    }
+    record_global(
+        list,
+        Global {
+            sync: [COPY_SYNC, COPY_SYNC],
+            access: [0x400, 0x800],
+        },
+    );
+    for (index, footprint) in (0..planes).zip(&footprints) {
+        copy(subresource(to, to_first + index), placed(footprint));
+    }
 }
 
 /// Records into `list` a copy of subresources `range` of PC texture `from`
@@ -617,6 +713,10 @@ const fn layout_access(layout: u32) -> u32 {
 /// A global barrier of `kind`'s queue made from `global`'s bits: unknown
 /// bits dropped, buffer reads through views as unordered access, and only
 /// the accesses global barriers may name, nothing left meaning no access.
+/// An access a global barrier cannot name, such as writes to a render
+/// target, becomes the common access, which covers every access: as no
+/// access, the writes of a target every queue shares in the common layout
+/// would not be made visible to the passes reading it next.
 fn global_of(kind: Kind, global: Global) -> Global {
     let allowed = global_accesses(kind);
     let access = global.access.map(|access| {
@@ -627,6 +727,9 @@ fn global_of(kind: Kind, global: Global) -> Global {
         let mut access = access;
         if access & VIEW_READS != 0 && kind != Kind::Copy {
             access = (access & !VIEW_READS) | UNORDERED;
+        }
+        if access & !allowed & TARGET_ACCESSES != 0 {
+            return D3D12_BARRIER_ACCESS_COMMON.0.cast_unsigned();
         }
         match access & allowed {
             0 => D3D12_BARRIER_ACCESS_NO_ACCESS.0.cast_unsigned(),
@@ -822,14 +925,8 @@ impl Recorder {
         if flags & 1 != 0 {
             REPLACED[3].fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(twin) = texture.made_twin()
-            && self.twin_barrier(
-                texture.resource(),
-                twin.resource(),
-                global,
-                layout,
-                subresources,
-            )
+        if let Some(twins) = texture.made_twin()
+            && self.twin_barrier(&texture, twins, global, layout, subresources)
         {
             return;
         }
@@ -902,22 +999,27 @@ impl Recorder {
         }
     }
 
-    /// A barrier the game makes on a depth texture shaders write through
-    /// its colour twin, `depth` and `twin` the two PC textures: moving it
-    /// into unordered access copies the depth texture into the twin, as
-    /// shaders write the twin from then on; moving it out of unordered
-    /// access copies the twin back before the depth texture is used again;
-    /// staying in unordered access orders the twin's writes. The depth
-    /// texture waits in the copy-source layout while the twin is in use.
-    /// Whether the barrier was one of these.
+    /// A barrier the game makes on depth texture `texture`, which shaders
+    /// write through its colour twins `twins`: moving it into unordered
+    /// access copies the depth texture into the twin, as shaders write the
+    /// twin from then on; moving it out of unordered access copies the twin
+    /// back before the depth texture is used again; staying in unordered
+    /// access orders the twin's writes. The depth texture waits in the
+    /// copy-source layout while the twin is in use. Depth with stencil
+    /// copies its stencil plane both ways through the stencil twin's buffer,
+    /// and its depth plane takes the depth twin's values through a pass on
+    /// the way out ([`crate::plane`]), on graphics lists. Whether the
+    /// barrier was one of these.
     fn twin_barrier(
         &mut self,
-        depth: &ID3D12Resource,
-        twin: &ID3D12Resource,
+        texture: &Arc<HostTexture>,
+        twins: &Twins,
         global: Global,
         layout: [u32; 2],
         subresources: [u32; 6],
     ) -> bool {
+        let depth = texture.resource();
+        let twin = twins.depth.resource();
         let into = !unordered(layout[0]) && unordered(layout[1]);
         let out = unordered(layout[0]) && !unordered(layout[1]);
         let kind = self.kind;
@@ -963,7 +1065,12 @@ impl Recorder {
             };
             move_depth(&list, [before, copy_source]);
             if layout[0] != u32::MAX {
-                copy_sides(&list, depth, twin, range);
+                match &twins.stencil {
+                    Some((stencil, through)) => {
+                        copy_stencil(&list, depth, stencil.resource(), through, true);
+                    }
+                    None => copy_sides(&list, depth, twin, range),
+                }
             }
             record_global(
                 &list,
@@ -981,17 +1088,63 @@ impl Recorder {
                 },
             );
             move_depth(&list, [copy_source, (COPY_SYNC, 0x400, 8)]);
-            copy_sides(&list, twin, depth, range);
+            let held = if let Some((stencil, through)) = &twins.stencil {
+                copy_stencil(&list, depth, stencil.resource(), through, false);
+                self.draw_plane(&list, texture, twins, &move_depth)
+            } else {
+                copy_sides(&list, twin, depth, range);
+                (COPY_SYNC, 0x400, 8)
+            };
             move_depth(
                 &list,
-                [
-                    (COPY_SYNC, 0x400, 8),
-                    (sync[1], layout_access(layout[1]), layout[1]),
-                ],
+                [held, (sync[1], layout_access(layout[1]), layout[1])],
             );
         }
         TWIN_COPIES.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// Draws the depth twin of `texture` into its depth plane, which waits
+    /// in the copy-destination layout, with `move_depth` moving the depth
+    /// texture; the list's view heap is set first, as the pass reads the
+    /// twin through it. On a list that cannot draw, or when the pass cannot
+    /// be made, the plane keeps what it held, which is logged once. The
+    /// sync, access and layout the depth texture is left in.
+    fn draw_plane(
+        &mut self,
+        list: &ID3D12GraphicsCommandList7,
+        texture: &Arc<HostTexture>,
+        twins: &Twins,
+        move_depth: &impl Fn(&ID3D12GraphicsCommandList7, [(u32, u32, u32); 2]),
+    ) -> (u32, u32, u32) {
+        let copied = (COPY_SYNC, 0x400, 8);
+        if self.kind != Kind::Direct {
+            static NOTED: std::sync::Once = std::sync::Once::new();
+            NOTED.call_once(|| tracing::warn!(target: "d3d12", "a depth plane shaders wrote on a list that cannot draw keeps what it held"));
+            return copied;
+        }
+        let written = (DEPTH_SYNC, DEPTH_WRITE, 4);
+        move_depth(list, [copied, written]);
+        record_global(
+            list,
+            Global {
+                sync: [D3D12_BARRIER_SYNC_ALL.0.cast_unsigned(), PIXEL_SYNC],
+                access: [UNORDERED, SHADER_READ],
+            },
+        );
+        if self.ready_list(super::draw::GRAPHICS).is_ok()
+            && crate::plane::record(list, texture, twins)
+        {
+            self.unbind_graphics();
+        }
+        record_global(
+            list,
+            Global {
+                sync: [PIXEL_SYNC, D3D12_BARRIER_SYNC_ALL.0.cast_unsigned()],
+                access: [SHADER_READ, UNORDERED],
+            },
+        );
+        written
     }
 
     /// `Barrier(groups, count)`: the enhanced barriers, group by group.
@@ -1144,8 +1297,8 @@ mod tests {
     };
 
     /// Global barriers keep only what the PC allows in them: view reads
-    /// become unordered access, render-target access goes, copy queues
-    /// keep copies.
+    /// become unordered access, render-target access becomes the common
+    /// access, which covers it, copy queues keep copies.
     #[test]
     fn globals_keep_what_the_pc_allows() {
         let read = global_of(
@@ -1155,7 +1308,15 @@ mod tests {
                 access: [0x80, 0x8 | 0x10],
             },
         );
-        assert_eq!(read.access, [0x10, 0x10]);
+        assert_eq!(read.access, [0x10, 0]);
+        let drawn = global_of(
+            Kind::Direct,
+            Global {
+                sync: [0x40, 0x10],
+                access: [0x8, 0x80],
+            },
+        );
+        assert_eq!(drawn.access, [0, 0x10]);
         let copy = global_of(
             Kind::Copy,
             Global {

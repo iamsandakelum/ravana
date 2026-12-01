@@ -547,10 +547,6 @@ unsafe extern "system" fn window_procedure(
         }
         WM_SYSCHAR if wparam.0 == ENTER && lparam.0 & ALT_HELD != 0 => return LRESULT(0),
         WM_SETTEXT => return LRESULT(1),
-        _ if caption::message() == Some(message) => {
-            caption::show(window.0.expose_provenance());
-            return LRESULT(0);
-        }
         _ => {}
     }
     let previous =
@@ -623,7 +619,7 @@ mod tests {
         let (game, other) = (hidden(), hidden());
         caption::adopt(game.expose_provenance());
         let ours = text(game);
-        assert!(ours.contains(" (PC Port by Ravana)"), "{ours}");
+        assert_eq!(ours, caption::text());
         let (wide, narrow) = (w!("Theirs"), s!("Theirs"));
         assert_eq!(unsafe { set_window_text_wide(game, wide.as_ptr()) }, TRUE);
         assert_eq!(
@@ -645,7 +641,7 @@ mod tests {
     }
 
     /// Ravana's window procedure keeps the title when the game's window is
-    /// sent another, and shows the newest when Ravana's title thread asks.
+    /// sent another.
     #[test]
     fn window_procedure_keeps_the_title() {
         let _game = GAME.lock().unwrap_or_else(PoisonError::into_inner);
@@ -656,13 +652,6 @@ mod tests {
         let theirs = w!("Theirs").as_ptr().expose_provenance().cast_signed();
         let answer = unsafe { SendMessageW(HWND(game), WM_SETTEXT, None, Some(LPARAM(theirs))) };
         assert_eq!(answer.0, 1);
-        assert_eq!(text(game), ours);
-        assert!(ravana_sys::window::set_text(
-            game.expose_provenance(),
-            "Before"
-        ));
-        assert_eq!(text(game), "Before");
-        unsafe { SendMessageW(HWND(game), caption::message().unwrap(), None, None) };
         assert_eq!(text(game), ours);
         unsafe { DestroyWindow(HWND(game)) }.unwrap();
     }

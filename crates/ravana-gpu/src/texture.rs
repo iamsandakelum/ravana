@@ -7,20 +7,25 @@
 //! of the family can name it, as the console's views can. The PC gives a
 //! depth texture no unordered access, which the console does, so shaders
 //! write a colour twin of it instead, copied to and from it where the game
-//! moves the texture between the two uses.
+//! moves the texture between the two uses. Depth with stencil has a twin of
+//! each plane: the game's tiled lighting writes each pixel's class of
+//! materials into the depth plane and masks into the stencil plane, then
+//! draws each class with the depth test "equal".
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ravana_formats::{Dimension, TextureDesc};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT_COMMON, D3D12_FEATURE_D3D12_OPTIONS12,
-    D3D12_FEATURE_DATA_D3D12_OPTIONS12, D3D12_FEATURE_DATA_FORMAT_SUPPORT,
-    D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL,
-    D3D12_FORMAT_SUPPORT1_RENDER_TARGET, D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC1,
-    D3D12_RESOURCE_DIMENSION, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAGS,
-    ID3D12Device10, ID3D12Resource,
+    D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNDEFINED,
+    D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT,
+    D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL, D3D12_FORMAT_SUPPORT1_RENDER_TARGET,
+    D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+    D3D12_RESOURCE_FLAGS, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device10, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
@@ -199,6 +204,40 @@ impl Formats {
         }
     }
 
+    /// The typeless format of the twin of plane `plane` of a depth
+    /// texture with stencil: R8 for the stencil plane, R16 for the depth
+    /// plane of the console's 16-bit depth, whose shaders write 16-bit
+    /// steps, and R32 otherwise; `None` for other textures.
+    pub(crate) fn plane_twin(&self, plane: u32) -> Option<i32> {
+        if !STENCIL_FORMATS.contains(&pc_format(self.console).cast_signed())
+            && !STENCIL_FORMATS.contains(&self.typed.cast_signed())
+        {
+            return None;
+        }
+        let sixteen = CONSOLE_DEPTH
+            .iter()
+            .any(|&(console, _)| console == self.console);
+        PLANE_TWINS
+            .get(match plane {
+                1 => 0,
+                _ if sixteen => 1,
+                _ => 2,
+            })
+            .copied()
+    }
+
+    /// The PC format of a written view of console format `format` of plane
+    /// `plane`: for depth with stencil, whose planes shaders write through
+    /// twins of their own, the view's own format where it is of the family
+    /// of that plane's twin; else as [`Formats::view_format`] says.
+    pub(crate) fn written_format(&self, format: u32, plane: u32) -> u32 {
+        let wanted = pc_format(format);
+        match self.plane_twin(plane) {
+            Some(family) if typeless(wanted) == Some(family.cast_unsigned()) => wanted,
+            _ => self.view_format(format),
+        }
+    }
+
     /// Whether a view of console format `format` shows the texture's data
     /// as that format reads it: no format, its own, one of its family, or
     /// one it was made castable to.
@@ -280,10 +319,10 @@ pub(crate) struct HostTexture {
     started: AtomicBool,
     /// The copy queue's ticket its last fill's copies end in.
     ticket: AtomicU64,
-    /// The colour twin shaders write instead of it, made the first time
+    /// The colour twins shaders write instead of it, made the first time
     /// one of its written views is; `None` inside for textures that need
-    /// none or cannot have one.
-    twin: OnceLock<Option<Arc<HostTexture>>>,
+    /// none or cannot have them.
+    twin: OnceLock<Option<Twins>>,
     /// What its uploads keep from one to the next.
     uploads: crate::copies::Kept,
 }
@@ -291,6 +330,56 @@ pub(crate) struct HostTexture {
 /// Typeless depth formats whose colour twin takes the same format: 16-bit
 /// and 32-bit depth without stencil.
 const TWIN_FORMATS: [i32; 2] = [53, 39];
+
+/// Depth formats with a stencil plane, typeless or typed: 24-bit and
+/// 32-bit depth.
+const STENCIL_FORMATS: [i32; 4] = [44, 45, 19, 20];
+
+/// The typeless formats of the twins of a stencil plane and of a 16-bit
+/// and a 32-bit depth plane.
+const PLANE_TWINS: [i32; 3] = [60, 53, 39];
+
+/// What shaders write instead of a depth texture, which the PC gives no
+/// unordered access: a colour twin of the whole texture, or, for depth with
+/// stencil, a twin of each plane and the buffer the stencil plane and its
+/// twin are copied through.
+#[derive(Debug)]
+pub(crate) struct Twins {
+    /// The twin of the depth, or of the depth plane.
+    pub(crate) depth: Arc<HostTexture>,
+    /// For depth with stencil: the twin of the stencil plane and the buffer
+    /// between the two, as large as the plane's levels and slices laid out
+    /// for copies.
+    pub(crate) stencil: Option<(Arc<HostTexture>, ID3D12Resource)>,
+    /// The shader-visible views the pass that draws the depth plane from its
+    /// twin reads the twin through ([`crate::plane`]), made the first time.
+    pub(crate) views: OnceLock<Option<Range<u32>>>,
+}
+
+impl Drop for Twins {
+    /// Gives the views of the depth twin back.
+    fn drop(&mut self) {
+        if let Some(Some(range)) = self.views.take() {
+            crate::views::release(range);
+        }
+    }
+}
+
+impl Twins {
+    /// The twin that written views of plane `plane` write.
+    pub(crate) fn of_plane(&self, plane: u32) -> &Arc<HostTexture> {
+        match (&self.stencil, plane) {
+            (Some((stencil, _)), 1) => stencil,
+            _ => &self.depth,
+        }
+    }
+
+    /// Whether the depth twin holds 16-bit steps of a console depth plane
+    /// rather than floats.
+    pub(crate) fn steps(&self) -> bool {
+        self.stencil.is_some() && unsafe { self.depth.resource.GetDesc() }.Format.0 == 53
+    }
+}
 
 impl HostTexture {
     /// The PC texture.
@@ -404,8 +493,11 @@ impl HostTexture {
     /// them yet, so a slot no list has read may show them.
     pub(crate) fn map(&self) {
         fence::ensure_mapped(self.mapping.allocation);
-        if let Some(twin) = self.made_twin() {
-            fence::ensure_mapped(twin.mapping.allocation);
+        if let Some(twins) = self.made_twin() {
+            fence::ensure_mapped(twins.depth.mapping.allocation);
+            if let Some((stencil, _)) = &twins.stencil {
+                fence::ensure_mapped(stencil.mapping.allocation);
+            }
         }
     }
 
@@ -421,24 +513,25 @@ impl HostTexture {
         self.formats.shows(format)
     }
 
-    /// The colour twin shaders write instead of this depth texture, made
-    /// the first time: the same shape and typeless format, writable, and
-    /// readable and writable on every queue in the common layout. `None`
-    /// for textures with unordered access of their own, multisampled ones,
-    /// and depth with stencil.
-    pub(crate) fn twin(&self) -> Option<&Arc<HostTexture>> {
-        self.twin.get_or_init(|| make_twin(self)).as_ref()
+    /// The colour twins shaders write instead of this depth texture, made
+    /// the first time: the same shape, writable, and readable and writable
+    /// on every queue in the common layout; in the texture's typeless
+    /// format, or for depth with stencil one twin per plane. `None` for
+    /// textures with unordered access of their own and multisampled ones.
+    pub(crate) fn twin(&self) -> Option<&Twins> {
+        self.twin.get_or_init(|| make_twins(self)).as_ref()
     }
 
-    /// The colour twin, if one was made.
-    pub(crate) fn made_twin(&self) -> Option<&Arc<HostTexture>> {
+    /// The colour twins, if they were made.
+    pub(crate) fn made_twin(&self) -> Option<&Twins> {
         self.twin.get()?.as_ref()
     }
 
-    /// The PC texture its written views show: its twin's when it has one.
-    pub(crate) fn written_resource(&self) -> &ID3D12Resource {
+    /// The PC texture written views of plane `plane` show: the twin of
+    /// that plane when it has twins.
+    pub(crate) fn written_resource(&self, plane: u32) -> &ID3D12Resource {
         self.made_twin()
-            .map_or(&self.resource, |twin| twin.resource())
+            .map_or(&self.resource, |twins| twins.of_plane(plane).resource())
     }
 }
 
@@ -458,18 +551,97 @@ impl Drop for HostTexture {
     }
 }
 
-/// The colour twin of depth texture `depth`, as [`HostTexture::twin`]
+/// The colour twins of depth texture `depth`, as [`HostTexture::twin`]
 /// says; a failure to make one is logged.
-fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
+fn make_twins(depth: &HostTexture) -> Option<Twins> {
     let desc = unsafe { depth.resource.GetDesc() };
     let flags = desc.Flags.0.cast_unsigned();
-    let needs = flags & DEPTH_STENCIL != 0
-        && flags & UNORDERED_ACCESS == 0
-        && desc.SampleDesc.Count <= 1
-        && TWIN_FORMATS.contains(&desc.Format.0);
-    if !needs {
+    if flags & DEPTH_STENCIL == 0 || flags & UNORDERED_ACCESS != 0 || desc.SampleDesc.Count > 1 {
         return None;
     }
+    if TWIN_FORMATS.contains(&desc.Format.0) {
+        return Some(Twins {
+            depth: make_twin(depth, &desc, desc.Format.0)?,
+            stencil: None,
+            views: OnceLock::new(),
+        });
+    }
+    if !STENCIL_FORMATS.contains(&desc.Format.0) {
+        return None;
+    }
+    let plane = depth.formats.plane_twin(0)?;
+    let stencil = make_twin(depth, &desc, depth.formats.plane_twin(1)?)?;
+    let through = stencil_buffer(&desc)?;
+    Some(Twins {
+        depth: make_twin(depth, &desc, plane)?,
+        stencil: Some((stencil, through)),
+        views: OnceLock::new(),
+    })
+}
+
+/// The buffer the stencil plane of depth texture `desc` and its twin are
+/// copied through; a failure to make one is logged.
+fn stencil_buffer(desc: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
+    let device: ID3D12Device10 = host()?.device().cast().ok()?;
+    let planes = u32::from(desc.MipLevels) * u32::from(desc.DepthOrArraySize);
+    let mut bytes = 0;
+    unsafe {
+        device.GetCopyableFootprints(
+            desc,
+            planes,
+            planes,
+            0,
+            None,
+            None,
+            None,
+            Some(&raw mut bytes),
+        );
+    }
+    let buffer = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    let made = unsafe {
+        device.CreateCommittedResource3(
+            &raw const heap,
+            D3D12_HEAP_FLAG_NONE,
+            &raw const buffer,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+            None,
+            None,
+            None,
+            &raw mut resource,
+        )
+    };
+    if let Err(error) = made {
+        crate::ledger::out_of_memory(&error);
+        tracing::warn!(target: "d3d12", %error, bytes, "no buffer between a stencil plane and its twin");
+        return None;
+    }
+    resource
+}
+
+/// A colour twin of depth texture `depth`, whose description is `desc`, in
+/// PC format `format`; a failure to make one is logged.
+fn make_twin(
+    depth: &HostTexture,
+    desc: &D3D12_RESOURCE_DESC,
+    format: i32,
+) -> Option<Arc<HostTexture>> {
     let device: ID3D12Device10 = host()?.device().cast().ok()?;
     let twin = D3D12_RESOURCE_DESC1 {
         Dimension: desc.Dimension,
@@ -478,7 +650,7 @@ fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
         Height: desc.Height,
         DepthOrArraySize: desc.DepthOrArraySize,
         MipLevels: desc.MipLevels,
-        Format: desc.Format,
+        Format: DXGI_FORMAT(format),
         SampleDesc: desc.SampleDesc,
         Layout: desc.Layout,
         Flags: D3D12_RESOURCE_FLAGS(
@@ -521,8 +693,9 @@ fn make_twin(depth: &HostTexture) -> Option<Arc<HostTexture>> {
     Some(Arc::new(HostTexture {
         resource: resource?,
         formats: Formats {
+            console: depth.formats.console,
+            typed: format.cast_unsigned(),
             casts: &[],
-            ..depth.formats
         },
         piece: None,
         bytes,

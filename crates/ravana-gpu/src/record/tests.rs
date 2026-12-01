@@ -476,7 +476,7 @@ fn depth_writes_go_through_a_twin() {
     };
     let device = host.device().clone();
     crate::title::attach_for_tests(&device);
-    let depth = crate::resource::depth_for_tests(SIZE, SIZE);
+    let depth = crate::resource::depth_for_tests(SIZE, SIZE, 55);
     assert!(!depth.is_null());
     let slot = Box::new([0_u32; 8]);
     let at = std::ptr::from_ref(slot.as_ref()).expose_provenance() as u64;
@@ -513,6 +513,174 @@ fn depth_writes_go_through_a_twin() {
             .0
             .iter()
             .all(|texel| (32_767..=32_768).contains(&u16::from_le_bytes(*texel)))
+    );
+}
+
+/// Subresource `index` of PC texture `texture` copied back as the card lays
+/// it out for copies: its rows without their padding, and its texel size.
+fn read_back_subresource(
+    device: &ID3D12Device,
+    texture: &ID3D12Resource,
+    index: u32,
+) -> (Vec<u8>, usize) {
+    let desc = unsafe { texture.GetDesc() };
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut rows = 0_u32;
+    let mut row = 0_u64;
+    let mut bytes = 0_u64;
+    unsafe {
+        device.GetCopyableFootprints(
+            &raw const desc,
+            index,
+            1,
+            0,
+            Some(&raw mut footprint),
+            Some(&raw mut rows),
+            Some(&raw mut row),
+            Some(&raw mut bytes),
+        );
+    }
+    let read = readback(device, bytes);
+    let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        ..Default::default()
+    };
+    let queue: ID3D12CommandQueue =
+        unsafe { device.CreateCommandQueue(&raw const queue_desc) }.unwrap();
+    let allocator: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
+            .unwrap();
+    let destination = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: unsafe { std::mem::transmute_copy(&read) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: footprint,
+        },
+    };
+    let source = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: index,
+        },
+    };
+    unsafe { list.CopyTextureRegion(&raw const destination, 0, 0, 0, &raw const source, None) };
+    unsafe { list.Close() }.unwrap();
+    let base: ID3D12CommandList = list.cast().unwrap();
+    unsafe { queue.ExecuteCommandLists(&[Some(base)]) };
+    let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { queue.Signal(&fence, 1) }.unwrap();
+    let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.unwrap();
+    unsafe { fence.SetEventOnCompletion(1, event) }.unwrap();
+    let waited = unsafe { WaitForSingleObject(event, WAIT_MS) };
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+    assert_eq!(
+        waited, WAIT_OBJECT_0,
+        "the GPU did not finish the copy back"
+    );
+    let pitch = usize::try_from(footprint.Footprint.RowPitch).unwrap();
+    let row = usize::try_from(row).unwrap();
+    let rows = usize::try_from(rows).unwrap();
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    let whole = D3D12_RANGE {
+        Begin: 0,
+        End: usize::try_from(bytes).unwrap(),
+    };
+    unsafe { read.Map(0, Some(&raw const whole), Some(&raw mut mapped)) }.unwrap();
+    let mut back = Vec::with_capacity(row * rows);
+    for line in 0..rows {
+        let start = mapped.cast::<u8>().wrapping_add(line * pitch);
+        back.extend_from_slice(unsafe { std::slice::from_raw_parts(start, row) });
+    }
+    unsafe { read.Unmap(0, None) };
+    let texel = row / usize::try_from(footprint.Footprint.Width).unwrap();
+    (back, texel)
+}
+
+/// A console 16-bit depth texture with stencil, held on the PC as 24-bit
+/// depth, gets a twin of each plane: written views of each plane land in
+/// their twin, and moving the texture out of unordered access copies the
+/// stencil twin into the stencil plane and draws the depth twin's steps
+/// into the depth plane as the 24 bits the game's draws give them.
+#[test]
+fn depth_and_stencil_writes_go_through_plane_twins() {
+    let Some(host) = crate::host::card() else {
+        return;
+    };
+    let device = host.device().clone();
+    crate::title::attach_for_tests(&device);
+    let depth = crate::resource::depth_for_tests(SIZE, SIZE, 118);
+    assert!(!depth.is_null());
+    let views: [[u32; 10]; 2] = [
+        [56, 5, 0, 0, 1, 0, 0, 0, 0, 0],
+        [62, 5, 0, 0, 1, 1, 0, 0, 0, 0],
+    ];
+    let slots = Box::new([[0_u32; 8]; 2]);
+    let at = |index: usize| std::ptr::from_ref(&slots[index]).expose_provenance() as u64;
+    for (index, view) in views.iter().enumerate() {
+        unsafe {
+            crate::descriptor::create_unordered_access_view(
+                std::ptr::null_mut(),
+                depth,
+                std::ptr::null_mut(),
+                std::ptr::from_ref(view),
+                at(index),
+            );
+        }
+    }
+    let texture = unsafe { crate::resource::written_texture(depth) }.unwrap();
+    assert!(
+        texture
+            .made_twin()
+            .is_some_and(|twins| twins.stencil.is_some() && twins.steps())
+    );
+    let list = console_list(0);
+    barrier(
+        list,
+        &texture_barrier(depth, [1, 0x1000], [0, 0x10], [u32::MAX, 3]),
+    );
+    let steps = [3.0_f32 / 65_535.0; 4];
+    let masks = [5_u32; 4];
+    unsafe {
+        calls::clear_unordered_float(
+            list,
+            at(0),
+            at(0),
+            depth,
+            &raw const steps,
+            0,
+            std::ptr::null(),
+        );
+    };
+    unsafe {
+        calls::clear_unordered_uint(
+            list,
+            at(1),
+            at(1),
+            depth,
+            &raw const masks,
+            0,
+            std::ptr::null(),
+        );
+    };
+    barrier(
+        list,
+        &texture_barrier(depth, [0x1000, 0x200], [0x10, 0x800], [3, 7]),
+    );
+    run(list, 0);
+    let (stencil, texel) = read_back_subresource(&device, texture.resource(), 1);
+    assert_eq!(texel, 1);
+    assert!(stencil.iter().all(|&mask| mask == 5));
+    let (depths, texel) = read_back_subresource(&device, texture.resource(), 0);
+    assert_eq!(texel, 4);
+    assert!(
+        depths
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|texel| u32::from_le_bytes(*texel) & 0x00FF_FFFF == 768)
     );
 }
 

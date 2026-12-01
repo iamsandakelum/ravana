@@ -356,12 +356,41 @@ fn names_program(names: &[String], digest: &[u8; 16]) -> bool {
         .any(|wanted| hex.starts_with(wanted.as_str()) || name.contains(wanted.as_str()))
 }
 
-/// Whether `RAVANA_LEAVE_OUT`, a comma-separated list of parts of program
-/// names or digests, names the program of `digest`: its draws and
-/// dispatches are then left out, to find what a pass costs or breaks.
+/// The programs left out unless `RAVANA_LEAVE_OUT` says otherwise: the
+/// relocations the game works out on the card to compact one of its own
+/// heaps, and the pass that mixes heat haze and in-scattered light into the
+/// lit picture, which turns it black.
+const LEFT_OUT: &str =
+    "CS_DefragHeap_ComputeRelocations,CS_IndirectApplyDiffusionInScattering_HeatHaze";
+
+/// Whether the program of `digest` is left out, its draws and dispatches
+/// dropped: [`LEFT_OUT`]'s, or those `RAVANA_LEAVE_OUT` names instead, a
+/// comma-separated list of parts of program names or digests (`none` for
+/// none), to find what a pass costs or breaks.
 pub(crate) fn left_out(digest: &[u8; 16]) -> bool {
     static NAMES: OnceLock<Vec<String>> = OnceLock::new();
-    names_program(NAMES.get_or_init(|| listed("RAVANA_LEAVE_OUT")), digest)
+    names_program(
+        NAMES.get_or_init(|| {
+            if std::env::var_os("RAVANA_LEAVE_OUT").is_some() {
+                listed("RAVANA_LEAVE_OUT")
+                    .into_iter()
+                    .filter(|name| name != "none")
+                    .collect()
+            } else {
+                LEFT_OUT.split(',').map(str::to_ascii_lowercase).collect()
+            }
+        }),
+        digest,
+    )
+}
+
+/// Whether `RAVANA_DEPTH_ALWAYS`, a comma-separated list of parts of program
+/// names or digests, names the program of `digest`: draws with it then pass
+/// every depth, stencil and depth bounds test, to find whether those tests
+/// or the program itself leave a pass's pixels unwritten.
+pub(crate) fn depth_always(digest: &[u8; 16]) -> bool {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    names_program(NAMES.get_or_init(|| listed("RAVANA_DEPTH_ALWAYS")), digest)
 }
 
 /// Whether a captured frame copies what the program of `digest` drew or
@@ -471,6 +500,7 @@ pub(crate) fn rectangle_pipeline_for_tests(
             StageInfo::plain(root::PIXEL),
         ],
         topology: Topology::Rectangle,
+        tests: None,
     };
     Some(Pipeline::ready(describe::Kind::Vertex, built))
 }

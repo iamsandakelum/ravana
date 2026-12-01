@@ -1183,10 +1183,10 @@ pub(crate) fn target_for_tests(width: u32, height: u32, format: u32) -> *mut c_v
     }
 }
 
-/// A console 16-bit depth texture of `width` by `height` texels that
-/// shaders may read, committed, for tests of lists.
+/// A console depth texture of `width` by `height` texels in console format
+/// `format` that shaders may read, committed, for tests of lists.
 #[cfg(test)]
-pub(crate) fn depth_for_tests(width: u32, height: u32) -> *mut c_void {
+pub(crate) fn depth_for_tests(width: u32, height: u32, format: u32) -> *mut c_void {
     let desc = ResourceDesc {
         dimension: 3,
         alignment: 0,
@@ -1194,7 +1194,7 @@ pub(crate) fn depth_for_tests(width: u32, height: u32) -> *mut c_void {
         height,
         depth_or_array: 1,
         mips: 1,
-        format: 55,
+        format,
         samples: 1,
         quality: 0,
         layout: 0,

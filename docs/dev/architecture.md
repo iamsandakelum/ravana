@@ -192,6 +192,19 @@ writes land. The others get theirs when a view first names them, filled from
 the console layout in title memory (`upload.rs`, with the tiling maths in
 `crates/ravana-formats`).
 
+The console lets shaders write a depth buffer; the PC does not. Such a texture
+gets a colour twin that the game's shaders write instead, and Ravana copies
+between the two where the game's barriers move the texture in or out of
+shader writes (`texture.rs`, `record/barriers.rs`). Depth with stencil gets one
+twin per plane. The game's tiled lighting depends on this: a compute pass
+writes each pixel's class of materials into the depth plane and masks into the
+stencil plane, then one draw per class lights its pixels with the depth test
+"equal". On the way out, the stencil twin is copied into the stencil plane
+through a buffer, and a small pass draws the depth twin into the depth plane
+(`plane.rs`). Its 16-bit steps become the same 24-bit depth the lighting
+draws give their rectangles, so "equal" matches exactly. Without the twins,
+every lighting draw fails its test and the world renders black.
+
 The textures the GPU writes share card memory the way they share the
 console's. The game keeps a 710 MiB pool of physical pages for the targets of a
 frame and puts targets that are never alive at once on the same pages. Made
@@ -204,6 +217,11 @@ pages.
 > Video memory is the hard limit on an 8 GB card. Which PC textures exist, at
 > which detail, and when they are freed is decided by the residency code in
 > `crates/ravana-gpu`, which keeps the card inside the budget Windows grants.
+
+A texture that waits for room is read as zeros until it arrives. A texture with
+a chain of levels can show a small copy of its smallest levels meanwhile; a
+texture of a single level cannot. Those are the lookup tables and noise the
+lighting reads, so they never wait: each is made whole at its first view.
 
 ## Graphics
 

@@ -80,7 +80,6 @@ fn bootstrap() -> Result<u32, String> {
     ravana_gpu::use_game_memory(ravana_hle::memory_held);
     ravana_hle::on_window(window_made);
     ravana_hle::on_window_message(ravana_input::window_message);
-    ravana_gpu::on_screen(ravana_hle::shown_on);
     tracing::info!(console = console.name(), "runtime started");
     mount_drives();
     crash::install();

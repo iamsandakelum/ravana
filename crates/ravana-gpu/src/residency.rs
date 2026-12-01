@@ -422,6 +422,16 @@ pub(crate) unsafe fn group_key(resource: *mut c_void, first: u32) -> Option<(Key
     unsafe { crate::resource::residence_made(resource) }?.group_key(first)
 }
 
+/// What the slots of the group whose first slot is `first` of texture
+/// `resource` show, for traced reads.
+///
+/// # Safety
+///
+/// `resource` is null or a resource of Ravana's.
+pub(crate) unsafe fn shown_by(resource: *mut c_void, first: u32) -> Option<String> {
+    unsafe { crate::resource::residence_made(resource) }?.shown_by(first)
+}
+
 /// Memory the texture `held` holds is filled from changed: queues a fill
 /// of its PC textures, or asks the gate again for one waiting for its
 /// memory. Whether a fill was queued.

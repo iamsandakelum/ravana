@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ravana_shader::dxil::container::Kind as ProgramKind;
-use windows::Win32::Graphics::Direct3D12::ID3D12PipelineState;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMPARISON_FUNC_ALWAYS, D3D12_DEPTH_STENCIL_DESC1, ID3D12PipelineState,
+};
 
 use crate::pipeline::describe::{Description, Key, Kind, Method};
 use crate::pipeline::program::{self, Translated};
@@ -29,6 +31,8 @@ pub(crate) struct Built {
     pub(crate) stages: Vec<StageInfo>,
     /// The primitives it draws.
     pub(crate) topology: Topology,
+    /// Its depth, stencil and depth bounds tests, for traced draws.
+    pub(crate) tests: Option<D3D12_DEPTH_STENCIL_DESC1>,
 }
 
 /// How long the parts of a build took.
@@ -617,7 +621,20 @@ fn build(description: &Description, timing: &mut Timing) -> Result<Built, Why> {
         + geometry.as_ref().map_or(0, Vec::len);
     let _turn = HugeTurn::take(bytes)?;
     let started = Instant::now();
-    let made = match (&description.state, description.kind) {
+    let tested = description.state.as_ref().map(|state| {
+        let mut state = state.clone();
+        if description
+            .stages
+            .iter()
+            .any(|stage| crate::pipeline::depth_always(&stage.digest))
+        {
+            state.depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            state.depth.StencilEnable = false.into();
+            state.depth.DepthBoundsTestEnable = false.into();
+        }
+        state
+    });
+    let made = match (&tested, description.kind) {
         (_, Kind::Compute) => pso::compute(host.device(), roots, &first.dxil),
         (Some(state), _) => pso::graphics(
             host.device(),
@@ -647,6 +664,7 @@ fn build(description: &Description, timing: &mut Timing) -> Result<Built, Why> {
             .state
             .as_ref()
             .map_or(Topology::Undefined, |state| state.topology),
+        tests: tested.map(|state| state.depth),
     })
 }
 

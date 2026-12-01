@@ -916,6 +916,11 @@ fn texel(format: u32, bytes: &[u8]) -> Option<([f32; 4], usize)> {
         34 => ([half(0)?, half(2)?, 0.0, 0.0], 2),
         41 => ([float(0)?, 0.0, 0.0, 0.0], 1),
         61 => ([f32::from(*bytes.first()?) / 255.0, 0.0, 0.0, 0.0], 1),
+        60 | 62 => ([f32::from(*bytes.first()?), 0.0, 0.0, 0.0], 1),
+        53 | 57 => {
+            let step = <[u8; 2]>::try_from(bytes.get(..2)?).ok()?;
+            ([f32::from(u16::from_le_bytes(step)), 0.0, 0.0, 0.0], 1)
+        }
         24 => {
             let packed = word(0)?;
             let level = |shift: u32, bits: u32| {

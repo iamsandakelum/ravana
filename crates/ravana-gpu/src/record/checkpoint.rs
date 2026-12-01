@@ -21,6 +21,9 @@ const WRITTEN: (u32, u32, u32) = (0x80, 0x10, 3);
 /// Characters of a program's name a checkpoint's file name keeps.
 const NAME_CHARS: usize = 72;
 
+/// The typeless format of the twin of a stencil plane.
+const STENCIL_TWIN: u32 = 60;
+
 /// A pass of a traced frame: the render target its draws draw into, its
 /// view's format, the last pipeline and the program it is named after, and
 /// how many pipelines and draws it took.
@@ -141,7 +144,8 @@ impl Recorder {
     /// texture in `written`, as console resource, views' PC format and
     /// width, that the dispatch wrote is copied back from within the list
     /// while the trace takes it, so a frame shows what its compute passes
-    /// left too.
+    /// left too: of a depth texture shaders write through twins, the twin
+    /// of the plane the views' format is of.
     pub(super) fn checkpoint_written(&mut self, written: &[(u64, u32, u32)], program: u128) {
         if !crate::pipeline::captured(&program.to_be_bytes()) {
             return;
@@ -151,6 +155,13 @@ impl Recorder {
                 std::ptr::with_exposed_provenance_mut(usize::try_from(resource).unwrap_or(0));
             let Some(texture) = (unsafe { crate::residency::current(console) }) else {
                 continue;
+            };
+            let texture = match texture.made_twin() {
+                Some(twins) => {
+                    let plane = u32::from(crate::texture::typeless(format) == Some(STENCIL_TWIN));
+                    std::sync::Arc::clone(twins.of_plane(plane))
+                }
+                None => texture,
             };
             let Some(step) = crate::trace::checkpoint_room(u64::from(width)) else {
                 continue;
