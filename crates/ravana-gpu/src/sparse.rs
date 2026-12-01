@@ -17,7 +17,10 @@
 //! sent so far ahead of its next submission's work ([`apply`]): mappings
 //! sent to whichever queue came first let another queue's copies run
 //! before them.
-//! `RAVANA_SPARSE_MIRRORS=0` makes whole mirrors as before.
+//! Only with `RAVANA_SPARSE_MIRRORS=1`: the game also reaches its memory
+//! through addresses its own code computes, never through a view or buffer
+//! of Ravana's, and the vertices it reads from pages without a tile come
+//! out as zeros, stretched into spikes across the picture.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -48,10 +51,10 @@ const HEAP_TILES: u32 = 1024;
 /// Bytes of the heaps the sparse mirrors took, for the ledger and the log.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
-/// Whether mirrors are sparse: unless `RAVANA_SPARSE_MIRRORS=0`.
+/// Whether mirrors are sparse: with `RAVANA_SPARSE_MIRRORS=1`.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RAVANA_SPARSE_MIRRORS").is_none_or(|value| value != "0"))
+    *ON.get_or_init(|| std::env::var_os("RAVANA_SPARSE_MIRRORS").is_some_and(|value| value == "1"))
 }
 
 /// Bytes the sparse mirrors' heaps hold.

@@ -116,7 +116,7 @@ fn home(address: u64, bytes: u64) -> Option<(u64, u64, u64)> {
 }
 
 /// The mirror of arena `arena`, `bytes` long, made the first time, and
-/// whether it was made now: sparse unless `RAVANA_SPARSE_MIRRORS=0` or the
+/// whether it was made now: sparse with `RAVANA_SPARSE_MIRRORS=1` unless the
 /// card refuses one, else a heap as large as the arena.
 fn mirror(device: &ID3D12Device10, arena: u64, bytes: u64) -> Option<(Mirror, bool)> {
     let mut mirrors = MIRRORS.lock().unwrap_or_else(PoisonError::into_inner);

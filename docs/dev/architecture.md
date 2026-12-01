@@ -230,8 +230,9 @@ gone up to the card whole and every queue is past the work that could still
 name its PC side, the heap over that side is released: its 2.2 GB are no
 longer pinned, and Windows pages them like any other memory.
 
-Mirrors take card memory only where something needs it (`sparse.rs`). After
-minutes of play the game had written 27 % of its 2.2 GB pool, so a mirror is a
+With `RAVANA_SPARSE_MIRRORS=1`, mirrors take card memory only where something
+needs it (`sparse.rs`). After minutes of play the game had written 27 % of its
+2.2 GB pool, so such a mirror is a
 reserved buffer as large as its arena whose 64 KiB pages get a tile from heaps
 of 64 MiB once the GPU needs them: a buffer or view the game makes over them,
 fixed-function work on them, a target placed on them, or a write of its CPU.
@@ -244,7 +245,10 @@ for nothing, and each queue waits on the GPU for every mapping sent so far
 before its next submission runs. Mappings sent to whichever queue happened to
 submit first let another queue's copy reach a page before its tile, and the
 device was lost. The game's three pools took 1.8 of the 3 GB a whole mirror
-each did.
+each did. It is off by default: the game also reaches its memory through
+addresses its own code computes, which name no view or buffer, so some pages
+the game reads get no tile, and the vertices read from them come out as zeros
+and stretch into spikes across characters.
 
 > [!NOTE]
 > Video memory is the hard limit on an 8 GB card. Which PC textures exist, at
