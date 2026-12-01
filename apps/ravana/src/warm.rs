@@ -20,7 +20,7 @@ use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -65,6 +65,16 @@ const MOST_FRUITLESS: usize = 3;
 
 /// How long a build may take before the workers line names it.
 const SLOW: Duration = Duration::from_secs(5);
+
+/// The file under the cache's pipelines folder that keeps how long the
+/// driver took to build each slow pipeline, by key, so that a later warm
+/// starts those first, each in a process of its own, and no process is
+/// left with several of them at the end.
+const SLOW_FILE: &str = "slow-pipelines.txt";
+
+/// How long a build must take to be kept in [`SLOW_FILE`], in
+/// milliseconds.
+const SLOW_MS: u32 = 1000;
 
 /// A process class below everything else the PC runs.
 const IDLE_PRIORITY_CLASS: u32 = 0x40;
@@ -259,6 +269,10 @@ struct Shared<'a> {
     marks: Mutex<File>,
     /// The marks of records set aside.
     bad: Mutex<File>,
+    /// The build times of slow records, by key.
+    slow: Mutex<File>,
+    /// Every record's key, once the first process told them.
+    keys: OnceLock<Vec<Option<String>>>,
     /// The panel's stage of records.
     stage: Arc<Stage>,
     /// Ends the processes with this one.
@@ -313,15 +327,22 @@ impl Shared<'_> {
         lock(&self.failed).get_or_insert(why);
     }
 
-    /// Records what became of `record`, which took `mib` of memory at its
-    /// most.
-    fn told(&self, record: usize, mib: u32, outcome: &str, rest: &str) {
+    /// Records what became of `record`, which took `ms` milliseconds and
+    /// `mib` of memory at its most; a slow build's time is kept by its key.
+    fn told(&self, record: usize, ms: u32, mib: u32, outcome: &str, rest: &str) {
         lock(&self.memory).push(mib);
-        let counter = if outcome == "built" {
-            &self.built
-        } else {
-            &self.refused
-        };
+        let built = outcome == "built";
+        if built
+            && ms >= SLOW_MS
+            && let Some(key) = self
+                .keys
+                .get()
+                .and_then(|keys| keys.get(record))
+                .and_then(Option::as_deref)
+        {
+            let _ = writeln!(lock(&self.slow), "{key} {ms}");
+        }
+        let counter = if built { &self.built } else { &self.refused };
         counter.fetch_add(1, Ordering::Relaxed);
         self.left.fetch_sub(1, Ordering::Relaxed);
         self.stage.advance(1);
@@ -330,6 +351,23 @@ impl Shared<'_> {
             "{} {record} {outcome} {rest}",
             self.fingerprint
         );
+    }
+
+    /// What the warm did: `shown` records on the panel, `before` of them
+    /// built before, since `began`.
+    fn outcome(&self, shown: u64, before: u64, began: Instant) -> Outcome {
+        let mut memory = std::mem::take(&mut *lock(&self.memory));
+        memory.sort_unstable();
+        Outcome {
+            started: true,
+            total: shown,
+            before,
+            built: self.built.load(Ordering::Relaxed),
+            refused: self.refused.load(Ordering::Relaxed),
+            set_aside: self.set_aside.load(Ordering::Relaxed),
+            taken: began.elapsed(),
+            memory,
+        }
     }
 
     /// Sets `record` aside for `why`.
@@ -419,6 +457,8 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         fingerprint: fingerprint.clone(),
         marks: Mutex::new(append(&marks_path, options.again)?),
         bad: Mutex::new(append(&bad_path, options.again)?),
+        slow: Mutex::new(append(&folder.join(SLOW_FILE), false)?),
+        keys: OnceLock::new(),
         stage: Arc::clone(&stage),
         group: ravana_sys::process::Group::new().context("grouping the build processes")?,
         fruitless: AtomicUsize::new(0),
@@ -428,11 +468,13 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
         until: options.limit.map(|limit| Instant::now() + limit),
     };
     let keys = greet(&shared, graphics + compute)?;
-    let (mut order, waited, asked) =
-        Order::read(config, &derived).sorted(pending, &keys, graphics + compute);
-    let asked = if options.early { waited } else { asked };
-    let shown = scope(&mut order, asked, (before, total), options.all, &shared);
-    *lock(&shared.queue) = runs(&order, asked);
+    let shown = line_up(
+        &shared,
+        pending,
+        (&keys, graphics + compute),
+        (before, total),
+        options,
+    );
     run_workers(&shared, &[panel.line(0), panel.line(1)], jobs);
     if let Some(why) = lock(&shared.failed).take() {
         stage.fail();
@@ -441,18 +483,28 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
     }
     stage.finish();
     let _ = panel.finish();
-    let mut memory = std::mem::take(&mut *lock(&shared.memory));
-    memory.sort_unstable();
-    Ok(Outcome {
-        started: true,
-        total: shown,
-        before,
-        built: shared.built.load(Ordering::Relaxed),
-        refused: shared.refused.load(Ordering::Relaxed),
-        set_aside: shared.set_aside.load(Ordering::Relaxed),
-        taken: began.elapsed(),
-        memory,
-    })
+    Ok(shared.outcome(shown, before, began))
+}
+
+/// Puts `pending` in the queue of `shared` in the order earlier play and
+/// earlier warms say, the slow ones each in a run of its own; the pack's
+/// `pack` records have the keys in `keys`. The count the panel shows, as
+/// [`scope`] gives it, `before` of `total` built before.
+fn line_up(
+    shared: &Shared<'_>,
+    pending: Vec<usize>,
+    (keys, pack): (&[Option<String>], usize),
+    (before, total): (u64, usize),
+    options: Options,
+) -> u64 {
+    let earlier = Order::read(shared.config, shared.derived);
+    let _ = shared.keys.set(earlier.every_key(keys));
+    let (mut order, waited, asked) = earlier.sorted(pending, keys, pack);
+    let asked = if options.early { waited } else { asked };
+    let shown = scope(&mut order, asked, (before, total), options.all, shared);
+    let slow = earlier.slow_records(&order[..asked.min(order.len())], keys, pack);
+    *lock(&shared.queue) = runs(&order, asked, &slow);
+    shown
 }
 
 /// The count the panel shows: every record when `all` is asked, `total`
@@ -702,19 +754,33 @@ fn append(path: &Path, fresh: bool) -> Result<File> {
 const FIRST_CHUNK: usize = 8;
 
 /// `records`, in order, as runs of at most [`CHUNK`], the first `asked`
-/// ones in runs of [`FIRST_CHUNK`].
-fn runs(records: &[usize], asked: usize) -> VecDeque<Vec<usize>> {
+/// ones in runs of [`FIRST_CHUNK`] but for those in `slow`, which run
+/// alone.
+fn runs(records: &[usize], asked: usize, slow: &HashSet<usize>) -> VecDeque<Vec<usize>> {
     let (first, rest) = records.split_at(asked.min(records.len()));
-    first
-        .chunks(FIRST_CHUNK)
-        .chain(rest.chunks(CHUNK))
-        .map(<[usize]>::to_vec)
-        .collect()
+    let mut runs = VecDeque::new();
+    let mut run = Vec::with_capacity(FIRST_CHUNK);
+    for &record in first {
+        if slow.contains(&record) {
+            runs.push_back(vec![record]);
+            continue;
+        }
+        run.push(record);
+        if run.len() == FIRST_CHUNK {
+            runs.push_back(std::mem::replace(&mut run, Vec::with_capacity(FIRST_CHUNK)));
+        }
+    }
+    if !run.is_empty() {
+        runs.push_back(run);
+    }
+    runs.extend(rest.chunks(CHUNK).map(<[usize]>::to_vec));
+    runs
 }
 
 /// What earlier play said of the pipelines: the keys of those draws waited
 /// for, and in how many runs a draw drew with each, from the lists the
-/// game's runs keep; and the keys of the pipelines it derived.
+/// game's runs keep; the keys of the pipelines it derived; and how long
+/// earlier warms took to build the slow ones.
 #[derive(Debug, Default)]
 struct Order {
     /// Keys draws waited for, in hex.
@@ -723,6 +789,9 @@ struct Order {
     used: HashMap<String, u32>,
     /// The keys of the derived pipelines, in hex, in the file's order.
     derived: Vec<String>,
+    /// The longest an earlier warm took to build each slow pipeline, in
+    /// milliseconds, by key in hex.
+    slow: HashMap<String, u32>,
 }
 
 impl Order {
@@ -747,36 +816,81 @@ impl Order {
             .iter()
             .map(|derivation| hex(&derivation.key))
             .collect();
+        let mut slow: HashMap<String, u32> = HashMap::new();
+        for line in lines(SLOW_FILE).lines() {
+            let mut words = line.split_whitespace();
+            if let (Some(key), Some(Ok(ms))) = (words.next(), words.next().map(str::parse::<u32>)) {
+                let longest = slow.entry(key.to_owned()).or_default();
+                *longest = (*longest).max(ms);
+            }
+        }
         Self {
             waited,
             used,
             derived,
+            slow,
         }
     }
 
+    /// The key of `record`: the pack's `pack` records have the keys in
+    /// `keys`, and the derived ones come after them.
+    fn key<'a>(
+        &'a self,
+        record: usize,
+        keys: &'a [Option<String>],
+        pack: usize,
+    ) -> Option<&'a str> {
+        if record < pack {
+            keys.get(record).and_then(Option::as_deref)
+        } else {
+            self.derived.get(record - pack).map(String::as_str)
+        }
+    }
+
+    /// Every record's key: the pack's, in `keys`, then the derived ones.
+    fn every_key(&self, keys: &[Option<String>]) -> Vec<Option<String>> {
+        keys.iter()
+            .cloned()
+            .chain(self.derived.iter().cloned().map(Some))
+            .collect()
+    }
+
+    /// Those of `records` an earlier warm took long to build; the pack's
+    /// `pack` records have the keys in `keys`.
+    fn slow_records(
+        &self,
+        records: &[usize],
+        keys: &[Option<String>],
+        pack: usize,
+    ) -> HashSet<usize> {
+        records
+            .iter()
+            .copied()
+            .filter(|&record| {
+                self.key(record, keys, pack)
+                    .is_some_and(|key| self.slow.contains_key(key))
+            })
+            .collect()
+    }
+
     /// `records` in the order to build them: those draws waited for first,
-    /// then those drawn with in the most runs, then the rest, each in
-    /// record order; how many draws waited for; and how many earlier play
-    /// asked for. The pack's `pack` records have the keys in `keys`; the
-    /// derived ones come after them.
+    /// then those drawn with in the most runs, then the rest, the slowest
+    /// to build first within each and then in record order; how many draws
+    /// waited for; and how many earlier play asked for. The pack's `pack`
+    /// records have the keys in `keys`; the derived ones come after them.
     fn sorted(
         &self,
         mut records: Vec<usize>,
         keys: &[Option<String>],
         pack: usize,
     ) -> (Vec<usize>, usize, usize) {
-        let key = |record: usize| {
-            if record < pack {
-                keys.get(record).and_then(Option::as_deref)
-            } else {
-                self.derived.get(record - pack).map(String::as_str)
-            }
-        };
         let rank = |record: usize| {
-            let key = key(record);
+            let key = self.key(record, keys, pack);
             let waited = key.is_some_and(|key| self.waited.contains(key));
             let used = key.and_then(|key| self.used.get(key)).copied().unwrap_or(0);
-            (!waited, Reverse(used))
+            let slow = key.and_then(|key| self.slow.get(key)).copied().unwrap_or(0);
+            let unasked = !waited && used == 0;
+            (!waited, unasked, Reverse(slow), Reverse(used))
         };
         records.sort_by_cached_key(|&record| (rank(record), record));
         let waited = records
@@ -785,7 +899,7 @@ impl Order {
             .count();
         let asked = records
             .iter()
-            .take_while(|&&record| rank(record) != (true, Reverse(0)))
+            .take_while(|&&record| !rank(record).1)
             .count();
         (records, waited, asked)
     }
@@ -977,10 +1091,14 @@ fn build(shared: &Shared<'_>, index: usize, records: &[usize]) -> Result<Ended> 
                     );
                 }
                 (Some("made"), Some(record)) => {
-                    let mib = words.nth(1).and_then(|mib| mib.parse().ok()).unwrap_or(0);
+                    let ms = words
+                        .next()
+                        .and_then(|ms| ms.split('.').next()?.parse().ok())
+                        .unwrap_or(0);
+                    let mib = words.next().and_then(|mib| mib.parse().ok()).unwrap_or(0);
                     let tail = words.next().unwrap_or("refused");
                     let (outcome, rest) = tail.split_once(' ').unwrap_or((tail, ""));
-                    shared.told(record, mib, outcome, rest);
+                    shared.told(record, ms, mib, outcome, rest);
                     told += 1;
                     at = None;
                 }
@@ -1156,18 +1274,26 @@ mod tests {
     #[test]
     fn records_run_in_chunks() {
         let records: Vec<usize> = (0..CHUNK + 5).chain([305, 300]).collect();
-        let chunks = runs(&records, 0);
+        let none = HashSet::new();
+        let chunks = runs(&records, 0, &none);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0], (0..CHUNK).collect::<Vec<_>>());
         assert_eq!(
             chunks[1],
             vec![CHUNK, CHUNK + 1, CHUNK + 2, CHUNK + 3, CHUNK + 4, 305, 300]
         );
-        assert!(runs(&[], 0).is_empty());
-        let asked = runs(&records, 20);
+        assert!(runs(&[], 0, &none).is_empty());
+        let asked = runs(&records, 20, &none);
         assert_eq!(asked[0], (0..8).collect::<Vec<_>>());
         assert_eq!(asked[2], vec![16, 17, 18, 19]);
         assert_eq!(asked[3].len(), records.len() - 20);
+        let slow = HashSet::from([0, 3]);
+        let alone = runs(&records, 12, &slow);
+        assert_eq!(alone[0], vec![0]);
+        assert_eq!(alone[1], vec![3]);
+        assert_eq!(alone[2], vec![1, 2, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(alone[3], vec![10, 11]);
+        assert_eq!(alone[4].len(), records.len() - 12);
     }
 
     /// Those draws waited for come first, then those drawn with in the most
@@ -1179,12 +1305,38 @@ mod tests {
             waited: HashSet::from([String::from("d1")]),
             used: HashMap::from([(String::from("p2"), 1), (String::from("d0"), 3)]),
             derived: vec![String::from("d0"), String::from("d1")],
+            slow: HashMap::new(),
         };
         let keys = vec![Some(String::from("p0")), None, Some(String::from("p2"))];
         assert_eq!(
             order.sorted(vec![0, 1, 2, 3, 4], &keys, 3),
             (vec![4, 3, 2, 0, 1], 1, 3)
         );
+    }
+
+    /// Within those earlier play asked for, the slowest builds go first,
+    /// and the records an earlier warm found slow are told apart.
+    #[test]
+    fn slow_builds_go_first() {
+        let order = Order {
+            waited: HashSet::from([String::from("p0"), String::from("p1")]),
+            used: HashMap::from([(String::from("p2"), 1), (String::from("p3"), 1)]),
+            derived: Vec::new(),
+            slow: HashMap::from([
+                (String::from("p1"), 4000),
+                (String::from("p3"), 1500),
+                (String::from("p4"), 9000),
+            ]),
+        };
+        let keys: Vec<Option<String>> = (0..5).map(|key| Some(format!("p{key}"))).collect();
+        let (records, waited, asked) = order.sorted(vec![0, 1, 2, 3, 4], &keys, 5);
+        assert_eq!(records, vec![1, 0, 3, 2, 4]);
+        assert_eq!((waited, asked), (2, 4));
+        assert_eq!(
+            order.slow_records(&records[..asked], &keys, 5),
+            HashSet::from([1, 3])
+        );
+        assert_eq!(order.every_key(&keys).len(), 5);
     }
 
     /// A process starts only while it leaves the PC at least 4 GiB of free

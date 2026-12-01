@@ -444,6 +444,25 @@ impl Residence {
         self.layout.as_ref().map_or(0, |layout| layout.size)
     }
 
+    /// Its first byte in title memory, the bytes of its console layout and
+    /// the bytes its PC textures take, when the GPU writes it and its
+    /// layout is known.
+    pub(super) fn written_extent(&self) -> Option<(u64, u64, u64)> {
+        if self.class != Class::Written {
+            return None;
+        }
+        let bytes = self.layout.as_ref()?.size;
+        let held = self
+            .inner
+            .try_lock()
+            .ok()?
+            .textures
+            .iter()
+            .map(|texture| texture.bytes())
+            .sum();
+        Some((self.address, bytes, held))
+    }
+
     /// Whether the CPU writes it: a linear texture.
     pub(crate) fn cpu_written(&self) -> bool {
         self.class == Class::CpuWritten

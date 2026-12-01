@@ -11,10 +11,12 @@
 //! blocks, as only empty blocks give memory back, the least lately used
 //! first.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use super::residence::{Residence, Why};
+use crate::directory::{PAGE, PAGE_BITS};
 use crate::texture::HostTexture;
 use crate::timeline::Stamp;
 use crate::vram::Shelf;
@@ -48,6 +50,17 @@ const LEAST_SHRUNK: u64 = 1 << 20;
 
 /// Milliseconds between reports of textures let go to make room.
 const REPORT_MS: u64 = 5000;
+
+/// Milliseconds between censuses of how the textures the GPU writes share
+/// the console's memory.
+const SHARING_MS: u64 = 15_000;
+
+/// When the last of those censuses was taken, in milliseconds.
+static SHARING_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The residences of textures the GPU writes, noted while the census of
+/// how they share the console's memory is on.
+static WRITTEN: Mutex<Vec<Weak<Residence>>> = Mutex::new(Vec::new());
 
 /// Textures let go, with the work the GPU passes before they may go.
 static RETIRED: Mutex<Vec<(Vec<Arc<HostTexture>>, Stamp)>> = Mutex::new(Vec::new());
@@ -144,6 +157,75 @@ fn next(count: usize) -> Vec<Arc<Residence>> {
         looked += 1;
     }
     taken
+}
+
+/// Whether the census of how the textures the GPU writes share the
+/// console's memory is on: while `textures=debug` is.
+fn sharing_on() -> bool {
+    tracing::enabled!(target: "textures", tracing::Level::DEBUG)
+}
+
+/// Notes `residence`, of a texture the GPU writes, for [`sharing`], while
+/// the census is on.
+pub(super) fn note_written(residence: &Arc<Residence>) {
+    if sharing_on() {
+        WRITTEN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::downgrade(residence));
+    }
+}
+
+/// Logs, at most every [`SHARING_MS`] and only while `textures=debug` is
+/// on, how the textures the GPU writes lie in the console's memory: their
+/// console bytes, the bytes of the distinct pages under them, which is all
+/// they would take on the card if those sharing pages shared its memory,
+/// the bytes of pages more than one of them lies on, and the card's bytes
+/// they take now.
+pub(super) fn sharing(now: u64) {
+    let due = SHARING_AT
+        .load(Ordering::Relaxed)
+        .saturating_add(SHARING_MS);
+    if !sharing_on() || now < due {
+        return;
+    }
+    SHARING_AT.store(now, Ordering::Relaxed);
+    let written: Vec<Arc<Residence>> = {
+        let mut noted = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+        noted.retain(|residence| residence.strong_count() > 0);
+        noted.iter().filter_map(Weak::upgrade).collect()
+    };
+    let directory = crate::title::title().directory();
+    let mut pages: HashMap<u64, u32> = HashMap::new();
+    let (mut textures, mut console, mut card, mut unmapped) = (0_u64, 0_u64, 0_u64, 0_u64);
+    for residence in written {
+        let Some((address, bytes, held)) = residence.written_extent() else {
+            continue;
+        };
+        if bytes == 0 {
+            continue;
+        }
+        textures += 1;
+        console += bytes;
+        card += held;
+        for page in address >> PAGE_BITS..=(address + bytes - 1) >> PAGE_BITS {
+            match directory.entry(usize::try_from(page).unwrap_or(usize::MAX)) {
+                0 => unmapped += 1,
+                entry => *pages.entry(entry).or_default() += 1,
+            }
+        }
+    }
+    let shared = pages.values().filter(|&&count| count > 1).count() as u64;
+    tracing::debug!(
+        target: "textures",
+        textures,
+        console_mib = console >> 20,
+        distinct_mib = (pages.len() as u64 * PAGE) >> 20,
+        shared_mib = (shared * PAGE) >> 20,
+        unmapped_mib = (unmapped * PAGE) >> 20,
+        card_mib = card >> 20,
+        "how the textures the GPU writes share the console's memory"
+    );
 }
 
 /// Every residence listed.

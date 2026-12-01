@@ -70,7 +70,8 @@ Set them in the environment before `ravana run`. They are read once, at start.
 | `RAVANA_CAPTURE=150,300,900` | Copies back the frames presented at those counts, logs a hash of each (so two runs compare frame by frame) and whether it is a single colour, and writes PNGs beside the log. The textures each of those frames drew into are kept too. Each capture costs one 60 to 65 ms frame. |
 | `RAVANA_CAPTURE_EVERY=30` | Keeps every 30th frame as well, frame only, and logs the first one that is not a single colour. |
 | `RAVANA_GPU_TIMES=1` | Times every draw and dispatch with GPU timestamps and logs, each heartbeat, the programs the card's time went to, busiest first, by the digest `ravana shaders --show` takes. A call's time runs from the end of the work before it to its own end, so calls that overlap share their time. |
-| `RAVANA_DRED=1` | Turns on Device Removed Extended Data before the device is made. If the device is lost, the log says whether it hung or faulted, how far every list in flight got, and the page the card faulted on. |
+| `RAVANA_DRED=1` | Turns on Device Removed Extended Data before the device is made. If the device is lost, the log says whether it hung or faulted, how far every list in flight got, the page the card faulted on, and `the work a list stopped in`: the program of the last draw or dispatch each unfinished list began, by its archive name or digest. Every draw and dispatch is marked for that, which costs CPU time per call. |
+| `RAVANA_RT_BUILDER=1` | Runs the console's ray-tracing structure builder. It is off by default because its stages hung this laptop's GPU on the way into the world; with it off, the game's rays meet the structures the game ships, and none it builds while it plays. |
 | `RAVANA_PROBE=memory` | Once the game has booted, a compute pass reads random mapped pages through the page directory, exactly as translated programs do, and checksums them against the CPU's view of the same memory. |
 | `RAVANA_WATCH=<address>` | Write-protects one page of title memory while frames are traced and logs each write to it, with the writing instruction and the game's return addresses, to find which of the game's code fills a buffer. |
 
@@ -91,14 +92,16 @@ Set them in the environment before `ravana run`. They are read once, at start.
 | `RAVANA_PIPELINE_WORKERS` | 4 | Background build threads |
 | `RAVANA_PIPELINE_FREE_MIB` | 1024 | Free RAM, in MiB, that background building always leaves the game |
 | `RAVANA_PIPELINE_COMMIT_MIB` | 2048 | Free commit, in MiB, that background building always leaves |
-| `RAVANA_SCREEN_WAIT_MS` | 10000 | How long a pass over the whole screen may wait for its pipeline in one frame |
-| `RAVANA_COMPUTE_WAIT_MS` | 3000 | The same for a dispatch |
+| `RAVANA_SCREEN_WAIT_MS` | 10000 | How long passes over the whole screen may wait for their pipelines in one frame, and for any one pipeline over all frames together |
+| `RAVANA_COMPUTE_WAIT_MS` | 3000 | The same for dispatches |
 | `RAVANA_LIBRARY_KEEP_MS` | 100 | How slow a driver build must be to go into the pipeline library |
 | `RAVANA_LIBRARY_MIB` | 512 | The pipeline library's size cap |
 
 The waits exist because the game ends itself when its frames stop for 30 s. An
 ordinary draw never waits more than the rest of its frame; the game draws it
-again in the next one.
+again in the next one. A pipeline the driver takes longer than its budget to
+build is waited for once and then built in the background while frames go on
+without it, instead of holding back every frame until it is done.
 
 ### Test runs
 

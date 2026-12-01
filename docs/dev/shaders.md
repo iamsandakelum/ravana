@@ -76,6 +76,24 @@ translated program looks up the 64 KiB page of the game address, finds the
 memory window and offset that hold it, and reads or writes there
 (`translate/memory.rs`). Addresses stored inside data work unchanged.
 
+### Loops end
+
+Some of the game's loops wait for data another pass writes: a ray walking a
+structure the console builds while it plays, a counter a later dispatch fills.
+On the console that data is always there in time. On the PC, if it is not, the
+loop spins until Windows resets the card. So every translated program counts
+each wave's jumps back into a loop and ends the wave once it has made too many
+(`translate/mod.rs`):
+
+| Stage | Rounds | Then |
+|---|---|---|
+| pixel | 2,048 | the pixel is discarded |
+| vertex, geometry, mesh | 4,096 | the wave ends |
+| compute | 16,384 | the wave ends |
+
+Real work never comes near these counts, so a correct frame is unchanged; a
+frame missing its data shows one wrong patch instead of hanging the GPU.
+
 ### The other pieces
 
 | Module | Handles |
@@ -161,10 +179,11 @@ flowchart TD
 | Cache | Location | Keyed by |
 |---|---|---|
 | translated programs | `cache\shaders\00` … `ff\` | the container digest and stage, filed by the digest's first byte |
-| translator mark | `cache	ranslator.txt` | the translator the programs and pipelines were made by |
+| translator mark | `cache\translator.txt` | the translator the programs and pipelines were made by |
 | pipeline library | `cache\pipelines\library\` | a hash of the PC pipeline's content |
 | warm records | `cache\pipelines\warm-done.txt`, `warm-bad.txt` | lines of the warm's fingerprint and a pipeline record |
 | play history | `cache\pipelines\early-pipelines.txt`, `used.txt` | which pipelines earlier runs waited for and drew with |
+| slow builds | `cache\pipelines\slow-pipelines.txt` | a pipeline's key and how many milliseconds the driver took, for builds of a second or more |
 
 The translator fingerprint is a hash of the translator's own source code, taken
 at build time (`crates/ravana-shader/build.rs`). `translator.txt` names the one
@@ -176,9 +195,12 @@ translator does not take is not retried every run.
 
 `ravana warm`, and a `ravana run` started from a console, first translate every
 program the game ships on every core (`apps/ravana/src/shaders.rs`
-`keep_all`), writing `shadersll-kept.txt` once all are kept, then build the
+`keep_all`), writing `shaders\all-kept.txt` once all are kept, then build the
 pipelines play waited for (`early-pipelines.txt`); `ravana warm` alone also
-builds those it drew with. The game builds the rest while it plays.
+builds those it drew with. The game builds the rest while it plays. Builds the
+driver took a second or more for are written down (`slow-pipelines.txt`), and
+the next warm starts them first, each in a process of its own, so the last
+minutes of a warm are not one process working through several of them.
 
 > [!TIP]
 > Deleting `cache\shaders` is always safe; programs are translated again as they

@@ -64,6 +64,14 @@ fn keeps_waiting(patient: bool, taken: bool, waited: Duration, left: Duration) -
     waited < left && (patient || taken || waited < TAKE_GRACE)
 }
 
+/// How much longer draws or dispatches of `wait` may wait for one
+/// pipeline they waited `waited` for over every frame already: what their
+/// kind allows one pipeline less that; unbounded for ordinary draws.
+fn allowance(wait: Wait, waited: Duration) -> Duration {
+    wait.per_pipeline()
+        .map_or(Duration::MAX, |most| most.saturating_sub(waited))
+}
+
 /// Pipelines named in the log when a draw or dispatch first went without
 /// them, at most.
 const NAMED_MOST: u64 = 64;
@@ -79,11 +87,13 @@ enum Wait {
     /// A pass over the whole screen, which the game may draw once and
     /// never again, such as one filling a lighting table: a frame's passes
     /// wait up to `RAVANA_SCREEN_WAIT_MS` (10 s) together, and their
-    /// pipelines are built before any other.
+    /// pipelines are built before any other. One pipeline is waited for
+    /// that long at most over every frame: a build taking longer would
+    /// otherwise hold back each frame in turn.
     Screen,
     /// A dispatch, whose results the game may read for as long as a scene
     /// lasts: a frame's dispatches wait up to `RAVANA_COMPUTE_WAIT_MS`
-    /// (3 s) together.
+    /// (3 s) together, and one pipeline that long at most over every frame.
     Compute,
 }
 
@@ -136,6 +146,13 @@ impl Wait {
             Self::Screen => Some((&SPENT[0], budgets[0])),
             Self::Compute => Some((&SPENT[1], budgets[1])),
         }
+    }
+
+    /// The most draws or dispatches of its kind wait for one pipeline over
+    /// every frame together; none for ordinary draws, which wait only for
+    /// the rest of a frame.
+    fn per_pipeline(self) -> Option<Duration> {
+        self.shared().map(|(_, budget)| budget)
     }
 
     /// Starts a wait of its kind: how long it may go on.
@@ -283,6 +300,9 @@ pub(crate) struct Pipeline {
     dropped: AtomicBool,
     /// Whether a draw or dispatch has drawn with it this run.
     used: AtomicBool,
+    /// Microseconds draws or dispatches have waited for it, over every
+    /// frame.
+    waited_us: AtomicU64,
 }
 
 impl Pipeline {
@@ -299,6 +319,7 @@ impl Pipeline {
             wanted: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
             used: AtomicBool::new(false),
+            waited_us: AtomicU64::new(0),
         }
     }
 
@@ -315,6 +336,7 @@ impl Pipeline {
             wait: Wait::Ordinary,
             dropped: AtomicBool::new(false),
             used: AtomicBool::new(false),
+            waited_us: AtomicU64::new(0),
         };
         let _ = pipeline.built.set(Err(why));
         Arc::new(pipeline)
@@ -334,6 +356,7 @@ impl Pipeline {
             wait: Wait::Ordinary,
             dropped: AtomicBool::new(false),
             used: AtomicBool::new(false),
+            waited_us: AtomicU64::new(0),
         };
         let _ = pipeline.built.set(Ok(built));
         Arc::new(pipeline)
@@ -386,7 +409,12 @@ impl Pipeline {
         if !self.wanted.swap(true, Ordering::AcqRel) {
             workers::want(self);
         }
-        let left = self.wait.start();
+        let own = self.allowance();
+        let left = if own.is_zero() {
+            Duration::ZERO
+        } else {
+            self.wait.start().min(own)
+        };
         let started = Instant::now();
         let mut pause = Duration::from_micros(50);
         let built = loop {
@@ -405,15 +433,23 @@ impl Pipeline {
             self.wait.end();
         }
         let waited = started.elapsed();
-        FRAME_WAIT.fetch_add(
-            u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+        let micros = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        FRAME_WAIT.fetch_add(micros, Ordering::Relaxed);
+        self.waited_us.fetch_add(micros, Ordering::Relaxed);
         match built {
             Some(built) => self.note_used(built),
             None => self.went_without(waited),
         }
         built
+    }
+
+    /// How much longer draws or dispatches may wait for it over every
+    /// frame, as [`allowance`] says.
+    fn allowance(&self) -> Duration {
+        allowance(
+            self.wait,
+            Duration::from_micros(self.waited_us.load(Ordering::Relaxed)),
+        )
     }
 
     /// Notes in the list kept for later runs, the first time this run, that
@@ -675,7 +711,7 @@ pub(crate) mod tests {
 
     use ravana_shader::native::Stage;
 
-    use super::{Spent, TAKE_GRACE, intern, keeps_waiting};
+    use super::{Spent, TAKE_GRACE, Wait, allowance, intern, keeps_waiting};
     use crate::pipeline::describe::{Description, Kind, Method};
     use crate::pipeline::program::{ComputeParts, Source, StageSource};
     use crate::pipeline::recipe::tests::console_root;
@@ -850,6 +886,23 @@ pub(crate) mod tests {
             budget
         ));
         assert!(!keeps_waiting(true, false, budget, budget));
+    }
+
+    /// A pass over the screen or a dispatch waits for one pipeline as long
+    /// as its kind's budget at most over every frame, ordinary draws only
+    /// for the rest of a frame.
+    #[test]
+    fn one_pipeline_holds_frames_back_once() {
+        let compute = Wait::Compute.per_pipeline().unwrap_or_default();
+        assert!(!compute.is_zero());
+        assert_eq!(allowance(Wait::Compute, Duration::ZERO), compute);
+        assert_eq!(allowance(Wait::Compute, compute / 2), compute / 2);
+        assert!(allowance(Wait::Compute, compute).is_zero());
+        assert!(allowance(Wait::Screen, Duration::from_secs(600)).is_zero());
+        assert_eq!(
+            allowance(Wait::Ordinary, Duration::from_secs(600)),
+            Duration::MAX
+        );
     }
 
     /// Waits at once count once against a frame's budget, waits one after

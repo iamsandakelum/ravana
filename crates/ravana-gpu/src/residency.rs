@@ -456,6 +456,12 @@ pub(crate) fn release_after(textures: Vec<Arc<HostTexture>>, stamp: &Stamp) {
         .push((textures, *stamp));
 }
 
+/// Notes `residence`, of a texture the GPU writes, for the census of how
+/// those textures share the console's memory.
+pub(crate) fn note_written(residence: &Arc<Residence>) {
+    sweep::note_written(residence);
+}
+
 /// Starts the residency thread, once.
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
@@ -521,6 +527,7 @@ fn run() {
         if now >= sampled + SAMPLE_MS {
             sampled = now;
             crate::ledger::sample();
+            sweep::sharing(now);
         }
         if now >= reported + REPORT_MS {
             reported = now;

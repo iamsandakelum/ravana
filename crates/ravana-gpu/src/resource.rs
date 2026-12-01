@@ -438,6 +438,9 @@ unsafe fn make(
         let made = texture::make(&texture, layout)
             .and_then(|made| Residence::new(texture, address, Some(made)))
             .map(Arc::new);
+        if let Some(residence) = &made {
+            crate::residency::note_written(residence);
+        }
         let _ = home.set(made);
     }
     let written = home.get().is_some_and(Option::is_some);
