@@ -120,6 +120,21 @@ fn describe_read(root: &Root, parameter: &RootParameter) -> Option<String> {
     }
 }
 
+/// The texture the 32-byte descriptor at title address `at` writes, as
+/// its console resource, its views' PC format and its width, when it is a
+/// written view of a group the trace noted.
+fn written_by(at: u64) -> Option<(u64, u32, u32)> {
+    if !usize::try_from(at).is_ok_and(|address| ravana_sys::vm::readable(address, 32)) {
+        return None;
+    }
+    let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
+    let (group, true) = crate::group::named(&words)? else {
+        return None;
+    };
+    let shown = crate::trace::group(group)?;
+    Some((shown.resource, shown.format, shown.size[0]))
+}
+
 /// What the 32-byte descriptor at title address `at` is, for traces: the
 /// texture its T#'s group shows, a view of nothing, the memory of a V#, or
 /// its words when it is neither.
@@ -1203,11 +1218,49 @@ impl Recorder {
         DRAW_TIMES.since(started);
         if let Some(frame) = traced {
             self.trace_draw(frame, call, dropped);
+            if !drawing && dropped.is_none() {
+                let written = self.written_textures();
+                let [first, _] = self.label(call.0).programs;
+                self.checkpoint_written(&written, first);
+            }
             if let Some(run) = run.filter(|_| dropped.is_none()) {
                 let [first, pixel] = self.label(call.0).programs;
                 self.after_draw(run, if pixel == 0 { first } else { pixel });
             }
         }
+    }
+
+    /// The textures the bound compute pipeline's tables give it written
+    /// views of, each once: console resource, views' PC format and width.
+    fn written_textures(&self) -> Vec<(u64, u32, u32)> {
+        let state = &self.state;
+        let Some(built) = state
+            .pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.built())
+            .and_then(|built| built.as_ref().ok())
+        else {
+            return Vec::new();
+        };
+        let root = &state.roots[COMPUTE];
+        let mut written: Vec<(u64, u32, u32)> = Vec::new();
+        for parameter in built.stages.iter().flat_map(|stage| stage.layout.iter()) {
+            if parameter.kind != RootKind::Table {
+                continue;
+            }
+            let argument = root
+                .arguments
+                .get(usize::from(parameter.slot))
+                .copied()
+                .unwrap_or(0);
+            let at = argument.wrapping_add(u64::from(parameter.table_offset) * 4);
+            if let Some(texture) = written_by(at)
+                && !written.iter().any(|known| known.0 == texture.0)
+            {
+                written.push(texture);
+            }
+        }
+        written
     }
 
     /// The run a draw now belongs to: its first render target, the

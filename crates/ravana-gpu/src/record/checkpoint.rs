@@ -15,6 +15,9 @@ const TARGET: (u32, u32, u32) = (0x40, 0x8, 2);
 /// A copy source's sync, access and layout.
 const SOURCE: (u32, u32, u32) = (0x200, 0x800, 7);
 
+/// A texture compute programs write: its sync, access and layout.
+const WRITTEN: (u32, u32, u32) = (0x80, 0x10, 3);
+
 /// Characters of a program's name a checkpoint's file name keeps.
 const NAME_CHARS: usize = 72;
 
@@ -127,6 +130,42 @@ impl Recorder {
         pending.record(list);
         texture_transition(list, pending.texture(), SOURCE, TARGET);
         crate::trace::checkpoint(pending);
+    }
+}
+
+impl Recorder {
+    /// After a dispatch of a traced frame by program `program`: each wide
+    /// texture in `written`, as console resource, views' PC format and
+    /// width, that the dispatch wrote is copied back from within the list
+    /// while the trace takes it, so a frame shows what its compute passes
+    /// left too.
+    pub(super) fn checkpoint_written(&mut self, written: &[(u64, u32, u32)], program: u128) {
+        for &(resource, format, width) in written {
+            let console =
+                std::ptr::with_exposed_provenance_mut(usize::try_from(resource).unwrap_or(0));
+            let Some(texture) = (unsafe { crate::residency::current(console) }) else {
+                continue;
+            };
+            let Some(step) = crate::trace::checkpoint_room(u64::from(width)) else {
+                continue;
+            };
+            let Some(device) = crate::host::host().map(|host| host.device().clone()) else {
+                return;
+            };
+            let how = format!("step{step:03}-{}-written", file_part(program));
+            let Ok(Some(pending)) =
+                crate::capture::Pending::new(&device, texture, resource, format, how)
+            else {
+                continue;
+            };
+            let Some(list) = self.list() else {
+                return;
+            };
+            texture_transition(list, pending.texture(), WRITTEN, SOURCE);
+            pending.record(list);
+            texture_transition(list, pending.texture(), SOURCE, WRITTEN);
+            crate::trace::checkpoint(pending);
+        }
     }
 }
 
