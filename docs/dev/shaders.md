@@ -254,3 +254,32 @@ the card nothing, included). Pair it with `RAVANA_GPU_TIMES=1`, whose log names
 the programs the card's time goes to, to see why a pass is slow.
 
 All 26,084 programs in the supported build translate and validate.
+
+## The second translator
+
+`crates/ravana-translate` translates the same containers by another design, and
+the runtime is moving over to it.
+
+- **SSA, one value per machine instruction** (`ir.rs`), with spills to scratch
+  memory folded back into values (`spill.rs`).
+- **No execution mask in the PC program** (`structure.rs`). Lane masks become
+  per-lane booleans, a branch on a wave-wide test of a mask becomes a branch on
+  the lane's own bit, and a path-sensitive pass proves for each vector
+  instruction that `EXEC` holds in every lane that reaches it. Only what it
+  cannot prove keeps a guard.
+- **Resources traced to the root signature** (`resource.rs`). Every descriptor
+  and scalar address is followed through the SSA values to the root parameter it
+  comes from: a table, a root view, root constants or a heap. The PC program then
+  reads textures, buffers and samplers through views at the game's own
+  descriptor positions, instead of locating each access in the page directory.
+- **Waves of 64 as waves of 32** where the program's cross-lane work allows it
+  (`emit/wave.rs`), and a pass over the bitcode before it is written
+  (`emit/bitcode/opt.rs`).
+
+Of the 25,889 containers the game ships, 25,672 translate. The PC programs are a
+third the size of the current translator's: median 17 KiB and p90 100 KiB,
+against 59 and 282 KiB. What the runtime binds for them is set out at the top of
+`emit/mod.rs`: each stage's user data as root constants, root views, immediate
+samplers as static samplers, and view and sampler heaps in the game's descriptor
+order. `cargo test -p ravana-translate` runs its 291 tests, many of them programs
+run on the graphics card (or WARP), in about five minutes.

@@ -573,6 +573,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ravana-translate"
+version = "1.0.0"
+dependencies = [
+ "thiserror",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
