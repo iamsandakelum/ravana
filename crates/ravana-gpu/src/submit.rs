@@ -1,6 +1,8 @@
-//! Submission to the PC's queues. Each console queue has a PC queue of the
-//! same type and a timeline. Work reaches the PC queue in the order the
-//! game submits it, as steps: run a batch of lists, wait for a fence,
+//! Submission to the PC's queues. Each console queue has a line and a
+//! timeline of its own, and all of them run on one PC queue of graphics
+//! work ([`one_queue`]), or each on a PC queue of its own type. Work reaches
+//! the PC queue in the order the game submits it, as steps: run a batch of
+//! lists, wait for a fence,
 //! signal a fence, write a console fence's value, copy page-directory
 //! entries, or a gate that holds what follows on the CPU until memory
 //! satisfies it. While a queue is held its later steps wait in line behind
@@ -22,7 +24,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE, D3D12_COMMAND_QUEUE_PRIORITY_HIGH,
     D3D12_COMMAND_QUEUE_PRIORITY_NORMAL, D3D12_FENCE_FLAG_NONE, D3D12_WRITEBUFFERIMMEDIATE_MODE,
     D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT, D3D12_WRITEBUFFERIMMEDIATE_PARAMETER,
-    ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
+    ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
     ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 
@@ -92,6 +94,63 @@ pub(crate) struct Target {
     pub(crate) offset: u64,
     /// The byte's GPU address.
     pub(crate) gpu: u64,
+}
+
+/// What step `step` does, for traces: fences by their PC fences'
+/// addresses, so a wait and the signal it waits for read alike.
+pub(crate) fn describe(step: &Step) -> String {
+    match step {
+        Step::Execute(lists) => format!("run {}", lists.len()),
+        Step::Wait(fence, value) => format!("wait {:#x} >= {value}", Arc::as_ptr(fence).addr()),
+        Step::Signal(fence, value) => format!("signal {:#x} = {value}", Arc::as_ptr(fence).addr()),
+        Step::Value { host, value, .. } => {
+            format!("value {:#x} = {value}", Arc::as_ptr(host).addr())
+        }
+        Step::Gate(gate) => format!(
+            "gate {:#x} compare {} reference {}",
+            gate.va, gate.compare, gate.reference
+        ),
+        Step::Open(generation) => format!("open {generation}"),
+        Step::Uploads(generation) => format!("uploads {generation}"),
+        Step::Remap(_) => String::from("remap"),
+        Step::Timeline(value) => format!("timeline {value}"),
+        Step::Write { va, value, .. } => format!("write {va:#x} = {value}"),
+    }
+}
+
+/// Whether every console queue runs its work on one PC queue of graphics
+/// work, in the order the game submits it (`RAVANA_ONE_QUEUE`, on unless
+/// `0`). The game orders its queues by fences and by waits on memory its
+/// other queues write; on one PC queue no queue runs ahead of work it
+/// depends on, whichever of those the game used, while each console queue
+/// keeps a line of its own, so a wait for a fence another queue has yet to
+/// be given holds only its own queue's work.
+pub(crate) fn one_queue() -> bool {
+    static ONE: OnceLock<bool> = OnceLock::new();
+    *ONE.get_or_init(|| std::env::var_os("RAVANA_ONE_QUEUE").is_none_or(|value| value != "0"))
+}
+
+/// The PC queue of graphics work every console queue runs on under
+/// [`one_queue`], made the first time; `None` when the device makes none.
+fn shared_queue(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    static SHARED: OnceLock<Option<ID3D12CommandQueue>> = OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            let desc = D3D12_COMMAND_QUEUE_DESC {
+                Type: Kind::Direct.list_type(),
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+                Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+                NodeMask: 0,
+            };
+            let queue: Option<ID3D12CommandQueue> =
+                unsafe { device.CreateCommandQueue(&raw const desc) }
+                    .inspect_err(
+                        |error| tracing::error!(target: "d3d12", %error, "no shared PC queue"),
+                    )
+                    .ok();
+            queue
+        })
+        .clone()
 }
 
 /// One thing a queue does, in order.
@@ -194,20 +253,24 @@ impl HostQueue {
     /// `priority`; `None` without a device or past [`MOST_QUEUES`].
     pub(crate) fn new(kind: u32, priority: i32) -> Option<&'static Self> {
         let device = crate::host::host()?.device();
-        let kind = Kind::of(kind);
-        let desc = D3D12_COMMAND_QUEUE_DESC {
-            Type: kind.list_type(),
-            Priority: if priority == HIGH_PRIORITY {
-                D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0
-            } else {
-                D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
-            },
-            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
-            NodeMask: 0,
+        let kind = Kind::recorded(kind);
+        let queue = if one_queue() {
+            shared_queue(device)?
+        } else {
+            let desc = D3D12_COMMAND_QUEUE_DESC {
+                Type: kind.list_type(),
+                Priority: if priority == HIGH_PRIORITY {
+                    D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0
+                } else {
+                    D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
+                },
+                Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+                NodeMask: 0,
+            };
+            unsafe { device.CreateCommandQueue(&raw const desc) }
+                .inspect_err(|error| tracing::error!(target: "d3d12", %error, "no PC queue"))
+                .ok()?
         };
-        let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&raw const desc) }
-            .inspect_err(|error| tracing::error!(target: "d3d12", %error, "no PC queue"))
-            .ok()?;
         if kind != Kind::Copy {
             crate::record::time_clock(&queue);
         }

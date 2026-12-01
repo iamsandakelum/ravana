@@ -181,6 +181,17 @@ pub(crate) unsafe fn steps(
     unsafe { &*list.recording.0.get() }.steps(steps, batch);
 }
 
+/// The address of the recorder of the list at `this`, which traces name
+/// the list by.
+///
+/// # Safety
+///
+/// `this` is a list of Ravana's.
+pub(crate) unsafe fn recorder_address(this: *mut c_void) -> usize {
+    let list = unsafe { Object::<ListState>::get(this) };
+    list.recording.0.get().addr()
+}
+
 /// Notes that the list at `this` was submitted to the queue with timeline
 /// `index`, done once it passes `value`.
 ///

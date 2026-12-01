@@ -717,6 +717,7 @@ fn stage_info(translated: &Translated, parameter: u32, digest: [u8; 16]) -> Stag
         group: translated.group,
         builder: translated.kind == ProgramKind::Compute && translated.spill_from != 0,
         left_out: super::left_out(&digest),
+        ambient: translated.kind == ProgramKind::Compute && crate::ambient::follows(&digest),
     }
 }
 

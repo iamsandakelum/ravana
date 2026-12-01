@@ -697,10 +697,44 @@ const fn pc_flags(flags: u32) -> u32 {
     }
 }
 
+/// Resource flag: every queue reads and writes the texture in the common
+/// layout, which no barrier changes.
+const SIMULTANEOUS: u32 = 0x20;
+
+/// Whether colour textures the game draws into or writes are made for
+/// simultaneous access (`RAVANA_COMMON_TARGETS`, on unless `0`). The game
+/// records its lists on many threads and names, in each barrier, the layout
+/// it last gave a texture in that list: right on the console, whose layouts
+/// of such textures are alike, and wrong on the PC once the lists run in
+/// another order than they were recorded in, where a barrier from a layout
+/// the texture is not in may lose what it holds. In the common layout the
+/// barriers keep only their syncs and accesses.
+pub(crate) fn common_targets() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_COMMON_TARGETS").is_none_or(|value| value != "0"))
+}
+
+/// Whether PC texture flags `flags` make it one of simultaneous access.
+pub(crate) const fn simultaneous(flags: u32) -> bool {
+    flags & SIMULTANEOUS != 0
+}
+
+/// The layout PC texture `pc` starts in, given the game's `layout`: the
+/// common layout for a texture of simultaneous access.
+const fn starting_layout(pc: &D3D12_RESOURCE_DESC1, layout: u32) -> u32 {
+    if simultaneous(pc.Flags.0.cast_unsigned()) {
+        0
+    } else {
+        layout
+    }
+}
+
 /// The PC description of console texture `desc`, its format chosen with
 /// `supported`. A texture the card can write through typed views may be
 /// written by shaders whatever the game declared, as the console allows, so
-/// it is made writable unless it is a depth buffer or multisampled.
+/// it is made writable unless it is a depth buffer or multisampled. Colour
+/// textures the game writes are made for simultaneous access, as
+/// [`common_targets`] says.
 fn pc_desc(desc: &TextureDesc, supported: impl Fn(u32) -> u8) -> Option<D3D12_RESOURCE_DESC1> {
     let mut flags = pc_flags(desc.flags);
     if flags & (DEPTH_STENCIL | UNORDERED_ACCESS) == 0
@@ -708,6 +742,13 @@ fn pc_desc(desc: &TextureDesc, supported: impl Fn(u32) -> u8) -> Option<D3D12_RE
         && supported(typed_format(desc.format, flags, &supported)) & 8 != 0
     {
         flags |= UNORDERED_ACCESS;
+    }
+    if desc.flags & (RENDER_TARGET | UNORDERED_ACCESS) != 0
+        && flags & DEPTH_STENCIL == 0
+        && desc.samples <= 1
+        && common_targets()
+    {
+        flags |= SIMULTANEOUS;
     }
     let dimension = match desc.dimension {
         Dimension::D1 => 2,
@@ -912,6 +953,7 @@ fn create(
     let host = host().ok_or(Unmade::Refused)?;
     let device: ID3D12Device10 = host.device().cast().map_err(|_| Unmade::Refused)?;
     let targets = pc.Flags.0.cast_unsigned() & (RENDER_TARGET | DEPTH_STENCIL) != 0;
+    let layout = starting_layout(pc, layout);
     let castable: Vec<DXGI_FORMAT> = formats
         .casts
         .iter()
@@ -1058,7 +1100,7 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-    use super::{creation_format, make, pc_desc, typeless};
+    use super::{SIMULTANEOUS, creation_format, make, pc_desc, typeless};
 
     /// A 2D texture description of `format` with `flags`.
     fn texture(width: u32, height: u32, format: u32, flags: u32) -> TextureDesc {
@@ -1076,7 +1118,8 @@ mod tests {
     }
 
     /// Families take their typeless form; depth only where shaders read
-    /// it; console depth and refused formats take their PC forms.
+    /// it; console depth and refused formats take their PC forms; colour
+    /// targets are made for simultaneous access.
     #[test]
     fn chooses_formats() {
         let everything = |_: u32| 0x0F;
@@ -1105,7 +1148,7 @@ mod tests {
         .unwrap();
         assert_eq!(packed.Flags.0, 0);
         let target = pc_desc(&texture(64, 32, 28, 1), everything).unwrap();
-        assert_eq!(target.Flags.0, 1 | 4);
+        assert_eq!(target.Flags.0, 1 | 4 | SIMULTANEOUS.cast_signed());
     }
 
     /// The card makes the textures the game's first screens use.

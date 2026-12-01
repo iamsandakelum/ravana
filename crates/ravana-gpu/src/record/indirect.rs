@@ -47,6 +47,9 @@ impl Recorder {
             Dropped::Arguments.count();
             return;
         };
+        if let Some(frame) = crate::trace::frame() {
+            unsafe { log_arguments(frame, arguments, offset, bytes, counts, count_offset) };
+        }
         let count = if counts.is_null() {
             None
         } else {
@@ -99,6 +102,63 @@ impl Recorder {
     }
 }
 
+/// Most bytes of an indirect call's arguments a traced frame logs.
+const LOGGED_BYTES: u64 = 64;
+
+/// The words `bytes` from byte `offset` of console buffer `buffer` hold
+/// now, at most [`LOGGED_BYTES`] of them, when the CPU may read them.
+///
+/// # Safety
+///
+/// `buffer` is null or a resource of Ravana's.
+unsafe fn words_at(buffer: *mut c_void, offset: u64, bytes: u64) -> Option<Vec<u32>> {
+    let address = unsafe { crate::resource::buffer_address(buffer) }?.checked_add(offset)?;
+    let bytes = bytes.min(LOGGED_BYTES) & !3;
+    let readable = usize::try_from(address)
+        .is_ok_and(|at| ravana_sys::vm::readable(at, usize::try_from(bytes).unwrap_or(0)));
+    (readable && bytes > 0).then(|| {
+        (0..bytes / 4)
+            .map(|index| unsafe {
+                std::ptr::with_exposed_provenance::<u32>(
+                    usize::try_from(address + index * 4).unwrap_or(0),
+                )
+                .read_unaligned()
+            })
+            .collect()
+    })
+}
+
+/// Logs, in traced frame `frame`, what an indirect call's arguments and
+/// count hold as it is recorded: what the GPU last left there, before this
+/// frame's own work writes them again.
+///
+/// # Safety
+///
+/// Both buffers are null or resources of Ravana's.
+#[cold]
+unsafe fn log_arguments(
+    frame: u64,
+    arguments: *mut c_void,
+    offset: u64,
+    bytes: u64,
+    counts: *mut c_void,
+    count_offset: u64,
+) {
+    let words = unsafe { words_at(arguments, offset, bytes) };
+    let count = if counts.is_null() {
+        None
+    } else {
+        unsafe { words_at(counts, count_offset, 4) }
+    };
+    tracing::info!(
+        target: "d3d12",
+        frame,
+        ?words,
+        ?count,
+        "an indirect call's arguments hold"
+    );
+}
+
 /// Where `bytes` from byte `offset` of console buffer `buffer` are for the
 /// GPU's fixed-function work, if they lie in one open arena.
 ///
@@ -110,6 +170,14 @@ unsafe fn in_arena(buffer: *mut c_void, offset: u64, bytes: u64) -> Option<Resol
     crate::title::title().resolve_opened(start, bytes)
 }
 
+/// Whether each indirect call waits for the work before it and sees its
+/// writes before its arguments are fetched (`RAVANA_INDIRECT_WAIT`, on
+/// unless `0`): the game's barriers before them do not name that fetch.
+fn wait_before() -> bool {
+    static WAIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| std::env::var_os("RAVANA_INDIRECT_WAIT").is_none_or(|value| value != "0"))
+}
+
 /// Records into `list` up to `most` commands of `signature` read from
 /// `arguments`, as many as the count at `count` says when there is one.
 fn execute(
@@ -119,6 +187,9 @@ fn execute(
     arguments: Resolved,
     count: Option<Resolved>,
 ) {
+    if wait_before() {
+        super::barriers::indirect_barrier(list);
+    }
     unsafe {
         list.ExecuteIndirect(
             signature,

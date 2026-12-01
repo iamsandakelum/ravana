@@ -397,7 +397,7 @@ fn writes_between_barriers_run_on_every_queue() {
         let mut ring = Cursor::default();
         let slice = ring.take(8, 8).unwrap();
         unsafe { slice.cpu.cast::<u64>().write_unaligned(0x5_0000_0003) };
-        let lists = Kind::of(kind);
+        let lists = Kind::recorded(kind);
         let allocator = pool::allocator(lists).unwrap();
         let list = pool::list(lists).unwrap();
         unsafe { list.Reset(&allocator, None) }.unwrap();

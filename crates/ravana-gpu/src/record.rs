@@ -146,7 +146,7 @@ impl Recorder {
     /// An empty recording of a console list of type `kind`.
     pub(crate) fn new(kind: u32) -> Self {
         Self {
-            kind: Kind::of(kind),
+            kind: Kind::recorded(kind),
             allocator: None,
             open: None,
             parts: Vec::new(),

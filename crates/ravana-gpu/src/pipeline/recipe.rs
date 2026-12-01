@@ -312,6 +312,10 @@ pub(crate) fn tail(
 
 /// What a draw or dispatch needs of one stage of a pipeline.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each says one thing of the stage, decided apart"
+)]
 pub(crate) struct StageInfo {
     /// The root parameter its context binds to.
     pub(crate) parameter: u32,
@@ -342,6 +346,9 @@ pub(crate) struct StageInfo {
     /// Whether `RAVANA_LEAVE_OUT` names its program, so that its draws and
     /// dispatches are left out.
     pub(crate) left_out: bool,
+    /// Whether its program resolves the diffuse light the stand-in sets
+    /// after it ([`crate::ambient::follows`]).
+    pub(crate) ambient: bool,
 }
 
 impl StageInfo {
@@ -361,6 +368,7 @@ impl StageInfo {
             group: [0; 3],
             builder: false,
             left_out: false,
+            ambient: false,
         }
     }
 
@@ -516,6 +524,7 @@ pub(crate) mod tests {
             group: [0; 3],
             builder: false,
             left_out: false,
+            ambient: false,
         };
         let root = console_root();
         let inputs = RootInputs {

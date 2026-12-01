@@ -8,6 +8,7 @@
 use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -174,15 +175,58 @@ fn describe_descriptor(at: u64) -> String {
     }
     match crate::view::extent([words[0], words[1], words[2], words[3]]) {
         Some((base, bytes, typed)) => format!(
-            "buffer {base:#x} {bytes} bytes {typed:?}{}",
+            "buffer {base:#x} {bytes} bytes {typed:?}{}{}",
             if crate::title::title().resolve(base, bytes).is_some() {
                 ""
             } else {
                 " outside the arenas"
-            }
+            },
+            peeked(base, bytes)
         ),
         None => format!("words {words:08x?}"),
     }
+}
+
+/// The buffer sizes and byte offsets in them whose words traces show
+/// (`RAVANA_TRACE_PEEK=<bytes>:<offset>,…`, offsets in decimal or `0x`
+/// hex), to follow a constant the game's CPU writes.
+fn peeks() -> &'static [(u64, u64)] {
+    static PEEKS: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
+    PEEKS.get_or_init(|| {
+        let number = |text: &str| {
+            text.strip_prefix("0x").map_or_else(
+                || text.parse().ok(),
+                |hex| u64::from_str_radix(hex, 16).ok(),
+            )
+        };
+        std::env::var("RAVANA_TRACE_PEEK")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|pair| {
+                let (bytes, offset) = pair.trim().split_once(':')?;
+                Some((number(bytes.trim())?, number(offset.trim())?))
+            })
+            .collect()
+    })
+}
+
+/// The words of a buffer of `bytes` at title address `base` that
+/// [`peeks`] names, as text for a trace line, as floats and as bits.
+fn peeked(base: u64, bytes: u64) -> String {
+    peeks()
+        .iter()
+        .filter(|&&(size, offset)| size == bytes && offset + 16 <= bytes)
+        .filter_map(|&(_, offset)| {
+            let at = usize::try_from(base + offset).ok()?;
+            ravana_sys::vm::readable(at, 16).then(|| {
+                let words = unsafe { (at as *const [u32; 4]).read_unaligned() };
+                format!(
+                    " at +{offset:#x}: {:?} {words:08x?}",
+                    words.map(f32::from_bits)
+                )
+            })
+        })
+        .collect()
 }
 
 /// The most texels of a render target whose title memory a traced draw
@@ -1223,6 +1267,9 @@ impl Recorder {
     ) {
         let started = Instant::now();
         let traced = crate::trace::frame();
+        if traced.is_some() {
+            crate::trace::note_traced_list(std::ptr::from_ref(self).addr());
+        }
         let snapshot = traced.is_some().then_some(call);
         let drawing = name_draws(call.0);
         let run = traced.filter(|_| drawing).and_then(|_| self.run_key());
@@ -1247,6 +1294,9 @@ impl Recorder {
                     let label = self.label(call.0);
                     self.timed.end(&list, pair, label);
                 }
+                if !drawing {
+                    self.after_dispatch(&list);
+                }
                 RECORDED.fetch_add(1, Ordering::Relaxed);
                 None
             }
@@ -1267,6 +1317,45 @@ impl Recorder {
                 let [first, pixel] = self.label(call.0).programs;
                 self.after_draw(run, if pixel == 0 { first } else { pixel });
             }
+        }
+    }
+
+    /// After a dispatch recorded into `list`: when its program resolves the
+    /// diffuse light the stand-in sets ([`crate::ambient`]), the stand-in
+    /// is recorded over the light it wrote, and the compute state is set
+    /// again before the next dispatch.
+    fn after_dispatch(&mut self, list: &ID3D12GraphicsCommandList7) {
+        let follows = self
+            .state
+            .pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.built())
+            .and_then(|built| built.as_ref().ok())
+            .and_then(|built| built.stages.first())
+            .is_some_and(|stage| stage.ambient);
+        if !follows {
+            return;
+        }
+        let (slot, dword) = crate::ambient::LIGHT;
+        let table = self.state.roots[COMPUTE]
+            .arguments
+            .get(slot)
+            .copied()
+            .unwrap_or(0);
+        let at = table.wrapping_add(dword * 4);
+        if table == 0
+            || !usize::try_from(at).is_ok_and(|address| ravana_sys::vm::readable(address, 32))
+        {
+            return;
+        }
+        let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
+        let Some((group, true)) = crate::group::named(&words) else {
+            return;
+        };
+        if crate::ambient::record(list, group, crate::group::extent(&words)) {
+            self.bound.roots[COMPUTE] = false;
+            self.bound.pipeline = 0;
+            self.bound.compute = None;
         }
     }
 

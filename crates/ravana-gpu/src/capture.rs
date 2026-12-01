@@ -401,6 +401,7 @@ fn save(frame: &Frame) {
         hash = &hash.as_str()[..16],
         uniform,
         first = format_args!("{:02x?}", &frame.pixels[..size.min(16).min(frame.pixels.len())]),
+        values = values(frame).as_deref().unwrap_or("-"),
         png = ?written,
         "texture of a captured frame"
     );
@@ -472,16 +473,18 @@ impl Pending {
     }
 
     /// The texture as copied back, as a frame of the game's frame
-    /// `number`.
+    /// `number`: a volume's slices one below the other.
     fn read(&self, number: u64) -> windows::core::Result<Frame> {
         let fail = || windows::core::Error::from(E_FAIL);
         let row_bytes = usize::try_from(self.row_bytes).map_err(|_| fail())?;
         let pitch = self.footprint.Footprint.RowPitch as usize;
         let first = usize::try_from(self.footprint.Offset).map_err(|_| fail())?;
+        let slices = self.footprint.Footprint.Depth.max(1);
+        let rows = self.rows as usize * slices as usize;
         let mut mapped = std::ptr::null_mut();
         unsafe { self.buffer.Map(0, None, Some(&raw mut mapped)) }?;
-        let mut pixels = Vec::with_capacity(row_bytes * self.rows as usize);
-        for row in 0..self.rows as usize {
+        let mut pixels = Vec::with_capacity(row_bytes * rows);
+        for row in 0..rows {
             let start = mapped.cast::<u8>().wrapping_add(first + row * pitch);
             pixels.extend_from_slice(unsafe { std::slice::from_raw_parts(start, row_bytes) });
         }
@@ -491,7 +494,7 @@ impl Pending {
             label: Some((self.resource, self.how.clone())),
             screen: false,
             width: self.footprint.Footprint.Width,
-            height: self.footprint.Footprint.Height,
+            height: self.footprint.Footprint.Height * slices,
             format: self.format,
             row_bytes,
             pixels,
@@ -800,6 +803,23 @@ fn rgb(frame: &Frame) -> Option<Vec<u8>> {
             .flat_map(|p| [eight(u32::from(u16::from_le_bytes(*p)) >> 6, 1023.0); 3])
             .collect(),
         61 => pixels.iter().flat_map(|&p| [p; 3]).collect(),
+        2 | 16 | 34 | 42 | 54 | 67 => {
+            let size = frame.row_bytes / usize::try_from(frame.width.max(1)).ok()?;
+            pixels
+                .chunks_exact(size.max(1))
+                .map(|bytes| texel(frame.format, bytes))
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .flat_map(|([red, green, blue, _], channels)| {
+                    if channels == 1 {
+                        [red; 3]
+                    } else {
+                        [red, green, blue]
+                    }
+                    .map(unit)
+                })
+                .collect()
+        }
         26 => pixels
             .as_chunks::<4>()
             .0
@@ -847,6 +867,180 @@ fn small_float(bits: u32, mantissa: u32) -> f32 {
     }
 }
 
+/// The value of an unsigned float with a 5-bit exponent and a mantissa of
+/// `mantissa` bits, infinities and NaNs kept.
+fn unsigned_float(bits: u32, mantissa: u32) -> f32 {
+    if bits >> mantissa == 31 {
+        return if bits & ((1 << mantissa) - 1) == 0 {
+            f32::INFINITY
+        } else {
+            f32::NAN
+        };
+    }
+    small_float(bits, mantissa)
+}
+
+/// The value of 16-bit float `bits`, infinities and NaNs kept.
+fn half_float(bits: u16) -> f32 {
+    let magnitude = unsigned_float(u32::from(bits & 0x7FFF), 10);
+    if bits & 0x8000 == 0 {
+        magnitude
+    } else {
+        -magnitude
+    }
+}
+
+/// One texel `bytes` of PC format `format` as floats, with how many
+/// channels it has: the float formats, 8-bit levels, and 32-bit unsigned
+/// words read as shared-exponent colour, which is what the game packs into
+/// the colour textures it writes that way for later passes to sample.
+/// `None` for other formats.
+fn texel(format: u32, bytes: &[u8]) -> Option<([f32; 4], usize)> {
+    let word = |at: usize| {
+        bytes
+            .get(at..at + 4)
+            .and_then(|part| <[u8; 4]>::try_from(part).ok())
+            .map(u32::from_le_bytes)
+    };
+    let float = |at: usize| word(at).map(f32::from_bits);
+    let half = |at: usize| {
+        bytes
+            .get(at..at + 2)
+            .and_then(|part| <[u8; 2]>::try_from(part).ok())
+            .map(|part| half_float(u16::from_le_bytes(part)))
+    };
+    Some(match format {
+        2 => ([float(0)?, float(4)?, float(8)?, float(12)?], 4),
+        10 => ([half(0)?, half(2)?, half(4)?, half(6)?], 4),
+        16 => ([float(0)?, float(4)?, 0.0, 0.0], 2),
+        34 => ([half(0)?, half(2)?, 0.0, 0.0], 2),
+        41 => ([float(0)?, 0.0, 0.0, 0.0], 1),
+        61 => ([f32::from(*bytes.first()?) / 255.0, 0.0, 0.0, 0.0], 1),
+        24 => {
+            let packed = word(0)?;
+            let level = |shift: u32, bits: u32| {
+                f32::from(u16::try_from((packed >> shift) & ((1 << bits) - 1)).unwrap_or_default())
+                    / f32::from(u16::try_from((1 << bits) - 1).unwrap_or(1))
+            };
+            (
+                [level(0, 10), level(10, 10), level(20, 10), level(30, 2)],
+                4,
+            )
+        }
+        28 | 29 => {
+            let [red, green, blue, alpha] = <[u8; 4]>::try_from(bytes.get(..4)?).ok()?;
+            (
+                [red, green, blue, alpha].map(|level| f32::from(level) / 255.0),
+                4,
+            )
+        }
+        54 => ([half(0)?, 0.0, 0.0, 0.0], 1),
+        26 => {
+            let packed = word(0)?;
+            (
+                [
+                    unsigned_float(packed & 0x7FF, 6),
+                    unsigned_float((packed >> 11) & 0x7FF, 6),
+                    unsigned_float(packed >> 22, 5),
+                    0.0,
+                ],
+                3,
+            )
+        }
+        42 | 67 => {
+            let packed = word(0)?;
+            let scale = 2.0_f32.powi((packed >> 27).cast_signed() - 24);
+            let channel = |shift: u32| {
+                f32::from(u16::try_from((packed >> shift) & 0x1FF).unwrap_or_default()) * scale
+            };
+            ([channel(0), channel(9), channel(18), 0.0], 3)
+        }
+        _ => return None,
+    })
+}
+
+/// What one channel of a captured texture holds over its texels.
+#[derive(Debug, Clone, Copy)]
+struct Tally {
+    /// The least finite value.
+    least: f32,
+    /// The greatest finite value.
+    most: f32,
+    /// The sum of the finite values.
+    sum: f64,
+    /// Texels whose value is finite.
+    finite: u64,
+    /// Texels whose value is a NaN or an infinity.
+    other: u64,
+}
+
+impl Default for Tally {
+    fn default() -> Self {
+        Self {
+            least: f32::INFINITY,
+            most: f32::NEG_INFINITY,
+            sum: 0.0,
+            finite: 0,
+            other: 0,
+        }
+    }
+}
+
+impl Tally {
+    /// Counts `value`.
+    fn add(&mut self, value: f32) {
+        if value.is_finite() {
+            self.least = self.least.min(value);
+            self.most = self.most.max(value);
+            self.sum += f64::from(value);
+            self.finite += 1;
+        } else {
+            self.other += 1;
+        }
+    }
+
+    /// The channel's range, mean and the texels not finite there.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a texel count fits a double's mantissa"
+    )]
+    fn describe(&self) -> String {
+        let mean = if self.finite == 0 {
+            0.0
+        } else {
+            self.sum / self.finite as f64
+        };
+        format!(
+            "[{:.3e}..{:.3e} mean {mean:.3e} not finite {}]",
+            self.least, self.most, self.other
+        )
+    }
+}
+
+/// Each channel of `frame` over all its texels, for the formats
+/// [`texel`] reads: the least, greatest and mean finite value, and how
+/// many texels hold a NaN or an infinity there.
+fn values(frame: &Frame) -> Option<String> {
+    let size = frame.row_bytes / usize::try_from(frame.width.max(1)).ok()?;
+    let mut tallies = [Tally::default(); 4];
+    let mut channels = 0;
+    for bytes in frame.pixels.chunks_exact(size.max(1)) {
+        let (texel, count) = texel(frame.format, bytes)?;
+        channels = count;
+        for (tally, value) in tallies.iter_mut().zip(texel).take(count) {
+            tally.add(value);
+        }
+    }
+    Some(
+        tallies
+            .iter()
+            .take(channels)
+            .map(Tally::describe)
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
 /// A PNG file of `width` by `height` pixels of 8-bit red, green and blue.
 fn png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let row = usize::try_from(width).unwrap_or(0) * 3;
@@ -879,7 +1073,7 @@ fn chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Frame, png, rgb, small_float};
+    use super::{Frame, half_float, png, rgb, small_float, texel, values};
 
     /// The float formats decode as their bits say, and a PNG starts and ends
     /// as the format requires.
@@ -902,5 +1096,41 @@ mod tests {
         assert_eq!(&file[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(&file[12..16], b"IHDR");
         assert_eq!(&file[file.len() - 8..file.len() - 4], b"IEND");
+    }
+
+    /// Shared-exponent words, 16-bit floats with their infinities and
+    /// NaNs, and a texture's channels over its texels read as their bits
+    /// say.
+    #[test]
+    fn tallies_channels() {
+        let one = 15 << 27 | 256 << 18 | 1 << 9 | 256;
+        let (values_of_one, channels) = texel(67, &u32::to_le_bytes(one)).unwrap();
+        assert_eq!(channels, 3);
+        assert!((values_of_one[0] - 0.5).abs() < 1e-6);
+        assert!((values_of_one[1] - 1.0 / 512.0).abs() < 1e-9);
+        assert!((values_of_one[2] - 0.5).abs() < 1e-6);
+        assert!(half_float(0x7C00).is_infinite());
+        assert!(half_float(0x7E00).is_nan());
+        assert!((half_float(0xBC00) + 1.0).abs() < 1e-6);
+        let mut pixels = Vec::new();
+        for bits in [0x3C00_u16, 0x7E00, 0x4000, 0x0000] {
+            pixels.extend_from_slice(&bits.to_le_bytes());
+            pixels.extend_from_slice(&[0; 6]);
+        }
+        let frame = Frame {
+            number: 1,
+            label: None,
+            screen: false,
+            width: 2,
+            height: 2,
+            format: 10,
+            row_bytes: 16,
+            pixels,
+        };
+        let described = values(&frame).unwrap();
+        assert!(
+            described.starts_with("[0.000e0..2.000e0 mean 1.000e0 not finite 1]"),
+            "{described}"
+        );
     }
 }

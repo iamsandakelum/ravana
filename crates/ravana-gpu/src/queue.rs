@@ -219,12 +219,29 @@ unsafe fn submit_lists(this: *mut c_void, count: u32, lists: *const *mut c_void)
         },
         _ => &[],
     };
+    let recorders: Vec<usize> = lists
+        .iter()
+        .filter(|list| !list.is_null())
+        .map(|&list| unsafe { crate::list::recorder_address(list) })
+        .collect();
+    let traced = recorders.iter().fold(false, |any, &recorder| {
+        crate::trace::take_traced_list(recorder) | any
+    });
     let mut steps = Vec::with_capacity(lists.len() + 1);
     let mut batch = Vec::with_capacity(lists.len());
     for &list in lists.iter().filter(|list| !list.is_null()) {
         unsafe { crate::list::steps(list, &mut steps, &mut batch) };
     }
     record::flush(&mut steps, &mut batch);
+    if traced {
+        tracing::debug!(
+            target: "d3d12",
+            queue = host.index(),
+            lists = ?recorders.iter().map(|recorder| format!("{recorder:#x}")).collect::<Vec<_>>(),
+            steps = ?steps.iter().map(submit::describe).collect::<Vec<_>>(),
+            "traced submission"
+        );
+    }
     crate::refresh::submitted();
     let value = host.submit(steps);
     for &list in lists.iter().filter(|list| !list.is_null()) {
@@ -275,6 +292,15 @@ unsafe extern "system" fn signal(this: *mut c_void, fence: *mut c_void, value: u
     let Some(fence) = (unsafe { Fence::of(fence) }) else {
         return S_OK;
     };
+    if crate::trace::queue_op_traced() {
+        tracing::debug!(
+            target: "d3d12",
+            queue = queue.host().map(HostQueue::index),
+            fence = format_args!("{:#x}", fence.value_address()),
+            value,
+            "traced signal"
+        );
+    }
     match queue.host() {
         Some(host) => {
             host.submit([record::value_step(fence, value)]);
@@ -314,6 +340,16 @@ unsafe extern "system" fn wait(this: *mut c_void, fence: *mut c_void, value: u64
     let Some(fence) = (unsafe { Fence::of(fence) }) else {
         return S_OK;
     };
+    if crate::trace::queue_op_traced() {
+        tracing::debug!(
+            target: "d3d12",
+            queue = queue.host().map(HostQueue::index),
+            fence = format_args!("{:#x}", fence.value_address()),
+            value,
+            reached = fence.value(),
+            "traced wait"
+        );
+    }
     if fence.value() >= value {
         return S_OK;
     }

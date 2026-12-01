@@ -4,6 +4,7 @@
 //! submitted, so the game keeps booting while the translation onto the
 //! PC's Direct3D 12 is built behind the same objects.
 
+mod ambient;
 mod arena;
 mod barrier;
 mod beat;

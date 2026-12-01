@@ -50,6 +50,17 @@ impl Kind {
         }
     }
 
+    /// The kind of PC list a console list or queue of type `kind` records
+    /// in this run: graphics for every type while all queues share one PC
+    /// queue ([`crate::submit::one_queue`]), else as [`Kind::of`] says.
+    pub(crate) fn recorded(kind: u32) -> Self {
+        if crate::submit::one_queue() {
+            Self::Direct
+        } else {
+            Self::of(kind)
+        }
+    }
+
     /// The PC's list type.
     pub(crate) const fn list_type(self) -> D3D12_COMMAND_LIST_TYPE {
         match self {

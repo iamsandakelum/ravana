@@ -259,6 +259,50 @@ pub(crate) fn checkpoint(pending: Pending) {
     checkpoints().push(pending);
 }
 
+/// The lists that recorded calls of a traced frame, by their recorders'
+/// addresses, until they are submitted.
+static TRACED_LISTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Queue signals and waits still to be logged after a traced list was
+/// submitted.
+static QUEUE_OPS_LEFT: AtomicUsize = AtomicUsize::new(0);
+
+/// Queue signals and waits logged after each traced list's submission.
+const QUEUE_OPS: usize = 96;
+
+/// Notes that the list whose recorder lies at `recorder` recorded a call
+/// of a traced frame.
+pub(crate) fn note_traced_list(recorder: usize) {
+    let mut lists = TRACED_LISTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if !lists.contains(&recorder) {
+        lists.push(recorder);
+    }
+}
+
+/// Whether the list whose recorder lies at `recorder` recorded calls of a
+/// traced frame since it was last submitted, forgetting it; the queue
+/// signals and waits that follow are logged for a while when it did.
+pub(crate) fn take_traced_list(recorder: usize) -> bool {
+    let mut lists = TRACED_LISTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(at) = lists.iter().position(|&listed| listed == recorder) else {
+        return false;
+    };
+    lists.swap_remove(at);
+    QUEUE_OPS_LEFT.store(QUEUE_OPS, Ordering::Relaxed);
+    true
+}
+
+/// Whether a queue signal or wait is to be logged: one of a traced frame,
+/// or one soon after a traced list was submitted.
+pub(crate) fn queue_op_traced() -> bool {
+    frame().is_some()
+        || QUEUE_OPS_LEFT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+}
+
 /// The game's frame being recorded, when it is one to trace.
 pub(crate) fn frame() -> Option<u64> {
     match FRAME.load(Ordering::Relaxed) {

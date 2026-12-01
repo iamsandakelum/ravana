@@ -201,6 +201,14 @@ pub(crate) const fn named(words: &[u32; 8]) -> Option<(u32, bool)> {
     Some((words[7], (words[6] >> 27) & 1 != 0))
 }
 
+/// The width and height of the first level of the texture a T# Ravana
+/// wrote describes, as [`words`] puts them.
+pub(crate) const fn extent(words: &[u32; 8]) -> [u32; 2] {
+    let width = (words[1] >> 30) | (words[2] & 0xFFF) << 2;
+    let height = (words[2] >> 14) & 0x3FFF;
+    [width + 1, height + 1]
+}
+
 /// The T# of a view of nothing of console `dimension`, writable or not: it
 /// names the matching group of views of nothing.
 pub(crate) const fn null_words(dimension: u32, writable: bool) -> [u32; 8] {

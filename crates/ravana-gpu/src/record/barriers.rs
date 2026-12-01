@@ -450,13 +450,26 @@ fn record_texture(
 }
 
 /// Records into `list` a barrier moving all of PC texture `resource` from
-/// `before` to `after`, each a sync, an access and a layout.
+/// `before` to `after`, each a sync, an access and a layout; a texture of
+/// simultaneous access stays in the common layout and takes a global
+/// barrier of the syncs alone.
 pub(super) fn texture_transition(
     list: &ID3D12GraphicsCommandList7,
     resource: &ID3D12Resource,
     before: (u32, u32, u32),
     after: (u32, u32, u32),
 ) {
+    let desc: D3D12_RESOURCE_DESC = unsafe { resource.GetDesc() };
+    if crate::texture::simultaneous(desc.Flags.0.cast_unsigned()) {
+        record_global(
+            list,
+            Global {
+                sync: [before.0, after.0],
+                access: [D3D12_BARRIER_ACCESS_COMMON.0.cast_unsigned(); 2],
+            },
+        );
+        return;
+    }
     let all = D3D12_BARRIER_SUBRESOURCE_RANGE {
         IndexOrFirstMipLevel: u32::MAX,
         ..Default::default()
@@ -473,6 +486,30 @@ pub(super) fn texture_transition(
 pub(super) fn full_barrier(list: &ID3D12GraphicsCommandList7) {
     record_global(list, FULL);
 }
+
+/// Records into `list` the barrier an indirect call's arguments need:
+/// everything before it done, and its shader and copy writes seen by the
+/// fetch of the arguments.
+pub(super) fn indirect_barrier(list: &ID3D12GraphicsCommandList7) {
+    record_global(list, BEFORE_INDIRECT);
+}
+
+/// The barrier before an indirect call: the console's command processor
+/// reads arguments the work before wrote, while the PC fetches them apart
+/// from the shaders' caches and needs a barrier naming that fetch.
+const BEFORE_INDIRECT: Global = Global {
+    sync: [D3D12_BARRIER_SYNC_ALL.0.cast_unsigned(), EXECUTE_INDIRECT],
+    access: [UNORDERED | COPY_WRITES, INDIRECT_ARGUMENTS],
+};
+
+/// The sync of indirect calls' argument fetches.
+const EXECUTE_INDIRECT: u32 = 0x800;
+
+/// The access of indirect calls' argument fetches.
+const INDIRECT_ARGUMENTS: u32 = 0x200;
+
+/// The access of copies' writes.
+const COPY_WRITES: u32 = 0x400;
 
 /// The full barrier every queue takes: everything before done and seen by
 /// everything after.
@@ -797,8 +834,25 @@ impl Recorder {
             return;
         }
         let pc = texture.resource();
-        let class = class_of(pc);
         let kind = self.kind;
+        let desc: D3D12_RESOURCE_DESC = unsafe { pc.GetDesc() };
+        if crate::texture::simultaneous(desc.Flags.0.cast_unsigned()) {
+            if let Some(frame) = crate::trace::frame() {
+                tracing::debug!(
+                    target: "d3d12",
+                    frame,
+                    list = format_args!("{:#x}", std::ptr::from_ref(self).addr()),
+                    resource = format_args!("{resource:#x}"),
+                    ?layout,
+                    sync = ?global.sync,
+                    access = ?global.access,
+                    "traced texture barrier kept as a global one"
+                );
+            }
+            self.record_global_barrier(global_of(kind, global));
+            return;
+        }
+        let class = class_of(pc);
         let flags = flags & 1;
         let global = Global {
             sync: global.sync.map(|sync| sync & SYNC_MASK),
