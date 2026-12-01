@@ -2045,7 +2045,7 @@ impl Code<'_> {
                 if vector(instruction) && !has(known.scalars, area.own.into()) {
                     return Err("regions a half may skip that turn its lanes on");
                 }
-                let after = zeros::after(instruction, known.clone());
+                let after = zeros::after(instruction, known.clone(), true);
                 let held = keep(&self.uses[index], known.scalars, after.scalars, entry, kept);
                 (saved, kept) = saved.after(instruction, kept, held);
                 known = after;
@@ -2116,7 +2116,7 @@ impl Code<'_> {
     /// tied where they can, as `trading` says; or why the halves cannot run
     /// apart.
     fn ways(&self, states: &[Option<State>], trading: bool) -> Result<Vec<Way>, &'static str> {
-        let zeros = zeros::known_zeros(self.instructions, self.blocks, 0).entries;
+        let zeros = zeros::known_zeros(self.instructions, self.blocks, 0, true).entries;
         let mut ways = Vec::new();
         for (number, block) in self.blocks.iter().enumerate() {
             let (Exit::Branch { taken, fall }, Some(mut state)) = (block.exit, states[number])
@@ -2126,7 +2126,7 @@ impl Code<'_> {
             let mut known = zeros[number];
             for at in block.start..block.end {
                 state = step(&self.instructions[at], &self.uses[at], state)?;
-                known = zeros::scalars_after(&self.instructions[at], known);
+                known = zeros::scalars_after(&self.instructions[at], known, true);
             }
             let branch = &self.instructions[block.end - 1];
             let tags_at = |at: usize| states[at].map_or_default(|state| state.tags);
@@ -2368,7 +2368,7 @@ fn trading(group: Group) -> bool {
 /// PC wave then holds every register as the console does.
 fn alone(instructions: &[Instruction], blocks: &[BasicBlock], written: &[usize]) -> bool {
     let high = bit(u16::from(EXEC_LO) + 1);
-    let entries = zeros::known_zeros(instructions, blocks, high).entries;
+    let entries = zeros::known_zeros(instructions, blocks, high, true).entries;
     blocks.iter().zip(entries).all(|(block, mut known)| {
         (block.start..block.end).all(|index| {
             let instruction = &instructions[index];
@@ -2380,7 +2380,7 @@ fn alone(instructions: &[Instruction], blocks: &[BasicBlock], written: &[usize])
                 }
                 _ => true,
             };
-            known = zeros::scalars_after(instruction, known);
+            known = zeros::scalars_after(instruction, known, true);
             kept && read
         })
     })

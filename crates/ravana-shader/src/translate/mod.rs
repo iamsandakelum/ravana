@@ -1611,7 +1611,7 @@ impl<'a> Translator<'a> {
         let order = flow.order(blocks, root);
         let modes = half::entry_modes(instructions, blocks);
         let entry = self.known_zeros();
-        let known = zeros::known_zeros(instructions, blocks, entry);
+        let known = zeros::known_zeros(instructions, blocks, entry, self.program.wave64);
         self.parked = known.parked;
         let zeros = known.entries;
         for &node in &order {

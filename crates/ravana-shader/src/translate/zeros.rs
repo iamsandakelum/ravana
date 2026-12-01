@@ -54,13 +54,13 @@ fn forgotten(zeros: Zeros, register: u8, count: u8) -> Zeros {
     })
 }
 
-/// The registers `instruction`'s first named destination spans, two where
-/// its opcode does not say.
-fn written(instruction: &Instruction) -> u8 {
+/// The registers `instruction`'s first named destination spans in a wave
+/// of 64 when `wave64`, else of 32; two where its opcode does not say.
+fn written(instruction: &Instruction, wave64: bool) -> u8 {
     instruction
         .op()
         .and_then(|op| op.defs.iter().find(|ty| ty.encoded()))
-        .map_or(2, |ty| ty.dwords(true))
+        .map_or(2, |ty| ty.dwords(wave64))
 }
 
 /// Whether the 32-bit source field `field` reads zero.
@@ -138,12 +138,13 @@ pub(super) struct Known {
 }
 
 /// The registers known to be zero where each of `blocks` starts, `entry`
-/// at the first: those zero on every path there; and the lane reads that
-/// take back parked zeros.
+/// at the first, in waves of 64 when `wave64`, else of 32: those zero on
+/// every path there; and the lane reads that take back parked zeros.
 pub(super) fn known_zeros(
     instructions: &[Instruction],
     blocks: &[BasicBlock],
     entry: Zeros,
+    wave64: bool,
 ) -> Known {
     let mut entries: Vec<Option<State>> = vec![None; blocks.len()];
     if let Some(first) = entries.first_mut() {
@@ -159,7 +160,7 @@ pub(super) fn known_zeros(
             continue;
         };
         for instruction in instructions.get(block.start..block.end).unwrap_or(&[]) {
-            state = after(instruction, state);
+            state = after(instruction, state, wave64);
         }
         for next in block.successors() {
             let merged = entries[next]
@@ -177,7 +178,7 @@ pub(super) fn known_zeros(
             continue;
         };
         for instruction in instructions.get(block.start..block.end).unwrap_or(&[]) {
-            state = after(instruction, state);
+            state = after(instruction, state, wave64);
             if instruction.name() == "v_readlane_b32"
                 && has(state.scalars, byte(instruction.words[0], 0, 8))
             {
@@ -206,10 +207,11 @@ fn constant_lane(field: u16, literal: u32) -> Option<u8> {
     u8::try_from(lane & 63).ok()
 }
 
-/// What is known after `instruction`, `state` before it: lanes of vector
-/// registers it writes are forgotten, `v_writelane_b32` parks what it
-/// knows of a scalar in a lane, and `v_readlane_b32` takes it back.
-pub(super) fn after(instruction: &Instruction, mut state: State) -> State {
+/// What is known after `instruction`, `state` before it, in a wave of 64
+/// when `wave64`, else of 32: lanes of vector registers it writes are
+/// forgotten, `v_writelane_b32` parks what it knows of a scalar in a lane,
+/// and `v_readlane_b32` takes it back.
+pub(super) fn after(instruction: &Instruction, mut state: State, wave64: bool) -> State {
     let [word, second, ..] = instruction.words;
     let literal = instruction.literal();
     match instruction.name() {
@@ -242,7 +244,7 @@ pub(super) fn after(instruction: &Instruction, mut state: State) -> State {
         let (first, count) = vector_writes(instruction);
         state.forget(first, count);
     }
-    state.scalars = scalars_after(instruction, state.scalars);
+    state.scalars = scalars_after(instruction, state.scalars, wave64);
     state
 }
 
@@ -362,15 +364,15 @@ fn image_returned(instruction: &Instruction) -> u8 {
 }
 
 /// The scalar registers known to be zero after `instruction`, `zeros`
-/// before it.
-pub(super) fn scalars_after(instruction: &Instruction, zeros: Zeros) -> Zeros {
+/// before it, in a wave of 64 when `wave64`, else of 32.
+pub(super) fn scalars_after(instruction: &Instruction, zeros: Zeros, wave64: bool) -> Zeros {
     let word = instruction.words[0];
     let name = instruction.name();
     let destination = byte(word, 16, 7);
     match instruction.encoding {
         Encoding::Sop1 => single_source(
             name,
-            (destination, written(instruction)),
+            (destination, written(instruction, wave64)),
             half(word, 0, 8),
             instruction.literal(),
             zeros,
@@ -380,7 +382,7 @@ pub(super) fn scalars_after(instruction: &Instruction, zeros: Zeros) -> Zeros {
             let (a, b) = (half(word, 0, 8), half(word, 8, 8));
             two_sources(
                 name,
-                (destination, written(instruction)),
+                (destination, written(instruction, wave64)),
                 [a, b],
                 literal,
                 zeros,
@@ -391,7 +393,7 @@ pub(super) fn scalars_after(instruction: &Instruction, zeros: Zeros) -> Zeros {
             "s_setreg_b32" | "s_setreg_imm32_b32" | "s_version" | "s_waitcnt_vscnt"
             | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt" => zeros,
             _ if name.starts_with("s_cmpk_") => zeros,
-            _ => forgotten(zeros, destination, written(instruction)),
+            _ => forgotten(zeros, destination, written(instruction, wave64)),
         },
         Encoding::Smem => {
             if name.contains("store") || name.contains("inv") || name.contains("_wb") {
@@ -407,7 +409,7 @@ pub(super) fn scalars_after(instruction: &Instruction, zeros: Zeros) -> Zeros {
             })
         }
         Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
-            vector(instruction, name, zeros)
+            vector(instruction, name, zeros, wave64)
         }
         _ => zeros,
     }
@@ -504,10 +506,12 @@ fn two_sources(
     }
 }
 
-/// The registers known to be zero after the vector instruction `name`:
-/// a lane mask it writes has zero words where `EXEC` has, as only active
-/// lanes set their bits, and scalars read from lanes are not known.
-fn vector(instruction: &Instruction, name: &str, zeros: Zeros) -> Zeros {
+/// The registers known to be zero after the vector instruction `name` in a
+/// wave of 64 when `wave64`, else of 32: a lane mask it writes has zero
+/// words where `EXEC` has, as only active lanes set their bits, and
+/// scalars read from lanes are not known. A wave of 32 writes one word of
+/// a mask and leaves the register after it as it was.
+fn vector(instruction: &Instruction, name: &str, zeros: Zeros, wave64: bool) -> Zeros {
     let word = instruction.words[0];
     let exec = [has(zeros, EXEC_LO), has(zeros, EXEC_LO + 1)];
     let Some(op) = instruction.op() else {
@@ -536,7 +540,11 @@ fn vector(instruction: &Instruction, name: &str, zeros: Zeros) -> Zeros {
         }
         _ => VCC_LO,
     };
-    with_pair(zeros, destination, exec)
+    if wave64 {
+        with_pair(zeros, destination, exec)
+    } else {
+        with(zeros, destination, exec[0])
+    }
 }
 
 #[cfg(test)]
@@ -694,7 +702,7 @@ mod tests {
         let instructions = crate::isa::decode(&code).unwrap();
         let blocks = crate::translate::cfg::blocks(&instructions);
         let high = 1_u128 << (EXEC + 1);
-        let known = super::known_zeros(&instructions, &blocks, high);
+        let known = super::known_zeros(&instructions, &blocks, high, true);
         assert!(known.entries.iter().all(|&entry| entry & high != 0));
         let reads: Vec<u32> = instructions
             .iter()
@@ -718,10 +726,52 @@ mod tests {
         };
         let known = 0b111_u128 << 10;
         let narrow = first([sop2("s_lshr_b32", 10, 10, inline(26)), sopp("s_endpgm", 0)]);
-        assert_eq!(super::scalars_after(&narrow, known), 0b110 << 10);
+        assert_eq!(super::scalars_after(&narrow, known, true), 0b110 << 10);
         let wide = first([sop2("s_ashr_i64", 10, 10, inline(3)), sopp("s_endpgm", 0)]);
-        assert_eq!(super::scalars_after(&wide, known), 0b100 << 10);
+        assert_eq!(super::scalars_after(&wide, known, true), 0b100 << 10);
         let count = first([sop1("s_bcnt1_i32_b64", 10, 12), sopp("s_endpgm", 0)]);
-        assert_eq!(super::scalars_after(&count, known), 0b110 << 10);
+        assert_eq!(super::scalars_after(&count, known, true), 0b110 << 10);
+    }
+
+    /// A comparison writing a lane mask to `s2` takes `s3` along in a wave
+    /// of 64, where it is the mask's high word, and leaves it alone in a
+    /// wave of 32.
+    #[test]
+    fn masks_of_32_write_one_register() {
+        let mut words = vop3("v_cmp_gt_u32", 2, [inline(5), v(0), 0], 0).to_vec();
+        words.push(sopp("s_endpgm", 0));
+        let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let compare = crate::isa::decode(&code).unwrap().remove(0);
+        let high = 1_u128 << (EXEC + 1);
+        assert_eq!(super::scalars_after(&compare, high, false), high);
+        assert_eq!(super::scalars_after(&compare, high, true), high | 1 << 3);
+    }
+
+    /// A wave of 32 that saves `EXEC` in `s3`, compares into `s2` and puts
+    /// `EXEC` back after a branch has all its lanes again: the analysis once
+    /// took `s3` for the comparison's high word, pinned it to zero where the
+    /// branch joins, and no lane stored.
+    #[test]
+    fn keeps_a_saved_mask_beside_a_comparison_of_32() {
+        let mut words = vec![
+            vop2("v_lshlrev_b32", 6, inline(2), v(0)),
+            vop1("v_mov_b32", 1, inline(0)),
+            sop1("s_mov_b32", 3, EXEC),
+        ];
+        words.extend(vop3("v_cmp_gt_u32", 2, [inline(5), v(0), 0], 0));
+        words.extend([
+            sop1("s_mov_b32", EXEC, 2),
+            sopp("s_cbranch_execz", 1),
+            vop1("v_mov_b32", 1, inline(7)),
+            sop1("s_mov_b32", EXEC, 3),
+            vop2("v_add_nc_u32", 1, inline(1), 1),
+        ]);
+        words.extend(global("global_store_dword", 6, 1, 0, 0, 0, false));
+        words.push(sopp("s_endpgm", 0));
+        let expected: Vec<u32> = (0..32).map(|lane| if lane < 5 { 8 } else { 1 }).collect();
+        let Some(memory) = run(&compute(&words, false, 32, 0), 1, &[BASE, 0], &[0; 32]) else {
+            return;
+        };
+        assert_eq!(memory, expected);
     }
 }

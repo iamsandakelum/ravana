@@ -51,9 +51,10 @@ which lanes' vector registers an instruction writes. There is no
 structurisation pass and no per-lane rewrite of the control flow graph.
 
 Lane masks such as `EXEC` and the results of vector compares are 64-bit values
-on the console. On the PC a compare's mask is assembled with a wave ballot, so
-code that reads the mask as a number (counts, first-lane searches) sees the
-same bits the console would.
+in a console wave of 64, a register pair, and 32-bit in a wave of 32, one
+register. On the PC a compare's mask is assembled with a wave ballot, so code
+that reads the mask as a number (counts, first-lane searches) sees the same
+bits the console would.
 
 ### Waves of 64 on a GPU of 32
 
@@ -68,6 +69,16 @@ waves of 32. There are two ways to run a console wave of 64:
   read as a number, and no lane meets data-share memory another half's lane used
   since a barrier. `translate/split.rs` proves that per program, and falls back
   to folding when it cannot.
+
+A folded wave of 64 whose second half starts no lane, as in most pixel and
+vertex programs, keeps zero in the high word of every mask it computes. Where
+a loop starts the translation cannot see that by itself, so
+`translate/zeros.rs` finds the scalar registers that are zero on every path
+into each block, and the translation writes those zeros where the block
+starts. The analysis follows the program's wave size: in a wave of 32 a
+compare writes one register and leaves the next one alone. That next register
+often holds a saved `EXEC`, so a zero written there would turn every lane off
+once the program puts it back.
 
 ### Memory
 
