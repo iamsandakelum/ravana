@@ -1587,7 +1587,9 @@ impl Residence {
 
 impl Drop for Residence {
     /// Writes views of nothing over its groups' slots and gives them back,
-    /// and leaves the residency thread's count of those queued.
+    /// leaves the residency thread's count of those queued, and keeps its
+    /// PC textures until work the game recorded before letting it go has
+    /// run.
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
         if inner.lists.queued {
@@ -1597,6 +1599,7 @@ impl Drop for Residence {
             group::empty(group.key, &group.slots);
             crate::views::release(group.slots);
         }
+        sweep::retire_released(std::mem::take(&mut inner.textures));
     }
 }
 

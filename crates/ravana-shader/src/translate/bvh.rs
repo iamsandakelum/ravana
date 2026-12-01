@@ -37,6 +37,11 @@
 //! The 16-bit operand form holds the direction and its inverse as 16-bit
 //! floats, taken exactly as 32-bit ones. Every float operation here is one
 //! the PC rounds as the order written says: none is fused or reordered.
+//!
+//! While the console's structure builder does not run, the structures are
+//! never built ([`crate::rays_meet_structures`]): every node test misses,
+//! a box node entering no child and any other answering the triangle miss,
+//! and nothing is read, so a walk ends at its first node.
 
 use super::image::Fields;
 use super::{EXEC_LO, Refusal, Translator};
@@ -61,6 +66,22 @@ const INFINITY: u32 = 0x7F80_0000;
 
 /// The bits of 1.0.
 const ONE: u32 = 0x3F80_0000;
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a test of this thread translates node tests as misses.
+    pub(crate) static MISSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether node tests walk the structures: unless a test asks for misses,
+/// in tests; as [`crate::rays_meet_structures`] says otherwise.
+fn walking() -> bool {
+    #[cfg(test)]
+    let walking = !MISSING.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let walking = crate::rays_meet_structures();
+    walking
+}
 
 /// A ray as the instruction takes it, as floats.
 struct Ray {
@@ -127,6 +148,9 @@ impl Translator<'_> {
     ) -> Vec<Value> {
         let types = self.types;
         let low = operands.first().copied().unwrap_or_else(|| self.int(0));
+        if !walking() {
+            return self.missed(low);
+        }
         let (pointer, rest) = if wide {
             let high = operands.get(1).copied().unwrap_or_else(|| self.int(0));
             (self.join(low, high), operands.get(2..).unwrap_or_default())
@@ -160,6 +184,22 @@ impl Translator<'_> {
         self.guarded_values(active, &ints, |translator| {
             translator.node_answer(address, kind, &ray, sort)
         })
+    }
+
+    /// The answer of a node test that misses the node of pointer `low`: no
+    /// child entered for a box node, the triangle miss for any other.
+    fn missed(&mut self, low: Value) -> Vec<Value> {
+        let [seven, one, two] = [7, 1, 2].map(|value| self.int(value));
+        let kind = self.binary(Binary::And, low, seven);
+        let pair = self.binary(Binary::LShr, kind, one);
+        let boxed = self.compare(Predicate::Eq, pair, two);
+        let none = self.int(NONE);
+        [INFINITY, ONE, 0, 0]
+            .map(|missed| {
+                let missed = self.int(missed);
+                self.select(boxed, none, missed)
+            })
+            .to_vec()
     }
 
     /// The ray of the operands after the node pointer: the extent, the

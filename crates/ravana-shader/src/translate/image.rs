@@ -1689,6 +1689,7 @@ impl Translator<'_> {
                         value
                     };
                     arguments.push(if float {
+                        let value = translator.finite_bits(value);
                         translator.float_of(value)
                     } else {
                         value

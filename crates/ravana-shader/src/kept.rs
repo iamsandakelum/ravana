@@ -217,53 +217,82 @@ pub fn store(
     written
 }
 
+/// The suffix of folders set aside to be deleted.
+const ASIDE: &str = ".aside-";
+
 /// Makes `cache` hold only what this build's translator made: when its
 /// mark names another translator, or there is none, the kept programs and
-/// the paths in `built` (made from them) are deleted, and the mark names
-/// this one. The bytes freed when anything was deleted.
+/// the paths in `built` (made from them) go, and the mark names this one.
+/// Folders are renamed aside at once and deleted on a thread of their own,
+/// as tens of thousands of files take minutes to go; folders an earlier
+/// start set aside and did not finish deleting go the same way. Whether
+/// anything went.
 ///
 /// # Errors
 ///
 /// Returns the file system's error.
-pub fn renew(cache: &Path, built: &[&str]) -> std::io::Result<Option<u64>> {
+pub fn renew(cache: &Path, built: &[&str]) -> std::io::Result<bool> {
+    let set_aside: Vec<PathBuf> = std::iter::once(cache.to_path_buf())
+        .chain(
+            built
+                .iter()
+                .filter_map(|path| cache.join(path).parent().map(Path::to_path_buf)),
+        )
+        .flat_map(|folder| std::fs::read_dir(folder).into_iter().flatten().flatten())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(ASIDE))
+        })
+        .collect();
+    delete_later(set_aside);
     let mark = cache.join(MARK);
     let named = std::fs::read_to_string(&mark).ok();
-    if named.as_deref().map(str::trim) == Some(crate::FINGERPRINT) {
-        return Ok(None);
+    let fingerprint = crate::fingerprint();
+    if named.as_deref().map(str::trim) == Some(fingerprint.as_str()) {
+        return Ok(false);
     }
-    let mut freed = 0;
     let mut removed = false;
-    for path in std::iter::once(SHADERS).chain(built.iter().copied()) {
+    let mut aside = Vec::new();
+    for (path, step) in std::iter::once(SHADERS)
+        .chain(built.iter().copied())
+        .zip(0_u32..)
+    {
         let path = cache.join(path);
         let Ok(metadata) = std::fs::metadata(&path) else {
             continue;
         };
-        if metadata.is_dir() {
-            freed += size_of_folder(&path);
-            std::fs::remove_dir_all(&path)?;
-        } else {
-            freed += metadata.len();
-            std::fs::remove_file(&path)?;
-        }
         removed = true;
+        if !metadata.is_dir() {
+            std::fs::remove_file(&path)?;
+            continue;
+        }
+        let renamed = path.with_extension(format!("{}{}-{step}", &ASIDE[1..], std::process::id()));
+        if std::fs::rename(&path, &renamed).is_ok() {
+            aside.push(renamed);
+        } else {
+            std::fs::remove_dir_all(&path)?;
+        }
     }
+    delete_later(aside);
     std::fs::create_dir_all(cache)?;
-    std::fs::write(&mark, crate::FINGERPRINT)?;
-    Ok(removed.then_some(freed))
+    std::fs::write(&mark, fingerprint)?;
+    Ok(removed)
 }
 
-/// The bytes of the files under `folder`.
-fn size_of_folder(folder: &Path) -> u64 {
-    std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| match entry.metadata() {
-            Ok(metadata) if metadata.is_dir() => size_of_folder(&entry.path()),
-            Ok(metadata) => metadata.len(),
-            Err(_) => 0,
-        })
-        .sum()
+/// Deletes the folders `aside` on a thread of its own, when there are any.
+fn delete_later(aside: Vec<PathBuf>) {
+    if aside.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name(String::from("ravana cache clearing"))
+        .spawn(move || {
+            for folder in aside {
+                let _ = std::fs::remove_dir_all(folder);
+            }
+        });
 }
 
 /// The raw value of root kind `kind`, as the console's records number it.
@@ -461,6 +490,32 @@ mod tests {
     use crate::translate::StaticSampler;
 
     use super::{Kept, decode, encode};
+
+    /// A cache another translator made is cleared: its programs and what
+    /// was built from them go, the book of pipelines stays and the mark
+    /// names this translator; a second look clears nothing.
+    #[test]
+    fn renews_a_cache_of_another_translator() {
+        let cache = std::env::temp_dir().join(format!("ravana-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        std::fs::create_dir_all(cache.join("shaders").join("ab")).unwrap();
+        std::fs::write(cache.join("shaders").join("ab").join("x.bin"), b"old").unwrap();
+        std::fs::create_dir_all(cache.join("pipelines")).unwrap();
+        std::fs::write(cache.join("pipelines").join("warm-done.txt"), b"old").unwrap();
+        std::fs::write(cache.join("pipelines").join("used.txt"), b"book").unwrap();
+        std::fs::write(cache.join(super::MARK), b"another").unwrap();
+        let built = ["pipelines/warm-done.txt"];
+        assert!(super::renew(&cache, &built).unwrap());
+        assert!(!cache.join("shaders").exists());
+        assert!(!cache.join("pipelines").join("warm-done.txt").exists());
+        assert!(cache.join("pipelines").join("used.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(cache.join(super::MARK)).unwrap(),
+            crate::fingerprint()
+        );
+        assert!(!super::renew(&cache, &built).unwrap());
+        let _ = std::fs::remove_dir_all(&cache);
+    }
 
     /// Translations and refusals read back as they were kept; damaged
     /// files read as nothing.

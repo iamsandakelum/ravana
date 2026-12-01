@@ -692,8 +692,9 @@ fn fingerprint(game: &Prepared, pack: &Path) -> (String, String) {
     let pack = pack
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let translator = ravana_shader::fingerprint();
     let parts = [
-        ravana_shader::FINGERPRINT,
+        translator.as_str(),
         name.as_str(),
         driver.as_str(),
         program.as_str(),

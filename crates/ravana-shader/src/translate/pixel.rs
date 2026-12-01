@@ -676,6 +676,12 @@ impl Translator<'_> {
                         continue;
                     }
                     let value = self.vgpr(channel_register(channel), 0);
+                    let value =
+                        if self.interface.outputs[element as usize].component == Component::F32 {
+                            self.colour_bits(value)
+                        } else {
+                            value
+                        };
                     self.store_output(element, channel_u8 - start, value);
                 }
             }

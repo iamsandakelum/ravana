@@ -94,6 +94,26 @@ each wave's jumps back into a loop and ends the wave once it has made too many
 Real work never comes near these counts, so a correct frame is unchanged; a
 frame missing its data shows one wrong patch instead of hanging the GPU.
 
+### Colours stay finite
+
+A colour a pixel program writes to a float target, and a float an image store
+writes, is 0 where it is a NaN or an infinity, and a colour is held within
+±65,024, the largest a 16-bit float target keeps without rounding up to
+infinity. One such value reaching the game's bloom, blur or temporal upscaler
+spreads into black that stays in its history. The console never produces them
+from correct data, but on the PC a pass whose input is missing can, so the
+translation stops them where they are written (`colour_bits`, `finite_bits` in
+`translate/mod.rs`).
+
+### Rays without structures
+
+The console's ray-tracing structure builder is off by default, so the game's
+structures are never built. The node test (`translate/bvh.rs`) then misses
+every node without reading memory: a box node enters no child and any other
+answers the triangle miss, so every walk ends at its first node. With
+`RAVANA_RT_BUILDER=1` the builder runs and the node test is the full one; the
+cache is kept apart for each (`ravana_shader::fingerprint`).
+
 ### The other pieces
 
 | Module | Handles |

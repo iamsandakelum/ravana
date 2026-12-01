@@ -61,6 +61,9 @@ impl Recorder {
     /// `call` of the traced frame, what its programs and the input
     /// assembler read, and keeps it for the trace.
     pub(super) fn snapshot(&self, list: &ID3D12GraphicsCommandList7, (name, arguments): Call) {
+        if !crate::trace::snapshot_room() {
+            return;
+        }
         let wanted = self.snapshot_pieces(name, arguments);
         if wanted.is_empty() {
             return;

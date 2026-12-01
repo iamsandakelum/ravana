@@ -44,12 +44,25 @@ type Write = (u64, &'static str, [u32; 4]);
 /// Writes kept per page.
 const WRITES_PER_PAGE: usize = 64;
 
-/// Keeps `snapshot`, what a draw of the traced frame read.
+/// Whether a draw of the traced frame may still take a snapshot: only the
+/// first [`MOST_SNAPSHOTS`] or so do, as a frame of the world makes
+/// thousands of draws.
+pub(crate) fn snapshot_room() -> bool {
+    SNAPSHOTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .len()
+        < MOST_SNAPSHOTS
+}
+
+/// Keeps `snapshot`, what a draw of the traced frame read, until the frame
+/// is read back: always, as its list writes into its buffer, which must
+/// outlive the list's run.
 pub(crate) fn snapshot(snapshot: Snapshot) {
-    let mut snapshots = SNAPSHOTS.lock().unwrap_or_else(PoisonError::into_inner);
-    if snapshots.len() < MOST_SNAPSHOTS {
-        snapshots.push(snapshot);
-    }
+    SNAPSHOTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(snapshot);
 }
 
 /// Notes that `call` wrote the descriptor at `slot`, starting with `words`,

@@ -65,6 +65,15 @@ static WRITTEN: Mutex<Vec<Weak<Residence>>> = Mutex::new(Vec::new());
 /// Textures let go, with the work the GPU passes before they may go.
 static RETIRED: Mutex<Vec<(Vec<Arc<HostTexture>>, Stamp)>> = Mutex::new(Vec::new());
 
+/// Frames presented after the game lets a texture go before it is retired:
+/// the game may destroy a resource and still submit work it recorded that
+/// reads its memory, which on the console stays the game's.
+const GRACE_FRAMES: u64 = 2;
+
+/// Textures of resources the game let go, with the frame they were let go
+/// in, waiting for [`GRACE_FRAMES`] to pass before they are retired.
+static RELEASED: Mutex<Vec<(Vec<Arc<HostTexture>>, u64)>> = Mutex::new(Vec::new());
+
 /// Residences that hold PC textures, and where the sweep goes on from.
 static LISTED: Mutex<(Vec<Weak<Residence>>, usize)> = Mutex::new((Vec::new(), 0));
 
@@ -93,9 +102,43 @@ pub(crate) fn retire(textures: Vec<Arc<HostTexture>>, stamp: &Stamp) {
         .push((textures, *stamp));
 }
 
+/// Lets `textures` go, of a resource the game let go: once
+/// [`GRACE_FRAMES`] frames have been presented, and the GPU has then passed
+/// the work submitted until then.
+pub(super) fn retire_released(textures: Vec<Arc<HostTexture>>) {
+    if textures.is_empty() {
+        return;
+    }
+    RELEASED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((textures, crate::vram::frames()));
+}
+
+/// Retires the released textures whose grace frames have passed.
+fn release_graced() {
+    let now = crate::vram::frames();
+    let graced: Vec<Arc<HostTexture>> = {
+        let mut released = RELEASED.lock().unwrap_or_else(PoisonError::into_inner);
+        if released.is_empty() {
+            return;
+        }
+        let (graced, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut *released)
+            .into_iter()
+            .partition(|&(_, frame)| now >= frame + GRACE_FRAMES);
+        *released = waiting;
+        graced
+            .into_iter()
+            .flat_map(|(textures, _)| textures)
+            .collect()
+    };
+    retire(graced, &Stamp::now());
+}
+
 /// Lets go of the textures whose stamp the GPU has passed, outside the
 /// lock; whether any are left waiting.
 pub(super) fn retire_passed() -> bool {
+    release_graced();
     let passed: Vec<(Vec<Arc<HostTexture>>, Stamp)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(PoisonError::into_inner);
         let (passed, waiting) = std::mem::take(&mut *retired)
@@ -112,10 +155,14 @@ pub(super) fn retire_passed() -> bool {
         );
     }
     drop(passed);
-    !RETIRED
+    !RELEASED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .is_empty()
+        || !RETIRED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
 }
 
 /// Textures retired and their bytes so far.

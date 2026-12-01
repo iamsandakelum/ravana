@@ -488,13 +488,36 @@ pub(crate) fn checkpoints(number: u64, pending: Vec<Pending>, snapshots: Vec<Sna
 /// copied into, back in `host`'s queue after the frame's work, and saves
 /// each on a thread of its own once the copies are done. Multisampled
 /// textures are left out. A failure is logged; the game goes on.
-pub(crate) fn touched(host: &HostQueue, number: u64, textures: Vec<Touched>) {
+pub(crate) fn touched(host: &HostQueue, number: u64, mut textures: Vec<Touched>) {
     if textures.is_empty() {
         return;
+    }
+    let most = touched_most();
+    if textures.len() > most {
+        tracing::info!(target: "d3d12", frame = number, touched = textures.len(), kept = most, "a captured frame drew into more textures than are copied; the largest are");
+        textures.sort_by_cached_key(|touched| {
+            let desc = unsafe { touched.texture.resource().GetDesc() };
+            std::cmp::Reverse(desc.Width.saturating_mul(u64::from(desc.Height)))
+        });
+        textures.truncate(most);
     }
     if let Err(error) = copy_touched(host, number, textures) {
         tracing::warn!(target: "d3d12", frame = number, %error, "the frame's textures could not be captured");
     }
+}
+
+/// How many of a captured frame's textures are copied, those of the most
+/// pixels first (`RAVANA_CAPTURE_MOST`, 24 by default): a frame of the world draws into
+/// hundreds, and copying them all costs the card more than its two-second
+/// limit for one submission and the PC gigabytes of memory.
+fn touched_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("RAVANA_CAPTURE_MOST")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(24)
+    })
 }
 
 /// [`touched`]'s work, its errors returned.

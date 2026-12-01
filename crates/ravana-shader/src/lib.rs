@@ -17,6 +17,28 @@ use zlib_rs::{InflateConfig, ReturnCode, decompress_slice};
 /// made by builds with different fingerprints may differ.
 pub const FINGERPRINT: &str = env!("RAVANA_TRANSLATOR_FINGERPRINT");
 
+/// Whether rays meet the game's ray-tracing structures: only while the
+/// console's structure builder runs (`RAVANA_RT_BUILDER=1`). Otherwise the
+/// structures are never built, a walk of what lies in their memory brings
+/// back garbage light and may not end, and every node test misses instead.
+/// Translations follow it, so they are kept by [`fingerprint`].
+#[must_use]
+pub fn rays_meet_structures() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_RT_BUILDER").is_some_and(|value| value == "1"))
+}
+
+/// What translations are kept by: the translator's sources, and whether
+/// rays meet the structures.
+#[must_use]
+pub fn fingerprint() -> String {
+    if rays_meet_structures() {
+        format!("{FINGERPRINT}+rays")
+    } else {
+        FINGERPRINT.to_owned()
+    }
+}
+
 /// Why shader data could not be read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ShaderError {

@@ -138,6 +138,11 @@ pub enum Refusal {
     Isa(#[from] IsaError),
 }
 
+/// The largest magnitude a colour a pixel program writes keeps: the
+/// largest a 16-bit float target holds without rounding to infinity, which
+/// the game's tone mapping turns into black.
+const HDR_MOST: f32 = 65024.0;
+
 /// The rounds of its loops a wave of a pixel program may go.
 const ROUNDS_PIXEL: u32 = 1 << 11;
 
@@ -623,6 +628,43 @@ impl<'a> Translator<'a> {
     fn float_of(&mut self, value: Value) -> Value {
         let float = self.types.float;
         self.cast(Cast::Bitcast, value, float)
+    }
+
+    /// The float bits `bits` as a colour is written: 0 for a NaN or an
+    /// infinity, which the game's blur, bloom and temporal passes would
+    /// spread into black that stays. Tested on the bits, which the PC's
+    /// compiler does not fold away.
+    fn finite_bits(&mut self, bits: Value) -> Value {
+        let [magnitude_mask, infinity, zero] =
+            [0x7FFF_FFFF, 0x7F80_0000, 0].map(|value| self.int(value));
+        let magnitude = self.binary(Binary::And, bits, magnitude_mask);
+        let unfinished = self.compare(Predicate::UGe, magnitude, infinity);
+        self.select(unfinished, zero, bits)
+    }
+
+    /// The float bits `bits` of a colour a pixel program writes: finite as
+    /// [`Translator::finite_bits`] makes it, and held within the largest
+    /// magnitude a 16-bit float target keeps without rounding to infinity.
+    fn colour_bits(&mut self, bits: Value) -> Value {
+        let float = self.types.float;
+        let finite = self.finite_bits(bits);
+        let value = self.float_of(finite);
+        let [low, high] = [-HDR_MOST, HDR_MOST].map(|bound| self.module.f32(bound.to_bits()));
+        let raised = self.call(
+            Operation::FMax,
+            float,
+            float,
+            &[float, float],
+            &[value, low],
+        );
+        let held = self.call(
+            Operation::FMin,
+            float,
+            float,
+            &[float, float],
+            &[raised, high],
+        );
+        self.float_bits(held)
     }
 
     /// The condition `value` as an `i32` of 0 or 1.

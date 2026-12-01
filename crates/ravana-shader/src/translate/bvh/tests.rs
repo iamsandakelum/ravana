@@ -765,3 +765,35 @@ fn halves_round_to_nearest_even() {
         assert_eq!(half_of(widened(bits)), bits);
     }
 }
+
+/// With the structures never built, every node test misses and reads
+/// nothing: a box node enters no child, and a node of any other kind
+/// answers the triangle miss.
+#[test]
+fn misses_every_node_without_structures() {
+    super::MISSING.with(|missing| missing.set(true));
+    let words = program("image_bvh_intersect_ray", [0, 0, 0, BARYCENTRICS], false);
+    let program = compute(&words, true, 64, 0);
+    let mut memory = vec![0_u32; MEMORY_WORDS];
+    let operand_start = usize::try_from(OPERANDS / 4).unwrap();
+    for lane in 0..64_u32 {
+        let start = operand_start + 16 * usize::try_from(lane).unwrap();
+        memory[start] = 0x40 | (lane % 8);
+        memory[start + 1] = 1.0_f32.to_bits();
+    }
+    let found = run(&program, 1, &[BASE, 0], &memory);
+    super::MISSING.with(|missing| missing.set(false));
+    let Some(found) = found else {
+        return;
+    };
+    let answer_start = usize::try_from(ANSWERS / 4).unwrap();
+    for lane in 0..64_u32 {
+        let want = if matches!(lane % 8, 4 | 5) {
+            [NONE; 4]
+        } else {
+            [f32::INFINITY.to_bits(), 1.0_f32.to_bits(), 0, 0]
+        };
+        let start = answer_start + 4 * usize::try_from(lane).unwrap();
+        assert_eq!(found[start..start + 4], want[..], "lane {lane}");
+    }
+}

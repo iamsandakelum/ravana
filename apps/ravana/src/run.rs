@@ -50,11 +50,10 @@ fn renew_cache(config: &Config) {
         let _ = std::fs::rename(&waited, &early);
     }
     match ravana_shader::kept::renew(&cache, &BUILT_FOR_TRANSLATOR) {
-        Ok(Some(freed)) => eprintln!(
-            "This build translates shaders differently: the old translations ({} MB) were cleared and are made again.",
-            freed / 1_000_000
+        Ok(true) => eprintln!(
+            "This build translates shaders differently: the old translations are cleared and made again."
         ),
-        Ok(None) => {}
+        Ok(false) => {}
         Err(error) => eprintln!("The old shader cache was not cleared: {error}."),
     }
 }
