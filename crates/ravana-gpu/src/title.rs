@@ -27,7 +27,7 @@ use windows::Win32::Foundation::{E_POINTER, HANDLE};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, ID3D12Device,
-    ID3D12Heap, ID3D12Resource,
+    ID3D12Resource,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
@@ -741,6 +741,9 @@ impl Title {
         }
         let placed: &'static Placed = arena.gpu_side()?;
         let offset = base + (va & (PAGE - 1));
+        if arena.on_card() {
+            arena.need(offset, bytes);
+        }
         let last_view = directory::view_of(self.directory.entry(last));
         crate::ledger::census::note_views(
             directory::view_of(entry)..last_view.saturating_add(1),
@@ -900,7 +903,7 @@ impl Title {
     /// the CPU never reads: its windows are written again over the mirror,
     /// and fixed functions find it there. Its pages share the card's memory
     /// with the textures placed in the mirror, as they share the console's.
-    pub(crate) fn live_on_card(&self, id: u64, heap: &ID3D12Heap) {
+    pub(crate) fn live_on_card(&self, id: u64, mirror: &crate::mirror::Mirror) {
         if !pools_on_card() {
             return;
         }
@@ -914,7 +917,11 @@ impl Title {
         if arena.retired() || !arena.writes_never_read() {
             return;
         }
-        if !arena.live_on_card(&host.device, heap) {
+        let lives = match mirror {
+            crate::mirror::Mirror::Whole(heap) => arena.live_on_card(&host.device, heap),
+            crate::mirror::Mirror::Sparse(sparse) => arena.live_on_card_sparse(sparse),
+        };
+        if !lives {
             tracing::warn!(target: "d3d12", section = id, "the card refused a buffer over a mirror of the game's memory; shaders reach it in the PC's memory");
             return;
         }
@@ -928,6 +935,11 @@ impl Title {
             mib = arena.bytes() >> 20,
             "the game's memory lives on the card: shaders reach this pool of targets in its mirror"
         );
+    }
+
+    /// The arena of section `id`, while it is in the book.
+    pub(crate) fn arena_of(&self, id: u64) -> Option<&'static Arena> {
+        self.book().arenas.get(&id).copied()
     }
 
     /// The arenas living on the card now.

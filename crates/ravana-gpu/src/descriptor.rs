@@ -198,6 +198,7 @@ unsafe fn write_buffer_view(destination: u64, words: [u32; 4]) {
     crate::trace::note_descriptor(destination, "buffer view", words);
     if let Some((base, bytes, _)) = view::extent(words) {
         crate::ledger::census::note(base, bytes, crate::ledger::census::Evidence::View);
+        crate::sparse::needed(base, bytes);
     }
     if words == [0; 4] {
         static NOTED: AtomicU64 = AtomicU64::new(0);

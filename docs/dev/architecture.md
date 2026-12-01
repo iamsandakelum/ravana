@@ -230,6 +230,18 @@ gone up to the card whole and every queue is past the work that could still
 name its PC side, the heap over that side is released: its 2.2 GB are no
 longer pinned, and Windows pages them like any other memory.
 
+Mirrors take card memory only where something needs it (`sparse.rs`). After
+minutes of play the game had written 27 % of its 2.2 GB pool, so a mirror is a
+reserved buffer as large as its arena whose 64 KiB pages get a tile from heaps
+of 64 MiB once the GPU needs them: a buffer or view the game makes over them,
+fixed-function work on them, a target placed on them, or a write of its CPU.
+A target is a reserved texture mapped onto the tiles of its pages, so targets
+still share card memory exactly where they share the console's. A page with
+no tile reads zeros to shaders, as a page of a whole mirror nothing wrote did;
+the card's copies fault on such pages, so copies only ever reach pages whose
+tiles are mapped first. The game's three pools took 1.8 of the 3 GB a whole
+mirror each did.
+
 > [!NOTE]
 > Video memory is the hard limit on an 8 GB card. Which PC textures exist, at
 > which detail, and when they are freed is decided by the residency code in

@@ -60,8 +60,18 @@ enum Apart {
 /// for each [`Apart`], in order.
 static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// A mirror of an arena on the card.
+#[derive(Debug, Clone)]
+pub(crate) enum Mirror {
+    /// A heap as large as the arena.
+    Whole(ID3D12Heap),
+    /// A reserved buffer as large as the arena, its pages given card memory
+    /// a tile at a time as they are needed ([`crate::sparse`]).
+    Sparse(&'static crate::sparse::Sparse),
+}
+
 /// The mirrors made, by arena id; `None` where the card refused one.
-static MIRRORS: LazyLock<Mutex<HashMap<u64, Option<ID3D12Heap>>>> =
+static MIRRORS: LazyLock<Mutex<HashMap<u64, Option<Mirror>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Bytes of the mirrors made.
@@ -106,11 +116,21 @@ fn home(address: u64, bytes: u64) -> Option<(u64, u64, u64)> {
 }
 
 /// The mirror of arena `arena`, `bytes` long, made the first time, and
-/// whether it was made now.
-fn mirror(device: &ID3D12Device10, arena: u64, bytes: u64) -> Option<(ID3D12Heap, bool)> {
+/// whether it was made now: sparse unless `RAVANA_SPARSE_MIRRORS=0` or the
+/// card refuses one, else a heap as large as the arena.
+fn mirror(device: &ID3D12Device10, arena: u64, bytes: u64) -> Option<(Mirror, bool)> {
     let mut mirrors = MIRRORS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(made) = mirrors.get(&arena) {
-        return made.clone().map(|heap| (heap, false));
+        return made.clone().map(|mirror| (mirror, false));
+    }
+    if crate::sparse::on()
+        && let Some(shown) = crate::title::title().arena_of(arena)
+        && let Some(sparse) = crate::sparse::Sparse::new(device, shown)
+    {
+        tracing::info!(target: "d3d12", arena, mib = bytes >> 20, "the game's pool of targets is mirrored on the card a tile at a time: targets sharing its pages share the card's memory, and pages nothing needs take none");
+        let made = Mirror::Sparse(sparse);
+        mirrors.insert(arena, Some(made.clone()));
+        return Some((made, true));
     }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: bytes,
@@ -136,8 +156,9 @@ fn mirror(device: &ID3D12Device10, arena: u64, bytes: u64) -> Option<(ID3D12Heap
         crate::ledger::add(crate::ledger::Kind::Targets, bytes, false);
         tracing::info!(target: "d3d12", arena, mib = bytes >> 20, "the game's pool of targets is mirrored on the card: targets sharing its pages share the card's memory");
     }
+    let made = made.map(Mirror::Whole);
     mirrors.insert(arena, made.clone());
-    made.map(|heap| (heap, true))
+    made.map(|mirror| (mirror, true))
 }
 
 /// What the card takes for the texture `pc` castable to `castable`.
@@ -204,13 +225,25 @@ pub(crate) fn place(
         apart(Apart::Larger);
         return None;
     }
-    let Some((heap, new)) = mirror(device, arena, arena_bytes) else {
+    let Some((made, new)) = mirror(device, arena, arena_bytes) else {
         apart(Apart::Refused);
         return None;
     };
     if new {
-        crate::title::title().live_on_card(arena, &heap);
+        crate::title::title().live_on_card(arena, &made);
     }
+    let heap = match made {
+        Mirror::Whole(heap) => heap,
+        Mirror::Sparse(sparse) => {
+            return place_sparse(
+                sparse,
+                device,
+                pc,
+                (layout, castable),
+                (offset, bytes, info.SizeInBytes),
+            );
+        }
+    };
     let placed = |layout: D3D12_BARRIER_LAYOUT| {
         let mut resource: Option<ID3D12Resource> = None;
         let made = unsafe {
@@ -260,6 +293,37 @@ pub(crate) fn place(
     }
 }
 
+/// The PC texture `pc`, starting in `layout` and castable to `castable`,
+/// made over the tiles of the `bytes` of `sparse`'s arena from `offset` on,
+/// `size` bytes as the card lays it out; in the common layout when the card
+/// refuses the game's; `None` when it is made apart.
+fn place_sparse(
+    sparse: &'static crate::sparse::Sparse,
+    device: &ID3D12Device10,
+    pc: &D3D12_RESOURCE_DESC1,
+    (layout, castable): (D3D12_BARRIER_LAYOUT, Option<&[DXGI_FORMAT]>),
+    (offset, bytes, size): (u64, u64, u64),
+) -> Option<ID3D12Resource> {
+    let texture = sparse
+        .texture(device, pc, layout, castable, (offset, bytes))
+        .or_else(|| {
+            sparse.texture(
+                device,
+                pc,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                castable,
+                (offset, bytes),
+            )
+        });
+    if texture.is_some() {
+        COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        COUNTS[1].fetch_add(size, Ordering::Relaxed);
+    } else {
+        apart(Apart::Refused);
+    }
+    texture
+}
+
 /// Logs how textures the GPU writes were placed, when any were made.
 pub(crate) fn log() {
     let [placed, bytes, scattered, large, larger, kind, refused] =
@@ -270,6 +334,7 @@ pub(crate) fn log() {
     tracing::info!(
         target: "d3d12",
         mirrors_mib = MIRRORED.load(Ordering::Relaxed) >> 20,
+        sparse_mib = crate::sparse::held() >> 20,
         placed,
         placed_mib = bytes >> 20,
         apart_scattered = scattered,
@@ -316,6 +381,19 @@ pub(crate) fn census_once() {
                 return;
             };
             for arena in arenas {
+                if let Some(sparse) = arena.sparse() {
+                    let (backed, pages) = sparse.census();
+                    tracing::info!(
+                        target: "d3d12",
+                        section = arena.id(),
+                        mib = arena.bytes() >> 20,
+                        backed_mib = (backed * PAGE) >> 20,
+                        pages,
+                        backed,
+                        "memory living on the card in a sparse mirror, by the pages with card memory"
+                    );
+                    continue;
+                }
                 match census(device, arena) {
                     Ok((written, pages)) => tracing::info!(
                         target: "d3d12",

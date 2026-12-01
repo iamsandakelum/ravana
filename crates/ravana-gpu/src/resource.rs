@@ -447,6 +447,7 @@ unsafe fn make(
     let written = home.get().is_some_and(Option::is_some);
     if desc.dimension == BUFFER {
         census::note(address, desc.width, Evidence::Buffer);
+        crate::sparse::needed(address, desc.width);
     } else if written {
         let laid_out = texture_desc(&desc).map(|texture| Texture::new(&texture, crate::pipes()));
         if let Some(Ok(texture)) = laid_out {

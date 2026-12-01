@@ -630,6 +630,7 @@ impl HostQueue {
     /// card whole from their place in the PC's memory, written runs through
     /// upload memory.
     fn send_guarded(&self, line: &mut Line) {
+        crate::sparse::apply(&self.queue);
         let send = crate::guard::take();
         if send.whole.is_empty() && send.runs.is_empty() {
             return;
@@ -641,8 +642,20 @@ impl HostQueue {
         let mut larges = Vec::new();
         for arena in &send.whole {
             if let (Some(card), Some(place)) = (arena.gpu_side(), arena.placed()) {
-                unsafe {
-                    list.CopyBufferRegion(card.buffer(), 0, place.buffer(), 0, arena.bytes());
+                match arena.sparse() {
+                    Some(sparse) => {
+                        let runs = sparse.backed_runs();
+                        crate::sparse::apply(&self.queue);
+                        for (first, count) in runs {
+                            let (at, bytes) = (first * ring::PAGE, count * ring::PAGE);
+                            unsafe {
+                                list.CopyBufferRegion(card.buffer(), at, place.buffer(), at, bytes);
+                            }
+                        }
+                    }
+                    None => unsafe {
+                        list.CopyBufferRegion(card.buffer(), 0, place.buffer(), 0, arena.bytes());
+                    },
                 }
                 arena.sent_whole();
             }
@@ -651,6 +664,12 @@ impl HostQueue {
             let Some(card) = arena.gpu_side() else {
                 continue;
             };
+            if arena.sparse().is_some() {
+                for &(offset, bytes) in runs {
+                    arena.need(offset, bytes);
+                }
+                crate::sparse::apply(&self.queue);
+            }
             for &(offset, bytes) in runs {
                 let Some(source) = arena.at(offset, bytes) else {
                     continue;

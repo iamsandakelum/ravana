@@ -55,6 +55,7 @@ mod ring;
 mod sampler;
 mod signature;
 mod slab;
+mod sparse;
 mod splash;
 mod staging;
 mod stats;

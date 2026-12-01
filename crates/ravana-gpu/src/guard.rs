@@ -296,6 +296,15 @@ pub(crate) fn on_card(arena: &'static Arena) {
     guards.whole.push(arena);
 }
 
+/// Notes `[offset, offset + bytes)` of `arena` written, its pages to go up
+/// at the next send from the section as it is: memory that has just come
+/// to have card memory behind it. The game's views stay as they are.
+pub(crate) fn note(arena: &'static Arena, offset: u64, bytes: u64) {
+    let mut guards = guards();
+    let guards = guards.get_or_insert_with(Guards::default);
+    guards.note_written(arena, offset, bytes);
+}
+
 /// Ravana wrote `[va, va + bytes)` for the game through a view of its own,
 /// or the kernel is about to write it: noted written where it lives on the
 /// card, its pages opened first so the kernel's write does not fail.

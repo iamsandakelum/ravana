@@ -47,6 +47,9 @@ pub(crate) const OVERLAP: u64 = 64 << 10;
 /// Bytes of the blocks a heap beside the mirror covers.
 const BESIDE: u64 = 2 << 20;
 
+/// Bytes of a page the GPU needs, a page of the directory.
+const PAGE_BYTES: u64 = 64 << 10;
+
 /// How long after its whole memory went up to the mirror an arena's heap
 /// is kept, for work recorded before that names it.
 const RELEASE_GRACE: Duration = Duration::from_secs(2);
@@ -78,8 +81,9 @@ pub(crate) enum Tier {
 pub(crate) struct Placed {
     /// The buffer placed over all of it.
     buffer: ID3D12Resource,
-    /// The heap opened over the section, kept for the buffer.
-    _heap: ID3D12Heap,
+    /// The heap opened over the section, or the mirror's, kept for the
+    /// buffer; none for a sparse mirror's reserved buffer.
+    _heap: Option<ID3D12Heap>,
     /// The buffer's GPU address.
     gpu: u64,
 }
@@ -153,6 +157,12 @@ pub(crate) struct Arena {
     sent_whole: Mutex<(Option<Instant>, Option<Stamp>)>,
     /// Whether the heap over the whole section is released.
     released: AtomicBool,
+    /// Its pages the GPU needs, a bit each: those buffers, views and
+    /// fixed-function work of the game's name, and those its CPU writes
+    /// once the arena lives on the card ([`Arena::need`]).
+    needed: Box<[AtomicU64]>,
+    /// Its sparse mirror, once it lives on the card in one.
+    sparse: OnceLock<&'static crate::sparse::Sparse>,
     /// Ravana's whole view of the section, above the game's addresses: the
     /// heap is opened from it and the CPU reads the memory through it,
     /// even where the game keeps it from the CPU. Dropped after the heap.
@@ -187,6 +197,10 @@ impl Arena {
             besides: Mutex::new(Vec::new()),
             sent_whole: Mutex::new((None, None)),
             released: AtomicBool::new(false),
+            needed: (0..bytes.div_ceil(PAGE_BYTES).div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            sparse: OnceLock::new(),
             view,
         })
     }
@@ -231,10 +245,106 @@ impl Arena {
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let _ = self.card.set(Placed {
             buffer,
-            _heap: heap.clone(),
+            _heap: Some(heap.clone()),
             gpu,
         });
         true
+    }
+
+    /// Makes shaders and the GPU's fixed functions reach its memory through
+    /// the reserved buffer of `sparse`, its mirror made a tile at a time,
+    /// from the windows written next on; the pages needed so far get their
+    /// tiles. Whether they do.
+    pub(crate) fn live_on_card_sparse(
+        &'static self,
+        sparse: &'static crate::sparse::Sparse,
+    ) -> bool {
+        if self.card.get().is_some() {
+            return true;
+        }
+        let buffer = sparse.buffer().clone();
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let _ = self.card.set(Placed {
+            buffer,
+            _heap: None,
+            gpu,
+        });
+        let _ = self.sparse.set(sparse);
+        for (first, count) in self.needed_runs() {
+            self.back(first, count);
+        }
+        true
+    }
+
+    /// Notes that the GPU needs `[offset, offset + bytes)` of it; where it
+    /// lives on the card in a sparse mirror, pages without a tile get one,
+    /// and those that got one after its whole memory went up take the
+    /// section's bytes up at the next send.
+    pub(crate) fn need(&'static self, offset: u64, bytes: u64) {
+        let first = offset / PAGE_BYTES;
+        let last = offset.saturating_add(bytes.max(1) - 1) / PAGE_BYTES;
+        let mut fresh = false;
+        for page in first..=last {
+            let Some(word) = usize::try_from(page / 64)
+                .ok()
+                .and_then(|word| self.needed.get(word))
+            else {
+                break;
+            };
+            let bit = 1 << (page % 64);
+            if word.load(Ordering::Relaxed) & bit == 0 {
+                word.fetch_or(bit, Ordering::Relaxed);
+                fresh = true;
+            }
+        }
+        let backed = self
+            .sparse
+            .get()
+            .is_some_and(|sparse| (first..=last).all(|page| sparse.backed(page)));
+        if fresh || !backed {
+            self.back(first, last + 1 - first);
+        }
+    }
+
+    /// Gives pages `[first, first + count)` tiles in its sparse mirror, when
+    /// it has one; those that got one after its whole memory went up take
+    /// the section's bytes up at the next send.
+    fn back(&'static self, first: u64, count: u64) {
+        let Some(sparse) = self.sparse.get() else {
+            return;
+        };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let fresh = sparse.back(host.device(), first, count);
+        if lock(&self.sent_whole).0.is_none() {
+            return;
+        }
+        for (page, pages) in fresh {
+            crate::guard::note(self, page * PAGE_BYTES, pages * PAGE_BYTES);
+        }
+    }
+
+    /// The runs of its pages the GPU needs, as `(first page, count)`.
+    fn needed_runs(&self) -> Vec<(u64, u64)> {
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for (word, bits) in (0_u64..).zip(self.needed.iter()) {
+            let mut bits = bits.load(Ordering::Relaxed);
+            while bits != 0 {
+                let page = word * 64 + u64::from(bits.trailing_zeros());
+                bits &= bits - 1;
+                match runs.last_mut() {
+                    Some((from, n)) if *from + *n == page => *n += 1,
+                    _ => runs.push((page, 1)),
+                }
+            }
+        }
+        runs
+    }
+
+    /// Its sparse mirror, once it lives on the card in one.
+    pub(crate) fn sparse(&self) -> Option<&'static crate::sparse::Sparse> {
+        self.sparse.get().copied()
     }
 
     /// Whether its memory lives on the card.
@@ -556,7 +666,7 @@ fn place_at(device: &ID3D12Device, at: *const u8, bytes: u64) -> windows::core::
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     Ok(Placed {
         buffer,
-        _heap: heap,
+        _heap: Some(heap),
         gpu,
     })
 }
@@ -682,7 +792,7 @@ mod tests {
         let written = pages_let_go();
         let placed = super::place(card.device(), &arena.view, bytes).unwrap();
         let resident = pages_let_go();
-        let pageable: ID3D12Pageable = placed._heap.cast().unwrap();
+        let pageable: ID3D12Pageable = placed._heap.as_ref().unwrap().cast().unwrap();
         unsafe { card.device().Evict(&[Some(pageable.clone())]) }.unwrap();
         let evicted = pages_let_go();
         drop(pageable);
