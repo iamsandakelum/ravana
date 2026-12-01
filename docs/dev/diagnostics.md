@@ -99,13 +99,14 @@ Set them in the environment before `ravana run`. They are read once, at start.
 | `RAVANA_PIPELINE_WORKERS` | 4 | Background build threads |
 | `RAVANA_PIPELINE_FREE_MIB` | 1024 | Free RAM, in MiB, that background building always leaves the game |
 | `RAVANA_PIPELINE_COMMIT_MIB` | 2048 | Free commit, in MiB, that background building always leaves |
+| `RAVANA_PIPELINE_WAIT_ALL` | on | Every draw and dispatch waits until its pipeline is built or refused. `0` lets ordinary draws go without and passes over the screen and dispatches wait only within the budgets below; the game then loses for good what it draws once, a table it fills or a history it starts, such as its exposure's, while a pipeline is still building |
 | `RAVANA_SCREEN_WAIT_MS` | 10000 | How long passes over the whole screen may wait for their pipelines in one frame, and for any one pipeline over all frames together |
 | `RAVANA_COMPUTE_WAIT_MS` | 3000 | The same for dispatches |
 | `RAVANA_LIBRARY_KEEP_MS` | 100 | How slow a driver build must be to go into the pipeline library |
 | `RAVANA_LIBRARY_MIB` | 512 | The pipeline library's size cap |
 | `RAVANA_HUGE_PIPELINES` | off | `1` builds pipelines whose PC programs take more than 4 MiB. The driver takes minutes and gigabytes of memory over each (over ten minutes and 10 GB for the largest), so they are left out and their draws and dispatches go without them |
 
-The waits keep frames, sound and the game's clocks moving while pipelines
+With `RAVANA_PIPELINE_WAIT_ALL=0`, the budgets keep frames, sound and the game's clocks moving while pipelines
 build. An ordinary draw never waits more than the rest of its frame; the game draws it
 again in the next one. A pipeline the driver takes longer than its budget to
 build is waited for once and then built in the background while frames go on

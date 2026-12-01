@@ -64,6 +64,18 @@ fn keeps_waiting(patient: bool, taken: bool, waited: Duration, left: Duration) -
     waited < left && (patient || taken || waited < TAKE_GRACE)
 }
 
+/// Whether every draw and dispatch waits for its pipeline until it is
+/// built or refused (`RAVANA_PIPELINE_WAIT_ALL`, on unless `0`). The game
+/// makes some only once, a pass filling a table or starting a history such
+/// as its exposure's, and one that goes without is lost for the rest of
+/// the run; waiting stalls the frame while the driver builds instead.
+fn wait_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("RAVANA_PIPELINE_WAIT_ALL").is_none_or(|value| value != "0")
+    })
+}
+
 /// How much longer draws or dispatches of `wait` may wait for one
 /// pipeline they waited `waited` for over every frame already: what their
 /// kind allows one pipeline less that; unbounded for ordinary draws.
@@ -451,6 +463,15 @@ impl Pipeline {
         }
         if !self.wanted.swap(true, Ordering::AcqRel) {
             workers::want(self);
+        }
+        if wait_all() {
+            let started = Instant::now();
+            let built = self.built.wait();
+            let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            FRAME_WAIT.fetch_add(micros, Ordering::Relaxed);
+            self.waited_us.fetch_add(micros, Ordering::Relaxed);
+            self.note_used(built);
+            return Some(built);
         }
         let own = self.allowance();
         let left = if own.is_zero() {
