@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
@@ -37,6 +37,39 @@ pub(crate) fn counts() -> [u64; 2] {
 /// Counts a copy recorded when `recorded`, else one dropped.
 fn count(recorded: bool) {
     COPIES[usize::from(!recorded)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Dropped copies logged so far.
+static LOGGED: AtomicU32 = AtomicU32::new(0);
+
+/// Dropped copies logged at most: the first show what kinds are dropped.
+const MOST_LOGGED: u32 = 32;
+
+/// Logs a dropped copy, `call` between the sides `sides` describes, while
+/// fewer than [`MOST_LOGGED`] have been.
+#[cold]
+fn log_dropped(call: &'static str, sides: impl FnOnce() -> String) {
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < MOST_LOGGED {
+        tracing::info!(target: "d3d12", call, sides = sides(), "a copy was dropped");
+    }
+}
+
+/// Copy side `location` as a dropped copy's log line tells it, `found`
+/// when Ravana has its PC side.
+fn describe(location: &Location, found: bool) -> String {
+    let found = if found { "found" } else { "missing" };
+    let [format, width, height, depth, pitch] = location.footprint;
+    if location.kind == 0 {
+        format!(
+            "texture {:#x} subresource {} ({found})",
+            location.resource, location.offset
+        )
+    } else {
+        format!(
+            "buffer {:#x} at {:#x}, format {format} {width}x{height}x{depth} pitch {pitch} ({found})",
+            location.resource, location.offset
+        )
+    }
 }
 
 /// One side of a texture copy, as the game passes it: a texture's
@@ -157,6 +190,7 @@ impl Recorder {
         region: *const D3D12_BOX,
     ) {
         if destination.is_null() || source.is_null() {
+            log_dropped("CopyTextureRegion", || String::from("a side is null"));
             count(false);
             return;
         }
@@ -167,6 +201,13 @@ impl Recorder {
             pc_location(&from, false)
         });
         let (Some((to, to_texture)), Some((from, from_texture))) = sides else {
+            log_dropped("CopyTextureRegion", || {
+                format!(
+                    "to {}, from {}",
+                    describe(&to, sides.0.is_some()),
+                    describe(&from, sides.1.is_some())
+                )
+            });
             if let Some((side, _)) = sides.0 {
                 release(side);
             }
@@ -244,12 +285,26 @@ impl Recorder {
             }
             _ => false,
         };
+        if !recorded {
+            log_dropped("CopyBufferRegion", || {
+                format!(
+                    "to {:x?} from {:x?}, {bytes} bytes",
+                    addresses.0.map(|to| to + destination_offset),
+                    addresses.1.map(|from| from + source_offset)
+                )
+            });
+        }
         count(recorded);
     }
 
     /// `CopyMemoryToMemoryX(destination, source, bytes, flags)`.
     pub(crate) fn copy_memory_x(&mut self, destination: u64, source: u64, bytes: u64) {
         let recorded = self.copy_memory(destination, source, bytes);
+        if !recorded {
+            log_dropped("CopyMemoryToMemoryX", || {
+                format!("to {destination:#x} from {source:#x}, {bytes} bytes")
+            });
+        }
         count(recorded);
     }
 
@@ -274,6 +329,15 @@ impl Recorder {
             unsafe { crate::residency::now(source, Use::Source(0)) },
         );
         let (Some(target), Some(samples)) = textures else {
+            log_dropped("ResolveSubresource", || {
+                format!(
+                    "to {:#x} ({}), from {:#x} ({})",
+                    destination.addr(),
+                    textures.0.is_some(),
+                    source.addr(),
+                    textures.1.is_some()
+                )
+            });
             count(false);
             return false;
         };
@@ -360,6 +424,18 @@ impl Recorder {
                 _ => false,
             }
         };
+        if !recorded {
+            log_dropped("CopyResource", || {
+                format!(
+                    "to {:#x} from {:#x}, buffers {:x?} {:x?}, {:?} bytes",
+                    destination.addr(),
+                    source.addr(),
+                    buffers.0,
+                    buffers.1,
+                    buffers.2
+                )
+            });
+        }
         count(recorded);
         if let Some(frame) = crate::trace::frame() {
             let sides = [destination, source].map(|resource| (resource.addr() as u64, 0));

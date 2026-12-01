@@ -1204,7 +1204,8 @@ impl Recorder {
         if let Some(frame) = traced {
             self.trace_draw(frame, call, dropped);
             if let Some(run) = run.filter(|_| dropped.is_none()) {
-                self.after_draw(run);
+                let [first, pixel] = self.label(call.0).programs;
+                self.after_draw(run, if pixel == 0 { first } else { pixel });
             }
         }
     }

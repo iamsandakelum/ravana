@@ -1,6 +1,10 @@
-//! Checkpoints of traced frames: when a run of draws one pipeline makes
-//! into one render target ends, the target is copied back from within the
-//! list, so a traced frame shows what each pipeline drew.
+//! Checkpoints of traced frames: when a pass, the draws one after another
+//! into one render target, ends, the target is copied back from within the
+//! list, so a traced frame shows what each pass drew while later passes
+//! have not yet drawn over it or over the memory it shares. Only passes
+//! into wide targets are copied, a few a frame, and each traced frame
+//! copies the passes after those the traced frame before it copied, so
+//! captures of a scene, frame after frame, page through all of its passes.
 
 use super::Recorder;
 use super::barriers::texture_transition;
@@ -11,54 +15,75 @@ const TARGET: (u32, u32, u32) = (0x40, 0x8, 2);
 /// A copy source's sync, access and layout.
 const SOURCE: (u32, u32, u32) = (0x200, 0x800, 7);
 
-/// A run of draws of a traced frame: the render target they draw into,
-/// its view's format, the pipeline, and how many.
+/// Characters of a program's name a checkpoint's file name keeps.
+const NAME_CHARS: usize = 72;
+
+/// A pass of a traced frame: the render target its draws draw into, its
+/// view's format, the last pipeline and the program it is named after, and
+/// how many pipelines and draws it took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Run {
     /// The render target, a console resource as an address.
     resource: u64,
     /// Its view's PC format.
     format: u32,
-    /// The first eight bytes of the pipeline's key.
+    /// The first eight bytes of the last pipeline's key.
     pipeline: u64,
+    /// The digest of the last pixel program, or of the vertex or mesh
+    /// program when there was none.
+    program: u128,
+    /// Pipelines it switched between.
+    pipelines: u32,
     /// Draws so far.
     draws: u32,
 }
 
-/// What tells runs apart: a render target, its view's format and the
-/// pipeline.
+/// What a draw's pass is told by: a render target, its view's format, and
+/// the pipeline.
 pub(super) type RunKey = (u64, u32, u64);
 
 impl Recorder {
-    /// Before a draw of a traced frame whose run is `next`, or none when it
-    /// draws into no render target: ends the run going on when the draw
-    /// starts another.
+    /// Before a draw of a traced frame whose pass is `next`, or none when
+    /// it draws into no render target: ends the pass going on when the
+    /// draw starts another.
     pub(super) fn before_draw(&mut self, next: Option<RunKey>) {
-        if self
-            .run
-            .is_some_and(|run| Some((run.resource, run.format, run.pipeline)) != next)
-        {
+        if self.run.is_some_and(|run| {
+            next.is_none_or(|(resource, format, _)| {
+                (run.resource, run.format) != (resource, format)
+            })
+        }) {
             self.end_run();
         }
     }
 
-    /// After a draw of a traced frame of run `key`: counts it in the run
-    /// going on, or starts it.
-    pub(super) fn after_draw(&mut self, (resource, format, pipeline): RunKey) {
+    /// After a draw of a traced frame of pass `key` with program
+    /// `program`: counts it in the pass going on, or starts it.
+    pub(super) fn after_draw(&mut self, (resource, format, pipeline): RunKey, program: u128) {
         match &mut self.run {
-            Some(run) => run.draws += 1,
+            Some(run) => {
+                run.draws += 1;
+                if run.pipeline != pipeline {
+                    run.pipeline = pipeline;
+                    run.pipelines += 1;
+                }
+                if program != 0 {
+                    run.program = program;
+                }
+            }
             None => {
                 self.run = Some(Run {
                     resource,
                     format,
                     pipeline,
+                    program,
+                    pipelines: 1,
                     draws: 1,
                 });
             }
         }
     }
 
-    /// Ends the run going on when it draws into console resource
+    /// Ends the pass going on when it draws into console resource
     /// `resource`, before something else uses it.
     pub(super) fn end_run_into(&mut self, resource: u64) {
         if self.run.is_some_and(|run| run.resource == resource) {
@@ -66,14 +91,10 @@ impl Recorder {
         }
     }
 
-    /// Ends the run going on: its render target is copied back from within
-    /// the list while its frame is traced and has room for another
-    /// checkpoint.
+    /// Ends the pass going on: its render target is copied back from
+    /// within the list when the trace takes it.
     pub(super) fn end_run(&mut self) {
         let Some(run) = self.run.take() else {
-            return;
-        };
-        let Some(step) = crate::trace::checkpoint_room() else {
             return;
         };
         let console =
@@ -81,10 +102,19 @@ impl Recorder {
         let Some(texture) = (unsafe { crate::residency::current(console) }) else {
             return;
         };
+        let width = unsafe { texture.resource().GetDesc() }.Width;
+        let Some(step) = crate::trace::checkpoint_room(width) else {
+            return;
+        };
         let Some(device) = crate::host::host().map(|host| host.device().clone()) else {
             return;
         };
-        let how = format!("step{step}-{:016x}-{}draws", run.pipeline, run.draws);
+        let how = format!(
+            "step{step:03}-{}-{}draws-{}pipelines",
+            file_part(run.program),
+            run.draws,
+            run.pipelines
+        );
         let Ok(Some(pending)) =
             crate::capture::Pending::new(&device, texture, run.resource, run.format, how)
         else {
@@ -98,4 +128,22 @@ impl Recorder {
         texture_transition(list, pending.texture(), SOURCE, TARGET);
         crate::trace::checkpoint(pending);
     }
+}
+
+/// Program `program` as a file name may carry it: its name in the game's
+/// shader archive, or its digest, with every character but letters,
+/// digits, `_` and `-` made `_`.
+fn file_part(program: u128) -> String {
+    let name = crate::pipeline::program_name(&program.to_be_bytes())
+        .map_or_else(|| format!("{program:032x}"), str::to_owned);
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(NAME_CHARS)
+        .collect()
 }

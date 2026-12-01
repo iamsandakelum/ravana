@@ -5,8 +5,8 @@
 //! its work is done and saved beside the frame itself.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use crate::capture::Pending;
 use crate::record::Snapshot;
@@ -17,6 +17,24 @@ const MOST_TOUCHED: usize = 24;
 
 /// Checkpoints one frame keeps at most.
 const MOST_CHECKPOINTS: usize = 16;
+
+/// The narrowest render target whose passes are copied, unless
+/// `RAVANA_CAPTURE_WIDE` names another width.
+const WIDE: u64 = 1024;
+
+/// Passes into wide targets the traced frame has ended so far.
+static PASSES: AtomicUsize = AtomicUsize::new(0);
+
+/// Checkpoints the traced frame has taken a place for.
+static TAKEN: AtomicUsize = AtomicUsize::new(0);
+
+/// The pass after the last one the traced frame copied.
+static AFTER: AtomicUsize = AtomicUsize::new(0);
+
+/// The first pass into a wide target the traced frame copies:
+/// `RAVANA_CAPTURE_FROM` in the first, then where the traced frame before
+/// it stopped.
+static FROM: OnceLock<AtomicUsize> = OnceLock::new();
 
 /// The game's frame being recorded while it is one to trace; 0 for none.
 static FRAME: AtomicU64 = AtomicU64::new(0);
@@ -166,12 +184,74 @@ fn checkpoints() -> MutexGuard<'static, Vec<Pending>> {
     CHECKPOINTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The number the next checkpoint of the traced frame takes, while it has
-/// room for one.
-pub(crate) fn checkpoint_room() -> Option<usize> {
+/// The first pass the traced frame copies.
+fn from() -> &'static AtomicUsize {
+    FROM.get_or_init(|| {
+        AtomicUsize::new(
+            std::env::var("RAVANA_CAPTURE_FROM")
+                .ok()
+                .and_then(|from| from.trim().parse().ok())
+                .unwrap_or(0),
+        )
+    })
+}
+
+/// The narrowest render target whose passes are copied.
+fn wide() -> u64 {
+    static WIDTH: OnceLock<u64> = OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        std::env::var("RAVANA_CAPTURE_WIDE")
+            .ok()
+            .and_then(|width| width.trim().parse().ok())
+            .unwrap_or(WIDE)
+    })
+}
+
+/// The number of the pass of the traced frame that just ended into a
+/// render target `width` pixels wide, when it is to be copied: it is wide
+/// enough, comes at or after the frame's first pass to copy, and the frame
+/// has room for another checkpoint.
+pub(crate) fn checkpoint_room(width: u64) -> Option<usize> {
     frame()?;
-    let taken = checkpoints().len();
-    (taken < MOST_CHECKPOINTS).then_some(taken)
+    if width < wide() {
+        return None;
+    }
+    let pass = PASSES.fetch_add(1, Ordering::Relaxed);
+    if pass < from().load(Ordering::Relaxed) {
+        return None;
+    }
+    TAKEN
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |taken| {
+            (taken < MOST_CHECKPOINTS).then_some(taken + 1)
+        })
+        .ok()?;
+    AFTER.fetch_max(pass + 1, Ordering::Relaxed);
+    Some(pass)
+}
+
+/// Ends the passes of traced frame `number`: the next traced frame copies
+/// the passes after the last one this one copied, or starts again from
+/// the first when this one reached the end.
+fn end_passes(number: u64) {
+    let passes = PASSES.swap(0, Ordering::Relaxed);
+    let after = AFTER.swap(0, Ordering::Relaxed);
+    let copied = TAKEN.swap(0, Ordering::Relaxed);
+    let first = from().load(Ordering::Relaxed);
+    let next = if after > 0 && after < passes {
+        after
+    } else {
+        0
+    };
+    from().store(next, Ordering::Relaxed);
+    tracing::info!(
+        target: "d3d12",
+        frame = number,
+        passes,
+        copied,
+        first,
+        next,
+        "passes of a traced frame into wide targets"
+    );
 }
 
 /// Keeps `pending`, a copy made within the traced frame's lists.
@@ -209,7 +289,9 @@ pub(crate) fn presented(number: u64) -> Option<Traced> {
         0
     };
     let traced = FRAME.swap(next, Ordering::Relaxed) == number;
-    if !traced {
+    if traced {
+        end_passes(number);
+    } else {
         crate::watch::report();
     }
     if next != 0 {
