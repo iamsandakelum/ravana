@@ -23,7 +23,6 @@ ravana-prompts = { path = "crates/ravana-prompts" }
 ravana-gpu = { path = "crates/ravana-gpu" }
 ravana-formats = { path = "crates/ravana-formats" }
 ravana-shader = { path = "crates/ravana-shader" }
-ravana-translate = { path = "crates/ravana-translate" }
 ravana-audio = { path = "crates/ravana-audio" }
 
 anyhow = "1.0.104"
@@ -40,7 +39,6 @@ toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 windows = "0.62.2"
-windows-sys = "0.61.2"
 zlib-rs = "0.6.9"
 
 [workspace.lints.rust]

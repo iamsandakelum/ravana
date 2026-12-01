@@ -433,7 +433,6 @@ refuses any write inside the game folder or the source tree.
 | `ravana-hle` | the console system libraries |
 | `ravana-gpu` | the console's Direct3D 12 on the PC's |
 | `ravana-shader` | shader archives, RDNA2 decoding and the DXIL translator |
-| `ravana-translate` | the second translator: SSA, structured control flow, resources traced to the root signature, DXIL |
 | `ravana-formats` | texture tiling and formats, BCPack, interface movies |
 | `ravana-audio` | the audio hardware |
 | `ravana-input` | controllers, keyboard and mouse |
