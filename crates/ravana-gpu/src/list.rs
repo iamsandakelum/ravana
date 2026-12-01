@@ -160,7 +160,33 @@ pub(crate) unsafe fn recording<R>(this: *mut c_void, record: impl FnOnce(&mut Re
     let list = unsafe { Object::<ListState>::get(this) };
     let result = record(unsafe { &mut *list.recording.0.get() });
     CALL_TIMES.since(started);
+    note_slow(started.elapsed());
     result
+}
+
+/// Logs where a list call that took `took` spent it, with the stack of the
+/// call, when it took at least `RAVANA_SLOW_CALL_MS` milliseconds; the
+/// first 24 such calls only.
+#[inline(never)]
+fn note_slow(took: std::time::Duration) {
+    static LEAST: std::sync::OnceLock<Option<u128>> = std::sync::OnceLock::new();
+    static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let Some(least) = *LEAST.get_or_init(|| {
+        std::env::var("RAVANA_SLOW_CALL_MS")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+    }) else {
+        return;
+    };
+    if took.as_millis() < least || NOTED.fetch_add(1, Ordering::Relaxed) >= 24 {
+        return;
+    }
+    tracing::info!(
+        target: "d3d12",
+        ms = took.as_millis(),
+        stack = %std::backtrace::Backtrace::force_capture(),
+        "a list call took long"
+    );
 }
 
 /// The time each list call the recording took took.

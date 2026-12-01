@@ -19,6 +19,7 @@ use windows::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
     EXCEPTION_POINTERS,
 };
+use windows::Win32::System::Memory::MEM_COMMIT;
 
 use crate::arena::Arena;
 
@@ -205,8 +206,20 @@ impl Guards {
     }
 }
 
+/// Whether the game's address `va` is committed and writable now.
+fn writable(va: u64) -> bool {
+    let Ok(at) = usize::try_from(va) else {
+        return false;
+    };
+    ravana_sys::vm::query(at).is_ok_and(|region| {
+        region.state == MEM_COMMIT.0 && matches!(region.protect & 0xFF, 0x04 | 0x08 | 0x40 | 0x80)
+    })
+}
+
 /// Takes a write fault on a guarded page: the page is opened and noted
-/// written, and the write made again.
+/// written, and the write made again. A page another thread opened between
+/// this thread's fault and its look is writable already: the write is made
+/// again too.
 unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
     let Some(record) =
         (unsafe { info.as_ref() }).and_then(|info| unsafe { info.ExceptionRecord.as_ref() })
@@ -220,18 +233,21 @@ unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let va = record.ExceptionInformation[1] as u64;
-    if !protected(va >> PAGE_BITS) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
     let mut guards = guards();
     let Some(guards) = guards.as_mut() else {
         return EXCEPTION_CONTINUE_SEARCH;
     };
-    if protected(va >> PAGE_BITS) && !guards.open(va) {
+    if guards.view_at(va).is_none() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    COUNTS[1].fetch_add(1, Ordering::Relaxed);
-    EXCEPTION_CONTINUE_EXECUTION
+    if protected(va >> PAGE_BITS) && guards.open(va) {
+        COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if writable(va) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    EXCEPTION_CONTINUE_SEARCH
 }
 
 /// Puts the handler in place, once, ahead of Ravana's others.
@@ -375,12 +391,19 @@ mod tests {
     use super::{PAGE, mark, on_card, protected, shown, take, unshown};
     use crate::arena::Arena;
 
+    /// Held by the tests that send, one at a time: what goes up is the
+    /// whole process's.
+    static SENDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A write through a guarded view of memory living on the card faults
     /// into the handler, goes on, and its page goes up at the next send;
     /// a view mapped over part of another one replaces it there, and the
     /// rest of the old view stays guarded and writable through faults.
     #[test]
     fn writes_through_guarded_views_are_taken_and_sent() {
+        let _one = SENDING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bytes = 16 * PAGE;
         let section = Section::new(usize::try_from(bytes).unwrap()).unwrap();
         let view = section
@@ -429,6 +452,51 @@ mod tests {
             usize::try_from(bytes).unwrap(),
         );
         unsafe { ravana_sys::vm::protect(at, size, 0x04) }.unwrap();
+    }
+
+    /// Threads writing the same guarded pages at once all go on: a page one
+    /// thread's fault opened while another's fault on it was on its way is
+    /// writable, and that write is made again rather than taken for a crash.
+    #[test]
+    fn threads_writing_one_page_at_once_all_go_on() {
+        let _one = SENDING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bytes = 8 * PAGE;
+        let size = usize::try_from(bytes).unwrap();
+        let section = Section::new(size).unwrap();
+        let view = section
+            .map_within(ravana_sys::vm::Placement {
+                lowest: 1 << 35,
+                highest: (1 << 37) - 1,
+                alignment: 0,
+                top_down: false,
+            })
+            .unwrap();
+        let duplicate = Section::duplicate(section.raw_handle(), size).unwrap();
+        let arena: &'static Arena = Box::leak(Box::new(
+            Arena::new(0x6A_0002, duplicate, bytes, 904).unwrap(),
+        ));
+        let va = view.as_ptr() as u64;
+        shown(va, bytes, arena, 0);
+        on_card(arena);
+        let base = view.as_ptr() as usize;
+        for round in 0..40_usize {
+            let _ = take();
+            std::thread::scope(|scope| {
+                for thread in 0..8_usize {
+                    scope.spawn(move || {
+                        for step in 0..32_usize {
+                            let at = base + (round % 4) * 4096 + thread * 64 + step;
+                            unsafe { (at as *mut u8).write_volatile(1) };
+                        }
+                    });
+                }
+            });
+        }
+        let _ = take();
+        unshown(va, bytes);
+        unsafe { ravana_sys::vm::protect(base, size, 0x04) }.unwrap();
     }
 
     /// Pages are marked and unmarked one bit each, and pages past the
