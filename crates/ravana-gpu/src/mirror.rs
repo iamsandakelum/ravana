@@ -98,11 +98,12 @@ fn home(address: u64, bytes: u64) -> Option<(u64, u64, u64)> {
     Some((arena.id(), arena.bytes(), offset))
 }
 
-/// The mirror of arena `arena`, `bytes` long, made the first time.
-fn mirror(device: &ID3D12Device10, arena: u64, bytes: u64) -> Option<ID3D12Heap> {
+/// The mirror of arena `arena`, `bytes` long, made the first time, and
+/// whether it was made now.
+fn mirror(device: &ID3D12Device10, arena: u64, bytes: u64) -> Option<(ID3D12Heap, bool)> {
     let mut mirrors = MIRRORS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(made) = mirrors.get(&arena) {
-        return made.clone();
+        return made.clone().map(|heap| (heap, false));
     }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: bytes,
@@ -128,7 +129,7 @@ fn mirror(device: &ID3D12Device10, arena: u64, bytes: u64) -> Option<ID3D12Heap>
         tracing::info!(target: "d3d12", arena, mib = bytes >> 20, "the game's pool of targets is mirrored on the card: targets sharing its pages share the card's memory");
     }
     mirrors.insert(arena, made.clone());
-    made
+    made.map(|heap| (heap, true))
 }
 
 /// What the card takes for the texture `pc` castable to `castable`.
@@ -193,10 +194,13 @@ pub(crate) fn place(
         apart(Apart::Larger);
         return None;
     }
-    let Some(heap) = mirror(device, arena, arena_bytes) else {
+    let Some((heap, new)) = mirror(device, arena, arena_bytes) else {
         apart(Apart::Refused);
         return None;
     };
+    if new {
+        crate::title::title().live_on_card(arena, &heap);
+    }
     let mut resource: Option<ID3D12Resource> = None;
     let made = unsafe {
         device.CreatePlacedResource2(&heap, offset, pc, layout, None, castable, &raw mut resource)

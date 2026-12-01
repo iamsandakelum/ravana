@@ -21,13 +21,13 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use ravana_core::memory::{Event, Section as Shown};
+use ravana_core::memory::{Class, Event, Section as Shown};
 use ravana_sys::section::Section;
 use windows::Win32::Foundation::{E_POINTER, HANDLE};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, ID3D12Device,
-    ID3D12Resource,
+    ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
@@ -451,23 +451,37 @@ impl Title {
                 bytes,
                 section,
                 offset,
-                ..
+                class,
             } => {
-                self.mapped(va, bytes, section, offset);
+                self.mapped(va, bytes, section, offset, class);
                 crate::partial::mapping(|| crate::refresh::touched(va, bytes));
             }
             Event::Unmapped { va, bytes } => self.unmapped(va, bytes),
             Event::Released { section } => self.released(section),
-            Event::Written { va, bytes } => crate::refresh::touched(va, bytes),
+            Event::Written { va, bytes } => {
+                self.written_on_card(va);
+                crate::refresh::touched(va, bytes);
+            }
             Event::Classified { .. } => {}
         }
     }
 
-    /// `bytes` of `section` from `offset` now show at `va`.
-    fn mapped(&self, va: u64, bytes: u64, section: Shown, offset: u64) {
+    /// `bytes` of `section` from `offset` now show at `va`, declared
+    /// `class` there.
+    fn mapped(&self, va: u64, bytes: u64, section: Shown, offset: u64, class: Option<Class>) {
         let Some(arena) = self.arena(section) else {
             return;
         };
+        arena.shown_as(class);
+        if arena.on_card() && !arena.writes_never_read() {
+            tracing::warn!(
+                target: "d3d12",
+                section = arena.id(),
+                classes = arena.classes(),
+                va = format_args!("{va:#x}"),
+                "memory living on the card is shown where the CPU may read it; it reads what the card last left in the PC's memory"
+            );
+        }
         let bytes = bytes.min(arena.bytes().saturating_sub(offset));
         let first = va >> PAGE_BITS;
         for page in 0..bytes.div_ceil(PAGE) {
@@ -688,7 +702,7 @@ impl Title {
                 return None;
             }
         }
-        let placed: &'static Placed = arena.placed()?;
+        let placed: &'static Placed = arena.gpu_side()?;
         let offset = base + (va & (PAGE - 1));
         let last_view = directory::view_of(self.directory.entry(last));
         crate::ledger::census::note_views(
@@ -830,7 +844,83 @@ impl Title {
             gpu_copy = self.directory.attached(),
             "title memory on the GPU"
         );
+        for arena in book.arenas.values() {
+            tracing::debug!(
+                target: "d3d12",
+                section = arena.id(),
+                mib = arena.bytes() >> 20,
+                classes = arena.classes(),
+                "an arena is shown"
+            );
+        }
     }
+
+    /// Makes the GPU reach the memory of section `id` in `heap`, its mirror
+    /// on the card, when the game shows it only as memory shaders write and
+    /// the CPU never reads: its windows are written again over the mirror,
+    /// and fixed functions find it there. Its pages share the card's memory
+    /// with the textures placed in the mirror, as they share the console's.
+    pub(crate) fn live_on_card(&self, id: u64, heap: &ID3D12Heap) {
+        if !pools_on_card() {
+            return;
+        }
+        let book = self.book();
+        let Some(&arena) = book.arenas.get(&id) else {
+            return;
+        };
+        let Some(host) = self.host.get() else {
+            return;
+        };
+        if arena.retired() || !arena.writes_never_read() {
+            return;
+        }
+        if !arena.live_on_card(&host.device, heap) {
+            tracing::warn!(target: "d3d12", section = id, "the card refused a buffer over a mirror of the game's memory; shaders reach it in the PC's memory");
+            return;
+        }
+        if arena.placed().is_some() {
+            arena.write_windows(&host.views);
+        }
+        tracing::info!(
+            target: "d3d12",
+            section = id,
+            mib = arena.bytes() >> 20,
+            "the game's memory lives on the card: shaders reach this pool of targets in its mirror"
+        );
+    }
+
+    /// Notes data Ravana wrote for the game at `va` that lies in memory
+    /// living on the card, which shaders do not see there.
+    fn written_on_card(&self, va: u64) {
+        let Some((arena, _)) = usize::try_from(va >> PAGE_BITS)
+            .ok()
+            .and_then(|page| self.locate(page))
+        else {
+            return;
+        };
+        if arena.on_card() {
+            tracing::warn!(
+                target: "d3d12",
+                section = arena.id(),
+                va = format_args!("{va:#x}"),
+                "data written for the game lies in memory living on the card; shaders do not see it"
+            );
+        }
+    }
+
+    /// The section holding the game's address `va` and the byte of it
+    /// there, when an arena shows it.
+    pub(crate) fn section_of(&self, va: u64) -> Option<(u64, u64)> {
+        let (arena, offset) = self.locate(usize::try_from(va >> PAGE_BITS).ok()?)?;
+        Some((arena.id(), offset + (va & (PAGE - 1))))
+    }
+}
+
+/// Whether pools of targets the CPU never reads live on the card
+/// ([`Title::live_on_card`]): unless `RAVANA_POOLS_ON_CARD=0`.
+fn pools_on_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAVANA_POOLS_ON_CARD").is_none_or(|value| value != "0"))
 }
 
 /// Follows a change to the game's memory: the console memory manager calls

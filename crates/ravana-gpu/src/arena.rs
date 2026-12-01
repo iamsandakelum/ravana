@@ -10,9 +10,10 @@
 
 use std::ops::Range;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 
+use ravana_core::memory::Class;
 use ravana_sys::section::{Section, View};
 use ravana_sys::vm::Placement;
 use windows::Win32::Foundation::{E_FAIL, E_POINTER};
@@ -74,6 +75,26 @@ impl Placed {
     }
 }
 
+/// The bit of [`Arena::classes`] that `class` sets.
+const fn class_bit(class: Option<Class>) -> u8 {
+    match class {
+        Some(Class::ShaderReadOnly {
+            write_combined: false,
+        }) => 1,
+        Some(Class::ShaderReadOnly {
+            write_combined: true,
+        }) => 2,
+        Some(Class::ShaderWritable {
+            write_combined: false,
+        }) => 4,
+        Some(Class::ShaderWritable {
+            write_combined: true,
+        }) => 8,
+        Some(Class::DeviceOnly) => 16,
+        None => 32,
+    }
+}
+
 /// One section of the game's memory as the GPU sees it.
 #[derive(Debug)]
 pub(crate) struct Arena {
@@ -92,10 +113,15 @@ pub(crate) struct Arena {
     /// The heap and buffer, once opened on the device; `None` when the
     /// device refused them.
     placed: OnceLock<Option<Placed>>,
+    /// The buffer over its mirror on the card, once shaders reach its
+    /// memory there ([`Arena::live_on_card`]).
+    card: OnceLock<Placed>,
     /// Microseconds opening it took.
     open_micros: AtomicU64,
     /// Whether its section is gone, set under the title's book lock.
     retired: AtomicBool,
+    /// The classes it was shown with, a bit each ([`class_bit`]).
+    classes: AtomicU8,
     /// Ravana's whole view of the section, above the game's addresses: the
     /// heap is opened from it and the CPU reads the memory through it,
     /// even where the game keeps it from the CPU. Dropped after the heap.
@@ -123,10 +149,82 @@ impl Arena {
             windows: Self::windows_for(bytes)?,
             tier: Tier::L0,
             placed: OnceLock::new(),
+            card: OnceLock::new(),
             open_micros: AtomicU64::new(0),
             retired: AtomicBool::new(false),
+            classes: AtomicU8::new(0),
             view,
         })
+    }
+
+    /// Notes that the game shows some of it as `class`.
+    pub(crate) fn shown_as(&self, class: Option<Class>) {
+        self.classes.fetch_or(class_bit(class), Ordering::Relaxed);
+    }
+
+    /// Whether the game shows it only as memory shaders write and the CPU
+    /// writes write-combined, never reading it back: memory that may live
+    /// on the card alone.
+    pub(crate) fn writes_never_read(&self) -> bool {
+        self.classes.load(Ordering::Relaxed)
+            == class_bit(Some(Class::ShaderWritable {
+                write_combined: true,
+            }))
+    }
+
+    /// Makes shaders and the GPU's fixed functions reach its memory through
+    /// a buffer placed over `heap`, its mirror on the card and as large as
+    /// it, from the windows written next on; whether they do.
+    pub(crate) fn live_on_card(&self, device: &ID3D12Device, heap: &ID3D12Heap) -> bool {
+        if self.card.get().is_some() {
+            return true;
+        }
+        let desc = buffer_desc(self.bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let mut buffer: Option<ID3D12Resource> = None;
+        let made = unsafe {
+            device.CreatePlacedResource(
+                heap,
+                0,
+                &raw const desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &raw mut buffer,
+            )
+        };
+        let (Ok(()), Some(buffer)) = (made, buffer) else {
+            return false;
+        };
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let _ = self.card.set(Placed {
+            buffer,
+            _heap: heap.clone(),
+            gpu,
+        });
+        true
+    }
+
+    /// Whether its memory lives on the card.
+    pub(crate) fn on_card(&self) -> bool {
+        self.card.get().is_some()
+    }
+
+    /// Where the GPU reaches its memory: the buffer over its mirror on the
+    /// card once it lives there, else the one over its section, once open.
+    pub(crate) fn gpu_side(&self) -> Option<&Placed> {
+        self.card.get().or_else(|| self.placed())
+    }
+
+    /// The classes it was shown with, as letters: `r` and `R` read by
+    /// shaders, `w` and `W` written by them (capitals write-combined), `g`
+    /// the GPU's alone and `c` the CPU's alone.
+    pub(crate) fn classes(&self) -> String {
+        let bits = self.classes.load(Ordering::Relaxed);
+        "rRwWgc"
+            .chars()
+            .zip(0..)
+            .filter(|&(_, bit)| bits >> bit & 1 != 0)
+            .map(|(letter, _)| letter)
+            .collect()
     }
 
     /// Copies `out.len()` bytes from byte `offset` of the section into
@@ -232,7 +330,7 @@ impl Arena {
     /// Writes its windows into `views`, once it is open. The caller holds
     /// the title's book lock and has checked that it is not retired.
     pub(crate) fn write_windows(&self, views: &Views) {
-        let Some(placed) = self.placed() else {
+        let Some(placed) = self.gpu_side() else {
             return;
         };
         for window in 0..self.windows {

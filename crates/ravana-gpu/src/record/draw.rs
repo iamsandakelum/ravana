@@ -181,10 +181,9 @@ fn describe_descriptor(at: u64) -> String {
     match crate::view::extent([words[0], words[1], words[2], words[3]]) {
         Some((base, bytes, typed)) => format!(
             "buffer {base:#x} {bytes} bytes {typed:?}{}{}",
-            if crate::title::title().resolve(base, bytes).is_some() {
-                ""
-            } else {
-                " outside the arenas"
+            match crate::title::title().section_of(base) {
+                Some((section, offset)) => format!(" in section {section} at {offset:#x}"),
+                None => String::from(" outside the arenas"),
             },
             peeked(base, bytes)
         ),
