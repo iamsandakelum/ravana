@@ -973,6 +973,14 @@ fn create(
     }
 }
 
+/// The errors of a device that is gone, removed, hung or reset, less
+/// their last digit (`DXGI_ERROR_DEVICE_REMOVED` and its neighbours).
+const DEVICE_GONE: u32 = 0x887A_0000;
+
+/// Whether a texture was refused once the device was gone: logged once,
+/// as every later one is refused for the same reason.
+static REFUSED_AFTER_LOSS: AtomicBool = AtomicBool::new(false);
+
 /// Logs that the PC could not make `pc`, the levels from `base` on of
 /// console texture `desc`, for `error`.
 fn refused(
@@ -983,6 +991,11 @@ fn refused(
 ) {
     if let Some(error) = error {
         crate::ledger::out_of_memory(error);
+        if error.code().0.cast_unsigned() & 0xFFFF_FFF0 == DEVICE_GONE
+            && REFUSED_AFTER_LOSS.swap(true, Ordering::Relaxed)
+        {
+            return;
+        }
     }
     tracing::warn!(
         target: "d3d12",

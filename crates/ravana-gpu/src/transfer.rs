@@ -751,6 +751,7 @@ pub(crate) fn wait_on(queue: &ID3D12CommandQueue) -> bool {
     let Some(transfer) = transfer() else {
         return false;
     };
+    crate::waits::waited_on(transfer.timeline.fence());
     match unsafe { queue.Wait(transfer.timeline.fence(), value) } {
         Ok(()) => {
             count(counter::GPU_WAITS, 1);

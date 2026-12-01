@@ -113,6 +113,16 @@ pub enum Refusal {
     Isa(#[from] IsaError),
 }
 
+/// The rounds of its loops a wave of a pixel program may go.
+const ROUNDS_PIXEL: u32 = 1 << 11;
+
+/// The rounds of its loops a wave of a vertex, geometry or mesh program may
+/// go.
+const ROUNDS_GEOMETRY: u32 = 1 << 12;
+
+/// The rounds of its loops a wave of a compute program may go.
+const ROUNDS_COMPUTE: u32 = 1 << 14;
+
 /// A translated program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Translation {
@@ -214,6 +224,9 @@ pub(crate) struct Translator<'a> {
     /// Whether `EXEC` holds the lanes present and no others, so vector
     /// writes need no mask.
     exec_full: bool,
+    /// How many times the wave has gone back round a loop, across all of
+    /// its loops: the program ends once it passes the stage's limit.
+    rounds: Variable,
     /// Per half, the condition that this lane is active, while `EXEC` is
     /// unchanged in the block.
     active: [Option<(Value, Value)>; 2],
@@ -513,6 +526,7 @@ impl<'a> Translator<'a> {
             context: undef,
             directory: undef,
             exec_full: false,
+            rounds: usize::MAX,
             active: [None, None],
             lower_only: false,
             shared: None,
@@ -1217,6 +1231,9 @@ impl<'a> Translator<'a> {
         self.lane = self.call(Operation::WaveGetLaneIndex, types.void, types.int, &[], &[]);
         let index = self.context_dword(memory::DIRECTORY_SLOT);
         self.directory = self.heap_buffer(index, false);
+        self.rounds = self.ssa.variable(types.int);
+        let none = self.int(0);
+        self.write(self.rounds, none);
     }
 
     /// Loads the user data into the first `count` scalar registers.
@@ -1487,6 +1504,9 @@ impl<'a> Translator<'a> {
                 return Ok(());
             }
         };
+        if taken <= at || fall <= at {
+            self.count_round();
+        }
         let (taken_node, taken_selector) = flow.target(at, taken);
         let (fall_node, fall_selector) = flow.target(at, fall);
         if taken_node == fall_node {
@@ -1516,6 +1536,57 @@ impl<'a> Translator<'a> {
         self.reach(flow, taken_node);
         self.reach(flow, fall_node);
         Ok(())
+    }
+
+    /// The rounds of its loops a wave of this program may go, across all of
+    /// them, before the program ends where it is. The console goes round a
+    /// loop for as long as its data says; data that is not there yet (a
+    /// structure nobody built, a texture still a guard) can make that
+    /// forever, and the PC's driver then resets the device. A program cut
+    /// short gives wrong values, not a lost device: a pixel is discarded.
+    fn round_limit(&self) -> u32 {
+        match self.kind {
+            Kind::Pixel => ROUNDS_PIXEL,
+            Kind::Compute => ROUNDS_COMPUTE,
+            Kind::Vertex | Kind::Geometry | Kind::Mesh => ROUNDS_GEOMETRY,
+        }
+    }
+
+    /// Counts one more round of a loop for the wave, and ends the program
+    /// here once it passes [`Self::round_limit`]; the code that follows runs
+    /// in a block of its own.
+    fn count_round(&mut self) {
+        if self.rounds == usize::MAX {
+            return;
+        }
+        let rounds = self.read(self.rounds);
+        let one = self.int(1);
+        let next = self.binary(Binary::Add, rounds, one);
+        self.write(self.rounds, next);
+        let limit = self.int(self.round_limit());
+        let over = self.compare(Predicate::UGe, next, limit);
+        let start = self.block;
+        let stop = self.module.block();
+        let go = self.module.block();
+        self.module.branch(start, over, stop, go);
+        self.ssa.connect(start, stop);
+        self.ssa.connect(start, go);
+        self.ssa.seal(&mut self.module, stop);
+        self.ssa.seal(&mut self.module, go);
+        self.block = stop;
+        if self.kind == Kind::Pixel {
+            let types = self.types;
+            let yes = self.module.bool(true);
+            self.call(
+                Operation::Discard,
+                types.void,
+                types.void,
+                &[types.bit],
+                &[yes],
+            );
+        }
+        self.end_program();
+        self.block = go;
     }
 
     /// Ends a dispatcher's block by going to the entry its selector names.

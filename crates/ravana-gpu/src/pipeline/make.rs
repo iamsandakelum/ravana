@@ -608,6 +608,8 @@ fn stage_info(translated: &Translated, parameter: u32, digest: [u8; 16]) -> Stag
         code_address: OnceLock::new(),
         digest,
         layout: Arc::from(translated.layout.as_slice()),
+        group: translated.group,
+        builder: translated.kind == ProgramKind::Compute && translated.spill_from != 0,
     }
 }
 

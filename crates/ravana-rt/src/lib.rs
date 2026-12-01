@@ -24,7 +24,7 @@ use ravana_core::relay;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::{
-    DLL_PROCESS_ATTACH, DLL_THREAD_ATTACH, DLL_THREAD_DETACH,
+    DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, DLL_THREAD_DETACH,
 };
 use windows::Win32::System::Threading::ExitProcess;
 
@@ -232,6 +232,9 @@ fn call_entry(entry: usize) -> u32 {
 /// every thread's end.
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(_module: HMODULE, reason: u32, _reserved: *mut c_void) -> i32 {
+    if reason == DLL_PROCESS_DETACH {
+        ravana_gpu::release_waits();
+    }
     let told = match reason {
         DLL_THREAD_ATTACH => threads::started_by_game(),
         DLL_THREAD_DETACH => true,

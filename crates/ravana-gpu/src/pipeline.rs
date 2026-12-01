@@ -305,6 +305,31 @@ pub(crate) unsafe extern "system" fn create_root_signature(
     unsafe { hand_over::<RootSignatureState>(object, iid, out) }
 }
 
+/// Whether the console's ray-tracing structure builder runs: only with
+/// `RAVANA_RT_BUILDER=1`. Its stages hung this card's GPU on the way into
+/// the world, and they feed each other through memory, so they run all or
+/// none; with it off the game's rays find the structures the game ships
+/// and none it builds while it plays. Logged the first time a stage is
+/// held back. Tests run every program that reads a spilled table, as they
+/// test that reading itself.
+pub(crate) fn builder_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if cfg!(test) {
+        return true;
+    }
+    let on = *ON.get_or_init(|| std::env::var("RAVANA_RT_BUILDER").as_deref() == Ok("1"));
+    if !on {
+        SAID.call_once(|| {
+            tracing::info!(
+                target: "pipelines",
+                "the console's ray-tracing structure builder stays off; set RAVANA_RT_BUILDER=1 to run it"
+            );
+        });
+    }
+    on
+}
+
 /// The name the game's shader archive gives the program of `digest`, once
 /// the archive is read, when its record has one.
 pub(crate) fn program_name(digest: &[u8; 16]) -> Option<&'static str> {

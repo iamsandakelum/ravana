@@ -389,6 +389,7 @@ impl HostQueue {
                 }
             }
             Step::Wait(fence, value) => {
+                crate::waits::waited_on(fence.fence());
                 if unsafe { fence.fence().GetCompletedValue() } < value
                     && let Err(error) = unsafe { self.queue.Wait(fence.fence(), value) }
                 {
@@ -486,6 +487,7 @@ impl HostQueue {
         line.drained += 1;
         let value = line.drained;
         let _ = unsafe { self.queue.Signal(&self.drain, value) };
+        crate::waits::waited_on(&self.drain);
         let _ = unsafe { self.queue.Wait(&self.drain, value) };
     }
 

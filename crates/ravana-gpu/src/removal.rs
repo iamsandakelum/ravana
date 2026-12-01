@@ -5,8 +5,11 @@
 //! in flight had come and where each unfinished one stopped, and the page
 //! the card faulted on, if it faulted on one.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_AUTO_BREADCRUMB_NODE, D3D12_AUTO_BREADCRUMB_OP,
+    D3D12_AUTO_BREADCRUMB_NODE, D3D12_AUTO_BREADCRUMB_NODE1, D3D12_AUTO_BREADCRUMB_OP,
     D3D12_AUTO_BREADCRUMB_OP_ATOMICCOPYBUFFERUINT, D3D12_AUTO_BREADCRUMB_OP_ATOMICCOPYBUFFERUINT64,
     D3D12_AUTO_BREADCRUMB_OP_BARRIER, D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST,
     D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT,
@@ -27,13 +30,55 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_DRED_DEVICE_STATE, D3D12_DRED_DEVICE_STATE_FAULT, D3D12_DRED_DEVICE_STATE_HUNG,
     D3D12_DRED_DEVICE_STATE_PAGEFAULT, D3D12_DRED_ENABLEMENT_FORCED_ON, D3D12_FENCE_FLAG_NONE,
     D3D12GetDebugInterface, ID3D12Device, ID3D12DeviceRemovedExtendedData,
-    ID3D12DeviceRemovedExtendedData2, ID3D12DeviceRemovedExtendedDataSettings, ID3D12Fence,
+    ID3D12DeviceRemovedExtendedData2, ID3D12DeviceRemovedExtendedDataSettings,
+    ID3D12DeviceRemovedExtendedDataSettings1, ID3D12Fence, ID3D12GraphicsCommandList7,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-use windows::core::{Interface, PCSTR};
 
-/// Turns the device's removal records on when `RAVANA_DRED` is set. Call
-/// before the device is made.
+use windows::core::{Interface, PCSTR, PCWSTR};
+
+/// Whether lists mark each draw and dispatch with its programs' names, so
+/// that a lost device's records name the work that stopped.
+static MARKING: AtomicBool = AtomicBool::new(false);
+
+/// Whether lists mark their work for the removal records.
+pub(crate) fn marking() -> bool {
+    MARKING.load(Ordering::Relaxed)
+}
+
+/// The work each PC list marked since it was last opened, by its interface
+/// pointer, in the order marked: what a stopped list's last marker names.
+static NOTES: Mutex<Option<HashMap<usize, Vec<String>>>> = Mutex::new(None);
+
+/// The notes, locked.
+fn notes() -> MutexGuard<'static, Option<HashMap<usize, Vec<String>>>> {
+    NOTES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `list` was opened: it has marked nothing yet.
+pub(crate) fn opened(list: &ID3D12GraphicsCommandList7) {
+    if !marking() {
+        return;
+    }
+    let key = list.as_raw() as usize;
+    notes()
+        .get_or_insert_with(HashMap::new)
+        .insert(key, Vec::new());
+}
+
+/// `list` marked the work `what`.
+pub(crate) fn note(list: &ID3D12GraphicsCommandList7, what: String) {
+    let key = list.as_raw() as usize;
+    notes()
+        .get_or_insert_with(HashMap::new)
+        .entry(key)
+        .or_default()
+        .push(what);
+}
+
+/// Turns the device's removal records on when `RAVANA_DRED` is set, with
+/// the markers lists put before their work. Call before the device is
+/// made.
 pub(crate) fn enable_records() {
     if std::env::var_os("RAVANA_DRED").is_none() {
         return;
@@ -47,6 +92,10 @@ pub(crate) fn enable_records() {
     };
     unsafe { settings.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON) };
     unsafe { settings.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON) };
+    if let Ok(contexts) = settings.cast::<ID3D12DeviceRemovedExtendedDataSettings1>() {
+        unsafe { contexts.SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON) };
+        MARKING.store(true, Ordering::Relaxed);
+    }
     tracing::info!(target: "d3d12", "the graphics device keeps removal records");
 }
 
@@ -117,6 +166,20 @@ fn state_name(state: Option<D3D12_DRED_DEVICE_STATE>) -> &'static str {
 /// Logs how far every list the device kept breadcrumbs for had come, and
 /// where each unfinished one stopped.
 fn breadcrumbs(records: &ID3D12DeviceRemovedExtendedData) {
+    if let Ok(named) = records.cast::<ID3D12DeviceRemovedExtendedData2>()
+        && let Ok(output) = unsafe { named.GetAutoBreadcrumbsOutput1() }
+    {
+        let mut node = output.pHeadAutoBreadcrumbNode;
+        while let Some(current) = unsafe { node.as_ref() } {
+            let done = unsafe { current.pLastBreadcrumbValue.as_ref() }
+                .copied()
+                .unwrap_or(0);
+            if done < current.BreadcrumbCount {
+                stopped_marked(current, done);
+            }
+            node = current.pNext;
+        }
+    }
     let Ok(output) = (unsafe { records.GetAutoBreadcrumbsOutput() }) else {
         tracing::error!(target: "d3d12", "the device kept no breadcrumbs");
         return;
@@ -166,6 +229,63 @@ fn stopped(list: &D3D12_AUTO_BREADCRUMB_NODE, done: u32) {
         stopped_at = at(Some(done)),
         "a list the device did not finish"
     );
+    let markers = history
+        .iter()
+        .take(done as usize + 1)
+        .filter(|&&operation| operation == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+        .count();
+    let key = list
+        .pCommandList
+        .as_ref()
+        .map(|list| list.as_raw() as usize);
+    let named = key.and_then(|key| {
+        notes()
+            .as_ref()?
+            .get(&key)?
+            .get(markers.checked_sub(1)?)
+            .cloned()
+    });
+    if let Some(work) = named {
+        tracing::error!(target: "d3d12", done, work = %work, "the work a list stopped in");
+    }
+}
+
+/// Logs the marker last set before `list` stopped after `done` of its
+/// commands: the work that did not finish.
+fn stopped_marked(list: &D3D12_AUTO_BREADCRUMB_NODE1, done: u32) {
+    if list.pBreadcrumbContexts.is_null() || list.BreadcrumbContextsCount == 0 {
+        return;
+    }
+    let contexts = unsafe {
+        std::slice::from_raw_parts(
+            list.pBreadcrumbContexts,
+            list.BreadcrumbContextsCount as usize,
+        )
+    };
+    let Some(nearest) = contexts
+        .iter()
+        .filter(|context| context.BreadcrumbIndex <= done)
+        .max_by_key(|context| context.BreadcrumbIndex)
+    else {
+        return;
+    };
+    let marked = wide(nearest.pContextString);
+    tracing::error!(
+        target: "d3d12",
+        done,
+        of = list.BreadcrumbCount,
+        marked_at = nearest.BreadcrumbIndex,
+        work = %marked,
+        "the work a list stopped in"
+    );
+}
+
+/// The text of a wide string, empty when null or unreadable.
+fn wide(text: PCWSTR) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    unsafe { text.to_string() }.unwrap_or_default()
 }
 
 /// Whether `operation` draws, dispatches, copies or builds.

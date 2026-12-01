@@ -10,7 +10,8 @@
 //!             parameters start at (0 for none), u8 0, u32 samplers, 5 words each
 //!             (4 sampler words, compare), u32 parameters, 6 words each (root
 //!             kind, table offset, dwords, base register, user data, slot),
-//!             u32 code bytes, the code, u32 PC program bytes, the program
+//!             u32 code bytes, the code, 3 words the console's thread-group
+//!             size (zeros but for compute), u32 PC program bytes, the program
 //! ```
 
 use std::fmt::Write as _;
@@ -27,7 +28,7 @@ use crate::pipeline::program::Translated;
 const MAGIC: [u8; 4] = *b"RVTC";
 
 /// The layout version of cache files.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// The folder translations of this translator are kept in, made the first
 /// time; `None` when Ravana has no home to write to.
@@ -194,6 +195,9 @@ fn encode(result: &Result<Translated, String>) -> Vec<u8> {
             }
             out.extend(length(translated.code.len()));
             out.extend(translated.code.iter());
+            for size in translated.group {
+                out.extend(size.to_le_bytes());
+            }
             out.extend(length(translated.dxil.len()));
             out.extend(&translated.dxil);
         }
@@ -272,6 +276,7 @@ fn decode(bytes: &[u8]) -> Option<Result<Translated, String>> {
         .collect::<Option<Vec<_>>>()?;
     let code_length = reader.length()?;
     let code: Arc<[u8]> = Arc::from(reader.take(code_length)?);
+    let group = [reader.word()?, reader.word()?, reader.word()?];
     let dxil_length = reader.length()?;
     let dxil = reader.take(dxil_length)?.to_vec();
     (reader.at == bytes.len()).then_some(Ok(Translated {
@@ -282,6 +287,7 @@ fn decode(bytes: &[u8]) -> Option<Result<Translated, String>> {
         reads_code,
         code,
         spill_from,
+        group,
     }))
 }
 
@@ -318,6 +324,7 @@ mod tests {
             reads_code: true,
             code: Arc::from(vec![0xAA_u8; 12]),
             spill_from: 16,
+            group: [64, 2, 1],
         };
         let kept = Ok(translated);
         let bytes = encode(&kept);

@@ -42,7 +42,7 @@ const FATAL: [(u32, &str); 5] = [
 ];
 
 /// Known stops of the supported build by offset in the game's image.
-const KNOWN: [(u64, &str); 7] = [
+const KNOWN: [(u64, &str); 8] = [
     (
         0x221_9650,
         "Series S with a 1920x1080 (DLAA) scene stops at boot",
@@ -68,7 +68,15 @@ const KNOWN: [(u64, &str); 7] = [
         0x247_AF2D,
         "the game's UI pool had more than 2 MiB left after its UI targets: their size differs from the console's",
     ),
+    (
+        WATCHDOG,
+        "the game's hang watchdog: its main loop had not moved for 30 seconds",
+    ),
 ];
+
+/// Where the game's hang watchdog stops it on purpose: the run is over, so
+/// every GPU wait is released and Windows can let the process go.
+const WATCHDOG: u64 = 0x23C_F683;
 
 /// Reports logged so far.
 static REPORTED: AtomicU32 = AtomicU32::new(0);
@@ -131,6 +139,9 @@ unsafe extern "system" fn handler(pointers: *mut EXCEPTION_POINTERS) -> i32 {
     }
     tracing::error!(target: "crash", "{}", report.trim_end());
     ravana_input::release_cursor();
+    if game_offset(address) == Some(WATCHDOG) {
+        ravana_gpu::release_waits();
+    }
     CONTINUE_SEARCH
 }
 

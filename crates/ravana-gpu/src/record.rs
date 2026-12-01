@@ -179,6 +179,7 @@ impl Recorder {
             if let Some(predicate) = self.predicate {
                 query::predicate(&list, Some(predicate));
             }
+            crate::removal::opened(&list);
             self.open = Some(list);
             self.bound = Bound::default();
         }

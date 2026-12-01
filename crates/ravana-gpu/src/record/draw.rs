@@ -64,6 +64,12 @@ const WHOLE: RECT = RECT {
 /// `DispatchX` flag: the counts are threads, not groups.
 const THREAD_COUNTS: u32 = 0x20;
 
+/// The groups of `group` threads that hold `threads` threads, along each
+/// axis.
+fn groups_holding(threads: [u32; 3], group: [u32; 3]) -> [u32; 3] {
+    std::array::from_fn(|axis| threads[axis].div_ceil(group[axis].max(1)))
+}
+
 /// A draw or dispatch as the game called it, for traces: its name and its
 /// arguments.
 pub(super) type Call = (&'static str, [i64; 5]);
@@ -228,6 +234,9 @@ pub(crate) enum Dropped {
     Signature,
     /// Indirect arguments or their count outside the open arenas.
     Arguments,
+    /// A stage of the console's ray-tracing structure builder, which stays
+    /// off.
+    Builder,
 }
 
 impl Dropped {
@@ -246,6 +255,7 @@ impl Dropped {
         Self::Threads,
         Self::Signature,
         Self::Arguments,
+        Self::Builder,
     ];
 
     /// Its name, for logs.
@@ -264,6 +274,7 @@ impl Dropped {
             Self::Threads => "threads",
             Self::Signature => "signature",
             Self::Arguments => "arguments",
+            Self::Builder => "builder",
         }
     }
 
@@ -283,6 +294,7 @@ impl Dropped {
             Self::Threads => 10,
             Self::Signature => 11,
             Self::Arguments => 12,
+            Self::Builder => 13,
         }
     }
 
@@ -295,7 +307,7 @@ impl Dropped {
 }
 
 /// How many reasons a draw or dispatch is dropped for.
-const REASONS: usize = 13;
+const REASONS: usize = 14;
 
 /// Draws and dispatches dropped since the last count, by reason.
 static DROPS: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
@@ -1081,6 +1093,9 @@ impl Recorder {
             return Err(Dropped::Mismatch);
         }
         let stage = built.stages.first().ok_or(Dropped::Refused)?;
+        if stage.builder && !crate::pipeline::builder_runs() {
+            return Err(Dropped::Builder);
+        }
         let context = {
             let root = &self.state.roots[COMPUTE];
             let console = root.console().ok_or(Dropped::NoRoot)?;
@@ -1140,6 +1155,13 @@ impl Recorder {
             Ok(list) => {
                 if let Some(call) = snapshot {
                     self.snapshot(&list, call);
+                }
+                if crate::removal::marking() {
+                    let marker = format!("{} {}", call.0, self.label(call.0).named());
+                    let text: Vec<u16> = marker.encode_utf16().chain([0]).collect();
+                    let bytes = u32::try_from(text.len() * 2).unwrap_or(0);
+                    unsafe { list.SetMarker(0, Some(text.as_ptr().cast()), bytes) };
+                    crate::removal::note(&list, marker);
                 }
                 let pair = self.timed.begin(&list);
                 record(&list);
@@ -1317,16 +1339,35 @@ impl Recorder {
     }
 
     /// `Dispatch(x, y, z)` and `DispatchX(x, y, z, flags)`: counts of
-    /// threads rather than groups are not run yet.
+    /// threads run as the groups that hold them, in the bound program's
+    /// group size.
     pub(crate) fn dispatch(&mut self, x: u32, y: u32, z: u32, flags: u32) {
-        if flags & THREAD_COUNTS != 0 {
-            Dropped::Threads.count();
-            return;
-        }
+        let [x, y, z] = if flags & THREAD_COUNTS == 0 {
+            [x, y, z]
+        } else {
+            let Some(group) = self.compute_group() else {
+                Dropped::Threads.count();
+                return;
+            };
+            groups_holding([x, y, z], group)
+        };
         let call = ("dispatch", [x, y, z, flags, 0].map(i64::from));
         self.record_draw(call, Self::ready_compute, |list| unsafe {
             list.Dispatch(x, y, z);
         });
+    }
+
+    /// The console's thread-group size of the compute program bound, once
+    /// its pipeline is built; `None` while it is not, or for a program of
+    /// unknown size.
+    fn compute_group(&self) -> Option<[u32; 3]> {
+        let pipeline = self.state.pipeline.as_ref()?;
+        let built = pipeline.wait_within()?.as_ref().ok()?;
+        built
+            .stages
+            .first()
+            .map(|stage| stage.group)
+            .filter(|group| group.iter().all(|&size| size > 0))
     }
 
     /// `ClearRenderTargetView(target, colour, count, rectangles)`.
@@ -1488,5 +1529,20 @@ mod tests {
         let mut names: Vec<&str> = Dropped::ALL.iter().map(|why| why.name()).collect();
         names.dedup();
         assert_eq!(names.len(), Dropped::ALL.len());
+    }
+}
+
+#[cfg(test)]
+mod thread_count_tests {
+    use super::groups_holding;
+
+    /// Threads are run as the groups that hold them; a part of a group
+    /// takes a whole one.
+    #[test]
+    fn thread_counts_fill_whole_groups() {
+        assert_eq!(groups_holding([8847, 1, 1], [64, 1, 1]), [139, 1, 1]);
+        assert_eq!(groups_holding([64, 1, 1], [64, 1, 1]), [1, 1, 1]);
+        assert_eq!(groups_holding([0, 12, 9], [64, 4, 4]), [0, 3, 3]);
+        assert_eq!(groups_holding([5, 5, 5], [0, 1, 1]), [5, 5, 5]);
     }
 }

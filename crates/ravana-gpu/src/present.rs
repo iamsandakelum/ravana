@@ -1009,6 +1009,7 @@ impl Presenter {
             return;
         }
         if order.await_finished(value) {
+            crate::waits::waited_on(order.finished.fence());
             let _ = unsafe { self.queue.Wait(order.finished.fence(), value) };
         }
         let _ = unsafe { self.queue.Signal(order.drawn.fence(), value) };
@@ -1209,6 +1210,7 @@ impl Presenter {
         if let (Some(value), Some(order)) = (value, order())
             && order.await_finished(value)
         {
+            crate::waits::waited_on(order.finished.fence());
             unsafe { self.queue.Wait(order.finished.fence(), value) }?;
         }
         unsafe { self.queue.ExecuteCommandLists(&[Some(list)]) };

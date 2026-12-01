@@ -70,6 +70,7 @@ mod upload;
 mod view;
 mod views;
 mod vram;
+mod waits;
 mod watch;
 mod xg;
 
@@ -80,6 +81,7 @@ use ravana_formats::Pipes;
 
 pub use memory::{AllocRoutine, FreeRoutine, use_allocator};
 pub use title::memory_event;
+pub use waits::release as release_waits;
 
 /// Shows the game's frames in `window`, the game's own window, as an
 /// address.

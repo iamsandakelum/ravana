@@ -332,6 +332,13 @@ pub(crate) struct StageInfo {
     pub(crate) digest: [u8; 16],
     /// Where its root parameters arrive, for traces of what it reads.
     pub(crate) layout: Arc<[RootParameter]>,
+    /// The console's thread-group size of a compute program; zeros for
+    /// other kinds.
+    pub(crate) group: [u32; 3],
+    /// Whether it is a stage of the console's ray-tracing structure
+    /// builder: a compute program that reads its root parameters from a
+    /// spilled table, as only the builder's do.
+    pub(crate) builder: bool,
 }
 
 impl StageInfo {
@@ -348,6 +355,8 @@ impl StageInfo {
             code_address: OnceLock::new(),
             digest: [0; 16],
             layout: Arc::from(Vec::new()),
+            group: [0; 3],
+            builder: false,
         }
     }
 
@@ -500,6 +509,8 @@ pub(crate) mod tests {
             code_address: OnceLock::new(),
             digest: [0; 16],
             layout: Arc::from(Vec::new()),
+            group: [0; 3],
+            builder: false,
         };
         let root = console_root();
         let inputs = RootInputs {
