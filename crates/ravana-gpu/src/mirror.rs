@@ -29,8 +29,10 @@ use windows::core::Interface;
 
 use crate::directory::{PAGE, PAGE_BITS};
 
-/// The largest arena mirrored, in bytes: the game's pool of targets takes
-/// 710 MiB, and larger arenas hold memory of other kinds.
+/// The largest arena mirrored, in bytes, unless the game's CPU only writes
+/// it: the game's pool of targets takes 710 MiB, and larger arenas hold
+/// memory of other kinds. One the CPU only writes is mirrored whatever its
+/// size, as shaders then reach all of it on the card.
 const LARGEST: u64 = 1 << 30;
 
 /// Why a texture the GPU writes was made apart.
@@ -178,7 +180,7 @@ pub(crate) fn place(
         apart(Apart::Scattered);
         return None;
     };
-    if arena_bytes > LARGEST {
+    if arena_bytes > LARGEST && !crate::title::title().writes_never_read(arena) {
         apart(Apart::Large);
         return None;
     }

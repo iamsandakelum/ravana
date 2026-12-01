@@ -213,6 +213,19 @@ as large as itself, and each target is placed in it at its own offset in the
 pool (`mirror.rs`), so two targets share card memory exactly where they share
 pages.
 
+Memory the game declares as written by shaders and only written, never read,
+by its CPU (write-combined, `PAGE_GRAPHICS_READWRITE | PAGE_WRITECOMBINE`) lives
+on the card whole: its arena's mirror also holds a buffer over all of it, and
+shaders and fixed-function work reach it there instead of across PCIe. The
+game's 2.2 GB pool of such memory took a world frame from 2.7 s of GPU time to
+0.21 s. What the game's CPU still writes there goes up through a guard
+(`guard.rs`): the game's views of the memory are read-only, the first write to
+each 4 KiB page faults into Ravana's handler, which notes the page and makes it
+writable, and before each submission the written pages are made read-only
+again and sent to the card ahead of the submission's work. Fixed-function
+writes the CPU reads back (copies into buffers, query resolves, values and
+fences written at the end of the pipe) land in the PC's memory as well.
+
 > [!NOTE]
 > Video memory is the hard limit on an 8 GB card. Which PC textures exist, at
 > which detail, and when they are freed is decided by the residency code in

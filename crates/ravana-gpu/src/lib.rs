@@ -26,6 +26,7 @@ mod fixed_tests;
 mod frame;
 mod gate;
 mod group;
+mod guard;
 mod host;
 mod ledger;
 mod list;

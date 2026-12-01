@@ -288,6 +288,25 @@ impl Title {
         self.attached.load(Ordering::Acquire)
     }
 
+    /// Where `[va, va + bytes)` lies in the PC's memory when the arena
+    /// holding it lives on the card: fixed-function work writing it writes
+    /// there too, so the game's CPU reads what it wrote (results it reads
+    /// back, values it waits on). `None` for memory not living on the card.
+    pub(crate) fn resolve_beside(&self, va: u64, bytes: u64) -> Option<Resolved> {
+        let resolved = self.resolve(va, bytes)?;
+        let page = usize::try_from(va >> PAGE_BITS).ok()?;
+        let (arena, _) = self.locate(page)?;
+        if !arena.on_card() {
+            return None;
+        }
+        let placed: &'static Placed = arena.placed()?;
+        Some(Resolved {
+            buffer: placed.buffer(),
+            offset: resolved.offset,
+            gpu: placed.gpu() + resolved.offset,
+        })
+    }
+
     /// Where `[va, va + bytes)` is for fixed-function GPU work. When it is
     /// not there yet because the arena holding `va` is in line to open,
     /// waits until the opener is done with that arena, up to
@@ -459,7 +478,7 @@ impl Title {
             Event::Unmapped { va, bytes } => self.unmapped(va, bytes),
             Event::Released { section } => self.released(section),
             Event::Written { va, bytes } => {
-                self.written_on_card(va);
+                crate::guard::writing(va, bytes);
                 crate::refresh::touched(va, bytes);
             }
             Event::Classified { .. } => {}
@@ -473,6 +492,9 @@ impl Title {
             return;
         };
         arena.shown_as(class);
+        if arena.writes_never_read() {
+            crate::guard::shown(va, bytes, arena, offset);
+        }
         if arena.on_card() && !arena.writes_never_read() {
             tracing::warn!(
                 target: "d3d12",
@@ -498,6 +520,7 @@ impl Title {
     /// go too.
     fn unmapped(&self, va: u64, bytes: u64) {
         crate::gate::unmapped(va, bytes);
+        crate::guard::unshown(va, bytes);
         let first = va >> PAGE_BITS;
         for page in 0..bytes.div_ceil(PAGE) {
             if let Ok(at) = usize::try_from(first + page) {
@@ -842,6 +865,9 @@ impl Title {
             writes_per_s = rate,
             beyond_reach = self.beyond.load(Ordering::Relaxed),
             gpu_copy = self.directory.attached(),
+            guard_pages_sent = crate::guard::counts()[0],
+            guard_faults = crate::guard::counts()[1],
+            guard_sends = crate::guard::counts()[2],
             "title memory on the GPU"
         );
         for arena in book.arenas.values() {
@@ -878,6 +904,7 @@ impl Title {
             tracing::warn!(target: "d3d12", section = id, "the card refused a buffer over a mirror of the game's memory; shaders reach it in the PC's memory");
             return;
         }
+        crate::guard::on_card(arena);
         if arena.placed().is_some() {
             arena.write_windows(&host.views);
         }
@@ -889,23 +916,13 @@ impl Title {
         );
     }
 
-    /// Notes data Ravana wrote for the game at `va` that lies in memory
-    /// living on the card, which shaders do not see there.
-    fn written_on_card(&self, va: u64) {
-        let Some((arena, _)) = usize::try_from(va >> PAGE_BITS)
-            .ok()
-            .and_then(|page| self.locate(page))
-        else {
-            return;
-        };
-        if arena.on_card() {
-            tracing::warn!(
-                target: "d3d12",
-                section = arena.id(),
-                va = format_args!("{va:#x}"),
-                "data written for the game lies in memory living on the card; shaders do not see it"
-            );
-        }
+    /// Whether the game shows section `id` only as memory shaders write and
+    /// its CPU only writes.
+    pub(crate) fn writes_never_read(&self, id: u64) -> bool {
+        self.book()
+            .arenas
+            .get(&id)
+            .is_some_and(|arena| arena.writes_never_read())
     }
 
     /// The section holding the game's address `va` and the byte of it

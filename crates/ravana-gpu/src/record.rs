@@ -23,9 +23,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_QUERY_TYPE_TIMESTAMP, D3D12_WRITEBUFFERIMMEDIATE_MODE,
-    D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT, D3D12_WRITEBUFFERIMMEDIATE_PARAMETER,
-    ID3D12CommandAllocator, ID3D12CommandList, ID3D12GraphicsCommandList7,
+    D3D12_QUERY_TYPE_TIMESTAMP, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, ID3D12CommandAllocator, ID3D12CommandList,
+    ID3D12GraphicsCommandList7,
 };
 use windows::Win32::System::Performance::QueryPerformanceCounter;
 
@@ -279,6 +279,19 @@ impl Recorder {
         })
     }
 
+    /// Where `bytes` at title address `va` lie in the PC's memory when they
+    /// live on the card, for a write the game's CPU reads back to land there
+    /// too ([`title::Title::resolve_beside`]).
+    fn beside(va: u64, bytes: u64) -> Option<Target> {
+        title::title()
+            .resolve_beside(va, bytes)
+            .map(|resolved| Target {
+                buffer: resolved.buffer.clone(),
+                offset: resolved.offset,
+                gpu: resolved.gpu,
+            })
+    }
+
     /// `Write32BitValueBottomOfPipeX(va, value)`: written once the work
     /// before is done; a console fence's low half signals the fence.
     pub(crate) fn write32(&mut self, va: u64, value: u32) -> bool {
@@ -298,13 +311,23 @@ impl Recorder {
         let Some(list) = self.list() else {
             return false;
         };
-        let parameter = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: target.gpu,
-            Value: value,
-        };
-        let mode: D3D12_WRITEBUFFERIMMEDIATE_MODE = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+        let parameters = [Some(target), Self::beside(va, 4)]
+            .into_iter()
+            .flatten()
+            .map(|target| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                Dest: target.gpu,
+                Value: value,
+            })
+            .collect::<Vec<_>>();
+        let modes = [D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT; 2];
         barrier::before_write(list, kind);
-        unsafe { list.WriteBufferImmediate(1, &raw const parameter, Some(&raw const mode)) };
+        unsafe {
+            list.WriteBufferImmediate(
+                u32::try_from(parameters.len()).unwrap_or(1),
+                parameters.as_ptr(),
+                Some(modes.as_ptr()),
+            );
+        };
         barrier::after_write(list);
         if let Some(fence) = gate::address_fence(va) {
             self.cut(Some(Signal::Address(fence, u64::from(value))));
@@ -353,8 +376,10 @@ impl Recorder {
             return false;
         };
         barrier::before_write(list, kind);
-        unsafe {
-            list.CopyBufferRegion(&target.buffer, target.offset, slice.buffer, slice.offset, 8);
+        for target in [Some(target), Self::beside(va, 8)].into_iter().flatten() {
+            unsafe {
+                list.CopyBufferRegion(&target.buffer, target.offset, slice.buffer, slice.offset, 8);
+            }
         }
         barrier::after_write(list);
         if let Some(fence) = gate::address_fence(va) {
@@ -478,18 +503,23 @@ pub(crate) fn flush(steps: &mut Vec<Step>, batch: &mut Vec<Option<ID3D12CommandL
 
 /// The step that writes console fence `fence`'s value `value` in queue
 /// order and signals its PC fence; `fence` is written by the CPU at once
-/// when it has no PC fence.
+/// when it has no PC fence. A fence in memory living on the card is
+/// written where its memory lies in the PC's memory, which the game's CPU
+/// reads.
 pub(crate) fn value_step(fence: Fence, value: u64) -> Step {
     let previous = fence.ask(value);
     let Some(host) = fence.host() else {
         fence.store(value);
         return Step::Execute(Vec::new());
     };
+    let address = fence.value_address();
+    let title = title::title();
     Step::Value {
         fence: Some(fence),
         host,
-        target: title::title()
-            .resolve_opened(fence.value_address(), 8)
+        target: title
+            .resolve_beside(address, 8)
+            .or_else(|| title.resolve_opened(address, 8))
             .map(|resolved| Target {
                 buffer: resolved.buffer.clone(),
                 offset: resolved.offset,

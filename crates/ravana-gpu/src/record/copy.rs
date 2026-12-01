@@ -178,7 +178,20 @@ unsafe fn pc_location(
         };
         return Some((location, Some(direct.texture)));
     }
-    let [format, width, height, depth, pitch] = location.footprint;
+    let (start, bytes) = unsafe { footprint_bytes(location) }?;
+    let resolved = crate::title::title().resolve_opened(start, bytes)?;
+    Some((footprint_location(location, &resolved), None))
+}
+
+/// The game's memory the buffer side `location` spans: its first address
+/// and its bytes.
+///
+/// # Safety
+///
+/// `location`'s resource is null or a resource of Ravana's.
+unsafe fn footprint_bytes(location: &Location) -> Option<(u64, u64)> {
+    let console = std::ptr::with_exposed_provenance_mut(usize::try_from(location.resource).ok()?);
+    let [format, _, height, depth, pitch] = location.footprint;
     let rows = if compressed(format) {
         height.div_ceil(4)
     } else {
@@ -186,8 +199,16 @@ unsafe fn pc_location(
     };
     let bytes = u64::from(pitch) * u64::from(rows.max(1)) * u64::from(depth.max(1));
     let start = unsafe { crate::resource::buffer_address(console) }? + location.offset;
-    let resolved = crate::title::title().resolve_opened(start, bytes)?;
-    let location = D3D12_TEXTURE_COPY_LOCATION {
+    Some((start, bytes))
+}
+
+/// The PC side of the buffer side `location` at `resolved`.
+fn footprint_location(
+    location: &Location,
+    resolved: &crate::title::Resolved,
+) -> D3D12_TEXTURE_COPY_LOCATION {
+    let [format, width, height, depth, pitch] = location.footprint;
+    D3D12_TEXTURE_COPY_LOCATION {
         pResource: ManuallyDrop::new(Some(resolved.buffer.clone())),
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
@@ -202,8 +223,23 @@ unsafe fn pc_location(
                 },
             },
         },
-    };
-    Some((location, None))
+    }
+}
+
+/// The buffer side `location` again where its memory lies in the PC's
+/// memory, when it lives on the card ([`crate::title::Title::resolve_beside`]):
+/// a copy the game's CPU reads back lands there too.
+///
+/// # Safety
+///
+/// `location`'s resource is null or a resource of Ravana's.
+unsafe fn beside_location(location: &Location) -> Option<D3D12_TEXTURE_COPY_LOCATION> {
+    if location.kind != 1 {
+        return None;
+    }
+    let (start, bytes) = unsafe { footprint_bytes(location) }?;
+    let resolved = crate::title::title().resolve_beside(start, bytes)?;
+    Some(footprint_location(location, &resolved))
 }
 
 /// Lets go of the resource a copy side holds.
@@ -246,6 +282,7 @@ impl Recorder {
         }
         let to = unsafe { destination.read_unaligned() };
         let from = unsafe { source.read_unaligned() };
+        let beside = unsafe { beside_location(&to) };
         if to.kind == 1
             && from.kind == 0
             && let Some(frame) = crate::trace::frame()
@@ -270,6 +307,9 @@ impl Recorder {
             if let Some((side, _)) = sides.1 {
                 release(side);
             }
+            if let Some(beside) = beside {
+                release(beside);
+            }
             count(false);
             return;
         };
@@ -278,20 +318,25 @@ impl Recorder {
         }
         let region = (!region.is_null()).then(|| unsafe { region.read_unaligned() });
         let recorded = self.list().is_some_and(|list| {
-            unsafe {
-                list.CopyTextureRegion(
-                    &raw const to,
-                    at[0],
-                    at[1],
-                    at[2],
-                    &raw const from,
-                    region.as_ref().map(std::ptr::from_ref),
-                );
+            for side in std::iter::once(&to).chain(beside.as_ref()) {
+                unsafe {
+                    list.CopyTextureRegion(
+                        std::ptr::from_ref(side),
+                        at[0],
+                        at[1],
+                        at[2],
+                        &raw const from,
+                        region.as_ref().map(std::ptr::from_ref),
+                    );
+                }
             }
             true
         });
         release(to);
         release(from);
+        if let Some(beside) = beside {
+            release(beside);
+        }
         count(recorded);
         if let Some(frame) = crate::trace::frame() {
             trace_copy(frame, [to_side, from_side], recorded);
@@ -311,10 +356,22 @@ impl Recorder {
         ) else {
             return false;
         };
+        let beside = title.resolve_beside(destination, bytes);
         let Some(list) = self.list() else {
             return false;
         };
         unsafe { list.CopyBufferRegion(to.buffer, to.offset, from.buffer, from.offset, bytes) };
+        if let Some(beside) = beside {
+            unsafe {
+                list.CopyBufferRegion(
+                    beside.buffer,
+                    beside.offset,
+                    from.buffer,
+                    from.offset,
+                    bytes,
+                );
+            };
+        }
         true
     }
 

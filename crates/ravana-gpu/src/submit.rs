@@ -322,6 +322,7 @@ impl HostQueue {
         let generation = title::title().generation();
         let uploads = crate::upload::generation();
         let mut line = self.line();
+        self.send_guarded(&mut line);
         let value = self.timeline.next();
         let was_held = !line.held.is_empty();
         if !title::title().opened_through(generation) {
@@ -621,6 +622,70 @@ impl HostQueue {
         }
         self.drain(line);
         self.run_own(line, &list)
+    }
+
+    /// Sends up what the game's CPU wrote into memory living on the card
+    /// since the last send ([`crate::guard`]), on the PC queue now, ahead of
+    /// this submission's work: arenas that have just come to live on the
+    /// card whole from their place in the PC's memory, written runs through
+    /// upload memory.
+    fn send_guarded(&self, line: &mut Line) {
+        let send = crate::guard::take();
+        if send.whole.is_empty() && send.runs.is_empty() {
+            return;
+        }
+        let Some(list) = self.own_list(line) else {
+            return;
+        };
+        barrier::before_write(&list, self.kind);
+        let mut larges = Vec::new();
+        for arena in &send.whole {
+            if let (Some(card), Some(place)) = (arena.gpu_side(), arena.placed()) {
+                unsafe {
+                    list.CopyBufferRegion(card.buffer(), 0, place.buffer(), 0, arena.bytes());
+                }
+            }
+        }
+        for (arena, runs) in &send.runs {
+            let Some(card) = arena.gpu_side() else {
+                continue;
+            };
+            for &(offset, bytes) in runs {
+                let Some(source) = arena.at(offset, bytes) else {
+                    continue;
+                };
+                let staged = if bytes <= ring::PAGE {
+                    line.own
+                        .ring
+                        .take(bytes, 16)
+                        .map(|slice| (slice.buffer.clone(), slice.offset, slice.cpu))
+                } else {
+                    ring::large(bytes).map(|large| {
+                        let staged = (large.buffer.clone(), 0, large.cpu);
+                        larges.push(large.buffer);
+                        staged
+                    })
+                };
+                let Some((buffer, at, cpu)) = staged else {
+                    continue;
+                };
+                let Ok(count) = usize::try_from(bytes) else {
+                    continue;
+                };
+                unsafe { std::ptr::copy_nonoverlapping(source, cpu, count) };
+                unsafe { list.CopyBufferRegion(card.buffer(), offset, &buffer, at, bytes) };
+            }
+        }
+        crate::directory::publish();
+        barrier::after_write(&list);
+        self.run_own(line, &list);
+        if !larges.is_empty() {
+            let mut stamp = Stamp::default();
+            stamp.mark(self.index, self.timeline.submitted());
+            for large in larges {
+                ring::keep_large(large, &stamp);
+            }
+        }
     }
 
     /// Copies the entries of `plan` into the directory's GPU copy, in

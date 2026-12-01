@@ -167,20 +167,23 @@ impl Recorder {
         let target = start
             .filter(|&start| start % 8 == 0 && bytes > 0)
             .and_then(|start| crate::title::title().resolve_opened(start, bytes));
+        let beside = start.and_then(|start| crate::title::title().resolve_beside(start, bytes));
         let (Some(pc), Some(target)) = (pc, target) else {
             count(false);
             return;
         };
         let recorded = self.list().is_some_and(|list| {
-            unsafe {
-                list.ResolveQueryData(
-                    &pc,
-                    D3D12_QUERY_TYPE(kind.cast_signed()),
-                    first,
-                    queries,
-                    target.buffer,
-                    target.offset,
-                );
+            for target in std::iter::once(target).chain(beside) {
+                unsafe {
+                    list.ResolveQueryData(
+                        &pc,
+                        D3D12_QUERY_TYPE(kind.cast_signed()),
+                        first,
+                        queries,
+                        target.buffer,
+                        target.offset,
+                    );
+                }
             }
             true
         });
