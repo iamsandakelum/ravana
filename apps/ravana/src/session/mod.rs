@@ -388,6 +388,7 @@ fn restore_on_panic() {
 pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result<ExitCode> {
     restore_on_panic();
     config.create_dir(&config.logs_dir())?;
+    logging::prune(&config.logs_dir());
     let log = config
         .logs_dir()
         .join(format!("game-{}.log", crate::run::unix_seconds()));

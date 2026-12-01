@@ -17,7 +17,11 @@ Each line carries the seconds since the runtime started, the level and a
 ```
 
 `RAVANA_LOG` takes the usual `tracing` filter syntax: a default level, then
-per-target overrides.
+per-target overrides. Each place in the code logs a burst of 64 lines, then
+at most four a second; the line that follows lines held back carries
+`left_out=<count>`. `RAVANA_LOG_ALL=1`, or a trace asked for with
+`RAVANA_TRACE`, keeps every line. A log file stops at 512 MB, and before a run
+the logs folder keeps its ten newest game logs and 4 GB of files.
 
 ```powershell
 $env:RAVANA_LOG = "info,d3d12=debug,storage=debug"

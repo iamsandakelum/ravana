@@ -181,6 +181,7 @@ fn plain(config: &Config, warm: bool, controls: &str) -> Result<ExitCode> {
     }
     let (output, _, shown) = output(config, game.known);
     config.create_dir(&config.logs_dir())?;
+    logging::prune(&config.logs_dir());
     let log = config
         .logs_dir()
         .join(format!("game-{}.log", unix_seconds()));

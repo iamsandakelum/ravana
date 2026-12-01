@@ -157,3 +157,9 @@ set RAVANA_LOG=info,d3d12=debug
 
 More detail costs a little speed, so leave it unset for normal play. The
 developer documentation lists the targets and the diagnostic switches.
+
+The folder looks after itself. Before each run it keeps the ten newest game
+logs and at most 4 GB of files, frame captures included, and deletes the
+rest. A log stops growing at 512 MB, and a line the game repeats over and
+over is held back to a few a second; the next one that gets through says how
+many were left out (`left_out=`).
