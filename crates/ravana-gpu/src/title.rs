@@ -930,6 +930,16 @@ impl Title {
         );
     }
 
+    /// The arenas living on the card now.
+    pub(crate) fn on_card_arenas(&self) -> Vec<&'static Arena> {
+        self.book()
+            .arenas
+            .values()
+            .copied()
+            .filter(|arena| arena.on_card() && !arena.retired())
+            .collect()
+    }
+
     /// Whether the game shows section `id` only as memory shaders write and
     /// its CPU only writes.
     pub(crate) fn writes_never_read(&self, id: u64) -> bool {
@@ -1020,6 +1030,7 @@ fn directory_copy(device: &ID3D12Device) -> windows::core::Result<(ID3D12Resourc
         )
     }?;
     let resource = resource.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+    crate::budget::keep(&resource, crate::budget::Keep::Always);
     let mut mapping: *mut std::ffi::c_void = std::ptr::null_mut();
     let read = D3D12_RANGE { Begin: 0, End: 0 };
     unsafe { resource.Map(0, Some(&raw const read), Some(&raw mut mapping)) }?;

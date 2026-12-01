@@ -759,6 +759,7 @@ pub(crate) fn log_heartbeat(window: crate::beat::Window) {
         "memory in use"
     );
     crate::ledger::log();
+    crate::mirror::census_once();
     crate::pressure::census();
     let freed = title::title().reclaim();
     if freed > 0 {

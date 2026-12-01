@@ -128,6 +128,45 @@ pub(crate) fn now_ms() -> u64 {
     u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// How long Windows keeps a piece of the card's memory there when the
+/// card runs past its budget, against the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keep {
+    /// Ravana's own memory every submission reads: the page directory and
+    /// upload memory.
+    Always,
+    /// Memory shaders write or read at every frame: render targets, textures
+    /// shaders write, mirrors of the game's memory.
+    Hot,
+}
+
+/// Asks Windows to keep `pageable` in the card's memory before memory of a
+/// lower priority when the card runs past its budget, as `keep` says.
+/// Textures keep the normal priority, so they are what moves to the PC's
+/// memory first, rather than the targets every pass draws into.
+pub(crate) fn keep(pageable: &impl windows::core::Interface, keep: Keep) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_MAXIMUM, ID3D12Device1,
+        ID3D12Pageable,
+    };
+    use windows::core::Interface as _;
+    let Some(device) = crate::host::host().map(crate::host::Host::device) else {
+        return;
+    };
+    let (Ok(device), Ok(pageable)) = (
+        device.cast::<ID3D12Device1>(),
+        pageable.cast::<ID3D12Pageable>(),
+    ) else {
+        return;
+    };
+    let priority = match keep {
+        Keep::Always => D3D12_RESIDENCY_PRIORITY_MAXIMUM,
+        Keep::Hot => D3D12_RESIDENCY_PRIORITY_HIGH,
+    };
+    let objects = [Some(pageable)];
+    let _ = unsafe { device.SetResidencyPriority(1, objects.as_ptr(), &raw const priority) };
+}
+
 /// The figures, at most [`FRESH_MS`] old.
 pub(crate) fn card() -> Card {
     CACHE.get(now_ms() + 1, ask)

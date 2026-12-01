@@ -16,13 +16,18 @@
 //! the PC needs too, as its compression starts afresh then.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT_COMMON, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_ALLOCATION_INFO,
-    D3D12_RESOURCE_DESC1, ID3D12Device10, ID3D12Device12, ID3D12Heap, ID3D12Resource,
+    D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT_COMMON, D3D12_COMMAND_LIST_TYPE_COPY,
+    D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_RANGE,
+    D3D12_RESOURCE_ALLOCATION_INFO, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_COPY_DEST, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue,
+    ID3D12Device, ID3D12Device10, ID3D12Device12, ID3D12Fence, ID3D12GraphicsCommandList,
+    ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
@@ -125,7 +130,8 @@ fn mirror(device: &ID3D12Device10, arena: u64, bytes: u64) -> Option<(ID3D12Heap
             None
         }
     };
-    if made.is_some() {
+    if let Some(heap) = made.as_ref() {
+        crate::budget::keep(heap, crate::budget::Keep::Hot);
         MIRRORED.fetch_add(bytes, Ordering::Relaxed);
         crate::ledger::add(crate::ledger::Kind::Targets, bytes, false);
         tracing::info!(target: "d3d12", arena, mib = bytes >> 20, "the game's pool of targets is mirrored on the card: targets sharing its pages share the card's memory");
@@ -273,4 +279,129 @@ pub(crate) fn log() {
         apart_refused = refused,
         "textures the GPU writes in mirrors of the game's memory"
     );
+}
+
+/// Bytes of a mirror the census reads back at once.
+const CENSUS_CHUNK: u64 = 64 << 20;
+
+/// The seconds `RAVANA_MIRROR_CENSUS` names, after which the census runs
+/// once; `None` when it names none.
+fn census_after() -> Option<u64> {
+    static AFTER: OnceLock<Option<u64>> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        std::env::var("RAVANA_MIRROR_CENSUS")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+    })
+}
+
+/// Once the game has run the seconds `RAVANA_MIRROR_CENSUS` names: how much
+/// of each arena living on the card holds anything but zeros, by its 64 KiB
+/// pages, read back on a thread of its own and logged. The card's memory
+/// starts zeroed, so a page of zeros is one nothing has written yet: what a
+/// mirror made as pages are first used would leave out.
+pub(crate) fn census_once() {
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    let Some(after) = census_after() else {
+        return;
+    };
+    if crate::budget::now_ms() < after.saturating_mul(1000) || TAKEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let arenas = crate::title::title().on_card_arenas();
+    let _ = std::thread::Builder::new()
+        .name(String::from("ravana mirror census"))
+        .spawn(move || {
+            let Some(device) = crate::host::host().map(crate::host::Host::device) else {
+                return;
+            };
+            for arena in arenas {
+                match census(device, arena) {
+                    Ok((written, pages)) => tracing::info!(
+                        target: "d3d12",
+                        section = arena.id(),
+                        mib = arena.bytes() >> 20,
+                        written_mib = (written * PAGE) >> 20,
+                        pages,
+                        written,
+                        "memory living on the card, by the pages anything has written"
+                    ),
+                    Err(error) => {
+                        tracing::warn!(target: "d3d12", section = arena.id(), %error, "the census of memory living on the card failed");
+                    }
+                }
+            }
+        });
+}
+
+/// The 64 KiB pages of `arena`'s mirror holding anything but zeros, and
+/// all its pages, read back a chunk at a time on a copy queue of its own.
+///
+/// # Errors
+///
+/// Returns the device's error when it refuses the queue, the list, the
+/// read-back buffer or the fence.
+fn census(device: &ID3D12Device, arena: &crate::arena::Arena) -> windows::core::Result<(u64, u64)> {
+    let fail = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+    let card = arena.gpu_side().ok_or_else(fail)?.buffer().clone();
+    let properties = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
+    };
+    let desc = crate::arena::buffer_desc(CENSUS_CHUNK, D3D12_RESOURCE_FLAG_NONE);
+    let mut readback: Option<ID3D12Resource> = None;
+    unsafe {
+        device.CreateCommittedResource(
+            &raw const properties,
+            D3D12_HEAP_FLAG_NONE,
+            &raw const desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &raw mut readback,
+        )
+    }?;
+    let readback = readback.ok_or_else(fail)?;
+    let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+        ..Default::default()
+    };
+    let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&raw const queue_desc) }?;
+    let allocator: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY) }?;
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None) }?;
+    unsafe { list.Close() }?;
+    let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?;
+    let (mut written, mut pages) = (0_u64, 0_u64);
+    let mut at = 0_u64;
+    let mut value = 0_u64;
+    while at < arena.bytes() {
+        let bytes = CENSUS_CHUNK.min(arena.bytes() - at);
+        unsafe { allocator.Reset() }?;
+        unsafe { list.Reset(&allocator, None) }?;
+        unsafe { list.CopyBufferRegion(&readback, 0, &card, at, bytes) };
+        unsafe { list.Close() }?;
+        let submitted: ID3D12CommandList = list.cast()?;
+        unsafe { queue.ExecuteCommandLists(&[Some(submitted)]) };
+        value += 1;
+        unsafe { queue.Signal(&fence, value) }?;
+        unsafe { fence.SetEventOnCompletion(value, HANDLE::default()) }?;
+        let read = D3D12_RANGE {
+            Begin: 0,
+            End: usize::try_from(bytes).unwrap_or(0),
+        };
+        let mut cpu: *mut std::ffi::c_void = std::ptr::null_mut();
+        unsafe { readback.Map(0, Some(&raw const read), Some(&raw mut cpu)) }?;
+        let page_words = usize::try_from(PAGE / 8).unwrap_or(0);
+        let words = usize::try_from(bytes / 8).unwrap_or(0);
+        let all = unsafe { std::slice::from_raw_parts(cpu.cast::<u64>().cast_const(), words) };
+        for page in all.chunks(page_words) {
+            pages += 1;
+            written += u64::from(page.iter().any(|&word| word != 0));
+        }
+        let none = D3D12_RANGE { Begin: 0, End: 0 };
+        unsafe { readback.Unmap(0, Some(&raw const none)) };
+        at += bytes;
+    }
+    Ok((written, pages))
 }

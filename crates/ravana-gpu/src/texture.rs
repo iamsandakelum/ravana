@@ -685,6 +685,9 @@ fn make_twin(
         return None;
     }
     TWINS.fetch_add(1, Ordering::Relaxed);
+    if let Some(twin) = resource.as_ref() {
+        crate::budget::keep(twin, crate::budget::Keep::Hot);
+    }
     let allocation = fence::allocated();
     let bytes =
         unsafe { device.GetResourceAllocationInfo2(0, 1, &raw const twin, None) }.SizeInBytes;
@@ -1092,6 +1095,15 @@ pub(crate) fn make_from(
 }
 
 /// Logs `resource`, a committed PC texture of `pc` with `casts` cast
+/// Asks Windows to keep `resource` on the card before textures when the
+/// card runs past its budget, when it is `hot`: a target or a texture
+/// shaders write, which passes read every frame.
+fn keep_hot(resource: &ID3D12Resource, hot: bool) {
+    if hot {
+        crate::budget::keep(resource, crate::budget::Keep::Hot);
+    }
+}
+
 /// formats taking `bytes`, for a census of the committed textures.
 fn note_committed(resource: &ID3D12Resource, pc: &D3D12_RESOURCE_DESC1, casts: usize, bytes: u64) {
     tracing::debug!(
@@ -1210,6 +1222,7 @@ fn create(
     };
     match (made, resource) {
         (Ok(()), Some(resource)) => {
+            keep_hot(&resource, targets || kind != Kind::Textures);
             let allocation = fence::allocated();
             let bytes = unsafe { device.GetResourceAllocationInfo2(0, 1, pc, None) }.SizeInBytes;
             count_live(false, bytes, true);

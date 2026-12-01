@@ -102,6 +102,7 @@ fn mapped(device: &ID3D12Device, bytes: u64) -> Option<(ID3D12Resource, *mut u8)
         return None;
     }
     let resource = resource?;
+    crate::budget::keep(&resource, crate::budget::Keep::Always);
     let mut cpu: *mut std::ffi::c_void = std::ptr::null_mut();
     let read = D3D12_RANGE { Begin: 0, End: 0 };
     unsafe { resource.Map(0, Some(&raw const read), Some(&raw mut cpu)) }.ok()?;
