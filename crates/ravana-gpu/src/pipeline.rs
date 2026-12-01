@@ -330,6 +330,31 @@ pub(crate) fn builder_runs() -> bool {
     on
 }
 
+/// Whether `RAVANA_LEAVE_OUT`, a comma-separated list of parts of program
+/// names or digests, names the program of `digest`: its draws and
+/// dispatches are then left out, to find what a pass costs or breaks.
+pub(crate) fn left_out(digest: &[u8; 16]) -> bool {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        std::env::var("RAVANA_LEAVE_OUT")
+            .unwrap_or_default()
+            .split(',')
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect()
+    });
+    if names.is_empty() {
+        return false;
+    }
+    let hex = cache::hex(digest);
+    let name = program_name(digest)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    names
+        .iter()
+        .any(|wanted| hex.starts_with(wanted.as_str()) || name.contains(wanted.as_str()))
+}
+
 /// The name the game's shader archive gives the program of `digest`, once
 /// the archive is read, when its record has one.
 pub(crate) fn program_name(digest: &[u8; 16]) -> Option<&'static str> {

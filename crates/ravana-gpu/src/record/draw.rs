@@ -238,6 +238,8 @@ pub(crate) enum Dropped {
     /// A stage of the console's ray-tracing structure builder, which stays
     /// off.
     Builder,
+    /// A program `RAVANA_LEAVE_OUT` names.
+    LeftOut,
 }
 
 impl Dropped {
@@ -257,6 +259,7 @@ impl Dropped {
         Self::Signature,
         Self::Arguments,
         Self::Builder,
+        Self::LeftOut,
     ];
 
     /// Its name, for logs.
@@ -276,6 +279,7 @@ impl Dropped {
             Self::Signature => "signature",
             Self::Arguments => "arguments",
             Self::Builder => "builder",
+            Self::LeftOut => "left_out",
         }
     }
 
@@ -296,6 +300,7 @@ impl Dropped {
             Self::Signature => 11,
             Self::Arguments => 12,
             Self::Builder => 13,
+            Self::LeftOut => 14,
         }
     }
 
@@ -308,7 +313,7 @@ impl Dropped {
 }
 
 /// How many reasons a draw or dispatch is dropped for.
-const REASONS: usize = 14;
+const REASONS: usize = 15;
 
 /// Draws and dispatches dropped since the last count, by reason.
 static DROPS: [AtomicU64; REASONS] = [const { AtomicU64::new(0) }; REASONS];
@@ -884,6 +889,9 @@ impl Recorder {
         if pipeline.kind() != kind {
             return Err(Dropped::Mismatch);
         }
+        if built.stages.iter().any(|stage| stage.left_out) {
+            return Err(Dropped::LeftOut);
+        }
         let topology = if kind == PipelineKind::Mesh {
             None
         } else {
@@ -1107,6 +1115,9 @@ impl Recorder {
         let stage = built.stages.first().ok_or(Dropped::Refused)?;
         if stage.builder && !crate::pipeline::builder_runs() {
             return Err(Dropped::Builder);
+        }
+        if stage.left_out {
+            return Err(Dropped::LeftOut);
         }
         let context = {
             let root = &self.state.roots[COMPUTE];

@@ -339,6 +339,9 @@ pub(crate) struct StageInfo {
     /// builder: a compute program that reads its root parameters from a
     /// spilled table, as only the builder's do.
     pub(crate) builder: bool,
+    /// Whether `RAVANA_LEAVE_OUT` names its program, so that its draws and
+    /// dispatches are left out.
+    pub(crate) left_out: bool,
 }
 
 impl StageInfo {
@@ -357,6 +360,7 @@ impl StageInfo {
             layout: Arc::from(Vec::new()),
             group: [0; 3],
             builder: false,
+            left_out: false,
         }
     }
 
@@ -511,6 +515,7 @@ pub(crate) mod tests {
             layout: Arc::from(Vec::new()),
             group: [0; 3],
             builder: false,
+            left_out: false,
         };
         let root = console_root();
         let inputs = RootInputs {
