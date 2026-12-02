@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use crate::{TaskResult, comments, policy};
+use crate::{TaskResult, comments, policy, stale};
 
 /// One external step of the gate.
 struct Step {
@@ -68,6 +68,7 @@ const STEPS: &[Step] = &[
 pub(crate) fn run(root: &Path) -> TaskResult {
     policy::run(root, false)?;
     comments::run(root)?;
+    stale::run(root)?;
     for step in STEPS {
         run_step(root, step)?;
     }
