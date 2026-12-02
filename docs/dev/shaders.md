@@ -262,7 +262,7 @@ it, without writing anything:
 
 | Command | What it does |
 |---|---|
-| `corpus <game folder>` | Reads each unique container of the shader archive once, decodes every program and builds its program form: blocks, values written once, scalars parked in VGPR lanes taken back to scalar moves. Makes the forms of every wave64 compute program, the lane form of every program, its resource trace and its stage I/O, then reads the console's ray-tracing structure builder, `XboxBvhBuilder.dll` in the game folder, the same way and replaces its user-table loads. Prints programs by stage and wave width, instructions by encoding, refusals by reason, forms, lane forms with the size of their stores, traces, stage I/O, user tables, the containers the front end takes or turns away and why, and the time taken |
+| `corpus <game folder>` | Reads each unique container of the shader archive once, decodes every program and builds its program form: blocks, values written once, scalars parked in VGPR lanes taken back to scalar moves. Makes the forms of every wave64 compute program, the lane form of every program, its resource trace and its stage I/O, and the console signatures of the program each container is translated from, then reads the console's ray-tracing structure builder, `XboxBvhBuilder.dll` in the game folder, the same way and replaces its user-table loads. Prints programs by stage and wave width, instructions by encoding, refusals by reason, forms, lane forms with the size of their stores, traces, stage I/O, console signatures, user tables, the containers the front end takes or turns away and why, and the time taken |
 | `guards` | Makes the lane form of three made-up programs in a wave of 64, 201 times each: 512 vector instructions under no mask, eight compares into `EXEC` each followed by one instruction, and the same with runs of 64. Prints the median of each, what an instruction costs in the unmasked program, and what one costs past the first of each masked run |
 | `fuzz <game folder>` | Damages the first 10,000 unique containers: four copies of each with bytes changed, zeroed or cut off, and four copies of each program's code with words replaced, bits flipped, cut short or run on, sometimes with the wave width or VGPR count changed. Every copy must take the program form or be turned away with a reason; one that takes it also has its user-table loads replaced, its forms made, its lane form made or turned away with a reason, its resources traced with that lane form and without one, and its stage I/O raised. Each program of a damaged container is also prepared whole, as translation does |
 
@@ -525,6 +525,32 @@ entry block, and a constant index is clamped as it is written.
 A pixel program's unread inputs take the interpolation mode of the read ones
 packed on their row when the rule allows it: the validator refuses a row whose
 elements disagree, and an integer can only be constant.
+
+**Console signatures.** `console_signature.rs` turns the elements of the
+console container's `ISG1`, `OSG1` and `PSG1` parts into PC elements. These are
+refused: a minimum precision, a stream other than the first, a 64-bit type, and
+a system value the PC does not declare in a signature this way. A 16-bit
+element is declared 32-bit and marked, for the lowering to pack and unpack. The
+front face is always an unsigned integer.
+
+A pixel program's inputs and every other program's outputs take a default
+interpolation:
+
+- positions in screen space;
+- float values, barycentrics and clip and cull distances perspective-correct;
+- integer values and the front face constant.
+
+A vertex program's outputs then take the modes the console's `PSV0` records,
+matched by kind, row and columns, since a float there can be explicitly
+constant. A pixel program writing conservative depth reads its position at the
+centroid. A mesh program's per-primitive outputs are constant, without the
+primitive id and the cull flag.
+
+On the supported build the signatures of all 25,694 programs the front end
+takes convert, none refused: 104,317 inputs and 113,822 outputs, 48,568 of
+them held in 16 bits on the console. The console's data gives 259 vertex
+outputs a mode other than the default. No mesh program declares a
+per-primitive output in its signature.
 
 The tests have Microsoft's validator sign every container they make and expect
 its digest to equal Ravana's. They then build a pipeline of every stage on the

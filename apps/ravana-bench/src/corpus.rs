@@ -8,7 +8,8 @@
 //! archive, have their user-table loads replaced. Every program form is
 //! seen from one lane too, its lane form timed and its store measured, and
 //! its resources traced with that lane form, and its stage I/O raised.
-//! The program a container is translated from gets the front end's
+//! The program a container is translated from has its console signatures
+//! read as the PC program will declare them, and gets the front end's
 //! verdict, its errors in the order the translation reports them.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -21,6 +22,8 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use ravana_programs::archive::{self, Record};
 use ravana_programs::container::{Container, Tag};
+use ravana_programs::dxil::container::Kind;
+use ravana_programs::emit::console_signature::{self, ConsoleElement};
 use ravana_programs::front::{self, FrontError, forms, user_table};
 use ravana_programs::isa::effects::{Unusable, effects};
 use ravana_programs::isa::fields::fields;
@@ -126,6 +129,20 @@ struct Tally {
     io_errors: BTreeMap<String, u64>,
     /// The time raising the stage I/O took, on every core together.
     io_seconds: f64,
+    /// Translated programs whose console signatures were read.
+    signed: u64,
+    /// Their inputs, outputs and primitives.
+    signature_elements: [u64; 3],
+    /// Those of them the console holds in 16 bits a channel.
+    halves: u64,
+    /// Primitive ids and cull flags dropped from the primitives.
+    dropped_primitives: u64,
+    /// Vertex outputs the console's validation data gives a mode other
+    /// than the default.
+    recorded: u64,
+    /// Translated programs whose signatures were refused or malformed, by
+    /// why.
+    signature_errors: BTreeMap<String, u64>,
     /// Containers whose program the front end takes.
     taken: u64,
     /// The others, by the kind of the error the translation reports first.
@@ -193,6 +210,20 @@ impl Tally {
         for (reason, count) in other.io_errors {
             *self.io_errors.entry(reason).or_default() += count;
         }
+        self.signed += other.signed;
+        for (count, added) in self
+            .signature_elements
+            .iter_mut()
+            .zip(other.signature_elements)
+        {
+            *count += added;
+        }
+        self.halves += other.halves;
+        self.dropped_primitives += other.dropped_primitives;
+        self.recorded += other.recorded;
+        for (reason, count) in other.signature_errors {
+            *self.signature_errors.entry(reason).or_default() += count;
+        }
         self.taken += other.taken;
         for (reason, count) in other.turned {
             *self.turned.entry(reason).or_default() += count;
@@ -212,6 +243,45 @@ impl Tally {
         self.failed += 1;
         if self.failures.len() < 12 {
             self.failures.push(format!("{what}: {}", why.to_string()));
+        }
+    }
+
+    /// Reads the console signatures of `container`'s translated program
+    /// of `stage`.
+    fn sign(&mut self, container: &Container<'_>, stage: Stage) {
+        let kind = match stage {
+            Stage::Vs => Kind::Vertex,
+            Stage::Ps => Kind::Pixel,
+            Stage::Ms => Kind::Mesh,
+            Stage::Cs => Kind::Compute,
+            _ => return,
+        };
+        let read = match console_signature::read(container, kind) {
+            Ok(read) => read,
+            Err(error) => {
+                *self.signature_errors.entry(error.to_string()).or_default() += 1;
+                return;
+            }
+        };
+        self.signed += 1;
+        let declared =
+            console_signature::elements(container.part(Tag::PSG1)).map_or(0, |list| list.len());
+        self.dropped_primitives += declared.saturating_sub(read.primitives.len()) as u64;
+        let lists = [&read.inputs, &read.outputs, &read.primitives];
+        for (count, list) in self.signature_elements.iter_mut().zip(lists) {
+            *count += list.len() as u64;
+        }
+        self.halves += lists
+            .into_iter()
+            .flatten()
+            .filter(|console| console.half)
+            .count() as u64;
+        if kind == Kind::Vertex {
+            self.recorded += read
+                .outputs
+                .iter()
+                .filter(|console| recorded(console))
+                .count() as u64;
         }
     }
 
@@ -434,6 +504,9 @@ fn examine(data: &[u8], name: &str, tally: &mut Tally) {
         return;
     }
     let judged = chosen.filter(|_| verdict.is_none());
+    if let Some(program) = judged.and_then(|index| programs.get(index)) {
+        tally.sign(&container, program.stage);
+    }
     for (index, program) in programs.iter().enumerate() {
         *tally
             .programs
@@ -718,6 +791,27 @@ fn io_report(out: &mut String, tally: &Tally) {
     }
 }
 
+/// Whether the console's validation data gave the vertex output
+/// `console` a mode other than its default.
+fn recorded(console: &ConsoleElement) -> bool {
+    let element = &console.element;
+    element.interpolation
+        != console_signature::default_interpolation(element.semantic, element.component)
+}
+
+/// The rows of the console signatures of `tally`'s translated programs.
+fn signature_report(out: &mut String, tally: &Tally) {
+    let [inputs, outputs, primitives] = tally.signature_elements;
+    let _ = writeln!(
+        out,
+        "console signatures {} programs, {inputs} inputs, {outputs} outputs, {primitives} primitives ({} ids and cull flags dropped), {} in 16 bits, {} vertex outputs given another mode",
+        tally.signed, tally.dropped_primitives, tally.halves, tally.recorded
+    );
+    for (reason, count) in &tally.signature_errors {
+        let _ = writeln!(out, "  {reason} {count}");
+    }
+}
+
 /// The rows of the front end's verdicts on `tally`'s containers.
 fn verdict_report(out: &mut String, tally: &Tally) {
     let turned: u64 = tally.turned.values().sum();
@@ -803,6 +897,7 @@ fn report(tally: &Tally, builder: &Tally, records: usize, seconds: f64) -> Strin
     lanes_report(&mut out, tally);
     trace_report(&mut out, tally);
     io_report(&mut out, tally);
+    signature_report(&mut out, tally);
     verdict_report(&mut out, tally);
     let _ = writeln!(out, "not read {}", tally.failed);
     for failure in &tally.failures {

@@ -25,6 +25,25 @@ pub enum Interpolation {
     NoPerspectiveSample = 7,
 }
 
+impl Interpolation {
+    /// Every mode, in the order of their codes.
+    const ALL: [Self; 8] = [
+        Self::Undefined,
+        Self::Constant,
+        Self::Linear,
+        Self::LinearCentroid,
+        Self::NoPerspective,
+        Self::NoPerspectiveCentroid,
+        Self::LinearSample,
+        Self::NoPerspectiveSample,
+    ];
+
+    /// The mode of code `code`, none past the last.
+    pub fn of_code(code: u8) -> Option<Self> {
+        Self::ALL.get(usize::from(code)).copied()
+    }
+}
+
 /// What an element is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Semantic {
@@ -52,6 +71,8 @@ pub enum Semantic {
     IsFrontFace = 13,
     /// The coverage mask.
     Coverage = 14,
+    /// Whether the pixel is fully covered.
+    InnerCoverage = 15,
     /// A render target.
     Target = 16,
     /// The depth.
@@ -69,6 +90,37 @@ pub enum Semantic {
 }
 
 impl Semantic {
+    /// Every semantic.
+    const ALL: [Self; 20] = [
+        Self::Arbitrary,
+        Self::VertexId,
+        Self::InstanceId,
+        Self::Position,
+        Self::RenderTargetArrayIndex,
+        Self::ViewportArrayIndex,
+        Self::ClipDistance,
+        Self::CullDistance,
+        Self::PrimitiveId,
+        Self::SampleIndex,
+        Self::IsFrontFace,
+        Self::Coverage,
+        Self::InnerCoverage,
+        Self::Target,
+        Self::Depth,
+        Self::DepthLessEqual,
+        Self::DepthGreaterEqual,
+        Self::StencilRef,
+        Self::Barycentrics,
+        Self::CullPrimitive,
+    ];
+
+    /// The semantic of the signature parts' system value code `value`.
+    pub fn of_system_value(value: u32) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|semantic| semantic.system_value() == value)
+    }
+
     /// The system value code the signature parts use.
     const fn system_value(self) -> u32 {
         match self {
@@ -91,6 +143,7 @@ impl Semantic {
             Self::DepthGreaterEqual => 67,
             Self::DepthLessEqual => 68,
             Self::StencilRef => 69,
+            Self::InnerCoverage => 70,
         }
     }
 
@@ -377,6 +430,27 @@ impl Records {
 mod tests {
     use super::{Component, Element, Interpolation, Semantic, part, scalars, vectors};
     use crate::signature::Signature;
+
+    /// Every semantic and mode is found by its own code, and no code
+    /// names two of them.
+    #[test]
+    fn finds_codes() {
+        for semantic in Semantic::ALL {
+            assert_eq!(
+                Semantic::of_system_value(semantic.system_value()),
+                Some(semantic)
+            );
+        }
+        let found = (0..=255).filter_map(Semantic::of_system_value).count();
+        assert_eq!(found, Semantic::ALL.len());
+        assert_eq!(Semantic::of_system_value(70), Some(Semantic::InnerCoverage));
+        assert_eq!(Semantic::of_system_value(11), None);
+        for (code, mode) in (0..).zip(Interpolation::ALL) {
+            assert_eq!(mode as u8, code);
+            assert_eq!(Interpolation::of_code(code), Some(mode));
+        }
+        assert_eq!(Interpolation::of_code(8), None);
+    }
 
     /// Validator 1.6's names: a value the programs define has its own
     /// copy of its name, a system value shares the first of its kind's,

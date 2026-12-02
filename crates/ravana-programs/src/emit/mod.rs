@@ -1,8 +1,23 @@
 //! Emission: the binding contract a translated program keeps with the
-//! host, and the builder that makes a program's DXIL and container.
+//! host, the builder that makes a program's DXIL and container, and the
+//! console's signatures as the PC program declares them.
+
+use crate::ShaderError;
 
 pub mod binding;
+pub mod console_signature;
 pub mod program;
 
 #[cfg(test)]
 mod tests;
+
+/// Why a program is not emitted.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EmitError {
+    /// Its console container contradicts itself.
+    #[error(transparent)]
+    Malformed(#[from] ShaderError),
+    /// It declares what the translation does not take.
+    #[error("refused: {0}")]
+    Refused(&'static str),
+}
