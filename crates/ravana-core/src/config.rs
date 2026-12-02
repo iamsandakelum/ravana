@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::console::Console;
+use crate::graphics::Graphics;
 use crate::guard;
 use crate::output::Output;
 use crate::{CoreError, CoreResult};
@@ -67,6 +68,8 @@ pub struct Config {
     pub console: Console,
     /// The output the game makes its picture at.
     pub output: Output,
+    /// The `[graphics]` settings.
+    pub graphics: Graphics,
 }
 
 /// The shape of `ravana.toml`.
@@ -79,6 +82,9 @@ struct FileConfig {
     /// The `[game]` table.
     #[serde(default)]
     game: FileGame,
+    /// The `[graphics]` table.
+    #[serde(default)]
+    graphics: Graphics,
     /// The `[controls]` table, which the input system reads from the same
     /// file; accepted here and left to it.
     #[serde(default, rename = "controls")]
@@ -145,9 +151,14 @@ impl Config {
         file: Option<(PathBuf, FileConfig)>,
         environment: impl Fn(&str) -> Option<OsString>,
     ) -> CoreResult<Self> {
-        let (source, paths, game) = file.map_or(
-            (None, FilePaths::default(), FileGame::default()),
-            |(path, parsed)| (Some(path), parsed.paths, parsed.game),
+        let (source, paths, game, graphics) = file.map_or(
+            (
+                None,
+                FilePaths::default(),
+                FileGame::default(),
+                Graphics::default(),
+            ),
+            |(path, parsed)| (Some(path), parsed.paths, parsed.game, parsed.graphics),
         );
         let console =
             match overrides.console {
@@ -201,6 +212,7 @@ impl Config {
             source,
             console,
             output,
+            graphics,
         })
     }
 
@@ -295,6 +307,7 @@ mod tests {
         Config, ConfigOverrides, FileConfig, FileGame, FilePaths, GameFrom, first_file, places,
     };
     use crate::console::Console;
+    use crate::graphics::Graphics;
     use crate::output::Output;
 
     /// An environment with only `LOCALAPPDATA` set.
@@ -357,6 +370,7 @@ mod tests {
                 console: Some(Console::SeriesS),
                 output: Some(Output::P1080),
             },
+            graphics: Graphics::default(),
             _controls: None,
         };
         let environment = |key: &str| match key {

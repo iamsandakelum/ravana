@@ -3,6 +3,7 @@
 pub mod config;
 pub mod console;
 mod error;
+pub mod graphics;
 pub mod guard;
 pub mod logging;
 pub mod memory;

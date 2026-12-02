@@ -23,6 +23,8 @@ pub(crate) struct Host {
     device: ID3D12Device,
     /// What it supports.
     capabilities: ravana_d3d::probe::Capabilities,
+    /// Bytes of memory the card has of its own.
+    own_memory: u64,
 }
 
 impl Host {
@@ -71,7 +73,13 @@ impl Host {
             adapter,
             device,
             capabilities,
+            own_memory: u64::try_from(description.DedicatedVideoMemory).unwrap_or(0),
         })
+    }
+
+    /// Bytes of memory the card has of its own.
+    pub(crate) const fn own_memory(&self) -> u64 {
+        self.own_memory
     }
 
     /// Bytes in use and the budget Windows grants, of the card's own

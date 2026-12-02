@@ -163,8 +163,9 @@ pub(crate) fn run(config: &Config, options: Options) -> Result<ExitCode> {
 
 /// The game's command: the prepared image `game` in its folder, told where
 /// Ravana's home and the game are, its build, the settings file read, the
-/// console to imitate, the `output` to make unless it makes its own, and
-/// the log `log` to write.
+/// console to imitate, the `output` to make unless it makes its own, the
+/// `[graphics]` settings where Ravana's own environment does not set them,
+/// and the log `log` to write.
 pub(crate) fn game_command(
     config: &Config,
     game: &Prepared,
@@ -189,6 +190,11 @@ pub(crate) fn game_command(
         Some(source) => command.env("RAVANA_CONFIG", source),
         None => command.env_remove("RAVANA_CONFIG"),
     };
+    for (variable, value) in config.graphics.environment() {
+        if std::env::var_os(variable).is_none() {
+            command.env(variable, value);
+        }
+    }
     command
 }
 

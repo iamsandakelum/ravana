@@ -206,6 +206,7 @@ mod tests {
             source: None,
             console: Console::default(),
             output: Output::default(),
+            graphics: ravana_core::graphics::Graphics::default(),
         }
     }
 

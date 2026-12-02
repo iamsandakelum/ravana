@@ -378,7 +378,18 @@ game_dir = 'D:\Games\MyDump'      # your dump
 [game]
 console = "series-x"              # or "series-s"
 output = "auto"                   # or "2160p", "1440p", "1080p"
+
+[graphics]
+vram_limit = "auto"               # or the card memory to plan for, 6 to 24 (GB)
+texture_detail = "auto"           # or "all", or "on-demand"
+dark_areas = 0.8                  # how much of the light estimate dark areas get, 0 to 4
 ```
+
+| Graphics setting | What it does |
+|---|---|
+| `vram_limit` | How much of the card's memory Ravana plans for. `auto` takes what Windows reports for your card. Set it lower if other programs need the card too |
+| `texture_detail` | `all` keeps every texture whole on the card from the moment it is first shown: the sharpest picture, for cards with 12 GB or more. `on-demand` brings detail in as there is room: less card memory, and a texture can look blurred or plain grey for a moment until its detail arrives. `auto` picks `all` on cards of 12 GB or more and `on-demand` below |
+| `dark_areas` | Ray tracing is off, so the light that bounces into shade is estimated from the picture. This is how much of that estimate is used: 0 leaves only the game's own light (dark interiors and shadows), 0.8 is the default, higher values lift shade further |
 
 Unknown keys are refused with a clear message rather than silently ignored.
 When the same setting is given in more than one place, the most specific
@@ -390,6 +401,9 @@ place wins:
 | Ravana's folder | `--home` | `RAVANA_HOME` | `[paths] home` |
 | Console | `--console` | `RAVANA_CONSOLE` | `[game] console` |
 | Output size | | `RAVANA_OUTPUT` | `[game] output` |
+| Card memory to plan for | | `RAVANA_VRAM_BUDGET_MB` | `[graphics] vram_limit` |
+| Texture detail | | `RAVANA_TEXTURE_DETAIL` | `[graphics] texture_detail` |
+| Light in dark areas | | `RAVANA_AMBIENT` | `[graphics] dark_areas` |
 | Settings file | `--config` | `RAVANA_CONFIG` | |
 | Log detail, when a bug report asks for it | | `RAVANA_LOG` | |
 | Start in a window | | `RAVANA_WINDOWED=1` | |

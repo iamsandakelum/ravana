@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
+use ravana_core::graphics::TextureDetail;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1, ID3D12Device10, ID3D12Resource,
@@ -228,11 +229,30 @@ pub(super) fn now_ms() -> u64 {
     crate::budget::now_ms()
 }
 
-/// Whether filled textures wait for their memory and the gate: unless
-/// `RAVANA_TEXTURE_GATE=0`.
+/// Whether filled textures wait for their memory and the gate: as
+/// `RAVANA_TEXTURE_DETAIL` (`[graphics] texture_detail`) says for this
+/// card, never with `RAVANA_TEXTURE_GATE=0`.
 pub(super) fn gate() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RAVANA_TEXTURE_GATE").is_none_or(|value| value != "0"))
+    *ON.get_or_init(|| {
+        if std::env::var_os("RAVANA_TEXTURE_GATE").is_some_and(|value| value == "0") {
+            return false;
+        }
+        let detail = std::env::var("RAVANA_TEXTURE_DETAIL")
+            .ok()
+            .and_then(|text| text.parse::<TextureDetail>().ok())
+            .unwrap_or_default();
+        let card = crate::host::host().map_or(0, crate::host::Host::own_memory);
+        let on_demand = detail.on_demand(card);
+        tracing::info!(
+            target: "d3d12",
+            detail = %detail,
+            card_mib = card >> 20,
+            on_demand,
+            "texture detail"
+        );
+        on_demand
+    })
 }
 
 /// Counts a group of views of a filled texture made to show from level
