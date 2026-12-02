@@ -1,9 +1,8 @@
 //! Addresses: what a scalar or global access's address counts from, and
 //! the constant and computed parts added to it.
 
-use super::origin::Def;
-use super::{Address, Base, Origin, Reason, Site, Tracer, read};
-use crate::front::ir::{Op, Value};
+use super::{Address, Base, Origin, Reason, Site, Tracer};
+use crate::front::ir::{Def, Op, Value};
 use crate::isa::effects::Register;
 use crate::isa::fields::Field;
 use crate::native::RootKind;
@@ -100,7 +99,8 @@ impl Tracer<'_> {
         let (low, high) = self.scalar_pair(op, memory.rsrc)?;
         let term = match memory.soffset {
             None => Origin::Constant(0),
-            Some(Field::Scalar { code, .. }) => read(op, Register::scalar(u16::from(code)))
+            Some(Field::Scalar { code, .. }) => op
+                .read(Register::scalar(u16::from(code)))
                 .map(|value| self.origin(value))
                 .ok_or(Reason::UnknownOffset)?,
             Some(Field::Inline(code)) => super::origin::inline_value(code)
@@ -125,7 +125,7 @@ impl Tracer<'_> {
         if dwords < 2 {
             return Err(Reason::BaseNotInSgprs);
         }
-        let dword = |at: u16| read(op, Register::scalar(u16::from(code) + at));
+        let dword = |at: u16| op.read(Register::scalar(u16::from(code) + at));
         match (dword(0), dword(1)) {
             (Some(low), Some(high)) => Ok((self.origin(low), self.origin(high))),
             _ => Err(Reason::BaseNotInSgprs),
@@ -140,7 +140,7 @@ impl Tracer<'_> {
             return Err(Reason::AddressNotInVgprs);
         };
         let vgpr = |at: u16| {
-            read(op, Register::vector(u16::from(register) + at))
+            op.read(Register::vector(u16::from(register) + at))
                 .map(|value| self.through_copies(Origin::Value(value)))
                 .ok_or(Reason::AddressNotInVgprs)
         };

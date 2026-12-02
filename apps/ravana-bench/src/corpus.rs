@@ -7,9 +7,9 @@
 //! structure builder's programs, kept in its library rather than the
 //! archive, have their user-table loads replaced. Every program form is
 //! seen from one lane too, its lane form timed and its store measured, and
-//! its resources traced with that lane form. The program a container is
-//! translated from gets the front end's verdict, its errors in the order
-//! the translation reports them.
+//! its resources traced with that lane form, and its stage I/O raised.
+//! The program a container is translated from gets the front end's
+//! verdict, its errors in the order the translation reports them.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -27,6 +27,7 @@ use ravana_programs::isa::fields::fields;
 use ravana_programs::isa::{self, Encoding};
 use ravana_programs::lanes::form::LaneForm;
 use ravana_programs::native::{self, Stage};
+use ravana_programs::stage_io::{self, Interpolation, Io};
 use ravana_programs::trace::{self, Trace};
 
 /// The game's shader archive, in its folder.
@@ -117,6 +118,14 @@ struct Tally {
     trace_errors: BTreeMap<String, u64>,
     /// The time the traces took, on every core together.
     trace_seconds: f64,
+    /// Program forms whose stage I/O was raised.
+    raised: u64,
+    /// What their stage I/O holds, in all.
+    held: Held,
+    /// Program forms with no stage I/O, by its error's kind.
+    io_errors: BTreeMap<String, u64>,
+    /// The time raising the stage I/O took, on every core together.
+    io_seconds: f64,
     /// Containers whose program the front end takes.
     taken: u64,
     /// The others, by the kind of the error the translation reports first.
@@ -177,6 +186,12 @@ impl Tally {
         self.trace_seconds += other.trace_seconds;
         for (reason, count) in other.trace_errors {
             *self.trace_errors.entry(reason).or_default() += count;
+        }
+        self.raised += other.raised;
+        self.held.add(other.held);
+        self.io_seconds += other.io_seconds;
+        for (reason, count) in other.io_errors {
+            *self.io_errors.entry(reason).or_default() += count;
         }
         self.taken += other.taken;
         for (reason, count) in other.turned {
@@ -248,6 +263,49 @@ impl Found {
         self.lane_copied += other.lane_copied;
         self.compares += other.compares;
         self.offset_loads += other.offset_loads;
+    }
+}
+
+/// What the stage I/O of programs holds.
+#[derive(Debug, Default, Clone, Copy)]
+struct Held {
+    /// Input values with a meaning.
+    inputs: u64,
+    /// Second halves the hardware interpolates.
+    interpolated: u64,
+    /// Reads of one vertex.
+    vertices: u64,
+    /// Halves evaluated from weights the program computes.
+    weighted: u64,
+    /// Exports.
+    exports: u64,
+}
+
+impl Held {
+    /// What `io` holds.
+    fn of(io: &Io) -> Self {
+        let count = |wanted: fn(&Interpolation) -> bool| {
+            io.interpolations
+                .values()
+                .filter(|record| wanted(record))
+                .count() as u64
+        };
+        Self {
+            inputs: io.inputs.len() as u64,
+            interpolated: count(|record| matches!(record, Interpolation::Interpolated { .. })),
+            vertices: count(|record| matches!(record, Interpolation::Vertex { .. })),
+            weighted: count(|record| matches!(record, Interpolation::Weighted { .. })),
+            exports: io.exports.len() as u64,
+        }
+    }
+
+    /// Adds what other programs' stage I/O holds.
+    const fn add(&mut self, other: Self) {
+        self.inputs += other.inputs;
+        self.interpolated += other.interpolated;
+        self.vertices += other.vertices;
+        self.weighted += other.weighted;
+        self.exports += other.exports;
     }
 }
 
@@ -485,12 +543,19 @@ fn traced(
     (found, began.elapsed().as_secs_f64())
 }
 
+/// The stage I/O of `built`, the program form of `program`, measured.
+fn raised(built: &front::ir::Program, program: &native::Program) -> Timed<Held> {
+    let began = Instant::now();
+    let held = stage_io::raise(built, program).map(|io| Held::of(&io));
+    (held, began.elapsed().as_secs_f64())
+}
+
 /// Builds the program form of `program`, whose code holds `lanes` lane
 /// saves and restores, replaces its user-table loads, makes its forms when
-/// it is a wave64 compute program, its lane form and its trace, and adds
-/// what came of them to the tally. Returns the front end's verdict: the
-/// kind of the error the translation reports first, the trace's before the
-/// lane form's.
+/// it is a wave64 compute program, its lane form, its trace and its stage
+/// I/O, and adds what came of them to the tally. Returns the front end's
+/// verdict: the kind of the error the translation reports first, the
+/// trace's, then the stage I/O's, then the lane form's.
 fn build(program: &native::Program, lanes: u64, tally: &mut Tally) -> Result<(), String> {
     let code = program.patched_code();
     let outcome = std::panic::catch_unwind(|| {
@@ -500,18 +565,29 @@ fn build(program: &native::Program, lanes: u64, tally: &mut Tally) -> Result<(),
             let made = (program.stage == Stage::Cs && program.wave64).then(|| Forms::of(&built));
             let (form, seconds) = self::lanes(&built);
             let traced = traced(&built, program, form.as_ref().ok());
+            let raised = raised(&built, program);
             let seen = form.map(|form| (form.nodes(), form.atoms()));
-            (built, table, made, (seen, seconds), traced)
+            (built, table, made, (seen, seconds), traced, raised)
         })
     });
     match outcome {
-        Ok(Ok((built, table, made, (seen, seconds), (traced, trace_seconds)))) => {
+        Ok(Ok((
+            built,
+            table,
+            made,
+            (seen, seconds),
+            (traced, trace_seconds),
+            (raised, io_seconds),
+        ))) => {
             tally.built += 1;
             tally.lane_seconds += seconds;
             tally.trace_seconds += trace_seconds;
-            let verdict = match (&traced, &seen) {
-                (Err(error), _) | (Ok(_), Err(error)) => Err(kind(error)),
-                (Ok(_), Ok(_)) => Ok(()),
+            tally.io_seconds += io_seconds;
+            let verdict = match (&traced, &raised, &seen) {
+                (Err(error), _, _) | (Ok(_), Err(error), _) | (Ok(_), Ok(_), Err(error)) => {
+                    Err(kind(error))
+                }
+                (Ok(_), Ok(_), Ok(_)) => Ok(()),
             };
             match traced {
                 Ok(found) => {
@@ -519,6 +595,13 @@ fn build(program: &native::Program, lanes: u64, tally: &mut Tally) -> Result<(),
                     tally.found.add(found);
                 }
                 Err(error) => *tally.trace_errors.entry(kind(&error)).or_default() += 1,
+            }
+            match raised {
+                Ok(held) => {
+                    tally.raised += 1;
+                    tally.held.add(held);
+                }
+                Err(error) => *tally.io_errors.entry(kind(&error)).or_default() += 1,
             }
             match seen {
                 Ok((nodes, atoms)) => {
@@ -596,8 +679,7 @@ fn lanes_report(out: &mut String, tally: &Tally) {
     }
 }
 
-/// The rows of the traces of `tally`'s programs and of the front end's
-/// verdicts on its containers.
+/// The rows of the traces of `tally`'s programs.
 fn trace_report(out: &mut String, tally: &Tally) {
     let found = &tally.found;
     let _ = writeln!(
@@ -615,6 +697,29 @@ fn trace_report(out: &mut String, tally: &Tally) {
     for (reason, count) in &tally.trace_errors {
         let _ = writeln!(out, "  {reason} {count}");
     }
+}
+
+/// The rows of the stage I/O of `tally`'s programs.
+fn io_report(out: &mut String, tally: &Tally) {
+    let held = &tally.held;
+    let _ = writeln!(
+        out,
+        "stage I/O {} programs, {} inputs with a meaning, {} interpolated pairs, {} vertex reads, {} weighted halves, {} exports, {:.1} s on all cores",
+        tally.raised,
+        held.inputs,
+        held.interpolated,
+        held.vertices,
+        held.weighted,
+        held.exports,
+        tally.io_seconds
+    );
+    for (reason, count) in &tally.io_errors {
+        let _ = writeln!(out, "  {reason} {count}");
+    }
+}
+
+/// The rows of the front end's verdicts on `tally`'s containers.
+fn verdict_report(out: &mut String, tally: &Tally) {
     let turned: u64 = tally.turned.values().sum();
     let _ = writeln!(
         out,
@@ -697,6 +802,8 @@ fn report(tally: &Tally, builder: &Tally, records: usize, seconds: f64) -> Strin
     forms_report(&mut out, tally);
     lanes_report(&mut out, tally);
     trace_report(&mut out, tally);
+    io_report(&mut out, tally);
+    verdict_report(&mut out, tally);
     let _ = writeln!(out, "not read {}", tally.failed);
     for failure in &tally.failures {
         let _ = writeln!(out, "  {failure}");
@@ -710,6 +817,8 @@ fn report(tally: &Tally, builder: &Tally, records: usize, seconds: f64) -> Strin
     forms_report(&mut out, builder);
     lanes_report(&mut out, builder);
     trace_report(&mut out, builder);
+    io_report(&mut out, builder);
+    verdict_report(&mut out, builder);
     for (reason, count) in &builder.front {
         let _ = writeln!(out, "  {reason} {count}");
     }

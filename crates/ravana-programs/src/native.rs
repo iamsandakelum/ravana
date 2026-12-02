@@ -392,6 +392,25 @@ impl Dispatch {
     pub const fn lds_bytes(&self) -> u32 {
         ((self.rsrc2 >> 15) & 0x1FF) * 512
     }
+
+    /// The SGPRs after the user ones that hold the group id's x, y and z
+    /// and the thread-group info, each when the hardware loads it.
+    pub(crate) fn system_sgprs(&self) -> [Option<u16>; 4] {
+        let mut next = u16::from(self.user_sgprs());
+        [7, 8, 9, 10].map(|bit| {
+            (self.rsrc2 & (1 << bit) != 0).then(|| {
+                next += 1;
+                next - 1
+            })
+        })
+    }
+
+    /// The SGPRs the hardware initializes: the user and system ones, and
+    /// the scratch offset when scratch is on.
+    pub(crate) fn initialized_sgprs(&self) -> u16 {
+        let systems = self.system_sgprs().iter().flatten().map(|_| 1).sum::<u16>();
+        u16::from(self.user_sgprs()) + systems + u16::from(self.rsrc2 & 1 != 0)
+    }
 }
 
 /// A vertex program's attributes, outputs and starting registers.

@@ -2,8 +2,8 @@
 //! constants are seen through, and the scalars `v_readlane_b32` takes back
 //! from the lanes `v_writelane_b32` parked them in.
 
-use super::{Origin, Reason, Site, Tracer, read, value};
-use crate::front::ir::{Op, Phi, Program, Value};
+use super::{Origin, Reason, Site, Tracer, value};
+use crate::front::ir::{Def, Op, Phi, Value};
 use crate::isa::Operand;
 use crate::isa::effects::Register;
 use crate::isa::fields::{Field, NULL};
@@ -18,29 +18,6 @@ pub(super) const COPIES: usize = 16;
 /// The most steps one search for a parked lane takes.
 const LANE_STEPS: u32 = 4096;
 
-/// What defines a value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Def {
-    /// Nothing reached defines it.
-    None,
-    /// The program's entry, in this register.
-    Input(Register),
-    /// A join's phi.
-    Phi {
-        /// The join's block.
-        block: usize,
-        /// The phi's place among the block's phis.
-        index: usize,
-    },
-    /// An instruction's write.
-    Op {
-        /// The instruction.
-        site: Site,
-        /// The write's place among its writes.
-        write: usize,
-    },
-}
-
 /// How a search for a parked lane ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Walk {
@@ -50,36 +27,6 @@ enum Walk {
     Cycle,
     /// Somewhere it cannot follow.
     Lost,
-}
-
-/// What defines each value of `program`.
-pub(super) fn defs(program: &Program) -> Vec<Def> {
-    let mut defs = vec![Def::None; program.values as usize];
-    let mut set = |value: Value, def: Def| {
-        if let Some(slot) = defs.get_mut(value.0 as usize) {
-            *slot = def;
-        }
-    };
-    for &(register, value) in &program.inputs {
-        set(value, Def::Input(register));
-    }
-    for (block, body) in program.blocks.iter().enumerate() {
-        for (index, phi) in body.phis.iter().enumerate() {
-            set(phi.value, Def::Phi { block, index });
-        }
-        for (op, instruction) in body.ops.iter().enumerate() {
-            for (write, &(_, value)) in instruction.writes.iter().enumerate() {
-                set(
-                    value,
-                    Def::Op {
-                        site: Site { block, op },
-                        write,
-                    },
-                );
-            }
-        }
-    }
-    defs
 }
 
 /// The value inline constant `code` stands for in a 32-bit operation: an
@@ -238,9 +185,9 @@ impl<'a> Tracer<'a> {
     fn move_source(&self, op: &Op, dword: u16, wide: bool) -> Option<Origin> {
         match op.fields.sources[0]? {
             Field::Scalar { code, .. } if code == NULL => Some(Origin::Constant(0)),
-            Field::Scalar { code, .. } => {
-                read(op, Register::scalar(u16::from(code) + dword)).map(|value| self.origin(value))
-            }
+            Field::Scalar { code, .. } => op
+                .read(Register::scalar(u16::from(code) + dword))
+                .map(|value| self.origin(value)),
             Field::Literal(literal) if !wide => Some(Origin::Constant(literal)),
             Field::Literal(literal) if literal >> 31 == 0 => {
                 Some(Origin::Constant(if dword == 0 { literal } else { 0 }))
@@ -269,7 +216,7 @@ impl<'a> Tracer<'a> {
         if lane >= self.wave_size() {
             return None;
         }
-        let held = read(op, Register::vector(u16::from(register)))?;
+        let held = op.read(Register::vector(u16::from(register)))?;
         let mut visiting = Vec::new();
         let mut steps = 0;
         match self.parked(
@@ -318,7 +265,7 @@ impl<'a> Tracer<'a> {
                     if written == lane {
                         return lane_data(op).map_or(Walk::Lost, Walk::Found);
                     }
-                    let Some(old) = read(op, Register::vector(u16::from(register))) else {
+                    let Some(old) = op.read(Register::vector(u16::from(register))) else {
                         return Walk::Lost;
                     };
                     current = old;
@@ -466,12 +413,12 @@ impl<'a> Tracer<'a> {
     pub(super) fn operand(&self, op: &Op, index: usize, dword: u16) -> Option<Origin> {
         match op.fields.sources.get(index).copied().flatten()? {
             Field::Scalar { code, .. } if code == NULL => Some(Origin::Constant(0)),
-            Field::Scalar { code, .. } => {
-                read(op, Register::scalar(u16::from(code) + dword)).map(|value| self.origin(value))
-            }
-            Field::Vector { register, .. } => {
-                read(op, Register::vector(u16::from(register) + dword)).map(Origin::Value)
-            }
+            Field::Scalar { code, .. } => op
+                .read(Register::scalar(u16::from(code) + dword))
+                .map(|value| self.origin(value)),
+            Field::Vector { register, .. } => op
+                .read(Register::vector(u16::from(register) + dword))
+                .map(Origin::Value),
             Field::Inline(code) if dword == 0 => inline_value(code).map(Origin::Constant),
             Field::Literal(literal) if dword == 0 => Some(Origin::Constant(literal)),
             _ => None,
@@ -530,7 +477,7 @@ impl<'a> Tracer<'a> {
         let Some(Field::Vector { register, .. }) = op.fields.sources[0] else {
             return None;
         };
-        read(op, Register::vector(u16::from(register)))
+        op.read(Register::vector(u16::from(register)))
     }
 
     /// Whether `origin` is a value held in a VGPR.
@@ -613,9 +560,9 @@ fn inline_source(op: &Op, index: usize) -> Option<u32> {
 fn lane_data(op: &Op) -> Option<Origin> {
     match op.fields.sources[0]? {
         Field::Scalar { code, .. } if code == NULL => Some(Origin::Constant(0)),
-        Field::Scalar { code, .. } => {
-            read(op, Register::scalar(u16::from(code))).map(Origin::Value)
-        }
+        Field::Scalar { code, .. } => op
+            .read(Register::scalar(u16::from(code)))
+            .map(Origin::Value),
         Field::Inline(code) => inline_value(code).map(Origin::Constant),
         Field::Literal(literal) => Some(Origin::Constant(literal)),
         _ => None,

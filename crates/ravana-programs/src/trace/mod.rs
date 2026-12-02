@@ -20,24 +20,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::front::FrontError;
 use crate::front::graph::reverse_postorder;
-use crate::front::ir::{Op, Program, Value};
+use crate::front::ir::{Def, Op, Program, Site, Value};
 use crate::isa::Encoding;
 use crate::isa::effects::Register;
 use crate::isa::fields::Field;
 use crate::lanes::bdd::{MeetCache, Node};
 use crate::lanes::form::LaneForm;
 use crate::native::{RootKind, RootParameter, Stage};
-
-use origin::Def;
-
-/// Where an instruction is in the program form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Site {
-    /// Its block.
-    pub block: usize,
-    /// Its place in the block.
-    pub op: usize,
-}
 
 /// What a register dword holds once copies are seen through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -451,7 +440,7 @@ impl<'a> Tracer<'a> {
             layout,
             stage,
             lanes,
-            defs: origin::defs(program),
+            defs: program.defs(),
             origins: Vec::new(),
             params: Vec::new(),
             place,
@@ -619,7 +608,7 @@ impl<'a> Tracer<'a> {
         if dwords < 4 {
             return None;
         }
-        let word = |dword: u16| read(op, Register::scalar(u16::from(code) + dword));
+        let word = |dword: u16| op.read(Register::scalar(u16::from(code) + dword));
         let first = self.origin(word(1)?);
         let third = self.origin(word(3)?);
         match (first, third) {
@@ -759,12 +748,4 @@ impl<'a> Tracer<'a> {
 /// Value number `index`.
 fn value(index: usize) -> Value {
     Value(u32::try_from(index).unwrap_or(u32::MAX))
-}
-
-/// The value `op` reads from `register`.
-fn read(op: &Op, register: Register) -> Option<Value> {
-    op.reads
-        .iter()
-        .find(|(read, _)| *read == register)
-        .map(|&(_, value)| value)
 }

@@ -3,7 +3,7 @@
 
 use super::address::Sum;
 use super::origin::{inline_integer, inline_value, widened};
-use super::{Facts, Origin, Reason, Source, Tracer, read};
+use super::{Facts, Origin, Reason, Source, Tracer};
 use crate::front::ir::{Op, Value};
 use crate::isa::effects::Register;
 use crate::isa::fields::{Field, NULL};
@@ -36,7 +36,7 @@ impl Tracer<'_> {
         };
         (0..u16::from(dwords))
             .map(|dword| {
-                read(op, Register::scalar(u16::from(code) + dword))
+                op.read(Register::scalar(u16::from(code) + dword))
                     .map(|value| self.origin(value))
                     .ok_or(Reason::NotInSgprs)
             })
@@ -301,7 +301,7 @@ impl Tracer<'_> {
         let (op, dword) = self.result(value)?;
         let name = op.machine.name();
         let wide = name.ends_with("_b64");
-        let scc = read(op, Register::SCC)?;
+        let scc = op.read(Register::SCC)?;
         match name {
             "s_cselect_b32" | "s_cselect_b64" => Some((
                 scc,
@@ -312,7 +312,7 @@ impl Tracer<'_> {
                 let Some(Field::Scalar { code, .. }) = op.fields.destination else {
                     return None;
                 };
-                let old = read(op, Register::scalar(u16::from(code) + dword))?;
+                let old = op.read(Register::scalar(u16::from(code) + dword))?;
                 Some((
                     scc,
                     self.select_operand(op, 0, dword, wide)?,
@@ -328,9 +328,9 @@ impl Tracer<'_> {
     fn select_operand(&self, op: &Op, index: usize, dword: u16, wide: bool) -> Option<Origin> {
         match op.fields.sources.get(index).copied().flatten()? {
             Field::Scalar { code, .. } if code == NULL => Some(Origin::Constant(0)),
-            Field::Scalar { code, .. } => {
-                read(op, Register::scalar(u16::from(code) + dword)).map(|value| self.origin(value))
-            }
+            Field::Scalar { code, .. } => op
+                .read(Register::scalar(u16::from(code) + dword))
+                .map(|value| self.origin(value)),
             Field::Inline(code) if !wide => inline_value(code).map(Origin::Constant),
             Field::Literal(literal) if !wide => Some(Origin::Constant(literal)),
             Field::Inline(code) => {
@@ -425,7 +425,7 @@ impl Tracer<'_> {
                 let Some(Field::Scalar { code, .. }) = op.fields.destination else {
                     break;
                 };
-                let Some(old) = read(op, Register::scalar(u16::from(code))) else {
+                let Some(old) = op.read(Register::scalar(u16::from(code))) else {
                     break;
                 };
                 bits |= 1 << (bit & 31);

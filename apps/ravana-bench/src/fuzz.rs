@@ -6,8 +6,9 @@
 //! garbage. Every damaged shader must be read or turned away with a
 //! reason; one that takes the program form has its user-table loads
 //! replaced, its forms made without early-outs and without skips, its lane
-//! form made or turned away with a reason, and its resources traced with
-//! that lane form and without one. A
+//! form made or turned away with a reason, its resources traced with that
+//! lane form and without one, and its stage I/O raised. Each program of a
+//! damaged container is also prepared whole, as the translation does. A
 //! panic is counted and its first messages printed. Run it with
 //! `--profile checked`, which also panics at integer overflow: the release
 //! build aborts at a panic instead of counting it.
@@ -27,6 +28,8 @@ use ravana_programs::container::{Container, Tag};
 use ravana_programs::front::{self, FrontError, forms, user_table};
 use ravana_programs::lanes::form::LaneForm;
 use ravana_programs::native;
+use ravana_programs::prepare;
+use ravana_programs::stage_io;
 use ravana_programs::trace;
 
 /// The game's shader archive, in its folder.
@@ -101,6 +104,14 @@ struct Tally {
     traces: u64,
     /// Traces turned away, by kind and reason.
     trace_turned: BTreeMap<(&'static str, &'static str), u64>,
+    /// Stage I/O raised.
+    raised: u64,
+    /// Stage I/O turned away, by kind and reason.
+    io_turned: BTreeMap<(&'static str, &'static str), u64>,
+    /// Programs of damaged containers prepared whole.
+    prepared: u64,
+    /// Those turned away, by kind and reason.
+    prepare_turned: BTreeMap<(&'static str, &'static str), u64>,
     /// Damaged shaders that panicked.
     panics: u64,
     /// Which, by container index and damage.
@@ -127,13 +138,21 @@ impl Tally {
         for (reason, count) in other.trace_turned {
             *self.trace_turned.entry(reason).or_default() += count;
         }
+        self.raised += other.raised;
+        for (reason, count) in other.io_turned {
+            *self.io_turned.entry(reason).or_default() += count;
+        }
+        self.prepared += other.prepared;
+        for (reason, count) in other.prepare_turned {
+            *self.prepare_turned.entry(reason).or_default() += count;
+        }
         self.panicked.extend(other.panicked);
         self.panicked.truncate(KEPT);
     }
 
     /// Notes the front end's verdict on one program of `native`; a program
-    /// form has its user-table loads replaced, its forms and lane form made
-    /// and its resources traced.
+    /// form has its user-table loads replaced, its forms and lane form
+    /// made, its resources traced and its stage I/O raised.
     fn verdict(
         &mut self,
         outcome: Result<front::ir::Program, FrontError>,
@@ -157,6 +176,10 @@ impl Tally {
                 if lanes.is_ok() {
                     self.trace(&form, native, None);
                 }
+                match stage_io::raise(&form, native) {
+                    Ok(_) => self.raised += 1,
+                    Err(error) => *self.io_turned.entry(reason(&error)).or_default() += 1,
+                }
             }
             Err(error) => *self.turned.entry(reason(&error)).or_default() += 1,
         }
@@ -173,6 +196,14 @@ impl Tally {
         match trace::trace(form, &native.layout, native.stage, lanes) {
             Ok(_) => self.traces += 1,
             Err(error) => *self.trace_turned.entry(reason(&error)).or_default() += 1,
+        }
+    }
+
+    /// Notes what preparing `native` whole comes to.
+    fn prepare_whole(&mut self, native: &native::Program) {
+        match prepare::prepare(native) {
+            Ok(_) => self.prepared += 1,
+            Err(error) => *self.prepare_turned.entry(reason(&error)).or_default() += 1,
         }
     }
 
@@ -286,8 +317,8 @@ fn programs(container: &[u8]) -> Vec<native::Program> {
         .unwrap_or_default()
 }
 
-/// Reads the damaged container `data` as far as it goes and builds the
-/// program form of each program found.
+/// Reads the damaged container `data` as far as it goes, builds the
+/// program form of each program found and prepares each whole.
 fn read_container(data: &[u8], tally: &mut Tally) {
     let found = programs(data);
     if found.is_empty() {
@@ -299,6 +330,7 @@ fn read_container(data: &[u8], tally: &mut Tally) {
             front::build(&program.patched_code(), program.wave64, program.vgprs),
             program,
         );
+        tally.prepare_whole(program);
     }
 }
 
@@ -416,6 +448,24 @@ fn report(tally: &Tally, containers: usize, seconds: f64) -> String {
         tally.traces
     );
     for ((kind, reason), count) in &tally.trace_turned {
+        let _ = writeln!(out, "  {kind}: {reason} {count}");
+    }
+    let io_turned: u64 = tally.io_turned.values().sum();
+    let _ = writeln!(
+        out,
+        "stage I/O {} raised, {io_turned} turned away",
+        tally.raised
+    );
+    for ((kind, reason), count) in &tally.io_turned {
+        let _ = writeln!(out, "  {kind}: {reason} {count}");
+    }
+    let prepare_turned: u64 = tally.prepare_turned.values().sum();
+    let _ = writeln!(
+        out,
+        "prepared whole {} programs of damaged containers, {prepare_turned} turned away",
+        tally.prepared
+    );
+    for ((kind, reason), count) in &tally.prepare_turned {
         let _ = writeln!(out, "  {kind}: {reason} {count}");
     }
     let _ = writeln!(out, "panics {}", tally.panics);

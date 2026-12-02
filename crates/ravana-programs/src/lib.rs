@@ -1,8 +1,9 @@
 //! The game's shader programs, translated from the console's machine code
 //! to DXIL the PC's driver builds. So far: the archives and containers the
 //! game ships its programs in, the pipeline pack, the RDNA2 machine code
-//! decoded, and the DXIL writer the translation will emit through. Part of
-//! the fresh runtime, which is being written.
+//! decoded, the front end that readies a program for lowering, and the
+//! DXIL writer the translation will emit through. Part of the fresh
+//! runtime, which is being written.
 
 pub mod archive;
 pub mod container;
@@ -15,7 +16,9 @@ pub mod isa;
 pub mod lanes;
 pub mod native;
 pub mod pack;
+pub mod prepare;
 pub mod signature;
+pub mod stage_io;
 pub mod trace;
 
 use zlib_rs::{InflateConfig, ReturnCode, decompress_slice};

@@ -2,13 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Address, Base, Descriptor, Role, Site, Source, Trace, View, Waterfall, trace};
+use super::{Address, Base, Descriptor, Role, Source, Trace, View, Waterfall, trace};
 use crate::encode::{
-    LITERAL, built, ds, global, int, mimg, mubuf, smem, smem_offset, sop1, sop2, sopc, sopk, sopp,
-    vgpr, vop1, vop2, vop3, vopc,
+    LITERAL, built, ds, find, global, input, int, mimg, mubuf, smem, smem_offset, sop1, sop2, sopc,
+    sopk, sopp, vgpr, vop1, vop2, vop3, vopc, written,
 };
 use crate::front::FrontError;
-use crate::front::ir::{Program, Value};
+use crate::front::ir::Program;
 use crate::isa::effects::Register;
 use crate::lanes::form::LaneForm;
 use crate::native::{RootKind, RootParameter, Stage};
@@ -52,44 +52,6 @@ fn traced(
     let lanes = LaneForm::of(&program, &BTreeSet::new(), &BTreeSet::new()).unwrap();
     let found = trace(&program, layout, stage, Some(&lanes));
     (program, found)
-}
-
-/// The site of the `nth` instruction named `name`, in block order.
-fn find(program: &Program, name: &str, nth: usize) -> Site {
-    program
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(block, body)| {
-            body.ops
-                .iter()
-                .enumerate()
-                .map(move |(op, instruction)| (Site { block, op }, instruction.machine.name()))
-        })
-        .filter(|&(_, found)| found == name)
-        .nth(nth)
-        .map(|(site, _)| site)
-        .unwrap()
-}
-
-/// The entry value of `register`.
-fn input(program: &Program, register: Register) -> Value {
-    program
-        .inputs
-        .iter()
-        .find(|(known, _)| *known == register)
-        .map(|&(_, value)| value)
-        .unwrap()
-}
-
-/// The value the instruction at `site` writes to `register`.
-fn written(program: &Program, site: Site, register: Register) -> Value {
-    program.blocks[site.block].ops[site.op]
-        .writes
-        .iter()
-        .find(|(known, _)| *known == register)
-        .map(|&(_, value)| value)
-        .unwrap()
 }
 
 /// The refusal `what` of a trace.

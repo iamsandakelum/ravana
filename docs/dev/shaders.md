@@ -262,8 +262,8 @@ anything:
 
 | Command | What it does |
 |---|---|
-| `corpus <game folder>` | Reads each unique container of the shader archive once, decodes every program and builds its program form: blocks, values written once, scalars parked in VGPR lanes taken back to scalar moves. Makes the forms of every wave64 compute program, the lane form of every program and its resource trace, then reads the console's ray-tracing structure builder, `XboxBvhBuilder.dll` in the game folder, the same way and replaces its user-table loads. Prints programs by stage and wave width, instructions by encoding, refusals by reason, forms, lane forms with the size of their stores, traces, user tables, the containers the front end takes or turns away and why, and the time taken |
-| `fuzz <game folder>` | Damages the first 10,000 unique containers: four copies of each with bytes changed, zeroed or cut off, and four copies of each program's code with words replaced, bits flipped, cut short or run on, sometimes with the wave width or VGPR count changed. Every copy must take the program form or be turned away with a reason; one that takes it also has its user-table loads replaced, its forms made, its lane form made or turned away with a reason, and its resources traced with that lane form and without one |
+| `corpus <game folder>` | Reads each unique container of the shader archive once, decodes every program and builds its program form: blocks, values written once, scalars parked in VGPR lanes taken back to scalar moves. Makes the forms of every wave64 compute program, the lane form of every program, its resource trace and its stage I/O, then reads the console's ray-tracing structure builder, `XboxBvhBuilder.dll` in the game folder, the same way and replaces its user-table loads. Prints programs by stage and wave width, instructions by encoding, refusals by reason, forms, lane forms with the size of their stores, traces, stage I/O, user tables, the containers the front end takes or turns away and why, and the time taken |
+| `fuzz <game folder>` | Damages the first 10,000 unique containers: four copies of each with bytes changed, zeroed or cut off, and four copies of each program's code with words replaced, bits flipped, cut short or run on, sometimes with the wave width or VGPR count changed. Every copy must take the program form or be turned away with a reason; one that takes it also has its user-table loads replaced, its forms made, its lane form made or turned away with a reason, its resources traced with that lane form and without one, and its stage I/O raised. Each program of a damaged container is also prepared whole, as translation does |
 
 Run both with the `checked` profile, a release build that checks integer overflow
 and unwinds from a panic, so every panic is counted. The release profile aborts at
@@ -277,14 +277,19 @@ cargo run --profile checked -p ravana-bench -- fuzz "<game folder>"
 On the supported build all 26,084 programs take the program form and the lane
 form, none refused and none panicking, in 40 seconds on the reference laptop.
 The fuzz turns away 17,847 of its 44,130 damaged programs, each with a reason,
-makes 69,374 forms, 26,283 lane forms and 49,753 traces from the rest, and
-panics on none.
+makes 69,374 forms, 26,283 lane forms, 49,753 traces and 25,396 stage I/Os
+from the rest, and panics on none.
 
 The front end judges the program each container is translated from: the first
-vertex, pixel, compute or mesh program its part lists, with errors in the order
-translation reports them, the trace's before the lane form's. It takes 25,694
-of the 25,889 containers. The other 195 hold only the export and geometry
-programs of a geometry pipeline, which translation turns away.
+vertex, pixel, compute or mesh program its part lists. `prepare.rs` runs the
+steps for one program in translation's order: the program form of the patched
+code, the user-table loads replaced, the lane form, the trace, then the stage
+I/O. A trace still runs without a lane form, refusing descriptors chosen in
+each lane and leaving waterfalls unproven. When more than one step fails, the
+trace's error is the one reported, then the stage I/O's, then the lane form's.
+The front end takes 25,694 of the 25,889 containers. The other 195 hold only
+the export and geometry programs of a geometry pipeline, which translation
+turns away.
 
 A program that needs its waves of 64 run as two PC waves needs a body every
 lane walks, for the barriers of its exchanges and data-share accesses. The
@@ -391,3 +396,62 @@ million accesses and 2.89 million descriptors, with 22,574 waterfall compares,
 of that takes 31 seconds of processor time. The game indexes its heap, not
 tables, so it has no views. The 195 programs refused are all among the
 geometry pipelines' programs, which translation turns away before tracing.
+
+### What registers and exports mean
+
+Before a program starts, the console's hardware loads some of its registers,
+and its exports go to places named only by number. The stage I/O
+(`stage_io/`) gives each a meaning, from the program's stage and the stage
+data its container carries.
+
+| Stage | Loaded before it starts |
+|---|---|
+| Pixel | The VGPRs `SPI_PS_INPUT_ADDR` enables, from v0 in bit order: barycentric weights of seven kinds (two each, three for the pull model), line stipple, position x, y, z and w, front face, the sample id with the other ancillary bits, sample coverage, and the position in fixed point |
+| Vertex | The vertex id in v0, the primitive id in v2 and the instance id in v3, then each loaded attribute channel in its VGPR. Where a channel lands on an id's register, the id wins |
+| Compute | The thread id from v0, as many components as `COMPUTE_PGM_RSRC2` asks for, then the group id and the thread-group info in the SGPRs after the user ones |
+| Mesh | The group's first thread in v5, the same in every lane, and the wave's index in its group in bits 24 to 27 of s3 |
+
+Other stages have no stage I/O of their own: their programs belong to geometry
+pipelines, which translation turns away. A mesh program may read v5 only
+through `v_readfirstlane_b32`. Any other read is refused, unless it is just
+the old value an instruction overwriting v5 keeps in idle lanes. A value that
+reaches a join only over an edge no lane takes, the jump of
+`s_cbranch_execz` or the fall-through of `s_cbranch_execnz`, does not count.
+
+**Interpolation.** A pixel program interpolates an attribute in two halves.
+`v_interp_p1_f32` gives P0 + i × P10, and `v_interp_p2_f32` adds j × P20 to
+its accumulator. The 16-bit `v_interp_p1ll_f16` and `v_interp_p2_f16` work the
+same way. A second half pairs with the first halves its accumulator comes
+from, through joins:
+
+- When its j and their i are the loaded weights of one kind, the PC
+  interpolates the pair in one step.
+- When the program computed a weight itself, every half is worked out the
+  hardware's way, from the attribute's three vertex values.
+- A first half left on its own and read by anything is worked out the same
+  way.
+
+`v_interp_mov_f32` reads one vertex. These are refused:
+
+- a second half without a first;
+- halves of different attributes;
+- an attribute the stage data does not list;
+- any other interpolation instruction.
+
+**Exports.** Targets 0 to 7 are render targets, 8 depth, stencil and sample
+mask, 9 nowhere, 12 to 16 positions and 20 the primitive. Targets 32 to 63 are
+parameters, each found among the outputs the stage data lists, a per-primitive
+one by bit 7 of its number. A vertex program with no outputs still exports
+parameter 0, which nothing reads. Other targets, and parameters the stage data
+does not list, are refused.
+
+On the supported build, the stage I/O of 25,694 programs holds:
+
+- 87,439 inputs with a meaning;
+- 176,286 interpolated pairs;
+- 6,888 vertex reads;
+- 38,548 halves worked out from computed weights;
+- 132,671 exports.
+
+It takes 4.7 seconds of processor time. The only programs refused are the 390
+export and geometry programs of geometry pipelines.

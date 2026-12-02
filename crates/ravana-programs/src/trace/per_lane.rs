@@ -3,9 +3,9 @@
 //! or comes to a join with, seen through the lane form.
 
 use super::descriptor::LEVELS;
-use super::origin::{COPIES, Def};
-use super::{Facts, Origin, Reason, Site, Source, Tracer, read};
-use crate::front::ir::Value;
+use super::origin::COPIES;
+use super::{Facts, Origin, Reason, Site, Source, Tracer};
+use crate::front::ir::{Def, Value};
 use crate::isa::effects::Register;
 use crate::isa::fields::{Field, NULL};
 use crate::lanes::form::LaneExit;
@@ -127,7 +127,7 @@ impl Tracer<'_> {
         let Some(Field::Vector { register, .. }) = op.fields.sources[0] else {
             return None;
         };
-        read(op, Register::vector(u16::from(register)))
+        op.read(Register::vector(u16::from(register)))
     }
 
     /// The origins of the scalars VGPR value `value` may hold through
@@ -168,10 +168,10 @@ impl Tracer<'_> {
                     for field in op.fields.sources.iter().take(sources).flatten() {
                         match *field {
                             Field::Vector { register, .. } => {
-                                stack.extend(read(op, Register::vector(u16::from(register))));
+                                stack.extend(op.read(Register::vector(u16::from(register))));
                             }
                             Field::Scalar { code, .. } if code != NULL => {
-                                if let Some(read) = read(op, Register::scalar(u16::from(code))) {
+                                if let Some(read) = op.read(Register::scalar(u16::from(code))) {
                                     scalars.push(self.origin(read));
                                 }
                             }
@@ -179,7 +179,7 @@ impl Tracer<'_> {
                         }
                     }
                     if let Some(Field::Vector { register, .. }) = op.fields.destination {
-                        stack.extend(read(op, Register::vector(u16::from(register))));
+                        stack.extend(op.read(Register::vector(u16::from(register))));
                     }
                 }
                 Def::Input(_) | Def::None => {}
@@ -202,7 +202,7 @@ impl Tracer<'_> {
         let Some(Field::Scalar { code, .. }) = memory.rsrc else {
             return false;
         };
-        let Some(mut current) = read(op, Register::scalar(u16::from(code))) else {
+        let Some(mut current) = op.read(Register::scalar(u16::from(code))) else {
             return false;
         };
         for _ in 0..COPIES {
@@ -227,7 +227,7 @@ impl Tracer<'_> {
             if from == NULL {
                 return false;
             }
-            let Some(next) = read(op, Register::scalar(u16::from(from) + dword)) else {
+            let Some(next) = op.read(Register::scalar(u16::from(from) + dword)) else {
                 return false;
             };
             current = next;
@@ -352,7 +352,7 @@ impl Tracer<'_> {
             let Some(Field::Scalar { code, .. }) = op.fields.sources[2] else {
                 continue;
             };
-            let Some(low) = read(op, Register::scalar(u16::from(code))) else {
+            let Some(low) = op.read(Register::scalar(u16::from(code))) else {
                 continue;
             };
             let (Some(on), Some(off)) = (self.operand(op, 1, 0), self.operand(op, 0, 0)) else {

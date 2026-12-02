@@ -17,6 +17,38 @@ impl Value {
     pub const UNSET: Self = Self(u32::MAX);
 }
 
+/// Where an instruction is in the program form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Site {
+    /// Its block.
+    pub block: usize,
+    /// Its place in the block.
+    pub op: usize,
+}
+
+/// What defines a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Def {
+    /// Nothing reached defines it.
+    None,
+    /// The program's entry, in this register.
+    Input(Register),
+    /// A join's phi.
+    Phi {
+        /// The join's block.
+        block: usize,
+        /// The phi's place among the block's phis.
+        index: usize,
+    },
+    /// An instruction's write.
+    Op {
+        /// The instruction.
+        site: Site,
+        /// The write's place among its writes.
+        write: usize,
+    },
+}
+
 /// Where a block goes when it ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
@@ -85,6 +117,16 @@ pub struct Op {
     pub writes: Vec<(Register, Value)>,
 }
 
+impl Op {
+    /// The value it reads from `register`.
+    pub(crate) fn read(&self, register: Register) -> Option<Value> {
+        self.reads
+            .iter()
+            .find(|(read, _)| *read == register)
+            .map(|&(_, value)| value)
+    }
+}
+
 /// A run of instructions entered only at its start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
@@ -130,5 +172,40 @@ impl Program {
         for (block, list) in self.blocks.iter_mut().zip(predecessors) {
             block.predecessors = list;
         }
+    }
+
+    /// What defines each value, by value number.
+    pub(crate) fn defs(&self) -> Vec<Def> {
+        let mut defs = vec![Def::None; self.values as usize];
+        let mut set = |value: Value, def: Def| {
+            if let Some(slot) = defs.get_mut(value.0 as usize) {
+                *slot = def;
+            }
+        };
+        for &(register, value) in &self.inputs {
+            set(value, Def::Input(register));
+        }
+        for (block, body) in self.blocks.iter().enumerate() {
+            for (index, phi) in body.phis.iter().enumerate() {
+                set(phi.value, Def::Phi { block, index });
+            }
+            for (op, instruction) in body.ops.iter().enumerate() {
+                for (write, &(_, value)) in instruction.writes.iter().enumerate() {
+                    set(
+                        value,
+                        Def::Op {
+                            site: Site { block, op },
+                            write,
+                        },
+                    );
+                }
+            }
+        }
+        defs
+    }
+
+    /// The instruction at `site`.
+    pub(crate) fn op(&self, site: Site) -> &Op {
+        &self.blocks[site.block].ops[site.op]
     }
 }

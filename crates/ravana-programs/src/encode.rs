@@ -1,8 +1,10 @@
-//! Machine code encoded by opcode name, for the tests.
+//! Machine code encoded by opcode name, and lookups in its program form,
+//! for the tests.
 
 use crate::front::build;
-use crate::front::ir::Program;
+use crate::front::ir::{Program, Site, Value};
 use crate::isa::Encoding;
+use crate::isa::effects::Register;
 
 /// The source field of an inline integer from 0 to 64.
 pub(crate) const fn int(value: u32) -> u32 {
@@ -69,6 +71,39 @@ pub(crate) fn vop3(name: &str, vdst: u32, src0: u32, src1: u32) -> [u32; 2] {
     [
         0xD400_0000 | (opcode(Encoding::Vop3, name) << 16) | vdst,
         src0 | (src1 << 9),
+    ]
+}
+
+/// `name vdst, src0, src1, src2` in the long encoding.
+pub(crate) fn vop3_three(name: &str, vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+    let [head, tail] = vop3(name, vdst, src0, src1);
+    [head, tail | (src2 << 18)]
+}
+
+/// The long encoding's source field of attribute `attr`'s `channel`, its
+/// high 16 bits when `high`.
+pub(crate) fn attribute(attr: u32, channel: u32, high: bool) -> u32 {
+    attr | (channel << 6) | (u32::from(high) << 8)
+}
+
+/// `name vdst, vsrc, attr<attr>.<channel>`: `vsrc` is the weight's VGPR,
+/// or for `v_interp_mov_f32` the vertex, 0 P10, 1 P20 and 2 P0.
+pub(crate) fn vintrp(name: &str, vdst: u32, vsrc: u32, attr: u32, channel: u32) -> u32 {
+    0xC800_0000
+        | (vdst << 18)
+        | (opcode(Encoding::Vintrp, name) << 16)
+        | (attr << 10)
+        | (channel << 8)
+        | vsrc
+}
+
+/// `exp target, sources enable:enable`, with `done` and `compr` as given;
+/// a compressed export's four halves come from `sources[0]` and
+/// `sources[1]`.
+pub(crate) fn exp(target: u32, enable: u32, sources: [u8; 4], done: bool, compr: bool) -> [u32; 2] {
+    [
+        0xF800_0000 | enable | (target << 4) | (u32::from(compr) << 10) | (u32::from(done) << 11),
+        u32::from_le_bytes(sources),
     ]
 }
 
@@ -148,4 +183,43 @@ pub(crate) fn code(words: &[u32]) -> Vec<u8> {
 /// The program form of `words`.
 pub(crate) fn built(words: &[u32], wave64: bool, vgprs: u16) -> Program {
     build(&code(words), wave64, vgprs).unwrap()
+}
+
+/// The site of the `nth` instruction named `name`, in block order.
+pub(crate) fn find(program: &Program, name: &str, nth: usize) -> Site {
+    program
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(block, body)| {
+            body.ops
+                .iter()
+                .enumerate()
+                .map(move |(op, instruction)| (Site { block, op }, instruction.machine.name()))
+        })
+        .filter(|&(_, found)| found == name)
+        .nth(nth)
+        .map(|(site, _)| site)
+        .unwrap()
+}
+
+/// The entry value of `register`.
+pub(crate) fn input(program: &Program, register: Register) -> Value {
+    program
+        .inputs
+        .iter()
+        .find(|(known, _)| *known == register)
+        .map(|&(_, value)| value)
+        .unwrap()
+}
+
+/// The value the instruction at `site` writes to `register`.
+pub(crate) fn written(program: &Program, site: Site, register: Register) -> Value {
+    program
+        .op(site)
+        .writes
+        .iter()
+        .find(|(known, _)| *known == register)
+        .map(|&(_, value)| value)
+        .unwrap()
 }

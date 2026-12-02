@@ -7,10 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::origin::{Def, written_to};
-use super::{Origin, Pending, Reason, Site, Trace, Tracer, Waterfall, read, refusal};
+use super::origin::written_to;
+use super::{Origin, Pending, Reason, Site, Trace, Tracer, Waterfall, refusal};
 use crate::front::FrontError;
-use crate::front::ir::{Exit, Op, Value};
+use crate::front::ir::{Def, Exit, Op, Value};
 use crate::isa::effects::Register;
 use crate::isa::fields::{EXEC, Field};
 use crate::lanes::bdd::Node;
@@ -194,14 +194,14 @@ impl Tracer<'_> {
             };
             (0..dwords)
                 .map(|dword| {
-                    let held = read(op, Register::scalar(u16::from(code) + dword))?;
+                    let held = op.read(Register::scalar(u16::from(code) + dword))?;
                     let first = self.first_lane_read(self.origin(held))?;
                     let site = self.site_of(first)?;
                     if site.block != block || site.op >= index {
                         return None;
                     }
                     let source = self.first_lane_source(first)?;
-                    let lane = read(op, Register::vector(u16::from(register) + dword))?;
+                    let lane = op.read(Register::vector(u16::from(register) + dword))?;
                     (self.through_copies(Origin::Value(source))
                         == self.through_copies(Origin::Value(lane)))
                     .then_some(first)
@@ -232,9 +232,9 @@ impl Tracer<'_> {
 
     /// The EXEC `op` runs under.
     fn exec_mask(&self, op: &Op) -> Option<Mask> {
-        let low = read(op, Register::scalar(u16::from(EXEC)))?;
+        let low = op.read(Register::scalar(u16::from(EXEC)))?;
         let high = if self.program.wave64 {
-            Some(read(op, Register::scalar(u16::from(EXEC) + 1))?)
+            Some(op.read(Register::scalar(u16::from(EXEC) + 1))?)
         } else {
             None
         };
