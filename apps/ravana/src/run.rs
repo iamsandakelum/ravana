@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use ravana_core::{Config, Console, Output, logging, relay};
-use ravana_loader::{FORMAT_VERSION, RUNTIME_DLL, prepare_executable, prepare_library};
+use ravana_loader::{Runtime, prepare_executable, prepare_library};
 use ravana_title::{identity, manifest};
 
 /// The game made ready to start: its folder, its prepared image with the
@@ -104,18 +104,21 @@ pub(crate) fn prepare_game(config: &Config) -> Result<Prepared> {
         || format!("unknown build {}", &hash[..16]),
         |known| format!("{} {}", known.label, known.version),
     );
-    let images = config
-        .cache_dir()
-        .join("images")
-        .join(format!("{}-v{FORMAT_VERSION}", &hash[..16]));
+    let runtime = runtime();
+    let images =
+        config
+            .cache_dir()
+            .join("images")
+            .join(format!("{}-v{}", &hash[..16], runtime.format()));
     config.create_dir(&images)?;
     let image = prepare(
         &executable,
         &images.join(&found.executable),
         &found.executable,
+        runtime,
     )?;
     let libraries = prepare_libraries(game_dir, &executable, &images)?;
-    install_runtime(&images)?;
+    install_runtime(&images, runtime)?;
     Ok(Prepared {
         game_dir: game_dir.to_path_buf(),
         image,
@@ -307,20 +310,29 @@ fn sound() -> String {
     }
 }
 
-/// The prepared executable at `target`, made from `original` unless it is
-/// already there.
+/// The runtime the game is to run on: the fresh one, while it is written,
+/// when `RAVANA_RUNTIME` is `fresh`; else the one it has run on so far.
+fn runtime() -> Runtime {
+    match std::env::var("RAVANA_RUNTIME") {
+        Ok(value) if value.trim().eq_ignore_ascii_case("fresh") => Runtime::Fresh,
+        _ => Runtime::Old,
+    }
+}
+
+/// The prepared executable at `target`, bound to `runtime`, made from
+/// `original` unless it is already there.
 ///
 /// # Errors
 ///
 /// Returns an error when the original cannot be read or prepared, or the
 /// result cannot be written.
-fn prepare(original: &Path, target: &Path, module: &str) -> Result<PathBuf> {
+fn prepare(original: &Path, target: &Path, module: &str, runtime: Runtime) -> Result<PathBuf> {
     if target.is_file() {
         return Ok(target.to_path_buf());
     }
     let bytes =
         std::fs::read(original).with_context(|| format!("reading {}", original.display()))?;
-    let (prepared, _) = prepare_executable(&bytes, module)?;
+    let (prepared, _) = prepare_executable(&bytes, module, runtime)?;
     let partial = target.with_extension("partial");
     std::fs::write(&partial, prepared).with_context(|| format!("writing {}", partial.display()))?;
     std::fs::rename(&partial, target)
@@ -391,16 +403,32 @@ const EMBEDDED_RUNTIME: Option<&[u8]> = Some(include_bytes!(env!("RAVANA_RUNTIME
 #[cfg(not(embedded_runtime))]
 const EMBEDDED_RUNTIME: Option<&[u8]> = None;
 
-/// Puts the runtime library into `images`: the copy built into this program
+/// The fresh runtime library built into this program, in a single-file
+/// build.
+#[cfg(embedded_fresh_runtime)]
+const EMBEDDED_FRESH_RUNTIME: Option<&[u8]> =
+    Some(include_bytes!(env!("RAVANA_FRESH_RUNTIME_PATH")));
+
+/// The fresh runtime library built into this program, in a single-file
+/// build.
+#[cfg(not(embedded_fresh_runtime))]
+const EMBEDDED_FRESH_RUNTIME: Option<&[u8]> = None;
+
+/// Puts `runtime`'s library into `images`: the copy built into this program
 /// in a single-file build, else the library and its symbols from beside
 /// this program.
 ///
 /// # Errors
 ///
 /// Returns an error when the library is missing or cannot be written.
-fn install_runtime(images: &Path) -> Result<()> {
-    if let Some(bytes) = EMBEDDED_RUNTIME {
-        let target = images.join(RUNTIME_DLL);
+fn install_runtime(images: &Path, runtime: Runtime) -> Result<()> {
+    let name = runtime.library();
+    let embedded = match runtime {
+        Runtime::Old => EMBEDDED_RUNTIME,
+        Runtime::Fresh => EMBEDDED_FRESH_RUNTIME,
+    };
+    if let Some(bytes) = embedded {
+        let target = images.join(name);
         let current = std::fs::read(&target).is_ok_and(|existing| existing == bytes);
         if !current {
             std::fs::write(&target, bytes)
@@ -410,18 +438,18 @@ fn install_runtime(images: &Path) -> Result<()> {
     }
     let program = std::env::current_exe().context("locating ravana.exe")?;
     let folder = program.parent().context("ravana.exe has no folder")?;
-    let library = folder.join(RUNTIME_DLL);
+    let library = folder.join(name);
     if !library.is_file() {
         bail!(
-            "{RUNTIME_DLL} is missing beside ravana.exe; build the whole workspace with \
+            "{name} is missing beside ravana.exe; build the whole workspace with \
              `cargo build --release`"
         );
     }
-    std::fs::copy(&library, images.join(RUNTIME_DLL))
+    std::fs::copy(&library, images.join(name))
         .with_context(|| format!("copying {}", library.display()))?;
     let symbols = library.with_extension("pdb");
     if symbols.is_file() {
-        std::fs::copy(&symbols, images.join(RUNTIME_DLL).with_extension("pdb"))
+        std::fs::copy(&symbols, images.join(name).with_extension("pdb"))
             .with_context(|| format!("copying {}", symbols.display()))?;
     }
     Ok(())

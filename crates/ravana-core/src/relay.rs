@@ -23,7 +23,7 @@ use crate::vitals;
 
 /// The environment variable that names the pipe, by its handle's number in
 /// the game process.
-pub const ENV: &str = "RAVANA_RELAY";
+pub const ENV: &str = "RAVANA_PANEL_PIPE";
 
 /// The relay's version, in its first record.
 pub const VERSION: u32 = 1;

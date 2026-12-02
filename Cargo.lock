@@ -473,6 +473,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ravana-graphics"
+version = "1.0.0"
+
+[[package]]
 name = "ravana-hle"
 version = "1.0.0"
 dependencies = [
@@ -515,6 +519,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ravana-platform"
+version = "1.0.0"
+
+[[package]]
+name = "ravana-programs"
+version = "1.0.0"
+
+[[package]]
 name = "ravana-prompts"
 version = "1.0.0"
 dependencies = [
@@ -544,6 +556,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ravana-runtime"
+version = "1.0.0"
+
+[[package]]
 name = "ravana-shader"
 version = "1.0.0"
 dependencies = [
@@ -571,6 +587,10 @@ dependencies = [
  "tempfile",
  "thiserror",
 ]
+
+[[package]]
+name = "ravana-watch"
+version = "1.0.0"
 
 [[package]]
 name = "regex-automata"

@@ -1,6 +1,7 @@
 //! Exports the Optimus hints, embeds the application manifest, the icon and
 //! the version details Windows shows for the program, and, for a
-//! single-file build, the runtime library named by `RAVANA_EMBED_RUNTIME`.
+//! single-file build, the runtime library named by `RAVANA_EMBED_RUNTIME`
+//! and the fresh one named by `RAVANA_EMBED_FRESH_RUNTIME`.
 //! The icon and version details go into a resource file written here, so
 //! no resource compiler is needed.
 
@@ -29,12 +30,25 @@ const STRING_TABLE: &str = "040904B0";
 /// Returns a message when the icon cannot be read or the resource file
 /// cannot be written.
 fn main() -> Result<(), String> {
-    println!("cargo::rustc-check-cfg=cfg(embedded_runtime)");
-    println!("cargo::rerun-if-env-changed=RAVANA_EMBED_RUNTIME");
-    if let Ok(runtime) = std::env::var("RAVANA_EMBED_RUNTIME") {
-        println!("cargo::rerun-if-changed={runtime}");
-        println!("cargo::rustc-cfg=embedded_runtime");
-        println!("cargo::rustc-env=RAVANA_RUNTIME_PATH={runtime}");
+    for (variable, cfg, path) in [
+        (
+            "RAVANA_EMBED_RUNTIME",
+            "embedded_runtime",
+            "RAVANA_RUNTIME_PATH",
+        ),
+        (
+            "RAVANA_EMBED_FRESH_RUNTIME",
+            "embedded_fresh_runtime",
+            "RAVANA_FRESH_RUNTIME_PATH",
+        ),
+    ] {
+        println!("cargo::rustc-check-cfg=cfg({cfg})");
+        println!("cargo::rerun-if-env-changed={variable}");
+        if let Ok(runtime) = std::env::var(variable) {
+            println!("cargo::rerun-if-changed={runtime}");
+            println!("cargo::rustc-cfg={cfg}");
+            println!("cargo::rustc-env={path}={runtime}");
+        }
     }
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let manifest = Path::new(&manifest_dir).join("ravana.exe.manifest");

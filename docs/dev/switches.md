@@ -11,16 +11,25 @@ code reads is named in the README or under `docs/`, and that every name written 
 |---|---|
 | `RAVANA_BUILD` | the hash of the game's executable, which names the build to the runtime |
 | `RAVANA_GAME_FROM` | where the game folder came from, for the runtime's log |
-| `RAVANA_RELAY` | the handle of the pipe the runtime relays its records to the launcher's live panel on |
+| `RAVANA_PANEL_PIPE` | the handle of the pipe the runtime relays its records to the launcher's live panel on |
 | `RAVANA_WARM` | asks the game's process to build pipelines instead of playing: the request the warm-up sends |
 | `RAVANA_WARM_PACK` | the shader pack the warm-up shares with the processes it starts |
 | `RAVANA_WARM_DERIVED` | the derived pipelines the warm-up shares with the processes it starts |
+
+## While the fresh runtime is written
+
+| Variable | What it does |
+|---|---|
+| `RAVANA_RUNTIME=fresh` | makes `ravana run` and `ravana warm` prepare the game for the fresh runtime (`ravana_runtime.dll`, its own image folder) and start it on that. Without it the game runs on the runtime it has run on so far. The variable goes when the fresh runtime takes over |
 
 ## Read when Ravana is built
 
 | Variable | What it carries |
 |---|---|
+| `RAVANA_EMBED_RUNTIME` | set by `cargo xtask dist`: the runtime library to build into `ravana.exe` |
+| `RAVANA_EMBED_FRESH_RUNTIME` | set by `cargo xtask dist`: the fresh runtime library to build into `ravana.exe` |
 | `RAVANA_RUNTIME_PATH` | set by `apps/ravana/build.rs`: the runtime library `ravana.exe` embeds |
+| `RAVANA_FRESH_RUNTIME_PATH` | set by `apps/ravana/build.rs`: the fresh runtime library `ravana.exe` embeds |
 
 ## Input
 

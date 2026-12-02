@@ -1,0 +1,14 @@
+[package]
+name = "ravana-watch"
+description = "What the game writes to its memory, and when: write watch, guards, the fault handler and the notices of the console platform."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

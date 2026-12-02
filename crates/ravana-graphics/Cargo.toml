@@ -1,0 +1,14 @@
+[package]
+name = "ravana-graphics"
+description = "The console's Direct3D 12 on the PC's Direct3D 12."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

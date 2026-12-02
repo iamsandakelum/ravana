@@ -16,11 +16,34 @@ use crate::bytes::{
 };
 use crate::{LoaderError, LoaderResult};
 
-/// Version of the prepared image layout; bump it whenever preparation changes.
-pub const FORMAT_VERSION: u32 = 3;
+/// The runtime library a prepared executable binds itself to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runtime {
+    /// The runtime the game has run on so far, `ravana_rt.dll`.
+    Old,
+    /// The fresh runtime, `ravana_runtime.dll`, while it is written.
+    Fresh,
+}
 
-/// File name of Ravana's runtime library.
-pub const RUNTIME_DLL: &str = "ravana_rt.dll";
+impl Runtime {
+    /// The runtime library's file name.
+    pub const fn library(self) -> &'static str {
+        match self {
+            Self::Old => "ravana_rt.dll",
+            Self::Fresh => "ravana_runtime.dll",
+        }
+    }
+
+    /// The version of the prepared image's layout for this runtime, which
+    /// names its folder in the cache, so the two never share prepared
+    /// images; bump it whenever preparation changes.
+    pub const fn format(self) -> u32 {
+        match self {
+            Self::Old => 3,
+            Self::Fresh => 4,
+        }
+    }
+}
 
 /// Export of the runtime the prepared image enters through.
 pub const RUNTIME_ENTRY: &str = "rv_bootstrap";
@@ -259,13 +282,17 @@ struct DataParts {
 }
 
 /// Returns a prepared copy of the executable `original` named `module`,
-/// and the boot record stored in it.
+/// bound to `runtime`, and the boot record stored in it.
 ///
 /// # Errors
 ///
 /// Returns an error when the image is not a valid PE32+ executable, has no
 /// room for two more section headers, or exports by forwarding.
-pub fn prepare_executable(original: &[u8], module: &str) -> LoaderResult<(Vec<u8>, BootRecord)> {
+pub fn prepare_executable(
+    original: &[u8],
+    module: &str,
+    runtime: Runtime,
+) -> LoaderResult<(Vec<u8>, BootRecord)> {
     let image = Image::parse(original)?;
     let headers = Headers::read(original)?;
     if !headers.has_room_for(2) {
@@ -286,7 +313,7 @@ pub fn prepare_executable(original: &[u8], module: &str) -> LoaderResult<(Vec<u8
     let data_rva = align_up(code_rva + CODE_SIZE, headers.section_alignment)?;
     let exports = named_exports(&image)?;
     let mut data = Layout::new(data_rva);
-    let parts = build_data(&mut data, &boot, &exports, module)?;
+    let parts = build_data(&mut data, &boot, &exports, module, runtime)?;
     let code = entry_jump(code_rva, parts.iat)?;
     let mut out = original.to_vec();
     append_sections(&mut out, &headers, code_rva, &code, data_rva, &data.bytes)?;
@@ -325,13 +352,14 @@ fn named_exports(image: &Image<'_>) -> LoaderResult<Vec<(String, u32)>> {
         .collect()
 }
 
-/// Lays out `.rvdata`: boot record, empty TLS callbacks, imports, driver
-/// hints and the merged export directory.
+/// Lays out `.rvdata`: boot record, empty TLS callbacks, the import of
+/// `runtime`'s entry, driver hints and the merged export directory.
 fn build_data(
     data: &mut Layout,
     boot: &BootRecord,
     exports: &[(String, u32)],
     module: &str,
+    runtime: Runtime,
 ) -> LoaderResult<DataParts> {
     data.put(&boot.encode()?)?;
     debug_assert_eq!(data.bytes.len(), BOOT_SIZE);
@@ -342,7 +370,7 @@ fn build_data(
     let hint_name = data.put(&[0, 0])?;
     data.string(RUNTIME_ENTRY)?;
     data.align(2);
-    let dll_name = data.string(RUNTIME_DLL)?;
+    let dll_name = data.string(runtime.library())?;
     data.align(4);
     data.set_u32(import_descriptors, lookup)?;
     data.set_u32(import_descriptors + 12, dll_name)?;
@@ -576,7 +604,7 @@ fn rewrite_headers(
 mod tests {
     use ravana_pe::{Image, Symbol};
 
-    use super::{RUNTIME_DLL, RUNTIME_ENTRY, prepare_executable, prepare_library};
+    use super::{RUNTIME_ENTRY, Runtime, prepare_executable, prepare_library};
     use crate::BootRecord;
 
     /// Preparing this test executable gives an image that imports only the
@@ -587,11 +615,15 @@ mod tests {
     fn prepares_this_executable() {
         let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
         let before = Image::parse(&original).unwrap();
-        let (prepared, boot) = prepare_executable(&original, "test.exe").unwrap();
+        let (prepared, boot) = prepare_executable(&original, "test.exe", Runtime::Old).unwrap();
         let after = Image::parse(&prepared).unwrap();
         let imports = after.imports().unwrap();
         assert_eq!(imports.len(), 1);
-        assert_eq!(imports[0].name, RUNTIME_DLL);
+        assert_eq!(imports[0].name, Runtime::Old.library());
+        let (fresh, _) = prepare_executable(&original, "test.exe", Runtime::Fresh).unwrap();
+        let fresh_imports = Image::parse(&fresh).unwrap().imports().unwrap();
+        assert_eq!(fresh_imports[0].name, "ravana_runtime.dll");
+        assert_ne!(Runtime::Old.format(), Runtime::Fresh.format());
         assert_eq!(
             imports[0].symbols[0].symbol,
             Symbol::Name(RUNTIME_ENTRY.to_owned())

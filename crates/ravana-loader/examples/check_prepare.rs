@@ -14,7 +14,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(1)
         .ok_or("usage: check_prepare <exe>")?;
     let original = std::fs::read(&path)?;
-    let (prepared, boot) = ravana_loader::prepare_executable(&original, "game.exe")?;
+    let (prepared, boot) =
+        ravana_loader::prepare_executable(&original, "game.exe", ravana_loader::Runtime::Old)?;
     let image = Image::parse(&prepared)?;
     println!(
         "original {} bytes, prepared {} bytes",

@@ -1,0 +1,18 @@
+[package]
+name = "ravana-runtime"
+description = "The fresh runtime library the prepared game executable binds itself to."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[lib]
+name = "ravana_runtime"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[lints]
+workspace = true
