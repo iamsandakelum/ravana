@@ -1,0 +1,140 @@
+//! Lane booleans: the lane form's conditions made as bits in the block
+//! that needs them, from the facts they test.
+
+use super::attempt::{Attempt, Form, UNDEFINED};
+use crate::dxil::{self, Binary, Predicate};
+use crate::front::ir::{Def, Value};
+use crate::lanes::bdd::{Atom, Node};
+
+/// Why a lane's bit of a carry result is missing when nothing made it.
+const CARRY_MASK: &str = "a lane mask from a carry";
+
+/// Why a lane boolean testing a mask held as a number, or a constant set
+/// of lanes, is refused: the lane would need its own bit of the number.
+const OPAQUE_MASK: &str = "a lane mask held as a number";
+
+/// Why a lane boolean testing a variable the store does not hold is
+/// refused.
+const UNKNOWN_FACT: &str = "a lane condition the lane form does not hold";
+
+/// Why a lane-mask join whose join is not a reachable phi is refused.
+const UNJOINED: &str = "a lane-mask join outside a join";
+
+impl Attempt<'_> {
+    /// The lane boolean `node` as a bit in the current block, made once
+    /// per block: the fact its top variable stands for, combined with its
+    /// two branches.
+    ///
+    /// # Errors
+    ///
+    /// Returns why a fact it tests cannot be had.
+    pub(super) fn lane(&mut self, node: Node) -> Result<dxil::Value, &'static str> {
+        if node.is_constant() {
+            return Ok(self.out.module.bool(node == Node::TRUE));
+        }
+        let key = (self.current, node);
+        if let Some(&made) = self.booleans.get(&key) {
+            return Ok(made);
+        }
+        let lanes = self.lanes;
+        let variable = lanes.store.variable(node);
+        let (low, high) = lanes.store.cofactors(node, variable);
+        let fact = self.fact(variable)?;
+        let block = self.current;
+        let made = match (low, high) {
+            (Node::FALSE, Node::TRUE) => fact,
+            (Node::TRUE, Node::FALSE) => self.not(fact),
+            (Node::FALSE, high) => {
+                let high = self.lane(high)?;
+                self.out.module.binary(block, Binary::And, fact, high)
+            }
+            (low, Node::TRUE) => {
+                let low = self.lane(low)?;
+                self.out.module.binary(block, Binary::Or, fact, low)
+            }
+            (low, high) => {
+                let high = self.lane(high)?;
+                let low = self.lane(low)?;
+                self.out.module.select(block, fact, high, low)
+            }
+        };
+        self.booleans.insert(key, made);
+        Ok(made)
+    }
+
+    /// When the lane boolean `node` is exactly the negation of one fact,
+    /// that fact as a bit in the current block.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the fact cannot be had.
+    pub(super) fn negated(&mut self, node: Node) -> Option<Result<dxil::Value, &'static str>> {
+        if node.is_constant() {
+            return None;
+        }
+        let lanes = self.lanes;
+        let variable = lanes.store.variable(node);
+        (lanes.store.cofactors(node, variable) == (Node::TRUE, Node::FALSE))
+            .then(|| self.fact(variable))
+    }
+
+    /// The bit `bit` inverted.
+    pub(super) fn not(&mut self, bit: dxil::Value) -> dxil::Value {
+        let set = self.out.module.bool(true);
+        self.out.module.binary(self.current, Binary::Xor, bit, set)
+    }
+
+    /// The fact `variable` stands for, as a bit in the current block: the
+    /// lane's bit of a vector compare or carry result; an SCC, or a dword
+    /// that is not 0; a lane-mask join's phi; true for whether some lane of
+    /// the quad is in a mask, as the host runs a quad's helper lanes
+    /// itself.
+    fn fact(&mut self, variable: u32) -> Result<dxil::Value, &'static str> {
+        let Some((atom, _)) = self.lanes.store.atom_of(variable) else {
+            return Err(UNKNOWN_FACT);
+        };
+        match atom {
+            Atom::Lane(value) => match self.lane_bits.get(&value) {
+                Some(&bit) => Ok(bit),
+                None => Err(self
+                    .lane_failures
+                    .get(&value)
+                    .copied()
+                    .unwrap_or(CARRY_MASK)),
+            },
+            Atom::Uniform(value) => match self.form(value) {
+                Some(Form::Bit(bit)) => Ok(bit),
+                Some(Form::Number(number)) => {
+                    let zero = self.int(0);
+                    Ok(self
+                        .out
+                        .module
+                        .compare(self.current, Predicate::Ne, number, zero))
+                }
+                Some(Form::Missing(reason)) => Err(reason),
+                None => Err(UNDEFINED),
+            },
+            Atom::Join(value) => self.mask_join(value),
+            Atom::Quad(_) => Ok(self.out.module.bool(true)),
+            Atom::Opaque(_) | Atom::Constant(_) => Err(OPAQUE_MASK),
+        }
+    }
+
+    /// The phi of the lane-mask join `value`, made the first time at the
+    /// start of the join's block and filled at the end.
+    fn mask_join(&mut self, value: Value) -> Result<dxil::Value, &'static str> {
+        if let Some(&(_, phi)) = self.mask_joins.iter().find(|(join, _)| *join == value) {
+            return Ok(phi);
+        }
+        let Some(&Def::Phi { block, .. }) = self.defs.get(value.0 as usize) else {
+            return Err(UNJOINED);
+        };
+        let Some(made) = self.blocks.get(block).copied().flatten() else {
+            return Err(UNJOINED);
+        };
+        let bit = self.out.types.bit;
+        let phi = self.out.module.phi(made, bit);
+        self.mask_joins.push((value, phi));
+        Ok(phi)
+    }
+}

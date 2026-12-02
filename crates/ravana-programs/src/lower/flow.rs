@@ -1,0 +1,439 @@
+//! Control flow: each block's exit as a branch per lane, the round counter
+//! of every loop and the block a lane cut off at its limit leaves by, the
+//! blocks on critical edges, and the joins filled once every block is
+//! lowered.
+
+use super::attempt::{Attempt, DataJoin, Failure, Form, refused};
+use crate::dxil::container::Kind;
+use crate::dxil::{self, Binary, Block, Predicate};
+use crate::front::ir::{Def, Value};
+use crate::hash::FastSet;
+use crate::lanes::bdd::Node;
+use crate::lanes::form::LaneExit;
+
+/// Why a block leaving by an address in registers is refused.
+const INDIRECT: &str = "an indirect jump";
+
+/// Why a branch the whole wave takes together is refused.
+const WAVE_WIDE: &str = "a wave-wide branch";
+
+/// Why a lane-mask join the lane form gives no incoming conditions for is
+/// refused.
+const UNTRACKED_JOIN: &str = "a lane-mask join of an untracked mask";
+
+/// Why a join of SGPR values that an edge brings an SCC into is missing.
+const SCC_WITH_SGPRS: &str = "an SCC joined with SGPR values";
+
+/// Why a join an edge brings a value of the other kind into is missing.
+const MISMATCHED: &str = "a join of mismatched values";
+
+/// Why a lane mask read as a number is missing.
+pub(super) const MASK_AS_DATA: &str = "a lane mask read as data";
+
+impl Attempt<'_> {
+    /// Gives a round counter to every loop header: a reached block that a
+    /// reached block at or after it in reverse postorder goes to.
+    pub(super) fn loop_headers(&mut self, order: &[usize]) {
+        let ir = self.ir;
+        for &block in order {
+            let place = self.place[block];
+            let header = ir.blocks[block]
+                .predecessors
+                .iter()
+                .any(|&from| self.reached(from) && self.place[from] >= place);
+            if header {
+                let int = self.out.types.int;
+                let counter = self.out.module.phi(self.made(block), int);
+                self.counters.insert(block, counter);
+            }
+        }
+    }
+
+    /// The byte offset `block`'s exit is refused at: its last
+    /// instruction's, or the block's own when it has none.
+    fn exit_offset(&self, block: usize) -> u32 {
+        let body = &self.ir.blocks[block];
+        body.ops.last().map_or(body.offset, |op| op.machine.offset)
+    }
+
+    /// Whether going from `from` to `to` closes a loop: `to` is not after
+    /// `from` in reverse postorder.
+    fn closes(&self, from: usize, to: usize) -> bool {
+        self.place[to] <= self.place[from]
+    }
+
+    /// Lowers `block`'s exit from the current block: the end returns, a
+    /// jump goes on, a branch to one block both ways is a jump, a branch
+    /// goes each lane its way, and an address in registers is refused.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an indirect jump, a branch the whole wave takes together,
+    /// and a branch whose condition cannot be had.
+    pub(super) fn exit(&mut self, block: usize) -> Result<(), Failure> {
+        match self.lanes.exits[block] {
+            LaneExit::End => {
+                self.out.module.ret(self.current);
+                Ok(())
+            }
+            LaneExit::Jump(to) => {
+                self.jump(block, to);
+                Ok(())
+            }
+            LaneExit::Branch {
+                taken, not_taken, ..
+            } if taken == not_taken => {
+                self.jump(block, taken);
+                Ok(())
+            }
+            LaneExit::Branch {
+                when,
+                taken,
+                not_taken,
+            } => self.branch(block, when, taken, not_taken),
+            LaneExit::Indirect => Err(refused(self.exit_offset(block), INDIRECT)),
+        }
+    }
+
+    /// Jumps from `from` to `to`: along a loop's closing edge, counts the
+    /// round and goes to the header while below the limit, else to the
+    /// abort block; otherwise straight on, a header's counter starting at
+    /// 0.
+    fn jump(&mut self, from: usize, to: usize) {
+        let target = self.made(to);
+        if self.closes(from, to) {
+            let (next, limit) = self.round(to);
+            let below = self
+                .out
+                .module
+                .compare(self.current, Predicate::ULt, next, limit);
+            let abort = self.abort();
+            self.out.module.branch(self.current, below, target, abort);
+        } else {
+            self.enter(to, self.current);
+            self.out.module.jump(self.current, target);
+        }
+    }
+
+    /// Branches from `from` per lane on `when` to `taken` or `not_taken`.
+    /// A condition that is the negation of one fact branches on the fact
+    /// the other way. A loop's closing edge holds only below the limit
+    /// when taken, and always at the limit when not taken, so that a lane
+    /// at the limit leaves by the other edge. A forward edge into a block
+    /// that more than one block reaches goes through a block of its own.
+    fn branch(
+        &mut self,
+        from: usize,
+        when: Node,
+        taken: usize,
+        not_taken: usize,
+    ) -> Result<(), Failure> {
+        let offset = self.exit_offset(from);
+        if self.lanes.wide.contains(&from) || self.lanes.host.contains(&from) {
+            return Err(refused(offset, WAVE_WIDE));
+        }
+        let (condition, taken, not_taken) = match self.negated(when) {
+            Some(fact) => (fact, not_taken, taken),
+            None => (self.lane(when), taken, not_taken),
+        };
+        let mut condition = condition.map_err(|reason| refused(offset, reason))?;
+        let block = self.current;
+        let taken_closes = self.closes(from, taken);
+        let not_taken_closes = self.closes(from, not_taken);
+        if taken_closes {
+            let (next, limit) = self.round(taken);
+            let below = self.out.module.compare(block, Predicate::ULt, next, limit);
+            condition = self.out.module.binary(block, Binary::And, condition, below);
+        }
+        if not_taken_closes {
+            let (next, limit) = self.round(not_taken);
+            let at = self.out.module.compare(block, Predicate::UGe, next, limit);
+            condition = self.out.module.binary(block, Binary::Or, condition, at);
+        }
+        let taken = self.edge(from, taken, taken_closes);
+        let not_taken = self.edge(from, not_taken, not_taken_closes);
+        self.out.module.branch(block, condition, taken, not_taken);
+        Ok(())
+    }
+
+    /// Counts a round of the loop headed by `header` along an edge from the
+    /// current block: the counter plus one, which the counter takes from
+    /// this block, and the stage's limit.
+    fn round(&mut self, header: usize) -> (dxil::Value, dxil::Value) {
+        let counter = self.counters[&header];
+        let one = self.int(1);
+        let next = self
+            .out
+            .module
+            .binary(self.current, Binary::Add, counter, one);
+        self.out.module.incoming(counter, next, self.current);
+        let limit = self.switches.loop_limit.rounds(self.kind);
+        (next, self.int(limit))
+    }
+
+    /// Gives `to`'s counter, when it heads a loop, 0 from `from`.
+    fn enter(&mut self, to: usize, from: Block) {
+        if let Some(&counter) = self.counters.get(&to) {
+            let zero = self.int(0);
+            self.out.module.incoming(counter, zero, from);
+        }
+    }
+
+    /// The block a branch from `from` goes to for `to`: `to`'s own along a
+    /// loop's closing edge or when no other reached block goes to it;
+    /// otherwise a block of the edge's own that goes on to it.
+    fn edge(&mut self, from: usize, to: usize, closes: bool) -> Block {
+        let target = self.made(to);
+        if closes {
+            return target;
+        }
+        let mut sources: Vec<usize> = self.ir.blocks[to]
+            .predecessors
+            .iter()
+            .copied()
+            .filter(|&source| self.reached(source))
+            .collect();
+        sources.sort_unstable();
+        sources.dedup();
+        if sources.len() < 2 {
+            self.enter(to, self.current);
+            return target;
+        }
+        let edge = self.out.module.block();
+        self.out.module.jump(edge, target);
+        self.enter(to, edge);
+        self.edges.insert((from, to), edge);
+        edge
+    }
+
+    /// The block a lane cut off at a loop's limit leaves by, made once: it
+    /// returns.
+    fn abort(&mut self) -> Block {
+        if let Some(abort) = self.abort {
+            return abort;
+        }
+        let abort = self.out.module.block();
+        self.out.module.ret(abort);
+        self.abort = Some(abort);
+        abort
+    }
+
+    /// The block the edge from `from` to `to` arrives from: the edge's own
+    /// block, else the block `from` ended in.
+    fn arrival(&self, from: usize, to: usize) -> Block {
+        self.edges
+            .get(&(from, to))
+            .copied()
+            .or(self.tails[from])
+            .unwrap_or(self.out.entry)
+    }
+
+    /// The reached predecessors of `block`, each once, with the place of
+    /// its first edge among the block's edges.
+    fn sources(&self, block: usize) -> Vec<(usize, usize)> {
+        let predecessors = &self.ir.blocks[block].predecessors;
+        predecessors
+            .iter()
+            .enumerate()
+            .filter(|&(edge, from)| self.reached(*from) && !predecessors[..edge].contains(from))
+            .map(|(edge, &from)| (edge, from))
+            .collect()
+    }
+
+    /// Fills the joins: the lane-mask joins with the condition each edge
+    /// brings, then the joins of register values.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a lane-mask join whose conditions cannot be had, and asks
+    /// for another attempt when a join read needs a value an edge cannot
+    /// bring.
+    pub(super) fn fill_joins(&mut self) -> Result<(), Failure> {
+        let mut at = 0;
+        while let Some(&(value, phi)) = self.mask_joins.get(at) {
+            self.fill_mask(value, phi)?;
+            at += 1;
+        }
+        let read = self.read();
+        for join in std::mem::take(&mut self.data_joins) {
+            self.fill_data(join, &read)?;
+        }
+        Ok(())
+    }
+
+    /// Fills the lane-mask join `value`'s phi `phi` with the condition the
+    /// lane form gives each edge, made in the block the edge arrives from.
+    /// A branch to the join both ways brings the taken edge's condition
+    /// where the branch is taken and the other edge's elsewhere.
+    fn fill_mask(&mut self, value: Value, phi: dxil::Value) -> Result<(), Failure> {
+        let (ir, lanes) = (self.ir, self.lanes);
+        let Some(&Def::Phi { block, .. }) = self.defs.get(value.0 as usize) else {
+            return Err(refused(0, UNTRACKED_JOIN));
+        };
+        let Some(incoming) = lanes.joins.get(&value) else {
+            return Err(refused(0, UNTRACKED_JOIN));
+        };
+        let predecessors = &ir.blocks[block].predecessors;
+        let condition = |attempt: &mut Self, edge: usize| {
+            let node = incoming.get(edge).copied().ok_or(UNTRACKED_JOIN)?;
+            attempt.lane(node)
+        };
+        for (edge, from) in self.sources(block) {
+            self.current = self.arrival(from, block);
+            let second = predecessors[edge + 1..]
+                .iter()
+                .position(|&other| other == from)
+                .map(|offset| edge + 1 + offset);
+            let made = match (second, lanes.exits[from]) {
+                (Some(second), LaneExit::Branch { when, .. }) => {
+                    condition(self, edge).and_then(|taken| {
+                        let not_taken = condition(self, second)?;
+                        let when = self.lane(when)?;
+                        Ok(self.out.module.select(self.current, when, taken, not_taken))
+                    })
+                }
+                _ => condition(self, edge),
+            };
+            let made = made.map_err(|reason| refused(0, reason))?;
+            self.out.module.incoming(phi, made, self.current);
+        }
+        Ok(())
+    }
+
+    /// The joins whose values must be had: those read, and with strict
+    /// joins every join feeding one of them.
+    fn read(&self) -> FastSet<Value> {
+        let mut read = self.read_joins.clone();
+        if !self.switches.strict_joins {
+            return read;
+        }
+        let mut pending: Vec<Value> = read.iter().copied().collect();
+        while let Some(value) = pending.pop() {
+            let Some(&Def::Phi { block, index }) = self.defs.get(value.0 as usize) else {
+                continue;
+            };
+            for &argument in &self.ir.blocks[block].phis[index].arguments {
+                let fed = matches!(self.defs.get(argument.0 as usize), Some(Def::Phi { .. }));
+                if fed && read.insert(argument) {
+                    pending.push(argument);
+                }
+            }
+        }
+        read
+    }
+
+    /// Fills the register join `join` with the value each edge brings,
+    /// `read` naming the joins whose values must be had.
+    fn fill_data(&mut self, join: DataJoin, read: &FastSet<Value>) -> Result<(), Failure> {
+        let ir = self.ir;
+        let phi = &ir.blocks[join.block].phis[join.index];
+        let numbers = !join.bit
+            && !self.is_mask(phi.value)
+            && phi
+                .arguments
+                .iter()
+                .any(|&argument| matches!(self.known(argument), Some(Form::Number(_))));
+        let shape = Incoming {
+            bit: join.bit,
+            read: read.contains(&phi.value),
+            numbers,
+        };
+        for (edge, from) in self.sources(join.block) {
+            let brought =
+                self.brought(phi.arguments[edge], shape)
+                    .map_err(|reason| Failure::Retry {
+                        join: phi.value,
+                        reason,
+                    })?;
+            let arrival = self.arrival(from, join.block);
+            self.out.module.incoming(join.phi, brought, arrival);
+        }
+        Ok(())
+    }
+
+    /// The form of `value` made so far.
+    fn known(&self, value: Value) -> Option<Form> {
+        self.values.get(value.0 as usize).copied().flatten()
+    }
+
+    /// What an edge brings into a join shaped `shape` for its argument
+    /// `value`: a value of the join's kind as it is; into a join of numbers
+    /// a missing argument no program reads as a number as 0; into a join
+    /// not read anything else as 0 or false.
+    ///
+    /// # Errors
+    ///
+    /// For a join read, why the argument is missing or of the other kind.
+    fn brought(&mut self, value: Value, shape: Incoming) -> Result<dxil::Value, &'static str> {
+        let form = if shape.read {
+            self.lookup(value)
+        } else {
+            self.known(value)
+        };
+        let unmade = matches!(form, Some(Form::Missing(_)) | None);
+        match (form, shape.bit) {
+            (Some(Form::Number(number)), false) => return Ok(number),
+            (Some(Form::Bit(bit)), true) => return Ok(bit),
+            _ if unmade && shape.numbers && self.dead(value, &mut FastSet::default()) => {
+                return Ok(self.int(0));
+            }
+            _ if !shape.read => {
+                return Ok(if shape.bit {
+                    self.out.module.bool(false)
+                } else {
+                    self.int(0)
+                });
+            }
+            _ => {}
+        }
+        let compute = self.kind == Kind::Compute;
+        if unmade && !shape.bit && compute && self.is_mask(value) {
+            return Err(MASK_AS_DATA);
+        }
+        if shape.bit && compute && self.lanes.some_lane.contains_key(&value) {
+            return Err(MASK_AS_DATA);
+        }
+        Err(match form {
+            Some(Form::Bit(_)) => SCC_WITH_SGPRS,
+            Some(Form::Missing(reason)) => reason,
+            Some(Form::Number(_)) | None => MISMATCHED,
+        })
+    }
+
+    /// Whether `value` is a dword of a lane mask the lane form follows.
+    pub(super) fn is_mask(&self, value: Value) -> bool {
+        self.lanes.masks.contains_key(&value) || self.lanes.highs.contains_key(&value)
+    }
+
+    /// Whether no program reads `value` as a number: a lane mask's dword
+    /// outside a compute program, where masks are never numbers, or a join
+    /// of only such values over the edges reached, a join met again on the
+    /// way counting as one. `seen` holds the joins on the way.
+    fn dead(&self, value: Value, seen: &mut FastSet<Value>) -> bool {
+        if !seen.insert(value) {
+            return true;
+        }
+        if self.is_mask(value) && self.kind != Kind::Compute {
+            return true;
+        }
+        let Some(&Def::Phi { block, index }) = self.defs.get(value.0 as usize) else {
+            return false;
+        };
+        let arguments = &self.ir.blocks[block].phis[index].arguments;
+        self.sources(block)
+            .into_iter()
+            .all(|(edge, _)| self.dead(arguments[edge], seen))
+    }
+}
+
+/// What a register join is, for what its edges may bring.
+#[derive(Debug, Clone, Copy)]
+struct Incoming {
+    /// Whether it joins SCC bits rather than dwords.
+    bit: bool,
+    /// Whether its value must be had.
+    read: bool,
+    /// Whether it joins numbers: dwords, not of a lane mask, one of them a
+    /// number already.
+    numbers: bool,
+}

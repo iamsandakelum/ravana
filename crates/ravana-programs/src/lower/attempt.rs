@@ -1,0 +1,442 @@
+//! One attempt at lowering a program: the state it keeps, made afresh for
+//! each attempt, the walk over the blocks in reverse postorder and the
+//! instructions taken in turn.
+
+use std::collections::BTreeMap;
+
+use super::options::LowerSwitches;
+use super::{LowerInput, LowerOutput, Refusal, UserDword};
+use crate::dxil::container::Kind;
+use crate::dxil::op::Operation;
+use crate::dxil::{self, Binary, Block, Predicate};
+use crate::emit::program::{Program as Builder, Shape};
+use crate::front::graph::reverse_postorder;
+use crate::front::ir::{Def, Op, Program, Value};
+use crate::front::user_table;
+use crate::hash::{FastMap, FastSet};
+use crate::isa::Encoding;
+use crate::isa::effects::Register;
+use crate::isa::fields::EXEC;
+use crate::lanes::bdd::Node;
+use crate::lanes::form::LaneForm;
+use crate::native::{self, Stage, StageIo};
+use crate::stage_io::Io;
+use crate::trace::Trace;
+
+/// Why an EXEC join is missing: the lane form keeps the lanes, not EXEC.
+const LANE_MASK: &str = "a lane mask";
+
+/// Why a program of a stage the lowering does not take is refused.
+const STAGE: &str = "a stage the lowering does not take";
+
+/// Why a non-global flat access is refused.
+const FLAT: &str = "flat memory";
+
+/// Why a value nothing defines is missing.
+pub(super) const UNDEFINED: &str = "a value nothing defines";
+
+/// What an IR value is in the program being built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Form {
+    /// A 32-bit integer.
+    Number(dxil::Value),
+    /// A bit: an SCC.
+    Bit(dxil::Value),
+    /// None the program can have, for this reason.
+    Missing(&'static str),
+}
+
+/// How an attempt ends without a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Failure {
+    /// The program cannot be lowered.
+    Refused(Refusal),
+    /// The program must be lowered again with `join` missing.
+    Retry {
+        /// The join's value.
+        join: Value,
+        /// Why it is missing.
+        reason: &'static str,
+    },
+}
+
+/// The failure that refuses the program at byte `offset` for `reason`.
+pub(super) const fn refused(offset: u32, reason: &'static str) -> Failure {
+    Failure::Refused(Refusal { offset, reason })
+}
+
+/// A join of register values, filled once every block is lowered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DataJoin {
+    /// The join's block.
+    pub(super) block: usize,
+    /// Its place among the block's phis.
+    pub(super) index: usize,
+    /// The phi made for it.
+    pub(super) phi: dxil::Value,
+    /// Whether it joins SCC bits rather than dwords.
+    pub(super) bit: bool,
+}
+
+/// One attempt's state.
+#[derive(Debug)]
+pub(super) struct Attempt<'a> {
+    /// The native program.
+    pub(super) native: &'a native::Program,
+    /// Its program form.
+    pub(super) ir: &'a Program,
+    /// The program seen from one lane.
+    pub(super) lanes: &'a LaneForm,
+    /// Where its resources come from.
+    pub(super) trace: &'a Trace,
+    /// What its input registers mean.
+    pub(super) io: &'a Io,
+    /// The switches in force.
+    pub(super) switches: LowerSwitches,
+    /// The joins declared missing, with why.
+    pub(super) missing: &'a BTreeMap<Value, &'static str>,
+    /// The program being built.
+    pub(super) out: Builder,
+    /// Its kind.
+    pub(super) kind: Kind,
+    /// Whether it keeps its root parameters in a user table.
+    pub(super) spilled: bool,
+    /// What defines each IR value.
+    pub(super) defs: Vec<Def>,
+    /// Each IR value's form once made.
+    pub(super) values: Vec<Option<Form>>,
+    /// The block made for each reachable IR block.
+    pub(super) blocks: Vec<Option<Block>>,
+    /// The block each lowered IR block ended in.
+    pub(super) tails: Vec<Option<Block>>,
+    /// Each IR block's place in reverse postorder; `usize::MAX` for one
+    /// not reached.
+    pub(super) place: Vec<usize>,
+    /// The block instructions are emitted into.
+    pub(super) current: Block,
+    /// The lane booleans made, by the block made in and the boolean.
+    pub(super) booleans: FastMap<(Block, Node), dxil::Value>,
+    /// The lane's bit of each vector compare or carry result made, by the
+    /// result's low dword.
+    pub(super) lane_bits: FastMap<Value, dxil::Value>,
+    /// Why a vector compare could not make its lane's bit, by the result's
+    /// low dword.
+    pub(super) lane_failures: FastMap<Value, &'static str>,
+    /// The phi made for each lane-mask join, by the join's value, in the
+    /// order made.
+    pub(super) mask_joins: Vec<(Value, dxil::Value)>,
+    /// The joins of register values, in the order made.
+    pub(super) data_joins: Vec<DataJoin>,
+    /// The joins some instruction or branch read.
+    pub(super) read_joins: FastSet<Value>,
+    /// The dwords of user data read, by index.
+    pub(super) user_data: BTreeMap<u32, UserDword>,
+    /// Each loop header's round counter.
+    pub(super) counters: BTreeMap<usize, dxil::Value>,
+    /// The block made on each critical edge, by its ends.
+    pub(super) edges: FastMap<(usize, usize), Block>,
+    /// The block a lane cut off at a loop's limit leaves by, once made.
+    pub(super) abort: Option<Block>,
+}
+
+impl<'a> Attempt<'a> {
+    /// A fresh attempt at the program `input` names, with the joins in
+    /// `missing` missing from the start.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a program of a stage the lowering does not take.
+    pub(super) fn new(
+        input: &LowerInput<'a>,
+        missing: &'a BTreeMap<Value, &'static str>,
+    ) -> Result<Self, Refusal> {
+        let native = input.native;
+        let shape = shape(native).ok_or(Refusal {
+            offset: 0,
+            reason: STAGE,
+        })?;
+        let out = Builder::new(shape, input.host.null_slot);
+        let prepared = input.prepared;
+        let ir = &prepared.program;
+        let blocks = ir.blocks.len();
+        Ok(Self {
+            native,
+            ir,
+            lanes: &prepared.lanes,
+            trace: &prepared.trace,
+            io: &prepared.io,
+            switches: input.switches,
+            missing,
+            kind: out.kind(),
+            current: out.entry,
+            out,
+            spilled: user_table::has_table(native),
+            defs: ir.defs(),
+            values: vec![None; ir.values as usize],
+            blocks: vec![None; blocks],
+            tails: vec![None; blocks],
+            place: vec![usize::MAX; blocks],
+            booleans: FastMap::default(),
+            lane_bits: FastMap::default(),
+            lane_failures: FastMap::default(),
+            mask_joins: Vec::new(),
+            data_joins: Vec::new(),
+            read_joins: FastSet::default(),
+            user_data: BTreeMap::new(),
+            counters: BTreeMap::new(),
+            edges: FastMap::default(),
+            abort: None,
+        })
+    }
+
+    /// Lowers the program and finishes it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Attempt::walk`].
+    pub(super) fn run(mut self) -> Result<LowerOutput, Failure> {
+        self.walk()?;
+        Ok(LowerOutput {
+            user_data: self.user_data.into_values().collect(),
+            finished: self.out.finish(self.switches.optimisation.passes()),
+        })
+    }
+
+    /// Lowers every block: a block for each reachable block, the counters
+    /// of the loops, the input registers in the entry block, every block in
+    /// reverse postorder, then the joins.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of an effect or branch that needs what the
+    /// program cannot have, or a join found missing late.
+    pub(super) fn walk(&mut self) -> Result<(), Failure> {
+        let (order, place) = reverse_postorder(self.ir);
+        self.place = place;
+        for &block in &order {
+            self.blocks[block] = Some(self.out.module.block());
+        }
+        self.loop_headers(&order);
+        self.inputs();
+        for &block in &order {
+            self.block(block)?;
+        }
+        self.fill_joins()?;
+        let entry = self.out.entry;
+        match order.first().and_then(|&first| self.blocks[first]) {
+            Some(first) => self.out.module.jump(entry, first),
+            None => self.out.module.ret(entry),
+        }
+        Ok(())
+    }
+
+    /// The block made for the reachable IR block `block`.
+    pub(super) fn made(&self, block: usize) -> Block {
+        self.blocks[block].unwrap_or(self.out.entry)
+    }
+
+    /// Whether `block` is reached from the entry.
+    pub(super) fn reached(&self, block: usize) -> bool {
+        self.place
+            .get(block)
+            .is_some_and(|&place| place != usize::MAX)
+    }
+
+    /// Lowers the reachable `block`: its joins, its instructions, then its
+    /// exit.
+    fn block(&mut self, block: usize) -> Result<(), Failure> {
+        self.current = self.made(block);
+        self.phis(block);
+        let ir = self.ir;
+        for op in &ir.blocks[block].ops {
+            self.instruction(op)?;
+        }
+        self.tails[block] = Some(self.current);
+        self.exit(block)
+    }
+
+    /// Makes `block`'s joins: an EXEC join is missing, one declared
+    /// missing too, an SCC join a bit phi and any other a dword phi, each
+    /// filled at the end.
+    fn phis(&mut self, block: usize) {
+        let ir = self.ir;
+        for (index, phi) in ir.blocks[block].phis.iter().enumerate() {
+            let exec = [EXEC, EXEC + 1].map(|code| Register::scalar(u16::from(code)));
+            let form = if exec.contains(&phi.register) {
+                Form::Missing(LANE_MASK)
+            } else if let Some(&reason) = self.missing.get(&phi.value) {
+                Form::Missing(reason)
+            } else {
+                let bit = phi.register == Register::SCC;
+                let ty = if bit {
+                    self.out.types.bit
+                } else {
+                    self.out.types.int
+                };
+                let made = self.out.module.phi(self.current, ty);
+                self.data_joins.push(DataJoin {
+                    block,
+                    index,
+                    phi: made,
+                    bit,
+                });
+                if bit {
+                    Form::Bit(made)
+                } else {
+                    Form::Number(made)
+                }
+            };
+            self.set(phi.value, form);
+        }
+    }
+
+    /// Lowers the instruction `op`. When it fails, an effect refuses the
+    /// program at its offset; otherwise every value it writes is missing
+    /// for the reason, which is also why a lane's bit of it is.
+    fn instruction(&mut self, op: &'a Op) -> Result<(), Failure> {
+        let Err(reason) = self.dispatch(op) else {
+            return Ok(());
+        };
+        if has_effect(op) {
+            return Err(refused(op.machine.offset, reason));
+        }
+        for &(_, value) in &op.writes {
+            self.set(value, Form::Missing(reason));
+            self.lane_failures.insert(value, reason);
+        }
+        Ok(())
+    }
+
+    /// Lowers `op` by its encoding: the scalar ALU; program control, which
+    /// emits nothing as branches are the blocks' exits; flat memory other
+    /// than global, refused; anything else refused by its name.
+    fn dispatch(&mut self, op: &'a Op) -> Result<(), &'static str> {
+        match op.machine.encoding {
+            Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => self.scalar(op),
+            Encoding::Sopp if op.machine.name() != "s_barrier" => Ok(()),
+            Encoding::Flat | Encoding::Scratch => Err(FLAT),
+            _ => Err(op.machine.name()),
+        }
+    }
+
+    /// Records `form` for `value`.
+    pub(super) fn set(&mut self, value: Value, form: Form) {
+        if let Some(slot) = self.values.get_mut(value.0 as usize) {
+            *slot = Some(form);
+        }
+    }
+
+    /// The form of `value`, made now if it is an input made on first
+    /// read; a join read is recorded as read.
+    pub(super) fn form(&mut self, value: Value) -> Option<Form> {
+        if matches!(self.defs.get(value.0 as usize), Some(Def::Phi { .. })) {
+            self.read_joins.insert(value);
+        }
+        self.lookup(value)
+    }
+
+    /// The form of `value`, made now if it is an input made on first
+    /// read.
+    pub(super) fn lookup(&mut self, value: Value) -> Option<Form> {
+        if let Some(form) = self.values.get(value.0 as usize).copied().flatten() {
+            return Some(form);
+        }
+        let made = self.parameter(value)?;
+        self.set(value, made);
+        Some(made)
+    }
+
+    /// The dword `value` holds, a bit widened.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the value is missing.
+    pub(super) fn number(&mut self, value: Value) -> Result<dxil::Value, &'static str> {
+        match self.form(value) {
+            Some(Form::Number(number)) => Ok(number),
+            Some(Form::Bit(bit)) => Ok(self.widen(bit)),
+            Some(Form::Missing(reason)) => Err(reason),
+            None => Err(UNDEFINED),
+        }
+    }
+
+    /// The bit `bit` as a dword, 0 or 1.
+    pub(super) fn widen(&mut self, bit: dxil::Value) -> dxil::Value {
+        let int = self.out.types.int;
+        self.out
+            .module
+            .cast(self.current, dxil::Cast::ZExt, bit, int)
+    }
+
+    /// The dword constant `value`.
+    pub(super) fn int(&mut self, value: u32) -> dxil::Value {
+        self.out.module.i32(value)
+    }
+
+    /// `a op b` in the current block.
+    pub(super) fn binary(&mut self, op: Binary, a: dxil::Value, b: dxil::Value) -> dxil::Value {
+        self.out.module.binary(self.current, op, a, b)
+    }
+
+    /// Whether `a` and `b` meet `predicate`, in the current block.
+    pub(super) fn compare(
+        &mut self,
+        predicate: Predicate,
+        a: dxil::Value,
+        b: dxil::Value,
+    ) -> dxil::Value {
+        self.out.module.compare(self.current, predicate, a, b)
+    }
+
+    /// `if_true` where `condition` holds, else `if_false`, in the current
+    /// block.
+    pub(super) fn select(
+        &mut self,
+        condition: dxil::Value,
+        if_true: dxil::Value,
+        if_false: dxil::Value,
+    ) -> dxil::Value {
+        self.out
+            .module
+            .select(self.current, condition, if_true, if_false)
+    }
+
+    /// The integer operation `operation` of the dword `a`, in the current
+    /// block.
+    pub(super) fn unary(&mut self, operation: Operation, a: dxil::Value) -> dxil::Value {
+        let int = self.out.types.int;
+        let function = self.out.module.operation(operation, int, int, &[int]);
+        self.out
+            .module
+            .call_operation(self.current, function, operation, &[a])
+    }
+}
+
+/// The shape of the program `native` is: its kind and what that kind
+/// needs; none for a stage the lowering does not take.
+fn shape(native: &native::Program) -> Option<Shape> {
+    match (native.stage, &native.io) {
+        (Stage::Cs, StageIo::Compute(dispatch)) => Some(Shape::Compute {
+            threads: dispatch.threads,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether `op` has an effect, so that the program fails when it does:
+/// an export, a global or flat access other than a global load, a store
+/// or atomic of any kind, a barrier, or a local data share access other
+/// than a read, a swizzle or a permute.
+fn has_effect(op: &Op) -> bool {
+    let name = op.machine.name();
+    match op.machine.encoding {
+        Encoding::Exp => true,
+        Encoding::Global | Encoding::Flat | Encoding::Scratch => !name.starts_with("global_load_"),
+        Encoding::Ds => {
+            !(name.starts_with("ds_read")
+                || name.starts_with("ds_swizzle")
+                || name.contains("permute"))
+        }
+        _ => name.contains("store") || name.contains("atomic") || name == "s_barrier",
+    }
+}

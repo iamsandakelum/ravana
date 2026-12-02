@@ -2,8 +2,9 @@
 //! to DXIL the PC's driver builds. So far: the archives and containers the
 //! game ships its programs in, the pipeline pack, the RDNA2 machine code
 //! decoded, the front end that readies a program for lowering, the DXIL
-//! writer, and the builder the translation will emit programs through.
-//! Part of the fresh runtime, which is being written.
+//! writer, the builder programs are emitted through, and the lowering of
+//! a readied program's control flow and scalar ALU into it. Part of the
+//! fresh runtime, which is being written.
 
 pub mod archive;
 pub mod container;
@@ -15,6 +16,7 @@ pub mod front;
 mod hash;
 pub mod isa;
 pub mod lanes;
+pub mod lower;
 pub mod native;
 #[cfg(test)]
 mod node_test;

@@ -433,18 +433,38 @@ impl Module {
         }
     }
 
-    /// The constant a bit reversal or a count of set bits gives when the
-    /// one argument in `arguments` is a constant.
+    /// The constant a bit reversal, a count of set bits or a search for the
+    /// lowest set bit, the highest set bit or the highest bit unlike the
+    /// sign gives when the one argument in `arguments` is a constant; the
+    /// searches count the high ones from the top and give all ones when
+    /// there is no such bit.
     pub(super) fn fold_bits(&mut self, operation: Operation, arguments: &[Value]) -> Option<Value> {
         let &[argument] = arguments else {
             return None;
         };
         let bits = self.width_of(argument)?;
         let value = Self::unsigned(self.int_value(argument)?, bits);
-        match (operation, bits) {
-            (Operation::Bfrev, 32) => Some(self.i32(u32::try_from(value).ok()?.reverse_bits())),
-            (Operation::Bfrev, 64) => Some(self.i64(value.reverse_bits())),
-            (Operation::Countbits, _) => Some(self.i32(value.count_ones())),
+        let dword = u32::try_from(value).ok();
+        let found = |count: u32, none: bool| if none { u32::MAX } else { count };
+        match (operation, bits, dword) {
+            (Operation::Bfrev, 32, Some(dword)) => Some(self.i32(dword.reverse_bits())),
+            (Operation::Bfrev, 64, _) => Some(self.i64(value.reverse_bits())),
+            (Operation::Countbits, _, _) => Some(self.i32(value.count_ones())),
+            (Operation::FirstbitLo, 32, Some(dword)) => {
+                Some(self.i32(found(dword.trailing_zeros(), dword == 0)))
+            }
+            (Operation::FirstbitHi, 32, Some(dword)) => {
+                Some(self.i32(found(dword.leading_zeros(), dword == 0)))
+            }
+            (Operation::FirstbitSHi, 32, Some(dword)) => {
+                let sign = dword.cast_signed() < 0;
+                let count = if sign {
+                    dword.leading_ones()
+                } else {
+                    dword.leading_zeros()
+                };
+                Some(self.i32(found(count, dword == 0 || dword == u32::MAX)))
+            }
             _ => None,
         }
     }
@@ -521,7 +541,8 @@ mod tests {
         assert_eq!(module.binary(block, Binary::Or, low_part, high_part), whole);
     }
 
-    /// Bit reversals and counts of set bits of constants are constants.
+    /// Bit reversals, counts of set bits and bit searches of constants are
+    /// constants; a search that finds nothing gives all ones.
     #[test]
     fn folds_bit_operations() {
         let mut module = Module::new();
@@ -534,6 +555,24 @@ mod tests {
         assert_eq!(reversed, module.i32(0x8000_0000));
         let counted = module.call_operation(block, count, Operation::Countbits, &[seven]);
         assert_eq!(counted, module.i32(3));
+        let searches = [
+            (Operation::FirstbitLo, 8, 3),
+            (Operation::FirstbitLo, 0, u32::MAX),
+            (Operation::FirstbitHi, 1, 31),
+            (Operation::FirstbitHi, 0x8000_0000, 0),
+            (Operation::FirstbitHi, 0, u32::MAX),
+            (Operation::FirstbitSHi, 1, 31),
+            (Operation::FirstbitSHi, 0xFFFF_FFFE, 31),
+            (Operation::FirstbitSHi, 0x8000_0000, 1),
+            (Operation::FirstbitSHi, 0, u32::MAX),
+            (Operation::FirstbitSHi, u32::MAX, u32::MAX),
+        ];
+        for (operation, argument, expected) in searches {
+            let function = module.operation(operation, int, int, &[int]);
+            let argument = module.i32(argument);
+            let found = module.call_operation(block, function, operation, &[argument]);
+            assert_eq!(found, module.i32(expected), "{operation:?} of {argument:?}");
+        }
         let unknown = module.phi(block, int);
         let kept = module.call_operation(block, reverse, Operation::Bfrev, &[unknown]);
         assert!(module.int_value(kept).is_none());

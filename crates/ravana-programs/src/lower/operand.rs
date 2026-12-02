@@ -1,0 +1,170 @@
+//! Operands: the dwords an instruction's source fields give, read as 32 or
+//! 64 bits, and SCC as a bit.
+
+use super::attempt::{Attempt, Form, UNDEFINED};
+use super::flow::MASK_AS_DATA;
+use crate::dxil;
+use crate::front::ir::Op;
+use crate::isa::effects::Register;
+use crate::isa::fields::{Field, NULL};
+
+/// Why a special source such as `vccz`, `execz` or `lds_direct` is
+/// refused.
+const SPECIAL: &str = "a special operand";
+
+/// Why an interpolation attribute read as an operand is refused.
+const ATTRIBUTE: &str = "an attribute operand";
+
+/// Why an SCC that holds a dword is refused.
+const SCC_NUMBER: &str = "SCC without a value";
+
+/// Why a register the program form does not list among an instruction's
+/// reads is missing.
+pub(super) const UNREAD: &str = "an operand the program form does not read";
+
+/// The source code that reads SCC.
+const SCC_SOURCE: u16 = 253;
+
+/// The bits of the float inline constants from source code 240 on: 0.5,
+/// -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0 and 1/(2π).
+const FLOATS: [u32; 9] = [
+    0x3F00_0000,
+    0xBF00_0000,
+    0x3F80_0000,
+    0xBF80_0000,
+    0x4000_0000,
+    0xC000_0000,
+    0x4080_0000,
+    0xC080_0000,
+    0x3E22_F983,
+];
+
+/// The dword inline source `code` gives: 0 to 64 from 128, -1 to -16 from
+/// 193, the float constants from 240; none for any other code.
+pub(super) fn inline(code: u16) -> Option<u32> {
+    match code {
+        128..=192 => Some(u32::from(code) - 128),
+        193..=208 => Some((192 - i32::from(code)).cast_unsigned()),
+        240..=248 => FLOATS.get(usize::from(code) - 240).copied(),
+        _ => None,
+    }
+}
+
+impl Attempt<'_> {
+    /// The dword the source `field` of `op` gives: the value its register
+    /// holds, dword `dword` of a range; SCC as 0 or 1; an inline constant;
+    /// the literal or immediate.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the register's value is missing, and refuses a special
+    /// source and an attribute.
+    pub(super) fn dword(
+        &mut self,
+        op: &Op,
+        field: Field,
+        dword: u8,
+    ) -> Result<dxil::Value, &'static str> {
+        match field {
+            Field::Scalar { code: NULL, .. } => Ok(self.int(0)),
+            Field::Scalar { code, .. } => {
+                self.register(op, Register::scalar(u16::from(code) + u16::from(dword)))
+            }
+            Field::Vector { register, .. } => {
+                self.register(op, Register::vector(u16::from(register) + u16::from(dword)))
+            }
+            Field::Inline(SCC_SOURCE) => {
+                let bit = self.scc(op)?;
+                Ok(self.widen(bit))
+            }
+            Field::Inline(code) => inline(code)
+                .map(|constant| self.int(constant))
+                .ok_or(SPECIAL),
+            Field::Literal(constant) | Field::Immediate(constant) => Ok(self.int(constant)),
+            Field::Attribute { .. } => Err(ATTRIBUTE),
+        }
+    }
+
+    /// The two dwords of the source `field` of `op` read as a 64-bit
+    /// integer: a register pair's; an inline integer's, its sign above;
+    /// the literal's, its sign above when `signed`; any other with 0
+    /// above.
+    ///
+    /// # Errors
+    ///
+    /// As [`Attempt::dword`].
+    pub(super) fn pair(
+        &mut self,
+        op: &Op,
+        field: Field,
+        signed: bool,
+    ) -> Result<[dxil::Value; 2], &'static str> {
+        let low = self.dword(op, field, 0)?;
+        let high = self.high(op, field, signed)?;
+        Ok([low, high])
+    }
+
+    /// The high dword of the source `field` of `op` read as a 64-bit
+    /// integer, as [`Attempt::pair`] gives it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Attempt::dword`].
+    pub(super) fn high(
+        &mut self,
+        op: &Op,
+        field: Field,
+        signed: bool,
+    ) -> Result<dxil::Value, &'static str> {
+        match field {
+            Field::Scalar { code, .. } if code != NULL => self.dword(op, field, 1),
+            Field::Vector { .. } => self.dword(op, field, 1),
+            Field::Inline(code @ 128..=208) => {
+                let sign = inline(code).map_or(0, |constant| sign(constant, true));
+                Ok(self.int(sign))
+            }
+            Field::Literal(constant) => Ok(self.int(sign(constant, signed))),
+            _ => Ok(self.int(0)),
+        }
+    }
+
+    /// The value `op` reads from `register`, as a dword.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a lane mask, and returns why the value is missing.
+    fn register(&mut self, op: &Op, register: Register) -> Result<dxil::Value, &'static str> {
+        let value = op.read(register).ok_or(UNREAD)?;
+        if self.is_mask(value) {
+            return Err(MASK_AS_DATA);
+        }
+        self.number(value)
+    }
+
+    /// The bit `op` reads from SCC.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an SCC holding a dword and one that says whether some lane
+    /// of a mask is set, and returns why the value is missing.
+    pub(super) fn scc(&mut self, op: &Op) -> Result<dxil::Value, &'static str> {
+        let value = op.read(Register::SCC).ok_or(UNREAD)?;
+        match self.form(value) {
+            Some(Form::Bit(bit)) => Ok(bit),
+            Some(Form::Number(_)) => Err(SCC_NUMBER),
+            Some(Form::Missing(reason)) => Err(reason),
+            None if self.lanes.some_lane.contains_key(&value) => Err(MASK_AS_DATA),
+            None => Err(UNDEFINED),
+        }
+    }
+}
+
+/// The dword above `constant` read as a 64-bit integer: its sign when
+/// `signed`, else 0.
+const fn sign(constant: u32, signed: bool) -> u32 {
+    if signed && constant.cast_signed() < 0 {
+        u32::MAX
+    } else {
+        0
+    }
+}

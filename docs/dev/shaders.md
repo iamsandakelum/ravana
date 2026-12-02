@@ -534,7 +534,7 @@ for every input.
 | Bit | Pass | What it does |
 |---|---|---|
 | 1 | dead | In the blocks control reaches, keeps what writes and what that reads; empties the blocks it never reaches. |
-| 2 | fold | Folds integer arithmetic and comparisons of constants, identities, phis of one value and branches on constants. Float arithmetic is never folded: `x + 0.0` is not `x` when `x` is −0. |
+| 2 | fold | Folds integer arithmetic, bit reversals, counts and searches, and comparisons of constants, identities, phis of one value and branches on constants. Float arithmetic is never folded: `x + 0.0` is not `x` when `x` is −0. |
 | 4 | reuse | An instruction without effect takes the result of an alike one that dominates it; alike phis of a block merge. |
 | 8 | facts | Below a branch that alone leads to a block, its condition is known there, and so, up to eight levels down, are both sides of an `and` that holds, of an `or` that fails, the other side of an `xor` with a constant, and a comparison's negation. |
 | 16 | loads | A read of memory or a wave operation repeated in its block, with no write between, takes the first result. |
@@ -690,3 +690,94 @@ Without the stage the triangle leaves at least 24 of the 64 texels undrawn.
 Three corners of which one differs in w draw exactly what they draw without
 the stage. Two rectangles side by side number their texels 0 and 1 through the
 primitive id. The tests fail on each of eighteen bugs planted in the stage.
+
+### Lowering a program
+
+`lower/` turns a program the front end has readied into the PC program,
+through the builder above. So far it takes compute programs, their control
+flow and the scalar ALU; any other instruction is turned away by its name.
+
+The blocks are walked in reverse postorder, and each machine instruction is
+emitted in turn into the PC block made for its console block. Every value of
+the program form is held in one of three forms: a register dword as a 32-bit
+integer, an SCC as a bit, or missing, with the reason the program cannot have
+it. A lane mask is never held as a value. It exists only as the lane boolean
+the lane form gives it, made in the block that needs it from the facts it
+tests: a lane's bit of a compare, an SCC or a dword that is not 0, a mask a
+loop carries.
+
+An instruction that cannot be lowered leaves what it writes missing for its
+reason, and a missing value costs nothing until something needs it. An effect
+the lowering does not take yet, such as a store, an export or a barrier,
+refuses the program at the instruction. A branch whose condition is missing
+refuses it at the branch, with the reason it was missing for, so a branch on
+a lane's bit of a compare not yet lowered names the compare.
+
+**Control flow.** Every console block is one PC block, and every branch sends
+each lane its own way on the lane form's condition; nothing is structurised.
+A condition that is the negation of one fact branches on the fact with the
+targets swapped. A forward edge from a branch into a block that more than one
+block reaches gets a block of its own, so the join there can tell its edges
+apart. An indirect jump and a branch the whole wave takes together are refused
+for now.
+
+Every loop header counts the rounds a lane makes: 0 on the way in, one more
+along each edge that closes the loop. A lane goes round while its count is
+below the stage's limit:
+
+| Stage | Rounds per lane |
+|---|---|
+| pixel | 128 |
+| vertex, geometry, mesh | 256 |
+| compute | 4,096 |
+
+Where a branch closes the loop, a lane at the limit leaves by the branch's
+other edge; where a jump closes it, the lane leaves by a block that returns.
+Unlike the translator's limits above, these count each lane's rounds, and a
+genuine loop longer than its limit is cut short too.
+
+**Joins.** A join is made before the values flowing into it are known, and
+filled once every block is lowered. A join of lane masks takes each edge's
+condition from the lane form. A join of registers takes, from each edge:
+
+1. a value of its own kind, as it is;
+2. into a join of numbers, 0 for a missing value no program reads as a
+   number, such as a mask's dword outside a compute program;
+3. into a join nothing reads, 0 or false for anything else.
+
+Anything else leaves the join missing, for the reason the edge's value is
+missing or for the mismatch. A join of `EXEC` is always missing, as the lane
+form keeps the lanes, not the mask. When a join something reads is found
+missing, the program is lowered again with that join missing from the start,
+so whatever reads it sees the reason. A join found missing a second time
+refuses the program as "a join that does not settle".
+
+**The scalar ALU.** `scalar.rs` lowers the moves, logic, sums and differences
+with their carries, products, shifts, bit fields, bit counts and searches,
+comparisons and choices, of 32 and 64 bits, as the ISA defines them. Other
+scalar operations leave what they write missing. An SCC is made only where
+the program form says the instruction writes one.
+
+- The SCC of a signed sum or difference (`s_add_i32`, `s_sub_i32`,
+  `s_addk_i32`) is missing.
+- The SCC after `s_min_*` and `s_max_*` is the comparison that chose, and
+  after `s_lshl1_add_u32` to `s_lshl4_add_u32` the carry out of the whole
+  64-bit sum, as the hardware sets them.
+- Writing `EXEC` or a lane mask, and reading a mask's dword as a number,
+  leave the value missing as "a lane mask read as data".
+- `s_getpc_b64` gives the byte after the instruction, with 0 above, as code
+  addresses are offsets into the program's code.
+- Of the special operands, `null` reads 0, SCC is widened to 0 or 1, and the
+  integer and float inline constants are their values; others leave the
+  result missing. The high dword of a 64-bit operand is a pair's high
+  register, an integer inline constant's sign, a literal's sign for `_i64`
+  operations, and 0 for anything else.
+
+The tests run 93 cases over every operation, its SCC and its operands. On
+constants the builder folds each program down to its answer, which must be
+the hardware's. With the inputs read from user data nothing folds, and a
+branch on what the case writes keeps it alive, so the validator must take
+the whole program, with the clean-up passes and without. Further tests
+check the program counter, the user data a program reads, loops closed by a
+branch and by a jump, the block on a critical edge, a join found missing
+and lowered again, and where a program is refused.

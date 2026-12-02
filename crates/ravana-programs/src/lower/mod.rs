@@ -1,0 +1,108 @@
+//! The lowering: a console program the front end has readied, turned into
+//! a DXIL program the PC's driver builds. The blocks are walked in reverse
+//! postorder and each machine instruction emitted in turn. A register
+//! dword is a 32-bit integer and SCC a bit; a lane mask exists only as the
+//! lane boolean the lane form gives it; a value the program cannot have is
+//! missing with a reason, which fails the program only where an effect or
+//! a branch needs it. Every block branches per lane, and every loop counts
+//! its rounds so that a lane leaves it at the stage's limit. A join is
+//! made before the values flowing into it are known; when one of them
+//! turns out to be missing and the join is read, the program is lowered
+//! again with that join missing from the start.
+
+mod attempt;
+mod flow;
+mod inputs;
+mod lanes;
+mod operand;
+pub mod options;
+mod scalar;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+
+use attempt::{Attempt, Failure};
+use options::{HostFacts, LowerSwitches};
+
+use crate::emit::program::Finished;
+use crate::native::{self, RootKind};
+use crate::prepare::Prepared;
+
+/// Why a program fails when a join it declared missing is found missing
+/// again.
+const UNSETTLED: &str = "a join that does not settle";
+
+/// What one lowering takes.
+#[derive(Debug, Clone, Copy)]
+pub struct LowerInput<'a> {
+    /// The native program.
+    pub native: &'a native::Program,
+    /// What the front end made of it.
+    pub prepared: &'a Prepared,
+    /// The host it is lowered for.
+    pub host: HostFacts,
+    /// The switches in force.
+    pub switches: LowerSwitches,
+}
+
+/// A dword of user data a lowered program reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserDword {
+    /// Its index in the user data the host binds.
+    pub index: u32,
+    /// The root parameter it belongs to, by its index in the root
+    /// signature.
+    pub slot: u8,
+    /// How that parameter reaches the program.
+    pub kind: RootKind,
+    /// Its dword within the parameter.
+    pub dword: u32,
+}
+
+/// A lowered program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LowerOutput {
+    /// The program and what the host binds for it.
+    pub finished: Finished,
+    /// The dwords of user data it reads, by index.
+    pub user_data: Vec<UserDword>,
+}
+
+/// Why a program cannot be lowered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("refused at byte {offset:#x}: {reason}")]
+pub struct Refusal {
+    /// The byte offset of the instruction that needed what the program
+    /// cannot have; 0 for the program as a whole.
+    pub offset: u32,
+    /// Why.
+    pub reason: &'static str,
+}
+
+/// Lowers the program `input` names, again for each join found missing
+/// late, until an attempt makes the program or fails for another reason.
+///
+/// # Errors
+///
+/// Returns the refusal of the first attempt that fails other than by a
+/// join found missing, or "a join that does not settle" at offset 0 when
+/// a join already declared missing is found missing again.
+pub fn lower_program(input: &LowerInput<'_>) -> Result<LowerOutput, Refusal> {
+    let mut missing = BTreeMap::new();
+    loop {
+        let attempt = Attempt::new(input, &missing).map_err(Failure::Refused);
+        match attempt.and_then(Attempt::run) {
+            Ok(output) => return Ok(output),
+            Err(Failure::Refused(refusal)) => return Err(refusal),
+            Err(Failure::Retry { join, reason }) => {
+                if missing.insert(join, reason).is_some() {
+                    return Err(Refusal {
+                        offset: 0,
+                        reason: UNSETTLED,
+                    });
+                }
+            }
+        }
+    }
+}
