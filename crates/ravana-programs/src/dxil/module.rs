@@ -278,7 +278,7 @@ pub enum Atomic {
 }
 
 /// What an instruction does.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Op {
     /// Arithmetic or logic on two operands.
     Binary(Binary, Value, Value),
@@ -405,7 +405,7 @@ pub(crate) enum MetadataDef {
 }
 
 /// A module being built.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Module {
     /// Its types.
     pub(crate) types: Vec<TypeDef>,

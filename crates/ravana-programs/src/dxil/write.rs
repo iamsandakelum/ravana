@@ -86,7 +86,9 @@ const fn attribute_kinds(attributes: Attributes) -> &'static [u64] {
 /// The numbering of a module's values as it is written.
 #[derive(Debug)]
 struct Numbering {
-    /// The global variables and written functions.
+    /// Each global variable's id, `u64::MAX` for those left out.
+    global_ids: Vec<u64>,
+    /// The written global variables and functions.
     functions: u64,
     /// Each function's id, `u64::MAX` for those left out.
     function_ids: Vec<u64>,
@@ -111,7 +113,7 @@ impl Numbering {
     /// The id of `value`.
     fn id(&self, value: Value) -> u64 {
         match value {
-            Value::Global(at) => u64::from(at),
+            Value::Global(at) => self.global_ids[at as usize],
             Value::Function(at) => self.function_ids[at as usize],
             Value::Constant(at) => self.functions + u64::from(at),
             Value::Instruction(at) => self.instructions[at as usize],
@@ -140,6 +142,11 @@ impl Numbering {
     /// Whether function `at` is written.
     fn keeps(&self, at: usize) -> bool {
         self.function_ids[at] != u64::MAX
+    }
+
+    /// Whether global variable `at` is written.
+    fn keeps_global(&self, at: usize) -> bool {
+        self.global_ids[at] != u64::MAX
     }
 }
 
@@ -267,7 +274,7 @@ impl Module {
 
     /// The blocks `block` can go to, last first so a depth-first walk
     /// visits them in order.
-    fn successors(&self, block: usize) -> Vec<usize> {
+    pub(super) fn successors(&self, block: usize) -> Vec<usize> {
         let mut successors = match &self.blocks[block].terminator {
             Some(Terminator::Jump(to)) => vec![to.0 as usize],
             Some(Terminator::Branch(_, if_true, if_false)) => {
@@ -315,15 +322,17 @@ impl Module {
         folded
     }
 
-    /// Numbers the module's values and lays out the body.
+    /// Numbers the module's values and lays out the body. Function
+    /// declarations nothing written calls and constant tables nothing
+    /// written reads are left out, as the validator refuses them.
     fn numbering(&self) -> Numbering {
-        let globals = self.globals.len() as u64;
         let live = self.live();
         let mut called = vec![false; self.functions.len()];
-        let mut mark = |value: Value| {
-            if let Value::Function(at) = value {
-                called[at as usize] = true;
-            }
+        let mut read = vec![false; self.globals.len()];
+        let mut mark = |value: Value| match value {
+            Value::Function(at) => called[at as usize] = true,
+            Value::Global(at) => read[at as usize] = true,
+            Value::Constant(_) | Value::Instruction(_) => {}
         };
         for (instruction, _) in self
             .instructions
@@ -336,6 +345,19 @@ impl Module {
         for definition in &self.metadata {
             if let &MetadataDef::Value(value) = definition {
                 mark(value);
+            }
+        }
+        for (_, constant) in &self.constants {
+            if let Constant::Aggregate(fields) = constant {
+                fields.iter().copied().for_each(&mut mark);
+            }
+        }
+        let mut global_ids = vec![u64::MAX; self.globals.len()];
+        let mut globals = 0;
+        for (at, global) in self.globals.iter().enumerate() {
+            if !global.constant || read[at] {
+                global_ids[at] = globals;
+                globals += 1;
             }
         }
         let mut function_ids = vec![u64::MAX; self.functions.len()];
@@ -366,6 +388,7 @@ impl Module {
             }
         }
         Numbering {
+            global_ids,
             functions,
             function_ids,
             constants,
@@ -379,7 +402,12 @@ impl Module {
 
     /// Writes the global variables and functions.
     fn write_globals(&self, stream: &mut Bitstream, numbering: &Numbering, sets: &[Attributes]) {
-        for global in &self.globals {
+        let written = self
+            .globals
+            .iter()
+            .enumerate()
+            .filter(|&(at, _)| numbering.keeps_global(at));
+        for (_, global) in written {
             let (initializer, linkage) = global
                 .initializer
                 .map_or((0, 0), |value| (numbering.id(value) + 1, 3));
@@ -479,6 +507,25 @@ impl Module {
         stream.exit();
     }
 
+    /// The names of the global variables and functions written, in order.
+    #[cfg(test)]
+    pub(super) fn written_names(&self) -> Vec<&str> {
+        let numbering = self.numbering();
+        let globals = self
+            .globals
+            .iter()
+            .enumerate()
+            .filter(|&(at, _)| numbering.keeps_global(at))
+            .map(|(_, global)| global.name.as_str());
+        let functions = self
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|&(at, _)| numbering.keeps(at))
+            .map(|(_, function)| function.name.as_str());
+        globals.chain(functions).collect()
+    }
+
     /// Writes the names of the global variables and functions.
     fn write_names(&self, stream: &mut Bitstream, numbering: &Numbering) {
         stream.enter(NAMES_BLOCK, 4);
@@ -486,6 +533,7 @@ impl Module {
             .globals
             .iter()
             .zip(0_u32..)
+            .filter(|&(_, at)| numbering.keeps_global(at as usize))
             .map(|(global, at)| (Value::Global(at), &global.name));
         let functions = self
             .functions
@@ -713,6 +761,7 @@ fn write_kinds(stream: &mut Bitstream) {
 
 #[cfg(test)]
 mod tests {
+    use crate::dxil::op::Operation;
     use crate::dxil::{Binary, Block, Module, Predicate};
 
     /// A counting loop whose latch only jumps back, with or without a phi
@@ -776,6 +825,37 @@ mod tests {
         let numbering = module.numbering();
         assert_eq!(numbering.folded[2], None);
         assert_eq!(numbering.order.len(), 4);
+    }
+
+    /// Constant tables nothing written reads and declarations nothing
+    /// written calls are left out, and the values after them numbered on;
+    /// shared memory stays whether read or not.
+    #[test]
+    fn leaves_out_unused_declarations() {
+        let mut module = Module::new();
+        let int = module.int(32);
+        let array = module.array(2, int);
+        let data = module.data(array, &[5, 6]);
+        let shared = module.global("lds", array, 3, None);
+        let read = module.global("read", array, 0, Some(data));
+        let unread = module.global("unread", array, 0, Some(data));
+        module.global("idle", array, 3, None);
+        module.entry("main");
+        let block = module.block();
+        let zero = module.i32(0);
+        let from = module.element(block, read, &[zero, zero]);
+        let value = module.load(block, from, false);
+        let dropped = module.element(block, unread, &[zero, zero]);
+        module.load(block, dropped, false);
+        let to = module.element(block, shared, &[zero, zero]);
+        module.store(block, to, value);
+        let lane = module.operation(Operation::WaveReadLaneFirst, int, int, &[int]);
+        module.call_operation(block, lane, Operation::WaveReadLaneFirst, &[value]);
+        module.ret(block);
+        assert_eq!(module.written_names(), ["lds", "read", "idle", "main"]);
+        let numbering = module.numbering();
+        assert_eq!(numbering.global_ids, [0, 1, u64::MAX, 2]);
+        assert_eq!(numbering.functions, 4);
     }
 
     /// A return or an unfinished block goes nowhere, a jump to one block,

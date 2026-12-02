@@ -3,9 +3,9 @@
 //! their operand back, and the round trips translation makes (a float
 //! turned back into bits, a 64-bit pair split right after being joined)
 //! give the original values. Float arithmetic is never folded, so results
-//! stay the PC's to round.
+//! stay the PC's to round; comparisons of float constants are.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
 
 use super::module::{Binary, Cast, Constant, Module, Op, Predicate, Type, TypeDef, Value};
 use super::op::Operation;
@@ -13,18 +13,8 @@ use super::op::Operation;
 /// How deep [`Module::high_zero`] looks through operands.
 const DEPTH: u32 = 8;
 
-/// What [`Module::simplify`] replaced: each folded value and what it
-/// became.
-#[derive(Debug, Default)]
-pub struct Replaced(HashMap<Value, Value>);
-
-impl Replaced {
-    /// What `value` stands for now.
-    #[must_use]
-    pub fn get(&self, value: Value) -> Value {
-        follow(&self.0, value)
-    }
-}
+/// The highest code of a float comparison's predicate.
+const LAST_FLOAT_PREDICATE: u32 = 15;
 
 impl Module {
     /// The width in bits of integer type `ty`.
@@ -36,8 +26,42 @@ impl Module {
     }
 
     /// The width in bits of the integer `value`.
-    fn width_of(&self, value: Value) -> Option<u32> {
+    pub(super) fn width_of(&self, value: Value) -> Option<u32> {
         self.width_of_type(self.type_of(value))
+    }
+
+    /// The number a constant holds, if `value` is a 32- or 64-bit float
+    /// constant.
+    fn float_value(&self, value: Value) -> Option<f64> {
+        let Value::Constant(at) = value else {
+            return None;
+        };
+        let (ty, Constant::Float(bits)) = self.constants.get(at as usize)? else {
+            return None;
+        };
+        match self.definition(*ty) {
+            TypeDef::Float => Some(f64::from(f32::from_bits(u32::try_from(*bits).ok()?))),
+            TypeDef::Double => Some(f64::from_bits(*bits)),
+            _ => None,
+        }
+    }
+
+    /// Whether the float constants `a` and `b` meet `predicate`: a pair
+    /// with a NaN when it takes unordered pairs, any other when it takes
+    /// equal, greater or less as the pair is.
+    fn fold_float_compare(&mut self, predicate: Predicate, a: Value, b: Value) -> Option<Value> {
+        let code = predicate as u32;
+        if code > LAST_FLOAT_PREDICATE {
+            return None;
+        }
+        let order = self.float_value(a)?.partial_cmp(&self.float_value(b)?);
+        let taken = match order {
+            None => 8,
+            Some(Ordering::Equal) => 1,
+            Some(Ordering::Greater) => 2,
+            Some(Ordering::Less) => 4,
+        };
+        Some(self.bool(code & taken != 0))
     }
 
     /// What the instruction `value` does, if it is one.
@@ -243,6 +267,9 @@ impl Module {
         a: Value,
         b: Value,
     ) -> Option<Value> {
+        if let Some(folded) = self.fold_float_compare(predicate, a, b) {
+            return Some(folded);
+        }
         let bits = self.width_of(a)?;
         if a == b {
             return match predicate {
@@ -378,7 +405,7 @@ impl Module {
 
     /// The value the instruction `at` folds to now, or the one value its phi
     /// chooses.
-    fn refold(&mut self, at: u32) -> Option<Value> {
+    pub(super) fn refold(&mut self, at: u32) -> Option<Value> {
         let instruction = self.instructions.get(at as usize)?.clone();
         match instruction.op {
             Op::Binary(op, a, b) => self.fold_binary(op, a, b),
@@ -421,52 +448,6 @@ impl Module {
             _ => None,
         }
     }
-
-    /// Folds the reached instructions again after phis were replaced by
-    /// their values, which can make operands known, and drops phis left
-    /// choosing one value, until nothing changes; gives what it replaced.
-    pub fn simplify(&mut self) -> Replaced {
-        let mut replaced: HashMap<Value, Value> = HashMap::new();
-        let order = self.layout();
-        loop {
-            let mut changed = false;
-            for &block in &order {
-                for at in self.blocks[block].instructions.clone() {
-                    let value = Value::Instruction(at);
-                    if replaced.contains_key(&value) {
-                        continue;
-                    }
-                    self.instructions[at as usize]
-                        .op
-                        .operands_mut(&|operand| follow(&replaced, operand));
-                    if let Some(folded) = self.refold(at)
-                        && follow(&replaced, folded) != value
-                    {
-                        replaced.insert(value, folded);
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        self.substitute(&replaced);
-        for block in &mut self.blocks {
-            block
-                .instructions
-                .retain(|&at| !replaced.contains_key(&Value::Instruction(at)));
-        }
-        Replaced(replaced)
-    }
-}
-
-/// What `value` stands for after the replacements in `replaced`.
-fn follow(replaced: &HashMap<Value, Value>, mut value: Value) -> Value {
-    while let Some(&next) = replaced.get(&value) {
-        value = next;
-    }
-    value
 }
 
 #[cfg(test)]
@@ -474,8 +455,9 @@ mod tests {
     use crate::dxil::op::Operation;
     use crate::dxil::{Binary, Cast, Module, Predicate};
 
-    /// Constants fold, identities return their operand, and round trips
-    /// return the original value; nothing reaches the block.
+    /// Constants fold, float comparisons of them with NaN or without
+    /// included, identities return their operand, and round trips return
+    /// the original value.
     #[test]
     fn folds() {
         let mut module = Module::new();
@@ -495,6 +477,13 @@ mod tests {
         assert_eq!(module.compare(block, Predicate::ULt, two, three), yes);
         let as_float = module.cast(block, Cast::Bitcast, unknown, float);
         assert_eq!(module.cast(block, Cast::Bitcast, as_float, int), unknown);
+        let [one, nan] = [0x3F80_0000, 0x7FC0_0000].map(|bits| module.f32(bits));
+        let no = module.bool(false);
+        let unknown_order = module.compare(block, Predicate::Olt, one, as_float);
+        assert!(module.int_value(unknown_order).is_none());
+        assert_eq!(module.compare(block, Predicate::Oeq, nan, nan), no);
+        assert_eq!(module.compare(block, Predicate::Une, nan, one), yes);
+        assert_eq!(module.compare(block, Predicate::Oge, one, one), yes);
         let wide_low = module.cast(block, Cast::ZExt, unknown, long);
         let wide_high = module.cast(block, Cast::ZExt, two, long);
         let thirty_two = module.i64(32);

@@ -12,7 +12,7 @@ use crate::container::{Container, Tag};
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
 use crate::dxil::tests::signed;
-use crate::dxil::{Binary, Block, Cast, MeshOutputs, Value};
+use crate::dxil::{Binary, Block, Cast, MeshOutputs, Passes, Value};
 
 /// The bits of the float 1.
 const ONE: u32 = 0x3F80_0000;
@@ -170,7 +170,7 @@ fn vertex() -> Finished {
     let at = floats(&mut program, [0, 0, 0, ONE]);
     store(&mut program, block, 0, &at);
     program.module.ret(block);
-    program.finish()
+    program.finish(Passes::ALL)
 }
 
 /// A pixel program writing one colour, `early_depth` asking for the depth
@@ -182,7 +182,7 @@ fn pixel(early_depth: bool) -> Finished {
     let colour = floats(&mut program, [ONE, HALF, 0, ONE]);
     store(&mut program, block, 0, &colour);
     program.module.ret(block);
-    program.finish()
+    program.finish(Passes::ALL)
 }
 
 /// A geometry program passing each triangle on.
@@ -224,7 +224,7 @@ fn geometry() -> Finished {
             .call_operation(block, emit, Operation::EmitStream, &[stream]);
     }
     program.module.ret(block);
-    program.finish()
+    program.finish(Passes::ALL)
 }
 
 /// A mesh program of 32 threads writing one triangle to render target
@@ -307,7 +307,7 @@ fn mesh() -> Finished {
         &[zero, zero, first, two, zero],
     );
     program.module.ret(block);
-    program.finish()
+    program.finish(Passes::ALL)
 }
 
 /// A compute program of 64 threads doing nothing.
@@ -320,7 +320,7 @@ fn compute() -> Finished {
     );
     let block = program.entry;
     program.module.ret(block);
-    program.finish()
+    program.finish(Passes::ALL)
 }
 
 /// A program of every stage validates with the digest the validator
@@ -521,7 +521,7 @@ fn declares_every_handle() {
     let offset = program.module.binary(block, Binary::Shl, id, two);
     store_raw(&mut program, block, uav, offset, sum);
     program.module.ret(block);
-    let finished = program.finish();
+    let finished = program.finish(Passes::ALL);
     assert_eq!(signed(&finished.container), finished.container);
     assert_eq!(
         (
@@ -562,7 +562,7 @@ fn declares_stage_needs() {
     let zero = program.module.i32(0);
     store_raw(&mut program, block, view, zero, slice);
     program.module.ret(block);
-    let finished = program.finish();
+    let finished = program.finish(Passes::ALL);
     assert_eq!(signed(&finished.container), finished.container);
     assert_eq!(features(&finished.container), 0x4 | 0x2000);
 
@@ -594,7 +594,7 @@ fn declares_stage_needs() {
     let reference = program.module.i32(7);
     store(&mut program, block, 2, &[reference]);
     program.module.ret(block);
-    let finished = program.finish();
+    let finished = program.finish(Passes::ALL);
     assert_eq!(signed(&finished.container), finished.container);
     assert_eq!(features(&finished.container), 0x200);
     let parsed = Container::parse(&finished.container).unwrap();
@@ -667,7 +667,7 @@ fn settles_packed_inputs() {
     values[3] = program.module.binary(block, Binary::FAdd, values[3], bits);
     store(&mut program, block, 0, &values);
     program.module.ret(block);
-    let finished = program.finish();
+    let finished = program.finish(Passes::ALL);
     assert_eq!(signed(&finished.container), finished.container);
     assert_eq!(input_modes(&finished.container), [1, 1, 2, 2, 1, 1, 0]);
 }
@@ -699,7 +699,7 @@ fn reads_user_data_on_the_gpu() {
         store_raw(&mut program, block, view, offset, word);
     }
     program.module.ret(block);
-    let finished = program.finish();
+    let finished = program.finish(Passes::ALL);
     assert_eq!(finished.user_dwords, 6);
     let container = signed(&finished.container);
     let code = ComputeProgram::from_dxil(

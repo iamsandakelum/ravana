@@ -515,16 +515,55 @@ entry block, and a constant index is clamped as it is written.
 `Program::finish` makes the container:
 
 1. sizes the user data to the words read, in rows of four;
-2. declares every resource bound by register;
-3. derives the shader flags and features from the instructions the body runs,
-   its stage, its signatures and its root views, so they cannot disagree with
-   the code;
-4. writes the signatures, the validation data (`PSV0`) and the bitcode, under
+2. tidies the body with the clean-up passes it is given;
+3. declares every resource bound by register;
+4. derives the shader flags and features from the instructions the body still
+   runs, its stage, its signatures and its root views, so they cannot disagree
+   with the code;
+5. writes the signatures, the validation data (`PSV0`) and the bitcode, under
    the hash the runtime checks.
 
 A pixel program's unread inputs take the interpolation mode of the read ones
 packed on their row when the rule allows it: the validator refuses a row whose
 elements disagree, and an integer can only be constant.
+
+**Clean-up passes.** `dxil/tidy.rs` holds five passes over a built module.
+Each is exact: the module computes the same values and makes the same writes
+for every input.
+
+| Bit | Pass | What it does |
+|---|---|---|
+| 1 | dead | In the blocks control reaches, keeps what writes and what that reads; empties the blocks it never reaches. |
+| 2 | fold | Folds integer arithmetic and comparisons of constants, identities, phis of one value and branches on constants. Float arithmetic is never folded: `x + 0.0` is not `x` when `x` is −0. |
+| 4 | reuse | An instruction without effect takes the result of an alike one that dominates it; alike phis of a block merge. |
+| 8 | facts | Below a branch that alone leads to a block, its condition is known there, and so, up to eight levels down, are both sides of an `and` that holds, of an `or` that fails, the other side of an `xor` with a constant, and a comparison's negation. |
+| 16 | loads | A read of memory or a wave operation repeated in its block, with no write between, takes the first result. |
+
+The bits are the low five of the emitter's optimisation setting
+(`emit/switches.rs`), whose bits 32 and 64 belong to the lowering: the
+first-lane shortcut, and wide loads that read a console load's dwords four per
+call. The default, 63, is everything but wide loads, which the driver joins by
+itself.
+Fold, reuse, facts and loads run in up to four rounds, each followed by pruning
+the branches folded to constants, until a round changes nothing; dead runs
+last. Whatever the passes, the writer leaves out the function declarations
+nothing calls and the constant tables nothing reads, both of which the
+validator refuses.
+
+Each pass has hand cases, and a random test holds them all to what programs
+do. It makes 400 structured programs of 2 to 6 registers, with branches and
+loops nested three deep and half their instructions left unfolded, and runs
+them on one lane over six contents of shared memory. After each of eight pass
+sets, a program must write the same values in the same order and still hold
+what any module must: phis lead their blocks with one value per edge in, and
+every value read is made where it dominates the reader. The arms of the
+branches store the outcome of every comparison of a recent pair of operands,
+so a wrong fact shows. Over all the programs the counts are pinned: every pass
+together leaves 49,000 of 113,068 instructions. The test fails on a load
+reused across a write, a wrong negation, a fact learned from the wrong side of
+an `and`, `or` or `xor`, subtraction taken as commutative, a reuse that
+outlives its branch, and pruning that takes the wrong side or keeps a phi's
+entry from an edge it removed.
 
 **Console signatures.** `console_signature.rs` turns the elements of the
 console container's `ISG1`, `OSG1` and `PSG1` parts into PC elements. These are

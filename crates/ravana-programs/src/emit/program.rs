@@ -14,8 +14,8 @@ use crate::dxil::container::{
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::signature::{self, Component, Element, Interpolation, Semantic};
 use crate::dxil::{
-    Block, Bound, Entry, GeometryState, MeshOutputs, Metadata, Module, Need, Signatures, Type,
-    Usage, Value,
+    Block, Bound, Entry, GeometryState, MeshOutputs, Metadata, Module, Need, Passes, Signatures,
+    Type, Usage, Value,
 };
 
 /// The address space of the memory a thread group shares.
@@ -554,10 +554,10 @@ impl Program {
             .map_or(0, |(&slot, _)| slot + 1)
     }
 
-    /// The finished program: what its body uses declared, and the module
-    /// wrapped in the container the driver takes, under its hash. The
-    /// body's last blocks must have ended.
-    pub fn finish(mut self) -> Finished {
+    /// The finished program: the body tidied by `passes`, what it still
+    /// uses declared, and the module wrapped in the container the driver
+    /// takes, under its hash. The body's last blocks must have ended.
+    pub fn finish(mut self, passes: Passes) -> Finished {
         let kind = self.kind();
         if kind == Kind::Pixel {
             settle_packed_inputs(&mut self.inputs);
@@ -571,6 +571,7 @@ impl Program {
             ];
             self.module.rewrite_aggregate(placeholder, &sized);
         }
+        self.module.tidy(passes);
         let resources = self.resource_lists(user_bytes);
         let usage = self.usage();
         self.describe(resources, usage.shader_flags());

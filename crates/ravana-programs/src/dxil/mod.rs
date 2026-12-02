@@ -10,14 +10,15 @@ mod live;
 mod module;
 pub mod op;
 pub mod signature;
+mod tidy;
 mod usage;
 mod write;
 
 pub use entry::{Bound, Entry, GeometryState, MeshOutputs, Signatures};
-pub use fold::Replaced;
 pub use module::{
     Atomic, Attributes, Binary, Block, Cast, Metadata, Module, Predicate, Type, Value,
 };
+pub use tidy::Passes;
 pub use usage::{Need, Usage};
 
 #[cfg(test)]

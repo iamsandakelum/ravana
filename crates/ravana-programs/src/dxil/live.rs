@@ -1,22 +1,23 @@
-//! Which instructions matter: those with effects in reached blocks, the
-//! values those blocks' terminators read, and everything those read. The
-//! rest are left out when the module is written, and do not count towards
-//! what it declares it uses.
+//! What instructions do besides giving their values, and which of them
+//! matter: those that write in reached blocks, the values those blocks'
+//! terminators read, and everything those read. The rest are left out when
+//! the module is written, and do not count towards what it declares it
+//! uses.
 
 use super::module::{Attributes, Module, Op, Terminator, Value};
-use super::op::Operation;
 
-/// The operations that only read the wave: kept for their attributes'
-/// sake, but without effects once their results go unused.
-const WAVE_READS: [Operation; 7] = [
-    Operation::WaveActiveBallot,
-    Operation::WaveReadLaneAt,
-    Operation::WaveReadLaneFirst,
-    Operation::QuadReadLaneAt,
-    Operation::QuadOp,
-    Operation::WaveAllBitCount,
-    Operation::WavePrefixBitCount,
-];
+/// What an instruction does besides giving its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Effect {
+    /// Nothing: its value follows from its operands.
+    Pure,
+    /// It reads memory a write may change.
+    Reads,
+    /// Its value depends on the lanes that run it.
+    Lanes,
+    /// It writes, or does something else that must stay.
+    Writes,
+}
 
 impl Op {
     /// Calls `visit` with every value operand.
@@ -58,24 +59,63 @@ impl Op {
 }
 
 impl Module {
-    /// Whether `op` does something beyond giving its value.
-    fn has_effect(&self, op: &Op) -> bool {
-        match op {
-            Op::Call(Value::Function(function), arguments) => {
-                match self.functions[*function as usize].attributes {
-                    Attributes::ReadNone | Attributes::ReadOnly => false,
-                    Attributes::NoUnwind => !arguments.first().is_some_and(|&code| {
-                        self.int_value(code).is_some_and(|code| {
-                            WAVE_READS
-                                .iter()
-                                .any(|&operation| i64::from(operation as u32) == code)
-                        })
-                    }),
-                    Attributes::None | Attributes::NoDuplicate => true,
-                }
+    /// What calling `function` does: nothing when it reads nothing, nor
+    /// when it reads a constant buffer or a resource's size; a wave or quad
+    /// operation's value depends on the lanes; the other operations that
+    /// only read, read; the rest write.
+    fn call_effect(&self, function: Value) -> Effect {
+        let Some(function) = (match function {
+            Value::Function(at) => self.functions.get(at as usize),
+            _ => None,
+        }) else {
+            return Effect::Writes;
+        };
+        let class = function
+            .name
+            .strip_prefix("dx.op.")
+            .unwrap_or(&function.name);
+        let wave = class.starts_with("wave");
+        match function.attributes {
+            Attributes::ReadNone => Effect::Pure,
+            Attributes::ReadOnly
+                if class.starts_with("cbufferLoadLegacy") || class.starts_with("getDimensions") =>
+            {
+                Effect::Pure
             }
-            Op::Store(..) | Op::Atomic(..) | Op::CompareExchange(..) | Op::Call(..) => true,
-            _ => false,
+            Attributes::ReadOnly if wave => Effect::Lanes,
+            Attributes::ReadOnly => Effect::Reads,
+            _ if wave || class.starts_with("quad") => Effect::Lanes,
+            Attributes::None | Attributes::NoUnwind | Attributes::NoDuplicate => Effect::Writes,
+        }
+    }
+
+    /// Whether `pointer` addresses a constant table, or an element of one.
+    fn in_table(&self, pointer: Value) -> bool {
+        let base = match self.op_of(pointer) {
+            Some(&Op::Element(_, base, _)) => base,
+            _ => pointer,
+        };
+        matches!(base, Value::Global(at) if self.globals.get(at as usize).is_some_and(|global| global.constant))
+    }
+
+    /// What `op` does besides giving its value: arithmetic, conversions,
+    /// comparisons, choices, fields, addresses and loads from constant
+    /// tables nothing; other loads and stack memory read; stores and
+    /// atomics write; a phi's value depends on the edge the lanes came by;
+    /// a call does what its function does.
+    pub(crate) fn effect(&self, op: &Op) -> Effect {
+        match op {
+            Op::Binary(..)
+            | Op::Cast(..)
+            | Op::Compare(..)
+            | Op::Select(..)
+            | Op::Extract(..)
+            | Op::Element(..) => Effect::Pure,
+            &Op::Load(pointer, _) if self.in_table(pointer) => Effect::Pure,
+            Op::Load(..) | Op::Alloca(..) => Effect::Reads,
+            Op::Store(..) | Op::Atomic(..) | Op::CompareExchange(..) => Effect::Writes,
+            Op::Phi(_) => Effect::Lanes,
+            &Op::Call(function, _) => self.call_effect(function),
         }
     }
 
@@ -91,7 +131,7 @@ impl Module {
         for block in self.layout() {
             let data = &self.blocks[block];
             for &at in &data.instructions {
-                if self.has_effect(&self.instructions[at as usize].op) {
+                if self.effect(&self.instructions[at as usize].op) == Effect::Writes {
                     pending.push(at);
                 }
             }
@@ -119,7 +159,9 @@ impl Module {
 
 #[cfg(test)]
 mod tests {
+    use super::Effect;
     use crate::dxil::module::Terminator;
+    use crate::dxil::op::Operation;
     use crate::dxil::{Binary, Block, Module, Predicate, Value};
     use crate::encode::Random;
 
@@ -138,7 +180,7 @@ mod tests {
         for block in module.layout() {
             let data = &module.blocks[block];
             for &at in &data.instructions {
-                if module.has_effect(&module.instructions[at as usize].op) {
+                if module.effect(&module.instructions[at as usize].op) == Effect::Writes {
                     live[at as usize] = true;
                 }
             }
@@ -299,5 +341,80 @@ mod tests {
         assert!(live[index(used)]);
         assert!(!live[index(unused)]);
         assert!(live[index(unknown)]);
+    }
+
+    /// The effect of the instruction `value`.
+    fn effect_of(module: &Module, value: Value) -> Effect {
+        module.effect(&module.instructions[index(value)].op)
+    }
+
+    /// Calls take their effects from their functions' attributes and
+    /// classes, and loads from constant tables do nothing.
+    #[test]
+    fn classifies_effects() {
+        let mut module = Module::new();
+        let block = module.block();
+        let int = module.int(32);
+        let void = module.void();
+        let row = module.row_type(int);
+        let handle = module.handle_type();
+        let zero = module.i32(0);
+        let undef = module.undef(handle);
+        let calls = [
+            (
+                Operation::UMin,
+                int,
+                &[int, int][..],
+                &[zero, zero][..],
+                Effect::Pure,
+            ),
+            (
+                Operation::CBufferLoadLegacy,
+                row,
+                &[handle, int],
+                &[undef, zero],
+                Effect::Pure,
+            ),
+            (Operation::WaveGetLaneIndex, int, &[], &[], Effect::Lanes),
+            (
+                Operation::WaveReadLaneFirst,
+                int,
+                &[int],
+                &[zero],
+                Effect::Lanes,
+            ),
+            (
+                Operation::QuadOp,
+                int,
+                &[int, int],
+                &[zero, zero],
+                Effect::Lanes,
+            ),
+            (
+                Operation::RawBufferLoad,
+                row,
+                &[handle, int],
+                &[undef, zero],
+                Effect::Reads,
+            ),
+            (Operation::Barrier, void, &[int], &[zero], Effect::Writes),
+            (Operation::Discard, void, &[int], &[zero], Effect::Writes),
+        ];
+        for (operation, result, parameters, arguments, effect) in calls {
+            let function = module.operation(operation, int, result, parameters);
+            let call = module.call_operation(block, function, operation, arguments);
+            assert_eq!(effect_of(&module, call), effect, "{operation:?}");
+        }
+        let array = module.array(4, int);
+        let data = module.data(array, &[1, 2, 3, 4]);
+        let table = module.global("table", array, 0, Some(data));
+        let shared = module.global("lds", array, 3, None);
+        for (global, effect) in [(table, Effect::Pure), (shared, Effect::Reads)] {
+            let place = module.element(block, global, &[zero, zero]);
+            let load = module.load(block, place, false);
+            assert_eq!(effect_of(&module, load), effect);
+        }
+        let phi = module.phi(block, int);
+        assert_eq!(effect_of(&module, phi), Effect::Lanes);
     }
 }

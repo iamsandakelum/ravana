@@ -1,12 +1,14 @@
 //! Emission: the binding contract a translated program keeps with the
-//! host, the builder that makes a program's DXIL and container, and the
-//! console's signatures as the PC program declares them.
+//! host, the builder that makes a program's DXIL and container, the
+//! console's signatures as the PC program declares them, and the switches
+//! the emitter reads.
 
 use crate::ShaderError;
 
 pub mod binding;
 pub mod console_signature;
 pub mod program;
+pub mod switches;
 
 #[cfg(test)]
 mod tests;
