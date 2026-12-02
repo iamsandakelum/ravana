@@ -1,5 +1,5 @@
-//! Machine code encoded by opcode name, and lookups in its program form,
-//! for the tests.
+//! Machine code encoded by opcode name, lookups in its program form and a
+//! seeded generator, for the tests.
 
 use crate::front::build;
 use crate::front::ir::{Program, Site, Value};
@@ -222,4 +222,37 @@ pub(crate) fn written(program: &Program, site: Site, register: Register) -> Valu
         .find(|(known, _)| *known == register)
         .map(|&(_, value)| value)
         .unwrap()
+}
+
+/// A seeded generator of random numbers: xorshift with a multiplied
+/// output.
+pub(crate) struct Random(pub(crate) u64);
+
+impl Random {
+    /// The next number.
+    pub(crate) fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// A number below `bound`.
+    pub(crate) fn below<T: TryFrom<u64> + TryInto<u64>>(&mut self, bound: T) -> T {
+        let bound: u64 = bound.try_into().ok().unwrap();
+        T::try_from((self.next() >> 32) % bound).ok().unwrap()
+    }
+
+    /// One of `items`.
+    pub(crate) fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.below(items.len())]
+    }
+
+    /// A number from `low` up to `high`, `high` itself left out.
+    pub(crate) fn between(&mut self, low: f32, high: f32) -> f32 {
+        let fraction = u32::try_from(self.next() >> 41).unwrap();
+        low + (high - low) * (f32::from_bits(0x3F80_0000 | fraction) - 1.0)
+    }
 }

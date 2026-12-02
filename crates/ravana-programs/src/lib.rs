@@ -15,6 +15,8 @@ mod hash;
 pub mod isa;
 pub mod lanes;
 pub mod native;
+#[cfg(test)]
+mod node_test;
 pub mod pack;
 pub mod prepare;
 pub mod signature;

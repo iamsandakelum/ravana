@@ -4,30 +4,10 @@ use std::collections::BTreeSet;
 
 use super::bdd::{Atom, Meet, MeetCache, Node, Store};
 use super::form::{Decision, LaneExit, LaneForm};
-use crate::encode::{built, int, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3, vopc};
+use crate::encode::{Random, built, int, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3, vopc};
 use crate::front::FrontError;
 use crate::front::ir::{Block, Exit, Op, Program, Value};
 use crate::isa::effects::Register;
-
-/// A seeded xorshift generator with a multiplied output.
-struct Random(u64);
-
-impl Random {
-    /// The next number.
-    fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    /// A number below `bound`.
-    fn below(&mut self, bound: usize) -> usize {
-        usize::try_from((self.next() >> 32) % bound as u64).unwrap()
-    }
-}
 
 /// Twelve atoms and 120 functions made from them and from each other by
 /// and, or, exclusive or and and-not, in a store of their own.

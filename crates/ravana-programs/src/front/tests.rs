@@ -7,7 +7,7 @@ use super::ir::{Block, Exit, Op, Program, Value};
 use super::user_table::{has_table, replace_loads};
 use super::{FrontError, build};
 use crate::encode::{
-    LITERAL, built, code, int, smem, sop1, sop2, sopc, sopk, sopp, vgpr, vop1, vop3, vopc,
+    LITERAL, Random, built, code, int, smem, sop1, sop2, sopc, sopk, sopp, vgpr, vop1, vop3, vopc,
 };
 use crate::isa::effects::Register;
 use crate::isa::{self, Encoding};
@@ -443,32 +443,7 @@ fn keeps_real_joins() {
     );
 }
 
-/// A deterministic generator of random numbers: xorshift with a
-/// multiplied output.
-struct Random(u64);
-
 impl Random {
-    /// The next number.
-    fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    /// A number below `bound`.
-    fn below(&mut self, bound: u32) -> u32 {
-        u32::try_from(self.next() >> 32).unwrap() % bound
-    }
-
-    /// One of `names`.
-    fn pick<'a>(&mut self, names: &[&'a str]) -> &'a str {
-        let index = self.below(u32::try_from(names.len()).unwrap());
-        names[usize::try_from(index).unwrap()]
-    }
-
     /// A scalar source: a register, an inline constant or VCC.
     fn scalar(&mut self) -> u32 {
         match self.below(4) {

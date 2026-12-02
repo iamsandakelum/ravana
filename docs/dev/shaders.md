@@ -455,3 +455,32 @@ On the supported build, the stage I/O of 25,694 programs holds:
 
 It takes 4.7 seconds of processor time. The only programs refused are the 390
 export and geometry programs of geometry pipelines.
+
+### The node test, stated
+
+`node_test/` states the console's ray-tracing node test,
+`image_bvh_intersect_ray`, on the CPU. A lowering of the instruction has to
+give its answer dword for dword: the same float operations in the same order,
+none fused. It is built only for the tests.
+
+- **Pointers.** A pointer's low three bits give the node's kind. The rest count
+  64-byte units past the descriptor's base, which is 40 bits of 256-byte units
+  from dword 0 and the low byte of dword 1.
+- **Boxes.** The program's inverse direction is held to the finite floats, a
+  NaN taken as the negative bound, so a ray running along a face makes no NaN.
+  A child is entered when it exists, its min x is not NaN, the ray leaves the
+  box no sooner than it enters it or starts, and it enters before the extent.
+  When the descriptor asks, a five-compare network puts the nearest child
+  first, swapping only on a strictly smaller distance. Bounds of 16-bit boxes
+  widen exactly, subnormals and NaN included.
+- **Triangles.** The watertight test, so a ray through an edge two triangles
+  share hits at least one of them. The answer is the distance, the
+  denominator, then the numerators of the I and J weights, or the miss: an
+  infinite distance over 1. The node's id byte says which vertex each weight
+  is for. Instance and procedural nodes answer the miss.
+
+What the console does is not known for rounding, for boxes entered at the same
+distance, for a ray exactly along an edge (here a hit in both triangles) and for
+instance and procedural nodes. The tests pin each rule, and check that 81 × 3 × 3
+rays through a square's shared diagonal never slip between its triangles, and
+that turning the axes changes no answer.
