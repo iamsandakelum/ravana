@@ -362,19 +362,15 @@ impl Store {
 /// The search for a lane that meets a set of conditions, with the sets
 /// known to have none. A query of the resource trace may make 65,536
 /// splits and its cache keeps 262,144 sets.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the resource trace asks the search; until then its tests do"
-    )
-)]
 mod meet {
     use super::{NO_VARIABLE, Node, Store};
     use crate::hash::FastMap;
 
     /// The condition sets a meet cache keeps; past it, nothing is added.
     const MEET_SETS: usize = 1 << 18;
+
+    /// The splits one query of the resource trace may make.
+    const MEET_SPLITS: u32 = 1 << 16;
 
     impl Node {
         /// The node and whether it must hold, as one number: node × 2 +
@@ -385,6 +381,13 @@ mod meet {
     }
 
     impl Store {
+        /// Whether some lane meets every condition at once, each a function
+        /// and whether it holds, within a query's splits, the sets `cache`
+        /// remembers to have no lane spared.
+        pub(crate) fn meet(&self, conditions: &[(Node, bool)], cache: &mut MeetCache) -> Meet {
+            self.meet_within(conditions, MEET_SPLITS, Some(cache)).0
+        }
+
         /// Whether some lane meets every condition at once, each a function
         /// and whether it holds, in at most `splits` splits, with or without
         /// the sets a cache remembers to have no lane: what the search came
@@ -496,6 +499,13 @@ mod meet {
         GaveUp,
     }
 
+    impl Meet {
+        /// Whether a lane may meet the conditions: found, or not ruled out.
+        pub(crate) fn possible(self) -> bool {
+            self != Self::Never
+        }
+    }
+
     /// Condition sets shown to have no lane, each with the splits it took,
     /// shared by the queries of one resource trace.
     #[derive(Debug, Default)]
@@ -506,6 +516,7 @@ mod meet {
 
     impl MeetCache {
         /// How many sets it remembers.
+        #[cfg(test)]
         pub(crate) fn len(&self) -> usize {
             self.sets.len()
         }

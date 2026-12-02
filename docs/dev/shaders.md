@@ -262,8 +262,8 @@ anything:
 
 | Command | What it does |
 |---|---|
-| `corpus <game folder>` | Reads each unique container of the shader archive once, decodes every program and builds its program form: blocks, values written once, scalars parked in VGPR lanes taken back to scalar moves. Makes the forms of every wave64 compute program and the lane form of every program, then reads the console's ray-tracing structure builder, `XboxBvhBuilder.dll` in the game folder, the same way and replaces its user-table loads. Prints programs by stage and wave width, instructions by encoding, refusals by reason, forms, lane forms with the size of their stores, user tables and the time taken |
-| `fuzz <game folder>` | Damages the first 10,000 unique containers: four copies of each with bytes changed, zeroed or cut off, and four copies of each program's code with words replaced, bits flipped, cut short or run on, sometimes with the wave width or VGPR count changed. Every copy must take the program form or be turned away with a reason; one that takes it also has its user-table loads replaced, its forms made, and its lane form made or turned away with a reason |
+| `corpus <game folder>` | Reads each unique container of the shader archive once, decodes every program and builds its program form: blocks, values written once, scalars parked in VGPR lanes taken back to scalar moves. Makes the forms of every wave64 compute program, the lane form of every program and its resource trace, then reads the console's ray-tracing structure builder, `XboxBvhBuilder.dll` in the game folder, the same way and replaces its user-table loads. Prints programs by stage and wave width, instructions by encoding, refusals by reason, forms, lane forms with the size of their stores, traces, user tables, the containers the front end takes or turns away and why, and the time taken |
+| `fuzz <game folder>` | Damages the first 10,000 unique containers: four copies of each with bytes changed, zeroed or cut off, and four copies of each program's code with words replaced, bits flipped, cut short or run on, sometimes with the wave width or VGPR count changed. Every copy must take the program form or be turned away with a reason; one that takes it also has its user-table loads replaced, its forms made, its lane form made or turned away with a reason, and its resources traced with that lane form and without one |
 
 Run both with the `checked` profile, a release build that checks integer overflow
 and unwinds from a panic, so every panic is counted. The release profile aborts at
@@ -277,7 +277,14 @@ cargo run --profile checked -p ravana-bench -- fuzz "<game folder>"
 On the supported build all 26,084 programs take the program form and the lane
 form, none refused and none panicking, in 40 seconds on the reference laptop.
 The fuzz turns away 17,847 of its 44,130 damaged programs, each with a reason,
-makes 69,374 forms and 26,283 lane forms from the rest, and panics on none.
+makes 69,374 forms, 26,283 lane forms and 49,753 traces from the rest, and
+panics on none.
+
+The front end judges the program each container is translated from: the first
+vertex, pixel, compute or mesh program its part lists, with errors in the order
+translation reports them, the trace's before the lane form's. It takes 25,694
+of the 25,889 containers. The other 195 hold only the export and geometry
+programs of a geometry pipeline, which translation turns away.
 
 A program that needs its waves of 64 run as two PC waves needs a body every
 lane walks, for the barriers of its exchanges and data-share accesses. The
@@ -327,3 +334,60 @@ form needs 1,230,784. All of them together make 499 million nodes and 2.3
 million atoms in 885 seconds of processor time, about 34 ms a program. The
 shader cache keeps what comes out, so a program pays this once, the first
 time Ravana meets it.
+
+### Where resources come from
+
+A console program reaches its memory through raw addresses: a table's address
+in user SGPRs, descriptors loaded from it with `s_load_dwordx8`, buffer
+descriptors built around a 64-bit address. The resource trace (`trace/`)
+follows each one back to where it starts, so translation can bind it.
+
+Every scalar load or store and every global access gets an address: a base, a
+byte offset, and at most one value computed at run time. The base is one of:
+
+- a root parameter of the layout: a table, a root descriptor or a heap;
+- the program's own code, for constant tables the compiler put after it and
+  reads through `s_getpc_b64`, including two tables joined by control flow and
+  an index taken from the first lane;
+- title memory, for an address in a compute program that comes from no root
+  parameter, read where the instruction points when it runs.
+
+Every descriptor an image, buffer or scalar buffer instruction reads gets the
+source of its words:
+
+| Source | Words from |
+|---|---|
+| `Constant` | moves of constants, such as an immediate sampler built with `s_movk_i32` and `s_bfm_b32` |
+| `Loaded` | one `s_load_*`, from a given dword |
+| `Built` | a buffer descriptor made around an address, with constant bits in dword 1 and constant dwords 2 and 3 |
+| `Join` | one source for each edge into a block |
+| `Select` | `s_cselect` or `s_cmov` pairs on one SCC value |
+| `Fetched` | `global_load_dword*` in each lane |
+| `Lanes` | `v_cndmask_b32` in each lane, by a lane mask |
+| `LaneJoin` | one source for each edge a lane takes into a block, none for an edge no lane takes |
+
+The trace follows copies through VGPR lanes, selects and moves to the words'
+origins. A buffer descriptor made raw for byte accesses, its stride cleared
+and its bounds widened, counts as the one it was loaded as. Any other word
+changed after loading is refused.
+
+**Waterfalls.** When each lane holds a descriptor of its own, the console's
+compiler loops: it reads the first waiting lane's words with
+`v_readfirstlane_b32`, compares them with every lane's, runs the access in the
+lanes that match and goes round for the rest. With the lane form, the trace
+proves that a loop has exactly that shape. The compares must pick exactly the
+lanes whose words match, and the retry must keep exactly the lanes still
+waiting. A proven loop runs once on the PC, each lane with its own descriptor.
+Heap loads at an offset read from the first lane are proven the same way where
+they hold, and left alone where they do not.
+
+**Views.** A descriptor loaded from a table at an index taken from a root
+constant, shifted left by a constant or not, is a view. The runtime works out
+its heap index when it binds the draw.
+
+On the supported build 25,889 programs trace. Between them they hold 1.27
+million accesses and 2.89 million descriptors, with 22,574 waterfall compares,
+22,400 first-lane heap loads and 1,528 loads kept for each lane in VGPRs. All
+of that takes 31 seconds of processor time. The game indexes its heap, not
+tables, so it has no views. The 195 programs refused are all among the
+geometry pipelines' programs, which translation turns away before tracing.

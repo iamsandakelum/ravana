@@ -172,7 +172,8 @@ impl Stage {
 
     /// The scalar register holding user-data dword `index`: merged stages,
     /// mesh programs among them, have eight system registers first.
-    pub const fn user_sgpr(self, index: u8) -> u8 {
+    pub fn user_sgpr(self, index: u8) -> u16 {
+        let index = u16::from(index);
         match self {
             Self::Ls | Self::Hs | Self::Es | Self::Gs | Self::Ms => index + 8,
             Self::Vs | Self::Ps | Self::Cs => index,

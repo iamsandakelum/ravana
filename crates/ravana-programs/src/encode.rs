@@ -85,6 +85,61 @@ pub(crate) fn smem(name: &str, sdata: u32, sbase: u32, offset: u32) -> [u32; 2] 
     ]
 }
 
+/// `name sdata, s[sbase:sbase + 1], soffset offset:offset`.
+pub(crate) fn smem_offset(
+    name: &str,
+    sdata: u32,
+    sbase: u32,
+    offset: u32,
+    soffset: u32,
+) -> [u32; 2] {
+    let [head, _] = smem(name, sdata, sbase, offset);
+    [head, offset | (soffset << 25)]
+}
+
+/// `name vdata, vaddr, s[srsrc:srsrc + 3], soffset offen offset:offset`.
+pub(crate) fn mubuf(
+    name: &str,
+    vdata: u32,
+    vaddr: u32,
+    srsrc: u32,
+    soffset: u32,
+    offset: u32,
+) -> [u32; 2] {
+    let op = opcode(Encoding::Mubuf, name);
+    [
+        0xE000_0000 | ((op >> 7) << 25) | ((op & 0x7F) << 18) | (1 << 12) | offset,
+        vaddr | (vdata << 8) | ((srsrc / 4) << 16) | (soffset << 24),
+    ]
+}
+
+/// `name vdata, vaddr, s[srsrc:..], s[ssamp:ssamp + 3] dmask:0xf` over one
+/// dimension; an eight-dword resource.
+pub(crate) fn mimg(name: &str, vdata: u32, vaddr: u32, srsrc: u32, ssamp: u32) -> [u32; 2] {
+    let op = opcode(Encoding::Mimg, name);
+    [
+        0xF000_0000 | ((op & 0x7F) << 18) | (0xF << 8) | (op >> 7),
+        vaddr | (vdata << 8) | ((srsrc / 4) << 16) | ((ssamp / 4) << 21),
+    ]
+}
+
+/// `name vdst, vaddr, s[saddr:saddr + 1] offset:offset`; `saddr` 125 for
+/// none, the address then a VGPR pair.
+pub(crate) fn global(name: &str, vdst: u32, vaddr: u32, saddr: u32, offset: u32) -> [u32; 2] {
+    [
+        0xDC00_0000 | (opcode(Encoding::Global, name) << 18) | (2 << 14) | (offset & 0xFFF),
+        vaddr | (saddr << 16) | (vdst << 24),
+    ]
+}
+
+/// `name vdst, vaddr offset:offset` reading the local data share.
+pub(crate) fn ds(name: &str, vdst: u32, vaddr: u32, offset: u32) -> [u32; 2] {
+    [
+        0xD800_0000 | (opcode(Encoding::Ds, name) << 18) | offset,
+        vaddr | (vdst << 24),
+    ]
+}
+
 /// The bytes of `words`.
 pub(crate) fn code(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()

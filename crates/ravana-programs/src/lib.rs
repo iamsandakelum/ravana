@@ -16,6 +16,7 @@ pub mod lanes;
 pub mod native;
 pub mod pack;
 pub mod signature;
+pub mod trace;
 
 use zlib_rs::{InflateConfig, ReturnCode, decompress_slice};
 

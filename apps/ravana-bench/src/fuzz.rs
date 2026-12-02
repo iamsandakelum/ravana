@@ -5,8 +5,9 @@
 //! programs with words replaced, bits flipped, cut short or run on into
 //! garbage. Every damaged shader must be read or turned away with a
 //! reason; one that takes the program form has its user-table loads
-//! replaced, its forms made without early-outs and without skips, and its
-//! lane form made or turned away with a reason. A
+//! replaced, its forms made without early-outs and without skips, its lane
+//! form made or turned away with a reason, and its resources traced with
+//! that lane form and without one. A
 //! panic is counted and its first messages printed. Run it with
 //! `--profile checked`, which also panics at integer overflow: the release
 //! build aborts at a panic instead of counting it.
@@ -26,6 +27,7 @@ use ravana_programs::container::{Container, Tag};
 use ravana_programs::front::{self, FrontError, forms, user_table};
 use ravana_programs::lanes::form::LaneForm;
 use ravana_programs::native;
+use ravana_programs::trace;
 
 /// The game's shader archive, in its folder.
 const ARCHIVE: &str = "shaders.rpf";
@@ -95,6 +97,10 @@ struct Tally {
     lane_forms: u64,
     /// Program forms with no lane form, by kind and reason.
     lane_turned: BTreeMap<(&'static str, &'static str), u64>,
+    /// Traces made, with the lane form and without.
+    traces: u64,
+    /// Traces turned away, by kind and reason.
+    trace_turned: BTreeMap<(&'static str, &'static str), u64>,
     /// Damaged shaders that panicked.
     panics: u64,
     /// Which, by container index and damage.
@@ -117,13 +123,17 @@ impl Tally {
         for (reason, count) in other.lane_turned {
             *self.lane_turned.entry(reason).or_default() += count;
         }
+        self.traces += other.traces;
+        for (reason, count) in other.trace_turned {
+            *self.trace_turned.entry(reason).or_default() += count;
+        }
         self.panicked.extend(other.panicked);
         self.panicked.truncate(KEPT);
     }
 
     /// Notes the front end's verdict on one program of `native`; a program
-    /// form has its user-table loads replaced and its forms and lane form
-    /// made.
+    /// form has its user-table loads replaced, its forms and lane form made
+    /// and its resources traced.
     fn verdict(
         &mut self,
         outcome: Result<front::ir::Program, FrontError>,
@@ -138,12 +148,31 @@ impl Tally {
                 for deep in [false, true] {
                     self.forms += u64::from(forms::without_skips(&form, deep).0.is_some());
                 }
-                match LaneForm::of(&form, &BTreeSet::new(), &BTreeSet::new()) {
+                let lanes = LaneForm::of(&form, &BTreeSet::new(), &BTreeSet::new());
+                match &lanes {
                     Ok(_) => self.lane_forms += 1,
-                    Err(error) => *self.lane_turned.entry(reason(&error)).or_default() += 1,
+                    Err(error) => *self.lane_turned.entry(reason(error)).or_default() += 1,
+                }
+                self.trace(&form, native, lanes.as_ref().ok());
+                if lanes.is_ok() {
+                    self.trace(&form, native, None);
                 }
             }
             Err(error) => *self.turned.entry(reason(&error)).or_default() += 1,
+        }
+    }
+
+    /// Notes the trace of `form`, the program form of `native`, through
+    /// `lanes` when given.
+    fn trace(
+        &mut self,
+        form: &front::ir::Program,
+        native: &native::Program,
+        lanes: Option<&LaneForm>,
+    ) {
+        match trace::trace(form, &native.layout, native.stage, lanes) {
+            Ok(_) => self.traces += 1,
+            Err(error) => *self.trace_turned.entry(reason(&error)).or_default() += 1,
         }
     }
 
@@ -378,6 +407,15 @@ fn report(tally: &Tally, containers: usize, seconds: f64) -> String {
         tally.lane_forms
     );
     for ((kind, reason), count) in &tally.lane_turned {
+        let _ = writeln!(out, "  {kind}: {reason} {count}");
+    }
+    let trace_turned: u64 = tally.trace_turned.values().sum();
+    let _ = writeln!(
+        out,
+        "traces {} made, {trace_turned} turned away",
+        tally.traces
+    );
+    for ((kind, reason), count) in &tally.trace_turned {
         let _ = writeln!(out, "  {kind}: {reason} {count}");
     }
     let _ = writeln!(out, "panics {}", tally.panics);

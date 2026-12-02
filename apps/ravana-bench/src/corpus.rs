@@ -6,7 +6,10 @@
 //! form is also rebuilt without early-outs and without skips, and the
 //! structure builder's programs, kept in its library rather than the
 //! archive, have their user-table loads replaced. Every program form is
-//! seen from one lane too, its lane form timed and its store measured.
+//! seen from one lane too, its lane form timed and its store measured, and
+//! its resources traced with that lane form. The program a container is
+//! translated from gets the front end's verdict, its errors in the order
+//! the translation reports them.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -24,9 +27,14 @@ use ravana_programs::isa::fields::fields;
 use ravana_programs::isa::{self, Encoding};
 use ravana_programs::lanes::form::LaneForm;
 use ravana_programs::native::{self, Stage};
+use ravana_programs::trace::{self, Trace};
 
 /// The game's shader archive, in its folder.
 const ARCHIVE: &str = "shaders.rpf";
+
+/// The stages a container's program is translated from, the first of them
+/// in the order its part lists them.
+const TRANSLATED: [Stage; 4] = [Stage::Vs, Stage::Ps, Stage::Ms, Stage::Cs];
 
 /// The console's ray-tracing structure builder, in the game's folder: its
 /// compute programs keep their root parameters in user tables.
@@ -101,6 +109,18 @@ struct Tally {
     lane_errors: BTreeMap<String, u64>,
     /// The time the lane forms took, on every core together.
     lane_seconds: f64,
+    /// Program forms traced.
+    traced: u64,
+    /// What their traces found, in all.
+    found: Found,
+    /// Program forms with no trace, by its error's kind.
+    trace_errors: BTreeMap<String, u64>,
+    /// The time the traces took, on every core together.
+    trace_seconds: f64,
+    /// Containers whose program the front end takes.
+    taken: u64,
+    /// The others, by the kind of the error the translation reports first.
+    turned: BTreeMap<String, u64>,
     /// Programs the front end panicked on.
     panics: u64,
     /// Records, containers and programs that could not be read.
@@ -152,6 +172,16 @@ impl Tally {
         for (reason, count) in other.lane_errors {
             *self.lane_errors.entry(reason).or_default() += count;
         }
+        self.traced += other.traced;
+        self.found.add(other.found);
+        self.trace_seconds += other.trace_seconds;
+        for (reason, count) in other.trace_errors {
+            *self.trace_errors.entry(reason).or_default() += count;
+        }
+        self.taken += other.taken;
+        for (reason, count) in other.turned {
+            *self.turned.entry(reason).or_default() += count;
+        }
         for (key, count) in other.programs {
             *self.programs.entry(key).or_default() += count;
         }
@@ -168,6 +198,56 @@ impl Tally {
         if self.failures.len() < 12 {
             self.failures.push(format!("{what}: {}", why.to_string()));
         }
+    }
+
+    /// Records the front end's verdict on a container's translated
+    /// program: taken, or the kind of the error reported first.
+    fn judge(&mut self, verdict: Result<(), String>) {
+        match verdict {
+            Ok(()) => self.taken += 1,
+            Err(kind) => *self.turned.entry(kind).or_default() += 1,
+        }
+    }
+}
+
+/// What the traces of programs found.
+#[derive(Debug, Default, Clone, Copy)]
+struct Found {
+    /// Accesses given an address.
+    accesses: u64,
+    /// Descriptors given a source.
+    descriptors: u64,
+    /// Table descriptors indexed by a root constant.
+    views: u64,
+    /// Loads whose descriptors VGPRs keep for each lane.
+    lane_copied: u64,
+    /// Compares proven to pick a waterfall pass's lanes.
+    compares: u64,
+    /// Loads at a first-lane offset proven to serve every lane.
+    offset_loads: u64,
+}
+
+impl Found {
+    /// What `trace` found.
+    fn of(trace: &Trace) -> Self {
+        Self {
+            accesses: trace.accesses.len() as u64,
+            descriptors: trace.descriptors.len() as u64,
+            views: trace.views.len() as u64,
+            lane_copied: trace.lane_copied.len() as u64,
+            compares: trace.waterfall.compares.len() as u64,
+            offset_loads: trace.waterfall.loads.len() as u64,
+        }
+    }
+
+    /// Adds what other traces found.
+    const fn add(&mut self, other: Self) {
+        self.accesses += other.accesses;
+        self.descriptors += other.descriptors;
+        self.views += other.views;
+        self.lane_copied += other.lane_copied;
+        self.compares += other.compares;
+        self.offset_loads += other.offset_loads;
     }
 }
 
@@ -260,7 +340,8 @@ fn work(records: &[Record<'_>], next: &AtomicUsize, seen: &Mutex<HashSet<[u8; 32
     tally
 }
 
-/// Finds and decodes the native programs of one container.
+/// Finds and decodes the native programs of one container, and judges the
+/// one it is translated from.
 fn examine(data: &[u8], name: &str, tally: &mut Tally) {
     let container = match Container::parse(data) {
         Ok(container) => container,
@@ -273,11 +354,29 @@ fn examine(data: &[u8], name: &str, tally: &mut Tally) {
         Ok(programs) => programs.unwrap_or_default(),
         Err(error) => return tally.fail(name, &error),
     };
+    let translated = [Tag::DXIL, Tag::ACCC]
+        .into_iter()
+        .find_map(|tag| container.part(tag));
+    let chosen = programs
+        .iter()
+        .position(|program| TRANSLATED.contains(&program.stage));
+    let verdict = match (part, translated) {
+        (_, None) => Some("invalid: no DXIL or ACCC part"),
+        (Some(read), Some(taken)) if !std::ptr::eq(read, taken) => {
+            Some("not judged: translated from another part")
+        }
+        _ if chosen.is_none() => Some("refused: no vertex, pixel, compute or mesh program"),
+        _ => None,
+    };
+    if let Some(kind) = verdict {
+        tally.judge(Err(kind.to_owned()));
+    }
     if programs.is_empty() {
         tally.without_native += 1;
         return;
     }
-    for program in &programs {
+    let judged = chosen.filter(|_| verdict.is_none());
+    for (index, program) in programs.iter().enumerate() {
         *tally
             .programs
             .entry((program.stage, program.wave64))
@@ -312,9 +411,17 @@ fn examine(data: &[u8], name: &str, tally: &mut Tally) {
                     }
                     None => {}
                 }
-                build(program, lanes, tally);
+                let verdict = build(program, lanes, tally);
+                if judged == Some(index) {
+                    tally.judge(verdict);
+                }
             }
-            Err(error) => tally.fail(&format!("{name} ({})", program.stage.name()), &error),
+            Err(error) => {
+                if judged == Some(index) {
+                    tally.judge(Err(format!("invalid: {}", error.reason())));
+                }
+                tally.fail(&format!("{name} ({})", program.stage.name()), &error);
+            }
         }
     }
 }
@@ -355,37 +462,64 @@ fn kind(error: &FrontError) -> String {
     }
 }
 
-/// What the lane form of one program came to: its store's nodes and
-/// atoms, or its error, and the seconds it took.
-type Lanes = (Result<(usize, usize), FrontError>, f64);
+/// What a stage of one program came to, and the seconds it took.
+type Timed<T> = (Result<T, FrontError>, f64);
 
 /// The plain lane form of `built`, measured.
-fn lanes(built: &front::ir::Program) -> Lanes {
+fn lanes(built: &front::ir::Program) -> Timed<LaneForm> {
     let began = Instant::now();
-    let form = LaneForm::of(built, &BTreeSet::new(), &BTreeSet::new())
-        .map(|form| (form.nodes(), form.atoms()));
+    let form = LaneForm::of(built, &BTreeSet::new(), &BTreeSet::new());
     (form, began.elapsed().as_secs_f64())
+}
+
+/// The trace of `built`, the program form of `program`, through the lane
+/// form `lanes` when there is one, measured.
+fn traced(
+    built: &front::ir::Program,
+    program: &native::Program,
+    lanes: Option<&LaneForm>,
+) -> Timed<Found> {
+    let began = Instant::now();
+    let found =
+        trace::trace(built, &program.layout, program.stage, lanes).map(|trace| Found::of(&trace));
+    (found, began.elapsed().as_secs_f64())
 }
 
 /// Builds the program form of `program`, whose code holds `lanes` lane
 /// saves and restores, replaces its user-table loads, makes its forms when
-/// it is a wave64 compute program and its lane form, and adds what came of
-/// them to the tally.
-fn build(program: &native::Program, lanes: u64, tally: &mut Tally) {
+/// it is a wave64 compute program, its lane form and its trace, and adds
+/// what came of them to the tally. Returns the front end's verdict: the
+/// kind of the error the translation reports first, the trace's before the
+/// lane form's.
+fn build(program: &native::Program, lanes: u64, tally: &mut Tally) -> Result<(), String> {
     let code = program.patched_code();
     let outcome = std::panic::catch_unwind(|| {
         front::build(&code, program.wave64, program.vgprs).map(|mut built| {
             let table = user_table::has_table(program)
                 .then(|| user_table::replace_loads(&mut built, program));
             let made = (program.stage == Stage::Cs && program.wave64).then(|| Forms::of(&built));
-            let seen = self::lanes(&built);
-            (built, table, made, seen)
+            let (form, seconds) = self::lanes(&built);
+            let traced = traced(&built, program, form.as_ref().ok());
+            let seen = form.map(|form| (form.nodes(), form.atoms()));
+            (built, table, made, (seen, seconds), traced)
         })
     });
     match outcome {
-        Ok(Ok((built, table, made, (seen, seconds)))) => {
+        Ok(Ok((built, table, made, (seen, seconds), (traced, trace_seconds)))) => {
             tally.built += 1;
             tally.lane_seconds += seconds;
+            tally.trace_seconds += trace_seconds;
+            let verdict = match (&traced, &seen) {
+                (Err(error), _) | (Ok(_), Err(error)) => Err(kind(error)),
+                (Ok(_), Ok(_)) => Ok(()),
+            };
+            match traced {
+                Ok(found) => {
+                    tally.traced += 1;
+                    tally.found.add(found);
+                }
+                Err(error) => *tally.trace_errors.entry(kind(&error)).or_default() += 1,
+            }
             match seen {
                 Ok((nodes, atoms)) => {
                     tally.lane_forms += 1;
@@ -417,9 +551,17 @@ fn build(program: &native::Program, lanes: u64, tally: &mut Tally) {
                     .filter(|op| op.machine.name().starts_with("s_load_"))
                     .count() as u64;
             }
+            verdict
         }
-        Ok(Err(error)) => *tally.front.entry(kind(&error)).or_default() += 1,
-        Err(_) => tally.panics += 1,
+        Ok(Err(error)) => {
+            let kind = kind(&error);
+            *tally.front.entry(kind.clone()).or_default() += 1;
+            Err(kind)
+        }
+        Err(_) => {
+            tally.panics += 1;
+            Err("panicked".to_owned())
+        }
     }
 }
 
@@ -450,6 +592,36 @@ fn lanes_report(out: &mut String, tally: &Tally) {
         tally.lane_forms, tally.lane_nodes, tally.lane_most, tally.lane_atoms, tally.lane_seconds
     );
     for (reason, count) in &tally.lane_errors {
+        let _ = writeln!(out, "  {reason} {count}");
+    }
+}
+
+/// The rows of the traces of `tally`'s programs and of the front end's
+/// verdicts on its containers.
+fn trace_report(out: &mut String, tally: &Tally) {
+    let found = &tally.found;
+    let _ = writeln!(
+        out,
+        "traces {} programs, {} accesses, {} descriptors, {} views, {} loads kept per lane, {} waterfall compares, {} first-lane offset loads, {:.1} s on all cores",
+        tally.traced,
+        found.accesses,
+        found.descriptors,
+        found.views,
+        found.lane_copied,
+        found.compares,
+        found.offset_loads,
+        tally.trace_seconds
+    );
+    for (reason, count) in &tally.trace_errors {
+        let _ = writeln!(out, "  {reason} {count}");
+    }
+    let turned: u64 = tally.turned.values().sum();
+    let _ = writeln!(
+        out,
+        "front end takes {} containers, turns away {turned}",
+        tally.taken
+    );
+    for (reason, count) in &tally.turned {
         let _ = writeln!(out, "  {reason} {count}");
     }
 }
@@ -524,6 +696,7 @@ fn report(tally: &Tally, builder: &Tally, records: usize, seconds: f64) -> Strin
     );
     forms_report(&mut out, tally);
     lanes_report(&mut out, tally);
+    trace_report(&mut out, tally);
     let _ = writeln!(out, "not read {}", tally.failed);
     for failure in &tally.failures {
         let _ = writeln!(out, "  {failure}");
@@ -536,6 +709,7 @@ fn report(tally: &Tally, builder: &Tally, records: usize, seconds: f64) -> Strin
     );
     forms_report(&mut out, builder);
     lanes_report(&mut out, builder);
+    trace_report(&mut out, builder);
     for (reason, count) in &builder.front {
         let _ = writeln!(out, "  {reason} {count}");
     }
