@@ -117,7 +117,6 @@ dead crates/ravana-sys STUB_BYTES
 dead crates/ravana-sys has_panel
 dead crates/ravana-sys hertz
 dead crates/ravana-sys leave_interrupts
-dead crates/ravana-sys machine
 dead crates/ravana-sys map_read_only
 dead crates/ravana-sys pagefiles
 dead crates/ravana-sys read_string
