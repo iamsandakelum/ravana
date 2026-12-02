@@ -5,13 +5,14 @@
 use std::collections::BTreeMap;
 
 use super::options::LowerSwitches;
-use super::{LowerInput, LowerOutput, Refusal, UserDword};
+use super::{LowerInput, LowerOutput, Refusal};
 use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Block, Predicate};
+use crate::emit::binding::UserWord;
 use crate::emit::program::{Program as Builder, Shape};
 use crate::front::graph::reverse_postorder;
-use crate::front::ir::{Def, Op, Program, Value};
+use crate::front::ir::{Def, Op, Program, Site, Value};
 use crate::front::user_table;
 use crate::hash::{FastMap, FastSet};
 use crate::isa::Encoding;
@@ -21,7 +22,7 @@ use crate::lanes::bdd::Node;
 use crate::lanes::form::LaneForm;
 use crate::native::{self, Stage, StageIo};
 use crate::stage_io::Io;
-use crate::trace::Trace;
+use crate::trace::{Role, Trace};
 
 /// Why an EXEC join is missing: the lane form keeps the lanes, not EXEC.
 const LANE_MASK: &str = "a lane mask";
@@ -114,6 +115,11 @@ pub(super) struct Attempt<'a> {
     pub(super) place: Vec<usize>,
     /// The block instructions are emitted into.
     pub(super) current: Block,
+    /// The instruction being lowered.
+    pub(super) site: Site,
+    /// The place of each descriptor the trace gives, by the instruction
+    /// reading it and how.
+    pub(super) descriptors: FastMap<(Site, Role), usize>,
     /// The lane booleans made, by the block made in and the boolean.
     pub(super) booleans: FastMap<(Block, Node), dxil::Value>,
     /// The lane's bit of each vector compare or carry result made, by the
@@ -129,8 +135,8 @@ pub(super) struct Attempt<'a> {
     pub(super) data_joins: Vec<DataJoin>,
     /// The joins some instruction or branch read.
     pub(super) read_joins: FastSet<Value>,
-    /// The dwords of user data read, by index.
-    pub(super) user_data: BTreeMap<u32, UserDword>,
+    /// The words of user data read, by index.
+    pub(super) user_data: BTreeMap<u32, UserWord>,
     /// Each loop header's round counter.
     pub(super) counters: BTreeMap<usize, dxil::Value>,
     /// The block made on each critical edge, by its ends.
@@ -169,6 +175,14 @@ impl<'a> Attempt<'a> {
             missing,
             kind: out.kind(),
             current: out.entry,
+            site: Site { block: 0, op: 0 },
+            descriptors: prepared
+                .trace
+                .descriptors
+                .iter()
+                .enumerate()
+                .map(|(place, descriptor)| ((descriptor.site, descriptor.role), place))
+                .collect(),
             out,
             spilled: user_table::has_table(native),
             defs: ir.defs(),
@@ -248,7 +262,8 @@ impl<'a> Attempt<'a> {
         self.current = self.made(block);
         self.phis(block);
         let ir = self.ir;
-        for op in &ir.blocks[block].ops {
+        for (place, op) in ir.blocks[block].ops.iter().enumerate() {
+            self.site = Site { block, op: place };
             self.instruction(op)?;
         }
         self.tails[block] = Some(self.current);
@@ -308,12 +323,14 @@ impl<'a> Attempt<'a> {
     }
 
     /// Lowers `op` by its encoding: the scalar ALU; program control, which
-    /// emits nothing as branches are the blocks' exits; flat memory other
-    /// than global, refused; anything else refused by its name.
+    /// emits nothing as branches are the blocks' exits; buffer memory; flat
+    /// memory other than global, refused; anything else refused by its
+    /// name.
     fn dispatch(&mut self, op: &'a Op) -> Result<(), &'static str> {
         match op.machine.encoding {
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => self.scalar(op),
             Encoding::Sopp if op.machine.name() != "s_barrier" => Ok(()),
+            Encoding::Mubuf | Encoding::Mtbuf => self.buffer(op),
             Encoding::Flat | Encoding::Scratch => Err(FLAT),
             _ => Err(op.machine.name()),
         }

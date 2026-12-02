@@ -1,5 +1,6 @@
 //! Operands: the dwords an instruction's source fields give, read as 32 or
-//! 64 bits, and SCC as a bit.
+//! 64 bits, and SCC as a bit; and results: what a vector instruction
+//! writes in the lanes its guard holds in, and code only those lanes run.
 
 use super::attempt::{Attempt, Form, UNDEFINED};
 use super::flow::MASK_AS_DATA;
@@ -7,6 +8,7 @@ use crate::dxil;
 use crate::front::ir::Op;
 use crate::isa::effects::Register;
 use crate::isa::fields::{Field, NULL};
+use crate::lanes::bdd::Node;
 
 /// Why a special source such as `vccz`, `execz` or `lds_direct` is
 /// refused.
@@ -156,6 +158,75 @@ impl Attempt<'_> {
             None if self.lanes.some_lane.contains_key(&value) => Err(MASK_AS_DATA),
             None => Err(UNDEFINED),
         }
+    }
+
+    /// The guard of the instruction being lowered, as a bit in the current
+    /// block; none where every lane entering its block runs it.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the guard's lane boolean cannot be had.
+    pub(super) fn guard(&mut self) -> Result<Option<dxil::Value>, &'static str> {
+        let site = self.site;
+        let guard = self
+            .lanes
+            .guards
+            .get(site.block)
+            .and_then(|guards| guards.get(site.op))
+            .copied()
+            .flatten();
+        match guard {
+            Some(node) if node != Node::TRUE => self.lane(node).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Records `made` as what `op` writes to the VGPR `register` in the
+    /// lanes `guard` holds in; the others keep the register's old value, 0
+    /// where the program cannot have it.
+    pub(super) fn write_vgpr(
+        &mut self,
+        op: &Op,
+        register: Register,
+        made: dxil::Value,
+        guard: Option<dxil::Value>,
+    ) {
+        let Some(&(_, value)) = op.writes.iter().find(|&&(written, _)| written == register) else {
+            return;
+        };
+        let made = match guard {
+            None => made,
+            Some(guard) => {
+                let old = match op.read(register).and_then(|old| self.lookup(old)) {
+                    Some(Form::Number(old)) => old,
+                    Some(Form::Bit(bit)) => self.widen(bit),
+                    Some(Form::Missing(_)) | None => self.int(0),
+                };
+                self.select(guard, made, old)
+            }
+        };
+        self.set(value, Form::Number(made));
+    }
+
+    /// What `emit` gives, made in a block only the lanes `guard` holds in
+    /// enter, lowering going on after it; in the current block without a
+    /// guard.
+    pub(super) fn guarded<T>(
+        &mut self,
+        guard: Option<dxil::Value>,
+        emit: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let Some(guard) = guard else {
+            return emit(self);
+        };
+        let inside = self.out.module.block();
+        let after = self.out.module.block();
+        self.out.module.branch(self.current, guard, inside, after);
+        self.current = inside;
+        let made = emit(self);
+        self.out.module.jump(self.current, after);
+        self.current = after;
+        made
     }
 }
 

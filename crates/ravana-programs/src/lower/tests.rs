@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 
 use super::attempt::{Attempt, Form};
 use super::options::{HostFacts, LowerSwitches};
-use super::{LowerInput, LowerOutput, Refusal, UserDword, lower_program};
+use super::{LowerInput, LowerOutput, Refusal, lower_program};
 use crate::dxil::tests::signed;
+use crate::emit::binding::{UserWord, WordKind};
 use crate::emit::switches::Optimisation;
 use crate::encode::{LITERAL, code, find, int, sop1, sop2, sopc, sopk, sopp, vopc, written};
 use crate::front::ir::Site;
@@ -681,10 +682,10 @@ fn program_counter() {
 #[test]
 fn reads_user_data() {
     let output = validated(&[sop2("s_add_u32", D, 1, 3), sopp("s_endpgm", 0)]);
-    let dword = |index| UserDword {
+    let dword = |index| UserWord {
         index,
         slot: 0,
-        kind: RootKind::Constants,
+        kind: WordKind::Constants,
         dword: index,
     };
     assert_eq!(output.user_data, [dword(1), dword(3)]);

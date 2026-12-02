@@ -73,6 +73,17 @@ impl Drop for Turn {
     }
 }
 
+/// A DXGI factory.
+///
+/// # Errors
+///
+/// Returns an error when DXGI makes none.
+fn factory() -> D3dResult<IDXGIFactory6> {
+    check("CreateDXGIFactory2", unsafe {
+        CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
+    })
+}
+
 /// The completion event's handle, which any thread may wait on or close.
 #[derive(Debug)]
 struct Event(HANDLE);
@@ -115,15 +126,37 @@ impl Gpu {
     /// Returns an error when no Direct3D 12 device can be created.
     pub fn new() -> D3dResult<Self> {
         let _turn = Turn::take();
-        let factory: IDXGIFactory6 = check("CreateDXGIFactory2", unsafe {
-            CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
-        })?;
+        let factory = factory()?;
         let adapter: IDXGIAdapter4 = check("EnumAdapterByGpuPreference", unsafe {
             factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
         })?;
+        Self::on(&adapter)
+    }
+
+    /// Creates a device on Windows' software adapter, once no other
+    /// thread's device lives.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the software adapter or its device cannot be
+    /// had.
+    pub fn warp() -> D3dResult<Self> {
+        let _turn = Turn::take();
+        let factory = factory()?;
+        let adapter: IDXGIAdapter4 =
+            check("EnumWarpAdapter", unsafe { factory.EnumWarpAdapter() })?;
+        Self::on(&adapter)
+    }
+
+    /// Creates a device on `adapter`, with what runs work on it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the adapter makes no Direct3D 12 device.
+    fn on(adapter: &IDXGIAdapter4) -> D3dResult<Self> {
         let mut device: Option<ID3D12Device> = None;
         check("D3D12CreateDevice", unsafe {
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &raw mut device)
+            D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &raw mut device)
         })?;
         let device = device.ok_or_else(|| D3dError::new("D3D12CreateDevice", E_POINTER.into()))?;
         Self::with_device(device)

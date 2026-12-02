@@ -11,6 +11,10 @@
 //! again with that join missing from the start.
 
 mod attempt;
+mod buffer;
+#[cfg(test)]
+mod buffer_tests;
+mod descriptor;
 mod flow;
 mod inputs;
 mod lanes;
@@ -25,8 +29,9 @@ use std::collections::BTreeMap;
 use attempt::{Attempt, Failure};
 use options::{HostFacts, LowerSwitches};
 
+use crate::emit::binding::UserWord;
 use crate::emit::program::Finished;
-use crate::native::{self, RootKind};
+use crate::native;
 use crate::prepare::Prepared;
 
 /// Why a program fails when a join it declared missing is found missing
@@ -46,27 +51,13 @@ pub struct LowerInput<'a> {
     pub switches: LowerSwitches,
 }
 
-/// A dword of user data a lowered program reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UserDword {
-    /// Its index in the user data the host binds.
-    pub index: u32,
-    /// The root parameter it belongs to, by its index in the root
-    /// signature.
-    pub slot: u8,
-    /// How that parameter reaches the program.
-    pub kind: RootKind,
-    /// Its dword within the parameter.
-    pub dword: u32,
-}
-
 /// A lowered program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LowerOutput {
     /// The program and what the host binds for it.
     pub finished: Finished,
-    /// The dwords of user data it reads, by index.
-    pub user_data: Vec<UserDword>,
+    /// The words of user data it reads, by index.
+    pub user_data: Vec<UserWord>,
 }
 
 /// Why a program cannot be lowered.

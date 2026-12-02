@@ -2,10 +2,10 @@
 //! block before the body, and the user data a root parameter's SGPRs hold,
 //! made on first read.
 
-use super::UserDword;
 use super::attempt::{Attempt, Form};
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary};
+use crate::emit::binding::{HostWord, SPILLED_FIRST, UserWord, WordKind};
 use crate::front::ir::Value;
 use crate::isa::effects::Register;
 use crate::native::RootKind;
@@ -37,10 +37,6 @@ const LAST_PLAIN_SGPR: u16 = 105;
 /// The first scalar code of the registers the program form parks
 /// scalars in.
 const PARKED: u16 = 128;
-
-/// The user-data index the parameters of a program with a user table
-/// start at.
-const TABLE_START: u32 = 16;
 
 impl Attempt<'_> {
     /// Makes the value of every input register the program form lists, in
@@ -126,29 +122,76 @@ impl Attempt<'_> {
     pub(super) fn parameter(&mut self, value: Value) -> Option<Form> {
         let &(place, dword) = self.trace.params.get(&value)?;
         let parameter = *self.native.layout.get(place)?;
-        Some(match parameter.kind {
-            RootKind::ResourceHeap | RootKind::SamplerHeap => Form::Number(self.int(0)),
-            RootKind::Constants | RootKind::Table => {
-                let first = if self.spilled { TABLE_START } else { 0 };
-                let Some(index) = u32::from(parameter.user_data)
-                    .checked_add(dword)
-                    .and_then(|index| index.checked_sub(first))
-                else {
-                    return Some(Form::Missing(BEFORE_USER_DATA));
-                };
-                self.user_data.insert(
-                    index,
-                    UserDword {
-                        index,
-                        slot: parameter.slot,
-                        kind: parameter.kind,
-                        dword,
-                    },
-                );
-                Form::Number(self.out.user_word(index))
+        let kind = match parameter.kind {
+            RootKind::ResourceHeap | RootKind::SamplerHeap => {
+                return Some(Form::Number(self.int(0)));
             }
-            RootKind::Descriptor => Form::Missing(ROOT_DESCRIPTOR),
-            RootKind::StaticSampler | RootKind::Other(_) => Form::Missing(NO_DWORDS),
-        })
+            RootKind::Constants => WordKind::Constants,
+            RootKind::Table => WordKind::Table,
+            RootKind::Descriptor => return Some(Form::Missing(ROOT_DESCRIPTOR)),
+            RootKind::StaticSampler | RootKind::Other(_) => {
+                return Some(Form::Missing(NO_DWORDS));
+            }
+        };
+        let Some(index) = u32::from(parameter.user_data)
+            .checked_add(dword)
+            .and_then(|index| index.checked_sub(self.first_word()))
+        else {
+            return Some(Form::Missing(BEFORE_USER_DATA));
+        };
+        self.user_data.insert(
+            index,
+            UserWord {
+                index,
+                slot: u32::from(parameter.slot),
+                kind,
+                dword,
+            },
+        );
+        Some(Form::Number(self.out.user_word(index)))
+    }
+
+    /// The host word `word` for root parameter `slot` and `dword`: the
+    /// index it was given when asked before, else the first free index past
+    /// the layout's own words.
+    pub(super) fn host_word(&mut self, word: HostWord, slot: u32, dword: u32) -> dxil::Value {
+        let kind = WordKind::Host(word);
+        let asked = self
+            .user_data
+            .values()
+            .find(|read| read.kind == kind && read.slot == slot && read.dword == dword)
+            .map(|read| read.index);
+        if let Some(index) = asked {
+            return self.out.user_word(index);
+        }
+        let first = self.first_word();
+        let past = self
+            .native
+            .layout
+            .iter()
+            .map(|parameter| {
+                (u32::from(parameter.user_data) + parameter.dwords).saturating_sub(first)
+            })
+            .max()
+            .unwrap_or(0);
+        let index = (past..=u32::MAX)
+            .find(|index| !self.user_data.contains_key(index))
+            .unwrap_or(past);
+        self.user_data.insert(
+            index,
+            UserWord {
+                index,
+                slot,
+                kind,
+                dword,
+            },
+        );
+        self.out.user_word(index)
+    }
+
+    /// The console user-data index the host's user words count from: past
+    /// the spilled table's start when the program has one.
+    const fn first_word(&self) -> u32 {
+        if self.spilled { SPILLED_FIRST } else { 0 }
     }
 }

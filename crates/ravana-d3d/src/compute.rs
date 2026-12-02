@@ -112,7 +112,8 @@ impl ComputeProgram {
     }
 }
 
-/// A root parameter of a program given as DXIL, in register space 0.
+/// A root parameter of a program given as DXIL, in register space 0 unless
+/// it names another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootParameter {
     /// `count` 32-bit constants at `b<register>`.
@@ -128,6 +129,15 @@ pub enum RootParameter {
     Srv(u32),
     /// A buffer to read and write at `u<register>`.
     Uav(u32),
+    /// A root view of `kind` at `register` of register space `space`.
+    View {
+        /// What the program does with it.
+        kind: RootView,
+        /// The register.
+        register: u32,
+        /// The register space.
+        space: u32,
+    },
     /// A table of every view of the resource heap to read and write, from
     /// `u0` of each of `count` register spaces from `first`.
     HeapViews {
@@ -138,16 +148,27 @@ pub enum RootParameter {
     },
 }
 
+/// What a root view gives a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootView {
+    /// A constant buffer, at `b<register>`.
+    Cbv,
+    /// A buffer to read, at `t<register>`.
+    Srv,
+    /// A buffer to read and write, at `u<register>`.
+    Uav,
+}
+
 /// The root parameter `parameter` as the runtime describes it, a table's
 /// ranges being `ranges`.
 fn root_parameter(
     parameter: RootParameter,
     ranges: &[D3D12_DESCRIPTOR_RANGE1],
 ) -> D3D12_ROOT_PARAMETER1 {
-    let descriptor = |register: u32| D3D12_ROOT_PARAMETER1_0 {
+    let descriptor = |register: u32, space: u32| D3D12_ROOT_PARAMETER1_0 {
         Descriptor: D3D12_ROOT_DESCRIPTOR1 {
             ShaderRegister: register,
-            RegisterSpace: 0,
+            RegisterSpace: space,
             Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
         },
     };
@@ -162,9 +183,21 @@ fn root_parameter(
                 },
             },
         ),
-        RootParameter::Cbv(register) => (D3D12_ROOT_PARAMETER_TYPE_CBV, descriptor(register)),
-        RootParameter::Srv(register) => (D3D12_ROOT_PARAMETER_TYPE_SRV, descriptor(register)),
-        RootParameter::Uav(register) => (D3D12_ROOT_PARAMETER_TYPE_UAV, descriptor(register)),
+        RootParameter::Cbv(register) => (D3D12_ROOT_PARAMETER_TYPE_CBV, descriptor(register, 0)),
+        RootParameter::Srv(register) => (D3D12_ROOT_PARAMETER_TYPE_SRV, descriptor(register, 0)),
+        RootParameter::Uav(register) => (D3D12_ROOT_PARAMETER_TYPE_UAV, descriptor(register, 0)),
+        RootParameter::View {
+            kind,
+            register,
+            space,
+        } => (
+            match kind {
+                RootView::Cbv => D3D12_ROOT_PARAMETER_TYPE_CBV,
+                RootView::Srv => D3D12_ROOT_PARAMETER_TYPE_SRV,
+                RootView::Uav => D3D12_ROOT_PARAMETER_TYPE_UAV,
+            },
+            descriptor(register, space),
+        ),
         RootParameter::HeapViews { .. } => (
             D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             D3D12_ROOT_PARAMETER1_0 {

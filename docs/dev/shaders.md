@@ -695,7 +695,8 @@ primitive id. The tests fail on each of eighteen bugs planted in the stage.
 
 `lower/` turns a program the front end has readied into the PC program,
 through the builder above. So far it takes compute programs, their control
-flow and the scalar ALU; any other instruction is turned away by its name.
+flow, the scalar ALU and raw buffer accesses through the title's root views;
+any other instruction is turned away by its name.
 
 The blocks are walked in reverse postorder, and each machine instruction is
 emitted in turn into the PC block made for its console block. Every value of
@@ -708,8 +709,8 @@ loop carries.
 
 An instruction that cannot be lowered leaves what it writes missing for its
 reason, and a missing value costs nothing until something needs it. An effect
-the lowering does not take yet, such as a store, an export or a barrier,
-refuses the program at the instruction. A branch whose condition is missing
+the lowering cannot make, such as a store it does not take yet, an export or
+a barrier, refuses the program at the instruction. A branch whose condition is missing
 refuses it at the branch, with the reason it was missing for, so a branch on
 a lane's bit of a compare not yet lowered names the compare.
 
@@ -773,6 +774,41 @@ the program form says the instruction writes one.
   register, an integer inline constant's sign, a literal's sign for `_i64`
   operations, and 0 for anything else.
 
+**Buffers.** `buffer.rs` lowers `buffer_load_dword` to `_dwordx4` and
+`buffer_store_dword` to `_dwordx4` through the resource the trace says the
+descriptor comes from. `descriptor.rs` makes that resource. So far it must
+be a descriptor the code builds around a root descriptor, which becomes the
+root view the host binds for that parameter: a raw SRV to read, a raw UAV to
+read and write. The byte is the sum of:
+
+- the immediate offset;
+- the offset VGPR;
+- the scalar offset, unless it is `null` or 0;
+- the descriptor's own offset, constant and computed.
+
+An index adds to the byte through a view of one-byte elements. An index into
+elements of another size needs a structured view, which a root view is not,
+and a size that is not a whole number of dwords is refused.
+
+`buffer_gl0_inv` and `buffer_gl1_inv` emit nothing. A load is written under
+the guard: lanes outside it keep the register's old value, or 0 where the
+program cannot have it. A store is made in a block that only the lanes in
+the guard enter.
+
+The lowering does not yet take constant buffers, typed and narrow accesses,
+atomics, or LDS and `tfe` accesses. Nor does it take descriptors loaded from
+tables, the heaps or memory, or the root views of a program with a spilled
+table, which reaches its views by address.
+
+**Words the host fills.** Some values exist only once the host binds the
+program. Each is a user word past the layout's own dwords, listed in the
+program's user data with what it holds, and the host writes it beside the
+root constants. A word takes the first free index past the last parameter's
+dwords, one for each kind, parameter and dword. A raw view starts on 16
+bytes, but a console root view may start anywhere. So every access through a
+root UAV adds the skew the host writes for it: the bytes, 0 to 15, by which
+the view it bound starts before the title's address.
+
 The tests run 93 cases over every operation, its SCC and its operands. On
 constants the builder folds each program down to its answer, which must be
 the hardware's. With the inputs read from user data nothing folds, and a
@@ -780,4 +816,7 @@ branch on what the case writes keeps it alive, so the validator must take
 the whole program, with the clean-up passes and without. Further tests
 check the program counter, the user data a program reads, loops closed by a
 branch and by a jump, the block on a critical edge, a join found missing
-and lowered again, and where a program is refused.
+and lowered again, and where a program is refused. The buffer tests copy one
+to four dwords inside a root UAV on WARP and on the card, with every way of
+building the descriptor and with a skew, and must move exactly the dwords
+named. Further buffer tests cover an indexed access and what is refused.
