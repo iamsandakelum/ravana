@@ -218,8 +218,9 @@ impl Encoding {
         )
     }
 
-    /// The encoding's opcode table.
-    pub(crate) fn table(self) -> &'static [Option<Op>] {
+    /// The encoding's opcode table, indexed by opcode; `None` where an
+    /// opcode has no instruction.
+    pub fn table(self) -> &'static [Option<Op>] {
         match self {
             Self::Sop2 => &opcodes::SOP2,
             Self::Sopk => &opcodes::SOPK,

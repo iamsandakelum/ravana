@@ -257,21 +257,23 @@ All 26,084 programs in the supported build translate and validate.
 
 ### The program form over the whole game
 
-`ravana-bench` reads the game's shaders through `ravana-programs` without writing
-anything:
+`ravana-bench` measures `ravana-programs` and reads the game's shaders through
+it, without writing anything:
 
 | Command | What it does |
 |---|---|
 | `corpus <game folder>` | Reads each unique container of the shader archive once, decodes every program and builds its program form: blocks, values written once, scalars parked in VGPR lanes taken back to scalar moves. Makes the forms of every wave64 compute program, the lane form of every program, its resource trace and its stage I/O, then reads the console's ray-tracing structure builder, `XboxBvhBuilder.dll` in the game folder, the same way and replaces its user-table loads. Prints programs by stage and wave width, instructions by encoding, refusals by reason, forms, lane forms with the size of their stores, traces, stage I/O, user tables, the containers the front end takes or turns away and why, and the time taken |
+| `guards` | Makes the lane form of three made-up programs in a wave of 64, 201 times each: 512 vector instructions under no mask, eight compares into `EXEC` each followed by one instruction, and the same with runs of 64. Prints the median of each, what an instruction costs in the unmasked program, and what one costs past the first of each masked run |
 | `fuzz <game folder>` | Damages the first 10,000 unique containers: four copies of each with bytes changed, zeroed or cut off, and four copies of each program's code with words replaced, bits flipped, cut short or run on, sometimes with the wave width or VGPR count changed. Every copy must take the program form or be turned away with a reason; one that takes it also has its user-table loads replaced, its forms made, its lane form made or turned away with a reason, its resources traced with that lane form and without one, and its stage I/O raised. Each program of a damaged container is also prepared whole, as translation does |
 
-Run both with the `checked` profile, a release build that checks integer overflow
-and unwinds from a panic, so every panic is counted. The release profile aborts at
-the first one.
+Run `corpus` and `fuzz` with the `checked` profile, a release build that checks
+integer overflow and unwinds from a panic, so every panic is counted. The release
+profile aborts at the first one. Time `guards` with the release profile.
 
 ```powershell
 cargo run --profile checked -p ravana-bench -- corpus "<game folder>"
 cargo run --profile checked -p ravana-bench -- fuzz "<game folder>"
+cargo run --release -p ravana-bench -- guards
 ```
 
 On the supported build all 26,084 programs take the program form and the lane
@@ -333,6 +335,12 @@ logic on scalar pairs are followed exactly; anything else is an atom of its
 own. A carried mask that is the same on every way a lane can come in counts as a
 constant. When a later pass finds a way in where it is not, the form is made
 again with that mask left open.
+
+Vector instructions in a row under one `EXEC` share one guard, worked out once
+for the run. On the reference laptop an instruction past the first of each run
+costs 0.013 µs of lane form, as one in a program with no mask does: eight masks
+with runs of 64 take 14.1 µs, with runs of 1 7.8 µs, and 512 instructions under
+no mask 6.8 µs.
 
 A store holds at most 2,097,152 nodes. On the supported build the largest lane
 form needs 1,230,784. All of them together make 499 million nodes and 2.3
