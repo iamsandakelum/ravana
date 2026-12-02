@@ -1,0 +1,349 @@
+//! `ravana-bench fuzz <game folder>`: the fresh translator's front end on
+//! damaged shaders. The first 10,000 unique containers of the game's shader
+//! archive are each damaged in ways a seeded generator picks: bytes of the
+//! container changed before it is read, and the code of each of its
+//! programs with words replaced, bits flipped, cut short or run on into
+//! garbage. Every damaged shader must be read or turned away with a
+//! reason; a panic is counted and its first messages printed. Run it with
+//! `--profile checked`, which also panics at integer overflow: the release
+//! build aborts at a panic instead of counting it.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use ravana_programs::archive;
+use ravana_programs::container::{Container, Tag};
+use ravana_programs::front::{self, FrontError};
+use ravana_programs::native;
+
+/// The game's shader archive, in its folder.
+const ARCHIVE: &str = "shaders.rpf";
+
+/// How many unique containers are damaged.
+const CONTAINERS: usize = 10_000;
+
+/// Damaged copies of each container.
+const CONTAINER_MUTANTS: u64 = 4;
+
+/// Damaged copies of each program's code.
+const CODE_MUTANTS: u64 = 4;
+
+/// Panic messages kept for the report.
+const KEPT: usize = 20;
+
+/// The messages of the panics seen, the first [`KEPT`].
+static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A seeded generator: xorshift with a multiplied output.
+#[derive(Debug)]
+struct Random(u64);
+
+impl Random {
+    /// The generator for damage number `index`.
+    const fn new(index: u64) -> Self {
+        Self(index.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    /// The next number.
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// A number below `bound`, which is not 0.
+    fn below(&mut self, bound: usize) -> usize {
+        usize::try_from(self.next() % (bound.max(1) as u64)).unwrap_or(0)
+    }
+
+    /// A random 32-bit word.
+    fn word(&mut self) -> u32 {
+        u32::try_from(self.next() >> 32).unwrap_or(0)
+    }
+}
+
+/// What the damaged shaders came to.
+#[derive(Debug, Default)]
+struct Tally {
+    /// Damaged containers.
+    containers: u64,
+    /// Of them, those still read as a container with native programs.
+    readable: u64,
+    /// Programs found in damaged containers or damaged directly.
+    programs: u64,
+    /// Of them, those that took the program form.
+    built: u64,
+    /// Those turned away, by kind (refused or invalid) and reason.
+    turned: BTreeMap<(&'static str, &'static str), u64>,
+    /// Damaged shaders that panicked.
+    panics: u64,
+    /// Which, by container index and damage.
+    panicked: Vec<String>,
+}
+
+impl Tally {
+    /// Adds another worker's findings.
+    fn merge(&mut self, other: Self) {
+        self.containers += other.containers;
+        self.readable += other.readable;
+        self.programs += other.programs;
+        self.built += other.built;
+        self.panics += other.panics;
+        for (reason, count) in other.turned {
+            *self.turned.entry(reason).or_default() += count;
+        }
+        self.panicked.extend(other.panicked);
+        self.panicked.truncate(KEPT);
+    }
+
+    /// Notes the front end's verdict on one program.
+    fn verdict(&mut self, outcome: &Result<front::ir::Program, FrontError>) {
+        self.programs += 1;
+        match outcome {
+            Ok(_) => self.built += 1,
+            Err(FrontError::Refusal { what, .. }) => {
+                *self.turned.entry(("refused", *what)).or_default() += 1;
+            }
+            Err(FrontError::Isa { reason, .. }) => {
+                *self.turned.entry(("invalid", *reason)).or_default() += 1;
+            }
+        }
+    }
+
+    /// Runs `check` on the damaged shader `label`, counting a panic.
+    fn guard(&mut self, label: impl FnOnce() -> String, check: impl FnOnce(&mut Self)) {
+        if panic::catch_unwind(AssertUnwindSafe(|| check(self))).is_err() {
+            self.panics += 1;
+            if self.panicked.len() < KEPT {
+                self.panicked.push(label());
+            }
+        }
+    }
+}
+
+/// Damages the first unique containers of the game in `game_dir` and
+/// prints what came of them.
+///
+/// # Errors
+///
+/// Returns an error when the archive cannot be read.
+pub(crate) fn run(game_dir: &Path) -> Result<()> {
+    let began = Instant::now();
+    let path = game_dir.join(ARCHIVE);
+    let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let containers = unique(&data);
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(4, usize::from);
+    panic::set_hook(Box::new(|info| {
+        let mut kept = PANICS.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.len() < KEPT {
+            kept.push(info.to_string());
+        }
+    }));
+    let mut tally = Tally::default();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| scope.spawn(|| work(&containers, &next)))
+            .collect();
+        for handle in handles {
+            if let Ok(found) = handle.join() {
+                tally.merge(found);
+            }
+        }
+    });
+    drop(panic::take_hook());
+    print!(
+        "{}",
+        report(&tally, containers.len(), began.elapsed().as_secs_f64())
+    );
+    Ok(())
+}
+
+/// The first [`CONTAINERS`] unique containers of the archive `data`, in
+/// record order.
+fn unique(data: &[u8]) -> Vec<Vec<u8>> {
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    for record in archive::records(data) {
+        if found.len() == CONTAINERS {
+            break;
+        }
+        if let Ok(container) = record.unpack()
+            && seen.insert(*blake3::hash(&container).as_bytes())
+        {
+            found.push(container);
+        }
+    }
+    found
+}
+
+/// Damages the containers `next` hands out until none are left.
+fn work(containers: &[Vec<u8>], next: &AtomicUsize) -> Tally {
+    let mut tally = Tally::default();
+    loop {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let Some(container) = containers.get(index) else {
+            return tally;
+        };
+        let seed = index as u64 * (CONTAINER_MUTANTS + 1);
+        for mutant in 0..CONTAINER_MUTANTS {
+            let damaged = damage_bytes(container, &mut Random::new(seed + mutant));
+            tally.containers += 1;
+            tally.guard(
+                || format!("container {index}, damage {mutant}"),
+                |tally| read_container(&damaged, tally),
+            );
+        }
+        let mut random = Random::new(seed + CONTAINER_MUTANTS);
+        for (number, program) in programs(container).iter().enumerate() {
+            let code = program.patched_code();
+            for mutant in 0..CODE_MUTANTS {
+                let (damaged, wave64, vgprs) = damage_code(&code, program, &mut random);
+                tally.guard(
+                    || format!("container {index}, program {number}, code damage {mutant}"),
+                    |tally| tally.verdict(&front::build(&damaged, wave64, vgprs)),
+                );
+            }
+        }
+    }
+}
+
+/// The native programs of `container`; none when it cannot be read.
+fn programs(container: &[u8]) -> Vec<native::Program> {
+    let Ok(container) = Container::parse(container) else {
+        return Vec::new();
+    };
+    [Tag::DXIL, Tag::STAT, Tag::ACCC]
+        .into_iter()
+        .find_map(|tag| container.part(tag))
+        .and_then(|part| native::programs(part).ok())
+        .unwrap_or_default()
+}
+
+/// Reads the damaged container `data` as far as it goes and builds the
+/// program form of each program found.
+fn read_container(data: &[u8], tally: &mut Tally) {
+    let found = programs(data);
+    if found.is_empty() {
+        return;
+    }
+    tally.readable += 1;
+    for program in &found {
+        tally.verdict(&front::build(
+            &program.patched_code(),
+            program.wave64,
+            program.vgprs,
+        ));
+    }
+}
+
+/// `container` with one to eight bytes changed, a run zeroed, or cut
+/// short.
+fn damage_bytes(container: &[u8], random: &mut Random) -> Vec<u8> {
+    let mut damaged = container.to_vec();
+    if damaged.is_empty() {
+        return damaged;
+    }
+    match random.below(4) {
+        0 => damaged.truncate(random.below(damaged.len())),
+        1 => {
+            let start = random.below(damaged.len());
+            let end = (start + 1 + random.below(64)).min(damaged.len());
+            damaged[start..end].fill(0);
+        }
+        _ => {
+            for _ in 0..=random.below(8) {
+                let at = random.below(damaged.len());
+                damaged[at] =
+                    damaged[at].wrapping_add(1 + u8::try_from(random.below(255)).unwrap_or(0));
+            }
+        }
+    }
+    damaged
+}
+
+/// `code` damaged: words replaced, bits flipped, cut short at a word, or
+/// run on into random words; sometimes with the wave width or VGPR count
+/// changed too.
+fn damage_code(
+    code: &[u8],
+    program: &native::Program,
+    random: &mut Random,
+) -> (Vec<u8>, bool, u16) {
+    let mut words: Vec<u32> = code
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
+        .collect();
+    let count = words.len();
+    match random.below(4) {
+        0 if count > 0 => {
+            for _ in 0..=random.below(4) {
+                let at = random.below(count);
+                words[at] = random.word();
+            }
+        }
+        1 if count > 0 => {
+            for _ in 0..=random.below(4) {
+                let at = random.below(count);
+                words[at] ^= 1 << random.below(32);
+            }
+        }
+        2 => words.truncate(random.below(count + 1)),
+        _ => {
+            for _ in 0..=random.below(8) {
+                words.push(random.word());
+            }
+        }
+    }
+    let wave64 = if random.below(8) == 0 {
+        !program.wave64
+    } else {
+        program.wave64
+    };
+    let vgprs = if random.below(8) == 0 {
+        u16::try_from(random.below(257)).unwrap_or(0)
+    } else {
+        program.vgprs
+    };
+    let damaged = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    (damaged, wave64, vgprs)
+}
+
+/// The totals as text.
+fn report(tally: &Tally, containers: usize, seconds: f64) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "fuzz {containers} unique containers, {} damaged copies, {} still read",
+        tally.containers, tally.readable
+    );
+    let _ = writeln!(
+        out,
+        "programs {} (from damaged containers and damaged code), {} took the program form",
+        tally.programs, tally.built
+    );
+    for ((kind, reason), count) in &tally.turned {
+        let _ = writeln!(out, "  {kind}: {reason} {count}");
+    }
+    let _ = writeln!(out, "panics {}", tally.panics);
+    for label in &tally.panicked {
+        let _ = writeln!(out, "  {label}");
+    }
+    for message in PANICS.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+        let _ = writeln!(out, "  {message}");
+    }
+    let _ = writeln!(out, "taken {seconds:.1} s");
+    out
+}

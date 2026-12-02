@@ -1,6 +1,7 @@
-//! Measurements on the local machine: `ravana-bench memory`, and
+//! Measurements on the local machine: `ravana-bench memory`;
 //! `ravana-bench corpus <game folder>`, every shader the game ships read
-//! through the fresh translator's crate.
+//! through the fresh translator's crate; and `ravana-bench fuzz <game
+//! folder>`, damaged copies of them.
 
 #![allow(
     clippy::print_stdout,
@@ -9,6 +10,7 @@
 )]
 
 mod corpus;
+mod fuzz;
 mod memory;
 mod rate;
 
@@ -20,8 +22,11 @@ fn main() -> ExitCode {
     let outcome = match args.first().map(String::as_str) {
         Some("memory") => memory::run(),
         Some("corpus") if args.len() == 2 => corpus::run(std::path::Path::new(&args[1])),
+        Some("fuzz") if args.len() == 2 => fuzz::run(std::path::Path::new(&args[1])),
         _ => {
-            eprintln!("usage: ravana-bench memory | ravana-bench corpus <game folder>");
+            eprintln!(
+                "usage: ravana-bench memory | ravana-bench corpus <game folder> | ravana-bench fuzz <game folder>"
+            );
             return ExitCode::FAILURE;
         }
     };

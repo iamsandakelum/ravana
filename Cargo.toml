@@ -84,3 +84,10 @@ codegen-units = 1
 [profile.profiling]
 inherits = "release"
 debug = true
+
+[profile.checked]
+inherits = "release"
+lto = false
+panic = "unwind"
+overflow-checks = true
+debug-assertions = true

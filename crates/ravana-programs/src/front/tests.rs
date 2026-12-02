@@ -322,6 +322,46 @@ fn moves_relative_to_m0() {
     ));
 }
 
+/// Code that does not decode is invalid where it goes wrong, with one
+/// reason for each kind.
+#[test]
+fn reports_where_code_goes_wrong() {
+    let end = sopp("s_endpgm", 0);
+    let invalid = |bytes: &[u8], offset: u32, reason: &'static str| {
+        assert_eq!(
+            build(bytes, false, 0),
+            Err(FrontError::Isa { offset, reason })
+        );
+    };
+    let into_literal = [
+        sopp("s_cbranch_scc0", 1),
+        sop1("s_mov_b32", 0, LITERAL),
+        sopp("s_nop", 0),
+        end,
+    ];
+    invalid(&[0; 6], 4, "the code is not whole dwords");
+    invalid(
+        &code(&[sopp("s_nop", 0), 0xFFFF_FFFF, end]),
+        4,
+        "no RDNA2 encoding",
+    );
+    invalid(
+        &code(&[sopp("s_nop", 0), sop1("s_mov_b32", 0, LITERAL)]),
+        4,
+        "the code ends inside an instruction",
+    );
+    invalid(
+        &code(&[sopp("s_nop", 0), sopp("s_branch", 5), end]),
+        4,
+        "a branch leaves the code",
+    );
+    invalid(
+        &code(&into_literal),
+        8,
+        "a branch lands inside an instruction",
+    );
+}
+
 /// One diamond: a compare of two constants, a branch to the second arm,
 /// two arms setting s3 (s1 in the first when `writes_s1`), and a join
 /// jumping `onward` dwords past its next instruction.

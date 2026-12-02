@@ -26,8 +26,8 @@ pub(super) type Decoded = Option<(Fields, Result<Option<Access>, Unusable>)>;
 /// [`FrontError::Refusal`] when it does what the translation does not take.
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, FrontError> {
     let mut instructions = isa::decode(code).map_err(|error| FrontError::Isa {
-        offset: 0,
-        reason: error.to_string(),
+        offset: u32::try_from(error.offset()).unwrap_or(u32::MAX),
+        reason: error.reason(),
     })?;
     let flows: Vec<Flow> = (0..instructions.len())
         .map(|at| isa::flow_in(&instructions, at))
@@ -130,11 +130,8 @@ fn block_of(leaders: &[usize], offset: usize) -> usize {
 }
 
 /// An invalid-code error at `offset`.
-fn invalid(offset: u32, reason: &str) -> FrontError {
-    FrontError::Isa {
-        offset,
-        reason: reason.to_owned(),
-    }
+const fn invalid(offset: u32, reason: &'static str) -> FrontError {
+    FrontError::Isa { offset, reason }
 }
 
 /// Whether instruction `at` is a scalar conditional branch to the next

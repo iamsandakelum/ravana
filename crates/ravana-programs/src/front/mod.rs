@@ -23,8 +23,8 @@ pub enum FrontError {
     Isa {
         /// Where.
         offset: u32,
-        /// Why.
-        reason: String,
+        /// Why, one text for each kind.
+        reason: &'static str,
     },
     /// The translation does not take what the program does.
     #[error("refused at byte {offset:#x}: {what}")]

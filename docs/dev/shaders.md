@@ -254,3 +254,26 @@ the card nothing, included). Pair it with `RAVANA_GPU_TIMES=1`, whose log names
 the programs the card's time goes to, to see why a pass is slow.
 
 All 26,084 programs in the supported build translate and validate.
+
+### The program form over the whole game
+
+`ravana-bench` reads the game's shaders through `ravana-programs` without writing
+anything:
+
+| Command | What it does |
+|---|---|
+| `corpus <game folder>` | Reads each unique container of the shader archive once, decodes every program and builds its program form: blocks, values written once, scalars parked in VGPR lanes taken back to scalar moves. Prints programs by stage and wave width, instructions by encoding, refusals by reason and the time taken |
+| `fuzz <game folder>` | Damages the first 10,000 unique containers: four copies of each with bytes changed, zeroed or cut off, and four copies of each program's code with words replaced, bits flipped, cut short or run on, sometimes with the wave width or VGPR count changed. Every copy must take the program form or be turned away with a reason |
+
+Run both with the `checked` profile, a release build that checks integer overflow
+and unwinds from a panic, so every panic is counted. The release profile aborts at
+the first one.
+
+```powershell
+cargo run --profile checked -p ravana-bench -- corpus "<game folder>"
+cargo run --profile checked -p ravana-bench -- fuzz "<game folder>"
+```
+
+On the supported build all 26,084 programs take the program form, none refused
+and none panicking, in 9 seconds on the reference laptop. The fuzz turns away
+17,847 of its 44,130 damaged programs, each with a reason, and panics on none.

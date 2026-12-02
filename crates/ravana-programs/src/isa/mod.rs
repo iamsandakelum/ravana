@@ -277,6 +277,32 @@ pub enum IsaError {
     Misaligned(usize),
 }
 
+impl IsaError {
+    /// The byte where the code goes wrong: where a ragged last dword, an
+    /// instruction with no encoding or cut short, or a branch leaving the
+    /// code starts, or where an instruction starts inside another.
+    pub const fn offset(&self) -> usize {
+        match *self {
+            Self::Ragged(length) => length - length % 4,
+            Self::UnknownEncoding { offset, .. }
+            | Self::Truncated(offset)
+            | Self::Escapes(offset)
+            | Self::Misaligned(offset) => offset,
+        }
+    }
+
+    /// What is wrong, without where: one text for each kind.
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::Ragged(_) => "the code is not whole dwords",
+            Self::UnknownEncoding { .. } => "no RDNA2 encoding",
+            Self::Truncated(_) => "the code ends inside an instruction",
+            Self::Escapes(_) => "a branch leaves the code",
+            Self::Misaligned(_) => "a branch lands inside an instruction",
+        }
+    }
+}
+
 /// `count` bits of `word` from bit `low`.
 pub(crate) const fn bits(word: u32, low: u32, count: u32) -> u32 {
     (word >> low) & ((1 << count) - 1)
