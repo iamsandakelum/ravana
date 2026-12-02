@@ -24,6 +24,7 @@ ravana-gpu = { path = "crates/ravana-gpu" }
 ravana-formats = { path = "crates/ravana-formats" }
 ravana-shader = { path = "crates/ravana-shader" }
 ravana-audio = { path = "crates/ravana-audio" }
+ravana-programs = { path = "crates/ravana-programs" }
 
 anyhow = "1.0.104"
 blake3 = "1.8.8"

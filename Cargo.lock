@@ -425,7 +425,9 @@ name = "ravana-bench"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "ravana-d3d",
+ "ravana-programs",
  "ravana-sys",
 ]
 

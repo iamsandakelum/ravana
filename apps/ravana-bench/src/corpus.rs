@@ -1,0 +1,214 @@
+//! `ravana-bench corpus <game folder>`: every shader container the game
+//! ships, read through the fresh translator's crate. The containers of the
+//! shader archive are unpacked once each, their native programs found and
+//! their machine code decoded on every core, and the totals printed: the
+//! numbers `ravana shaders` gives for the same archive.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use ravana_programs::archive::{self, Record};
+use ravana_programs::container::{Container, Tag};
+use ravana_programs::isa::{self, Encoding};
+use ravana_programs::native::{self, Stage};
+
+/// The game's shader archive, in its folder.
+const ARCHIVE: &str = "shaders.rpf";
+
+/// What the corpus holds, per worker and then in all.
+#[derive(Debug, Default)]
+struct Tally {
+    /// Containers unpacked once.
+    containers: u64,
+    /// Records repeating a container already seen.
+    repeats: u64,
+    /// Unique containers carrying no native program.
+    without_native: u64,
+    /// Native programs by stage and whether they run 64 lanes to a wave.
+    programs: BTreeMap<(Stage, bool), u64>,
+    /// Bytes of machine code.
+    code_bytes: u64,
+    /// Instructions decoded, by encoding.
+    encodings: BTreeMap<Encoding, u64>,
+    /// Instructions with an opcode no table has.
+    unknown: u64,
+    /// Records, containers and programs that could not be read.
+    failed: u64,
+    /// The first of them, and why.
+    failures: Vec<String>,
+}
+
+impl Tally {
+    /// Adds another worker's findings.
+    fn merge(&mut self, other: Self) {
+        self.containers += other.containers;
+        self.repeats += other.repeats;
+        self.without_native += other.without_native;
+        self.code_bytes += other.code_bytes;
+        self.unknown += other.unknown;
+        self.failed += other.failed;
+        for (key, count) in other.programs {
+            *self.programs.entry(key).or_default() += count;
+        }
+        for (encoding, count) in other.encodings {
+            *self.encodings.entry(encoding).or_default() += count;
+        }
+        self.failures.extend(other.failures);
+        self.failures.truncate(12);
+    }
+
+    /// Records that `what` could not be read because of `why`.
+    fn fail(&mut self, what: &str, why: &impl ToString) {
+        self.failed += 1;
+        if self.failures.len() < 12 {
+            self.failures.push(format!("{what}: {}", why.to_string()));
+        }
+    }
+}
+
+/// Reads the corpus of the game in `game_dir` and prints its totals.
+///
+/// # Errors
+///
+/// Returns an error when the archive cannot be read.
+pub(crate) fn run(game_dir: &Path) -> Result<()> {
+    let began = Instant::now();
+    let path = game_dir.join(ARCHIVE);
+    let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let records: Vec<Record<'_>> = archive::records(&data).collect();
+    let next = AtomicUsize::new(0);
+    let seen = Mutex::new(HashSet::new());
+    let workers = std::thread::available_parallelism().map_or(4, usize::from);
+    let mut tally = Tally::default();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| scope.spawn(|| work(&records, &next, &seen)))
+            .collect();
+        for handle in handles {
+            if let Ok(found) = handle.join() {
+                tally.merge(found);
+            }
+        }
+    });
+    print!(
+        "{}",
+        report(&tally, records.len(), began.elapsed().as_secs_f64())
+    );
+    Ok(())
+}
+
+/// Unpacks and decodes the records `next` hands out until none are left.
+fn work(records: &[Record<'_>], next: &AtomicUsize, seen: &Mutex<HashSet<[u8; 32]>>) -> Tally {
+    let mut tally = Tally::default();
+    while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
+        let name = record.name.map_or_else(
+            || format!("record at {:#x}", record.offset),
+            ToOwned::to_owned,
+        );
+        let container = match record.unpack() {
+            Ok(container) => container,
+            Err(error) => {
+                tally.fail(&name, &error);
+                continue;
+            }
+        };
+        let digest = *blake3::hash(&container).as_bytes();
+        if !seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(digest)
+        {
+            tally.repeats += 1;
+            continue;
+        }
+        tally.containers += 1;
+        examine(&container, &name, &mut tally);
+    }
+    tally
+}
+
+/// Finds and decodes the native programs of one container.
+fn examine(data: &[u8], name: &str, tally: &mut Tally) {
+    let container = match Container::parse(data) {
+        Ok(container) => container,
+        Err(error) => return tally.fail(name, &error),
+    };
+    let part = [Tag::DXIL, Tag::STAT, Tag::ACCC]
+        .into_iter()
+        .find_map(|tag| container.part(tag));
+    let programs = match part.map(native::programs).transpose() {
+        Ok(programs) => programs.unwrap_or_default(),
+        Err(error) => return tally.fail(name, &error),
+    };
+    if programs.is_empty() {
+        tally.without_native += 1;
+        return;
+    }
+    for program in &programs {
+        *tally
+            .programs
+            .entry((program.stage, program.wave64))
+            .or_default() += 1;
+        tally.code_bytes += program.code.len() as u64;
+        match isa::decode(&program.patched_code()) {
+            Ok(instructions) => {
+                for instruction in &instructions {
+                    *tally.encodings.entry(instruction.encoding).or_default() += 1;
+                    if instruction.op().is_none() {
+                        tally.unknown += 1;
+                    }
+                }
+            }
+            Err(error) => tally.fail(&format!("{name} ({})", program.stage.name()), &error),
+        }
+    }
+}
+
+/// The totals as text, one row each.
+fn report(tally: &Tally, records: usize, seconds: f64) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "records {records}");
+    let _ = writeln!(
+        out,
+        "containers {} unique, {} repeats, {} without a native program",
+        tally.containers, tally.repeats, tally.without_native
+    );
+    let programs: u64 = tally.programs.values().sum();
+    let _ = writeln!(
+        out,
+        "programs {programs}, {} bytes of machine code",
+        tally.code_bytes
+    );
+    for stage in Stage::ALL {
+        let count = |wave64: bool| tally.programs.get(&(stage, wave64)).copied().unwrap_or(0);
+        if count(true) + count(false) > 0 {
+            let _ = writeln!(
+                out,
+                "  {:<4} {} wave64, {} wave32",
+                stage.name(),
+                count(true),
+                count(false)
+            );
+        }
+    }
+    let instructions: u64 = tally.encodings.values().sum();
+    let _ = writeln!(
+        out,
+        "instructions {instructions}, {} with an unknown opcode",
+        tally.unknown
+    );
+    for (encoding, count) in &tally.encodings {
+        let _ = writeln!(out, "  {encoding:?} {count}");
+    }
+    let _ = writeln!(out, "not read {}", tally.failed);
+    for failure in &tally.failures {
+        let _ = writeln!(out, "  {failure}");
+    }
+    let _ = writeln!(out, "taken {seconds:.1} s");
+    out
+}
