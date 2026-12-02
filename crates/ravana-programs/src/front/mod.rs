@@ -8,6 +8,7 @@ mod build;
 mod graph;
 pub mod ir;
 mod loops;
+mod park;
 mod ssa;
 
 pub use build::build;

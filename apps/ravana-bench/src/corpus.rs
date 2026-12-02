@@ -23,6 +23,9 @@ use ravana_programs::native::{self, Stage};
 /// The game's shader archive, in its folder.
 const ARCHIVE: &str = "shaders.rpf";
 
+/// The instructions that save a scalar in a VGPR lane or restore it.
+const LANE: [&str; 2] = ["v_writelane_b32", "v_readlane_b32"];
+
 /// What the corpus holds, per worker and then in all.
 #[derive(Debug, Default)]
 struct Tally {
@@ -53,6 +56,12 @@ struct Tally {
     blocks: u64,
     /// Their values.
     values: u64,
+    /// Lane saves and restores in their code.
+    lanes: u64,
+    /// Lane saves and restores left in their program form.
+    lanes_left: u64,
+    /// Programs with scalars parked in lanes taken back to scalar moves.
+    parked: u64,
     /// Programs the front end refused or found invalid, by its message's
     /// kind.
     front: BTreeMap<String, u64>,
@@ -83,6 +92,9 @@ impl Tally {
         self.built += other.built;
         self.blocks += other.blocks;
         self.values += other.values;
+        self.lanes += other.lanes;
+        self.lanes_left += other.lanes_left;
+        self.parked += other.parked;
         self.panics += other.panics;
         for (reason, count) in other.front {
             *self.front.entry(reason).or_default() += count;
@@ -192,6 +204,10 @@ fn examine(data: &[u8], name: &str, tally: &mut Tally) {
         tally.code_bytes += program.code.len() as u64;
         match isa::decode(&program.patched_code()) {
             Ok(instructions) => {
+                let lanes = instructions
+                    .iter()
+                    .filter(|instruction| LANE.contains(&instruction.name()))
+                    .count() as u64;
                 let mut problem = None;
                 for instruction in &instructions {
                     *tally.encodings.entry(instruction.encoding).or_default() += 1;
@@ -215,15 +231,16 @@ fn examine(data: &[u8], name: &str, tally: &mut Tally) {
                     }
                     None => {}
                 }
-                build(program, tally);
+                build(program, lanes, tally);
             }
             Err(error) => tally.fail(&format!("{name} ({})", program.stage.name()), &error),
         }
     }
 }
 
-/// Builds the program form of `program` into the tally.
-fn build(program: &native::Program, tally: &mut Tally) {
+/// Builds the program form of `program`, whose code holds `lanes` lane
+/// saves and restores, into the tally.
+fn build(program: &native::Program, lanes: u64, tally: &mut Tally) {
     let code = program.patched_code();
     let outcome = std::panic::catch_unwind(|| front::build(&code, program.wave64, program.vgprs));
     match outcome {
@@ -231,6 +248,15 @@ fn build(program: &native::Program, tally: &mut Tally) {
             tally.built += 1;
             tally.blocks += built.blocks.len() as u64;
             tally.values += u64::from(built.values);
+            let left = built
+                .blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .filter(|op| LANE.contains(&op.machine.name()))
+                .count() as u64;
+            tally.lanes += lanes;
+            tally.lanes_left += left;
+            tally.parked += u64::from(left < lanes);
         }
         Ok(Err(error)) => {
             let reason = match error {
@@ -305,6 +331,11 @@ fn report(tally: &Tally, records: usize, seconds: f64) -> String {
     for (reason, count) in &tally.front {
         let _ = writeln!(out, "  {reason} {count}");
     }
+    let _ = writeln!(
+        out,
+        "lane saves and restores {} in the code, {} left; {} programs parked",
+        tally.lanes, tally.lanes_left, tally.parked
+    );
     let _ = writeln!(out, "not read {}", tally.failed);
     for failure in &tally.failures {
         let _ = writeln!(out, "  {failure}");
