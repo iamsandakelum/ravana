@@ -1,0 +1,34 @@
+//! The front of the translation: a native program's machine code turned
+//! into the program form the lowering works on. The code is decoded and
+//! cut into blocks, scalars the console's compiler saved in VGPR lanes are
+//! taken back to scalar moves, loops entered at more than one block are
+//! split, and every register dword is renamed into values written once.
+
+mod build;
+mod graph;
+pub mod ir;
+mod loops;
+mod ssa;
+
+pub use build::build;
+
+/// Why the front end could not take a program.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FrontError {
+    /// The machine code contradicts itself.
+    #[error("invalid code at byte {offset:#x}: {reason}")]
+    Isa {
+        /// Where.
+        offset: u32,
+        /// Why.
+        reason: String,
+    },
+    /// The translation does not take what the program does.
+    #[error("refused at byte {offset:#x}: {what}")]
+    Refusal {
+        /// Where.
+        offset: u32,
+        /// What.
+        what: &'static str,
+    },
+}

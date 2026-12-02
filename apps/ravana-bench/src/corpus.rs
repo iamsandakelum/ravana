@@ -14,6 +14,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use ravana_programs::archive::{self, Record};
 use ravana_programs::container::{Container, Tag};
+use ravana_programs::front::{self, FrontError};
 use ravana_programs::isa::effects::{Unusable, effects};
 use ravana_programs::isa::fields::fields;
 use ravana_programs::isa::{self, Encoding};
@@ -46,6 +47,17 @@ struct Tally {
     refused: BTreeMap<&'static str, u64>,
     /// Programs whose operands contradict the code, by reason.
     invalid: BTreeMap<&'static str, u64>,
+    /// Programs in the program form.
+    built: u64,
+    /// Their blocks, loop copies included.
+    blocks: u64,
+    /// Their values.
+    values: u64,
+    /// Programs the front end refused or found invalid, by its message's
+    /// kind.
+    front: BTreeMap<String, u64>,
+    /// Programs the front end panicked on.
+    panics: u64,
     /// Records, containers and programs that could not be read.
     failed: u64,
     /// The first of them, and why.
@@ -67,6 +79,13 @@ impl Tally {
         }
         for (reason, count) in other.invalid {
             *self.invalid.entry(reason).or_default() += count;
+        }
+        self.built += other.built;
+        self.blocks += other.blocks;
+        self.values += other.values;
+        self.panics += other.panics;
+        for (reason, count) in other.front {
+            *self.front.entry(reason).or_default() += count;
         }
         for (key, count) in other.programs {
             *self.programs.entry(key).or_default() += count;
@@ -196,9 +215,31 @@ fn examine(data: &[u8], name: &str, tally: &mut Tally) {
                     }
                     None => {}
                 }
+                build(program, tally);
             }
             Err(error) => tally.fail(&format!("{name} ({})", program.stage.name()), &error),
         }
+    }
+}
+
+/// Builds the program form of `program` into the tally.
+fn build(program: &native::Program, tally: &mut Tally) {
+    let code = program.patched_code();
+    let outcome = std::panic::catch_unwind(|| front::build(&code, program.wave64, program.vgprs));
+    match outcome {
+        Ok(Ok(built)) => {
+            tally.built += 1;
+            tally.blocks += built.blocks.len() as u64;
+            tally.values += u64::from(built.values);
+        }
+        Ok(Err(error)) => {
+            let reason = match error {
+                FrontError::Refusal { what, .. } => format!("refused: {what}"),
+                FrontError::Isa { reason, .. } => format!("invalid: {reason}"),
+            };
+            *tally.front.entry(reason).or_default() += 1;
+        }
+        Err(_) => tally.panics += 1,
     }
 }
 
@@ -254,6 +295,14 @@ fn report(tally: &Tally, records: usize, seconds: f64) -> String {
     let invalid: u64 = tally.invalid.values().sum();
     let _ = writeln!(out, "invalid {invalid} programs");
     for (reason, count) in &tally.invalid {
+        let _ = writeln!(out, "  {reason} {count}");
+    }
+    let _ = writeln!(
+        out,
+        "program form {} programs, {} blocks, {} values; {} panics",
+        tally.built, tally.blocks, tally.values, tally.panics
+    );
+    for (reason, count) in &tally.front {
         let _ = writeln!(out, "  {reason} {count}");
     }
     let _ = writeln!(out, "not read {}", tally.failed);

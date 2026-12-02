@@ -7,6 +7,7 @@
 pub mod archive;
 pub mod container;
 pub mod dxil;
+pub mod front;
 pub mod isa;
 pub mod native;
 pub mod pack;
