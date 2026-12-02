@@ -2,7 +2,10 @@
 //! ships, read through the fresh translator's crate. The containers of the
 //! shader archive are unpacked once each, their native programs found and
 //! their machine code decoded on every core, and the totals printed: the
-//! numbers `ravana shaders` gives for the same archive.
+//! numbers `ravana shaders` gives for the same archive. Each program's
+//! form is also rebuilt without early-outs and without skips, and the
+//! structure builder's programs, kept in its library rather than the
+//! archive, have their user-table loads replaced.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -14,7 +17,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use ravana_programs::archive::{self, Record};
 use ravana_programs::container::{Container, Tag};
-use ravana_programs::front::{self, FrontError};
+use ravana_programs::front::{self, FrontError, forms, user_table};
 use ravana_programs::isa::effects::{Unusable, effects};
 use ravana_programs::isa::fields::fields;
 use ravana_programs::isa::{self, Encoding};
@@ -22,6 +25,10 @@ use ravana_programs::native::{self, Stage};
 
 /// The game's shader archive, in its folder.
 const ARCHIVE: &str = "shaders.rpf";
+
+/// The console's ray-tracing structure builder, in the game's folder: its
+/// compute programs keep their root parameters in user tables.
+const BUILDER: &str = "XboxBvhBuilder.dll";
 
 /// The instructions that save a scalar in a VGPR lane or restore it.
 const LANE: [&str; 2] = ["v_writelane_b32", "v_readlane_b32"];
@@ -62,6 +69,21 @@ struct Tally {
     lanes_left: u64,
     /// Programs with scalars parked in lanes taken back to scalar moves.
     parked: u64,
+    /// Wave64 compute programs, the ones the emitter makes forms of.
+    formed: u64,
+    /// Of them, those with a form without early-outs.
+    early_outs: u64,
+    /// Programs with a form without skips, shallow and deep.
+    without_skips: [u64; 2],
+    /// Skips kept because a loop behind them would not end, shallow and
+    /// deep.
+    stalled: [u64; 2],
+    /// Programs with a user table.
+    tables: u64,
+    /// User-table loads replaced by the parameters they load.
+    table_loads: u64,
+    /// Scalar loads left in programs with a user table.
+    loads_left: u64,
     /// Programs the front end refused or found invalid, by its message's
     /// kind.
     front: BTreeMap<String, u64>,
@@ -95,6 +117,15 @@ impl Tally {
         self.lanes += other.lanes;
         self.lanes_left += other.lanes_left;
         self.parked += other.parked;
+        self.formed += other.formed;
+        self.early_outs += other.early_outs;
+        for mode in 0..2 {
+            self.without_skips[mode] += other.without_skips[mode];
+            self.stalled[mode] += other.stalled[mode];
+        }
+        self.tables += other.tables;
+        self.table_loads += other.table_loads;
+        self.loads_left += other.loads_left;
         self.panics += other.panics;
         for (reason, count) in other.front {
             *self.front.entry(reason).or_default() += count;
@@ -142,11 +173,39 @@ pub(crate) fn run(game_dir: &Path) -> Result<()> {
             }
         }
     });
+    let builder = builder(game_dir);
     print!(
         "{}",
-        report(&tally, records.len(), began.elapsed().as_secs_f64())
+        report(
+            &tally,
+            &builder,
+            records.len(),
+            began.elapsed().as_secs_f64()
+        )
     );
     Ok(())
+}
+
+/// The containers of the structure builder's library, read like the
+/// archive's; none when the library is not there.
+fn builder(game_dir: &Path) -> Tally {
+    let mut tally = Tally::default();
+    let Ok(library) = std::fs::read(game_dir.join(BUILDER)) else {
+        return tally;
+    };
+    let mut from = 0;
+    while let Some(start) = library.get(from..).and_then(|rest| {
+        rest.windows(4)
+            .position(|window| window == b"DXBC")
+            .map(|found| from + found)
+    }) {
+        tally.containers += 1;
+        if let Some(container) = library.get(start..) {
+            examine(container, &format!("{BUILDER} at {start:#x}"), &mut tally);
+        }
+        from = start + 4;
+    }
+    tally
 }
 
 /// Unpacks and decodes the records `next` hands out until none are left.
@@ -238,25 +297,73 @@ fn examine(data: &[u8], name: &str, tally: &mut Tally) {
     }
 }
 
+/// What the forms of one program came to.
+#[derive(Debug, Default)]
+struct Forms {
+    /// Whether it has a form without early-outs.
+    early_outs: bool,
+    /// Whether it has a form without skips, shallow and deep.
+    without_skips: [bool; 2],
+    /// The skips kept because a loop behind them would not end, shallow
+    /// and deep.
+    stalled: [usize; 2],
+}
+
+impl Forms {
+    /// The forms of `program`.
+    fn of(program: &front::ir::Program) -> Self {
+        let mut made = Self {
+            early_outs: forms::without_early_outs(program).is_some(),
+            ..Self::default()
+        };
+        for (mode, deep) in [false, true].into_iter().enumerate() {
+            let (form, stalled) = forms::without_skips(program, deep);
+            made.without_skips[mode] = form.is_some();
+            made.stalled[mode] = stalled.len();
+        }
+        made
+    }
+}
+
 /// Builds the program form of `program`, whose code holds `lanes` lane
-/// saves and restores, into the tally.
+/// saves and restores, replaces its user-table loads, makes its forms when
+/// it is a wave64 compute program, and adds what came of them to the
+/// tally.
 fn build(program: &native::Program, lanes: u64, tally: &mut Tally) {
     let code = program.patched_code();
-    let outcome = std::panic::catch_unwind(|| front::build(&code, program.wave64, program.vgprs));
+    let outcome = std::panic::catch_unwind(|| {
+        front::build(&code, program.wave64, program.vgprs).map(|mut built| {
+            let table = user_table::has_table(program)
+                .then(|| user_table::replace_loads(&mut built, program));
+            let made = (program.stage == Stage::Cs && program.wave64).then(|| Forms::of(&built));
+            (built, table, made)
+        })
+    });
     match outcome {
-        Ok(Ok(built)) => {
+        Ok(Ok((built, table, made))) => {
             tally.built += 1;
             tally.blocks += built.blocks.len() as u64;
             tally.values += u64::from(built.values);
-            let left = built
-                .blocks
-                .iter()
-                .flat_map(|block| &block.ops)
-                .filter(|op| LANE.contains(&op.machine.name()))
-                .count() as u64;
+            let ops = || built.blocks.iter().flat_map(|block| &block.ops);
+            let left = ops().filter(|op| LANE.contains(&op.machine.name())).count() as u64;
             tally.lanes += lanes;
             tally.lanes_left += left;
             tally.parked += u64::from(left < lanes);
+            if let Some(made) = made {
+                tally.formed += 1;
+                tally.early_outs += u64::from(made.early_outs);
+                for mode in 0..2 {
+                    tally.without_skips[mode] += u64::from(made.without_skips[mode]);
+                    tally.stalled[mode] += made.stalled[mode] as u64;
+                }
+            }
+            if let Some(loads) = table {
+                tally.tables += 1;
+                tally.table_loads += loads as u64;
+                tally.loads_left += ops()
+                    .filter(|op| op.machine.name().starts_with("s_load_"))
+                    .count() as u64;
+            }
         }
         Ok(Err(error)) => {
             let reason = match error {
@@ -269,8 +376,28 @@ fn build(program: &native::Program, lanes: u64, tally: &mut Tally) {
     }
 }
 
-/// The totals as text, one row each.
-fn report(tally: &Tally, records: usize, seconds: f64) -> String {
+/// The rows of the forms and user tables of `tally`'s programs.
+fn forms_report(out: &mut String, tally: &Tally) {
+    let _ = writeln!(
+        out,
+        "forms of {} wave64 compute programs: {} without early-outs, {} without skips, {} without skips deep; skips kept for a loop that would not end: {} shallow, {} deep",
+        tally.formed,
+        tally.early_outs,
+        tally.without_skips[0],
+        tally.without_skips[1],
+        tally.stalled[0],
+        tally.stalled[1]
+    );
+    let _ = writeln!(
+        out,
+        "user tables {} programs, {} loads replaced, {} scalar loads left",
+        tally.tables, tally.table_loads, tally.loads_left
+    );
+}
+
+/// The totals as text, one row each: the archive's, then the structure
+/// builder's library's.
+fn report(tally: &Tally, builder: &Tally, records: usize, seconds: f64) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "records {records}");
     let _ = writeln!(
@@ -336,9 +463,20 @@ fn report(tally: &Tally, records: usize, seconds: f64) -> String {
         "lane saves and restores {} in the code, {} left; {} programs parked",
         tally.lanes, tally.lanes_left, tally.parked
     );
+    forms_report(&mut out, tally);
     let _ = writeln!(out, "not read {}", tally.failed);
     for failure in &tally.failures {
         let _ = writeln!(out, "  {failure}");
+    }
+    let built: u64 = builder.programs.values().sum();
+    let _ = writeln!(
+        out,
+        "structure builder {} containers, {built} programs, {} in the program form; {} panics, {} not read",
+        builder.containers, builder.built, builder.panics, builder.failed
+    );
+    forms_report(&mut out, builder);
+    for (reason, count) in &builder.front {
+        let _ = writeln!(out, "  {reason} {count}");
     }
     let _ = writeln!(out, "taken {seconds:.1} s");
     out

@@ -3,8 +3,11 @@
 //! cut into blocks, scalars the console's compiler saved in VGPR lanes are
 //! taken back to scalar moves, loops entered at more than one block are
 //! split, and every register dword is renamed into values written once.
+//! A compute program's user-table loads can then be replaced by the
+//! parameters they load, and the form rebuilt without early-outs or skips.
 
 mod build;
+pub mod forms;
 mod graph;
 pub mod ir;
 mod loops;
@@ -12,6 +15,7 @@ mod park;
 mod ssa;
 #[cfg(test)]
 mod tests;
+pub mod user_table;
 
 pub use build::build;
 

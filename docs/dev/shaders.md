@@ -262,8 +262,8 @@ anything:
 
 | Command | What it does |
 |---|---|
-| `corpus <game folder>` | Reads each unique container of the shader archive once, decodes every program and builds its program form: blocks, values written once, scalars parked in VGPR lanes taken back to scalar moves. Prints programs by stage and wave width, instructions by encoding, refusals by reason and the time taken |
-| `fuzz <game folder>` | Damages the first 10,000 unique containers: four copies of each with bytes changed, zeroed or cut off, and four copies of each program's code with words replaced, bits flipped, cut short or run on, sometimes with the wave width or VGPR count changed. Every copy must take the program form or be turned away with a reason |
+| `corpus <game folder>` | Reads each unique container of the shader archive once, decodes every program and builds its program form: blocks, values written once, scalars parked in VGPR lanes taken back to scalar moves. Makes the forms of every wave64 compute program, then reads the console's ray-tracing structure builder, `XboxBvhBuilder.dll` in the game folder, the same way and replaces its user-table loads. Prints programs by stage and wave width, instructions by encoding, refusals by reason, forms, user tables and the time taken |
+| `fuzz <game folder>` | Damages the first 10,000 unique containers: four copies of each with bytes changed, zeroed or cut off, and four copies of each program's code with words replaced, bits flipped, cut short or run on, sometimes with the wave width or VGPR count changed. Every copy must take the program form or be turned away with a reason; one that takes it also has its user-table loads replaced and its forms made |
 
 Run both with the `checked` profile, a release build that checks integer overflow
 and unwinds from a panic, so every panic is counted. The release profile aborts at
@@ -275,5 +275,30 @@ cargo run --profile checked -p ravana-bench -- fuzz "<game folder>"
 ```
 
 On the supported build all 26,084 programs take the program form, none refused
-and none panicking, in 9 seconds on the reference laptop. The fuzz turns away
-17,847 of its 44,130 damaged programs, each with a reason, and panics on none.
+and none panicking, in 11 seconds on the reference laptop. The fuzz turns away
+17,847 of its 44,130 damaged programs, each with a reason, makes 69,374 forms
+from the rest, and panics on none.
+
+A program that needs its waves of 64 run as two PC waves needs a body every
+lane walks, for the barriers of its exchanges and data-share accesses. The
+front end makes two forms of it for that (`front/forms.rs`):
+
+- **Without early-outs.** A branch that ends the program when no lane is
+  left is dropped. The lanes that would have left walk on with `EXEC` clear,
+  which masks every vector effect as it would on the console.
+- **Without skips.** A branch jumping over a region no lane runs is dropped
+  too, when nothing after the join can tell the region ran and no loop in it
+  would go round for ever with no lane left. The deep variant compares values
+  through scalar copies and passes over joins nothing reads.
+
+Each form is rebuilt from the program's blocks and renamed from scratch. Of the
+1,151 wave64 compute programs, 756 have a form without early-outs and 916 one
+without skips. Six skips stay because a loop behind them would not end. Making
+every form of all of them takes 4.9 seconds on one core.
+
+The structure builder's 52 compute programs read their root parameters from a
+table in memory: user-data dwords 0 and 1 hold its address. `front/user_table.rs`
+replaces each load from that table with the parameters the layout puts there,
+as if they had arrived in SGPRs 16 to 105, and drops the address arithmetic
+nothing else reads. On the supported build 120 loads are replaced and every
+dword they read lands on a declared parameter.

@@ -2,10 +2,13 @@
 
 use std::collections::BTreeSet;
 
+use super::forms::{without_early_outs, without_skips};
 use super::ir::{Block, Exit, Op, Program, Value};
+use super::user_table::{has_table, replace_loads};
 use super::{FrontError, build};
 use crate::isa::effects::Register;
 use crate::isa::{self, Encoding};
+use crate::native::{self, Dispatch, RootKind, RootParameter, Stage, StageIo};
 
 /// The source field of an inline integer from 0 to 64.
 const fn int(value: u32) -> u32 {
@@ -65,6 +68,19 @@ fn vop3(name: &str, vdst: u32, src0: u32, src1: u32) -> [u32; 2] {
     [
         0xD400_0000 | (opcode(Encoding::Vop3, name) << 16) | vdst,
         src0 | (src1 << 9),
+    ]
+}
+
+/// `name src0, vsrc1`: a compare writing VCC, or EXEC for `v_cmpx`.
+fn vopc(name: &str, src0: u32, vsrc1: u32) -> u32 {
+    0x7C00_0000 | (opcode(Encoding::Vopc, name) << 17) | (vsrc1 << 9) | src0
+}
+
+/// `name sdata, s[sbase:sbase + 1], offset`, with no register offset.
+fn smem(name: &str, sdata: u32, sbase: u32, offset: u32) -> [u32; 2] {
+    [
+        0xF400_0000 | (opcode(Encoding::Smem, name) << 18) | (sdata << 6) | (sbase / 2),
+        offset | (125 << 25),
     ]
 }
 
@@ -633,7 +649,204 @@ fn takes_random_programs() {
         let words = random_program(&mut random);
         let wave64 = random.below(2) == 1;
         let vgprs = u16::try_from(1 + random.below(32)).unwrap();
-        built += usize::from(build(&code(&words), wave64, vgprs).is_ok());
+        if let Ok(program) = build(&code(&words), wave64, vgprs) {
+            built += 1;
+            without_early_outs(&program);
+            without_skips(&program, false);
+            without_skips(&program, true);
+        }
     }
     assert!(built > 4_000, "{built} built");
+}
+
+/// Spec case 33's `if (v0 < s0) { s6 = 5; v1 = s6; region_end }` in a wave
+/// of 64, s20 holding a copy of s6 made before it, `after` following the
+/// join's EXEC restore.
+fn skip(region_end: &[u32], after: &[u32]) -> Program {
+    let region: Vec<u32> = [sop1("s_mov_b32", 6, int(5)), vop1("v_mov_b32", 1, 6)]
+        .into_iter()
+        .chain(region_end.iter().copied())
+        .collect();
+    let mut words = vec![
+        sop1("s_mov_b32", 20, 6),
+        vopc("v_cmp_gt_u32", 0, 0),
+        sop1("s_and_saveexec_b64", 2, 106),
+        sopp("s_cbranch_execz", i16::try_from(region.len()).unwrap()),
+    ];
+    words.extend(region);
+    words.push(sop2("s_or_b64", 126, 126, 2));
+    words.extend(after);
+    words.push(sopp("s_endpgm", 0));
+    built(&words, true, 4)
+}
+
+/// Whether the skip of [`skip`]'s program goes in the shallow and the deep
+/// form; a skip that goes leaves its block jumping to the region.
+fn skips_removed(program: &Program) -> [bool; 2] {
+    [false, true].map(|deep| {
+        let (form, stalled) = without_skips(program, deep);
+        assert_eq!(stalled, []);
+        form.is_some_and(|form| {
+            assert_eq!(form.blocks[0].exit, Exit::Jump(1));
+            assert_eq!(names(&form.blocks[0]).last(), Some(&"s_and_saveexec_b64"));
+            true
+        })
+    })
+}
+
+/// Spec case 33: a region changing s6 read after the join keeps its skip
+/// in both forms; copying s6 back from s20 at its end lets the deep form
+/// drop it; nothing reading s6 drops it in both; s[6:7] moved into EXEC
+/// and overwritten at once lets the deep form drop it.
+#[test]
+fn removes_skips() {
+    let read_after = [vop1("v_mov_b32", 2, 6)];
+    assert_eq!(skips_removed(&skip(&[], &read_after)), [false, false]);
+    let copied_back = [sop1("s_mov_b32", 6, 20)];
+    assert_eq!(
+        skips_removed(&skip(&copied_back, &read_after)),
+        [false, true]
+    );
+    assert_eq!(skips_removed(&skip(&[], &[])), [true, true]);
+    let overwritten = [sop1("s_mov_b64", 126, 6), sop1("s_mov_b64", 126, 2)];
+    assert_eq!(skips_removed(&skip(&[], &overwritten)), [false, true]);
+}
+
+/// A branch to a lone `s_endpgm` when no lane is left goes, the block
+/// jumping on and the end block no longer reached dropped; a program with
+/// no such branch has no form without early-outs.
+#[test]
+fn removes_early_outs() {
+    let program = built(
+        &[
+            sop1("s_and_saveexec_b64", 2, 106),
+            sopp("s_cbranch_execz", 2),
+            vop1("v_mov_b32", 1, int(1)),
+            sopp("s_endpgm", 0),
+            sopp("s_endpgm", 0),
+        ],
+        true,
+        4,
+    );
+    assert_eq!(program.blocks.len(), 3);
+    let form = without_early_outs(&program).unwrap();
+    assert_eq!(form.blocks.len(), 2);
+    assert_eq!(form.blocks[0].exit, Exit::Jump(1));
+    assert_eq!(names(&form.blocks[0]), ["s_and_saveexec_b64"]);
+    assert_eq!(names(&form.blocks[1]), ["v_mov_b32", "s_endpgm"]);
+    assert!(without_skips(&program, false).0.is_some());
+    assert!(without_early_outs(&skip(&[], &[])).is_none());
+}
+
+/// A skipped loop that goes round for ever with no lane left keeps its
+/// skip in both forms, reported at the region's offset.
+#[test]
+fn keeps_skips_of_loops_that_stall() {
+    let program = built(
+        &[
+            sop1("s_and_saveexec_b64", 2, 106),
+            sopp("s_cbranch_execz", 2),
+            vop1("v_not_b32", 1, vgpr(1)),
+            sopp("s_cbranch_execz", -2),
+            sop2("s_or_b64", 126, 126, 2),
+            sopp("s_endpgm", 0),
+        ],
+        true,
+        4,
+    );
+    for deep in [false, true] {
+        assert_eq!(without_skips(&program, deep), (None, vec![8]));
+    }
+}
+
+/// A compute program with RSRC2 `rsrc2` and root parameters of `layout`:
+/// each its kind, first user-data dword and dwords.
+fn compute(rsrc2: u32, layout: &[(RootKind, u8, u32)]) -> native::Program {
+    native::Program {
+        stage: Stage::Cs,
+        wave64: false,
+        vgprs: 4,
+        sgprs: 0,
+        lds_bytes: 0,
+        layout: layout
+            .iter()
+            .zip(0..)
+            .map(|(&(kind, user_data, dwords), slot)| RootParameter {
+                kind,
+                table_offset: 0,
+                dwords,
+                base_register: 0,
+                user_data,
+                slot,
+            })
+            .collect(),
+        bindings: Vec::new(),
+        io: StageIo::Compute(Dispatch {
+            rsrc2,
+            threads: [64, 1, 1],
+        }),
+        code: Vec::new(),
+    }
+}
+
+/// Spec case 59's table loads: the address formed from s0 and the low byte
+/// of s1, then a dword at 0x10 into s5 and two at 0 into s[0:1], `after`
+/// following them.
+fn table_loads(after: &[u32]) -> Program {
+    let mut words = vec![
+        sop2("s_and_b32", 3, 1, LITERAL),
+        0xFF,
+        sop1("s_mov_b32", 2, 0),
+    ];
+    words.extend(smem("s_load_dword", 5, 2, 0x10));
+    words.extend(smem("s_load_dwordx2", 0, 2, 0));
+    words.extend(after);
+    words.push(sopp("s_endpgm", 0));
+    built(&words, false, 4)
+}
+
+/// The names of every instruction of `program`.
+fn all_names(program: &Program) -> Vec<&'static str> {
+    program.blocks.iter().flat_map(names).collect()
+}
+
+/// Spec cases 59 to 61: loads of declared parameters become entry inputs
+/// and the address goes with them; parameters in registers change
+/// nothing; an undeclared dword read later keeps its load and the address.
+#[test]
+fn replaces_user_table_loads() {
+    let declared = [
+        (RootKind::Descriptor, 16, 2),
+        (RootKind::Descriptor, 18, 2),
+        (RootKind::Constants, 20, 16),
+    ];
+    let program = compute(0x88, &declared);
+    assert!(has_table(&program));
+    let mut form = table_loads(&[]);
+    assert_eq!(replace_loads(&mut form, &program), 2);
+    assert_eq!(all_names(&form), ["s_endpgm"]);
+    let inputs: Vec<Register> = form.inputs.iter().map(|(register, _)| *register).collect();
+    assert_eq!(inputs, [s(16), s(17), s(20)]);
+
+    let in_registers = compute(0xC, &[(RootKind::Descriptor, 0, 2)]);
+    assert!(!has_table(&in_registers));
+    let mut form = table_loads(&[]);
+    let before = form.clone();
+    assert_eq!(replace_loads(&mut form, &in_registers), 0);
+    assert_eq!(form, before);
+
+    let one = compute(0x88, &[(RootKind::Descriptor, 16, 2)]);
+    let mut form = table_loads(&[vop1("v_mov_b32", 0, 5)]);
+    assert_eq!(replace_loads(&mut form, &one), 1);
+    assert_eq!(
+        all_names(&form),
+        [
+            "s_and_b32",
+            "s_mov_b32",
+            "s_load_dword",
+            "v_mov_b32",
+            "s_endpgm"
+        ]
+    );
+    assert!(input(&form, s(0)).is_some() && input(&form, s(16)).is_some());
 }

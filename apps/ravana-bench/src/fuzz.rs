@@ -4,7 +4,9 @@
 //! container changed before it is read, and the code of each of its
 //! programs with words replaced, bits flipped, cut short or run on into
 //! garbage. Every damaged shader must be read or turned away with a
-//! reason; a panic is counted and its first messages printed. Run it with
+//! reason; one that takes the program form has its user-table loads
+//! replaced and its forms made without early-outs and without skips. A
+//! panic is counted and its first messages printed. Run it with
 //! `--profile checked`, which also panics at integer overflow: the release
 //! build aborts at a panic instead of counting it.
 
@@ -20,7 +22,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use ravana_programs::archive;
 use ravana_programs::container::{Container, Tag};
-use ravana_programs::front::{self, FrontError};
+use ravana_programs::front::{self, FrontError, forms, user_table};
 use ravana_programs::native;
 
 /// The game's shader archive, in its folder.
@@ -83,6 +85,8 @@ struct Tally {
     programs: u64,
     /// Of them, those that took the program form.
     built: u64,
+    /// Forms made from them without early-outs or skips.
+    forms: u64,
     /// Those turned away, by kind (refused or invalid) and reason.
     turned: BTreeMap<(&'static str, &'static str), u64>,
     /// Damaged shaders that panicked.
@@ -98,6 +102,7 @@ impl Tally {
         self.readable += other.readable;
         self.programs += other.programs;
         self.built += other.built;
+        self.forms += other.forms;
         self.panics += other.panics;
         for (reason, count) in other.turned {
             *self.turned.entry(reason).or_default() += count;
@@ -106,16 +111,28 @@ impl Tally {
         self.panicked.truncate(KEPT);
     }
 
-    /// Notes the front end's verdict on one program.
-    fn verdict(&mut self, outcome: &Result<front::ir::Program, FrontError>) {
+    /// Notes the front end's verdict on one program of `native`; a program
+    /// form has its user-table loads replaced and its forms made.
+    fn verdict(
+        &mut self,
+        outcome: Result<front::ir::Program, FrontError>,
+        native: &native::Program,
+    ) {
         self.programs += 1;
         match outcome {
-            Ok(_) => self.built += 1,
+            Ok(mut form) => {
+                self.built += 1;
+                user_table::replace_loads(&mut form, native);
+                self.forms += u64::from(forms::without_early_outs(&form).is_some());
+                for deep in [false, true] {
+                    self.forms += u64::from(forms::without_skips(&form, deep).0.is_some());
+                }
+            }
             Err(FrontError::Refusal { what, .. }) => {
-                *self.turned.entry(("refused", *what)).or_default() += 1;
+                *self.turned.entry(("refused", what)).or_default() += 1;
             }
             Err(FrontError::Isa { reason, .. }) => {
-                *self.turned.entry(("invalid", *reason)).or_default() += 1;
+                *self.turned.entry(("invalid", reason)).or_default() += 1;
             }
         }
     }
@@ -211,7 +228,7 @@ fn work(containers: &[Vec<u8>], next: &AtomicUsize) -> Tally {
                 let (damaged, wave64, vgprs) = damage_code(&code, program, &mut random);
                 tally.guard(
                     || format!("container {index}, program {number}, code damage {mutant}"),
-                    |tally| tally.verdict(&front::build(&damaged, wave64, vgprs)),
+                    |tally| tally.verdict(front::build(&damaged, wave64, vgprs), program),
                 );
             }
         }
@@ -239,11 +256,10 @@ fn read_container(data: &[u8], tally: &mut Tally) {
     }
     tally.readable += 1;
     for program in &found {
-        tally.verdict(&front::build(
-            &program.patched_code(),
-            program.wave64,
-            program.vgprs,
-        ));
+        tally.verdict(
+            front::build(&program.patched_code(), program.wave64, program.vgprs),
+            program,
+        );
     }
 }
 
@@ -331,8 +347,8 @@ fn report(tally: &Tally, containers: usize, seconds: f64) -> String {
     );
     let _ = writeln!(
         out,
-        "programs {} (from damaged containers and damaged code), {} took the program form",
-        tally.programs, tally.built
+        "programs {} (from damaged containers and damaged code), {} took the program form, {} forms made from them",
+        tally.programs, tally.built, tally.forms
     );
     for ((kind, reason), count) in &tally.turned {
         let _ = writeln!(out, "  {kind}: {reason} {count}");
