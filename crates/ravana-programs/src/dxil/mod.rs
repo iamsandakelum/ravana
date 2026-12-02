@@ -13,7 +13,7 @@ pub mod signature;
 mod usage;
 mod write;
 
-pub use entry::{Bound, Entry, GeometryState, MeshOutputs};
+pub use entry::{Bound, Entry, GeometryState, MeshOutputs, Signatures};
 pub use fold::Replaced;
 pub use module::{
     Atomic, Attributes, Binary, Block, Cast, Metadata, Module, Predicate, Type, Value,
@@ -103,13 +103,14 @@ pub(crate) mod tests {
             space: 0,
         });
         let resources = module.resource_lists(&[], &[uav], &[], &[]);
+        let flags = module.usage().shader_flags();
         module.describe(&Entry {
             function: main,
             name: "main",
             kind: Kind::Compute,
             signatures: None,
             resources: Some(resources),
-            flags: 16,
+            flags,
             threads: Some([64, 1, 1]),
             wave_size: None,
             mesh: None,
@@ -128,9 +129,9 @@ pub(crate) mod tests {
             threads: [64, 1, 1],
             wave_size: None,
             resources: &resources,
-            entry: "main",
             inputs: &[],
             outputs: &[],
+            primitives: &[],
             writes_special: false,
             sample_frequency: false,
             mesh: None,
@@ -139,15 +140,31 @@ pub(crate) mod tests {
         let signature = container::empty_signature();
         let features = container::features(0);
         container::build(&[
-            (Tag(*b"SFI0"), &features),
+            (Tag::SFI0, &features),
             (Tag::ISG1, &signature),
             (Tag::OSG1, &signature),
             (Tag::PSV0, &validation),
+            (Tag::HASH, &container::NO_HASH),
             (Tag::DXIL, &program),
         ])
     }
 
-    /// The program's container reads back with its parts and bitcode.
+    /// `container` as the validator signs it, which must take it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the validator refuses the container or no `dxil.dll`
+    /// loads.
+    pub(crate) fn signed(container: &[u8]) -> Vec<u8> {
+        match ravana_d3d::sign_dxil(container) {
+            Some(Ok(signed)) => signed,
+            Some(Err(error)) => panic!("the validator refuses the program: {error}"),
+            None => panic!("no dxil.dll loads: install the Windows SDK or set RAVANA_DXIL"),
+        }
+    }
+
+    /// The program's container reads back with its parts and bitcode, and
+    /// the validator takes it with the same digest.
     #[test]
     fn writes_a_container() {
         let bytes = doubling_program();
@@ -155,11 +172,9 @@ pub(crate) mod tests {
         let program = parsed.part(Tag::DXIL).unwrap();
         assert_eq!(&program[8..12], b"DXIL");
         assert_eq!(&program[24..28], b"BC\xC0\xDE");
-        assert_eq!(parsed.part(Tag::PSV0).unwrap().len(), 104);
+        assert_eq!(parsed.part(Tag::PSV0).unwrap().len(), 96);
         assert_eq!(parsed.digest, container::hash(&bytes[20..]));
-        if let Some(verdict) = ravana_d3d::validate_dxil(&bytes) {
-            assert_eq!(verdict, Ok(()));
-        }
+        assert_eq!(signed(&bytes), bytes);
     }
 
     /// The runtime takes the container and the GPU runs it: every thread

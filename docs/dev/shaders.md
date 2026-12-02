@@ -492,3 +492,44 @@ distance, for a ray exactly along an edge (here a hit in both triangles) and for
 instance and procedural nodes. The tests pin each rule, and check that 81 × 3 × 3
 rays through a square's shared diagonal never slip between its triangles, and
 that turning the axes changes no answer.
+
+### Building the PC program
+
+`emit/` is where a translation's PC program is put together. Programs target
+shader model 6.6 and validator 1.6, which every supported card takes, and keep
+one binding contract with the host:
+
+| The program reads | Bound as |
+|---|---|
+| user data, the console's user SGPRs | root constants, read as constant buffer `b0` in space 0 |
+| an immediate sampler | static sampler `s0` to `s63` in space 0 |
+| a root parameter of the title's layout | root CBV `b<i>` of 64 KiB, raw SRV `t<i>` or raw UAV `u<i>` in space 1, where `i` is the parameter |
+| a descriptor from the heaps | the view or sampler heap by index |
+| Ravana's own tables | `t255` strides, `t254` the memory directory, `t252` table strides and `u253` faults, in space 1 |
+
+A sampler index is clamped to 2047, the last sampler a program reaches. A view
+index not known to be inside the heap is clamped to the heap's null slot, so an
+index past the heap reads a view of nothing. Each handle is made once, in the
+entry block, and a constant index is clamped as it is written.
+
+`Program::finish` makes the container:
+
+1. sizes the user data to the words read, in rows of four;
+2. declares every resource bound by register;
+3. derives the shader flags and features from the instructions the body runs,
+   its stage, its signatures and its root views, so they cannot disagree with
+   the code;
+4. writes the signatures, the validation data (`PSV0`) and the bitcode, under
+   the hash the runtime checks.
+
+A pixel program's unread inputs take the interpolation mode of the read ones
+packed on their row when the rule allows it: the validator refuses a row whose
+elements disagree, and an integer can only be constant.
+
+The tests have Microsoft's validator sign every container they make and expect
+its digest to equal Ravana's. They then build a pipeline of every stage on the
+card, check that the runtime refuses a container whose digest is zeroed or off
+by one bit, and run a compute program that reads its user data back from root
+constants. Without a `dxil.dll` these tests fail (see `RAVANA_DXIL` in
+[switches](switches.md)). Without a Direct3D 12 card, the card steps are
+skipped.

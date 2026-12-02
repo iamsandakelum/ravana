@@ -1,6 +1,7 @@
 //! What a module's instructions use that its shader flags and its feature
 //! part must declare, found from the instructions themselves so the
-//! declarations cannot drift from the code.
+//! declarations cannot drift from the code, and what a program's stage
+//! and signatures add to it.
 
 use super::module::{Constant, Module, Op, Type, TypeDef, Value};
 
@@ -34,11 +35,22 @@ pub enum Need {
     ManyViews,
     /// Raw or structured buffers bound by register.
     BoundBuffers,
+    /// Depth and stencil tested before the pixel program runs.
+    EarlyDepth,
+    /// Views for writing in a stage other than pixel and compute.
+    EveryStageViews,
+    /// A stencil reference written by the pixel program.
+    StencilExport,
+    /// The pixel's barycentric coordinates, or a value at one vertex.
+    Barycentrics,
+    /// A viewport or render target array index a vertex program writes or
+    /// a geometry program reads.
+    ViewportOrLayer,
 }
 
 impl Need {
     /// Every need.
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 18] = [
         Self::Int64,
         Self::Doubles,
         Self::Wave,
@@ -52,11 +64,16 @@ impl Need {
         Self::RasterizerOrdered,
         Self::ManyViews,
         Self::BoundBuffers,
+        Self::EarlyDepth,
+        Self::EveryStageViews,
+        Self::StencilExport,
+        Self::Barycentrics,
+        Self::ViewportOrLayer,
     ];
 
     /// Its bit in a [`Usage`].
-    const fn bit(self) -> u16 {
-        1 << self as u16
+    const fn bit(self) -> u32 {
+        1 << self as u32
     }
 
     /// Its shader flag.
@@ -75,6 +92,11 @@ impl Need {
             Self::RasterizerOrdered => 0x4_0000,
             Self::ManyViews => 0x8000,
             Self::BoundBuffers => 0x10,
+            Self::EarlyDepth => 0x8,
+            Self::EveryStageViews => 0x1_0000,
+            Self::StencilExport => 0x800,
+            Self::Barycentrics => 0x40_0000,
+            Self::ViewportOrLayer => 0x200,
         }
     }
 
@@ -93,7 +115,11 @@ impl Need {
             Self::HeapAtomic64 => 0x1000_0000,
             Self::RasterizerOrdered => 0x1000,
             Self::ManyViews => 0x8,
-            Self::BoundBuffers => 0,
+            Self::BoundBuffers | Self::EarlyDepth => 0,
+            Self::EveryStageViews => 0x4,
+            Self::StencilExport => 0x200,
+            Self::Barycentrics => 0x2_0000,
+            Self::ViewportOrLayer => 0x2000,
         }
     }
 }
@@ -116,7 +142,7 @@ const STRUCTURED_BUFFER: u32 = 12;
 
 /// The set of things a module uses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Usage(u16);
+pub struct Usage(u32);
 
 impl Usage {
     /// Adds `need`.
@@ -157,6 +183,9 @@ impl Module {
                 let name = self.functions[*function as usize].name.as_str();
                 if name.starts_with("dx.op.wave") || name.starts_with("dx.op.quad") {
                     usage.add(Need::Wave);
+                }
+                if name.starts_with("dx.op.attributeAtVertex") {
+                    usage.add(Need::Barycentrics);
                 }
                 if name.starts_with("dx.op.textureLoad") && self.writable_view(arguments.get(1)) {
                     usage.add(Need::TypedUavLoad);

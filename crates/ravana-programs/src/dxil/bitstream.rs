@@ -180,8 +180,9 @@ mod tests {
             .chunks(4)
             .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
             .collect();
-        assert_eq!(words[2] as usize, words.len() - 3);
+        assert_eq!(words.len(), 4);
+        assert_eq!(words[2], 1);
         assert_eq!(signed(-3), 7);
-        assert_eq!(signed(3), 6);
+        assert_eq!(signed(2), 4);
     }
 }

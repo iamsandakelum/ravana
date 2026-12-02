@@ -1,0 +1,207 @@
+//! The binding contract: what the host binds for a translated program and
+//! where the program finds it. User data arrives as root constants read
+//! as the constant buffer `b0` of space 0, immediate samplers as static
+//! samplers of space 0, and the title's root views, with the slots Ravana
+//! reserves for itself, in space 1. Descriptors come from the heaps by
+//! index.
+
+/// The register space of the user data and the immediate samplers.
+pub const USER_SPACE: u32 = 0;
+
+/// The register space of the title's root views and the reserved slots.
+pub const ROOT_SPACE: u32 = 1;
+
+/// The root SRV of the strides table.
+pub const STRIDES_SLOT: u32 = 255;
+
+/// The root SRV of the memory directory.
+pub const DIRECTORY_SLOT: u32 = 254;
+
+/// The root UAV of the memory faults.
+pub const FAULTS_SLOT: u32 = 253;
+
+/// The root SRV of the strides table for programs that only inspect views
+/// reached through descriptor tables.
+pub const TABLE_STRIDES_SLOT: u32 = 252;
+
+/// The dwords of a strides table: one for each slot of the view heap.
+pub const STRIDES_DWORDS: u32 = 1 << 21;
+
+/// The bits of a strides table dword holding the stride.
+pub const STRIDE_BITS: u32 = (1 << 30) - 1;
+
+/// The bit of a strides table dword marking an integer format, whose
+/// 16-bit typed accesses pass bits through.
+pub const INTEGER_FORMAT: u32 = 1 << 31;
+
+/// The bit of a strides table dword marking a signed integer format.
+pub const SIGNED_FORMAT: u32 = 1 << 30;
+
+/// The entries of the memory directory: one for each 64 KiB of title
+/// address space, 128 GiB in all.
+pub const DIRECTORY_PAGES: u32 = 1 << 21;
+
+/// The dwords of the fault list, the first a sink.
+pub const FAULT_DWORDS: u32 = 4096;
+
+/// The last sampler heap index a program reaches.
+pub const LAST_SAMPLER: u32 = 2047;
+
+/// The most immediate sampler slots a program has.
+pub const SAMPLER_SLOTS: u32 = 64;
+
+/// The bytes the console gives a view descriptor, which a table's user
+/// word counts in.
+pub const VIEW_DESCRIPTOR_BYTES: u32 = 32;
+
+/// The bytes the console gives a sampler descriptor.
+pub const SAMPLER_DESCRIPTOR_BYTES: u32 = 16;
+
+/// The console user-data index a spilled table's parameters start at,
+/// subtracted from their user words.
+pub const SPILLED_FIRST: u32 = 16;
+
+/// The bytes a root CBV is declared with.
+pub const ROOT_CBV_BYTES: u32 = 1 << 16;
+
+/// The most root constants the host root signature gives a stage.
+pub const ROOT_CONSTANTS: u32 = 64;
+
+/// A word the host works out for a program at bind time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HostWord {
+    /// The heap slot of the memory copies' base.
+    CopiesBase,
+    /// The low 32 bits of the title address of the buffer view at a
+    /// table's dword.
+    ViewAddressLow,
+    /// The high 32 bits of that address.
+    ViewAddressHigh,
+    /// The bytes, 0 to 15, by which the raw view bound for a root view
+    /// begins before the title's address.
+    RootViewSkew,
+    /// The low 32 bits of the title address in a root view.
+    RootAddressLow,
+    /// The high 32 bits of that address.
+    RootAddressHigh,
+    /// The threads along X of a dispatch counted in threads, 0 for all;
+    /// the word's dword holds the group width.
+    DispatchThreads,
+}
+
+impl HostWord {
+    /// Every host word, by code.
+    pub const ALL: [Self; 7] = [
+        Self::CopiesBase,
+        Self::ViewAddressLow,
+        Self::ViewAddressHigh,
+        Self::RootViewSkew,
+        Self::RootAddressLow,
+        Self::RootAddressHigh,
+        Self::DispatchThreads,
+    ];
+
+    /// Its code.
+    pub const fn code(self) -> u32 {
+        0x100 + self as u32
+    }
+
+    /// The host word of `code`.
+    pub fn of(code: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|word| word.code() == code)
+    }
+}
+
+/// What a user word holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum WordKind {
+    /// One of the title's 32-bit root constants.
+    Constants,
+    /// The byte offset of a descriptor table's first descriptor in its
+    /// heap, in the console's descriptor sizes.
+    Table,
+    /// A word the host works out.
+    Host(HostWord),
+}
+
+/// A word of the user data a program reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct UserWord {
+    /// Its index in the user data.
+    pub index: u32,
+    /// The title's root parameter it comes from.
+    pub slot: u32,
+    /// What it holds.
+    pub kind: WordKind,
+    /// The dword within the parameter, or the host word's argument.
+    pub dword: u32,
+}
+
+/// The dwords of user data `words` need: past the highest index, rounded
+/// up to a multiple of 4, none without words.
+pub fn user_dwords(words: &[UserWord]) -> u32 {
+    words
+        .iter()
+        .map(|word| (word.index + 1).next_multiple_of(4))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The user word of console user-data `index` and `dword` of a program,
+/// counted from the spilled table's start when it has one.
+pub const fn word_index(index: u32, dword: u32, spilled: bool) -> u32 {
+    let word = index + dword;
+    if spilled {
+        word.saturating_sub(SPILLED_FIRST)
+    } else {
+        word
+    }
+}
+
+/// The user word of a descriptor table starting at heap descriptor
+/// `first`: its byte offset in the console's descriptor sizes.
+pub const fn table_offset(first: u32, samplers: bool) -> u32 {
+    let bytes = if samplers {
+        SAMPLER_DESCRIPTOR_BYTES
+    } else {
+        VIEW_DESCRIPTOR_BYTES
+    };
+    first.wrapping_mul(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HostWord, UserWord, WordKind, table_offset, user_dwords, word_index};
+
+    /// Host words keep their codes from 0x100 and read back from them.
+    #[test]
+    fn numbers_host_words() {
+        let codes: Vec<u32> = HostWord::ALL.iter().map(|word| word.code()).collect();
+        assert_eq!(codes, (0x100..=0x106).collect::<Vec<_>>());
+        for word in HostWord::ALL {
+            assert_eq!(HostWord::of(word.code()), Some(word));
+        }
+        assert_eq!(HostWord::of(0x107), None);
+        assert_eq!(HostWord::of(0xFF), None);
+    }
+
+    /// The user data covers the highest word, in rows of four; spilled
+    /// programs count from 16; tables count in descriptor bytes.
+    #[test]
+    fn lays_out_user_data() {
+        let word = |index| UserWord {
+            index,
+            slot: 0,
+            kind: WordKind::Constants,
+            dword: 0,
+        };
+        assert_eq!(user_dwords(&[]), 0);
+        assert_eq!(user_dwords(&[word(0)]), 4);
+        assert_eq!(user_dwords(&[word(5), word(2)]), 8);
+        assert_eq!(user_dwords(&[word(7)]), 8);
+        assert_eq!(word_index(18, 1, true), 3);
+        assert_eq!(word_index(18, 1, false), 19);
+        assert_eq!(table_offset(3, false), 96);
+        assert_eq!(table_offset(3, true), 48);
+    }
+}

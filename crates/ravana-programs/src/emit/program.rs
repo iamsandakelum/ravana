@@ -1,0 +1,926 @@
+//! The program builder: a DXIL module with the types every program uses,
+//! the handles of the binding contract, each made once in the entry block,
+//! the memory a thread group shares, and [`Program::finish`], which
+//! declares what the body uses and wraps it in the container the driver
+//! takes.
+
+use std::collections::{BTreeMap, HashMap};
+
+use super::binding::{LAST_SAMPLER, ROOT_CBV_BYTES, ROOT_SPACE, SAMPLER_SLOTS, USER_SPACE};
+use crate::container::Tag;
+use crate::dxil::container::{
+    self, BoundResource, GeometryValidation, Kind, MeshValidation, NO_HASH, Validation,
+};
+use crate::dxil::op::{Operation, properties};
+use crate::dxil::signature::{self, Component, Element, Interpolation, Semantic};
+use crate::dxil::{
+    Block, Bound, Entry, GeometryState, MeshOutputs, Metadata, Module, Need, Signatures, Type,
+    Usage, Value,
+};
+
+/// The address space of the memory a thread group shares.
+const GROUP_SHARED: u32 = 3;
+
+/// The most views for writing a program binds by register before it must
+/// declare that it binds more.
+const FEW_VIEWS: usize = 8;
+
+/// The primitive a geometry program reads: triangles.
+const TRIANGLES: u32 = 3;
+
+/// The topology a geometry program makes: triangle strips.
+const TRIANGLE_STRIP: u32 = 5;
+
+/// The streams a geometry program emits to: the first.
+const FIRST_STREAM: u32 = 1;
+
+/// The size the user data's annotation gives until [`Program::finish`]
+/// sets it: one no constant buffer has, so no other constant shares it.
+const UNSIZED: u32 = u32::MAX;
+
+/// The validation data's resource type of a sampler.
+const SAMPLER_RECORD: u32 = 1;
+
+/// The validation data's resource type of a constant buffer.
+const CONSTANT_RECORD: u32 = 2;
+
+/// The validation data's resource type of a raw buffer the program reads.
+const RAW_SRV_RECORD: u32 = 4;
+
+/// The validation data's resource type of a raw buffer the program reads
+/// and writes.
+const RAW_UAV_RECORD: u32 = 7;
+
+/// The types every program uses, made once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Types {
+    /// `void`.
+    pub void: Type,
+    /// `i1`.
+    pub bit: Type,
+    /// `i8`.
+    pub byte: Type,
+    /// `i32`.
+    pub int: Type,
+    /// `float`.
+    pub float: Type,
+    /// `%dx.types.Handle`.
+    pub handle: Type,
+    /// `%dx.types.ResBind`.
+    pub binding: Type,
+    /// `%dx.types.ResourceProperties`.
+    pub properties: Type,
+    /// `%dx.types.CBufRet.i32`.
+    pub row: Type,
+}
+
+impl Types {
+    /// The types in `module`.
+    fn new(module: &mut Module) -> Self {
+        let int = module.int(32);
+        Self {
+            void: module.void(),
+            bit: module.int(1),
+            byte: module.int(8),
+            int,
+            float: module.float(),
+            handle: module.handle_type(),
+            binding: module.binding_type(),
+            properties: module.properties_type(),
+            row: module.row_type(int),
+        }
+    }
+}
+
+/// A program's kind, with what that kind needs besides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// A vertex program.
+    Vertex,
+    /// A pixel program.
+    Pixel {
+        /// Whether depth and stencil are tested before it runs.
+        early_depth: bool,
+    },
+    /// A geometry program reading triangles and making a triangle strip.
+    Geometry {
+        /// The most vertices one invocation emits.
+        vertices: u32,
+    },
+    /// A compute program.
+    Compute {
+        /// The thread-group size.
+        threads: [u32; 3],
+    },
+    /// A mesh program.
+    Mesh(MeshOutputs),
+}
+
+impl Shape {
+    /// The program's kind.
+    pub const fn kind(self) -> Kind {
+        match self {
+            Self::Vertex => Kind::Vertex,
+            Self::Pixel { .. } => Kind::Pixel,
+            Self::Geometry { .. } => Kind::Geometry,
+            Self::Compute { .. } => Kind::Compute,
+            Self::Mesh(_) => Kind::Mesh,
+        }
+    }
+
+    /// The thread-group size of compute and mesh programs.
+    const fn threads(self) -> Option<[u32; 3]> {
+        match self {
+            Self::Compute { threads } => Some(threads),
+            Self::Mesh(mesh) => Some(mesh.threads),
+            Self::Vertex | Self::Pixel { .. } | Self::Geometry { .. } => None,
+        }
+    }
+}
+
+/// How a program takes a descriptor from a heap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeapAccess {
+    /// From the sampler heap, else from the view heap.
+    pub sampler: bool,
+    /// Whether the index may differ between lanes.
+    pub non_uniform: bool,
+    /// The resource properties the handle is annotated with.
+    pub properties: [u32; 2],
+    /// Whether the index is known to be inside the view heap, so it needs
+    /// no clamp.
+    pub bounded: bool,
+}
+
+/// A class of resources bound by register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Class {
+    /// Resources the program reads.
+    Srv,
+    /// Views for reading and writing.
+    Uav,
+    /// Constant buffers.
+    Cbv,
+    /// Samplers.
+    Sampler,
+}
+
+impl Class {
+    /// The class's code in a binding.
+    const fn code(self) -> u8 {
+        match self {
+            Self::Srv => 0,
+            Self::Uav => 1,
+            Self::Cbv => 2,
+            Self::Sampler => 3,
+        }
+    }
+}
+
+/// A finished program: its container and what the host binds for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finished {
+    /// The container, under its hash.
+    pub container: Vec<u8>,
+    /// The dwords of user data it reads.
+    pub user_dwords: u32,
+    /// Its immediate sampler slots.
+    pub samplers: u32,
+    /// Those of its sampler slots that compare, as a mask.
+    pub comparisons: u64,
+    /// The title's root parameters it reads as root CBVs.
+    pub root_cbvs: Vec<u32>,
+    /// The title's root parameters it reads as root SRVs.
+    pub root_srvs: Vec<u32>,
+    /// The title's root parameters it reads and writes as root UAVs.
+    pub root_uavs: Vec<u32>,
+}
+
+/// A program being built.
+#[derive(Debug)]
+pub struct Program {
+    /// The module its body is built in.
+    pub module: Module,
+    /// The types every program uses.
+    pub types: Types,
+    /// Its kind and what that kind needs.
+    shape: Shape,
+    /// The entry function.
+    main: Value,
+    /// The entry block, where handles are made.
+    pub entry: Block,
+    /// What it reads.
+    pub inputs: Vec<Element>,
+    /// What it writes for each vertex or pixel.
+    pub outputs: Vec<Element>,
+    /// What a mesh program writes for each primitive.
+    pub primitives: Vec<Element>,
+    /// The wave size it needs, if it needs one.
+    pub wave_size: Option<u32>,
+    /// The view heap's slot of a view of nothing, which indices past the
+    /// heap read; 0 for none.
+    null_slot: u32,
+    /// The dwords of user data it reads.
+    user_dwords: u32,
+    /// The user data's handle, once made.
+    user_data: Option<Value>,
+    /// The rows of user data read, by row.
+    user_rows: HashMap<u32, Value>,
+    /// The user words read, by index.
+    user_words: HashMap<u32, Value>,
+    /// The immediate sampler handles, by slot.
+    samplers: BTreeMap<u32, Value>,
+    /// The immediate sampler slots that compare, as a mask.
+    comparisons: u64,
+    /// The title's root view handles, by class and root parameter.
+    roots: BTreeMap<(Class, u32), Value>,
+    /// The dwords of the memory the thread group shares.
+    shared_dwords: u32,
+    /// That memory, once made.
+    shared: Option<Value>,
+}
+
+impl Program {
+    /// An empty program of `shape` whose view indices past the heap read
+    /// the view heap's `null_slot`, 0 for none. Its body starts in
+    /// [`Program::entry`].
+    pub fn new(shape: Shape, null_slot: u32) -> Self {
+        let mut module = Module::new();
+        let types = Types::new(&mut module);
+        let main = module.entry("main");
+        let entry = module.block();
+        Self {
+            module,
+            types,
+            shape,
+            main,
+            entry,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            primitives: Vec::new(),
+            wave_size: None,
+            null_slot,
+            user_dwords: 0,
+            user_data: None,
+            user_rows: HashMap::new(),
+            user_words: HashMap::new(),
+            samplers: BTreeMap::new(),
+            comparisons: 0,
+            roots: BTreeMap::new(),
+            shared_dwords: 0,
+            shared: None,
+        }
+    }
+
+    /// The program's kind.
+    pub const fn kind(&self) -> Kind {
+        self.shape.kind()
+    }
+
+    /// User word `index`, read once, in the entry block.
+    pub fn user_word(&mut self, index: u32) -> Value {
+        if let Some(&word) = self.user_words.get(&index) {
+            return word;
+        }
+        self.user_dwords = self.user_dwords.max(index.saturating_add(1));
+        let row = self.user_row(index / 4);
+        let word = self.module.extract(self.entry, row, index % 4);
+        self.user_words.insert(index, word);
+        word
+    }
+
+    /// Row `row` of the user data, read once, in the entry block.
+    fn user_row(&mut self, row: u32) -> Value {
+        if let Some(&loaded) = self.user_rows.get(&row) {
+            return loaded;
+        }
+        let handle = self.user_data();
+        let Types {
+            int,
+            handle: handle_type,
+            row: row_type,
+            ..
+        } = self.types;
+        let load = self.module.operation(
+            Operation::CBufferLoadLegacy,
+            int,
+            row_type,
+            &[handle_type, int],
+        );
+        let at = self.module.i32(row);
+        let loaded = self.module.call_operation(
+            self.entry,
+            load,
+            Operation::CBufferLoadLegacy,
+            &[handle, at],
+        );
+        self.user_rows.insert(row, loaded);
+        loaded
+    }
+
+    /// The user data's handle, made the first time; annotated with a size
+    /// no constant buffer has until [`Program::finish`] sets it.
+    fn user_data(&mut self) -> Value {
+        if let Some(handle) = self.user_data {
+            return handle;
+        }
+        let handle = self.bound(
+            Class::Cbv,
+            USER_SPACE,
+            0,
+            [properties::CONSTANT_BUFFER, UNSIZED],
+        );
+        self.user_data = Some(handle);
+        handle
+    }
+
+    /// The root CBV of the title's root parameter `slot`, made once.
+    pub fn root_cbv(&mut self, slot: u32) -> Value {
+        self.root(
+            Class::Cbv,
+            slot,
+            [properties::CONSTANT_BUFFER, ROOT_CBV_BYTES],
+        )
+    }
+
+    /// The root SRV, a raw buffer, of the title's root parameter `slot`,
+    /// made once.
+    pub fn root_srv(&mut self, slot: u32) -> Value {
+        self.root(Class::Srv, slot, [properties::RAW_BUFFER, 0])
+    }
+
+    /// The root UAV, a raw buffer, of the title's root parameter `slot`,
+    /// made once.
+    pub fn root_uav(&mut self, slot: u32) -> Value {
+        self.root(
+            Class::Uav,
+            slot,
+            [properties::RAW_BUFFER | properties::WRITABLE, 0],
+        )
+    }
+
+    /// The root view of `class` of the title's root parameter `slot`,
+    /// annotated with `described`, made once.
+    fn root(&mut self, class: Class, slot: u32, described: [u32; 2]) -> Value {
+        if let Some(&handle) = self.roots.get(&(class, slot)) {
+            return handle;
+        }
+        let handle = self.bound(class, ROOT_SPACE, slot, described);
+        self.roots.insert((class, slot), handle);
+        handle
+    }
+
+    /// The immediate sampler of `slot`, made once; it compares when the
+    /// slot's first use says so. None past the slots a program has.
+    pub fn sampler(&mut self, slot: u32, comparison: bool) -> Option<Value> {
+        if slot >= SAMPLER_SLOTS {
+            return None;
+        }
+        if let Some(&handle) = self.samplers.get(&slot) {
+            return Some(handle);
+        }
+        let kind = if comparison {
+            properties::SAMPLER | properties::COMPARISON
+        } else {
+            properties::SAMPLER
+        };
+        let handle = self.bound(Class::Sampler, USER_SPACE, slot, [kind, 0]);
+        if comparison {
+            self.comparisons |= 1 << slot;
+        }
+        self.samplers.insert(slot, handle);
+        Some(handle)
+    }
+
+    /// A handle to the resource of `class` at `register` of `space`,
+    /// annotated with `described`, made in the entry block.
+    fn bound(&mut self, class: Class, space: u32, register: u32, described: [u32; 2]) -> Value {
+        let Types {
+            void,
+            bit,
+            int,
+            handle,
+            binding,
+            properties: annotation,
+            ..
+        } = self.types;
+        let create = self.module.operation(
+            Operation::CreateHandleFromBinding,
+            void,
+            handle,
+            &[binding, int, bit],
+        );
+        let annotate = self.module.operation(
+            Operation::AnnotateHandle,
+            void,
+            handle,
+            &[handle, annotation],
+        );
+        let fields = [
+            self.module.i32(register),
+            self.module.i32(register),
+            self.module.i32(space),
+            self.module.i8(class.code()),
+        ];
+        let range = self.module.aggregate(binding, &fields);
+        let index = self.module.i32(register);
+        let uniform = self.module.bool(false);
+        let created = self.module.call_operation(
+            self.entry,
+            create,
+            Operation::CreateHandleFromBinding,
+            &[range, index, uniform],
+        );
+        let described = self.annotation(described);
+        self.module.call_operation(
+            self.entry,
+            annotate,
+            Operation::AnnotateHandle,
+            &[created, described],
+        )
+    }
+
+    /// The annotation constant of resource properties `described`.
+    fn annotation(&mut self, [kind, extra]: [u32; 2]) -> Value {
+        let fields = [self.module.i32(kind), self.module.i32(extra)];
+        self.module.aggregate(self.types.properties, &fields)
+    }
+
+    /// A handle to the descriptor at `index` of a heap, made in `block` as
+    /// `access` says. A sampler index is clamped to the last sampler a
+    /// program reaches; a view index not known to be inside the heap, to
+    /// the null slot when there is one.
+    pub fn heap(&mut self, block: Block, index: Value, access: HeapAccess) -> Value {
+        let limit = if access.sampler {
+            Some(LAST_SAMPLER)
+        } else {
+            (!access.bounded && self.null_slot != 0).then_some(self.null_slot)
+        };
+        let index = match limit {
+            Some(limit) => self.at_most(block, index, limit),
+            None => index,
+        };
+        let Types {
+            void,
+            bit,
+            int,
+            handle,
+            properties: annotation,
+            ..
+        } = self.types;
+        let create = self.module.operation(
+            Operation::CreateHandleFromHeap,
+            void,
+            handle,
+            &[int, bit, bit],
+        );
+        let annotate = self.module.operation(
+            Operation::AnnotateHandle,
+            void,
+            handle,
+            &[handle, annotation],
+        );
+        let sampler = self.module.bool(access.sampler);
+        let non_uniform = self.module.bool(access.non_uniform);
+        let created = self.module.call_operation(
+            block,
+            create,
+            Operation::CreateHandleFromHeap,
+            &[index, sampler, non_uniform],
+        );
+        let described = self.annotation(access.properties);
+        self.module.call_operation(
+            block,
+            annotate,
+            Operation::AnnotateHandle,
+            &[created, described],
+        )
+    }
+
+    /// The unsigned `value` clamped to at most `limit`, in `block` unless
+    /// it is a constant.
+    fn at_most(&mut self, block: Block, value: Value, limit: u32) -> Value {
+        if let Some(known) = self.module.int_value(value) {
+            let known = u32::try_from(known & 0xFFFF_FFFF).unwrap_or(u32::MAX);
+            return self.module.i32(known.min(limit));
+        }
+        let int = self.types.int;
+        let minimum = self
+            .module
+            .operation(Operation::UMin, int, int, &[int, int]);
+        let limit = self.module.i32(limit);
+        self.module
+            .call_operation(block, minimum, Operation::UMin, &[value, limit])
+    }
+
+    /// Adds `dwords` to the memory the thread group shares, giving the
+    /// first of them; none once that memory is made, its size then fixed.
+    pub fn reserve_shared(&mut self, dwords: u32) -> Option<u32> {
+        if self.shared.is_some() {
+            return None;
+        }
+        let first = self.shared_dwords;
+        self.shared_dwords = first.checked_add(dwords)?;
+        Some(first)
+    }
+
+    /// The memory the thread group shares, an array of its dwords, made
+    /// the first time.
+    pub fn shared(&mut self) -> Value {
+        if let Some(shared) = self.shared {
+            return shared;
+        }
+        let array = self
+            .module
+            .array(u64::from(self.shared_dwords), self.types.int);
+        let shared = self.module.global("lds", array, GROUP_SHARED, None);
+        self.shared = Some(shared);
+        shared
+    }
+
+    /// The root parameters of the root views of `class`, ascending.
+    fn slots(&self, class: Class) -> Vec<u32> {
+        self.roots
+            .keys()
+            .filter(|&&(of, _)| of == class)
+            .map(|&(_, slot)| slot)
+            .collect()
+    }
+
+    /// The immediate sampler slots: up to the highest used.
+    fn sampler_slots(&self) -> u32 {
+        self.samplers
+            .last_key_value()
+            .map_or(0, |(&slot, _)| slot + 1)
+    }
+
+    /// The finished program: what its body uses declared, and the module
+    /// wrapped in the container the driver takes, under its hash. The
+    /// body's last blocks must have ended.
+    pub fn finish(mut self) -> Finished {
+        let kind = self.kind();
+        if kind == Kind::Pixel {
+            settle_packed_inputs(&mut self.inputs);
+        }
+        let user_bytes = self.user_dwords.saturating_mul(4).next_multiple_of(16);
+        if self.user_data.is_some() {
+            let placeholder = self.annotation([properties::CONSTANT_BUFFER, UNSIZED]);
+            let sized = [
+                self.module.i32(properties::CONSTANT_BUFFER),
+                self.module.i32(user_bytes),
+            ];
+            self.module.rewrite_aggregate(placeholder, &sized);
+        }
+        let resources = self.resource_lists(user_bytes);
+        let usage = self.usage();
+        self.describe(resources, usage.shader_flags());
+        let program = container::program(kind, &self.module.bitcode());
+        let features = container::features(usage.features());
+        let inputs = signature::part(&self.inputs, true);
+        let outputs = signature::part(&self.outputs, false);
+        let primitives = signature::part(&self.primitives, false);
+        let validation = self.validation();
+        let mut parts = vec![
+            (Tag::SFI0, features.as_slice()),
+            (Tag::ISG1, inputs.as_slice()),
+            (Tag::OSG1, outputs.as_slice()),
+        ];
+        if kind == Kind::Mesh {
+            parts.push((Tag::PSG1, primitives.as_slice()));
+        }
+        parts.extend([
+            (Tag::PSV0, validation.as_slice()),
+            (Tag::HASH, NO_HASH.as_slice()),
+            (Tag::DXIL, program.as_slice()),
+        ]);
+        Finished {
+            container: container::build(&parts),
+            user_dwords: self.user_dwords,
+            samplers: self.sampler_slots(),
+            comparisons: self.comparisons,
+            root_cbvs: self.slots(Class::Cbv),
+            root_srvs: self.slots(Class::Srv),
+            root_uavs: self.slots(Class::Uav),
+        }
+    }
+
+    /// What a geometry program's entry says of the primitives it takes
+    /// and makes.
+    const fn geometry(&self) -> Option<GeometryState> {
+        match self.shape {
+            Shape::Geometry { vertices } => Some(GeometryState {
+                input: TRIANGLES,
+                vertices,
+                streams: FIRST_STREAM,
+                topology: TRIANGLE_STRIP,
+                instances: 1,
+            }),
+            Shape::Vertex | Shape::Pixel { .. } | Shape::Compute { .. } | Shape::Mesh(_) => None,
+        }
+    }
+
+    /// Adds the metadata that makes the module the program: its
+    /// signatures unless it computes, `resources`, `flags` and the entry's
+    /// properties.
+    fn describe(&mut self, resources: Option<Metadata>, flags: u64) {
+        let kind = self.kind();
+        let geometry = self.geometry();
+        let (threads, mesh) = match self.shape {
+            Shape::Compute { threads } => (Some(threads), None),
+            Shape::Mesh(mesh) => (None, Some(mesh)),
+            Shape::Vertex | Shape::Pixel { .. } | Shape::Geometry { .. } => (None, None),
+        };
+        let signatures = (kind != Kind::Compute).then_some(Signatures {
+            inputs: &self.inputs,
+            outputs: &self.outputs,
+            primitives: &self.primitives,
+        });
+        self.module.describe(&Entry {
+            function: self.main,
+            name: "main",
+            kind,
+            signatures,
+            resources,
+            flags,
+            threads,
+            wave_size: self.wave_size,
+            mesh,
+            geometry,
+        });
+    }
+
+    /// The `PSV0` part.
+    fn validation(&self) -> Vec<u8> {
+        let mesh = match self.shape {
+            Shape::Mesh(mesh) => Some(MeshValidation {
+                group_shared: if self.shared.is_some() {
+                    self.shared_dwords.saturating_mul(4)
+                } else {
+                    0
+                },
+                vertices: u16::try_from(mesh.vertices).unwrap_or(u16::MAX),
+                primitives: u16::try_from(mesh.primitives).unwrap_or(u16::MAX),
+                topology: u8::try_from(mesh.topology).unwrap_or(u8::MAX),
+            }),
+            Shape::Vertex
+            | Shape::Pixel { .. }
+            | Shape::Geometry { .. }
+            | Shape::Compute { .. } => None,
+        };
+        let geometry = self.geometry().map(|geometry| GeometryValidation {
+            input: geometry.input,
+            topology: geometry.topology,
+            streams: geometry.streams,
+            vertices: u16::try_from(geometry.vertices).unwrap_or(u16::MAX),
+        });
+        let sampled = self.inputs.iter().any(|input| {
+            matches!(
+                input.interpolation,
+                Interpolation::LinearSample | Interpolation::NoPerspectiveSample
+            ) || input.semantic == Semantic::SampleIndex
+        });
+        container::validation(&Validation {
+            kind: self.kind(),
+            threads: self.shape.threads().unwrap_or_default(),
+            wave_size: self.wave_size,
+            resources: &self.bindings(),
+            inputs: &self.inputs,
+            outputs: &self.outputs,
+            primitives: &self.primitives,
+            writes_special: self.writes_special(),
+            sample_frequency: sampled,
+            mesh,
+            geometry,
+        })
+    }
+
+    /// The resource lists the entry names, none when the program binds
+    /// nothing by register: the user data of `user_bytes` first among the
+    /// constant buffers, then the root CBVs; the immediate samplers; the
+    /// root SRVs; the root UAVs.
+    fn resource_lists(&mut self, user_bytes: u32) -> Option<Metadata> {
+        let int = self.types.int;
+        let mut cbvs = Vec::new();
+        if self.user_data.is_some() {
+            let dwords = self.user_dwords.next_multiple_of(4);
+            let array = self.module.array(u64::from(dwords), int);
+            let ty = self.module.structure(Some("UserData"), &[array]);
+            let resource = Bound {
+                id: 0,
+                ty,
+                register: 0,
+                space: USER_SPACE,
+            };
+            cbvs.push(self.module.constant_buffer(resource, user_bytes));
+        }
+        let root_cbvs = self.slots(Class::Cbv);
+        if !root_cbvs.is_empty() {
+            let array = self.module.array(u64::from(ROOT_CBV_BYTES / 4), int);
+            let ty = self.module.structure(Some("RootCbv"), &[array]);
+            for slot in root_cbvs {
+                let resource = Bound {
+                    id: list_index(&cbvs),
+                    ty,
+                    register: slot,
+                    space: ROOT_SPACE,
+                };
+                cbvs.push(self.module.constant_buffer(resource, ROOT_CBV_BYTES));
+            }
+        }
+        let comparisons = self.comparisons;
+        let state = self.module.structure(Some("struct.SamplerState"), &[int]);
+        let samplers: Vec<Metadata> = (0..self.sampler_slots())
+            .map(|slot| {
+                let resource = Bound {
+                    id: slot,
+                    ty: state,
+                    register: slot,
+                    space: USER_SPACE,
+                };
+                self.module
+                    .sampler(resource, comparisons & (1 << slot) != 0)
+            })
+            .collect();
+        let read = self
+            .module
+            .structure(Some("struct.ByteAddressBuffer"), &[int]);
+        let srvs: Vec<Metadata> = (0..)
+            .zip(self.slots(Class::Srv))
+            .map(|(id, slot)| {
+                self.module.raw_buffer_srv(Bound {
+                    id,
+                    ty: read,
+                    register: slot,
+                    space: ROOT_SPACE,
+                })
+            })
+            .collect();
+        let written = self
+            .module
+            .structure(Some("struct.RWByteAddressBuffer"), &[int]);
+        let uavs: Vec<Metadata> = (0..)
+            .zip(self.slots(Class::Uav))
+            .map(|(id, slot)| {
+                self.module.raw_buffer_uav(Bound {
+                    id,
+                    ty: written,
+                    register: slot,
+                    space: ROOT_SPACE,
+                })
+            })
+            .collect();
+        if cbvs.is_empty() && samplers.is_empty() && srvs.is_empty() && uavs.is_empty() {
+            return None;
+        }
+        Some(self.module.resource_lists(&srvs, &uavs, &cbvs, &samplers))
+    }
+
+    /// The resources bound by register as the validation data lists them:
+    /// constant buffers, the user data first, then samplers, raw buffers
+    /// read, and raw buffers read and written.
+    fn bindings(&self) -> Vec<BoundResource> {
+        let record = |class, space, register, kind| BoundResource {
+            class,
+            space,
+            lower: register,
+            upper: register,
+            kind,
+        };
+        let user = self
+            .user_data
+            .map(|_| record(CONSTANT_RECORD, USER_SPACE, 0, properties::CONSTANT_BUFFER));
+        let cbvs = self.slots(Class::Cbv).into_iter().map(|slot| {
+            record(
+                CONSTANT_RECORD,
+                ROOT_SPACE,
+                slot,
+                properties::CONSTANT_BUFFER,
+            )
+        });
+        let samplers = (0..self.sampler_slots())
+            .map(|slot| record(SAMPLER_RECORD, USER_SPACE, slot, properties::SAMPLER));
+        let srvs = self
+            .slots(Class::Srv)
+            .into_iter()
+            .map(|slot| record(RAW_SRV_RECORD, ROOT_SPACE, slot, properties::RAW_BUFFER));
+        let uavs = self
+            .slots(Class::Uav)
+            .into_iter()
+            .map(|slot| record(RAW_UAV_RECORD, ROOT_SPACE, slot, properties::RAW_BUFFER));
+        user.into_iter()
+            .chain(cbvs)
+            .chain(samplers)
+            .chain(srvs)
+            .chain(uavs)
+            .collect()
+    }
+
+    /// What the program must declare: what its instructions use, and what
+    /// its stage, signatures and root views add.
+    fn usage(&self) -> Usage {
+        let mut usage = self.module.usage();
+        let kind = self.kind();
+        let any = |elements: &[Element], semantics: &[Semantic]| {
+            elements
+                .iter()
+                .any(|element| semantics.contains(&element.semantic))
+        };
+        let layers = [
+            Semantic::ViewportArrayIndex,
+            Semantic::RenderTargetArrayIndex,
+        ];
+        let views = self
+            .roots
+            .keys()
+            .filter(|&&(class, _)| class == Class::Uav)
+            .count();
+        let needs = [
+            (
+                Need::EarlyDepth,
+                matches!(self.shape, Shape::Pixel { early_depth: true }),
+            ),
+            (
+                Need::EveryStageViews,
+                views > 0 && !matches!(kind, Kind::Pixel | Kind::Compute),
+            ),
+            (Need::ManyViews, views > FEW_VIEWS),
+            (
+                Need::BoundBuffers,
+                self.roots
+                    .keys()
+                    .any(|&(class, _)| matches!(class, Class::Srv | Class::Uav)),
+            ),
+            (
+                Need::StencilExport,
+                kind == Kind::Pixel && any(&self.outputs, &[Semantic::StencilRef]),
+            ),
+            (
+                Need::Barycentrics,
+                kind == Kind::Pixel && any(&self.inputs, &[Semantic::Barycentrics]),
+            ),
+            (
+                Need::ViewportOrLayer,
+                match kind {
+                    Kind::Vertex => any(&self.outputs, &layers),
+                    Kind::Geometry => any(&self.inputs, &layers),
+                    Kind::Pixel | Kind::Compute | Kind::Mesh => false,
+                },
+            ),
+        ];
+        for (need, holds) in needs {
+            if holds {
+                usage.add(need);
+            }
+        }
+        usage
+    }
+
+    /// Whether a pixel program writes depth, or a vertex or geometry
+    /// program the position.
+    fn writes_special(&self) -> bool {
+        let semantics: &[Semantic] = match self.kind() {
+            Kind::Pixel => &[
+                Semantic::Depth,
+                Semantic::DepthLessEqual,
+                Semantic::DepthGreaterEqual,
+            ],
+            Kind::Vertex | Kind::Geometry => &[Semantic::Position],
+            Kind::Compute | Kind::Mesh => &[],
+        };
+        self.outputs
+            .iter()
+            .any(|output| semantics.contains(&output.semantic))
+    }
+}
+
+/// The id the next record of `list` takes: its place in the list.
+fn list_index(list: &[Metadata]) -> u32 {
+    u32::try_from(list.len()).unwrap_or(u32::MAX)
+}
+
+/// Gives each unread value a pixel program defines the interpolation of
+/// the read ones packed on its row, when they agree and it can take it:
+/// elements on one row interpolate alike, and an integer only takes the
+/// constant mode.
+fn settle_packed_inputs(inputs: &mut [Element]) {
+    for at in 0..inputs.len() {
+        let element = &inputs[at];
+        let Some((row, _)) = element.start else {
+            continue;
+        };
+        if element.semantic != Semantic::Arbitrary || element.used != 0 {
+            continue;
+        }
+        let float = element.component == Component::F32;
+        let mut modes = inputs
+            .iter()
+            .filter(|other| other.used != 0 && other.start.is_some_and(|(on, _)| on == row))
+            .map(|other| other.interpolation);
+        let Some(mode) = modes.next() else {
+            continue;
+        };
+        if modes.all(|other| other == mode) && (mode == Interpolation::Constant || float) {
+            inputs[at].interpolation = mode;
+        }
+    }
+}

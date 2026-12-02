@@ -44,7 +44,7 @@ pub enum Vendor {
 
 impl Vendor {
     /// The vendor with PCI vendor id `id`.
-    pub fn from_pci_id(id: u32) -> Self {
+    pub(crate) fn from_pci_id(id: u32) -> Self {
         match id {
             0x10DE => Self::Nvidia,
             0x1002 | 0x1022 => Self::Amd,
@@ -74,7 +74,7 @@ pub struct DriverVersion(pub [u16; 4]);
 
 impl DriverVersion {
     /// Splits the packed 64-bit version DXGI returns.
-    pub fn from_packed(packed: i64) -> Self {
+    pub(crate) fn from_packed(packed: i64) -> Self {
         let bytes = packed.to_be_bytes();
         Self([
             u16::from_be_bytes([bytes[0], bytes[1]]),

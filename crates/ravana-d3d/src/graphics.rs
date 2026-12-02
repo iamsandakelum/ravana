@@ -410,7 +410,7 @@ impl GraphicsProgram {
     }
 
     /// The root signature.
-    pub fn root_signature(&self) -> &ID3D12RootSignature {
+    pub(crate) fn root_signature(&self) -> &ID3D12RootSignature {
         &self.root_signature
     }
 

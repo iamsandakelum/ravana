@@ -5,10 +5,8 @@ use std::mem::ManuallyDrop;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
-    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER,
-    D3D12_TEXTURE_COPY_LOCATION, D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT,
-    ID3D12GraphicsCommandList,
+    D3D12_QUERY_TYPE_TIMESTAMP, D3D12_TEXTURE_COPY_LOCATION, D3D12_VERTEX_BUFFER_VIEW,
+    D3D12_VIEWPORT, ID3D12GraphicsCommandList,
 };
 
 use crate::{Buffer, ComputeProgram, DescriptorHeap, GraphicsProgram, SamplerHeap, Timestamps};
@@ -169,20 +167,6 @@ impl<'list> Commands<'list> {
     /// Dispatches thread groups.
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
         unsafe { self.list.Dispatch(x, y, z) };
-    }
-
-    /// Orders all unordered accesses before and after this point.
-    pub fn uav_barrier(&mut self) {
-        let barrier = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                    pResource: ManuallyDrop::new(None),
-                }),
-            },
-        };
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
     }
 
     /// Copies `size` bytes from the start of `source` to the start of `destination`.

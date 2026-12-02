@@ -44,5 +44,6 @@ code reads is named in the README or under `docs/`, and that every name written 
 | Variable | What it does |
 |---|---|
 | `RAVANA_ABC_OUT` | a path the tiling tests write the address-library tables they derive to |
+| `RAVANA_DXIL` | the `dxil.dll` the shader tests validate and sign programs with; without it they take the newest Windows SDK's, else the one the search path finds. When none loads, `ravana-shader`'s tests skip the check and `ravana-programs`' fail |
 | `RAVANA_ICON_MOVIE` | the game's prompt movie, for the test that splices key caps into it |
 | `RAVANA_PREVIEW` | a file the prompt art is drawn into, to look at the key caps without the game |

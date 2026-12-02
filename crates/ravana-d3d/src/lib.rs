@@ -19,4 +19,4 @@ pub use gpu::{Gpu, Turn};
 pub use graphics::{GraphicsProgram, InputKind, VertexInput};
 pub use heap::{DescriptorHeap, SamplerHeap, SamplerState, TextureView};
 pub use texture::{TexelFormat, Texture};
-pub use validate::validate_dxil;
+pub use validate::{sign_dxil, validate_dxil};

@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+windows-core.workspace = true
 
 [dependencies.windows]
 workspace = true

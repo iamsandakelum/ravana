@@ -4,7 +4,8 @@
 //! functions, constants and the body's results in block order, and
 //! instructions name their operands relative to themselves. Instructions
 //! that do not matter are left out, and so are declarations nothing calls,
-//! which the validator refuses.
+//! which the validator refuses, and empty latches, whose jumps go straight
+//! to their loops.
 
 use super::bitstream::{Bitstream, characters, signed};
 use super::module::{
@@ -65,17 +66,6 @@ const KINDS: [&str; 14] = [
     "dereferenceable_or_null",
 ];
 
-/// The name of the function attribute choosing what 32-bit float
-/// denormals do.
-const DENORMAL_MODE: &str = "fp32-denorm-mode";
-
-/// The value of [`DENORMAL_MODE`] that flushes them to zero.
-const FLUSH: &str = "ftz";
-
-/// The name of the function attribute that takes a pixel entry's helper
-/// lanes into its wave operations.
-const WAVE_HELPERS: &str = "waveops-include-helper-lanes";
-
 /// The `seq_cst` ordering of atomic instructions.
 const SEQUENTIALLY_CONSISTENT: u64 = 6;
 
@@ -85,9 +75,7 @@ const CROSS_THREAD: u64 = 1;
 /// The attribute kinds of each attribute set.
 const fn attribute_kinds(attributes: Attributes) -> &'static [u64] {
     match attributes {
-        Attributes::None | Attributes::FlushDenormals | Attributes::FlushDenormalsWithHelpers => {
-            &[]
-        }
+        Attributes::None => &[],
         Attributes::NoUnwind => &[18],
         Attributes::ReadNone => &[18, 20],
         Attributes::ReadOnly => &[18, 21],
@@ -107,8 +95,14 @@ struct Numbering {
     /// Each instruction's id, `u64::MAX` for those without a result or left
     /// out.
     instructions: Vec<u64>,
-    /// Each block's position in the layout, `u64::MAX` for unreachable ones.
+    /// The blocks written, in order.
+    order: Vec<usize>,
+    /// Each block's position in the layout, `u64::MAX` for unreachable and
+    /// folded ones.
     positions: Vec<u64>,
+    /// For each folded latch, the block it jumps to and the one block that
+    /// goes to it.
+    folded: Vec<Option<(usize, usize)>>,
     /// Per instruction, whether it is written.
     live: Vec<bool>,
 }
@@ -129,9 +123,18 @@ impl Numbering {
         current.wrapping_sub(self.id(value))
     }
 
-    /// The position of `block` in the layout.
-    fn position(&self, block: Block) -> u64 {
-        self.positions[block.0 as usize]
+    /// The position control goes to when it goes to `block`: for a folded
+    /// latch, its target's.
+    fn target(&self, block: Block) -> u64 {
+        let at = block.0 as usize;
+        self.positions[self.folded[at].map_or(at, |(target, _)| target)]
+    }
+
+    /// The position of the block control comes from when it comes from
+    /// `block`: for a folded latch, the block that went to it.
+    fn source(&self, block: Block) -> u64 {
+        let at = block.0 as usize;
+        self.positions[self.folded[at].map_or(at, |(_, from)| from)]
     }
 
     /// Whether function `at` is written.
@@ -190,21 +193,6 @@ impl Module {
             let mut record = vec![group, 0xFFFF_FFFF];
             for &kind in attribute_kinds(set) {
                 record.extend([0, kind]);
-            }
-            if matches!(
-                set,
-                Attributes::FlushDenormals | Attributes::FlushDenormalsWithHelpers
-            ) {
-                record.push(4);
-                record.extend(characters(DENORMAL_MODE));
-                record.push(0);
-                record.extend(characters(FLUSH));
-                record.push(0);
-            }
-            if set == Attributes::FlushDenormalsWithHelpers {
-                record.push(3);
-                record.extend(characters(WAVE_HELPERS));
-                record.push(0);
             }
             stream.record(3, &record);
         }
@@ -295,6 +283,38 @@ impl Module {
         successors
     }
 
+    /// The latches folded away, with the block each jumps to and the block
+    /// that goes to it: blocks that only jump back to an earlier block,
+    /// write nothing, and are gone to from one edge alone, of a block that
+    /// does not also go to the same target.
+    fn folded_latches(&self, layout: &[usize], live: &[bool]) -> Vec<Option<(usize, usize)>> {
+        let mut positions = vec![usize::MAX; self.blocks.len()];
+        let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); self.blocks.len()];
+        for (position, &block) in layout.iter().enumerate() {
+            positions[block] = position;
+            for successor in self.successors(block) {
+                predecessors[successor].push(block);
+            }
+        }
+        let mut folded = vec![None; self.blocks.len()];
+        for &block in layout {
+            let data = &self.blocks[block];
+            let Some(Terminator::Jump(target)) = &data.terminator else {
+                continue;
+            };
+            let target = target.0 as usize;
+            let empty = data.instructions.iter().all(|&at| !live[at as usize]);
+            if let [from] = predecessors[block][..]
+                && empty
+                && positions[target] < positions[block]
+                && !self.successors(from).contains(&target)
+            {
+                folded[block] = Some((target, from));
+            }
+        }
+        folded
+    }
+
     /// Numbers the module's values and lays out the body.
     fn numbering(&self) -> Numbering {
         let globals = self.globals.len() as u64;
@@ -327,10 +347,16 @@ impl Module {
             }
         }
         let constants = functions + self.constants.len() as u64;
+        let layout = self.layout();
+        let folded = self.folded_latches(&layout, &live);
+        let order: Vec<usize> = layout
+            .into_iter()
+            .filter(|&block| folded[block].is_none())
+            .collect();
         let mut positions = vec![u64::MAX; self.blocks.len()];
         let mut instructions = vec![u64::MAX; self.instructions.len()];
         let mut next = constants;
-        for (position, block) in (0_u64..).zip(self.layout()) {
+        for (position, &block) in (0_u64..).zip(&order) {
             positions[block] = position;
             for &at in &self.blocks[block].instructions {
                 if live[at as usize] && !self.is_void(self.instructions[at as usize].ty) {
@@ -344,7 +370,9 @@ impl Module {
             function_ids,
             constants,
             instructions,
+            order,
             positions,
+            folded,
             live,
         }
     }
@@ -475,12 +503,11 @@ impl Module {
 
     /// Writes the entry function's body.
     fn write_body(&self, stream: &mut Bitstream, numbering: &Numbering) {
-        let layout = self.layout();
         stream.enter(FUNCTION_BLOCK, 4);
-        stream.record(1, &[layout.len() as u64]);
+        stream.record(1, &[numbering.order.len() as u64]);
         let mut current = numbering.constants;
         let mut record = Vec::new();
-        for &block in &layout {
+        for &block in &numbering.order {
             for &at in &self.blocks[block].instructions {
                 if !numbering.live[at as usize] {
                     continue;
@@ -503,13 +530,13 @@ impl Module {
             let code = match &self.blocks[block].terminator {
                 Some(Terminator::Return) => 10,
                 Some(Terminator::Jump(to)) => {
-                    record.push(numbering.position(*to));
+                    record.push(numbering.target(*to));
                     11
                 }
                 Some(Terminator::Branch(condition, if_true, if_false)) => {
                     record.extend([
-                        numbering.position(*if_true),
-                        numbering.position(*if_false),
+                        numbering.target(*if_true),
+                        numbering.target(*if_false),
                         numbering.relative(*condition, current),
                     ]);
                     11
@@ -518,10 +545,10 @@ impl Module {
                     record.extend([
                         u64::from(self.type_of(*value).0),
                         numbering.relative(*value, current),
-                        numbering.position(*default),
+                        numbering.target(*default),
                     ]);
                     for &(case, to) in cases {
-                        record.extend([numbering.id(case), numbering.position(to)]);
+                        record.extend([numbering.id(case), numbering.target(to)]);
                     }
                     12
                 }
@@ -576,7 +603,7 @@ impl Module {
             Op::Phi(incoming) => {
                 record.push(u64::from(ty.0));
                 for &(value, from) in incoming {
-                    let position = numbering.position(from);
+                    let position = numbering.source(from);
                     if position != u64::MAX {
                         let delta = current
                             .cast_signed()
@@ -610,7 +637,7 @@ impl Module {
                 44
             }
             Op::Element(source, pointer, indices) => {
-                record.extend([1, u64::from(source.0), relative(*pointer)]);
+                record.extend([0, u64::from(source.0), relative(*pointer)]);
                 record.extend(indices.iter().map(|&index| relative(index)));
                 43
             }
@@ -682,4 +709,90 @@ fn write_kinds(stream: &mut Bitstream) {
         stream.record(6, &record);
     }
     stream.exit();
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dxil::{Binary, Block, Module, Predicate};
+
+    /// A counting loop whose latch only jumps back, with or without a phi
+    /// in the latch that nothing reads.
+    fn looping(unread_phi: bool) -> Module {
+        let mut module = Module::new();
+        let int = module.int(32);
+        let array = module.array(4, int);
+        let shared = module.global("lds", array, 3, None);
+        module.entry("main");
+        let [entry, header, latch, exit] = [(); 4].map(|()| module.block());
+        let zero = module.i32(0);
+        let place = module.element(entry, shared, &[zero, zero]);
+        let start = module.load(entry, place, false);
+        module.jump(entry, header);
+        let count = module.phi(header, int);
+        let one = module.i32(1);
+        let next = module.binary(header, Binary::Add, count, one);
+        let ten = module.i32(10);
+        let again = module.compare(header, Predicate::ULt, next, ten);
+        module.branch(header, again, latch, exit);
+        if unread_phi {
+            let unread = module.phi(latch, int);
+            module.incoming(unread, next, header);
+        }
+        module.jump(latch, header);
+        module.incoming(count, start, entry);
+        module.incoming(count, next, latch);
+        module.store(exit, place, next);
+        module.ret(exit);
+        module
+    }
+
+    /// The empty latch is folded: the loop's branch goes straight back,
+    /// three blocks are written, and a phi nothing reads changes no byte.
+    #[test]
+    fn folds_empty_latches() {
+        let plain = looping(false);
+        let numbering = plain.numbering();
+        assert_eq!(numbering.order, [0, 1, 3]);
+        assert_eq!(numbering.folded[2], Some((1, 1)));
+        assert_eq!(plain.bitcode(), looping(true).bitcode());
+    }
+
+    /// A latch is kept when the block before it also goes to its target,
+    /// or when it does more than jump.
+    #[test]
+    fn keeps_latches_that_matter() {
+        let (header, latch) = (Block(1), Block(2));
+        let mut module = looping(false);
+        let condition = module.bool(true);
+        module.branch(header, condition, latch, header);
+        assert_eq!(module.numbering().folded[2], None);
+        let mut module = looping(false);
+        let int = module.int(32);
+        let array = module.array(4, int);
+        let shared = module.global("more", array, 3, None);
+        let zero = module.i32(0);
+        let place = module.element(latch, shared, &[zero, zero]);
+        module.store(latch, place, zero);
+        let numbering = module.numbering();
+        assert_eq!(numbering.folded[2], None);
+        assert_eq!(numbering.order.len(), 4);
+    }
+
+    /// A return or an unfinished block goes nowhere, a jump to one block,
+    /// a branch to two.
+    #[test]
+    fn names_successors() {
+        let mut module = Module::new();
+        module.entry("main");
+        let [returns, open, jumps, branches] = [(); 4].map(|()| module.block());
+        module.ret(returns);
+        module.jump(jumps, returns);
+        let condition = module.bool(false);
+        module.branch(branches, condition, jumps, returns);
+        let count = |block: Block| module.successors(block.0 as usize).len();
+        assert_eq!(count(returns), 0);
+        assert_eq!(count(open), 0);
+        assert_eq!(count(jumps), 1);
+        assert_eq!(count(branches), 2);
+    }
 }

@@ -1,20 +1,22 @@
 //! The container the PC runtime takes a program in: the program part,
-//! feature flags, signatures and pipeline state validation data, under the
-//! hash the runtime checks.
+//! feature flags, signatures, pipeline state validation data and the
+//! shader hash, under the digest the runtime checks.
 
-use super::signature::{Element, Records, vectors};
+use super::signature::{Element, Records, scalars, vectors};
 use crate::container::Tag;
 
-/// The shader model programs are written for: 6.7, whose pixel programs
-/// can take helper lanes into wave operations.
-pub const MODEL: (u32, u32) = (6, 7);
+/// The shader model programs are written for: 6.6.
+pub const MODEL: (u32, u32) = (6, 6);
 
-/// The DXIL version of the shader model: 1.7.
-const DXIL_VERSION: u32 = 1 << 8 | 7;
+/// The DXIL version of the shader model: 1.6.
+const DXIL_VERSION: u32 = 1 << 8 | 6;
 
 /// The size of the pipeline state validation's runtime information, as
-/// validator 1.8 and later write it.
-const RUNTIME_INFO: usize = 52;
+/// validator 1.6 writes it.
+const RUNTIME_INFO: usize = 48;
+
+/// The `HASH` part: no shader hash, its flags and digest all zero.
+pub const NO_HASH: [u8; 20] = [0; 20];
 
 /// A kind of program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -115,12 +117,12 @@ pub struct Validation<'a> {
     pub wave_size: Option<u32>,
     /// The resources it binds by register.
     pub resources: &'a [BoundResource],
-    /// The entry function's name.
-    pub entry: &'a str,
     /// Its input signature.
     pub inputs: &'a [Element],
     /// Its output signature.
     pub outputs: &'a [Element],
+    /// A mesh program's primitive output signature.
+    pub primitives: &'a [Element],
     /// For pixel programs, whether they write depth; for vertex programs,
     /// whether they write the position.
     pub writes_special: bool,
@@ -166,7 +168,6 @@ pub fn validation(data: &Validation<'_>) -> Vec<u8> {
     let push = |part: &mut Vec<u8>, value: u32| part.extend(value.to_le_bytes());
     let byte = |value: u32| u8::try_from(value).unwrap_or(u8::MAX);
     push(&mut part, u32::try_from(RUNTIME_INFO).unwrap_or(0));
-    let (input_vectors, output_vectors) = (vectors(data.inputs), vectors(data.outputs));
     let mut info = [0_u8; RUNTIME_INFO];
     info[0] = u8::from(data.writes_special);
     info[1] = u8::from(data.kind == Kind::Pixel && data.sample_frequency);
@@ -176,8 +177,8 @@ pub fn validation(data: &Validation<'_>) -> Vec<u8> {
     info[24] = byte(data.kind.code());
     info[28] = byte(u32::try_from(data.inputs.len()).unwrap_or(0));
     info[29] = byte(u32::try_from(data.outputs.len()).unwrap_or(0));
-    info[31] = byte(input_vectors);
-    info[32] = byte(output_vectors);
+    info[31] = byte(vectors(data.inputs));
+    info[32] = byte(vectors(data.outputs));
     if let Some(geometry) = data.geometry {
         info[0..4].copy_from_slice(&geometry.input.to_le_bytes());
         info[4..8].copy_from_slice(&geometry.topology.to_le_bytes());
@@ -189,7 +190,9 @@ pub fn validation(data: &Validation<'_>) -> Vec<u8> {
         info[0..4].copy_from_slice(&mesh.group_shared.to_le_bytes());
         info[12..14].copy_from_slice(&mesh.vertices.to_le_bytes());
         info[14..16].copy_from_slice(&mesh.primitives.to_le_bytes());
+        info[26] = byte(vectors(data.primitives));
         info[27] = mesh.topology;
+        info[30] = byte(u32::try_from(data.primitives.len()).unwrap_or(0));
     }
     for (slot, threads) in info[36..48]
         .as_chunks_mut::<4>()
@@ -202,8 +205,7 @@ pub fn validation(data: &Validation<'_>) -> Vec<u8> {
     let mut records = Records::new();
     records.add(data.inputs);
     records.add(data.outputs);
-    let entry = records.string(data.entry);
-    info[48..52].copy_from_slice(&entry.to_le_bytes());
+    records.add(data.primitives);
     part.extend(info);
     push(&mut part, u32::try_from(data.resources.len()).unwrap_or(0));
     if !data.resources.is_empty() {
@@ -233,33 +235,35 @@ pub fn validation(data: &Validation<'_>) -> Vec<u8> {
         push(&mut part, 16);
         part.extend(&records.elements);
     }
-    for mask in dependencies(input_vectors, output_vectors) {
+    for mask in dependencies(data.inputs, data.outputs) {
         push(&mut part, mask);
     }
     part
 }
 
-/// The dependency table of a program reading `inputs` vectors and writing
-/// `outputs`: for every input scalar, the output scalars it affects, here
-/// all of them. Empty unless the program has both.
-pub fn dependencies(inputs: u32, outputs: u32) -> Vec<u32> {
-    if inputs == 0 || outputs == 0 {
+/// The dependency table of a program reading `inputs` and writing
+/// `outputs`: a row of masks for every input scalar its registers span,
+/// as wide as its output registers. A used input scalar affects every used
+/// output scalar; the rest affect none. Empty unless both have registers.
+pub fn dependencies(inputs: &[Element], outputs: &[Element]) -> Vec<u32> {
+    let rows = vectors(inputs) * 4;
+    let words = (vectors(outputs) * 4).div_ceil(32);
+    if rows == 0 || words == 0 {
         return Vec::new();
     }
-    let scalars = outputs * 4;
-    let words = scalars.div_ceil(32);
-    let mut table = Vec::new();
-    for _ in 0..inputs * 4 {
-        for word in 0..words {
-            let bits = scalars.saturating_sub(word * 32).min(32);
-            table.push(if bits == 32 {
-                u32::MAX
-            } else {
-                (1 << bits) - 1
-            });
-        }
-    }
-    table
+    let (used_inputs, used_outputs) = (scalars(inputs), scalars(outputs));
+    (0..rows)
+        .flat_map(|row| masks(if row < used_inputs { used_outputs } else { 0 }, words))
+        .collect()
+}
+
+/// `words` masks with the first `bits` bits set.
+pub(crate) fn masks(bits: u32, words: u32) -> impl Iterator<Item = u32> {
+    (0..words).map(move |word| match bits.saturating_sub(word * 32) {
+        0 => 0,
+        set @ 1..32 => (1 << set) - 1,
+        _ => u32::MAX,
+    })
 }
 
 /// The container of `parts`, in order, under its hash.
@@ -428,7 +432,42 @@ fn digest_block(state: &mut [u32; 4], block: &[u8; 64]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{digest_block, hash};
+    use super::{dependencies, digest_block, hash};
+    use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
+
+    /// An element named `name` at `row` from `column`, `columns` wide.
+    fn element(name: &str, row: u32, column: u8, columns: u8) -> Element {
+        Element {
+            name: name.to_owned(),
+            index: row,
+            semantic: Semantic::Arbitrary,
+            component: Component::F32,
+            interpolation: Interpolation::Linear,
+            rows: 1,
+            columns,
+            start: Some((row, column)),
+            used: (1 << columns) - 1,
+        }
+    }
+
+    /// A row for every input scalar the registers span, as wide as the
+    /// output registers; the used inputs affect the used outputs and the
+    /// rest nothing.
+    #[test]
+    fn marks_used_dependencies() {
+        let inputs = [element("A", 0, 0, 2), element("B", 1, 0, 1)];
+        let outputs = [element("C", 0, 0, 4), element("D", 1, 0, 2)];
+        let table = dependencies(&inputs, &outputs);
+        assert_eq!(table, [0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0, 0, 0]);
+        let mut wide: Vec<Element> = (0..9).map(|row| element("E", row, 0, 4)).collect();
+        wide[8].columns = 1;
+        let table = dependencies(&inputs[..1], &wide);
+        assert_eq!(table.len(), 4 * 2);
+        assert_eq!(table[..4], [u32::MAX, 1, u32::MAX, 1]);
+        assert_eq!(table[4..], [0; 4]);
+        assert_eq!(dependencies(&[], &outputs), []);
+        assert_eq!(dependencies(&inputs, &[]), []);
+    }
 
     /// The block function is MD5's: "abc" with standard padding.
     #[test]

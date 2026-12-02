@@ -82,8 +82,8 @@ pub struct Buffer {
     size: u64,
     /// CPU address of the mapping, if mapped.
     mapped: Option<NonNull<u8>>,
-    /// Heap the buffer is placed in, kept alive with it.
-    heap: Option<ID3D12Heap>,
+    /// Heap the buffer is placed in, held only to keep it alive with it.
+    _heap: Option<ID3D12Heap>,
 }
 
 impl Buffer {
@@ -116,7 +116,7 @@ impl Buffer {
             resource,
             size,
             mapped,
-            heap: None,
+            _heap: None,
         })
     }
 
@@ -154,7 +154,7 @@ impl Buffer {
             resource,
             size,
             mapped: None,
-            heap: Some(heap),
+            _heap: Some(heap),
         })
     }
 
@@ -166,11 +166,6 @@ impl Buffer {
     /// Size in bytes.
     pub fn size(&self) -> u64 {
         self.size
-    }
-
-    /// Whether the buffer lives in a heap opened over other memory.
-    pub fn is_placed(&self) -> bool {
-        self.heap.is_some()
     }
 
     /// Copies `bytes` into a mapped buffer at `offset`. Returns false when the

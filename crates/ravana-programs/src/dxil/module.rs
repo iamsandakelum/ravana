@@ -78,13 +78,6 @@ pub enum Attributes {
     ReadOnly,
     /// `noduplicate nounwind`: a barrier and the like.
     NoDuplicate,
-    /// `"fp32-denorm-mode"="ftz"`: an entry whose 32-bit float denormals
-    /// are flushed to zero, as the console's float mode has them.
-    FlushDenormals,
-    /// `"fp32-denorm-mode"="ftz" "waveops-include-helper-lanes"`: a pixel
-    /// entry that also takes its helper lanes into wave operations, as the
-    /// console's lanes are.
-    FlushDenormalsWithHelpers,
 }
 
 /// A global variable.
@@ -613,6 +606,24 @@ impl Module {
         self.constant(ty, Constant::Data(elements.to_vec()))
     }
 
+    /// Makes the aggregate constant `constant` hold `fields` instead, so
+    /// every use of it sees them.
+    pub(crate) fn rewrite_aggregate(&mut self, constant: Value, fields: &[Value]) {
+        let Value::Constant(at) = constant else {
+            return;
+        };
+        let Some((ty, contents)) = self.constants.get_mut(at as usize) else {
+            return;
+        };
+        let ty = *ty;
+        let fields = Constant::Aggregate(fields.to_vec());
+        let old = std::mem::replace(contents, fields.clone());
+        if self.constant_index.get(&(ty, old.clone())) == Some(&constant) {
+            self.constant_index.remove(&(ty, old));
+        }
+        self.constant_index.entry((ty, fields)).or_insert(constant);
+    }
+
     /// The integer a constant holds, if `value` is an integer constant.
     pub fn int_value(&self, value: Value) -> Option<i64> {
         match value {
@@ -667,25 +678,17 @@ impl Module {
     }
 
     /// Defines the entry function `name`, taking nothing and giving
-    /// nothing, whose body the module's blocks make.
+    /// nothing, whose body the module's blocks make. It carries no
+    /// attributes: 32-bit denormals are left to the driver, and wave
+    /// operations leave helper lanes out.
     pub fn entry(&mut self, name: &str) -> Value {
         let void = self.void();
         let ty = self.function_type(void, &[]);
-        let function = self.declare(name, ty, Attributes::FlushDenormals);
+        let function = self.declare(name, ty, Attributes::None);
         if let Value::Function(at) = function {
             self.functions[at as usize].defined = true;
         }
         function
-    }
-
-    /// Makes the wave operations of the entry function `function` take
-    /// its helper lanes in.
-    pub fn include_helpers(&mut self, function: Value) {
-        if let Value::Function(at) = function
-            && let Some(defined) = self.functions.get_mut(at as usize)
-        {
-            defined.attributes = Attributes::FlushDenormalsWithHelpers;
-        }
     }
 
     /// The type of `value`.

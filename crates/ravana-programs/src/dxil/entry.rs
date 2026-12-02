@@ -1,14 +1,18 @@
 //! The metadata that makes a module a program: the DXIL and validator
-//! versions, the shader model, the resources bound by register, and the
-//! entry point with its properties.
+//! versions, the shader model, the resources bound by register, which
+//! inputs affect which outputs, and the entry point with its signatures
+//! and properties.
 
-use super::container::{Kind, MODEL};
+use super::container::{Kind, MODEL, masks};
 use super::module::{Metadata, Module, Type, Value};
 use super::op::properties;
+use super::signature::{Element, scalars};
 
-/// The validator version the module claims: 1.8, whose validation data
-/// names the entry point.
-const VALIDATOR: (u32, u32) = (1, 8);
+/// The validator version the module claims: 1.6.
+const VALIDATOR: (u32, u32) = (1, 6);
+
+/// The producer named in `llvm.ident`.
+const PRODUCER: &str = "ravana";
 
 /// The tag of the shader flags property.
 const SHADER_FLAGS: u32 = 0;
@@ -34,13 +38,12 @@ pub struct Entry<'a> {
     pub name: &'a str,
     /// The program's kind.
     pub kind: Kind,
-    /// Its input, output and patch constant signatures, for graphics
-    /// programs.
-    pub signatures: Option<Metadata>,
+    /// Its signatures, for graphics programs.
+    pub signatures: Option<Signatures<'a>>,
     /// The resources bound by register, as [`Module::resource_lists`]
     /// makes them.
     pub resources: Option<Metadata>,
-    /// Shader flags beyond those the module's instructions show.
+    /// Its shader flags.
     pub flags: u64,
     /// The thread-group size of compute and mesh programs.
     pub threads: Option<[u32; 3]>,
@@ -50,6 +53,17 @@ pub struct Entry<'a> {
     pub mesh: Option<MeshOutputs>,
     /// A geometry program's primitives and limits.
     pub geometry: Option<GeometryState>,
+}
+
+/// A graphics program's signatures.
+#[derive(Debug, Clone, Copy)]
+pub struct Signatures<'a> {
+    /// What it reads.
+    pub inputs: &'a [Element],
+    /// What it writes for each vertex or pixel.
+    pub outputs: &'a [Element],
+    /// What a mesh program writes for each primitive.
+    pub primitives: &'a [Element],
 }
 
 /// What a geometry program takes and makes, as its entry's properties
@@ -182,6 +196,13 @@ impl Module {
         self.md_node(&fields)
     }
 
+    /// The record of a sampler, a comparison sampler when `comparison`.
+    pub fn sampler(&mut self, resource: Bound, comparison: bool) -> Metadata {
+        let mut fields = self.resource_head(resource);
+        fields.extend([Some(self.md_i32(u32::from(comparison))), None]);
+        self.md_node(&fields)
+    }
+
     /// The resource lists of a program: shader resources, unordered access
     /// resources, constant buffers and samplers, each left out when empty.
     pub fn resource_lists(
@@ -203,35 +224,13 @@ impl Module {
         self.md_node(&lists)
     }
 
-    /// Adds the named metadata that makes the module the program `entry`.
-    pub fn describe(&mut self, entry: &Entry<'_>) {
-        let version = self.md_i32s(&[1, MODEL.1]);
-        let validator = self.md_i32s(&[VALIDATOR.0, VALIDATOR.1]);
-        let model = [
-            Some(self.md_string(entry.kind.model_name())),
-            Some(self.md_i32(MODEL.0)),
-            Some(self.md_i32(MODEL.1)),
-        ];
-        let model = self.md_node(&model);
-        let flags = entry.flags | self.usage().shader_flags();
-        let flags = self.i64(flags);
-        let mut properties = vec![Some(self.md_i32(SHADER_FLAGS)), Some(self.md_value(flags))];
-        if let Some(threads) = entry.threads {
-            properties.push(Some(self.md_i32(THREADS)));
-            properties.push(Some(self.md_i32s(&threads)));
-        }
-        if let Some(size) = entry.wave_size {
-            properties.push(Some(self.md_i32(WAVE_SIZE)));
-            properties.push(Some(self.md_i32s(&[size])));
-        }
-        if let Some(mesh) = entry.mesh {
-            let threads = Some(self.md_i32s(&mesh.threads));
-            let limits = [mesh.vertices, mesh.primitives, mesh.topology, 0]
-                .map(|value| Some(self.md_i32(value)));
-            let mut shape = vec![threads];
-            shape.extend(limits);
-            properties.push(Some(self.md_i32(MESH)));
-            properties.push(Some(self.md_node(&shape)));
+    /// The entry's properties: its flags when it has any, then the
+    /// geometry state, thread-group size, mesh state and wave size it has.
+    fn properties(&mut self, entry: &Entry<'_>) -> Metadata {
+        let mut properties = Vec::new();
+        if entry.flags != 0 {
+            let flags = self.i64(entry.flags);
+            properties.extend([Some(self.md_i32(SHADER_FLAGS)), Some(self.md_value(flags))]);
         }
         if let Some(geometry) = entry.geometry {
             let state = self.md_i32s(&[
@@ -241,23 +240,104 @@ impl Module {
                 geometry.topology,
                 geometry.instances,
             ]);
-            properties.push(Some(self.md_i32(GEOMETRY)));
-            properties.push(Some(state));
+            properties.extend([Some(self.md_i32(GEOMETRY)), Some(state)]);
         }
-        let properties = self.md_node(&properties);
+        if let Some(threads) = entry.threads {
+            let threads = self.md_i32s(&threads);
+            properties.extend([Some(self.md_i32(THREADS)), Some(threads)]);
+        }
+        if let Some(mesh) = entry.mesh {
+            let threads = Some(self.md_i32s(&mesh.threads));
+            let limits = [mesh.vertices, mesh.primitives, mesh.topology, 0]
+                .map(|value| Some(self.md_i32(value)));
+            let mut shape = vec![threads];
+            shape.extend(limits);
+            let shape = self.md_node(&shape);
+            properties.extend([Some(self.md_i32(MESH)), Some(shape)]);
+        }
+        if let Some(size) = entry.wave_size {
+            let size = self.md_i32s(&[size]);
+            properties.extend([Some(self.md_i32(WAVE_SIZE)), Some(size)]);
+        }
+        self.md_node(&properties)
+    }
+
+    /// The node of `signatures`: inputs, outputs and primitives, each
+    /// null when empty.
+    fn signature_node(&mut self, signatures: &Signatures<'_>) -> Metadata {
+        let lists = [
+            self.signature_metadata(signatures.inputs),
+            self.signature_metadata(signatures.outputs),
+            self.signature_metadata(signatures.primitives),
+        ];
+        self.md_node(&lists)
+    }
+
+    /// Which inputs of a program of `kind` with `signatures` affect which
+    /// outputs, as `dx.viewIdState` holds it: the input scalars, then the
+    /// output scalars and a row of masks for every input scalar, every
+    /// used input affecting every used output. A geometry program adds
+    /// its three empty streams; a mesh program its primitive scalars and
+    /// their rows.
+    fn view_id_state(&mut self, kind: Kind, signatures: &Signatures<'_>) -> Metadata {
+        let inputs = scalars(signatures.inputs);
+        let mut words = vec![inputs];
+        let affected = |words: &mut Vec<u32>, outputs: u32| {
+            words.push(outputs);
+            for _ in 0..inputs {
+                words.extend(masks(outputs, outputs.div_ceil(32)));
+            }
+        };
+        affected(&mut words, scalars(signatures.outputs));
+        match kind {
+            Kind::Geometry => words.extend([0, 0, 0]),
+            Kind::Mesh => affected(&mut words, scalars(signatures.primitives)),
+            Kind::Pixel | Kind::Vertex | Kind::Compute => {}
+        }
+        let int = self.int(32);
+        let array = self.array(words.len() as u64, int);
+        let values: Vec<Value> = words.iter().map(|&word| self.i32(word)).collect();
+        let state = self.aggregate(array, &values);
+        let state = self.md_value(state);
+        self.md_node(&[Some(state)])
+    }
+
+    /// Adds the named metadata that makes the module the program `entry`.
+    pub fn describe(&mut self, entry: &Entry<'_>) {
+        let producer = self.md_string(PRODUCER);
+        let producer = self.md_node(&[Some(producer)]);
+        let version = self.md_i32s(&[1, MODEL.1]);
+        let validator = self.md_i32s(&[VALIDATOR.0, VALIDATOR.1]);
+        let model = [
+            Some(self.md_string(entry.kind.model_name())),
+            Some(self.md_i32(MODEL.0)),
+            Some(self.md_i32(MODEL.1)),
+        ];
+        let model = self.md_node(&model);
+        let signatures = entry
+            .signatures
+            .map(|signatures| self.signature_node(&signatures));
+        let view_ids = entry
+            .signatures
+            .map(|signatures| self.view_id_state(entry.kind, &signatures));
+        let properties = self.properties(entry);
         let point = [
             Some(self.md_value(entry.function)),
             Some(self.md_string(entry.name)),
-            entry.signatures,
+            signatures,
             entry.resources,
             Some(properties),
         ];
         let point = self.md_node(&point);
+        self.md_named("llvm.ident", &[producer]);
         self.md_named("dx.version", &[version]);
         self.md_named("dx.valver", &[validator]);
         self.md_named("dx.shaderModel", &[model]);
         if let Some(resources) = entry.resources {
             self.md_named("dx.resources", &[resources]);
+        }
+        if let Some(view_ids) = view_ids {
+            self.md_named("dx.viewIdState", &[view_ids]);
         }
         self.md_named("dx.entryPoints", &[point]);
     }

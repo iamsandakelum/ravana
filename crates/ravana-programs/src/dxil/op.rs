@@ -160,6 +160,8 @@ pub enum Operation {
     EmitIndices = 169,
     /// A channel of a mesh program's vertex output.
     StoreVertexOutput = 171,
+    /// A channel of a mesh program's primitive output.
+    StorePrimitiveOutput = 172,
 }
 
 impl Operation {
@@ -234,6 +236,7 @@ impl Operation {
             Self::SetMeshOutputCounts => "setMeshOutputCounts",
             Self::EmitIndices => "emitIndices",
             Self::StoreVertexOutput => "storeVertexOutput",
+            Self::StorePrimitiveOutput => "storePrimitiveOutput",
         }
     }
 
@@ -270,10 +273,11 @@ impl Operation {
             | Self::StoreOutput
             | Self::EmitStream
             | Self::CutStream
-            | Self::Discard => Attributes::NoUnwind,
-            Self::SetMeshOutputCounts | Self::EmitIndices | Self::StoreVertexOutput => {
-                Attributes::NoUnwind
-            }
+            | Self::Discard
+            | Self::SetMeshOutputCounts
+            | Self::EmitIndices
+            | Self::StoreVertexOutput
+            | Self::StorePrimitiveOutput => Attributes::NoUnwind,
             _ => Attributes::ReadNone,
         }
     }
@@ -308,12 +312,17 @@ impl Operation {
 pub const BARRIER_GROUP_SHARED: u32 = 1 | 8;
 
 /// Resource properties of an annotated handle: a constant buffer of the
-/// given size, a raw buffer for reading, or one for reading and writing.
+/// given size, a raw buffer for reading, one for reading and writing, or a
+/// sampler.
 pub mod properties {
     /// The kind code of a raw buffer.
     pub const RAW_BUFFER: u32 = 11;
     /// The kind code of a constant buffer.
     pub const CONSTANT_BUFFER: u32 = 13;
+    /// The kind code of a sampler.
+    pub const SAMPLER: u32 = 14;
+    /// The flag of a sampler that compares.
+    pub const COMPARISON: u32 = 1 << 15;
     /// The flag of a resource the program writes.
     pub const WRITABLE: u32 = 1 << 12;
     /// The flag of a resource for writing whose accesses at a pixel come in

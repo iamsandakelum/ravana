@@ -174,6 +174,20 @@ pub fn vectors(elements: &[Element]) -> u32 {
         .unwrap_or(0)
 }
 
+/// The scalars a signature's allocated elements span, counted to the last
+/// column the last of them uses.
+pub fn scalars(elements: &[Element]) -> u32 {
+    elements
+        .iter()
+        .filter_map(|element| {
+            element.start.map(|(row, column)| {
+                (row + element.rows.max(1) - 1) * 4 + u32::from(column) + u32::from(element.columns)
+            })
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 impl Module {
     /// The metadata list of `elements`.
     pub fn signature_metadata(&mut self, elements: &[Element]) -> Option<Metadata> {
@@ -228,24 +242,29 @@ impl Module {
     }
 }
 
-/// The `ISG1`, `OSG1` or `PSG1` part of `elements`, sorted by register
-/// (unallocated last) and then by name, as the validator writes it; for
-/// `inputs`, the used mask is the channels read, else those never written.
+/// The `ISG1`, `OSG1` or `PSG1` part of `elements` as validator 1.6
+/// writes it: each value the programs define names itself, a system value
+/// shares the name of the first of its kind, and the names follow the
+/// elements unpadded. Elements are sorted by register (unallocated last)
+/// and then by name; for `inputs`, the used mask is the channels read,
+/// else those never written.
 pub fn part(elements: &[Element], inputs: bool) -> Vec<u8> {
     let mut names: Vec<u8> = Vec::new();
-    let mut name_offsets = Vec::with_capacity(elements.len());
+    let mut name_offsets: Vec<usize> = Vec::with_capacity(elements.len());
     let table = 8 + 32 * elements.len();
-    for element in elements {
-        let needle: Vec<u8> = element.name.bytes().chain([0]).collect();
-        let found = names
-            .windows(needle.len())
-            .position(|window| window == needle.as_slice())
-            .filter(|&at| at == 0 || names[at - 1] == 0);
-        let at = found.unwrap_or_else(|| {
-            names.extend(&needle);
-            names.len() - needle.len()
+    for (at, element) in elements.iter().enumerate() {
+        let shared = elements[..at]
+            .iter()
+            .position(|earlier| {
+                element.semantic != Semantic::Arbitrary && earlier.semantic == element.semantic
+            })
+            .map(|earlier| name_offsets[earlier]);
+        let offset = shared.unwrap_or_else(|| {
+            let offset = table + names.len();
+            names.extend(element.name.bytes().chain([0]));
+            offset
         });
-        name_offsets.push(table + at);
+        name_offsets.push(offset);
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
     order.sort_by_key(|&at| {
@@ -276,16 +295,16 @@ pub fn part(elements: &[Element], inputs: bool) -> Vec<u8> {
         word(&mut out, 0);
     }
     out.extend(names);
-    out.resize(out.len().next_multiple_of(4), 0);
     out
 }
 
 /// The validation data's tables for `elements` of every signature in
-/// order: the string table (`strings`, entry name included), the semantic
-/// index table, and the element records.
+/// order: the string table, the semantic index table, and the element
+/// records.
 #[derive(Debug, Default)]
 pub(crate) struct Records {
-    /// The strings, starting with the empty one.
+    /// The strings, starting with the empty one; a name may be the tail
+    /// of another.
     pub(crate) strings: Vec<u8>,
     /// The semantic indices.
     pub(crate) indices: Vec<u32>,
@@ -302,11 +321,18 @@ impl Records {
         }
     }
 
-    /// Adds `name` to the strings; its offset.
-    pub(crate) fn string(&mut self, name: &str) -> u32 {
-        let at = self.strings.len();
-        self.strings.extend(name.bytes());
-        self.strings.push(0);
+    /// The offset of `name` in the strings, found anywhere in them or
+    /// added at their end.
+    fn string(&mut self, name: &str) -> u32 {
+        let wanted: Vec<u8> = name.bytes().chain([0]).collect();
+        let found = self
+            .strings
+            .windows(wanted.len())
+            .position(|window| window == wanted.as_slice());
+        let at = found.unwrap_or_else(|| {
+            self.strings.extend(&wanted);
+            self.strings.len() - wanted.len()
+        });
         u32::try_from(at).unwrap_or(0)
     }
 
@@ -349,8 +375,42 @@ impl Records {
 
 #[cfg(test)]
 mod tests {
-    use super::{Component, Element, Interpolation, Semantic, part, vectors};
+    use super::{Component, Element, Interpolation, Semantic, part, scalars, vectors};
     use crate::signature::Signature;
+
+    /// Validator 1.6's names: a value the programs define has its own
+    /// copy of its name, a system value shares the first of its kind's,
+    /// and nothing pads them.
+    #[test]
+    fn names_as_validator_one_six() {
+        let element = |name: &str, semantic, row| Element {
+            name: name.to_owned(),
+            index: row,
+            semantic,
+            component: Component::F32,
+            interpolation: Interpolation::Undefined,
+            rows: 1,
+            columns: 4,
+            start: Some((row, 0)),
+            used: 0xF,
+        };
+        let elements = [
+            element("SV_Target", Semantic::Target, 0),
+            element("COLOR", Semantic::Arbitrary, 1),
+            element("SV_Target", Semantic::Target, 2),
+            element("COLOR", Semantic::Arbitrary, 3),
+        ];
+        let bytes = part(&elements, false);
+        let offset = |at: usize| {
+            let field = 8 + 32 * at + 4;
+            u32::from_le_bytes(bytes[field..field + 4].try_into().unwrap())
+        };
+        assert_eq!(offset(0), offset(2));
+        assert_ne!(offset(1), offset(3));
+        assert_eq!(offset(3), offset(1) + 6);
+        assert_eq!(bytes.len(), 8 + 32 * 4 + "SV_Target\0COLOR\0COLOR\0".len());
+        assert_eq!(scalars(&elements), 16);
+    }
 
     /// A part reads back as the elements it was made from, sorted by
     /// register and with shared names.
