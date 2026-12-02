@@ -176,67 +176,94 @@ fn liveness(program: &Program, order: &[usize]) -> (Vec<Set>, Vec<Set>) {
     (live_in, live_out)
 }
 
-/// The representative of `value` through the replacements, compressing the
-/// path.
-fn find(replaced: &mut [u32], value: Value) -> Value {
-    if value == Value::UNSET {
-        return value;
-    }
-    let mut root = value.0;
-    while let Some(&parent) = replaced.get(root as usize) {
-        if parent == root {
-            break;
+/// The values of removed phis and what replaced them: a union-find with
+/// path compression.
+#[derive(Debug)]
+struct Replacements {
+    /// Each value's parent; a value standing for itself is its own.
+    parent: Vec<u32>,
+    /// Parent links read so far.
+    steps: usize,
+}
+
+impl Replacements {
+    /// Every one of `count` values standing for itself.
+    fn new(count: u32) -> Self {
+        Self {
+            parent: (0..count).collect(),
+            steps: 0,
         }
-        root = parent;
     }
-    let mut at = value.0;
-    while let Some(&parent) = replaced.get(at as usize) {
-        if parent == at {
-            break;
+
+    /// The value `value` stands for now, compressing the path.
+    fn find(&mut self, value: Value) -> Value {
+        if value == Value::UNSET {
+            return value;
         }
-        if let Some(slot) = replaced.get_mut(at as usize) {
+        let mut root = value.0;
+        while let Some(&parent) = self.parent.get(root as usize) {
+            self.steps += 1;
+            if parent == root {
+                break;
+            }
+            root = parent;
+        }
+        let mut at = value.0;
+        while let Some(slot) = self.parent.get_mut(at as usize) {
+            let parent = *slot;
+            if parent == at {
+                break;
+            }
             *slot = root;
+            at = parent;
         }
-        at = parent;
+        Value(root)
     }
-    Value(root)
+
+    /// Makes `value` stand for `by`.
+    fn replace(&mut self, value: Value, by: Value) {
+        if let Some(slot) = self.parent.get_mut(value.0 as usize) {
+            *slot = by.0;
+        }
+    }
+}
+
+/// The one value other than its own that every argument of `phi` stands
+/// for; none when the arguments differ or are all its own.
+fn trivial(replacements: &mut Replacements, phi: &Phi) -> Option<Value> {
+    let own = replacements.find(phi.value);
+    let mut only = None;
+    for argument in &phi.arguments {
+        let argument = replacements.find(*argument);
+        if argument == own {
+            continue;
+        }
+        match only {
+            None => only = Some(argument),
+            Some(known) if known == argument => {}
+            Some(_) => return None,
+        }
+    }
+    only.filter(|value| *value != Value::UNSET)
 }
 
 /// Replaces every phi whose arguments are one value or itself by that
-/// value, until none is left, then rewrites the reads.
-fn remove_trivial_phis(program: &mut Program) {
-    let mut replaced: Vec<u32> = (0..program.values).collect();
+/// value, round after round in block order until none is left, then
+/// rewrites the remaining arguments and the reads. Returns the parent links
+/// read.
+fn remove_trivial_phis(program: &mut Program) -> usize {
+    let mut replacements = Replacements::new(program.values);
     let mut changed = true;
     while changed {
         changed = false;
         for block in &mut program.blocks {
             let mut kept = Vec::with_capacity(block.phis.len());
             for phi in std::mem::take(&mut block.phis) {
-                let own = find(&mut replaced, phi.value);
-                let mut only: Option<Value> = None;
-                let mut trivial = true;
-                for argument in &phi.arguments {
-                    let argument = find(&mut replaced, *argument);
-                    if argument == own {
-                        continue;
-                    }
-                    match only {
-                        None => only = Some(argument),
-                        Some(known) if known == argument => {}
-                        Some(_) => {
-                            trivial = false;
-                            break;
-                        }
-                    }
-                }
-                match (trivial, only) {
-                    (true, Some(value)) if value != Value::UNSET => {
-                        if let Some(slot) = replaced.get_mut(phi.value.0 as usize) {
-                            *slot = value.0;
-                        }
-                        changed = true;
-                    }
-                    _ => kept.push(phi),
+                if let Some(value) = trivial(&mut replacements, &phi) {
+                    replacements.replace(phi.value, value);
+                    changed = true;
+                } else {
+                    kept.push(phi);
                 }
             }
             block.phis = kept;
@@ -245,13 +272,98 @@ fn remove_trivial_phis(program: &mut Program) {
     for block in &mut program.blocks {
         for phi in &mut block.phis {
             for argument in &mut phi.arguments {
-                *argument = find(&mut replaced, *argument);
+                *argument = replacements.find(*argument);
             }
         }
         for op in &mut block.ops {
             for (_, value) in &mut op.reads {
-                *value = find(&mut replaced, *value);
+                *value = replacements.find(*value);
             }
+        }
+    }
+    replacements.steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remove_trivial_phis;
+    use crate::front::ir::{Block, Exit, Op, Phi, Program, Value};
+    use crate::isa::effects::Register;
+    use crate::isa::fields::Fields;
+    use crate::isa::instruction;
+
+    /// A program of `count` blocks in a chain, each with a phi for s1 and
+    /// one for s2 whose arguments are the previous block's (the entry
+    /// inputs for the first), and a last op reading the chain's ends; the
+    /// chain runs backwards through the block order when `backwards`.
+    fn chain(count: u32, backwards: bool) -> Program {
+        let end = instruction(&0xBF81_0000_u32.to_le_bytes(), 0).unwrap();
+        let registers = [Register::scalar(1), Register::scalar(2)];
+        let mut blocks: Vec<Block> = (0..count)
+            .map(|link| Block {
+                offset: 0,
+                predecessors: Vec::new(),
+                phis: registers
+                    .iter()
+                    .zip(0..)
+                    .map(|(register, half)| {
+                        let before = if link == 0 {
+                            Value(half)
+                        } else {
+                            Value(2 * link + half)
+                        };
+                        Phi {
+                            register: *register,
+                            value: Value(2 * link + 2 + half),
+                            arguments: vec![before, before],
+                        }
+                    })
+                    .collect(),
+                ops: Vec::new(),
+                exit: Exit::End,
+            })
+            .collect();
+        if let Some(last) = blocks.last_mut() {
+            last.ops.push(Op {
+                machine: end,
+                fields: Fields::default(),
+                reads: registers
+                    .iter()
+                    .zip(0..)
+                    .map(|(register, half)| (*register, Value(2 * count + half)))
+                    .collect(),
+                writes: Vec::new(),
+            });
+        }
+        if backwards {
+            blocks.reverse();
+        }
+        Program {
+            wave64: false,
+            vgprs: 0,
+            blocks,
+            inputs: vec![(registers[0], Value(0)), (registers[1], Value(1))],
+            values: 2 * count + 2,
+        }
+    }
+
+    /// Spec case 31: 4,096 blocks of chained trivial phis are all removed,
+    /// the reads resolve to the two entry values, and the union-find reads
+    /// fewer than 100,000 parent links, whichever way the chain runs.
+    #[test]
+    fn removes_chained_trivial_phis() {
+        for backwards in [false, true] {
+            let mut program = chain(4096, backwards);
+            let steps = remove_trivial_phis(&mut program);
+            assert!(program.blocks.iter().all(|block| block.phis.is_empty()));
+            let reads: Vec<Value> = program
+                .blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .flat_map(|op| op.reads.iter().map(|(_, value)| *value))
+                .collect();
+            assert_eq!(reads, [Value(0), Value(1)]);
+            assert!(steps < 100_000, "{steps} steps");
         }
     }
 }

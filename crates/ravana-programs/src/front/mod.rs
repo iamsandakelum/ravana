@@ -10,6 +10,8 @@ pub mod ir;
 mod loops;
 mod park;
 mod ssa;
+#[cfg(test)]
+mod tests;
 
 pub use build::build;
 
