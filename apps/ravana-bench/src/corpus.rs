@@ -14,6 +14,8 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use ravana_programs::archive::{self, Record};
 use ravana_programs::container::{Container, Tag};
+use ravana_programs::isa::effects::{Unusable, effects};
+use ravana_programs::isa::fields::fields;
 use ravana_programs::isa::{self, Encoding};
 use ravana_programs::native::{self, Stage};
 
@@ -37,6 +39,13 @@ struct Tally {
     encodings: BTreeMap<Encoding, u64>,
     /// Instructions with an opcode no table has.
     unknown: u64,
+    /// Instructions dropped as changing no result.
+    dropped: u64,
+    /// Programs holding an instruction the translation refuses, by the
+    /// first such opcode.
+    refused: BTreeMap<&'static str, u64>,
+    /// Programs whose operands contradict the code, by reason.
+    invalid: BTreeMap<&'static str, u64>,
     /// Records, containers and programs that could not be read.
     failed: u64,
     /// The first of them, and why.
@@ -51,7 +60,14 @@ impl Tally {
         self.without_native += other.without_native;
         self.code_bytes += other.code_bytes;
         self.unknown += other.unknown;
+        self.dropped += other.dropped;
         self.failed += other.failed;
+        for (name, count) in other.refused {
+            *self.refused.entry(name).or_default() += count;
+        }
+        for (reason, count) in other.invalid {
+            *self.invalid.entry(reason).or_default() += count;
+        }
         for (key, count) in other.programs {
             *self.programs.entry(key).or_default() += count;
         }
@@ -157,11 +173,28 @@ fn examine(data: &[u8], name: &str, tally: &mut Tally) {
         tally.code_bytes += program.code.len() as u64;
         match isa::decode(&program.patched_code()) {
             Ok(instructions) => {
+                let mut problem = None;
                 for instruction in &instructions {
                     *tally.encodings.entry(instruction.encoding).or_default() += 1;
                     if instruction.op().is_none() {
                         tally.unknown += 1;
+                        continue;
                     }
+                    let read = fields(instruction, program.wave64);
+                    match effects(instruction, &read, program.wave64, program.vgprs) {
+                        Ok(None) => tally.dropped += 1,
+                        Ok(Some(_)) => {}
+                        Err(unusable) => {
+                            problem.get_or_insert(unusable);
+                        }
+                    }
+                }
+                match problem {
+                    Some(Unusable::Refused(name)) => *tally.refused.entry(name).or_default() += 1,
+                    Some(Unusable::Invalid(reason)) => {
+                        *tally.invalid.entry(reason).or_default() += 1;
+                    }
+                    None => {}
                 }
             }
             Err(error) => tally.fail(&format!("{name} ({})", program.stage.name()), &error),
@@ -204,6 +237,24 @@ fn report(tally: &Tally, records: usize, seconds: f64) -> String {
     );
     for (encoding, count) in &tally.encodings {
         let _ = writeln!(out, "  {encoding:?} {count}");
+    }
+    let _ = writeln!(
+        out,
+        "dropped {} instructions that change no result",
+        tally.dropped
+    );
+    let refused: u64 = tally.refused.values().sum();
+    let _ = writeln!(
+        out,
+        "refused {refused} programs, by the first opcode refused"
+    );
+    for (name, count) in &tally.refused {
+        let _ = writeln!(out, "  {name} {count}");
+    }
+    let invalid: u64 = tally.invalid.values().sum();
+    let _ = writeln!(out, "invalid {invalid} programs");
+    for (reason, count) in &tally.invalid {
+        let _ = writeln!(out, "  {reason} {count}");
     }
     let _ = writeln!(out, "not read {}", tally.failed);
     for failure in &tally.failures {
