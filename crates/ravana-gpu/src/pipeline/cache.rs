@@ -35,6 +35,19 @@ pub(super) fn root() -> Option<(ravana_core::Config, PathBuf)> {
     Some((config, root))
 }
 
+/// The folder play history is kept in: what earlier runs waited for, drew
+/// with and derived.
+#[cfg(not(test))]
+pub(super) fn history() -> Option<PathBuf> {
+    root().map(|(config, _)| config.play_history_dir())
+}
+
+/// The folder play history is kept in, for tests one of their own.
+#[cfg(test)]
+pub(super) fn history() -> Option<PathBuf> {
+    root().map(|(_, root)| root.join("play-history"))
+}
+
 /// `bytes` in lowercase hexadecimal.
 pub(crate) fn hex(bytes: &[u8]) -> String {
     kept::hex(bytes)

@@ -38,9 +38,13 @@ const BUILT_FOR_TRANSLATOR: [&str; 4] = [
     "pipelines/library",
 ];
 
+/// The play history earlier builds kept in the cache's pipelines folder,
+/// by name: the lists of pipelines play waited for and drew with.
+const HISTORY_LISTS: [&str; 2] = ["early-pipelines.txt", "used.txt"];
+
 /// Clears from Ravana's cache what another translator made, keeping the
-/// game's book of pipelines, and names the list of pipelines play waited
-/// for as the cache now names it.
+/// game's book of pipelines, names the list of pipelines play waited for
+/// as the cache now names it, and moves the play history to its own folder.
 fn renew_cache(config: &Config) {
     let cache = config.cache_dir();
     let pipelines = cache.join("pipelines");
@@ -49,12 +53,36 @@ fn renew_cache(config: &Config) {
     if waited.is_file() && !early.exists() {
         let _ = std::fs::rename(&waited, &early);
     }
+    move_history(config, &pipelines);
     match ravana_shader::kept::renew(&cache, &BUILT_FOR_TRANSLATOR) {
         Ok(true) => eprintln!(
             "This build translates shaders differently: the old translations are cleared and made again."
         ),
         Ok(false) => {}
         Err(error) => eprintln!("The old shader cache was not cleared: {error}."),
+    }
+}
+
+/// Moves the play history earlier builds kept in the cache's `pipelines`
+/// folder to the play history folder, where clearing the caches leaves it;
+/// a file already there of the same name is kept.
+fn move_history(config: &Config, pipelines: &Path) {
+    let Ok(entries) = std::fs::read_dir(pipelines) else {
+        return;
+    };
+    let history = config.play_history_dir();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        let played = HISTORY_LISTS.contains(&text.as_ref())
+            || (text.starts_with("derived-") && text.ends_with(".bin"));
+        if !played || config.create_dir(&history).is_err() {
+            continue;
+        }
+        let to = history.join(&name);
+        if !to.exists() {
+            let _ = std::fs::rename(entry.path(), to);
+        }
     }
 }
 

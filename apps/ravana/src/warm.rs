@@ -406,7 +406,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
     let archive = game.game_dir.join(ARCHIVE);
     let pack = pack_path(config, &archive)?;
-    let derived = derived_path(&pack);
+    let derived = derived_path(config, &pack);
     let played =
         std::fs::read(&derived).map_or(0, |bytes| ravana_shader::pack::derived::count(&bytes));
     let (card, fingerprint) = fingerprint(game, &pack);
@@ -614,12 +614,14 @@ fn pack_path(config: &Config, archive: &Path) -> Result<PathBuf> {
 }
 
 /// Where the game's runs write down the pipelines it derives from those of
-/// the pack at `pack`.
-fn derived_path(pack: &Path) -> PathBuf {
+/// the pack at `pack`: in the play history.
+fn derived_path(config: &Config, pack: &Path) -> PathBuf {
     let name = pack
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    pack.with_file_name(name.replacen("pack-", "derived-", 1))
+    config
+        .play_history_dir()
+        .join(name.replacen("pack-", "derived-", 1))
 }
 
 /// Unpacks the pack of the archive at `archive` into `pack`, showing it on
@@ -811,17 +813,20 @@ struct Order {
 }
 
 impl Order {
-    /// What the game's runs kept in Ravana's cache, and the derivations in
-    /// the file at `derived`.
+    /// What the game's runs kept in the play history, the slow builds
+    /// earlier warms kept in Ravana's cache, and the derivations in the
+    /// file at `derived`.
     fn read(config: &Config, derived: &Path) -> Self {
         let folder = config.cache_dir().join("pipelines");
+        let history = config.play_history_dir();
         let lines = |file: &str| std::fs::read_to_string(folder.join(file)).unwrap_or_default();
-        let waited = lines("early-pipelines.txt")
+        let played = |file: &str| std::fs::read_to_string(history.join(file)).unwrap_or_default();
+        let waited = played("early-pipelines.txt")
             .lines()
             .map(|line| line.trim().to_owned())
             .collect();
         let mut used: HashMap<String, u32> = HashMap::new();
-        for line in lines("used.txt").lines() {
+        for line in played("used.txt").lines() {
             *used.entry(line.trim().to_owned()).or_default() += 1;
         }
         let derived = std::fs::read(derived)

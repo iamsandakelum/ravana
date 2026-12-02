@@ -413,7 +413,8 @@ refuses any write inside the game folder or the source tree.
 | `cache\images\` | prepared executables, the game's prepared DLLs and the runtime | yes, rebuilt on the next run |
 | `cache\translator.txt` | the translator the cache's programs were made by | yes, the cache is then made again |
 | `cache\shaders\00` … `ff\` | translated programs, one file per container stage | yes, translated again on the next warm |
-| `cache\pipelines\` | the pipeline library, warm records (`warm-done.txt`, `warm-bad.txt`, `slow-pipelines.txt`) and what earlier runs waited for and drew with (`early-pipelines.txt`, `used.txt`) | yes, but the next runs build pipelines again |
+| `cache\pipelines\` | the pipeline library and warm records (`warm-done.txt`, `warm-bad.txt`, `slow-pipelines.txt`) | yes, but the next warm builds pipelines again |
+| `data\play-history\` | what earlier runs waited for, drew with and derived (`early-pipelines.txt`, `used.txt`, `derived-*.bin`): what `ravana warm` builds | yes, but a warm then has nothing to pick from and the next run builds in play |
 | `data\saves\` | the game's saves | **no** |
 | `data\storage\` | the game's persistent local storage (its drive `S:`) | no |
 | `data\redist\` | optional vendor files fetched by `ravana get` | yes |

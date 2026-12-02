@@ -1,4 +1,4 @@
-//! What earlier runs did with the game's pipelines, kept in Ravana's cache
+//! What earlier runs did with the game's pipelines, kept beside the saves
 //! from run to run as lists of keys: those a draw or dispatch had to wait
 //! for, and those it drew with. In the game's own process only pipelines on
 //! these lists are built before a draw asks for them, those waited for
@@ -22,7 +22,7 @@ const MOST_READ: usize = 1 << 20;
 /// A list of pipeline keys kept from run to run.
 #[derive(Debug)]
 pub(crate) struct List {
-    /// The file's name in the pipelines folder of Ravana's cache.
+    /// The file's name in the play history folder.
     file: &'static str,
     /// What the log says once the list is read.
     read_note: &'static str,
@@ -69,8 +69,7 @@ fn key_of(line: &str) -> Option<Key> {
 impl List {
     /// The list's file; `None` when Ravana has no home to write to.
     fn path(&self) -> Option<PathBuf> {
-        let (_, root) = super::cache::root()?;
-        Some(root.join("pipelines").join(self.file))
+        Some(super::cache::history()?.join(self.file))
     }
 
     /// The keys earlier runs added, read the first time.

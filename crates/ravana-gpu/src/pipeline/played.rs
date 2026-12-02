@@ -24,9 +24,9 @@ const WRITE_EVERY: Duration = Duration::from_secs(2);
 
 /// The file the derivations of the game's pack are kept in.
 fn file() -> Option<PathBuf> {
-    let (config, root) = super::cache::root()?;
+    let (config, _) = super::cache::root()?;
     let archive = config.game_dir?.join("shaders.rpf");
-    let folder = root.join("pipelines");
+    let folder = super::cache::history()?;
     std::fs::create_dir_all(&folder).ok()?;
     Some(folder.join(format!("derived-{}.bin", derived::identity(&archive)?)))
 }

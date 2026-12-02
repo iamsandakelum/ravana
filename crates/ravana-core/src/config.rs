@@ -215,6 +215,13 @@ impl Config {
         self.home.join("data")
     }
 
+    /// The directory for what play has shown of the game's pipelines: those
+    /// draws waited for, drew with and derived. It sits beside the saves,
+    /// not among the caches, as clearing it costs whole runs to learn again.
+    pub fn play_history_dir(&self) -> PathBuf {
+        self.data_dir().join("play-history")
+    }
+
     /// The directory for run logs and crash reports.
     pub fn logs_dir(&self) -> PathBuf {
         self.home.join("logs")

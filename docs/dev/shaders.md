@@ -213,7 +213,7 @@ flowchart TD
 | translator mark | `cache\translator.txt` | the translator the programs and pipelines were made by |
 | pipeline library | `cache\pipelines\library\` | a hash of the PC pipeline's content |
 | warm records | `cache\pipelines\warm-done.txt`, `warm-bad.txt` | lines of the warm's fingerprint and a pipeline record |
-| play history | `cache\pipelines\early-pipelines.txt`, `used.txt` | which pipelines earlier runs waited for and drew with |
+| play history | `data\play-history\early-pipelines.txt`, `used.txt`, `derived-*.bin` | which pipelines earlier runs waited for, drew with and derived; kept beside the saves, so clearing the caches keeps it |
 | slow builds | `cache\pipelines\slow-pipelines.txt` | a pipeline's key and how many milliseconds the driver took, for builds of a second or more |
 
 The translator fingerprint is a hash of the translator's own source code, taken
