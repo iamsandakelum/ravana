@@ -8,7 +8,7 @@
 
 mod build;
 pub mod forms;
-mod graph;
+pub(crate) mod graph;
 pub mod ir;
 mod loops;
 mod park;

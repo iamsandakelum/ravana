@@ -262,8 +262,8 @@ anything:
 
 | Command | What it does |
 |---|---|
-| `corpus <game folder>` | Reads each unique container of the shader archive once, decodes every program and builds its program form: blocks, values written once, scalars parked in VGPR lanes taken back to scalar moves. Makes the forms of every wave64 compute program, then reads the console's ray-tracing structure builder, `XboxBvhBuilder.dll` in the game folder, the same way and replaces its user-table loads. Prints programs by stage and wave width, instructions by encoding, refusals by reason, forms, user tables and the time taken |
-| `fuzz <game folder>` | Damages the first 10,000 unique containers: four copies of each with bytes changed, zeroed or cut off, and four copies of each program's code with words replaced, bits flipped, cut short or run on, sometimes with the wave width or VGPR count changed. Every copy must take the program form or be turned away with a reason; one that takes it also has its user-table loads replaced and its forms made |
+| `corpus <game folder>` | Reads each unique container of the shader archive once, decodes every program and builds its program form: blocks, values written once, scalars parked in VGPR lanes taken back to scalar moves. Makes the forms of every wave64 compute program and the lane form of every program, then reads the console's ray-tracing structure builder, `XboxBvhBuilder.dll` in the game folder, the same way and replaces its user-table loads. Prints programs by stage and wave width, instructions by encoding, refusals by reason, forms, lane forms with the size of their stores, user tables and the time taken |
+| `fuzz <game folder>` | Damages the first 10,000 unique containers: four copies of each with bytes changed, zeroed or cut off, and four copies of each program's code with words replaced, bits flipped, cut short or run on, sometimes with the wave width or VGPR count changed. Every copy must take the program form or be turned away with a reason; one that takes it also has its user-table loads replaced, its forms made, and its lane form made or turned away with a reason |
 
 Run both with the `checked` profile, a release build that checks integer overflow
 and unwinds from a panic, so every panic is counted. The release profile aborts at
@@ -274,10 +274,10 @@ cargo run --profile checked -p ravana-bench -- corpus "<game folder>"
 cargo run --profile checked -p ravana-bench -- fuzz "<game folder>"
 ```
 
-On the supported build all 26,084 programs take the program form, none refused
-and none panicking, in 11 seconds on the reference laptop. The fuzz turns away
-17,847 of its 44,130 damaged programs, each with a reason, makes 69,374 forms
-from the rest, and panics on none.
+On the supported build all 26,084 programs take the program form and the lane
+form, none refused and none panicking, in 40 seconds on the reference laptop.
+The fuzz turns away 17,847 of its 44,130 damaged programs, each with a reason,
+makes 69,374 forms and 26,283 lane forms from the rest, and panics on none.
 
 A program that needs its waves of 64 run as two PC waves needs a body every
 lane walks, for the barriers of its exchanges and data-share accesses. The
@@ -302,3 +302,28 @@ replaces each load from that table with the parameters the layout puts there,
 as if they had arrived in SGPRs 16 to 105, and drops the address arithmetic
 nothing else reads. On the supported build 120 loads are replaced and every
 dword they read lands on a declared parameter.
+
+### One lane's view
+
+On the console a branch is taken by the whole wave, and `EXEC` says which lanes
+still run. The lane form (`lanes/form.rs`) sees the program from one lane. For
+every block it gives the condition under which a lane gets there; for every
+vector instruction, the guard a lane runs it under, or none when getting to the
+block already means the lane runs; for every branch, the condition the lane
+takes it on; and for every mask a loop carries round, what the mask is on each
+way in. A loop that can be entered at two places is refused.
+
+The conditions are reduced ordered decision diagrams in `lanes/bdd.rs`, over
+atoms for what a lane cannot know ahead: a compare's result in that lane, a
+value the whole wave shares, a mask a loop carries, the other lanes of a quad,
+or a constant mask. Masks the compiler builds with moves, saves of `EXEC` and
+logic on scalar pairs are followed exactly; anything else is an atom of its
+own. A carried mask that is the same on every way a lane can come in counts as a
+constant. When a later pass finds a way in where it is not, the form is made
+again with that mask left open.
+
+A store holds at most 2,097,152 nodes. On the supported build the largest lane
+form needs 1,230,784. All of them together make 499 million nodes and 2.3
+million atoms in 885 seconds of processor time, about 34 ms a program. The
+shader cache keeps what comes out, so a program pays this once, the first
+time Ravana meets it.

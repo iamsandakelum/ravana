@@ -6,7 +6,7 @@ use super::ir::Program;
 
 /// The blocks reachable from the entry in reverse postorder, and each
 /// block's place in it (`usize::MAX` for blocks not reached).
-pub(super) fn reverse_postorder(program: &Program) -> (Vec<usize>, Vec<usize>) {
+pub(crate) fn reverse_postorder(program: &Program) -> (Vec<usize>, Vec<usize>) {
     let count = program.blocks.len();
     let mut visited = vec![false; count];
     let mut post = Vec::with_capacity(count);
@@ -50,7 +50,7 @@ fn successors(program: &Program, block: usize) -> Vec<usize> {
 /// The immediate dominator of each block by intersection over the reverse
 /// postorder `order` with places `place`; `usize::MAX` for blocks not
 /// reached. The entry is its own.
-pub(super) fn dominators(program: &Program, order: &[usize], place: &[usize]) -> Vec<usize> {
+pub(crate) fn dominators(program: &Program, order: &[usize], place: &[usize]) -> Vec<usize> {
     let mut dominator = vec![usize::MAX; program.blocks.len()];
     let Some(&entry) = order.first() else {
         return dominator;
@@ -99,7 +99,7 @@ fn intersect(dominator: &[usize], place: &[usize], a: usize, b: usize) -> usize 
 
 /// Whether `ancestor` dominates `block`: it lies on `block`'s dominator
 /// chain up to the entry.
-pub(super) fn dominates(dominator: &[usize], ancestor: usize, block: usize) -> bool {
+pub(crate) fn dominates(dominator: &[usize], ancestor: usize, block: usize) -> bool {
     let mut at = block;
     loop {
         if at == ancestor {

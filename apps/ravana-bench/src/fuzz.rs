@@ -5,12 +5,13 @@
 //! programs with words replaced, bits flipped, cut short or run on into
 //! garbage. Every damaged shader must be read or turned away with a
 //! reason; one that takes the program form has its user-table loads
-//! replaced and its forms made without early-outs and without skips. A
+//! replaced, its forms made without early-outs and without skips, and its
+//! lane form made or turned away with a reason. A
 //! panic is counted and its first messages printed. Run it with
 //! `--profile checked`, which also panics at integer overflow: the release
 //! build aborts at a panic instead of counting it.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
@@ -23,6 +24,7 @@ use anyhow::{Context, Result};
 use ravana_programs::archive;
 use ravana_programs::container::{Container, Tag};
 use ravana_programs::front::{self, FrontError, forms, user_table};
+use ravana_programs::lanes::form::LaneForm;
 use ravana_programs::native;
 
 /// The game's shader archive, in its folder.
@@ -89,6 +91,10 @@ struct Tally {
     forms: u64,
     /// Those turned away, by kind (refused or invalid) and reason.
     turned: BTreeMap<(&'static str, &'static str), u64>,
+    /// Lane forms made from the program forms.
+    lane_forms: u64,
+    /// Program forms with no lane form, by kind and reason.
+    lane_turned: BTreeMap<(&'static str, &'static str), u64>,
     /// Damaged shaders that panicked.
     panics: u64,
     /// Which, by container index and damage.
@@ -107,12 +113,17 @@ impl Tally {
         for (reason, count) in other.turned {
             *self.turned.entry(reason).or_default() += count;
         }
+        self.lane_forms += other.lane_forms;
+        for (reason, count) in other.lane_turned {
+            *self.lane_turned.entry(reason).or_default() += count;
+        }
         self.panicked.extend(other.panicked);
         self.panicked.truncate(KEPT);
     }
 
     /// Notes the front end's verdict on one program of `native`; a program
-    /// form has its user-table loads replaced and its forms made.
+    /// form has its user-table loads replaced and its forms and lane form
+    /// made.
     fn verdict(
         &mut self,
         outcome: Result<front::ir::Program, FrontError>,
@@ -127,13 +138,12 @@ impl Tally {
                 for deep in [false, true] {
                     self.forms += u64::from(forms::without_skips(&form, deep).0.is_some());
                 }
+                match LaneForm::of(&form, &BTreeSet::new(), &BTreeSet::new()) {
+                    Ok(_) => self.lane_forms += 1,
+                    Err(error) => *self.lane_turned.entry(reason(&error)).or_default() += 1,
+                }
             }
-            Err(FrontError::Refusal { what, .. }) => {
-                *self.turned.entry(("refused", what)).or_default() += 1;
-            }
-            Err(FrontError::Isa { reason, .. }) => {
-                *self.turned.entry(("invalid", reason)).or_default() += 1;
-            }
+            Err(error) => *self.turned.entry(reason(&error)).or_default() += 1,
         }
     }
 
@@ -337,6 +347,14 @@ fn damage_code(
     (damaged, wave64, vgprs)
 }
 
+/// The kind (refused or invalid) and reason of `error`.
+const fn reason(error: &FrontError) -> (&'static str, &'static str) {
+    match error {
+        FrontError::Refusal { what, .. } => ("refused", what),
+        FrontError::Isa { reason, .. } => ("invalid", reason),
+    }
+}
+
 /// The totals as text.
 fn report(tally: &Tally, containers: usize, seconds: f64) -> String {
     let mut out = String::new();
@@ -351,6 +369,15 @@ fn report(tally: &Tally, containers: usize, seconds: f64) -> String {
         tally.programs, tally.built, tally.forms
     );
     for ((kind, reason), count) in &tally.turned {
+        let _ = writeln!(out, "  {kind}: {reason} {count}");
+    }
+    let lane_turned: u64 = tally.lane_turned.values().sum();
+    let _ = writeln!(
+        out,
+        "lane forms {} made, {lane_turned} turned away",
+        tally.lane_forms
+    );
+    for ((kind, reason), count) in &tally.lane_turned {
         let _ = writeln!(out, "  {kind}: {reason} {count}");
     }
     let _ = writeln!(out, "panics {}", tally.panics);

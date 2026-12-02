@@ -7,8 +7,12 @@
 pub mod archive;
 pub mod container;
 pub mod dxil;
+#[cfg(test)]
+mod encode;
 pub mod front;
+mod hash;
 pub mod isa;
+pub mod lanes;
 pub mod native;
 pub mod pack;
 pub mod signature;

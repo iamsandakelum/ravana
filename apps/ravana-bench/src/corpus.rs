@@ -5,9 +5,10 @@
 //! numbers `ravana shaders` gives for the same archive. Each program's
 //! form is also rebuilt without early-outs and without skips, and the
 //! structure builder's programs, kept in its library rather than the
-//! archive, have their user-table loads replaced.
+//! archive, have their user-table loads replaced. Every program form is
+//! seen from one lane too, its lane form timed and its store measured.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,6 +22,7 @@ use ravana_programs::front::{self, FrontError, forms, user_table};
 use ravana_programs::isa::effects::{Unusable, effects};
 use ravana_programs::isa::fields::fields;
 use ravana_programs::isa::{self, Encoding};
+use ravana_programs::lanes::form::LaneForm;
 use ravana_programs::native::{self, Stage};
 
 /// The game's shader archive, in its folder.
@@ -87,6 +89,18 @@ struct Tally {
     /// Programs the front end refused or found invalid, by its message's
     /// kind.
     front: BTreeMap<String, u64>,
+    /// Program forms seen from one lane.
+    lane_forms: u64,
+    /// The nodes of their stores, in all.
+    lane_nodes: u64,
+    /// The most nodes one store held.
+    lane_most: u64,
+    /// The atoms of their stores, in all.
+    lane_atoms: u64,
+    /// Program forms with no lane form, by its error's kind.
+    lane_errors: BTreeMap<String, u64>,
+    /// The time the lane forms took, on every core together.
+    lane_seconds: f64,
     /// Programs the front end panicked on.
     panics: u64,
     /// Records, containers and programs that could not be read.
@@ -129,6 +143,14 @@ impl Tally {
         self.panics += other.panics;
         for (reason, count) in other.front {
             *self.front.entry(reason).or_default() += count;
+        }
+        self.lane_forms += other.lane_forms;
+        self.lane_nodes += other.lane_nodes;
+        self.lane_most = self.lane_most.max(other.lane_most);
+        self.lane_atoms += other.lane_atoms;
+        self.lane_seconds += other.lane_seconds;
+        for (reason, count) in other.lane_errors {
+            *self.lane_errors.entry(reason).or_default() += count;
         }
         for (key, count) in other.programs {
             *self.programs.entry(key).or_default() += count;
@@ -325,10 +347,30 @@ impl Forms {
     }
 }
 
+/// The kind of `error`, as the report counts it.
+fn kind(error: &FrontError) -> String {
+    match error {
+        FrontError::Refusal { what, .. } => format!("refused: {what}"),
+        FrontError::Isa { reason, .. } => format!("invalid: {reason}"),
+    }
+}
+
+/// What the lane form of one program came to: its store's nodes and
+/// atoms, or its error, and the seconds it took.
+type Lanes = (Result<(usize, usize), FrontError>, f64);
+
+/// The plain lane form of `built`, measured.
+fn lanes(built: &front::ir::Program) -> Lanes {
+    let began = Instant::now();
+    let form = LaneForm::of(built, &BTreeSet::new(), &BTreeSet::new())
+        .map(|form| (form.nodes(), form.atoms()));
+    (form, began.elapsed().as_secs_f64())
+}
+
 /// Builds the program form of `program`, whose code holds `lanes` lane
 /// saves and restores, replaces its user-table loads, makes its forms when
-/// it is a wave64 compute program, and adds what came of them to the
-/// tally.
+/// it is a wave64 compute program and its lane form, and adds what came of
+/// them to the tally.
 fn build(program: &native::Program, lanes: u64, tally: &mut Tally) {
     let code = program.patched_code();
     let outcome = std::panic::catch_unwind(|| {
@@ -336,12 +378,23 @@ fn build(program: &native::Program, lanes: u64, tally: &mut Tally) {
             let table = user_table::has_table(program)
                 .then(|| user_table::replace_loads(&mut built, program));
             let made = (program.stage == Stage::Cs && program.wave64).then(|| Forms::of(&built));
-            (built, table, made)
+            let seen = self::lanes(&built);
+            (built, table, made, seen)
         })
     });
     match outcome {
-        Ok(Ok((built, table, made))) => {
+        Ok(Ok((built, table, made, (seen, seconds)))) => {
             tally.built += 1;
+            tally.lane_seconds += seconds;
+            match seen {
+                Ok((nodes, atoms)) => {
+                    tally.lane_forms += 1;
+                    tally.lane_nodes += nodes as u64;
+                    tally.lane_most = tally.lane_most.max(nodes as u64);
+                    tally.lane_atoms += atoms as u64;
+                }
+                Err(error) => *tally.lane_errors.entry(kind(&error)).or_default() += 1,
+            }
             tally.blocks += built.blocks.len() as u64;
             tally.values += u64::from(built.values);
             let ops = || built.blocks.iter().flat_map(|block| &block.ops);
@@ -365,13 +418,7 @@ fn build(program: &native::Program, lanes: u64, tally: &mut Tally) {
                     .count() as u64;
             }
         }
-        Ok(Err(error)) => {
-            let reason = match error {
-                FrontError::Refusal { what, .. } => format!("refused: {what}"),
-                FrontError::Isa { reason, .. } => format!("invalid: {reason}"),
-            };
-            *tally.front.entry(reason).or_default() += 1;
-        }
+        Ok(Err(error)) => *tally.front.entry(kind(&error)).or_default() += 1,
         Err(_) => tally.panics += 1,
     }
 }
@@ -393,6 +440,18 @@ fn forms_report(out: &mut String, tally: &Tally) {
         "user tables {} programs, {} loads replaced, {} scalar loads left",
         tally.tables, tally.table_loads, tally.loads_left
     );
+}
+
+/// The rows of the lane forms of `tally`'s programs.
+fn lanes_report(out: &mut String, tally: &Tally) {
+    let _ = writeln!(
+        out,
+        "lane forms {} programs, {} nodes ({} at most), {} atoms, {:.1} s on all cores",
+        tally.lane_forms, tally.lane_nodes, tally.lane_most, tally.lane_atoms, tally.lane_seconds
+    );
+    for (reason, count) in &tally.lane_errors {
+        let _ = writeln!(out, "  {reason} {count}");
+    }
 }
 
 /// The totals as text, one row each: the archive's, then the structure
@@ -464,6 +523,7 @@ fn report(tally: &Tally, builder: &Tally, records: usize, seconds: f64) -> Strin
         tally.lanes, tally.lanes_left, tally.parked
     );
     forms_report(&mut out, tally);
+    lanes_report(&mut out, tally);
     let _ = writeln!(out, "not read {}", tally.failed);
     for failure in &tally.failures {
         let _ = writeln!(out, "  {failure}");
@@ -475,6 +535,7 @@ fn report(tally: &Tally, builder: &Tally, records: usize, seconds: f64) -> Strin
         builder.containers, builder.built, builder.panics, builder.failed
     );
     forms_report(&mut out, builder);
+    lanes_report(&mut out, builder);
     for (reason, count) in &builder.front {
         let _ = writeln!(out, "  {reason} {count}");
     }

@@ -1,0 +1,515 @@
+//! The boolean store: reduced ordered binary decision diagrams over facts
+//! of the lanes, and a search for a lane that meets a set of conditions.
+//! A variable stands for an atom, a fact the lane form names: a lane's bit
+//! of a compare, an SCC, a mask joined at a block, and so on. Variables are
+//! ordered as their atoms were made, so the lane form makes atoms in a
+//! fixed order and its budgeted searches answer the same every time.
+
+use std::collections::BTreeSet;
+
+use crate::front::ir::Value;
+use crate::hash::{FastMap, FastSet};
+
+/// The most nodes a store holds. Past it a new node is FALSE and the store
+/// records that it overflowed.
+pub(crate) const NODE_LIMIT: usize = 1 << 21;
+
+/// The if-then-else results kept before the memo starts again. The unique
+/// table keeps every node, so starting again changes no answer.
+const MEMO_LIMIT: usize = 1 << 20;
+
+/// The variable of the constants, past every real one.
+const NO_VARIABLE: u32 = u32::MAX;
+
+/// A function of the store, by node: 0 is FALSE and 1 is TRUE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Node(u32);
+
+impl Node {
+    /// False in every lane.
+    pub const FALSE: Self = Self(0);
+    /// True in every lane.
+    pub const TRUE: Self = Self(1);
+
+    /// Whether it is TRUE or FALSE.
+    pub(crate) const fn is_constant(self) -> bool {
+        self.0 < 2
+    }
+
+    /// Its place in the node table.
+    const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// What a variable stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Atom {
+    /// A lane's bit of a vector compare or carry result before EXEC masks
+    /// it, named by the result's low dword.
+    Lane(Value),
+    /// An SCC: the same in every lane.
+    Uniform(Value),
+    /// A lane mask joined at a block's entry, named by its low dword's phi.
+    Join(Value),
+    /// Whether some lane of the quad is in the source mask of an `s_wqm`,
+    /// named by the destination's or EXEC's low dword.
+    Quad(Value),
+    /// A mask the lane form does not follow, named by its low dword.
+    Opaque(Value),
+    /// A constant mask other than every lane or none.
+    Constant(u64),
+}
+
+/// A node of the table: the variable it tests, and the functions where
+/// that variable is false and where it is true.
+#[derive(Debug, Clone, Copy)]
+struct Test {
+    /// The variable.
+    variable: u32,
+    /// The function where it is false.
+    low: Node,
+    /// The function where it is true.
+    high: Node,
+}
+
+/// The test of a constant, or of a node the store does not hold.
+const CONSTANT: Test = Test {
+    variable: NO_VARIABLE,
+    low: Node::FALSE,
+    high: Node::FALSE,
+};
+
+/// The boolean store: the node table with its unique and if-then-else
+/// tables, and the atoms with the reverse-postorder index of the block
+/// each was born in.
+#[derive(Debug)]
+pub struct Store {
+    /// The nodes; 0 and 1 are the constants.
+    nodes: Vec<Test>,
+    /// Each node by its test.
+    unique: FastMap<(u32, Node, Node), Node>,
+    /// If-then-else results by their operands.
+    memo: FastMap<(Node, Node, Node), Node>,
+    /// Each variable's atom and the block it was born in.
+    atoms: Vec<(Atom, usize)>,
+    /// Each atom's variable.
+    variables: FastMap<Atom, u32>,
+    /// Whether a node was refused for want of room.
+    overflow: bool,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Store {
+    /// An empty store.
+    pub(crate) fn new() -> Self {
+        Self {
+            nodes: vec![CONSTANT, CONSTANT],
+            unique: FastMap::default(),
+            memo: FastMap::default(),
+            atoms: Vec::new(),
+            variables: FastMap::default(),
+            overflow: false,
+        }
+    }
+
+    /// Empties the store for another program, keeping its tables' room.
+    pub(crate) fn clear(&mut self) {
+        self.nodes.truncate(2);
+        self.unique.clear();
+        self.memo.clear();
+        self.atoms.clear();
+        self.variables.clear();
+        self.overflow = false;
+    }
+
+    /// Whether a node was refused for want of room since the store was
+    /// made or cleared.
+    pub(crate) const fn overflowed(&self) -> bool {
+        self.overflow
+    }
+
+    /// How many nodes the store holds, the constants included.
+    pub(crate) fn nodes(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// How many atoms it has made.
+    pub(crate) fn atoms(&self) -> usize {
+        self.atoms.len()
+    }
+
+    /// The function true where `atom` holds. Its variable is made the
+    /// first time the atom is asked for, born in the block at `born` in
+    /// reverse postorder.
+    pub(crate) fn atom(&mut self, atom: Atom, born: usize) -> Node {
+        let next = u32::try_from(self.atoms.len()).unwrap_or(NO_VARIABLE - 1);
+        let variable = *self.variables.entry(atom).or_insert(next);
+        if variable == next {
+            self.atoms.push((atom, born));
+        }
+        self.make(variable, Node::FALSE, Node::TRUE)
+    }
+
+    /// The atom `variable` stands for and the block it was born in.
+    pub(crate) fn atom_of(&self, variable: u32) -> Option<(Atom, usize)> {
+        self.atoms.get(variable as usize).copied()
+    }
+
+    /// The variable `node` tests; past every variable for a constant.
+    pub(crate) fn variable(&self, node: Node) -> u32 {
+        self.test(node).variable
+    }
+
+    /// The test of `node`.
+    fn test(&self, node: Node) -> Test {
+        self.nodes.get(node.index()).copied().unwrap_or(CONSTANT)
+    }
+
+    /// The node testing `variable`, `low` where it is false and `high`
+    /// where it is true.
+    pub(crate) fn make(&mut self, variable: u32, low: Node, high: Node) -> Node {
+        if low == high {
+            return low;
+        }
+        if let Some(&node) = self.unique.get(&(variable, low, high)) {
+            return node;
+        }
+        if self.nodes.len() >= NODE_LIMIT {
+            self.overflow = true;
+            return Node::FALSE;
+        }
+        let node = Node(u32::try_from(self.nodes.len()).unwrap_or(0));
+        self.nodes.push(Test {
+            variable,
+            low,
+            high,
+        });
+        self.unique.insert((variable, low, high), node);
+        node
+    }
+
+    /// The functions `node` is where `variable` is false and where it is
+    /// true: its children when it tests `variable`, else itself twice.
+    pub(crate) fn cofactors(&self, node: Node, variable: u32) -> (Node, Node) {
+        let test = self.test(node);
+        if test.variable == variable && !node.is_constant() {
+            (test.low, test.high)
+        } else {
+            (node, node)
+        }
+    }
+
+    /// If `f` then `g` else `h`.
+    pub(crate) fn ite(&mut self, f: Node, g: Node, h: Node) -> Node {
+        if f == Node::TRUE {
+            return g;
+        }
+        if f == Node::FALSE {
+            return h;
+        }
+        if g == h {
+            return g;
+        }
+        if g == Node::TRUE && h == Node::FALSE {
+            return f;
+        }
+        if let Some(&node) = self.memo.get(&(f, g, h)) {
+            return node;
+        }
+        let top = self.variable(f).min(self.variable(g)).min(self.variable(h));
+        let (f_low, f_high) = self.cofactors(f, top);
+        let (g_low, g_high) = self.cofactors(g, top);
+        let (h_low, h_high) = self.cofactors(h, top);
+        let low = self.ite(f_low, g_low, h_low);
+        let high = self.ite(f_high, g_high, h_high);
+        let node = self.make(top, low, high);
+        if self.memo.len() >= MEMO_LIMIT {
+            self.memo.clear();
+        }
+        self.memo.insert((f, g, h), node);
+        node
+    }
+
+    /// Not `a`.
+    pub(crate) fn not(&mut self, a: Node) -> Node {
+        self.ite(a, Node::FALSE, Node::TRUE)
+    }
+
+    /// `a` and `b`.
+    pub(crate) fn and(&mut self, a: Node, b: Node) -> Node {
+        self.ite(a, b, Node::FALSE)
+    }
+
+    /// `a` or `b`.
+    pub(crate) fn or(&mut self, a: Node, b: Node) -> Node {
+        self.ite(a, Node::TRUE, b)
+    }
+
+    /// `a` or `b` but not both.
+    pub(crate) fn xor(&mut self, a: Node, b: Node) -> Node {
+        let not_b = self.not(b);
+        self.ite(a, not_b, b)
+    }
+
+    /// Whether `a` implies `b`: `a` and not `b` is FALSE.
+    pub(crate) fn implies(&mut self, a: Node, b: Node) -> bool {
+        let not_b = self.not(b);
+        self.and(a, not_b) == Node::FALSE
+    }
+
+    /// What may still hold of `f` once every atom born in the block at
+    /// `from` in reverse postorder or later is made again, as a loop
+    /// does: `f` with those atoms quantified away.
+    pub(crate) fn forget(&mut self, f: Node, from: usize) -> Node {
+        let mut memo = FastMap::default();
+        self.forget_in(f, from, &mut memo)
+    }
+
+    /// [`Self::forget`] with the results of this call so far.
+    fn forget_in(&mut self, f: Node, from: usize, memo: &mut FastMap<Node, Node>) -> Node {
+        if f.is_constant() {
+            return f;
+        }
+        if let Some(&node) = memo.get(&f) {
+            return node;
+        }
+        let test = self.test(f);
+        let low = self.forget_in(test.low, from, memo);
+        let high = self.forget_in(test.high, from, memo);
+        let born = self.atom_of(test.variable).map_or(0, |(_, born)| born);
+        let node = if born >= from {
+            self.or(low, high)
+        } else {
+            self.make(test.variable, low, high)
+        };
+        memo.insert(f, node);
+        node
+    }
+
+    /// `f` with `variable` set to `value`.
+    pub(crate) fn restrict(&mut self, f: Node, variable: u32, value: bool) -> Node {
+        let mut memo = FastMap::default();
+        self.restrict_in(f, variable, value, &mut memo)
+    }
+
+    /// [`Self::restrict`] with the results of this call so far.
+    fn restrict_in(
+        &mut self,
+        f: Node,
+        variable: u32,
+        value: bool,
+        memo: &mut FastMap<Node, Node>,
+    ) -> Node {
+        let test = self.test(f);
+        if f.is_constant() || test.variable > variable {
+            return f;
+        }
+        if test.variable == variable {
+            return if value { test.high } else { test.low };
+        }
+        if let Some(&node) = memo.get(&f) {
+            return node;
+        }
+        let low = self.restrict_in(test.low, variable, value, memo);
+        let high = self.restrict_in(test.high, variable, value, memo);
+        let node = self.make(test.variable, low, high);
+        memo.insert(f, node);
+        node
+    }
+
+    /// The variables `f` tests, in order.
+    pub(crate) fn support(&self, f: Node) -> Vec<u32> {
+        let mut seen = FastSet::default();
+        let mut variables = BTreeSet::new();
+        let mut waiting = vec![f];
+        while let Some(node) = waiting.pop() {
+            if node.is_constant() || !seen.insert(node) {
+                continue;
+            }
+            let test = self.test(node);
+            variables.insert(test.variable);
+            waiting.push(test.low);
+            waiting.push(test.high);
+        }
+        variables.into_iter().collect()
+    }
+
+    /// `b` as far as `known` decides it: each variable of `b` whose atom
+    /// `known` implies, or implies false, set to that value.
+    pub(crate) fn given(&mut self, b: Node, known: Node) -> Node {
+        let mut result = b;
+        for variable in self.support(b) {
+            let atom = self.make(variable, Node::FALSE, Node::TRUE);
+            if self.implies(known, atom) {
+                result = self.restrict(result, variable, true);
+            } else {
+                let not_atom = self.not(atom);
+                if self.implies(known, not_atom) {
+                    result = self.restrict(result, variable, false);
+                }
+            }
+        }
+        result
+    }
+}
+
+/// The search for a lane that meets a set of conditions, with the sets
+/// known to have none. A query of the resource trace may make 65,536
+/// splits and its cache keeps 262,144 sets.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the resource trace asks the search; until then its tests do"
+    )
+)]
+mod meet {
+    use super::{NO_VARIABLE, Node, Store};
+    use crate::hash::FastMap;
+
+    /// The condition sets a meet cache keeps; past it, nothing is added.
+    const MEET_SETS: usize = 1 << 18;
+
+    impl Node {
+        /// The node and whether it must hold, as one number: node × 2 +
+        /// holds.
+        fn condition(self, holds: bool) -> u32 {
+            self.0 * 2 + u32::from(holds)
+        }
+    }
+
+    impl Store {
+        /// Whether some lane meets every condition at once, each a function
+        /// and whether it holds, in at most `splits` splits, with or without
+        /// the sets a cache remembers to have no lane: what the search came
+        /// to and the splits it left.
+        pub(crate) fn meet_within(
+            &self,
+            conditions: &[(Node, bool)],
+            splits: u32,
+            mut cache: Option<&mut MeetCache>,
+        ) -> (Meet, u32) {
+            let mut work: Vec<u32> = conditions
+                .iter()
+                .map(|&(node, holds)| node.condition(holds))
+                .collect();
+            let mut budget = splits;
+            let found = self.search(&mut work, 0, &mut budget, &mut cache);
+            (found, budget)
+        }
+
+        /// The search of the conditions from `start` of `work`: constants
+        /// dropped, a false one ending it; the rest sorted and made unique; a
+        /// set remembered to have no lane charged the splits it took; else one
+        /// split on the lowest variable they test, false first. A set found to
+        /// have no lane is remembered with the splits it took. The levels below
+        /// put their sets after this one's and take them off again.
+        fn search(
+            &self,
+            work: &mut Vec<u32>,
+            start: usize,
+            budget: &mut u32,
+            cache: &mut Option<&mut MeetCache>,
+        ) -> Meet {
+            let mut kept = start;
+            for at in start..work.len() {
+                let condition = work[at];
+                let node = Node(condition >> 1);
+                if node.is_constant() {
+                    if (node == Node::TRUE) != (condition & 1 == 1) {
+                        work.truncate(start);
+                        return Meet::Never;
+                    }
+                } else {
+                    work[kept] = condition;
+                    kept += 1;
+                }
+            }
+            work.truncate(kept);
+            if kept == start {
+                return Meet::Lane;
+            }
+            if *budget == 0 {
+                return Meet::GaveUp;
+            }
+            work[start..].sort_unstable();
+            let mut unique = start + 1;
+            for at in start + 1..kept {
+                if work[at] != work[unique - 1] {
+                    work[unique] = work[at];
+                    unique += 1;
+                }
+            }
+            work.truncate(unique);
+            if let Some(&splits) = cache
+                .as_deref()
+                .and_then(|cache| cache.sets.get(&work[start..]))
+            {
+                let fit = splits <= *budget;
+                *budget = budget.saturating_sub(splits);
+                return if fit { Meet::Never } else { Meet::GaveUp };
+            }
+            let before = *budget;
+            *budget -= 1;
+            let end = work.len();
+            let variable = work[start..end]
+                .iter()
+                .map(|&condition| self.variable(Node(condition >> 1)))
+                .min()
+                .unwrap_or(NO_VARIABLE);
+            for value in [false, true] {
+                for at in start..end {
+                    let condition = work[at];
+                    let (low, high) = self.cofactors(Node(condition >> 1), variable);
+                    let child = if value { high } else { low };
+                    work.push(child.condition(condition & 1 == 1));
+                }
+                let found = self.search(work, end, budget, cache);
+                work.truncate(end);
+                if found != Meet::Never {
+                    return found;
+                }
+            }
+            if let Some(cache) = cache.as_deref_mut()
+                && cache.sets.len() < MEET_SETS
+            {
+                cache.sets.insert(work[start..end].into(), before - *budget);
+            }
+            Meet::Never
+        }
+    }
+
+    /// What a meet search came to.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Meet {
+        /// No lane meets every condition.
+        Never,
+        /// Some lane does.
+        Lane,
+        /// The search ran out of splits, which counts as a lane that does.
+        GaveUp,
+    }
+
+    /// Condition sets shown to have no lane, each with the splits it took,
+    /// shared by the queries of one resource trace.
+    #[derive(Debug, Default)]
+    pub struct MeetCache {
+        /// The sets, sorted and unique, each condition node × 2 + holds.
+        sets: FastMap<Box<[u32]>, u32>,
+    }
+
+    impl MeetCache {
+        /// How many sets it remembers.
+        pub(crate) fn len(&self) -> usize {
+            self.sets.len()
+        }
+    }
+}
+
+pub use meet::{Meet, MeetCache};
