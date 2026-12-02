@@ -630,3 +630,63 @@ by one bit, and run a compute program that reads its user data back from root
 constants. Without a `dxil.dll` these tests fail (see `RAVANA_DXIL` in
 [switches](switches.md)). Without a Direct3D 12 card, the card steps are
 skipped.
+
+**Immediate samplers.** A console program can write a sampler's four words
+into its own code. `samplers.rs` turns them into the static sampler the PC's
+root signature declares at the slot's register. The words follow the GPU's
+public `SQ_IMG_SAMP_WORD0..3` layout:
+
+| Field | Word: bits | On the PC |
+|---|---|---|
+| address u, v, w | 0: 0–2, 3–5, 6–8 | wrap, mirror, clamp and mirror once as they are; the half-border clamp as clamp and its mirror as mirror once; the border clamp as border and its mirror as mirror once |
+| anisotropy | 0: 9–11 | 2 to that power, at most 16 |
+| comparison | 0: 12–14 | the same function, numbered one higher |
+| reduction | 0: 29–30 | standard, minimum or maximum |
+| levels | 1: 0–11, 12–23 | the least and greatest, in 256ths; both 0 with no mip filter |
+| bias | 2: 0–13 | signed, in 256ths |
+| magnify, minify, mip | 2: 20–21, 22–23, 26–27 | point, linear or anisotropic; no mip, point or linear |
+| border colour | 3: 30–31 | transparent black, opaque black or opaque white; a colour from the registers is transparent black |
+
+When magnify or minify is anisotropic the filter is anisotropic with point
+mips (`0x54`); otherwise it takes minify's and magnify's linear bits. A linear
+mip filter adds 1 either way. A slot that a comparison instruction samples
+through compares (`0x80`) whatever reduction the words ask for: the comparison
+replaces the reduction, since adding its bit to minimum (`0x100`) would make
+maximum (`0x180`). A host whose `D3D12_OPTIONS19` lacks
+`AnisoFilterWithPointMipSupported` gets full anisotropic filtering instead of
+point mips, comparing, minimum and maximum alike. The tests decode six
+samplers as a compiler writes them, every address mode, border, comparison,
+anisotropy and level field, and a negative bias.
+
+**Rectangle lists.** The console draws a rectangle from three vertices, three
+corners of a rectangle aligned with the screen, and carries every vertex
+output on linearly into the fourth corner. The PC has no such topology. The
+draw goes out as a triangle list, with a geometry stage from `rectangles.rs`
+behind the translated vertex program, so vertex counts, numbers, indices and
+indirect arguments stay the title's. The stage:
+
+- reads the vertex program's outputs register for register, every column of
+  each, and writes them the same way with their default interpolation;
+- adds the primitive id, constant, on the register the pixel program reads it
+  from, when the vertex program writes none;
+- is refused for an output without a register, no position of four floats, a
+  primitive id on a row where another output is not constant or takes its
+  column, and over 1024 values to emit for one rectangle.
+
+It reads triangles and emits two strips of three vertices on the first stream.
+Three vertices make a rectangle when their w is the same and above 0 and no two
+share both x and y. The corner is then the vertex that shares x with one of the
+others and y with the other; at most one can. At the fourth corner a float
+column takes the other two vertices' sum less the corner's value, and an
+integer column keeps the first vertex's. The stage emits v0, v1, then the
+fourth corner if v0 is the corner, else v2. The second strip is v0, then v2 if
+v1 is the corner, else the fourth corner, then the fourth corner if v1 is the
+corner, else v2 if v0 is, else v1. Three vertices that make no rectangle draw
+their own triangle; the second strip then has no area.
+
+On the card the tests draw a rectangle over the whole target with the corner
+first, second and third, and every texel holds the float carried into it.
+Without the stage the triangle leaves at least 24 of the 64 texels undrawn.
+Three corners of which one differs in w draw exactly what they draw without
+the stage. Two rectangles side by side number their texels 0 and 1 through the
+primitive id. The tests fail on each of eighteen bugs planted in the stage.
