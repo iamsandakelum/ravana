@@ -9,6 +9,12 @@ publish.workspace = true
 authors.workspace = true
 
 [dependencies]
+memchr.workspace = true
+thiserror.workspace = true
+zlib-rs.workspace = true
+
+[dev-dependencies]
+ravana-d3d.workspace = true
 
 [lints]
 workspace = true

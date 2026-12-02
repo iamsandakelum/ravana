@@ -525,6 +525,12 @@ version = "1.0.0"
 [[package]]
 name = "ravana-programs"
 version = "1.0.0"
+dependencies = [
+ "memchr",
+ "ravana-d3d",
+ "thiserror",
+ "zlib-rs",
+]
 
 [[package]]
 name = "ravana-prompts"
