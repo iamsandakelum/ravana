@@ -4,9 +4,10 @@
 use std::collections::BTreeMap;
 
 use super::Passes;
-use crate::dxil::module::{Instruction, Op, Terminator};
+use crate::dxil::module::{Op, Terminator};
 use crate::dxil::op::{BARRIER_GROUP_SHARED, Operation};
-use crate::dxil::{Binary, Block, Cast, Module, Predicate, Type, Value};
+use crate::dxil::tests::raw;
+use crate::dxil::{Binary, Block, Cast, Module, Predicate, Value};
 
 mod random;
 
@@ -39,15 +40,6 @@ fn write(module: &mut Module, block: Block, lds: Value, at: u32, value: Value) {
     let at = module.i32(at);
     let address = place(module, block, lds, at);
     module.store(block, address, value);
-}
-
-/// Appends `op` giving `ty` to `block` as it is, without the folding the
-/// builder does.
-fn raw(module: &mut Module, block: Block, ty: Type, op: Op) -> Value {
-    let at = u32::try_from(module.instructions.len()).unwrap();
-    module.instructions.push(Instruction { ty, op });
-    module.blocks[block.0 as usize].instructions.push(at);
-    Value::Instruction(at)
 }
 
 /// The instructions of `block`.

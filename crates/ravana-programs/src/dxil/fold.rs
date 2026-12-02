@@ -76,7 +76,7 @@ impl Module {
     }
 
     /// `value` cut to `bits` bits, as an unsigned number.
-    const fn unsigned(value: i64, bits: u32) -> u64 {
+    pub(super) const fn unsigned(value: i64, bits: u32) -> u64 {
         let raw = value.cast_unsigned();
         if bits >= 64 {
             raw

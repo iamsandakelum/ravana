@@ -565,6 +565,38 @@ an `and`, `or` or `xor`, subtraction taken as commutative, a reuse that
 outlives its branch, and pruning that takes the wrong side or keeps a phi's
 entry from an edge it removed.
 
+**Bounds.** `dxil/bounds.rs` answers what the lowering asks of a module while
+building it, and changes nothing: the width and bits of an integer constant,
+the number a 32-bit float constant holds (or a 32-bit integer constant's bits
+taken as a float), and a magnitude bound. A bound is a whole number B such
+that the float is a number of magnitude at most 2^B whatever the program
+reads. The legacy product asks it twelve levels deep: when both factors are
+bounded, neither can be infinite, so the product needs no test for zero.
+
+| Value | Bound |
+|---|---|
+| a constant k | the least B with \|k\| ≤ 2^B, but no less than −99; none for an infinity or NaN |
+| an integer converted | 32, or the integer's width when wider |
+| a float taken as bits and back | the float's |
+| a product | the sum of the factors' |
+| a sum or difference | one more than the larger |
+| a choice | the larger of the two arms' |
+| saturate | 0, whatever its argument |
+| absolute value | its argument's |
+| fraction, sine, cosine | 0, when the argument has a bound |
+| the four roundings | one more than the argument's, but no less than 0, since a value below a half can round to 1 |
+| multiply-add a × b + c | one more than the larger of a's and b's summed and c's |
+| maximum, minimum | the larger of the two operands' |
+| a clamp, max(min(x, l), k) or min(max(x, l), k), with float constants k and l | the larger of k's and l's, whatever x is |
+
+A constant costs nothing; every other value costs a level, and has no bound
+once the levels are used up. A bound of 126 or more is dropped, so nothing
+bounded comes near the end of the float range. Reads, halves, doubles and every
+other operation have none. The clamp rule holds because the host's maximum and
+minimum give the operand that is a number, as DXIL defines them. Each rule has
+cases with and without a bound, and the tests fail on each of fourteen bugs
+planted in the rules.
+
 **Console signatures.** `console_signature.rs` turns the elements of the
 console container's `ISG1`, `OSG1` and `PSG1` parts into PC elements. These are
 refused: a minimum precision, a stream other than the first, a 64-bit type, and

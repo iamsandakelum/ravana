@@ -10,10 +10,10 @@
 
 use std::mem;
 
-use super::raw;
 use crate::dxil::live::Effect;
 use crate::dxil::module::{Constant, Op, Terminator, TypeDef};
 use crate::dxil::op::Operation;
+use crate::dxil::tests::raw;
 use crate::dxil::{Atomic, Binary, Block, Cast, Module, Passes, Predicate, Type, Value};
 use crate::encode::Random;
 

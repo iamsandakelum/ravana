@@ -3,6 +3,7 @@
 //! reads, under the hash it checks.
 
 mod bitstream;
+mod bounds;
 pub mod container;
 mod entry;
 mod fold;
@@ -24,9 +25,19 @@ pub use usage::{Need, Usage};
 #[cfg(test)]
 pub(crate) mod tests {
     use super::container::{self, BoundResource, Kind, Validation};
+    use super::module::{Instruction, Op};
     use super::op::{Operation, properties};
-    use super::{Binary, Bound, Entry, Module, Value};
+    use super::{Binary, Block, Bound, Entry, Module, Type, Value};
     use crate::container::{Container, Tag};
+
+    /// Appends `op` giving `ty` to `block` as it is, without the folding
+    /// the builder does.
+    pub(crate) fn raw(module: &mut Module, block: Block, ty: Type, op: Op) -> Value {
+        let at = u32::try_from(module.instructions.len()).unwrap();
+        module.instructions.push(Instruction { ty, op });
+        module.blocks[block.0 as usize].instructions.push(at);
+        Value::Instruction(at)
+    }
 
     /// The body of a program storing `id × 2 + 7` at byte `id × 4` of the
     /// raw buffer bound at `u0`; its entry function.
