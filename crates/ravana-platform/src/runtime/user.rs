@@ -33,8 +33,8 @@ const USER_NOT_FOUND: i32 = 0x8924_5104_u32.cast_signed();
 /// `E_GAMEUSER_FAILED_TO_GET_TOKEN`: tokens come from the online services.
 const FAILED_TO_GET_TOKEN: i32 = 0x8924_5111_u32.cast_signed();
 
-/// The user's id.
-pub(super) const XUID: u64 = 0x0009_0000_5241_5641;
+/// The user's id, the one the player's saves are kept under.
+pub const XUID: u64 = 0x0009_0000_0000_0001;
 
 /// The user's local id.
 const LOCAL_ID: u64 = 1;
