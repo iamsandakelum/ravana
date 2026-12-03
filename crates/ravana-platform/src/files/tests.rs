@@ -433,7 +433,7 @@ fn calls_land_in_the_host_folder() {
 /// once, never twice, so Windows finds no such drive; narrow calls agree
 /// with wide ones, and the folder still holds only what it held.
 #[test]
-fn narrow_paths_are_rewritten_once() {
+fn narrow_names_change_once() {
     let _serial = serial();
     let folder = tempfile::tempdir().unwrap();
     let outer = drives::mount(folder.path(), Access::Writable).unwrap();

@@ -280,7 +280,7 @@ fn the_commit_limit_report() {
         Some((512 * 4096, 768 * 4096)),
     );
     for part in [
-        "4194304 bytes of physical pages",
+        "4194304 bytes for physical pages",
         "2 MiB of 3 MiB in use",
         "os error 1455",
         "Windows paging file size",
@@ -289,7 +289,7 @@ fn the_commit_limit_report() {
     }
     let memory = message(4 << 20, Commit::VirtualMemory, 1455, None);
     assert!(
-        memory.contains("4194304 bytes of virtual memory"),
+        memory.contains("4194304 bytes for virtual memory"),
         "{memory}"
     );
     assert!(memory.contains("Windows paging file size"));

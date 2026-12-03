@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::books::{self, Kinds, Touch, kinds_of};
-use super::groups::{self, Asked, asked_of, busy_after};
+use super::groups::{self, Asked, asked_of, pressed_after};
 use super::tests::{
     COMMITTED, RESERVED, allocate, free, map_at, peek, placeholder, pointer, poke, release, state,
     unmap, view_len,
@@ -99,11 +99,11 @@ fn switch_texts() {
 #[test]
 fn mapping_pressure() {
     let ms = Duration::from_millis;
-    assert!(!busy_after(ms(60), ms(250), false));
-    assert!(busy_after(ms(70), ms(250), false));
-    assert!(busy_after(ms(15), ms(250), true));
-    assert!(!busy_after(ms(12), ms(250), true));
-    assert!(!busy_after(ms(5), ms(4_000), false));
+    assert!(!pressed_after(ms(60), ms(250), false));
+    assert!(pressed_after(ms(70), ms(250), false));
+    assert!(pressed_after(ms(15), ms(250), true));
+    assert!(!pressed_after(ms(12), ms(250), true));
+    assert!(!pressed_after(ms(5), ms(4_000), false));
 }
 
 /// Case 8.5.2: a 4-page 32-bit placeholder is a 32-bit reservation; pages

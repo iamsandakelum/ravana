@@ -321,7 +321,7 @@ static BESIDE_COUNTS: [AtomicU32; BESIDE_SLOTS] = [const { AtomicU32::new(0) }; 
 static HELD_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Blocks of book views guarded in the books since the last count.
-static IN_BOOKS: AtomicU64 = AtomicU64::new(0);
+static BOOKED: AtomicU64 = AtomicU64::new(0);
 
 /// Blocks of other views of guarded pages made read-only since the last
 /// count.
@@ -565,7 +565,7 @@ fn protect(book: &mut Book, from: u64, to: u64) {
         if hooks::book_view_in(address, BLOCK) {
             book.read_only.insert(block);
             book.clean.insert(block);
-            IN_BOOKS.fetch_add(1, Ordering::Relaxed);
+            BOOKED.fetch_add(1, Ordering::Relaxed);
             continue;
         }
         if !book.known_uncommitted(block) {
@@ -652,7 +652,7 @@ fn make_other_read_only(book: &mut Book, block: u64) -> bool {
     if hooks::book_view_in(address, BLOCK) {
         READ_ONLY.set(block);
         book.read_only.insert(block);
-        IN_BOOKS.fetch_add(1, Ordering::Relaxed);
+        BOOKED.fetch_add(1, Ordering::Relaxed);
         return true;
     }
     if book.resting(block, Instant::now()) {
@@ -1337,7 +1337,7 @@ mod stress;
 /// 10-second line.
 pub fn book_counts() -> (u64, u64) {
     (
-        IN_BOOKS.swap(0, Ordering::Relaxed),
+        BOOKED.swap(0, Ordering::Relaxed),
         FURTHER_VIEWS.swap(0, Ordering::Relaxed),
     )
 }

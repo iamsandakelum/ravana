@@ -116,8 +116,8 @@ static STATE_LOGGED: AtomicU32 = AtomicU32::new(0);
 /// Whether a window of `length` in which mapping calls took `spent` is
 /// busy: from a quarter of it when the last was not, still while above a
 /// twentieth when it was.
-pub fn busy_after(spent: Duration, length: Duration, was_busy: bool) -> bool {
-    let factor = if was_busy { 20 } else { 4 };
+pub fn pressed_after(spent: Duration, length: Duration, was_pressed: bool) -> bool {
+    let factor = if was_pressed { 20 } else { 4 };
     spent.saturating_mul(factor) > length
 }
 
@@ -145,7 +145,7 @@ impl Drop for Pressure {
         }
         let spent = Duration::from_nanos(SPENT.swap(0, Ordering::Relaxed));
         let was = BUSY.load(Ordering::Relaxed);
-        let busy = busy_after(spent, length, was);
+        let busy = pressed_after(spent, length, was);
         BUSY.store(busy, Ordering::Relaxed);
         *start = Some(now);
         if busy != was

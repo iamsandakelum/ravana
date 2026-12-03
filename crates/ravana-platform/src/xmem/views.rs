@@ -42,7 +42,7 @@ pub struct View {
 
 impl View {
     /// The slice shown `offset` bytes into the view.
-    pub fn slice_at(&self, offset: usize) -> Slice {
+    pub fn part_at(&self, offset: usize) -> Slice {
         self.first.after(offset / PAGE)
     }
 }
@@ -183,7 +183,7 @@ pub fn addresses_of(section: u64, index: usize) -> Vec<usize> {
 /// What `address` shows now, from the book.
 pub fn shown_at(book: &Book, address: usize) -> Option<Slice> {
     let (&start, view) = book.views.range(..=address).next_back()?;
-    (address < start + view.len).then(|| view.slice_at(address - start))
+    (address < start + view.len).then(|| view.part_at(address - start))
 }
 
 /// Commits `[at, at + len)` of a view; under Wine sections are committed
@@ -201,7 +201,7 @@ fn commit_range(at: usize, len: usize) -> bool {
 /// Commits what a view of `len` bytes from `first` at `at` shows, unless
 /// lean mapping knows every page of it committed. Committed through one
 /// view is committed for all.
-fn commit_shown(first: &Slice, at: usize, len: usize) -> bool {
+fn commit_view_pages(first: &Slice, at: usize, len: usize) -> bool {
     let section = &first.section;
     let end = (first.index + len / PAGE).min(section.pages());
     if lean() && section.all_committed(first.index, end) {
@@ -246,7 +246,7 @@ pub(crate) fn show(at: usize, len: usize, first: &Slice, own: bool, quiet: bool)
         }
         return false;
     }
-    if !commit_shown(first, at, len) {
+    if !commit_view_pages(first, at, len) {
         let _ = unsafe { vm::unmap_view(at) };
         return false;
     }
@@ -338,7 +338,7 @@ pub fn unmap_range(book: &mut Book, base: usize, len: usize) {
                 books::note(book, start, base - start, view.first.clone(), None);
             }
             if view_end > end {
-                books::note(book, end, view_end - end, view.slice_at(end - start), None);
+                books::note(book, end, view_end - end, view.part_at(end - start), None);
             }
             continue;
         }
@@ -352,7 +352,7 @@ pub fn unmap_range(book: &mut Book, base: usize, len: usize) {
             map_run(book, start, base - start, view.first.clone(), false);
         }
         if view_end > end {
-            map_run(book, end, view_end - end, view.slice_at(end - start), false);
+            map_run(book, end, view_end - end, view.part_at(end - start), false);
         }
     }
 }

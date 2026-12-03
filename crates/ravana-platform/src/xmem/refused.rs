@@ -39,7 +39,7 @@ pub fn code(error: &windows::core::Error) -> u32 {
 pub fn message(bytes: usize, what: Commit, code: u32, system: Option<(u64, u64)>) -> String {
     let error = std::io::Error::from_raw_os_error(i32::try_from(code).unwrap_or(i32::MAX));
     let mut text = format!(
-        "The commit limit was reached committing {bytes} bytes of {}: {error}.",
+        "Committing {bytes} bytes for {} hit the commit limit: {error}.",
         what.words()
     );
     if let Some((used, limit)) = system {

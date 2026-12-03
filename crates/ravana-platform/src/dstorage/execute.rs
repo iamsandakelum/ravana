@@ -298,7 +298,7 @@ fn write_destination(
 
 /// The page list of `count` numbers at `list`, each read once, volatile:
 /// the game fills it in its submit and only ever overwrites it.
-fn read_list(list: *const u64, count: usize) -> Vec<u64> {
+fn page_numbers(list: *const u64, count: usize) -> Vec<u64> {
     (0..count)
         .map(|index| unsafe { list.wrapping_add(index).read_volatile() })
         .collect()
@@ -309,7 +309,7 @@ fn read_list(list: *const u64, count: usize) -> Vec<u64> {
 fn settled_list(list: *const u64, count: usize, offset: usize, len: usize) -> Vec<u64> {
     let began = Instant::now();
     loop {
-        let numbers = read_list(list, count);
+        let numbers = page_numbers(list, count);
         if write::known(&numbers, offset, len) {
             return numbers;
         }
@@ -338,7 +338,7 @@ pub(crate) fn write_list(
     let mut numbers = settled_list(list, count, offset, len);
     for _ in 0..3 {
         write_pages(&numbers, offset, len, fill)?;
-        let again = read_list(list, count);
+        let again = page_numbers(list, count);
         if again == numbers || !write::known(&again, offset, len) {
             return Ok(());
         }

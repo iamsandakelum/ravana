@@ -16,7 +16,7 @@ use crate::testing::{serial, wide};
 
 /// The 88-byte BC4 BCPack stream of two blocks, packed for the test
 /// tables.
-const BC4_STREAM: [u8; 88] = [
+const PACKED_BC4: [u8; 88] = [
     0, 0, 0, 0, 0, 0, 0, 0, 5, 5, 5, 5, 4, 4, 4, 4, 1, 1, 1, 1, 16, 16, 16, 16, 2, 1, 0, 0, 0, 0,
     0, 0, 0, 0, 20, 5, 32, 104, 176, 248, 3, 3, 2, 2, 36, 36, 36, 36, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 4, 4, 4, 4, 16, 16, 16, 16, 0, 0, 0, 0, 32, 104, 176, 248, 36, 36, 36, 36, 0, 0, 0, 0, 0,
@@ -446,14 +446,14 @@ fn statuses_take_the_first_failure() {
 fn bcpack_unpacks() {
     let _serial = serial();
     test_tables();
-    let packed = zlib(&BC4_STREAM);
+    let packed = zlib(&PACKED_BC4);
     let mut blocks = [0_u8; 16];
     let mut packed_request = from_memory(&packed, &mut blocks);
     packed_request.options |= ZLIB | (4 << 1);
     packed_request.intermediate_size = 88;
     assert_eq!(execute::execute(&packed_request, tables::tables), Ok(()));
     assert_eq!(blocks, BC4_BLOCKS);
-    let (_folder, path) = file_of(&[vec![0xEE; 100], BC4_STREAM.to_vec()].concat());
+    let (_folder, path) = file_of(&[vec![0xEE; 100], PACKED_BC4.to_vec()].concat());
     let game = Game::new();
     let file = game.open(&path);
     let mut again = [0_u8; 16];
@@ -474,7 +474,7 @@ fn bcpack_unpacks() {
 /// Case 8.10.6: a queue full of commands it was not given to run submits
 /// itself.
 #[test]
-fn a_full_queue_submits_itself() {
+fn queues_full_of_requests_submit_unasked() {
     let _serial = serial();
     let data = pattern(4096);
     let (_folder, path) = file_of(&data);
