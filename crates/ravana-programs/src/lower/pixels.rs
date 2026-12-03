@@ -177,6 +177,7 @@ pub(super) fn lowered_stage(
         signatures,
         host: HostFacts::default(),
         switches: LowerSwitches::default(),
+        modes: crate::lower::options::LowerModes::default(),
     })
 }
 
@@ -208,6 +209,7 @@ pub(super) fn validated_stage_for(
             signatures,
             host,
             switches,
+            modes: crate::lower::options::LowerModes::default(),
         })
         .unwrap();
         assert_eq!(

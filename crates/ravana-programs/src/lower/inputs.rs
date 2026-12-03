@@ -98,7 +98,11 @@ impl Attempt<'_> {
                 Form::Number(self.system(Operation::GroupId, Some(component)))
             }
             Meaning::WaveIndex => {
-                let flat = self.system(Operation::FlattenedThreadIdInGroup, None);
+                let flat = if self.console_lanes {
+                    self.console_number()
+                } else {
+                    self.system(Operation::FlattenedThreadIdInGroup, None)
+                };
                 let wave = self.int(if self.ir.wave64 { 6 } else { 5 });
                 let entry = self.out.entry;
                 let index = self.out.module.binary(entry, Binary::LShr, flat, wave);

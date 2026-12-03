@@ -94,6 +94,38 @@ impl LoopLimit {
     }
 }
 
+/// How far barriers wait for the whole thread group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupSync {
+    /// None waits: barriers and meetings only fence.
+    Fences,
+    /// The title's barriers wait only in blocks every lane runs of a
+    /// program no lane can be cut out of at a loop's limit; meetings wait.
+    Partly,
+    /// Every barrier and meeting waits.
+    Every,
+}
+
+impl GroupSync {
+    /// Every barrier waits.
+    pub const DEFAULT: Self = Self::Every;
+
+    /// The setting `text` makes, spaces around it ignored: `0` fences only,
+    /// `1` waits partly, anything else or nothing waits everywhere.
+    pub fn parse(text: Option<&str>) -> Self {
+        match text.map(str::trim) {
+            Some("0") => Self::Fences,
+            Some("1") => Self::Partly,
+            _ => Self::Every,
+        }
+    }
+
+    /// Whether any barrier waits.
+    pub const fn waits(self) -> bool {
+        !matches!(self, Self::Fences)
+    }
+}
+
 /// The number `text` holds, spaces around it ignored: decimal, or
 /// hexadecimal after `0x`; none when it holds anything else or more than
 /// 32 bits.
@@ -107,7 +139,7 @@ fn number(text: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LoopLimit, Optimisation};
+    use super::{GroupSync, LoopLimit, Optimisation};
     use crate::dxil::Passes;
     use crate::dxil::container::Kind;
 
@@ -188,5 +220,22 @@ mod tests {
             [128, 256, 256, 4096, 256]
         );
         assert_eq!(rounds(LoopLimit::parse(Some("7"))), [7; 5]);
+    }
+
+    /// Barriers wait unless set to 0, which fences only, or 1, which waits
+    /// partly; spaces around the value are ignored.
+    #[test]
+    fn reads_the_group_sync() {
+        let cases = [
+            (None, GroupSync::Every),
+            (Some("2"), GroupSync::Every),
+            (Some(" 0 "), GroupSync::Fences),
+            (Some("1"), GroupSync::Partly),
+            (Some("yes"), GroupSync::Every),
+        ];
+        for (text, sync) in cases {
+            assert_eq!(GroupSync::parse(text), sync, "{text:?}");
+        }
+        assert!(!GroupSync::Fences.waits() && GroupSync::Partly.waits());
     }
 }

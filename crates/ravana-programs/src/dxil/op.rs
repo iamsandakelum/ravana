@@ -130,6 +130,8 @@ pub enum Operation {
     WaveActiveBallot = 116,
     /// Whether a condition holds in some lane of the wave.
     WaveAnyTrue = 113,
+    /// Whether a condition holds in every active lane of the wave.
+    WaveAllTrue = 114,
     /// A value from a given lane.
     WaveReadLaneAt = 117,
     /// A value from the first active lane.
@@ -138,6 +140,8 @@ pub enum Operation {
     WaveActiveOp = 119,
     /// A bitwise and, or or exclusive or over the active lanes.
     WaveActiveBit = 120,
+    /// A sum or product over the active lanes below this one.
+    WavePrefixOp = 121,
     /// A value from a lane of the quad.
     QuadReadLaneAt = 122,
     /// A value from the quad's lane across, down or diagonally.
@@ -211,7 +215,7 @@ impl Operation {
             Self::LegacyF32ToF16 => "legacyF32ToF16",
             Self::LegacyF16ToF32 => "legacyF16ToF32",
             Self::WaveAllBitCount => "waveAllOp",
-            Self::WavePrefixBitCount => "wavePrefixOp",
+            Self::WavePrefixBitCount | Self::WavePrefixOp => "wavePrefixOp",
             Self::FMad | Self::Fma => "tertiary",
             Self::CBufferLoadLegacy => "cbufferLoadLegacy",
             Self::Sample => "sample",
@@ -242,6 +246,7 @@ impl Operation {
             Self::WaveGetLaneCount => "waveGetLaneCount",
             Self::WaveActiveBallot => "waveActiveBallot",
             Self::WaveAnyTrue => "waveAnyTrue",
+            Self::WaveAllTrue => "waveAllTrue",
             Self::WaveReadLaneAt => "waveReadLaneAt",
             Self::WaveReadLaneFirst => "waveReadLaneFirst",
             Self::WaveActiveOp => "waveActiveOp",
@@ -281,10 +286,12 @@ impl Operation {
             Self::Barrier => Attributes::NoDuplicate,
             Self::WaveActiveBallot
             | Self::WaveAnyTrue
+            | Self::WaveAllTrue
             | Self::WaveReadLaneAt
             | Self::WaveReadLaneFirst
             | Self::WaveActiveOp
             | Self::WaveActiveBit
+            | Self::WavePrefixOp
             | Self::QuadReadLaneAt
             | Self::QuadOp
             | Self::WaveAllBitCount
@@ -316,6 +323,7 @@ impl Operation {
                 | Self::WaveGetLaneCount
                 | Self::WaveActiveBallot
                 | Self::WaveAnyTrue
+                | Self::WaveAllTrue
                 | Self::LegacyF32ToF16
                 | Self::LegacyF16ToF32
                 | Self::WaveAllBitCount
