@@ -4,13 +4,16 @@
 //! array at its texel: four channels, the channels a data mask names, four
 //! channels as halves, at 16-bit coordinates and at a given level; what a
 //! size query gives; and what stores of four channels wrote, floats and
-//! halves widened, read back. What is refused gives its reason.
+//! halves widened, read back. Atomics on a lane's texel of a texture of
+//! one 32-bit integer must return its old values, and a counter set by a
+//! one-channel store between atomics must count on from what was stored.
+//! What is refused gives its reason.
 
 use ravana_d3d::{TexelFormat, TextureView};
 
 use super::card::{
     Entry, HeapView, Held, LANES, LOADED, STORED, gpus, lane_program, lanes_ran_in_heap, lowered,
-    table_program, validated_with,
+    table_program, validated, validated_with,
 };
 use super::options::{HostFacts, LowerSwitches};
 use crate::encode::{LITERAL, int, mimg, smem, sop1, vgpr, vop1, vop2};
@@ -343,8 +346,163 @@ fn image_stores() {
     });
 }
 
+/// `access` returning the old value: with `glc`.
+const fn returning([head, tail]: [u32; 2]) -> [u32; 2] {
+    [head | (1 << 13), tail]
+}
+
+/// The words setting VGPRs 6 to 13 and 18 to 21 to `values`, in that
+/// order, each an inline integer.
+fn set(values: [u32; 12]) -> Vec<u32> {
+    (STORED..STORED + 8)
+        .chain(THIRD..THIRD + 4)
+        .zip(values)
+        .map(|(register, value)| vop1("v_mov_b32", register, int(value)))
+        .collect()
+}
+
+/// A writable texture of one 32-bit integer a texel at slot [`TABLE`],
+/// holding `texels`.
+fn counters(texels: &[u8]) -> [HeapView<'_>; 1] {
+    [HeapView {
+        slot: TABLE,
+        writable: true,
+        held: Held::Texture(
+            TexelFormat::R32Uint,
+            [SIDE, SIDE, 1],
+            TextureView::Single,
+            texels,
+        ),
+    }]
+}
+
+/// Atomics on a lane's texel of a texture of one 32-bit integer, its
+/// texel holding 100 plus its index, each returning the texel's old
+/// value: a sum of the lane, a maximum of 1000, an or of 0 reading it, a
+/// difference of 5, a compare-swap that swaps 995 for 7, one whose
+/// comparand 1 misses, and an or of 0 reading the 7.
+#[test]
+fn image_atomics() {
+    let texels: Vec<u8> = (0..SIDE * SIDE)
+        .flat_map(|texel| (100 + texel).to_le_bytes())
+        .collect();
+    let entries = [(ResourceKind::Uav, 0, 0)];
+    let atomic = |name: &str, data: u32, dmask: u32| {
+        returning(image(name, [data, AT, 0], [FLAT, dmask], (false, false))).to_vec()
+    };
+    let body = [
+        loaded(1),
+        coordinates(),
+        set([0, 0, 0, 5, 7, 0, 9, 1, 0, 0, 0, 0]),
+        vec![
+            vop1("v_mov_b32", STORED, vgpr(LOADED + 1)),
+            vop1("v_mov_b32", STORED + 1, LITERAL),
+            1000,
+            vop1("v_mov_b32", STORED + 5, LITERAL),
+            995,
+        ],
+        atomic("image_atomic_add", STORED, 1),
+        atomic("image_atomic_umax", STORED + 1, 1),
+        atomic("image_atomic_or", STORED + 2, 1),
+        atomic("image_atomic_sub", STORED + 3, 1),
+        atomic("image_atomic_cmpswap", STORED + 4, 3),
+        atomic("image_atomic_cmpswap", STORED + 6, 3),
+        atomic("image_atomic_or", THIRD, 1),
+    ]
+    .concat();
+    check(&body, &entries, &counters(&texels), |lane| {
+        [
+            100 + lane,
+            100 + 2 * lane,
+            1000,
+            1000,
+            995,
+            995,
+            7,
+            1,
+            7,
+            0,
+            0,
+            0,
+        ]
+    });
+}
+
+/// A counter: a lane adds 3 to its texel, sets it to 9 by a store of one
+/// channel, a dword or a 16-bit constant, then adds 1, which returns 9,
+/// and an or of 0 reads 10.
+#[test]
+fn counter_textures() {
+    let blank = vec![0; 4 * 64];
+    let entries = [(ResourceKind::Uav, 0, 0)];
+    for d16 in [false, true] {
+        let body = [
+            loaded(1),
+            coordinates(),
+            set([3, 9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            image(
+                "image_atomic_add",
+                [STORED, AT, 0],
+                [FLAT, 1],
+                (false, false),
+            )
+            .to_vec(),
+            image("image_store", [STORED + 1, AT, 0], [FLAT, 1], (d16, false)).to_vec(),
+            returning(image(
+                "image_atomic_add",
+                [STORED + 2, AT, 0],
+                [FLAT, 1],
+                (false, false),
+            ))
+            .to_vec(),
+            returning(image(
+                "image_atomic_or",
+                [STORED + 3, AT, 0],
+                [FLAT, 1],
+                (false, false),
+            ))
+            .to_vec(),
+        ]
+        .concat();
+        check(&body, &entries, &counters(&blank), |_| {
+            [3, 9, 9, 10, 0, 0, 0, 0, 0, 0, 0, 0]
+        });
+    }
+}
+
+/// A 64-bit maximum and compare-swap on a texture of one 64-bit integer
+/// take the validator.
+#[test]
+fn wide_image_atomics() {
+    let entries = [(ResourceKind::Uav, 0, 0)];
+    let body = [
+        loaded(1),
+        coordinates(),
+        set([1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0]),
+        returning(image(
+            "image_atomic_umax",
+            [STORED, AT, 0],
+            [FLAT, 3],
+            (false, false),
+        ))
+        .to_vec(),
+        returning(image(
+            "image_atomic_cmpswap",
+            [STORED, AT, 0],
+            [FLAT, 15],
+            (false, false),
+        ))
+        .to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    validated(&table_program(&words, &entries, false));
+}
+
 /// What images refuse, by reason: tfe, a store of some channels or to a
-/// level, a load of a cube, and an instruction not taken yet by its name.
+/// level, a load of a cube, image atomics of 16-bit data or a data mask
+/// of neither width, a counter's 16-bit store of a value not constant,
+/// and a counter's store of two channels.
 #[test]
 fn refuses_images_it_does_not_take() {
     let entries = [(ResourceKind::Uav, 0, 0)];
@@ -373,13 +531,59 @@ fn refuses_images_it_does_not_take() {
                 "image_atomic_add",
                 [STORED, AT, 0],
                 [FLAT, 0x1],
+                (true, false),
+            ),
+            "a 16-bit image atomic",
+        ),
+        (
+            image(
+                "image_atomic_add",
+                [STORED, AT, 0],
+                [FLAT, 0x2],
                 (false, false),
             ),
-            "image_atomic_add",
+            "an image atomic data mask",
         ),
     ];
     for (access, reason) in cases {
         let body = [loaded(1), coordinates(), access.to_vec()].concat();
+        let words = lane_program(&body, &[STORED], None);
+        let refusal = lowered(&table_program(&words, &entries, false), false).unwrap_err();
+        assert_eq!(refusal.reason, reason);
+    }
+    let counted = image(
+        "image_atomic_add",
+        [STORED, AT, 0],
+        [FLAT, 1],
+        (false, false),
+    );
+    let cases = [
+        (
+            vop1("v_mov_b32", STORED + 1, vgpr(LOADED + 1)),
+            (1, true),
+            "a 16-bit image store of one channel",
+        ),
+        (
+            vop1("v_mov_b32", STORED + 1, int(9)),
+            (3, false),
+            "an image store of some channels",
+        ),
+    ];
+    for (value, (dmask, d16), reason) in cases {
+        let body = [
+            loaded(1),
+            coordinates(),
+            vec![value],
+            counted.to_vec(),
+            image(
+                "image_store",
+                [STORED + 1, AT, 0],
+                [FLAT, dmask],
+                (d16, false),
+            )
+            .to_vec(),
+        ]
+        .concat();
         let words = lane_program(&body, &[STORED], None);
         let refusal = lowered(&table_program(&words, &entries, false), false).unwrap_err();
         assert_eq!(refusal.reason, reason);

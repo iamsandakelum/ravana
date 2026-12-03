@@ -1157,9 +1157,9 @@ cross-lane operations outside compute are refused, "a cross-lane operation
 outside compute", and those in waves of 64 lanes, "a cross-lane operation
 in a wave of 64", until the two halves of a console wave exchange.
 
-**Images.** `image.rs` lowers `image_load`, `image_load_mip`, `image_store`
-and `image_get_resinfo` through the texture view the descriptor names in
-the host's heap, declared by the image's dimension (1D, 2D, 3D, 1D array or
+**Images.** `image.rs` lowers `image_load`, `image_load_mip`, `image_store`,
+`image_get_resinfo` and the image atomics through the texture view the
+descriptor names in the host's heap, declared by the image's dimension (1D, 2D, 3D, 1D array or
 2D array, a cube only for a size query) as four floats, for writing where
 the instruction stores or the view used is one for writing. An address
 operand is a dword of the address VGPRs, or its own VGPR in the form with
@@ -1174,14 +1174,30 @@ first in its low half.
 - A size query gives the width, height, depth or layers and levels of the
   level its first operand names: 1 for a field the kind lacks and for the
   levels of a view for writing.
+- An atomic (`add`, `sub` as a sum of the negated value, `and`, `or`,
+  `xor`, the signed and unsigned minimum and maximum, `swap` and
+  `cmpswap`) is the host's operation on the texel at its integer
+  coordinates, through a view of one unsigned integer: 32 bits for a data
+  mask of 1 (3 for `cmpswap`), 64 for 3 (15 for `cmpswap`), which joins
+  each value's two dwords low first. A `cmpswap` swaps in its first
+  value where the texel holds the next. It runs in the lanes the guard
+  holds in; with `glc` the texel's old value comes back into the data
+  VGPRs, which keep their own value where the guard does not hold.
+- A counter is an image the program also does a one-channel 32-bit integer
+  atomic on, other than a swap, through the same descriptor. A store of
+  one channel to it sets its texel's one 32-bit integer, from a dword or,
+  for 16-bit data, from a constant below `0x8000`. An upscaler counts its
+  groups in such a texture and sets the count back that way.
 
 Results are the channels the data mask names, in order, each as its bits,
 or two halves a dword for 16-bit data, the first in the low half, written
 under the guard. Refused: tfe and lwe, "an image access with tfe or lwe";
 a load of a cube or any multisampled image, "an image dimension (cube loads
 or MSAA)"; `image_store_mip`, "an image store to a mip level"; a store of
-fewer than four channels, "an image store of some channels"; and atomics for
-now, by name.
+fewer than four channels to anything but a counter, "an image store of some
+channels"; a counter's 16-bit store of anything else, "a 16-bit image store
+of one channel"; atomics of 16-bit data, "a 16-bit image atomic", or of
+another data mask, "an image atomic data mask".
 
 **Samples.** `sample.rs` lowers the samples and gathers through the texture
 view the descriptor names and a sampler. Constant words are an immediate
@@ -1483,7 +1499,13 @@ in the host's heap. Every lane must store what loads read at its texel of a
 2D texture and of a 2D array: four channels, the first and third, four as
 halves, at 16-bit coordinates and at level 0 given as an operand; what a
 size query of a 2D array gives; and what stores of four floats and of four
-halves wrote, read back. Each refusal must name its reason.
+halves wrote, read back. On a texture of one 32-bit integer, a lane's
+atomics on its texel must each return the old value: a sum, a maximum, a
+difference, a compare-swap that swaps and one that misses, and ors of 0
+reading it. A counter a lane adds 3 to, sets to 9 by a store of one
+channel, a dword or a 16-bit constant, then adds 1 to must return 9 and
+read 10. 64-bit atomics must take the validator. Each refusal must name its
+reason.
 
 The format tests hold the quotient's float form, on the CPU, to the float
 nearest every code of every width the normalized channels divide by but 11

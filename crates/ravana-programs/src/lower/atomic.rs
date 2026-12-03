@@ -1,7 +1,7 @@
 //! Buffer atomics: an operation on a dword of a raw view for writing, made
 //! in a block only the lanes the guard holds in enter. With `glc` the old
 //! value comes back into the data VGPR, whose own value lanes outside the
-//! guard keep.
+//! guard keep. Image atomics name their operations alike.
 
 use super::attempt::Attempt;
 use crate::dxil::op::Operation;
@@ -27,7 +27,18 @@ pub(super) enum Atomic {
 /// any other instruction and for the atomics the host has no operation
 /// for.
 pub(super) fn atomic(name: &str) -> Option<Atomic> {
-    let operation = name.strip_prefix("buffer_atomic_")?;
+    operation(name.strip_prefix("buffer_atomic_")?)
+}
+
+/// The atomic image instruction `name` is, by its operation; none for any
+/// other instruction and for the atomics the host has no operation for.
+pub(super) fn image_atomic(name: &str) -> Option<Atomic> {
+    operation(name.strip_prefix("image_atomic_")?)
+}
+
+/// The atomic whose operation is named `operation`; none for one the host
+/// has no operation for.
+fn operation(operation: &str) -> Option<Atomic> {
     Some(match operation {
         "add" => Atomic::Binary(0),
         "and" => Atomic::Binary(1),
@@ -84,8 +95,10 @@ impl<'a> Attempt<'a> {
         let register = Register::vector(u16::from(register));
         let kept = self.kept(op, register);
         let guard = self.guard()?;
+        let undefined = self.out.module.undef(self.out.types.int);
+        let [first, second] = at;
         let old = self.guarded_value(guard, kept, |attempt| {
-            attempt.atomic_call(handle, at, (code, comparand), value)
+            attempt.atomic_call(handle, [first, second, undefined], (code, comparand), value)
         });
         if memory.flags.glc {
             self.write_vgpr(op, register, old, None);
@@ -93,34 +106,35 @@ impl<'a> Attempt<'a> {
         Ok(())
     }
 
-    /// The old value of the dword of `handle` at `at`, made in the current
-    /// block as the operation `code` of `value`, or where `comparand` is
-    /// given a swap of `value` in where the comparand is there.
-    fn atomic_call(
+    /// The old value of the element of `handle` at `at`, of the type of
+    /// `value`, made in the current block as the operation `code` of
+    /// `value`, or where `comparand` is given a swap of `value` in where
+    /// the comparand is there.
+    pub(super) fn atomic_call(
         &mut self,
         handle: dxil::Value,
-        [first, second]: [dxil::Value; 2],
+        [first, second, third]: [dxil::Value; 3],
         (code, comparand): (u32, Option<dxil::Value>),
         value: dxil::Value,
     ) -> dxil::Value {
         let types = self.out.types;
         let int = types.int;
-        let undefined = self.out.module.undef(int);
-        let (operation, arguments) = if let Some(comparand) = comparand {
+        let ty = self.out.module.type_of(value);
+        let (operation, arguments, parameters) = if let Some(comparand) = comparand {
             (
                 Operation::AtomicCompareExchange,
-                vec![handle, first, second, undefined, comparand, value],
+                vec![handle, first, second, third, comparand, value],
+                vec![types.handle, int, int, int, ty, ty],
             )
         } else {
             let code = self.int(code);
             (
                 Operation::AtomicBinOp,
-                vec![handle, code, first, second, undefined, value],
+                vec![handle, code, first, second, third, value],
+                vec![types.handle, int, int, int, int, ty],
             )
         };
-        let mut parameters = vec![types.handle];
-        parameters.resize(arguments.len(), int);
-        let function = self.out.module.operation(operation, int, int, &parameters);
+        let function = self.out.module.operation(operation, ty, ty, &parameters);
         self.out
             .module
             .call_operation(self.current, function, operation, &arguments)

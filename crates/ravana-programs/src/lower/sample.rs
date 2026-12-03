@@ -10,7 +10,7 @@
 
 use super::attempt::Attempt;
 use super::image::{DIMENSION, Shape};
-use crate::dxil::op::Operation;
+use crate::dxil::op::{Operation, properties};
 use crate::dxil::{self, Binary, Cast, Predicate};
 use crate::front::ir::Op;
 use crate::isa::fields::Memory;
@@ -279,7 +279,7 @@ impl Attempt<'_> {
         if shape.kind == CUBE && memory.flags.unorm {
             return Err(CUBE_TEXELS);
         }
-        let (texture, unordered) = self.texture(shape, false)?;
+        let (texture, unordered) = self.texture(shape, false, properties::FOUR_FLOATS)?;
         if unordered {
             return Err(SAMPLED_UAV);
         }

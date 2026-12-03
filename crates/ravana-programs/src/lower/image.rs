@@ -1,21 +1,24 @@
 //! Image instructions: loads of texels, stores of all four channels, size
-//! queries, and samples and gathers, through the texture view their
-//! descriptor names. An
-//! address operand is a dword of the address VGPRs, or its own VGPR in the
-//! form with separate addresses; with 16-bit addresses two operands share a
-//! dword, the first in its low half. Results are the channels the data mask
-//! names, in order, as bits, or two halves a dword for 16-bit data.
+//! queries, samples and gathers, and atomics, through the texture view
+//! their descriptor names. An address operand is a dword of the address
+//! VGPRs, or its own VGPR in the form with separate addresses; with 16-bit
+//! addresses two operands share a dword, the first in its low half. Results
+//! are the channels the data mask names, in order, as bits, or two halves a
+//! dword for 16-bit data. An image a program counts in with one-channel
+//! integer atomics is a texture of one 32-bit integer, which a store of one
+//! channel sets.
 
+use super::atomic::{Atomic, image_atomic};
 use super::attempt::Attempt;
 use super::descriptor::Need;
 use super::operand::UNREAD;
-use crate::dxil::op::Operation;
+use crate::dxil::op::{Operation, properties};
 use crate::dxil::{self, Binary};
-use crate::front::ir::Op;
+use crate::front::ir::{Op, Site, Value};
 use crate::isa::effects::Register;
 use crate::isa::fields::{Field, Memory};
 use crate::native::ResourceKind;
-use crate::trace::Role;
+use crate::trace::{Base, Role, Source};
 
 /// Why an image access with tfe or lwe is refused.
 const TFE_OR_LWE: &str = "an image access with tfe or lwe";
@@ -32,6 +35,32 @@ const STORE_TO_LEVEL: &str = "an image store to a mip level";
 
 /// Why a store of fewer than four channels is refused.
 const SOME_CHANNELS: &str = "an image store of some channels";
+
+/// Why a 16-bit image atomic is refused.
+const HALF_ATOMIC: &str = "a 16-bit image atomic";
+
+/// Why an image atomic of a data mask of neither width is refused.
+const ATOMIC_MASK: &str = "an image atomic data mask";
+
+/// Why a 16-bit store of one channel other than a small constant is
+/// refused.
+const HALF_COUNTER: &str = "a 16-bit image store of one channel";
+
+/// The least 16-bit value a counter's 16-bit store may not set.
+const HALF_COUNTER_LIMIT: i64 = 0x8000;
+
+/// The integer atomics an image a program counts in takes, by name.
+const COUNTING: [&str; 9] = [
+    "image_atomic_add",
+    "image_atomic_sub",
+    "image_atomic_and",
+    "image_atomic_or",
+    "image_atomic_xor",
+    "image_atomic_smin",
+    "image_atomic_smax",
+    "image_atomic_umin",
+    "image_atomic_umax",
+];
 
 /// The data mask of all four channels.
 const ALL_CHANNELS: u8 = 0xF;
@@ -103,12 +132,14 @@ impl Attempt<'_> {
             _ if name.starts_with("image_sample") || name.starts_with("image_gather4") => {
                 self.sample(op, &memory)
             }
+            _ if name.starts_with("image_atomic_") => self.image_atomic(op, &memory),
             _ => Err(name),
         }
     }
 
-    /// The texture view the image instruction `op` names, of `shape`, and
-    /// whether it is one for writing; for writing too when `store`.
+    /// The texture view the image instruction being lowered names, of
+    /// `shape`, its texels `element`, and whether it is one for writing;
+    /// for writing too when `store`.
     ///
     /// # Errors
     ///
@@ -118,6 +149,7 @@ impl Attempt<'_> {
         &mut self,
         shape: Shape,
         store: bool,
+        element: u32,
     ) -> Result<(dxil::Value, bool), &'static str> {
         let source = self.descriptor(Role::Resource).ok_or(UNTRACKED)?;
         let unordered = store
@@ -127,6 +159,7 @@ impl Attempt<'_> {
         let need = Need::Texture {
             kind: shape.kind,
             unordered,
+            element,
         };
         Ok((self.resource(source, need)?.handle, unordered))
     }
@@ -141,7 +174,7 @@ impl Attempt<'_> {
     /// As [`Attempt::image`].
     fn image_load(&mut self, op: &Op, memory: &Memory, mip: bool) -> Result<(), &'static str> {
         let shape = Shape::of(memory.dim, false).ok_or(DIMENSION)?;
-        let (handle, unordered) = self.texture(shape, false)?;
+        let (handle, unordered) = self.texture(shape, false, properties::FOUR_FLOATS)?;
         let coordinates = self.coordinates(op, memory, shape)?;
         let level = if unordered {
             self.out.module.undef(self.out.types.int)
@@ -158,18 +191,23 @@ impl Attempt<'_> {
 
     /// Lowers the image store `op`, whose memory fields are `memory`: all
     /// four channels, halves widened for 16-bit data, at its integer
-    /// coordinates, in the lanes the guard holds in.
+    /// coordinates, in the lanes the guard holds in; one channel to an
+    /// image the program counts in sets the counter.
     ///
     /// # Errors
     ///
-    /// As [`Attempt::image`].
+    /// As [`Attempt::image`], and refuses a 16-bit counter store of
+    /// anything but a constant below `0x8000`.
     fn image_store(&mut self, op: &Op, memory: &Memory) -> Result<(), &'static str> {
         let name = op.machine.name();
         let shape = Shape::of(memory.dim, false).ok_or(DIMENSION)?;
+        if memory.dmask.max(1) == 1 && self.counter() {
+            return self.counter_store(op, memory, shape);
+        }
         if memory.dmask.max(1) != ALL_CHANNELS {
             return Err(SOME_CHANNELS);
         }
-        let (handle, _) = self.texture(shape, true)?;
+        let (handle, _) = self.texture(shape, true, properties::FOUR_FLOATS)?;
         let coordinates = self.coordinates(op, memory, shape)?;
         let data = memory.data.ok_or(name)?;
         let mut values = Vec::with_capacity(4);
@@ -196,6 +234,193 @@ impl Attempt<'_> {
         Ok(())
     }
 
+    /// Lowers the store `op` of one channel, whose memory fields are
+    /// `memory`, to an image of `shape` the program counts in: the dword,
+    /// or a 16-bit constant below `0x8000`, set as the texel's one 32-bit
+    /// integer at its integer coordinates, in the lanes the guard holds in.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a 16-bit store of anything else, and what
+    /// [`Attempt::image`] refuses.
+    fn counter_store(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        shape: Shape,
+    ) -> Result<(), &'static str> {
+        let name = op.machine.name();
+        let data = memory.data.ok_or(name)?;
+        let dword = self.dword(op, data, 0)?;
+        let value = if memory.flags.d16 {
+            let low = self.masked(dword, 0xFFFF);
+            let small = self
+                .out
+                .module
+                .int_value(low)
+                .is_some_and(|constant| constant < HALF_COUNTER_LIMIT);
+            if !small {
+                return Err(HALF_COUNTER);
+            }
+            low
+        } else {
+            dword
+        };
+        let (handle, _) = self.texture(shape, true, properties::ONE_U32)?;
+        let coordinates = self.coordinates(op, memory, shape)?;
+        let guard = self.guard()?;
+        let int = self.out.types.int;
+        self.guarded(guard, |attempt| {
+            attempt.texture_store_of(handle, coordinates, &[value; 4], int);
+        });
+        Ok(())
+    }
+
+    /// Whether the image instruction being lowered goes through a
+    /// descriptor the program also counts in: one it does a one-channel
+    /// integer atomic, other than a swap, through.
+    fn counter(&self) -> bool {
+        let Some(entry) = self
+            .descriptor(Role::Resource)
+            .and_then(|source| self.entry(source))
+        else {
+            return false;
+        };
+        let ir = self.ir;
+        ir.blocks.iter().enumerate().any(|(block, ops)| {
+            ops.ops.iter().enumerate().any(|(index, op)| {
+                let counting = COUNTING.contains(&op.machine.name())
+                    && op
+                        .fields
+                        .memory
+                        .is_some_and(|memory| memory.dmask == 1 && !memory.flags.d16);
+                counting
+                    && self
+                        .descriptors
+                        .get(&(Site { block, op: index }, Role::Resource))
+                        .and_then(|&place| self.trace.descriptors.get(place))
+                        .and_then(|descriptor| self.entry(&descriptor.source))
+                        == Some(entry)
+            })
+        })
+    }
+
+    /// Where the descriptor `source` gives is loaded from: what its
+    /// address counts from, its constant part with the descriptor's first
+    /// dword, and its computed part; none for one not loaded.
+    fn entry(&self, source: &Source) -> Option<(Base, u32, Option<Value>)> {
+        let Source::Loaded { load, first } = source else {
+            return None;
+        };
+        let address = self.trace.accesses.get(load)?;
+        Some((
+            address.base,
+            address.offset.checked_add(first.checked_mul(4)?)?,
+            address.computed,
+        ))
+    }
+
+    /// Lowers the image atomic `op`, whose memory fields are `memory`: the
+    /// host's operation on the texel at its integer coordinates, of 32 bits
+    /// or of 64 as its data mask says, through a view of one unsigned
+    /// integer of that width, in the lanes the guard holds in; with `glc`
+    /// the old value written to the data VGPRs, kept where the guard does
+    /// not hold.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an operation the host lacks by the instruction's name,
+    /// 16-bit data, a data mask of neither width, and what
+    /// [`Attempt::image`] refuses.
+    fn image_atomic(&mut self, op: &Op, memory: &Memory) -> Result<(), &'static str> {
+        let name = op.machine.name();
+        let atomic = image_atomic(name).ok_or(name)?;
+        if memory.flags.d16 {
+            return Err(HALF_ATOMIC);
+        }
+        let swap = atomic == Atomic::CompareSwap;
+        let wide = match (memory.dmask, swap) {
+            (1, false) | (3, true) => false,
+            (3, false) | (15, true) => true,
+            _ => return Err(ATOMIC_MASK),
+        };
+        let shape = Shape::of(memory.dim, false).ok_or(DIMENSION)?;
+        let element = if wide {
+            properties::ONE_U64
+        } else {
+            properties::ONE_U32
+        };
+        let (handle, _) = self.texture(shape, true, element)?;
+        let coordinates = self.coordinates(op, memory, shape)?;
+        let data = memory.data.ok_or(name)?;
+        let Field::Vector { register, .. } = data else {
+            return Err(name);
+        };
+        let words: u8 = if wide { 2 } else { 1 };
+        let value = self.atomic_word(op, data, 0, wide)?;
+        let (value, comparand) = match atomic {
+            Atomic::CompareSwap => (value, Some(self.atomic_word(op, data, words, wide)?)),
+            Atomic::Difference => {
+                let ty = self.out.module.type_of(value);
+                let zero = self.out.module.int_constant(ty, 0);
+                (self.binary(Binary::Sub, zero, value), None)
+            }
+            Atomic::Binary(_) => (value, None),
+        };
+        let code = match atomic {
+            Atomic::Binary(code) => code,
+            Atomic::Difference | Atomic::CompareSwap => 0,
+        };
+        let registers: Vec<Register> = (0..u16::from(words))
+            .map(|word| Register::vector(u16::from(register) + word))
+            .collect();
+        let kept: Vec<dxil::Value> = registers
+            .iter()
+            .map(|&register| self.kept(op, register))
+            .collect();
+        let kept = match kept[..] {
+            [low, high] => self.join(low, high),
+            _ => kept[0],
+        };
+        let ty = self.out.module.type_of(value);
+        let guard = self.guard()?;
+        let old = self.guarded_of(ty, guard, kept, |attempt| {
+            attempt.atomic_call(handle, coordinates, (code, comparand), value)
+        });
+        if memory.flags.glc {
+            let olds = if wide {
+                self.split(old).to_vec()
+            } else {
+                vec![old]
+            };
+            for (word, register) in olds.into_iter().zip(registers) {
+                self.write_vgpr(op, register, word, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// The operand of an image atomic at data dword `first` of `data`: that
+    /// dword, or where `wide` it and the next as a 64-bit integer.
+    ///
+    /// # Errors
+    ///
+    /// Returns why a dword is missing.
+    fn atomic_word(
+        &mut self,
+        op: &Op,
+        data: Field,
+        first: u8,
+        wide: bool,
+    ) -> Result<dxil::Value, &'static str> {
+        let low = self.dword(op, data, first)?;
+        if !wide {
+            return Ok(low);
+        }
+        let high = self.dword(op, data, first + 1)?;
+        Ok(self.join(low, high))
+    }
+
     /// Lowers the size query `op`, whose memory fields are `memory`: the
     /// width, height, depth or layers and levels of the level its first
     /// operand gives, 1 for a field the kind lacks and for the levels of a
@@ -206,7 +431,7 @@ impl Attempt<'_> {
     /// As [`Attempt::image`].
     fn image_size(&mut self, op: &Op, memory: &Memory) -> Result<(), &'static str> {
         let shape = Shape::of(memory.dim, true).ok_or(DIMENSION)?;
-        let (handle, unordered) = self.texture(shape, false)?;
+        let (handle, unordered) = self.texture(shape, false, properties::FOUR_FLOATS)?;
         let level = if unordered {
             self.out.module.undef(self.out.types.int)
         } else {
@@ -400,24 +625,26 @@ impl Attempt<'_> {
         coordinates: [dxil::Value; 3],
         values: &[dxil::Value],
     ) {
+        let float = self.out.types.float;
+        self.texture_store_of(handle, coordinates, values, float);
+    }
+
+    /// Stores the four `values` of type `ty` as the texel at `coordinates`
+    /// of the texture `handle`, in the current block.
+    fn texture_store_of(
+        &mut self,
+        handle: dxil::Value,
+        coordinates: [dxil::Value; 3],
+        values: &[dxil::Value],
+        ty: dxil::Type,
+    ) {
         let types = self.out.types;
         let int = types.int;
-        let float = types.float;
         let function = self.out.module.operation(
             Operation::TextureStore,
-            float,
+            ty,
             types.void,
-            &[
-                types.handle,
-                int,
-                int,
-                int,
-                float,
-                float,
-                float,
-                float,
-                types.byte,
-            ],
+            &[types.handle, int, int, int, ty, ty, ty, ty, types.byte],
         );
         let mask = self.out.module.i8(ALL_CHANNELS);
         let [x, y, z] = coordinates;

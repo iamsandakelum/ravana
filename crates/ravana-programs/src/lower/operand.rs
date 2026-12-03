@@ -332,6 +332,20 @@ impl Attempt<'_> {
         otherwise: dxil::Value,
         emit: impl FnOnce(&mut Self) -> dxil::Value,
     ) -> dxil::Value {
+        let int = self.out.types.int;
+        self.guarded_of(int, guard, otherwise, emit)
+    }
+
+    /// The value of type `ty` `emit` gives where `guard` holds, made in a
+    /// block only those lanes enter, and `otherwise` in the others, joined
+    /// after it; made in the current block without a guard.
+    pub(super) fn guarded_of(
+        &mut self,
+        ty: dxil::Type,
+        guard: Option<dxil::Value>,
+        otherwise: dxil::Value,
+        emit: impl FnOnce(&mut Self) -> dxil::Value,
+    ) -> dxil::Value {
         let Some(guard) = guard else {
             return emit(self);
         };
@@ -344,8 +358,7 @@ impl Attempt<'_> {
         let end = self.current;
         self.out.module.jump(end, after);
         self.current = after;
-        let int = self.out.types.int;
-        let joined = self.out.module.phi(after, int);
+        let joined = self.out.module.phi(after, ty);
         self.out.module.incoming(joined, made, end);
         self.out.module.incoming(joined, otherwise, before);
         joined

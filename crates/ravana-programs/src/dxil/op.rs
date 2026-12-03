@@ -337,6 +337,12 @@ pub mod properties {
     /// The element of a typed view the lowering declares: four 32-bit
     /// floats.
     pub const FOUR_FLOATS: u32 = 0x409;
+    /// The element of a texture view integer atomics and counter stores
+    /// go through: one 32-bit unsigned integer.
+    pub const ONE_U32: u32 = 0x105;
+    /// The element of a texture view 64-bit atomics go through: one 64-bit
+    /// unsigned integer.
+    pub const ONE_U64: u32 = 0x107;
     /// The kind code of a raw buffer.
     pub const RAW_BUFFER: u32 = 11;
     /// The kind code of a constant buffer.

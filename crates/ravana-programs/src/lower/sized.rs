@@ -10,6 +10,7 @@
 use super::attempt::{Attempt, Form};
 use super::descriptor::Need;
 use super::image::Shape;
+use crate::dxil::op::properties;
 use crate::dxil::{self, Binary};
 use crate::front::ir::{Op, Site, Value};
 use crate::isa::Encoding;
@@ -285,6 +286,7 @@ impl<'a> Attempt<'a> {
                 let need = Need::Texture {
                     kind: shape.kind,
                     unordered,
+                    element: properties::FOUR_FLOATS,
                 };
                 let handle = self.loaded(load, first, need)?;
                 let level = if unordered {

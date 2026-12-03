@@ -91,13 +91,15 @@ pub(super) enum Need {
         /// Whether the access writes, or the view is one for writing.
         unordered: bool,
     },
-    /// Texels of a texture of the kind code `kind`, as four floats,
-    /// written as well as read when `unordered`.
+    /// Texels of a texture of the kind code `kind`, as `element`, written
+    /// as well as read when `unordered`.
     Texture {
         /// The texture kind code.
         kind: u32,
         /// Whether the access writes, or the view is one for writing.
         unordered: bool,
+        /// The element the texels are read and written as.
+        element: u32,
     },
 }
 
@@ -422,13 +424,17 @@ impl<'a> Attempt<'a> {
                 properties::TYPED_BUFFER | properties::WRITABLE,
                 properties::FOUR_FLOATS,
             ],
-            Need::Texture { kind, unordered } => [
+            Need::Texture {
+                kind,
+                unordered,
+                element,
+            } => [
                 if unordered {
                     kind | properties::WRITABLE
                 } else {
                     kind
                 },
-                properties::FOUR_FLOATS,
+                element,
             ],
             Need::Structured => return Err(STRUCTURED_VIEW),
         })
