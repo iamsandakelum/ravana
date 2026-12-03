@@ -430,6 +430,7 @@ dependencies = [
  "ravana-programs",
  "ravana-shader",
  "ravana-sys",
+ "ravana-watch",
 ]
 
 [[package]]
