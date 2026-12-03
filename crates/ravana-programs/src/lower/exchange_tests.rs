@@ -3,7 +3,10 @@
 //! thread of the group runs once, gives every lane its console wave's lane
 //! 0's value, each of a group's two console waves and each group its own,
 //! whether the value is made straight or joined after a branch some lanes
-//! take; a read inside that branch is refused.
+//! take; a read inside that branch of a value alike in the lanes there,
+//! chosen by a mask of `EXEC` or none on the console wave's SCC, gives
+//! each lane its console wave's choice; one of a value that differs there
+//! is refused.
 
 use ravana_d3d::{GraphicsProgram, RootParameter as Root, RootView};
 
@@ -16,7 +19,8 @@ use crate::dxil::tests::signed;
 use crate::emit::binding::ROOT_SPACE;
 use crate::emit::console_signature::ConsoleSignatures;
 use crate::encode::{
-    LITERAL, code, exp, int, mubuf, sop1, sop2, sopp, vgpr, vop1, vop2, vop3, vop3_three, vopc,
+    LITERAL, code, exp, int, mubuf, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3, vop3_three,
+    vopc,
 };
 use crate::native::{self, Binding, Mesh, ResourceKind, RootKind, Stage, StageIo};
 
@@ -62,6 +66,9 @@ const READ: u32 = 21;
 /// The SGPR pair a branch saves `EXEC` in.
 const SAVED: u32 = 22;
 
+/// The SGPR pair a mask of `EXEC` or none is chosen in.
+const CHOSEN: u32 = 26;
+
 /// The SGPR code of VCC's low dword.
 const VCC_LOW: u32 = 106;
 
@@ -83,11 +90,30 @@ const TARGET: u32 = 0;
 /// The lanes below which a branch's lanes run it.
 const BELOW: u32 = 16;
 
-/// The words of a mesh program putting its console lane, flat id, index
-/// among all groups and byte offset in their VGPRs, running `body`, reading
-/// back the first lane of [`VALUE`] and storing it at its offset, then
-/// exporting a position and a triangle.
+/// The words of a mesh program running `body`, then reading back the
+/// first lane of [`VALUE`] and storing it at its offset, as [`framed`]
+/// says.
 fn mesh_words(body: &[u32]) -> Vec<u32> {
+    framed(&[body, &read_back()].concat())
+}
+
+/// The words reading back the first lane of [`VALUE`] and storing it at
+/// the thread's offset.
+fn read_back() -> Vec<u32> {
+    [
+        vec![
+            vop1("v_readfirstlane_b32", READ, vgpr(VALUE)),
+            vop1("v_mov_b32", STORED, READ),
+        ],
+        mubuf("buffer_store_dword", STORED, PLACE, DESCRIPTOR, int(0), 0).to_vec(),
+    ]
+    .concat()
+}
+
+/// The words of a mesh program putting its console lane, flat id, index
+/// among all groups and byte offset in their VGPRs, running `body`, then
+/// exporting a position and a triangle.
+fn framed(body: &[u32]) -> Vec<u32> {
     [
         descriptor(Around::Mesh),
         vec![sop2("s_bfe_u32", WAVE, WAVE_INFO, LITERAL), 0x0004_0018],
@@ -100,11 +126,6 @@ fn mesh_words(body: &[u32]) -> Vec<u32> {
             vop2("v_lshlrev_b32", PLACE, int(2), THREAD),
         ],
         body.to_vec(),
-        vec![
-            vop1("v_readfirstlane_b32", READ, vgpr(VALUE)),
-            vop1("v_mov_b32", STORED, READ),
-        ],
-        mubuf("buffer_store_dword", STORED, PLACE, DESCRIPTOR, int(0), 0).to_vec(),
         vec![
             vop1("v_mov_b32", 1, int(0)),
             vop1("v_mov_b32", 2, int(0)),
@@ -205,10 +226,17 @@ fn quiet_pixel() -> crate::lower::LowerOutput {
     validated_stage(&native, &signatures)
 }
 
-/// The dword each thread stores when `body` runs in [`GROUPS`] groups, as
-/// WARP and the card give them.
+/// The dword each thread stores when `body` runs, its first lane read
+/// back, in [`GROUPS`] groups, as WARP and the card give them.
 fn ran(body: &[u32]) -> Vec<Vec<u32>> {
-    let mesh = validated_stage(&mesh_program(&mesh_words(body)), &mesh_signatures());
+    ran_words(&mesh_words(body))
+}
+
+/// The dword each thread stores, 0 where it stores none, when the mesh
+/// program of `words` runs in [`GROUPS`] groups, as WARP and the card give
+/// them.
+fn ran_words(words: &[u32]) -> Vec<Vec<u32>> {
+    let mesh = validated_stage(&mesh_program(words), &mesh_signatures());
     let pixel = quiet_pixel();
     let parameters = [
         Root::Constants {
@@ -314,4 +342,31 @@ fn refuses_first_lanes_read_in_a_branch() {
     let words = mesh_words(&branching(&inside));
     let refusal = lowered_stage(&mesh_program(&words), &mesh_signatures()).unwrap_err();
     assert_eq!(refusal.reason, "a cross-lane operation outside compute");
+}
+
+/// Inside the branch of the lanes below 16, a choice of 9 in console wave 0
+/// and 5 in wave 1, by a mask of `EXEC` or none on the wave's SCC, is alike
+/// in the lanes there: each reads its own, its console wave's choice, and
+/// stores it; the lanes outside store none.
+#[test]
+fn mesh_regions_read_values_alike_there() {
+    let inside = [
+        vec![
+            sopc("s_cmp_eq_u32", WAVE, int(0)),
+            sop2("s_cselect_b64", CHOSEN, EXEC_LOW, int(0)),
+        ],
+        vop3_three("v_cndmask_b32", VALUE, int(5), int(9), CHOSEN).to_vec(),
+        read_back(),
+    ]
+    .concat();
+    for dwords in ran_words(&framed(&branching(&inside))) {
+        for (thread, &got) in (0..).zip(&dwords) {
+            let expected = match (thread % 64 < BELOW, thread % THREADS < 64) {
+                (false, _) => 0,
+                (true, true) => 9,
+                (true, false) => 5,
+            };
+            assert_eq!(got, expected, "thread {thread}");
+        }
+    }
 }
