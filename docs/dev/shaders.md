@@ -1261,7 +1261,10 @@ stored to an element the console holds in 16 bits that the stage data
 gives 32 are refused; so is a parameter row no element covers.
 
 **Pixel programs.** `pixel.rs` gives a pixel program its position input,
-loaded from `SV_Position`, and its interpolation instructions. A second
+loaded from `SV_Position`, its front face, and its interpolation
+instructions. The front face is 1 where the primitive faces the viewer and
+0 where not, from `SV_IsFrontFace` tested against 0, as the console's code
+tests its register. A second
 half the hardware interpolates with loaded barycentrics loads its input
 in that kind's mode: perspective or linear, at the centre, the centroid or
 the sample; a first half on its own gives 0, as the second computes the
@@ -1276,8 +1279,11 @@ clamped as it says, into the destination half its `op_sel` names, keeping
 the other; `v_interp_mov_f32` at the provoking vertex packs both halves of
 the channel, 0 for a half no element holds; other 32-bit forms of a 16-bit
 input, 16-bit forms of a 32-bit one and an interpolated half no element
-holds are refused. Exports go to the render target's row, or to depth,
-stencil and coverage; a guarded last export discards the pixel in the
+holds are refused. Colour exports go to render targets, or to depth,
+stencil and coverage. The console's compiler numbers colour exports over
+only the targets the program writes, leaving out the others, so export
+*n* goes to the *n*-th render target element of the signature by row: a
+program writing targets 0, 2 and 3 exports 0, 1 and 2; a guarded last export discards the pixel in the
 lanes its guard leaves out. A sample without a level takes it from the
 quad's derivatives (`Sample`, `SampleBias`, `SampleCmp`, each with its
 clamp), and `image_get_lod` asks that level (`CalculateLOD` of the spatial
@@ -1536,9 +1542,11 @@ prologue, a pixel program counting its host wave's lanes and the lanes
 below its own in -1 and in `EXEC`, a vertex program exporting a 16-bit row
 alone and a parameter packing two, a pixel program interpolating two
 channels of a 16-bit row into the halves of one register and moving a
-packing parameter's dword, and a pixel program sampling a table's texture
+packing parameter's dword, a pixel program sampling a table's texture
 at the level the quad's derivatives give, with a bias and a comparison,
-and asking that level, whose level query a vertex program refuses. The layout tests check a row alone, a packing parameter whose
+and asking that level, whose level query a vertex program refuses, and a
+pixel program writing its front face to colour exports 1 and 0 under a
+signature holding targets 0 and 2, where a colour export 2 is refused. The layout tests check a row alone, a packing parameter whose
 elements behind others follow in it and in the next, and the rows
 packing outputs take. Each refusal must name its reason.
 

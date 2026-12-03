@@ -8,8 +8,9 @@
 //! export a render target, and discard the lanes a guarded last export
 //! leaves out, count its host wave's lanes and the lanes below its own,
 //! and sample through a table's texture at the level the quad's
-//! derivatives give, with a bias and a comparison, and ask that level.
-//! What is refused gives its reason.
+//! derivatives give, with a bias and a comparison, and ask that level; its
+//! front face is 1 or 0, and its colour exports go to the render targets
+//! the signature holds, in row order. What is refused gives its reason.
 
 use super::LowerOutput;
 use super::card::table_program;
@@ -20,7 +21,7 @@ use crate::dxil::tests::signed;
 use crate::emit::console_signature::{ConsoleElement, ConsoleSignatures};
 use crate::emit::switches::Optimisation;
 use crate::encode::{
-    LITERAL, attribute, code, exp, int, mimg, smem, sop1, sopp, vgpr, vintrp, vop1, vop3,
+    LITERAL, attribute, code, exp, int, mimg, smem, sop1, sopp, vgpr, vintrp, vop1, vop2, vop3,
     vop3_three, vopc,
 };
 use crate::native::{self, Mesh, Output, PixelInput, ResourceKind, Stage, StageIo, Usage, Vertex};
@@ -686,6 +687,67 @@ fn pixel_samples_at_derived_levels() {
     }
     let refusal = lowered(&table(Stage::Vs), &signatures(), false).unwrap_err();
     assert_eq!(refusal.reason, "image_get_lod");
+}
+
+/// The bit of `SPI_PS_INPUT_ADDR` that loads the front face.
+const FRONT_FACE: u32 = 1 << 12;
+
+/// A pixel program writing 1.0 where its primitive faces the viewer and 0
+/// where not, tested as the console's code tests it, to the render
+/// targets of colour exports 1 and 0 under a signature holding targets 0
+/// and 2: it takes the validator, tidied and untidied. A colour export 2
+/// there is refused, as only two targets are held.
+#[test]
+fn pixel_front_face_and_compacted_targets() {
+    let words = |second: u32| {
+        [
+            vec![
+                vopc("v_cmp_ne_u32", int(0), 2),
+                vop1("v_mov_b32", 4, 242),
+                vop2("v_cndmask_b32", 3, int(0), 4),
+            ],
+            exp(TARGET + second, 0xF, [3, 3, 3, 3], false, false).to_vec(),
+            exp(TARGET, 0xF, [3, 3, 3, 3], true, false).to_vec(),
+            vec![sopp("s_endpgm", 0)],
+        ]
+        .concat()
+    };
+    let program = |second: u32| {
+        let mut native = pixel_reading(&words(second), Vec::new());
+        native.io = StageIo::Pixel {
+            inputs: Vec::new(),
+            input_address: 2 | FRONT_FACE,
+            shader_control: 0,
+            patches: Vec::new(),
+        };
+        native
+    };
+    let mut front = element("SV_IsFrontFace", Semantic::IsFrontFace, 0, 1);
+    front.element.component = Component::U32;
+    front.element.start = None;
+    let signatures = ConsoleSignatures {
+        inputs: vec![front],
+        outputs: vec![
+            element("SV_Target", Semantic::Target, 0, 4),
+            ConsoleElement {
+                element: Element {
+                    index: 2,
+                    ..element("SV_Target", Semantic::Target, 2, 4).element
+                },
+                half: false,
+            },
+        ],
+        primitives: Vec::new(),
+    };
+    for untidied in [false, true] {
+        let output = lowered(&program(1), &signatures, untidied).unwrap();
+        assert_eq!(
+            signed(&output.finished.container),
+            output.finished.container
+        );
+    }
+    let refusal = lowered(&program(2), &signatures, false).unwrap_err();
+    assert_eq!(refusal.reason, "an output the signature lacks");
 }
 
 /// The export target of a mesh program's primitive.

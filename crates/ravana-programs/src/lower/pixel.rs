@@ -11,7 +11,7 @@ use super::attempt::{Attempt, Form};
 use super::half::{HIGH_RESULT, LOW};
 use super::stage::covering;
 use crate::dxil::signature::{Component, Element, Interpolation as Mode, Semantic};
-use crate::dxil::{self, Binary};
+use crate::dxil::{self, Binary, Cast, Predicate};
 use crate::emit::program::settle_packed_inputs;
 use crate::front::ir::Op;
 use crate::isa::effects::Register;
@@ -118,6 +118,28 @@ impl Attempt<'_> {
         };
         self.give_row(id);
         Form::Number(self.load_input(id, 0, channel))
+    }
+
+    /// Whether the pixel's primitive faces the viewer, 1 where it does and
+    /// 0 where not, loaded in the entry block as the console's code tests
+    /// it, against 0; its element given the next free row where it has
+    /// none; missing where the signature lacks it.
+    pub(super) fn front_face_input(&mut self) -> Form {
+        let Some(id) = self
+            .out
+            .inputs
+            .iter()
+            .position(|element| element.semantic == Semantic::IsFrontFace)
+        else {
+            return Form::Missing(PIXEL_SYSTEM);
+        };
+        self.give_row(id);
+        let loaded = self.load_input(id, 0, 0);
+        let entry = self.out.entry;
+        let zero = self.int(0);
+        let faces = self.out.module.compare(entry, Predicate::Ne, loaded, zero);
+        let int = self.out.types.int;
+        Form::Number(self.out.module.cast(entry, Cast::ZExt, faces, int))
     }
 
     /// Lowers the interpolation instruction `op`: its record's value,

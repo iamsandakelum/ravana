@@ -180,10 +180,8 @@ impl Attempt<'_> {
         }
         match target {
             Target::Null | Target::Unread => Ok(()),
-            Target::Color(row) => {
-                if !(0..4).any(|channel| covering(&self.out.outputs, row, channel).is_some()) {
-                    return Err(NO_OUTPUT);
-                }
+            Target::Color(index) => {
+                let row = self.target_row(index).ok_or(NO_OUTPUT)?;
                 for (channel, value) in (0..).zip(channels) {
                     let (Some(value), Some((id, offset, column))) =
                         (value, covering(&self.out.outputs, row, channel))
@@ -249,6 +247,23 @@ impl Attempt<'_> {
             }
             Target::Primitive | Target::PrimitiveOutput(_) => Err(PRIMITIVE),
         }
+    }
+
+    /// The row of the render target the colour export `index` writes: the
+    /// console's compiler numbers its exports over only the targets the
+    /// program writes, so the `index`-th render target element by row.
+    fn target_row(&self, index: u8) -> Option<u8> {
+        let mut rows: Vec<u32> = self
+            .out
+            .outputs
+            .iter()
+            .filter(|element| element.semantic == Semantic::Target)
+            .filter_map(|element| element.start.map(|(row, _)| row))
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows.get(usize::from(index))
+            .and_then(|&row| u8::try_from(row).ok())
     }
 
     /// Lowers a mesh program's export to `target` of `channels`, with the
