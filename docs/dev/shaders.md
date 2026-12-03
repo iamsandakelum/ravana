@@ -1280,7 +1280,11 @@ holds are refused. Exports go to the render target's row, or to depth,
 stencil and coverage; a guarded last export discards the pixel in the
 lanes its guard leaves out. A sample without a level takes it from the
 quad's derivatives (`Sample`, `SampleBias`, `SampleCmp`, each with its
-clamp). The program asks the host to test depth before it runs where the
+clamp), and `image_get_lod` asks that level (`CalculateLOD` of the spatial
+coordinates through the sampler): clamped as the sampler clamps it in
+channel 0, not in channel 1, 0 in the others. A level query of a cube is
+refused, as in any other stage, where there are no derivatives, by its
+name. The program asks the host to test depth before it runs where the
 console does, the program writes no depth or stencil and the early-depth
 switch is on.
 
@@ -1530,9 +1534,11 @@ in every lane, whose first-lane read of its vertex id is refused, a mesh
 group of 32 threads writing three vertices and a triangle through its
 prologue, a pixel program counting its host wave's lanes and the lanes
 below its own in -1 and in `EXEC`, a vertex program exporting a 16-bit row
-alone and a parameter packing two, and a pixel program interpolating two channels of a 16-bit
-row into the halves of one register and moving a packing parameter's
-dword. The layout tests check a row alone, a packing parameter whose
+alone and a parameter packing two, a pixel program interpolating two
+channels of a 16-bit row into the halves of one register and moving a
+packing parameter's dword, and a pixel program sampling a table's texture
+at the level the quad's derivatives give, with a bias and a comparison,
+and asking that level, whose level query a vertex program refuses. The layout tests check a row alone, a packing parameter whose
 elements behind others follow in it and in the next, and the rows
 packing outputs take. Each refusal must name its reason.
 

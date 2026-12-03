@@ -6,10 +6,13 @@
 //! program must interpolate a pair the hardware takes with loaded
 //! barycentrics and a provoking vertex's value, 16-bit inputs among them,
 //! export a render target, and discard the lanes a guarded last export
-//! leaves out, and count its host wave's lanes and the lanes below its
-//! own. What is refused gives its reason.
+//! leaves out, count its host wave's lanes and the lanes below its own,
+//! and sample through a table's texture at the level the quad's
+//! derivatives give, with a bias and a comparison, and ask that level.
+//! What is refused gives its reason.
 
 use super::LowerOutput;
+use super::card::table_program;
 use super::options::{HostFacts, LowerSwitches};
 use super::{LowerInput, Refusal, lower_program};
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
@@ -17,9 +20,10 @@ use crate::dxil::tests::signed;
 use crate::emit::console_signature::{ConsoleElement, ConsoleSignatures};
 use crate::emit::switches::Optimisation;
 use crate::encode::{
-    LITERAL, attribute, code, exp, int, sop1, sopp, vgpr, vintrp, vop1, vop3, vop3_three, vopc,
+    LITERAL, attribute, code, exp, int, mimg, smem, sop1, sopp, vgpr, vintrp, vop1, vop3,
+    vop3_three, vopc,
 };
-use crate::native::{self, Mesh, Output, PixelInput, Stage, StageIo, Usage, Vertex};
+use crate::native::{self, Mesh, Output, PixelInput, ResourceKind, Stage, StageIo, Usage, Vertex};
 use crate::prepare::prepare;
 
 /// The export target of the first position.
@@ -589,6 +593,99 @@ fn pixel_counts_host_wave_lanes() {
     .concat();
     let refusal = lowered(&mesh_program(&mesh, 32), &signatures(), false).unwrap_err();
     assert_eq!(refusal.reason, "a lane mask read as data");
+}
+
+/// The first SGPR of a pixel program's texture descriptor.
+const TEXTURE: u32 = 16;
+
+/// The first SGPR of a pixel program's immediate sampler.
+const SAMPLER: u32 = 40;
+
+/// The words of an immediate sampler filtering linearly.
+const LINEAR: [u32; 4] = [0x3092, 0x00F0_0000, 0x0450_0000, 0];
+
+/// The sampling instruction `name` of a 2D texture, data VGPR `data` at
+/// address VGPR `address`, the channels `dmask` names, through the
+/// texture and sampler a pixel program loads.
+fn sampled(name: &str, data: u32, address: u32, dmask: u32) -> Vec<u32> {
+    let [head, tail] = mimg(name, data, address, TEXTURE, SAMPLER);
+    vec![
+        (head & !(0x7 << 3) & !(0xF << 8)) | (1 << 3) | (dmask << 8),
+        tail,
+    ]
+}
+
+/// A pixel program sampling the 2D texture of a table's first entry,
+/// loaded from user dword 6, through an immediate sampler, at an
+/// interpolated channel and a provoking vertex's: at the level the quad's
+/// derivatives give, with a bias of
+/// 1, compared with 0.5, and asking that level clamped and not; it writes
+/// render target 0 and takes the validator, tidied and untidied. A vertex
+/// program asking the level is refused by the instruction's name.
+#[test]
+fn pixel_samples_at_derived_levels() {
+    let body = |stage: Stage| {
+        let ask = sampled("image_get_lod", 19, 2, 0x3);
+        let mut words = vec![sop1("s_mov_b32", 12, 6), sop1("s_mov_b32", 13, int(0))];
+        words.extend(smem("s_load_dwordx8", TEXTURE, 12, 0));
+        words.extend(
+            (SAMPLER..)
+                .zip(LINEAR)
+                .flat_map(|(register, word)| [sop1("s_mov_b32", register, LITERAL), word]),
+        );
+        if stage == Stage::Vs {
+            return [
+                words,
+                ask,
+                exp(PARAMETER, 0x1, [19, 19, 19, 19], false, false).to_vec(),
+                exported(POSITION),
+                vec![sopp("s_endpgm", 0)],
+            ]
+            .concat();
+        }
+        words.extend(interpolated());
+        words.extend([
+            vop1("v_mov_b32", 12, LITERAL),
+            1.0_f32.to_bits(),
+            vop1("v_mov_b32", 13, vgpr(2)),
+            vop1("v_mov_b32", 14, vgpr(3)),
+            vop1("v_mov_b32", 16, LITERAL),
+            0.5_f32.to_bits(),
+            vop1("v_mov_b32", 17, vgpr(2)),
+            vop1("v_mov_b32", 18, vgpr(3)),
+        ]);
+        [
+            words,
+            sampled("image_sample", 4, 2, 0xF),
+            sampled("image_sample_b", 8, 12, 0xF),
+            sampled("image_sample_c", 15, 16, 0x1),
+            ask,
+            exp(TARGET, 0xF, [4, 8, 15, 19], true, false).to_vec(),
+            vec![sopp("s_endpgm", 0)],
+        ]
+        .concat()
+    };
+    let table = |stage: Stage| {
+        let mut program = table_program(&body(stage), &[(ResourceKind::Srv, 0, 0)], false);
+        let shaped = match stage {
+            Stage::Vs => vertex_program(&[], &[(1, false)]),
+            _ => pixel_program(&[]),
+        };
+        program.stage = stage;
+        program.vgprs = 24;
+        program.io = shaped.io;
+        program
+    };
+    let pixel = pixel_signatures(two_rows());
+    for untidied in [false, true] {
+        let output = lowered(&table(Stage::Ps), &pixel, untidied).unwrap();
+        assert_eq!(
+            signed(&output.finished.container),
+            output.finished.container
+        );
+    }
+    let refusal = lowered(&table(Stage::Vs), &signatures(), false).unwrap_err();
+    assert_eq!(refusal.reason, "image_get_lod");
 }
 
 /// The export target of a mesh program's primitive.

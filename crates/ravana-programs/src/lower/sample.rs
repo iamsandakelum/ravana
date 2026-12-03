@@ -344,6 +344,81 @@ impl Attempt<'_> {
         self.image_results(op, memory, &channels, guard)
     }
 
+    /// Lowers the level query `op`, whose memory fields are `memory`, of a
+    /// pixel program: the level the quad's derivatives of its coordinates
+    /// give through its sampler, clamped as the sampler clamps it in
+    /// channel 0 and not in channel 1, 0 in the others; the data mask's
+    /// channels written under the guard.
+    ///
+    /// # Errors
+    ///
+    /// Refuses one outside a pixel program by its name, one of a cube or
+    /// through a view for writing, and whatever the image, the sampler, the
+    /// address or the guard cannot have.
+    pub(super) fn level_query(&mut self, op: &Op, memory: &Memory) -> Result<(), &'static str> {
+        let name = op.machine.name();
+        if self.native.stage != Stage::Ps {
+            return Err(name);
+        }
+        let shape = Shape::of(memory.dim, true).ok_or(DIMENSION)?;
+        if shape.kind == CUBE {
+            return Err(CUBE_TEXELS);
+        }
+        let (texture, unordered) = self.texture(shape, false, properties::FOUR_FLOATS)?;
+        if unordered {
+            return Err(SAMPLED_UAV);
+        }
+        let sampler = self.sampler(false)?;
+        let layout = Layout::of(Form::default(), shape, memory.flags.a16);
+        let coordinates = self.sample_coordinates(op, memory, (shape, layout), texture)?;
+        let undefined = self.out.module.undef(self.out.types.float);
+        let mut spatial = [undefined; 3];
+        for (slot, coordinate) in spatial
+            .iter_mut()
+            .zip(coordinates)
+            .take(usize::from(layout.spatial))
+        {
+            *slot = coordinate;
+        }
+        let mask = memory.dmask.max(1);
+        let mut channels = Vec::new();
+        for channel in (0..4).filter(|&channel| (mask >> channel) & 1 == 1) {
+            let made = match channel {
+                0 | 1 => self.calculated_level([texture, sampler], spatial, channel == 0),
+                _ => self.float_constant(0),
+            };
+            channels.push(made);
+        }
+        let guard = self.guard()?;
+        self.image_results(op, memory, &channels, guard)
+    }
+
+    /// The level the quad's derivatives of `coordinates` give through the
+    /// texture and sampler `handles`, clamped as the sampler clamps it
+    /// where `clamped`, in the current block.
+    fn calculated_level(
+        &mut self,
+        [texture, sampler]: [dxil::Value; 2],
+        [x, y, z]: [dxil::Value; 3],
+        clamped: bool,
+    ) -> dxil::Value {
+        let types = self.out.types;
+        let float = types.float;
+        let function = self.out.module.operation(
+            Operation::CalculateLod,
+            float,
+            float,
+            &[types.handle, types.handle, float, float, float, types.bit],
+        );
+        let clamped = self.out.module.bool(clamped);
+        self.out.module.call_operation(
+            self.current,
+            function,
+            Operation::CalculateLod,
+            &[texture, sampler, x, y, z, clamped],
+        )
+    }
+
     /// The four coordinates of the sampling instruction `op`, whose memory
     /// fields are `memory`, of an image of `shape` laid out as `layout`
     /// through `texture`, as floats, undefined past its own: for texel

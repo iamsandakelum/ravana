@@ -133,6 +133,7 @@ impl Attempt<'_> {
                 self.sample(op, &memory)
             }
             _ if name.starts_with("image_atomic_") => self.image_atomic(op, &memory),
+            "image_get_lod" => self.level_query(op, &memory),
             _ => Err(name),
         }
     }
