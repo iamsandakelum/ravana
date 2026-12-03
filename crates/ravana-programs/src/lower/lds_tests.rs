@@ -4,15 +4,17 @@
 //! barrier: its neighbour's dword, pairs at two offsets and 64 dwords
 //! apart, a 128-bit read; bytes and halves read whole, signed and into
 //! either half; what each atomic returns and makes on a dword of its own,
-//! a compare-store, and a counter every lane adds to; 0 for reads past the
-//! LDS, where writes are dropped. On hosts of 32-lane waves, what swizzles
-//! and back-permutes read of other lanes.
+//! a compare-store, and a counter every lane adds to; float maxima and
+//! minima as the console picks them; 0 for reads past the LDS, where writes
+//! are dropped. On hosts of 32-lane waves, what swizzles and back-permutes
+//! read of other lanes.
 
 use super::card::{
-    LANES, LOADED, STORED, UAV_VIEW, gpus, gpus_of_wave, lane_program, lanes_ran, lowered,
-    validated, viewing,
+    Around, DESCRIPTOR, LANES, LOADED, STORED, UAV_VIEW, descriptor, gpus, gpus_of_wave,
+    lane_program, lanes_ran, lowered, ran, validated, viewing,
 };
-use crate::encode::{LITERAL, ds, int, sopp, vgpr, vop1, vop2, vopc};
+use super::global_tests::{console_pick, pick_cases};
+use crate::encode::{LITERAL, ds, int, mubuf, sopp, vgpr, vop1, vop2, vopc};
 use crate::native;
 
 /// The bytes of LDS the program has.
@@ -339,4 +341,103 @@ fn refuses_what_it_does_not_take() {
     let increment = data_share("ds_inc_rtn_u32", [STORED, LOADED], [VALUE, 0], 0);
     let refusal = lowered(&program(&increment, &[STORED]), false).unwrap_err();
     assert_eq!(refusal.reason, "an LDS operation");
+}
+
+/// Spec 11 3.21.6: a float maximum and a minimum returning, each lane on a
+/// dword of its own holding the case's first value, with the second as
+/// data, return the dword seen and leave the console's pick, for ordered
+/// pairs both ways, signed zeros, infinities, quiet and signalling NaNs in
+/// either place and subnormals.
+#[test]
+fn float_extremes_pick_as_the_console() {
+    let cases = pick_cases();
+    let body = [
+        vec![byte_of_lane()],
+        data_share("ds_write_b32", [0, BYTE], [VALUE, 0], 0),
+        data_share("ds_write_b32", [0, BYTE], [VALUE, 0], 128),
+        data_share("ds_max_rtn_f32", [STORED, BYTE], [DATA, 0], 0),
+        data_share("ds_read_b32", [STORED + 1, BYTE], [0, 0], 0),
+        data_share("ds_min_rtn_f32", [STORED + 2, BYTE], [DATA, 0], 128),
+        data_share("ds_read_b32", [STORED + 3, BYTE], [0, 0], 128),
+    ]
+    .concat();
+    let output = validated(&program(&body, &[STORED]));
+    let lanes: Vec<[u32; 4]> = (0..LANES)
+        .zip(&cases)
+        .map(|(lane, &(seen, data))| [lane, seen, data, 0])
+        .collect();
+    for mut gpu in gpus() {
+        let ran = lanes_ran(&mut gpu, &output, [0; 4], &lanes, 1);
+        for (lane, (got, &(seen, data))) in ran.iter().zip(&cases).enumerate() {
+            let expected = [
+                seen,
+                console_pick(seen, data, true),
+                seen,
+                console_pick(seen, data, false),
+            ];
+            assert_eq!(
+                got.as_slice(),
+                expected.as_slice(),
+                "lane {lane}: {seen:#x} and {data:#x}"
+            );
+        }
+    }
+}
+
+/// The threads of the group whose float maxima and minima meet on one
+/// dword: two host waves of 32.
+const MEETING_THREADS: u32 = 64;
+
+/// Spec 12 8.11, the float maximum and minimum are atomic across 64
+/// threads: every thread of a group of two waves puts its own value, 1.5
+/// times its id less 10, into one dword by a maximum and another by a
+/// minimum, neither returning, after the dwords are set to -100 and 100;
+/// after a barrier every thread reads the greatest and the least.
+#[test]
+fn float_extremes_meet_on_one_dword() {
+    let words = [
+        descriptor(Around::Plain),
+        vec![
+            vop1("v_cvt_f32_u32", BYTE, vgpr(0)),
+            vop2("v_mul_f32", BYTE, LITERAL, BYTE),
+            1.5_f32.to_bits(),
+            vop2("v_add_f32", BYTE, LITERAL, BYTE),
+            (-10.0_f32).to_bits(),
+            vop1("v_mov_b32", OTHER, int(0)),
+            vop1("v_mov_b32", STORED, LITERAL),
+            (-100.0_f32).to_bits(),
+            vop1("v_mov_b32", STORED + 1, LITERAL),
+            100.0_f32.to_bits(),
+        ],
+        data_share("ds_write_b32", [0, OTHER], [STORED, 0], 0),
+        data_share("ds_write_b32", [0, OTHER], [STORED + 1, 0], 4),
+        vec![sopp("s_barrier", 0)],
+        data_share("ds_max_f32", [0, OTHER], [BYTE, 0], 0),
+        data_share("ds_min_f32", [0, OTHER], [BYTE, 0], 4),
+        vec![sopp("s_barrier", 0)],
+        data_share("ds_read2_b32", [STORED, OTHER], [0, 0], 1 << 8),
+        vec![vop2("v_lshlrev_b32", OTHER, int(3), 0)],
+        mubuf("buffer_store_dwordx2", STORED, OTHER, DESCRIPTOR, int(0), 0).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let mut native = viewing(&words, UAV_VIEW, MEETING_THREADS);
+    native.lds_bytes = LDS_BYTES;
+    let output = validated(&native);
+    let values: Vec<f32> = (0..MEETING_THREADS)
+        .map(|thread| f32::from(u16::try_from(thread).unwrap()) * 1.5 - 10.0)
+        .collect();
+    let greatest = values.iter().copied().fold(-100.0_f32, f32::max);
+    let least = values.iter().copied().fold(100.0_f32, f32::min);
+    let start = vec![0; 2 * MEETING_THREADS as usize];
+    for mut gpu in gpus() {
+        let after = ran(&mut gpu, &output, &[0; 8], &start);
+        for (thread, pair) in after.chunks(2).enumerate() {
+            assert_eq!(
+                pair,
+                [greatest.to_bits(), least.to_bits()],
+                "thread {thread}"
+            );
+        }
+    }
 }

@@ -3,7 +3,9 @@
 //! byte offset, over 4. An access past the title's dwords reads 0 and a
 //! write or atomic there is dropped, as on the console. Reads write their
 //! VGPRs under the guard; writes and atomics are made in blocks only the
-//! lanes the guard holds in, and in bounds, enter. `ds_swizzle_b32` and
+//! lanes the guard holds in, and in bounds, enter; a float maximum or
+//! minimum is a compare-exchange loop, as the host has no float atomic on
+//! shared memory. `ds_swizzle_b32` and
 //! `ds_bpermute_b32` read other lanes instead; `s_barrier` waits for the
 //! group, fencing what it shares.
 
@@ -121,6 +123,9 @@ enum Shared {
     Difference,
     /// The second data stored where the first is there.
     CompareStore,
+    /// The console's float maximum where true, else minimum: the host has
+    /// no float atomic on shared memory.
+    Extreme(bool),
 }
 
 /// The atomic `name` is, by its operation; none for another.
@@ -139,6 +144,8 @@ fn lds_atomic(name: &str) -> Option<Shared> {
         "wrxchg_b32" => Atomic::Exchange,
         "sub_u32" => return Some(Shared::Difference),
         "cmpst_b32" => return Some(Shared::CompareStore),
+        "max_f32" => return Some(Shared::Extreme(true)),
+        "min_f32" => return Some(Shared::Extreme(false)),
         _ => return None,
     };
     Some(Shared::Operation(operation))
@@ -423,17 +430,21 @@ impl Attempt<'_> {
         };
         let byte = self.bytes(op, memory, layout)?[0];
         let data = self.dword(op, memory.data.ok_or(OPERATION)?, 0)?;
+        let extreme = match atomic {
+            Shared::Extreme(greatest) => Some(greatest),
+            _ => None,
+        };
         let (atomic, data) = match atomic {
             Shared::Operation(operation) => (Some(operation), data),
             Shared::Difference => {
                 let zero = self.int(0);
                 (Some(Atomic::Add), self.binary(Binary::Sub, zero, data))
             }
-            Shared::CompareStore => (None, data),
+            Shared::CompareStore | Shared::Extreme(_) => (None, data),
         };
-        let new = match atomic {
-            None => Some(self.dword(op, memory.data1.ok_or(OPERATION)?, 0)?),
-            Some(_) => None,
+        let new = match (atomic, extreme) {
+            (None, None) => Some(self.dword(op, memory.data1.ok_or(OPERATION)?, 0)?),
+            _ => None,
         };
         let (pointer, inside) = self.shared_dword(byte);
         let destination = match op.fields.destination {
@@ -447,14 +458,15 @@ impl Attempt<'_> {
         let guard = self.guard()?;
         let old = self.guarded_value(guard, kept, |attempt| {
             let zero = attempt.int(0);
-            attempt.guarded_value(Some(inside), zero, |attempt| match (atomic, new) {
-                (Some(atomic), _) => {
+            attempt.guarded_value(Some(inside), zero, |attempt| match (extreme, atomic, new) {
+                (Some(greatest), _, _) => attempt.shared_extreme(pointer, data, greatest),
+                (None, Some(atomic), _) => {
                     attempt
                         .out
                         .module
                         .atomic(attempt.current, atomic, pointer, data)
                 }
-                (None, Some(new)) => {
+                (None, None, Some(new)) => {
                     let pair =
                         attempt
                             .out
@@ -462,13 +474,47 @@ impl Attempt<'_> {
                             .compare_exchange(attempt.current, pointer, data, new);
                     attempt.out.module.extract(attempt.current, pair, 0)
                 }
-                (None, None) => zero,
+                (None, None, None) => zero,
             })
         });
         if let Some(register) = destination {
             self.write_vgpr(op, register, old, None);
         }
         Ok(())
+    }
+
+    /// The shared dword at `pointer` seen before the loop that puts in the
+    /// console's pick of it and `value`, the greater where `greatest`, else
+    /// the lesser, by compare-exchange until one finds what was seen: the
+    /// host has no float atomic on shared memory. Each round some lane's
+    /// exchange succeeds, so the loop needs no limit; lowering goes on
+    /// after it.
+    fn shared_extreme(
+        &mut self,
+        pointer: dxil::Value,
+        value: dxil::Value,
+        greatest: bool,
+    ) -> dxil::Value {
+        let first = self.out.module.load(self.current, pointer, false);
+        let int = self.out.types.int;
+        let before = self.current;
+        let round = self.out.module.block();
+        let after = self.out.module.block();
+        self.out.module.jump(before, round);
+        self.current = round;
+        let seen = self.out.module.phi(round, int);
+        let picked = self.picked_extreme(seen, value, greatest);
+        let pair = self
+            .out
+            .module
+            .compare_exchange(self.current, pointer, seen, picked);
+        let found = self.out.module.extract(self.current, pair, 0);
+        let taken = self.compare(Predicate::Eq, found, seen);
+        self.out.module.incoming(seen, first, before);
+        self.out.module.incoming(seen, found, round);
+        self.out.module.branch(round, taken, after, round);
+        self.current = after;
+        seen
     }
 
     /// Whether the program sends its allocation request before the byte
