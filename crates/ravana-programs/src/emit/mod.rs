@@ -11,6 +11,7 @@ use crate::ShaderError;
 pub mod binding;
 pub mod console_signature;
 pub mod early_depth;
+pub mod feeder;
 pub mod named;
 pub mod program;
 pub mod rectangles;

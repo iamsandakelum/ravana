@@ -1,0 +1,238 @@
+//! The fresh translator as `ravana shaders` uses it, a diagnostic only: the
+//! host's facts read from this PC's card, the translator's switches from
+//! the environment, translations kept in the cache under their
+//! fingerprint, and a pipeline built of each translated program alone,
+//! with the root signature its binding asks for. The game's runs keep the
+//! earlier translator.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use ravana_d3d::probe::{Vendor, device_capabilities};
+use ravana_d3d::{
+    ComputeProgram, DescriptorHeap, Gpu, GraphicsProgram, InputKind, RootParameter as Root,
+    RootView, StaticSampler as HostSampler, VertexInput,
+};
+use ravana_programs::cache::Cache;
+use ravana_programs::container::{Container, Tag};
+use ravana_programs::dxil::container::Kind;
+use ravana_programs::dxil::signature::{Component, Semantic};
+use ravana_programs::emit::binding::ROOT_SPACE;
+use ravana_programs::emit::console_signature;
+use ravana_programs::emit::feeder;
+use ravana_programs::emit::switches::{host_float, lower_switches, rdna_float};
+use ravana_programs::emit::translate::{HostProgram, Options, translate};
+use ravana_programs::fingerprint::fingerprint;
+use ravana_programs::lower::options::HostFacts;
+
+/// The views of a trial heap that holds a raw twin of every slot.
+const TWINNED_VIEWS: u32 = 1 << 22;
+
+/// The views of a trial heap of every slot the title may use.
+const WHOLE_VIEWS: u32 = 1 << 21;
+
+/// The views of a heap on hosts that cap it, NVIDIA's among them.
+const CAPPED_VIEWS: u32 = 1_000_000;
+
+/// The slot the raw twins start at, on a host whose heap holds them.
+const TWIN_BASE: u32 = 1 << 21;
+
+/// The waves an RDNA card runs: 32 lanes at the least, 64 at the most.
+const RDNA_WAVES: (u32, u32) = (32, 64);
+
+/// The fresh translator as the command runs it.
+#[derive(Debug)]
+pub(crate) struct Translator {
+    /// What each translation is told.
+    options: Options,
+    /// The kept translations; none when the cache cannot be opened.
+    cache: Option<Cache>,
+}
+
+impl Translator {
+    /// The translator for this PC's card `gpu`, or for a host it knows
+    /// nothing of without one, keeping its translations under `cache`.
+    pub(crate) fn open(cache: &Path, gpu: Option<&Gpu>) -> Self {
+        let options = Options {
+            host: gpu.map_or_else(HostFacts::default, host_facts),
+            switches: lower_switches(|name| std::env::var(name).ok()),
+        };
+        let cache = Cache::open(cache, &fingerprint(&options)).ok();
+        Self { options, cache }
+    }
+
+    /// The translation of the container `data`, or why it is refused, and
+    /// whether it was kept before.
+    pub(crate) fn translate(&self, data: &[u8]) -> (Result<HostProgram, String>, bool) {
+        match &self.cache {
+            Some(cache) => cache.translate(data, &self.options),
+            None => (
+                translate(data, &self.options).map_err(|error| error.to_string()),
+                false,
+            ),
+        }
+    }
+}
+
+/// What the translator is told of the card `gpu`: its widest wave; the
+/// float forms its vendor's own operations stand for, as the switches set
+/// them; and the null slot and raw twins of the largest view heap a trial
+/// makes: 2^22 views with raw twins unless `RAVANA_RAW_VIEWS` is 0, else
+/// 2^21, else the million views capped cards take.
+fn host_facts(gpu: &Gpu) -> HostFacts {
+    let capabilities = device_capabilities(gpu.device());
+    let vendor = gpu.vendor().ok();
+    let lanes = (capabilities.wave_lanes_min, capabilities.wave_lanes_max);
+    let switch = |name: &str| std::env::var(name).ok();
+    let float_forms = match vendor {
+        Some(Vendor::Amd) if lanes == RDNA_WAVES => {
+            rdna_float(switch("RAVANA_RDNA_FLOAT").as_deref())
+        }
+        Some(Vendor::Nvidia) => host_float(switch("RAVANA_HOST_FLOAT").as_deref()),
+        _ => 0,
+    };
+    let twins = switch("RAVANA_RAW_VIEWS").as_deref() != Some("0");
+    let (null_slot, raw_twins) = if twins && DescriptorHeap::new(gpu, TWINNED_VIEWS).is_ok() {
+        (TWINNED_VIEWS - 1, TWIN_BASE)
+    } else if DescriptorHeap::new(gpu, WHOLE_VIEWS).is_ok() {
+        (WHOLE_VIEWS - 1, 0)
+    } else {
+        (CAPPED_VIEWS - 1, 0)
+    };
+    HostFacts {
+        null_slot,
+        float_forms,
+        raw_twins,
+        widest_wave: capabilities.wave_lanes_max,
+    }
+}
+
+/// The root parameters and static samplers the binding of `program` asks
+/// for: its user data as root constants, rows of four; its root views in
+/// their space, the translator's own slots among them; the view heap as
+/// each of its tables of ordered views; and its immediate samplers.
+fn bound(program: &HostProgram) -> (Vec<Root>, Vec<HostSampler>) {
+    let finished = &program.finished;
+    let mut parameters = Vec::new();
+    if finished.user_dwords > 0 {
+        parameters.push(Root::Constants {
+            register: 0,
+            count: finished.user_dwords.next_multiple_of(4),
+        });
+    }
+    for (slots, kind) in [
+        (&finished.root_cbvs, RootView::Cbv),
+        (&finished.root_srvs, RootView::Srv),
+        (&finished.root_uavs, RootView::Uav),
+    ] {
+        parameters.extend(slots.iter().map(|&register| Root::View {
+            kind,
+            register,
+            space: ROOT_SPACE,
+        }));
+    }
+    parameters.extend(finished.ordered.iter().map(|table| Root::HeapViews {
+        first: table.space,
+        count: 1,
+    }));
+    let samplers = (0..)
+        .zip(&program.static_samplers)
+        .map(|(register, sampler)| {
+            let sampler = sampler.for_host(false);
+            HostSampler {
+                register,
+                filter: sampler.filter,
+                address: sampler.address,
+                mip_lod_bias: sampler.mip_lod_bias,
+                max_anisotropy: sampler.max_anisotropy,
+                comparison: sampler.comparison,
+                border: sampler.border,
+                min_lod: sampler.min_lod,
+                max_lod: sampler.max_lod,
+            }
+        })
+        .collect();
+    (parameters, samplers)
+}
+
+/// The values the input assembler gives the vertex program `container`:
+/// its input signature's elements that are no system values.
+///
+/// # Errors
+///
+/// Returns an error when the container or its input signature does not
+/// read.
+fn vertex_inputs(container: &[u8]) -> Result<Vec<VertexInput>> {
+    let parsed = Container::parse(container)?;
+    let elements = console_signature::elements(parsed.part(Tag::ISG1))?;
+    Ok(elements
+        .into_iter()
+        .map(|console| console.element)
+        .filter(|element| element.semantic == Semantic::Arbitrary)
+        .map(|element| VertexInput {
+            kind: match element.component {
+                Component::U32 => InputKind::Unsigned,
+                Component::I32 => InputKind::Signed,
+                Component::F32 => InputKind::Float,
+            },
+            columns: element.columns,
+            name: element.name,
+            index: element.index,
+        })
+        .collect())
+}
+
+/// Builds the pipeline of the translated program `program` alone on `gpu`:
+/// a compute program's own; a vertex or mesh program with a pixel program
+/// writing 0; a pixel program fed by a vertex program writing 0 to what it
+/// reads.
+///
+/// # Errors
+///
+/// Returns why the runtime or driver refuses it.
+pub(crate) fn build(gpu: &Gpu, program: &HostProgram) -> Result<()> {
+    let (parameters, samplers) = bound(program);
+    let container = program.finished.container.as_slice();
+    match program.kind {
+        Kind::Compute => {
+            ComputeProgram::from_dxil_sampled(gpu, container, &parameters, &samplers, true)?;
+        }
+        Kind::Vertex => {
+            let pixel = feeder::plain_pixel();
+            let inputs = vertex_inputs(container).context("reading the vertex inputs")?;
+            GraphicsProgram::vertex_sampled(
+                gpu,
+                [container, &pixel.container],
+                &inputs,
+                &parameters,
+                &samplers,
+                true,
+            )?;
+        }
+        Kind::Mesh => {
+            let pixel = feeder::plain_pixel();
+            GraphicsProgram::mesh_sampled(
+                gpu,
+                [container, &pixel.container],
+                (&parameters, &samplers),
+                true,
+            )?;
+        }
+        Kind::Pixel => {
+            let parsed = Container::parse(container)?;
+            let inputs = console_signature::elements(parsed.part(Tag::ISG1))?;
+            let elements: Vec<_> = inputs.into_iter().map(|console| console.element).collect();
+            let vertex = feeder::feeding(&elements);
+            GraphicsProgram::vertex_sampled(
+                gpu,
+                [&vertex.container, container],
+                &[],
+                &parameters,
+                &samplers,
+                true,
+            )?;
+        }
+        Kind::Geometry => {}
+    }
+    Ok(())
+}
