@@ -805,8 +805,10 @@ or 0 where the program cannot have it.
   register's old bits as the fill says.
 - A carry or borrow out is the lane's bit of the carry mask, whose dwords
   are missing as numbers. A carry in and the mask `v_cndmask_b32` selects by
-  must be masks the lane form follows, made by a compare, a carry or `EXEC`;
-  any other refuses as "a lane mask held as a number".
+  must be masks the lane form follows, made by a compare, a carry or `EXEC`.
+  Any other mask, in a compute program whose host lanes are the console's,
+  gives the lane its own bit of the number; elsewhere it refuses as "a lane
+  mask held as a number".
 - The relative moves pick by M0: reading, a chain of selects over every VGPR
   from the source on, 0 past the program's last; writing, every VGPR from
   the destination on takes the value where M0 picks it. `v_swap_b32`
@@ -846,8 +848,8 @@ spelled out:
 | `v_cubeid_f32`, `v_cubesc_f32`, `v_cubetc_f32`, `v_cubema_f32` | the face, the coordinates across and down it, and twice the major axis |
 | `v_div_scale_f32`, `v_div_fmas_f32`, `v_div_fixup_f32` | the scaling by 2^64 or 2^-64 and its VCC bit, then the special quotients |
 
-`v_div_fmas_f32` reads VCC as a mask the lane form follows; any other mask
-refuses as "a lane mask held as a number".
+`v_div_fmas_f32` reads VCC as a mask the lane form follows, or as above
+the lane's own bit of one it does not follow.
 
 The host facts name the forms the host's own operations already give, and
 those are not spelled out:

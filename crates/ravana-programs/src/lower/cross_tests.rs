@@ -7,14 +7,15 @@
 //! moved to a VGPR and its bits counted, the SCC of a save of EXEC that
 //! says whether some lane is set, and the saved EXEC. A program reading
 //! other lanes asks for waves of 32 lanes; one in waves of 64 is refused
-//! until the halves exchange.
+//! until the halves exchange. `EXEC` set from a number or a constant gives
+//! each lane its own bit.
 
 use super::card::{
     LANES, LOADED, STORED, UAV_VIEW, gpus_of_wave, lane_program, lanes_ran, lowered, validated,
     viewing,
 };
 use super::tests::walked_on;
-use crate::encode::{int, sop1, sop2, vgpr, vop1, vop3, vopc};
+use crate::encode::{LITERAL, int, sop1, sop2, vgpr, vop1, vop3, vop3_carry, vop3_three, vopc};
 
 /// The inline constant -1.
 const MINUS_ONE: u32 = 193;
@@ -127,6 +128,57 @@ fn masks_read_as_numbers() {
             assert_eq!(got.as_slice(), expected.as_slice(), "lane {lane}");
         }
     }
+}
+
+/// The words of a body using masks held as numbers: `EXEC` set from root
+/// constant 2, every other lane, then from a constant, the lanes below 16,
+/// each guarding a move; a select of 1 or 2 and a sum of 0, 0 and a carry
+/// in, both by root constant 2.
+fn held() -> Vec<u32> {
+    [
+        vec![
+            sop1("s_mov_b32", EXEC_LO, 2),
+            vop1("v_mov_b32", STORED, int(1)),
+            sop1("s_mov_b32", EXEC_LO, LITERAL),
+            0xFFFF,
+            vop1("v_mov_b32", STORED + 1, int(2)),
+            sop1("s_mov_b32", EXEC_LO, MINUS_ONE),
+        ],
+        vop3_three("v_cndmask_b32", STORED + 2, int(1), int(2), 2).to_vec(),
+        vop3_carry("v_add_co_ci_u32", STORED + 3, READS, [int(0), int(0), 2]).to_vec(),
+    ]
+    .concat()
+}
+
+/// Masks held as numbers: each lane writes where its own bit of `EXEC` is
+/// set and keeps its old value elsewhere, a select picks by its own bit of
+/// root constant 2 and a carry in is that bit, the host lanes made the
+/// console's.
+#[test]
+fn masks_held_as_numbers() {
+    let words = lane_program(&held(), &[STORED], None);
+    let native = viewing(&words, UAV_VIEW, LANES);
+    let output = validated(&native);
+    let lanes = lanes();
+    for mut gpu in gpus_of_wave(LANES) {
+        let ran = lanes_ran(&mut gpu, &output, CONSTANTS, &lanes, 1);
+        for (got, lane) in ran.iter().zip(0_u32..) {
+            let odd = lane & 1;
+            let expected = [odd, if lane < 16 { 2 } else { 0 }, 1 + odd, odd];
+            assert_eq!(got.as_slice(), expected.as_slice(), "lane {lane}");
+        }
+    }
+}
+
+/// A mask held as a number in a program in waves of 64 lanes, whose host
+/// lanes are not the console's, is refused.
+#[test]
+fn refuses_masks_held_as_numbers_in_waves_of_64() {
+    let words = lane_program(&held(), &[STORED], None);
+    let mut native = viewing(&words, UAV_VIEW, 2 * LANES);
+    native.wave64 = true;
+    let refusal = lowered(&native, false).unwrap_err();
+    assert_eq!(refusal.reason, "a lane mask held as a number");
 }
 
 /// A program reading other lanes asks for waves of 32 lanes; one that

@@ -17,9 +17,7 @@ use super::checks::{
     Want, among, check_all, check_folded, extreme, floats, half_toward_zero, host, is_nan, medians,
     narrow, program, turned,
 };
-use crate::encode::{
-    Random, SDWA, int, sdwa, sop1, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three,
-};
+use crate::encode::{Random, SDWA, int, sdwa, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three};
 
 /// The first VGPR of those a case writes and does not store.
 const SCRATCH: u32 = 12;
@@ -74,9 +72,6 @@ const SCALE_UP: u32 = 0x5F80_0000;
 
 /// The bits of 2^-64.
 const SCALE_DOWN: u32 = 0x1F80_0000;
-
-/// Why a lane mask held as a number is refused.
-const OPAQUE_MASK: &str = "a lane mask held as a number";
 
 /// The floats lanes are made of: zeros, ones, halves and other short
 /// numbers, large and small ones, the largest half and one past it, 1 and
@@ -1236,9 +1231,8 @@ fn host_forms_are_shorter() {
 }
 
 /// Float operations with modifiers their integer sources or results
-/// cannot take, selects and divisions by a lane mask held as a number,
-/// and the float operations not taken yet, with the reasons they refuse a
-/// store of the result.
+/// cannot take and the float operations not taken yet, with the reasons
+/// they refuse a store of the result.
 fn refusals() -> Vec<(Vec<u32>, &'static str)> {
     let carry = vop3_carry("v_add_co_u32", SCRATCH, CARRY, [A, B, 0]).to_vec();
     vec![
@@ -1278,33 +1272,12 @@ fn refusals() -> Vec<(Vec<u32>, &'static str)> {
             .concat(),
             INTEGER_RESULT,
         ),
-        (
-            [
-                vec![sop1("s_mov_b32", CARRY, int(0))],
-                Mods {
-                    neg: 1,
-                    ..Mods::NONE
-                }
-                .on(vop3_three("v_cndmask_b32", STORED, A, B, CARRY)),
-            ]
-            .concat(),
-            OPAQUE_MASK,
-        ),
-        (
-            [
-                vec![sop1("s_mov_b32", VCC_LO, int(0))],
-                vop3_three("v_div_fmas_f32", STORED, A, B, C).to_vec(),
-            ]
-            .concat(),
-            OPAQUE_MASK,
-        ),
         (vop3("v_ldexp_f32", STORED, A, B).to_vec(), "v_ldexp_f32"),
     ]
 }
 
-/// Modifiers an integer source or result cannot take, a lane mask held as
-/// a number and the float operations not taken yet each refuse a store of
-/// the result, by reason.
+/// Modifiers an integer source or result cannot take and the float
+/// operations not taken yet each refuse a store of the result, by reason.
 #[test]
 fn refuses_float_forms_it_does_not_take() {
     for (body, reason) in refusals() {

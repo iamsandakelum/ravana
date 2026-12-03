@@ -13,7 +13,8 @@ use crate::lanes::bdd::{Atom, Node};
 const CARRY_MASK: &str = "a lane mask from a carry";
 
 /// Why a lane boolean testing a mask held as a number, or a constant set
-/// of lanes, is refused: the lane would need its own bit of the number.
+/// of lanes, is refused where the host lanes are not the console's: the
+/// lane would need its own bit of the number.
 const OPAQUE_MASK: &str = "a lane mask held as a number";
 
 /// Why a lane boolean testing a variable the store does not hold is
@@ -67,13 +68,15 @@ impl Attempt<'_> {
 
     /// The lane boolean of the mask `op` reads through `field`, as a bit
     /// in the current block: the mask the lane form follows for its
-    /// dwords, both of them in a wave of 64 lanes; no lane for the null
-    /// SGPR.
+    /// dwords, both of them in a wave of 64 lanes; where the host lanes are
+    /// the console's, the lane's own bit of a mask it does not follow; no
+    /// lane for the null SGPR.
     ///
     /// # Errors
     ///
-    /// Refuses a mask the lane form does not follow, and returns why a
-    /// fact it tests cannot be had.
+    /// Refuses a mask the lane form does not follow where the host lanes
+    /// are not the console's, and returns why a fact it tests or the
+    /// number cannot be had.
     pub(super) fn mask_lane(&mut self, op: &Op, field: Field) -> Result<dxil::Value, &'static str> {
         let code = match field {
             Field::Scalar { code: NULL, .. } => return Ok(self.out.module.bool(false)),
@@ -88,7 +91,14 @@ impl Attempt<'_> {
         } else {
             lanes.masks.get(&low)
         };
-        let node = node.copied().ok_or(OPAQUE_MASK)?;
+        let Some(&node) = node else {
+            if self.console_lanes {
+                let word = self.number(low)?;
+                return Ok(self.own_bit(word));
+            }
+            self.held = true;
+            return Err(OPAQUE_MASK);
+        };
         self.lane(node)
     }
 
@@ -118,7 +128,8 @@ impl Attempt<'_> {
     /// lane's bit of a vector compare or carry result; an SCC, or a dword
     /// that is not 0; a lane-mask join's phi; true for whether some lane of
     /// the quad is in a mask, as the host runs a quad's helper lanes
-    /// itself.
+    /// itself; where the host lanes are the console's, the lane's own bit of
+    /// a mask held as a number or of a constant set of lanes.
     fn fact(&mut self, variable: u32) -> Result<dxil::Value, &'static str> {
         let Some((atom, _)) = self.lanes.store.atom_of(variable) else {
             return Err(UNKNOWN_FACT);
@@ -146,8 +157,29 @@ impl Attempt<'_> {
             },
             Atom::Join(value) => self.mask_join(value),
             Atom::Quad(_) => Ok(self.out.module.bool(true)),
-            Atom::Opaque(_) | Atom::Constant(_) => Err(OPAQUE_MASK),
+            Atom::Opaque(value) if self.console_lanes => {
+                let word = self.number(value)?;
+                Ok(self.own_bit(word))
+            }
+            Atom::Constant(lanes) if self.console_lanes => {
+                let word = self.int(u32::try_from(lanes & u64::from(u32::MAX)).unwrap_or(0));
+                Ok(self.own_bit(word))
+            }
+            Atom::Opaque(_) | Atom::Constant(_) => {
+                self.held = true;
+                Err(OPAQUE_MASK)
+            }
         }
+    }
+
+    /// Whether the lane's own bit of the mask dword `word` is set, in the
+    /// current block: the host lane, which is the console's, picks it.
+    fn own_bit(&mut self, word: dxil::Value) -> dxil::Value {
+        let lane = self.lane_index();
+        let shifted = self.binary(Binary::LShr, word, lane);
+        let bit = self.masked(shifted, 1);
+        let zero = self.int(0);
+        self.compare(Predicate::Ne, bit, zero)
     }
 
     /// The phi of the lane-mask join `value`, made the first time at the

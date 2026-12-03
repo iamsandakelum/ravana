@@ -154,11 +154,13 @@ pub struct Refusal {
 /// a join already declared missing is found missing again.
 pub fn lower_program(input: &LowerInput<'_>) -> Result<LowerOutput, Refusal> {
     let mut missing = BTreeMap::new();
+    let mut held = false;
     loop {
-        let attempt = Attempt::new(input, &missing).map_err(Failure::Refused);
+        let attempt = Attempt::new(input, &missing, held).map_err(Failure::Refused);
         match attempt.and_then(Attempt::run) {
             Ok(output) => return Ok(output),
             Err(Failure::Refused(refusal)) => return Err(refusal),
+            Err(Failure::ConsoleLanes) => held = true,
             Err(Failure::Retry { join, reason }) => {
                 if missing.insert(join, reason).is_some() {
                     return Err(Refusal {

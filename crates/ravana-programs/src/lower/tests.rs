@@ -587,7 +587,7 @@ pub(super) fn walked_on<R>(
         switches: LowerSwitches::default(),
     };
     let missing = BTreeMap::new();
-    let mut attempt = Attempt::new(&input, &missing).unwrap();
+    let mut attempt = Attempt::new(&input, &missing, false).unwrap();
     attempt.walk().unwrap();
     check(&prepared, &attempt)
 }

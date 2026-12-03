@@ -58,9 +58,6 @@ const PRESERVE: u32 = 2;
 /// The bits of a 24-bit factor.
 const LOW_24: u32 = 0xFF_FFFF;
 
-/// Why a lane mask held as a number is refused.
-const OPAQUE_MASK: &str = "a lane mask held as a number";
-
 /// The table's integer operations of one dword that fold.
 const TABLE: &[&str] = &[
     "v_mov_b32",
@@ -1154,10 +1151,9 @@ fn modifier_refusals() -> Vec<(Vec<u32>, &'static str)> {
     ]
 }
 
-/// A compare of doubles, lane masks held or read as numbers and an
-/// indexed scalar, with the reasons they refuse a store of the result.
+/// A compare of doubles, lane masks read as numbers and an indexed
+/// scalar, with the reasons they refuse a store of the result.
 fn other_refusals() -> Vec<(Vec<u32>, &'static str)> {
-    let number = vec![sop1("s_mov_b32", CARRY, 0)];
     vec![
         (
             vec![
@@ -1165,28 +1161,6 @@ fn other_refusals() -> Vec<(Vec<u32>, &'static str)> {
                 vop2("v_cndmask_b32", STORED, PAIR[0], LOADED + 1),
             ],
             "v_cmp_gt_f64",
-        ),
-        (
-            [
-                number.clone(),
-                vop3_three("v_cndmask_b32", STORED, PAIR[0], PAIR[1], CARRY).to_vec(),
-            ]
-            .concat(),
-            OPAQUE_MASK,
-        ),
-        (
-            [
-                number,
-                vop3_carry(
-                    "v_add_co_ci_u32",
-                    STORED,
-                    CARRY + 2,
-                    [PAIR[0], PAIR[1], CARRY],
-                )
-                .to_vec(),
-            ]
-            .concat(),
-            OPAQUE_MASK,
         ),
         (
             vec![
@@ -1199,8 +1173,8 @@ fn other_refusals() -> Vec<(Vec<u32>, &'static str)> {
 }
 
 /// A compare of doubles, modifiers an integer operation cannot take, a lane
-/// mask held or read as a number and an indexed scalar each refuse a store
-/// of the result, by name.
+/// mask read as a number and an indexed scalar each refuse a store of the
+/// result, by name.
 #[test]
 fn refuses_what_it_does_not_take() {
     for (body, reason) in modifier_refusals().into_iter().chain(other_refusals()) {

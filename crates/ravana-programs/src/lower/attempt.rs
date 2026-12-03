@@ -72,6 +72,9 @@ pub(super) enum Failure {
         /// Why it is missing.
         reason: &'static str,
     },
+    /// The program must be lowered again with the host lanes the
+    /// console's, as a lane needs its own bit of a mask held as a number.
+    ConsoleLanes,
 }
 
 /// The failure that refuses the program at byte `offset` for `reason`.
@@ -94,6 +97,10 @@ pub(super) struct DataJoin {
 
 /// One attempt's state.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about the program being lowered"
+)]
 pub(super) struct Attempt<'a> {
     /// The native program.
     pub(super) native: &'a native::Program,
@@ -205,13 +212,18 @@ pub(super) struct Attempt<'a> {
     /// The stage's 16-bit rows: a pixel program's inputs, or the others'
     /// per-vertex outputs.
     pub(super) half_rows: HalfRows,
+    /// Whether a lane boolean needed a mask held as a number or a constant
+    /// set of lanes, which give each lane its own bit only where the host
+    /// lanes are the console's.
+    pub(super) held: bool,
     /// The input rows a pixel program reads per vertex.
     pub(super) per_vertex: BTreeSet<u8>,
 }
 
 impl<'a> Attempt<'a> {
     /// A fresh attempt at the program `input` names, with the joins in
-    /// `missing` missing from the start.
+    /// `missing` missing from the start, its host lanes the console's where
+    /// `held` says a lane needs its own bit of a mask held as a number.
     ///
     /// # Errors
     ///
@@ -219,6 +231,7 @@ impl<'a> Attempt<'a> {
     pub(super) fn new(
         input: &LowerInput<'a>,
         missing: &'a BTreeMap<Value, &'static str>,
+        held: bool,
     ) -> Result<Self, Refusal> {
         let native = input.native;
         let shape = shape(native, input).map_err(|reason| Refusal { offset: 0, reason })?;
@@ -231,11 +244,12 @@ impl<'a> Attempt<'a> {
         let ir = &prepared.program;
         let console_lanes = native.stage == Stage::Cs
             && !ir.wave64
-            && ir
-                .blocks
-                .iter()
-                .flat_map(|block| &block.ops)
-                .any(|op| reads_lanes(op) || reads_mask_number(op, &prepared.lanes));
+            && (held
+                || ir
+                    .blocks
+                    .iter()
+                    .flat_map(|block| &block.ops)
+                    .any(|op| reads_lanes(op) || reads_mask_number(op, &prepared.lanes)));
         if console_lanes {
             out.wave_size = Some(CONSOLE_WAVE);
         }
@@ -282,6 +296,7 @@ impl<'a> Attempt<'a> {
             primitive_halves,
             half_rows: half_rows(&native.io, signatures),
             per_vertex: per_vertex_rows(&prepared.io),
+            held: false,
             blocks: vec![None; blocks],
             tails: vec![None; blocks],
             place: vec![usize::MAX; blocks],
@@ -314,7 +329,18 @@ impl<'a> Attempt<'a> {
     ///
     /// As [`Attempt::walk`].
     pub(super) fn run(mut self) -> Result<LowerOutput, Failure> {
-        self.walk()?;
+        if let Err(failure) = self.walk() {
+            let retry = matches!(failure, Failure::Refused(_))
+                && self.held
+                && !self.console_lanes
+                && self.native.stage == Stage::Cs
+                && !self.ir.wave64;
+            return Err(if retry {
+                Failure::ConsoleLanes
+            } else {
+                failure
+            });
+        }
         if self.native.stage == Stage::Ps
             && let Some(reason) = super::pixel::mixed_rows(&self.out.inputs)
         {
