@@ -1,0 +1,542 @@
+//! Emission with retries, the ladder. A program the first emission refuses
+//! for want of every lane of a console wave, or that comes out needing
+//! waves of 64 lanes on a host whose waves have 32, is emitted again on
+//! other forms in the order they pay off: without early-outs and without
+//! skips; in local waves where the allocation idiom is proven; without
+//! skips with scalars followed; with the branches around the blocks that
+//! needed every lane taken by the whole console wave; in local waves where
+//! the idiom is not proven; and with every mask read per host wave last.
+//! Every emission also tries the program with its loops' branches taken by
+//! each host wave, which wins where it lowers. A compute program refused
+//! for a lane mask read as data is widened around the blocks that needed
+//! every lane.
+
+use std::collections::BTreeSet;
+
+use super::console_signature::ConsoleSignatures;
+use super::switches::{LoopsWave, WaveLocal, WaveWide};
+use super::translate::{HostProgram, NO_WAVE32, Options, emit};
+use crate::front::FrontError;
+use crate::front::forms::{without_early_outs, without_skips};
+use crate::front::ir::{Exit, Program};
+use crate::lanes::regions::{Regions, Variant, loop_branches};
+use crate::lower::Refusal;
+use crate::lower::options::LowerModes;
+use crate::native::{self, Stage, StageIo};
+use crate::prepare::{Prepared, prepare_form};
+
+/// Why widening a program whose group holds several console waves, where
+/// the ladder does not allow groups, is refused.
+const GROUPS: &str = "wave-wide branches in a thread group of several console waves";
+
+/// Why widening a program whose console waves' halves would have to meet
+/// on their own is refused.
+const PAIRS: &str = "wave-wide branches whose halves would meet without the group";
+
+/// What local waves without the allocation idiom proven may give a lane
+/// otherwise than the console.
+pub const LOCAL_APPROXIMATE: &str =
+    "a console wave of 64 lowered as two waves of 32 without the allocation idiom proven";
+
+/// What local waves taking every mask and lane read per host wave may give
+/// a lane otherwise than the console.
+pub const ANY_MASK: &str =
+    "a console wave of 64 lowered as two waves of 32, every mask and lane read per half";
+
+/// The lanes of a console wave run as two host waves.
+const WIDE: u32 = 64;
+
+/// The lanes of the host waves that run it.
+const NARROW: u32 = 32;
+
+/// The digests of the scene kernels in groups of 64 threads the ladder
+/// widens when its switch is unset.
+const SCENE_KERNELS: [[u8; 16]; 10] = [
+    digest(b"581dab2cd8bcf22e5c964b98e90348d1"),
+    digest(b"2431bbe7dc154ad759d20bc954829c1c"),
+    digest(b"24126c14dc7619b082ef571296038890"),
+    digest(b"7099a57fded142613b44f410463d6be6"),
+    digest(b"f1f161e47eefa364691839fd7206ccf6"),
+    digest(b"4fa58320d761bf558120f92c19d384aa"),
+    digest(b"277f659e06f02ba2685aff1d0df03f5e"),
+    digest(b"b30a8c4ee58b40888561d52b15a80ae2"),
+    digest(b"e491942bdcb501473a9a4a00a0bd5933"),
+    digest(b"370e87ce062b9a4ded2aa790f9ea6bfd"),
+];
+
+/// The digest of the scene kernel in groups of 128 threads the ladder
+/// widens when its switch is unset.
+const SCENE_KERNEL_128: [u8; 16] = digest(b"50cf28328b58053da89a8da01aa123c6");
+
+/// The 16 bytes the 32 hexadecimal digits `hex` spell.
+const fn digest(hex: &[u8; 32]) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    let mut at = 0;
+    while at < 16 {
+        bytes[at] = nibble(hex[2 * at]) << 4 | nibble(hex[2 * at + 1]);
+        at += 1;
+    }
+    bytes
+}
+
+/// The value of the hexadecimal digit `digit`, 0 for another character.
+const fn nibble(digit: u8) -> u8 {
+    match digit {
+        b'0'..=b'9' => digit - b'0',
+        b'a'..=b'f' => digit - b'a' + 10,
+        _ => 0,
+    }
+}
+
+/// The rung of the ladder a program was translated on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Rung {
+    /// The program as built.
+    Plain,
+    /// Its loops' branches taken by each host wave.
+    LoopWide,
+    /// Without early-outs.
+    EarlyOuts,
+    /// Without skips.
+    Skips,
+    /// In local waves, the allocation idiom proven.
+    LocalExact,
+    /// Without skips, scalars followed.
+    DeepSkips,
+    /// With branches taken by the whole console wave.
+    Widened,
+    /// In local waves, the allocation idiom not proven.
+    LocalApproximate,
+    /// In local waves with every mask read per host wave.
+    AnyMask,
+    /// Widened for a lane mask read as data.
+    MaskWidened,
+}
+
+impl Rung {
+    /// Its name in reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::LoopWide => "loops taken by each host wave",
+            Self::EarlyOuts => "without early-outs",
+            Self::Skips => "without skips",
+            Self::LocalExact => "local waves, the idiom proven",
+            Self::DeepSkips => "without skips, scalars followed",
+            Self::Widened => "widened",
+            Self::LocalApproximate => "local waves, the idiom not proven",
+            Self::AnyMask => "local waves, every mask per host wave",
+            Self::MaskWidened => "widened for a lane mask read as data",
+        }
+    }
+}
+
+/// One emission's outcome: the host program or the refusal, and the blocks
+/// where code needed every lane of a console wave and did not have them.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Emitted {
+    /// The host program, or why not.
+    pub(super) outcome: Result<HostProgram, Refusal>,
+    /// The blocks that needed every lane.
+    pub(super) needs: BTreeSet<usize>,
+    /// Whether the loop-wide retry gave it.
+    pub(super) loop_wide: bool,
+}
+
+impl Emitted {
+    /// Whether it is a program a host whose waves have `widest` lanes
+    /// runs: not one needing waves of 64 on a host of 32.
+    fn usable(&self, widest: u32) -> bool {
+        self.outcome
+            .as_ref()
+            .is_ok_and(|program| !(program.finished.wave_size == Some(WIDE) && widest == NARROW))
+    }
+
+    /// Whether it is stuck for want of every lane: a program needing waves
+    /// of 64, or refused for code that needed every lane.
+    fn stuck(&self) -> bool {
+        match &self.outcome {
+            Ok(program) => program.finished.wave_size == Some(WIDE),
+            Err(refusal) => refusal.needs_every_lane(),
+        }
+    }
+}
+
+/// The ladder of one container's program.
+pub(crate) struct Ladder<'a> {
+    /// The native program.
+    pub(crate) native: &'a native::Program,
+    /// Its console signatures.
+    pub(crate) signatures: &'a ConsoleSignatures,
+    /// The host and switches.
+    pub(crate) options: &'a Options,
+    /// The container's digest.
+    pub(crate) digest: [u8; 16],
+    /// Whether the container holds its program in an `ACCC` part only.
+    pub(crate) accc_only: bool,
+}
+
+impl Ladder<'_> {
+    /// The threads of the program's group.
+    fn group(&self) -> u32 {
+        match &self.native.io {
+            StageIo::Compute(dispatch) => {
+                dispatch.threads.iter().map(|&count| count.max(1)).product()
+            }
+            _ => 1,
+        }
+    }
+
+    /// Whether the program runs its console waves of 64 lanes as two host
+    /// waves of 32.
+    fn halves(&self) -> bool {
+        self.native.wave64 && self.options.host.widest_wave == NARROW
+    }
+
+    /// One lowering of `prepared` in `modes` and its host program.
+    fn emit_plain(&self, prepared: &Prepared, modes: LowerModes) -> Emitted {
+        emit(
+            self.native,
+            prepared,
+            self.signatures,
+            (self.options, modes),
+        )
+    }
+
+    /// One emission of `prepared` in `modes`: plainly, then, for a program
+    /// that needs a wave size, with its loops' branches taken by each host
+    /// wave, which wins where it lowers needing no wider waves.
+    fn emit(&self, prepared: &Prepared, modes: LowerModes) -> Emitted {
+        let plain = self.emit_plain(prepared, modes);
+        let Some(size) = plain
+            .outcome
+            .as_ref()
+            .ok()
+            .and_then(|program| program.finished.wave_size)
+        else {
+            return plain;
+        };
+        let applies = self.native.stage == Stage::Cs
+            && match self.options.ladder.loops {
+                LoopsWave::Never => false,
+                LoopsWave::Halves => self.halves(),
+                LoopsWave::Compute => true,
+            }
+            && prepared.lanes.host.is_empty();
+        if !applies {
+            return plain;
+        }
+        let loops: BTreeSet<usize> = loop_branches(&prepared.program, &prepared.lanes)
+            .into_iter()
+            .collect();
+        if loops.is_empty() {
+            return plain;
+        }
+        let Ok(formed) = prepare_form(
+            self.native,
+            prepared.program.clone(),
+            &prepared.lanes.wide,
+            &loops,
+        ) else {
+            return plain;
+        };
+        let retried = self.emit_plain(&formed, modes);
+        let widest = self.options.host.widest_wave;
+        let fits = retried.outcome.as_ref().is_ok_and(|program| {
+            program
+                .finished
+                .wave_size
+                .is_some_and(|wave| wave <= size && wave <= widest)
+        });
+        if fits {
+            Emitted {
+                loop_wide: true,
+                ..retried
+            }
+        } else {
+            plain
+        }
+    }
+
+    /// `program`, a form of the native program, readied in its plain lane
+    /// form; none where the front end does not take it.
+    fn readied(&self, program: Option<Program>) -> Option<Prepared> {
+        prepare_form(self.native, program?, &BTreeSet::new(), &BTreeSet::new()).ok()
+    }
+
+    /// The ladder over `prepared`, the program as built: its first
+    /// emission, and where that is stuck the other forms in turn; the
+    /// result and the rung that gave it.
+    pub(crate) fn run(&self, prepared: &Prepared) -> (Result<HostProgram, Refusal>, Rung) {
+        let first = self.emit(prepared, LowerModes::default());
+        let rung = if first.loop_wide {
+            Rung::LoopWide
+        } else {
+            Rung::Plain
+        };
+        let widest = self.options.host.widest_wave;
+        let mut found = None;
+        if first.stuck() && self.native.stage == Stage::Cs && self.halves() {
+            found = self.climb(prepared, &first);
+        }
+        let (result, rung) = match found {
+            Some((emitted, rung)) => (emitted.outcome, rung),
+            None => self.mask_widened(prepared, first.outcome, rung),
+        };
+        match result {
+            Ok(program) if program.finished.wave_size == Some(WIDE) && widest == NARROW => (
+                Err(Refusal {
+                    offset: 0,
+                    reason: NO_WAVE32,
+                }),
+                rung,
+            ),
+            other => (other, rung),
+        }
+    }
+
+    /// The rungs of the wave64 part of the ladder over `prepared`, its
+    /// first emission `first` stuck: the first usable emission and its
+    /// rung.
+    fn climb(&self, prepared: &Prepared, first: &Emitted) -> Option<(Emitted, Rung)> {
+        let widest = self.options.host.widest_wave;
+        let usable =
+            |emitted: Emitted, rung: Rung| emitted.usable(widest).then_some((emitted, rung));
+        let early = self.readied(without_early_outs(&prepared.program));
+        let skips = self.readied(without_skips(&prepared.program, false).0);
+        for (form, rung) in [(&early, Rung::EarlyOuts), (&skips, Rung::Skips)] {
+            if let Some(form) = form
+                && let Some(found) = usable(self.emit(form, LowerModes::default()), rung)
+            {
+                return Some(found);
+            }
+        }
+        let ladder = self.options.ladder;
+        let exact_only = first.outcome.as_ref().is_err_and(Refusal::exact_only);
+        let local = ladder.local != WaveLocal::Off && !exact_only;
+        let local_modes = LowerModes {
+            local: true,
+            ..LowerModes::default()
+        };
+        let forms = [early.as_ref(), skips.as_ref(), Some(prepared)];
+        if local {
+            for form in forms.iter().flatten() {
+                if idiom_holds(form)
+                    && let Some(found) = usable(self.emit(form, local_modes), Rung::LocalExact)
+                {
+                    return Some(found);
+                }
+            }
+        }
+        let deep = ladder
+            .deep_skips
+            .then(|| self.readied(without_skips(&prepared.program, true).0))
+            .flatten();
+        if let Some(deep) = &deep
+            && let Some(found) = usable(self.emit(deep, LowerModes::default()), Rung::DeepSkips)
+        {
+            return Some(found);
+        }
+        let wide_on = match ladder.wide {
+            WaveWide::Unset => self.scene_kernel(),
+            WaveWide::Every => true,
+            WaveWide::Never | WaveWide::MaskOnly => false,
+        };
+        let driver_loop = ladder.wide == WaveWide::Unset
+            && self.accc_only
+            && first
+                .outcome
+                .as_ref()
+                .is_err_and(Refusal::divergent_exchange);
+        if wide_on || driver_loop {
+            let base = [
+                deep.as_ref(),
+                skips.as_ref(),
+                early.as_ref(),
+                Some(prepared),
+            ]
+            .into_iter()
+            .flatten()
+            .next();
+            if let Some(base) = base
+                && let Some(found) = usable(
+                    self.widen(&base.program, driver_loop, wide_on),
+                    Rung::Widened,
+                )
+            {
+                return Some(found);
+            }
+        }
+        if ladder.local == WaveLocal::Idiom {
+            return None;
+        }
+        if local {
+            for form in forms.iter().flatten() {
+                if !idiom_holds(form)
+                    && let Some(found) =
+                        usable(self.emit(form, local_modes), Rung::LocalApproximate)
+                {
+                    return Some(inexact(found, LOCAL_APPROXIMATE));
+                }
+            }
+            let any = LowerModes {
+                local: true,
+                local_any: true,
+                ..LowerModes::default()
+            };
+            for form in forms.iter().flatten() {
+                if let Some(found) = usable(self.emit(form, any), Rung::AnyMask) {
+                    return Some(inexact(found, ANY_MASK));
+                }
+            }
+        }
+        None
+    }
+
+    /// Where `result`, the result so far on `rung`, is a compute program's
+    /// refusal of a lane mask read as data, the program widened around the
+    /// blocks that needed every lane where that lowers; else `result`.
+    fn mask_widened(
+        &self,
+        prepared: &Prepared,
+        result: Result<HostProgram, Refusal>,
+        rung: Rung,
+    ) -> (Result<HostProgram, Refusal>, Rung) {
+        let applies = self.native.stage == Stage::Cs
+            && self.options.ladder.wide != WaveWide::Never
+            && result.as_ref().is_err_and(Refusal::mask_as_data);
+        if !applies {
+            return (result, rung);
+        }
+        let widened = self.widen(&prepared.program, false, false);
+        if widened.outcome.is_ok() {
+            return (widened.outcome, Rung::MaskWidened);
+        }
+        (result, rung)
+    }
+
+    /// Whether the program is a scene kernel the ladder widens by default.
+    fn scene_kernel(&self) -> bool {
+        match self.group() {
+            64 => SCENE_KERNELS.contains(&self.digest),
+            128 => self.digest == SCENE_KERNEL_128,
+            _ => false,
+        }
+    }
+
+    /// `form` emitted with the per-lane branches around the blocks that
+    /// needed every lane taken by the whole console wave, added until
+    /// nothing is stuck or no branch is left to add; only one latch of the
+    /// console compiler's wave loop where `latch_only`. A group of several
+    /// console waves is taken only where `groups` allows it, its halves
+    /// then meeting on their own.
+    fn widen(&self, form: &Program, latch_only: bool, groups: bool) -> Emitted {
+        let group = self.group();
+        let halves = self.halves();
+        let allowed = self.native.stage == Stage::Cs
+            && (!halves || group == WIDE || (groups && group.is_multiple_of(WIDE)));
+        let refused = |reason| Emitted {
+            outcome: Err(Refusal { offset: 0, reason }),
+            needs: BTreeSet::new(),
+            loop_wide: false,
+        };
+        if !allowed {
+            return refused(GROUPS);
+        }
+        let pairs = halves && group > WIDE;
+        if pairs {
+            return refused(PAIRS);
+        }
+        let modes = LowerModes {
+            pairs,
+            ..LowerModes::default()
+        };
+        let mut wide = BTreeSet::new();
+        loop {
+            let prepared = match prepare_form(self.native, form.clone(), &wide, &BTreeSet::new()) {
+                Ok(prepared) => prepared,
+                Err(error) => return refused(front_reason(&error)),
+            };
+            let emitted = self.emit(&prepared, modes);
+            let stuck = match &emitted.outcome {
+                Err(refusal) => {
+                    refusal.needs_every_lane()
+                        || (refusal.mask_as_data() && !emitted.needs.is_empty())
+                }
+                Ok(program) => {
+                    program.finished.wave_size == Some(WIDE) && !emitted.needs.is_empty()
+                }
+            };
+            if !stuck {
+                return emitted;
+            }
+            let variant = Variant {
+                group: false,
+                pairs,
+            };
+            let around: Vec<usize> = Regions::of(&prepared.program, &prepared.lanes, variant)
+                .map_or_default(|regions| regions.around(&emitted.needs, &prepared.lanes))
+                .into_iter()
+                .filter(|block| !wide.contains(block))
+                .collect();
+            if around.is_empty() {
+                return emitted;
+            }
+            if latch_only && !(wide.is_empty() && around.len() == 1 && wave_latch(form, around[0]))
+            {
+                return emitted;
+            }
+            wide.extend(around);
+        }
+    }
+}
+
+/// The reason a front-end error gives a widening that cannot be made.
+const fn front_reason(error: &FrontError) -> &'static str {
+    match *error {
+        FrontError::Isa { reason, .. } => reason,
+        FrontError::Refusal { what, .. } => what,
+    }
+}
+
+/// `found` with `why` named among the forms some lane of its program may
+/// see differ from the console's.
+fn inexact((mut emitted, rung): (Emitted, Rung), why: &'static str) -> (Emitted, Rung) {
+    if let Ok(program) = &mut emitted.outcome
+        && !program.finished.inexact.contains(&why)
+    {
+        program.finished.inexact.push(why);
+        program.finished.inexact.sort_unstable();
+    }
+    (emitted, rung)
+}
+
+/// Whether `block` of `program` closes the console compiler's wave loop:
+/// it ends in `s_andn2_wrexec_b64` and `s_cbranch_scc1`, back to a block at
+/// or before it and on to one after.
+fn wave_latch(program: &Program, block: usize) -> bool {
+    let Some(body) = program.blocks.get(block) else {
+        return false;
+    };
+    let names: Vec<&str> = body
+        .ops
+        .iter()
+        .rev()
+        .take(2)
+        .map(|op| op.machine.name())
+        .collect();
+    let Exit::Branch { taken, not_taken } = body.exit else {
+        return false;
+    };
+    names == ["s_cbranch_scc1", "s_andn2_wrexec_b64"] && taken <= block && not_taken > block
+}
+
+/// Whether the allocation idiom is proven over `prepared`, so local waves
+/// give each lane what the console does but for the order of slots.
+fn idiom_holds(prepared: &Prepared) -> bool {
+    let _ = prepared;
+    false
+}
+
+#[cfg(test)]
+mod tests;

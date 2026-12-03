@@ -1,0 +1,426 @@
+//! The ladder on the card, for compute programs in console waves of 64
+//! lanes on a host whose waves have 32: a wave OR inside a branch some
+//! lanes take, skipped where no lane is left, refused as lowered, is
+//! translated without the skip, or with the branch taken by the whole
+//! console wave where the skip is a branch on SCC; LDS exchanged between
+//! the halves in a loop inside such a branch, which keeps waves of 64 as
+//! lowered, translated with the branch taken by the whole console wave; and
+//! a loop each lane leaves on its own, before a first-lane read, translated
+//! with its branch taken by each host wave.
+
+use std::collections::BTreeSet;
+
+use super::card::{gpus_of_wave, ran};
+use super::halves_tests::{
+    EXEC_LOW, LANE, RESULTS, THREADS, VALUE, WAVE, first_of, host, program, words,
+};
+use super::options::{LowerModes, LowerSwitches};
+use super::sections_tests::reduction;
+use super::{LowerInput, LowerOutput, lower};
+use crate::dxil::tests::signed;
+use crate::emit::console_signature::ConsoleSignatures;
+use crate::emit::ladder::{Ladder, Rung};
+use crate::emit::switches::{LadderSwitches, WaveLocal, WaveWide};
+use crate::emit::translate::{HostProgram, Options};
+use crate::encode::{LITERAL, ds, int, sop1, sop2, sopc, sopk, sopp, vgpr, vop1, vop2, vopc};
+use crate::lanes::regions::{Regions, Variant};
+use crate::lower::Refusal;
+use crate::native;
+use crate::prepare::prepare;
+
+/// The SGPR code of VCC's low dword.
+const VCC_LOW: u32 = 106;
+
+/// The SGPR pair a branch saves `EXEC` in.
+const BRANCH_SAVED: u32 = 24;
+
+/// The SGPR pair a loop saves `EXEC` in.
+const LOOP_SAVED: u32 = 26;
+
+/// The SGPR a section's OR is read into.
+const ORED: u32 = 40;
+
+/// The VGPR holding the bit each lane gives the OR.
+const BIT: u32 = 15;
+
+/// The VGPR a loop counts in.
+const COUNT: u32 = 14;
+
+/// The VGPR holding the rounds less one a lane's loop goes.
+const ROUNDS: u32 = 13;
+
+/// The SGPR a first-lane read after the loop reads into.
+const FIRST: u32 = 21;
+
+/// The VGPR holding the byte address of a thread's own LDS dword.
+const OWN: u32 = 9;
+
+/// The VGPR holding the byte address of the LDS dword of the thread 32
+/// lanes away, in the other half.
+const OTHER: u32 = 12;
+
+/// The VGPR an LDS read reads into.
+const GOT: u32 = 18;
+
+/// The SGPR a loop counts its rounds down in.
+const LEFT: u32 = 20;
+
+/// The rounds of the loop exchanging LDS.
+const ROUNDS_LEFT: u16 = 4;
+
+/// The words of a DS instruction `name` of data `data` at the address in
+/// `address`, its result in `destination`.
+fn shared(name: &str, destination: u32, address: u32, data: u32) -> [u32; 2] {
+    let [first, _] = ds(name, 0, 0, 0);
+    [first, address | (data << 8) | (destination << 24)]
+}
+
+/// The words of a program in which every lane writes its value at its LDS
+/// dword; the lanes below `s0`, in a branch skipped on the SCC of its
+/// `s_and_saveexec_b64`, four times write their value and add the value
+/// at the dword 32 lanes away to it; and then every lane writes its value
+/// and stores the one 32 lanes away beside its own.
+fn exchanging_below() -> Vec<u32> {
+    let rounds = [
+        shared("ds_write_b32", 0, OWN, VALUE).to_vec(),
+        shared("ds_read_b32", GOT, OTHER, 0).to_vec(),
+        vec![
+            sopp("s_waitcnt", 0),
+            vop2("v_add_nc_u32", VALUE, vgpr(GOT), VALUE),
+            sop2("s_sub_u32", LEFT, LEFT, int(1)),
+            sopc("s_cmp_lg_u32", LEFT, int(0)),
+        ],
+    ]
+    .concat();
+    let back = -i16::try_from(rounds.len() + 1).unwrap();
+    let inside = [
+        vec![sopk("s_movk_i32", LEFT, ROUNDS_LEFT)],
+        rounds,
+        vec![sopp("s_cbranch_scc1", back)],
+    ]
+    .concat();
+    [
+        vec![
+            vop2("v_lshlrev_b32", OWN, int(2), 0),
+            vop2("v_xor_b32", OTHER, LITERAL, 0),
+            32,
+            vop2("v_lshlrev_b32", OTHER, int(2), OTHER),
+        ],
+        shared("ds_write_b32", 0, OWN, VALUE).to_vec(),
+        vec![
+            sopp("s_waitcnt", 0),
+            vopc("v_cmp_gt_u32", 0, LANE),
+            sop1("s_and_saveexec_b64", BRANCH_SAVED, VCC_LOW),
+            sopp("s_cbranch_scc0", i16::try_from(inside.len()).unwrap()),
+        ],
+        inside,
+        vec![sop2("s_or_b64", EXEC_LOW, EXEC_LOW, BRANCH_SAVED)],
+        shared("ds_write_b32", 0, OWN, VALUE).to_vec(),
+        shared("ds_read_b32", RESULTS, OTHER, 0).to_vec(),
+        vec![
+            sopp("s_waitcnt", 0),
+            vop1("v_mov_b32", RESULTS + 1, vgpr(VALUE)),
+            vop1("v_mov_b32", RESULTS + 2, int(0)),
+            vop1("v_mov_b32", RESULTS + 3, int(0)),
+        ],
+    ]
+    .concat()
+}
+
+/// What each lane of a console wave stores as [`exchanging_below`] runs
+/// with `below` lanes in the branch, as the console's lockstep gives it:
+/// its partner's value and its own.
+fn exchanged(below: u32) -> Vec<[u32; 2]> {
+    let mut values: Vec<u32> = (0..WAVE).map(|lane| 3 * lane + 1).collect();
+    let mut shared = values.clone();
+    for _ in 0..ROUNDS_LEFT {
+        for lane in 0..WAVE.min(below) {
+            shared[lane as usize] = values[lane as usize];
+        }
+        let read: Vec<u32> = (0..WAVE).map(|lane| shared[(lane ^ 32) as usize]).collect();
+        for lane in 0..WAVE.min(below) {
+            let at = lane as usize;
+            values[at] = values[at].wrapping_add(read[at]);
+        }
+    }
+    (0..WAVE)
+        .map(|lane| [values[(lane ^ 32) as usize], values[lane as usize]])
+        .collect()
+}
+
+/// Spec 12 8.10.10: LDS exchanged between the halves in a loop inside a
+/// branch some lanes skip, then used after it, needs waves of 64 as
+/// lowered, the loop's blocks needed; the one branch around them is the
+/// skip, not the loop's own branch on SCC; widened, the program needs
+/// waves of 32, and each lane stores what the console's lockstep gives,
+/// for 0, 10, 32, 40 and 64 lanes in the branch.
+#[test]
+fn widens_lds_exchanged_in_a_branch() {
+    let native = program(&words(&exchanging_below()), WAVE, 4 * WAVE);
+    let prepared = prepare(&native).unwrap();
+    let lowered = lower(&LowerInput {
+        native: &native,
+        prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
+        host: host(),
+        switches: LowerSwitches::default(),
+        modes: LowerModes::default(),
+    });
+    assert_eq!(lowered.outcome.unwrap().finished.wave_size, Some(64));
+    assert!(!lowered.needs.is_empty());
+    let program = &prepared.program;
+    let branching = program
+        .blocks
+        .iter()
+        .position(|block| {
+            block
+                .ops
+                .iter()
+                .any(|op| op.machine.name() == "s_and_saveexec_b64")
+        })
+        .unwrap();
+    let regions = Regions::of(program, &prepared.lanes, Variant::default()).unwrap();
+    assert_eq!(regions.around(&lowered.needs, &prepared.lanes), [branching]);
+    let ladder = LadderSwitches {
+        local: WaveLocal::Off,
+        wide: WaveWide::Every,
+        deep_skips: false,
+        ..LadderSwitches::default()
+    };
+    let (made, rung) = laddered(&native, ladder);
+    assert_eq!(rung, Rung::Widened);
+    let made = made.unwrap();
+    assert_eq!(made.finished.wave_size, Some(32));
+    for below in [0, 10, 32, 40, 64] {
+        let expected = exchanged(below);
+        for found in stored_by(&made, WAVE, below) {
+            for (thread, got) in (0..WAVE).zip(found) {
+                let [partner, own] = expected[thread as usize];
+                assert_eq!(got, [partner, own, 0, 0], "thread {thread}, below {below}");
+            }
+        }
+    }
+}
+
+/// The words of a branch the lanes below `s0` take, skipped by
+/// `s_cbranch_execz` or, where `on_scc`, by `s_cbranch_scc0` on the SCC of
+/// its `s_and_saveexec_b64`, inside which each lane's bit, 1 shifted by
+/// half its console lane, goes into an OR over the console wave, which
+/// is stored.
+fn ored_below(on_scc: bool) -> Vec<u32> {
+    let inside = [
+        reduction("v_or_b32", BIT, 0, ORED),
+        vec![vop1("v_mov_b32", RESULTS, ORED)],
+    ]
+    .concat();
+    let skip = if on_scc {
+        "s_cbranch_scc0"
+    } else {
+        "s_cbranch_execz"
+    };
+    [
+        vec![
+            vop2("v_lshrrev_b32", COUNT, int(1), LANE),
+            vop1("v_mov_b32", BIT, int(1)),
+            vop2("v_lshlrev_b32", BIT, vgpr(COUNT), BIT),
+            vop1("v_mov_b32", RESULTS, int(0)),
+            vop1("v_mov_b32", RESULTS + 1, int(0)),
+            vop1("v_mov_b32", RESULTS + 2, int(0)),
+            vop1("v_mov_b32", RESULTS + 3, int(0)),
+            vopc("v_cmp_gt_u32", 0, LANE),
+            sop1("s_and_saveexec_b64", BRANCH_SAVED, VCC_LOW),
+            sopp(skip, i16::try_from(inside.len()).unwrap()),
+        ],
+        inside,
+        vec![sop2("s_or_b64", EXEC_LOW, EXEC_LOW, BRANCH_SAVED)],
+    ]
+    .concat()
+}
+
+/// The OR each lane below `below` of a console wave stores: its bits for
+/// half the lanes there, rounded up.
+fn ored(below: u32) -> u32 {
+    let bits = below.min(WAVE).div_ceil(2);
+    if bits >= 32 {
+        u32::MAX
+    } else {
+        (1 << bits) - 1
+    }
+}
+
+/// The ladder's result for `native` with the ladder's switches `ladder`,
+/// on a host whose waves have 32 lanes.
+fn laddered(
+    native: &native::Program,
+    ladder: LadderSwitches,
+) -> (Result<HostProgram, Refusal>, Rung) {
+    let options = Options {
+        host: host(),
+        switches: LowerSwitches::default(),
+        ladder,
+    };
+    let prepared = prepare(native).unwrap();
+    Ladder {
+        native,
+        signatures: &ConsoleSignatures::default(),
+        options: &options,
+        digest: [0; 16],
+        accc_only: false,
+    }
+    .run(&prepared)
+}
+
+/// The four dwords each thread of one group of `native`, as `made`
+/// translates it, stores with `s0` as its first root constant, as the card
+/// gives them; the program validated first.
+fn stored_by(made: &HostProgram, threads: u32, s0: u32) -> Vec<Vec<[u32; 4]>> {
+    assert_eq!(signed(&made.finished.container), made.finished.container);
+    let output = LowerOutput {
+        finished: made.finished.clone(),
+        user_data: made.user_words.clone(),
+        samplers: made.sampler_words.clone(),
+    };
+    let start = vec![0; 4 * threads as usize];
+    let mut user_data = [0; 8];
+    user_data[0] = s0;
+    gpus_of_wave(32)
+        .into_iter()
+        .map(|mut gpu| {
+            ran(&mut gpu, &output, &user_data, &start)
+                .chunks(4)
+                .map(|chunk| [chunk[0], chunk[1], chunk[2], chunk[3]])
+                .collect()
+        })
+        .collect()
+}
+
+/// Asserts that each thread of a group of one console wave running `made`
+/// stores the OR of the bits below `s0` where it is below `s0`, else 0, for
+/// `s0` 0, 1, 10, 33, 40 and 64.
+fn ors_below(made: &HostProgram) {
+    for below in [0, 1, 10, 33, 40, 64] {
+        for found in stored_by(made, WAVE, below) {
+            for (thread, got) in (0..WAVE).zip(found) {
+                let expected = if thread < below { ored(below) } else { 0 };
+                assert_eq!(got, [expected, 0, 0, 0], "thread {thread}, below {below}");
+            }
+        }
+    }
+}
+
+/// Spec 12 8.10.6: a wave OR inside `if (t < s0)`, skipped by a branch on
+/// the SCC of the branch's `s_and_saveexec_b64`, is refused as lowered,
+/// "a wave reduction where not every lane runs", its block needed; the
+/// branches around the needs are exactly that branch; the ladder, widening
+/// every program and without local waves, takes it by the whole console
+/// wave, and the program then needs waves of 32 and gives for 64, 40, 33,
+/// 10 and 1 threads in the branch 0xFFFFFFFF, 0x000FFFFF, 0x0001FFFF, 0x1F
+/// and 1, and 0 outside.
+#[test]
+fn widens_a_wave_or_in_a_branch() {
+    let native = program(&words(&ored_below(true)), WAVE, 0);
+    let prepared = prepare(&native).unwrap();
+    let lowered = lower(&LowerInput {
+        native: &native,
+        prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
+        host: host(),
+        switches: LowerSwitches::default(),
+        modes: LowerModes::default(),
+    });
+    let refusal = lowered.outcome.unwrap_err();
+    assert_eq!(refusal.reason, "a wave reduction where not every lane runs");
+    let program = &prepared.program;
+    let ors = program
+        .blocks
+        .iter()
+        .position(|block| {
+            block
+                .ops
+                .iter()
+                .any(|op| op.machine.name() == "v_permlanex16_b32")
+        })
+        .unwrap();
+    assert_eq!(lowered.needs, BTreeSet::from([ors]));
+    let branching = program
+        .blocks
+        .iter()
+        .position(|block| {
+            block
+                .ops
+                .iter()
+                .any(|op| op.machine.name() == "s_and_saveexec_b64")
+        })
+        .unwrap();
+    let regions = Regions::of(
+        program,
+        &prepared.lanes,
+        Variant {
+            group: false,
+            pairs: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(regions.around(&lowered.needs, &prepared.lanes), [branching]);
+    let ladder = LadderSwitches {
+        local: WaveLocal::Off,
+        wide: WaveWide::Every,
+        deep_skips: false,
+        ..LadderSwitches::default()
+    };
+    let (made, rung) = laddered(&native, ladder);
+    assert_eq!(rung, Rung::Widened);
+    let made = made.unwrap();
+    assert_eq!(made.finished.wave_size, Some(32));
+    ors_below(&made);
+}
+
+/// Spec 12 8.10.6: the same OR skipped by `s_cbranch_execz` is translated
+/// without the skip, its lanes outside the branch walking the region with
+/// `EXEC` clear, so every lane runs it and the halves exchange; the values
+/// are the same.
+#[test]
+fn drops_the_skip_around_a_wave_or() {
+    let native = program(&words(&ored_below(false)), WAVE, 0);
+    let (made, rung) = laddered(&native, LadderSwitches::default());
+    assert_eq!(rung, Rung::Skips);
+    let made = made.unwrap();
+    assert_eq!(made.finished.wave_size, Some(32));
+    ors_below(&made);
+}
+
+/// Spec 12 3.5: a loop each lane leaves after its console lane modulo 8
+/// rounds plus one, before a first-lane read the halves exchange, is
+/// translated with the loop's branch taken by each host wave, needing
+/// waves of 32: every thread of both console waves counts its own rounds
+/// and reads its console wave's first lane's value.
+#[test]
+fn takes_loops_by_each_host_wave() {
+    let looped = [
+        vop2("v_and_b32", ROUNDS, int(7), LANE),
+        vop1("v_mov_b32", COUNT, int(0)),
+        sop1("s_mov_b64", LOOP_SAVED, EXEC_LOW),
+        vop2("v_add_nc_u32", COUNT, int(1), COUNT),
+        vopc("v_cmp_le_u32", vgpr(COUNT), ROUNDS),
+        sop2("s_and_b64", EXEC_LOW, EXEC_LOW, VCC_LOW),
+        sopp("s_cbranch_execnz", -4),
+        sop1("s_mov_b64", EXEC_LOW, LOOP_SAVED),
+        vop1("v_readfirstlane_b32", FIRST, vgpr(VALUE)),
+        vop1("v_mov_b32", RESULTS, vgpr(COUNT)),
+        vop1("v_mov_b32", RESULTS + 1, FIRST),
+        vop1("v_mov_b32", RESULTS + 2, int(0)),
+        vop1("v_mov_b32", RESULTS + 3, int(0)),
+    ];
+    let native = program(&words(&looped), THREADS, 0);
+    let (made, rung) = laddered(&native, LadderSwitches::default());
+    assert_eq!(rung, Rung::LoopWide);
+    let made = made.unwrap();
+    assert_eq!(made.finished.wave_size, Some(32));
+    for found in stored_by(&made, THREADS, 0) {
+        for (thread, got) in (0..THREADS).zip(found) {
+            let rounds = (thread % WAVE) % 8 + 1;
+            let first = first_of(thread);
+            assert_eq!(got, [rounds, 3 * first + 1, 0, 0], "thread {thread}");
+        }
+    }
+}
