@@ -46,26 +46,37 @@ game's own code on your PC.
 
 <div align="center">
 
-### Built by one person, over weeks of work
+### One person. 26,000 shaders. No shortcuts.
 
 </div>
 
 > [!TIP]
-> **Thank you for being here.** Ravana is the work of a single developer. Every part
-> of it, from the loader and the console's platform services to the graphics layer
-> and the shader translator, was designed, measured and tested by one person, on
-> real hardware, over many weeks.
+> **Thank you for being here.** Ravana is the work of one developer, and none of it
+> was rushed.
 >
-> In a world full of vibe-coded ports thrown together in a weekend, Ravana is, as
+> The console's graphics chip runs more than **26,000 shader programs**, almost
+> **44 million machine instructions**, and not one of them can run on a PC as it is.
+> Each is taken apart instruction by instruction and rebuilt for your graphics card,
+> matching the console's arithmetic, rounding, half-precision maths and texture
+> formats wherever a PC card can. The whole set is translated again after every
+> change, batch after batch, every program checked by Microsoft's own shader
+> validator, until each one has the exact, lean shape a PC card runs fastest.
+>
+> Nothing is taken on trust. **More than 1,200 tests** run the translated code on a
+> software GPU and on a real RTX card and compare it lane by lane and pixel by pixel
+> with what the console's chip does, failing on the smallest difference. Pipelines
+> are built before you play so nothing stutters, pacing follows the game's own frame
+> rate, and memory goes where each kind of data runs fastest on a PC.
+>
+> In a world full of vibe-coded ports thrown together over a weekend, Ravana is, as
 > far as I know, the first AI-assisted port built the slow way: weeks of careful
-> design and lots of effort. We have gone to great lengths to make it a smooth PC
-> port with solid gameplay: steady pacing at the game's own frame rate, shaders and
-> pipelines built before you play, the keyboard and mouse beside the controller,
-> and every change checked on a real card before it lands.
+> design, measurement and testing, so that it runs smoothly and plays like it was
+> made for the PC.
 >
-> If you love this project and recognise the work that went into it, please
-> [sponsor it on GitHub](https://github.com/sponsors/iamsandakelum) and
-> [give it a star](https://github.com/iamsandakelum/ravana). It keeps the work going.
+> If Ravana matters to you and you recognise the work behind it, please
+> **[sponsor it on GitHub](https://github.com/sponsors/iamsandakelum)** and
+> **[give it a star](https://github.com/iamsandakelum/ravana)**. Every sponsor and
+> every star keeps one person's project going.
 
 <div align="center">
 
