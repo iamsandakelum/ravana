@@ -1347,10 +1347,19 @@ position to `SV_Position`, a parameter to the element its output entry's
 row names, the channels no element covers dropped, as nothing reads them.
 A 16-bit row's channels hold halves, each stored widened to a float, or
 extended for an integer element, in the element its layout gives (see
-16-bit rows below). A conditional or compressed export, the positions past
-the first (clip and cull distances), a primitive export and a dword
-stored to an element the console holds in 16 bits that the stage data
-gives 32 are refused; so is a parameter row no element covers.
+16-bit rows below). The second and third positions carry the clip and
+cull distances, packed as the console packs them: the clip distance
+elements by index, then the cull distance ones, each element's rows and
+columns in turn, so channel c of position n is the (4 × (n - 1) + c)-th
+of them, and a channel past them is dropped. A conditional or compressed
+export, the fourth position, distances beside a render target or viewport
+index or behind the console's misc vector of point size and indices
+(`PA_CL_VS_OUT_CNTL` bit 21), a primitive export and a dword stored to an
+element the console holds in 16 bits that the stage data gives 32 are
+refused; so is a parameter row no element covers. The clip tests draw on
+WARP and on the card: a clip distance of each corner's x clips the pixels
+of the target's left half, and a cull distance of -1 at every corner culls
+the triangle where one of 1 culls none.
 
 **Pixel programs.** `pixel.rs` gives a pixel program its position input,
 loaded from `SV_Position`, its front face, and its interpolation

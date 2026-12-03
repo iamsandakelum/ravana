@@ -175,17 +175,31 @@ fn vertex_exports_position_and_parameters() {
     }
 }
 
-/// What vertex exports refuse, by reason: positions past the first, a
-/// parameter row no element covers, and dwords stored to an output the
-/// console holds in 16 bits that the stage data gives 32.
+/// What vertex exports refuse, by reason: distances beside a render target
+/// index, a parameter row no element covers, and dwords stored to an
+/// output the console holds in 16 bits that the stage data gives 32.
 #[test]
 fn refuses_vertex_exports_it_cannot_take() {
     let mut narrow = signatures();
     narrow.outputs[1].half = true;
+    let mut indexed = signatures();
+    indexed.outputs.push(ConsoleElement {
+        element: Element {
+            component: Component::U32,
+            ..element(
+                "SV_RenderTargetArrayIndex",
+                Semantic::RenderTargetArrayIndex,
+                2,
+                1,
+            )
+            .element
+        },
+        half: false,
+    });
     let cases = [
         (
             exported(SECOND_POSITION),
-            signatures(),
+            indexed,
             "clip, cull or point-size exports",
         ),
         (
@@ -1183,4 +1197,88 @@ fn mesh_outputs_past_32_kib() {
         refusal.reason,
         "a mesh shader whose outputs pass the host's 32 KiB"
     );
+}
+
+/// A distance element `name` of `semantic` at row `row`, `columns`
+/// floats, its index `index`.
+fn distance(name: &str, semantic: Semantic, row: u32, columns: u8, index: u32) -> ConsoleElement {
+    let mut console = element(name, semantic, row, columns);
+    console.element.index = index;
+    console.element.interpolation = Interpolation::Linear;
+    console
+}
+
+/// The words exporting the vertex id as a float, then 0, 0 and 1, to the
+/// first position, then v1 to v4 to the second as its distances.
+fn with_distances() -> Vec<u32> {
+    [
+        vec![
+            vop1("v_cvt_f32_u32", 1, vgpr(0)),
+            vop1("v_mov_b32", 2, int(0)),
+            vop1("v_mov_b32", 3, int(0)),
+            vop1("v_mov_b32", 4, 0xF2),
+        ],
+        exp(POSITION, 0xF, [1, 2, 3, 4], false, false).to_vec(),
+        exp(SECOND_POSITION, 0xF, [1, 2, 3, 4], true, false).to_vec(),
+    ]
+    .concat()
+}
+
+/// A mesh program's four clip distances in its second position, a vertex
+/// program's two clip and two cull distances there, and a second position
+/// with no distance element to take it, take the validator, tidied and
+/// untidied; with the console's misc vector in the second position the
+/// distances are refused.
+#[test]
+fn exports_clip_and_cull_distances() {
+    let mut mesh_signatures = signatures();
+    mesh_signatures
+        .outputs
+        .push(distance("SV_ClipDistance", Semantic::ClipDistance, 2, 4, 0));
+    let mesh = [
+        exported(PARAMETER),
+        with_distances(),
+        vec![vop1("v_mov_b32", 7, LITERAL), 1 << 10 | 2 << 20],
+        exp(PRIMITIVE_TARGET, 0x1, [7, 7, 7, 7], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let mut mesh = mesh_program(&mesh, 64);
+    if let StageIo::Mesh(outputs) = &mut mesh.io {
+        outputs.clip_control = 0xF | 1 << 22;
+    }
+    let mut vertex_signatures = signatures();
+    vertex_signatures.outputs.extend([
+        distance("SV_ClipDistance", Semantic::ClipDistance, 2, 2, 0),
+        distance("SV_CullDistance", Semantic::CullDistance, 3, 2, 0),
+    ]);
+    let vertex_words = [
+        exported(PARAMETER),
+        with_distances(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let mut vertex = vertex_program(&vertex_words, &[(1, false)]);
+    if let StageIo::Vertex(outputs) = &mut vertex.io {
+        outputs.clip_control = 0x3 | 0xC << 8 | 1 << 22;
+    }
+    let bare = vertex_program(&vertex_words, &[(1, false)]);
+    for (native, signatures) in [
+        (&mesh, &mesh_signatures),
+        (&vertex, &vertex_signatures),
+        (&bare, &signatures()),
+    ] {
+        for untidied in [false, true] {
+            let output = lowered(native, signatures, untidied).unwrap();
+            assert_eq!(
+                signed(&output.finished.container),
+                output.finished.container
+            );
+        }
+    }
+    if let StageIo::Vertex(outputs) = &mut vertex.io {
+        outputs.clip_control |= 1 << 21;
+    }
+    let refusal = lowered(&vertex, &vertex_signatures, false).unwrap_err();
+    assert_eq!(refusal.reason, "clip, cull or point-size exports");
 }

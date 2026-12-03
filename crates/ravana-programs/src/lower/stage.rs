@@ -2,8 +2,9 @@
 //! stage gives a meaning reads the PC program's input of that meaning: a
 //! vertex's id or instance, or a channel of an attribute the input
 //! signature holds, loaded in the entry block. An export stores each
-//! channel it has in the output element its target names: the position, or
-//! the parameter row an output entry gives. A 16-bit row's channels hold
+//! channel it has in the output element its target names: the position,
+//! the clip and cull distances the next two positions carry, or the
+//! parameter row an output entry gives. A 16-bit row's channels hold
 //! halves, each stored widened in the element its layout gives.
 
 use super::attempt::{Attempt, Form};
@@ -13,7 +14,7 @@ use crate::dxil::op::Operation;
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
 use crate::dxil::{self, Binary, Cast};
 use crate::front::ir::Value;
-use crate::native::Stage;
+use crate::native::{Stage, StageIo};
 use crate::stage_io::Target;
 
 /// Why an attribute input no element holds is missing.
@@ -33,6 +34,14 @@ const CONDITIONAL: &str = "a conditional export";
 
 /// Why the exports of positions past the first are refused.
 const CLIP_CULL: &str = "clip, cull or point-size exports";
+
+/// `PA_CL_VS_OUT_CNTL`'s bit putting the point size, edge flag and render
+/// target and viewport indices in the second position, before the
+/// distances.
+const MISC_VECTOR: u32 = 1 << 21;
+
+/// The positions that carry clip and cull distances.
+const DISTANCES: std::ops::RangeInclusive<u8> = 1..=2;
 
 /// Why a primitive's export is refused.
 const PRIMITIVE: &str = "a primitive export";
@@ -234,6 +243,12 @@ impl Attempt<'_> {
                 }
                 Ok(())
             }
+            Target::Position(position) if DISTANCES.contains(&position) => {
+                for (id, row, column, bits) in self.distance_stores(position, channels)? {
+                    self.store_output(id, row, column, bits);
+                }
+                Ok(())
+            }
             Target::Position(_) => Err(CLIP_CULL),
             Target::Parameter(output) => {
                 if !(0..4).any(|channel| covering(&self.out.outputs, output.row, channel).is_some())
@@ -315,6 +330,9 @@ impl Attempt<'_> {
                         stores.push((id, 0, column, self.number(value)?));
                     }
                 }
+            }
+            Target::Position(position) if DISTANCES.contains(&position) => {
+                stores.extend(self.distance_stores(position, channels)?);
             }
             Target::Position(_) => return Err(CLIP_CULL),
             Target::Parameter(output) | Target::PrimitiveOutput(output) => {
@@ -490,6 +508,73 @@ impl Attempt<'_> {
         self.out
             .module
             .call_operation(self.current, function, Operation::Discard, &[outside]);
+    }
+
+    /// The stores of the distances `channels` of position `position`, the
+    /// second or the third, give, as (element, row, column, dword); a
+    /// channel past the distances is dropped.
+    ///
+    /// # Errors
+    ///
+    /// As [`Attempt::distance_entries`], and returns why a value is
+    /// missing.
+    fn distance_stores(
+        &mut self,
+        position: u8,
+        channels: [Option<Value>; 4],
+    ) -> Result<Vec<(usize, u32, u8, dxil::Value)>, &'static str> {
+        let entries = self.distance_entries()?;
+        let mut stores = Vec::new();
+        for (channel, value) in (0..).zip(channels) {
+            let at = usize::from(position - 1) * 4 + channel;
+            if let (Some(value), Some(&(id, row, column))) = (value, entries.get(at)) {
+                stores.push((id, row, column, self.number(value)?));
+            }
+        }
+        Ok(stores)
+    }
+
+    /// The clip and cull distances the second and third positions carry, in
+    /// the order the console packs them: the clip distances by index, then
+    /// the cull distances, each element's rows and columns in turn, as
+    /// (element, row, column); a position's channel c is entry 4 × (its
+    /// number - 1) + c.
+    ///
+    /// # Errors
+    ///
+    /// Refuses where the second position carries the console's misc
+    /// vector, or the outputs a render target or viewport index.
+    fn distance_entries(&self) -> Result<Vec<(usize, u32, u8)>, &'static str> {
+        let control = match &self.native.io {
+            StageIo::Vertex(vertex) => vertex.clip_control,
+            StageIo::Mesh(mesh) => mesh.clip_control,
+            _ => 0,
+        };
+        let outputs = &self.out.outputs;
+        let indices = outputs.iter().any(|element| {
+            matches!(
+                element.semantic,
+                Semantic::RenderTargetArrayIndex | Semantic::ViewportArrayIndex
+            )
+        });
+        if control & MISC_VECTOR != 0 || indices {
+            return Err(CLIP_CULL);
+        }
+        let mut entries = Vec::new();
+        for semantic in [Semantic::ClipDistance, Semantic::CullDistance] {
+            let mut elements: Vec<(usize, &Element)> = outputs
+                .iter()
+                .enumerate()
+                .filter(|(_, element)| element.semantic == semantic)
+                .collect();
+            elements.sort_by_key(|(_, element)| element.index);
+            for (id, element) in elements {
+                for row in 0..element.rows {
+                    entries.extend((0..element.columns).map(|column| (id, row, column)));
+                }
+            }
+        }
+        Ok(entries)
     }
 
     /// Stores the dword `bits` at output element `id`'s row `row` and

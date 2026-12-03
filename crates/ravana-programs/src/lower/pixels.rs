@@ -60,7 +60,11 @@ const ONE: u32 = 0xF2;
 const VCC_LOW: u32 = 106;
 
 /// An element `name` of `semantic` at row 0, four floats.
-fn element(name: &str, semantic: Semantic, interpolation: Interpolation) -> ConsoleElement {
+pub(super) fn element(
+    name: &str,
+    semantic: Semantic,
+    interpolation: Interpolation,
+) -> ConsoleElement {
     ConsoleElement {
         element: Element {
             name: name.to_owned(),
@@ -194,6 +198,17 @@ pub(super) fn validated_stage(
 /// The vertex program whose triangle, of corners (-1, -1), (4, -1) and
 /// (-1, 4) by its vertex id, covers the target.
 fn covering() -> LowerOutput {
+    covering_with(&[], Vec::new(), 0)
+}
+
+/// The covering vertex program with `after` exporting further positions
+/// after the first, the corner's x in v1 and y in v2, and `outputs` in its
+/// signature after the position, `clip_control` its distances.
+pub(super) fn covering_with(
+    after: &[u32],
+    outputs: Vec<ConsoleElement>,
+    clip_control: u32,
+) -> LowerOutput {
     let mut words = Vec::new();
     for (corner, axis) in [(1, 1), (2, 2)] {
         words.push(vopc("v_cmp_eq_u32", int(corner), 0));
@@ -206,7 +221,8 @@ fn covering() -> LowerOutput {
         ));
     }
     words.extend([vop1("v_mov_b32", 3, int(0)), vop1("v_mov_b32", 4, ONE)]);
-    words.extend(exp(POSITION, 0xF, [1, 2, 3, 4], true, false));
+    words.extend(exp(POSITION, 0xF, [1, 2, 3, 4], after.is_empty(), false));
+    words.extend_from_slice(after);
     words.push(sopp("s_endpgm", 0));
     let native = native::Program {
         stage: Stage::Vs,
@@ -222,17 +238,19 @@ fn covering() -> LowerOutput {
             user_sgprs: 0,
             fetch: false,
             vgpr_components: 0,
-            clip_control: 0,
+            clip_control,
         }),
         code: code(&words),
     };
+    let mut elements = vec![element(
+        "SV_Position",
+        Semantic::Position,
+        Interpolation::NoPerspective,
+    )];
+    elements.extend(outputs);
     let signatures = ConsoleSignatures {
         inputs: Vec::new(),
-        outputs: vec![element(
-            "SV_Position",
-            Semantic::Position,
-            Interpolation::NoPerspective,
-        )],
+        outputs: elements,
         primitives: Vec::new(),
     };
     validated_stage(&native, &signatures)
@@ -241,7 +259,17 @@ fn covering() -> LowerOutput {
 /// The dwords each pixel stores, row by row, `blocks` blocks of four,
 /// when `output`'s pixel program is drawn over the target on `gpu`.
 pub(super) fn pixels_ran(gpu: &mut Gpu, output: &LowerOutput, blocks: u32) -> Vec<Vec<u32>> {
-    let vertex = covering();
+    pixels_ran_after(gpu, (&covering(), output), blocks)
+}
+
+/// The dwords each pixel stores, row by row, `blocks` blocks of four,
+/// when `pixel`'s program is drawn over the target on `gpu` after
+/// `vertex`'s, 0 where no pixel is drawn.
+pub(super) fn pixels_ran_after(
+    gpu: &mut Gpu,
+    (vertex, output): (&LowerOutput, &LowerOutput),
+    blocks: u32,
+) -> Vec<Vec<u32>> {
     let parameters = [
         Root::Constants {
             register: 0,

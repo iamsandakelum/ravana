@@ -22,6 +22,8 @@ mod buffer_tests;
 mod card;
 #[cfg(test)]
 mod checks;
+#[cfg(test)]
+mod clip_tests;
 mod compare;
 #[cfg(test)]
 mod compare_tests;
