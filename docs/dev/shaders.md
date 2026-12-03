@@ -1265,6 +1265,17 @@ the direction (1, -v, -u), (-1, -v, u), (u, 1, v), (u, -1, -v), (u, -v, 1)
 or (-u, -v, -1) for faces 0 to 5. An offset word's six-bit fields, a byte
 apart, are the host's constant offsets where they lie in -8 to 7.
 
+With the `filter_3d` switch, off by default, a sample at level 0 of a
+volume through one immediate sampler that filters linearly, with no
+anisotropy, comparison or reduction, and clamps on every axis is filtered
+by hand: per axis the coordinate in texels less half a texel, the texel at
+its floor and the next, both clamped into the volume, and the fraction
+between; eight texel loads at level 0 blended along x, then y, then z. The
+static sampler stays bound either way. It is an experiment for the final
+composite's colour-grading volumes, where some runs came out unfiltered
+with every static part right: reads that bypass the sampler say whether
+the sampling fails.
+
 Refused: sampling a view for writing, "sampling a UAV"; a comparison at
 16-bit coordinates or of several channels; a gather of several channels,
 of a 1D or 3D image, or at the level derivatives would give, "a gather with
@@ -1704,8 +1715,12 @@ gathers of one channel at level 0 and of another at level 1 by hand; a
 cube's texel on each face, at level 0 and along face gradients two texels
 long; 2D samples along gradients, with and without a clamp; and a corner
 sampled through the heap sampler a uniform branch loaded. A sampler
-used plain and compared takes two slots of the same words. Each refusal
-must name its reason.
+used plain and compared takes two slots of the same words. A 4×4×4
+volume whose texel (x, y, z) holds (x, 10y, 100z, 1), sampled at level 0
+through the colour-grading sampler at four points, must give the
+trilinear value within 1% of 1 plus its size both through the sampler and
+filtered by hand, the hand-filtered program larger and its static sampler
+the same. Each refusal must name its reason.
 
 The lane tests run where the host's waves have 32 lanes, the card here.
 Every lane must store what a lane write left in it, the bits of a mask

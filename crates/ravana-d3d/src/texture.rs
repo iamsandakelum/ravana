@@ -5,10 +5,11 @@ use std::mem::ManuallyDrop;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_COPY_LOCATION,
-    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Resource,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
@@ -65,7 +66,8 @@ impl TexelFormat {
     }
 }
 
-/// An array of two-dimensional layers, of one level or more.
+/// An array of two-dimensional layers, of one level or more, or a volume
+/// of slices.
 #[derive(Debug)]
 pub struct Texture {
     /// The resource.
@@ -76,10 +78,12 @@ pub struct Texture {
     width: u32,
     /// Rows per layer.
     height: u32,
-    /// Layers.
+    /// Layers, or a volume's slices.
     layers: u32,
     /// Levels, each half the size of the one before.
     levels: u32,
+    /// Whether its layers are a volume's slices, one subresource a level.
+    volume: bool,
 }
 
 impl Texture {
@@ -103,9 +107,36 @@ impl Texture {
     pub fn with_levels(
         gpu: &Gpu,
         format: TexelFormat,
-        [width, height, layers]: [u32; 3],
+        size: [u32; 3],
         levels: u32,
         unordered: bool,
+    ) -> D3dResult<Self> {
+        Self::made(gpu, format, (size, levels), unordered, false)
+    }
+
+    /// A volume of `depth` slices of `width` by `height` texels and one
+    /// level, which programs read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime refuses the texture.
+    pub fn volume(gpu: &Gpu, format: TexelFormat, size: [u32; 3]) -> D3dResult<Self> {
+        Self::made(gpu, format, (size, 1), false, true)
+    }
+
+    /// A texture of `levels` levels whose first is `width` by `height`
+    /// texels by `layers` layers, or by `layers` slices of a volume where
+    /// `volume`, which programs read and, when `unordered`, write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime refuses the texture.
+    fn made(
+        gpu: &Gpu,
+        format: TexelFormat,
+        ([width, height, layers], levels): ([u32; 3], u32),
+        unordered: bool,
+        volume: bool,
     ) -> D3dResult<Self> {
         let properties = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -118,7 +149,11 @@ impl Texture {
             D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | D3D12_RESOURCE_FLAG_NONE
         };
         let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Dimension: if volume {
+                D3D12_RESOURCE_DIMENSION_TEXTURE3D
+            } else {
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            },
             Alignment: 0,
             Width: u64::from(width),
             Height: height,
@@ -150,6 +185,7 @@ impl Texture {
             height,
             layers,
             levels,
+            volume,
         })
     }
 
@@ -173,13 +209,14 @@ impl Texture {
         &self.resource
     }
 
-    /// Where each layer of level `level` sits in a buffer copy, and the
-    /// buffer's size.
+    /// Where each layer of level `level` sits in a buffer copy, a volume's
+    /// slices together, and the buffer's size.
     fn footprints(&self, gpu: &Gpu, level: u32) -> (Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, u64) {
         let desc = unsafe { self.resource.GetDesc() };
-        let mut layouts = Vec::with_capacity(self.layers as usize);
+        let subresources = if self.volume { 1 } else { self.layers };
+        let mut layouts = Vec::with_capacity(subresources as usize);
         let mut total = 0;
-        for layer in 0..self.layers {
+        for layer in 0..subresources {
             let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
             let mut size = 0;
             unsafe {
@@ -242,7 +279,8 @@ impl Texture {
         }
         let (layouts, total) = self.footprints(gpu, level);
         let staging = Buffer::committed(gpu, MemoryKind::Upload, total, false)?;
-        for (layout, layer) in layouts.iter().zip(texels.chunks(row * height as usize)) {
+        let per_layout = if self.volume { rows } else { height as usize };
+        for (layout, layer) in layouts.iter().zip(texels.chunks(row * per_layout)) {
             for (line, bytes) in (0_u64..).zip(layer.chunks(row)) {
                 let offset = layout.Offset + line * u64::from(layout.Footprint.RowPitch);
                 let offset = usize::try_from(offset).map_err(|_| D3dError::Range("offset"))?;

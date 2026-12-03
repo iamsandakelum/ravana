@@ -35,6 +35,10 @@ pub struct HostFacts {
 
 /// The switches a lowering reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent switches, each one setting"
+)]
 pub struct LowerSwitches {
     /// The clean-up passes and the lowering's shortcuts.
     pub optimisation: Optimisation,
@@ -49,6 +53,10 @@ pub struct LowerSwitches {
     /// Whether a pixel program whose console tests depth before it runs,
     /// and which writes no depth or stencil, asks the host for the same.
     pub early_depth: bool,
+    /// Whether a sample at level 0 of a volume through one immediate sampler
+    /// that filters linearly and clamps reads eight texels and blends them
+    /// in the program, rather than through the sampler.
+    pub filter_3d: bool,
 }
 
 impl Default for LowerSwitches {
@@ -59,6 +67,7 @@ impl Default for LowerSwitches {
             strict_joins: false,
             f16_nearest: false,
             early_depth: false,
+            filter_3d: false,
         }
     }
 }

@@ -12,9 +12,11 @@ use super::attempt::Attempt;
 use super::image::{DIMENSION, Shape};
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::{self, Binary, Cast, Predicate};
+use crate::emit::samplers::StaticSampler;
 use crate::front::ir::Op;
 use crate::isa::fields::Memory;
 use crate::native::Stage;
+use crate::trace::{Role, Source};
 
 /// Why sampling through a view for writing is refused.
 const SAMPLED_UAV: &str = "sampling a UAV";
@@ -52,6 +54,16 @@ const FLAT: u32 = 2;
 
 /// The texture kind code of a cube.
 const CUBE: u32 = 5;
+
+/// The texture kind code of a volume.
+const VOLUME: u32 = 4;
+
+/// The host's filters a sample filtered by hand may name: minification and
+/// magnification linear, the levels' either way.
+const LINEAR_FILTERS: [u32; 2] = [0x14, 0x15];
+
+/// The host's address mode that clamps to the edge.
+const CLAMP: u32 = 3;
 
 /// The texture kind codes of 1D and 2D arrays.
 const ARRAYS: [u32; 2] = [6, 7];
@@ -291,6 +303,13 @@ impl Attempt<'_> {
             offsets: self.offsets(op, memory, (shape, layout), form.offset)?,
         };
         let channels = match sampling {
+            Sampling::Level(Level::Zero) if self.hand_filtered(shape) => {
+                let texel = self.filtered_by_hand(texture, inputs.coordinates);
+                (0..4)
+                    .filter(|&channel| (mask >> channel) & 1 == 1)
+                    .map(|channel| texel[channel])
+                    .collect()
+            }
             Sampling::Level(level) => {
                 let level = match level {
                     Level::Zero => self.float_constant(0),
@@ -417,6 +436,91 @@ impl Attempt<'_> {
             Operation::CalculateLod,
             &[texture, sampler, x, y, z, clamped],
         )
+    }
+
+    /// Whether a sample at level 0 of an image of `shape` is filtered by
+    /// hand: where the switch asks for it, of a volume through one immediate
+    /// sampler that filters linearly, with no anisotropy, comparison or
+    /// reduction, and clamps on every axis.
+    fn hand_filtered(&self, shape: Shape) -> bool {
+        if !self.switches.filter_3d || shape.kind != VOLUME {
+            return false;
+        }
+        let Some(Source::Constant(words)) = self.descriptor(Role::Sampler) else {
+            return false;
+        };
+        let Some(words) = words
+            .get(..4)
+            .and_then(|words| <[u32; 4]>::try_from(words).ok())
+        else {
+            return false;
+        };
+        let sampler = StaticSampler::decode(words, false);
+        LINEAR_FILTERS.contains(&sampler.filter) && sampler.address == [CLAMP; 3]
+    }
+
+    /// The four channels of the volume `texture` at `coordinates` filtered
+    /// by hand at level 0: per axis the coordinate in texels less half a
+    /// texel, the texel at its floor and the next, both clamped into the
+    /// volume, and the fraction between them; the eight texels blended
+    /// along x, then y, then z, each `a + (b - a) × fraction`.
+    fn filtered_by_hand(
+        &mut self,
+        texture: dxil::Value,
+        coordinates: [dxil::Value; 4],
+    ) -> [dxil::Value; 4] {
+        let types = self.out.types;
+        let zero = self.int(0);
+        let one = self.int(1);
+        let half = self.float_constant(HALF);
+        let size = self.size_of(texture, zero);
+        let mut texels = [[zero; 2]; 3];
+        let mut fractions = [half; 3];
+        for ((axis, coordinate), (texel, fraction)) in (0..3)
+            .zip(coordinates)
+            .zip(texels.iter_mut().zip(fractions.iter_mut()))
+        {
+            let extent = self.out.module.extract(self.current, size, axis);
+            let scale = self
+                .out
+                .module
+                .cast(self.current, Cast::UiToFp, extent, types.float);
+            let scaled = self.binary(Binary::FMul, coordinate, scale);
+            let centred = self.binary(Binary::FSub, scaled, half);
+            let floor = self.float_unary(Operation::RoundNi, centred);
+            *fraction = self.binary(Binary::FSub, centred, floor);
+            let lower = self
+                .out
+                .module
+                .cast(self.current, Cast::FpToSi, floor, types.int);
+            let upper = self.binary(Binary::Add, lower, one);
+            let last = self.binary(Binary::Sub, extent, one);
+            *texel = [self.within(lower, last), self.within(upper, last)];
+        }
+        let corners: Vec<[dxil::Value; 4]> = (0..8_usize)
+            .map(|corner| {
+                let at = [0, 1, 2].map(|axis| texels[axis][(corner >> axis) & 1]);
+                let texel = self.texture_load(texture, zero, at);
+                [0, 1, 2, 3].map(|channel| self.out.module.extract(self.current, texel, channel))
+            })
+            .collect();
+        [0, 1, 2, 3].map(|channel| {
+            let mut row: Vec<dxil::Value> = corners.iter().map(|corner| corner[channel]).collect();
+            for fraction in fractions {
+                row = row
+                    .chunks(2)
+                    .map(|pair| self.blended(pair[0], pair[1], fraction))
+                    .collect();
+            }
+            row[0]
+        })
+    }
+
+    /// `a + (b - a) × fraction`, in the current block.
+    fn blended(&mut self, a: dxil::Value, b: dxil::Value, fraction: dxil::Value) -> dxil::Value {
+        let step = self.binary(Binary::FSub, b, a);
+        let part = self.binary(Binary::FMul, step, fraction);
+        self.binary(Binary::FAdd, a, part)
     }
 
     /// The four coordinates of the sampling instruction `op`, whose memory

@@ -6,7 +6,9 @@
 //! filter blends four texels, with an offset, at 16-bit coordinates and as
 //! halves; comparisons, gathers at level 0 and at a level by hand, a cube's
 //! faces, samples along gradients, and samples through the heap sampler a
-//! branch chose. What is refused gives its reason.
+//! branch chose; and a volume sampled at level 0 through a sampler that
+//! filters linearly, by the host and by hand where the switch asks. What
+//! is refused gives its reason.
 
 use ravana_d3d::{SamplerState, TexelFormat, TextureView};
 
@@ -308,6 +310,113 @@ fn sampling_program(words: &[u32], entries: &[Entry]) -> native::Program {
         threads: [32, 1, 1],
     });
     program
+}
+
+/// The points the hand-filter test samples the volume at.
+const GRADED_POINTS: [[f32; 3]; 4] = [
+    [0.3, 0.55, 0.8],
+    [0.125, 0.125, 0.125],
+    [0.01, 0.99, 0.5],
+    [0.7, 0.2, 0.33],
+];
+
+/// The side of the hand-filter test's volume.
+const GRADED_SIDE: u32 = 4;
+
+/// The texels of the hand-filter test's volume, four floats each: texel
+/// (x, y, z) holds (x, 10y, 100z, 1).
+fn graded() -> Vec<u8> {
+    (0..GRADED_SIDE)
+        .flat_map(|z| (0..GRADED_SIDE).flat_map(move |y| (0..GRADED_SIDE).map(move |x| [x, y, z])))
+        .flat_map(|[x, y, z]| [x, 10 * y, 100 * z, 1].map(small))
+        .flat_map(f32::to_le_bytes)
+        .collect()
+}
+
+/// The trilinear value at `point` of channel `channel` of [`graded`]: as
+/// the texels grow linearly along each axis, the channel's scale times the
+/// coordinate in texels less half a texel, clamped into the volume.
+fn trilinear(point: [f32; 3], channel: usize) -> f32 {
+    let side = small(GRADED_SIDE);
+    let along = |axis: usize| (point[axis] * side - 0.5).clamp(0.0, side - 1.0);
+    match channel {
+        0 => along(0),
+        1 => 10.0 * along(1),
+        2 => 100.0 * along(2),
+        _ => 1.0,
+    }
+}
+
+/// A sample at level 0 of a 4×4×4 volume through the colour-grading
+/// sampler, linear and clamping with point levels, at four points: with
+/// the switch the program differs and is larger, its static sampler the
+/// same, and both forms give the trilinear value within 1% of 1 + its
+/// size, on WARP and on the card.
+#[test]
+fn volumes_filtered_by_hand() {
+    let texels = graded();
+    let views = [HeapView {
+        slot: TABLE,
+        writable: false,
+        held: Held::Texture(
+            TexelFormat::Rgba32Float,
+            [GRADED_SIDE; 3],
+            TextureView::Volume,
+            &texels,
+        ),
+    }];
+    let body = [
+        loaded(1),
+        immediate(FIRST_SAMPLER, LINEAR),
+        sample(
+            "image_sample_lz",
+            [STORED, LOADED + 1, 0, FIRST_SAMPLER],
+            [VOLUME, 0xF],
+            (false, false),
+        ),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = sampling_program(&words, &[(ResourceKind::Srv, 0, 0)]);
+    let plain = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let by_hand = validated_with(
+        &native,
+        HostFacts::default(),
+        LowerSwitches {
+            filter_3d: true,
+            ..LowerSwitches::default()
+        },
+    );
+    assert_ne!(plain.finished.container, by_hand.finished.container);
+    assert!(by_hand.finished.container.len() > plain.finished.container.len());
+    assert_eq!(plain.samplers, by_hand.samplers);
+    let lanes: Vec<[u32; 4]> = (0..32_usize)
+        .map(|lane| {
+            let [x, y, z] = GRADED_POINTS[lane % 4];
+            [
+                u32::try_from(lane).unwrap(),
+                x.to_bits(),
+                y.to_bits(),
+                z.to_bits(),
+            ]
+        })
+        .collect();
+    for mut gpu in gpus() {
+        for output in [&plain, &by_hand] {
+            let ran = lanes_ran_sampling(&mut gpu, output, &USER_DATA, (&lanes, 1), (&views, &[]));
+            for (got, lane) in ran.iter().zip(0_usize..) {
+                let point = GRADED_POINTS[lane % 4];
+                for (channel, &bits) in got.iter().enumerate() {
+                    let value = f32::from_bits(bits);
+                    let wanted = trilinear(point, channel);
+                    assert!(
+                        (value - wanted).abs() <= 0.01 * (1.0 + wanted.abs()),
+                        "lane {lane} channel {channel}: {value} for {wanted}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Checks that every lane of a lane program running `body` through a table

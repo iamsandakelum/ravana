@@ -634,8 +634,12 @@ fn run(
 fn resource(gpu: &mut Gpu, view: &HeapView<'_>) -> Resource {
     match view.held {
         Held::Buffer(_, dwords) => Resource::Buffer(filled(gpu, dwords, VIEW_BYTES)),
-        Held::Texture(format, size, _, texels) => {
-            let texture = Texture::new(gpu, format, size, view.writable).unwrap();
+        Held::Texture(format, size, seen, texels) => {
+            let texture = if seen == TextureView::Volume {
+                Texture::volume(gpu, format, size).unwrap()
+            } else {
+                Texture::new(gpu, format, size, view.writable).unwrap()
+            };
             texture.upload(gpu, texels).unwrap();
             Resource::Texture(texture)
         }
