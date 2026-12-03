@@ -282,8 +282,7 @@ fn descriptors_loaded_from_a_table() {
 }
 
 /// What scalar memory refuses, by reason: a load from title memory by
-/// address, a descriptor's dwords read as data, and a scalar buffer load
-/// through a buffer picked from the heap with no used resource.
+/// address, and a descriptor's dwords read as data.
 #[test]
 fn refuses_scalar_memory_it_does_not_take() {
     let table = [
@@ -311,10 +310,6 @@ fn refuses_scalar_memory_it_does_not_take() {
         (
             tabled(&as_data, &[], false),
             "a descriptor read only as data",
-        ),
-        (
-            tabled(&through_table(0, 1), &[], true),
-            "a scalar buffer picked from the heap",
         ),
     ];
     for (native, reason) in cases {

@@ -12,10 +12,10 @@ use ravana_d3d::{BufferView, TexelFormat};
 
 use super::card::{
     DESCRIPTOR, Entry, HeapView, Held, LANES, LOADED, STORED, UAV_VIEW, gpus, lane_program,
-    lanes_ran_in_heap, lowered, table_program, validated_with, viewing,
+    lanes_ran_in_heap, lanes_ran_with_strides, lowered, table_program, validated_with, viewing,
 };
 use super::options::{HostFacts, LowerSwitches};
-use crate::encode::{int, mubuf, smem, sop1, vgpr, vop1, vop2};
+use crate::encode::{int, mubuf, smem, smem_offset, sop1, vgpr, vop1, vop2};
 use crate::native::ResourceKind;
 
 /// The heap slot the table starts at.
@@ -340,5 +340,66 @@ fn refuses_typed_accesses_it_does_not_take() {
     for (native, reason) in cases {
         let refusal = lowered(&native, false).unwrap_err();
         assert_eq!(refusal.reason, reason);
+    }
+}
+
+/// A scalar buffer load through a descriptor picked from the heap at the
+/// slot root constant 1 names: where the host's stride table gives that
+/// slot a buffer view, its raw dwords; where it gives 0, the rows of the
+/// constant buffer there.
+#[test]
+fn scalar_buffers_picked_from_the_heap() {
+    let raw: Vec<u32> = (0..64).map(|dword| 0xA000_0000 | dword).collect();
+    let rows: Vec<u32> = (0..64).map(|dword| 0xB000_0000 | dword).collect();
+    let views = [
+        HeapView {
+            slot: 5,
+            writable: false,
+            held: Held::Buffer(BufferView::Raw, &raw),
+        },
+        HeapView {
+            slot: 6,
+            writable: false,
+            held: Held::Buffer(BufferView::Constant, &rows),
+        },
+    ];
+    let mut strides = vec![0; 64];
+    strides[5] = 16;
+    let body = [
+        vec![
+            sop1("s_mov_b32", ADDRESS, 6),
+            sop1("s_mov_b32", ADDRESS + 1, int(0)),
+        ],
+        smem_offset("s_load_dwordx4", LOADED_DESCRIPTORS, ADDRESS, 0, 1).to_vec(),
+        smem(
+            "s_buffer_load_dwordx4",
+            LOADED_DESCRIPTORS + 4,
+            LOADED_DESCRIPTORS,
+            0x10,
+        )
+        .to_vec(),
+        (0..4)
+            .map(|dword| vop1("v_mov_b32", STORED + dword, LOADED_DESCRIPTORS + 4 + dword))
+            .collect(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = table_program(&words, &[], true);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let lanes = lanes();
+    for mut gpu in gpus() {
+        for (slot, dwords) in [(5, &raw), (6, &rows)] {
+            let user_data = [0, slot * 32];
+            let ran = lanes_ran_with_strides(
+                &mut gpu,
+                &output,
+                &user_data,
+                (&lanes, 1),
+                (&views, &strides),
+            );
+            for got in ran {
+                assert_eq!(got.as_slice(), &dwords[4..8], "slot {slot}");
+            }
+        }
     }
 }

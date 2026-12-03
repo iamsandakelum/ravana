@@ -14,6 +14,7 @@ use super::descriptor::Need;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Predicate};
 use crate::front::ir::Op;
+use crate::front::ir::Site;
 use crate::isa::fields::{Field, Memory, NULL};
 use crate::native::ResourceKind;
 use crate::trace::{Address, Base, Role, Source};
@@ -37,10 +38,6 @@ const PAST_CODE: &str = "a code table past the code";
 
 /// Why a scalar load from title memory by address is refused.
 const BY_ADDRESS: &str = "a scalar load from title memory";
-
-/// Why a scalar buffer load through a buffer picked from the heap with no
-/// used resource is refused.
-const PICKED: &str = "a scalar buffer picked from the heap";
 
 /// The bytes of a constant buffer's row.
 const ROW_SHIFT: u32 = 4;
@@ -140,8 +137,11 @@ impl Attempt<'_> {
             return self.table_dwords(byte, count);
         }
         let kind = self.used(source).map(|binding| binding.kind);
-        if kind.is_none() && self.heap_picked(source) {
-            return Err(PICKED);
+        if let Source::Loaded { load, first } = source
+            && kind.is_none()
+            && self.heap_loaded(*load)
+        {
+            return self.picked_dwords(op, memory, *load, *first, count);
         }
         let raw = matches!(kind, Some(ResourceKind::Srv | ResourceKind::Uav));
         let need = if raw {
@@ -156,6 +156,60 @@ impl Attempt<'_> {
         } else {
             self.constant_dwords(resource.handle, byte, count)
         })
+    }
+
+    /// The `count` dwords the scalar buffer load `op`, whose memory fields
+    /// are `memory`, reads through the view the descriptor loaded by `load`
+    /// from its dword `first` picks from the heap: where the host's stride
+    /// table gives a buffer view there, raw dwords; else a constant
+    /// buffer's at the same index; joined in a block after both.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the index, the stride or an offset cannot be had.
+    fn picked_dwords(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        load: Site,
+        first: u32,
+        count: u8,
+    ) -> Result<Vec<dxil::Value>, &'static str> {
+        let source = Source::Loaded { load, first };
+        let stride = self.heap_stride(load, first)?;
+        let none = self.int(0);
+        let buffer = self.compare(Predicate::Ne, stride, none);
+        let raw = self.out.module.block();
+        let constant = self.out.module.block();
+        let joined = self.out.module.block();
+        self.out.module.branch(self.current, buffer, raw, constant);
+        let mut arms = Vec::with_capacity(2);
+        for (block, need) in [
+            (raw, Need::Raw { unordered: false }),
+            (constant, Need::Constant),
+        ] {
+            self.current = block;
+            let resource = self.resource(&source, need)?;
+            let byte = self.scalar_offsets(op, memory, resource.offset)?;
+            let words = if need == Need::Constant {
+                self.constant_dwords(resource.handle, byte, count)
+            } else {
+                self.raw_dwords(resource.handle, byte, count)
+            };
+            self.out.module.jump(self.current, joined);
+            arms.push((words, self.current));
+        }
+        self.current = joined;
+        let int = self.out.types.int;
+        Ok((0..usize::from(count))
+            .map(|dword| {
+                let phi = self.out.module.phi(joined, int);
+                for (words, block) in &arms {
+                    self.out.module.incoming(phi, words[dword], *block);
+                }
+                phi
+            })
+            .collect())
     }
 
     /// The byte the scalar buffer load `op`, whose memory fields are
@@ -406,22 +460,6 @@ impl Attempt<'_> {
             first,
             count,
         })
-    }
-
-    /// Whether every leaf of `source` is a descriptor loaded from the view
-    /// heap, which no used resource covers.
-    fn heap_picked(&self, source: &Source) -> bool {
-        match source {
-            Source::Loaded { load, .. } | Source::Fetched { load, .. } => self.heap_loaded(*load),
-            Source::Join { edges, .. } => edges.iter().all(|edge| self.heap_picked(edge)),
-            Source::LaneJoin { edges, .. } => {
-                edges.iter().flatten().all(|edge| self.heap_picked(edge))
-            }
-            Source::Select { set, clear, .. } | Source::Lanes { set, clear, .. } => {
-                self.heap_picked(set) && self.heap_picked(clear)
-            }
-            Source::Constant(_) | Source::Built { .. } => false,
-        }
     }
 }
 

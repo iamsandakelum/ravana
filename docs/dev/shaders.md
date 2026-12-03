@@ -1107,7 +1107,7 @@ guard, as the console's scalar loads ignore `EXEC`.
 | `s_buffer_load_*` of a descriptor built around the code | The constant table, at the descriptor's address plus the load's offsets |
 | `s_buffer_load_*` of a view for reading or writing | Raw loads of one dword a call, or four with the wide-loads bit |
 | `s_buffer_load_*` of anything else | A constant buffer of 64 KiB: at a constant byte each 16-byte row is read once for the dwords in it; at a computed byte each dword reads its row and three selects pick its place |
-| `s_buffer_load_*` of a buffer picked from the heap with no used resource | Refused for now, "a scalar buffer picked from the heap" |
+| `s_buffer_load_*` of a buffer picked from the heap with no used resource | The host's stride table, root SRV `t255`, read at the slot: where it gives a buffer view there, raw loads; where it gives 0, a constant buffer at the same index; the two joined per lane |
 
 A load's byte is its immediate offset, the descriptor's own offset and the
 scalar offset unless that is `null`. The constant table holds the code's
@@ -1202,7 +1202,10 @@ end, and at bytes a root constant adds to, one dword a call and four; and
 what scalar loads read from the constant table at constant and computed
 bytes and past its end. Descriptors loaded from a table must make one heap
 handle and read the table's start as a user word, with and without raw
-twins, and each refusal must name its reason.
+twins, and each refusal must name its reason. A heap test picks a buffer
+from the heap at a slot a root constant names, the host's stride table
+bound beside it, and must read raw dwords where the table gives a buffer
+view and a constant buffer's rows where it gives 0.
 
 The heap tests run on WARP and on the card, the host's heap holding views
 at the slots a descriptor table names. Every lane must store what typed

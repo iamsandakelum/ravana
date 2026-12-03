@@ -158,8 +158,9 @@ pub(super) struct Attempt<'a> {
     /// The constant table after the code, or why there is none, once
     /// asked for.
     pub(super) code_table: Option<Result<CodeTable, &'static str>>,
-    /// The heap handles made, by the block made in, the descriptor load and
-    /// dword, and the resource properties.
+    /// The heap handles and stride words made, by the block made in, the
+    /// descriptor load and dword, and the resource properties or, for a
+    /// stride word, the stride table's slot.
     pub(super) heap_handles: FastMap<(Block, Site, u32, [u32; 2]), dxil::Value>,
     /// The numbers of lane masks read as numbers, and the bits of SCCs
     /// that say whether some lane of a mask is set, by value.

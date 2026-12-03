@@ -45,6 +45,16 @@ const SAMPLER_SHIFT: u32 = 4;
 /// The bytes of a constant buffer a handle declares.
 const CONSTANT_BYTES: u32 = 65_536;
 
+/// The root SRV slot of the stride table: a dword for each heap slot, the
+/// bytes of the elements of the buffer view there, 0 for no buffer.
+const STRIDES: u32 = 255;
+
+/// The last heap slot the stride table has a word for.
+const LAST_STRIDE: u32 = (1 << 21) - 1;
+
+/// The bits of a stride word that hold the stride.
+const STRIDE_BITS: u32 = (1 << 30) - 1;
+
 /// Why a descriptor chosen by control flow is refused.
 const BY_FLOW: &str = "a descriptor chosen by control flow";
 
@@ -311,7 +321,7 @@ impl<'a> Attempt<'a> {
     ///
     /// Refuses a load from anything but a table or a heap, and returns why
     /// the table's start or the address's computed part is missing.
-    fn heap_index(
+    pub(super) fn heap_index(
         &mut self,
         load: Site,
         first: u32,
@@ -347,6 +357,36 @@ impl<'a> Attempt<'a> {
         }
         let shift = self.int(if sampler { SAMPLER_SHIFT } else { VIEW_SHIFT });
         Ok(self.binary(Binary::LShr, byte, shift))
+    }
+
+    /// The stride the host's table gives the view a descriptor loaded by
+    /// `load` from its dword `first` names, in the current block: 0 where
+    /// no buffer view is there. Its word is read once a block.
+    ///
+    /// # Errors
+    ///
+    /// As [`Attempt::heap_index`].
+    pub(super) fn heap_stride(
+        &mut self,
+        load: Site,
+        first: u32,
+    ) -> Result<dxil::Value, &'static str> {
+        let key = (self.current, load, first, [STRIDES, 0]);
+        if let Some(&made) = self.heap_handles.get(&key) {
+            return Ok(made);
+        }
+        let index = self.heap_index(load, first, false)?;
+        let last = self.int(LAST_STRIDE);
+        let inside = self.compare(Predicate::ULt, index, last);
+        let slot = self.select(inside, index, last);
+        let four = self.int(4);
+        let byte = self.binary(Binary::Mul, slot, four);
+        let table = self.out.root_srv(STRIDES);
+        let undefined = self.out.module.undef(self.out.types.int);
+        let word = self.load_raw(table, [byte, undefined], 1)[0];
+        let stride = self.masked(word, STRIDE_BITS);
+        self.heap_handles.insert(key, stride);
+        Ok(stride)
     }
 
     /// The slot of the raw twin of heap slot `index`: a slot past the last

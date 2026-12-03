@@ -93,6 +93,22 @@ pub(super) enum Held<'a> {
     Texture(TexelFormat, [u32; 3], TextureView, &'a [u8]),
 }
 
+/// What a lane program is bound to besides its root constants and its
+/// own root view: further root views, the views of the host's heap, and
+/// the host's stride table.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Bound<'a> {
+    /// Further root views.
+    pub(super) extras: &'a [Extra<'a>],
+    /// The views of the host's heap.
+    pub(super) views: &'a [HeapView<'a>],
+    /// The stride table's dwords, bound as root SRV 255.
+    pub(super) strides: Option<&'a [u32]>,
+}
+
+/// The root SRV slot of the host's stride table.
+const STRIDES: u32 = 255;
+
 /// What a heap view's resource is.
 enum Resource {
     /// A buffer.
@@ -382,14 +398,19 @@ pub(super) fn ran(
     user_data: &[u32; 8],
     start: &[u32],
 ) -> Vec<u32> {
-    let program = program_on(gpu, output, &[], false);
-    run(gpu, &program, user_data, start, (&[], &[]))
+    let program = program_on(gpu, output, Bound::default());
+    run(gpu, &program, user_data, start, Bound::default())
 }
 
-/// `output`'s program made on `gpu`, its root constants, the root view and
-/// the root views `extras` its parameters, indexing the view heap when
-/// `heap`.
-fn program_on(gpu: &Gpu, output: &LowerOutput, extras: &[Extra<'_>], heap: bool) -> ComputeProgram {
+/// `output`'s program made on `gpu`, its root constants, the root view, the
+/// root views `bound` names and the stride table when it has one its
+/// parameters, indexing the view heap when it holds views.
+fn program_on(gpu: &Gpu, output: &LowerOutput, bound: Bound<'_>) -> ComputeProgram {
+    let Bound {
+        extras,
+        views,
+        strides,
+    } = bound;
     let mut parameters = vec![
         Root::Constants {
             register: 0,
@@ -406,7 +427,20 @@ fn program_on(gpu: &Gpu, output: &LowerOutput, extras: &[Extra<'_>], heap: bool)
         register: u32::from(extra.slot),
         space: ROOT_SPACE,
     }));
-    ComputeProgram::from_dxil(gpu, &signed(&output.finished.container), &parameters, heap).unwrap()
+    if strides.is_some() {
+        parameters.push(Root::View {
+            kind: RootView::Srv,
+            register: STRIDES,
+            space: ROOT_SPACE,
+        });
+    }
+    ComputeProgram::from_dxil(
+        gpu,
+        &signed(&output.finished.container),
+        &parameters,
+        !views.is_empty(),
+    )
+    .unwrap()
 }
 
 /// The host's kind of root view for a view of `kind`.
@@ -433,15 +467,20 @@ fn filled(gpu: &Gpu, dwords: &[u32], least: usize) -> Buffer {
 
 /// The buffer's dwords after one group of `program` runs on `gpu` with
 /// `user_data` as its first root constants, the rest 0, a buffer of
-/// `start`'s dwords as its root view, the buffers of `extras` as theirs,
-/// and a heap of `views` when there are any.
+/// `start`'s dwords as its root view, and what `bound` names.
 fn run(
     gpu: &mut Gpu,
     program: &ComputeProgram,
     user_data: &[u32],
     start: &[u32],
-    (extras, views): (&[Extra<'_>], &[HeapView<'_>]),
+    bound: Bound<'_>,
 ) -> Vec<u32> {
+    let Bound {
+        extras,
+        views,
+        strides,
+    } = bound;
+    let stride_table = strides.map(|dwords| filled(gpu, dwords, VIEW_BYTES));
     let buffer = filled(gpu, start, 0);
     let bytes = start.len() * 4;
     let others: Vec<Buffer> = extras
@@ -489,6 +528,10 @@ fn run(
                 ResourceKind::Srv => commands.root_srv(index, other),
                 _ => commands.root_uav(index, other),
             }
+        }
+        if let Some(table) = &stride_table {
+            let index = 2 + u32::try_from(extras.len()).unwrap();
+            commands.root_srv(index, table);
         }
         commands.dispatch(1, 1, 1);
     })
@@ -574,7 +617,11 @@ pub(super) fn lanes_ran_with(
     blocks: usize,
     extras: &[Extra<'_>],
 ) -> Vec<Vec<u32>> {
-    lanes_ran_all(gpu, output, &constants, (lanes, blocks), (extras, &[]))
+    let bound = Bound {
+        extras,
+        ..Bound::default()
+    };
+    lanes_ran_all(gpu, output, &constants, (lanes, blocks), bound)
 }
 
 /// As [`lanes_ran`], with `user_data` as the first root constants and the
@@ -586,7 +633,27 @@ pub(super) fn lanes_ran_in_heap(
     (lanes, blocks): (&[[u32; 4]], usize),
     views: &[HeapView<'_>],
 ) -> Vec<Vec<u32>> {
-    lanes_ran_all(gpu, output, user_data, (lanes, blocks), (&[], views))
+    let bound = Bound {
+        views,
+        ..Bound::default()
+    };
+    lanes_ran_all(gpu, output, user_data, (lanes, blocks), bound)
+}
+
+/// As [`lanes_ran_in_heap`], with the host's stride table of `strides`.
+pub(super) fn lanes_ran_with_strides(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    (lanes, blocks): (&[[u32; 4]], usize),
+    (views, strides): (&[HeapView<'_>], &[u32]),
+) -> Vec<Vec<u32>> {
+    let bound = Bound {
+        views,
+        strides: Some(strides),
+        ..Bound::default()
+    };
+    lanes_ran_all(gpu, output, user_data, (lanes, blocks), bound)
 }
 
 /// The dwords each of `lanes` stores, `blocks` blocks of four, when the
@@ -598,10 +665,9 @@ fn lanes_ran_all(
     output: &LowerOutput,
     user_data: &[u32],
     (lanes, blocks): (&[[u32; 4]], usize),
-    bound: (&[Extra<'_>], &[HeapView<'_>]),
+    bound: Bound<'_>,
 ) -> Vec<Vec<u32>> {
-    let (extras, views) = bound;
-    let program = program_on(gpu, output, extras, !views.is_empty());
+    let program = program_on(gpu, output, bound);
     let mut stored = Vec::with_capacity(lanes.len());
     for group in lanes.chunks(LANES as usize) {
         let mut start = vec![0; BLOCK_DWORDS * (1 + blocks)];
