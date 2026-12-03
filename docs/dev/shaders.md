@@ -696,9 +696,9 @@ primitive id. The tests fail on each of eighteen bugs planted in the stage.
 `lower/` turns a program the front end has readied into the PC program,
 through the builder above. So far it takes compute programs, their control
 flow, the scalar ALU, the vector ALU's integer, float, 16-bit and packed
-operations, its moves and the narrowing of doubles, and raw buffer accesses
-through the title's root views; any other instruction is turned away by its
-name.
+operations, its moves, compares and the narrowing of doubles, and raw buffer
+accesses through the title's root views; any other instruction is turned
+away by its name.
 
 The blocks are walked in reverse postorder, and each machine instruction is
 emitted in turn into the PC block made for its console block. Every value of
@@ -940,11 +940,38 @@ The sign is kept throughout, and the result is scaled and clamped as other
 float results are. The console's float mode is not consulted, so subnormal
 results are kept.
 
-Compares, the other 64-bit float operations, the other float operations
-such as `v_ldexp_f32` and `v_frexp_mant_f32`, the 16-bit and packed
-operations not named above, such as `v_mad_u16`, `v_ldexp_f16` and the dot
-products of halves, and the cross-lane operations are refused by name for
-now, and DPP as "a DPP lane shuffle".
+**Compares.** `compare.rs` lowers `v_cmp_*` and `v_cmpx_*`. A compare makes
+only the lane's bit of the mask it writes: its destination SGPR, VCC for the
+short encoding, the SGPR SDWA names, or `EXEC` for `v_cmpx`. The mask's
+dwords are missing as numbers, and the lane form ANDs the bit with `EXEC`,
+so a lane outside it reads 0.
+
+| Compare | Lane's bit |
+|---|---|
+| float and half: `f`, `lt`, `eq`, `le`, `gt`, `ge`, `o`, `u`, `tru` | false, the ordered tests, ordered, unordered, true; halves widened exactly |
+| float and half: `lg` | ordered and unequal: below or above |
+| float and half: `nge`, `nlg`, `ngt`, `nle`, `neq`, `nlt` | the negations, so true with a NaN |
+| `class` of a float or a half | bit `class` of source 1: 0 a signalling NaN, 1 a quiet one, 2 to 5 -infinity, a negative normal, a negative subnormal, -0, then 6 to 9 their positive forms from +0 up |
+| 16- and 32-bit integers | `eq`, `ne`, and the orderings, signed for `i16` and `i32`; `f` and `t` a constant bit |
+| 64-bit integers | the high dwords' strict order, or the low dwords' unsigned one where the high ones are equal; equality of both |
+
+Source modifiers take the absolute value and then negate. A float source
+is read as the float operations read it, and a half as the 16-bit
+operations do, `op_sel` and SDWA's word selections included. A class test
+reads its source's bits and works the modifiers on the sign bit, so a NaN
+keeps its class; modifiers on its mask refuse as "integer operand
+modifiers", as they do on any integer compare. A 64-bit source is a
+register pair, an inline integer with its sign above, or a literal with its
+sign above for `_i64` and 0 above for `_u64`; SDWA on one refuses as "SDWA
+on a 64-bit operand". `f`, `t` and `tru` read no source. Compares of
+doubles, and their class test, are refused by name, and a DPP compare as "a
+DPP lane shuffle".
+
+The other 64-bit float operations, the other float operations such as
+`v_ldexp_f32` and `v_frexp_mant_f32`, the 16-bit and packed operations not
+named above, such as `v_mad_u16`, `v_ldexp_f16` and the dot products of
+halves, and the cross-lane operations are refused by name for now, and DPP
+as "a DPP lane shuffle".
 
 **Buffers.** `buffer.rs` lowers `buffer_load_dword` to `_dwordx4` and
 `buffer_store_dword` to `_dwordx4` through the resource the trace says the
@@ -1051,3 +1078,21 @@ floats' range. Further cases cover both encodings, a pair starting on an
 odd register, the sign modifiers, each output modifier and clamp on doubles
 whose floats stay normal, the inline constants and a literal, and the two
 refusals.
+
+The compare tests hold each lane's bit of every compare to a model of the
+ISA, read back through a `v_cndmask_b32` select by the mask, on WARP and on
+the card. Every test of each kind runs in the short encoding, the long one
+with modifiers and `op_sel`, and SDWA with selections, signs and an SGPR
+destination, over every pair from a pool of edge values: zeros of both
+signs, extremes, infinities, NaNs quiet and signalling, subnormals, the
+integers about each sign and width. A class test meets a value of every
+class with each class's bit alone, all of them, none and only bits above
+them. WARP flushes subnormal floats as a float compare reads them, so a run
+may give the bit of the flushed operands where that differs. Further cases
+cover constant sources and masks, `v_cmpx` narrowing `EXEC` with `EXEC`
+saved and restored, a compare under a narrowed `EXEC`, a store guarded by
+two `v_cmpx`, and, folded only, masks in a wave of 64 lanes. Integer and
+class compares fold on constants to the model's bit; float compares fold
+where no modifier changes a sign, as the host's absolute value and negation
+do not fold, and a half widened does not fold. Each refusal must name its
+reason.

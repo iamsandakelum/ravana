@@ -395,7 +395,7 @@ impl Attempt<'_> {
     ///
     /// Refuses an SDWA selection of a byte, and returns why the source is
     /// missing.
-    fn half_source(&mut self, op: &Op, index: usize) -> Made {
+    pub(super) fn half_source(&mut self, op: &Op, index: usize) -> Made {
         let modifiers = op.fields.modifiers;
         let mut high = modifiers.opsel & (1 << index) != 0;
         if let Some(sdwa) = modifiers.sdwa {
@@ -420,7 +420,7 @@ impl Attempt<'_> {
     /// # Errors
     ///
     /// As [`Attempt::half_source`].
-    fn half_float_source(&mut self, op: &Op, index: usize) -> Made {
+    pub(super) fn half_float_source(&mut self, op: &Op, index: usize) -> Made {
         let half = self.half_source(op, index)?;
         let wide = self.widened(half);
         Ok(self.signed(wide, op.fields.modifiers, index))
@@ -606,7 +606,7 @@ impl Attempt<'_> {
 
     /// The half `half`, its absolute value and then its negation taken on
     /// its bits as source `index`'s modifiers in `op` say.
-    fn half_signs(&mut self, op: &Op, half: dxil::Value, index: usize) -> dxil::Value {
+    pub(super) fn half_signs(&mut self, op: &Op, half: dxil::Value, index: usize) -> dxil::Value {
         let modifiers = op.fields.modifiers;
         let bit = 1 << index;
         let size = if modifiers.abs & bit == 0 {
@@ -675,7 +675,7 @@ impl Attempt<'_> {
     }
 
     /// The 16-bit integer in a dword's low half `x`, extended by its sign.
-    fn short_signed(&mut self, x: dxil::Value) -> dxil::Value {
+    pub(super) fn short_signed(&mut self, x: dxil::Value) -> dxil::Value {
         let sixteen = self.int(16);
         let top = self.binary(Binary::Shl, x, sixteen);
         self.binary(Binary::AShr, top, sixteen)

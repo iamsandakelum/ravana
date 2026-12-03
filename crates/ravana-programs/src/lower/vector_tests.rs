@@ -1148,19 +1148,19 @@ fn modifier_refusals() -> Vec<(Vec<u32>, &'static str)> {
     ]
 }
 
-/// A compare, a DPP shuffle, lane masks held or read as numbers, an
-/// indexed scalar and a lane read nothing parked, with the reasons they
-/// refuse a store of the result.
+/// A compare of doubles, a DPP shuffle, lane masks held or read as
+/// numbers, an indexed scalar and a lane read nothing parked, with the
+/// reasons they refuse a store of the result.
 fn other_refusals() -> Vec<(Vec<u32>, &'static str)> {
     let carry = vop3_carry("v_add_co_u32", INDEXED, CARRY, [PAIR[0], PAIR[1], 0]).to_vec();
     let number = vec![sop1("s_mov_b32", CARRY, 0)];
     vec![
         (
             vec![
-                vopc("v_cmp_gt_u32", PAIR[0], LOADED + 1),
+                vopc("v_cmp_gt_f64", PAIR[0], LOADED + 2),
                 vop2("v_cndmask_b32", STORED, PAIR[0], LOADED + 1),
             ],
-            "v_cmp_gt_u32",
+            "v_cmp_gt_f64",
         ),
         (
             vec![

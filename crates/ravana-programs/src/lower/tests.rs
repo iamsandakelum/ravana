@@ -803,7 +803,7 @@ fn refuses_where_needed() {
         })
     );
     let lanes = [
-        vopc("v_cmp_eq_u32", int(0), 0),
+        vopc("v_cmp_eq_f64", int(0), 0),
         sopp("s_cbranch_vccnz", 1),
         sop1("s_mov_b32", D, int(1)),
         sopp("s_endpgm", 0),
@@ -812,7 +812,7 @@ fn refuses_where_needed() {
         lowered(&compute(&lanes), LowerSwitches::default()).map(|_| ()),
         Err(Refusal {
             offset: 4,
-            reason: "v_cmp_eq_u32"
+            reason: "v_cmp_eq_f64"
         })
     );
     let barrier = [

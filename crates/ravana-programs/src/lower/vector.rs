@@ -69,10 +69,11 @@ impl Produced {
 
 impl Attempt<'_> {
     /// Lowers the vector ALU instruction `op`: a move restoring a scalar
-    /// saved in a lane gives it; a compare and a DPP shuffle are refused;
-    /// the relative moves and the swap move registers; any other operation
-    /// is the 16-bit and packed table's, the float table's or the integer
-    /// table's, its result written under the guard.
+    /// saved in a lane gives it; a DPP shuffle is refused; a compare makes
+    /// the lane's bit of its mask; the relative moves and the swap move
+    /// registers; any other operation is the 16-bit and packed table's, the
+    /// float table's or the integer table's, its result written under the
+    /// guard.
     ///
     /// # Errors
     ///
@@ -86,11 +87,11 @@ impl Attempt<'_> {
         }
         let name = op.machine.name();
         let modifiers = op.fields.modifiers;
-        if name.starts_with("v_cmp") {
-            return Err(name);
-        }
         if modifiers.dpp.is_some() {
             return Err(LANE_SHUFFLE);
+        }
+        if let Some(done) = self.compare_lanes(op, name) {
+            return done;
         }
         match name {
             "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32" => return self.relative(op, name),

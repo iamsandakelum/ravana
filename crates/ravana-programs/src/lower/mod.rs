@@ -18,6 +18,9 @@ mod buffer_tests;
 mod card;
 #[cfg(test)]
 mod checks;
+mod compare;
+#[cfg(test)]
+mod compare_tests;
 mod descriptor;
 mod double;
 #[cfg(test)]

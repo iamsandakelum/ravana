@@ -12,7 +12,7 @@ use crate::dxil::{self, Binary, Predicate};
 use crate::front::ir::Op;
 
 /// Why SDWA on a 64-bit source is refused.
-const WIDE_SDWA: &str = "SDWA on a 64-bit operand";
+pub(super) const WIDE_SDWA: &str = "SDWA on a 64-bit operand";
 
 /// The bit of a dword's sign.
 const SIGN: u32 = 0x8000_0000;

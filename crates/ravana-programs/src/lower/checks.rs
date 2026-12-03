@@ -88,6 +88,9 @@ pub(super) enum Want {
     Within(f32, f32),
     /// The low half, then the high half, each as wanted.
     Halves([HalfWant; 2]),
+    /// These bits, or the second where the host flushes subnormal floats
+    /// to zero; folded, the first.
+    Flushed(u32, u32),
 }
 
 impl Want {
@@ -113,14 +116,17 @@ impl Want {
                 near(want, f32::from_bits(got), |made| (made - want).abs() <= by)
             }
             Self::Halves([low, high]) => low.takes(got & 0xFFFF) && high.takes(got >> 16),
+            Self::Flushed(exact, flushed) => {
+                Self::Bits(exact).takes(got) || Self::Bits(flushed).takes(got)
+            }
         }
     }
 
-    /// The one dword taken, where one alone is: bits, or halves each one
-    /// half.
+    /// The one dword taken, where one alone is or one is folded: bits, or
+    /// halves each one half.
     fn exact(self) -> Option<u32> {
         match self {
-            Self::Bits(bits) => Some(bits),
+            Self::Bits(bits) | Self::Flushed(bits, _) => Some(bits),
             Self::Halves([low, high]) => Some(low.exact()? | (high.exact()? << 16)),
             Self::Among(_) | Self::Near(..) | Self::Within(..) => None,
         }
@@ -612,9 +618,24 @@ fn check_ran(
 /// Checks that each of the first lanes of `case`, its dwords constants,
 /// stores at each index of `folding` the constant it must.
 pub(super) fn check_folded(case: &Case, folding: &[usize]) {
+    folded(case, folding, false);
+}
+
+/// As [`check_folded`], in a wave of 64 lanes.
+pub(super) fn check_folded_wide(case: &Case, folding: &[usize]) {
+    folded(case, folding, true);
+}
+
+/// Checks that each of the first lanes of `case`, its dwords constants,
+/// stores at each index of `folding` the constant it must, in a wave of
+/// 64 lanes when `wave64`.
+fn folded(case: &Case, folding: &[usize], wave64: bool) {
+    let threads = if wave64 { 2 * LANES } else { LANES };
     for &lane in &case.lanes[..FOLDED] {
         let words = lane_program(&case.body, &[STORED], Some((lane, [0; 4])));
-        let stored = walked_on(&viewing(&words, UAV_VIEW, LANES), |prepared, attempt| {
+        let mut native = viewing(&words, UAV_VIEW, threads);
+        native.wave64 = wave64;
+        let stored = walked_on(&native, |prepared, attempt| {
             let program = &prepared.program;
             let op = program.op(find(program, "buffer_store_dwordx4", 0));
             (STORED..STORED + 4)
