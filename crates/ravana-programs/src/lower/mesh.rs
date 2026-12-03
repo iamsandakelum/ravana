@@ -9,7 +9,6 @@
 use super::attempt::Attempt;
 use crate::dxil::MeshOutputs;
 use crate::dxil::op::Operation;
-use crate::dxil::signature::{Element, vectors};
 use crate::dxil::{self, Binary, Predicate};
 use crate::emit::console_signature::ConsoleSignatures;
 use crate::native::Mesh;
@@ -35,25 +34,29 @@ const MOST_OUTPUTS: u32 = 256;
 /// The bytes of outputs a host's mesh group holds.
 const OUTPUT_BYTES: u32 = 32 * 1024;
 
-/// The bytes of a signature row.
-const ROW_BYTES: u32 = 16;
+/// The bytes of an output component.
+const COMPONENT_BYTES: u32 = 4;
 
-/// The bytes of a triangle's three indices.
-const INDEX_BYTES: u32 = 12;
+/// The multiple the validator rounds the maxima up to.
+const COUNT_STEP: u32 = 32;
 
 /// The bits of a vertex index in a primitive export's field.
 const INDEX_BITS: u32 = 0x1FF;
 
 /// The maxima mesh program `mesh` writes with `signatures`: its own where
-/// its outputs fit the host's 32 KiB, else both at most its thread count.
+/// its outputs fit the host's 32 KiB, else both at most its thread count,
+/// as each lane writes only its own vertex and primitive. Outputs past the
+/// 32 KiB even then keep the lower maxima, which the drivers take, unless
+/// `strict`.
 ///
 /// # Errors
 ///
 /// Refuses anything but triangles, a group past the host's limits, and
-/// outputs that do not fit even then.
+/// with `strict` outputs that do not fit at the thread count.
 pub(super) fn mesh_outputs(
     mesh: &Mesh,
     signatures: &ConsoleSignatures,
+    strict: bool,
 ) -> Result<MeshOutputs, &'static str> {
     if mesh.topology != TRIANGLES {
         return Err(NOT_TRIANGLES);
@@ -64,19 +67,24 @@ pub(super) fn mesh_outputs(
     {
         return Err(PAST_LIMITS);
     }
-    let rows = |list: &[crate::emit::console_signature::ConsoleElement]| {
-        let elements: Vec<Element> = list.iter().map(|console| console.element.clone()).collect();
-        vectors(&elements) * ROW_BYTES
+    let components = |list: &[crate::emit::console_signature::ConsoleElement]| {
+        list.iter()
+            .map(|console| console.element.rows * u32::from(console.element.columns))
+            .sum::<u32>()
     };
-    let vertex = rows(&signatures.outputs);
-    let primitive = rows(&signatures.primitives) + INDEX_BYTES;
-    let size = |vertices: u32, primitives: u32| vertex * vertices + primitive * primitives;
+    let vertex = components(&signatures.outputs);
+    let primitive = components(&signatures.primitives);
+    let size = |vertices: u32, primitives: u32| {
+        COMPONENT_BYTES
+            * (vertex * vertices.next_multiple_of(COUNT_STEP)
+                + primitive * primitives.next_multiple_of(COUNT_STEP))
+    };
     let (mut vertices, mut primitives) = (mesh.most_vertices, mesh.most_primitives);
     if size(vertices, primitives) > OUTPUT_BYTES {
         vertices = vertices.min(mesh.threads);
         primitives = primitives.min(mesh.threads);
     }
-    if size(vertices, primitives) > OUTPUT_BYTES {
+    if strict && size(vertices, primitives) > OUTPUT_BYTES {
         return Err(TOO_LARGE);
     }
     Ok(MeshOutputs {

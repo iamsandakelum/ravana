@@ -57,6 +57,9 @@ pub struct LowerSwitches {
     /// that filters linearly and clamps reads eight texels and blends them
     /// in the program, rather than through the sampler.
     pub filter_3d: bool,
+    /// Whether a mesh program whose outputs pass the host's 32 KiB even at
+    /// its thread count is refused, rather than given those maxima.
+    pub mesh_output_strict: bool,
 }
 
 impl Default for LowerSwitches {
@@ -68,6 +71,7 @@ impl Default for LowerSwitches {
             f16_nearest: false,
             early_depth: false,
             filter_3d: false,
+            mesh_output_strict: false,
         }
     }
 }

@@ -665,7 +665,8 @@ fn shape(native: &native::Program, input: &LowerInput<'_>) -> Result<Shape, &'st
             early_depth: early_depth(*shader_control, input),
         }),
         (Stage::Ms, StageIo::Mesh(mesh)) => {
-            super::mesh::mesh_outputs(mesh, input.signatures).map(Shape::Mesh)
+            super::mesh::mesh_outputs(mesh, input.signatures, input.switches.mesh_output_strict)
+                .map(Shape::Mesh)
         }
         _ => Err(STAGE),
     }

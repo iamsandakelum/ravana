@@ -30,6 +30,9 @@ const KEPT: usize = 6;
 /// How many refusal reasons the report lists, the commonest first.
 const LISTED: usize = 16;
 
+/// The validator's message for mesh outputs past its 32 KiB.
+const PAST_CAP: &str = "vertex plus primitive output size is greater than 32768";
+
 /// The magic of the reference's shader cache entries.
 const CACHED: &[u8; 4] = b"VSH1";
 
@@ -56,6 +59,9 @@ pub(crate) struct Lowered {
     messages: Vec<String>,
     /// Programs no validator could check.
     unchecked: u64,
+    /// Programs the validator refused only for mesh outputs past its
+    /// 32 KiB, which the drivers take.
+    capped: u64,
 }
 
 impl Lowered {
@@ -74,6 +80,7 @@ impl Lowered {
         self.valid += other.valid;
         self.invalid += other.invalid;
         self.unchecked += other.unchecked;
+        self.capped += other.capped;
         self.messages.extend(other.messages);
         self.messages.truncate(KEPT);
     }
@@ -121,6 +128,11 @@ impl Lowered {
         let container = output.finished.container;
         match sign_dxil(&container) {
             Some(Ok(_)) => self.valid += 1,
+            Some(Err(messages))
+                if messages.matches("error:").count() == 1 && messages.contains(PAST_CAP) =>
+            {
+                self.capped += 1;
+            }
             Some(Err(messages)) => {
                 self.invalid += 1;
                 if self.messages.len() < KEPT {
@@ -229,8 +241,8 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
     let unprepared: u64 = lowered.unprepared.values().sum();
     let _ = writeln!(
         out,
-        "lowering {made} programs for the card's float forms, {refused} refused, {unprepared} not prepared, {} panics; validator {} pass, {} fail, {} unchecked",
-        lowered.panics, lowered.valid, lowered.invalid, lowered.unchecked
+        "lowering {made} programs for the card's float forms, {refused} refused, {unprepared} not prepared, {} panics; validator {} pass, {} fail, {} unchecked, {} past the mesh output cap the drivers take",
+        lowered.panics, lowered.valid, lowered.invalid, lowered.unchecked, lowered.capped
     );
     let mut reasons: Vec<(&&str, &u64)> = lowered.refused.iter().collect();
     reasons.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));

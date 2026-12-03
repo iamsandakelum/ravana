@@ -12,11 +12,14 @@
 //! front face is 1 or 0, and its colour exports go to the render targets
 //! the signature holds, in row order. Halves it weighs itself, from
 //! barycentrics it reads as data, and another vertex's value of an
-//! interpolated row read the row per vertex. What is refused gives its
-//! reason.
+//! interpolated row read the row per vertex. A mesh program's outputs past
+//! the host's 32 KiB at its thread count keep those maxima and build a
+//! pipeline on WARP and the card. What is refused gives its reason.
+
+use ravana_d3d::GraphicsProgram;
 
 use super::LowerOutput;
-use super::card::table_program;
+use super::card::{gpus, table_program};
 use super::options::{HostFacts, LowerSwitches};
 use super::{LowerInput, Refusal, lower_program};
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
@@ -1084,4 +1087,100 @@ fn mesh_reads_its_quads() {
     leaving.wave64 = true;
     let refusal = lowered(&leaving, &signatures, false).unwrap_err();
     assert_eq!(refusal.reason, "a cross-lane operation outside compute");
+}
+
+/// A mesh program of 128 threads exporting its position and `rows`
+/// parameter rows, its console maxima `most` vertices and primitives,
+/// with its signatures.
+fn mesh_of_rows(rows: u32, most: u32) -> (native::Program, ConsoleSignatures) {
+    let mut outputs = vec![element("SV_Position", Semantic::Position, 0, 4)];
+    for row in 1..=rows {
+        let mut parameter = element("TEXCOORD", Semantic::Arbitrary, row, 4);
+        parameter.element.index = row;
+        outputs.push(parameter);
+    }
+    let mut words = Vec::new();
+    for row in 0..rows {
+        words.extend(exp(PARAMETER + row, 0xF, [1, 1, 1, 1], false, false));
+    }
+    words.extend(exported(POSITION));
+    words.extend([vop1("v_mov_b32", 7, LITERAL), 1 << 10 | 2 << 20]);
+    words.extend(exp(PRIMITIVE_TARGET, 0x1, [7, 7, 7, 7], true, false));
+    words.push(sopp("s_endpgm", 0));
+    let mut native = mesh_program(&words, 128);
+    native.wave64 = true;
+    if let StageIo::Mesh(mesh) = &mut native.io {
+        mesh.outputs = (1..=rows)
+            .map(|row| Output {
+                usage: Usage::Generic,
+                row: u8::try_from(row).unwrap(),
+                parameter: u8::try_from(row - 1).unwrap(),
+                half: false,
+                packed: false,
+            })
+            .collect();
+        mesh.most_vertices = most;
+        mesh.most_primitives = most;
+    }
+    let signatures = ConsoleSignatures {
+        inputs: Vec::new(),
+        outputs,
+        primitives: Vec::new(),
+    };
+    (native, signatures)
+}
+
+/// A mesh program whose outputs pass 32 KiB at its console maxima of 256
+/// but not at its 128 threads, as each lane writes only its own vertex and
+/// primitive, takes the validator; one past 32 KiB even at 128 is lowered
+/// with those maxima and its pipeline built on WARP and the card under
+/// Ravana's own digest, as the drivers take it, and is refused with the
+/// strict switch.
+#[test]
+fn mesh_outputs_past_32_kib() {
+    let (fitting, signatures) = mesh_of_rows(10, 256);
+    let output = lowered(&fitting, &signatures, false).unwrap();
+    assert_eq!(
+        signed(&output.finished.container),
+        output.finished.container
+    );
+    let (past, signatures) = mesh_of_rows(20, 128);
+    let output = lowered(&past, &signatures, false).unwrap();
+    let pixel = [
+        exp(TARGET, 0xF, [1, 1, 1, 1], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let pixel = lowered(
+        &pixel_reading(&pixel, Vec::new()),
+        &pixel_signatures(Vec::new()),
+        false,
+    )
+    .unwrap();
+    for gpu in gpus() {
+        GraphicsProgram::mesh(
+            &gpu,
+            &output.finished.container,
+            &signed(&pixel.finished.container),
+            &[],
+            false,
+        )
+        .unwrap();
+    }
+    let prepared = prepare(&past).unwrap();
+    let refusal = lower_program(&LowerInput {
+        native: &past,
+        prepared: &prepared,
+        signatures: &signatures,
+        host: HostFacts::default(),
+        switches: LowerSwitches {
+            mesh_output_strict: true,
+            ..LowerSwitches::default()
+        },
+    })
+    .unwrap_err();
+    assert_eq!(
+        refusal.reason,
+        "a mesh shader whose outputs pass the host's 32 KiB"
+    );
 }
