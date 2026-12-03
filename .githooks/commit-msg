@@ -6,3 +6,7 @@ case "$subject" in
 	exit 1
 	;;
 esac
+if grep -v '^#' "$1" | grep -qiE '^[a-z-]+-by: |generated with|noreply@anthropic'; then
+	echo "commit-msg: no attribution trailers" >&2
+	exit 1
+fi
