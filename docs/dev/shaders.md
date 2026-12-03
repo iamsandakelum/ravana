@@ -1053,7 +1053,18 @@ program in waves of 32 lanes, each console wave one host wave:
 Such a program asks for waves of 32 lanes, which the 5070 has and WARP,
 whose waves have 4, does not, and its thread ids are relabelled so the host
 lane is the console lane: the wave's first flat id, rounded down to 32,
-plus the lane index, divided back into x, y and z. A cross-lane operation
+plus the lane index, divided back into x, y and z.
+
+`ballot.rs` gives such a program its lane masks as numbers. A scalar
+operation that writes no mask, or a vector one other than a select or a sum
+with a carry in, reading a mask's dword through a source makes the program
+one whose lanes are the console's. The dword is the ballot of the mask's
+lane boolean, and the SCC a mask operation sets, where that operation
+writes `EXEC` or a mask set only in lanes `EXEC` held, is whether some
+lane's bit is set (`WaveAnyTrue`). Each is made once, where the mask was
+written, as every lane holding a bit of it still runs there; a mask written
+in a block not lowered yet, or whose lanes depend on its own number, is
+refused. A cross-lane operation
 outside compute is refused, "a cross-lane operation outside compute", and
 one in waves of 64 lanes, "a cross-lane operation in a wave of 64", until
 the two halves of a console wave exchange.
@@ -1214,8 +1225,10 @@ The lane tests run where the host's waves have 32 lanes, the card here.
 Every lane must store what a lane write left in it, the bits of a mask
 below it counted, and what lane reads gave: of a lane an SGPR or a constant
 names, of the wave's first lane, and of the first lane `EXEC` holds after a
-`v_cmpx`. A program reading other lanes must ask for waves of 32 lanes and
-one in waves of 64 must be refused.
+`v_cmpx`; and what masks read as numbers give: a compare's mask moved to a
+VGPR and its bits counted, an empty mask's count, the SCC of a save of
+`EXEC`, and the saved `EXEC`. A program reading other lanes must ask for
+waves of 32 lanes and one in waves of 64 must be refused.
 
 The double tests hold the float `v_cvt_f32_f64` makes of each lane's two
 doubles to the nearest one, on WARP and on the card and folded on

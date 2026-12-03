@@ -205,32 +205,36 @@ impl Attempt<'_> {
         }
     }
 
-    /// The value `op` reads from `register`, as a dword.
+    /// The value `op` reads from `register`, as a dword: a lane mask's
+    /// ballot.
     ///
     /// # Errors
     ///
-    /// Refuses a lane mask, and returns why the value is missing.
+    /// Refuses a lane mask that cannot be a number, and returns why the
+    /// value is missing.
     fn register(&mut self, op: &Op, register: Register) -> Result<dxil::Value, &'static str> {
         let value = op.read(register).ok_or(UNREAD)?;
         if self.is_mask(value) {
-            return Err(MASK_AS_DATA);
+            return self.ballot_of(value);
         }
         self.number(value)
     }
 
-    /// The bit `op` reads from SCC.
+    /// The bit `op` reads from SCC: for one that says whether some lane of
+    /// a mask is set, whether some lane's bit is.
     ///
     /// # Errors
     ///
-    /// Refuses an SCC holding a dword and one that says whether some lane
-    /// of a mask is set, and returns why the value is missing.
+    /// Refuses an SCC holding a dword, and returns why the value is
+    /// missing.
     pub(super) fn scc(&mut self, op: &Op) -> Result<dxil::Value, &'static str> {
         let value = op.read(Register::SCC).ok_or(UNREAD)?;
+        let some_lane = self.lanes.some_lane.contains_key(&value);
         match self.form(value) {
             Some(Form::Bit(bit)) => Ok(bit),
             Some(Form::Number(_)) => Err(SCC_NUMBER),
+            Some(Form::Missing(MASK_AS_DATA)) | None if some_lane => self.some_lane_of(value),
             Some(Form::Missing(reason)) => Err(reason),
-            None if self.lanes.some_lane.contains_key(&value) => Err(MASK_AS_DATA),
             None => Err(UNDEFINED),
         }
     }

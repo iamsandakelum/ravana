@@ -58,9 +58,6 @@ const PRESERVE: u32 = 2;
 /// The bits of a 24-bit factor.
 const LOW_24: u32 = 0xFF_FFFF;
 
-/// Why a lane mask read as a number is missing.
-const MASK_AS_DATA: &str = "a lane mask read as data";
-
 /// Why a lane mask held as a number is refused.
 const OPAQUE_MASK: &str = "a lane mask held as a number";
 
@@ -1161,7 +1158,6 @@ fn modifier_refusals() -> Vec<(Vec<u32>, &'static str)> {
 /// numbers and an indexed scalar, with the reasons they refuse a store of
 /// the result.
 fn other_refusals() -> Vec<(Vec<u32>, &'static str)> {
-    let carry = vop3_carry("v_add_co_u32", INDEXED, CARRY, [PAIR[0], PAIR[1], 0]).to_vec();
     let number = vec![sop1("s_mov_b32", CARRY, 0)];
     vec![
         (
@@ -1206,10 +1202,6 @@ fn other_refusals() -> Vec<(Vec<u32>, &'static str)> {
                 vop1("v_movrels_b32", STORED, 0),
             ],
             "v_movrels_b32",
-        ),
-        (
-            [carry, vec![vop1("v_mov_b32", STORED, CARRY)]].concat(),
-            MASK_AS_DATA,
         ),
     ]
 }

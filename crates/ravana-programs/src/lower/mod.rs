@@ -11,6 +11,7 @@
 //! again with that join missing from the start.
 
 mod attempt;
+mod ballot;
 mod buffer;
 #[cfg(test)]
 mod buffer_tests;

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use super::ballot::reads_mask_number;
 use super::cross::reads_lanes;
 use super::options::{HostFacts, LowerSwitches};
 use super::smem::CodeTable;
@@ -160,6 +161,11 @@ pub(super) struct Attempt<'a> {
     /// The heap handles made, by the block made in, the descriptor load and
     /// dword, and the resource properties.
     pub(super) heap_handles: FastMap<(Block, Site, u32, [u32; 2]), dxil::Value>,
+    /// The numbers of lane masks read as numbers, and the bits of SCCs
+    /// that say whether some lane of a mask is set, by value.
+    pub(super) ballots: FastMap<Value, dxil::Value>,
+    /// The masks and SCCs whose number or bit is being made.
+    pub(super) balloting: FastSet<Value>,
 }
 
 impl<'a> Attempt<'a> {
@@ -181,13 +187,12 @@ impl<'a> Attempt<'a> {
         let mut out = Builder::new(shape, input.host.null_slot);
         let prepared = input.prepared;
         let ir = &prepared.program;
-        let console_lanes = native.stage == Stage::Cs
-            && !ir.wave64
-            && ir
-                .blocks
-                .iter()
-                .flat_map(|block| &block.ops)
-                .any(|op| reads_lanes(op.machine.name()));
+        let console_lanes =
+            native.stage == Stage::Cs
+                && !ir.wave64
+                && ir.blocks.iter().flat_map(|block| &block.ops).any(|op| {
+                    reads_lanes(op.machine.name()) || reads_mask_number(op, &prepared.lanes)
+                });
         if console_lanes {
             out.wave_size = Some(CONSOLE_WAVE);
         }
@@ -231,6 +236,8 @@ impl<'a> Attempt<'a> {
             abort: None,
             code_table: None,
             heap_handles: FastMap::default(),
+            ballots: FastMap::default(),
+            balloting: FastSet::default(),
         })
     }
 

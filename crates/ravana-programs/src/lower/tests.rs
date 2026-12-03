@@ -32,17 +32,11 @@ const SCC: u32 = 256;
 /// Why a signed carry is missing.
 const SIGNED_CARRY: &str = "the carry of a scalar operation";
 
-/// Why a lane mask read as a number is missing.
-const MASK: &str = "a lane mask read as data";
-
 /// The source code of `vccz`.
 const VCCZ: u32 = 251;
 
 /// The source code of SCC.
 const SCC_SOURCE: u32 = 253;
-
-/// The source code of `exec_lo`.
-const EXEC_LO: u32 = 126;
 
 /// What a case must write to a register: its bits, or why it is missing.
 type Expected = Result<u32, &'static str>;
@@ -462,12 +456,6 @@ fn operand_cases() -> Vec<Case> {
             vec![sop1("s_mov_b64", D, LITERAL), 0x8000_0000],
             &[],
             &[(D, Ok(0x8000_0000)), (D + 1, Ok(0))],
-        ),
-        case(
-            "s_add_u32",
-            vec![sop2("s_add_u32", D, EXEC_LO, int(1))],
-            &[],
-            &[(D, Err(MASK)), (SCC, Err(MASK))],
         ),
     ]
 }

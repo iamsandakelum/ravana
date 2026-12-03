@@ -128,6 +128,8 @@ pub enum Operation {
     WaveGetLaneCount = 112,
     /// The active lanes for which a condition holds, as a mask.
     WaveActiveBallot = 116,
+    /// Whether a condition holds in some lane of the wave.
+    WaveAnyTrue = 113,
     /// A value from a given lane.
     WaveReadLaneAt = 117,
     /// A value from the first active lane.
@@ -235,6 +237,7 @@ impl Operation {
             Self::WaveGetLaneIndex => "waveGetLaneIndex",
             Self::WaveGetLaneCount => "waveGetLaneCount",
             Self::WaveActiveBallot => "waveActiveBallot",
+            Self::WaveAnyTrue => "waveAnyTrue",
             Self::WaveReadLaneAt => "waveReadLaneAt",
             Self::WaveReadLaneFirst => "waveReadLaneFirst",
             Self::RawBufferLoad => "rawBufferLoad",
@@ -271,6 +274,7 @@ impl Operation {
             | Self::IsHelperLane => Attributes::ReadOnly,
             Self::Barrier => Attributes::NoDuplicate,
             Self::WaveActiveBallot
+            | Self::WaveAnyTrue
             | Self::WaveReadLaneAt
             | Self::WaveReadLaneFirst
             | Self::QuadReadLaneAt
@@ -303,6 +307,7 @@ impl Operation {
                 | Self::WaveGetLaneIndex
                 | Self::WaveGetLaneCount
                 | Self::WaveActiveBallot
+                | Self::WaveAnyTrue
                 | Self::LegacyF32ToF16
                 | Self::LegacyF16ToF32
                 | Self::WaveAllBitCount

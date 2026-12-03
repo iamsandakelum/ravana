@@ -198,8 +198,8 @@ impl Attempt<'_> {
     }
 
     /// The lanes of the wave in which `bit` holds, the low dword of their
-    /// ballot.
-    fn ballot(&mut self, bit: dxil::Value) -> dxil::Value {
+    /// ballot, in the current block.
+    pub(super) fn ballot(&mut self, bit: dxil::Value) -> dxil::Value {
         let types = self.out.types;
         let four = self.out.module.four_type();
         let function =

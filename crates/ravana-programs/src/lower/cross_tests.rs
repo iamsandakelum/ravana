@@ -3,15 +3,18 @@
 //! lane write left in it, the bits of a mask below it counted, and what
 //! lane reads gave every lane: of a lane an SGPR or a constant names, of
 //! the wave's first lane, and of the first lane `EXEC` holds after a
-//! `v_cmpx`. A program reading other lanes asks for waves of 32 lanes;
-//! one in waves of 64 is refused until the halves exchange.
+//! `v_cmpx`; and what lane masks read as numbers give: a compare's mask
+//! moved to a VGPR and its bits counted, the SCC of a save of EXEC that
+//! says whether some lane is set, and the saved EXEC. A program reading
+//! other lanes asks for waves of 32 lanes; one in waves of 64 is refused
+//! until the halves exchange.
 
 use super::card::{
     LANES, LOADED, STORED, UAV_VIEW, gpus_of_wave, lane_program, lanes_ran, lowered, validated,
     viewing,
 };
 use super::tests::walked_on;
-use crate::encode::{int, sop1, vgpr, vop1, vop3, vopc};
+use crate::encode::{int, sop1, sop2, vgpr, vop1, vop3, vopc};
 
 /// The inline constant -1.
 const MINUS_ONE: u32 = 193;
@@ -87,6 +90,40 @@ fn lanes_read_and_written() {
                 1,
                 11 * 5 + 1,
             ];
+            assert_eq!(got.as_slice(), expected.as_slice(), "lane {lane}");
+        }
+    }
+}
+
+/// Lane masks read as numbers: the mask of the lanes above lane 10 moved
+/// to a VGPR and its bits counted, an empty mask's count, the SCC of a
+/// save of EXEC to those lanes, which says some lane is set, and the
+/// saved EXEC, every lane; the same in every lane.
+#[test]
+fn masks_read_as_numbers() {
+    let vcc = 106;
+    let body = [
+        vopc("v_cmp_lt_u32", int(10), LOADED + 1),
+        vop1("v_mov_b32", STORED, vcc),
+        sop1("s_bcnt1_i32_b32", READS, vcc),
+        sop1("s_and_saveexec_b32", SAVED, vcc),
+        sop2("s_cselect_b32", READS + 1, int(1), int(0)),
+        sop1("s_mov_b32", EXEC_LO, SAVED),
+        vop1("v_mov_b32", STORED + 1, READS),
+        vop1("v_mov_b32", STORED + 2, READS + 1),
+        vop1("v_mov_b32", STORED + 3, SAVED),
+        vopc("v_cmp_lt_u32", int(40), LOADED + 1),
+        sop1("s_bcnt1_i32_b32", READS + 2, vcc),
+        vop1("v_mov_b32", STORED + 4, READS + 2),
+    ];
+    let words = lane_program(&body, &[STORED, STORED + 4], None);
+    let native = viewing(&words, UAV_VIEW, LANES);
+    let output = validated(&native);
+    let lanes = lanes();
+    for mut gpu in gpus_of_wave(LANES) {
+        let ran = lanes_ran(&mut gpu, &output, CONSTANTS, &lanes, 2);
+        for (got, lane) in ran.iter().zip(0..) {
+            let expected = [0xFFFF_F800, 21, 1, u32::MAX, 0, 0, 0, 0];
             assert_eq!(got.as_slice(), expected.as_slice(), "lane {lane}");
         }
     }
