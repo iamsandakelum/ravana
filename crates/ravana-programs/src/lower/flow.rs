@@ -14,8 +14,9 @@ use crate::lanes::form::LaneExit;
 /// Why a block leaving by an address in registers is refused.
 const INDIRECT: &str = "an indirect jump";
 
-/// Why a branch the whole wave takes together is refused.
-const WAVE_WIDE: &str = "a wave-wide branch";
+/// Why a branch the whole wave takes together on a scalar condition is
+/// refused.
+const WAVE_WIDE: &str = "a wave-wide branch on a scalar condition";
 
 /// Why a lane-mask join the lane form gives no incoming conditions for is
 /// refused.
@@ -115,12 +116,14 @@ impl Attempt<'_> {
         }
     }
 
-    /// Branches from `from` per lane on `when` to `taken` or `not_taken`.
-    /// A condition that is the negation of one fact branches on the fact
-    /// the other way. A loop's closing edge holds only below the limit
-    /// when taken, and always at the limit when not taken, so that a lane
-    /// at the limit leaves by the other edge. A forward edge into a block
-    /// that more than one block reaches goes through a block of its own.
+    /// Branches from `from` per lane on `when` to `taken` or `not_taken`,
+    /// or as the whole console wave, or each host wave, takes a branch the
+    /// driver asked to be taken so. A condition that is the negation of one
+    /// fact branches on the fact the other way. A loop's closing edge holds
+    /// only below the limit when taken, and always at the limit when not
+    /// taken, so that a lane at the limit leaves by the other edge. A
+    /// forward edge into a block that more than one block reaches goes
+    /// through a block of its own.
     fn branch(
         &mut self,
         from: usize,
@@ -129,13 +132,21 @@ impl Attempt<'_> {
         not_taken: usize,
     ) -> Result<(), Failure> {
         let offset = self.exit_offset(from);
-        if self.lanes.wide.contains(&from) || self.lanes.host.contains(&from) {
-            return Err(refused(offset, WAVE_WIDE));
-        }
-        let (condition, taken, not_taken) = match self.negated(when) {
-            Some(fact) => (fact, not_taken, taken),
-            None => (self.lane(when), taken, not_taken),
-        };
+        let (condition, taken, not_taken) =
+            if self.lanes.wide.contains(&from) || self.lanes.host.contains(&from) {
+                let decision = *self
+                    .lanes
+                    .decisions
+                    .get(&from)
+                    .ok_or_else(|| refused(offset, WAVE_WIDE))?;
+                let lane = self.lane(when).map_err(|reason| refused(offset, reason))?;
+                (self.wave_taken(from, lane, decision), taken, not_taken)
+            } else {
+                match self.negated(when) {
+                    Some(fact) => (fact, not_taken, taken),
+                    None => (self.lane(when), taken, not_taken),
+                }
+            };
         let mut condition = condition.map_err(|reason| refused(offset, reason))?;
         let block = self.current;
         let taken_closes = self.closes(from, taken);

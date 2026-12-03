@@ -177,6 +177,7 @@ fn emit(
         signatures,
         host: options.host,
         switches: options.switches,
+        modes: crate::lower::options::LowerModes::default(),
     })?;
     let comparisons = lowered.finished.comparisons;
     let static_samplers = (0_u32..)

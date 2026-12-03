@@ -8,10 +8,12 @@
 //! group, fencing what it shares.
 
 use super::attempt::Attempt;
+use super::halves::Halves;
 use super::quad::swizzle_lanes;
 use super::shuffle::Read;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Atomic, Binary, Predicate};
+use crate::emit::switches::GroupSync;
 use crate::front::ir::Op;
 use crate::isa::Encoding;
 use crate::isa::effects::Register;
@@ -41,8 +43,8 @@ const ALLOCATION: u16 = 9;
 /// The bits of a message's id in `s_sendmsg`'s immediate.
 const MESSAGE_ID: u16 = 0xF;
 
-/// The lanes of a wave, less one.
-const WAVE: u32 = 31;
+/// Why a permute across the two host waves of a console wave is refused.
+const ACROSS: &str = "a lane permute across two host waves";
 
 /// Where an LDS access's elements lie: how many, the dwords of each, and
 /// the bytes each offset counts.
@@ -528,13 +530,16 @@ impl Attempt<'_> {
     /// lane the console holds inactive, under the guard.
     fn bpermute(&mut self, op: &Op, memory: &Memory) -> Result<(), &'static str> {
         self.lanes_allowed()?;
+        if self.halves.as_ref().is_some_and(Halves::exchanging) {
+            return Err(ACROSS);
+        }
         let address = self.dword(op, memory.address[0].ok_or(OPERATION)?, 0)?;
         let value = self.dword(op, memory.data.ok_or(OPERATION)?, 0)?;
         let offset = self.int(Self::single_offset(memory));
         let byte = self.binary(Binary::Add, address, offset);
         let two = self.int(2);
         let lane = self.binary(Binary::LShr, byte, two);
-        let source = self.masked(lane, WAVE);
+        let source = self.masked(lane, self.wave - 1);
         self.lane_result(op, value, source)
     }
 
@@ -564,10 +569,11 @@ impl Attempt<'_> {
 
     /// Lowers `s_barrier` at the byte `offset` of the code: the group waits
     /// there, fencing the memory it shares, and views for writing when the
-    /// program writes any. A mesh program without LDS waits nowhere, and
-    /// one with it not after its allocation request, past which lanes the
-    /// console counts out may have left: a host's wait some thread never
-    /// reaches holds the group.
+    /// program writes any; it only fences where barriers do not wait, or
+    /// wait partly and this one is in a block that only fences. A mesh
+    /// program without LDS waits nowhere, and one with it not after its
+    /// allocation request, past which lanes the console counts out may have
+    /// left: a host's wait some thread never reaches holds the group.
     pub(super) fn barrier(&mut self, offset: u32) {
         if self.mesh.is_some() && (self.native.lds_bytes < 4 || self.allocated_before(offset)) {
             return;
@@ -588,7 +594,13 @@ impl Attempt<'_> {
                         | Encoding::Flat
                 ) && (name.contains("store") || name.contains("atomic"))
             });
-        self.group_wait(WAIT | SHARED_FENCE | if writes { UAV_FENCE } else { 0 });
+        let wait = match self.switches.group_sync {
+            GroupSync::Fences => false,
+            GroupSync::Partly => !self.fence_only(self.site.block),
+            GroupSync::Every => true,
+        };
+        let mode = if wait { WAIT } else { 0 } | SHARED_FENCE | if writes { UAV_FENCE } else { 0 };
+        self.group_wait(mode);
     }
 
     /// The group's barrier of the mode bits `mode`, in the current block.

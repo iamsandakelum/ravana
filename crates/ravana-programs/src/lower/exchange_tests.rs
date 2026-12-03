@@ -13,8 +13,9 @@ use ravana_d3d::{GraphicsProgram, RootParameter as Root, RootView};
 
 use super::card::{
     Around, DESCRIPTOR, SLOT, UAV_VIEW, USER_WORDS, VIEW_WORD, descriptor, dwords_of, filled, gpus,
-    parameter, ran as group_ran, validated, viewing,
+    gpus_of_wave, parameter, ran as group_ran, validated_for, viewing,
 };
+use super::options::HostFacts;
 use super::pixels::{element, lowered_stage, validated_stage};
 use crate::dxil::signature::{Interpolation, Semantic};
 use crate::dxil::tests::signed;
@@ -377,9 +378,10 @@ fn mesh_regions_read_values_alike_there() {
 const NAMED: u32 = 37;
 
 /// A compute group of two console waves of 64 lanes, each thread's value
-/// three times its id plus one: every lane reads its console wave's first
-/// lane's and lane 37's values, and counts its own place in its console
-/// wave below it.
+/// three times its id plus one, on a host whose waves have 32: every lane
+/// reads its console wave's first lane's and lane 37's values, the halves
+/// exchanging them, and counts its own place in its console wave below
+/// it.
 #[test]
 fn compute_waves_read_their_lanes() {
     let words = [
@@ -405,9 +407,13 @@ fn compute_waves_read_their_lanes() {
     .concat();
     let mut native = viewing(&words, UAV_VIEW, THREADS);
     native.wave64 = true;
-    let output = validated(&native);
+    let host = HostFacts {
+        widest_wave: 32,
+        ..HostFacts::default()
+    };
+    let output = validated_for(&native, host);
     let start = vec![0; 4 * THREADS as usize];
-    for mut gpu in gpus() {
+    for mut gpu in gpus_of_wave(32) {
         let dwords = group_ran(&mut gpu, &output, &[0; 8], &start);
         for (thread, got) in (0..THREADS).zip(dwords.chunks(4)) {
             let first = first_of(thread);

@@ -94,7 +94,13 @@ impl Attempt<'_> {
         let Some(&node) = node else {
             if self.console_lanes {
                 let word = self.number(low)?;
-                return Ok(self.own_bit(word));
+                let high = if self.ir.wave64 {
+                    let high = op.read(Register::scalar(code + 1)).ok_or(UNREAD)?;
+                    Some(self.number(high)?)
+                } else {
+                    None
+                };
+                return Ok(self.own_bit(word, high));
             }
             self.held = true;
             return Err(OPAQUE_MASK);
@@ -159,11 +165,20 @@ impl Attempt<'_> {
             Atom::Quad(_) => Ok(self.out.module.bool(true)),
             Atom::Opaque(value) if self.console_lanes => {
                 let word = self.number(value)?;
-                Ok(self.own_bit(word))
+                let high = if self.ir.wave64 {
+                    let high = self.high_dword(value).ok_or(OPAQUE_MASK)?;
+                    Some(self.number(high)?)
+                } else {
+                    None
+                };
+                Ok(self.own_bit(word, high))
             }
             Atom::Constant(lanes) if self.console_lanes => {
-                let word = self.int(u32::try_from(lanes & u64::from(u32::MAX)).unwrap_or(0));
-                Ok(self.own_bit(word))
+                let [low, high] = [lanes, lanes >> 32]
+                    .map(|word| u32::try_from(word & u64::from(u32::MAX)).unwrap_or(0));
+                let word = self.int(low);
+                let high = self.ir.wave64.then(|| self.int(high));
+                Ok(self.own_bit(word, high))
             }
             Atom::Opaque(_) | Atom::Constant(_) => {
                 self.held = true;
@@ -172,14 +187,83 @@ impl Attempt<'_> {
         }
     }
 
-    /// Whether the lane's own bit of the mask dword `word` is set, in the
-    /// current block: the host lane, which is the console's, picks it.
-    fn own_bit(&mut self, word: dxil::Value) -> dxil::Value {
-        let lane = self.lane_index();
-        let shifted = self.binary(Binary::LShr, word, lane);
+    /// Whether the lane's own bit of the mask whose low dword is `word`,
+    /// and whose high dword in a console wave of 64 lanes is `high`, is
+    /// set, in the current block: the console lane picks the dword and the
+    /// bit in it.
+    fn own_bit(&mut self, word: dxil::Value, high: Option<dxil::Value>) -> dxil::Value {
+        let lane = self.console_lane();
+        let word = match high {
+            Some(high) => {
+                let half = self.int(32);
+                let upper = self.compare(Predicate::UGe, lane, half);
+                self.select(upper, high, word)
+            }
+            None => word,
+        };
+        let within = self.masked(lane, 31);
+        let shifted = self.binary(Binary::LShr, word, within);
         let bit = self.masked(shifted, 1);
         let zero = self.int(0);
         self.compare(Predicate::Ne, bit, zero)
+    }
+
+    /// The high dword of the mask held as a number whose low dword is
+    /// `low`: the next SGPR of the same input, join or instruction; else
+    /// the next SGPR an instruction reading `low` through an operand of two
+    /// SGPRs reads with it, as the lane form named the mask by such a pair.
+    fn high_dword(&self, low: Value) -> Option<Value> {
+        self.same_high(low).or_else(|| self.paired_high(low))
+    }
+
+    /// The high dword of `low`'s mask written beside it: the next SGPR of
+    /// the same input, join or instruction.
+    fn same_high(&self, low: Value) -> Option<Value> {
+        let next = |register: Register| Register::scalar(register.0 + 1);
+        match *self.defs.get(low.0 as usize)? {
+            Def::Input(register) => self
+                .ir
+                .inputs
+                .iter()
+                .find(|&&(known, _)| known == next(register))
+                .map(|&(_, value)| value),
+            Def::Phi { block, index } => {
+                let phis = &self.ir.blocks.get(block)?.phis;
+                let register = phis.get(index)?.register;
+                phis.iter()
+                    .find(|phi| phi.register == next(register))
+                    .map(|phi| phi.value)
+            }
+            Def::Op { site, .. } => {
+                let op = self.ir.op(site);
+                let register = op.writes.iter().find(|&&(_, value)| value == low)?.0;
+                op.writes
+                    .iter()
+                    .find(|&&(known, _)| known == next(register))
+                    .map(|&(_, value)| value)
+            }
+            Def::None => None,
+        }
+    }
+
+    /// The value an instruction reads with `low` through an operand of two
+    /// SGPRs whose first is `low`'s.
+    fn paired_high(&self, low: Value) -> Option<Value> {
+        self.ir
+            .blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .find_map(|op| {
+                op.fields.sources().find_map(|field| match field {
+                    Field::Scalar { code, dwords: 2 } => {
+                        let first = op.read(Register::scalar(u16::from(code)))?;
+                        (first == low)
+                            .then(|| op.read(Register::scalar(u16::from(code) + 1)))
+                            .flatten()
+                    }
+                    _ => None,
+                })
+            })
     }
 
     /// The phi of the lane-mask join `value`, made the first time at the

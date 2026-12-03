@@ -549,6 +549,7 @@ fn lowered(native: &native::Program, switches: LowerSwitches) -> Result<LowerOut
         signatures: &ConsoleSignatures::default(),
         host: HostFacts::default(),
         switches,
+        modes: crate::lower::options::LowerModes::default(),
     })
 }
 
@@ -585,6 +586,7 @@ pub(super) fn walked_on<R>(
         signatures: &ConsoleSignatures::default(),
         host: HostFacts::default(),
         switches: LowerSwitches::default(),
+        modes: crate::lower::options::LowerModes::default(),
     };
     let missing = BTreeMap::new();
     let mut attempt = Attempt::new(&input, &missing, false).unwrap();

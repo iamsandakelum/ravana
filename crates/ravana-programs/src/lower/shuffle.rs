@@ -1,11 +1,13 @@
-//! Lane shuffles of a compute program in waves of 32 lanes: a DPP read of
-//! source 0 from another lane of its row of 16 or group of 8, and
-//! `v_permlane16_b32` and `v_permlanex16_b32`, which read the lane of the
-//! same row or of the other row their selector words pick. A read of a
-//! lane the console holds inactive is invalid unless the instruction
-//! fetches inactive lanes, which it may only where every lane of the wave
-//! runs the block: a host lane on another path cannot be read. An invalid
-//! read gives 0 with bound control; else the lane keeps its value.
+//! Lane shuffles of a compute program: a DPP read of source 0 from another
+//! lane of its row of 16 or group of 8, and `v_permlane16_b32` and
+//! `v_permlanex16_b32`, which read the lane of the same row or of the other
+//! row of its 32 their selector words pick. Each stays within 32 lanes, so
+//! a console wave of 64 run as two host waves reads its own host wave; its
+//! row masks pick rows by the console lane. A read of a lane the console
+//! holds inactive is invalid unless the instruction fetches inactive
+//! lanes, which it may only where every lane of the console wave runs the
+//! block: a host lane on another path cannot be read. An invalid read
+//! gives 0 with bound control; else the lane keeps its value.
 
 use super::attempt::{Attempt, Form};
 use super::scalar::field;
@@ -15,7 +17,6 @@ use crate::front::ir::Op;
 use crate::isa::Encoding;
 use crate::isa::effects::Register;
 use crate::isa::fields::{Dpp, Field};
-use crate::lanes::bdd::Node;
 
 /// Why a lane pattern a GPU of 32-lane waves lacks is refused.
 const PATTERN: &str = "a DPP lane pattern";
@@ -50,8 +51,8 @@ const GROUP: u32 = 7;
 /// The lanes of a quad, less one.
 const QUAD: u32 = 3;
 
-/// The lanes of a wave, less one.
-const WAVE: u32 = 31;
+/// The lanes of a dword of a ballot.
+const DWORD: u32 = 32;
 
 /// The row and bank masks that let every lane write.
 const EVERY: u8 = 0xF;
@@ -148,7 +149,8 @@ impl Attempt<'_> {
             }
         };
         let (shuffled, readable) = self.read_valid(value, lane, read)?;
-        let masked = self.masked_lanes(lane, masks);
+        let console = self.console_lane();
+        let masked = self.masked_lanes(console, masks);
         let enable = match (readable, masked) {
             (Some(readable), Some(masked)) => Some(self.binary(Binary::And, readable, masked)),
             (readable, masked) => readable.or(masked),
@@ -262,16 +264,20 @@ impl Attempt<'_> {
         read: Read,
     ) -> Result<(dxil::Value, Option<dxil::Value>), &'static str> {
         let active = if read.fetch_inactive {
-            if !self.every_lane_runs() {
+            if !self.every_lane(self.site.block) {
                 return Err(OUTSIDE_BRANCH);
             }
             None
         } else {
             let guard = self.guard()?;
             let running = guard.unwrap_or_else(|| self.out.module.bool(true));
-            let ballot = self.ballot(running);
-            let at = self.masked(read.source, WAVE);
-            let shifted = self.binary(Binary::LShr, ballot, at);
+            let [low, high] = self.ballot_words(running);
+            let at = self.masked(read.source, 2 * DWORD - 1);
+            let past = self.int(DWORD);
+            let upper = self.compare(Predicate::UGe, at, past);
+            let word = self.select(upper, high, low);
+            let within = self.masked(at, DWORD - 1);
+            let shifted = self.binary(Binary::LShr, word, within);
             let bit = self.masked(shifted, 1);
             let none = self.int(0);
             Some(self.compare(Predicate::Ne, bit, none))
@@ -386,15 +392,6 @@ impl Attempt<'_> {
             self.compare(Predicate::Ne, bit, none)
         });
         Some(self.binary(Binary::And, row, bank))
-    }
-
-    /// Whether every lane of the console wave runs the block being
-    /// lowered, so each host lane is there to be read.
-    fn every_lane_runs(&self) -> bool {
-        self.lanes
-            .reach
-            .get(self.site.block)
-            .is_some_and(|&reach| reach == Node::TRUE)
     }
 
     /// The value `value` holds in lane `lane`, read in the current block.

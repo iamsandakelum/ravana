@@ -2,17 +2,21 @@
 //! the console's, a mask's dword read as a number is the ballot of its
 //! lane boolean, and the SCC a mask operation sets is whether some lane's
 //! bit is set, each made where the mask was written: every lane holding a
-//! bit of it still runs there. In a vertex or pixel program, whose host
-//! waves stand for the console's, a mask is a number only to an
-//! instruction whose result means the same on any wave size: a count, the
-//! first lane, the count below a lane, or an equality; its dwords are the
-//! host wave's ballot's first two words. Masks are read as numbers nowhere
-//! else.
+//! bit of it still runs there. A console wave of 64 lanes takes both
+//! dwords of its ballot; one run as two host waves exchanges each half's
+//! word where every lane runs the writing block, and a mask with bits for
+//! lanes that do not run there is a number only where every lane does. In
+//! a vertex or pixel program, whose host waves stand for the console's, a
+//! mask is a number only to an instruction whose result means the same on
+//! any wave size: a count, the first lane, the count below a lane, or an
+//! equality; its dwords are the host wave's ballot's first two words.
+//! Masks are read as numbers nowhere else.
 
 use super::attempt::Attempt;
 use super::flow::MASK_AS_DATA;
+use super::halves::Halves;
 use crate::dxil::op::Operation;
-use crate::dxil::{self, Block};
+use crate::dxil::{self, Binary, Block, Predicate};
 use crate::front::ir::{Def, Op, Value};
 use crate::isa::Encoding;
 use crate::isa::effects::Register;
@@ -22,6 +26,18 @@ use crate::native::Stage;
 
 /// Why a mask whose lanes depend on its own number is refused.
 const OWN_NUMBER: &str = "a lane mask that depends on its own number";
+
+/// Why a mask with bits for lanes that do not run where it was written is
+/// refused as a number where not every lane runs there.
+pub(super) const ELSEWHERE: &str = "a lane mask holding lanes elsewhere read as data";
+
+/// Why a mask the halves of a console wave would exchange where not every
+/// lane runs is refused as a number.
+pub(super) const DIVERGENT: &str = "a lane mask exchanged where not every lane runs";
+
+/// Why a mask read as a number in local waves, other than by the
+/// allocation idiom, is refused.
+pub(super) const HALF_WAVE: &str = "a lane mask read as data in a half-wave";
 
 /// The low dword of EXEC.
 const EXEC_LOW: Register = Register::scalar(EXEC as u16);
@@ -110,6 +126,9 @@ impl Attempt<'_> {
             }
             return self.host_ballot_of(value);
         }
+        if self.ir.wave64 {
+            return self.console_ballot_of(value);
+        }
         if let Some(&made) = self.ballots.get(&value) {
             return Ok(made);
         }
@@ -121,6 +140,59 @@ impl Attempt<'_> {
         })?;
         self.ballots.insert(value, made);
         Ok(made)
+    }
+
+    /// The word of a console wave of 64 lanes' mask for its dword `value`:
+    /// the low one for a low dword, the high one for a high one, both made
+    /// once where the mask was written; a console wave run as two host waves
+    /// exchanges its halves' first words, and in local waves each host
+    /// wave's word goes to its half.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a mask the lane form does not follow, one written in a block
+    /// not yet lowered or depending on its own number; a mask with bits for
+    /// lanes that do not run where it was written, unless every lane runs
+    /// there and the halves exchange; one the halves would exchange where
+    /// not every lane runs, its block needed; one read in local waves; and
+    /// returns why its lane boolean cannot be had.
+    fn console_ballot_of(&mut self, value: Value) -> Result<dxil::Value, &'static str> {
+        let (low, high) = match self.lanes.highs.get(&value) {
+            Some(&low) => (low, true),
+            None => (value, false),
+        };
+        if let Some(words) = self.host_ballots.get(&low) {
+            return Ok(words[usize::from(high)]);
+        }
+        let node = *self.lanes.masks.get(&low).ok_or(MASK_AS_DATA)?;
+        let (written, block) = self.writing_place(low)?;
+        let exchanging = !self.modes.local && self.halves.as_ref().is_some_and(Halves::exchanging);
+        let every = written.is_none_or(|written| self.every_lane(written));
+        let whole = exchanging && every;
+        if !(self.lanes.active.contains(&low) || whole) {
+            if let (true, Some(written)) = (exchanging, written) {
+                self.needs.insert(written);
+            }
+            return Err(ELSEWHERE);
+        }
+        if self.modes.local && self.halves.is_some() && !self.modes.local_any {
+            return Err(HALF_WAVE);
+        }
+        if exchanging && !every {
+            return Err(self.need(written.unwrap_or_default(), DIVERGENT));
+        }
+        let halves = self.halves.is_some();
+        let words = self.in_block(block, low, |attempt| {
+            let bit = attempt.lane(node)?;
+            let [first, second] = attempt.ballot_words(bit);
+            Ok(if halves {
+                attempt.exchange(first)
+            } else {
+                [first, second]
+            })
+        })?;
+        self.host_ballots.insert(low, words);
+        Ok(words[usize::from(high)])
     }
 
     /// The host wave's ballot's word for the lane mask dword `value`: the
@@ -161,17 +233,33 @@ impl Attempt<'_> {
     /// As [`Attempt::ballot_of`], and refuses a mask with bits beyond the
     /// lanes `EXEC` held where it was written.
     pub(super) fn some_lane_of(&mut self, value: Value) -> Result<dxil::Value, &'static str> {
-        if !self.console_lanes || !self.within_exec(value) {
+        let unexchanged = self
+            .halves
+            .as_ref()
+            .is_some_and(|halves| halves.exchange.is_none());
+        if !self.console_lanes || self.modes.local || unexchanged || !self.within_exec(value) {
             return Err(MASK_AS_DATA);
         }
         if let Some(&made) = self.ballots.get(&value) {
             return Ok(made);
         }
         let node = *self.lanes.some_lane.get(&value).ok_or(MASK_AS_DATA)?;
-        let block = self.writing_block(value)?;
+        let (written, block) = self.writing_place(value)?;
+        let exchanging = self.halves.as_ref().is_some_and(Halves::exchanging);
+        if exchanging && !written.is_none_or(|written| self.every_lane(written)) {
+            return Err(self.need(written.unwrap_or_default(), DIVERGENT));
+        }
         let made = self.in_block(block, value, |attempt| {
             let bit = attempt.lane(node)?;
-            Ok(attempt.any_lane(bit))
+            let any = attempt.any_lane(bit);
+            if !exchanging {
+                return Ok(any);
+            }
+            let some = attempt.widen(any);
+            let [lower, upper] = attempt.exchange(some);
+            let either = attempt.binary(Binary::Or, lower, upper);
+            let zero = attempt.int(0);
+            Ok(attempt.compare(Predicate::Ne, either, zero))
         })?;
         self.ballots.insert(value, made);
         Ok(made)
@@ -196,16 +284,32 @@ impl Attempt<'_> {
     ///
     /// Refuses a value written in a block not lowered yet.
     fn writing_block(&self, value: Value) -> Result<Block, &'static str> {
+        self.writing_place(value).map(|(_, block)| block)
+    }
+
+    /// The block `value` was written in, none for an input, and the block
+    /// it was made in, as [`Attempt::writing_block`] gives it.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a value written in a block not lowered yet.
+    fn writing_place(&self, value: Value) -> Result<(Option<usize>, Block), &'static str> {
         let block = match self.defs.get(value.0 as usize) {
-            Some(Def::Input(_)) => return Ok(self.out.entry),
+            Some(Def::Input(_)) => return Ok((None, self.out.entry)),
             Some(&Def::Op { site, .. }) => site.block,
             Some(&Def::Phi { block, .. }) => block,
             _ => return Err(MASK_AS_DATA),
         };
         if block == self.site.block {
-            return Ok(self.current);
+            return Ok((Some(block), self.current));
         }
-        self.tails.get(block).copied().flatten().ok_or(MASK_AS_DATA)
+        let made = self
+            .tails
+            .get(block)
+            .copied()
+            .flatten()
+            .ok_or(MASK_AS_DATA)?;
+        Ok((Some(block), made))
     }
 
     /// What `make` gives made in `block`, lowering going on in the current

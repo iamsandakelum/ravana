@@ -130,6 +130,8 @@ pub enum Operation {
     WaveActiveBallot = 116,
     /// Whether a condition holds in some lane of the wave.
     WaveAnyTrue = 113,
+    /// Whether a condition holds in every active lane of the wave.
+    WaveAllTrue = 114,
     /// A value from a given lane.
     WaveReadLaneAt = 117,
     /// A value from the first active lane.
@@ -242,6 +244,7 @@ impl Operation {
             Self::WaveGetLaneCount => "waveGetLaneCount",
             Self::WaveActiveBallot => "waveActiveBallot",
             Self::WaveAnyTrue => "waveAnyTrue",
+            Self::WaveAllTrue => "waveAllTrue",
             Self::WaveReadLaneAt => "waveReadLaneAt",
             Self::WaveReadLaneFirst => "waveReadLaneFirst",
             Self::WaveActiveOp => "waveActiveOp",
@@ -281,6 +284,7 @@ impl Operation {
             Self::Barrier => Attributes::NoDuplicate,
             Self::WaveActiveBallot
             | Self::WaveAnyTrue
+            | Self::WaveAllTrue
             | Self::WaveReadLaneAt
             | Self::WaveReadLaneFirst
             | Self::WaveActiveOp
@@ -316,6 +320,7 @@ impl Operation {
                 | Self::WaveGetLaneCount
                 | Self::WaveActiveBallot
                 | Self::WaveAnyTrue
+                | Self::WaveAllTrue
                 | Self::LegacyF32ToF16
                 | Self::LegacyF16ToF32
                 | Self::WaveAllBitCount
