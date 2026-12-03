@@ -3,7 +3,8 @@
 //! console's signatures as the PC program declares them, whether a pixel
 //! program is given the host's early depth test, the static samplers of
 //! the samplers a program writes into its code, the geometry stage that
-//! draws rectangle lists, and the switches the emitter reads.
+//! draws rectangle lists, the switches the emitter reads, and the
+//! translation of a whole console container.
 
 use crate::ShaderError;
 
@@ -14,6 +15,7 @@ pub mod program;
 pub mod rectangles;
 pub mod samplers;
 pub mod switches;
+pub mod translate;
 
 #[cfg(test)]
 mod tests;

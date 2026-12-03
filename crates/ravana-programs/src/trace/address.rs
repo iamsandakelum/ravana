@@ -457,12 +457,12 @@ impl Tracer<'_> {
         {
             return true;
         }
-        self.code_high(term, CODE_ADDITIONS)
+        self.pc_high(term, CODE_ADDITIONS)
     }
 
     /// Whether `term` is the high dword an `s_getpc_b64` writes, through at
     /// most `levels` `s_addc_u32`s.
-    fn code_high(&self, term: Origin, levels: u32) -> bool {
+    fn pc_high(&self, term: Origin, levels: u32) -> bool {
         let Origin::Value(value) = term else {
             return false;
         };
@@ -473,7 +473,7 @@ impl Tracer<'_> {
             "s_getpc_b64" => dword == 1,
             "s_addc_u32" if dword == 0 && levels > 0 => (0..2).any(|index| {
                 self.operand(op, index, 0)
-                    .is_some_and(|operand| self.code_high(operand, levels - 1))
+                    .is_some_and(|operand| self.pc_high(operand, levels - 1))
             }),
             _ => false,
         }
@@ -511,7 +511,7 @@ impl Tracer<'_> {
             let Some((block, phi)) = self.phi_of(current) else {
                 break;
             };
-            let Some(edge) = self.only_edge(block, &facts) else {
+            let Some(edge) = self.sole_edge(block, &facts) else {
                 break;
             };
             let Some(&argument) = phi.arguments.get(edge) else {

@@ -4,7 +4,9 @@
 //! resource trace through the lane form and its stage I/O. A failed lane
 //! form does not stop the trace, which then refuses descriptors chosen in
 //! each lane and skips the waterfall proofs; the error reported is the
-//! trace's, then the stage I/O's, then the lane form's.
+//! trace's, then the stage I/O's, then the lane form's. Another form of
+//! the program, or the same with branches taken by whole waves, is made
+//! again the same way.
 
 use std::collections::BTreeSet;
 
@@ -37,8 +39,25 @@ pub struct Prepared {
 pub fn prepare(native: &native::Program) -> Result<Prepared, FrontError> {
     let mut program = build(&native.patched_code(), native.wave64, native.vgprs)?;
     user_table::replace_loads(&mut program, native);
+    prepare_form(native, program, &BTreeSet::new(), &BTreeSet::new())
+}
+
+/// The lane form, trace and stage I/O of `program`, a program form of
+/// `native`, its blocks in `wide` branching as the whole console wave and
+/// those in `host` as each host wave.
+///
+/// # Errors
+///
+/// Returns the trace's error, else the stage I/O's or the lane form's, in
+/// that order.
+pub fn prepare_form(
+    native: &native::Program,
+    program: Program,
+    wide: &BTreeSet<usize>,
+    host: &BTreeSet<usize>,
+) -> Result<Prepared, FrontError> {
     let (lanes, trace, io) = ordered(
-        LaneForm::of(&program, &BTreeSet::new(), &BTreeSet::new()),
+        LaneForm::of(&program, wide, host),
         |lanes| trace::trace(&program, &native.layout, native.stage, lanes),
         || stage_io::raise(&program, native),
     )?;

@@ -214,7 +214,7 @@ impl Attempt<'_> {
     /// value is missing.
     fn register(&mut self, op: &Op, register: Register) -> Result<dxil::Value, &'static str> {
         let value = op.read(register).ok_or(UNREAD)?;
-        if self.is_mask(value) {
+        if self.followed_mask(value) {
             return self.ballot_of(value);
         }
         self.number(value)

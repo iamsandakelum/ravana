@@ -17,7 +17,7 @@ impl Tracer<'_> {
     /// The one edge into `block` a lane meeting `facts` can come by: the
     /// block a join no loop comes back to, and the lane form showing every
     /// other edge empty.
-    pub(super) fn only_edge(&mut self, block: usize, facts: &Facts) -> Option<usize> {
+    pub(super) fn sole_edge(&mut self, block: usize, facts: &Facts) -> Option<usize> {
         self.lanes?;
         let program = self.program;
         let body = program.blocks.get(block)?;

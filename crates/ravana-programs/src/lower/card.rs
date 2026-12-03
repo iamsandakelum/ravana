@@ -652,6 +652,24 @@ fn run(
     (dwords_of(&buffer, bytes), faults, held)
 }
 
+/// The root view's dwords after one group of `output`'s program runs on
+/// `gpu` with `user_data` as its root constants, a buffer of `start`'s
+/// dwords as its root view and the view heap holding `views`.
+pub(super) fn group_ran_in_heap(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    start: &[u32],
+    views: &[HeapView<'_>],
+) -> Vec<u32> {
+    let bound = Bound {
+        views,
+        ..Bound::default()
+    };
+    let program = program_on(gpu, output, bound);
+    run(gpu, &program, user_data, start, bound).0
+}
+
 /// The dwords of each of `views`' buffers, empty for a texture, after one
 /// group of `output`'s program runs on `gpu` with `user_data` as its root
 /// constants, reaching title memory as `reached` says.

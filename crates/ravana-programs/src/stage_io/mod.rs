@@ -60,7 +60,7 @@ pub enum Meaning {
     /// The samples the pixel covers.
     SampleCoverage,
     /// The position in fixed point.
-    FixedPosition,
+    FixedPointPosition,
     /// The vertex id.
     VertexId,
     /// The primitive id.

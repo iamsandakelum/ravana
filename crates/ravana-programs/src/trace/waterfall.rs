@@ -25,8 +25,10 @@ type Proven = (Vec<Site>, Vec<Value>);
 impl Tracer<'_> {
     /// Proves the waterfall of every block with first-lane descriptor
     /// words, then of every block whose descriptors are loaded at a
-    /// first-lane offset or whose relative moves index by a first-lane
-    /// M0, the latter two only where they hold.
+    /// first-lane offset, whose relative moves index by a first-lane M0 or
+    /// whose descriptor words are first-lane reads of VGPRs every lane
+    /// fills from loads of one address, the latter three only where they
+    /// hold.
     ///
     /// # Errors
     ///
@@ -66,20 +68,21 @@ impl Tracer<'_> {
                 loads.extend(work.offsets.iter().map(|&(_, load)| load));
             }
         }
-        for work in pending.values() {
-            if work.relative_accesses.is_empty() {
-                continue;
-            }
-            let Some(&first) = work.relative_accesses.first() else {
-                continue;
-            };
-            let block = first.block;
-            let mut wanted = work.relative_reads.clone();
-            wanted.sort_unstable();
-            wanted.dedup();
-            if let Ok((found, used)) = self.waterfall(block, &work.relative_accesses, &wanted) {
-                compares.extend(found);
-                reads.extend(used);
+        for (&block, work) in pending {
+            for (accesses, firsts) in [
+                (&work.relative_accesses, &work.relative_reads),
+                (&work.kept_accesses, &work.kept_reads),
+            ] {
+                if accesses.is_empty() {
+                    continue;
+                }
+                let mut wanted = firsts.clone();
+                wanted.sort_unstable();
+                wanted.dedup();
+                if let Ok((found, used)) = self.waterfall(block, accesses, &wanted) {
+                    compares.extend(found);
+                    reads.extend(used);
+                }
             }
         }
         trace.waterfall = Waterfall {
@@ -217,7 +220,7 @@ impl Tracer<'_> {
                     if site.block != block || site.op >= index {
                         return None;
                     }
-                    let source = self.first_lane_source(first)?;
+                    let source = self.first_lane_vgpr(first)?;
                     let lane = op.read(Register::vector(u16::from(register) + dword))?;
                     (self.through_copies(Origin::Value(source))
                         == self.through_copies(Origin::Value(lane)))
