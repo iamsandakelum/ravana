@@ -5,84 +5,14 @@
 //! no-op. Persistent local storage is the first area; the others, and the
 //! runtime's exports, follow.
 
-use std::fmt;
+pub use crate::com::{
+    E_FAIL, E_INVALIDARG, E_NOT_SUFFICIENT_BUFFER, E_NOTIMPL, Guid, NOT_SUPPORTED, S_OK,
+};
 
 pub mod storage;
 
-/// `S_OK`.
-pub const S_OK: i32 = 0;
-
-/// `E_NOTIMPL`.
-pub const E_NOTIMPL: i32 = 0x8000_4001_u32.cast_signed();
-
-/// `E_FAIL`.
-pub const E_FAIL: i32 = 0x8000_4005_u32.cast_signed();
-
-/// `E_INVALIDARG`.
-pub const E_INVALIDARG: i32 = 0x8007_0057_u32.cast_signed();
-
-/// `E_NOT_SUFFICIENT_BUFFER`.
-pub const E_NOT_SUFFICIENT_BUFFER: i32 = 0x8007_007A_u32.cast_signed();
-
-/// `HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)`.
-pub const NOT_SUPPORTED: i32 = 0x8007_0032_u32.cast_signed();
-
 /// Slots every area's method table has room for.
 const SLOTS: usize = 96;
-
-/// A COM interface id.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Guid {
-    /// The first group.
-    data1: u32,
-    /// The second group.
-    data2: u16,
-    /// The third group.
-    data3: u16,
-    /// The last eight bytes.
-    data4: [u8; 8],
-}
-
-impl Guid {
-    /// The id with these parts.
-    pub const fn new(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Self {
-        Self {
-            data1,
-            data2,
-            data3,
-            data4,
-        }
-    }
-
-    /// The id at `pointer`, when there is one.
-    ///
-    /// # Safety
-    ///
-    /// `pointer` must be null or point at an interface id.
-    pub unsafe fn read(pointer: *const Self) -> Option<Self> {
-        if pointer.is_null() {
-            return None;
-        }
-        Some(unsafe { pointer.read_unaligned() })
-    }
-}
-
-impl fmt::Display for Guid {
-    /// Writes the id in its registry form.
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let tail = self.data4;
-        write!(
-            formatter,
-            "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-",
-            self.data1, self.data2, self.data3, tail[0], tail[1]
-        )?;
-        for byte in &tail[2..] {
-            write!(formatter, "{byte:02X}")?;
-        }
-        formatter.write_str("}")
-    }
-}
 
 /// An area's object as the game calls it: its first word is its method
 /// table.

@@ -13,10 +13,10 @@ use crate::testing::serial;
 const MEM_RELEASE: u32 = 0x8000;
 
 /// A region's state when committed.
-pub(super) const COMMITTED: u32 = 0x1000;
+pub(crate) const COMMITTED: u32 = 0x1000;
 
 /// A region's state when reserved.
-pub(super) const RESERVED: u32 = 0x2000;
+pub(crate) const RESERVED: u32 = 0x2000;
 
 /// A region's state when free.
 const FREE: u32 = 0x1_0000;
@@ -34,12 +34,12 @@ const NO_ACCESS: u32 = 0x1;
 const REPLACE_PLACEHOLDER: u32 = 0x4000;
 
 /// The pointer the game would pass for `at`.
-pub(super) fn pointer(at: usize) -> *mut c_void {
+pub(crate) fn pointer(at: usize) -> *mut c_void {
     std::ptr::with_exposed_provenance_mut(at)
 }
 
 /// `count` physical pages, by number.
-pub(super) fn allocate(count: usize) -> Vec<u64> {
+pub(crate) fn allocate(count: usize) -> Vec<u64> {
     let mut wanted = count;
     let mut numbers = vec![0_usize; count];
     let made = unsafe { pages::allocate_physical_pages(0, &raw mut wanted, numbers.as_mut_ptr()) };
@@ -51,7 +51,7 @@ pub(super) fn allocate(count: usize) -> Vec<u64> {
 }
 
 /// Frees physical pages.
-pub(super) fn free(numbers: &[u64]) {
+pub(crate) fn free(numbers: &[u64]) {
     let list: Vec<usize> = numbers
         .iter()
         .map(|&number| usize::try_from(number).unwrap())
@@ -64,7 +64,7 @@ pub(super) fn free(numbers: &[u64]) {
 
 /// A placeholder of `count` pages, reserved as the game reserves one for
 /// physical pages.
-pub(super) fn placeholder(count: usize) -> usize {
+pub(crate) fn placeholder(count: usize) -> usize {
     let at = unsafe {
         virt::virtual_alloc(
             std::ptr::null_mut(),
@@ -79,7 +79,7 @@ pub(super) fn placeholder(count: usize) -> usize {
 }
 
 /// Unmaps `count` pages at `at` and releases every placeholder there.
-pub(super) fn release(at: usize, count: usize) {
+pub(crate) fn release(at: usize, count: usize) {
     unmap(at, count);
     let end = at + count * PAGE;
     let mut place = at;
@@ -94,7 +94,7 @@ pub(super) fn release(at: usize, count: usize) {
 }
 
 /// Maps `numbers` at `at` through the game's call; whether it worked.
-pub(super) fn map_at(at: usize, numbers: &[u64]) -> bool {
+pub(crate) fn map_at(at: usize, numbers: &[u64]) -> bool {
     let list: Vec<usize> = numbers
         .iter()
         .map(|&number| usize::try_from(number).unwrap())
@@ -108,13 +108,13 @@ pub(super) fn map_at(at: usize, numbers: &[u64]) -> bool {
 }
 
 /// Unmaps `count` pages at `at` through the game's call.
-pub(super) fn unmap(at: usize, count: usize) {
+pub(crate) fn unmap(at: usize, count: usize) {
     let result = unsafe { map::map_physical_pages(pointer(at), count, std::ptr::null()) };
     assert_eq!(result.addr(), at);
 }
 
 /// The game's scatter call.
-pub(super) fn scatter(addresses: &[usize], numbers: &[u64]) -> i32 {
+pub(crate) fn scatter(addresses: &[usize], numbers: &[u64]) -> i32 {
     let list: Vec<usize> = numbers
         .iter()
         .map(|&number| usize::try_from(number).unwrap())
@@ -123,24 +123,24 @@ pub(super) fn scatter(addresses: &[usize], numbers: &[u64]) -> i32 {
 }
 
 /// The byte at `at`.
-pub(super) fn peek(at: usize) -> u8 {
+pub(crate) fn peek(at: usize) -> u8 {
     let byte: *const u8 = std::ptr::with_exposed_provenance(at);
     unsafe { byte.read_volatile() }
 }
 
 /// Writes `value` at `at`.
-pub(super) fn poke(at: usize, value: u8) {
+pub(crate) fn poke(at: usize, value: u8) {
     let byte: *mut u8 = std::ptr::with_exposed_provenance_mut(at);
     unsafe { byte.write_volatile(value) };
 }
 
 /// The state Windows gives `at`.
-pub(super) fn state(at: usize) -> u32 {
+pub(crate) fn state(at: usize) -> u32 {
     vm::query(at).unwrap().state
 }
 
 /// The length of the view the book has at `at`.
-pub(super) fn view_len(at: usize) -> Option<usize> {
+pub(crate) fn view_len(at: usize) -> Option<usize> {
     views::hold().views.get(&at).map(|view| view.len)
 }
 

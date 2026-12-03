@@ -25,7 +25,7 @@ pub mod virt;
 pub mod write;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod map_tests;

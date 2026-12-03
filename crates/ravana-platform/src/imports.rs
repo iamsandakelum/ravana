@@ -134,7 +134,7 @@ fn definitions() -> [(&'static str, &'static [&'static str], Exports); 16] {
         ("xg", &["xg_xs.dll"], none),
         ("apu", &["xapu.dll"], none),
         ("media", &["mfplat.dll"], none),
-        ("dstorage", &["xcrdapi.dll"], none),
+        ("dstorage", &["xcrdapi.dll"], crate::dstorage::exports),
         (
             "files",
             &[

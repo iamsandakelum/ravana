@@ -7,7 +7,9 @@
 //!
 //! Part of the fresh runtime, which is being written.
 
+pub mod com;
 pub mod diag;
+pub mod dstorage;
 #[macro_use]
 mod ffi;
 pub mod files;
