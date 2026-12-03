@@ -29,9 +29,9 @@ use crate::isa::effects::Register;
 use crate::isa::fields::EXEC;
 use crate::lanes::bdd::Node;
 use crate::lanes::form::LaneForm;
-use crate::native::{self, Stage, StageIo};
+use crate::native::{self, ResourceKind, Stage, StageIo};
 use crate::stage_io::Io;
-use crate::trace::{Role, Trace};
+use crate::trace::{Base, Role, Source, Trace};
 
 /// Why an EXEC join is missing: the lane form keeps the lanes, not EXEC.
 const LANE_MASK: &str = "a lane mask";
@@ -218,6 +218,9 @@ pub(super) struct Attempt<'a> {
     pub(super) held: bool,
     /// The input rows a pixel program reads per vertex.
     pub(super) per_vertex: BTreeSet<u8>,
+    /// The table entries a `glc` dword load reads a view for writing
+    /// through, whose raw accesses for writing are globally coherent.
+    pub(super) coherent: Vec<(Base, u32)>,
 }
 
 impl<'a> Attempt<'a> {
@@ -298,6 +301,7 @@ impl<'a> Attempt<'a> {
             primitive_halves,
             half_rows: half_rows(&native.io, signatures),
             per_vertex: per_vertex_rows(&prepared.io),
+            coherent: Vec::new(),
             held: false,
             blocks: vec![None; blocks],
             tails: vec![None; blocks],
@@ -331,6 +335,7 @@ impl<'a> Attempt<'a> {
     ///
     /// As [`Attempt::walk`].
     pub(super) fn run(mut self) -> Result<LowerOutput, Failure> {
+        self.coherent = self.coherent_entries();
         if let Err(failure) = self.walk() {
             let retry = matches!(failure, Failure::Refused(_))
                 && self.held
@@ -595,6 +600,39 @@ impl<'a> Attempt<'a> {
         self.out
             .module
             .call_operation(self.current, function, operation, &[a])
+    }
+}
+
+impl Attempt<'_> {
+    /// The coherent entries: every table entry a `glc` dword buffer load
+    /// reads a view for writing through, its descriptor loaded at a
+    /// constant address. Other groups write what such a program waits
+    /// for, and a host load in a loop that only waits would otherwise be
+    /// made once.
+    fn coherent_entries(&self) -> Vec<(Base, u32)> {
+        let mut entries = Vec::new();
+        for descriptor in &self.trace.descriptors {
+            let op = self.ir.op(descriptor.site);
+            let glc = op.fields.memory.is_some_and(|memory| memory.flags.glc);
+            if descriptor.role != Role::Resource
+                || !glc
+                || !op.machine.name().starts_with("buffer_load_dword")
+            {
+                continue;
+            }
+            let Source::Loaded { load, first } = descriptor.source else {
+                continue;
+            };
+            let writable = self
+                .used(&descriptor.source)
+                .is_some_and(|binding| binding.kind == ResourceKind::Uav);
+            if let Some(entry) = self.entry_of(load, first).filter(|_| writable)
+                && !entries.contains(&entry)
+            {
+                entries.push(entry);
+            }
+        }
+        entries
     }
 }
 

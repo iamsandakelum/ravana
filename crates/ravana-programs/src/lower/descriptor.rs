@@ -380,7 +380,10 @@ impl<'a> Attempt<'a> {
         first: u32,
         need: Need,
     ) -> Result<dxil::Value, &'static str> {
-        let described = Self::described(need)?;
+        let mut described = Self::described(need)?;
+        if matches!(need, Need::Raw { unordered: true }) && self.coherent_entry(load, first) {
+            described[0] |= properties::GLOBALLY_COHERENT;
+        }
         let key = (self.current, load, first, described);
         if let Some(&made) = self.heap_handles.get(&key) {
             return Ok(made);
@@ -405,6 +408,29 @@ impl<'a> Attempt<'a> {
         );
         self.heap_handles.insert(key, handle);
         Ok(handle)
+    }
+
+    /// Whether the descriptor a load at `load` reads from its dword `first`
+    /// is one of the coherent entries: a table entry some `glc` dword load
+    /// reads a view for writing through, whose accesses other groups'
+    /// writes reach while the program runs.
+    fn coherent_entry(&self, load: Site, first: u32) -> bool {
+        self.entry_of(load, first)
+            .is_some_and(|entry| self.coherent.contains(&entry))
+    }
+
+    /// The table entry a descriptor a load at `load` reads from its dword
+    /// `first` names: what its address counts from and the byte the
+    /// descriptor starts at; none for one at a computed address.
+    pub(super) fn entry_of(&self, load: Site, first: u32) -> Option<(Base, u32)> {
+        let address = self.trace.accesses.get(&load)?;
+        if address.computed.is_some() {
+            return None;
+        }
+        Some((
+            address.base,
+            address.offset.checked_add(first.checked_mul(4)?)?,
+        ))
     }
 
     /// The resource properties a heap handle declares for an access

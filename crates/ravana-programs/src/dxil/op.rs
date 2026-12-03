@@ -356,6 +356,9 @@ pub mod properties {
     /// The flag of a resource for writing whose accesses at a pixel come in
     /// the order of the primitives covering it.
     pub const RASTERIZER_ORDERED: u32 = 1 << 13;
+    /// The flag of a resource for writing whose accesses other groups'
+    /// writes reach while the program runs.
+    pub const GLOBALLY_COHERENT: u32 = 1 << 14;
 }
 
 impl Module {

@@ -8,7 +8,8 @@
 //! and what scalar and buffer loads read of a constant buffer's rows, at
 //! constant and computed bytes. A view picked from the heap is read by
 //! index in the stride the host's table gives its slot, and 16-bit typed
-//! loads and stores move halves two a dword.
+//! loads and stores move halves two a dword. A `glc` load through a table
+//! entry for writing makes that entry's view globally coherent.
 
 use ravana_d3d::{BufferView, TexelFormat};
 
@@ -271,6 +272,47 @@ fn typed_halves_through_a_table() {
                 [low, high, low, high, low & 0xFFFF, 0, 0, 0].as_slice(),
                 "lane {first:x}"
             );
+        }
+    }
+}
+
+/// A `glc` dword load through a table entry of a raw view for writing
+/// makes the view globally coherent, as other groups write what such a
+/// program waits for: its program differs from the plain load's, and both
+/// read the same dword.
+#[test]
+fn glc_loads_make_their_entries_coherent() {
+    let dwords: Vec<u32> = (0..64).map(|dword| 0xD000_0000 | dword).collect();
+    let views = [HeapView {
+        slot: TABLE,
+        writable: true,
+        held: Held::Buffer(BufferView::Raw, &dwords),
+    }];
+    let entries = [(ResourceKind::Uav, 0, 0)];
+    let lowered_with_glc = |glc: bool| {
+        let [head, tail] = at_byte("buffer_load_dword", STORED, None, 0, 8);
+        let body = [
+            loaded(1),
+            vec![head | (u32::from(glc) << 14), tail],
+            (STORED + 1..STORED + 4)
+                .map(|register| vop1("v_mov_b32", register, int(0)))
+                .collect(),
+        ]
+        .concat();
+        let words = lane_program(&body, &[STORED], None);
+        let native = table_program(&words, &entries, false);
+        validated_with(&native, HostFacts::default(), LowerSwitches::default())
+    };
+    let coherent = lowered_with_glc(true);
+    let plain = lowered_with_glc(false);
+    assert_ne!(coherent.finished.container, plain.finished.container);
+    let lanes = lanes();
+    for mut gpu in gpus() {
+        for output in [&coherent, &plain] {
+            let ran = lanes_ran_in_heap(&mut gpu, output, &USER_DATA, (&lanes, 1), &views);
+            for got in ran {
+                assert_eq!(got.as_slice(), [dwords[2], 0, 0, 0].as_slice());
+            }
         }
     }
 }

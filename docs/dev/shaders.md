@@ -1012,6 +1012,11 @@ says the descriptor comes from. `descriptor.rs` makes that resource:
   a global load, from its own address; one a lane mask chooses, a select by
   the mask's lane boolean; one joined per lane, a phi of each
   predecessor's index, 0 for an edge no lane takes.
+- A table entry some `glc` dword buffer load reads a view for writing
+  through, its descriptor loaded at a constant address, is coherent: every
+  raw access for writing through it goes through a globally coherent
+  handle. Other groups write what such a program waits for, and a host
+  load in a loop that only waits would otherwise be made once.
 - The console's compiler loops over descriptors that differ by lane: a
   pass reads the first lane's, runs the access for the lanes holding the
   same, and leaves the rest for the next pass. The lowering runs the loop
@@ -1600,7 +1605,9 @@ read of a table entry of 16-byte elements at the index and at an immediate
 offset, what a raw store wrote, and what scalar and buffer loads read of a
 constant buffer at constant and computed bytes. A raw buffer picked from
 the heap must be read by each lane at its element, the index counted in the
-stride the host's table gives the slot, 16 bytes and 8. 16-bit typed loads
+stride the host's table gives the slot, 16 bytes and 8. A `glc` load
+through a table entry for writing must make a program other than the
+plain load's, and both must read the same dword. 16-bit typed loads
 of four channels and of one, and a 16-bit typed store read back, must
 give the halves themselves, two a dword, through views of halves the
 host's tables mark as of a float format. Each typed refusal must name its
