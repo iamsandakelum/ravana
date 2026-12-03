@@ -1203,6 +1203,20 @@ from memory or chosen by control flow or a condition; and, by name, the
 forms that compare at another level, bias a comparison or need derivatives
 in a compute program.
 
+**Vertex programs.** The lowering takes the console signatures of the
+program's container with it, the PC program's elements declared from
+them. `stage.rs` gives a vertex program its inputs and exports. The vertex
+id and the instance id are loaded from `SV_VertexID` and `SV_InstanceID`,
+which the input signature gets at its next free row where it lacks them;
+an attribute's channel is loaded from the input element holding its row
+and channel, and one the console holds in 16 bits is missing. An export
+stores each channel it has, as a float to a float element: the first
+position to `SV_Position`, a parameter to the element its output entry's
+row names, the channels no element covers dropped, as nothing reads them.
+A conditional or compressed export, the positions past the first (clip
+and cull distances), a primitive export and a 16-bit output are refused;
+so is a parameter row no element covers.
+
 **Shared memory.** `lds.rs` lowers the local data share as an array of
 dwords the thread group shares, the size of the title's LDS. A dword's
 place is the address VGPR plus the byte offset, over 4; two-address forms
@@ -1402,6 +1416,11 @@ zeros, ones, the edges of 16-bit and 8-bit codes, halves of every class
 and a scramble. WARP widens a NaN half to its canonical NaN, where the card
 and the console keep its sign and payload, and a NaN channel may read that
 there. Each refusal must name its reason.
+
+The stage tests take a vertex program exporting its position and a
+parameter row, of which the signature holds two channels, made from its
+vertex id, through the validator tidied and untidied. Each refusal must
+name its reason.
 
 The shared memory tests run a group of one 32-lane wave with 512 bytes of
 LDS. On WARP and on the card every lane must store what it reads of the

@@ -72,6 +72,9 @@ mod sized_tests;
 mod smem;
 #[cfg(test)]
 mod smem_tests;
+mod stage;
+#[cfg(test)]
+mod stage_tests;
 #[cfg(test)]
 mod tests;
 mod vector;
@@ -84,6 +87,7 @@ use attempt::{Attempt, Failure};
 use options::{HostFacts, LowerSwitches};
 
 use crate::emit::binding::UserWord;
+use crate::emit::console_signature::ConsoleSignatures;
 use crate::emit::program::Finished;
 use crate::native;
 use crate::prepare::Prepared;
@@ -99,6 +103,9 @@ pub struct LowerInput<'a> {
     pub native: &'a native::Program,
     /// What the front end made of it.
     pub prepared: &'a Prepared,
+    /// The console signatures of its container, as the PC program declares
+    /// them.
+    pub signatures: &'a ConsoleSignatures,
     /// The host it is lowered for.
     pub host: HostFacts,
     /// The switches in force.

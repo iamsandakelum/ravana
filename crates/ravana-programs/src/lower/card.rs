@@ -15,6 +15,7 @@ use super::options::{HostFacts, LowerSwitches};
 use super::{LowerInput, LowerOutput, Refusal, lower_program};
 use crate::dxil::tests::signed;
 use crate::emit::binding::ROOT_SPACE;
+use crate::emit::console_signature::ConsoleSignatures;
 use crate::emit::samplers::StaticSampler;
 use crate::emit::switches::Optimisation;
 use crate::encode::{LITERAL, code, int, mubuf, sop1, sop2, sopp, vgpr, vop1, vop2};
@@ -345,6 +346,7 @@ pub(super) fn lowered_with(
     lower_program(&LowerInput {
         native,
         prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
         host,
         switches,
     })

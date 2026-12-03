@@ -10,10 +10,13 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use ravana_d3d::sign_dxil;
+use ravana_programs::container::Container as ProgramContainer;
+use ravana_programs::dxil::container::Kind;
+use ravana_programs::emit::console_signature::{self, ConsoleSignatures};
 use ravana_programs::lower::options::float_forms::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
 use ravana_programs::lower::options::{HostFacts, LowerSwitches};
 use ravana_programs::lower::{LowerInput, lower_program};
-use ravana_programs::native;
+use ravana_programs::native::{self, Stage};
 use ravana_programs::prepare::prepare;
 use ravana_shader::container::{Container, Tag};
 use ravana_shader::signature::{Signature, Signatures};
@@ -85,11 +88,13 @@ impl Lowered {
         program: &native::Program,
         name: &str,
     ) {
+        let signatures = signatures_of(data, program.stage);
         let outcome = std::panic::catch_unwind(|| {
             prepare(program).map(|prepared| {
                 lower_program(&LowerInput {
                     native: program,
                     prepared: &prepared,
+                    signatures: &signatures,
                     host: HostFacts {
                         float_forms: NVIDIA,
                         ..HostFacts::default()
@@ -273,4 +278,19 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
             let _ = writeln!(out, "  {stage} {}: {}", sizes.len(), spread(sizes));
         }
     }
+}
+
+/// The console signatures of the program of `stage` in the container
+/// `data`; none where it has none or they cannot be read.
+fn signatures_of(data: &[u8], stage: Stage) -> ConsoleSignatures {
+    let kind = match stage {
+        Stage::Vs => Kind::Vertex,
+        Stage::Ps => Kind::Pixel,
+        Stage::Ms => Kind::Mesh,
+        _ => return ConsoleSignatures::default(),
+    };
+    ProgramContainer::parse(data)
+        .ok()
+        .and_then(|container| console_signature::read(&container, kind).ok())
+        .unwrap_or_default()
 }

@@ -180,6 +180,10 @@ pub(super) struct Attempt<'a> {
     /// The lanes a shuffle lets write, for the instruction being lowered;
     /// none for every lane.
     pub(super) enable: Option<dxil::Value>,
+    /// Whether the console holds each input element in 16 bits.
+    pub(super) input_halves: Vec<bool>,
+    /// Whether the console holds each output element in 16 bits.
+    pub(super) output_halves: Vec<bool>,
 }
 
 impl<'a> Attempt<'a> {
@@ -214,6 +218,32 @@ impl<'a> Attempt<'a> {
         if native.lds_bytes >= 4 {
             out.reserve_shared(native.lds_bytes / 4);
         }
+        let signatures = input.signatures;
+        out.inputs = signatures
+            .inputs
+            .iter()
+            .map(|console| console.element.clone())
+            .collect();
+        out.outputs = signatures
+            .outputs
+            .iter()
+            .map(|console| console.element.clone())
+            .collect();
+        out.primitives = signatures
+            .primitives
+            .iter()
+            .map(|console| console.element.clone())
+            .collect();
+        let input_halves = signatures
+            .inputs
+            .iter()
+            .map(|console| console.half)
+            .collect();
+        let output_halves = signatures
+            .outputs
+            .iter()
+            .map(|console| console.half)
+            .collect();
         let blocks = ir.blocks.len();
         Ok(Self {
             native,
@@ -242,6 +272,8 @@ impl<'a> Attempt<'a> {
             spare: Value(ir.values),
             index_joins: Vec::new(),
             enable: None,
+            input_halves,
+            output_halves,
             blocks: vec![None; blocks],
             tails: vec![None; blocks],
             place: vec![usize::MAX; blocks],
@@ -403,6 +435,7 @@ impl<'a> Attempt<'a> {
             Encoding::Smem => self.smem(op),
             Encoding::Mimg => self.image(op),
             Encoding::Ds => self.lds(op),
+            Encoding::Exp => self.export(op),
             Encoding::Flat | Encoding::Scratch => Err(FLAT),
             _ => Err(op.machine.name()),
         }
@@ -508,6 +541,7 @@ fn shape(native: &native::Program) -> Option<Shape> {
         (Stage::Cs, StageIo::Compute(dispatch)) => Some(Shape::Compute {
             threads: dispatch.threads,
         }),
+        (Stage::Vs, StageIo::Vertex(_)) => Some(Shape::Vertex),
         _ => None,
     }
 }

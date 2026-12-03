@@ -4,6 +4,7 @@
 
 use super::attempt::{Attempt, Form};
 use crate::dxil::op::Operation;
+use crate::dxil::signature::Semantic;
 use crate::dxil::{self, Binary};
 use crate::emit::binding::{HostWord, SPILLED_FIRST, UserWord, WordKind};
 use crate::front::ir::Value;
@@ -76,9 +77,10 @@ impl Attempt<'_> {
     }
 
     /// The value an input register meaning `meaning` starts with: a
-    /// component of the thread's id in its group or of the group's id, or
-    /// the wave's index in its group in bits 24 and up; missing for the
-    /// thread-group info and for what the signature gives.
+    /// component of the thread's id in its group or of the group's id, the
+    /// wave's index in its group in bits 24 and up, a vertex's id or
+    /// instance, or an attribute's channel; missing for the thread-group
+    /// info and for the rest of what the signature gives.
     fn meaning(&mut self, meaning: Meaning) -> Form {
         match meaning {
             Meaning::ThreadId(component) if self.console_lanes => {
@@ -99,6 +101,9 @@ impl Attempt<'_> {
                 Form::Number(self.out.module.binary(entry, Binary::Shl, index, place))
             }
             Meaning::GroupInfo => Form::Missing(HARDWARE_SGPR),
+            Meaning::VertexId => self.system_input(Semantic::VertexId, "SV_VertexID"),
+            Meaning::InstanceId => self.system_input(Semantic::InstanceId, "SV_InstanceID"),
+            Meaning::Attribute { row, channel, .. } => self.attribute_input(row, channel),
             _ => Form::Missing(SIGNATURE),
         }
     }

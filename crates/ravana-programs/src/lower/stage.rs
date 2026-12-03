@@ -1,0 +1,257 @@
+//! The inputs and exports of graphics programs. An input register the
+//! stage gives a meaning reads the PC program's input of that meaning: a
+//! vertex's id or instance, or a channel of an attribute the input
+//! signature holds, loaded in the entry block. An export stores each
+//! channel it has in the output element its target names: the position, or
+//! the parameter row an output entry gives.
+
+use super::attempt::{Attempt, Form};
+use crate::dxil::op::Operation;
+use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
+use crate::dxil::{self, Cast};
+use crate::front::ir::Op;
+use crate::stage_io::Target;
+
+/// Why an attribute input no element holds is missing.
+const SIGNATURE_LACKS: &str = "a vertex input the signature lacks";
+
+/// Why an attribute input the console holds in 16 bits is missing.
+const HALF_INPUT: &str = "a 16-bit input";
+
+/// Why an export with no record from I/O raising is refused.
+const NO_RECORD: &str = "an export I/O raising did not see";
+
+/// Why a compressed export is refused.
+const COMPRESSED: &str = "a compressed export";
+
+/// Why an export some lanes skip is refused.
+const CONDITIONAL: &str = "a conditional export";
+
+/// Why the exports of positions past the first are refused.
+const CLIP_CULL: &str = "clip, cull or point-size exports";
+
+/// Why a primitive's export is refused.
+const PRIMITIVE: &str = "a primitive export";
+
+/// Why an export to a 16-bit output is refused.
+const HALF_OUTPUT: &str = "a 16-bit output";
+
+/// Why an export no output element holds is refused.
+const NO_OUTPUT: &str = "an output the signature lacks";
+
+impl Attempt<'_> {
+    /// The input of system value `semantic`, a vertex's id or instance,
+    /// read in the entry block; the input signature gets an element of one
+    /// unsigned column at its next free row where it lacks one or the one
+    /// it has has no row.
+    pub(super) fn system_input(&mut self, semantic: Semantic, name: &str) -> Form {
+        let next = next_row(&self.out.inputs);
+        let id = if let Some(id) = self
+            .out
+            .inputs
+            .iter()
+            .position(|element| element.semantic == semantic)
+        {
+            id
+        } else {
+            self.out.inputs.push(Element {
+                name: name.to_owned(),
+                index: 0,
+                semantic,
+                component: Component::U32,
+                interpolation: Interpolation::Undefined,
+                rows: 1,
+                columns: 1,
+                start: None,
+                used: 0,
+            });
+            self.out.inputs.len() - 1
+        };
+        if let Some(element) = self.out.inputs.get_mut(id)
+            && element.start.is_none()
+        {
+            element.start = Some((next, 0));
+        }
+        Form::Number(self.load_input(id, 0, 0))
+    }
+
+    /// The channel `channel` of the attribute at row `row` of the input
+    /// signature, loaded in the entry block; missing where no element
+    /// holds it or the console holds it in 16 bits.
+    pub(super) fn attribute_input(&mut self, row: u8, channel: u8) -> Form {
+        let Some((id, offset, column)) = covering(&self.out.inputs, row, channel) else {
+            return Form::Missing(SIGNATURE_LACKS);
+        };
+        if self.input_halves.get(id).copied().unwrap_or(false) {
+            return Form::Missing(HALF_INPUT);
+        }
+        Form::Number(self.load_input(id, offset, column))
+    }
+
+    /// Input element `id`'s row `row` and column `column`, loaded in the
+    /// entry block as a dword's bits; its column marked as read.
+    fn load_input(&mut self, id: usize, row: u32, column: u8) -> dxil::Value {
+        let types = self.out.types;
+        let float = self
+            .out
+            .inputs
+            .get(id)
+            .is_some_and(|element| element.component == Component::F32);
+        let ty = if float { types.float } else { types.int };
+        let function = self.out.module.operation(
+            Operation::LoadInput,
+            ty,
+            ty,
+            &[types.int, types.int, types.byte, types.int],
+        );
+        let entry = self.out.entry;
+        let element = self.int(u32::try_from(id).unwrap_or(0));
+        let row = self.int(row);
+        let column_value = self.out.module.i8(column);
+        let vertex = self.out.module.undef(types.int);
+        let loaded = self.out.module.call_operation(
+            entry,
+            function,
+            Operation::LoadInput,
+            &[element, row, column_value, vertex],
+        );
+        if let Some(element) = self.out.inputs.get_mut(id) {
+            element.used |= 1 << column;
+        }
+        if float {
+            self.out
+                .module
+                .cast(entry, Cast::Bitcast, loaded, types.int)
+        } else {
+            loaded
+        }
+    }
+
+    /// Lowers the export `op`: each channel it has, stored in the output
+    /// element its target names; a parameter's channels no element covers,
+    /// which nothing reads, are dropped.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an export I/O raising did not see, a compressed or
+    /// conditional export, positions past the first, primitives, 16-bit
+    /// outputs, an output no element holds, and the targets the lowering
+    /// does not take yet by the instruction's name; returns why a value is
+    /// missing.
+    pub(super) fn export(&mut self, op: &Op) -> Result<(), &'static str> {
+        let record = self
+            .io
+            .exports
+            .iter()
+            .find(|export| export.site == self.site)
+            .ok_or(NO_RECORD)?;
+        if record.compressed {
+            return Err(COMPRESSED);
+        }
+        if self.guard()?.is_some() {
+            return Err(CONDITIONAL);
+        }
+        let channels = record.channels;
+        let target = record.target;
+        match target {
+            Target::Null | Target::Unread => Ok(()),
+            Target::Position(0) => {
+                let id = self
+                    .out
+                    .outputs
+                    .iter()
+                    .position(|element| element.semantic == Semantic::Position)
+                    .ok_or(NO_OUTPUT)?;
+                for (column, value) in (0..).zip(channels) {
+                    if let Some(value) = value {
+                        let bits = self.number(value)?;
+                        self.store_output(id, 0, column, bits);
+                    }
+                }
+                Ok(())
+            }
+            Target::Position(_) => Err(CLIP_CULL),
+            Target::Parameter(output) => {
+                if !(0..4).any(|channel| covering(&self.out.outputs, output.row, channel).is_some())
+                {
+                    return Err(NO_OUTPUT);
+                }
+                for (channel, value) in (0..).zip(channels) {
+                    let (Some(value), Some((id, offset, column))) =
+                        (value, covering(&self.out.outputs, output.row, channel))
+                    else {
+                        continue;
+                    };
+                    if output.half || self.output_halves.get(id).copied().unwrap_or(false) {
+                        return Err(HALF_OUTPUT);
+                    }
+                    let bits = self.number(value)?;
+                    self.store_output(id, offset, column, bits);
+                }
+                Ok(())
+            }
+            Target::Primitive | Target::PrimitiveOutput(_) => Err(PRIMITIVE),
+            Target::Color(_) | Target::Depth => Err(op.machine.name()),
+        }
+    }
+
+    /// Stores the dword `bits` at output element `id`'s row `row` and
+    /// column `column`, a float element's as a float, in the current block;
+    /// its column marked as written.
+    fn store_output(&mut self, id: usize, row: u32, column: u8, bits: dxil::Value) {
+        let types = self.out.types;
+        let float = self
+            .out
+            .outputs
+            .get(id)
+            .is_some_and(|element| element.component == Component::F32);
+        let (ty, value) = if float {
+            (types.float, self.float_of(bits))
+        } else {
+            (types.int, bits)
+        };
+        let function = self.out.module.operation(
+            Operation::StoreOutput,
+            ty,
+            types.void,
+            &[types.int, types.int, types.byte, ty],
+        );
+        let element = self.int(u32::try_from(id).unwrap_or(0));
+        let row = self.int(row);
+        let column_value = self.out.module.i8(column);
+        self.out.module.call_operation(
+            self.current,
+            function,
+            Operation::StoreOutput,
+            &[element, row, column_value, value],
+        );
+        if let Some(element) = self.out.outputs.get_mut(id) {
+            element.used |= 1 << column;
+        }
+    }
+}
+
+/// The element of `elements` holding row `row` and channel `channel`, by
+/// its place, with the row within it and the column from its first.
+fn covering(elements: &[Element], row: u8, channel: u8) -> Option<(usize, u32, u8)> {
+    let row = u32::from(row);
+    elements.iter().enumerate().find_map(|(id, element)| {
+        let (first, column) = element.start?;
+        let within = row
+            .checked_sub(first)
+            .filter(|&within| within < element.rows)?;
+        let across = channel
+            .checked_sub(column)
+            .filter(|&across| across < element.columns)?;
+        Some((id, within, across))
+    })
+}
+
+/// The first row past every element of `elements` that has rows.
+fn next_row(elements: &[Element]) -> u32 {
+    elements
+        .iter()
+        .filter_map(|element| element.start.map(|(row, _)| row + element.rows))
+        .max()
+        .unwrap_or(0)
+}

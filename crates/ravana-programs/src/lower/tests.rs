@@ -10,6 +10,7 @@ use super::options::{HostFacts, LowerSwitches};
 use super::{LowerInput, LowerOutput, Refusal, lower_program};
 use crate::dxil::tests::signed;
 use crate::emit::binding::{UserWord, WordKind};
+use crate::emit::console_signature::ConsoleSignatures;
 use crate::emit::switches::Optimisation;
 use crate::encode::{LITERAL, code, ds, find, int, sop1, sop2, sopc, sopk, sopp, vopc, written};
 use crate::front::ir::Site;
@@ -545,6 +546,7 @@ fn lowered(native: &native::Program, switches: LowerSwitches) -> Result<LowerOut
     lower_program(&LowerInput {
         native,
         prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
         host: HostFacts::default(),
         switches,
     })
@@ -580,6 +582,7 @@ pub(super) fn walked_on<R>(
     let input = LowerInput {
         native,
         prepared: &prepared,
+        signatures: &ConsoleSignatures::default(),
         host: HostFacts::default(),
         switches: LowerSwitches::default(),
     };
