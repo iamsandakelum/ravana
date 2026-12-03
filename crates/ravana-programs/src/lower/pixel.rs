@@ -2,16 +2,21 @@
 //! A second half the hardware interpolates with loaded barycentrics loads
 //! its input with that kind's mode; a first half on its own gives 0, as the
 //! second computes the whole; the provoking vertex's value loads its input
-//! flat. An input takes one mode.
+//! flat. An input takes one mode. A 16-bit input's halves come from the
+//! rows and columns its parameter's layout gives, and a 16-bit second half
+//! narrows the value it loads into the half its destination selection
+//! names.
 
 use super::attempt::{Attempt, Form};
-use crate::dxil::signature::{Element, Interpolation as Mode, Semantic};
-use crate::dxil::{self};
+use super::half::{HIGH_RESULT, LOW};
+use super::stage::covering;
+use crate::dxil::signature::{Component, Element, Interpolation as Mode, Semantic};
+use crate::dxil::{self, Binary};
 use crate::emit::program::settle_packed_inputs;
 use crate::front::ir::Op;
 use crate::isa::effects::Register;
 use crate::isa::fields::Field;
-use crate::stage_io::{Attribute, Barycentric, Interpolation};
+use crate::stage_io::{Barycentric, Interpolation};
 
 /// Why a pixel system input the signature lacks is missing.
 const PIXEL_SYSTEM: &str = "a pixel system input the signature lacks";
@@ -34,8 +39,25 @@ const INPUT_LACKS: &str = "an input the signature lacks";
 /// Why an input interpolated in two modes is refused.
 const TWO_WAYS: &str = "one input interpolated two ways";
 
-/// Why a 16-bit interpolation is refused.
-const HALVES: &str = "a 16-bit interpolation";
+/// Why a 16-bit form or a high half of a 32-bit input is refused.
+const NARROW_READ: &str = "a 16-bit read of a 32-bit input";
+
+/// Why a 32-bit form other than a provoking vertex's value of a 16-bit
+/// input is refused.
+const WIDE_READ: &str = "32-bit interpolation of a 16-bit input";
+
+/// Why a 16-bit input's half no element holds is refused.
+const NO_HALF: &str = "a packed input half no element holds";
+
+/// Why an input the console holds in 16 bits that its stage data gives
+/// 32 bits is refused.
+const UNMARKED: &str = "a 16-bit input the stage data does not mark";
+
+/// Why interpolation operands' absolute values and negations are refused.
+const MODIFIERS: &str = "interpolation operand modifiers";
+
+/// The first halves of an interpolation, which give 0 on their own.
+const FIRST_HALVES: [&str; 2] = ["v_interp_p1_f32", "v_interp_p1ll_f16"];
 
 /// Why a row of inputs whose elements the host cannot interpolate alike
 /// is refused.
@@ -99,61 +121,183 @@ impl Attempt<'_> {
     }
 
     /// Lowers the interpolation instruction `op`: its record's value,
-    /// written to its destination without a guard.
+    /// written to its destination without a guard; a first half with no
+    /// record gives 0.
     ///
     /// # Errors
     ///
-    /// Refuses a first half no second takes, a value of a vertex other
-    /// than the provoking one, halves the program weighs, the pull model,
-    /// 16-bit forms and inputs, an input no element holds or one
-    /// interpolated two ways.
+    /// Refuses a first half no second takes, operand modifiers, a value of
+    /// a vertex other than the provoking one, halves the program weighs,
+    /// the pull model, 16-bit reads of 32-bit inputs, what a 16-bit input
+    /// refuses, an input no element holds or one interpolated two ways.
     pub(super) fn interpolate(&mut self, op: &Op) -> Result<(), &'static str> {
         let name = op.machine.name();
-        if name.contains("f16") {
-            return Err(HALVES);
-        }
         let Some(Field::Vector { register, .. }) = op.fields.destination else {
             return Err(name);
         };
-        let record = self.io.interpolations.get(&self.site).cloned();
-        let value = match record {
-            None if name == "v_interp_p1_f32" => self.int(0),
-            None => return Err(FIRST_HALF),
-            Some(Interpolation::Interpolated {
-                attribute, kind, ..
-            }) => self.moded_input(attribute, mode(kind).ok_or(PULL)?)?,
-            Some(Interpolation::Vertex {
-                attribute,
-                vertex: 2,
-            }) => self.moded_input(attribute, Mode::Constant)?,
-            Some(Interpolation::Vertex { .. }) => return Err(NON_PROVOKING),
-            Some(Interpolation::Weighted { .. }) => return Err(WEIGHTED),
+        let destination = Register::vector(u16::from(register));
+        let Some(record) = self.io.interpolations.get(&self.site).cloned() else {
+            if !FIRST_HALVES.contains(&name) {
+                return Err(FIRST_HALF);
+            }
+            let zero = self.int(0);
+            self.write_vgpr(op, destination, zero, None);
+            return Ok(());
         };
-        self.write_vgpr(op, Register::vector(u16::from(register)), value, None);
+        let modifiers = op.fields.modifiers;
+        if modifiers.abs != 0 || modifiers.neg != 0 {
+            return Err(MODIFIERS);
+        }
+        let (Interpolation::Interpolated { attribute, .. }
+        | Interpolation::Vertex { attribute, .. }
+        | Interpolation::Weighted { attribute }) = record;
+        if self.half_rows.holds(attribute.row) {
+            return self.interpolate_half(op, name, &record, destination);
+        }
+        if name.contains("f16") || attribute.high {
+            return Err(NARROW_READ);
+        }
+        let value = match record {
+            Interpolation::Interpolated { kind, .. } => {
+                self.moded_input(attribute.row, attribute.channel, mode(kind).ok_or(PULL)?)?
+            }
+            Interpolation::Vertex { vertex: 2, .. } => {
+                self.moded_input(attribute.row, attribute.channel, Mode::Constant)?
+            }
+            Interpolation::Vertex { .. } => return Err(NON_PROVOKING),
+            Interpolation::Weighted { .. } => return Err(WEIGHTED),
+        };
+        self.write_vgpr(op, destination, value, None);
         Ok(())
     }
 
-    /// The channel of the input element `attribute` names, loaded in the
-    /// entry block in `mode`, which the element takes.
+    /// Lowers the interpolation `op`, `name`, of `record`, reading a 16-bit
+    /// input, into `destination`: half `2 × channel + high` of the
+    /// input's parameter comes from the row and column its layout gives. A
+    /// first half writes that half's value as a float; a second half writes
+    /// it scaled and clamped as it says and narrowed to the half its
+    /// destination selection names, keeping the other; the provoking
+    /// vertex's value in the 32-bit form packs both halves of the channel,
+    /// 0 for a half no element holds.
     ///
     /// # Errors
     ///
-    /// Refuses a high half, an input no element holds, one the console
-    /// holds in 16 bits, and one already loaded in another mode.
+    /// Refuses other 32-bit forms, a value of a vertex other than the
+    /// provoking one, halves the program weighs, the pull model, an
+    /// interpolated half no element holds, and an input loaded in another
+    /// mode.
+    fn interpolate_half(
+        &mut self,
+        op: &Op,
+        name: &str,
+        record: &Interpolation,
+        destination: Register,
+    ) -> Result<(), &'static str> {
+        let value = match *record {
+            Interpolation::Interpolated {
+                attribute, kind, ..
+            } => {
+                let mode = mode(kind).ok_or(PULL)?;
+                let half = 2 * attribute.channel + u8::from(attribute.high);
+                let (row, column) = self
+                    .half_rows
+                    .source(attribute.row, half)
+                    .filter(|&(row, column)| covering(&self.out.inputs, row, column).is_some())
+                    .ok_or(NO_HALF)?;
+                match name {
+                    "v_interp_p1ll_f16" => self.load_moded(row, column, mode)?,
+                    "v_interp_p2_f16" => {
+                        let bits = self.load_moded(row, column, mode)?;
+                        let value = self.float_of(bits);
+                        let narrowed = self.half_result(op, value);
+                        let old = self.kept(op, destination);
+                        let high = op.fields.modifiers.opsel & HIGH_RESULT != 0;
+                        self.half_placed(old, narrowed, high)
+                    }
+                    _ => return Err(WIDE_READ),
+                }
+            }
+            Interpolation::Vertex {
+                attribute,
+                vertex: 2,
+            } if name == "v_interp_mov_f32" => {
+                let low = self.flat_half(attribute.row, 2 * attribute.channel)?;
+                let high = self.flat_half(attribute.row, 2 * attribute.channel + 1)?;
+                let low = self.masked(low, LOW);
+                let sixteen = self.int(16);
+                let raised = self.binary(Binary::Shl, high, sixteen);
+                self.binary(Binary::Or, low, raised)
+            }
+            Interpolation::Vertex { vertex: 2, .. } => return Err(WIDE_READ),
+            Interpolation::Vertex { .. } => return Err(NON_PROVOKING),
+            Interpolation::Weighted { .. } => return Err(WEIGHTED),
+        };
+        self.write_vgpr(op, destination, value, None);
+        Ok(())
+    }
+
+    /// Half `half` of the parameter 16-bit row `row` leads at the provoking
+    /// vertex, in a dword's low half: its float element's value narrowed,
+    /// or its integer element's low half; 0 where no element holds it.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an input already loaded in another mode.
+    fn flat_half(&mut self, row: u8, half: u8) -> Result<dxil::Value, &'static str> {
+        let held = self.half_rows.source(row, half).and_then(|(row, column)| {
+            covering(&self.out.inputs, row, column).map(|(id, _, _)| (id, row, column))
+        });
+        let Some((id, row, column)) = held else {
+            return Ok(self.int(0));
+        };
+        let bits = self.load_moded(row, column, Mode::Constant)?;
+        let float = self
+            .out
+            .inputs
+            .get(id)
+            .is_some_and(|element| element.component == Component::F32);
+        Ok(if float {
+            let value = self.float_of(bits);
+            self.rounded_half(value)
+        } else {
+            self.masked(bits, LOW)
+        })
+    }
+
+    /// Channel `channel` of the 32-bit input at row `row`, loaded in the
+    /// entry block in `mode`, which its element takes.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an input no element holds, one the console holds in 16
+    /// bits, and one already loaded in another mode.
     fn moded_input(
         &mut self,
-        attribute: Attribute,
+        row: u8,
+        channel: u8,
         mode: Mode,
     ) -> Result<dxil::Value, &'static str> {
-        if attribute.high {
-            return Err(HALVES);
-        }
-        let (id, row, column) =
-            super::stage::covering(&self.out.inputs, attribute.row, attribute.channel)
-                .ok_or(INPUT_LACKS)?;
+        let (id, _, _) = covering(&self.out.inputs, row, channel).ok_or(INPUT_LACKS)?;
         if self.input_halves.get(id).copied().unwrap_or(false) {
-            return Err(HALVES);
+            return Err(UNMARKED);
         }
+        self.load_moded(row, channel, mode)
+    }
+
+    /// Channel `channel` of the input at row `row`, loaded in the entry
+    /// block in `mode`, which its element takes.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an input no element holds and one already loaded in another
+    /// mode.
+    fn load_moded(
+        &mut self,
+        row: u8,
+        channel: u8,
+        mode: Mode,
+    ) -> Result<dxil::Value, &'static str> {
+        let (id, row, column) = covering(&self.out.inputs, row, channel).ok_or(INPUT_LACKS)?;
         match self.input_modes.get(id).copied().flatten() {
             Some(given) if given != mode => return Err(TWO_WAYS),
             _ => {}

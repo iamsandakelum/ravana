@@ -10,9 +10,6 @@ use crate::native::Output;
 /// The first parameter export target.
 const PARAMETERS: u8 = 32;
 
-/// The bit of an output's parameter that marks a per-primitive one.
-const PER_PRIMITIVE: u8 = 0x80;
-
 /// The export at `site`, its parameters found among `outputs`.
 ///
 /// # Errors
@@ -32,17 +29,17 @@ pub(super) fn export(site: Site, op: &Op, outputs: &[Output]) -> Result<Export, 
             let parameter = target - PARAMETERS;
             let output = outputs
                 .iter()
-                .find(|output| output.parameter & !PER_PRIMITIVE == parameter)
+                .find(|output| output.exported() == parameter)
                 .ok_or_else(|| {
                     refusal(
                         op.machine.offset,
                         "a parameter export the stage data does not list",
                     )
                 })?;
-            if output.parameter & PER_PRIMITIVE == 0 {
-                Target::Parameter(*output)
-            } else {
+            if output.per_primitive() {
                 Target::PrimitiveOutput(*output)
+            } else {
+                Target::Parameter(*output)
             }
         }
         _ => return Err(refusal(op.machine.offset, "an export target")),

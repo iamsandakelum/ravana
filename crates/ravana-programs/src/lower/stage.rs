@@ -3,13 +3,16 @@
 //! vertex's id or instance, or a channel of an attribute the input
 //! signature holds, loaded in the entry block. An export stores each
 //! channel it has in the output element its target names: the position, or
-//! the parameter row an output entry gives.
+//! the parameter row an output entry gives. A 16-bit row's channels hold
+//! halves, each stored widened in the element its layout gives.
 
 use super::attempt::{Attempt, Form};
+use super::half::LOW;
 use crate::dxil::MeshOutputs;
 use crate::dxil::op::Operation;
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
 use crate::dxil::{self, Binary, Cast};
+use crate::front::ir::Value;
 use crate::native::Stage;
 use crate::stage_io::Target;
 
@@ -34,8 +37,16 @@ const CLIP_CULL: &str = "clip, cull or point-size exports";
 /// Why a primitive's export is refused.
 const PRIMITIVE: &str = "a primitive export";
 
-/// Why an export to a 16-bit output is refused.
+/// Why an export to a 16-bit per-primitive output is refused.
 const HALF_OUTPUT: &str = "a 16-bit output";
+
+/// Why a dword stored to an output the console holds in 16 bits is
+/// refused.
+const UNMARKED_OUTPUT: &str = "a 16-bit output the stage data does not mark";
+
+/// A store to an output: the element, the row within it, the column and
+/// the dword.
+type Store = (usize, u32, u8, dxil::Value);
 
 /// Why an export no output element holds is refused.
 const NO_OUTPUT: &str = "an output the signature lacks";
@@ -143,10 +154,9 @@ impl Attempt<'_> {
     /// # Errors
     ///
     /// Refuses an export I/O raising did not see, a compressed or
-    /// conditional export, positions past the first, primitives, 16-bit
-    /// outputs, an output no element holds, and the targets the lowering
-    /// does not take yet by the instruction's name; returns why a value is
-    /// missing.
+    /// conditional export, positions past the first, primitives, a dword
+    /// stored to an output the console holds in 16 bits, and an output no
+    /// element holds; returns why a value is missing.
     pub(super) fn export(&mut self) -> Result<(), &'static str> {
         let record = self
             .io
@@ -232,17 +242,8 @@ impl Attempt<'_> {
                 {
                     return Err(NO_OUTPUT);
                 }
-                for (channel, value) in (0..).zip(channels) {
-                    let (Some(value), Some((id, offset, column))) =
-                        (value, covering(&self.out.outputs, output.row, channel))
-                    else {
-                        continue;
-                    };
-                    if output.half || self.output_halves.get(id).copied().unwrap_or(false) {
-                        return Err(HALF_OUTPUT);
-                    }
-                    let bits = self.number(value)?;
-                    self.store_output(id, offset, column, bits);
+                for (id, row, column, bits) in self.parameter_stores(output.row, channels, false)? {
+                    self.store_output(id, row, column, bits);
                 }
                 Ok(())
             }
@@ -258,12 +259,14 @@ impl Attempt<'_> {
     ///
     /// # Errors
     ///
-    /// Refuses positions past the first, an output no element holds and a
-    /// 16-bit output; returns why a value or the guard is missing.
+    /// Refuses positions past the first, an output no element holds, a
+    /// 16-bit per-primitive output and a dword stored to an output the
+    /// console holds in 16 bits; returns why a value or the guard is
+    /// missing.
     fn mesh_export(
         &mut self,
         target: Target,
-        channels: [Option<crate::front::ir::Value>; 4],
+        channels: [Option<Value>; 4],
         outputs: MeshOutputs,
     ) -> Result<(), &'static str> {
         let guard = self.guard()?;
@@ -308,22 +311,10 @@ impl Attempt<'_> {
                 if !(0..4).any(|channel| covering(list, output.row, channel).is_some()) {
                     return Err(NO_OUTPUT);
                 }
-                if output.half {
+                if primitive && output.half {
                     return Err(HALF_OUTPUT);
                 }
-                for (channel, value) in (0..).zip(channels) {
-                    let list = if primitive {
-                        &self.out.primitives
-                    } else {
-                        &self.out.outputs
-                    };
-                    let (Some(value), Some((id, row, column))) =
-                        (value, covering(list, output.row, channel))
-                    else {
-                        continue;
-                    };
-                    stores.push((id, row, column, self.number(value)?));
-                }
+                stores = self.parameter_stores(output.row, channels, primitive)?;
             }
             Target::Color(_) | Target::Depth => return Err(NO_OUTPUT),
         }
@@ -334,6 +325,85 @@ impl Attempt<'_> {
             }
         });
         Ok(())
+    }
+
+    /// The stores of a parameter export of `channels` to row `row` of the
+    /// per-primitive outputs where `primitive`, else of the per-vertex
+    /// ones. A 16-bit row's channels give their low halves, and where it
+    /// packs two rows a dword their high halves too, each to the element
+    /// covering the row and column its layout gives; another row's channels
+    /// give their dwords to the elements covering them. What no element
+    /// covers is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a dword stored to an element the console holds in 16 bits;
+    /// returns why a value is missing.
+    fn parameter_stores(
+        &mut self,
+        row: u8,
+        channels: [Option<Value>; 4],
+        primitive: bool,
+    ) -> Result<Vec<Store>, &'static str> {
+        let narrow = !primitive && self.half_rows.holds(row);
+        let mut stores = Vec::new();
+        for (channel, value) in (0_u8..).zip(channels) {
+            let Some(value) = value else {
+                continue;
+            };
+            if narrow {
+                let bits = self.number(value)?;
+                for high in [false, true] {
+                    let held = self
+                        .half_rows
+                        .source(row, 2 * channel + u8::from(high))
+                        .and_then(|(row, column)| covering(&self.out.outputs, row, column));
+                    let Some((id, within, column)) = held else {
+                        continue;
+                    };
+                    let part = if high {
+                        let sixteen = self.int(16);
+                        self.binary(Binary::LShr, bits, sixteen)
+                    } else {
+                        self.masked(bits, LOW)
+                    };
+                    let wide = self.half_widened(id, part);
+                    stores.push((id, within, column, wide));
+                }
+                continue;
+            }
+            let (list, halves) = if primitive {
+                (&self.out.primitives, &self.primitive_halves)
+            } else {
+                (&self.out.outputs, &self.output_halves)
+            };
+            let Some((id, within, column)) = covering(list, row, channel) else {
+                continue;
+            };
+            if halves.get(id).copied().unwrap_or(false) {
+                return Err(UNMARKED_OUTPUT);
+            }
+            stores.push((id, within, column, self.number(value)?));
+        }
+        Ok(stores)
+    }
+
+    /// The half in the low half of `part` as per-vertex output element `id`
+    /// takes it: widened to a float's bits for a float element,
+    /// sign-extended for a signed one, else as it is.
+    fn half_widened(&mut self, id: usize, part: dxil::Value) -> dxil::Value {
+        match self.out.outputs.get(id).map(|element| element.component) {
+            Some(Component::F32) => {
+                let wide = self.widened(part);
+                self.bits_of(wide)
+            }
+            Some(Component::I32) => {
+                let sixteen = self.int(16);
+                let raised = self.binary(Binary::Shl, part, sixteen);
+                self.binary(Binary::AShr, raised, sixteen)
+            }
+            _ => part,
+        }
     }
 
     /// Stores the dword `bits` at row `row` and column `column` of element

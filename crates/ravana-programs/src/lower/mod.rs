@@ -60,6 +60,9 @@ mod lds_tests;
 mod mesh;
 mod operand;
 pub mod options;
+mod packed;
+#[cfg(test)]
+mod packed_tests;
 mod pixel;
 mod sample;
 #[cfg(test)]

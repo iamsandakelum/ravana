@@ -340,6 +340,9 @@ pub struct VertexInput {
     pub vgpr: u8,
 }
 
+/// The bit of an output's parameter that marks a per-primitive one.
+const PER_PRIMITIVE: u8 = 0x80;
+
 /// What `exp param<parameter>` writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Output {
@@ -354,6 +357,18 @@ pub struct Output {
     pub half: bool,
     /// Two 16-bit rows packed in one parameter.
     pub packed: bool,
+}
+
+impl Output {
+    /// Whether a mesh program writes it for each primitive.
+    pub const fn per_primitive(self) -> bool {
+        self.parameter & PER_PRIMITIVE != 0
+    }
+
+    /// The parameter exported, the per-primitive bit cleared.
+    pub const fn exported(self) -> u8 {
+        self.parameter & !PER_PRIMITIVE
+    }
 }
 
 /// The export code a render target gets for a raw 32-bit format.

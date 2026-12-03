@@ -1222,9 +1222,12 @@ and channel, and one the console holds in 16 bits is missing. An export
 stores each channel it has, as a float to a float element: the first
 position to `SV_Position`, a parameter to the element its output entry's
 row names, the channels no element covers dropped, as nothing reads them.
-A conditional or compressed export, the positions past the first (clip
-and cull distances), a primitive export and a 16-bit output are refused;
-so is a parameter row no element covers.
+A 16-bit row's channels hold halves, each stored widened to a float, or
+extended for an integer element, in the element its layout gives (see
+16-bit rows below). A conditional or compressed export, the positions past
+the first (clip and cull distances), a primitive export and a dword
+stored to an element the console holds in 16 bits that the stage data
+gives 32 are refused; so is a parameter row no element covers.
 
 **Pixel programs.** `pixel.rs` gives a pixel program its position input,
 loaded from `SV_Position`, and its interpolation instructions. A second
@@ -1235,14 +1238,34 @@ whole; the provoking vertex's value loads its input in the constant mode.
 An input takes one mode, and a row whose elements, once the unread ones
 take the modes of the read ones beside them, are interpolated two ways is
 refused, as the validator refuses it. Halves the program weighs itself,
-other vertices' values, the pull model and 16-bit interpolation are
-refused for now. Exports go to the render target's row, or to depth,
+other vertices' values and the pull model are refused for now. A 16-bit
+input's half `2 × channel + high` comes from the row and column its
+layout gives: `v_interp_p2_f16` narrows the value it loads, scaled and
+clamped as it says, into the destination half its `op_sel` names, keeping
+the other; `v_interp_mov_f32` at the provoking vertex packs both halves of
+the channel, 0 for a half no element holds; other 32-bit forms of a 16-bit
+input, 16-bit forms of a 32-bit one and an interpolated half no element
+holds are refused. Exports go to the render target's row, or to depth,
 stencil and coverage; a guarded last export discards the pixel in the
 lanes its guard leaves out. A sample without a level takes it from the
 quad's derivatives (`Sample`, `SampleBias`, `SampleCmp`, each with its
 clamp). The program asks the host to test depth before it runs where the
 console does, the program writes no depth or stencil and the early-depth
 switch is on.
+
+**16-bit rows.** `packed.rs` lays out the 16-bit rows of a pixel
+program's inputs and of the per-vertex outputs of vertex and mesh
+programs, as the console's data marks them. The console gives every
+16-bit element whole dwords. A row alone holds a channel in the low half
+of each dword. A parameter packing two rows a dword leads with the first
+element of its first row, then the first element of its second, two
+columns a dword; an element sharing a register behind another then
+follows, by row and column, in the first parameter with whole dwords
+left. A half past an element's columns is padding: it reads 0 and is
+never stored. The second row is the one a pixel input gives; where its
+data leaves it out, and for every output, it is the next 16-bit arbitrary
+row after the first that no entry names, taken in row order. The PC
+program declares each 16-bit element as 32 bits a channel.
 
 **Mesh programs.** `mesh.rs` takes mesh programs drawing triangles, of at
 most 128 threads and 256 vertices and primitives. Where the outputs at the
@@ -1466,10 +1489,14 @@ vertex id, and pixel programs writing a render target from a pair the
 hardware interpolates and a provoking vertex's value, one discarding the
 lanes a guarded last export leaves out, through the validator tidied and
 untidied, a vertex program reading back the first lane of a value alike
-in every lane, whose first-lane read of its vertex id is refused, and a
-mesh group of 32 threads writing three vertices and a triangle through its
-prologue.
-Each refusal must name its reason.
+in every lane, whose first-lane read of its vertex id is refused, a mesh
+group of 32 threads writing three vertices and a triangle through its
+prologue, a vertex program exporting a 16-bit row alone and a parameter
+packing two, and a pixel program interpolating two channels of a 16-bit
+row into the halves of one register and moving a packing parameter's
+dword. The layout tests check a row alone, a packing parameter whose
+elements behind others follow in it and in the next, and the rows
+packing outputs take. Each refusal must name its reason.
 
 The shared memory tests run a group of one 32-lane wave with 512 bytes of
 LDS. On WARP and on the card every lane must store what it reads of the

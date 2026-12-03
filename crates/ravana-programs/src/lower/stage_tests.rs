@@ -2,10 +2,11 @@
 //! untidied and taken by the validator. A vertex program must take its
 //! vertex id from an input the signature gets where it lacks it, export
 //! its position and a parameter row, dropping the channels no element
-//! covers. A pixel program must interpolate a pair the hardware takes with
-//! loaded barycentrics and a provoking vertex's value, export a render
-//! target, and discard the lanes a guarded last export leaves out. What is
-//! refused gives its reason.
+//! covers, and export 16-bit rows alone and packed two a dword. A pixel
+//! program must interpolate a pair the hardware takes with loaded
+//! barycentrics and a provoking vertex's value, 16-bit inputs among them,
+//! export a render target, and discard the lanes a guarded last export
+//! leaves out. What is refused gives its reason.
 
 use super::LowerOutput;
 use super::options::{HostFacts, LowerSwitches};
@@ -14,7 +15,9 @@ use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
 use crate::dxil::tests::signed;
 use crate::emit::console_signature::{ConsoleElement, ConsoleSignatures};
 use crate::emit::switches::Optimisation;
-use crate::encode::{LITERAL, code, exp, int, sop1, sopp, vgpr, vintrp, vop1, vopc};
+use crate::encode::{
+    LITERAL, attribute, code, exp, int, sop1, sopp, vgpr, vintrp, vop1, vop3, vop3_three, vopc,
+};
 use crate::native::{self, Mesh, Output, PixelInput, Stage, StageIo, Usage, Vertex};
 use crate::prepare::prepare;
 
@@ -48,6 +51,16 @@ fn element(name: &str, semantic: Semantic, row: u32, columns: u8) -> ConsoleElem
 /// A vertex program running `words`, its outputs the parameter rows
 /// `outputs` gives, each half where its flag says.
 fn vertex_program(words: &[u32], outputs: &[(u8, bool)]) -> native::Program {
+    let outputs: Vec<(u8, bool, bool)> = outputs
+        .iter()
+        .map(|&(row, half)| (row, half, false))
+        .collect();
+    vertex_writing(words, &outputs)
+}
+
+/// A vertex program running `words`, its outputs the parameter rows
+/// `outputs` gives, each half and packing two rows where its flags say.
+fn vertex_writing(words: &[u32], outputs: &[(u8, bool, bool)]) -> native::Program {
     native::Program {
         stage: Stage::Vs,
         wave64: true,
@@ -60,12 +73,12 @@ fn vertex_program(words: &[u32], outputs: &[(u8, bool)]) -> native::Program {
             inputs: Vec::new(),
             outputs: (0..)
                 .zip(outputs)
-                .map(|(parameter, &(row, half))| Output {
+                .map(|(parameter, &(row, half, packed))| Output {
                     usage: Usage::Generic,
                     row,
                     parameter,
                     half,
-                    packed: false,
+                    packed,
                 })
                 .collect(),
             user_sgprs: 0,
@@ -151,47 +164,116 @@ fn vertex_exports_position_and_parameters() {
 }
 
 /// What vertex exports refuse, by reason: positions past the first, a
-/// parameter row no element covers, and a 16-bit output.
+/// parameter row no element covers, and dwords stored to an output the
+/// console holds in 16 bits that the stage data gives 32.
 #[test]
 fn refuses_vertex_exports_it_cannot_take() {
-    let signatures = signatures();
+    let mut narrow = signatures();
+    narrow.outputs[1].half = true;
     let cases = [
         (
             exported(SECOND_POSITION),
-            &[(1, false)][..],
+            signatures(),
             "clip, cull or point-size exports",
         ),
         (
             exported(PARAMETER),
-            &[(2, false)][..],
+            ConsoleSignatures {
+                outputs: vec![element("SV_Position", Semantic::Position, 0, 4)],
+                ..signatures()
+            },
             "an output the signature lacks",
         ),
-        (exported(PARAMETER), &[(1, true)][..], "a 16-bit output"),
+        (
+            exported(PARAMETER),
+            narrow,
+            "a 16-bit output the stage data does not mark",
+        ),
     ];
-    for (body, outputs, reason) in cases {
+    for (body, signatures, reason) in cases {
         let words = [body, exported(POSITION), vec![sopp("s_endpgm", 0)]].concat();
-        let native = vertex_program(&words, outputs);
+        let native = vertex_program(&words, &[(1, false)]);
         let refusal = lowered(&native, &signatures, false).unwrap_err();
         assert_eq!(refusal.reason, reason);
+    }
+}
+
+/// An element of one row at `row`, from column `column`, of `columns`
+/// floats the console holds in 16 bits, its index four a row and one a
+/// column.
+fn half_element(row: u32, column: u8, columns: u8) -> ConsoleElement {
+    let mut element = element("TEXCOORD", Semantic::Arbitrary, row, columns);
+    element.element.index = 4 * row + u32::from(column);
+    element.element.start = Some((row, column));
+    element.half = true;
+    element
+}
+
+/// A vertex program exporting a 16-bit row alone and a parameter packing
+/// two 16-bit rows a dword, an element behind another among them: both
+/// take the validator, tidied and untidied.
+#[test]
+fn vertex_exports_halves() {
+    let words = [
+        exported(PARAMETER),
+        exported(PARAMETER + 1),
+        exported(POSITION),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let native = vertex_writing(&words, &[(1, true, false), (2, true, true)]);
+    let signatures = ConsoleSignatures {
+        outputs: vec![
+            element("SV_Position", Semantic::Position, 0, 4),
+            half_element(1, 0, 4),
+            half_element(2, 0, 2),
+            half_element(2, 2, 2),
+            half_element(3, 0, 3),
+        ],
+        ..ConsoleSignatures::default()
+    };
+    for untidied in [false, true] {
+        let output = lowered(&native, &signatures, untidied).unwrap();
+        assert_eq!(
+            signed(&output.finished.container),
+            output.finished.container
+        );
     }
 }
 
 /// The export target of render target 0.
 const TARGET: u32 = 0;
 
-/// A pixel program running `words`, its barycentrics at the pixel's
-/// centre in v0 and v1, reading attributes 0 and 1 at rows 1 and 2.
-fn pixel_program(words: &[u32]) -> native::Program {
-    let input = |attribute: u8| PixelInput {
+/// A pixel program's input of attribute `attribute` at row `row`, in 16
+/// bits and packing two rows where the flags say.
+const fn pixel_input(attribute: u8, row: u8, half: bool, packed: bool) -> PixelInput {
+    PixelInput {
         usage: Usage::Generic,
-        row: attribute + 1,
+        row,
         mask: 0xF,
         attribute,
         flat: false,
-        half: false,
-        packed: false,
-        second_row: 0,
-    };
+        half,
+        packed,
+        second_row: row,
+    }
+}
+
+/// A pixel program running `words`, its barycentrics at the pixel's
+/// centre in v0 and v1, reading attributes 0 and 1 at rows 1 and 2.
+fn pixel_program(words: &[u32]) -> native::Program {
+    pixel_reading(
+        words,
+        vec![
+            pixel_input(0, 1, false, false),
+            pixel_input(1, 2, false, false),
+        ],
+    )
+}
+
+/// A pixel program running `words`, its barycentrics at the pixel's
+/// centre in v0 and v1, reading `inputs`.
+fn pixel_reading(words: &[u32], inputs: Vec<PixelInput>) -> native::Program {
     native::Program {
         stage: Stage::Ps,
         wave64: true,
@@ -201,7 +283,7 @@ fn pixel_program(words: &[u32]) -> native::Program {
         layout: Vec::new(),
         bindings: Vec::new(),
         io: StageIo::Pixel {
-            inputs: vec![input(0), input(1)],
+            inputs,
             input_address: 2,
             shader_control: 0,
             patches: Vec::new(),
@@ -306,6 +388,110 @@ fn refuses_pixel_programs_it_cannot_take() {
     for (words, inputs, reason) in cases {
         let refusal =
             lowered(&pixel_program(&words), &pixel_signatures(inputs), false).unwrap_err();
+        assert_eq!(refusal.reason, reason);
+    }
+}
+
+/// The `op_sel` bit of a long encoding's first word that writes a 16-bit
+/// result to the destination's high half.
+const HIGH_RESULT: u32 = 1 << 14;
+
+/// The words interpolating attribute `attribute`'s `channel` in 16 bits,
+/// its first half into v4 and its second into the low or high half of
+/// `destination`.
+fn interpolated_half(attribute_index: u32, channel: u32, destination: u32, high: bool) -> Vec<u32> {
+    let [head, tail] = vop3_three(
+        "v_interp_p2_f16",
+        destination,
+        attribute(attribute_index, channel, false),
+        vgpr(1),
+        vgpr(4),
+    );
+    let first = vop3(
+        "v_interp_p1ll_f16",
+        4,
+        attribute(attribute_index, channel, false),
+        vgpr(0),
+    );
+    let high = if high { HIGH_RESULT } else { 0 };
+    [first.to_vec(), vec![head | high, tail]].concat()
+}
+
+/// A pixel program interpolating two channels of a 16-bit row alone into
+/// the halves of one register and moving a packing parameter's dword at
+/// the provoking vertex, then writing render target 0: it takes the
+/// validator, tidied and untidied.
+#[test]
+fn pixel_interpolates_halves() {
+    let words = [
+        interpolated_half(0, 0, 2, false),
+        interpolated_half(0, 1, 2, true),
+        vec![vintrp("v_interp_mov_f32", 3, 2, 1, 1)],
+        exp(TARGET, 0xF, [2, 3, 2, 3], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let native = pixel_reading(
+        &words,
+        vec![
+            pixel_input(0, 1, true, false),
+            pixel_input(1, 2, true, true),
+        ],
+    );
+    let signatures = pixel_signatures(vec![
+        half_element(1, 0, 4),
+        half_element(2, 0, 4),
+        half_element(3, 0, 2),
+    ]);
+    for untidied in [false, true] {
+        let output = lowered(&native, &signatures, untidied).unwrap();
+        assert_eq!(
+            signed(&output.finished.container),
+            output.finished.container
+        );
+    }
+}
+
+/// What 16-bit interpolation refuses, by reason: a 32-bit pair of a 16-bit
+/// input, a 16-bit pair of a 32-bit input, and the high half of a row
+/// alone, which no element holds.
+#[test]
+fn refuses_halves_it_cannot_take() {
+    let program = |body: Vec<u32>, half: bool| {
+        let words = [
+            body,
+            exp(TARGET, 0xF, [2, 2, 2, 2], true, false).to_vec(),
+            vec![sopp("s_endpgm", 0)],
+        ]
+        .concat();
+        pixel_reading(&words, vec![pixel_input(0, 1, half, false)])
+    };
+    let wide = vec![
+        vintrp("v_interp_p1_f32", 2, 0, 0, 0),
+        vintrp("v_interp_p2_f32", 2, 1, 0, 0),
+    ];
+    let mut high = interpolated_half(0, 0, 2, false);
+    high[1] |= attribute(0, 0, true);
+    high[3] |= attribute(0, 0, true);
+    let cases = [
+        (
+            program(wide, true),
+            half_element(1, 0, 4),
+            "32-bit interpolation of a 16-bit input",
+        ),
+        (
+            program(interpolated_half(0, 0, 2, false), false),
+            element("TEXCOORD", Semantic::Arbitrary, 1, 4),
+            "a 16-bit read of a 32-bit input",
+        ),
+        (
+            program(high, true),
+            half_element(1, 0, 4),
+            "a packed input half no element holds",
+        ),
+    ];
+    for (native, input, reason) in cases {
+        let refusal = lowered(&native, &pixel_signatures(vec![input]), false).unwrap_err();
         assert_eq!(refusal.reason, reason);
     }
 }

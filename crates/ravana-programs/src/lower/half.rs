@@ -41,10 +41,10 @@ const HIGH_WORD: u8 = 5;
 const DWORD: u8 = 6;
 
 /// The `op_sel` bit that puts a 16-bit result in the destination's high half.
-const HIGH_RESULT: u8 = 1 << 3;
+pub(super) const HIGH_RESULT: u8 = 1 << 3;
 
 /// A dword's low half.
-const LOW: u32 = 0xFFFF;
+pub(super) const LOW: u32 = 0xFFFF;
 
 /// A dword's high half.
 const HIGH: u32 = 0xFFFF_0000;
@@ -509,12 +509,18 @@ impl Attempt<'_> {
     /// The float `made`, scaled by `op`'s output modifier and clamped where
     /// it says, rounded to a half in a dword's low half: by the host's
     /// conversion, or to nearest even where the switch says so.
-    fn half_result(&mut self, op: &Op, made: dxil::Value) -> dxil::Value {
+    pub(super) fn half_result(&mut self, op: &Op, made: dxil::Value) -> dxil::Value {
         let modified = self.modified(op, made);
+        self.rounded_half(modified)
+    }
+
+    /// The float `x` rounded to a half in a dword's low half: by the
+    /// host's conversion, or to nearest even where the switch says so.
+    pub(super) fn rounded_half(&mut self, x: dxil::Value) -> dxil::Value {
         if self.switches.f16_nearest {
-            self.nearest_half(modified)
+            self.nearest_half(x)
         } else {
-            self.narrowed(modified)
+            self.narrowed(x)
         }
     }
 
@@ -567,8 +573,22 @@ impl Attempt<'_> {
         } else {
             self.int(0)
         };
+        let placed = self.half_placed(old, made, high);
+        let guard = self.guard()?;
+        self.write_vgpr(op, register, placed, guard);
+        Ok(())
+    }
+
+    /// The dword `old` with its high half where `high`, else its low half,
+    /// replaced by the half in the low half of `made`.
+    pub(super) fn half_placed(
+        &mut self,
+        old: dxil::Value,
+        made: dxil::Value,
+        high: bool,
+    ) -> dxil::Value {
         let half = self.masked(made, LOW);
-        let placed = if high {
+        if high {
             let rest = self.masked(old, LOW);
             let sixteen = self.int(16);
             let raised = self.binary(Binary::Shl, half, sixteen);
@@ -576,10 +596,7 @@ impl Attempt<'_> {
         } else {
             let rest = self.masked(old, HIGH);
             self.binary(Binary::Or, rest, half)
-        };
-        let guard = self.guard()?;
-        self.write_vgpr(op, register, placed, guard);
-        Ok(())
+        }
     }
 
     /// The widened half `x` as a 16-bit integer, signed or not: clamped to

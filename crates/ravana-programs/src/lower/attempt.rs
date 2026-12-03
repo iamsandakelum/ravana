@@ -8,14 +8,16 @@ use super::ballot::reads_mask_number;
 use super::cross::reads_lanes;
 use super::joined::IndexJoin;
 use super::options::{HostFacts, LowerSwitches};
+use super::packed::{HalfRows, half_rows};
 use super::smem::CodeTable;
 use super::{LowerInput, LowerOutput, Refusal};
 use crate::dxil::MeshOutputs;
 use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
-use crate::dxil::signature::{Interpolation as Mode, Semantic};
+use crate::dxil::signature::{Element, Interpolation as Mode, Semantic};
 use crate::dxil::{self, Binary, Block, Predicate};
 use crate::emit::binding::UserWord;
+use crate::emit::console_signature::ConsoleElement;
 use crate::emit::program::{Program as Builder, Shape};
 use crate::front::graph::reverse_postorder;
 use crate::front::ir::{Def, Op, Program, Site, Value};
@@ -190,6 +192,12 @@ pub(super) struct Attempt<'a> {
     pub(super) input_modes: Vec<Option<Mode>>,
     /// Whether the console holds each output element in 16 bits.
     pub(super) output_halves: Vec<bool>,
+    /// Whether the console holds each per-primitive output element in 16
+    /// bits.
+    pub(super) primitive_halves: Vec<bool>,
+    /// The stage's 16-bit rows: a pixel program's inputs, or the others'
+    /// per-vertex outputs.
+    pub(super) half_rows: HalfRows,
 }
 
 impl<'a> Attempt<'a> {
@@ -226,31 +234,10 @@ impl<'a> Attempt<'a> {
             out.reserve_shared(native.lds_bytes / 4);
         }
         let signatures = input.signatures;
-        out.inputs = signatures
-            .inputs
-            .iter()
-            .map(|console| console.element.clone())
-            .collect();
-        out.outputs = signatures
-            .outputs
-            .iter()
-            .map(|console| console.element.clone())
-            .collect();
-        out.primitives = signatures
-            .primitives
-            .iter()
-            .map(|console| console.element.clone())
-            .collect();
-        let input_halves: Vec<bool> = signatures
-            .inputs
-            .iter()
-            .map(|console| console.half)
-            .collect();
-        let output_halves = signatures
-            .outputs
-            .iter()
-            .map(|console| console.half)
-            .collect();
+        let (inputs, input_halves) = declared(&signatures.inputs);
+        let (outputs, output_halves) = declared(&signatures.outputs);
+        let (primitives, primitive_halves) = declared(&signatures.primitives);
+        (out.inputs, out.outputs, out.primitives) = (inputs, outputs, primitives);
         let blocks = ir.blocks.len();
         Ok(Self {
             native,
@@ -283,6 +270,8 @@ impl<'a> Attempt<'a> {
             mesh,
             input_halves,
             output_halves,
+            primitive_halves,
+            half_rows: half_rows(&native.io, signatures),
             blocks: vec![None; blocks],
             tails: vec![None; blocks],
             place: vec![usize::MAX; blocks],
@@ -563,8 +552,21 @@ impl<'a> Attempt<'a> {
     }
 }
 
+/// The PC elements of the console signature `list`, with whether the
+/// console holds each in 16 bits.
+fn declared(list: &[ConsoleElement]) -> (Vec<Element>, Vec<bool>) {
+    list.iter()
+        .map(|console| (console.element.clone(), console.half))
+        .unzip()
+}
+
 /// The shape of the program `native` is: its kind and what that kind
-/// needs; none for a stage the lowering does not take.
+/// needs.
+///
+/// # Errors
+///
+/// Refuses a stage the lowering does not take and a mesh program whose
+/// maxima the host cannot hold.
 fn shape(native: &native::Program, input: &LowerInput<'_>) -> Result<Shape, &'static str> {
     match (native.stage, &native.io) {
         (Stage::Cs, StageIo::Compute(dispatch)) => Ok(Shape::Compute {
