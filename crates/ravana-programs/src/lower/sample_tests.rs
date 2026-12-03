@@ -647,6 +647,63 @@ fn samples_through_heap_samplers() {
     assert_eq!(output.samplers.len(), 0);
 }
 
+/// The SGPRs the first lane's copy of a sampler is read back into.
+const PICKED_SAMPLER: u32 = 52;
+
+/// The first heap sampler copied into VGPRs by every lane and read back by
+/// the first lane for the sample, as the console's compiler does with a
+/// sampler loaded on both sides of a branch: the sample is the point
+/// sampler's at texel centres, and each copied dword read as a number is
+/// its place, the sampler load's dword offset, 0, plus its own.
+#[test]
+fn samples_through_a_sampler_every_lane_copied() {
+    let levels = levels();
+    let views = [view(
+        TABLE,
+        TexelFormat::Rgba32Float,
+        [SIDE, 1],
+        TextureView::Single,
+        &levels,
+    )];
+    let body = [
+        loaded(1),
+        from_heap(),
+        centre(AT, X, SIDE),
+        centre(AT + 1, Y, SIDE),
+        (0..4)
+            .map(|dword| vop1("v_mov_b32", SECOND + dword, FIRST_SAMPLER + dword))
+            .collect(),
+        (0..4)
+            .map(|dword| {
+                vop1(
+                    "v_readfirstlane_b32",
+                    PICKED_SAMPLER + dword,
+                    vgpr(SECOND + dword),
+                )
+            })
+            .collect(),
+        sample(
+            "image_sample_lz",
+            [STORED, AT, 0, PICKED_SAMPLER],
+            [FLAT, 0xF],
+            (false, false),
+        ),
+    ]
+    .concat();
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    check(
+        &body,
+        (&entries, &views),
+        &HEAP_SAMPLERS,
+        (&flat_lanes(), &[STORED, SECOND]),
+        |[_, x, y, _]| {
+            let mut stored = bits((0..4).map(|channel| texel(0, x, y, channel)));
+            stored.extend(0..4);
+            stored
+        },
+    );
+}
+
 /// A comparison with a quarter at texel centres of a texture of depths,
 /// gathers of the first channel at level 0 and of the second at level 1 by
 /// hand, at the corners between texels; one sampler compared and plain
