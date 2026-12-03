@@ -9,7 +9,9 @@
 //! reads as the title address the host gives it, and reaches title memory.
 //! A program with a spilled user-data table reaches its root views in
 //! title memory, at the title address the host gives each, and an offset
-//! past the structure builder's bounds reaches address 0.
+//! past the structure builder's bounds reaches address 0. A float maximum
+//! or minimum puts in what the console's pick gives, NaNs and signed zeros
+//! as the console orders them, alone or with every lane on one dword.
 
 use ravana_d3d::BufferView;
 
@@ -19,7 +21,7 @@ use super::card::{
 };
 use super::options::{HostFacts, LowerSwitches};
 use crate::emit::binding::{HostWord, WordKind};
-use crate::encode::{LITERAL, code, int, mubuf, smem, sop1, sop2, sopp, vop1, vop2};
+use crate::encode::{LITERAL, code, int, mubuf, smem, sop1, sop2, sopp, vgpr, vop1, vop2};
 use crate::native::{self, Binding, Dispatch, ResourceKind, RootKind, Stage, StageIo};
 
 /// The heap slot of the copies' base: the view a page without a copy
@@ -387,4 +389,202 @@ fn spilled_root_views_reach_title_memory() {
 /// VGPR instead of an offset.
 const fn indexed([head, tail]: [u32; 2]) -> [u32; 2] {
     [(head & !OFFEN) | IDXEN, tail]
+}
+
+/// The quiet bit of a float NaN.
+const QUIET: u32 = 0x0040_0000;
+
+/// The byte of page 1 the float maximum tests start at.
+const MAXIMA: u32 = 0x800;
+
+/// The byte of page 1 the float minimum tests start at.
+const MINIMA: u32 = 0xA00;
+
+/// What the console's float maximum, where `greatest`, else minimum, puts
+/// in a dword holding `seen` for `value`.
+fn console_pick(seen: u32, value: u32, greatest: bool) -> u32 {
+    let nan = |bits: u32| bits & 0x7FFF_FFFF > 0x7F80_0000;
+    let signalling = |bits: u32| nan(bits) && bits & QUIET == 0;
+    if signalling(value) {
+        return value | QUIET;
+    }
+    if signalling(seen) {
+        return seen | QUIET;
+    }
+    if nan(value) && !nan(seen) {
+        return seen;
+    }
+    if nan(seen) {
+        return value;
+    }
+    let key = |bits: u32| {
+        (bits ^ ((bits.cast_signed() >> 31).cast_unsigned() & 0x7FFF_FFFF)).cast_signed()
+    };
+    let better = if greatest {
+        key(value) > key(seen)
+    } else {
+        key(value) < key(seen)
+    };
+    if better { value } else { seen }
+}
+
+/// The pairs of a dword's bits and a lane's data the float tests take, a
+/// lane each: ordered both ways, signed zeros, infinities, quiet and
+/// signalling NaNs in either place, both NaNs.
+fn pick_cases() -> Vec<(u32, u32)> {
+    let f = f32::to_bits;
+    let quiet = 0x7FC0_0001;
+    let signalling = 0x7F80_0005;
+    let negative_quiet = 0xFFC0_0002;
+    let mut cases = vec![
+        (f(1.0), f(2.0)),
+        (f(2.0), f(1.0)),
+        (f(-1.0), f(-2.0)),
+        (f(-2.0), f(-1.0)),
+        (f(0.0), f(-0.0)),
+        (f(-0.0), f(0.0)),
+        (f(5.0), f(5.0)),
+        (f(f32::INFINITY), f(1.0)),
+        (f(1.0), f(f32::NEG_INFINITY)),
+        (f(f32::NEG_INFINITY), f(f32::INFINITY)),
+        (quiet, f(3.0)),
+        (f(3.0), quiet),
+        (signalling, f(3.0)),
+        (f(3.0), signalling),
+        (quiet, signalling),
+        (signalling, quiet),
+        (quiet, negative_quiet),
+        (negative_quiet, f(-7.0)),
+        (0x0000_0001, 0x8000_0001),
+        (0x8000_0001, 0x0000_0001),
+        (f(-0.5), 0x0000_0010),
+    ];
+    while cases.len() < 32 {
+        let lane = u32::try_from(cases.len()).unwrap();
+        let value = f32::from(u16::try_from(lane).unwrap());
+        cases.push((f(value - 20.0), f(15.0 - value)));
+    }
+    cases
+}
+
+/// A float maximum and a minimum, each lane on its own dword of page 1,
+/// return the dword seen and leave the console's pick, for every case.
+#[test]
+fn float_extremes_pick_as_the_console() {
+    let cases = pick_cases();
+    let [null, _, second] = copies();
+    let mut first = vec![0_u32; 1024];
+    for (lane, &(seen, _)) in cases.iter().enumerate() {
+        first[(MAXIMA / 4) as usize + lane] = seen;
+        first[(MINIMA / 4) as usize + lane] = seen;
+    }
+    let views =
+        [(BASE, &null), (BASE + 1, &first), (BASE + 2, &second)].map(|(slot, dwords)| HeapView {
+            slot,
+            writable: true,
+            held: Held::Buffer(BufferView::Raw, dwords),
+        });
+    let directory = directory();
+    let body = [
+        vec![
+            vop2("v_lshlrev_b32", LANE_BYTE, int(2), LOADED + 1),
+            vop1("v_mov_b32", AT + 1, int(0)),
+        ],
+        at_page(1, MAXIMA - 0x100),
+        global("global_atomic_fmax", STORED, AT, LOADED, true).to_vec(),
+        global("global_load_dword", STORED + 1, AT, 0, false).to_vec(),
+        at_page(1, MINIMA - 0x100),
+        global("global_atomic_fmin", STORED + 2, AT, LOADED, true).to_vec(),
+        global("global_load_dword", STORED + 3, AT, 0, false).to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = viewing(&words, UAV_VIEW, LANES);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let mut user_data = vec![0; 16];
+    user_data[host_index(&output, HostWord::CopiesBase)] = BASE;
+    let lanes: Vec<[u32; 4]> = (0..LANES)
+        .zip(&cases)
+        .map(|(lane, &(_, value))| [value, lane, 0, 0])
+        .collect();
+    let reached = Reached {
+        directory: &directory,
+        faults: FAULTS,
+    };
+    for mut gpu in gpus() {
+        let (ran, _) = lanes_ran_reaching(
+            &mut gpu,
+            &output,
+            &user_data,
+            (&lanes, 1),
+            (&views, reached),
+        );
+        for (lane, (got, &(seen, value))) in ran.iter().zip(&cases).enumerate() {
+            let expected = [
+                seen,
+                console_pick(seen, value, true),
+                seen,
+                console_pick(seen, value, false),
+            ];
+            assert_eq!(
+                got.as_slice(),
+                expected.as_slice(),
+                "lane {lane}: {seen:#x} and {value:#x}"
+            );
+        }
+    }
+}
+
+/// Every lane's float maximum and minimum of its own value on one dword
+/// each, its address from root constant 0, leave the greatest and the
+/// least of them and the dword's start.
+#[test]
+fn float_extremes_meet_on_one_dword() {
+    let [null, _, second] = copies();
+    let mut first = vec![0_u32; 1024];
+    first[(MAXIMA / 4) as usize] = (-100.0_f32).to_bits();
+    first[(MINIMA / 4) as usize] = 100.0_f32.to_bits();
+    let views =
+        [(BASE, &null), (BASE + 1, &first), (BASE + 2, &second)].map(|(slot, dwords)| HeapView {
+            slot,
+            writable: true,
+            held: Held::Buffer(BufferView::Raw, dwords),
+        });
+    let directory = directory();
+    let words = [
+        vec![
+            vop1("v_cvt_f32_u32", DATA, vgpr(0)),
+            vop2("v_mul_f32", DATA, LITERAL, DATA),
+            1.5_f32.to_bits(),
+            vop2("v_add_f32", DATA, LITERAL, DATA),
+            (-10.0_f32).to_bits(),
+            vop1("v_mov_b32", LANE_BYTE, 0),
+            vop1("v_mov_b32", AT + 1, int(0)),
+        ],
+        at_page(1, MAXIMA - 0x100),
+        global("global_atomic_fmax", 0, AT, DATA, false).to_vec(),
+        at_page(1, MINIMA - 0x100),
+        global("global_atomic_fmin", 0, AT, DATA, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let native = viewing(&words, UAV_VIEW, LANES);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let mut user_data = vec![0; 16];
+    user_data[host_index(&output, HostWord::CopiesBase)] = BASE;
+    let reached = Reached {
+        directory: &directory,
+        faults: FAULTS,
+    };
+    let values: Vec<f32> = (0..LANES)
+        .map(|lane| f32::from(u16::try_from(lane).unwrap()) * 1.5 - 10.0)
+        .collect();
+    let greatest = values.iter().copied().fold(-100.0_f32, f32::max);
+    let least = values.iter().copied().fold(100.0_f32, f32::min);
+    for mut gpu in gpus() {
+        let held = group_ran_reaching(&mut gpu, &output, &user_data, (&views, reached));
+        let copy = &held[1];
+        assert_eq!(copy[(MAXIMA / 4) as usize], greatest.to_bits());
+        assert_eq!(copy[(MINIMA / 4) as usize], least.to_bits());
+    }
 }

@@ -47,6 +47,19 @@ const FAULTS: u32 = 253;
 /// The last page the directory has an entry for.
 const LAST_PAGE: u32 = (1 << 21) - 1;
 
+/// The most rounds of a float maximum's or minimum's compare-exchange
+/// loop.
+const EXTREME_ROUNDS: u32 = 1 << 16;
+
+/// The quiet bit of a float NaN.
+const QUIET: u32 = 0x0040_0000;
+
+/// The bits of a float but its sign.
+const MAGNITUDE: u32 = 0x7FFF_FFFF;
+
+/// The bits of +infinity.
+const INFINITY: u32 = 0x7F80_0000;
+
 /// The bit of a directory entry that marks a copy only for reading.
 const READ_ONLY: u32 = 1 << 31;
 
@@ -195,12 +208,154 @@ impl Attempt<'_> {
             });
             return Ok(());
         }
+        if let Some(greatest) = match name {
+            "global_atomic_fmax" => Some(true),
+            "global_atomic_fmin" => Some(false),
+            _ => None,
+        } {
+            return self.extreme_by_address(op, &memory, (address, guard), greatest);
+        }
         let operation = name
             .strip_prefix("global_atomic_")
             .and_then(atomic_operation)
             .filter(|&atomic| atomic != Atomic::CompareSwap)
             .ok_or(name)?;
         self.atomic_by_address(op, &memory, (address, guard), operation)
+    }
+
+    /// Lowers the global float maximum `op` where `greatest`, else minimum,
+    /// whose memory fields are `memory`, on the dword of title memory at
+    /// `address`, in the lanes `guard` holds in: the host has no float
+    /// atomic on a raw view, so a compare-exchange loop puts in the value
+    /// the console's pick gives the dword seen and the data, until the
+    /// exchange finds what was seen or [`EXTREME_ROUNDS`] rounds pass; with
+    /// `glc` the value seen written to the destination without a guard,
+    /// kept where the guard does not hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the data or the destination cannot be had.
+    fn extreme_by_address(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        (address, guard): ([dxil::Value; 2], Option<dxil::Value>),
+        greatest: bool,
+    ) -> Result<(), &'static str> {
+        let name = op.machine.name();
+        let data = memory.data.ok_or(name)?;
+        let value = self.dword(op, data, 0)?;
+        let (handle, byte) = self.memory_place(address, guard, true);
+        let destination = match op.fields.destination {
+            Some(Field::Vector { register, .. }) if memory.flags.glc => {
+                Some(Register::vector(u16::from(register)))
+            }
+            _ => None,
+        };
+        let kept = match destination {
+            Some(register) => self.kept(op, register),
+            None => self.int(0),
+        };
+        let old = self.guarded_value(guard, kept, |attempt| {
+            attempt.extreme_loop(handle, byte, value, greatest)
+        });
+        if let Some(register) = destination {
+            self.write_vgpr(op, register, old, None);
+        }
+        Ok(())
+    }
+
+    /// The dword of `handle` at `byte` seen before the loop that puts in
+    /// the console's pick of it and `value`, the greater where `greatest`,
+    /// else the lesser, by compare-exchange until one finds what was seen
+    /// or [`EXTREME_ROUNDS`] rounds pass; lowering goes on after the loop.
+    fn extreme_loop(
+        &mut self,
+        handle: dxil::Value,
+        byte: dxil::Value,
+        value: dxil::Value,
+        greatest: bool,
+    ) -> dxil::Value {
+        let undefined = self.out.module.undef(self.out.types.int);
+        let at = [byte, undefined, undefined];
+        let first = self.load_raw(handle, [byte, undefined], 1)[0];
+        let int = self.out.types.int;
+        let before = self.current;
+        let round = self.out.module.block();
+        let after = self.out.module.block();
+        self.out.module.jump(before, round);
+        self.current = round;
+        let seen = self.out.module.phi(round, int);
+        let counted = self.out.module.phi(round, int);
+        let picked = self.picked_extreme(seen, value, greatest);
+        let found = self.atomic_call(handle, at, (0, Some(seen)), picked);
+        let one = self.int(1);
+        let next = self.binary(Binary::Add, counted, one);
+        let limit = self.int(EXTREME_ROUNDS);
+        let spent = self.compare(Predicate::UGe, next, limit);
+        let taken = self.compare(Predicate::Eq, found, seen);
+        let done = self.binary(Binary::Or, taken, spent);
+        let zero = self.int(0);
+        self.out.module.incoming(seen, first, before);
+        self.out.module.incoming(seen, found, round);
+        self.out.module.incoming(counted, zero, before);
+        self.out.module.incoming(counted, next, round);
+        self.out.module.branch(round, done, after, round);
+        self.current = after;
+        seen
+    }
+
+    /// What the console's float maximum, where `greatest`, else minimum,
+    /// puts in a dword holding `seen` for `value`: a signalling NaN of
+    /// `value` quieted; else one of `seen` quieted; else `seen` where only
+    /// `value` is a NaN; else `value` where `seen` is one; else the greater
+    /// or lesser as floats, -0 below +0.
+    fn picked_extreme(
+        &mut self,
+        seen: dxil::Value,
+        value: dxil::Value,
+        greatest: bool,
+    ) -> dxil::Value {
+        let [value_nan, value_signalling] = self.nan_kinds(value);
+        let [seen_nan, seen_signalling] = self.nan_kinds(seen);
+        let [value_key, seen_key] = [value, seen].map(|bits| self.order_key(bits));
+        let predicate = if greatest {
+            Predicate::SGt
+        } else {
+            Predicate::SLt
+        };
+        let better = self.compare(predicate, value_key, seen_key);
+        let ordered = self.select(better, value, seen);
+        let picked = self.select(seen_nan, value, ordered);
+        let unmatched = self.binary(Binary::Xor, seen_nan, value_nan);
+        let only_value = self.binary(Binary::And, value_nan, unmatched);
+        let picked = self.select(only_value, seen, picked);
+        let quiet = self.int(QUIET);
+        let quieted_seen = self.binary(Binary::Or, seen, quiet);
+        let picked = self.select(seen_signalling, quieted_seen, picked);
+        let quieted_value = self.binary(Binary::Or, value, quiet);
+        self.select(value_signalling, quieted_value, picked)
+    }
+
+    /// Whether the float `bits` is a NaN, and a signalling one.
+    fn nan_kinds(&mut self, bits: dxil::Value) -> [dxil::Value; 2] {
+        let magnitude = self.masked(bits, MAGNITUDE);
+        let infinity = self.int(INFINITY);
+        let nan = self.compare(Predicate::UGt, magnitude, infinity);
+        let quiet = self.masked(bits, QUIET);
+        let zero = self.int(0);
+        let unquiet = self.compare(Predicate::Eq, quiet, zero);
+        [nan, self.binary(Binary::And, nan, unquiet)]
+    }
+
+    /// The float `bits` as a signed number that orders as the floats do,
+    /// -0 below +0: the bits with every bit but the sign flipped where the
+    /// sign is set.
+    fn order_key(&mut self, bits: dxil::Value) -> dxil::Value {
+        let thirty_one = self.int(31);
+        let sign = self.binary(Binary::AShr, bits, thirty_one);
+        let flips = self.masked(sign, MAGNITUDE);
+        self.binary(Binary::Xor, bits, flips)
     }
 
     /// Lowers the global atomic `op` doing `atomic`, whose memory fields
