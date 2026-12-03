@@ -7,7 +7,7 @@
 
 use super::attempt::{Attempt, Form};
 use crate::dxil::op::properties;
-use crate::dxil::{self, Binary, Predicate};
+use crate::dxil::{self, Binary, Cast, Predicate};
 use crate::emit::binding::HostWord;
 use crate::emit::program::HeapAccess;
 use crate::front::ir::Site;
@@ -56,9 +56,12 @@ const LAST_STRIDE: u32 = (1 << 21) - 1;
 /// The bits of a stride word that hold the stride.
 const STRIDE_BITS: u32 = (1 << 30) - 1;
 
-/// Why a view a program with a spilled table reaches by address is
-/// refused.
-const BY_ADDRESS: &str = "a root view reached by address";
+/// How far below a root view the structure builder reaches, in bytes.
+const BUILDER_BELOW: u32 = 16 << 20;
+
+/// The span around a root view the structure builder reaches, from
+/// [`BUILDER_BELOW`] below it, in bytes.
+const BUILDER_SPAN: u32 = 80 << 20;
 
 /// Why a sample whose sampler the trace does not follow is refused.
 const UNTRACKED_SAMPLER: &str = "an untracked sampler";
@@ -375,14 +378,15 @@ impl<'a> Attempt<'a> {
 
     /// The root view a descriptor built around `address` names, for an
     /// access needing `need`: an SRV read raw as a root SRV; a UAV read or
-    /// written raw as a root UAV. Its offset is the address's constant and
-    /// computed parts, with the root bias of a root UAV.
+    /// written raw as a root UAV; in a program with a spilled table, either
+    /// reached by address in title memory. Its offset is the address's
+    /// constant and computed parts, with the root bias of a root UAV.
     ///
     /// # Errors
     ///
     /// Refuses an address in no root parameter, a parameter other than a
-    /// root descriptor, a view a program with a spilled table reaches by
-    /// address, a write through a root SRV, and any other pairing.
+    /// root descriptor, a write through a root SRV, and any other pairing;
+    /// returns why a computed part or the guard is missing.
     fn root_view(&mut self, address: &Address, need: Need) -> Result<Resource, &'static str> {
         let parameter = self.root_parameter(address).ok_or(CODE_TABLE)?;
         if parameter.kind != RootKind::Descriptor {
@@ -390,7 +394,13 @@ impl<'a> Attempt<'a> {
         }
         let kind = self.root_binding(parameter).map(|binding| binding.kind);
         if self.spilled && matches!(kind, Some(ResourceKind::Srv | ResourceKind::Uav)) {
-            return Err(BY_ADDRESS);
+            if kind == Some(ResourceKind::Srv) && matches!(need, Need::Raw { unordered: true }) {
+                return Err(SRV_WRITE);
+            }
+            if !matches!(need, Need::Raw { .. }) {
+                return Err(TYPED_ROOT);
+            }
+            return self.root_by_address(address, u32::from(parameter.slot), need);
         }
         let slot = u32::from(parameter.slot);
         let handle = match (kind, need) {
@@ -410,6 +420,50 @@ impl<'a> Attempt<'a> {
             offset = Some(self.plus(offset, bias));
         }
         Ok(Resource { handle, offset })
+    }
+
+    /// The root view at root slot `slot` a descriptor built around `address`
+    /// names, reached in title memory: the host's title address of the
+    /// view plus the address's constant and computed parts, the offset's
+    /// sign reaching the high dword, looked up in the memory directory; an
+    /// offset outside the structure builder's bounds, 16 MiB below to 64
+    /// MiB above the view, reaches address 0. The copy found holds the
+    /// whole access.
+    ///
+    /// # Errors
+    ///
+    /// Returns why a computed part or the guard is missing.
+    fn root_by_address(
+        &mut self,
+        address: &Address,
+        slot: u32,
+        need: Need,
+    ) -> Result<Resource, &'static str> {
+        let mut offset = self.int(address.offset);
+        if let Some(computed) = address.computed {
+            let computed = self.number(computed)?;
+            offset = self.binary(Binary::Add, offset, computed);
+        }
+        let low = self.host_word(HostWord::RootAddressLow, slot, 0);
+        let high = self.host_word(HostWord::RootAddressHigh, slot, 0);
+        let view = self.join(low, high);
+        let long = self.out.module.int(64);
+        let wide = self.out.module.cast(self.current, Cast::SExt, offset, long);
+        let reached = self.binary(Binary::Add, view, wide);
+        let below = self.int(BUILDER_BELOW);
+        let shifted = self.binary(Binary::Add, offset, below);
+        let span = self.int(BUILDER_SPAN);
+        let outside = self.compare(Predicate::UGe, shifted, span);
+        let nowhere = self.out.module.i64(0);
+        let reached = self.select(outside, nowhere, reached);
+        let address = self.split(reached);
+        let guard = self.guard()?;
+        let store = matches!(need, Need::Raw { unordered: true });
+        let (handle, byte, _) = self.memory_lookup(address, guard, store);
+        Ok(Resource {
+            handle,
+            offset: Some(byte),
+        })
     }
 
     /// The handle of the view a descriptor loaded by `load` from its dword

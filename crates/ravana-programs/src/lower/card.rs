@@ -551,7 +551,7 @@ fn run(
     user_data: &[u32],
     start: &[u32],
     bound: Bound<'_>,
-) -> (Vec<u32>, Vec<u32>) {
+) -> (Vec<u32>, Vec<u32>, Vec<Vec<u32>>) {
     let Bound {
         extras,
         views,
@@ -635,7 +635,35 @@ fn run(
     let faults = memory.map_or_else(Vec::new, |(_, faults)| {
         dwords_of(&faults, reached.map_or(0, |reached| reached.faults * 4))
     });
-    (dwords_of(&buffer, bytes), faults)
+    let held = views
+        .iter()
+        .zip(&viewed)
+        .map(|(view, resource)| match (view.held, resource) {
+            (Held::Buffer(_, dwords), Resource::Buffer(buffer)) => {
+                dwords_of(buffer, dwords.len() * 4)
+            }
+            _ => Vec::new(),
+        })
+        .collect();
+    (dwords_of(&buffer, bytes), faults, held)
+}
+
+/// The dwords of each of `views`' buffers, empty for a texture, after one
+/// group of `output`'s program runs on `gpu` with `user_data` as its root
+/// constants, reaching title memory as `reached` says.
+pub(super) fn group_ran_reaching(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    (views, reached): (&[HeapView<'_>], Reached<'_>),
+) -> Vec<Vec<u32>> {
+    let bound = Bound {
+        views,
+        reached: Some(reached),
+        ..Bound::default()
+    };
+    let program = program_on(gpu, output, bound);
+    run(gpu, &program, user_data, &[0; 4], bound).2
 }
 
 /// The resource `view` sees, made on `gpu` and filled.
@@ -807,7 +835,7 @@ pub(super) fn lanes_ran_reaching(
     for (place, lane) in start.chunks_mut(4).zip(lanes) {
         place.copy_from_slice(lane);
     }
-    let (after, faults) = run(gpu, &program, user_data, &start, bound);
+    let (after, faults, _) = run(gpu, &program, user_data, &start, bound);
     let stored = (0..lanes.len())
         .map(|index| {
             (1..=blocks)
@@ -855,7 +883,7 @@ fn lanes_ran_all(
         for (place, lane) in start.chunks_mut(4).zip(group) {
             place.copy_from_slice(lane);
         }
-        let (after, _) = run(gpu, &program, user_data, &start, bound);
+        let (after, _, _) = run(gpu, &program, user_data, &start, bound);
         stored.extend((0..group.len()).map(|index| {
             (1..=blocks)
                 .flat_map(|block| {

@@ -7,17 +7,20 @@
 //! what a copy only for reading still holds after a store to it; and the
 //! old value an atomic sum returns. A buffer view's address a table holds
 //! reads as the title address the host gives it, and reaches title memory.
+//! A program with a spilled user-data table reaches its root views in
+//! title memory, at the title address the host gives each, and an offset
+//! past the structure builder's bounds reaches address 0.
 
 use ravana_d3d::BufferView;
 
 use super::card::{
-    HeapView, Held, LANES, LOADED, Reached, STORED, UAV_VIEW, gpus, lane_program,
-    lanes_ran_reaching, table_program, validated_with, viewing,
+    DESCRIPTOR, HeapView, Held, LANES, LOADED, Reached, STORED, UAV_VIEW, gpus, group_ran_reaching,
+    lane_program, lanes_ran_reaching, parameter, table_program, validated_with, viewing,
 };
 use super::options::{HostFacts, LowerSwitches};
 use crate::emit::binding::{HostWord, WordKind};
-use crate::encode::{LITERAL, int, smem, sop1, sop2, vop1, vop2};
-use crate::native::ResourceKind;
+use crate::encode::{LITERAL, code, int, mubuf, smem, sop1, sop2, sopp, vop1, vop2};
+use crate::native::{self, Binding, Dispatch, ResourceKind, RootKind, Stage, StageIo};
 
 /// The heap slot of the copies' base: the view a page without a copy
 /// reads.
@@ -233,5 +236,129 @@ fn title_memory_by_address() {
                 .all(|(dword, &page)| dword == 4 || page == 0),
             "the fault list records nothing else"
         );
+    }
+}
+
+/// The root slot of a spilled program's root view.
+const SPILLED_SLOT: u8 = 3;
+
+/// The byte of page 1 a spilled program's root view starts at.
+const VIEW_IN_PAGE: u32 = 0x40;
+
+/// An offset past the structure builder's bounds: 100 MiB.
+const PAST_BOUNDS: u32 = 100 << 20;
+
+/// A compute program of `LANES` threads with a spilled user-data table,
+/// its table's address in s0 and s1, running `words`, its one root view at
+/// user data 16 a UAV.
+fn spilled_program(words: &[u32]) -> native::Program {
+    native::Program {
+        stage: Stage::Cs,
+        wave64: false,
+        vgprs: 16,
+        sgprs: 32,
+        lds_bytes: 0,
+        layout: vec![parameter(RootKind::Descriptor, 16, 2, SPILLED_SLOT)],
+        bindings: vec![Binding {
+            kind: ResourceKind::Uav,
+            root: RootKind::Descriptor,
+            table_offset: 0,
+            lower_bound: 0,
+            stride: 1,
+            descriptor_dwords: 4,
+            user_data: 16,
+            slot: SPILLED_SLOT,
+        }],
+        io: StageIo::Compute(Dispatch {
+            rsrc2: 2 << 1,
+            threads: [LANES, 1, 1],
+        }),
+        code: code(words),
+    }
+}
+
+/// A spilled program's root view reached in title memory: each lane reads
+/// its dword of the view, at page 1's byte 0x40, adds 0x1000 and writes it
+/// 0x200 bytes on, and reads 0 through the view moved past the builder's
+/// bounds, written past that.
+#[test]
+fn spilled_root_views_reach_title_memory() {
+    let [null, first, _] = copies();
+    let mut directory = vec![0; 16];
+    directory[2..4].copy_from_slice(&[1, 0x100]);
+    let words = [
+        vec![
+            sop1("s_mov_b32", 2, 0),
+            sop2("s_and_b32", 3, 1, LITERAL),
+            0xFF,
+        ],
+        smem("s_load_dwordx2", 4, 2, 0).to_vec(),
+        vec![
+            sop1("s_mov_b32", DESCRIPTOR, 4),
+            sop1("s_mov_b32", DESCRIPTOR + 1, 5),
+            sop1("s_mov_b32", DESCRIPTOR + 2, LITERAL),
+            u32::MAX,
+            sop1("s_mov_b32", DESCRIPTOR + 3, LITERAL),
+            0x1101_4FAC,
+            sop2("s_add_u32", DESCRIPTOR + 4, 4, LITERAL),
+            PAST_BOUNDS,
+            sop2("s_addc_u32", DESCRIPTOR + 5, 5, int(0)),
+            sop1("s_mov_b32", DESCRIPTOR + 6, LITERAL),
+            u32::MAX,
+            sop1("s_mov_b32", DESCRIPTOR + 7, LITERAL),
+            0x1101_4FAC,
+            vop2("v_lshlrev_b32", 1, int(2), 0),
+        ],
+        mubuf("buffer_load_dword", 2, 1, DESCRIPTOR, int(0), 0).to_vec(),
+        mubuf("buffer_load_dword", 3, 1, DESCRIPTOR + 4, int(0), 0).to_vec(),
+        vec![
+            sopp("s_waitcnt", 0),
+            vop2("v_add_nc_u32", 2, LITERAL, 2),
+            0x1000,
+        ],
+        mubuf("buffer_store_dword", 2, 1, DESCRIPTOR, int(0), 0x200).to_vec(),
+        mubuf("buffer_store_dword", 3, 1, DESCRIPTOR, int(0), 0x400).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let output = validated_with(
+        &spilled_program(&words),
+        HostFacts::default(),
+        LowerSwitches::default(),
+    );
+    let mut user_data = vec![0; 16];
+    user_data[host_index(&output, HostWord::CopiesBase)] = BASE;
+    let slot = |word: HostWord| {
+        output
+            .user_data
+            .iter()
+            .find(|read| read.kind == WordKind::Host(word) && read.slot == u32::from(SPILLED_SLOT))
+            .map(|read| usize::try_from(read.index).unwrap())
+            .unwrap()
+    };
+    user_data[slot(HostWord::RootAddressLow)] = 0x0001_0000 | VIEW_IN_PAGE;
+    user_data[slot(HostWord::RootAddressHigh)] = 0;
+    let views = [(BASE, &null), (BASE + 1, &first)].map(|(slot, dwords)| HeapView {
+        slot,
+        writable: true,
+        held: Held::Buffer(BufferView::Raw, dwords),
+    });
+    let reached = Reached {
+        directory: &directory,
+        faults: FAULTS,
+    };
+    for mut gpu in gpus() {
+        let held = group_ran_reaching(&mut gpu, &output, &user_data, (&views, reached));
+        let copy = &held[1];
+        let view = |byte: u32| usize::try_from((0x100 + VIEW_IN_PAGE + byte) / 4).unwrap();
+        for lane in 0..LANES {
+            let at = usize::try_from(lane).unwrap();
+            assert_eq!(
+                copy[view(0x200) + at],
+                first[view(0) + at] + 0x1000,
+                "lane {lane}"
+            );
+            assert_eq!(copy[view(0x400) + at], 0, "lane {lane}");
+        }
     }
 }
