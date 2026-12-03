@@ -1,9 +1,9 @@
 //! Cross-lane operations of a compute program in waves of 32 lanes, each
 //! console wave one host wave: a read of one lane's value, a read of the
-//! first lane under the guard, a write to one lane, and the count of a
-//! mask's bits below the lane. The console lane is the host lane; such a
-//! program's thread ids are relabelled so the two agree. A program in
-//! waves of 64 lanes waits for the halves' exchange.
+//! first lane under the guard, a write to one lane, the count of a mask's
+//! bits below the lane, and the shuffles of rows. The console lane is the
+//! host lane; such a program's thread ids are relabelled so the two agree.
+//! A program in waves of 64 lanes waits for the halves' exchange.
 
 use super::attempt::{Attempt, Form};
 use super::scalar::field;
@@ -21,20 +21,23 @@ const OUTSIDE_COMPUTE: &str = "a cross-lane operation outside compute";
 const WIDE_WAVE: &str = "a cross-lane operation in a wave of 64";
 
 /// The cross-lane operations lowered.
-const CROSS_LANE: [&str; 5] = [
+const CROSS_LANE: [&str; 7] = [
     "v_readlane_b32",
     "v_readfirstlane_b32",
     "v_writelane_b32",
     "v_mbcnt_lo_u32_b32",
     "v_mbcnt_hi_u32_b32",
+    "v_permlane16_b32",
+    "v_permlanex16_b32",
 ];
 
 /// The lanes of a wave, less one, as a mask of a lane index.
 const LANE_MASK: u32 = 31;
 
-/// Whether the instruction `name` reads or writes other lanes.
-pub(super) fn reads_lanes(name: &str) -> bool {
-    CROSS_LANE.contains(&name)
+/// Whether `op` reads or writes other lanes: a cross-lane operation, or a
+/// DPP read of source 0.
+pub(super) fn reads_lanes(op: &Op) -> bool {
+    CROSS_LANE.contains(&op.machine.name()) || op.fields.modifiers.dpp.is_some()
 }
 
 impl Attempt<'_> {
@@ -46,21 +49,36 @@ impl Attempt<'_> {
     /// returns why a source, the destination's old value or the guard is
     /// missing.
     pub(super) fn cross_lane(&mut self, op: &Op, name: &str) -> Option<Result<(), &'static str>> {
-        if !reads_lanes(name) {
+        if !CROSS_LANE.contains(&name) {
             return None;
         }
-        if self.native.stage != Stage::Cs {
-            return Some(Err(OUTSIDE_COMPUTE));
-        }
-        if self.ir.wave64 {
-            return Some(Err(WIDE_WAVE));
+        if let Err(reason) = self.lanes_allowed() {
+            return Some(Err(reason));
         }
         Some(match name {
             "v_readlane_b32" => self.read_lane(op),
             "v_readfirstlane_b32" => self.read_first_lane(op),
             "v_writelane_b32" => self.write_lane(op),
+            "v_permlane16_b32" => self.permlane(op, false),
+            "v_permlanex16_b32" => self.permlane(op, true),
             _ => self.count_below(op, name == "v_mbcnt_lo_u32_b32"),
         })
+    }
+
+    /// Whether the program may read other lanes: only a compute program in
+    /// waves of 32 lanes.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a program of another stage or in waves of 64 lanes.
+    pub(super) fn lanes_allowed(&self) -> Result<(), &'static str> {
+        if self.native.stage != Stage::Cs {
+            return Err(OUTSIDE_COMPUTE);
+        }
+        if self.ir.wave64 {
+            return Err(WIDE_WAVE);
+        }
+        Ok(())
     }
 
     /// Lowers `v_readlane_b32`: the value source 0 holds in the lane

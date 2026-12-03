@@ -22,9 +22,6 @@ pub(super) const INTEGER_MODIFIERS: &str = "integer operand modifiers";
 /// Why an integer result with clamp or an output modifier is refused.
 pub(super) const INTEGER_RESULT: &str = "integer result modifiers";
 
-/// Why a DPP lane shuffle is refused.
-const LANE_SHUFFLE: &str = "a DPP lane shuffle";
-
 /// The SDWA destination fill that gives the bits above the field its
 /// sign.
 const SIGN_FILL: u8 = 1;
@@ -69,7 +66,8 @@ impl Produced {
 
 impl Attempt<'_> {
     /// Lowers the vector ALU instruction `op`: a move restoring a scalar
-    /// saved in a lane gives it; a DPP shuffle is refused; a cross-lane
+    /// saved in a lane gives it; a DPP shuffle reads source 0 from another
+    /// lane; a cross-lane
     /// operation reads or writes other lanes; a compare makes the lane's
     /// bit of its mask; the relative moves and the swap move
     /// registers; any other operation is the 16-bit and packed table's, the
@@ -88,8 +86,8 @@ impl Attempt<'_> {
         }
         let name = op.machine.name();
         let modifiers = op.fields.modifiers;
-        if modifiers.dpp.is_some() {
-            return Err(LANE_SHUFFLE);
+        if let Some(dpp) = modifiers.dpp {
+            return self.shuffled(op, dpp);
         }
         if let Some(done) = self.cross_lane(op, name) {
             return done;

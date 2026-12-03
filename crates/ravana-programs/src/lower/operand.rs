@@ -4,7 +4,7 @@
 
 use super::attempt::{Attempt, Form, UNDEFINED};
 use super::flow::MASK_AS_DATA;
-use crate::dxil;
+use crate::dxil::{self, Binary};
 use crate::front::ir::Op;
 use crate::isa::effects::Register;
 use crate::isa::fields::{Field, NULL};
@@ -240,7 +240,8 @@ impl Attempt<'_> {
     }
 
     /// The guard of the instruction being lowered, as a bit in the current
-    /// block; none where every lane entering its block runs it.
+    /// block, and the lanes a shuffle lets write; none where every lane
+    /// entering its block runs it.
     ///
     /// # Errors
     ///
@@ -254,10 +255,14 @@ impl Attempt<'_> {
             .and_then(|guards| guards.get(site.op))
             .copied()
             .flatten();
-        match guard {
-            Some(node) if node != Node::TRUE => self.lane(node).map(Some),
-            _ => Ok(None),
-        }
+        let guard = match guard {
+            Some(node) if node != Node::TRUE => Some(self.lane(node)?),
+            _ => None,
+        };
+        Ok(match (guard, self.enable) {
+            (Some(guard), Some(enable)) => Some(self.binary(Binary::And, guard, enable)),
+            (guard, enable) => guard.or(enable),
+        })
     }
 
     /// Records `made` as what `op` writes to the VGPR `register` in the

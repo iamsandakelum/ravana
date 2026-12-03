@@ -1049,6 +1049,21 @@ program in waves of 32 lanes, each console wave one host wave:
 | `v_writelane_b32` | the value in the lane source 1 names, the old value elsewhere, without a guard |
 | `v_mbcnt_lo_u32_b32` | the bits of the mask below the lane counted, plus source 1, under the guard |
 | `v_mbcnt_hi_u32_b32` | source 1, as no lane of a wave of 32 has high bits below it |
+| `v_permlane16_b32`, `v_permlanex16_b32` | source 0 of the lane of the row of 16, or of the other row for `x16`, that nibble (lane mod 16) of the selector in sources 1 and 2 picks, under the guard |
+
+`shuffle.rs` lowers the permlanes and DPP, which reads source 0 of a
+vector operation from another lane: in a row of 16 by a quad permutation,
+a shift left or right, a rotation, either mirror, a lane the row shares or
+the lane index masked; or in a group of 8 by eight selects. The operation
+then runs on the value read in a copy of the instruction whose source 0 is
+a spare register. A host lane on another path of the program cannot be
+read, so a read of a lane the console holds inactive is invalid unless the
+instruction fetches inactive lanes, which it may only in a block every lane
+of the wave runs ("a permlane fetch from lanes outside the host branch");
+an active lane is one the guard's ballot holds. An invalid read gives 0 with
+bound control or in a group of 8; else the lane keeps its value, as do the
+lanes the row and bank masks leave out. A DPP compare, a pattern only waves
+of 64 have and a permlane with modifiers are refused.
 
 Such a program asks for waves of 32 lanes, which the 5070 has and WARP,
 whose waves have 4, does not, and its thread ids are relabelled so the host
@@ -1289,6 +1304,15 @@ names, of the wave's first lane, and of the first lane `EXEC` holds after a
 VGPR and its bits counted, an empty mask's count, the SCC of a save of
 `EXEC`, and the saved `EXEC`. A program reading other lanes must ask for
 waves of 32 lanes and one in waves of 64 must be refused.
+
+The shuffle tests run there too, against a model of the ISA under `EXEC`
+masks a compare narrows to every lane, alternate lanes, the upper row, the
+first lane and none. Every lane must store what both permlanes give for
+five selectors, fetching inactive lanes or not, with bound control or not;
+and what DPP moves give for each row pattern, bound and unbound, with row
+and bank masks and fetching inactive lanes, a sum of a lane's value and its
+row neighbour's, and reversals of groups of 8. Each refusal must name its
+reason.
 
 The double tests hold the float `v_cvt_f32_f64` makes of each lane's two
 doubles to the nearest one, on WARP and on the card and folded on

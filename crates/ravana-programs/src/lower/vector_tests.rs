@@ -19,7 +19,7 @@ use super::card::{
 use super::checks::{INTEGER_MODIFIERS, INTEGER_RESULT};
 use super::tests::{constant_of, walked_on};
 use crate::encode::{
-    DPP, LITERAL, Random, SDWA, find, int, sdwa, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3,
+    LITERAL, Random, SDWA, find, int, sdwa, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3,
     vop3_carry, vop3_three, vop3p, vopc,
 };
 use crate::isa::Encoding;
@@ -1154,9 +1154,8 @@ fn modifier_refusals() -> Vec<(Vec<u32>, &'static str)> {
     ]
 }
 
-/// A compare of doubles, a DPP shuffle, lane masks held or read as
-/// numbers and an indexed scalar, with the reasons they refuse a store of
-/// the result.
+/// A compare of doubles, lane masks held or read as numbers and an
+/// indexed scalar, with the reasons they refuse a store of the result.
 fn other_refusals() -> Vec<(Vec<u32>, &'static str)> {
     let number = vec![sop1("s_mov_b32", CARRY, 0)];
     vec![
@@ -1166,13 +1165,6 @@ fn other_refusals() -> Vec<(Vec<u32>, &'static str)> {
                 vop2("v_cndmask_b32", STORED, PAIR[0], LOADED + 1),
             ],
             "v_cmp_gt_f64",
-        ),
-        (
-            vec![
-                vop1("v_mov_b32", STORED, DPP),
-                LOADED | (0xB1 << 8) | (0xFF << 24),
-            ],
-            "a DPP lane shuffle",
         ),
         (
             [
@@ -1206,9 +1198,9 @@ fn other_refusals() -> Vec<(Vec<u32>, &'static str)> {
     ]
 }
 
-/// A compare of doubles, a DPP shuffle, modifiers an integer operation
-/// cannot take, a lane mask held or read as a number and an indexed scalar
-/// each refuse a store of the result, by name.
+/// A compare of doubles, modifiers an integer operation cannot take, a lane
+/// mask held or read as a number and an indexed scalar each refuse a store
+/// of the result, by name.
 #[test]
 fn refuses_what_it_does_not_take() {
     for (body, reason) in modifier_refusals().into_iter().chain(other_refusals()) {

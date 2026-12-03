@@ -1112,7 +1112,7 @@ fn wave64_masks() {
 
 /// What the compares refuse, by reason: compares of doubles by name,
 /// modifiers on integers and on a class's mask, SDWA on 64-bit operands,
-/// a byte of a 16-bit operand, and DPP.
+/// a byte of a 16-bit operand, and a DPP compare.
 #[test]
 fn refuses_compares_it_does_not_take() {
     let selected = |words: Vec<u32>, mask: u32| [words, select(STORED, mask).to_vec()].concat();
@@ -1165,7 +1165,7 @@ fn refuses_compares_it_does_not_take() {
                 ],
                 VCC_LO,
             ),
-            "a DPP lane shuffle",
+            "a DPP compare",
         ),
     ];
     for (body, reason) in refusals {

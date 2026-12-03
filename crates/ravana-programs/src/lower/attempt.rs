@@ -170,6 +170,12 @@ pub(super) struct Attempt<'a> {
     /// The words of each immediate sampler and whether it compares, by
     /// slot.
     pub(super) sampler_slots: Vec<([u32; 4], bool)>,
+    /// A value past the program's own, which the copy of a shuffled
+    /// instruction reads its source 0 from.
+    pub(super) spare: Value,
+    /// The lanes a shuffle lets write, for the instruction being lowered;
+    /// none for every lane.
+    pub(super) enable: Option<dxil::Value>,
 }
 
 impl<'a> Attempt<'a> {
@@ -191,12 +197,13 @@ impl<'a> Attempt<'a> {
         let mut out = Builder::new(shape, input.host.null_slot);
         let prepared = input.prepared;
         let ir = &prepared.program;
-        let console_lanes =
-            native.stage == Stage::Cs
-                && !ir.wave64
-                && ir.blocks.iter().flat_map(|block| &block.ops).any(|op| {
-                    reads_lanes(op.machine.name()) || reads_mask_number(op, &prepared.lanes)
-                });
+        let console_lanes = native.stage == Stage::Cs
+            && !ir.wave64
+            && ir
+                .blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .any(|op| reads_lanes(op) || reads_mask_number(op, &prepared.lanes));
         if console_lanes {
             out.wave_size = Some(CONSOLE_WAVE);
         }
@@ -224,7 +231,9 @@ impl<'a> Attempt<'a> {
             spilled: user_table::has_table(native),
             console_lanes,
             defs: ir.defs(),
-            values: vec![None; ir.values as usize],
+            values: vec![None; ir.values as usize + 1],
+            spare: Value(ir.values),
+            enable: None,
             blocks: vec![None; blocks],
             tails: vec![None; blocks],
             place: vec![usize::MAX; blocks],
