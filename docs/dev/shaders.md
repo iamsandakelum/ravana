@@ -696,8 +696,9 @@ primitive id. The tests fail on each of eighteen bugs planted in the stage.
 `lower/` turns a program the front end has readied into the PC program,
 through the builder above. So far it takes compute programs, their control
 flow, the scalar ALU, the vector ALU's integer, float, 16-bit and packed
-operations and moves, and raw buffer accesses through the title's root
-views; any other instruction is turned away by its name.
+operations, its moves and the narrowing of doubles, and raw buffer accesses
+through the title's root views; any other instruction is turned away by its
+name.
 
 The blocks are walked in reverse postorder, and each machine instruction is
 emitted in turn into the PC block made for its console block. Every value of
@@ -921,11 +922,29 @@ constant +0 addend, so -0 × 4 + 0 gives -0 where the console gives +0.
 Console code meets this only through constant zeros, such as the high half
 of an inline constant that `op_sel` picks; the tests keep clear of it.
 
-Compares, conversions to and from doubles, the other float operations such
-as `v_ldexp_f32` and `v_frexp_mant_f32`, the 16-bit and packed operations
-not named above, such as `v_mad_u16`, `v_ldexp_f16` and the dot products of
-halves, and the cross-lane operations are refused by name for now, and DPP
-as "a DPP lane shuffle".
+**Doubles.** `double.rs` lowers `v_cvt_f32_f64` in 32-bit integers, so the
+host needs no doubles. The source is a register pair, inline 0 as 0.0, a
+float inline constant as its double, or a literal as the high dword with 0
+below; 1/(2π) is the hardware's double, one step below the nearest. Any
+other source refuses as "a 64-bit float operand", and SDWA as "SDWA on a
+64-bit operand". The absolute value and negation act on the high dword's
+sign. The double's exponent field then picks the float:
+
+| Exponent field | Float |
+|---|---|
+| 897 to 1150 | normal: the fraction's top 23 bits, rounded to nearest even on the 29 below; a carry runs into the exponent, and past the largest float makes an infinity |
+| below 897 | subnormal or zero: the significand shifted down by 897 less the exponent, rounded to nearest even |
+| 1151 and above | an infinity, or a quiet NaN with the top of its payload where the field is all ones and the fraction is not 0 |
+
+The sign is kept throughout, and the result is scaled and clamped as other
+float results are. The console's float mode is not consulted, so subnormal
+results are kept.
+
+Compares, the other 64-bit float operations, the other float operations
+such as `v_ldexp_f32` and `v_frexp_mant_f32`, the 16-bit and packed
+operations not named above, such as `v_mad_u16`, `v_ldexp_f16` and the dot
+products of halves, and the cross-lane operations are refused by name for
+now, and DPP as "a DPP lane shuffle".
 
 **Buffers.** `buffer.rs` lowers `buffer_load_dword` to `_dwordx4` and
 `buffer_store_dword` to `_dwordx4` through the resource the trace says the
@@ -1010,13 +1029,25 @@ The half tests run every 16-bit and packed operation on WARP and on the
 card the same way. The lanes begin with edges of the 16-bit integers and of
 halves (zeros of both signs, infinities, NaNs, the largest half, the least
 normal and subnormal ones, the halves either side of 1), then every pair
-from a pool of 34 halves, then seeded random dwords. A rounded result may be the host's toward zero or to nearest
-even; with `f16_nearest`, only to nearest even. Reciprocals, roots,
-logarithms and powers are held within a few steps, sines and cosines as the
-float ones. The 16-bit integer operations, `v_pack_b32_f16` and the
-normalized conversions also fold on constants to the model's answer.
-Further cases cover both encodings with every modifier, sources and results
-in either half, SDWA's word selections and fills, `op_sel`, `op_sel_hi`,
-neg and `neg_hi`, the accumulating forms, the mixed multiply-adds with
-sources of both kinds, and halves of floats about the largest half, the
-least one and the ties beside 1; each refusal must name its reason.
+from a pool of 34 halves, then seeded random dwords. A rounded result may
+be the host's toward zero or to nearest even; with `f16_nearest`, only to
+nearest even. Reciprocals, roots, logarithms and powers are held within a
+few steps, sines and cosines as the float ones. The 16-bit integer
+operations, `v_pack_b32_f16` and the normalized conversions also fold on
+constants to the model's answer. Further cases cover both encodings with
+every modifier, sources and results in either half, SDWA's word selections
+and fills, `op_sel`, `op_sel_hi`, neg and `neg_hi`, the accumulating forms,
+the mixed multiply-adds with sources of both kinds, and halves of floats
+about the largest half, the least one and the ties beside 1; each refusal
+must name its reason.
+
+The double tests hold the float `v_cvt_f32_f64` makes of each lane's two
+doubles to the nearest one, on WARP and on the card and folded on
+constants. The doubles are zeros and subnormal doubles, the ties beside 1,
+the largest float and the tie past it, infinities and NaNs with payloads,
+the edges of the subnormal floats, ties with and without a lower bit for
+every exponent that makes a subnormal float, then random doubles about the
+floats' range. Further cases cover both encodings, a pair starting on an
+odd register, the sign modifiers, each output modifier and clamp on doubles
+whose floats stay normal, the inline constants and a literal, and the two
+refusals.

@@ -4,8 +4,9 @@
 //! as its modifiers say; a float result is scaled by the output modifier,
 //! then clamped. Sums, products, multiply-adds, reciprocals, roots,
 //! logarithms, powers, roundings, conversions and the cube face functions
-//! are the host's operations; those whose console results the host's do
-//! not give at once are spelled out apart.
+//! are the host's operations, but for a double's conversion, worked out in
+//! integers; those whose console results the host's do not give at once
+//! are spelled out apart.
 
 use super::attempt::Attempt;
 use super::operand::UNREAD;
@@ -100,6 +101,8 @@ enum Float {
     },
     /// The low nibble of an integer source as signed sixteenths.
     Nibble,
+    /// A 64-bit float source as the float nearest it.
+    FromDouble,
     /// A cube face function of the direction in the three sources.
     Cube(Face),
     /// `v_div_fmas_f32`.
@@ -194,6 +197,7 @@ impl Kind {
                 }
             }
             "v_cvt_off_f32_i4" => Float::Nibble,
+            "v_cvt_f32_f64" => Float::FromDouble,
             "v_cubeid_f32" => Float::Cube(Face::Id),
             "v_cubesc_f32" => Float::Cube(Face::Across),
             "v_cubetc_f32" => Float::Cube(Face::Down),
@@ -372,6 +376,11 @@ impl Attempt<'_> {
             Float::Nibble => {
                 let a = self.integer_source(op, 0)?;
                 self.nibble(a)
+            }
+            Float::FromDouble => {
+                let double = self.double_source(op, 0)?;
+                let bits = self.nearest_float(double);
+                self.float_of(bits)
             }
             Float::Cube(face) => {
                 let [x, y] = self.float_sources(op)?;

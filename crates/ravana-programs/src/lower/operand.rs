@@ -47,6 +47,27 @@ const HALVES: [u32; 9] = [
     0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118,
 ];
 
+/// The doubles of the float inline constants from source code 240 on, as
+/// a 64-bit float operation reads them, low dword first; 1/(2π) is the
+/// hardware's, one step below the nearest double.
+const DOUBLES: [[u32; 2]; 9] = [
+    [0, 0x3FE0_0000],
+    [0, 0xBFE0_0000],
+    [0, 0x3FF0_0000],
+    [0, 0xBFF0_0000],
+    [0, 0x4000_0000],
+    [0, 0xC000_0000],
+    [0, 0x4010_0000],
+    [0, 0xC010_0000],
+    [0x6DC9_C882, 0x3FC4_5F30],
+];
+
+/// Why a source a 64-bit float operation takes no double from is refused.
+const DOUBLE_OPERAND: &str = "a 64-bit float operand";
+
+/// The source code of the inline constant 0.
+const INLINE_ZERO: u16 = 128;
+
 /// The dword inline source `code` gives: 0 to 64 from 128, -1 to -16 from
 /// 193, the float constants from 240; none for any other code.
 pub(super) fn inline(code: u16) -> Option<u32> {
@@ -131,6 +152,33 @@ impl Attempt<'_> {
         let low = self.dword(op, field, 0)?;
         let high = self.high(op, field, signed)?;
         Ok([low, high])
+    }
+
+    /// The two dwords of the source `field` of `op` read as a 64-bit
+    /// float, low first: a register pair's; 0.0 for inline 0; a float
+    /// inline constant's double; a literal as the high dword, 0 below.
+    ///
+    /// # Errors
+    ///
+    /// Returns why a register's value is missing, and refuses any other
+    /// source.
+    pub(super) fn double(
+        &mut self,
+        op: &Op,
+        field: Field,
+    ) -> Result<[dxil::Value; 2], &'static str> {
+        let constant = match field {
+            Field::Scalar { code, .. } if code != NULL => None,
+            Field::Vector { .. } => None,
+            Field::Inline(INLINE_ZERO) => Some([0, 0]),
+            Field::Inline(code @ 240..=248) => DOUBLES.get(usize::from(code) - 240).copied(),
+            Field::Literal(constant) => Some([0, constant]),
+            _ => return Err(DOUBLE_OPERAND),
+        };
+        match constant {
+            Some(dwords) => Ok(dwords.map(|dword| self.int(dword))),
+            None => Ok([self.dword(op, field, 0)?, self.dword(op, field, 1)?]),
+        }
     }
 
     /// The high dword of the source `field` of `op` read as a 64-bit

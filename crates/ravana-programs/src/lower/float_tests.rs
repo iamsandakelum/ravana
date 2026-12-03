@@ -1298,7 +1298,6 @@ fn refusals() -> Vec<(Vec<u32>, &'static str)> {
             .concat(),
             OPAQUE_MASK,
         ),
-        (vec![vop1("v_cvt_f32_f64", STORED, A)], "v_cvt_f32_f64"),
         (vop3("v_ldexp_f32", STORED, A, B).to_vec(), "v_ldexp_f32"),
     ]
 }

@@ -19,6 +19,9 @@ mod card;
 #[cfg(test)]
 mod checks;
 mod descriptor;
+mod double;
+#[cfg(test)]
+mod double_tests;
 mod exact;
 mod float;
 #[cfg(test)]
