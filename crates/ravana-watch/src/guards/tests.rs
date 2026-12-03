@@ -32,6 +32,57 @@ fn book() -> std::sync::MutexGuard<'static, Book> {
     lock()
 }
 
+/// What runs the next time a guard lets the lock go between protection
+/// runs.
+type Gap = Box<dyn FnOnce() + Send>;
+
+/// The next gap's work, set by a test.
+static GAP: std::sync::Mutex<Option<Gap>> = std::sync::Mutex::new(None);
+
+/// Runs the work a test set for this gap, once.
+pub(super) fn in_gap() {
+    let work = GAP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(work) = work {
+        work();
+    }
+}
+
+/// Case 8.9.88: a block a fault opens while a guard has let the lock go
+/// between protection runs is not taken for clean. Block 1 of view 0 is
+/// read-only but not clean (its page was written through view 1), block 0
+/// is open, so a query protects block 0 first and lets the lock go, and in
+/// that gap a fault opens block 1: the query reports block 1, leaves it
+/// unclean, and the next query reports a write made after it.
+#[test]
+fn blocks_opened_between_runs_stay_unclean() {
+    let _serial = serial();
+    let _settings = Changed::plain(false);
+    let shown = Shown::new(2, 2);
+    let view = shown.range(0);
+    reported(view.0, view.1).unwrap();
+    poke(shown.at(1, 1, 8), 1);
+    poke(shown.at(0, 0, 8), 2);
+    let second = block_of(shown.at(0, 1, 0));
+    assert!(book().read_only.contains(second));
+    assert!(!book().clean.contains(second));
+    let opened = shown.at(0, 1, 24);
+    *GAP.lock().unwrap() = Some(Box::new(move || {
+        assert!(super::open_for_fault(opened));
+    }));
+    let found = reported(view.0, view.1).unwrap();
+    assert!(GAP.lock().unwrap().is_none());
+    assert!(found.contains(&second));
+    {
+        let book = book();
+        assert!(!book.clean.contains(second) || book.read_only.contains(second));
+    }
+    poke(shown.at(0, 1, 32), 3);
+    assert!(reported(view.0, view.1).unwrap().contains(&second));
+}
+
 /// Case 8.9.49: a kernel read into a guarded block fails; opened first,
 /// it lands, and the block counts as written at the next guarding.
 #[test]

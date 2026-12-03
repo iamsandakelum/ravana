@@ -306,6 +306,43 @@ impl Book {
 /// The guard book.
 static BOOK: Mutex<Book> = Mutex::new(Book::new());
 
+/// Everything the guards hold about `block`, for a test's failure message:
+/// the book's sets, the lock-free bits and what Windows says of its
+/// memory.
+#[cfg(test)]
+pub(crate) fn describe(block: u64) -> String {
+    use crate::quiet::{OPENED, OPENING};
+    let book = BOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    let region = ravana_sys::vm::query(address_of(block)).ok();
+    format!(
+        "read-only {} clean {} absent {} held {} foreign {} shared {} opened {:?} uncommitted {} kernel-or-changing {}; bits read-only {} quiet {} beside {} opening {} opened {} alias {} shared {}; region {:?}",
+        book.read_only.contains(block),
+        book.clean.contains(block),
+        book.absent.contains(block),
+        book.held.contains(block),
+        book.foreign.contains(&block),
+        book.shared.contains(block),
+        book.opened.get(&block).map(|opening| opening.at.elapsed()),
+        book.known_uncommitted(block),
+        book.kernel_or_changing(block),
+        READ_ONLY.test(block),
+        QUIET.test(block),
+        BESIDE.test(block),
+        OPENING.test(block),
+        OPENED.test(block),
+        ALIAS_WRITTEN.test(block),
+        SHARED.test(block),
+        region.map(|region| (
+            region.base,
+            region.allocation_base,
+            region.size,
+            region.state,
+            region.protect,
+            region.kind
+        )),
+    )
+}
+
 /// Faults that opened a block without the lock, to settle.
 static UNLOCKED: Mutex<Vec<Unlocked>> = Mutex::new(Vec::new());
 
@@ -430,7 +467,12 @@ pub(crate) fn guard_range(start: usize, end: usize) -> Option<Vec<u64>> {
 
 /// Guards blocks `[first, last)` with the lock held, releasing it between
 /// protection runs so faults get in: the written blocks are reported and
-/// made read-only again where they may be.
+/// made read-only again where they may be. Each block is decided under the
+/// hold of the lock it is acted on in: a run pending when a block cannot
+/// join it is protected first, which lets the lock go, and the block is
+/// decided again, as a fault may have opened it, a kernel window or a
+/// mapping change begun over it, or another view's guard covered it
+/// meanwhile.
 pub(crate) fn guard_blocks(
     mut book: MutexGuard<'static, Book>,
     first: u64,
@@ -465,37 +507,31 @@ pub(crate) fn guard_blocks(
             (!clean && !book.absent.contains(block)) || unsettled(block)
         })
         .collect();
-    let now = Instant::now();
     let mut run: Option<(u64, u64)> = None;
-    for &block in &written {
-        if unsettled(block) {
+    let mut index = 0;
+    while let Some(&block) = written.get(index) {
+        let settled = !unsettled(block);
+        let read_only = settled && book.read_only.contains(block);
+        let may = settled
+            && !read_only
+            && !book.foreign.contains(&block)
+            && !book.kernel_or_changing(block)
+            && !book.resting(block, Instant::now());
+        let joins = may && run.is_none_or(|(_, to)| to == block);
+        if !joins && run.is_some() {
             book = protect_run(book, run.take());
             continue;
         }
-        if BESIDE.clear(block) {
+        if settled && BESIDE.clear(block) {
             reset_beside(block);
         }
-        if book.read_only.contains(block) {
-            book = protect_run(book, run.take());
-            if !book.clean.contains(block) && cover_block(&mut book, block) {
-                book.clean.insert(block);
-            }
-            continue;
+        if read_only && !book.clean.contains(block) && cover_block(&mut book, block) {
+            book.clean.insert(block);
         }
-        let may = !book.foreign.contains(&block)
-            && !book.kernel_or_changing(block)
-            && !book.resting(block, now);
-        if !may {
-            book = protect_run(book, run.take());
-            continue;
+        if may {
+            run = Some(run.map_or((block, block + 1), |(from, _)| (from, block + 1)));
         }
-        run = match run {
-            Some((from, to)) if to == block => Some((from, block + 1)),
-            other => {
-                book = protect_run(book, other);
-                Some((block, block + 1))
-            }
-        };
+        index += 1;
     }
     book = protect_run(book, run);
     (book, written)
@@ -512,7 +548,20 @@ fn protect_run(
     };
     protect(&mut book, from, to);
     drop(book);
+    in_gap();
     lock()
+}
+
+/// What runs while a guard has let the lock go between protection runs:
+/// nothing.
+#[cfg(not(test))]
+fn in_gap() {}
+
+/// What runs while a guard has let the lock go between protection runs:
+/// what a test asked for, once.
+#[cfg(test)]
+fn in_gap() {
+    tests::in_gap();
 }
 
 /// Which of `blocks`, absent and not held, came back (their region is
