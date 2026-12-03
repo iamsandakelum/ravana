@@ -174,7 +174,7 @@ const COPIES: u32 = 30;
 
 /// Each lane picking, by its bit of a compare's mask, the first entry's
 /// descriptor below lane 16 and the second's from there, then a waterfall
-/// of 64-bit compares of the first lane's eight dwords ANDed into an SGPR,
+/// of 64-bit compares of the first lane's eight dwords combined by AND in an SGPR,
 /// `EXEC` saved and narrowed to them and the others kept by an XOR: every
 /// lane must read its picked entry's texture.
 #[test]
