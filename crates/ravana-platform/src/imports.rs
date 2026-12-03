@@ -160,7 +160,7 @@ fn definitions() -> [(&'static str, &'static [&'static str], Exports); 16] {
                 "api-ms-win-core-psm-appnotify-*",
                 "ext-ms-win-rtcore-ntuser-window-*",
             ],
-            none,
+            crate::lifecycle::exports,
         ),
         ("net", &["ws2_32.dll", "winhttp.dll"], none),
         ("rpcrt4", &["rpcrt4.dll"], none),

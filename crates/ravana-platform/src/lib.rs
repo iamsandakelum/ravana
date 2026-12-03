@@ -2,8 +2,8 @@
 //! bind to, the process's own facts and pace, module handles, paths and
 //! library loads, exits and filters, thread priorities and the argument
 //! list, the console's drives and the game's file calls through them, and
-//! persistent local storage, and the console's memory manager.
-//! DirectStorage and the other game runtime areas follow.
+//! persistent local storage, the console's memory manager, DirectStorage,
+//! the game runtime's areas, and the title's life cycle and window.
 //!
 //! Part of the fresh runtime, which is being written.
 
@@ -16,9 +16,11 @@ pub mod files;
 pub mod host;
 pub mod imports;
 pub mod kernel;
+pub mod lifecycle;
 pub mod loader;
 pub mod process;
 pub mod runtime;
+pub mod window;
 pub mod xmem;
 
 #[cfg(test)]
