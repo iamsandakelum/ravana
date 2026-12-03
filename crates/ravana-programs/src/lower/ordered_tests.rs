@@ -1,10 +1,9 @@
 //! The primitive-ordered section's tests: which views a pixel program's
-//! section makes rasterizer ordered, what its operands read, and a program
-//! of the hair cards' kind, its section adding 1 to a texel of a texture for
-//! writing its table holds, which the host picks from the view heap by
-//! index, under 64 primitives that all cover every pixel: it must end and
-//! leave 64 in every texel, on WARP, and on the card only on request, as
-//! the card's device hangs there.
+//! section makes rasterizer ordered, in which tables of ordered views, what
+//! its operands read, and on WARP and the card a program of the hair cards'
+//! kind, its section adding 1 to a texel of a texture for writing its table
+//! holds under 64 primitives that all cover every pixel: it must end and
+//! leave 64 in every texel.
 
 use ravana_d3d::{
     DescriptorHeap, GraphicsProgram, RootParameter as Root, RootView, TexelFormat, Texture,
@@ -12,14 +11,15 @@ use ravana_d3d::{
 };
 
 use super::LowerOutput;
-use super::card::{SLOT, USER_WORDS, filled, parameter};
+use super::card::{SLOT, USER_WORDS, filled, gpus, parameter};
 use super::pixels::{
     COLUMN, HEIGHT, ROW, WIDTH, covering_with, lowered_stage, pixel_program, pixel_signatures,
     validated_stage,
 };
 use crate::container::{Container, Tag};
+use crate::dxil::op::properties;
 use crate::dxil::tests::signed;
-use crate::emit::binding::ROOT_SPACE;
+use crate::emit::binding::{ORDERED_FIRST_SPACE, OrderedTable, ROOT_SPACE};
 use crate::encode::{LITERAL, exp, int, mimg, smem, sop1, sop2, sopk, sopp, vgpr, vop1, vop2};
 use crate::native::{self, Binding, ResourceKind, RootKind};
 
@@ -150,12 +150,16 @@ fn features(output: &LowerOutput) -> u64 {
     u64::from_le_bytes(parsed.part(Tag::SFI0).unwrap().try_into().unwrap())
 }
 
+/// The resource kind code of a 2D texture.
+const TEXTURE_2D: u32 = 2;
+
 /// The `SFI0` flag of rasterizer-ordered views.
 const ORDERED_VIEWS: u64 = 0x1000;
 
 /// Spec 12 case 8.1.6: a pixel program whose section holds the read and
 /// write of a texel through a view for writing declares rasterizer-ordered
-/// views; one whose section ends before them, and one with no section, do
+/// views, in the first table of ordered views, of 2D textures of four
+/// floats; one whose section ends before them, and one with no section, do
 /// not; the operand naming the wave that left and the collision id taken
 /// apart read 0 in a program with a section, and refuse it without one.
 #[test]
@@ -166,11 +170,20 @@ fn ordered_sections_order_their_views() {
         &signatures,
     );
     assert_ne!(features(&around) & ORDERED_VIEWS, 0);
+    assert_eq!(
+        around.finished.ordered,
+        [OrderedTable {
+            space: ORDERED_FIRST_SPACE,
+            kind: TEXTURE_2D,
+            element: properties::FOUR_FLOATS,
+        }]
+    );
     let before = validated_stage(
         &table_pixel_program(&adding_words(Section::Before)),
         &signatures,
     );
     assert_eq!(features(&before) & ORDERED_VIEWS, 0);
+    assert_eq!(before.finished.ordered, Vec::new());
     let refusal = lowered_stage(
         &table_pixel_program(&adding_words(Section::None)),
         &signatures,
@@ -201,6 +214,11 @@ fn layered(gpu: &mut ravana_d3d::Gpu, output: &LowerOutput) -> Vec<f32> {
             space: ROOT_SPACE,
         },
     ];
+    let tables = output.finished.ordered.iter().map(|table| Root::HeapViews {
+        first: table.space,
+        count: 1,
+    });
+    let parameters: Vec<Root> = parameters.into_iter().chain(tables).collect();
     let program = GraphicsProgram::vertex(
         gpu,
         &signed(&vertex.finished.container),
@@ -223,6 +241,9 @@ fn layered(gpu: &mut ravana_d3d::Gpu, output: &LowerOutput) -> Vec<f32> {
         commands.use_graphics(&program);
         commands.graphics_root_constants(0, &constants);
         commands.graphics_root_uav(1, &buffer);
+        for index in 2..u32::try_from(parameters.len()).unwrap() {
+            commands.graphics_root_heap(index, &heap);
+        }
         commands.draw_instances((&buffer, 0, &[]), [3, LAYERS], [WIDTH, HEIGHT]);
     })
     .unwrap();
@@ -236,20 +257,15 @@ fn layered(gpu: &mut ravana_d3d::Gpu, output: &LowerOutput) -> Vec<f32> {
         .collect()
 }
 
-/// The test switch that runs the hang test on the card too.
-const ON_CARD: &str = "RAVANA_ORDERED_ON_CARD";
-
 /// Decision 6.1.14, the hang test: a program of the hair cards' kind, its
 /// section reading and writing a texel of a texture for writing its table
-/// holds, which the host picks from the view heap by index, drawn as 64
-/// primitives that each cover every pixel, must end and leave 64 in every
-/// texel: the host's rasterizer-ordered view orders the primitives' read
-/// and write at each pixel. WARP does. The RTX 5070 Laptop did not end on
-/// 2026-12-04: the device hung (`DXGI_ERROR_DEVICE_HUNG`) and Windows reset
-/// it, while the same program without the ordered view ended (each texel
-/// 1, the primitives racing). So the card runs it only when the test
-/// switch `RAVANA_ORDERED_ON_CARD` is 1, never in ci, as each run resets
-/// the card.
+/// holds, drawn as 64 primitives that each cover every pixel, ends on WARP
+/// and the card and leaves 64 in every texel, the host's rasterizer-ordered
+/// view ordering the primitives' read and write at each pixel. The view is
+/// taken at its heap slot from the table of ordered views of its kind,
+/// which the root signature binds as the view heap from `u0` of the
+/// table's space: taken from the heap by index, it hung the RTX 5070
+/// Laptop on 2026-12-04 (`DXGI_ERROR_DEVICE_HUNG`).
 #[test]
 fn ordered_sections_end_and_order_on_the_card() {
     let output = validated_stage(
@@ -257,12 +273,7 @@ fn ordered_sections_end_and_order_on_the_card() {
         &pixel_signatures(),
     );
     let layers = f32::from(u16::try_from(LAYERS).unwrap());
-    let card = std::env::var(ON_CARD).is_ok_and(|text| text == "1");
-    let mut chosen: Vec<ravana_d3d::Gpu> = ravana_d3d::Gpu::warp().into_iter().collect();
-    if card {
-        chosen.extend(ravana_d3d::Gpu::new());
-    }
-    for mut gpu in chosen {
+    for mut gpu in gpus() {
         let firsts = layered(&mut gpu, &output);
         for (pixel, first) in firsts.iter().enumerate() {
             assert_eq!(first.to_bits(), layers.to_bits(), "pixel {pixel}");

@@ -14,6 +14,10 @@ use crate::front::ir::Site;
 use crate::native::{Binding, ResourceKind, RootKind, RootParameter};
 use crate::trace::{Address, Base, Role, Source};
 
+/// Why a program with more kinds of ordered views than the host's tables
+/// hold is refused.
+pub(super) const ORDERED_KINDS: &str = "more kinds of ordered views than the host's tables hold";
+
 /// Why a descriptor built around anything but a root parameter is refused.
 const CODE_TABLE: &str = "a descriptor built around a table in the code";
 
@@ -492,12 +496,14 @@ impl<'a> Attempt<'a> {
     /// `first` names, for an access needing `need`: made once a block,
     /// from the descriptor's heap index, or the raw twin of that slot where
     /// the host keeps raw twins and the access reads raw bytes, or a
-    /// constant buffer from the view heap.
+    /// constant buffer from the view heap; an ordered view at that index of
+    /// the table of its kind.
     ///
     /// # Errors
     ///
-    /// Refuses a load from anything but a table or a heap, and returns why
-    /// the index cannot be had.
+    /// Refuses a load from anything but a table or a heap and more kinds of
+    /// ordered views than the host's tables hold, and returns why the index
+    /// cannot be had.
     pub(super) fn loaded(
         &mut self,
         load: Site,
@@ -513,6 +519,15 @@ impl<'a> Attempt<'a> {
             return Ok(made);
         }
         let index = self.heap_index(load, first, false)?;
+        if let Need::Texture { ordered: true, .. } = need {
+            let non_uniform = self.trace.waterfall.loads.contains(&load);
+            let handle = self
+                .out
+                .ordered_view(self.current, index, described, non_uniform)
+                .ok_or(ORDERED_KINDS)?;
+            self.heap_handles.insert(key, handle);
+            return Ok(handle);
+        }
         let twinned = self.host.raw_twins != 0
             && match need {
                 Need::Raw { .. } => true,

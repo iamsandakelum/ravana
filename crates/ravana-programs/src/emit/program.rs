@@ -6,7 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::binding::{LAST_SAMPLER, ROOT_CBV_BYTES, ROOT_SPACE, SAMPLER_SLOTS, USER_SPACE};
+use super::binding::{
+    LAST_SAMPLER, ORDERED_FIRST_SPACE, ORDERED_KINDS, OrderedTable, ROOT_CBV_BYTES, ROOT_SPACE,
+    SAMPLER_SLOTS, USER_SPACE,
+};
 use crate::container::Tag;
 use crate::dxil::container::{
     self, BoundResource, GeometryValidation, Kind, MeshValidation, NO_HASH, Validation,
@@ -50,6 +53,20 @@ const RAW_SRV_RECORD: u32 = 4;
 /// The validation data's resource type of a raw buffer the program reads
 /// and writes.
 const RAW_UAV_RECORD: u32 = 7;
+
+/// The validation data's resource type of a view of a format the program
+/// reads and writes.
+const TYPED_UAV_RECORD: u32 = 6;
+
+/// The register class code of views for writing in a binding.
+const UAV_CLASS: u8 = 1;
+
+/// The component type codes of floats an element may have: 16, 32 and 64
+/// bits, and the normalised ones.
+const FLOAT_COMPONENTS: [u32; 9] = [8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+/// The component type codes of 64-bit integers.
+const WIDE_COMPONENTS: [u32; 2] = [6, 7];
 
 /// The types every program uses, made once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +217,9 @@ pub struct Finished {
     /// line for each such form it takes; empty where it matches the
     /// console lane for lane.
     pub inexact: Vec<&'static str>,
+    /// The tables of ordered views it reads and writes, which its root
+    /// signature binds as the view heap from `u0` of each one's space.
+    pub ordered: Vec<OrderedTable>,
 }
 
 /// A program being built.
@@ -247,6 +267,9 @@ pub struct Program {
     shared_dwords: u32,
     /// That memory, once made.
     shared: Option<Value>,
+    /// The tables of ordered views it takes, in first use, each in the
+    /// register space after the one before's.
+    ordered: Vec<OrderedTable>,
 }
 
 impl Program {
@@ -279,6 +302,7 @@ impl Program {
             roots: BTreeMap::new(),
             shared_dwords: 0,
             shared: None,
+            ordered: Vec::new(),
         }
     }
 
@@ -450,6 +474,114 @@ impl Program {
         )
     }
 
+    /// A handle, made in `block`, to the ordered view at the view heap's
+    /// slot `index`, of the resource properties `described` with the
+    /// rasterizer-ordered flag added: the index clamped as a heap index is,
+    /// taken in the table of its kind, the first use of a kind giving it
+    /// the next register space; none past the kinds a program takes.
+    pub fn ordered_view(
+        &mut self,
+        block: Block,
+        index: Value,
+        described: [u32; 2],
+        non_uniform: bool,
+    ) -> Option<Value> {
+        let [kind, element] = described;
+        let code = kind & 0xFF;
+        let known = self
+            .ordered
+            .iter()
+            .position(|table| table.kind == code && table.element == element);
+        if known.is_none() {
+            let count = u32::try_from(self.ordered.len()).ok()?;
+            if count >= ORDERED_KINDS {
+                return None;
+            }
+            self.ordered.push(OrderedTable {
+                space: ORDERED_FIRST_SPACE + count,
+                kind: code,
+                element,
+            });
+        }
+        let place = known.unwrap_or(self.ordered.len() - 1);
+        let space = self.ordered.get(place)?.space;
+        let index = if self.null_slot == 0 {
+            index
+        } else {
+            self.at_most(block, index, self.null_slot)
+        };
+        let Types {
+            void,
+            bit,
+            int,
+            handle,
+            binding,
+            properties: annotation,
+            ..
+        } = self.types;
+        let create = self.module.operation(
+            Operation::CreateHandleFromBinding,
+            void,
+            handle,
+            &[binding, int, bit],
+        );
+        let annotate = self.module.operation(
+            Operation::AnnotateHandle,
+            void,
+            handle,
+            &[handle, annotation],
+        );
+        let fields = [
+            self.module.i32(0),
+            self.module.i32(u32::MAX),
+            self.module.i32(space),
+            self.module.i8(UAV_CLASS),
+        ];
+        let range = self.module.aggregate(binding, &fields);
+        let varying = self.module.bool(non_uniform);
+        let created = self.module.call_operation(
+            block,
+            create,
+            Operation::CreateHandleFromBinding,
+            &[range, index, varying],
+        );
+        let described = self.annotation([
+            kind | properties::WRITABLE | properties::RASTERIZER_ORDERED,
+            element,
+        ]);
+        Some(self.module.call_operation(
+            block,
+            annotate,
+            Operation::AnnotateHandle,
+            &[created, described],
+        ))
+    }
+
+    /// The record of the table of ordered views `table`, the `id`th view
+    /// for writing the program declares: every view of the heap from `u0`
+    /// of its space, of a structure of its element's component.
+    fn ordered_record(&mut self, id: u32, table: OrderedTable) -> Metadata {
+        let raw = table.kind == properties::RAW_BUFFER;
+        let component = (!raw).then_some(table.element & 0xFF);
+        let field = match component {
+            Some(component) if FLOAT_COMPONENTS.contains(&component) => self.types.float,
+            Some(component) if WIDE_COMPONENTS.contains(&component) => self.module.int(64),
+            _ => self.types.int,
+        };
+        let name = match component {
+            Some(component) => format!("class.RasterizerOrdered.{}.{component}", table.kind),
+            None => String::from("struct.RasterizerOrderedByteAddressBuffer"),
+        };
+        let ty = self.module.structure(Some(&name), &[field]);
+        let resource = Bound {
+            id,
+            ty,
+            register: 0,
+            space: table.space,
+        };
+        self.module.ordered_view(resource, table.kind, component)
+    }
+
     /// The annotation constant of resource properties `described`.
     fn annotation(&mut self, [kind, extra]: [u32; 2]) -> Value {
         let fields = [self.module.i32(kind), self.module.i32(extra)];
@@ -614,6 +746,7 @@ impl Program {
             root_uavs: self.slots(Class::Uav),
             wave_size: self.wave_size,
             inexact: self.inexact.iter().copied().collect(),
+            ordered: self.ordered,
         }
     }
 
@@ -771,7 +904,7 @@ impl Program {
         let written = self
             .module
             .structure(Some("struct.RWByteAddressBuffer"), &[int]);
-        let uavs: Vec<Metadata> = (0..)
+        let mut uavs: Vec<Metadata> = (0..)
             .zip(self.slots(Class::Uav))
             .map(|(id, slot)| {
                 self.module.raw_buffer_uav(Bound {
@@ -782,6 +915,11 @@ impl Program {
                 })
             })
             .collect();
+        let tables = self.ordered.clone();
+        for table in tables {
+            let record = self.ordered_record(list_index(&uavs), table);
+            uavs.push(record);
+        }
         if cbvs.is_empty() && samplers.is_empty() && srvs.is_empty() && uavs.is_empty() {
             return None;
         }
@@ -820,11 +958,23 @@ impl Program {
             .slots(Class::Uav)
             .into_iter()
             .map(|slot| record(RAW_UAV_RECORD, ROOT_SPACE, slot, properties::RAW_BUFFER));
+        let ordered = self.ordered.iter().map(|table| BoundResource {
+            class: if table.kind == properties::RAW_BUFFER {
+                RAW_UAV_RECORD
+            } else {
+                TYPED_UAV_RECORD
+            },
+            space: table.space,
+            lower: 0,
+            upper: u32::MAX,
+            kind: table.kind,
+        });
         user.into_iter()
             .chain(cbvs)
             .chain(samplers)
             .chain(srvs)
             .chain(uavs)
+            .chain(ordered)
             .collect()
     }
 
