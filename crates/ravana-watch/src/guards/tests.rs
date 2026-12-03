@@ -1,8 +1,8 @@
 use std::io::{Read as _, Write as _};
 use std::time::Duration;
 
-use super::{BlockSet, Book, lock};
-use crate::quiet::{BLOCK, QUIET, READ_ONLY, block_of, quiet};
+use super::{BlockSet, Book, Put, UNLOCKED, UNLOCKED_COUNT, Unlocked, lock, put_beside};
+use crate::quiet::{ALIAS_WRITTEN, BESIDE, BLOCK, OPENING, QUIET, READ_ONLY, block_of, quiet};
 use crate::tests::{
     COMMIT, Changed, HIGH, Shown, add_book_view, blocks, book_hooks, peek, poke, release, reported,
     serial, set_holes, set_hot, set_rest, split, unmap,
@@ -801,4 +801,123 @@ fn bits_go_with_every_change() {
     notices::freed(base, 2 * BLOCK);
     release(base);
     release(base + BLOCK);
+}
+
+/// Puts `byte` beside the guard of the block holding `address`, through
+/// Ravana's own view of its page, with `weight` units.
+fn put_byte(address: usize, byte: u8, weight: u32) -> Put {
+    put_beside(block_of(address), weight, |distance| {
+        ravana_sys::safe::write(address.wrapping_add_signed(distance), &[byte])
+    })
+}
+
+/// Case 8.9.67: bytes put beside a guard are reported once at every view,
+/// the block staying read-only and not quiet; past its share of 32 units
+/// a put is full, and a query takes the share back; once the game writes
+/// through the view itself, puts are refused.
+#[test]
+fn puts_beside_guards() {
+    let _serial = serial();
+    let _settings = Changed::plain(true);
+    let shown = Shown::new(1, 2);
+    let (a, b) = (shown.range(0), shown.range(1));
+    for _ in 0..2 {
+        reported(a.0, a.1).unwrap();
+        reported(b.0, b.1).unwrap();
+    }
+    assert_eq!(put_byte(a.0 + 10, 0x5A, 8), Put::Done);
+    assert_eq!(peek(a.0 + 10), 0x5A);
+    assert_eq!(peek(b.0 + 10), 0x5A);
+    assert!(!writable(a.0));
+    assert!(!quiet(block_of(a.0), block_of(a.1)) && !quiet(block_of(b.0), block_of(b.1)));
+    assert_eq!(reported(a.0, a.1).unwrap(), blocks(a.0, a.1));
+    assert_eq!(reported(b.0, b.1).unwrap(), blocks(b.0, b.1));
+    assert_eq!(reported(a.0, a.1).unwrap(), Vec::<u64>::new());
+    assert_eq!(reported(b.0, b.1).unwrap(), Vec::<u64>::new());
+    for round in 0..4 {
+        assert_eq!(put_byte(a.0 + 20 + round, 1, 8), Put::Done);
+    }
+    assert_eq!(put_byte(a.0 + 30, 1, 8), Put::Full);
+    assert_eq!(reported(a.0, a.1).unwrap(), blocks(a.0, a.1));
+    assert_eq!(put_byte(a.0 + 30, 2, 8), Put::Done);
+    poke(a.0 + 40, 3);
+    assert_eq!(put_byte(a.0 + 50, 4, 8), Put::Cannot);
+}
+
+/// Case 8.9.79: an unlocked fault is settled by the next lock holder.
+#[test]
+fn unlocked_faults_are_settled() {
+    let _serial = serial();
+    let _settings = Changed::plain(true);
+    let shown = Shown::new(1, 2);
+    let (one, two) = (shown.range(0), shown.range(1));
+    for _ in 0..2 {
+        reported(one.0, one.1).unwrap();
+        reported(two.0, two.1).unwrap();
+    }
+    let (first_one, first_two) = (block_of(one.0), block_of(two.0));
+    assert!(quiet(first_one, first_one + 1) && quiet(first_two, first_two + 1));
+    poke(two.0 + 6, 6);
+    assert!(writable(two.0) && !writable(one.0));
+    assert!(!quiet(first_one, first_one + 1) && !quiet(first_two, first_two + 1));
+    {
+        let held = book();
+        assert!(!OPENING.test(first_two) && !ALIAS_WRITTEN.test(first_one));
+        assert!(!held.read_only.contains(first_two) && !held.clean.contains(first_two));
+        assert!(held.read_only.contains(first_one) && !held.clean.contains(first_one));
+    }
+    assert_eq!(reported(two.0, two.1).unwrap(), blocks(two.0, two.1));
+    assert_eq!(reported(one.0, one.1).unwrap(), blocks(one.0, one.1));
+    assert!(!writable(one.0) && !writable(two.0));
+    assert_eq!(reported(one.0, one.1).unwrap(), Vec::<u64>::new());
+    assert_eq!(reported(two.0, two.1).unwrap(), Vec::<u64>::new());
+}
+
+/// Case 8.9.80: an unsettled block is reported and left alone until its
+/// settle entry is taken by the next lock holder.
+#[test]
+fn unsettled_blocks_are_left_alone() {
+    let _serial = serial();
+    let _settings = Changed::plain(true);
+    let shown = Shown::new(1, 2);
+    let (one, two) = (shown.range(0), shown.range(1));
+    for _ in 0..2 {
+        reported(one.0, one.1).unwrap();
+        reported(two.0, two.1).unwrap();
+    }
+    let (first_one, first_two) = (block_of(one.0), block_of(two.0));
+    OPENING.set(first_two);
+    BESIDE.set(first_one);
+    BESIDE.set(first_two);
+    ALIAS_WRITTEN.set(first_one);
+    QUIET.clear(first_one);
+    QUIET.clear(first_two);
+    for _ in 0..2 {
+        assert_eq!(reported(one.0, one.1).unwrap(), blocks(one.0, one.1));
+        assert_eq!(reported(two.0, two.1).unwrap(), blocks(two.0, two.1));
+        assert!(!writable(one.0) && !writable(two.0));
+        assert!(!quiet(first_one, first_one + 1) && !quiet(first_two, first_two + 1));
+    }
+    assert!(!super::make_other_read_only(&mut book(), first_two));
+    crate::os::protect(two.0, BLOCK, crate::os::READ_WRITE).unwrap();
+    {
+        let mut queue = UNLOCKED.lock().unwrap();
+        queue.push(Unlocked {
+            block: first_two,
+            at: std::time::Instant::now(),
+            others: Some(vec![first_one]),
+            hot: 0,
+            changed: true,
+        });
+        UNLOCKED_COUNT.store(queue.len(), std::sync::atomic::Ordering::SeqCst);
+    }
+    {
+        let held = book();
+        assert!(!OPENING.test(first_two) && !ALIAS_WRITTEN.test(first_one));
+        assert!(!held.read_only.contains(first_two) && !held.clean.contains(first_two));
+        assert!(held.read_only.contains(first_one) && !held.clean.contains(first_one));
+    }
+    assert_eq!(reported(two.0, two.1).unwrap(), blocks(two.0, two.1));
+    assert_eq!(reported(one.0, one.1).unwrap(), blocks(one.0, one.1));
+    assert_eq!(reported(one.0, one.1).unwrap(), Vec::<u64>::new());
 }

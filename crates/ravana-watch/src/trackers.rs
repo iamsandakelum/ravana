@@ -101,3 +101,51 @@ impl Tracker {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Tracker;
+    use crate::quiet::BLOCK;
+    use crate::tests::{Watched, poke, serial};
+
+    /// Case 8.9.69: what is taken again is what was written, by 4 KiB parts
+    /// once a page was taken, joined where parts touch.
+    #[test]
+    fn takes_what_was_written() {
+        let _serial = serial();
+        let memory = Watched::new(4);
+        let base = memory.base;
+        let mut tracker = Tracker::track(base, 4 * BLOCK, false).unwrap();
+        let mut out = Vec::new();
+        for page in 0..4 {
+            poke(memory.at(page, 100), 1);
+        }
+        tracker.take(base, base + 4 * BLOCK, &mut out);
+        assert_eq!(out, vec![(base, base + 4 * BLOCK)]);
+        tracker.take(base, base + 4 * BLOCK, &mut out);
+        assert_eq!(out, Vec::new());
+        for offset in [BLOCK + 5000, BLOCK + 8192, BLOCK + 65_535, 2 * BLOCK] {
+            poke(base + offset, 2);
+        }
+        tracker.take(base, base + 4 * BLOCK, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                (base + BLOCK + 0x1000, base + BLOCK + 0x3000),
+                (base + 2 * BLOCK - 0x1000, base + 2 * BLOCK + 0x1000),
+            ]
+        );
+        poke(base + 2 * BLOCK + 0x3000, 3);
+        let mut found = Vec::new();
+        crate::ask::query(base, base + 4 * BLOCK, false, &mut found).unwrap();
+        poke(base + 2 * BLOCK + 0x7000, 3);
+        tracker.take(base, base + 4 * BLOCK, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                (base + 2 * BLOCK + 0x3000, base + 2 * BLOCK + 0x4000),
+                (base + 2 * BLOCK + 0x7000, base + 2 * BLOCK + 0x8000),
+            ]
+        );
+    }
+}

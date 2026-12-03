@@ -1308,4 +1308,6 @@ pub fn up_to_date_after_landing(block: u64, before: u64, now: u64, note: &mut u6
 }
 
 #[cfg(test)]
+mod stress;
+#[cfg(test)]
 mod tests;
