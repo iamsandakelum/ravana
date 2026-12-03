@@ -2,8 +2,11 @@
 //! that needs them, from the facts they test.
 
 use super::attempt::{Attempt, Form, UNDEFINED};
+use super::operand::UNREAD;
 use crate::dxil::{self, Binary, Predicate};
-use crate::front::ir::{Def, Value};
+use crate::front::ir::{Def, Op, Value};
+use crate::isa::effects::Register;
+use crate::isa::fields::{Field, NULL};
 use crate::lanes::bdd::{Atom, Node};
 
 /// Why a lane's bit of a carry result is missing when nothing made it.
@@ -60,6 +63,33 @@ impl Attempt<'_> {
         };
         self.booleans.insert(key, made);
         Ok(made)
+    }
+
+    /// The lane boolean of the mask `op` reads through `field`, as a bit
+    /// in the current block: the mask the lane form follows for its
+    /// dwords, both of them in a wave of 64 lanes; no lane for the null
+    /// SGPR.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a mask the lane form does not follow, and returns why a
+    /// fact it tests cannot be had.
+    pub(super) fn mask_lane(&mut self, op: &Op, field: Field) -> Result<dxil::Value, &'static str> {
+        let code = match field {
+            Field::Scalar { code: NULL, .. } => return Ok(self.out.module.bool(false)),
+            Field::Scalar { code, .. } => u16::from(code),
+            _ => return Err(OPAQUE_MASK),
+        };
+        let low = op.read(Register::scalar(code)).ok_or(UNREAD)?;
+        let lanes = self.lanes;
+        let node = if self.ir.wave64 {
+            let high = op.read(Register::scalar(code + 1)).ok_or(UNREAD)?;
+            lanes.pairs.get(&(low, high))
+        } else {
+            lanes.masks.get(&low)
+        };
+        let node = node.copied().ok_or(OPAQUE_MASK)?;
+        self.lane(node)
     }
 
     /// When the lane boolean `node` is exactly the negation of one fact,

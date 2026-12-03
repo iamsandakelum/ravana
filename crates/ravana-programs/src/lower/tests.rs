@@ -579,10 +579,18 @@ fn validated(words: &[u32]) -> LowerOutput {
 /// What `check` makes of the attempt that walked `words` and the program
 /// it walked.
 fn walked<R>(words: &[u32], check: impl FnOnce(&Prepared, &Attempt<'_>) -> R) -> R {
-    let native = compute(words);
-    let prepared = prepare(&native).unwrap();
+    walked_on(&compute(words), check)
+}
+
+/// What `check` makes of the attempt that walked `native` and the program
+/// it walked.
+pub(super) fn walked_on<R>(
+    native: &native::Program,
+    check: impl FnOnce(&Prepared, &Attempt<'_>) -> R,
+) -> R {
+    let prepared = prepare(native).unwrap();
     let input = LowerInput {
-        native: &native,
+        native,
         prepared: &prepared,
         host: HostFacts::default(),
         switches: LowerSwitches::default(),
@@ -595,7 +603,7 @@ fn walked<R>(words: &[u32], check: impl FnOnce(&Prepared, &Attempt<'_>) -> R) ->
 
 /// The constant `form` is: a dword's bits, 0 or 1 for a bit, or why it is
 /// missing; none for a value that is not a constant.
-fn constant_of(attempt: &Attempt<'_>, form: Option<Form>) -> Option<Expected> {
+pub(super) fn constant_of(attempt: &Attempt<'_>, form: Option<Form>) -> Option<Expected> {
     let bits = |made| attempt.out.module.int_value(made);
     match form? {
         Form::Number(made) => bits(made)

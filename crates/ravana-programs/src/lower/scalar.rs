@@ -32,7 +32,7 @@ const QUAD_STEPS: [(u32, u32); 4] = [
 ];
 
 /// A dword made, or why it cannot be.
-type Made = Result<dxil::Value, &'static str>;
+pub(super) type Made = Result<dxil::Value, &'static str>;
 
 /// What a scalar operation gives.
 #[derive(Debug)]
@@ -439,7 +439,15 @@ impl Attempt<'_> {
                 let b = self.source(op, 1)?;
                 Ok(Outcome::one(self.binary(Binary::Mul, a, b)))
             }
-            "s_mul_hi_u32" | "s_mul_hi_i32" => self.product_high(op, name.ends_with("_i32")),
+            "s_mul_hi_u32" | "s_mul_hi_i32" => {
+                let a = self.source(op, 0)?;
+                let b = self.source(op, 1)?;
+                Ok(Outcome::one(self.high_product(
+                    a,
+                    b,
+                    name.ends_with("_i32"),
+                )))
+            }
             "s_bfe_u32" | "s_bfe_i32" => {
                 let a = self.source(op, 0)?;
                 let b = self.source(op, 1)?;
@@ -457,12 +465,7 @@ impl Attempt<'_> {
             "s_bfm_b32" => {
                 let a = self.source(op, 0)?;
                 let b = self.source(op, 1)?;
-                let one = self.int(1);
-                let width = self.masked(a, 31);
-                let top = self.binary(Binary::Shl, one, width);
-                let field = self.binary(Binary::Sub, top, one);
-                let offset = self.masked(b, 31);
-                Ok(Outcome::one(self.binary(Binary::Shl, field, offset)))
+                Ok(Outcome::one(self.bit_mask(a, b)))
             }
             _ => Err(name),
         }
@@ -519,43 +522,73 @@ impl Attempt<'_> {
         let a = self.source(op, 0)?;
         let b = self.source(op, 1)?;
         Ok(match name {
-            "s_add_u32" => {
-                let sum = self.binary(Binary::Add, a, b);
-                let carry = self.compare(Predicate::ULt, sum, a);
-                Outcome::one(sum).with(Ok(carry))
+            "s_add_u32" | "s_addc_u32" => {
+                let carry = if name == "s_addc_u32" {
+                    Some(self.scc(op)?)
+                } else {
+                    None
+                };
+                let (sum, out) = self.add_carrying(a, b, carry);
+                Outcome::one(sum).with(Ok(out))
             }
-            "s_sub_u32" => {
-                let difference = self.binary(Binary::Sub, a, b);
-                let borrow = self.compare(Predicate::ULt, a, b);
-                Outcome::one(difference).with(Ok(borrow))
-            }
-            "s_addc_u32" => {
-                let carry_in = self.scc(op)?;
-                let partial = self.binary(Binary::Add, a, b);
-                let one = self.widen(carry_in);
-                let sum = self.binary(Binary::Add, partial, one);
-                let plain = self.compare(Predicate::ULt, partial, a);
-                let ones = self.int(u32::MAX);
-                let edge = self.compare(Predicate::Eq, partial, ones);
-                let through = self.binary(Binary::And, carry_in, edge);
-                let carry = self.binary(Binary::Or, plain, through);
-                Outcome::one(sum).with(Ok(carry))
-            }
-            "s_subb_u32" => {
-                let borrow_in = self.scc(op)?;
-                let partial = self.binary(Binary::Sub, a, b);
-                let one = self.widen(borrow_in);
-                let difference = self.binary(Binary::Sub, partial, one);
-                let plain = self.compare(Predicate::ULt, a, b);
-                let zero = self.int(0);
-                let edge = self.compare(Predicate::Eq, partial, zero);
-                let through = self.binary(Binary::And, borrow_in, edge);
-                let borrow = self.binary(Binary::Or, plain, through);
-                Outcome::one(difference).with(Ok(borrow))
+            "s_sub_u32" | "s_subb_u32" => {
+                let borrow = if name == "s_subb_u32" {
+                    Some(self.scc(op)?)
+                } else {
+                    None
+                };
+                let (difference, out) = self.subtract_borrowing(a, b, borrow);
+                Outcome::one(difference).with(Ok(out))
             }
             "s_add_i32" => Outcome::one(self.binary(Binary::Add, a, b)).with(Err(SIGNED_CARRY)),
             _ => Outcome::one(self.binary(Binary::Sub, a, b)).with(Err(SIGNED_CARRY)),
         })
+    }
+
+    /// `a + b`, plus 1 when the bit `carry` is given and set, and whether
+    /// the sum carried out of 32 bits, as a bit.
+    pub(super) fn add_carrying(
+        &mut self,
+        a: dxil::Value,
+        b: dxil::Value,
+        carry: Option<dxil::Value>,
+    ) -> (dxil::Value, dxil::Value) {
+        let partial = self.binary(Binary::Add, a, b);
+        let Some(carry) = carry else {
+            let out = self.compare(Predicate::ULt, partial, a);
+            return (partial, out);
+        };
+        let one = self.widen(carry);
+        let sum = self.binary(Binary::Add, partial, one);
+        let plain = self.compare(Predicate::ULt, partial, a);
+        let ones = self.int(u32::MAX);
+        let edge = self.compare(Predicate::Eq, partial, ones);
+        let through = self.binary(Binary::And, carry, edge);
+        let out = self.binary(Binary::Or, plain, through);
+        (sum, out)
+    }
+
+    /// `a - b`, less 1 when the bit `borrow` is given and set, and whether
+    /// the difference borrowed, as a bit.
+    pub(super) fn subtract_borrowing(
+        &mut self,
+        a: dxil::Value,
+        b: dxil::Value,
+        borrow: Option<dxil::Value>,
+    ) -> (dxil::Value, dxil::Value) {
+        let partial = self.binary(Binary::Sub, a, b);
+        let Some(borrow) = borrow else {
+            let out = self.compare(Predicate::ULt, a, b);
+            return (partial, out);
+        };
+        let one = self.widen(borrow);
+        let difference = self.binary(Binary::Sub, partial, one);
+        let plain = self.compare(Predicate::ULt, a, b);
+        let zero = self.int(0);
+        let edge = self.compare(Predicate::Eq, partial, zero);
+        let through = self.binary(Binary::And, borrow, edge);
+        let out = self.binary(Binary::Or, plain, through);
+        (difference, out)
     }
 
     /// Source 0 shifted left by 1 to 4, as the name says, plus source 1,
@@ -584,33 +617,57 @@ impl Attempt<'_> {
     /// or right with its sign.
     fn shift_wide(&mut self, op: &Op, name: &'static str) -> Result<Outcome, &'static str> {
         let signed = name.ends_with("_i64");
-        let [low, high] = self.pair(op, field(op, 0)?, signed)?;
+        let pair = self.pair(op, field(op, 0)?, signed)?;
         let b = self.source(op, 1)?;
-        let long = self.out.module.int(64);
-        let wide = self.join(low, high);
-        let amount = self.masked(b, 63);
-        let amount = self.out.module.cast(self.current, Cast::ZExt, amount, long);
-        let shifted = self.binary(shift(name), wide, amount);
-        let [low, high] = self.split(shifted);
+        let [low, high] = self.shift_pair(pair, b, shift(name));
         Ok(Outcome::two(low, high))
     }
 
-    /// The high dword of the 64-bit product of two dwords, extended with
-    /// their signs when `signed`.
-    fn product_high(&mut self, op: &Op, signed: bool) -> Result<Outcome, &'static str> {
-        let a = self.source(op, 0)?;
-        let b = self.source(op, 1)?;
+    /// The dwords `low` and `high` as one 64-bit integer shifted by
+    /// `amount` & 63 as `shift` says, low dword first.
+    pub(super) fn shift_pair(
+        &mut self,
+        [low, high]: [dxil::Value; 2],
+        amount: dxil::Value,
+        shift: Binary,
+    ) -> [dxil::Value; 2] {
+        let long = self.out.module.int(64);
+        let wide = self.join(low, high);
+        let amount = self.masked(amount, 63);
+        let amount = self.out.module.cast(self.current, Cast::ZExt, amount, long);
+        let shifted = self.binary(shift, wide, amount);
+        self.split(shifted)
+    }
+
+    /// The high dword of the 64-bit product of the dwords `a` and `b`,
+    /// extended with their signs when `signed`.
+    pub(super) fn high_product(
+        &mut self,
+        a: dxil::Value,
+        b: dxil::Value,
+        signed: bool,
+    ) -> dxil::Value {
         let long = self.out.module.int(64);
         let extend = if signed { Cast::SExt } else { Cast::ZExt };
         let a = self.out.module.cast(self.current, extend, a, long);
         let b = self.out.module.cast(self.current, extend, b, long);
         let product = self.binary(Binary::Mul, a, b);
         let [_, high] = self.split(product);
-        Ok(Outcome::one(high))
+        high
+    }
+
+    /// A field of `width` & 31 set bits from bit `offset` & 31.
+    pub(super) fn bit_mask(&mut self, width: dxil::Value, offset: dxil::Value) -> dxil::Value {
+        let one = self.int(1);
+        let width = self.masked(width, 31);
+        let top = self.binary(Binary::Shl, one, width);
+        let field = self.binary(Binary::Sub, top, one);
+        let offset = self.masked(offset, 31);
+        self.binary(Binary::Shl, field, offset)
     }
 
     /// The 64-bit integer of the dwords `low` and `high`.
-    fn join(&mut self, low: dxil::Value, high: dxil::Value) -> dxil::Value {
+    pub(super) fn join(&mut self, low: dxil::Value, high: dxil::Value) -> dxil::Value {
         let long = self.out.module.int(64);
         let low = self.out.module.cast(self.current, Cast::ZExt, low, long);
         let high = self.out.module.cast(self.current, Cast::ZExt, high, long);
@@ -620,7 +677,7 @@ impl Attempt<'_> {
     }
 
     /// The two dwords of the 64-bit integer `wide`, low first.
-    fn split(&mut self, wide: dxil::Value) -> [dxil::Value; 2] {
+    pub(super) fn split(&mut self, wide: dxil::Value) -> [dxil::Value; 2] {
         let int = self.out.types.int;
         let low = self.out.module.cast(self.current, Cast::Trunc, wide, int);
         let place = self.out.module.i64(32);
@@ -698,7 +755,7 @@ impl Attempt<'_> {
 }
 
 /// Source `index` of `op`.
-fn field(op: &Op, index: usize) -> Result<Field, &'static str> {
+pub(super) fn field(op: &Op, index: usize) -> Result<Field, &'static str> {
     op.fields
         .sources
         .get(index)

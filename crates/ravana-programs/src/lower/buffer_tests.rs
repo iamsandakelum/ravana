@@ -5,39 +5,21 @@
 //! path does not take refuses a store and leaves a load's registers
 //! missing, by name.
 
-use ravana_d3d::{Buffer, ComputeProgram, Gpu, MemoryKind, RootParameter as Root, RootView};
+use ravana_d3d::Gpu;
 
-use super::options::{HostFacts, LowerSwitches};
-use super::{LowerInput, LowerOutput, Refusal, lower_program};
-use crate::dxil::tests::signed;
-use crate::emit::binding::{HostWord, ROOT_SPACE, UserWord, WordKind};
-use crate::emit::switches::Optimisation;
-use crate::encode::{LITERAL, code, int, mubuf, sop1, sop2, sopp};
-use crate::native::{
-    self, Binding, Dispatch, ResourceKind, RootKind, RootParameter, Stage, StageIo,
+use super::LowerOutput;
+use super::card::{
+    Around, DESCRIPTOR, Reading, SLOT, descriptor, gpus, lowered, validated, viewing,
 };
-use crate::prepare::prepare;
-
-/// The root parameter slot of the root view.
-const SLOT: u8 = 1;
-
-/// The user-data dword the root view's address starts at.
-const VIEW_WORD: u8 = 4;
-
-/// The first of the SGPRs a case builds its descriptor in.
-const DESCRIPTOR: u32 = 8;
+use crate::emit::binding::{HostWord, UserWord, WordKind};
+use crate::encode::{int, mubuf, sop1, sopp};
+use crate::native::ResourceKind;
 
 /// The dwords of the buffer a card case runs on.
 const DWORDS: u32 = 64;
 
 /// What each dword of that buffer starts as, besides its index.
 const FILL: u32 = 0xA5A5_0000;
-
-/// The inline constant -1.
-const MINUS_ONE: u32 = 193;
-
-/// Dword 3 of the descriptors the cases build.
-const KIND: u32 = 0x1101_4FAC;
 
 /// The user-data index the root view's skew is given, past the layout's
 /// six dwords.
@@ -52,21 +34,6 @@ const LDS_OR_TFE: &str = "a buffer access to LDS or with tfe";
 /// Why an index of a stride that is not a whole number of dwords is
 /// refused.
 const UNKNOWN_STRIDE: &str = "a structured buffer of unknown stride";
-
-/// How a program reads its root view, as its binding says: the kind and
-/// the stride; none without a binding.
-type Reading = Option<(ResourceKind, u32)>;
-
-/// How a case builds its descriptor around the root view's address.
-#[derive(Debug, Clone, Copy)]
-enum Around {
-    /// At the address.
-    Plain,
-    /// At the address plus a constant.
-    Constant(u32),
-    /// At the address plus root constant 2.
-    Computed,
-}
 
 /// A copy the card makes: dwords loaded and stored through a descriptor
 /// built around the root view.
@@ -142,7 +109,7 @@ impl Transfer {
 
     /// The buffer's dwords after the copy.
     fn expected(self) -> Vec<u32> {
-        let mut dwords: Vec<u32> = (0..DWORDS).map(|index| FILL | index).collect();
+        let mut dwords = filled();
         let (from, to) = (self.byte(self.load) / 4, self.byte(self.store) / 4);
         for dword in 0..u32::from(self.count) {
             dwords[(to + dword) as usize] = FILL | (from + dword);
@@ -188,150 +155,15 @@ const COPIES: [Transfer; 4] = [
     },
 ];
 
-/// The words building a descriptor in s8 to s11 around the root view's
-/// address in s4 and s5, as `around` says.
-fn descriptor(around: Around) -> Vec<u32> {
-    let mut words = match around {
-        Around::Plain => vec![
-            sop1("s_mov_b32", DESCRIPTOR, 4),
-            sop1("s_mov_b32", DESCRIPTOR + 1, 5),
-        ],
-        Around::Constant(offset) => vec![
-            sop2("s_add_u32", DESCRIPTOR, 4, LITERAL),
-            offset,
-            sop2("s_addc_u32", DESCRIPTOR + 1, 5, int(0)),
-        ],
-        Around::Computed => vec![
-            sop2("s_add_u32", DESCRIPTOR, 4, 2),
-            sop2("s_addc_u32", DESCRIPTOR + 1, 5, int(0)),
-        ],
-    };
-    words.extend([
-        sop1("s_mov_b32", DESCRIPTOR + 2, MINUS_ONE),
-        sop1("s_mov_b32", DESCRIPTOR + 3, LITERAL),
-        KIND,
-    ]);
-    words
-}
-
-/// The root parameter of `kind` at user data `user_data`, `dwords` long,
-/// in `slot`.
-const fn parameter(kind: RootKind, user_data: u8, dwords: u32, slot: u8) -> RootParameter {
-    RootParameter {
-        kind,
-        table_offset: 0,
-        dwords,
-        base_register: 0,
-        user_data,
-        slot,
-    }
-}
-
-/// A compute program of one thread running `words`, with four dwords of
-/// root constants in s0 to s3 and a root view's address in s4 and s5,
-/// read as `binding` says: a kind and a stride.
-fn viewing(words: &[u32], binding: Reading) -> native::Program {
-    native::Program {
-        stage: Stage::Cs,
-        wave64: false,
-        vgprs: 8,
-        sgprs: 106,
-        lds_bytes: 0,
-        layout: vec![
-            parameter(RootKind::Constants, 0, 4, 0),
-            parameter(RootKind::Descriptor, VIEW_WORD, 2, SLOT),
-        ],
-        bindings: binding
-            .map(|(kind, stride)| Binding {
-                kind,
-                root: RootKind::Descriptor,
-                table_offset: 0,
-                lower_bound: 0,
-                stride,
-                descriptor_dwords: 4,
-                user_data: VIEW_WORD,
-                slot: SLOT,
-            })
-            .into_iter()
-            .collect(),
-        io: StageIo::Compute(Dispatch {
-            rsrc2: 6 << 1,
-            threads: [1, 1, 1],
-        }),
-        code: code(words),
-    }
-}
-
-/// `native` lowered with every clean-up pass on, or with none when
-/// `untidied`.
-fn lowered(native: &native::Program, untidied: bool) -> Result<LowerOutput, Refusal> {
-    let prepared = prepare(native).unwrap();
-    let mut switches = LowerSwitches::default();
-    if untidied {
-        switches.optimisation = Optimisation::parse(Some("0"));
-    }
-    lower_program(&LowerInput {
-        native,
-        prepared: &prepared,
-        host: HostFacts::default(),
-        switches,
-    })
-}
-
-/// `native` lowered tidied and untidied, each program as the validator
-/// takes it; the tidied one.
-fn validated(native: &native::Program) -> LowerOutput {
-    let raw = lowered(native, true).unwrap();
-    assert_eq!(signed(&raw.finished.container), raw.finished.container);
-    let tidied = lowered(native, false).unwrap();
-    assert_eq!(
-        signed(&tidied.finished.container),
-        tidied.finished.container
-    );
-    tidied
+/// The buffer's dwords before a case: each its index with [`FILL`].
+fn filled() -> Vec<u32> {
+    (0..DWORDS).map(|index| FILL | index).collect()
 }
 
 /// The buffer's dwords after `output`'s program runs once on `gpu` with
-/// `user_data` as its root constants and the buffer, each dword its
-/// index with [`FILL`], as its root view.
+/// `user_data` as its root constants.
 fn ran(gpu: &mut Gpu, output: &LowerOutput, user_data: &[u32; 8]) -> Vec<u32> {
-    let program = ComputeProgram::from_dxil(
-        gpu,
-        &signed(&output.finished.container),
-        &[
-            Root::Constants {
-                register: 0,
-                count: 8,
-            },
-            Root::View {
-                kind: RootView::Uav,
-                register: u32::from(SLOT),
-                space: ROOT_SPACE,
-            },
-        ],
-        false,
-    )
-    .unwrap();
-    let buffer = Buffer::committed(gpu, MemoryKind::System, u64::from(DWORDS) * 4, true).unwrap();
-    let start: Vec<u8> = (0..DWORDS)
-        .flat_map(|index| (FILL | index).to_le_bytes())
-        .collect();
-    assert!(buffer.write(0, &start));
-    gpu.run(|commands| {
-        commands.use_program(&program);
-        commands.root_constants(0, user_data);
-        commands.root_uav(1, &buffer);
-        commands.dispatch(1, 1, 1);
-    })
-    .unwrap();
-    let mut bytes = vec![0; start.len()];
-    assert!(buffer.read(0, &mut bytes));
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|word| u32::from_le_bytes(*word))
-        .collect()
+    super::card::ran(gpu, output, user_data, &filled())
 }
 
 /// Every copy validates tidied and untidied, reads the scalar offsets it
@@ -339,9 +171,9 @@ fn ran(gpu: &mut Gpu, output: &LowerOutput, user_data: &[u32; 8]) -> Vec<u32> {
 /// names on WARP and on the card alike.
 #[test]
 fn copies_through_a_root_view() {
-    let mut gpus: Vec<Gpu> = [Gpu::warp(), Gpu::new()].into_iter().flatten().collect();
+    let mut gpus = gpus();
     for copy in COPIES {
-        let native = viewing(&copy.words(), Some((ResourceKind::Uav, 1)));
+        let native = viewing(&copy.words(), Some((ResourceKind::Uav, 1)), 1);
         let output = validated(&native);
         let constant = |index| UserWord {
             index,
@@ -375,7 +207,7 @@ fn copies_through_a_root_view() {
 /// invalidations emit nothing.
 #[test]
 fn indexes_bytes() {
-    let mut gpus: Vec<Gpu> = [Gpu::warp(), Gpu::new()].into_iter().flatten().collect();
+    let mut gpus = gpus();
     let indexed = |words: [u32; 2]| [words[0] | 1 << 13, words[1]];
     let mut words = descriptor(Around::Plain);
     words.push(sop1("s_mov_b32", 1, int(20)));
@@ -391,9 +223,9 @@ fn indexes_bytes() {
         100,
     )));
     words.push(sopp("s_endpgm", 0));
-    let native = viewing(&words, Some((ResourceKind::Uav, 1)));
+    let native = viewing(&words, Some((ResourceKind::Uav, 1)), 1);
     let output = validated(&native);
-    let mut expected: Vec<u32> = (0..DWORDS).map(|index| FILL | index).collect();
+    let mut expected = filled();
     expected[30] = FILL | 7;
     for gpu in &mut gpus {
         assert_eq!(ran(gpu, &output, &[0; 8]), expected);
@@ -458,17 +290,17 @@ fn refuses_what_it_does_not_take() {
         let mut words = descriptor(Around::Plain);
         words.extend(access(name, flags, extra));
         words.push(sopp("s_endpgm", 0));
-        let refusal = lowered(&viewing(&words, binding), false).unwrap_err();
+        let refusal = lowered(&viewing(&words, binding, 1), false).unwrap_err();
         assert_eq!(refusal.reason, reason, "{name} {flags:x} {extra:x}");
     }
     let mut words = descriptor(Around::Plain);
     words.extend(access("buffer_load_dword", 0, tfe));
     words.extend(mubuf("buffer_store_dword", 1, 0, DESCRIPTOR, int(0), 0));
     words.push(sopp("s_endpgm", 0));
-    let refusal = lowered(&viewing(&words, uav), false).unwrap_err();
+    let refusal = lowered(&viewing(&words, uav, 1), false).unwrap_err();
     assert_eq!(refusal.reason, LDS_OR_TFE);
     let mut words = descriptor(Around::Plain);
     words.extend(access("buffer_load_dwordx4", 0, 0));
     words.push(sopp("s_endpgm", 0));
-    validated(&viewing(&words, Some((ResourceKind::Srv, 1))));
+    validated(&viewing(&words, Some((ResourceKind::Srv, 1)), 1));
 }

@@ -80,6 +80,62 @@ pub(crate) fn vop3_three(name: &str, vdst: u32, src0: u32, src1: u32, src2: u32)
     [head, tail | (src2 << 18)]
 }
 
+/// `name vdst, sdst, src0, src1, src2` in the long encoding, the carry out
+/// written to `sdst`.
+pub(crate) fn vop3_carry(
+    name: &str,
+    vdst: u32,
+    sdst: u32,
+    [src0, src1, src2]: [u32; 3],
+) -> [u32; 2] {
+    let [head, tail] = vop3_three(name, vdst, src0, src1, src2);
+    [head | (sdst << 8), tail]
+}
+
+/// `name vdst, src0, src1, src2` in the packed encoding: a source's low
+/// half is its high one where its bit of `opsel` is set, its high half
+/// the high one where its bit of `opsel_hi` is, and `neg_hi` negates the
+/// high halves.
+pub(crate) fn vop3p(
+    name: &str,
+    vdst: u32,
+    [src0, src1, src2]: [u32; 3],
+    [opsel, opsel_hi, neg_hi]: [u32; 3],
+) -> [u32; 2] {
+    [
+        0xCC00_0000
+            | (opcode(Encoding::Vop3p, name) << 16)
+            | ((opsel_hi >> 2) << 14)
+            | (opsel << 11)
+            | (neg_hi << 8)
+            | vdst,
+        src0 | (src1 << 9) | (src2 << 18) | ((opsel_hi & 3) << 27),
+    ]
+}
+
+/// The source field that says the sub-dword addressing dword follows.
+pub(crate) const SDWA: u32 = 0xF9;
+
+/// The source field that says a DPP dword follows.
+pub(crate) const DPP: u32 = 0xFA;
+
+/// The sub-dword addressing dword of VGPR source `src0`: the destination's
+/// selection and fill, the selections of sources 0 and 1, and their sign
+/// extensions, one bit each.
+pub(crate) fn sdwa(
+    src0: u32,
+    [dst_sel, dst_unused]: [u32; 2],
+    [src0_sel, src1_sel]: [u32; 2],
+    sext: u32,
+) -> u32 {
+    src0 | (dst_sel << 8)
+        | (dst_unused << 11)
+        | (src0_sel << 16)
+        | ((sext & 1) << 19)
+        | (src1_sel << 24)
+        | ((sext >> 1) << 27)
+}
+
 /// The long encoding's source field of attribute `attr`'s `channel`, its
 /// high 16 bits when `high`.
 pub(crate) fn attribute(attr: u32, channel: u32, high: bool) -> u32 {

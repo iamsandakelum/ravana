@@ -323,13 +323,16 @@ impl<'a> Attempt<'a> {
     }
 
     /// Lowers `op` by its encoding: the scalar ALU; program control, which
-    /// emits nothing as branches are the blocks' exits; buffer memory; flat
-    /// memory other than global, refused; anything else refused by its
-    /// name.
+    /// emits nothing as branches are the blocks' exits; the vector ALU;
+    /// buffer memory; flat memory other than global, refused; anything
+    /// else refused by its name.
     fn dispatch(&mut self, op: &'a Op) -> Result<(), &'static str> {
         match op.machine.encoding {
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => self.scalar(op),
             Encoding::Sopp if op.machine.name() != "s_barrier" => Ok(()),
+            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vop3 | Encoding::Vop3p | Encoding::Vopc => {
+                self.vector(op)
+            }
             Encoding::Mubuf | Encoding::Mtbuf => self.buffer(op),
             Encoding::Flat | Encoding::Scratch => Err(FLAT),
             _ => Err(op.machine.name()),

@@ -695,8 +695,9 @@ primitive id. The tests fail on each of eighteen bugs planted in the stage.
 
 `lower/` turns a program the front end has readied into the PC program,
 through the builder above. So far it takes compute programs, their control
-flow, the scalar ALU and raw buffer accesses through the title's root views;
-any other instruction is turned away by its name.
+flow, the scalar ALU, the vector ALU's integer operations and moves, and raw
+buffer accesses through the title's root views; any other instruction is
+turned away by its name.
 
 The blocks are walked in reverse postorder, and each machine instruction is
 emitted in turn into the PC block made for its console block. Every value of
@@ -774,6 +775,40 @@ the program form says the instruction writes one.
   register, an integer inline constant's sign, a literal's sign for `_i64`
   operations, and 0 for anything else.
 
+**The vector ALU.** `vector.rs` and `integer.rs` lower the integer
+operations as the ISA defines them: logic, sums and differences, products of
+32 and 24 bits with their high dwords, shifts, bit fields and masks, bit
+counts and searches, minimum, maximum and median of two or three, the funnel
+shifts `v_alignbit_b32` and `v_alignbyte_b32`, sums of absolute differences,
+the byte permute, 64-bit shifts and `v_mad_u64_u32`. The dot products of
+signed bytes use the host's own `dot4AddPacked`; the packed one first takes
+each source's halves as `op_sel` and `op_sel_hi` pick them. Every result is
+written under the guard, lanes outside it keeping the register's old value,
+or 0 where the program cannot have it.
+
+- Sources are read as integers. An absolute value or a negation refuses as
+  "integer operand modifiers", and clamp or an output modifier on the result
+  as "integer result modifiers".
+- SDWA selects a source's byte or word, extended by its sign when the
+  instruction says so, and places the result's low byte or word at the
+  destination's field, the bits above it zeros, the field's sign or the
+  register's old bits as the fill says.
+- A carry or borrow out is the lane's bit of the carry mask, whose dwords
+  are missing as numbers. A carry in and the mask `v_cndmask_b32` selects by
+  must be masks the lane form follows, made by a compare, a carry or `EXEC`;
+  any other refuses as "a lane mask held as a number".
+- The relative moves pick by M0: reading, a chain of selects over every VGPR
+  from the source on, 0 past the program's last; writing, every VGPR from
+  the destination on takes the value where M0 picks it. `v_swap_b32`
+  exchanges its two registers, once when they are one.
+- A lane read taking back a scalar parked in a VGPR that the program also
+  uses otherwise, so the front end leaves the lane moves in place, is the
+  scalar.
+
+Compares, float operations with the float forms of `v_mov_b32` and
+`v_cndmask_b32`, 16-bit and packed operations and the cross-lane operations
+are refused by name for now, and DPP as "a DPP lane shuffle".
+
 **Buffers.** `buffer.rs` lowers `buffer_load_dword` to `_dwordx4` and
 `buffer_store_dword` to `_dwordx4` through the resource the trace says the
 descriptor comes from. `descriptor.rs` makes that resource. So far it must
@@ -820,3 +855,14 @@ and lowered again, and where a program is refused. The buffer tests copy one
 to four dwords inside a root UAV on WARP and on the card, with every way of
 building the descriptor and with a skew, and must move exactly the dwords
 named. Further buffer tests cover an indexed access and what is refused.
+
+The vector tests hold every integer operation to a model of the ISA written
+apart from the lowering. On constants each folds to the model's answer; on
+WARP and on the card every lane of a group loads its own four dwords through
+a root view, runs the operation and stores the result, which must match the
+model lane by lane. Edge values come first, then seeded random dwords, with
+selector bytes for the permute and zero bytes for the masked sum. Both
+encodings of an operation are run where it has two, and further cases cover
+SDWA, chained carries, 64-bit results, the relative moves with M0 in and out
+of range, swaps, a parked scalar and writes under a guard, and, folded
+only, a carry in a wave of 64 lanes. Each refusal must name its reason.

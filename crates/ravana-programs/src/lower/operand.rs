@@ -191,21 +191,31 @@ impl Attempt<'_> {
         made: dxil::Value,
         guard: Option<dxil::Value>,
     ) {
-        let Some(&(_, value)) = op.writes.iter().find(|&&(written, _)| written == register) else {
+        if !op.writes.iter().any(|&(written, _)| written == register) {
             return;
-        };
+        }
         let made = match guard {
             None => made,
             Some(guard) => {
-                let old = match op.read(register).and_then(|old| self.lookup(old)) {
-                    Some(Form::Number(old)) => old,
-                    Some(Form::Bit(bit)) => self.widen(bit),
-                    Some(Form::Missing(_)) | None => self.int(0),
-                };
+                let old = self.kept(op, register);
                 self.select(guard, made, old)
             }
         };
-        self.set(value, Form::Number(made));
+        for &(written, value) in &op.writes {
+            if written == register {
+                self.set(value, Form::Number(made));
+            }
+        }
+    }
+
+    /// The value `register` holds before `op` writes it: the value `op`
+    /// reads from it, 0 where the program cannot have it.
+    pub(super) fn kept(&mut self, op: &Op, register: Register) -> dxil::Value {
+        match op.read(register).and_then(|old| self.lookup(old)) {
+            Some(Form::Number(old)) => old,
+            Some(Form::Bit(bit)) => self.widen(bit),
+            Some(Form::Missing(_)) | None => self.int(0),
+        }
     }
 
     /// What `emit` gives, made in a block only the lanes `guard` holds in

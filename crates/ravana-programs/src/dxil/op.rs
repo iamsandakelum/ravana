@@ -146,6 +146,9 @@ pub enum Operation {
     RawBufferLoad = 139,
     /// Stores to a raw or structured buffer.
     RawBufferStore = 140,
+    /// A dword plus the dot product of two vectors of four signed bytes,
+    /// each packed in a dword.
+    Dot4AddI8Packed = 163,
     /// Gives a handle the resource's properties.
     AnnotateHandle = 216,
     /// A handle to a resource bound by register.
@@ -230,6 +233,7 @@ impl Operation {
             Self::WaveReadLaneFirst => "waveReadLaneFirst",
             Self::RawBufferLoad => "rawBufferLoad",
             Self::RawBufferStore => "rawBufferStore",
+            Self::Dot4AddI8Packed => "dot4AddPacked",
             Self::AnnotateHandle => "annotateHandle",
             Self::CreateHandleFromBinding => "createHandleFromBinding",
             Self::CreateHandleFromHeap => "createHandleFromHeap",

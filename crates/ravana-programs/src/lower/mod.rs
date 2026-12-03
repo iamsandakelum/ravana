@@ -14,15 +14,21 @@ mod attempt;
 mod buffer;
 #[cfg(test)]
 mod buffer_tests;
+#[cfg(test)]
+mod card;
 mod descriptor;
 mod flow;
 mod inputs;
+mod integer;
 mod lanes;
 mod operand;
 pub mod options;
 mod scalar;
 #[cfg(test)]
 mod tests;
+mod vector;
+#[cfg(test)]
+mod vector_tests;
 
 use std::collections::BTreeMap;
 
