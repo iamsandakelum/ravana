@@ -2,12 +2,14 @@
 //! samplers, which programs index directly.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_COMPARISON_FUNC_LESS_EQUAL,
-    D3D12_COMPARISON_FUNC_NEVER, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
-    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE,
-    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FILTER,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC,
-    D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_NONE, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV,
+    D3D12_BUFFER_UAV_FLAG_NONE, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_COMPARISON_FUNC_LESS_EQUAL,
+    D3D12_COMPARISON_FUNC_NEVER, D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FILTER, D3D12_GPU_DESCRIPTOR_HANDLE,
+    D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
     D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_TEX2D_ARRAY_SRV, D3D12_TEX2D_ARRAY_UAV,
     D3D12_TEXCUBE_ARRAY_SRV, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
     D3D12_UAV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
@@ -16,7 +18,24 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 
 use crate::error::check;
-use crate::{Buffer, D3dError, D3dResult, Gpu, Texture};
+use crate::{Buffer, D3dError, D3dResult, Gpu, TexelFormat, Texture};
+
+/// The bytes a constant buffer view covers at most.
+const CONSTANT_BYTES: u64 = 65_536;
+
+/// The step a constant buffer view's size is counted in.
+const CONSTANT_STEP: u64 = 256;
+
+/// How a view of a buffer sees its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferView {
+    /// Raw bytes, a dword at a time.
+    Raw,
+    /// Elements of a format.
+    Typed(TexelFormat),
+    /// The rows of a constant buffer.
+    Constant,
+}
 
 /// The mapping that reads each channel as itself.
 const IDENTITY_MAPPING: u32 = 0x1688;
@@ -239,6 +258,90 @@ impl DescriptorHeap {
                 Some(&raw const desc),
                 handle,
             );
+        }
+        Ok(())
+    }
+
+    /// Writes at `index` a view of `buffer` as `view` sees it, for reading
+    /// and writing when `writable`; a constant buffer's view, of its first
+    /// 64 KiB at most, is for reading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`D3dError::Range`] when `index` is outside the heap or the
+    /// buffer is too large for one view.
+    pub fn buffer_view(
+        &self,
+        gpu: &Gpu,
+        index: u32,
+        buffer: &Buffer,
+        view: BufferView,
+        writable: bool,
+    ) -> D3dResult<()> {
+        let handle = slot(self.start, self.stride, self.count, index)?;
+        let (format, element, raw) = match view {
+            BufferView::Constant => {
+                let size = buffer.size().min(CONSTANT_BYTES) / CONSTANT_STEP * CONSTANT_STEP;
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: buffer.gpu_address(),
+                    SizeInBytes: u32::try_from(size).map_err(|_| D3dError::Range("view size"))?,
+                };
+                unsafe {
+                    gpu.device()
+                        .CreateConstantBufferView(Some(&raw const desc), handle);
+                }
+                return Ok(());
+            }
+            BufferView::Raw if writable => return self.raw_view(gpu, index, Some(buffer)),
+            BufferView::Raw => (DXGI_FORMAT_R32_TYPELESS, 4, true),
+            BufferView::Typed(format) => (format.dxgi(), u64::from(format.bytes()), false),
+        };
+        let elements =
+            u32::try_from(buffer.size() / element).map_err(|_| D3dError::Range("view size"))?;
+        if writable {
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: elements,
+                        StructureByteStride: 0,
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                    },
+                },
+            };
+            unsafe {
+                gpu.device().CreateUnorderedAccessView(
+                    Some(buffer.resource()),
+                    None,
+                    Some(&raw const desc),
+                    handle,
+                );
+            }
+            return Ok(());
+        }
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: IDENTITY_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: elements,
+                    StructureByteStride: 0,
+                    Flags: if raw {
+                        D3D12_BUFFER_SRV_FLAG_RAW
+                    } else {
+                        D3D12_BUFFER_SRV_FLAG_NONE
+                    },
+                },
+            },
+        };
+        unsafe {
+            gpu.device()
+                .CreateShaderResourceView(buffer.resource(), Some(&raw const desc), handle);
         }
         Ok(())
     }

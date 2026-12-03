@@ -4,7 +4,10 @@
 //! and lane programs, in which every lane of one wave loads four dwords,
 //! runs a body and stores what it wrote.
 
-use ravana_d3d::{Buffer, ComputeProgram, Gpu, MemoryKind, RootParameter as Root, RootView};
+use ravana_d3d::{
+    Buffer, BufferView, ComputeProgram, DescriptorHeap, Gpu, MemoryKind, RootParameter as Root,
+    RootView,
+};
 
 use super::options::{HostFacts, LowerSwitches};
 use super::{LowerInput, LowerOutput, Refusal, lower_program};
@@ -62,6 +65,24 @@ const EXTRA_BYTES: usize = 65_536;
 /// The root constants a program is given: the layout's own words and the
 /// host's words past them.
 const USER_WORDS: u32 = 16;
+
+/// The bytes of a heap view's buffer at least: a constant buffer view's
+/// smallest size.
+const VIEW_BYTES: usize = 256;
+
+/// A view the host's heap holds for a program: its slot, how it sees its
+/// buffer, whether it is for writing, and the buffer's dwords.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HeapView<'a> {
+    /// Its slot in the heap.
+    pub(super) slot: u32,
+    /// How it sees its buffer.
+    pub(super) view: BufferView,
+    /// Whether it is for writing.
+    pub(super) writable: bool,
+    /// The dwords of its buffer.
+    pub(super) dwords: &'a [u32],
+}
 
 /// The dwords of such a block.
 const BLOCK_DWORDS: usize = 128;
@@ -211,6 +232,48 @@ pub(super) fn viewing_with(
     program
 }
 
+/// The user-data dword a table's start, or a heap's, is in: s6.
+pub(super) const TABLE_WORD: u8 = 6;
+
+/// The root parameter slot of the table or heap.
+pub(super) const TABLE_SLOT: u8 = 2;
+
+/// An entry of the table a program reads: its kind, the table's dword it
+/// starts at, and the bytes of its elements.
+pub(super) type Entry = (ResourceKind, u32, u32);
+
+/// A compute program of one wave running `words`, reading its lanes' root
+/// view as [`viewing`]'s do, and a table of `entries` at user dword 6, or
+/// the view heap there when `heap`.
+pub(super) fn table_program(words: &[u32], entries: &[Entry], heap: bool) -> native::Program {
+    let mut program = viewing(words, UAV_VIEW, LANES);
+    let kind = if heap {
+        RootKind::ResourceHeap
+    } else {
+        RootKind::Table
+    };
+    program
+        .layout
+        .push(parameter(kind, TABLE_WORD, 1, TABLE_SLOT));
+    program
+        .bindings
+        .extend(entries.iter().map(|&(kind, table_offset, stride)| Binding {
+            kind,
+            root: RootKind::Table,
+            table_offset,
+            lower_bound: 0,
+            stride,
+            descriptor_dwords: 4,
+            user_data: TABLE_WORD,
+            slot: TABLE_SLOT,
+        }));
+    program.io = StageIo::Compute(Dispatch {
+        rsrc2: 7 << 1,
+        threads: [LANES, 1, 1],
+    });
+    program
+}
+
 /// `native` lowered with every clean-up pass on, or with none when
 /// `untidied`.
 pub(super) fn lowered(native: &native::Program, untidied: bool) -> Result<LowerOutput, Refusal> {
@@ -290,13 +353,14 @@ pub(super) fn ran(
     user_data: &[u32; 8],
     start: &[u32],
 ) -> Vec<u32> {
-    let program = program_on(gpu, output, &[]);
-    run(gpu, &program, user_data, start, &[])
+    let program = program_on(gpu, output, &[], false);
+    run(gpu, &program, user_data, start, (&[], &[]))
 }
 
 /// `output`'s program made on `gpu`, its root constants, the root view and
-/// the root views `extras` its parameters.
-fn program_on(gpu: &Gpu, output: &LowerOutput, extras: &[Extra<'_>]) -> ComputeProgram {
+/// the root views `extras` its parameters, indexing the view heap when
+/// `heap`.
+fn program_on(gpu: &Gpu, output: &LowerOutput, extras: &[Extra<'_>], heap: bool) -> ComputeProgram {
     let mut parameters = vec![
         Root::Constants {
             register: 0,
@@ -313,7 +377,7 @@ fn program_on(gpu: &Gpu, output: &LowerOutput, extras: &[Extra<'_>]) -> ComputeP
         register: u32::from(extra.slot),
         space: ROOT_SPACE,
     }));
-    ComputeProgram::from_dxil(gpu, &signed(&output.finished.container), &parameters, false).unwrap()
+    ComputeProgram::from_dxil(gpu, &signed(&output.finished.container), &parameters, heap).unwrap()
 }
 
 /// The host's kind of root view for a view of `kind`.
@@ -340,14 +404,14 @@ fn filled(gpu: &Gpu, dwords: &[u32], least: usize) -> Buffer {
 
 /// The buffer's dwords after one group of `program` runs on `gpu` with
 /// `user_data` as its first root constants, the rest 0, a buffer of
-/// `start`'s dwords as its root view and the buffers of `extras` as
-/// theirs.
+/// `start`'s dwords as its root view, the buffers of `extras` as theirs,
+/// and a heap of `views` when there are any.
 fn run(
     gpu: &mut Gpu,
     program: &ComputeProgram,
-    user_data: &[u32; 8],
+    user_data: &[u32],
     start: &[u32],
-    extras: &[Extra<'_>],
+    (extras, views): (&[Extra<'_>], &[HeapView<'_>]),
 ) -> Vec<u32> {
     let buffer = filled(gpu, start, 0);
     let bytes = start.len() * 4;
@@ -355,9 +419,24 @@ fn run(
         .iter()
         .map(|extra| filled(gpu, extra.dwords, EXTRA_BYTES))
         .collect();
+    let viewed: Vec<Buffer> = views
+        .iter()
+        .map(|view| filled(gpu, view.dwords, VIEW_BYTES))
+        .collect();
+    let heap = views.iter().map(|view| view.slot + 1).max().map(|count| {
+        let heap = DescriptorHeap::new(gpu, count).unwrap();
+        for (view, buffer) in views.iter().zip(&viewed) {
+            heap.buffer_view(gpu, view.slot, buffer, view.view, view.writable)
+                .unwrap();
+        }
+        heap
+    });
     let mut constants = [0; USER_WORDS as usize];
     constants[..user_data.len()].copy_from_slice(user_data);
     gpu.run(|commands| {
+        if let Some(heap) = &heap {
+            commands.use_heap(heap);
+        }
         commands.use_program(program);
         commands.root_constants(0, &constants);
         commands.root_uav(1, &buffer);
@@ -452,16 +531,41 @@ pub(super) fn lanes_ran_with(
     blocks: usize,
     extras: &[Extra<'_>],
 ) -> Vec<Vec<u32>> {
-    let program = program_on(gpu, output, extras);
-    let mut user_data = [0; 8];
-    user_data[..4].copy_from_slice(&constants);
+    lanes_ran_all(gpu, output, &constants, (lanes, blocks), (extras, &[]))
+}
+
+/// As [`lanes_ran`], with `user_data` as the first root constants and the
+/// view heap holding `views`.
+pub(super) fn lanes_ran_in_heap(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    (lanes, blocks): (&[[u32; 4]], usize),
+    views: &[HeapView<'_>],
+) -> Vec<Vec<u32>> {
+    lanes_ran_all(gpu, output, user_data, (lanes, blocks), (&[], views))
+}
+
+/// The dwords each of `lanes` stores, `blocks` blocks of four, when the
+/// lane program `output` runs on `gpu` with `user_data` as its first root
+/// constants, the root views `extras` and the heap views `views`, a group
+/// for every [`LANES`] of them.
+fn lanes_ran_all(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    (lanes, blocks): (&[[u32; 4]], usize),
+    bound: (&[Extra<'_>], &[HeapView<'_>]),
+) -> Vec<Vec<u32>> {
+    let (extras, views) = bound;
+    let program = program_on(gpu, output, extras, !views.is_empty());
     let mut stored = Vec::with_capacity(lanes.len());
     for group in lanes.chunks(LANES as usize) {
         let mut start = vec![0; BLOCK_DWORDS * (1 + blocks)];
         for (place, lane) in start.chunks_mut(4).zip(group) {
             place.copy_from_slice(lane);
         }
-        let after = run(gpu, &program, &user_data, &start, extras);
+        let after = run(gpu, &program, user_data, &start, bound);
         stored.extend((0..group.len()).map(|index| {
             (1..=blocks)
                 .flat_map(|block| {

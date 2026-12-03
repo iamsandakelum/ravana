@@ -286,7 +286,7 @@ impl Attempt<'_> {
 
     /// The dword at the computed byte `at` of the constant buffer
     /// `handle`: its row, and the dword in it picked by three selects.
-    fn constant_dword(&mut self, handle: dxil::Value, at: dxil::Value) -> dxil::Value {
+    pub(super) fn constant_dword(&mut self, handle: dxil::Value, at: dxil::Value) -> dxil::Value {
         let shift = self.int(ROW_SHIFT);
         let index = self.binary(Binary::LShr, at, shift);
         let row = self.constant_row(handle, index);

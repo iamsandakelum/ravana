@@ -980,9 +980,10 @@ named above, such as `v_mad_u16`, `v_ldexp_f16` and the dot products of
 halves, and the cross-lane operations are refused by name for now, and DPP
 as "a DPP lane shuffle".
 
-**Buffers.** `buffer.rs` lowers `buffer_load_dword` to `_dwordx4` and
-`buffer_store_dword` to `_dwordx4` through the resource the trace says the
-descriptor comes from. `descriptor.rs` makes that resource:
+**Buffers.** `buffer.rs` lowers the raw `buffer_load_dword` to `_dwordx4`
+and `buffer_store_dword` to `_dwordx4`, and the typed `buffer_load_format_x`
+to `_xyzw` and `buffer_store_format_xyzw`, through the resource the trace
+says the descriptor comes from. `descriptor.rs` makes that resource:
 
 - A descriptor the code builds around a root descriptor is the root view the
   host binds for that parameter: a raw SRV to read, a raw UAV to read and
@@ -1003,19 +1004,38 @@ The byte is the sum of:
 - the scalar offset, unless it is `null` or 0;
 - the descriptor's own offset, constant and computed.
 
-An index adds to the byte through a view of one-byte elements. An index into
-elements of another size needs a structured view, which a root view is not,
-and a size that is not a whole number of dwords is refused.
+An index adds to the byte through a view of one-byte elements, and through
+a table entry of elements a whole number of dwords long it adds itself
+times their size, so the access stays raw. An index into elements of
+another size needs a structured view, which a root view is not, and a size
+that is not a whole number of dwords is refused.
+
+A typed access reads or writes the element its index picks, 0 without one,
+through a view the host makes in the element's format and the program
+declares as four floats; the channels' bits are what the view gives. Only a
+table or a heap names a typed view: through a root view it is refused as "a
+typed root view". A typed load at an offset is refused, "a typed buffer load
+at an offset", and so is a typed store of fewer than four channels or at an
+offset, "a typed buffer store of some channels or at an offset". A typed
+load through a view for writing marks the program as loading typed views
+for writing.
+
+An access through a constant buffer reads its rows at the byte the offsets
+give, plus sixteen bytes a row of index, each dword its row and its place
+picked by three selects, written under the guard: a load whatever the
+instruction's name.
 
 `buffer_gl0_inv` and `buffer_gl1_inv` emit nothing. A load is written under
 the guard: lanes outside it keep the register's old value, or 0 where the
 program cannot have it. A store is made in a block that only the lanes in
 the guard enter.
 
-The lowering does not yet take typed and narrow accesses, structured views,
-atomics, or LDS and `tfe` accesses. Nor does it take descriptors each lane
-fetches or chooses, or the root views of a program with a spilled table,
-which reaches its views by address.
+The lowering does not yet take `tbuffer` loads of a format given in the
+instruction, `_d16` accesses, narrow accesses, structured views of
+elements that are not a whole number of dwords, atomics, or LDS and `tfe`
+accesses. Nor does it take descriptors each lane fetches or chooses, or the
+root views of a program with a spilled table, which reaches its views by
+address.
 
 **Scalar memory.** `smem.rs` lowers `s_load_dword` to `_dwordx16` and
 `s_buffer_load_dword` to `_dwordx16`; every result is written without a
@@ -1125,6 +1145,16 @@ what scalar loads read from the constant table at constant and computed
 bytes and past its end. Descriptors loaded from a table must make one heap
 handle and read the table's start as a user word, with and without raw
 twins, and each refusal must name its reason.
+
+The heap tests run on WARP and on the card, the host's heap holding views
+at the slots a descriptor table names. Every lane must store what typed
+loads of four channels of floats and of one channel of halves read at the
+element its index picks, what a typed store of four channels wrote, read
+back two channels at a time through the view for writing, what raw loads
+read of a table entry of 16-byte elements at the index and at an immediate
+offset, what a raw store wrote, and what scalar and buffer loads read of a
+constant buffer at constant and computed bytes. Each typed refusal must
+name its reason.
 
 The double tests hold the float `v_cvt_f32_f64` makes of each lane's two
 doubles to the nearest one, on WARP and on the card and folded on

@@ -245,7 +245,7 @@ fn refuses_what_it_does_not_take() {
     let tfe = 1 << 23;
     let indexed = 1 << 13;
     let uav = Some((ResourceKind::Uav, 1));
-    let cases: [(&str, u32, u32, Reading, &str); 9] = [
+    let cases: [(&str, u32, u32, Reading, &str); 8] = [
         ("buffer_store_dword", lds, 0, uav, LDS_OR_TFE),
         ("buffer_store_dword", 0, tfe, uav, LDS_OR_TFE),
         (
@@ -277,13 +277,6 @@ fn refuses_what_it_does_not_take() {
             "a write through a root SRV",
         ),
         ("buffer_store_dword", 0, 0, None, TYPED_ROOT),
-        (
-            "buffer_store_dword",
-            0,
-            0,
-            Some((ResourceKind::Cbv, 1)),
-            "buffer_store_dword",
-        ),
         ("buffer_store_byte", 0, 0, uav, "buffer_store_byte"),
     ];
     for (name, flags, extra, binding, reason) in cases {

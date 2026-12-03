@@ -67,6 +67,12 @@ pub(super) enum Need {
     Structured,
     /// Rows of a constant buffer.
     Constant,
+    /// Elements of the view's format, as four floats, written as well as
+    /// read when `unordered`.
+    Typed {
+        /// Whether the access writes, or the view is one for writing.
+        unordered: bool,
+    },
 }
 
 /// A resource an access goes through.
@@ -234,8 +240,8 @@ impl<'a> Attempt<'a> {
     /// The handle of the view a descriptor loaded by `load` from its dword
     /// `first` names, for an access needing `need`: made once a block,
     /// from the descriptor's heap index, or the raw twin of that slot where
-    /// the host keeps raw twins and the access reads a buffer from the
-    /// view heap, or raw bytes from a table.
+    /// the host keeps raw twins and the access reads raw bytes, or a
+    /// constant buffer from the view heap.
     ///
     /// # Errors
     ///
@@ -246,6 +252,11 @@ impl<'a> Attempt<'a> {
             Need::Raw { unordered: false } => [properties::RAW_BUFFER, 0],
             Need::Raw { unordered: true } => [properties::RAW_BUFFER | properties::WRITABLE, 0],
             Need::Constant => [properties::CONSTANT_BUFFER, CONSTANT_BYTES],
+            Need::Typed { unordered: false } => [properties::TYPED_BUFFER, properties::FOUR_FLOATS],
+            Need::Typed { unordered: true } => [
+                properties::TYPED_BUFFER | properties::WRITABLE,
+                properties::FOUR_FLOATS,
+            ],
             Need::Structured => return Err(STRUCTURED_VIEW),
         };
         let key = (self.current, load, first, described);
@@ -253,8 +264,12 @@ impl<'a> Attempt<'a> {
             return Ok(made);
         }
         let index = self.heap_index(load, first, false)?;
-        let raw = matches!(need, Need::Raw { .. });
-        let twinned = self.host.raw_twins != 0 && (self.heap_loaded(load) || raw);
+        let twinned = self.host.raw_twins != 0
+            && match need {
+                Need::Raw { .. } => true,
+                Need::Constant => self.heap_loaded(load),
+                Need::Typed { .. } | Need::Structured => false,
+            };
         let index = if twinned { self.twin(index) } else { index };
         let handle = self.out.heap(
             self.current,

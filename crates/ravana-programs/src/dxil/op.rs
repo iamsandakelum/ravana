@@ -86,6 +86,10 @@ pub enum Operation {
     TextureLoad = 66,
     /// Writes a texel of a texture.
     TextureStore = 67,
+    /// An element of a typed buffer.
+    BufferLoad = 68,
+    /// Writes an element of a typed buffer.
+    BufferStore = 69,
     /// A texture's size and levels.
     GetDimensions = 72,
     /// One channel of the four texels a sample would filter.
@@ -212,6 +216,8 @@ impl Operation {
             Self::SampleCmpLevelZero => "sampleCmpLevelZero",
             Self::TextureLoad => "textureLoad",
             Self::TextureStore => "textureStore",
+            Self::BufferLoad => "bufferLoad",
+            Self::BufferStore => "bufferStore",
             Self::GetDimensions => "getDimensions",
             Self::TextureGather => "textureGather",
             Self::TextureGatherCmp => "textureGatherCmp",
@@ -255,6 +261,7 @@ impl Operation {
             | Self::SampleCmp
             | Self::SampleCmpLevelZero
             | Self::TextureLoad
+            | Self::BufferLoad
             | Self::GetDimensions
             | Self::TextureGather
             | Self::TextureGatherCmp
@@ -271,6 +278,7 @@ impl Operation {
             | Self::WaveAllBitCount
             | Self::WavePrefixBitCount
             | Self::RawBufferStore
+            | Self::BufferStore
             | Self::TextureStore
             | Self::AtomicBinOp
             | Self::AtomicCompareExchange
@@ -319,6 +327,11 @@ pub const BARRIER_GROUP_SHARED: u32 = 1 | 8;
 /// given size, a raw buffer for reading, one for reading and writing, or a
 /// sampler.
 pub mod properties {
+    /// The kind code of a typed buffer.
+    pub const TYPED_BUFFER: u32 = 10;
+    /// The element of a typed view the lowering declares: four 32-bit
+    /// floats.
+    pub const FOUR_FLOATS: u32 = 0x409;
     /// The kind code of a raw buffer.
     pub const RAW_BUFFER: u32 = 11;
     /// The kind code of a constant buffer.

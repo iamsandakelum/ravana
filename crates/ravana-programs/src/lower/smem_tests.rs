@@ -10,15 +10,15 @@
 //! validator takes those programs. What is refused gives its reason.
 
 use super::card::{
-    Extra, LANES, STORED, UAV_VIEW, gpus, lane_program, lanes_ran_with, lowered, parameter,
-    validated_with, viewing, viewing_with,
+    Entry, Extra, LANES, STORED, UAV_VIEW, gpus, lane_program, lanes_ran_with, lowered,
+    table_program, validated_with, viewing, viewing_with,
 };
 use super::options::{HostFacts, LowerSwitches};
 use super::tests::walked_on;
 use crate::emit::binding::{UserWord, WordKind};
 use crate::emit::switches::Optimisation;
 use crate::encode::{LITERAL, int, smem, smem_offset, sop1, sop2, vop1};
-use crate::native::{self, Binding, Dispatch, ResourceKind, RootKind, StageIo};
+use crate::native::{self, ResourceKind};
 
 /// The first of the SGPRs a test builds a descriptor or an address in.
 const BUILT: u32 = 12;
@@ -217,37 +217,15 @@ fn loads_from_the_constant_table() {
     }
 }
 
-/// A program like a lane program running `body`, with a table of the
-/// views `bindings` at user dword 6 instead of a further root view, or the
-/// view heap when `heap`.
+/// A lane program running `body`, with a table of the views `bindings`
+/// at user dword 6 instead of a further root view, or the view heap when
+/// `heap`.
 fn tabled(body: &[u32], bindings: &[(ResourceKind, u32)], heap: bool) -> native::Program {
-    let words = lane_program(body, &stored(4), None);
-    let mut program = viewing(&words, UAV_VIEW, LANES);
-    let kind = if heap {
-        RootKind::ResourceHeap
-    } else {
-        RootKind::Table
-    };
-    program
-        .layout
-        .push(parameter(kind, EXTRA_WORD, 1, EXTRA_SLOT));
-    program
-        .bindings
-        .extend(bindings.iter().map(|&(kind, table_offset)| Binding {
-            kind,
-            root: RootKind::Table,
-            table_offset,
-            lower_bound: 0,
-            stride: 0,
-            descriptor_dwords: 4,
-            user_data: EXTRA_WORD,
-            slot: EXTRA_SLOT,
-        }));
-    program.io = StageIo::Compute(Dispatch {
-        rsrc2: 7 << 1,
-        threads: [LANES, 1, 1],
-    });
-    program
+    let entries: Vec<Entry> = bindings
+        .iter()
+        .map(|&(kind, table_offset)| (kind, table_offset, 0))
+        .collect();
+    table_program(&lane_program(body, &stored(4), None), &entries, heap)
 }
 
 /// The words loading the descriptor at byte `offset` of the table into

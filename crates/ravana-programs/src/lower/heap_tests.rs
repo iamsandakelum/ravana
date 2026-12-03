@@ -1,0 +1,350 @@
+//! The tests of buffers reached through a descriptor table, on WARP and on
+//! the card, lowered tidied and untidied, the host's heap holding the
+//! views at the indices the table gives. Every lane must store what typed
+//! loads of one to four channels read, of floats and of halves widened, at
+//! the element its index gives; what a typed store of four channels wrote,
+//! read back through the view for writing; what raw loads read of an entry
+//! of elements, the index counted in their stride, and raw stores wrote;
+//! and what scalar and buffer loads read of a constant buffer's rows, at
+//! constant and computed bytes.
+
+use ravana_d3d::{BufferView, TexelFormat};
+
+use super::card::{
+    DESCRIPTOR, Entry, HeapView, LANES, LOADED, STORED, UAV_VIEW, gpus, lane_program,
+    lanes_ran_in_heap, lowered, table_program, validated_with, viewing,
+};
+use super::options::{HostFacts, LowerSwitches};
+use crate::encode::{int, mubuf, smem, sop1, vgpr, vop1, vop2};
+use crate::native::ResourceKind;
+
+/// The heap slot the table starts at.
+const TABLE: u32 = 2;
+
+/// The user data a program is given: the table's start in the heap, in
+/// bytes of console descriptors, at user dword 6.
+const USER_DATA: [u32; 8] = [0, 0, 0, 0, 0, 0, TABLE * 32, 0];
+
+/// The SGPRs the table's address is built in.
+const ADDRESS: u32 = 12;
+
+/// The first SGPR the table's descriptors are loaded into, four each.
+const LOADED_DESCRIPTORS: u32 = 16;
+
+/// The VGPR a lane's index or byte is made in, past the VGPRs stored.
+const INDEX: u32 = 14;
+
+/// The bit of a buffer instruction that takes an index from its first
+/// address VGPR.
+const IDXEN: u32 = 1 << 13;
+
+/// The bit of a buffer instruction that takes an offset from an address
+/// VGPR.
+const OFFEN: u32 = 1 << 12;
+
+/// The lanes' dwords: an index, the lane, and 0.
+fn lanes() -> Vec<[u32; 4]> {
+    (0..LANES).map(|lane| [lane * 5 + 1, lane, 0, 0]).collect()
+}
+
+/// The words loading descriptors `count` entries of the table into s16 on,
+/// four SGPRs each.
+fn loaded(count: u32) -> Vec<u32> {
+    let mut words = vec![
+        sop1("s_mov_b32", ADDRESS, 6),
+        sop1("s_mov_b32", ADDRESS + 1, int(0)),
+    ];
+    for entry in 0..count {
+        words.extend(smem(
+            "s_load_dwordx4",
+            LOADED_DESCRIPTORS + 4 * entry,
+            ADDRESS,
+            32 * entry,
+        ));
+    }
+    words
+}
+
+/// The buffer access `name` of VGPR `data` through the descriptor of
+/// entry `entry`, its index in VGPR `index`.
+fn indexed(name: &str, data: u32, index: u32, entry: u32) -> [u32; 2] {
+    let [head, tail] = mubuf(name, data, index, LOADED_DESCRIPTORS + 4 * entry, int(0), 0);
+    [(head & !OFFEN) | IDXEN, tail]
+}
+
+/// The buffer access `name` of VGPR `data` through the descriptor of
+/// entry `entry`, at the immediate offset `offset` and the bytes VGPR
+/// `at` holds when there is one.
+fn at_byte(name: &str, data: u32, at: Option<u32>, entry: u32, offset: u32) -> [u32; 2] {
+    let [head, tail] = mubuf(
+        name,
+        data,
+        at.unwrap_or(0),
+        LOADED_DESCRIPTORS + 4 * entry,
+        int(0),
+        offset,
+    );
+    match at {
+        Some(_) => [head, tail],
+        None => [head & !OFFEN, tail],
+    }
+}
+
+/// Checks that every lane of a lane program running `body` through a
+/// table of `entries`, the host's heap holding `views`, stores what
+/// `expected` gives of its dwords, VGPRs 6 to 13.
+fn check(
+    body: &[u32],
+    entries: &[Entry],
+    views: &[HeapView<'_>],
+    expected: impl Fn([u32; 4]) -> [u32; 8],
+) {
+    let words = lane_program(body, &[STORED, STORED + 4], None);
+    let native = table_program(&words, entries, false);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let lanes = lanes();
+    for mut gpu in gpus() {
+        let ran = lanes_ran_in_heap(&mut gpu, &output, &USER_DATA, (&lanes, 2), views);
+        for (got, &lane) in ran.iter().zip(&lanes) {
+            assert_eq!(got.as_slice(), expected(lane).as_slice(), "lane {lane:x?}");
+        }
+    }
+}
+
+/// The dwords of `count` elements of four floats: element e holds e, e +
+/// 0.25, e + 0.5 and e + 0.75.
+fn float_elements(count: u32) -> Vec<u32> {
+    (0..count * 4)
+        .map(|dword| {
+            let element = f32::from(u16::try_from(dword / 4).unwrap());
+            let quarter = f32::from(u16::try_from(dword % 4).unwrap()) * 0.25;
+            (element + quarter).to_bits()
+        })
+        .collect()
+}
+
+/// The dwords of `count` elements of four halves: element e's channel c
+/// holds the half e + c / 4.
+fn half_elements(count: u32) -> Vec<u32> {
+    let half = |element: u32, channel: u32| half_of(4 * element + channel);
+    (0..count)
+        .flat_map(|element| {
+            [
+                half(element, 0) | (half(element, 1) << 16),
+                half(element, 2) | (half(element, 3) << 16),
+            ]
+        })
+        .collect()
+}
+
+/// The bits of the half `quarters` / 4, below 512.
+fn half_of(quarters: u32) -> u32 {
+    if quarters == 0 {
+        return 0;
+    }
+    let top = quarters.ilog2();
+    ((top + 13) << 10) | ((quarters << (10 - top)) & 0x3FF)
+}
+
+/// The float a half's bits widen to.
+fn widened(half: u32) -> u32 {
+    let exponent = (half >> 10) & 0x1F;
+    let mantissa = half & 0x3FF;
+    if exponent == 0 && mantissa == 0 {
+        return 0;
+    }
+    ((exponent + 112) << 23) | (mantissa << 13)
+}
+
+/// Typed loads of four channels of floats and one of halves widened, at
+/// the element a lane's index picks, and a typed store of four channels
+/// at the lane's element of a view for writing, read back two channels at
+/// a time.
+#[test]
+fn typed_loads_and_stores_through_a_table() {
+    let floats = float_elements(32);
+    let halves = half_elements(32);
+    let written = vec![0; 128];
+    let views = [
+        HeapView {
+            slot: TABLE,
+            view: BufferView::Typed(TexelFormat::Rgba32Float),
+            writable: false,
+            dwords: &floats,
+        },
+        HeapView {
+            slot: TABLE + 1,
+            view: BufferView::Typed(TexelFormat::Rgba32Float),
+            writable: true,
+            dwords: &written,
+        },
+        HeapView {
+            slot: TABLE + 2,
+            view: BufferView::Typed(TexelFormat::Rgba16Float),
+            writable: false,
+            dwords: &halves,
+        },
+    ];
+    let entries = [
+        (ResourceKind::Srv, 0, 0),
+        (ResourceKind::Uav, 8, 0),
+        (ResourceKind::Srv, 16, 0),
+    ];
+    let body = [
+        loaded(3),
+        vec![vop2("v_and_b32", INDEX, int(31), LOADED)],
+        indexed("buffer_load_format_xyzw", STORED, INDEX, 0).to_vec(),
+        indexed("buffer_store_format_xyzw", STORED, LOADED + 1, 1).to_vec(),
+        indexed("buffer_load_format_xy", STORED + 5, LOADED + 1, 1).to_vec(),
+        indexed("buffer_load_format_x", STORED + 7, INDEX, 2).to_vec(),
+        vec![vop1("v_mov_b32", STORED + 4, vgpr(INDEX))],
+    ]
+    .concat();
+    check(&body, &entries, &views, |[first, _, _, _]| {
+        let element = usize::try_from(first & 31).unwrap();
+        let channels = &floats[4 * element..4 * element + 4];
+        let half = halves[2 * element] & 0xFFFF;
+        [
+            channels[0],
+            channels[1],
+            channels[2],
+            channels[3],
+            first & 31,
+            channels[0],
+            channels[1],
+            widened(half),
+        ]
+    });
+}
+
+/// Raw loads of an entry of 16-byte elements, the index counted in that
+/// stride, at an immediate offset; and raw stores at a lane's byte of a
+/// view for writing, read back.
+#[test]
+fn raw_accesses_through_a_table() {
+    let dwords: Vec<u32> = (0..64).map(|dword| 0x5EED_0000 | dword).collect();
+    let written = vec![0; 64];
+    let views = [
+        HeapView {
+            slot: TABLE,
+            view: BufferView::Raw,
+            writable: false,
+            dwords: &dwords,
+        },
+        HeapView {
+            slot: TABLE + 1,
+            view: BufferView::Raw,
+            writable: true,
+            dwords: &written,
+        },
+    ];
+    let entries = [(ResourceKind::Srv, 0, 16), (ResourceKind::Uav, 8, 0)];
+    let body = [
+        loaded(2),
+        vec![
+            vop2("v_and_b32", INDEX, int(7), LOADED),
+            vop2("v_lshlrev_b32", INDEX + 1, int(2), LOADED + 1),
+        ],
+        indexed("buffer_load_dwordx2", STORED, INDEX, 0).to_vec(),
+        at_byte("buffer_load_dwordx2", STORED + 2, None, 0, 0x24).to_vec(),
+        at_byte("buffer_store_dword", LOADED, Some(INDEX + 1), 1, 0).to_vec(),
+        at_byte("buffer_load_dword", STORED + 4, Some(INDEX + 1), 1, 0).to_vec(),
+        vec![vop1("v_mov_b32", STORED + 5, vgpr(INDEX))],
+    ]
+    .concat();
+    check(&body, &entries, &views, |[first, _, _, _]| {
+        let element = usize::try_from(first & 7).unwrap();
+        [
+            dwords[4 * element],
+            dwords[4 * element + 1],
+            dwords[9],
+            dwords[10],
+            first,
+            first & 7,
+            0,
+            0,
+        ]
+    });
+}
+
+/// Scalar loads of a constant buffer's rows at a constant byte, and
+/// buffer loads of them at a byte a lane computes.
+#[test]
+fn constant_buffers_through_a_table() {
+    let dwords: Vec<u32> = (0..64).map(|dword| 0xC0B0_0000 | dword).collect();
+    let views = [HeapView {
+        slot: TABLE,
+        view: BufferView::Constant,
+        writable: false,
+        dwords: &dwords,
+    }];
+    let entries = [(ResourceKind::Cbv, 0, 0)];
+    let body = [
+        loaded(1),
+        smem(
+            "s_buffer_load_dwordx4",
+            LOADED_DESCRIPTORS + 4,
+            LOADED_DESCRIPTORS,
+            0x14,
+        )
+        .to_vec(),
+        (0..4)
+            .map(|dword| vop1("v_mov_b32", STORED + dword, LOADED_DESCRIPTORS + 4 + dword))
+            .collect(),
+        vec![
+            vop2("v_and_b32", INDEX, int(15), LOADED),
+            vop2("v_lshlrev_b32", INDEX, int(2), INDEX),
+        ],
+        at_byte("buffer_load_dwordx2", STORED + 4, Some(INDEX), 0, 8).to_vec(),
+    ]
+    .concat();
+    check(&body, &entries, &views, |[first, _, _, _]| {
+        let dword = usize::try_from(first & 15).unwrap() + 2;
+        [
+            dwords[5],
+            dwords[6],
+            dwords[7],
+            dwords[8],
+            dwords[dword],
+            dwords[dword + 1],
+            0,
+            0,
+        ]
+    });
+}
+
+/// What typed accesses refuse, by reason: a load or a store at an
+/// immediate offset, a store of fewer than four channels, and an access
+/// through a root view, which is raw.
+#[test]
+fn refuses_typed_accesses_it_does_not_take() {
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    let [head, tail] = mubuf("buffer_load_format_x", STORED, 1, DESCRIPTOR, int(0), 0);
+    let root = [head & !OFFEN, tail];
+    let through_table = |access: [u32; 2]| {
+        let body = [loaded(1), access.to_vec()].concat();
+        table_program(&lane_program(&body, &[STORED], None), &entries, false)
+    };
+    let cases = [
+        (
+            through_table(at_byte("buffer_load_format_x", STORED, None, 0, 4)),
+            "a typed buffer load at an offset",
+        ),
+        (
+            through_table(at_byte("buffer_store_format_xyzw", STORED, None, 0, 16)),
+            "a typed buffer store of some channels or at an offset",
+        ),
+        (
+            through_table(indexed("buffer_store_format_xy", STORED, INDEX, 0)),
+            "a typed buffer store of some channels or at an offset",
+        ),
+        (
+            viewing(&lane_program(&root, &[STORED], None), UAV_VIEW, LANES),
+            "a typed root view",
+        ),
+    ];
+    for (native, reason) in cases {
+        let refusal = lowered(&native, false).unwrap_err();
+        assert_eq!(refusal.reason, reason);
+    }
+}

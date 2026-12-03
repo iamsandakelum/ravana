@@ -33,6 +33,8 @@ mod flow;
 mod half;
 #[cfg(test)]
 mod half_tests;
+#[cfg(test)]
+mod heap_tests;
 mod inputs;
 mod integer;
 mod lanes;

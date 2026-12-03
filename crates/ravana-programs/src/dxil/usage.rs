@@ -187,7 +187,9 @@ impl Module {
                 if name.starts_with("dx.op.attributeAtVertex") {
                     usage.add(Need::Barycentrics);
                 }
-                if name.starts_with("dx.op.textureLoad") && self.writable_view(arguments.get(1)) {
+                if (name.starts_with("dx.op.textureLoad") || name.starts_with("dx.op.bufferLoad"))
+                    && self.writable_view(arguments.get(1))
+                {
                     usage.add(Need::TypedUavLoad);
                 }
                 if name == "dx.op.atomicBinOp.i64" || name == "dx.op.atomicCompareExchange.i64" {

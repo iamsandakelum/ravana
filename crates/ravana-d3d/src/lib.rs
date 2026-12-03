@@ -17,6 +17,6 @@ pub use compute::{ComputeProgram, RootParameter, RootView, Timestamps, compile_h
 pub use error::{D3dError, D3dResult};
 pub use gpu::{Gpu, Turn};
 pub use graphics::{GraphicsProgram, InputKind, VertexInput};
-pub use heap::{DescriptorHeap, SamplerHeap, SamplerState, TextureView};
+pub use heap::{BufferView, DescriptorHeap, SamplerHeap, SamplerState, TextureView};
 pub use texture::{TexelFormat, Texture};
 pub use validate::{sign_dxil, validate_dxil};
