@@ -5,7 +5,7 @@ use std::ffi::c_void;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Memory::{
-    MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_EXTENDED_PARAMETER_0,
+    GetWriteWatch, MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_EXTENDED_PARAMETER_0,
     MEM_EXTENDED_PARAMETER_1, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
     MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_UNMAP_WITH_TRANSIENT_BOOST, MEMORY_BASIC_INFORMATION,
     MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS,
@@ -106,6 +106,111 @@ pub fn readable(address: usize, bytes: usize) -> bool {
         at = region.base.saturating_add(region.size);
     }
     true
+}
+
+/// Whether every byte of the `bytes` bytes at `address` is committed and
+/// writable, so a store cannot fault.
+pub fn writable(address: usize, bytes: usize) -> bool {
+    const COMMITTED: u32 = 0x1000;
+    const NO_ACCESS: u32 = 0x01;
+    const GUARD: u32 = 0x100;
+    const WRITABLE: u32 = 0x04 | 0x08 | 0x40 | 0x80;
+    let Some(end) = address.checked_add(bytes.max(1)) else {
+        return false;
+    };
+    let mut at = address;
+    while at < end {
+        let Ok(region) = query(at) else {
+            return false;
+        };
+        let usable = region.state == COMMITTED
+            && region.protect & (NO_ACCESS | GUARD) == 0
+            && region.protect & WRITABLE != 0;
+        if !usable || region.size == 0 {
+            return false;
+        }
+        at = region.base.saturating_add(region.size);
+    }
+    true
+}
+
+/// `VirtualAlloc2`'s flag that has Windows note which pages of a private
+/// reservation are written, for [`written_pages`].
+pub const WRITE_WATCH: u32 = 0x20_0000;
+
+/// Lists in `out` the 4 KiB pages of `[base, base + size)` written since
+/// the last call, and forgets them, so each write is told once. The range
+/// must lie in one reservation made with [`WRITE_WATCH`]; `None` when it
+/// does not. Pages past `out`'s room are not listed and stay noted.
+pub fn written_pages(base: usize, size: usize, out: &mut [usize]) -> Option<usize> {
+    const RESET: u32 = 1;
+    let mut count = out.len();
+    let mut granularity = 0_u32;
+    let answer = unsafe {
+        GetWriteWatch(
+            RESET,
+            base as *const c_void,
+            size,
+            Some(out.as_mut_ptr().cast::<*mut c_void>()),
+            Some(&raw mut count),
+            Some(&raw mut granularity),
+        )
+    };
+    (answer == 0).then_some(count.min(out.len()))
+}
+
+/// What `NtQueryVirtualMemory` reports about a region with its extended
+/// region class.
+#[repr(C)]
+#[derive(Debug, Default)]
+struct RegionInformation {
+    /// Start of the allocation.
+    allocation_base: usize,
+    /// Protection the allocation was made with.
+    allocation_protect: u32,
+    /// Bits saying what the region is; 0x100 a placeholder reservation.
+    region_type: u32,
+    /// Bytes of the region.
+    region_size: usize,
+    /// Bytes committed in it.
+    commit_size: usize,
+    /// The memory partition.
+    partition_id: usize,
+    /// The preferred processor node.
+    node_preference: usize,
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// Windows' query of a region of a process's memory.
+    fn NtQueryVirtualMemory(
+        process: isize,
+        address: *const c_void,
+        class: u32,
+        information: *mut c_void,
+        length: usize,
+        returned: *mut usize,
+    ) -> i32;
+}
+
+/// Whether `address` lies in a placeholder reservation, where only a view
+/// mapped in its place can put pages; `None` when Windows does not say.
+pub fn is_placeholder(address: usize) -> Option<bool> {
+    const REGION_INFORMATION_EX: u32 = 7;
+    const PLACEHOLDER: u32 = 0x100;
+    const CURRENT_PROCESS: isize = -1;
+    let mut information = RegionInformation::default();
+    let status = unsafe {
+        NtQueryVirtualMemory(
+            CURRENT_PROCESS,
+            address as *const c_void,
+            REGION_INFORMATION_EX,
+            (&raw mut information).cast::<c_void>(),
+            size_of::<RegionInformation>(),
+            std::ptr::null_mut(),
+        )
+    };
+    (status >= 0).then_some(information.region_type & PLACEHOLDER != 0)
 }
 
 /// Allocates `size` bytes with Windows allocation type `kind` and
@@ -485,13 +590,51 @@ pub fn protection(flags: u32) -> PAGE_PROTECTION_FLAGS {
 #[cfg(test)]
 mod tests {
     use super::{
-        Placement, allocate, coalesce_placeholders, ensure_boundary, free, largest_free, map_view,
-        query, reserve_placeholder, split_placeholder, unmap_view,
+        Placement, WRITE_WATCH, allocate, coalesce_placeholders, ensure_boundary, free,
+        is_placeholder, largest_free, map_view, protect, query, readable, reserve_placeholder,
+        split_placeholder, unmap_view, writable, written_pages,
     };
     use crate::section::Section;
 
     /// Commits and reserves.
     const MEM_COMMIT_RESERVE: u32 = 0x3000;
+
+    /// Written pages of a write-watched reservation are told once each,
+    /// and memory without write watch cannot be asked.
+    #[test]
+    fn tells_written_pages_once() {
+        const PAGE: usize = 0x1000;
+        let kind = MEM_COMMIT_RESERVE | WRITE_WATCH;
+        let base = allocate(None, 16 * PAGE, kind, 0x04, Placement::ANYWHERE).unwrap();
+        let mut out = [0_usize; 16];
+        let _ = written_pages(base, 16 * PAGE, &mut out).unwrap();
+        unsafe { ((base + 3 * PAGE + 5) as *mut u8).write_volatile(1) };
+        unsafe { ((base + 9 * PAGE) as *mut u8).write_volatile(1) };
+        let found = written_pages(base, 16 * PAGE, &mut out).unwrap();
+        assert_eq!(&out[..found], &[base + 3 * PAGE, base + 9 * PAGE]);
+        assert_eq!(written_pages(base, 16 * PAGE, &mut out), Some(0));
+        let plain = allocate(None, PAGE, MEM_COMMIT_RESERVE, 0x04, Placement::ANYWHERE).unwrap();
+        assert_eq!(written_pages(plain, PAGE, &mut out), None);
+        unsafe { free(base, 0, 0x8000) }.unwrap();
+        unsafe { free(plain, 0, 0x8000) }.unwrap();
+    }
+
+    /// Placeholders are told from ordinary reservations, and pages that
+    /// take stores from those that do not.
+    #[test]
+    fn tells_placeholders_and_writable_pages() {
+        const BLOCK: usize = 1 << 16;
+        let held = reserve_placeholder(4 * BLOCK, Placement::ANYWHERE).unwrap();
+        assert_eq!(is_placeholder(held + BLOCK), Some(true));
+        assert!(!writable(held, 1));
+        let plain = allocate(None, BLOCK, MEM_COMMIT_RESERVE, 0x02, Placement::ANYWHERE).unwrap();
+        assert_eq!(is_placeholder(plain), Some(false));
+        assert!(readable(plain, BLOCK) && !writable(plain, 1));
+        unsafe { protect(plain, BLOCK, 0x04) }.unwrap();
+        assert!(writable(plain, BLOCK));
+        unsafe { free(plain, 0, 0x8000) }.unwrap();
+        unsafe { free(held, 0, 0x8000) }.unwrap();
+    }
 
     /// An aligned allocation below 4 GiB lands aligned even when the lowest
     /// address is not.

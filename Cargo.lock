@@ -601,6 +601,11 @@ dependencies = [
 [[package]]
 name = "ravana-watch"
 version = "1.0.0"
+dependencies = [
+ "ravana-core",
+ "ravana-sys",
+ "tracing",
+]
 
 [[package]]
 name = "regex-automata"

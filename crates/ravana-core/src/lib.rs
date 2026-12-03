@@ -12,6 +12,7 @@ pub mod panel;
 pub mod progress;
 pub mod relay;
 pub mod stats;
+pub mod switches;
 pub mod vitals;
 
 pub use config::{Config, ConfigOverrides};
