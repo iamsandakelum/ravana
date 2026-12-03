@@ -435,11 +435,14 @@ impl Attempt<'_> {
     }
 
     /// Whether `op` is a waterfall loop's first-lane read, which the loop
-    /// run once with every lane's own value makes the lane's own value.
+    /// run once with every lane's own value makes the lane's own value, or
+    /// a first-lane read of descriptor words every lane keeps alike, whose
+    /// own value is the first lane's.
     fn waterfall_read(&self, op: &Op) -> bool {
-        op.writes
-            .iter()
-            .any(|(_, written)| self.trace.waterfall.reads.contains(written))
+        op.writes.iter().any(|(_, written)| {
+            self.trace.waterfall.reads.contains(written)
+                || self.trace.kept_reads.binary_search(written).is_ok()
+        })
     }
 
     /// Whether source 0 of `op` is a value alike in every lane of the
