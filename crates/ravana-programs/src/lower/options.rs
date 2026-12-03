@@ -31,6 +31,9 @@ pub struct HostFacts {
     /// above every title slot, where the host keeps a raw view of each
     /// slot's bytes at this base plus the slot; 0 for none.
     pub raw_twins: u32,
+    /// The most lanes the host's waves have, 0 where unknown: at 32 a
+    /// console wave of 64 lanes runs as two host waves.
+    pub widest_wave: u32,
 }
 
 /// The switches a lowering reads.

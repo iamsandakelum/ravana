@@ -194,6 +194,8 @@ pub struct Finished {
     pub root_srvs: Vec<u32>,
     /// The title's root parameters it reads and writes as root UAVs.
     pub root_uavs: Vec<u32>,
+    /// The wave size it needs the host to run it with, if it needs one.
+    pub wave_size: Option<u32>,
 }
 
 /// A program being built.
@@ -602,6 +604,7 @@ impl Program {
             root_cbvs: self.slots(Class::Cbv),
             root_srvs: self.slots(Class::Srv),
             root_uavs: self.slots(Class::Uav),
+            wave_size: self.wave_size,
         }
     }
 
