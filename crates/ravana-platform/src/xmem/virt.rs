@@ -15,7 +15,9 @@ use std::sync::{Mutex, PoisonError};
 use ravana_sys::vm::{self, Placement};
 use ravana_watch::notices;
 
+use super::books::{self, Touch};
 use super::refused::{self, Commit};
+use super::views;
 
 /// `MEM_COMMIT`.
 pub(crate) const MEM_COMMIT: u32 = 0x1000;
@@ -75,6 +77,9 @@ const TWO_MIB: usize = 2 << 20;
 
 /// `MEM_COMMIT` as a region's state.
 const COMMITTED: u32 = 0x1000;
+
+/// `MEM_FREE` as a region's state.
+const FREE_STATE: u32 = 0x1_0000;
 
 /// The XMem flags the console reports for committed memory: memory both
 /// processors reach.
@@ -159,6 +164,9 @@ pub unsafe extern "system" fn virtual_alloc(
     protect: u32,
 ) -> *mut c_void {
     let base = base.addr();
+    if base != 0 {
+        books::make_real(base, size, Touch::TitleCall);
+    }
     let alignment = if kind & PAGE_SIZE_BITS == PAGES_2_MIB {
         TWO_MIB
     } else {
@@ -241,6 +249,7 @@ pub unsafe extern "system" fn virtual_query_console(
     if out.is_null() {
         return 0;
     }
+    books::make_real(address.addr(), 1, Touch::TitleCall);
     let query = system!(
         "kernel32.dll",
         "VirtualQueryEx",
@@ -267,8 +276,10 @@ pub unsafe extern "system" fn virtual_query_console(
     1
 }
 
-/// The game's `VirtualFree`: unless it keeps or joins placeholders, the
-/// GPU side is told the range is freed first, as the address may be other
+/// The game's `VirtualFree`: book views in the range are made real, so
+/// the game frees views, not the host's placeholders, and holes recorded
+/// in an allocation it releases are forgotten after; unless it keeps or
+/// joins placeholders, the GPU side is told the range is freed first, as the address may be other
 /// memory's the moment it is free. Then Windows', with the game's
 /// arguments: a split or join of the game's placeholders goes straight to
 /// Windows.
@@ -277,6 +288,15 @@ pub unsafe extern "system" fn virtual_query_console(
 ///
 /// The game's arguments to `VirtualFree`.
 pub unsafe extern "system" fn virtual_free(address: *mut c_void, size: usize, kind: u32) -> i32 {
+    let reach = if size == 0 {
+        vm::query(address.addr()).map_or(1, |region| region.size)
+    } else {
+        size
+    };
+    books::make_real(address.addr(), reach, Touch::TitleCall);
+    let released = (kind == MEM_RELEASE)
+        .then(|| allocation(address.addr()))
+        .flatten();
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         notices::freed(address.addr(), size);
     }
@@ -285,11 +305,33 @@ pub unsafe extern "system" fn virtual_free(address: *mut c_void, size: usize, ki
         "VirtualFree",
         unsafe extern "system" fn(*mut c_void, usize, u32) -> i32
     );
-    unsafe { free(address, size, kind) }
+    let freed = unsafe { free(address, size, kind) };
+    if freed != 0
+        && let Some((start, end)) = released
+    {
+        views::forget_holes(start, end);
+    }
+    freed
+}
+
+/// The allocation holding `address`: its start, and the end of its last
+/// region.
+fn allocation(address: usize) -> Option<(usize, usize)> {
+    let first = vm::query(address).ok()?;
+    let start = first.allocation_base;
+    let mut end = first.base + first.size;
+    while let Ok(next) = vm::query(end) {
+        if next.allocation_base != start || next.state == FREE_STATE {
+            break;
+        }
+        end = next.base + next.size;
+    }
+    Some((start, end))
 }
 
 /// The game's `VirtualQuery`, overridden while views may be kept in the
-/// books, so a view looks like a view to the game.
+/// books: a book view there is made real first, so a view looks like a
+/// view to the game.
 ///
 /// # Safety
 ///
@@ -299,6 +341,7 @@ pub unsafe extern "system" fn virtual_query(
     out: *mut c_void,
     size: usize,
 ) -> usize {
+    books::make_real(address.addr(), 1, Touch::TitleCall);
     let query = system!(
         "kernel32.dll",
         "VirtualQuery",
@@ -308,7 +351,8 @@ pub unsafe extern "system" fn virtual_query(
 }
 
 /// The game's `VirtualProtect`, overridden while views may be kept in the
-/// books, so a view looks like a view to the game.
+/// books: book views there are made real first, so a view looks like a
+/// view to the game.
 ///
 /// # Safety
 ///
@@ -319,6 +363,7 @@ pub unsafe extern "system" fn virtual_protect(
     protect: u32,
     old: *mut u32,
 ) -> i32 {
+    books::make_real(address.addr(), size, Touch::TitleCall);
     let change = system!(
         "kernel32.dll",
         "VirtualProtect",

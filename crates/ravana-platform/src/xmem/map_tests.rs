@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::tests::{
     COMMITTED, RESERVED, allocate, free, map_at, peek, placeholder, poke, release, scatter, state,
@@ -90,15 +90,15 @@ fn copies_page_by_page_and_in_runs() {
         poke(a + page * PAGE, 10 + byte(page));
     }
     let len = 4 * PAGE as u64;
-    assert!(map::copy_locked(b as u64, a as u64, len, false));
-    assert!(map::copy_locked(c as u64, a as u64, len, true));
+    assert!(map::copy_locked(b as u64, a as u64, len, false, false));
+    assert!(map::copy_locked(c as u64, a as u64, len, true, false));
     for page in 0..4 {
         assert_eq!(peek(b + page * PAGE), 10 + byte(page));
         assert_eq!(peek(c + page * PAGE), 10 + byte(page));
         assert_eq!(view_len(b + page * PAGE), Some(PAGE));
     }
     assert_eq!(view_len(c), Some(4 * PAGE));
-    assert!(map::copy_locked(b as u64, a as u64, len, true));
+    assert!(map::copy_locked(b as u64, a as u64, len, true, false));
     assert_eq!(view_len(b), Some(4 * PAGE));
     assert_eq!(peek(b + 3 * PAGE), 13);
     assert!(map::copy((c + PAGE) as u64, 0, PAGE as u64));
@@ -108,7 +108,7 @@ fn copies_page_by_page_and_in_runs() {
         (10, 12, 13)
     );
     unmap(a + 2 * PAGE, 1);
-    assert!(!map::copy_locked(c as u64, a as u64, len, true));
+    assert!(!map::copy_locked(c as u64, a as u64, len, true, false));
     assert_eq!(peek(c + PAGE), 11);
     assert_eq!(state(c + 2 * PAGE), RESERVED);
     release(a, 4);
@@ -119,7 +119,7 @@ fn copies_page_by_page_and_in_runs() {
 
 /// Case 8.5.4: a reader inside the shared reading lock never sees its
 /// view go while the same pages are mapped at the same address 2,000
-/// times.
+/// times, and more until the reader has read at least once.
 #[test]
 fn readers_in_place_never_fault() {
     let _serial = serial();
@@ -128,23 +128,24 @@ fn readers_in_place_never_fault() {
     assert!(map_at(a, &pages));
     poke(a, 1);
     let done = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicU64::new(0));
     let reader = {
-        let done = Arc::clone(&done);
+        let (done, reads) = (Arc::clone(&done), Arc::clone(&reads));
         std::thread::spawn(move || {
-            let mut reads = 0_u64;
             while !done.load(Ordering::SeqCst) {
                 let _reading = ravana_watch::mapping::read_in_place();
                 assert_eq!(peek(a), 1);
-                reads += 1;
+                reads.fetch_add(1, Ordering::SeqCst);
             }
-            reads
         })
     };
-    for _ in 0..2_000 {
+    let mut maps = 0;
+    while maps < 2_000 || reads.load(Ordering::SeqCst) == 0 {
         assert!(map_at(a, &pages));
+        maps += 1;
     }
     done.store(true, Ordering::SeqCst);
-    assert!(reader.join().unwrap() > 0);
+    reader.join().unwrap();
     release(a, 3);
     free(&pages);
 }
@@ -179,7 +180,7 @@ fn pages_kept_stay_usable_through_changes() {
     };
     let len = 4 * PAGE as u64;
     for _ in 0..200 {
-        assert!(map::copy_locked(a as u64, source as u64, len, true));
+        assert!(map::copy_locked(a as u64, source as u64, len, true, false));
         assert_eq!(view_len(a), Some(4 * PAGE));
         for page in [3, 2, 1] {
             unmap(a + page * PAGE, 1);

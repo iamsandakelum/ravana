@@ -12,8 +12,11 @@
 use ravana_core::switches::{Flag, Rule, Text};
 
 pub mod alloc;
+pub mod arrange;
+pub mod books;
 pub mod budget;
 pub mod costs;
+pub mod groups;
 pub mod map;
 pub mod pages;
 pub mod refused;
@@ -26,6 +29,9 @@ mod tests;
 
 #[cfg(test)]
 mod map_tests;
+
+#[cfg(test)]
+mod books_tests;
 
 /// The console's page: 64 KiB.
 pub const PAGE: usize = 0x1_0000;

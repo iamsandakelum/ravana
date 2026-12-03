@@ -96,7 +96,7 @@ impl PageSection {
     }
 
     /// Whether page `page` was committed.
-    fn is_committed(&self, page: usize) -> bool {
+    pub(crate) fn is_committed(&self, page: usize) -> bool {
         self.committed
             .get(page / 64)
             .is_some_and(|word| word.load(Ordering::Acquire) & (1 << (page % 64)) != 0)
@@ -233,6 +233,86 @@ pub fn lookup(numbers: &[u64]) -> Vec<Option<Slice>> {
         .iter()
         .map(|number| table.pages.get(number).cloned())
         .collect()
+}
+
+/// Why pages could not be put in address order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unarranged {
+    /// The first page's section is smaller than the reservation.
+    Smaller,
+    /// The pages are not all of one section, or one is unknown.
+    Mixed,
+}
+
+/// Gives each of `numbers`, about to be mapped at `base` inside the
+/// 32-bit reservation of `bytes` from `start`, the page of its section at
+/// its address's place there, swapping with the number holding that page
+/// while both pages are fresh, never committed. The pages moved, and
+/// those left where they were as not fresh.
+///
+/// # Errors
+///
+/// [`Unarranged`] says why nothing moved.
+pub fn arrange(
+    start: usize,
+    bytes: usize,
+    base: usize,
+    numbers: &[u64],
+) -> Result<(usize, usize), Unarranged> {
+    let mut table = TABLE.write().unwrap_or_else(PoisonError::into_inner);
+    let section = numbers
+        .first()
+        .and_then(|number| table.pages.get(number))
+        .map(|slice| Arc::clone(&slice.section))
+        .ok_or(Unarranged::Mixed)?;
+    if section.pages() < bytes / PAGE {
+        return Err(Unarranged::Smaller);
+    }
+    let of_section = |slice: &Slice| Arc::ptr_eq(&slice.section, &section);
+    if !numbers
+        .iter()
+        .all(|number| table.pages.get(number).is_some_and(of_section))
+    {
+        return Err(Unarranged::Mixed);
+    }
+    let mut holders: HashMap<usize, u64> = table
+        .pages
+        .iter()
+        .filter(|(_, slice)| of_section(slice))
+        .map(|(&number, slice)| (slice.index, number))
+        .collect();
+    let place = (base - start) / PAGE;
+    let (mut moved, mut left) = (0, 0);
+    for (offset, &number) in numbers.iter().enumerate() {
+        let wanted = place + offset;
+        let Some(current) = table.pages.get(&number).map(|slice| slice.index) else {
+            continue;
+        };
+        if current == wanted {
+            continue;
+        }
+        if section.is_committed(current) || section.is_committed(wanted) {
+            left += 1;
+            continue;
+        }
+        match holders.get(&wanted).copied() {
+            Some(other) => {
+                if let Some(slice) = table.pages.get_mut(&other) {
+                    slice.index = current;
+                }
+                holders.insert(current, other);
+            }
+            None => {
+                holders.remove(&current);
+            }
+        }
+        if let Some(slice) = table.pages.get_mut(&number) {
+            slice.index = wanted;
+        }
+        holders.insert(wanted, number);
+        moved += 1;
+    }
+    Ok((moved, left))
 }
 
 /// `XMemAllocatePhysicalPages(flags, count, pages)`: all `*count` pages or

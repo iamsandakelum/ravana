@@ -23,18 +23,21 @@ use ravana_sys::vm;
 use ravana_watch::notices;
 
 use super::pages::Slice;
-use super::{PAGE, costs, lean, virt, wine};
+use super::{PAGE, books, costs, lean, virt, wine};
 
 /// Views of more pages than this are kept apart in the shown index.
 const LONG_VIEW: usize = 64;
 
-/// A view: `len` bytes of one section, from `first`.
+/// A view: `len` bytes of one section, from `first`, on the host or only
+/// in the books.
 #[derive(Debug, Clone)]
 pub struct View {
     /// Its length in bytes.
     pub len: usize,
     /// The slice at its start.
     pub first: Slice,
+    /// Whether it is kept only in the books, over a placeholder.
+    pub book: bool,
 }
 
 impl View {
@@ -138,7 +141,7 @@ fn note_shown(at: usize, len: usize, first: &Slice) {
 }
 
 /// Forgets the view of `len` bytes from `first` at `at` in the shown index.
-fn forget_shown(at: usize, len: usize, first: &Slice) {
+pub(crate) fn forget_shown(at: usize, len: usize, first: &Slice) {
     let pages = len / PAGE;
     let section = first.section.id();
     let mut shown = SHOWN.write().unwrap_or_else(PoisonError::into_inner);
@@ -213,7 +216,7 @@ fn commit_shown(first: &Slice, at: usize, len: usize) -> bool {
 
 /// Splits `[at, at + len)` out of the placeholder holding it; harmless
 /// when it already is the whole placeholder.
-fn split(at: usize, len: usize) {
+pub(crate) fn split(at: usize, len: usize) {
     let timing = costs::start();
     let _ = unsafe { vm::split_placeholder(at, len) };
     costs::split(timing);
@@ -232,7 +235,7 @@ fn map(first: &Slice, at: usize, len: usize) -> bool {
 /// when it is known to be exactly the range (`own`), else after splitting
 /// the range out; then commits what it shows. Quiet asks for no warning
 /// when it does not land.
-fn show(at: usize, len: usize, first: &Slice, own: bool, quiet: bool) -> bool {
+pub(crate) fn show(at: usize, len: usize, first: &Slice, own: bool, quiet: bool) -> bool {
     let landed = (own && map(first, at, len)) || {
         split(at, len);
         map(first, at, len)
@@ -250,10 +253,8 @@ fn show(at: usize, len: usize, first: &Slice, own: bool, quiet: bool) -> bool {
     true
 }
 
-/// Maps the run of `len` bytes from `first` at `at` and notes it: in the
-/// shown index, to the GPU side as remapped and as a view of its section,
-/// and in the book. A hole of exactly the run's length is its own
-/// placeholder; holes the run covers are holes no more.
+/// Maps the run of `len` bytes from `first` at `at` on the host and
+/// records it. A hole of exactly the run's length is its own placeholder.
 pub fn map_run(book: &mut Book, at: usize, len: usize, first: Slice, quiet: bool) -> bool {
     let own = book.holes.get(&at) == Some(&len);
     if own {
@@ -262,6 +263,15 @@ pub fn map_run(book: &mut Book, at: usize, len: usize, first: Slice, quiet: bool
     if !show(at, len, &first, own && lean(), quiet) {
         return false;
     }
+    record(book, at, len, first, false);
+    true
+}
+
+/// Records a view now shown at `at`, on the host or in the books: holes
+/// it covers are holes no more; it goes into the shown index, the GPU side
+/// is told the range was remapped and is a view of its section, and it
+/// goes into the book.
+pub(crate) fn record(book: &mut Book, at: usize, len: usize, first: Slice, in_books: bool) {
     let covered: Vec<usize> = book
         .holes
         .range(at..at.saturating_add(len))
@@ -273,8 +283,14 @@ pub fn map_run(book: &mut Book, at: usize, len: usize, first: Slice, quiet: bool
     note_shown(at, len, &first);
     notices::remapped(at, len);
     notices::view_mapped(at, len, first.section.id(), first.offset());
-    book.views.insert(at, View { len, first });
-    true
+    book.views.insert(
+        at,
+        View {
+            len,
+            first,
+            book: in_books,
+        },
+    );
 }
 
 /// The start of every view overlapping `[base, end)`: the one starting at
@@ -295,7 +311,8 @@ fn overlapping(book: &Book, base: usize, end: usize) -> Vec<usize> {
 
 /// Unmaps `[base, base + len)`. Each view overlapping it goes, the GPU
 /// side told first; a view wholly inside leaves a hole, and of a view
-/// reaching outside, the parts outside are mapped again.
+/// reaching outside, the parts outside are mapped again. A book view goes
+/// with no call to Windows, the parts outside it kept in the books.
 pub fn unmap_range(book: &mut Book, base: usize, len: usize) {
     if len == 0 {
         return;
@@ -312,6 +329,19 @@ pub fn unmap_range(book: &mut Book, base: usize, len: usize) {
             notices::view_splitting(start, view.len);
         }
         notices::unmapping(start, view.len);
+        if view.book {
+            books::let_go(start);
+            if inside {
+                book.holes.insert(start, view.len);
+            }
+            if start < base {
+                books::note(book, start, base - start, view.first.clone(), None);
+            }
+            if view_end > end {
+                books::note(book, end, view_end - end, view.slice_at(end - start), None);
+            }
+            continue;
+        }
         let timing = costs::start();
         let unmapped = unsafe { vm::unmap_view(start) }.is_ok();
         costs::unmap(timing);
@@ -358,6 +388,20 @@ pub fn join_holes(book: &mut Book, base: usize, len: usize) -> bool {
         book.holes.insert(base, len);
     }
     joined
+}
+
+/// Forgets the holes recorded in `[start, end)`, which the game released:
+/// the addresses may be another reservation's next. Nothing on a thread
+/// holding the view book.
+pub fn forget_holes(start: usize, end: usize) {
+    if holding() {
+        return;
+    }
+    let mut book = hold();
+    let gone: Vec<usize> = book.holes.range(start..end).map(|(&at, _)| at).collect();
+    for at in gone {
+        book.holes.remove(&at);
+    }
 }
 
 /// Whether a hole is recorded at any page of `[base, base + len)`.

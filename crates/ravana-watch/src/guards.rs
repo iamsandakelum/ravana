@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::BuildHasherDefault;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -320,6 +320,13 @@ static BESIDE_COUNTS: [AtomicU32; BESIDE_SLOTS] = [const { AtomicU32::new(0) }; 
 /// once.
 static HELD_WARNED: AtomicBool = AtomicBool::new(false);
 
+/// Blocks of book views guarded in the books since the last count.
+static IN_BOOKS: AtomicU64 = AtomicU64::new(0);
+
+/// Blocks of other views of guarded pages made read-only since the last
+/// count.
+static FURTHER_VIEWS: AtomicU64 = AtomicU64::new(0);
+
 /// A fault that opened its block without the lock.
 #[derive(Debug)]
 struct Unlocked {
@@ -558,6 +565,7 @@ fn protect(book: &mut Book, from: u64, to: u64) {
         if hooks::book_view_in(address, BLOCK) {
             book.read_only.insert(block);
             book.clean.insert(block);
+            IN_BOOKS.fetch_add(1, Ordering::Relaxed);
             continue;
         }
         if !book.known_uncommitted(block) {
@@ -621,6 +629,7 @@ fn cover_with(book: &mut Book, block: u64, others: &[u64]) -> bool {
     for &other in others {
         all &= make_other_read_only(book, other);
     }
+    FURTHER_VIEWS.fetch_add(others.len() as u64, Ordering::Relaxed);
     all
 }
 
@@ -643,6 +652,7 @@ fn make_other_read_only(book: &mut Book, block: u64) -> bool {
     if hooks::book_view_in(address, BLOCK) {
         READ_ONLY.set(block);
         book.read_only.insert(block);
+        IN_BOOKS.fetch_add(1, Ordering::Relaxed);
         return true;
     }
     if book.resting(block, Instant::now()) {
@@ -1321,5 +1331,16 @@ pub fn up_to_date_after_landing(block: u64, before: u64, now: u64, note: &mut u6
 
 #[cfg(test)]
 mod stress;
+
+/// Blocks of book views guarded in the books and blocks of other views of
+/// guarded pages made read-only since the last call, for the platform's
+/// 10-second line.
+pub fn book_counts() -> (u64, u64) {
+    (
+        IN_BOOKS.swap(0, Ordering::Relaxed),
+        FURTHER_VIEWS.swap(0, Ordering::Relaxed),
+    )
+}
+
 #[cfg(test)]
 mod tests;

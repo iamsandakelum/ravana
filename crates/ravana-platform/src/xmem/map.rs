@@ -10,18 +10,20 @@ use std::ffi::c_void;
 use ravana_core::switches::{Flag, Rule};
 use ravana_watch::mapping;
 
+use super::books::{self, Owner};
 use super::pages::{self, Slice};
 use super::views::{self, Book};
-use super::{PAGE, costs};
+use super::{PAGE, arrange, costs, groups};
 
 /// `RAVANA_MAP_RUNS`: `1` shows each run of consecutive pages of one
 /// section a copy brings through one view, where each page had a view of
 /// its own.
 static MAP_RUNS: Flag = Flag::new("RAVANA_MAP_RUNS", Rule::OnlyIfOne);
 
-/// Maps the slices of `numbers` at `base` in runs; `None` names a number
-/// no page has, which ends the call with the runs before it mapped.
-fn map_numbers(book: &mut Book, base: usize, numbers: &[u64]) -> bool {
+/// Maps the slices of `numbers` at `base` in runs, kept in the books when
+/// `lazy`; a number no page has ends the call with the runs before it
+/// mapped.
+fn map_numbers(book: &mut Book, base: usize, numbers: &[u64], lazy: bool) -> bool {
     let slices = pages::lookup(numbers);
     let mut index = 0;
     while index < slices.len() {
@@ -37,7 +39,13 @@ fn map_numbers(book: &mut Book, base: usize, numbers: &[u64]) -> bool {
         {
             run += 1;
         }
-        if !views::map_run(book, base + index * PAGE, run * PAGE, first, false) {
+        let at = base + index * PAGE;
+        let mapped = if lazy {
+            books::note(book, at, run * PAGE, first, Some(Owner::Pool))
+        } else {
+            views::map_run(book, at, run * PAGE, first, false)
+        };
+        if !mapped {
             return false;
         }
         index += run;
@@ -46,7 +54,8 @@ fn map_numbers(book: &mut Book, base: usize, numbers: &[u64]) -> bool {
 }
 
 /// `XMemMapPhysicalPages(address, count, pages)`: unmaps `count` pages at
-/// `address`, then, unless `pages` is null, maps the pages it names there.
+/// `address`, then, unless `pages` is null, maps the pages it names there,
+/// in the books when the game's own mapping calls keep their views there.
 /// Returns `address`, or null when a number names no page or Windows
 /// refused, the runs before mapped and the rest left unmapped.
 ///
@@ -59,6 +68,20 @@ pub unsafe extern "system" fn map_physical_pages(
     count: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    unsafe { map_pages(address, count, pages, books::pool_in_books()) }
+}
+
+/// [`map_physical_pages`], the views kept in the books when `lazy`.
+///
+/// # Safety
+///
+/// As [`map_physical_pages`].
+pub(crate) unsafe fn map_pages(
+    address: *mut c_void,
+    count: usize,
+    pages: *const usize,
+    lazy: bool,
+) -> *mut c_void {
     let numbers: Option<Vec<u64>> = (!pages.is_null()).then(|| {
         unsafe { std::slice::from_raw_parts(pages, count) }
             .iter()
@@ -68,13 +91,22 @@ pub unsafe extern "system" fn map_physical_pages(
     let Some(len) = count.checked_mul(PAGE) else {
         return std::ptr::null_mut();
     };
-    let timing = costs::start();
-    let _change = mapping::change_begins();
-    let mut book = views::hold();
     let base = address.addr();
+    if let Some(numbers) = numbers.as_deref()
+        && !numbers.is_empty()
+        && arrange::on()
+    {
+        arrange::arrange(base, numbers);
+    }
+    let timing = costs::start();
+    let pressure = groups::pressure();
+    let change = mapping::change_begins();
+    let mut book = views::hold();
     views::unmap_range(&mut book, base, len);
-    let mapped = numbers.is_none_or(|numbers| map_numbers(&mut book, base, &numbers));
+    let mapped = numbers.is_none_or(|numbers| map_numbers(&mut book, base, &numbers, lazy));
     drop(book);
+    drop(change);
+    drop(pressure);
     costs::call(timing, count);
     if mapped {
         address
@@ -99,6 +131,19 @@ pub unsafe extern "system" fn map_physical_pages_scatter(
     if addresses.is_null() {
         return 0;
     }
+    groups::lift();
+    let list = unsafe { std::slice::from_raw_parts(addresses, count) };
+    if groups::wanted() > 1 && count > 1 && list.iter().all(|&address| address % PAGE == 0) {
+        let numbers: Vec<u64> = if pages.is_null() {
+            vec![0; count]
+        } else {
+            unsafe { std::slice::from_raw_parts(pages, count) }
+                .iter()
+                .map(|&number| u64::try_from(number).unwrap_or(0))
+                .collect()
+        };
+        return i32::from(groups::scatter(list, &numbers));
+    }
     for index in 0..count {
         let slot = addresses.wrapping_add(index);
         let address = unsafe { slot.read() };
@@ -121,13 +166,17 @@ pub unsafe extern "system" fn map_physical_pages_scatter(
     1
 }
 
-/// Shows `slices`, one view a page, from `to`; false at the first that
-/// fails.
-fn map_each(book: &mut Book, to: usize, slices: &[Slice]) -> bool {
-    slices
-        .iter()
-        .enumerate()
-        .all(|(page, slice)| views::map_run(book, to + page * PAGE, PAGE, slice.clone(), false))
+/// Shows `slices`, one view a page, from `to`, kept in the books when
+/// `in_books`; false at the first that fails.
+fn map_each(book: &mut Book, to: usize, slices: &[Slice], in_books: bool) -> bool {
+    slices.iter().enumerate().all(|(page, slice)| {
+        let at = to + page * PAGE;
+        if in_books {
+            books::note(book, at, PAGE, slice.clone(), Some(Owner::Copy))
+        } else {
+            views::map_run(book, at, PAGE, slice.clone(), false)
+        }
+    })
 }
 
 /// Shows `slices` from `to`, each run of consecutive pages of one section
@@ -158,7 +207,7 @@ fn map_runs(book: &mut Book, to: usize, slices: &[Slice]) -> bool {
                 whole = views::map_run(book, at, len, first.clone(), true);
             }
         }
-        if !whole && !map_each(book, at, &slices[page..page + run]) {
+        if !whole && !map_each(book, at, &slices[page..page + run], false) {
             return false;
         }
         page += run;
@@ -167,10 +216,18 @@ fn map_runs(book: &mut Book, to: usize, slices: &[Slice]) -> bool {
 }
 
 /// One page-mapping copy with the lock and the book held: unmaps
-/// `[to, to + len)`, then shows there what `[from, from + len)` shows. A
-/// page of the source showing nothing makes it false, with the pages
-/// before it copied and the rest left unmapped; from 0 only unmaps.
-fn copy_held(book: &mut Book, to: usize, from: usize, len: usize, runs: bool) -> bool {
+/// `[to, to + len)`, then shows there what `[from, from + len)` shows, in
+/// the books when `in_books`, else a run through one view where `runs`
+/// asks. A page of the source showing nothing makes it false, with the
+/// pages before it copied and the rest left unmapped; from 0 only unmaps.
+fn copy_held(
+    book: &mut Book,
+    to: usize,
+    from: usize,
+    len: usize,
+    runs: bool,
+    in_books: bool,
+) -> bool {
     let pages = len.div_ceil(PAGE);
     views::unmap_range(book, to, pages * PAGE);
     if from == 0 {
@@ -182,7 +239,7 @@ fn copy_held(book: &mut Book, to: usize, from: usize, len: usize, runs: bool) ->
             let Some(slice) = views::shown_at(book, from + page * PAGE) else {
                 return false;
             };
-            if !views::map_run(book, to + page * PAGE, PAGE, slice, false) {
+            if !map_each(book, to + page * PAGE, &[slice], in_books) {
                 return false;
             }
         }
@@ -201,10 +258,10 @@ fn copy_held(book: &mut Book, to: usize, from: usize, len: usize, runs: bool) ->
         .filter(|pair| pair[0].continued_by(&pair[1], 1))
         .count();
     costs::copy_pages(slices.len(), continuing);
-    let shown = if runs {
+    let shown = if runs && !in_books {
         map_runs(book, to, &slices)
     } else {
-        map_each(book, to, &slices)
+        map_each(book, to, &slices, in_books)
     };
     shown && found
 }
@@ -214,14 +271,15 @@ fn copy_held(book: &mut Book, to: usize, from: usize, len: usize, runs: bool) ->
 /// unmaps it. False when a source page shows nothing or Windows refused.
 pub fn copy(to: u64, from: u64, len: u64) -> bool {
     let timing = costs::start();
-    let copied = copy_locked(to, from, len, MAP_RUNS.on());
+    let copied = copy_locked(to, from, len, MAP_RUNS.on(), books::copies_in_books());
     costs::copy(timing);
     copied
 }
 
-/// One copy with its own hold of the mapping lock and the view book,
-/// showing runs through one view each when `runs` says.
-pub(crate) fn copy_locked(to: u64, from: u64, len: u64, runs: bool) -> bool {
+/// One copy with its own hold of the mapping lock and the view book: runs
+/// through one view each when `runs` says, kept in the books when
+/// `in_books`.
+pub(crate) fn copy_locked(to: u64, from: u64, len: u64, runs: bool, in_books: bool) -> bool {
     let (Ok(to), Ok(from), Ok(len)) = (
         usize::try_from(to),
         usize::try_from(from),
@@ -229,17 +287,38 @@ pub(crate) fn copy_locked(to: u64, from: u64, len: u64, runs: bool) -> bool {
     ) else {
         return false;
     };
+    let _pressure = groups::pressure();
     let _change = mapping::change_begins();
     let mut book = views::hold();
-    copy_held(&mut book, to, from, len, runs)
+    copy_held(&mut book, to, from, len, runs, in_books)
 }
 
 /// Page-mapping copies in order, counted as one call: (to, from, len)
-/// each. True only when every copy was.
+/// each. True only when every copy was. With more than one mapping
+/// thread, the copies go page by page in groups.
 pub fn copy_many(list: &[(u64, u64, u64)]) -> bool {
     let timing = costs::start();
-    let all = list.iter().fold(true, |all, &(to, from, len)| {
-        copy_locked(to, from, len, MAP_RUNS.on()) && all
+    groups::lift();
+    let grouped = (groups::wanted() > 1)
+        .then(|| {
+            let pages: Option<Vec<(usize, usize, usize)>> = list
+                .iter()
+                .map(|&(to, from, len)| {
+                    Some((
+                        usize::try_from(to).ok()?,
+                        usize::try_from(from).ok()?,
+                        usize::try_from(len).ok()?,
+                    ))
+                })
+                .collect();
+            groups::copy_many(&pages?)
+        })
+        .flatten();
+    let all = grouped.unwrap_or_else(|| {
+        let (runs, in_books) = (MAP_RUNS.on(), books::copies_in_books());
+        list.iter().fold(true, |all, &(to, from, len)| {
+            copy_locked(to, from, len, runs, in_books) && all
+        })
     });
     costs::copy(timing);
     all

@@ -86,7 +86,8 @@ pub(super) fn release(at: usize, count: usize) {
     while place < end {
         let region = vm::query(place).unwrap();
         if region.state != FREE {
-            unsafe { vm::free(region.allocation_base, 0, MEM_RELEASE) }.unwrap();
+            let start = pointer(region.allocation_base);
+            assert_ne!(unsafe { virt::virtual_free(start, 0, MEM_RELEASE) }, 0);
         }
         place = region.base + region.size;
     }
