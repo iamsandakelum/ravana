@@ -470,7 +470,7 @@ impl<'a> Attempt<'a> {
             Encoding::Exp => self.export(),
             Encoding::Vintrp => self.interpolate(op),
             Encoding::Flat | Encoding::Scratch => Err(FLAT),
-            Encoding::Global => Err(op.machine.name()),
+            Encoding::Global => self.global(op),
         }
     }
 

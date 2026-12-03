@@ -7,7 +7,9 @@
 //! loaded from a table make a heap handle where a scalar buffer load uses
 //! them, the raw twin's where the host keeps raw twins and the load reads
 //! raw, and the table's start is the user word the host fills; the
-//! validator takes those programs. What is refused gives its reason.
+//! validator takes those programs. Global loads read the constant table at
+//! the byte each lane's address gives, dwords and fields. What is refused
+//! gives its reason.
 
 use super::card::{
     Entry, Extra, LANES, STORED, UAV_VIEW, gpus, lane_program, lanes_ran_with, lowered,
@@ -17,7 +19,7 @@ use super::options::{HostFacts, LowerSwitches};
 use super::tests::walked_on;
 use crate::emit::binding::{UserWord, WordKind};
 use crate::emit::switches::Optimisation;
-use crate::encode::{LITERAL, int, smem, smem_offset, sop1, sop2, vop1};
+use crate::encode::{LITERAL, global, int, smem, smem_offset, sop1, sop2, vop1, vop2};
 use crate::native::{self, ResourceKind};
 
 /// The first of the SGPRs a test builds a descriptor or an address in.
@@ -213,6 +215,60 @@ fn loads_from_the_constant_table() {
     for mut gpu in gpus() {
         for got in lanes_ran_with(&mut gpu, &output, [0, 8, 0, 0], &lanes, 2, &[]) {
             assert_eq!(got, expected);
+        }
+    }
+}
+
+/// The VGPR a lane's byte in the constant table is made in.
+const LANE_BYTE: u32 = 20;
+
+/// The VGPR holding a lane's index.
+const LANE: u32 = 3;
+
+/// Global loads from the constant table after the code at the byte each
+/// lane's offset adds to the table's address in s12 and s13: two dwords,
+/// a 16-bit field zero-extended and an 8-bit field sign-extended.
+#[test]
+fn global_loads_from_the_constant_table() {
+    let table: Vec<u32> = (0..12)
+        .map(|index| 0xF1E2_D3C4 ^ (index * 0x0101_0101))
+        .collect();
+    let getpc = sop1("s_getpc_b64", BUILT, 0);
+    let body = [
+        vec![
+            getpc,
+            sop2("s_add_u32", BUILT, BUILT, LITERAL),
+            0,
+            sop2("s_addc_u32", BUILT + 1, BUILT + 1, int(0)),
+            vop2("v_and_b32", LANE_BYTE, int(3), LANE),
+            vop2("v_lshlrev_b32", LANE_BYTE, int(2), LANE_BYTE),
+        ],
+        global("global_load_dwordx2", STORED, LANE_BYTE, BUILT, 0).to_vec(),
+        global("global_load_ushort", STORED + 2, LANE_BYTE, BUILT, 2).to_vec(),
+        global("global_load_sbyte", STORED + 3, LANE_BYTE, BUILT, 1).to_vec(),
+    ]
+    .concat();
+    let mut words = lane_program(&body, &stored(4), None);
+    let at = words.iter().position(|&word| word == getpc).unwrap();
+    let start = 4 * words.len();
+    words[at + 2] = u32::try_from(start - 4 * (at + 1)).unwrap();
+    words.extend(&table);
+    let native = viewing(&words, UAV_VIEW, LANES);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let lanes: Vec<[u32; 4]> = (0..LANES).map(|lane| [0, lane, 0, 0]).collect();
+    for mut gpu in gpus() {
+        let ran = lanes_ran_with(&mut gpu, &output, [0, 0, 0, 0], &lanes, 1, &[]);
+        for (got, lane) in ran.iter().zip(0_usize..) {
+            let first = lane & 3;
+            let [low, high] = [table[first], table[first + 1]];
+            let short = (low >> 16) & 0xFFFF;
+            let byte = ((low >> 8) & 0xFF) as u8;
+            let signed = i32::from(byte.cast_signed()).cast_unsigned();
+            assert_eq!(
+                got.as_slice(),
+                [low, high, short, signed].as_slice(),
+                "lane {lane}"
+            );
         }
     }
 }

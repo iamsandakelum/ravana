@@ -362,7 +362,7 @@ impl Attempt<'_> {
     /// # Errors
     ///
     /// Returns why the table cannot be had.
-    fn table_dwords(
+    pub(super) fn table_dwords(
         &mut self,
         byte: dxil::Value,
         count: u8,

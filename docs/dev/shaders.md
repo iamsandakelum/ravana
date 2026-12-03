@@ -1403,6 +1403,17 @@ before its start, reads its last. A program with no address in its code has
 no table, "a code table", and one whose least address is past the code is
 refused as "a code table past the code".
 
+**Global loads.** `global.rs` lowers `global_load_dword` to `_dwordx4`,
+`_ubyte`, `_sbyte`, `_ushort` and `_sshort` whose address the trace places
+in the code: they read the constant table at the byte each lane's address
+gives, the base pair or SGPR pair with the lane's VGPR offset and the
+immediate offset. A byte or 16-bit load reads the dword holding the field
+and takes it out, widened by its sign for the signed forms. Results are
+written under the guard. A global access to title memory by address, "a
+global access to title memory by address", and through a root view's
+address, "a global access through a root view", are refused for now, as
+are global stores and atomics, by name.
+
 **Descriptor sizes.** The console's compiler takes sizes from a
 descriptor's bits instead of asking the hardware: HLSL's `GetDimensions` is
 an `s_bfe_u32` of a texture descriptor's dwords or a buffer descriptor's
@@ -1519,7 +1530,9 @@ handle and read the table's start as a user word, with and without raw
 twins, and each refusal must name its reason. A heap test picks a buffer
 from the heap at a slot a root constant names, the host's stride table
 bound beside it, and must read raw dwords where the table gives a buffer
-view and a constant buffer's rows where it gives 0.
+view and a constant buffer's rows where it gives 0. Global loads from the
+constant table at a byte each lane's offset adds must read two dwords, a
+16-bit field zero-extended and an 8-bit field sign-extended.
 
 The heap tests run on WARP and on the card, the host's heap holding views
 at the slots a descriptor table names. Every lane must store what typed

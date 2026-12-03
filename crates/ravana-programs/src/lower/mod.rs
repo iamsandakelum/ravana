@@ -40,6 +40,7 @@ mod flow;
 mod format;
 #[cfg(test)]
 mod format_tests;
+mod global;
 mod half;
 #[cfg(test)]
 mod half_tests;
