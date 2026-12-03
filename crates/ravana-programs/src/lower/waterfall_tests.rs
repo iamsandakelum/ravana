@@ -28,10 +28,10 @@ const EXEC_LO: u32 = 126;
 const ADDRESS: u32 = 12;
 
 /// The SGPR a pass's first-lane offset is read into.
-const FIRST: u32 = 20;
+const PICKED: u32 = 20;
 
 /// The SGPR the lanes left for later passes are kept in.
-const LEFT: u32 = 30;
+const REMAINING: u32 = 30;
 
 /// The SGPR `EXEC` is saved in before the loop.
 const SAVED: u32 = 50;
@@ -84,13 +84,13 @@ fn waterfall_over_first_lane_offsets() {
     ];
     let pass = [
         vec![
-            vop1("v_readfirstlane_b32", FIRST, vgpr(OFFSET)),
-            sop1("s_mov_b32", LEFT, EXEC_LO),
-            vopc("v_cmpx_eq_u32", FIRST, OFFSET),
+            vop1("v_readfirstlane_b32", PICKED, vgpr(OFFSET)),
+            sop1("s_mov_b32", REMAINING, EXEC_LO),
+            vopc("v_cmpx_eq_u32", PICKED, OFFSET),
         ],
-        smem_offset("s_load_dwordx8", DESCRIPTOR, ADDRESS, 0, FIRST).to_vec(),
+        smem_offset("s_load_dwordx8", DESCRIPTOR, ADDRESS, 0, PICKED).to_vec(),
         load.to_vec(),
-        vec![sop1("s_andn2_wrexec_b32", LEFT, LEFT)],
+        vec![sop1("s_andn2_wrexec_b32", REMAINING, REMAINING)],
     ]
     .concat();
     let body = [
