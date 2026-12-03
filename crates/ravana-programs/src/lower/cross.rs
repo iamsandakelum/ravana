@@ -95,6 +95,11 @@ pub(super) fn reads_lanes(op: &Op) -> bool {
         || op.fields.modifiers.dpp.is_some()
 }
 
+/// What a mesh program's first-lane read takes where no exact form serves
+/// it: the host wave's own first lane, which is the console wave's only
+/// where both halves hold the same value.
+pub(super) const MESH_FIRST_LANE: &str = "a mesh program's first-lane read of a value that may differ between the halves of a console wave";
+
 impl Attempt<'_> {
     /// Lowers `op` if it is a cross-lane operation.
     ///
@@ -117,6 +122,10 @@ impl Attempt<'_> {
             && let Some(&first) = self.exchanges.get(&self.site)
         {
             return Some(self.exchanged_read(op, first));
+        }
+        if name == "v_readfirstlane_b32" && self.native.stage == Stage::Ms {
+            self.out.inexact.insert(MESH_FIRST_LANE);
+            return Some(self.host_first_lane(op));
         }
         if name == "v_readlane_b32"
             && matches!(self.native.stage, Stage::Vs | Stage::Ps)

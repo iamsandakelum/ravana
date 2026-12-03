@@ -81,6 +81,8 @@ impl<'a> Attempt<'a> {
     /// The forms of the `count` dwords the descriptor load `op` writes, by
     /// place: where some instruction reads a dword as a number, the field
     /// the host view's dimensions give it, or why there is none; for a load
+    /// whose dwords lanes copy into VGPRs and nothing uses as a descriptor,
+    /// each dword's place, the load's dword offset plus its own; for a load
     /// of a buffer view whole at the start of a table entry, dwords 0 and 1
     /// the view's title address where nothing else gives them; missing for
     /// a dword nothing reads as a number.
@@ -129,6 +131,18 @@ impl<'a> Attempt<'a> {
                     Err(reason) => Form::Missing(reason),
                 };
             }
+        }
+        if !done.contains(&true)
+            && self.trace.lane_copied.binary_search(&site).is_ok()
+            && let Some(address) = self.trace.accesses.get(&site)
+        {
+            let first = address.offset / 4;
+            for (place, (&read, form)) in (0_u32..).zip(read.iter().zip(forms.iter_mut())) {
+                if read {
+                    *form = Form::Number(self.int(first + place));
+                }
+            }
+            return forms;
         }
         if u32::from(count) <= BUFFER_DWORDS
             && let Some((slot, dword)) = self.view_entry(site)

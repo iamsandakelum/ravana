@@ -260,10 +260,10 @@ impl<'a> Attempt<'a> {
             && !ir.wave64
             && (held
                 || ir.blocks.iter().flat_map(|block| &block.ops).any(|op| {
-                    let waterfall = op
-                        .writes
-                        .iter()
-                        .any(|(_, written)| prepared.trace.waterfall.reads.contains(written));
+                    let waterfall = op.writes.iter().any(|(_, written)| {
+                        prepared.trace.waterfall.reads.contains(written)
+                            || prepared.trace.kept_reads.binary_search(written).is_ok()
+                    });
                     (reads_lanes(op) && !waterfall) || reads_mask_number(op, &prepared.lanes)
                 }));
         if console_lanes {
