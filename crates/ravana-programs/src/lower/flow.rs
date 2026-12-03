@@ -14,9 +14,9 @@ use crate::lanes::form::LaneExit;
 /// Why a block leaving by an address in registers is refused.
 const INDIRECT: &str = "an indirect jump";
 
-/// Why a branch the whole wave takes together on a scalar condition is
-/// refused.
-const WAVE_WIDE: &str = "a wave-wide branch on a scalar condition";
+/// Why a branch a whole wave is to take as one, with no rule in the lane
+/// form for when the wave takes it, is refused.
+const WAVE_WIDE: &str = "a branch for a whole wave with no rule for taking it";
 
 /// Why a lane-mask join the lane form gives no incoming conditions for is
 /// refused.
