@@ -11,6 +11,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Media::timeBeginPeriod;
 use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+use windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -118,6 +119,49 @@ pub fn keep_full_speed() -> SysResult<()> {
     .map_err(|source| SysError::new("SetProcessInformation", source))
 }
 
+/// Keeps Windows from coarsening the process's timers while its window is
+/// hidden, and, unless `efficiency` allows it, from running the process in
+/// efficiency mode.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses the setting.
+pub fn keep_timers(efficiency: bool) -> SysResult<()> {
+    let control = if efficiency {
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    } else {
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: control,
+        StateMask: 0,
+    };
+    let size = u32::try_from(size_of::<PROCESS_POWER_THROTTLING_STATE>()).unwrap_or(0);
+    let process = unsafe { GetCurrentProcess() };
+    unsafe {
+        SetProcessInformation(
+            process,
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size,
+        )
+    }
+    .map_err(|source| SysError::new("SetProcessInformation", source))
+}
+
+/// The return addresses of the calling thread's stack, `skip` frames above
+/// the caller, at most `most` of them.
+pub fn return_addresses(skip: u32, most: usize) -> Vec<usize> {
+    let mut frames = vec![std::ptr::null_mut(); most];
+    let count = unsafe { RtlCaptureStackBackTrace(skip + 1, &mut frames, None) };
+    frames
+        .iter()
+        .take(usize::from(count))
+        .map(|frame| frame.addr())
+        .collect()
+}
+
 /// Asks for timer ticks of one millisecond for the rest of the run, as the
 /// console's timers have, so short sleeps end on time instead of on ticks
 /// of 15.6 ms; whether Windows granted it.
@@ -214,6 +258,15 @@ mod tests {
         assert!(name.to_ascii_lowercase().ends_with(".exe"), "{name}");
         assert!(base > 0 && base <= at);
         assert!(super::module_at(16).is_none());
+    }
+
+    /// Stacks name their callers, and timer settings are taken.
+    #[test]
+    fn stacks_and_timers() {
+        let callers = super::return_addresses(0, 8);
+        assert_ne!(callers.len(), 0);
+        assert!(super::keep_timers(true).is_ok());
+        assert!(super::keep_timers(false).is_ok());
     }
 
     /// A process's reads and writes are counted.

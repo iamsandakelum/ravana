@@ -9,6 +9,7 @@ mod error;
 pub mod fault;
 pub mod file;
 pub mod launch;
+pub mod library;
 pub mod machine;
 pub mod memory;
 pub mod net;

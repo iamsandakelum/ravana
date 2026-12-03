@@ -78,24 +78,104 @@ struct Counts {
     quiet: AtomicUsize,
 }
 
-/// One run of case 8.9.83 over a section of 12 blocks shown `views`
-/// times: eight threads write through any view, put bytes beside guards,
-/// land bytes through Ravana's own view, announce writes and query, while
-/// another view is mapped, written and unmapped 300 times; after its own
-/// write a thread always finds the page reported above the stamp it last
-/// copied it at.
-fn no_write_is_lost(views: usize, unlocked: bool, rest: u64, batches: bool) -> Counts {
-    let _settings = Changed::plain(unlocked);
-    set_rest(rest);
-    let shown = Arc::new(Shown::new(12, views));
+/// How one run of case 8.9.83 is set up.
+#[derive(Debug, Clone, Copy)]
+struct Setup {
+    /// Views of the section.
+    views: usize,
+    /// Whether faults open their block without the guard lock.
+    unlocked: bool,
+    /// The cool-down, in microseconds.
+    rest: u64,
+    /// Whether half the queries follow a guard batch.
+    batches: bool,
+}
+
+/// One write of a worker at `at`, by `action`: a plain store, a put
+/// beside the guard (a store when it cannot be), a landing through
+/// Ravana's own view (a store when there is none), or an announced write.
+fn write_once(at: usize, action: usize, counts: &Counts, frame: &AtomicU64) {
+    match action {
+        0 => poke(at, 1),
+        1 => {
+            let put = put_beside(block_of(at), 8, |distance| {
+                ravana_sys::safe::write(at.wrapping_add_signed(distance), &[2])
+            });
+            if put == Put::Done {
+                counts.put.fetch_add(1, Ordering::Relaxed);
+            } else {
+                poke(at, 2);
+            }
+        }
+        2 => {
+            if let Some((own, _)) = views::own_page(at & !(BLOCK - 1)) {
+                ravana_sys::safe::write(own + (at & (BLOCK - 1)), &[3]);
+                landed_beside(at, 1, frame.fetch_add(1, Ordering::Relaxed));
+                counts.landed.fetch_add(1, Ordering::Relaxed);
+            } else {
+                poke(at, 3);
+            }
+        }
+        _ => {
+            kernel::our_write_coming(at, 1);
+            ravana_sys::safe::write(at, &[4]);
+        }
+    }
+}
+
+/// One worker's 300 rounds: a write through a view, then a query of a view
+/// that must report the page above the stamp the worker last copied it at.
+fn worker(shown: &Shown, counts: &Counts, frame: &AtomicU64, thread: u64, setup: Setup) {
+    let mut noise = Noise(0x9E37_79B9_7F4A_7C15 + thread);
+    let mut copied = vec![[0_u64; 12]; shown.views.len()];
+    for round in 0..300 {
+        let block = noise.below(12);
+        let view = noise.below(shown.views.len());
+        let offset = usize::try_from(thread).unwrap() * 64 + round % 64;
+        let action = noise.below(4);
+        write_once(shown.at(view, block, offset), action, counts, frame);
+        let looked = noise.below(shown.views.len());
+        let (from, to) = shown.range(looked);
+        if setup.batches && round % 2 == 0 {
+            let ranges: Vec<(usize, usize)> =
+                (0..shown.views.len()).map(|v| shown.range(v)).collect();
+            guard_batch(&ranges);
+        }
+        if quiet(block_of(from), block_of(to)) {
+            counts.quiet.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut found = Vec::new();
+        let stamp = crate::ask::query(from, to, true, &mut found).unwrap();
+        let page = block_of(shown.at(looked, block, 0));
+        let noted = LOG.read().stamp_of(page);
+        assert!(
+            noted > copied[looked][block],
+            "a write was lost: page {page:#x} noted {noted}, copied {}, answer {stamp}, action {action}, view {view}, looked {looked}, {setup:?}",
+            copied[looked][block],
+        );
+        copied[looked] = [stamp; 12];
+    }
+}
+
+/// One run of case 8.9.83 over a section of 12 blocks: eight workers
+/// write and query while another view is mapped, written and unmapped 300
+/// times. The mapper stops early when a worker fails, so nothing of this
+/// run reaches the next test.
+fn no_write_is_lost(setup: Setup) -> Counts {
+    let _settings = Changed::plain(setup.unlocked);
+    set_rest(setup.rest);
+    let shown = Arc::new(Shown::new(12, setup.views));
     let counts = Arc::new(Counts::default());
-    let done = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
     let frame = Arc::new(AtomicU64::new(1_000));
     let mapper = {
         let shown = Arc::clone(&shown);
-        let done = Arc::clone(&done);
+        let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
             for round in 0..300 {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
                 let base = ravana_sys::vm::reserve_placeholder(shown.bytes, HIGH).unwrap();
                 shown.map_at(base, 0, shown.bytes);
                 poke(base + (round % 12) * BLOCK + 16, 7);
@@ -105,78 +185,26 @@ fn no_write_is_lost(views: usize, unlocked: bool, rest: u64, batches: bool) -> C
                 notices::freed(base, 0);
                 release(base);
             }
-            done.store(true, Ordering::SeqCst);
         })
     };
     let workers: Vec<_> = (0..8)
         .map(|thread| {
-            let shown = Arc::clone(&shown);
-            let counts = Arc::clone(&counts);
-            let frame = Arc::clone(&frame);
-            std::thread::spawn(move || {
-                let mut noise = Noise(0x9E37_79B9_7F4A_7C15 + thread);
-                let mut copied = vec![[0_u64; 12]; shown.views.len()];
-                for round in 0..300 {
-                    let block = noise.below(12);
-                    let view = noise.below(shown.views.len());
-                    let offset = usize::try_from(thread).unwrap() * 64 + round % 64;
-                    let at = shown.at(view, block, offset);
-                    match noise.below(4) {
-                        0 => poke(at, 1),
-                        1 => {
-                            let put = put_beside(block_of(at), 8, |distance| {
-                                ravana_sys::safe::write(at.wrapping_add_signed(distance), &[2])
-                            });
-                            if put == Put::Done {
-                                counts.put.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                poke(at, 2);
-                            }
-                        }
-                        2 => {
-                            if let Some((own, _)) = views::own_page(at & !(BLOCK - 1)) {
-                                let mine = own + (at & (BLOCK - 1));
-                                ravana_sys::safe::write(mine, &[3]);
-                                landed_beside(at, 1, frame.fetch_add(1, Ordering::Relaxed));
-                                counts.landed.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                poke(at, 3);
-                            }
-                        }
-                        _ => {
-                            kernel::our_write_coming(at, 1);
-                            ravana_sys::safe::write(at, &[4]);
-                        }
-                    }
-                    let looked = noise.below(shown.views.len());
-                    let (from, to) = shown.range(looked);
-                    if batches && round % 2 == 0 {
-                        let ranges: Vec<(usize, usize)> =
-                            (0..shown.views.len()).map(|v| shown.range(v)).collect();
-                        guard_batch(&ranges);
-                    }
-                    if quiet(block_of(from), block_of(to)) {
-                        counts.quiet.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let mut found = Vec::new();
-                    let stamp = crate::ask::query(from, to, true, &mut found).unwrap();
-                    let page = block_of(shown.at(looked, block, 0));
-                    let noted = LOG.read().stamp_of(page);
-                    assert!(
-                        noted > copied[looked][block],
-                        "a write was lost: page {page:#x} noted {noted}, copied {}",
-                        copied[looked][block]
-                    );
-                    copied[looked] = [stamp; 12];
-                }
-            })
+            let (shown, counts, frame) =
+                (Arc::clone(&shown), Arc::clone(&counts), Arc::clone(&frame));
+            std::thread::spawn(move || worker(&shown, &counts, &frame, thread, setup))
         })
         .collect();
-    for worker in workers {
-        worker.join().unwrap();
-    }
+    let results: Vec<_> = workers
+        .into_iter()
+        .map(std::thread::JoinHandle::join)
+        .collect();
+    stop.store(true, Ordering::SeqCst);
     mapper.join().unwrap();
-    assert!(done.load(Ordering::SeqCst));
+    for result in results {
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
     Arc::into_inner(counts).unwrap_or_default()
 }
 
@@ -195,7 +223,12 @@ fn no_write_to_views_is_lost() {
         (3, true, 50, false),
         (3, true, 0, true),
     ] {
-        let counts = no_write_is_lost(views, unlocked, rest, batches);
+        let counts = no_write_is_lost(Setup {
+            views,
+            unlocked,
+            rest,
+            batches,
+        });
         *total.put.get_mut() += counts.put.into_inner();
         *total.landed.get_mut() += counts.landed.into_inner();
         *total.quiet.get_mut() += counts.quiet.into_inner();

@@ -1,4 +1,15 @@
-//! The console platform services the game calls: its memory, files and
-//! storage, DirectStorage, the game runtime areas, lifecycle and window,
-//! network, media and the Direct3D 12 entry points. Part of the fresh
-//! runtime, which is being written; nothing uses it yet.
+//! The console platform services the game calls: the table its imports
+//! bind to, the process's own facts and pace, module handles, paths and
+//! library loads, exits and filters, thread priorities and the argument
+//! list. Memory, files, storage, DirectStorage and the game runtime areas
+//! follow.
+//!
+//! Part of the fresh runtime, which is being written.
+
+pub mod diag;
+mod ffi;
+pub mod host;
+pub mod imports;
+pub mod kernel;
+pub mod loader;
+pub mod process;

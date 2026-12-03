@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Memory::{
     GetWriteWatch, MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_EXTENDED_PARAMETER_0,
     MEM_EXTENDED_PARAMETER_1, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
@@ -132,6 +133,24 @@ pub fn writable(address: usize, bytes: usize) -> bool {
         at = region.base.saturating_add(region.size);
     }
     true
+}
+
+/// Reads `out.len()` bytes at `address` of this process through the
+/// kernel, which reports an address that cannot be read instead of
+/// faulting; how many bytes were read.
+pub fn read_own(address: usize, out: &mut [u8]) -> usize {
+    let mut read = 0_usize;
+    let process = unsafe { GetCurrentProcess() };
+    let done = unsafe {
+        ReadProcessMemory(
+            process,
+            address as *const c_void,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            Some(&raw mut read),
+        )
+    };
+    if done.is_ok() { read } else { 0 }
 }
 
 /// `VirtualAlloc2`'s flag that has Windows note which pages of a private
