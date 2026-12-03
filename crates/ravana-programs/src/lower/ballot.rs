@@ -41,6 +41,12 @@ pub(super) const DIVERGENT: &str = "a lane mask exchanged where not every lane r
 /// allocation idiom, is refused.
 pub(super) const HALF_WAVE: &str = "a lane mask read as data in a half-wave";
 
+/// Why a mask whose halves meet on their own to exchange it, written in a
+/// block lowered before, is refused: the meeting would start new blocks
+/// inside one already closed.
+const AFTER_BLOCK: &str =
+    "a lane mask exchanged after its block, in a group of several console waves";
+
 /// The instructions local waves read a mask as a number for, by name's
 /// start, as the allocation idiom does: a count, the first lane and the
 /// count below a lane.
@@ -183,6 +189,9 @@ impl Attempt<'_> {
         let node = *self.lanes.masks.get(&low).ok_or(MASK_AS_DATA)?;
         let (written, block) = self.writing_place(low)?;
         let exchanging = !self.modes.local && self.halves.as_ref().is_some_and(Halves::exchanging);
+        if exchanging && self.meets_apart() && written != Some(self.site.block) {
+            return Err(AFTER_BLOCK);
+        }
         let every = written.is_none_or(|written| self.every_lane(written));
         let whole = exchanging && every;
         if !(self.lanes.active.contains(&low) || whole) {
@@ -259,6 +268,9 @@ impl Attempt<'_> {
         let node = *self.lanes.some_lane.get(&value).ok_or(MASK_AS_DATA)?;
         let (written, block) = self.writing_place(value)?;
         let exchanging = self.halves.as_ref().is_some_and(Halves::exchanging);
+        if exchanging && self.meets_apart() && written != Some(self.site.block) {
+            return Err(AFTER_BLOCK);
+        }
         if exchanging && !written.is_none_or(|written| self.every_lane(written)) {
             return Err(self.need(written.unwrap_or_default(), DIVERGENT));
         }
@@ -325,8 +337,41 @@ impl Attempt<'_> {
         Ok((Some(block), made))
     }
 
+    /// Whether each console wave's halves meet on their own, so a meeting
+    /// starts new blocks.
+    fn meets_apart(&self) -> bool {
+        self.halves
+            .as_ref()
+            .is_some_and(|halves| halves.pairs.is_some())
+    }
+
+    /// Makes the numbers of the masks `op` reads as numbers, both dwords,
+    /// and of the SCC it reads that says some lane of a mask is set, before
+    /// `op`'s own code, where each console wave's halves meet on their own
+    /// and a meeting starts new blocks. What fails here fails again where
+    /// `op` reads the value, which reports it; the blocks needed are kept
+    /// as they were.
+    pub(super) fn numbers_first(&mut self, op: &Op) {
+        if !self.meets_apart() || !reads_mask_number(op, self.lanes) {
+            return;
+        }
+        let needs = self.needs.clone();
+        for &(register, value) in &op.reads {
+            if register == Register::SCC {
+                if self.lanes.some_lane.contains_key(&value) {
+                    let _ = self.some_lane_of(value);
+                }
+            } else if self.lanes.masks.contains_key(&value) || self.lanes.highs.contains_key(&value)
+            {
+                let _ = self.ballot_of(value);
+            }
+        }
+        self.needs = needs;
+    }
+
     /// What `make` gives made in `block`, lowering going on in the current
-    /// block after, `value` not needed by itself.
+    /// block after, `value` not needed by itself; in a block `make` starts
+    /// where `block` is the current one.
     ///
     /// # Errors
     ///
@@ -344,7 +389,9 @@ impl Attempt<'_> {
         let current = self.current;
         self.current = block;
         let outcome = make(self);
-        self.current = current;
+        if block != current {
+            self.current = current;
+        }
         self.balloting.remove(&value);
         outcome
     }

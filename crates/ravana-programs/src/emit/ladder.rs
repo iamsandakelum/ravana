@@ -29,10 +29,6 @@ use crate::prepare::{Prepared, prepare_form};
 /// the ladder does not allow groups, is refused.
 const GROUPS: &str = "wave-wide branches in a thread group of several console waves";
 
-/// Why widening a program whose console waves' halves would have to meet
-/// on their own is refused.
-const PAIRS: &str = "wave-wide branches whose halves would meet without the group";
-
 /// What local waves without the allocation idiom proven may give a lane
 /// otherwise than the console.
 pub const LOCAL_APPROXIMATE: &str =
@@ -444,9 +440,6 @@ impl Ladder<'_> {
             return refused(GROUPS);
         }
         let pairs = halves && group > WIDE;
-        if pairs {
-            return refused(PAIRS);
-        }
         let modes = LowerModes {
             pairs,
             ..LowerModes::default()
