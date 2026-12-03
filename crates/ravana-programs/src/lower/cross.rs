@@ -10,7 +10,7 @@
 //! waves of 64 lanes waits for the halves' exchange.
 
 use super::attempt::{Attempt, Form};
-use super::halves::LOCAL_WRITE;
+use super::halves::{HALF_FIRST_LANE, LOCAL_WRITE};
 use super::scalar::field;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Predicate};
@@ -120,6 +120,11 @@ pub(super) fn crosses_halves(op: &Op) -> bool {
         || name.starts_with("ds_bpermute")
 }
 
+/// What a mesh program's first-lane read takes where no exact form serves
+/// it: the host wave's own first lane, which is the console wave's only
+/// where both halves hold the same value.
+pub(super) const MESH_FIRST_LANE: &str = "a mesh program's first-lane read of a value that may differ between the halves of a console wave";
+
 impl Attempt<'_> {
     /// Lowers `op` if it is a cross-lane operation.
     ///
@@ -143,6 +148,10 @@ impl Attempt<'_> {
         {
             return Some(self.exchanged_read(op, first));
         }
+        if name == "v_readfirstlane_b32" && self.native.stage == Stage::Ms {
+            self.out.inexact.insert(MESH_FIRST_LANE);
+            return Some(self.host_first_lane(op));
+        }
         if name == "v_readlane_b32"
             && matches!(self.native.stage, Stage::Vs | Stage::Ps)
             && self.host_lane_source(op)
@@ -160,6 +169,7 @@ impl Attempt<'_> {
             && self.ir.wave64
             && !self.console_lanes
         {
+            self.out.inexact.insert(HALF_FIRST_LANE);
             return Some(self.read_first_lane(op));
         }
         if let Err(reason) = self.lanes_allowed() {

@@ -27,6 +27,9 @@ mod clip_tests;
 mod compare;
 #[cfg(test)]
 mod compare_tests;
+mod counted;
+#[cfg(test)]
+mod counted_tests;
 mod cross;
 #[cfg(test)]
 mod cross_tests;
@@ -34,6 +37,8 @@ mod descriptor;
 mod double;
 #[cfg(test)]
 mod double_tests;
+#[cfg(test)]
+mod early_depth_tests;
 mod exact;
 mod exchange;
 #[cfg(test)]

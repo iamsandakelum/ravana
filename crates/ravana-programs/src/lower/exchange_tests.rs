@@ -15,8 +15,9 @@ use super::card::{
     Around, DESCRIPTOR, SLOT, UAV_VIEW, USER_WORDS, VIEW_WORD, descriptor, dwords_of, filled, gpus,
     gpus_of_wave, parameter, ran as group_ran, validated_for, viewing,
 };
+use super::cross::MESH_FIRST_LANE;
 use super::options::HostFacts;
-use super::pixels::{element, lowered_stage, validated_stage};
+use super::pixels::{element, validated_stage};
 use crate::dxil::signature::{Interpolation, Semantic};
 use crate::dxil::tests::signed;
 use crate::emit::binding::ROOT_SPACE;
@@ -334,17 +335,19 @@ fn mesh_waves_read_their_first_lane_after_a_branch() {
     }
 }
 
-/// A first-lane read inside the branch, its value kept, is refused: only
-/// some threads run it, so the group cannot wait there.
+/// A first-lane read inside the branch, its value kept, takes the host
+/// wave's own first lane: only some threads run it, so the group cannot
+/// meet there, and the program names that form among those some lane may
+/// see differ from the console's.
 #[test]
-fn refuses_first_lanes_read_in_a_branch() {
+fn takes_first_lanes_read_in_a_branch_from_the_host_wave() {
     let inside = [
         vop1("v_readfirstlane_b32", READ, vgpr(VALUE)),
         vop1("v_mov_b32", VALUE, READ),
     ];
     let words = mesh_words(&branching(&inside));
-    let refusal = lowered_stage(&mesh_program(&words), &mesh_signatures()).unwrap_err();
-    assert_eq!(refusal.reason, "a cross-lane operation outside compute");
+    let output = validated_stage(&mesh_program(&words), &mesh_signatures());
+    assert_eq!(output.finished.inexact, [MESH_FIRST_LANE]);
 }
 
 /// Inside the branch of the lanes below 16, a choice of 9 in console wave 0

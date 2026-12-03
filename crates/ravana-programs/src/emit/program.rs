@@ -4,7 +4,7 @@
 //! declares what the body uses and wraps it in the container the driver
 //! takes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::binding::{LAST_SAMPLER, ROOT_CBV_BYTES, ROOT_SPACE, SAMPLER_SLOTS, USER_SPACE};
 use crate::container::Tag;
@@ -196,6 +196,10 @@ pub struct Finished {
     pub root_uavs: Vec<u32>,
     /// The wave size it needs the host to run it with, if it needs one.
     pub wave_size: Option<u32>,
+    /// Why some lane of it may see a value other than the console's, one
+    /// line for each such form it takes; empty where it matches the
+    /// console lane for lane.
+    pub inexact: Vec<&'static str>,
 }
 
 /// A program being built.
@@ -219,6 +223,9 @@ pub struct Program {
     pub primitives: Vec<Element>,
     /// The wave size it needs, if it needs one.
     pub wave_size: Option<u32>,
+    /// The forms taken whose values some lane may see differ from the
+    /// console's, by why.
+    pub inexact: BTreeSet<&'static str>,
     /// The view heap's slot of a view of nothing, which indices past the
     /// heap read; 0 for none.
     null_slot: u32,
@@ -261,6 +268,7 @@ impl Program {
             outputs: Vec::new(),
             primitives: Vec::new(),
             wave_size: None,
+            inexact: BTreeSet::new(),
             null_slot,
             user_dwords: 0,
             user_data: None,
@@ -610,6 +618,7 @@ impl Program {
             root_srvs: self.slots(Class::Srv),
             root_uavs: self.slots(Class::Uav),
             wave_size: self.wave_size,
+            inexact: self.inexact.iter().copied().collect(),
         }
     }
 
@@ -908,9 +917,10 @@ fn list_index(list: &[Metadata]) -> u32 {
 }
 
 /// Gives each unread value a pixel program defines the interpolation of
-/// the read ones packed on its row, when they agree and it can take it:
-/// elements on one row interpolate alike, and an integer only takes the
-/// constant mode.
+/// the read ones packed on its row, when they agree and it can take it;
+/// on a row nothing reads, the constant mode where an element there is
+/// constant: elements on one row interpolate alike, and an integer or a
+/// system value only takes the constant mode.
 pub(crate) fn settle_packed_inputs(inputs: &mut [Element]) {
     for at in 0..inputs.len() {
         let element = &inputs[at];
@@ -926,6 +936,13 @@ pub(crate) fn settle_packed_inputs(inputs: &mut [Element]) {
             .filter(|other| other.used != 0 && other.start.is_some_and(|(on, _)| on == row))
             .map(|other| other.interpolation);
         let Some(mode) = modes.next() else {
+            let pinned = inputs.iter().any(|other| {
+                other.start.is_some_and(|(on, _)| on == row)
+                    && other.interpolation == Interpolation::Constant
+            });
+            if pinned {
+                inputs[at].interpolation = Interpolation::Constant;
+            }
             continue;
         };
         if modes.all(|other| other == mode) && (mode == Interpolation::Constant || float) {

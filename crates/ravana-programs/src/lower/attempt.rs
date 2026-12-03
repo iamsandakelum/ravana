@@ -19,10 +19,11 @@ use super::{LowerInput, LowerOutput, Refusal};
 use crate::dxil::MeshOutputs;
 use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
-use crate::dxil::signature::{Element, Interpolation as Mode, Semantic};
+use crate::dxil::signature::{Element, Interpolation as Mode};
 use crate::dxil::{self, Binary, Block, Predicate};
 use crate::emit::binding::UserWord;
 use crate::emit::console_signature::ConsoleElement;
+use crate::emit::early_depth::EarlyDepth;
 use crate::emit::program::{Program as Builder, Shape};
 use crate::front::graph::reverse_postorder;
 use crate::front::ir::{Def, Op, Program, Site, Value};
@@ -397,7 +398,8 @@ impl<'a> Attempt<'a> {
 
     /// Lowers every block: a block for each reachable block, the counters
     /// of the loops, the input registers in the entry block, every block in
-    /// reverse postorder, then the joins.
+    /// reverse postorder, then the joins; at a dispatch counted in threads
+    /// the entry block leaves the program for a thread past the count.
     ///
     /// # Errors
     ///
@@ -428,7 +430,15 @@ impl<'a> Attempt<'a> {
             Some((start, end)) => (Some(start), Some(end)),
             None => (None, None),
         };
-        self.out.module.jump(entry, start.or(body).unwrap_or(entry));
+        let first = start.or(body);
+        match (self.counted_runs(), first) {
+            (Some(runs), Some(first)) => {
+                let leave = self.out.module.block();
+                self.out.module.ret(leave);
+                self.out.module.branch(entry, runs, first, leave);
+            }
+            _ => self.out.module.jump(entry, first.unwrap_or(entry)),
+        }
         match (end, body) {
             (Some(end), Some(first)) => self.out.module.jump(end, first),
             (Some(end), None) => self.out.module.ret(end),
@@ -777,10 +787,10 @@ fn reads_console(prepared: &Prepared) -> bool {
             || ops.any(|op| reads_console_lanes(op) || reads_mask_number(op, lanes));
     }
     ops.any(|op| {
-        let waterfall = op
-            .writes
-            .iter()
-            .any(|(_, written)| prepared.trace.waterfall.reads.contains(written));
+        let waterfall = op.writes.iter().any(|(_, written)| {
+            prepared.trace.waterfall.reads.contains(written)
+                || prepared.trace.kept_reads.binary_search(written).is_ok()
+        });
         (reads_lanes(op) && !waterfall) || reads_mask_number(op, lanes)
     })
 }
@@ -886,7 +896,12 @@ fn shape(native: &native::Program, input: &LowerInput<'_>) -> Result<Shape, &'st
         }),
         (Stage::Vs, StageIo::Vertex(_)) => Ok(Shape::Vertex),
         (Stage::Ps, StageIo::Pixel { shader_control, .. }) => Ok(Shape::Pixel {
-            early_depth: early_depth(*shader_control, input),
+            early_depth: EarlyDepth::of(
+                *shader_control,
+                &input.signatures.outputs,
+                input.switches.early_depth,
+            )
+            .given(),
         }),
         (Stage::Ms, StageIo::Mesh(mesh)) => {
             super::mesh::mesh_outputs(mesh, input.signatures, input.switches.mesh_output_strict)
@@ -894,24 +909,6 @@ fn shape(native: &native::Program, input: &LowerInput<'_>) -> Result<Shape, &'st
         }
         _ => Err(STAGE),
     }
-}
-
-/// Whether a pixel program with `DB_SHADER_CONTROL` `control` asks the
-/// host to test depth before it runs: where the console does, the program
-/// writes no depth or stencil, and the switch says so.
-fn early_depth(control: u32, input: &LowerInput<'_>) -> bool {
-    let before = control & (1 << 12) != 0;
-    let exports = control & 0x7 != 0
-        || input.signatures.outputs.iter().any(|console| {
-            matches!(
-                console.element.semantic,
-                Semantic::Depth
-                    | Semantic::DepthLessEqual
-                    | Semantic::DepthGreaterEqual
-                    | Semantic::StencilRef
-            )
-        });
-    before && !exports && input.switches.early_depth
 }
 
 /// Whether `op` has an effect, so that the program fails when it does:

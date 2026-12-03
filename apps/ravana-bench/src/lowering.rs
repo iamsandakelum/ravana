@@ -46,6 +46,9 @@ pub(crate) struct Lowered {
     sizes: BTreeMap<&'static str, Vec<(u64, Option<u64>)>>,
     /// Programs the lowering refused, by reason.
     refused: BTreeMap<&'static str, u64>,
+    /// Programs lowered with a form some lane may see differ from the
+    /// console's, by why.
+    inexact: BTreeMap<&'static str, u64>,
     /// Programs the front end could not prepare, by why.
     unprepared: BTreeMap<String, u64>,
     /// Programs the lowering panicked on.
@@ -71,6 +74,9 @@ impl Lowered {
         }
         for (reason, count) in other.refused {
             *self.refused.entry(reason).or_default() += count;
+        }
+        for (why, count) in other.inexact {
+            *self.inexact.entry(why).or_default() += count;
         }
         for (why, count) in other.unprepared {
             *self.unprepared.entry(why).or_default() += count;
@@ -119,6 +125,9 @@ impl Lowered {
                 return;
             }
         };
+        for &why in &translated.finished.inexact {
+            *self.inexact.entry(why).or_default() += 1;
+        }
         let container = translated.finished.container;
         match sign_dxil(&container) {
             Some(Ok(_)) => self.valid += 1,
@@ -249,6 +258,9 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
     }
     for (why, count) in &lowered.unprepared {
         let _ = writeln!(out, "  not prepared: {why} {count}");
+    }
+    for (why, count) in &lowered.inexact {
+        let _ = writeln!(out, "  inexact: {why} {count}");
     }
     for message in &lowered.messages {
         let _ = writeln!(out, "  invalid: {message}");

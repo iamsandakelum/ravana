@@ -20,6 +20,7 @@ use ravana_d3d::GraphicsProgram;
 
 use super::LowerOutput;
 use super::card::{gpus, table_program};
+use super::cross::MESH_FIRST_LANE;
 use super::options::{HostFacts, LowerSwitches};
 use super::{LowerInput, Refusal, lower_program};
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
@@ -416,6 +417,40 @@ fn refuses_pixel_programs_it_cannot_take() {
         let refusal =
             lowered(&pixel_program(&words), &pixel_signatures(inputs), false).unwrap_err();
         assert_eq!(refusal.reason, reason);
+    }
+}
+
+/// A pixel program whose row 3, which it never reads, holds a float and an
+/// integer element: the float takes the integer's constant mode, so the
+/// row interpolates alike and the program takes the validator, tidied and
+/// untidied.
+#[test]
+fn settles_rows_nothing_reads() {
+    let mut inputs = two_rows();
+    let mut float = element("TEXCOORD", Semantic::Arbitrary, 3, 1);
+    float.element.index = 2;
+    let mut integer = element("TEXCOORD", Semantic::Arbitrary, 3, 1);
+    integer.element.index = 3;
+    integer.element.component = Component::U32;
+    integer.element.start = Some((3, 1));
+    inputs.extend([float, integer]);
+    let words = [
+        interpolated(),
+        exp(TARGET, 0xF, [2, 3, 2, 3], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    for untidied in [false, true] {
+        let output = lowered(
+            &pixel_program(&words),
+            &pixel_signatures(inputs.clone()),
+            untidied,
+        )
+        .unwrap();
+        assert_eq!(
+            signed(&output.finished.container),
+            output.finished.container
+        );
     }
 }
 
@@ -981,8 +1016,9 @@ fn mesh_lane() -> Vec<u32> {
 /// validator. A select by a compare of the lane, the arms of a branch on it
 /// joined, an accumulation into the lane and a sum reading it, read where
 /// every thread runs once, take it too, exchanged through the memory the
-/// group shares; a read inside the branch is refused, as only some threads
-/// run it.
+/// group shares; a read inside the branch, which only some threads run,
+/// takes the host wave's own first lane and says so among its inexact
+/// forms.
 #[test]
 fn mesh_reads_first_lanes_of_values_alike_in_every_lane() {
     let alike = [
@@ -1083,8 +1119,8 @@ fn mesh_reads_first_lanes_of_values_alike_in_every_lane() {
     .concat();
     let mut native = mesh_program(&mesh_first_lane(inside, 6), 128);
     native.wave64 = true;
-    let refusal = lowered(&native, &signatures, false).unwrap_err();
-    assert_eq!(refusal.reason, "a cross-lane operation outside compute");
+    let output = lowered(&native, &signatures, false).unwrap();
+    assert_eq!(output.finished.inexact, [MESH_FIRST_LANE]);
 }
 
 /// A mesh program in console waves of 64 lanes reading lane 2 of its

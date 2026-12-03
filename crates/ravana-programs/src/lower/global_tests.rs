@@ -402,7 +402,7 @@ const MINIMA: u32 = 0xA00;
 
 /// What the console's float maximum, where `greatest`, else minimum, puts
 /// in a dword holding `seen` for `value`.
-fn console_pick(seen: u32, value: u32, greatest: bool) -> u32 {
+pub(super) fn console_pick(seen: u32, value: u32, greatest: bool) -> u32 {
     let nan = |bits: u32| bits & 0x7FFF_FFFF > 0x7F80_0000;
     let signalling = |bits: u32| nan(bits) && bits & QUIET == 0;
     if signalling(value) {
@@ -431,7 +431,7 @@ fn console_pick(seen: u32, value: u32, greatest: bool) -> u32 {
 /// The pairs of a dword's bits and a lane's data the float tests take, a
 /// lane each: ordered both ways, signed zeros, infinities, quiet and
 /// signalling NaNs in either place, both NaNs.
-fn pick_cases() -> Vec<(u32, u32)> {
+pub(super) fn pick_cases() -> Vec<(u32, u32)> {
     let f = f32::to_bits;
     let quiet = 0x7FC0_0001;
     let signalling = 0x7F80_0005;

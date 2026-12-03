@@ -310,7 +310,7 @@ impl Attempt<'_> {
     /// `value` quieted; else one of `seen` quieted; else `seen` where only
     /// `value` is a NaN; else `value` where `seen` is one; else the greater
     /// or lesser as floats, -0 below +0.
-    fn picked_extreme(
+    pub(super) fn picked_extreme(
         &mut self,
         seen: dxil::Value,
         value: dxil::Value,
