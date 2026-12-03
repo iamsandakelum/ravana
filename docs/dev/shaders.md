@@ -1033,6 +1033,16 @@ give, plus sixteen bytes a row of index, each dword its row and its place
 picked by three selects, written under the guard: a load whatever the
 instruction's name.
 
+**Atomics.** `atomic.rs` lowers `buffer_atomic_add`, `_sub` (a sum with the
+data negated), `_and`, `_or`, `_xor`, `_smin`, `_smax`, `_umin`, `_umax`,
+`_swap` and `_cmpswap` (the data swapped in where the next VGPR's comparand
+is there) on the dword the address picks, the place found as a raw access
+finds it, through a view for writing. The atomic is made in a block only
+the lanes the guard holds in enter; with `glc` the old value is written to
+the data VGPR, joined after the block with the VGPR's own value, which
+lanes outside the guard keep. The atomics the host has no operation for,
+such as `_inc` and `_dec`, are refused by name.
+
 **Formats.** `format.rs` lowers `tbuffer_load_format_x` to `_xyzw` and
 their `_d16` forms, which name the element's format in the instruction: it
 is read raw at the load's byte and decoded in the program. The GFX10
@@ -1073,7 +1083,7 @@ the guard enter.
 
 The lowering does not yet take `_d16` accesses of a buffer's own format,
 narrow accesses, `tbuffer` stores, structured views of
-elements that are not a whole number of dwords, atomics, or LDS and `tfe`
+elements that are not a whole number of dwords, or LDS and `tfe`
 accesses. Nor does it take descriptors each lane fetches or chooses, a
 condition picks or a join makes of anything but loads, or the root views of
 a program with a spilled table, which reaches its views by address.
@@ -1362,6 +1372,14 @@ zeros, ones, the edges of 16-bit and 8-bit codes, halves of every class
 and a scramble. WARP widens a NaN half to its canonical NaN, where the card
 and the console keep its sign and payload, and a NaN channel may read that
 there. Each refusal must name its reason.
+
+The atomic tests run on WARP and on the card with a raw buffer for writing
+in the host's heap. Every lane must store the old value each operation
+returns with `glc` on a dword of its own and the dword read back after it;
+what a compare-swap that matches in alternate lanes returns and makes; the
+data an atomic without `glc` leaves alone; what an atomic under an `EXEC`
+narrowed to even lanes makes, which odd lanes neither make nor see; and,
+adding 1 to one counter, old values that are each count from 0 to 31 once.
 
 The size tests run on WARP and on the card. Every lane must store the
 fields of a 2D texture of four levels and of a 2D array of two layers an

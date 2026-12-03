@@ -10,6 +10,9 @@
 //! turns out to be missing and the join is read, the program is lowered
 //! again with that join missing from the start.
 
+mod atomic;
+#[cfg(test)]
+mod atomic_tests;
 mod attempt;
 mod ballot;
 mod buffer;

@@ -322,6 +322,34 @@ impl Attempt<'_> {
         self.current = after;
         made
     }
+
+    /// The dword `emit` gives where `guard` holds, made in a block only
+    /// those lanes enter, and `otherwise` in the others, joined after it;
+    /// made in the current block without a guard.
+    pub(super) fn guarded_value(
+        &mut self,
+        guard: Option<dxil::Value>,
+        otherwise: dxil::Value,
+        emit: impl FnOnce(&mut Self) -> dxil::Value,
+    ) -> dxil::Value {
+        let Some(guard) = guard else {
+            return emit(self);
+        };
+        let before = self.current;
+        let inside = self.out.module.block();
+        let after = self.out.module.block();
+        self.out.module.branch(before, guard, inside, after);
+        self.current = inside;
+        let made = emit(self);
+        let end = self.current;
+        self.out.module.jump(end, after);
+        self.current = after;
+        let int = self.out.types.int;
+        let joined = self.out.module.phi(after, int);
+        self.out.module.incoming(joined, made, end);
+        self.out.module.incoming(joined, otherwise, before);
+        joined
+    }
 }
 
 /// The dword above `constant` read as a 64-bit integer: its sign when

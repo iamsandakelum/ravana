@@ -5,6 +5,7 @@
 //! at the element their index gives; and loads of a constant buffer's
 //! rows. Each goes through the resource its descriptor names.
 
+use super::atomic::atomic;
 use super::attempt::Attempt;
 use super::descriptor::Need;
 use super::operand::UNREAD;
@@ -59,7 +60,8 @@ impl<'a> Attempt<'a> {
     /// of one to four channels, goes through the resource its descriptor
     /// names, a load written under the guard and a store made only in the
     /// lanes the guard holds in. A load through a constant buffer reads
-    /// its rows; a `tbuffer` load decodes the format it names.
+    /// its rows; a `tbuffer` load decodes the format it names; an atomic
+    /// works on its dword.
     ///
     /// # Errors
     ///
@@ -93,18 +95,65 @@ impl<'a> Attempt<'a> {
             let kind = self.used(source).map(|binding| binding.kind);
             return self.formatted(op, &memory, source, (count, d16), kind);
         }
+        if let Some(atomic) = atomic(name) {
+            let source = self.descriptor(Role::Resource).ok_or(UNTRACKED)?;
+            return self.buffer_atomic(op, &memory, source, atomic);
+        }
         let access = access(name).ok_or(name)?;
         let source = self.descriptor(Role::Resource).ok_or(UNTRACKED)?;
-        let used = self.used(source);
-        let kind = used.map(|binding| binding.kind);
+        let kind = self.used(source).map(|binding| binding.kind);
         if access.typed {
             return self.typed(op, &memory, source, access, kind);
         }
-        let (index, mut offset) = self.address(op, &memory)?;
         if kind == Some(ResourceKind::Cbv) {
+            let (index, offset) = self.address(op, &memory)?;
             return self.constant_buffer(op, &memory, source, [index, offset], access.count);
         }
         let Access { store, count, .. } = access;
+        let unordered = store || kind == Some(ResourceKind::Uav);
+        let (handle, at) = self.raw_place(op, &memory, source, unordered)?;
+        let data = memory.data.ok_or(name)?;
+        if store {
+            let words = (0..count)
+                .map(|dword| self.dword(op, data, dword))
+                .collect::<Result<Vec<_>, _>>()?;
+            let guard = self.guard()?;
+            self.guarded(guard, |attempt| {
+                attempt.store_raw(handle, at, &words);
+            });
+            return Ok(());
+        }
+        let Field::Vector { register, .. } = data else {
+            return Err(name);
+        };
+        let guard = self.guard()?;
+        let words = self.load_raw(handle, at, count);
+        for (register, word) in (u16::from(register)..).zip(words) {
+            self.write_vgpr(op, Register::vector(register), word, guard);
+        }
+        Ok(())
+    }
+
+    /// The view and place a raw access `op`, whose memory fields are
+    /// `memory`, reaches through the view `source` names, one for writing
+    /// where `unordered`: an index adds to the byte through elements of one
+    /// byte, and through a table entry of elements a whole number of dwords
+    /// long it adds itself times their size; any other index stays one
+    /// into a structured view.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an index into elements of a size that is not a whole number
+    /// of dwords, and returns why the address or the view cannot be had.
+    pub(super) fn raw_place(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        source: &'a Source,
+        unordered: bool,
+    ) -> Result<(dxil::Value, At), &'static str> {
+        let used = self.used(source);
+        let (index, mut offset) = self.address(op, memory)?;
         let stride = used.map_or(0, |binding| binding.stride);
         let table = matches!(source, Source::Loaded { .. }) && used.is_some();
         let index = match index {
@@ -121,7 +170,6 @@ impl<'a> Attempt<'a> {
             }
             other => other,
         };
-        let unordered = store || kind == Some(ResourceKind::Uav);
         let need = match index {
             Some(_) => Need::Structured,
             None => Need::Raw { unordered },
@@ -135,26 +183,7 @@ impl<'a> Attempt<'a> {
             Some(index) => [index, offset],
             None => [offset, self.out.module.undef(self.out.types.int)],
         };
-        let data = memory.data.ok_or(name)?;
-        if store {
-            let words = (0..count)
-                .map(|dword| self.dword(op, data, dword))
-                .collect::<Result<Vec<_>, _>>()?;
-            let guard = self.guard()?;
-            self.guarded(guard, |attempt| {
-                attempt.store_raw(resource.handle, at, &words);
-            });
-            return Ok(());
-        }
-        let Field::Vector { register, .. } = data else {
-            return Err(name);
-        };
-        let guard = self.guard()?;
-        let words = self.load_raw(resource.handle, at, count);
-        for (register, word) in (u16::from(register)..).zip(words) {
-            self.write_vgpr(op, Register::vector(register), word, guard);
-        }
-        Ok(())
+        Ok((resource.handle, at))
     }
 
     /// Lowers the typed buffer access `op`, whose memory fields are
