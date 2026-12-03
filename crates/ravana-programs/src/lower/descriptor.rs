@@ -1,11 +1,16 @@
 //! Descriptors: where the words of a descriptor an instruction reads come
 //! from, made into the handle the host binds and the bytes its address
 //! adds to an access. A descriptor built around a root descriptor is the
-//! root view the host binds at that parameter in space 1.
+//! root view the host binds at that parameter in space 1; one loaded from
+//! a table or a heap is the view at its index in the host's heap, which
+//! keeps the title's order, or the raw twin of that slot.
 
-use super::attempt::Attempt;
-use crate::dxil::{self, Binary};
+use super::attempt::{Attempt, Form};
+use crate::dxil::op::properties;
+use crate::dxil::{self, Binary, Predicate};
 use crate::emit::binding::HostWord;
+use crate::emit::program::HeapAccess;
+use crate::front::ir::Site;
 use crate::native::{Binding, ResourceKind, RootKind, RootParameter};
 use crate::trace::{Address, Base, Role, Source};
 
@@ -22,8 +27,23 @@ const TYPED_ROOT: &str = "a typed root view";
 /// Why a resource descriptor made of constants is refused.
 const CONSTANT_RESOURCE: &str = "a constant resource descriptor";
 
-/// Why a descriptor loaded from memory is refused.
+/// Why a descriptor each lane fetches is refused.
 const LOADED: &str = "a descriptor loaded from memory";
+
+/// Why a descriptor loaded from anything but a table or a heap is refused.
+const OUTSIDE_HEAPS: &str = "a descriptor outside the heaps";
+
+/// Why a structured view loaded from a table or a heap is refused.
+const STRUCTURED_VIEW: &str = "a structured view";
+
+/// The bytes of a console view descriptor, as a shift.
+const VIEW_SHIFT: u32 = 5;
+
+/// The bytes of a console sampler descriptor, as a shift.
+const SAMPLER_SHIFT: u32 = 4;
+
+/// The bytes of a constant buffer a handle declares.
+const CONSTANT_BYTES: u32 = 65_536;
 
 /// Why a descriptor chosen by control flow is refused.
 const BY_FLOW: &str = "a descriptor chosen by control flow";
@@ -45,6 +65,8 @@ pub(super) enum Need {
     },
     /// Elements of a known stride.
     Structured,
+    /// Rows of a constant buffer.
+    Constant,
 }
 
 /// A resource an access goes through.
@@ -81,8 +103,43 @@ impl<'a> Attempt<'a> {
             Source::LaneJoin { edges, .. } => {
                 edges.iter().flatten().find_map(|edge| self.used(edge))
             }
-            Source::Constant(_) | Source::Loaded { .. } | Source::Fetched { .. } => None,
+            Source::Loaded { load, first } | Source::Fetched { load, first } => {
+                self.table_binding(*load, *first)
+            }
+            Source::Constant(_) => None,
         }
+    }
+
+    /// The binding of the table entry a descriptor loaded by `load` from
+    /// its dword `first` lies in: of the bindings of the load's table, the
+    /// one starting latest at or before that dword. None for a load from
+    /// anything but a table.
+    fn table_binding(&self, load: Site, first: u32) -> Option<Binding> {
+        let address = self.trace.accesses.get(&load)?;
+        let parameter = self.root_parameter(address)?;
+        if parameter.kind != RootKind::Table {
+            return None;
+        }
+        let dword = (address.offset / 4).checked_add(first)?;
+        self.native
+            .bindings
+            .iter()
+            .filter(|binding| {
+                binding.root == RootKind::Table
+                    && binding.user_data == parameter.user_data
+                    && binding.table_offset <= dword
+            })
+            .max_by_key(|binding| binding.table_offset)
+            .copied()
+    }
+
+    /// Whether the scalar load at `load` reads from the view heap.
+    pub(super) fn heap_loaded(&self, load: Site) -> bool {
+        self.trace
+            .accesses
+            .get(&load)
+            .and_then(|address| self.root_parameter(address))
+            .is_some_and(|parameter| parameter.kind == RootKind::ResourceHeap)
     }
 
     /// The resource `source` gives an access needing `need`.
@@ -102,7 +159,11 @@ impl<'a> Attempt<'a> {
         match source {
             Source::Built { address, .. } => self.root_view(address, need),
             Source::Constant(_) => Err(CONSTANT_RESOURCE),
-            Source::Loaded { .. } | Source::Fetched { .. } => Err(LOADED),
+            Source::Loaded { load, first } => Ok(Resource {
+                handle: self.loaded(*load, *first, need)?,
+                offset: None,
+            }),
+            Source::Fetched { .. } => Err(LOADED),
             Source::Join { .. } | Source::LaneJoin { .. } => Err(BY_FLOW),
             Source::Select { .. } | Source::Lanes { .. } => Err(BY_CONDITION),
         }
@@ -155,6 +216,7 @@ impl<'a> Attempt<'a> {
             (Some(ResourceKind::Srv), Need::Raw { unordered: false }) => self.out.root_srv(slot),
             (Some(ResourceKind::Srv), Need::Raw { unordered: true }) => return Err(SRV_WRITE),
             (Some(ResourceKind::Uav), Need::Raw { .. }) => self.out.root_uav(slot),
+            (Some(ResourceKind::Cbv) | None, Need::Constant) => self.out.root_cbv(slot),
             _ => return Err(TYPED_ROOT),
         };
         let mut offset = (address.offset != 0).then(|| self.int(address.offset));
@@ -167,6 +229,104 @@ impl<'a> Attempt<'a> {
             offset = Some(self.plus(offset, bias));
         }
         Ok(Resource { handle, offset })
+    }
+
+    /// The handle of the view a descriptor loaded by `load` from its dword
+    /// `first` names, for an access needing `need`: made once a block,
+    /// from the descriptor's heap index, or the raw twin of that slot where
+    /// the host keeps raw twins and the access reads a buffer from the
+    /// view heap, or raw bytes from a table.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a load from anything but a table or a heap and a structured
+    /// view, and returns why the index cannot be had.
+    fn loaded(&mut self, load: Site, first: u32, need: Need) -> Result<dxil::Value, &'static str> {
+        let described = match need {
+            Need::Raw { unordered: false } => [properties::RAW_BUFFER, 0],
+            Need::Raw { unordered: true } => [properties::RAW_BUFFER | properties::WRITABLE, 0],
+            Need::Constant => [properties::CONSTANT_BUFFER, CONSTANT_BYTES],
+            Need::Structured => return Err(STRUCTURED_VIEW),
+        };
+        let key = (self.current, load, first, described);
+        if let Some(&made) = self.heap_handles.get(&key) {
+            return Ok(made);
+        }
+        let index = self.heap_index(load, first, false)?;
+        let raw = matches!(need, Need::Raw { .. });
+        let twinned = self.host.raw_twins != 0 && (self.heap_loaded(load) || raw);
+        let index = if twinned { self.twin(index) } else { index };
+        let handle = self.out.heap(
+            self.current,
+            index,
+            HeapAccess {
+                sampler: false,
+                non_uniform: false,
+                properties: described,
+                bounded: twinned,
+            },
+        );
+        self.heap_handles.insert(key, handle);
+        Ok(handle)
+    }
+
+    /// The heap index of the descriptor the scalar load at `load` reads
+    /// from its dword `first`, in the current block: the byte its table
+    /// starts at in the heap, 0 for a heap, with the load's address and
+    /// the dwords before the descriptor, in console descriptors of 32
+    /// bytes a view and 16 a sampler.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a load from anything but a table or a heap, and returns why
+    /// the table's start or the address's computed part is missing.
+    fn heap_index(
+        &mut self,
+        load: Site,
+        first: u32,
+        sampler: bool,
+    ) -> Result<dxil::Value, &'static str> {
+        let address = *self.trace.accesses.get(&load).ok_or(OUTSIDE_HEAPS)?;
+        let Base::Parameter(place) = address.base else {
+            return Err(OUTSIDE_HEAPS);
+        };
+        let kind = self
+            .native
+            .layout
+            .get(place)
+            .map(|parameter| parameter.kind)
+            .ok_or(OUTSIDE_HEAPS)?;
+        if !matches!(
+            kind,
+            RootKind::Table | RootKind::ResourceHeap | RootKind::SamplerHeap
+        ) {
+            return Err(OUTSIDE_HEAPS);
+        }
+        let start = match self.parameter_word(place, 0) {
+            Some(Form::Number(start)) => start,
+            Some(Form::Bit(bit)) => self.widen(bit),
+            Some(Form::Missing(reason)) => return Err(reason),
+            None => return Err(OUTSIDE_HEAPS),
+        };
+        let skip = self.int(address.offset.wrapping_add(4 * first));
+        let mut byte = self.binary(Binary::Add, start, skip);
+        if let Some(computed) = address.computed {
+            let computed = self.number(computed)?;
+            byte = self.binary(Binary::Add, byte, computed);
+        }
+        let shift = self.int(if sampler { SAMPLER_SHIFT } else { VIEW_SHIFT });
+        Ok(self.binary(Binary::LShr, byte, shift))
+    }
+
+    /// The slot of the raw twin of heap slot `index`: a slot past the last
+    /// title slot reads the last twin.
+    fn twin(&mut self, index: dxil::Value) -> dxil::Value {
+        let base = self.host.raw_twins;
+        let last = self.int(base - 1);
+        let inside = self.compare(Predicate::ULt, index, last);
+        let slot = self.select(inside, index, last);
+        let base = self.int(base);
+        self.binary(Binary::Or, slot, base)
     }
 
     /// `sum + term`, or `term` without a sum, in the current block.

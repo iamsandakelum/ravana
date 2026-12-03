@@ -121,6 +121,13 @@ impl Attempt<'_> {
     /// as read; missing for a root descriptor's. None for any other value.
     pub(super) fn parameter(&mut self, value: Value) -> Option<Form> {
         let &(place, dword) = self.trace.params.get(&value)?;
+        self.parameter_word(place, dword)
+    }
+
+    /// The form of dword `dword` of the root parameter at `place` in the
+    /// layout: 0 for a heap's; a constant's or table's user word, recorded
+    /// as read; missing for a root descriptor's. None past the layout.
+    pub(super) fn parameter_word(&mut self, place: usize, dword: u32) -> Option<Form> {
         let parameter = *self.native.layout.get(place)?;
         let kind = match parameter.kind {
             RootKind::ResourceHeap | RootKind::SamplerHeap => {

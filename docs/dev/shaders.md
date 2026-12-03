@@ -703,9 +703,9 @@ primitive id. The tests fail on each of eighteen bugs planted in the stage.
 `lower/` turns a program the front end has readied into the PC program,
 through the builder above. So far it takes compute programs, their control
 flow, the scalar ALU, the vector ALU's integer, float, 16-bit and packed
-operations, its moves, compares and the narrowing of doubles, and raw buffer
-accesses through the title's root views; any other instruction is turned
-away by its name.
+operations, its moves, compares and the narrowing of doubles, scalar memory,
+and raw buffer accesses through the title's root views and the views its
+tables and heap hold; any other instruction is turned away by its name.
 
 The blocks are walked in reverse postorder, and each machine instruction is
 emitted in turn into the PC block made for its console block. Every value of
@@ -982,10 +982,21 @@ as "a DPP lane shuffle".
 
 **Buffers.** `buffer.rs` lowers `buffer_load_dword` to `_dwordx4` and
 `buffer_store_dword` to `_dwordx4` through the resource the trace says the
-descriptor comes from. `descriptor.rs` makes that resource. So far it must
-be a descriptor the code builds around a root descriptor, which becomes the
-root view the host binds for that parameter: a raw SRV to read, a raw UAV to
-read and write. The byte is the sum of:
+descriptor comes from. `descriptor.rs` makes that resource:
+
+- A descriptor the code builds around a root descriptor is the root view the
+  host binds for that parameter: a raw SRV to read, a raw UAV to read and
+  write, a root CBV for constant rows.
+- A descriptor loaded from a table or the view heap is the view at its index
+  in the host's heap, which keeps the title's order: the table's start, the
+  user word the host fills with its byte offset in the heap (0 for the heap
+  itself), plus the load's address and the dwords before the descriptor, in
+  32-byte console descriptors. The handle is made once a block. Where the
+  host keeps raw twins, a raw access, or a constant buffer read from the
+  heap, goes to the twin of that slot, past the last title slot the last
+  twin.
+
+The byte is the sum of:
 
 - the immediate offset;
 - the offset VGPR;
@@ -1001,10 +1012,32 @@ the guard: lanes outside it keep the register's old value, or 0 where the
 program cannot have it. A store is made in a block that only the lanes in
 the guard enter.
 
-The lowering does not yet take constant buffers, typed and narrow accesses,
-atomics, or LDS and `tfe` accesses. Nor does it take descriptors loaded from
-tables, the heaps or memory, or the root views of a program with a spilled
-table, which reaches its views by address.
+The lowering does not yet take typed and narrow accesses, structured views,
+atomics, or LDS and `tfe` accesses. Nor does it take descriptors each lane
+fetches or chooses, or the root views of a program with a spilled table,
+which reaches its views by address.
+
+**Scalar memory.** `smem.rs` lowers `s_load_dword` to `_dwordx16` and
+`s_buffer_load_dword` to `_dwordx16`; every result is written without a
+guard, as the console's scalar loads ignore `EXEC`.
+
+| Load | Lowering |
+|---|---|
+| `s_load_*` from a table or a heap | Nothing: an instruction using the descriptor makes its handle where it uses it. The dwords are missing as numbers, "a descriptor read only as data" |
+| `s_load_*` from the code | The constant table, at the address's constant part and its computed value |
+| `s_load_*` from title memory | Refused, "a scalar load from title memory" |
+| `s_buffer_load_*` of a descriptor built around the code | The constant table, at the descriptor's address plus the load's offsets |
+| `s_buffer_load_*` of a view for reading or writing | Raw loads of one dword a call, or four with the wide-loads bit |
+| `s_buffer_load_*` of anything else | A constant buffer of 64 KiB: at a constant byte each 16-byte row is read once for the dwords in it; at a computed byte each dword reads its row and three selects pick its place |
+| `s_buffer_load_*` of a buffer picked from the heap with no used resource | Refused for now, "a scalar buffer picked from the heap" |
+
+A load's byte is its immediate offset, the descriptor's own offset and the
+scalar offset unless that is `null`. The constant table holds the code's
+words from the least address the trace places in the code, rounded down to
+a dword, to the code's end, as one constant array; a word past its end, or
+before its start, reads its last. A program with no address in its code has
+no table, "a code table", and one whose least address is past the code is
+refused as "a code table past the code".
 
 **Words the host fills.** Some values exist only once the host binds the
 program. Each is a user word past the layout's own dwords, listed in the
@@ -1082,6 +1115,16 @@ with 1/(2π) must give the card's dwords: 0x31183118 or 0x00003118 as
 `op_sel_hi` picks, and the float's bits 0x3E22F983 for the integer form;
 and an output modifier must scale a sum before clamp takes it. Each
 refusal must name its reason.
+
+The scalar memory tests run on WARP and on the card, tidied and untidied,
+with a root constant buffer or a root view for reading bound beside the lane
+programs' own view. Every lane must store what scalar buffer loads of one,
+two, four, eight and sixteen dwords read at constant bytes, across a row's
+end, and at bytes a root constant adds to, one dword a call and four; and
+what scalar loads read from the constant table at constant and computed
+bytes and past its end. Descriptors loaded from a table must make one heap
+handle and read the table's start as a user word, with and without raw
+twins, and each refusal must name its reason.
 
 The double tests hold the float `v_cvt_f32_f64` makes of each lane's two
 doubles to the nearest one, on WARP and on the card and folded on

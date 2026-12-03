@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use super::options::{HostFacts, LowerSwitches};
+use super::smem::CodeTable;
 use super::{LowerInput, LowerOutput, Refusal};
 use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
@@ -145,6 +146,12 @@ pub(super) struct Attempt<'a> {
     pub(super) edges: FastMap<(usize, usize), Block>,
     /// The block a lane cut off at a loop's limit leaves by, once made.
     pub(super) abort: Option<Block>,
+    /// The constant table after the code, or why there is none, once
+    /// asked for.
+    pub(super) code_table: Option<Result<CodeTable, &'static str>>,
+    /// The heap handles made, by the block made in, the descriptor load and
+    /// dword, and the resource properties.
+    pub(super) heap_handles: FastMap<(Block, Site, u32, [u32; 2]), dxil::Value>,
 }
 
 impl<'a> Attempt<'a> {
@@ -203,6 +210,8 @@ impl<'a> Attempt<'a> {
             counters: BTreeMap::new(),
             edges: FastMap::default(),
             abort: None,
+            code_table: None,
+            heap_handles: FastMap::default(),
         })
     }
 
@@ -337,6 +346,7 @@ impl<'a> Attempt<'a> {
                 self.vector(op)
             }
             Encoding::Mubuf | Encoding::Mtbuf => self.buffer(op),
+            Encoding::Smem => self.smem(op),
             Encoding::Flat | Encoding::Scratch => Err(FLAT),
             _ => Err(op.machine.name()),
         }

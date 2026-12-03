@@ -27,6 +27,10 @@ pub struct HostFacts {
     /// The float forms the host's own operations stand for, the bits of
     /// [`float_forms`]; 0 for none.
     pub float_forms: u32,
+    /// The view heap's slot of the raw twin of slot 0, a power of two
+    /// above every title slot, where the host keeps a raw view of each
+    /// slot's bytes at this base plus the slot; 0 for none.
+    pub raw_twins: u32,
 }
 
 /// The switches a lowering reads.

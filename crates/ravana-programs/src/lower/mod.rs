@@ -39,6 +39,9 @@ mod lanes;
 mod operand;
 pub mod options;
 mod scalar;
+mod smem;
+#[cfg(test)]
+mod smem_tests;
 #[cfg(test)]
 mod tests;
 mod vector;

@@ -145,7 +145,7 @@ impl Attempt<'_> {
 
     /// The `count` dwords at `at` of the buffer `handle`, loaded in the
     /// current block.
-    fn load_raw(&mut self, handle: dxil::Value, at: At, count: u8) -> Vec<dxil::Value> {
+    pub(super) fn load_raw(&mut self, handle: dxil::Value, at: At, count: u8) -> Vec<dxil::Value> {
         let types = self.out.types;
         let words = self.out.module.result_type(types.int);
         let function = self.out.module.operation(

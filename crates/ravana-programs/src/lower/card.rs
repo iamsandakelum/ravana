@@ -55,12 +55,35 @@ pub(super) const STORED: u32 = 6;
 /// of dwords stored.
 const BLOCK: u32 = 512;
 
+/// The bytes of a further root view's buffer at least: a constant buffer's
+/// whole declared size, so no read through it leaves the buffer.
+const EXTRA_BYTES: usize = 65_536;
+
+/// The root constants a program is given: the layout's own words and the
+/// host's words past them.
+const USER_WORDS: u32 = 16;
+
 /// The dwords of such a block.
 const BLOCK_DWORDS: usize = 128;
 
 /// How a program reads its root view, as its binding says: the kind and
 /// the stride; none without a binding.
 pub(super) type Reading = Option<(ResourceKind, u32)>;
+
+/// A root view a program reads besides its own: its kind, its root
+/// parameter's slot and user-data dword, and the dwords of the buffer the
+/// host binds to it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Extra<'a> {
+    /// What the program does with it.
+    pub(super) kind: ResourceKind,
+    /// Its root parameter's slot.
+    pub(super) slot: u8,
+    /// The user-data dword its address starts at.
+    pub(super) user_data: u8,
+    /// The dwords of its buffer.
+    pub(super) dwords: &'a [u32],
+}
 
 /// How a program builds its descriptor around the root view's address.
 #[derive(Debug, Clone, Copy)]
@@ -101,7 +124,12 @@ pub(super) fn descriptor(around: Around) -> Vec<u32> {
 
 /// The root parameter of `kind` at user data `user_data`, `dwords` long,
 /// in `slot`.
-const fn parameter(kind: RootKind, user_data: u8, dwords: u32, slot: u8) -> RootParameter {
+pub(super) const fn parameter(
+    kind: RootKind,
+    user_data: u8,
+    dwords: u32,
+    slot: u8,
+) -> RootParameter {
     RootParameter {
         kind,
         table_offset: 0,
@@ -116,7 +144,18 @@ const fn parameter(kind: RootKind, user_data: u8, dwords: u32, slot: u8) -> Root
 /// four dwords of root constants in s0 to s3 and a root view's address in
 /// s4 and s5, read as `binding` says: a kind and a stride.
 pub(super) fn viewing(words: &[u32], binding: Reading, threads: u32) -> native::Program {
-    native::Program {
+    viewing_with(words, binding, threads, &[])
+}
+
+/// As [`viewing`], with the root views `extras` besides, each address in
+/// the SGPRs of its user data.
+pub(super) fn viewing_with(
+    words: &[u32],
+    binding: Reading,
+    threads: u32,
+    extras: &[Extra<'_>],
+) -> native::Program {
+    let mut program = native::Program {
         stage: Stage::Cs,
         wave64: false,
         vgprs: VGPRS,
@@ -144,7 +183,32 @@ pub(super) fn viewing(words: &[u32], binding: Reading, threads: u32) -> native::
             threads: [threads, 1, 1],
         }),
         code: code(words),
+    };
+    let mut sgprs = 6;
+    for extra in extras {
+        program.layout.push(parameter(
+            RootKind::Descriptor,
+            extra.user_data,
+            2,
+            extra.slot,
+        ));
+        program.bindings.push(Binding {
+            kind: extra.kind,
+            root: RootKind::Descriptor,
+            table_offset: 0,
+            lower_bound: 0,
+            stride: 1,
+            descriptor_dwords: 4,
+            user_data: extra.user_data,
+            slot: extra.slot,
+        });
+        sgprs = sgprs.max(u32::from(extra.user_data) + 2);
     }
+    program.io = StageIo::Compute(Dispatch {
+        rsrc2: sgprs << 1,
+        threads: [threads, 1, 1],
+    });
+    program
 }
 
 /// `native` lowered with every clean-up pass on, or with none when
@@ -226,48 +290,88 @@ pub(super) fn ran(
     user_data: &[u32; 8],
     start: &[u32],
 ) -> Vec<u32> {
-    let program = program_on(gpu, output);
-    run(gpu, &program, user_data, start)
+    let program = program_on(gpu, output, &[]);
+    run(gpu, &program, user_data, start, &[])
 }
 
-/// `output`'s program made on `gpu`, eight root constants and the root
-/// view its parameters.
-fn program_on(gpu: &Gpu, output: &LowerOutput) -> ComputeProgram {
-    ComputeProgram::from_dxil(
-        gpu,
-        &signed(&output.finished.container),
-        &[
-            Root::Constants {
-                register: 0,
-                count: 8,
-            },
-            Root::View {
-                kind: RootView::Uav,
-                register: u32::from(SLOT),
-                space: ROOT_SPACE,
-            },
-        ],
-        false,
-    )
-    .unwrap()
+/// `output`'s program made on `gpu`, its root constants, the root view and
+/// the root views `extras` its parameters.
+fn program_on(gpu: &Gpu, output: &LowerOutput, extras: &[Extra<'_>]) -> ComputeProgram {
+    let mut parameters = vec![
+        Root::Constants {
+            register: 0,
+            count: USER_WORDS,
+        },
+        Root::View {
+            kind: RootView::Uav,
+            register: u32::from(SLOT),
+            space: ROOT_SPACE,
+        },
+    ];
+    parameters.extend(extras.iter().map(|extra| Root::View {
+        kind: root_view(extra.kind),
+        register: u32::from(extra.slot),
+        space: ROOT_SPACE,
+    }));
+    ComputeProgram::from_dxil(gpu, &signed(&output.finished.container), &parameters, false).unwrap()
 }
 
-/// The buffer's dwords after one group of `program` runs on `gpu` with
-/// `user_data` as its root constants and a buffer of `start`'s dwords as
-/// its root view.
-fn run(gpu: &mut Gpu, program: &ComputeProgram, user_data: &[u32; 8], start: &[u32]) -> Vec<u32> {
-    let bytes: Vec<u8> = start.iter().flat_map(|dword| dword.to_le_bytes()).collect();
+/// The host's kind of root view for a view of `kind`.
+const fn root_view(kind: ResourceKind) -> RootView {
+    match kind {
+        ResourceKind::Cbv => RootView::Cbv,
+        ResourceKind::Srv => RootView::Srv,
+        _ => RootView::Uav,
+    }
+}
+
+/// A buffer holding `dwords`, at least `least` bytes, on `gpu`.
+fn filled(gpu: &Gpu, dwords: &[u32], least: usize) -> Buffer {
+    let mut bytes: Vec<u8> = dwords
+        .iter()
+        .flat_map(|dword| dword.to_le_bytes())
+        .collect();
+    bytes.resize(bytes.len().max(least), 0);
     let size = u64::try_from(bytes.len()).unwrap();
     let buffer = Buffer::committed(gpu, MemoryKind::System, size, true).unwrap();
     assert!(buffer.write(0, &bytes));
+    buffer
+}
+
+/// The buffer's dwords after one group of `program` runs on `gpu` with
+/// `user_data` as its first root constants, the rest 0, a buffer of
+/// `start`'s dwords as its root view and the buffers of `extras` as
+/// theirs.
+fn run(
+    gpu: &mut Gpu,
+    program: &ComputeProgram,
+    user_data: &[u32; 8],
+    start: &[u32],
+    extras: &[Extra<'_>],
+) -> Vec<u32> {
+    let buffer = filled(gpu, start, 0);
+    let bytes = start.len() * 4;
+    let others: Vec<Buffer> = extras
+        .iter()
+        .map(|extra| filled(gpu, extra.dwords, EXTRA_BYTES))
+        .collect();
+    let mut constants = [0; USER_WORDS as usize];
+    constants[..user_data.len()].copy_from_slice(user_data);
     gpu.run(|commands| {
         commands.use_program(program);
-        commands.root_constants(0, user_data);
+        commands.root_constants(0, &constants);
         commands.root_uav(1, &buffer);
+        for ((index, extra), other) in (2..).zip(extras).zip(&others) {
+            match extra.kind {
+                ResourceKind::Cbv => commands.root_cbv(index, other),
+                ResourceKind::Srv => commands.root_srv(index, other),
+                _ => commands.root_uav(index, other),
+            }
+        }
         commands.dispatch(1, 1, 1);
     })
     .unwrap();
-    let mut after = vec![0; bytes.len()];
+    let mut after = vec![0; bytes];
     assert!(buffer.read(0, &mut after));
     after
         .as_chunks::<4>()
@@ -336,7 +440,19 @@ pub(super) fn lanes_ran(
     lanes: &[[u32; 4]],
     blocks: usize,
 ) -> Vec<Vec<u32>> {
-    let program = program_on(gpu, output);
+    lanes_ran_with(gpu, output, constants, lanes, blocks, &[])
+}
+
+/// As [`lanes_ran`], with the root views `extras` besides.
+pub(super) fn lanes_ran_with(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    constants: [u32; 4],
+    lanes: &[[u32; 4]],
+    blocks: usize,
+    extras: &[Extra<'_>],
+) -> Vec<Vec<u32>> {
+    let program = program_on(gpu, output, extras);
     let mut user_data = [0; 8];
     user_data[..4].copy_from_slice(&constants);
     let mut stored = Vec::with_capacity(lanes.len());
@@ -345,7 +461,7 @@ pub(super) fn lanes_ran(
         for (place, lane) in start.chunks_mut(4).zip(group) {
             place.copy_from_slice(lane);
         }
-        let after = run(gpu, &program, &user_data, &start);
+        let after = run(gpu, &program, &user_data, &start, extras);
         stored.extend((0..group.len()).map(|index| {
             (1..=blocks)
                 .flat_map(|block| {
