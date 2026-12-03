@@ -248,9 +248,20 @@ const VIEW_IN_PAGE: u32 = 0x40;
 /// An offset past the structure builder's bounds: 100 MiB.
 const PAST_BOUNDS: u32 = 100 << 20;
 
+/// The bytes of an element of a spilled program's root view.
+const ELEMENT: u32 = 16;
+
+/// The bit of a buffer instruction's first dword saying its address VGPR
+/// holds an index.
+const IDXEN: u32 = 1 << 13;
+
+/// The bit of a buffer instruction's first dword saying its address VGPR
+/// holds an offset.
+const OFFEN: u32 = 1 << 12;
+
 /// A compute program of `LANES` threads with a spilled user-data table,
 /// its table's address in s0 and s1, running `words`, its one root view at
-/// user data 16 a UAV.
+/// user data 16 a UAV of elements of [`ELEMENT`] bytes.
 fn spilled_program(words: &[u32]) -> native::Program {
     native::Program {
         stage: Stage::Cs,
@@ -264,7 +275,7 @@ fn spilled_program(words: &[u32]) -> native::Program {
             root: RootKind::Descriptor,
             table_offset: 0,
             lower_bound: 0,
-            stride: 1,
+            stride: ELEMENT,
             descriptor_dwords: 4,
             user_data: 16,
             slot: SPILLED_SLOT,
@@ -279,8 +290,9 @@ fn spilled_program(words: &[u32]) -> native::Program {
 
 /// A spilled program's root view reached in title memory: each lane reads
 /// its dword of the view, at page 1's byte 0x40, adds 0x1000 and writes it
-/// 0x200 bytes on, and reads 0 through the view moved past the builder's
-/// bounds, written past that.
+/// 0x200 bytes on, reads 0 through the view moved past the builder's
+/// bounds, written past that, and reads dword 2 of its element of 16
+/// bytes by index, written past that.
 #[test]
 fn spilled_root_views_reach_title_memory() {
     let [null, first, _] = copies();
@@ -318,6 +330,9 @@ fn spilled_root_views_reach_title_memory() {
         ],
         mubuf("buffer_store_dword", 2, 1, DESCRIPTOR, int(0), 0x200).to_vec(),
         mubuf("buffer_store_dword", 3, 1, DESCRIPTOR, int(0), 0x400).to_vec(),
+        indexed(mubuf("buffer_load_dword", 4, 0, DESCRIPTOR, int(0), 8)).to_vec(),
+        vec![sopp("s_waitcnt", 0)],
+        mubuf("buffer_store_dword", 4, 1, DESCRIPTOR, int(0), 0x600).to_vec(),
         vec![sopp("s_endpgm", 0)],
     ]
     .concat();
@@ -359,6 +374,17 @@ fn spilled_root_views_reach_title_memory() {
                 "lane {lane}"
             );
             assert_eq!(copy[view(0x400) + at], 0, "lane {lane}");
+            assert_eq!(
+                copy[view(0x600) + at],
+                first[view(0) + 4 * at + 2],
+                "lane {lane}"
+            );
         }
     }
+}
+
+/// The buffer instruction `words` addressed by an index in its address
+/// VGPR instead of an offset.
+const fn indexed([head, tail]: [u32; 2]) -> [u32; 2] {
+    [(head & !OFFEN) | IDXEN, tail]
 }

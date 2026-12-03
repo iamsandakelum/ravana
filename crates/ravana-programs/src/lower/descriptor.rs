@@ -422,6 +422,22 @@ impl<'a> Attempt<'a> {
         Ok(Resource { handle, offset })
     }
 
+    /// Whether `source` names a root view a program with a spilled table
+    /// reaches by address: a descriptor built around a root SRV or UAV.
+    pub(super) fn by_address(&self, source: &Source) -> bool {
+        let Source::Built { address, .. } = source else {
+            return false;
+        };
+        self.spilled
+            && self
+                .root_parameter(address)
+                .filter(|parameter| parameter.kind == RootKind::Descriptor)
+                .and_then(|parameter| self.root_binding(parameter))
+                .is_some_and(|binding| {
+                    matches!(binding.kind, ResourceKind::Srv | ResourceKind::Uav)
+                })
+    }
+
     /// The root view at root slot `slot` a descriptor built around `address`
     /// names, reached in title memory: the host's title address of the
     /// view plus the address's constant and computed parts, the offset's

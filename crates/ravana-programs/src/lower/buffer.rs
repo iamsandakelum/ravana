@@ -150,9 +150,9 @@ impl<'a> Attempt<'a> {
     /// where `unordered`: an index adds to the byte through elements of one
     /// byte; through a view picked from the heap with no entry of the
     /// program's, it adds itself times the stride the host's table gives
-    /// that slot; through a table entry of elements a whole number of
-    /// dwords long it adds itself times their size; any other index stays
-    /// one into a structured view.
+    /// that slot; through a table entry, or a root view reached by address,
+    /// of elements a whole number of dwords long it adds itself times their
+    /// size; any other index stays one into a structured view.
     ///
     /// # Errors
     ///
@@ -169,7 +169,8 @@ impl<'a> Attempt<'a> {
         let used = self.used(source);
         let (index, mut offset) = self.address(op, memory)?;
         let stride = used.map_or(0, |binding| binding.stride);
-        let table = matches!(source, Source::Loaded { .. }) && used.is_some();
+        let folded =
+            (matches!(source, Source::Loaded { .. }) && used.is_some()) || self.by_address(source);
         let picked = match source {
             Source::Loaded { load, first } if used.is_none() && self.heap_loaded(*load) => {
                 Some((*load, *first))
@@ -190,7 +191,7 @@ impl<'a> Attempt<'a> {
                 None
             }
             Some(_) if stride < 4 || !stride.is_multiple_of(4) => return Err(UNKNOWN_STRIDE),
-            Some(index) if table => {
+            Some(index) if folded => {
                 let stride = self.int(stride);
                 let bytes = self.binary(Binary::Mul, index, stride);
                 offset = Some(self.plus(offset, bytes));
