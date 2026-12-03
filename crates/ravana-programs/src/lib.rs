@@ -21,6 +21,7 @@ pub mod native;
 #[cfg(test)]
 mod node_test;
 pub mod pack;
+pub mod picked;
 pub mod prepare;
 pub mod signature;
 pub mod stage_io;
