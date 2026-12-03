@@ -381,7 +381,8 @@ impl<'a> Attempt<'a> {
 
     /// Lowers every block: a block for each reachable block, the counters
     /// of the loops, the input registers in the entry block, every block in
-    /// reverse postorder, then the joins.
+    /// reverse postorder, then the joins; at a dispatch counted in threads
+    /// the entry block leaves the program for a thread past the count.
     ///
     /// # Errors
     ///
@@ -412,7 +413,15 @@ impl<'a> Attempt<'a> {
             Some((start, end)) => (Some(start), Some(end)),
             None => (None, None),
         };
-        self.out.module.jump(entry, start.or(body).unwrap_or(entry));
+        let first = start.or(body);
+        match (self.counted_runs(), first) {
+            (Some(runs), Some(first)) => {
+                let leave = self.out.module.block();
+                self.out.module.ret(leave);
+                self.out.module.branch(entry, runs, first, leave);
+            }
+            _ => self.out.module.jump(entry, first.unwrap_or(entry)),
+        }
         match (end, body) {
             (Some(end), Some(first)) => self.out.module.jump(end, first),
             (Some(end), None) => self.out.module.ret(end),

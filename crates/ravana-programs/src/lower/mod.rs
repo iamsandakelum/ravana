@@ -27,6 +27,9 @@ mod clip_tests;
 mod compare;
 #[cfg(test)]
 mod compare_tests;
+mod counted;
+#[cfg(test)]
+mod counted_tests;
 mod cross;
 #[cfg(test)]
 mod cross_tests;
