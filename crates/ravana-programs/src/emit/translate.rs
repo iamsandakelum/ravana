@@ -10,6 +10,7 @@ use crate::dxil::container::Kind;
 use crate::emit::EmitError;
 use crate::emit::binding::UserWord;
 use crate::emit::console_signature::{self, ConsoleSignatures};
+use crate::emit::early_depth::{EARLY_DEPTH, EarlyDepth};
 use crate::emit::program::Finished;
 use crate::emit::samplers::StaticSampler;
 use crate::front::FrontError;
@@ -159,8 +160,9 @@ fn emitted(
 }
 
 /// One emission of `program`, readied as `prepared`, with `signatures`: the
-/// lowering, and the static samplers of its sampler words, comparing where
-/// the program compares.
+/// early test a pixel program is given decided, the lowering, the decision
+/// counted once the lowering succeeds, and the static samplers of its
+/// sampler words, comparing where the program compares.
 ///
 /// # Errors
 ///
@@ -171,6 +173,7 @@ fn emit(
     signatures: &ConsoleSignatures,
     options: &Options,
 ) -> Result<HostProgram, Refusal> {
+    let early = EarlyDepth::of_program(program, &signatures.outputs, options.switches.early_depth);
     let lowered = lower_program(&LowerInput {
         native: program,
         prepared,
@@ -178,6 +181,7 @@ fn emit(
         host: options.host,
         switches: options.switches,
     })?;
+    early.count(&EARLY_DEPTH);
     let comparisons = lowered.finished.comparisons;
     let static_samplers = (0_u32..)
         .zip(&lowered.samplers)

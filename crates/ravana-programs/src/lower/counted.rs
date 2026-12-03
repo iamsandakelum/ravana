@@ -13,13 +13,18 @@ use crate::front::ir::Program;
 use crate::front::user_table;
 use crate::native::{self, Stage, StageIo};
 
+/// The lanes of a console wave the host runs as one wave only where its
+/// waves are as wide.
+const WIDE: u32 = 64;
+
 /// The group width of `native`, whose program form is `ir`, when it is
-/// dispatched by a count of threads: a compute program whose group is wider
-/// than one thread along X and one thread along Y and Z, with a spilled
-/// user-data table, not in console waves of 64, whose two host waves of 32
-/// exchange and take every lane, and without `s_barrier`, as a group's
-/// barrier would wait for lanes that left; none for any other.
-pub(super) fn counted_width(native: &native::Program, ir: &Program) -> Option<u32> {
+/// dispatched by a count of threads on a host whose widest wave has
+/// `widest` lanes: a compute program whose group is wider than one thread
+/// along X and one thread along Y and Z, with a spilled user-data table,
+/// not in console waves of 64 on a host of narrower waves, whose two host
+/// waves exchange and take every lane, and without `s_barrier`, as a
+/// group's barrier would wait for lanes that left; none for any other.
+pub(super) fn counted_width(native: &native::Program, ir: &Program, widest: u32) -> Option<u32> {
     let StageIo::Compute(dispatch) = &native.io else {
         return None;
     };
@@ -33,7 +38,7 @@ pub(super) fn counted_width(native: &native::Program, ir: &Program) -> Option<u3
         && width > 1
         && height == 1
         && depth == 1
-        && !ir.wave64
+        && !(ir.wave64 && widest < WIDE)
         && !barrier
         && user_table::has_table(native))
     .then_some(width)
@@ -46,7 +51,7 @@ impl Attempt<'_> {
     /// relabelled, is below the host word's count, or the count is 0 for
     /// every thread; none for a program dispatched otherwise.
     pub(super) fn counted_runs(&mut self) -> Option<dxil::Value> {
-        let width = counted_width(self.native, self.ir)?;
+        let width = counted_width(self.native, self.ir, self.host.widest_wave)?;
         let limit = self.host_word(HostWord::DispatchThreads, 0, width);
         let int = self.out.types.int;
         let entry = self.out.entry;
