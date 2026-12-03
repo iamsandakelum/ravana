@@ -594,7 +594,7 @@ pub(super) fn walked_on<R>(
 
 /// The constant `form` is: a dword's bits, 0 or 1 for a bit, or why it is
 /// missing; none for a value that is not a constant.
-pub(super) fn constant_of(attempt: &Attempt<'_>, form: Option<Form>) -> Option<Expected> {
+pub(super) fn constant_in(attempt: &Attempt<'_>, form: Option<Form>) -> Option<Expected> {
     let bits = |made| attempt.out.module.int_value(made);
     match form? {
         Form::Number(made) => bits(made)
@@ -646,7 +646,7 @@ fn scalar_operations() {
                 let value = written(&prepared.program, site, register(code));
                 let form = attempt.values[value.0 as usize];
                 assert_eq!(
-                    constant_of(attempt, form),
+                    constant_in(attempt, form),
                     Some(expected),
                     "{} {:x?} {code}",
                     case.name,
@@ -671,7 +671,7 @@ fn program_counter() {
         for (code, expected) in [(D, 8), (D + 1, 0)] {
             let value = written(&prepared.program, site, register(code));
             let form = attempt.values[value.0 as usize];
-            assert_eq!(constant_of(attempt, form), Some(Ok(expected)));
+            assert_eq!(constant_in(attempt, form), Some(Ok(expected)));
         }
     });
 }

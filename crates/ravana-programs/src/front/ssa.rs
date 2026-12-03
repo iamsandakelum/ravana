@@ -115,7 +115,7 @@ pub(super) fn rename(program: &mut Program) {
     }
     program.inputs = inputs;
     program.values = next;
-    remove_trivial_phis(program);
+    prune_trivial_phis(program);
 }
 
 /// The value `register` has in `current`, or none yet.
@@ -251,7 +251,7 @@ fn trivial(replacements: &mut Replacements, phi: &Phi) -> Option<Value> {
 /// value, round after round in block order until none is left, then
 /// rewrites the remaining arguments and the reads. Returns the parent links
 /// read.
-fn remove_trivial_phis(program: &mut Program) -> usize {
+fn prune_trivial_phis(program: &mut Program) -> usize {
     let mut replacements = Replacements::new(program.values);
     let mut changed = true;
     while changed {
@@ -286,7 +286,7 @@ fn remove_trivial_phis(program: &mut Program) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::remove_trivial_phis;
+    use super::prune_trivial_phis;
     use crate::front::ir::{Block, Exit, Op, Phi, Program, Value};
     use crate::isa::effects::Register;
     use crate::isa::fields::Fields;
@@ -354,7 +354,7 @@ mod tests {
     fn removes_chained_trivial_phis() {
         for backwards in [false, true] {
             let mut program = chain(4096, backwards);
-            let steps = remove_trivial_phis(&mut program);
+            let steps = prune_trivial_phis(&mut program);
             assert!(program.blocks.iter().all(|block| block.phis.is_empty()));
             let reads: Vec<Value> = program
                 .blocks

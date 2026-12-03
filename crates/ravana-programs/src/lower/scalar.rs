@@ -145,7 +145,7 @@ impl Attempt<'_> {
     /// Whether `op` writes EXEC or a dword of a lane mask.
     fn writes_mask(&self, op: &Op) -> bool {
         op.writes.iter().any(|&(register, value)| {
-            register == EXEC_LOW || register == EXEC_HIGH || self.is_mask(value)
+            register == EXEC_LOW || register == EXEC_HIGH || self.followed_mask(value)
         })
     }
 

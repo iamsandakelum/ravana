@@ -328,7 +328,7 @@ impl Attempt<'_> {
         let ir = self.ir;
         let phi = &ir.blocks[join.block].phis[join.index];
         let numbers = !join.bit
-            && !self.is_mask(phi.value)
+            && !self.followed_mask(phi.value)
             && phi
                 .arguments
                 .iter()
@@ -387,7 +387,7 @@ impl Attempt<'_> {
             _ => {}
         }
         let compute = self.kind == Kind::Compute;
-        if unmade && !shape.bit && compute && self.is_mask(value) {
+        if unmade && !shape.bit && compute && self.followed_mask(value) {
             return Err(MASK_AS_DATA);
         }
         if shape.bit && compute && self.lanes.some_lane.contains_key(&value) {
@@ -401,7 +401,7 @@ impl Attempt<'_> {
     }
 
     /// Whether `value` is a dword of a lane mask the lane form follows.
-    pub(super) fn is_mask(&self, value: Value) -> bool {
+    pub(super) fn followed_mask(&self, value: Value) -> bool {
         self.lanes.masks.contains_key(&value) || self.lanes.highs.contains_key(&value)
     }
 
@@ -416,7 +416,7 @@ impl Attempt<'_> {
         if !seen.insert(value) || self.stale.contains(&value) {
             return true;
         }
-        if self.is_mask(value) && self.kind != Kind::Compute && !self.host_masks {
+        if self.followed_mask(value) && self.kind != Kind::Compute && !self.host_masks {
             return true;
         }
         let Some(&Def::Phi { block, index }) = self.defs.get(value.0 as usize) else {
