@@ -24,8 +24,8 @@ use crate::dxil::tests::signed;
 use crate::emit::console_signature::{ConsoleElement, ConsoleSignatures};
 use crate::emit::switches::Optimisation;
 use crate::encode::{
-    LITERAL, attribute, code, exp, int, mimg, smem, sop1, sopp, vgpr, vintrp, vop1, vop2, vop3,
-    vop3_three, vopc,
+    LITERAL, attribute, code, exp, int, mimg, smem, sop1, sop2, sopc, sopp, vgpr, vintrp, vop1,
+    vop2, vop3, vop3_three, vopc,
 };
 use crate::native::{self, Mesh, Output, PixelInput, ResourceKind, Stage, StageIo, Usage, Vertex};
 use crate::prepare::prepare;
@@ -507,8 +507,9 @@ fn refuses_halves_it_cannot_take() {
 
 /// A vertex program reading back the first lane of a VGPR holding a value
 /// alike in every lane, moved from an SGPR, takes the lane's own value
-/// and needs no other lane: it takes the validator; one reading the first
-/// lane of its vertex id is refused outside compute.
+/// and needs no other lane; one reading the first lane of its vertex id
+/// reads the host wave's first lane, its host wave standing for the
+/// console's: both take the validator.
 #[test]
 fn first_lane_of_a_value_alike_in_every_lane() {
     let read = |source: u32| {
@@ -533,12 +534,50 @@ fn first_lane_of_a_value_alike_in_every_lane() {
         output.finished.container
     );
     let varying = vertex_program(&read(0), &[(1, false)]);
-    let refusal = lowered(&varying, &signatures, false).unwrap_err();
-    assert_eq!(refusal.reason, "a cross-lane operation outside compute");
+    let output = lowered(&varying, &signatures, false).unwrap();
+    assert_eq!(
+        signed(&output.finished.container),
+        output.finished.container
+    );
+}
+
+/// A pixel program reading back the first lane of an interpolated value
+/// under a guard, the lanes past the host wave's sixteenth, reads the first
+/// lane of the guard's ballot, its helper lanes their own value: it takes
+/// the validator, tidied and untidied.
+#[test]
+fn pixel_reads_the_host_waves_first_lane() {
+    let words = [
+        interpolated(),
+        vop3("v_mbcnt_lo_u32_b32", 5, MINUS_ONE, int(0)).to_vec(),
+        vop3("v_mbcnt_hi_u32_b32", 5, MINUS_ONE, vgpr(5)).to_vec(),
+        vec![
+            vopc("v_cmp_lt_u32", int(16), 5),
+            sop1("s_and_saveexec_b64", 12, VCC_LOW),
+            vop1("v_readfirstlane_b32", 14, vgpr(2)),
+            vop1("v_mov_b32", 2, 14),
+            sop2("s_or_b64", EXEC_LOW, EXEC_LOW, 12),
+        ],
+        exp(TARGET, 0xF, [2, 3, 2, 3], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let native = pixel_program(&words);
+    let signatures = pixel_signatures(two_rows());
+    for untidied in [false, true] {
+        let output = lowered(&native, &signatures, untidied).unwrap();
+        assert_eq!(
+            signed(&output.finished.container),
+            output.finished.container
+        );
+    }
 }
 
 /// The scalar code of `EXEC`'s low dword.
 const EXEC_LOW: u32 = 126;
+
+/// The scalar code of VCC's low dword.
+const VCC_LOW: u32 = 106;
 
 /// The inline constant -1.
 const MINUS_ONE: u32 = 193;
@@ -882,5 +921,126 @@ fn mesh_counts_console_lanes() {
             signed(&output.finished.container),
             output.finished.container
         );
+    }
+}
+
+/// The SGPR pair a mask set in every lane or none is made in.
+const SELECT_MASK: u32 = 10;
+
+/// The words of a mesh program putting its wave's index in s9 and running
+/// `body`, then reading back the first lane of VGPR `source` and exporting
+/// it as a parameter row, with its position and a triangle.
+fn mesh_first_lane(body: Vec<u32>, source: u32) -> Vec<u32> {
+    [
+        vec![sop2("s_bfe_u32", 9, 3, LITERAL), 0x0004_0018],
+        body,
+        vec![
+            vop1("v_readfirstlane_b32", 12, vgpr(source)),
+            vop1("v_cvt_f32_u32", 6, 12),
+        ],
+        exp(PARAMETER, 0xF, [6, 6, 6, 6], false, false).to_vec(),
+        exported(POSITION),
+        vec![vop1("v_mov_b32", 7, LITERAL), 1 << 10 | 2 << 20],
+        exp(PRIMITIVE_TARGET, 0x1, [7, 7, 7, 7], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat()
+}
+
+/// The words putting the console lane of a mesh program in VGPR 8.
+fn mesh_lane() -> Vec<u32> {
+    [
+        vop3("v_mbcnt_lo_u32_b32", 8, MINUS_ONE, int(0)).to_vec(),
+        vop3("v_mbcnt_hi_u32_b32", 8, MINUS_ONE, vgpr(8)).to_vec(),
+    ]
+    .concat()
+}
+
+/// A mesh program in console waves of 64 lanes reads back the first lane of
+/// values alike in every lane as the lane's own: a select by a mask an SCC
+/// sets in every lane or none, the group's input, the arms of a branch on
+/// an SCC joined, and an accumulation into a value alike; these take the
+/// validator. A select by a compare of the lane, the arms of a branch on it
+/// joined, an accumulation into the lane and a sum reading it are refused,
+/// as its first lane may lie in the other host wave.
+#[test]
+fn mesh_reads_first_lanes_of_values_alike_in_every_lane() {
+    let alike = [
+        (
+            vec![
+                sopc("s_cmp_eq_u32", 9, int(0)),
+                sop2("s_cselect_b64", SELECT_MASK, EXEC_LOW, int(0)),
+            ]
+            .into_iter()
+            .chain(vop3_three("v_cndmask_b32", 6, int(0), int(1), SELECT_MASK))
+            .collect(),
+            6,
+        ),
+        (Vec::new(), 5),
+        (
+            vec![
+                sopc("s_cmp_eq_u32", 9, int(0)),
+                sopp("s_cbranch_scc1", 2),
+                vop1("v_mov_b32", 6, int(4)),
+                sopp("s_branch", 1),
+                vop1("v_mov_b32", 6, int(8)),
+            ],
+            6,
+        ),
+        (
+            vec![vop1("v_mov_b32", 6, 9), vop2("v_fmac_f32", 6, 9, 6)],
+            6,
+        ),
+    ];
+    let signatures = signatures();
+    for (body, source) in alike {
+        let mut native = mesh_program(&mesh_first_lane(body, source), 128);
+        native.wave64 = true;
+        for untidied in [false, true] {
+            let output = lowered(&native, &signatures, untidied).unwrap();
+            assert_eq!(
+                signed(&output.finished.container),
+                output.finished.container
+            );
+        }
+    }
+    let varying = [
+        [
+            mesh_lane(),
+            vec![
+                vopc("v_cmp_eq_u32", int(0), 8),
+                vop1("v_mov_b32", 7, int(1)),
+                vop2("v_cndmask_b32", 6, int(0), 7),
+            ],
+        ]
+        .concat(),
+        [
+            mesh_lane(),
+            vec![
+                vopc("v_cmp_gt_u32", int(16), 8),
+                vop1("v_mov_b32", 6, int(4)),
+                sop1("s_and_saveexec_b64", 12, VCC_LOW),
+                sopp("s_cbranch_execz", 1),
+                vop1("v_mov_b32", 6, int(8)),
+                sop2("s_or_b64", EXEC_LOW, EXEC_LOW, 12),
+            ],
+        ]
+        .concat(),
+        [
+            mesh_lane(),
+            vec![vop1("v_mov_b32", 6, vgpr(8)), vop2("v_fmac_f32", 6, 9, 7)],
+        ]
+        .concat(),
+        [
+            mesh_lane(),
+            vec![vop1("v_mov_b32", 6, vgpr(8)), vop2("v_add_f32", 6, 9, 6)],
+        ]
+        .concat(),
+    ];
+    for body in varying {
+        let mut native = mesh_program(&mesh_first_lane(body, 6), 128);
+        native.wave64 = true;
+        let refusal = lowered(&native, &signatures, false).unwrap_err();
+        assert_eq!(refusal.reason, "a cross-lane operation outside compute");
     }
 }

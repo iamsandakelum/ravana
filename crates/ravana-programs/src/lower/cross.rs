@@ -12,13 +12,14 @@ use super::attempt::{Attempt, Form};
 use super::scalar::field;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Predicate};
-use crate::front::ir::{Def, Op, Value};
+use crate::front::ir::{Def, Op, Site, Value};
 use crate::hash::FastSet;
 use crate::isa::Encoding;
-use crate::isa::effects::Register;
+use crate::isa::effects::{Register, effects};
 use crate::isa::fields::Field;
-use crate::lanes::bdd::Node;
+use crate::lanes::bdd::{Atom, Node};
 use crate::native::{Stage, StageIo};
+use crate::stage_io::Meaning;
 
 /// Why a cross-lane operation of a program other than compute is refused.
 const OUTSIDE_COMPUTE: &str = "a cross-lane operation outside compute";
@@ -56,6 +57,22 @@ const ALIKE_VALUES: usize = 4096;
 /// The registers of `EXEC`, which every vector operation reads.
 const EXEC_DWORDS: [Register; 2] = [Register::scalar(126), Register::scalar(127)];
 
+/// The loads whose result is alike in every lane where their address is.
+const ALIKE_LOADS: [&str; 3] = ["buffer_load", "tbuffer_load", "global_load"];
+
+/// The vector instructions that add into their destination's old value.
+const ACCUMULATING: [&str; 6] = [
+    "v_fmac",
+    "v_mac",
+    "v_pk_fmac",
+    "v_dot2c",
+    "v_dot4c",
+    "v_dot8c",
+];
+
+/// The lanes of a ballot's dword.
+const BALLOT_LANES: u32 = 32;
+
 /// Whether `op` reads or writes other lanes: a cross-lane operation, a
 /// lane swizzle or permute through the data share, or a DPP read of
 /// source 0.
@@ -80,6 +97,9 @@ impl Attempt<'_> {
         }
         if name == "v_readfirstlane_b32" && (self.waterfall_read(op) || self.alike_source(op)) {
             return Some(self.own_lane(op));
+        }
+        if name == "v_readfirstlane_b32" && matches!(self.native.stage, Stage::Vs | Stage::Ps) {
+            return Some(self.host_first_lane(op));
         }
         if name.starts_with("v_mbcnt") && matches!(self.native.stage, Stage::Vs | Stage::Ps) {
             return Some(self.host_count_below(op, name == "v_mbcnt_lo_u32_b32"));
@@ -158,6 +178,61 @@ impl Attempt<'_> {
         };
         self.write_scalars(op, read);
         Ok(())
+    }
+
+    /// Lowers a vertex or pixel program's `v_readfirstlane_b32`, whose host
+    /// wave stands for the console's: the value of the host wave's first
+    /// lane under the guard, of either dword of its ballot, or of its first
+    /// lane where the guard holds in none; a pixel program's helper lanes
+    /// take their own value, as the console's whole-quad mode keeps them in
+    /// the loops that read the first lane while the host's wave operations
+    /// leave them out; into an SGPR without a guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the source or the guard is missing.
+    fn host_first_lane(&mut self, op: &Op) -> Result<(), &'static str> {
+        let value = self.dword(op, field(op, 0)?, 0)?;
+        let first = self.wave_operation(Operation::WaveReadLaneFirst, &[value]);
+        let read = match self.guard()? {
+            None => first,
+            Some(guard) => {
+                let [low, high] = self.ballot_words(guard);
+                let none = self.int(0);
+                let in_low = self.compare(Predicate::Ne, low, none);
+                let words = self.binary(Binary::Or, low, high);
+                let any = self.compare(Predicate::Ne, words, none);
+                let lowest = self.unary(Operation::FirstbitLo, low);
+                let highest = self.unary(Operation::FirstbitLo, high);
+                let past = self.int(BALLOT_LANES);
+                let highest = self.binary(Binary::Add, highest, past);
+                let lowest = self.select(in_low, lowest, highest);
+                let own = self.lane_index();
+                let lane = self.select(any, lowest, own);
+                let read = self.read_lane_at(value, lane);
+                self.select(any, read, first)
+            }
+        };
+        let read = if self.native.stage == Stage::Ps {
+            let helper = self.helper_lane();
+            self.select(helper, value, read)
+        } else {
+            read
+        };
+        self.write_scalars(op, read);
+        Ok(())
+    }
+
+    /// Whether the pixel is a helper lane, in the current block.
+    fn helper_lane(&mut self) -> dxil::Value {
+        let bit = self.out.types.bit;
+        let function = self
+            .out
+            .module
+            .operation(Operation::IsHelperLane, bit, bit, &[]);
+        self.out
+            .module
+            .call_operation(self.current, function, Operation::IsHelperLane, &[])
     }
 
     /// Lowers `v_writelane_b32`: source 0 in the lane source 1 names, its
@@ -327,13 +402,9 @@ impl Attempt<'_> {
     }
 
     /// Whether `value` is alike in every lane of the console wave: every
-    /// value its VGPR sources reach, at most a bound of them, is a
-    /// scalar's, an input SGPR's, or the result of a vector operation no
-    /// guard narrows, with no lane shuffle or part-dword selection, that
-    /// reads no lane mask; such an operation writes every lane, so its
-    /// destination's old value does not count. The compiler keeps
-    /// wave-uniform data in VGPRs so and takes it back with
-    /// `v_readfirstlane_b32`.
+    /// value its VGPR sources reach, at most a bound of them, is alike by
+    /// its input, join or write. The compiler keeps wave-uniform data in
+    /// VGPRs so and takes it back with `v_readfirstlane_b32`.
     fn alike(&self, value: Value) -> bool {
         let mut seen = FastSet::default();
         let mut pending = vec![value];
@@ -344,64 +415,143 @@ impl Attempt<'_> {
             if seen.len() > ALIKE_VALUES {
                 return false;
             }
-            let op = match self.defs.get(value.0 as usize) {
-                Some(Def::Input(register))
-                    if !register.is_vector() && *register != Register::SCC =>
-                {
-                    continue;
-                }
-                Some(&Def::Op { site, .. }) => {
-                    let ir = self.ir;
-                    match ir
-                        .blocks
-                        .get(site.block)
-                        .and_then(|block| block.ops.get(site.op))
-                    {
-                        Some(op) => (site, op),
-                        None => return false,
-                    }
-                }
-                _ => return false,
+            let alike = match self.defs.get(value.0 as usize) {
+                Some(&Def::Input(register)) => self.alike_input(register, value),
+                Some(&Def::Phi { block, index }) => self.alike_join(block, index, &mut pending),
+                Some(&Def::Op { site, .. }) => self.alike_write(site, &mut pending),
+                _ => false,
             };
-            let (site, op) = op;
-            let name = op.machine.name();
-            match op.machine.encoding {
-                Encoding::Sop1
-                | Encoding::Sop2
-                | Encoding::Sopc
-                | Encoding::Sopk
-                | Encoding::Smem => {}
-                Encoding::Vop1 | Encoding::Vop2 | Encoding::Vop3 | Encoding::Vop3p => {
-                    let plain = op.fields.modifiers.dpp.is_none()
-                        && op.fields.modifiers.sdwa.is_none()
-                        && !name.starts_with("v_mbcnt")
-                        && !name.starts_with("v_cmpx")
-                        && !name.contains("lane");
-                    let guarded = self
-                        .lanes
-                        .guards
-                        .get(site.block)
-                        .and_then(|guards| guards.get(site.op))
-                        .copied()
-                        .flatten()
-                        .is_some_and(|node| node != Node::TRUE);
-                    if !plain || guarded {
-                        return false;
-                    }
-                    let written =
-                        |register: Register| op.writes.iter().any(|&(at, _)| at == register);
-                    for &(register, read) in &op.reads {
-                        if register.is_vector() && !written(register) {
-                            pending.push(read);
-                        } else if !EXEC_DWORDS.contains(&register) && self.is_mask(read) {
-                            return false;
-                        }
-                    }
-                }
-                _ => return false,
+            if !alike {
+                return false;
             }
         }
         true
+    }
+
+    /// Whether the input register `register`, entering as `value`, holds
+    /// the same in every lane: an SGPR other than SCC, a VGPR the stage
+    /// loads nothing into, which starts at 0, or the mesh group's.
+    fn alike_input(&self, register: Register, value: Value) -> bool {
+        if !register.is_vector() {
+            return register != Register::SCC;
+        }
+        matches!(self.io.inputs.get(&value), None | Some(Meaning::MeshGroup))
+    }
+
+    /// Whether the VGPR join `index` of `block` is alike where its
+    /// arguments are, which go to `pending`: every predecessor reached is
+    /// one every lane of the console wave runs or none does, by SCCs alone,
+    /// and none closes a loop, so the whole wave enters the join from one
+    /// of them.
+    fn alike_join(&self, block: usize, index: usize, pending: &mut Vec<Value>) -> bool {
+        let ir = self.ir;
+        let Some(join) = ir.blocks.get(block) else {
+            return false;
+        };
+        let Some(phi) = join.phis.get(index) else {
+            return false;
+        };
+        let here = self.place.get(block).copied().unwrap_or(usize::MAX);
+        for (&predecessor, &argument) in join.predecessors.iter().zip(&phi.arguments) {
+            let place = self.place.get(predecessor).copied().unwrap_or(usize::MAX);
+            if place == usize::MAX {
+                continue;
+            }
+            let every = self
+                .lanes
+                .reach
+                .get(predecessor)
+                .is_some_and(|&reach| self.by_sccs(reach));
+            if place >= here || !every {
+                return false;
+            }
+            pending.push(argument);
+        }
+        true
+    }
+
+    /// Whether the write at `site` is alike where the VGPR values it reads
+    /// are, which go to `pending`: a scalar instruction's; or one no guard
+    /// narrows of a vector operation with no lane shuffle, part-dword
+    /// selection or lane operation, or of a load from an address, whose
+    /// masks read are alike. Such a write reaches every lane, so its
+    /// destination's old value counts only where an operand names it, or
+    /// the instruction accumulates into it or keeps a half of it.
+    fn alike_write(&self, site: Site, pending: &mut Vec<Value>) -> bool {
+        let ir = self.ir;
+        let Some(op) = ir
+            .blocks
+            .get(site.block)
+            .and_then(|block| block.ops.get(site.op))
+        else {
+            return false;
+        };
+        let name = op.machine.name();
+        let plain = match op.machine.encoding {
+            Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk | Encoding::Smem => {
+                return true;
+            }
+            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vop3 | Encoding::Vop3p => {
+                op.fields.modifiers.dpp.is_none()
+                    && op.fields.modifiers.sdwa.is_none()
+                    && !name.starts_with("v_mbcnt")
+                    && !name.starts_with("v_cmpx")
+                    && !name.contains("lane")
+            }
+            Encoding::Mubuf | Encoding::Mtbuf | Encoding::Global => {
+                ALIKE_LOADS.iter().any(|load| name.starts_with(load))
+            }
+            _ => false,
+        };
+        let guarded = self
+            .lanes
+            .guards
+            .get(site.block)
+            .and_then(|guards| guards.get(site.op))
+            .copied()
+            .flatten()
+            .is_some_and(|node| node != Node::TRUE);
+        if !plain || guarded {
+            return false;
+        }
+        let Ok(Some(access)) = effects(&op.machine, &op.fields, ir.wave64, ir.vgprs) else {
+            return false;
+        };
+        let keeps = keeps_old(name);
+        for &(register, read) in &op.reads {
+            if register.is_vector() {
+                if keeps || access.reads.contains(&register) {
+                    pending.push(read);
+                }
+            } else if !EXEC_DWORDS.contains(&register)
+                && self.is_mask(read)
+                && !self.alike_mask(read)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether the mask dword `value` has the same bit in every lane: its
+    /// lane boolean tests only SCCs.
+    fn alike_mask(&self, value: Value) -> bool {
+        let lanes = self.lanes;
+        let low = lanes.highs.get(&value).copied().unwrap_or(value);
+        lanes
+            .masks
+            .get(&low)
+            .is_some_and(|&node| self.by_sccs(node))
+    }
+
+    /// Whether the lane boolean `node` tests only SCCs, so holds in every
+    /// lane or none.
+    fn by_sccs(&self, node: Node) -> bool {
+        let store = &self.lanes.store;
+        store
+            .support(node)
+            .into_iter()
+            .all(|variable| matches!(store.atom_of(variable), Some((Atom::Uniform(_), _))))
     }
 
     /// Records `value` as every dword `op` writes, without a guard.
@@ -531,4 +681,25 @@ impl Attempt<'_> {
             None => scaled,
         }
     }
+}
+
+/// Whether the vector instruction `name` reads its destination's old
+/// value: it adds into it, or writes a half of it, a 16-bit result not
+/// packed or a 16-bit load, and keeps the other.
+fn keeps_old(name: &str) -> bool {
+    if ACCUMULATING.iter().any(|prefix| name.starts_with(prefix)) || name.contains("_d16") {
+        return true;
+    }
+    if name.starts_with("v_pk_") || name.contains("_pk") || name.starts_with("v_pack") {
+        return false;
+    }
+    name.split('_')
+        .skip(2)
+        .find(|part| {
+            let mut characters = part.chars();
+            matches!(characters.next(), Some('f' | 'i' | 'u' | 'b'))
+                && !characters.as_str().is_empty()
+                && characters.all(|digit| digit.is_ascii_digit())
+        })
+        .is_some_and(|part| part.ends_with("16"))
 }

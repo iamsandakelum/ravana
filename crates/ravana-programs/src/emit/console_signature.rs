@@ -14,6 +14,9 @@ use crate::{ShaderError, span, u32_at};
 /// The validation data's code of a vertex program.
 const VERTEX_STAGE: u8 = 1;
 
+/// The validation data's code of a mesh program.
+const MESH_STAGE: u8 = 13;
+
 /// The least runtime info that holds the stage and the element counts.
 const LEAST_RUNTIME_INFO: usize = 36;
 
@@ -56,7 +59,8 @@ pub struct ConsoleSignatures {
 /// The signatures of the program of `kind` in the console's `container`:
 /// its parts' elements, none for a part it lacks; the default
 /// interpolation on a pixel program's inputs and on other programs'
-/// outputs; a vertex program's output modes from its validation data;
+/// outputs; a vertex or mesh program's output modes from its validation
+/// data;
 /// positions read at the centroid by a pixel program writing conservative
 /// depth; and the primitives, constant, without their id and cull flag.
 ///
@@ -75,7 +79,7 @@ pub fn read(container: &Container<'_>, kind: Kind) -> Result<ConsoleSignatures, 
         let element = &mut console.element;
         element.interpolation = default_interpolation(element.semantic, element.component);
     }
-    if kind == Kind::Vertex
+    if matches!(kind, Kind::Vertex | Kind::Mesh)
         && let Some(validation) = container.part(Tag::PSV0)
     {
         output_modes(validation, &mut outputs)?;
@@ -193,11 +197,11 @@ pub const fn default_interpolation(semantic: Semantic, component: Component) -> 
     }
 }
 
-/// Gives a console vertex program's `outputs` the interpolation its
-/// validation data `validation` records: each allocated output record's
-/// mode goes to the outputs of its kind on its rows that start at its
-/// column and are as wide. Nothing changes unless the data is a vertex
-/// program's with outputs.
+/// Gives a console vertex or mesh program's `outputs` the interpolation
+/// its validation data `validation` records: each allocated output
+/// record's mode goes to the outputs of its kind on its rows that start at
+/// its column and are as wide. Nothing changes unless the data is a vertex
+/// or mesh program's with outputs.
 ///
 /// # Errors
 ///
@@ -221,7 +225,7 @@ pub fn output_modes(validation: &[u8], outputs: &mut [ConsoleElement]) -> Result
     else {
         return Ok(());
     };
-    if size < LEAST_RUNTIME_INFO || stage != VERTEX_STAGE || count == 0 {
+    if size < LEAST_RUNTIME_INFO || !matches!(stage, VERTEX_STAGE | MESH_STAGE) || count == 0 {
         return Ok(());
     }
     let mut at = 4 + size;

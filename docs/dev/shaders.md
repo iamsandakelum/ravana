@@ -618,9 +618,11 @@ interpolation:
 - float values, barycentrics and clip and cull distances perspective-correct;
 - integer values and the front face constant.
 
-A vertex program's outputs then take the modes the console's `PSV0` records,
-matched by kind, row and columns, since a float there can be explicitly
-constant. A pixel program writing conservative depth reads its position at the
+A vertex or mesh program's outputs then take the modes the console's `PSV0`
+records, matched by kind, row and columns, since a float there can be
+explicitly constant; elements packed into one row must share a mode, and a
+mesh program's defaults alone can mix a constant integer and a
+perspective-correct float in a row, which the validator refuses. A pixel program writing conservative depth reads its position at the
 centroid. A mesh program's per-primitive outputs are constant, without the
 primitive id and the cull flag.
 
@@ -1131,20 +1133,41 @@ program in waves of 32 lanes, each console wave one host wave:
 | Instruction | Lowering |
 |---|---|
 | `v_readlane_b32` | `WaveReadLaneAt` of the value at the lane source 1 names, modulo 32, into an SGPR without a guard |
-| `v_readfirstlane_b32` | the lane's own value for a waterfall loop's read or a value alike in every lane, in any stage and wave; else `WaveReadLaneFirst`, or under a guard the first lane of its ballot, `FirstbitLo`, read with `WaveReadLaneAt`, into an SGPR without a guard |
+| `v_readfirstlane_b32` | the lane's own value for a waterfall loop's read or a value alike in every lane, in any stage and wave; else `WaveReadLaneFirst`, or under a guard the first lane of its ballot, `FirstbitLo`, read with `WaveReadLaneAt`, into an SGPR without a guard; in a vertex or pixel program the same of the host wave, below |
 | `v_writelane_b32` | the value in the lane source 1 names, the old value elsewhere, without a guard |
 | `v_mbcnt_lo_u32_b32` | the bits of the mask below the lane counted, plus source 1, under the guard |
 | `v_mbcnt_hi_u32_b32` | source 1, as no lane of a wave of 32 has high bits below it |
 | `v_permlane16_b32`, `v_permlanex16_b32` | source 0 of the lane of the row of 16, or of the other row for `x16`, that nibble (lane mod 16) of the selector in sources 1 and 2 picks, under the guard |
 
 A value is alike in every lane of the console wave when every value its
-VGPR sources reach is a scalar's, an input SGPR's, or the result of a
-vector operation no guard narrows, with no lane shuffle, part-dword
-selection or lane operation, that reads no lane mask; such an operation
-writes every lane, so its destination's old value does not count. The
-console's compiler keeps wave-uniform data in VGPRs and takes it back with
-`v_readfirstlane_b32`; that read is then the lane's own value and needs no
-other lane, which a program of any stage or wave may have.
+VGPR sources reach is:
+
+- a scalar's, an input SGPR's, a VGPR the stage loads nothing into (0), or
+  the mesh group's input;
+- a join whose every predecessor all lanes enter or none, by SCCs alone,
+  and none of them closing a loop, so the whole wave comes from one;
+- the result of a vector operation or a buffer or global load that no
+  guard narrows, with no lane shuffle, part-dword selection or lane
+  operation, whose masks read are set in every lane or none by SCCs
+  alone (a select of `EXEC` or 0 by a scalar compare, say). Such an
+  operation writes every lane, so its destination's old value counts only
+  where an operand names it, or it adds into it (`v_fmac`, `v_mac`, the
+  `c` dot products) or keeps a half of it (16-bit results, `_d16` loads).
+
+The console's compiler keeps wave-uniform data in VGPRs and takes it back
+with `v_readfirstlane_b32`: a mesh program its output counts, which it
+selects by masks of `EXEC` or 0 and reads back for the allocation message,
+and pixel programs values loaded from constant addresses. That read is
+then the lane's own value and needs no other lane, which a program of any
+stage or wave may have.
+
+A vertex or pixel program's first-lane read of a value that differs between
+lanes reads its host wave's: the first lane of the guard's ballot, of
+either dword, or the host wave's first lane where the guard holds in none.
+A pixel program's helper lanes take their own value: the console's
+whole-quad mode keeps them in a loop that reads the first lane, while the
+host's wave operations leave them out, and a loop of helper lanes alone
+would find no lane to match.
 
 `shuffle.rs` lowers the permlanes and DPP, which reads source 0 of a
 vector operation from another lane: in a row of 16 by a quad permutation,
