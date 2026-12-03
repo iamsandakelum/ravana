@@ -1,0 +1,281 @@
+//! Cross-lane operations of a compute program in waves of 32 lanes, each
+//! console wave one host wave: a read of one lane's value, a read of the
+//! first lane under the guard, a write to one lane, and the count of a
+//! mask's bits below the lane. The console lane is the host lane; such a
+//! program's thread ids are relabelled so the two agree. A program in
+//! waves of 64 lanes waits for the halves' exchange.
+
+use super::attempt::{Attempt, Form};
+use super::scalar::field;
+use crate::dxil::op::Operation;
+use crate::dxil::{self, Binary, Predicate};
+use crate::front::ir::Op;
+use crate::isa::effects::Register;
+use crate::isa::fields::Field;
+use crate::native::{Stage, StageIo};
+
+/// Why a cross-lane operation of a program other than compute is refused.
+const OUTSIDE_COMPUTE: &str = "a cross-lane operation outside compute";
+
+/// Why a cross-lane operation of a program in waves of 64 is refused.
+const WIDE_WAVE: &str = "a cross-lane operation in a wave of 64";
+
+/// The cross-lane operations lowered.
+const CROSS_LANE: [&str; 5] = [
+    "v_readlane_b32",
+    "v_readfirstlane_b32",
+    "v_writelane_b32",
+    "v_mbcnt_lo_u32_b32",
+    "v_mbcnt_hi_u32_b32",
+];
+
+/// The lanes of a wave, less one, as a mask of a lane index.
+const LANE_MASK: u32 = 31;
+
+/// Whether the instruction `name` reads or writes other lanes.
+pub(super) fn reads_lanes(name: &str) -> bool {
+    CROSS_LANE.contains(&name)
+}
+
+impl Attempt<'_> {
+    /// Lowers `op` if it is a cross-lane operation.
+    ///
+    /// # Errors
+    ///
+    /// Refuses one outside a compute program or in waves of 64 lanes, and
+    /// returns why a source, the destination's old value or the guard is
+    /// missing.
+    pub(super) fn cross_lane(&mut self, op: &Op, name: &str) -> Option<Result<(), &'static str>> {
+        if !reads_lanes(name) {
+            return None;
+        }
+        if self.native.stage != Stage::Cs {
+            return Some(Err(OUTSIDE_COMPUTE));
+        }
+        if self.ir.wave64 {
+            return Some(Err(WIDE_WAVE));
+        }
+        Some(match name {
+            "v_readlane_b32" => self.read_lane(op),
+            "v_readfirstlane_b32" => self.read_first_lane(op),
+            "v_writelane_b32" => self.write_lane(op),
+            _ => self.count_below(op, name == "v_mbcnt_lo_u32_b32"),
+        })
+    }
+
+    /// Lowers `v_readlane_b32`: the value source 0 holds in the lane
+    /// source 1 names, its index taken modulo the wave, into an SGPR
+    /// without a guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns why a source is missing.
+    fn read_lane(&mut self, op: &Op) -> Result<(), &'static str> {
+        let value = self.dword(op, field(op, 0)?, 0)?;
+        let lane = self.dword(op, field(op, 1)?, 0)?;
+        let lane = self.masked(lane, LANE_MASK);
+        let read = self.read_lane_at(value, lane);
+        self.write_scalars(op, read);
+        Ok(())
+    }
+
+    /// Lowers `v_readfirstlane_b32`: a waterfall loop's read gives the
+    /// lane's own value; else the value of the first lane the guard holds
+    /// in, or of the wave's first lane without one, into an SGPR without a
+    /// guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the source or the guard is missing.
+    fn read_first_lane(&mut self, op: &Op) -> Result<(), &'static str> {
+        let value = self.dword(op, field(op, 0)?, 0)?;
+        let waterfall = op
+            .writes
+            .iter()
+            .any(|(_, written)| self.trace.waterfall.reads.contains(written));
+        if waterfall {
+            self.write_scalars(op, value);
+            return Ok(());
+        }
+        let first = self.wave_operation(Operation::WaveReadLaneFirst, &[value]);
+        let read = match self.guard()? {
+            None => first,
+            Some(guard) => {
+                let ballot = self.ballot(guard);
+                let none = self.int(0);
+                let any = self.compare(Predicate::Ne, ballot, none);
+                let lowest = self.unary(Operation::FirstbitLo, ballot);
+                let own = self.lane_index();
+                let lane = self.select(any, lowest, own);
+                let read = self.read_lane_at(value, lane);
+                self.select(any, read, first)
+            }
+        };
+        self.write_scalars(op, read);
+        Ok(())
+    }
+
+    /// Lowers `v_writelane_b32`: source 0 in the lane source 1 names, its
+    /// index taken modulo the wave, the destination's old value in the
+    /// others, without a guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns why a source is missing, and refuses a destination other
+    /// than a VGPR by the instruction's name.
+    fn write_lane(&mut self, op: &Op) -> Result<(), &'static str> {
+        let Some(Field::Vector { register, .. }) = op.fields.destination else {
+            return Err(op.machine.name());
+        };
+        let value = self.dword(op, field(op, 0)?, 0)?;
+        let lane = self.dword(op, field(op, 1)?, 0)?;
+        let lane = self.masked(lane, LANE_MASK);
+        let own = self.lane_index();
+        let here = self.compare(Predicate::Eq, own, lane);
+        let register = Register::vector(u16::from(register));
+        let old = self.kept(op, register);
+        let made = self.select(here, value, old);
+        self.write_vgpr(op, register, made, None);
+        Ok(())
+    }
+
+    /// Lowers `v_mbcnt_lo_u32_b32` when `low`, else `_hi`: the bits of
+    /// source 0 below the lane, of the low dword's lanes or the high one's,
+    /// counted and added to source 1, under the guard. In a wave of 32 no
+    /// lane is below a high dword's lane.
+    ///
+    /// # Errors
+    ///
+    /// Returns why a source or the guard is missing.
+    fn count_below(&mut self, op: &Op, low: bool) -> Result<(), &'static str> {
+        let mask = self.dword(op, field(op, 0)?, 0)?;
+        let addend = self.dword(op, field(op, 1)?, 0)?;
+        let made = if low {
+            let lane = self.lane_index();
+            let one = self.int(1);
+            let bit = self.binary(Binary::Shl, one, lane);
+            let below = self.binary(Binary::Sub, bit, one);
+            let kept = self.binary(Binary::And, mask, below);
+            let count = self.unary(Operation::Countbits, kept);
+            self.binary(Binary::Add, count, addend)
+        } else {
+            addend
+        };
+        let Some(Field::Vector { register, .. }) = op.fields.destination else {
+            return Err(op.machine.name());
+        };
+        let guard = self.guard()?;
+        self.write_vgpr(op, Register::vector(u16::from(register)), made, guard);
+        Ok(())
+    }
+
+    /// Records `value` as every dword `op` writes, without a guard.
+    fn write_scalars(&mut self, op: &Op, value: dxil::Value) {
+        for &(_, written) in &op.writes {
+            self.set(written, Form::Number(value));
+        }
+    }
+
+    /// The value `value` holds in lane `lane`, read in the current block.
+    fn read_lane_at(&mut self, value: dxil::Value, lane: dxil::Value) -> dxil::Value {
+        self.wave_operation(Operation::WaveReadLaneAt, &[value, lane])
+    }
+
+    /// The host lane's index in its wave, read in the current block.
+    pub(super) fn lane_index(&mut self) -> dxil::Value {
+        self.wave_operation(Operation::WaveGetLaneIndex, &[])
+    }
+
+    /// The wave operation `operation` of the dwords `arguments`, in the
+    /// current block.
+    fn wave_operation(&mut self, operation: Operation, arguments: &[dxil::Value]) -> dxil::Value {
+        let int = self.out.types.int;
+        let parameters = vec![int; arguments.len()];
+        let function = self.out.module.operation(operation, int, int, &parameters);
+        self.out
+            .module
+            .call_operation(self.current, function, operation, arguments)
+    }
+
+    /// The lanes of the wave in which `bit` holds, the low dword of their
+    /// ballot.
+    fn ballot(&mut self, bit: dxil::Value) -> dxil::Value {
+        let types = self.out.types;
+        let four = self.out.module.four_type();
+        let function =
+            self.out
+                .module
+                .operation(Operation::WaveActiveBallot, types.void, four, &[types.bit]);
+        let ballot = self.out.module.call_operation(
+            self.current,
+            function,
+            Operation::WaveActiveBallot,
+            &[bit],
+        );
+        self.out.module.extract(self.current, ballot, 0)
+    }
+
+    /// Component `component` of the thread's id in its group for a program
+    /// reading other lanes: the thread whose flat id is the wave's first
+    /// flat id, rounded down to the wave, plus the host lane, so the host
+    /// lane is the console lane; made in the entry block.
+    pub(super) fn console_thread(&mut self, component: u8) -> dxil::Value {
+        let entry = self.out.entry;
+        let int = self.out.types.int;
+        let threads = match &self.native.io {
+            StageIo::Compute(dispatch) => dispatch.threads,
+            _ => [1, 1, 1],
+        };
+        let flat = {
+            let function =
+                self.out
+                    .module
+                    .operation(Operation::FlattenedThreadIdInGroup, int, int, &[]);
+            self.out.module.call_operation(
+                entry,
+                function,
+                Operation::FlattenedThreadIdInGroup,
+                &[],
+            )
+        };
+        let first = {
+            let function =
+                self.out
+                    .module
+                    .operation(Operation::WaveReadLaneFirst, int, int, &[int]);
+            self.out
+                .module
+                .call_operation(entry, function, Operation::WaveReadLaneFirst, &[flat])
+        };
+        let lane = {
+            let function = self
+                .out
+                .module
+                .operation(Operation::WaveGetLaneIndex, int, int, &[]);
+            self.out
+                .module
+                .call_operation(entry, function, Operation::WaveGetLaneIndex, &[])
+        };
+        let base_mask = self.int(!LANE_MASK);
+        let base = self.out.module.binary(entry, Binary::And, first, base_mask);
+        let console = self.out.module.binary(entry, Binary::Add, base, lane);
+        let [width, height, _] = threads.map(|count| count.max(1));
+        let (divisor, modulus) = match component {
+            0 => (1, Some(width)),
+            1 => (width, Some(height)),
+            _ => (width.saturating_mul(height), None),
+        };
+        let divisor = self.int(divisor);
+        let scaled = self
+            .out
+            .module
+            .binary(entry, Binary::UDiv, console, divisor);
+        match modulus {
+            Some(modulus) => {
+                let modulus = self.int(modulus);
+                self.out.module.binary(entry, Binary::URem, scaled, modulus)
+            }
+            None => scaled,
+        }
+    }
+}

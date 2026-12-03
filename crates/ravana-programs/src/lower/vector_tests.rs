@@ -13,8 +13,8 @@
 use ravana_d3d::Gpu;
 
 use super::card::{
-    LANES, LOADED, MINUS_ONE, STORED, UAV_VIEW, gpus, lane_program, lanes_ran, lowered, validated,
-    viewing,
+    LANES, LOADED, MINUS_ONE, STORED, UAV_VIEW, gpus, gpus_of_wave, lane_program, lanes_ran,
+    lowered, validated, viewing,
 };
 use super::checks::{INTEGER_MODIFIERS, INTEGER_RESULT};
 use super::tests::{constant_of, walked_on};
@@ -568,8 +568,12 @@ fn check_card(case: &Case, gpus: &mut [Gpu], lanes: &[[u32; 4]]) {
 
 /// Folds every case and runs it on WARP and the card.
 fn check_all(cases: &[Case]) {
+    check_all_on(cases, gpus());
+}
+
+/// Folds every case and runs it on each of `gpus`.
+fn check_all_on(cases: &[Case], mut gpus: Vec<Gpu>) {
     let lanes = inputs();
-    let mut gpus = gpus();
     for case in cases {
         check_folded(case, &lanes[..FOLDED]);
         check_card(case, &mut gpus, &lanes);
@@ -1051,7 +1055,9 @@ fn dot_products() {
 }
 
 /// A scalar parked in a lane of a VGPR the program also uses otherwise,
-/// so that the lane moves stay, is the scalar when read back.
+/// so that the lane moves stay, is the scalar when read back; the lane
+/// write makes it a program of 32-lane waves, run where the host's waves
+/// can have 32 lanes.
 #[test]
 fn restores_a_parked_scalar() {
     let body = [
@@ -1074,7 +1080,7 @@ fn restores_a_parked_scalar() {
     walked_on(&native, |_, attempt| {
         assert_eq!(attempt.trace.restored.len(), 1);
     });
-    check_all(&[case]);
+    check_all_on(&[case], gpus_of_wave(32));
 }
 
 /// In a wave of 64 lanes, a carry's lane bit is read through the SGPR
@@ -1152,8 +1158,8 @@ fn modifier_refusals() -> Vec<(Vec<u32>, &'static str)> {
 }
 
 /// A compare of doubles, a DPP shuffle, lane masks held or read as
-/// numbers, an indexed scalar and a lane read nothing parked, with the
-/// reasons they refuse a store of the result.
+/// numbers and an indexed scalar, with the reasons they refuse a store of
+/// the result.
 fn other_refusals() -> Vec<(Vec<u32>, &'static str)> {
     let carry = vop3_carry("v_add_co_u32", INDEXED, CARRY, [PAIR[0], PAIR[1], 0]).to_vec();
     let number = vec![sop1("s_mov_b32", CARRY, 0)];
@@ -1171,10 +1177,6 @@ fn other_refusals() -> Vec<(Vec<u32>, &'static str)> {
                 LOADED | (0xB1 << 8) | (0xFF << 24),
             ],
             "a DPP lane shuffle",
-        ),
-        (
-            vop3("v_mbcnt_lo_u32_b32", STORED, MINUS_ONE, int(0)).to_vec(),
-            "v_mbcnt_lo_u32_b32",
         ),
         (
             [
@@ -1209,21 +1211,12 @@ fn other_refusals() -> Vec<(Vec<u32>, &'static str)> {
             [carry, vec![vop1("v_mov_b32", STORED, CARRY)]].concat(),
             MASK_AS_DATA,
         ),
-        (
-            [
-                vop3("v_readlane_b32", CARRY, PAIR[0], int(3)).to_vec(),
-                vec![vop1("v_mov_b32", STORED, CARRY)],
-            ]
-            .concat(),
-            "v_readlane_b32",
-        ),
     ]
 }
 
 /// A compare of doubles, a DPP shuffle, modifiers an integer operation
-/// cannot take, a lane mask held or read as a number, an indexed scalar
-/// and a lane read nothing parked each refuse a store of the result, by
-/// name.
+/// cannot take, a lane mask held or read as a number and an indexed scalar
+/// each refuse a store of the result, by name.
 #[test]
 fn refuses_what_it_does_not_take() {
     for (body, reason) in modifier_refusals().into_iter().chain(other_refusals()) {

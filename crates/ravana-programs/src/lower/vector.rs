@@ -69,8 +69,9 @@ impl Produced {
 
 impl Attempt<'_> {
     /// Lowers the vector ALU instruction `op`: a move restoring a scalar
-    /// saved in a lane gives it; a DPP shuffle is refused; a compare makes
-    /// the lane's bit of its mask; the relative moves and the swap move
+    /// saved in a lane gives it; a DPP shuffle is refused; a cross-lane
+    /// operation reads or writes other lanes; a compare makes the lane's
+    /// bit of its mask; the relative moves and the swap move
     /// registers; any other operation is the 16-bit and packed table's, the
     /// float table's or the integer table's, its result written under the
     /// guard.
@@ -89,6 +90,9 @@ impl Attempt<'_> {
         let modifiers = op.fields.modifiers;
         if modifiers.dpp.is_some() {
             return Err(LANE_SHUFFLE);
+        }
+        if let Some(done) = self.cross_lane(op, name) {
+            return done;
         }
         if let Some(done) = self.compare_lanes(op, name) {
             return done;

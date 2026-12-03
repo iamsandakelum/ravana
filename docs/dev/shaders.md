@@ -705,8 +705,9 @@ through the builder above. So far it takes compute programs, their control
 flow, the scalar ALU, the vector ALU's integer, float, 16-bit and packed
 operations, its moves, compares and the narrowing of doubles, scalar memory,
 raw and typed buffer accesses through the title's root views and the views
-its tables and heap hold, and image loads, stores and size queries; any
-other instruction is turned away by its name.
+its tables and heap hold, image loads, stores and size queries, and lane
+reads and writes in waves of 32 lanes; any other instruction is turned away
+by its name.
 
 The blocks are walked in reverse postorder, and each machine instruction is
 emitted in turn into the PC block made for its console block. Every value of
@@ -1038,6 +1039,25 @@ accesses. Nor does it take descriptors each lane fetches or chooses, or the
 root views of a program with a spilled table, which reaches its views by
 address.
 
+**Lanes.** `cross.rs` lowers the cross-lane operations of a compute
+program in waves of 32 lanes, each console wave one host wave:
+
+| Instruction | Lowering |
+|---|---|
+| `v_readlane_b32` | `WaveReadLaneAt` of the value at the lane source 1 names, modulo 32, into an SGPR without a guard |
+| `v_readfirstlane_b32` | the lane's own value for a waterfall loop's read; else `WaveReadLaneFirst`, or under a guard the first lane of its ballot, `FirstbitLo`, read with `WaveReadLaneAt`, into an SGPR without a guard |
+| `v_writelane_b32` | the value in the lane source 1 names, the old value elsewhere, without a guard |
+| `v_mbcnt_lo_u32_b32` | the bits of the mask below the lane counted, plus source 1, under the guard |
+| `v_mbcnt_hi_u32_b32` | source 1, as no lane of a wave of 32 has high bits below it |
+
+Such a program asks for waves of 32 lanes, which the 5070 has and WARP,
+whose waves have 4, does not, and its thread ids are relabelled so the host
+lane is the console lane: the wave's first flat id, rounded down to 32,
+plus the lane index, divided back into x, y and z. A cross-lane operation
+outside compute is refused, "a cross-lane operation outside compute", and
+one in waves of 64 lanes, "a cross-lane operation in a wave of 64", until
+the two halves of a console wave exchange.
+
 **Images.** `image.rs` lowers `image_load`, `image_load_mip`, `image_store`
 and `image_get_resinfo` through the texture view the descriptor names in
 the host's heap, declared by the image's dimension (1D, 2D, 3D, 1D array or
@@ -1189,6 +1209,13 @@ in the host's heap. Every lane must store what loads read at its texel of a
 halves, at 16-bit coordinates and at level 0 given as an operand; what a
 size query of a 2D array gives; and what stores of four floats and of four
 halves wrote, read back. Each refusal must name its reason.
+
+The lane tests run where the host's waves have 32 lanes, the card here.
+Every lane must store what a lane write left in it, the bits of a mask
+below it counted, and what lane reads gave: of a lane an SGPR or a constant
+names, of the wave's first lane, and of the first lane `EXEC` holds after a
+`v_cmpx`. A program reading other lanes must ask for waves of 32 lanes and
+one in waves of 64 must be refused.
 
 The double tests hold the float `v_cvt_f32_f64` makes of each lane's two
 doubles to the nearest one, on WARP and on the card and folded on

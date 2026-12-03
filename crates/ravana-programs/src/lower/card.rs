@@ -4,6 +4,7 @@
 //! and lane programs, in which every lane of one wave loads four dwords,
 //! runs a body and stores what it wrote.
 
+use ravana_d3d::probe::device_capabilities;
 use ravana_d3d::{
     Buffer, BufferView, ComputeProgram, DescriptorHeap, Gpu, MemoryKind, RootParameter as Root,
     RootView, TexelFormat, Texture, TextureView,
@@ -358,6 +359,18 @@ pub(super) fn validated_with(
 /// WARP, and the card when there is one.
 pub(super) fn gpus() -> Vec<Gpu> {
     [Gpu::warp(), Gpu::new()].into_iter().flatten().collect()
+}
+
+/// Those of WARP and the card whose waves can have `lanes` lanes: the card
+/// for 32, as WARP's waves have 4.
+pub(super) fn gpus_of_wave(lanes: u32) -> Vec<Gpu> {
+    gpus()
+        .into_iter()
+        .filter(|gpu| {
+            let capabilities = device_capabilities(gpu.device());
+            (capabilities.wave_lanes_min..=capabilities.wave_lanes_max).contains(&lanes)
+        })
+        .collect()
 }
 
 /// The buffer's dwords after one group of `output`'s program runs on

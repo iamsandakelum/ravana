@@ -81,6 +81,9 @@ impl Attempt<'_> {
     /// thread-group info and for what the signature gives.
     fn meaning(&mut self, meaning: Meaning) -> Form {
         match meaning {
+            Meaning::ThreadId(component) if self.console_lanes => {
+                Form::Number(self.console_thread(component))
+            }
             Meaning::ThreadId(component) => {
                 Form::Number(self.system(Operation::ThreadIdInGroup, Some(component)))
             }

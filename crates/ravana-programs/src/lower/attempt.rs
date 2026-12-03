@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use super::cross::reads_lanes;
 use super::options::{HostFacts, LowerSwitches};
 use super::smem::CodeTable;
 use super::{LowerInput, LowerOutput, Refusal};
@@ -27,6 +28,10 @@ use crate::trace::{Role, Trace};
 
 /// Why an EXEC join is missing: the lane form keeps the lanes, not EXEC.
 const LANE_MASK: &str = "a lane mask";
+
+/// The lanes of a console wave whose lanes a program reads, which the
+/// host's waves must have too.
+const CONSOLE_WAVE: u32 = 32;
 
 /// Why a program of a stage the lowering does not take is refused.
 const STAGE: &str = "a stage the lowering does not take";
@@ -105,6 +110,9 @@ pub(super) struct Attempt<'a> {
     pub(super) kind: Kind,
     /// Whether it keeps its root parameters in a user table.
     pub(super) spilled: bool,
+    /// Whether it reads or writes other lanes, so its thread ids are
+    /// relabelled to make the host lane the console lane.
+    pub(super) console_lanes: bool,
     /// What defines each IR value.
     pub(super) defs: Vec<Def>,
     /// Each IR value's form once made.
@@ -170,9 +178,19 @@ impl<'a> Attempt<'a> {
             offset: 0,
             reason: STAGE,
         })?;
-        let out = Builder::new(shape, input.host.null_slot);
+        let mut out = Builder::new(shape, input.host.null_slot);
         let prepared = input.prepared;
         let ir = &prepared.program;
+        let console_lanes = native.stage == Stage::Cs
+            && !ir.wave64
+            && ir
+                .blocks
+                .iter()
+                .flat_map(|block| &block.ops)
+                .any(|op| reads_lanes(op.machine.name()));
+        if console_lanes {
+            out.wave_size = Some(CONSOLE_WAVE);
+        }
         let blocks = ir.blocks.len();
         Ok(Self {
             native,
@@ -195,6 +213,7 @@ impl<'a> Attempt<'a> {
                 .collect(),
             out,
             spilled: user_table::has_table(native),
+            console_lanes,
             defs: ir.defs(),
             values: vec![None; ir.values as usize],
             blocks: vec![None; blocks],
