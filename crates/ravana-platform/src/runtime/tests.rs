@@ -443,3 +443,53 @@ fn store_fulfilment() {
     let status = unsafe { super::calls::status(std::ptr::null(), &raw mut block, 1) };
     assert_eq!(status, 0x8924_5301_u32.cast_signed());
 }
+
+/// Case 8.6.1: the runtime DLL as the title's stub finds it: a pseudo
+/// handle from `LoadLibraryExA` with the System32 flag, its six exports by
+/// name and nothing else, by name or ordinal; `InitializeApiImplEx`
+/// succeeds; an unknown area leaves the out value as it was; the handle
+/// frees; `kernel32.dll` still comes from Windows.
+#[test]
+fn the_stub_path() {
+    use crate::kernel::modules::{free_library, get_proc_address, load_library_ex_a};
+    type InitializeEx = unsafe extern "system" fn(u64, u64, u64) -> i32;
+    type Query = unsafe extern "system" fn(*const Guid, *const Guid, *mut *const Object) -> i32;
+    let none = windows::Win32::Foundation::HANDLE::default();
+    let handle = unsafe { load_library_ex_a(c"xgameruntime.dll".as_ptr(), none, 0x800) };
+    assert_ne!(handle, 0);
+    for name in [
+        c"InitializeApiImpl",
+        c"InitializeApiImplEx",
+        c"InitializeApiImplEx2",
+        c"QueryApiImpl",
+        c"UninitializeApiImpl",
+        c"XErrorReport",
+    ] {
+        assert_ne!(
+            unsafe { get_proc_address(handle, name.as_ptr()) },
+            0,
+            "{name:?}"
+        );
+    }
+    assert_eq!(unsafe { get_proc_address(handle, c"Unknown".as_ptr()) }, 0);
+    let ordinal = std::ptr::without_provenance::<c_char>(1);
+    assert_eq!(unsafe { get_proc_address(handle, ordinal) }, 0);
+    let address = unsafe { get_proc_address(handle, c"InitializeApiImplEx".as_ptr()) };
+    let initialize = unsafe { std::mem::transmute::<usize, InitializeEx>(address) };
+    assert_eq!(unsafe { initialize(1, 2, 2) }, S_OK);
+    let address = unsafe { get_proc_address(handle, c"QueryApiImpl".as_ptr()) };
+    let query = unsafe { std::mem::transmute::<usize, Query>(address) };
+    let unknown = Guid::new(1, 2, 3, [4; 8]);
+    let preset = std::ptr::without_provenance::<Object>(0x77);
+    let mut out = preset;
+    let refused = unsafe { query(&raw const unknown, &raw const unknown, &raw mut out) };
+    assert_eq!(refused, NOT_SUPPORTED);
+    assert_eq!(out, preset);
+    assert_eq!(unsafe { free_library(handle) }, 1);
+    let kernel = unsafe { crate::kernel::modules::load_library_w(wide("kernel32.dll").as_ptr()) };
+    assert_ne!(kernel, 0);
+    assert_ne!(
+        unsafe { get_proc_address(kernel, c"GetTickCount".as_ptr()) },
+        0
+    );
+}

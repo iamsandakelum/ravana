@@ -11,7 +11,7 @@ use super::{
     Interface, Methods, Object, add_ref, identity, methods, missing, package, put, put_text, text,
     title, token,
 };
-use crate::com::{Guid, S_OK};
+use crate::com::{E_INVALIDARG, Guid, S_OK};
 
 /// The area's provider.
 const PROVIDER: Guid = Guid::new(
@@ -40,9 +40,6 @@ const DURABLES_IID: Guid = Guid::new(
 
 /// `E_GAMESTORE_NETWORK_ERROR`: the store service is out of reach.
 const NETWORK_ERROR: i32 = 0x8924_5301_u32.cast_signed();
-
-/// `E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER`: no package has that store id.
-const NO_PACKAGE: i32 = 0x8924_5208_u32.cast_signed();
 
 /// `E_ILLEGAL_METHOD_CALL`: there is no next page.
 const NO_NEXT_PAGE: i32 = 0x8000_000E_u32.cast_signed();
@@ -408,7 +405,8 @@ extern "system" fn install_async(
 }
 
 /// `XStoreQueryPackageIdentifier(store id, size, identifier out)`: the
-/// game's own package by its store id.
+/// game's own package by its store id; any other store id is
+/// `E_INVALIDARG`, the documented answer.
 ///
 /// # Safety
 ///
@@ -424,7 +422,7 @@ unsafe extern "system" fn package_identifier(
     let ours = ours.as_deref();
     let asked = unsafe { text(store_id) };
     if ours.is_none_or(str::is_empty) || asked.as_deref() != ours {
-        return NO_PACKAGE;
+        return E_INVALIDARG;
     }
     unsafe { put_text(&package::identifier(), size, buffer, std::ptr::null_mut()) }
 }
@@ -561,9 +559,71 @@ mod tests {
     use super::{
         GameLicense, NETWORK_ERROR, consumable_balance_async, entitled_products_async,
         game_license_async, game_license_result, is_license_valid, license_for_durables_async,
-        license_result, query_result, status_of_one,
+        license_for_package_async, license_result, package_identifier, query_result, status_of_one,
+        status_of_two, user_id_async,
     };
-    use crate::com::S_OK;
+    use crate::com::{E_INVALIDARG, S_OK};
+    use crate::process::record::{self, Record};
+    use crate::testing::serial;
+
+    /// Case 8.6.5 in part: the result calls of offline calls answer the
+    /// network error and leave the caller's outputs as they were; the
+    /// licence of the game's own package is valid; the package identifier
+    /// answers for the game's store id only.
+    #[test]
+    fn offline_results_and_the_own_package() {
+        let _serial = serial();
+        record::set_record(Record {
+            title_id: 0x7952_987A,
+            store_id: String::from("9NBLGGH4R315"),
+            ..Record::default()
+        });
+        let this = std::ptr::null();
+        let context = std::ptr::null();
+        let mut balance = AsyncBlock::blank();
+        let balance = &raw mut balance;
+        assert_eq!(
+            consumable_balance_async(this, context, c"9COINS".as_ptr(), balance),
+            S_OK
+        );
+        let mut count = 7_u32;
+        let counted = unsafe { status_of_one(this, balance, (&raw mut count).cast()) };
+        assert_eq!((counted, count), (NETWORK_ERROR, 7));
+        let mut collection = AsyncBlock::blank();
+        let collection = &raw mut collection;
+        assert_eq!(
+            user_id_async(
+                this,
+                context,
+                c"ticket".as_ptr(),
+                c"user".as_ptr(),
+                collection
+            ),
+            S_OK
+        );
+        let mut id = [3_u8; 4];
+        let given = unsafe { status_of_two(this, collection, 4, id.as_mut_ptr().cast()) };
+        assert_eq!((given, id), (NETWORK_ERROR, [3; 4]));
+        let mut own = AsyncBlock::blank();
+        let own = &raw mut own;
+        let asked = unsafe { license_for_package_async(this, context, c"7952987A".as_ptr(), own) };
+        assert_eq!(asked, S_OK);
+        let mut license = std::ptr::null();
+        assert_eq!(unsafe { license_result(this, own, &raw mut license) }, S_OK);
+        assert!(is_license_valid(this, license));
+        let mut identifier = [0_u8; 33];
+        let found = unsafe {
+            package_identifier(this, c"9NBLGGH4R315".as_ptr(), 33, identifier.as_mut_ptr())
+        };
+        assert_eq!(found, S_OK);
+        assert_eq!(&identifier[..9], b"7952987A\0");
+        let other =
+            unsafe { package_identifier(this, c"9OTHER".as_ptr(), 33, identifier.as_mut_ptr()) };
+        assert_eq!(other, E_INVALIDARG);
+        record::set_record(Record::default());
+        let none = unsafe { package_identifier(this, c"".as_ptr(), 33, identifier.as_mut_ptr()) };
+        assert_eq!(none, E_INVALIDARG);
+    }
 
     /// The game's licence is full and active; durables are not owned.
     #[test]
