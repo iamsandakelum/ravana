@@ -353,6 +353,9 @@ pub mod properties {
     pub const ONE_U64: u32 = 0x107;
     /// The kind code of a raw buffer.
     pub const RAW_BUFFER: u32 = 11;
+    /// The kind code of a structured buffer, whose second word is its
+    /// stride.
+    pub const STRUCTURED_BUFFER: u32 = 12;
     /// The kind code of a constant buffer.
     pub const CONSTANT_BUFFER: u32 = 13;
     /// The kind code of a sampler.
