@@ -4,6 +4,7 @@
 //! lowered.
 
 use super::attempt::{Attempt, DataJoin, Failure, Form, refused};
+use super::sized::stale;
 use crate::dxil::container::Kind;
 use crate::dxil::{self, Binary, Block, Predicate};
 use crate::front::ir::{Def, Value};
@@ -275,7 +276,10 @@ impl Attempt<'_> {
     /// Fills the lane-mask join `value`'s phi `phi` with the condition the
     /// lane form gives each edge, made in the block the edge arrives from.
     /// A branch to the join both ways brings the taken edge's condition
-    /// where the branch is taken and the other edge's elsewhere.
+    /// where the branch is taken and the other edge's elsewhere. An edge
+    /// whose condition needs a stale descriptor dword, a register its path
+    /// holds a descriptor in, brings false, as compiled code joins masks
+    /// only with masks and the register is dead as one there.
     fn fill_mask(&mut self, value: Value, phi: dxil::Value) -> Result<(), Failure> {
         let (ir, lanes) = (self.ir, self.lanes);
         let Some(&Def::Phi { block, .. }) = self.defs.get(value.0 as usize) else {
@@ -305,7 +309,10 @@ impl Attempt<'_> {
                 }
                 _ => condition(self, edge),
             };
-            let made = made.map_err(|reason| refused(0, reason))?;
+            let made = match made {
+                Err(reason) if stale(reason) => self.out.module.bool(false),
+                made => made.map_err(|reason| refused(0, reason))?,
+            };
             self.out.module.incoming(phi, made, self.current);
         }
         Ok(())

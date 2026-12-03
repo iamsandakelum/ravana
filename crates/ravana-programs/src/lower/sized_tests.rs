@@ -11,8 +11,8 @@
 use ravana_d3d::{BufferView, TexelFormat, TextureView};
 
 use super::card::{
-    Entry, HeapView, Held, LANES, LOADED, STORED, gpus, lane_program, lanes_ran_in_heap, lowered,
-    table_program, validated_with,
+    Entry, HeapView, Held, LANES, LOADED, STORED, gpus, gpus_of_wave, lane_program,
+    lanes_ran_in_heap, lowered, table_program, validated_with,
 };
 use super::options::{HostFacts, LowerSwitches};
 use crate::encode::{LITERAL, int, mimg, mubuf, smem, sop1, sop2, sopc, sopp, vgpr, vop1};
@@ -344,6 +344,67 @@ fn stale_dwords_meeting_numbers_read_as_0() {
         let mut user_data = USER_DATA;
         user_data[0] = constant;
         for mut gpu in gpus() {
+            let ran = lanes_ran_in_heap(&mut gpu, &output, &user_data, (&lanes, 1), &views);
+            for (got, lane) in ran.iter().zip(0..) {
+                assert_eq!(got[0], expected, "lane {lane}, constant {constant}");
+            }
+        }
+    }
+}
+
+/// The SGPR code of `EXEC`'s low dword.
+const EXEC_LOW: u32 = 126;
+
+/// The SGPR `EXEC` is saved in around the mask's use.
+const AROUND: u32 = 50;
+
+/// A 2D texture's first dword taking the register a lane mask holds on the
+/// other side of a branch on root constant 0, the join then narrowing
+/// `EXEC`: compiled code joins masks only with masks, so the register is
+/// dead as a mask on the path that loads the descriptor, and the program
+/// lowers; where the constant skips the load every lane stores 1, and
+/// where it takes the load, a path whose mask is dead, none does.
+#[test]
+fn stale_dwords_meeting_masks_are_dead() {
+    let flat = levels(1);
+    let views = [HeapView {
+        slot: TABLE,
+        writable: false,
+        held: Held::Levels(
+            TexelFormat::Rgba32Float,
+            [SIDE, SIDE, 1],
+            TextureView::Single,
+            &flat,
+        ),
+    }];
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    let skipped = [loaded(1), used_by_image(0, THIRD, FLAT)].concat();
+    let body = [
+        vec![
+            sop1("s_mov_b32", DESCRIPTORS, EXEC_LOW),
+            vop1("v_mov_b32", STORED, int(0)),
+            vop1("v_mov_b32", AT, int(0)),
+            vop1("v_mov_b32", AT + 1, int(0)),
+            vop1("v_mov_b32", AT + 2, int(0)),
+            sopc("s_cmp_eq_u32", 0, int(0)),
+            sopp("s_cbranch_scc1", i16::try_from(skipped.len()).unwrap()),
+        ],
+        skipped,
+        vec![
+            sop1("s_and_saveexec_b32", AROUND, DESCRIPTORS),
+            vop1("v_mov_b32", STORED, int(1)),
+            sop1("s_mov_b32", EXEC_LOW, AROUND),
+        ],
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = table_program(&words, &entries, false);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let lanes: Vec<[u32; 4]> = (0..LANES).map(|lane| [0, lane, 0, 0]).collect();
+    for (constant, expected) in [(0, 1), (1, 0)] {
+        let mut user_data = USER_DATA;
+        user_data[0] = constant;
+        for mut gpu in gpus_of_wave(32) {
             let ran = lanes_ran_in_heap(&mut gpu, &output, &user_data, (&lanes, 1), &views);
             for (got, lane) in ran.iter().zip(0..) {
                 assert_eq!(got[0], expected, "lane {lane}, constant {constant}");
