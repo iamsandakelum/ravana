@@ -139,7 +139,7 @@ fn settled() -> u64 {
 /// way; when the counter has not moved, no change came between and it
 /// fails at once; otherwise tries again, succeeding as soon as one try
 /// works.
-pub fn again_after_change(mut since: u64, mut operation: impl FnMut() -> bool) -> bool {
+pub fn retry_after_change(mut since: u64, mut operation: impl FnMut() -> bool) -> bool {
     for _ in 0..4 {
         let now = settled();
         if now == since {
@@ -159,7 +159,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use super::{again_after_change, change_begins, changes, read_in_place, try_read_in_place};
+    use super::{change_begins, changes, read_in_place, retry_after_change, try_read_in_place};
 
     /// Case 8.9.82: reads in place and remappings wait for each other,
     /// both ways.
@@ -197,13 +197,13 @@ mod tests {
         let _serial = crate::tests::serial();
         let since = changes();
         let mut tries = 0;
-        assert!(!again_after_change(since, || {
+        assert!(!retry_after_change(since, || {
             tries += 1;
             true
         }));
         assert_eq!(tries, 0);
         drop(change_begins());
-        assert!(again_after_change(since, || {
+        assert!(retry_after_change(since, || {
             tries += 1;
             true
         }));

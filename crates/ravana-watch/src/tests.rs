@@ -209,11 +209,13 @@ pub(crate) struct Changed {
     unlocked: bool,
     /// Whether known holes were on before.
     holes: bool,
+    /// Whether the game's stores went beside the guards before.
+    beside: bool,
 }
 
 impl Changed {
-    /// No cool-down and no hot extension, faults opening without the lock
-    /// as `unlocked` says.
+    /// No cool-down, no hot extension and no stores beside the guards,
+    /// faults opening without the lock as `unlocked` says.
     pub(crate) fn plain(unlocked: bool) -> Self {
         let settings = settings::get();
         let kept = Self {
@@ -221,6 +223,7 @@ impl Changed {
             hot: settings.hot_us.swap(0, Ordering::Relaxed),
             unlocked: settings.fault_unlocked.swap(unlocked, Ordering::Relaxed),
             holes: settings.known_holes.load(Ordering::Relaxed),
+            beside: settings.store_beside.swap(false, Ordering::Relaxed),
         };
         settings.known_holes.store(true, Ordering::Relaxed);
         kept
@@ -252,6 +255,7 @@ impl Drop for Changed {
             .fault_unlocked
             .store(self.unlocked, Ordering::Relaxed);
         settings.known_holes.store(self.holes, Ordering::Relaxed);
+        settings.store_beside.store(self.beside, Ordering::Relaxed);
     }
 }
 

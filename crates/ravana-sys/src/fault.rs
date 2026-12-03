@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use windows::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR};
 use windows::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD,
-    RemoveVectoredExceptionHandler,
+    GetXStateFeaturesMask, LocateXStateFeature, RemoveVectoredExceptionHandler,
 };
 
 /// `EXCEPTION_CONTINUE_EXECUTION`.
@@ -17,6 +17,9 @@ const CONTINUE_EXECUTION: i32 = -1;
 
 /// `EXCEPTION_CONTINUE_SEARCH`.
 const CONTINUE_SEARCH: i32 = 0;
+
+/// The extended-state feature of the upper halves of the 256-bit registers.
+const XSTATE_AVX: u32 = 2;
 
 /// How many handlers may be in place at once.
 const SLOTS: usize = 16;
@@ -120,7 +123,7 @@ impl Fault<'_> {
     }
 
     /// Makes the thread run on at `at`.
-    pub(crate) fn set_instruction(&mut self, at: usize) {
+    pub fn set_instruction(&mut self, at: usize) {
         self.context.Rip = at as u64;
     }
 
@@ -147,6 +150,71 @@ impl Fault<'_> {
             14 => context.R14,
             _ => context.R15,
         }
+    }
+}
+
+impl Fault<'_> {
+    /// Sets general register `number`, numbered as [`Fault::register`].
+    pub fn set_register(&mut self, number: u8, value: u64) {
+        let context = &mut *self.context;
+        let slot = match number {
+            0 => &mut context.Rax,
+            1 => &mut context.Rcx,
+            2 => &mut context.Rdx,
+            3 => &mut context.Rbx,
+            4 => &mut context.Rsp,
+            5 => &mut context.Rbp,
+            6 => &mut context.Rsi,
+            7 => &mut context.Rdi,
+            8 => &mut context.R8,
+            9 => &mut context.R9,
+            10 => &mut context.R10,
+            11 => &mut context.R11,
+            12 => &mut context.R12,
+            13 => &mut context.R13,
+            14 => &mut context.R14,
+            _ => &mut context.R15,
+        };
+        *slot = value;
+    }
+
+    /// The flags register.
+    pub fn flags(&self) -> u32 {
+        self.context.EFlags
+    }
+
+    /// Sets the flags register.
+    pub fn set_flags(&mut self, flags: u32) {
+        self.context.EFlags = flags;
+    }
+
+    /// The low 128 bits of vector register `number` (0 to 15).
+    pub fn vector(&self, number: u8) -> u128 {
+        let index = usize::from(number.min(15));
+        let saved = unsafe { self.context.Anonymous.FltSave.XmmRegisters[index] };
+        u128::from(saved.Low) | (u128::from(saved.High.cast_unsigned()) << 64)
+    }
+
+    /// The high 128 bits of 256-bit vector register `number` (0 to 15):
+    /// zero when the thread's extended state holds none, which is what the
+    /// processor reads there too.
+    pub fn vector_high(&self, number: u8) -> u128 {
+        let context: *const CONTEXT = &raw const *self.context;
+        let mut features = 0_u64;
+        let known = unsafe { GetXStateFeaturesMask(context, &raw mut features) }.as_bool();
+        if !known || features & (1 << XSTATE_AVX) == 0 {
+            return 0;
+        }
+        let mut length = 0_u32;
+        let area = unsafe { LocateXStateFeature(context, XSTATE_AVX, Some(&raw mut length)) };
+        let index = usize::from(number.min(15));
+        if area.is_null() || usize::try_from(length).unwrap_or(0) < (index + 1) * 16 {
+            return 0;
+        }
+        let mut bytes = [0_u8; 16];
+        let from = area.cast::<u8>().cast_const().wrapping_add(index * 16);
+        unsafe { std::ptr::copy_nonoverlapping(from, bytes.as_mut_ptr(), 16) };
+        u128::from_le_bytes(bytes)
     }
 }
 

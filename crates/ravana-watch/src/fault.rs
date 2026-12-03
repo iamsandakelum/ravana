@@ -103,8 +103,15 @@ fn fail_or_pass(fault: &mut Fault<'_>, ours: bool) -> Verdict {
 fn handle_write(fault: &mut Fault<'_>, address: usize, ours: bool) -> Verdict {
     let settings = settings::get();
     let block = block_of(address);
+    if !ours
+        && READ_ONLY.test(block)
+        && settings.store_beside.load(Ordering::Relaxed)
+        && crate::beside::store(fault)
+    {
+        return Verdict::Resume;
+    }
     if settings.fault_unlocked.load(Ordering::Relaxed) && READ_ONLY.test(block) {
-        if guards::open_unlocked(block) {
+        if guards::open_without_lock(block) {
             return Verdict::Resume;
         }
         if wait_for_opening(block, address, ours) {
@@ -206,7 +213,7 @@ fn comes_back(address: usize, write: bool) -> bool {
             })
         }
     };
-    let back = there() || mapping::again_after_change(since, there);
+    let back = there() || mapping::retry_after_change(since, there);
     if back {
         CAME_BACK.fetch_add(1, Ordering::Relaxed);
     }

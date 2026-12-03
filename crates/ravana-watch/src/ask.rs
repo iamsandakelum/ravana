@@ -317,12 +317,12 @@ pub fn end_batch() {
 pub fn submission(ranges: &[(usize, usize)]) {
     end_standing();
     batch(ranges);
-    ask_rest(ranges);
+    rest_of_submission(ranges);
 }
 
 /// Asks the kernel about the ranges the coverage does not hold yet, and
 /// lets the query stand with them added.
-fn ask_rest(ranges: &[(usize, usize)]) {
+fn rest_of_submission(ranges: &[(usize, usize)]) {
     let rest: Vec<(u64, u64)> = {
         let log = LOG.read();
         loud(ranges)
@@ -487,7 +487,7 @@ pub fn more(ranges: &[(usize, usize)]) -> bool {
         if !left {
             return false;
         }
-        ask_rest(ranges);
+        rest_of_submission(ranges);
         return true;
     }
     submission(ranges);

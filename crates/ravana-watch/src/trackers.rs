@@ -79,7 +79,7 @@ impl Tracker {
         let log = LOG.read();
         for (page, last_seen) in changed {
             let mask = if parts && last_seen != 0 {
-                log.parts_since(page, last_seen)
+                log.parts_after(page, last_seen)
             } else {
                 WHOLE
             };

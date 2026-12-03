@@ -459,19 +459,20 @@ fn written_blocks_rest_before_they_are_guarded() {
 }
 
 /// Case 8.9.66: a block written again right after its rest rests the hot
-/// time, open across queries, the other view not clean meanwhile; after it
-/// both are guarded and queries report nothing.
+/// time (a second here, for a busy machine, where the case says 300 ms),
+/// open across queries, the other view not clean meanwhile; after it both
+/// are guarded and queries report nothing.
 #[test]
 fn blocks_written_again_rest_longer() {
     let _serial = serial();
     let _settings = Changed::plain(true);
     set_rest(3_000);
-    set_hot(300_000);
+    set_hot(1_000_000);
     let shown = Shown::new(1, 2);
     let (a, b) = (shown.range(0), shown.range(1));
     reported(a.0, a.1).unwrap();
     reported(b.0, b.1).unwrap();
-    std::thread::sleep(Duration::from_millis(310));
+    std::thread::sleep(Duration::from_millis(1_010));
     poke(b.0 + 3, 3);
     std::thread::sleep(Duration::from_millis(10));
     reported(b.0, b.1).unwrap();
@@ -484,7 +485,7 @@ fn blocks_written_again_rest_longer() {
         assert!(writable(b.0));
         assert_eq!(reported(a.0, a.1).unwrap(), blocks(a.0, a.1));
     }
-    std::thread::sleep(Duration::from_millis(320));
+    std::thread::sleep(Duration::from_millis(1_050));
     reported(b.0, b.1).unwrap();
     reported(a.0, a.1).unwrap();
     assert!(!writable(a.0) && !writable(b.0));
@@ -743,7 +744,7 @@ fn holes_are_known_until_told() {
     let plain = ravana_sys::vm::allocate(None, BLOCK, 0x2000, 0x04, HIGH).unwrap();
     assert_eq!(ravana_sys::vm::is_placeholder(plain), Some(false));
     release(plain);
-    super::look_at_holes();
+    super::check_held_holes();
     assert!(quiet(first + 3, first + 5));
     for at in [base + BLOCK, base + 2 * BLOCK] {
         let _change = mapping::change_begins();

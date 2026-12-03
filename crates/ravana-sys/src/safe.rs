@@ -20,7 +20,7 @@ use crate::fault::{Access, Fault, Position, Verdict};
 core::arch::global_asm!(
     ".globl ravana_safe_copy",
     ".globl ravana_safe_copy_end",
-    ".globl ravana_safe_copy_failed",
+    ".globl ravana_safe_copy_out",
     ".p2align 4",
     "ravana_safe_copy:",
     "    mov r10, rsi",
@@ -34,26 +34,26 @@ core::arch::global_asm!(
     "    mov eax, 1",
     "    ret",
     "ravana_safe_copy_end:",
-    "ravana_safe_copy_failed:",
+    "ravana_safe_copy_out:",
     "    mov rsi, r10",
     "    mov rdi, r11",
     "    xor eax, eax",
     "    ret",
     ".globl ravana_safe_put32",
     ".globl ravana_safe_put32_end",
-    ".globl ravana_safe_put32_failed",
+    ".globl ravana_safe_put32_out",
     ".p2align 4",
     "ravana_safe_put32:",
     "    mov dword ptr [rcx], edx",
     "    mov eax, 1",
     "    ret",
     "ravana_safe_put32_end:",
-    "ravana_safe_put32_failed:",
+    "ravana_safe_put32_out:",
     "    xor eax, eax",
     "    ret",
     ".globl ravana_safe_merge_blocks",
     ".globl ravana_safe_merge_blocks_end",
-    ".globl ravana_safe_merge_blocks_failed",
+    ".globl ravana_safe_merge_blocks_out",
     ".p2align 4",
     "ravana_safe_merge_blocks:",
     "    xor r10d, r10d",
@@ -101,7 +101,7 @@ core::arch::global_asm!(
     "    xor eax, eax",
     "    ret",
     "ravana_safe_merge_blocks_end:",
-    "ravana_safe_merge_blocks_failed:",
+    "ravana_safe_merge_blocks_out:",
     "    mov rax, qword ptr [rsp + 40]",
     "    mov qword ptr [rax], r10",
     "    mov qword ptr [rax + 8], r11",
@@ -118,14 +118,14 @@ unsafe extern "C" {
     /// The end of [`ravana_safe_copy`]'s faulting range.
     fn ravana_safe_copy_end();
     /// Where a fault in [`ravana_safe_copy`] resumes.
-    fn ravana_safe_copy_failed();
+    fn ravana_safe_copy_out();
     /// Stores the dword `value` at `dst` with one store: 1, or 0 when the
     /// store faulted.
     fn ravana_safe_put32(dst: usize, value: u32) -> u32;
     /// The end of [`ravana_safe_put32`]'s faulting range.
     fn ravana_safe_put32_end();
     /// Where a fault in [`ravana_safe_put32`] resumes.
-    fn ravana_safe_put32_failed();
+    fn ravana_safe_put32_out();
     /// The merge kernel over `blocks` 32-byte blocks (see [`merge`]):
     /// returns the blocks left, the faulting one included, and writes the
     /// blocks with new bytes and the dwords stored to `counts`.
@@ -139,7 +139,7 @@ unsafe extern "C" {
     /// The end of [`ravana_safe_merge_blocks`]'s faulting range.
     fn ravana_safe_merge_blocks_end();
     /// Where a fault in [`ravana_safe_merge_blocks`] resumes.
-    fn ravana_safe_merge_blocks_failed();
+    fn ravana_safe_merge_blocks_out();
 }
 
 /// Whether the processor runs the AVX2 forms; asked once.
@@ -173,17 +173,17 @@ fn routines() -> [Routine; 3] {
         Routine {
             start: ravana_safe_copy as *const () as usize,
             end: ravana_safe_copy_end as *const () as usize,
-            failed: ravana_safe_copy_failed as *const () as usize,
+            failed: ravana_safe_copy_out as *const () as usize,
         },
         Routine {
             start: ravana_safe_put32 as *const () as usize,
             end: ravana_safe_put32_end as *const () as usize,
-            failed: ravana_safe_put32_failed as *const () as usize,
+            failed: ravana_safe_put32_out as *const () as usize,
         },
         Routine {
             start: ravana_safe_merge_blocks as *const () as usize,
             end: ravana_safe_merge_blocks_end as *const () as usize,
-            failed: ravana_safe_merge_blocks_failed as *const () as usize,
+            failed: ravana_safe_merge_blocks_out as *const () as usize,
         },
     ]
 }

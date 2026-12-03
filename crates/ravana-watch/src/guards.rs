@@ -785,7 +785,7 @@ pub(crate) fn open_for_fault(at: usize) -> bool {
 /// cleared, then the protection; the fault is queued for the next lock
 /// holder to settle. Whether the block is writable now; `false` when
 /// another fault is opening it, or it is shared without one-view opening.
-pub(crate) fn open_unlocked(block: u64) -> bool {
+pub(crate) fn open_without_lock(block: u64) -> bool {
     if OPENING.set(block) {
         return false;
     }
@@ -1044,7 +1044,7 @@ pub(crate) fn freed(at: usize, len: usize) {
         return;
     };
     let end = if len == 0 {
-        allocation_end(at, lowest)
+        reservation_limit(at, lowest)
     } else {
         at.saturating_add(len)
     };
@@ -1063,7 +1063,7 @@ pub(crate) fn freed(at: usize, len: usize) {
 
 /// The end of the allocation starting at `at`, walking its regions from
 /// block `from` on.
-fn allocation_end(at: usize, from: u64) -> usize {
+fn reservation_limit(at: usize, from: u64) -> usize {
     let mut end = address_of(from).max(at);
     while let Ok(region) = ravana_sys::vm::query(end) {
         if region.allocation_base != at || region.size == 0 {
@@ -1094,7 +1094,7 @@ pub(crate) fn allocated(at: usize, len: usize) {
 /// The once-a-frame look at held blocks: a hundredth of them, plus one,
 /// round-robin, are checked for having been committed with nobody
 /// telling; such a block is forgotten, with one warning for the run.
-pub fn look_at_holes() {
+pub fn check_held_holes() {
     let mut book = lock();
     let count = book.held.len();
     if count == 0 {
@@ -1211,24 +1211,33 @@ pub fn block_quiet(block: u64) -> bool {
     crate::quiet::quiet(block, block + 1)
 }
 
-/// The blocks and 4 KiB pages of `[at, at + len)` and of the same pages
-/// at every other view: each as (block, part mask, whether at another
-/// view).
-fn landing_pages(at: usize, len: usize) -> Vec<(u64, u16, bool)> {
-    let (first, last) = blocks_of(at, at.saturating_add(len));
-    let end = at.saturating_add(len);
-    let mut out = Vec::new();
-    for block in first..last {
-        let base = address_of(block);
-        let from = at.max(base);
-        let to = end.min(base + BLOCK);
-        if from >= to {
-            continue;
+/// The 4 KiB pages (numbered by address over 4 KiB) of `[at, at + len)`.
+fn pages_of(at: usize, len: usize) -> impl Iterator<Item = u64> {
+    let first = (at / 0x1000) as u64;
+    let last = at.saturating_add(len).min(1 << 47).div_ceil(0x1000) as u64;
+    first..last
+}
+
+/// The blocks of `pages` (4 KiB page numbers, in any order) with the mask
+/// of their parts, then the same blocks at every other view of their
+/// pages, flagged as such.
+fn landing_blocks(pages: &[u64]) -> Vec<(u64, u16, bool)> {
+    let mut own: Vec<(u64, u16)> = Vec::new();
+    let mut sorted = pages.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    for page in sorted {
+        let (block, part) = (page / 16, page % 16);
+        match own.last_mut() {
+            Some((last, mask)) if *last == block => *mask |= 1 << part,
+            _ => own.push((block, 1 << part)),
         }
-        let first_part = (from - base) / 0x1000;
-        let last_part = (to - base).div_ceil(0x1000);
-        let mask = (first_part..last_part).fold(0_u16, |mask, part| mask | (1 << part));
-        out.push((block, mask, false));
+    }
+    let mut out: Vec<(u64, u16, bool)> = own
+        .iter()
+        .map(|&(block, mask)| (block, mask, false))
+        .collect();
+    for &(block, mask) in &own {
         for other in views::other_views(block) {
             out.push((other, mask, true));
         }
@@ -1237,9 +1246,9 @@ fn landing_pages(at: usize, len: usize) -> Vec<(u64, u16, bool)> {
 }
 
 /// Notes the landed frame of each 4 KiB page of the blocks, as
-/// [`landing_pages`] lists them.
-fn note_landed_pages(pages: &[(u64, u16, bool)], frame: u64) {
-    for &(block, mask, _) in pages {
+/// [`landing_blocks`] lists them.
+fn note_landed_pages(blocks: &[(u64, u16, bool)], frame: u64) {
+    for &(block, mask, _) in blocks {
         for part in 0..16 {
             if mask & (1 << part) != 0 {
                 crate::log::note_landed(block * 16 + part, frame);
@@ -1252,23 +1261,25 @@ fn note_landed_pages(pages: &[(u64, u16, bool)], frame: u64) {
 /// frame `frame`: the landed frame of each 4 KiB page, and of the same
 /// pages at every other view, is stamped; then it is our own write.
 pub fn landing(at: usize, len: usize, frame: u64) {
-    note_landed_pages(&landing_pages(at, len), frame);
+    let pages: Vec<u64> = pages_of(at, len).collect();
+    note_landed_pages(&landing_blocks(&pages), frame);
     crate::kernel::our_write_coming(at, len);
 }
 
-/// Write-back put the card's bytes into `[at, at + len)` through Ravana's
-/// own view in frame `frame`: no guard was opened, so the write is noted
-/// in the log under one new stamp, per block by its parts (the other
-/// views' blocks whole), after the bytes are in. Returns the stamp and,
-/// per block of the range, its previous stamp.
-pub fn landed_beside(at: usize, len: usize, frame: u64) -> (u64, Vec<(u64, u64)>) {
-    let pages = landing_pages(at, len);
-    note_landed_pages(&pages, frame);
+/// Write-back put the card's bytes into the 4 KiB pages `pages` (numbered
+/// by address over 4 KiB) through Ravana's own view in frame `frame`: no
+/// guard was opened, so the write is noted in the log under one new
+/// stamp, per block by its parts and the other views' blocks whole, after
+/// the bytes are in; the card's side is told. Returns the stamp and, per
+/// block of the pages, its stamp before.
+pub fn landed_pages(pages: &[u64], frame: u64) -> (u64, Vec<(u64, u64)>) {
+    let blocks = landing_blocks(pages);
+    note_landed_pages(&blocks, frame);
     let (stamp, before) = {
         let mut log = LOG.write();
         let stamp = LOG.next_stamp();
         let mut before = Vec::new();
-        for &(block, mask, other) in &pages {
+        for &(block, mask, other) in &blocks {
             if other {
                 log.note(block, WHOLE, stamp);
             } else {
@@ -1277,21 +1288,22 @@ pub fn landed_beside(at: usize, len: usize, frame: u64) -> (u64, Vec<(u64, u64)>
         }
         (stamp, before)
     };
-    hooks::tell(hooks::Told::Changed, at, len);
-    for &(block, _, other) in &pages {
-        if other {
-            hooks::tell(hooks::Told::Changed, address_of(block), BLOCK);
-        }
+    for &(block, _, _) in &blocks {
+        hooks::tell(hooks::Told::Changed, address_of(block), BLOCK);
     }
     (stamp, before)
+}
+
+/// [`landed_pages`] for the pages of `[at, at + len)`.
+pub fn landed_beside(at: usize, len: usize, frame: u64) -> (u64, Vec<(u64, u64)>) {
+    let pages: Vec<u64> = pages_of(at, len).collect();
+    landed_pages(&pages, frame)
 }
 
 /// Whether 4 KiB pages of `[at, at + len)` landed within the last `frames`
 /// frames before `frame`.
 pub fn landed_lately(at: usize, len: usize, frame: u64, frames: u64) -> bool {
-    let first = (at / 0x1000) as u64;
-    let last = (at.saturating_add(len).div_ceil(0x1000)) as u64;
-    (first..last)
+    pages_of(at, len)
         .any(|page| crate::log::landed_between(page, frame.saturating_sub(frames), Some(frame)))
 }
 

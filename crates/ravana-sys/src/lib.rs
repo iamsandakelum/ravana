@@ -17,6 +17,7 @@ pub mod patch;
 pub mod power;
 pub mod probe;
 pub mod process;
+pub mod raw;
 pub mod registry;
 pub mod safe;
 pub mod section;

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{ask_rest, batch, begin_submission, end_standing, hold, merged, more, query};
+use super::{batch, begin_submission, end_standing, hold, merged, more, query, rest_of_submission};
 use crate::log::LOG;
 use crate::quiet::block_of;
 use crate::tests::{Watched, poke, serial};
@@ -96,7 +96,7 @@ fn the_rest_has_a_stamp_of_its_own() {
     let mut found = Vec::new();
     let copied = query(ranges[2].0, ranges[2].1, false, &mut found).unwrap();
     poke(memory.at(500, 8), 2);
-    ask_rest(&ranges);
+    rest_of_submission(&ranges);
     assert!(stamp_at(memory.at(500, 0)) > copied);
     end_standing();
 }

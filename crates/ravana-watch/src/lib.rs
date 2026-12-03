@@ -9,17 +9,22 @@
 //! Part of the fresh runtime, which is being written.
 
 pub mod ask;
+pub mod beside;
+pub mod decode;
 pub mod fault;
 pub mod guards;
+pub mod hash;
 pub mod hooks;
 pub mod kernel;
 mod log;
 pub mod mapping;
+pub mod merge;
 pub mod notices;
 mod os;
 mod place;
 mod quiet;
 mod settings;
+mod sites;
 pub mod trackers;
 pub mod views;
 
@@ -56,8 +61,8 @@ impl Reading {
 
     /// The 4 KiB parts of `page` written after a copy took it at `taken`, as
     /// bit `n` for part `n`: all of them where the log does not know which.
-    pub fn parts_since(&self, page: u64, taken: u64) -> u16 {
-        self.0.parts_since(page, taken)
+    pub fn parts_after(&self, page: u64, taken: u64) -> u16 {
+        self.0.parts_after(page, taken)
     }
 }
 

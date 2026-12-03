@@ -6,7 +6,9 @@
 use std::fs::File;
 use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
 
-use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HMODULE,
+};
 use windows::Win32::Media::timeBeginPeriod;
 use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
 use windows::Win32::System::JobObjects::{
@@ -14,6 +16,7 @@ use windows::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW};
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -123,6 +126,25 @@ pub fn fine_timers() -> bool {
     answer == 0
 }
 
+/// The file name of the module mapped at `address`, such as `game.exe`, and
+/// where it begins; `None` when no module holds the address.
+pub fn module_at(address: usize) -> Option<(String, usize)> {
+    const FROM_ADDRESS: u32 = 0x4;
+    const UNCHANGED_REFCOUNT: u32 = 0x2;
+    let mut module = HMODULE::default();
+    let pointer = PCWSTR(std::ptr::with_exposed_provenance::<u16>(address));
+    unsafe { GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT, pointer, &raw mut module) }
+        .ok()?;
+    let mut name = [0_u16; 1024];
+    let length = unsafe { GetModuleFileNameW(Some(module), &mut name) };
+    let length = usize::try_from(length).ok().filter(|&length| length > 0)?;
+    let path = String::from_utf16_lossy(&name[..length]);
+    let file = std::path::Path::new(&path)
+        .file_name()
+        .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
+    Some((file, module.0.addr()))
+}
+
 /// Bytes a process has read and written through files, pipes and devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Io {
@@ -183,6 +205,16 @@ mod tests {
     use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
 
     use super::{inheritable, inherited_pipe, io_of};
+
+    /// The test program holds its own code, and nothing holds address 16.
+    #[test]
+    fn finds_modules_by_address() {
+        let at = finds_modules_by_address as *const () as usize;
+        let (name, base) = super::module_at(at).unwrap();
+        assert!(name.to_ascii_lowercase().ends_with(".exe"), "{name}");
+        assert!(base > 0 && base <= at);
+        assert!(super::module_at(16).is_none());
+    }
 
     /// A process's reads and writes are counted.
     #[test]

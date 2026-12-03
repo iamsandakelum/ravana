@@ -61,6 +61,18 @@ static ASK_FIRST: Flag = Flag::new("RAVANA_ASK_FIRST", Rule::OnUnlessZero);
 /// A query holds all memory instead of its pages.
 static ASK_HOLD_ALL: Flag = Flag::new("RAVANA_ASK_HOLD_ALL", Rule::OnlyIfOne);
 
+/// The game's faulting stores done beside the guards.
+static STORE_BESIDE: Flag = Flag::new("RAVANA_STORE_BESIDE", Rule::OnUnlessZero);
+
+/// The game's copies done beside the guards.
+static COPY_BESIDE: Flag = Flag::new("RAVANA_COPY_BESIDE", Rule::OnlyIfOne);
+
+/// Write-back through Ravana's own views of the game's pages.
+static LAND_BESIDE: Flag = Flag::new("RAVANA_LAND_BESIDE", Rule::OnUnlessZero);
+
+/// Write-back through own views even while a mapping change is under way.
+static LAND_ANYTIME: Flag = Flag::new("RAVANA_LAND_ANYTIME", Rule::OnUnlessZero);
+
 /// The priority helper threads take, -2..2.
 static HELPER_PRIORITY: Number = Number::new("RAVANA_HELPER_PRIORITY");
 
@@ -115,6 +127,14 @@ pub(crate) struct Settings {
     pub(crate) ask_first: AtomicBool,
     /// `RAVANA_ASK_HOLD_ALL`.
     pub(crate) ask_hold_all: AtomicBool,
+    /// `RAVANA_STORE_BESIDE`.
+    pub(crate) store_beside: AtomicBool,
+    /// `RAVANA_COPY_BESIDE`.
+    pub(crate) copy_beside: AtomicBool,
+    /// `RAVANA_LAND_BESIDE`.
+    pub(crate) land_beside: AtomicBool,
+    /// `RAVANA_LAND_ANYTIME`.
+    pub(crate) land_anytime: AtomicBool,
     /// `RAVANA_HELPER_PRIORITY`, clamped to -2..2.
     pub(crate) helper_priority: AtomicI64,
     /// `RAVANA_FAST_CORES`.
@@ -159,6 +179,10 @@ fn read() -> Settings {
         ask_once: AtomicBool::new(ASK_ONCE.on()),
         ask_first: AtomicBool::new(ASK_FIRST.on()),
         ask_hold_all: AtomicBool::new(ASK_HOLD_ALL.on()),
+        store_beside: AtomicBool::new(STORE_BESIDE.on()),
+        copy_beside: AtomicBool::new(COPY_BESIDE.on()),
+        land_beside: AtomicBool::new(LAND_BESIDE.on()),
+        land_anytime: AtomicBool::new(LAND_ANYTIME.on()),
         helper_priority: AtomicI64::new(HELPER_PRIORITY.or(1).clamp(-2, 2)),
         fast_cores: AtomicI64::new(FAST_CORES.or(2)),
     }

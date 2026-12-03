@@ -98,7 +98,7 @@ impl State {
 
     /// The parts of `page` written after `taken`: all of them without a
     /// part entry.
-    pub(crate) fn parts_since(&self, page: u64, taken: u64) -> u16 {
+    pub(crate) fn parts_after(&self, page: u64, taken: u64) -> u16 {
         self.parts.get(&page).map_or(WHOLE, |stamps| {
             stamps
                 .iter()
@@ -260,11 +260,11 @@ const LANDED_PIECE: usize = 1 << 16;
 const LANDED_PIECES: usize = 1 << 19;
 
 /// One piece of landed frames.
-type LandedPiece = Box<[AtomicU32]>;
+type FrameStamps = Box<[AtomicU32]>;
 
 /// Per 4 KiB page, the frame (low 31 bits, plus 1; 0 never) in which
 /// write-back last put the card's bytes there.
-static LANDED: [OnceLock<LandedPiece>; LANDED_PIECES] = [const { OnceLock::new() }; LANDED_PIECES];
+static LANDED: [OnceLock<FrameStamps>; LANDED_PIECES] = [const { OnceLock::new() }; LANDED_PIECES];
 
 /// The 31-bit frame count with a half-range window for comparisons.
 const FRAME_MASK: u64 = 0x7FFF_FFFF;
@@ -282,7 +282,7 @@ fn landed_slot(page: u64, make: bool) -> Option<&'static AtomicU32> {
 }
 
 /// A piece of landed frames, none noted.
-fn new_landed_piece() -> LandedPiece {
+fn new_landed_piece() -> FrameStamps {
     (0..LANDED_PIECE).map(|_| AtomicU32::new(0)).collect()
 }
 
@@ -324,15 +324,15 @@ mod tests {
         assert_eq!(log.note(7, WHOLE, 3), 0);
         assert_eq!(log.note(7, 0b10_0001, 4), 3);
         assert_eq!(log.note(7, 0b10_0000, 6), 4);
-        assert_eq!(log.parts_since(7, 2), WHOLE);
-        assert_eq!(log.parts_since(7, 3), 0b10_0001);
-        assert_eq!(log.parts_since(7, 4), 0b10_0000);
-        assert_eq!(log.parts_since(7, 5), 0b10_0000);
-        assert_eq!(log.parts_since(7, 6), 0);
+        assert_eq!(log.parts_after(7, 2), WHOLE);
+        assert_eq!(log.parts_after(7, 3), 0b10_0001);
+        assert_eq!(log.parts_after(7, 4), 0b10_0000);
+        assert_eq!(log.parts_after(7, 5), 0b10_0000);
+        assert_eq!(log.parts_after(7, 6), 0);
         assert_eq!(log.note(7, WHOLE, 8), 6);
-        assert_eq!(log.parts_since(7, 7), WHOLE);
+        assert_eq!(log.parts_after(7, 7), WHOLE);
         assert_eq!(log.note(9, 0b100, 9), 0);
-        assert_eq!(log.parts_since(9, 5), 0b100);
+        assert_eq!(log.parts_after(9, 5), 0b100);
     }
 
     /// Case 8.9.70: landed frames compare with wrap-around, neighbours are
