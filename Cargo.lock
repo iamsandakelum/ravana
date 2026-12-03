@@ -604,6 +604,7 @@ version = "1.0.0"
 dependencies = [
  "ravana-core",
  "ravana-sys",
+ "tempfile",
  "tracing",
 ]
 

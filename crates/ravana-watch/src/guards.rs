@@ -282,6 +282,20 @@ impl Book {
         }
     }
 
+    /// Forgets what was last seen uncommitted in blocks `[first, last)`:
+    /// the platform changed what is there.
+    fn forget_uncommitted(&mut self, first: u64, last: u64) {
+        let gone: Vec<u64> = self
+            .uncommitted
+            .range(..last)
+            .filter(|&(_, &end)| end > first)
+            .map(|(&start, _)| start)
+            .collect();
+        for start in gone {
+            self.uncommitted.remove(&start);
+        }
+    }
+
     /// Takes `block` out of the shared set and clears its bit.
     fn unshare(&mut self, block: u64) {
         self.shared.remove(block);
@@ -983,6 +997,7 @@ pub(crate) fn clear_changing() {
 pub(crate) fn forget_changed(book: &mut Book, first: u64, last: u64) {
     BESIDE.clear_range(first, last);
     forget_absent(book, first, last);
+    book.forget_uncommitted(first, last);
     let foreign: Vec<u64> = book.foreign.range(first..last).copied().collect();
     for block in foreign {
         book.foreign.remove(&block);
@@ -1038,6 +1053,7 @@ pub(crate) fn freed(at: usize, len: usize) {
         return;
     }
     forget_absent(&mut book, block, last);
+    book.forget_uncommitted(block, last);
     let foreign: Vec<u64> = book.foreign.range(block..last).copied().collect();
     for gone in foreign {
         book.foreign.remove(&gone);
@@ -1059,17 +1075,18 @@ fn allocation_end(at: usize, from: u64) -> usize {
 }
 
 /// Forgets the held blocks of `[at, at + len)` and their quiet bits: the
-/// platform allocated or committed memory there.
+/// platform allocated or committed memory there, so they are looked at
+/// again at each guarding until they come back.
 pub(crate) fn allocated(at: usize, len: usize) {
     if !settings::get().known_holes() {
         return;
     }
     let (first, last) = blocks_of(at, at.saturating_add(len));
     let mut book = lock();
+    book.forget_uncommitted(first, last);
     let held: Vec<u64> = book.held.within(first, last).collect();
     for block in held {
         book.held.remove(block);
-        book.absent.remove(block);
         QUIET.clear(block);
     }
 }
@@ -1289,3 +1306,6 @@ pub fn up_to_date_after_landing(block: u64, before: u64, now: u64, note: &mut u6
     }
     false
 }
+
+#[cfg(test)]
+mod tests;
