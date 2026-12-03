@@ -528,9 +528,13 @@ name = "ravana-platform"
 version = "1.0.0"
 dependencies = [
  "ravana-core",
+ "ravana-formats",
  "ravana-sys",
+ "ravana-watch",
+ "tempfile",
  "tracing",
  "windows",
+ "zlib-rs",
 ]
 
 [[package]]

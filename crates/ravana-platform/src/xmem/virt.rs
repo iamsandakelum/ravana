@@ -1,0 +1,397 @@
+//! The game's virtual memory. A request without a base is placed
+//! bottom-up within the addresses its XMem flags allow: below 4 GiB when
+//! it asks for a 32-bit address, else from 4 GiB, so the low 4 GiB stay
+//! free for 32-bit requests, to 2^40, where the console keeps game memory
+//! and above which the game's ray-tracing builder refuses it, or to the
+//! width the flags name. Such memory is write-watched so the GPU side can
+//! ask Windows which pages were written. The console's page-size and
+//! protection bits are taken off before Windows sees them, and a request
+//! for 64 KiB pages without a commit is a placeholder for physical pages.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::{Mutex, PoisonError};
+
+use ravana_sys::vm::{self, Placement};
+use ravana_watch::notices;
+
+use super::books::{self, Touch};
+use super::refused::{self, Commit};
+use super::views;
+
+/// `MEM_COMMIT`.
+pub(crate) const MEM_COMMIT: u32 = 0x1000;
+
+/// `MEM_RESERVE`.
+pub(crate) const MEM_RESERVE: u32 = 0x2000;
+
+/// `MEM_REPLACE_PLACEHOLDER`.
+const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
+
+/// `MEM_RESERVE_PLACEHOLDER`.
+const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
+
+/// `MEM_WRITE_WATCH`.
+const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+/// `MEM_RELEASE`.
+pub(crate) const MEM_RELEASE: u32 = 0x8000;
+
+/// `MEM_COALESCE_PLACEHOLDERS`.
+const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
+
+/// `MEM_PRESERVE_PLACEHOLDER`.
+const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
+
+/// The console's kind bit for 2 MiB pages, which Windows would read as
+/// large pages.
+const PAGES_2_MIB: u32 = 0x2000_0000;
+
+/// With [`PAGES_2_MIB`], the console's kind bit for 64 KiB pages, which
+/// Windows would read as AWE.
+const PAGES_64_KIB: u32 = 0x40_0000;
+
+/// Both page-size bits.
+const PAGE_SIZE_BITS: u32 = PAGES_2_MIB | PAGES_64_KIB;
+
+/// `PAGE_NOACCESS`.
+const PAGE_NOACCESS: u32 = 0x1;
+
+/// `PAGE_READWRITE`.
+pub(crate) const PAGE_READWRITE: u32 = 0x4;
+
+/// The protection bits Windows knows.
+const HOST_PROTECTION: u32 = 0x1FF;
+
+/// The console's protection bit for write-combined memory.
+const WRITE_COMBINED: u32 = 0x400;
+
+/// The XMem flag asking for a 32-bit address.
+pub(crate) const ADDRESS_32: u64 = 0x4;
+
+/// 4 GiB.
+const FOUR_GIB: usize = 1 << 32;
+
+/// 2 MiB, the alignment of 2 MiB pages.
+const TWO_MIB: usize = 2 << 20;
+
+/// `MEM_COMMIT` as a region's state.
+const COMMITTED: u32 = 0x1000;
+
+/// `MEM_FREE` as a region's state.
+const FREE_STATE: u32 = 0x1_0000;
+
+/// The XMem flags the console reports for committed memory: memory both
+/// processors reach.
+const BOTH_PROCESSORS: u32 = 3;
+
+/// The host's part of the console's query: `MEMORY_BASIC_INFORMATION`.
+const HOST_QUERY: usize = 0x30;
+
+/// What each kind of request asked for so far: (console protection, kind,
+/// XMem flags) to calls and bytes.
+static PROTECTIONS: Mutex<Option<Protections>> = Mutex::new(None);
+
+/// Requests by (console protection, kind, XMem flags): calls and bytes.
+type Protections = HashMap<(u32, u32, u64), (u64, u64)>;
+
+/// The placeholders the game reserved for 32-bit graphics memory with no
+/// fixed address: (base, bytes).
+static RESERVATIONS_32: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// The addresses a request may take, from its XMem flags: lowest and
+/// highest, inclusive.
+pub fn range(flags: u64) -> (usize, usize) {
+    if flags & ADDRESS_32 != 0 {
+        return (0, 0xFFFF_FFFF);
+    }
+    let field = (flags >> 12) & 7;
+    let top: usize = if field == 0 {
+        1 << 40
+    } else {
+        1 << (47 - field)
+    };
+    (FOUR_GIB, top - 1)
+}
+
+/// The 32-bit reservation holding `[base, base + len)`, if any.
+pub fn reservation_32(base: usize, len: usize) -> Option<(usize, usize)> {
+    let end = base.checked_add(len)?;
+    RESERVATIONS_32
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .copied()
+        .find(|&(start, bytes)| start <= base && end <= start.saturating_add(bytes))
+}
+
+/// Counts a request; the 1st, 2nd, 4th, 8th... of a kind are logged with
+/// the megabytes so far and the last range.
+fn count_request(protect: u32, kind: u32, flags: u64, address: usize, size: usize) {
+    let mut protections = PROTECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = protections
+        .get_or_insert_with(HashMap::new)
+        .entry((protect, kind, flags))
+        .or_insert((0, 0));
+    entry.0 += 1;
+    entry.1 = entry
+        .1
+        .saturating_add(u64::try_from(size).unwrap_or(u64::MAX));
+    if entry.0.is_power_of_two() {
+        tracing::debug!(
+            target: "xmem",
+            protect = format_args!("{protect:#x}"),
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            calls = entry.0,
+            mib = entry.1 >> 20,
+            last = format_args!("{address:#x}+{size:#x}"),
+            "memory of this kind asked for"
+        );
+    }
+}
+
+/// `XMemVirtualAlloc(base, size, kind, flags, protect)`.
+///
+/// # Safety
+///
+/// The game's arguments to `XMemVirtualAlloc`.
+pub unsafe extern "system" fn virtual_alloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+) -> *mut c_void {
+    let base = base.addr();
+    if base != 0 {
+        books::make_real(base, size, Touch::TitleCall);
+    }
+    let alignment = if kind & PAGE_SIZE_BITS == PAGES_2_MIB {
+        TWO_MIB
+    } else {
+        0
+    };
+    let mut host_protect = match protect & HOST_PROTECTION {
+        0 => PAGE_NOACCESS,
+        known => known,
+    };
+    let placeholder = kind & PAGE_SIZE_BITS == PAGE_SIZE_BITS && kind & MEM_COMMIT == 0;
+    if placeholder {
+        if kind & MEM_REPLACE_PLACEHOLDER != 0 {
+            return std::ptr::with_exposed_provenance_mut(base);
+        }
+        host_protect = PAGE_NOACCESS;
+    }
+    let mut host_kind = kind & !PAGE_SIZE_BITS;
+    if placeholder {
+        host_kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+    }
+    let constrained = base == 0;
+    let placement = if constrained {
+        host_kind |= MEM_RESERVE;
+        if !placeholder {
+            host_kind |= MEM_WRITE_WATCH;
+        }
+        let (lowest, highest) = range(flags);
+        Placement {
+            lowest,
+            highest,
+            alignment,
+            top_down: false,
+        }
+    } else {
+        Placement::ANYWHERE
+    };
+    let given = (!constrained).then_some(base);
+    let address = match vm::allocate(given, size, host_kind, host_protect, placement) {
+        Ok(address) => address,
+        Err(error) => {
+            if host_kind & MEM_COMMIT != 0 {
+                refused::report(size, Commit::VirtualMemory, refused::code(&error.source));
+            } else {
+                tracing::warn!(target: "xmem", size, kind = format_args!("{kind:#x}"), flags = format_args!("{flags:#x}"), %error, "Windows refused game memory");
+            }
+            return std::ptr::null_mut();
+        }
+    };
+    if constrained {
+        tracing::debug!(target: "xmem", size, kind = format_args!("{host_kind:#x}"), flags = format_args!("{flags:#x}"), address = format_args!("{address:#x}"), "game memory placed");
+    }
+    if !placeholder {
+        notices::allocated(address, size);
+    }
+    if protect & WRITE_COMBINED != 0 {
+        notices::write_combined(address, size);
+    }
+    if constrained && host_kind & MEM_COMMIT == 0 && flags & ADDRESS_32 != 0 {
+        RESERVATIONS_32
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((address, size));
+    }
+    count_request(protect, host_kind, flags, address, size);
+    std::ptr::with_exposed_provenance_mut(address)
+}
+
+/// `XMemVirtualQuery(process, address, out)`: Windows' answer in the
+/// console's 0x40-byte layout, every committed page reported as memory
+/// both processors reach, with no tag. 0 when Windows cannot say.
+///
+/// # Safety
+///
+/// `out` must be room for 0x40 bytes; `process` a handle the game holds.
+pub unsafe extern "system" fn virtual_query_console(
+    process: *mut c_void,
+    address: *const c_void,
+    out: *mut u8,
+) -> usize {
+    if out.is_null() {
+        return 0;
+    }
+    books::make_real(address.addr(), 1, Touch::TitleCall);
+    let query = system!(
+        "kernel32.dll",
+        "VirtualQueryEx",
+        unsafe extern "system" fn(*mut c_void, *const c_void, *mut u8, usize) -> usize
+    );
+    if unsafe { query(process, address, out, HOST_QUERY) } == 0 {
+        return 0;
+    }
+    let mut state = [0_u8; 4];
+    let state_at = out.wrapping_add(0x20);
+    unsafe { state_at.copy_to_nonoverlapping(state.as_mut_ptr(), 4) };
+    let flags = if u32::from_le_bytes(state) == COMMITTED {
+        BOTH_PROCESSORS
+    } else {
+        0
+    };
+    let tail: [u8; 16] = {
+        let mut tail = [0_u8; 16];
+        tail[..4].copy_from_slice(&flags.to_le_bytes());
+        tail
+    };
+    let tail_at = out.wrapping_add(HOST_QUERY);
+    unsafe { tail_at.copy_from_nonoverlapping(tail.as_ptr(), tail.len()) };
+    1
+}
+
+/// The game's `VirtualFree`: book views in the range are made real, so
+/// the game frees views, not the host's placeholders, and holes recorded
+/// in an allocation it releases are forgotten after; unless it keeps or
+/// joins placeholders, the GPU side is told the range is freed first, as the address may be other
+/// memory's the moment it is free. Then Windows', with the game's
+/// arguments: a split or join of the game's placeholders goes straight to
+/// Windows.
+///
+/// # Safety
+///
+/// The game's arguments to `VirtualFree`.
+pub unsafe extern "system" fn virtual_free(address: *mut c_void, size: usize, kind: u32) -> i32 {
+    let reach = if size == 0 {
+        vm::query(address.addr()).map_or(1, |region| region.size)
+    } else {
+        size
+    };
+    books::make_real(address.addr(), reach, Touch::TitleCall);
+    let released = (kind == MEM_RELEASE)
+        .then(|| allocation(address.addr()))
+        .flatten();
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+        notices::freed(address.addr(), size);
+    }
+    let free = system!(
+        "kernel32.dll",
+        "VirtualFree",
+        unsafe extern "system" fn(*mut c_void, usize, u32) -> i32
+    );
+    let freed = unsafe { free(address, size, kind) };
+    if freed != 0
+        && let Some((start, end)) = released
+    {
+        views::forget_holes(start, end);
+    }
+    freed
+}
+
+/// The allocation holding `address`: its start, and the end of its last
+/// region.
+fn allocation(address: usize) -> Option<(usize, usize)> {
+    let first = vm::query(address).ok()?;
+    let start = first.allocation_base;
+    let mut end = first.base + first.size;
+    while let Ok(next) = vm::query(end) {
+        if next.allocation_base != start || next.state == FREE_STATE {
+            break;
+        }
+        end = next.base + next.size;
+    }
+    Some((start, end))
+}
+
+/// The game's `VirtualQuery`, overridden while views may be kept in the
+/// books: a book view there is made real first, so a view looks like a
+/// view to the game.
+///
+/// # Safety
+///
+/// The game's arguments to `VirtualQuery`.
+pub unsafe extern "system" fn virtual_query(
+    address: *const c_void,
+    out: *mut c_void,
+    size: usize,
+) -> usize {
+    books::make_real(address.addr(), 1, Touch::TitleCall);
+    let query = system!(
+        "kernel32.dll",
+        "VirtualQuery",
+        unsafe extern "system" fn(*const c_void, *mut c_void, usize) -> usize
+    );
+    unsafe { query(address, out, size) }
+}
+
+/// The game's `VirtualProtect`, overridden while views may be kept in the
+/// books: book views there are made real first, so a view looks like a
+/// view to the game.
+///
+/// # Safety
+///
+/// The game's arguments to `VirtualProtect`.
+pub unsafe extern "system" fn virtual_protect(
+    address: *mut c_void,
+    size: usize,
+    protect: u32,
+    old: *mut u32,
+) -> i32 {
+    books::make_real(address.addr(), size, Touch::TitleCall);
+    let change = system!(
+        "kernel32.dll",
+        "VirtualProtect",
+        unsafe extern "system" fn(*mut c_void, usize, u32, *mut u32) -> i32
+    );
+    unsafe { change(address, size, protect, old) }
+}
+
+/// Commits `[at, at + len)` read-write: `false` when Windows refuses,
+/// which is reported as physical pages.
+pub(crate) fn commit(at: usize, len: usize) -> bool {
+    match vm::allocate(
+        Some(at),
+        len,
+        MEM_COMMIT,
+        PAGE_READWRITE,
+        Placement::ANYWHERE,
+    ) {
+        Ok(_) => true,
+        Err(error) => {
+            refused::report(len, Commit::PhysicalPages, refused::code(&error.source));
+            false
+        }
+    }
+}
+
+/// `MEM_RELEASE` of the whole allocation at `address`, through the game's
+/// `VirtualFree`.
+pub(crate) fn release(address: *mut c_void) -> bool {
+    unsafe { virtual_free(address, 0, MEM_RELEASE) != 0 }
+}

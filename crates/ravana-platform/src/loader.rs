@@ -1,7 +1,8 @@
 //! What the runtime plugs into the platform at start, so the platform
 //! never depends on the crate above it: whether a title image's thread
 //! notices may be left out, where the title's debug output is noted for
-//! crash reports, and the crash report itself.
+//! crash reports, the crash log the platform writes notes to, and the
+//! crash report itself.
 
 use std::sync::OnceLock;
 
@@ -13,6 +14,8 @@ pub struct Hooks {
     pub stop_thread_notices: fn(usize) -> bool,
     /// Notes what the title said last, for crash reports.
     pub title_output: fn(&str),
+    /// Writes a message to the crash log.
+    pub crash_note: fn(&str),
     /// Reports an unhandled exception, given its `EXCEPTION_POINTERS`'
     /// address.
     pub crash: fn(usize),
@@ -45,5 +48,13 @@ pub fn title_output(text: &str) {
 pub fn crash(pointers: usize) {
     if let Some(hooks) = HOOKS.get() {
         (hooks.crash)(pointers);
+    }
+}
+
+/// Writes `text` to the crash log, and to the log as an error.
+pub fn crash_note(text: &str) {
+    tracing::error!("{text}");
+    if let Some(hooks) = HOOKS.get() {
+        (hooks.crash_note)(text);
     }
 }

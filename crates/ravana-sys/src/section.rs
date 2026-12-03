@@ -122,6 +122,21 @@ impl Section {
         })
     }
 
+    /// Maps `size` bytes of the section from byte `offset` read-write,
+    /// anywhere.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Windows cannot map the view.
+    pub fn map_part(&self, offset: u64, size: usize) -> SysResult<View> {
+        let high = u32::try_from(offset >> 32).unwrap_or(u32::MAX);
+        let low = u32::try_from(offset & 0xFFFF_FFFF).unwrap_or(u32::MAX);
+        let address = unsafe { MapViewOfFile(self.handle, FILE_MAP_ALL_ACCESS, high, low, size) };
+        let base = NonNull::new(address.Value.cast::<u8>())
+            .ok_or_else(|| SysError::new("MapViewOfFile", windows::core::Error::from_thread()))?;
+        Ok(View { base, size })
+    }
+
     /// Maps the whole section read-write somewhere within `placement`.
     ///
     /// # Errors
