@@ -62,7 +62,7 @@ pub fn set_console(console: Console) -> bool {
 }
 
 /// The console whose budget the game gets.
-fn console() -> Console {
+pub fn console() -> Console {
     CONSOLE.get().copied().unwrap_or_default()
 }
 

@@ -5,16 +5,26 @@
 //! no-op. Persistent local storage is the first area; the others, and the
 //! runtime's exports, follow.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 pub use crate::com::{
     E_FAIL, E_INVALIDARG, E_NOT_SUFFICIENT_BUFFER, E_NOTIMPL, E_POINTER, Guid, NOT_SUPPORTED, S_OK,
 };
 
 pub mod calls;
+pub mod display;
+pub mod networking;
+pub mod package;
+pub mod speech;
 pub mod storage;
+pub mod store;
+pub mod system;
 pub mod tasks;
+pub mod title;
+pub mod ui;
+pub mod user;
 
 /// Slots every area's method table has room for.
 const SLOTS: usize = 96;
@@ -61,7 +71,20 @@ unsafe impl Sync for Methods {}
 pub type Interface = (Guid, Guid, &'static Object);
 
 /// Every area's interfaces.
-static AREAS: &[&[Interface]] = &[errors::INTERFACES, tasks::INTERFACES, storage::INTERFACES];
+static AREAS: &[&[Interface]] = &[
+    errors::INTERFACES,
+    tasks::INTERFACES,
+    system::INTERFACES,
+    title::INTERFACES,
+    user::INTERFACES,
+    package::INTERFACES,
+    storage::INTERFACES,
+    display::INTERFACES,
+    networking::INTERFACES,
+    speech::INTERFACES,
+    store::INTERFACES,
+    ui::INTERFACES,
+];
 
 /// The object answering `provider` and `iid`, if any area does.
 pub fn find(provider: Guid, iid: Guid) -> Option<&'static Object> {
@@ -169,6 +192,52 @@ pub fn c_string(text: &str) -> CString {
 /// of a marker of its own.
 pub fn identity(marker: &'static u8) -> usize {
     std::ptr::from_ref(marker).addr()
+}
+
+/// Objects handed to the game, by handle: each one's address, valid until
+/// the game closes it. A handle never handed out, or closed, finds nothing.
+#[derive(Debug)]
+pub(crate) struct Handles<T> {
+    /// The objects by address.
+    objects: LazyLock<Mutex<HashMap<usize, Arc<T>>>>,
+}
+
+impl<T> Handles<T> {
+    /// No objects yet.
+    pub(crate) const fn new() -> Self {
+        Self {
+            objects: LazyLock::new(Mutex::default),
+        }
+    }
+
+    /// Hands `value` out, returning its handle.
+    pub(crate) fn add(&self, value: T) -> *mut c_void {
+        let object = Arc::new(value);
+        let handle = Arc::as_ptr(&object).cast::<c_void>().cast_mut();
+        self.objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(handle.addr(), object);
+        handle
+    }
+
+    /// The object behind `handle`, while the game holds it.
+    #[cfg(test)]
+    pub(crate) fn get(&self, handle: *const c_void) -> Option<Arc<T>> {
+        self.objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&handle.addr())
+            .cloned()
+    }
+
+    /// Takes `handle` back.
+    pub(crate) fn remove(&self, handle: *const c_void) -> Option<Arc<T>> {
+        self.objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&handle.addr())
+    }
 }
 
 /// A new token for an event registration. Offline, no registered event
