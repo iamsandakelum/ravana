@@ -35,6 +35,9 @@ mod half;
 mod half_tests;
 #[cfg(test)]
 mod heap_tests;
+mod image;
+#[cfg(test)]
+mod image_tests;
 mod inputs;
 mod integer;
 mod lanes;

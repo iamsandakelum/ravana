@@ -347,6 +347,7 @@ impl<'a> Attempt<'a> {
             }
             Encoding::Mubuf | Encoding::Mtbuf => self.buffer(op),
             Encoding::Smem => self.smem(op),
+            Encoding::Mimg => self.image(op),
             Encoding::Flat | Encoding::Scratch => Err(FLAT),
             _ => Err(op.machine.name()),
         }

@@ -704,8 +704,9 @@ primitive id. The tests fail on each of eighteen bugs planted in the stage.
 through the builder above. So far it takes compute programs, their control
 flow, the scalar ALU, the vector ALU's integer, float, 16-bit and packed
 operations, its moves, compares and the narrowing of doubles, scalar memory,
-and raw buffer accesses through the title's root views and the views its
-tables and heap hold; any other instruction is turned away by its name.
+raw and typed buffer accesses through the title's root views and the views
+its tables and heap hold, and image loads, stores and size queries; any
+other instruction is turned away by its name.
 
 The blocks are walked in reverse postorder, and each machine instruction is
 emitted in turn into the PC block made for its console block. Every value of
@@ -1037,6 +1038,32 @@ accesses. Nor does it take descriptors each lane fetches or chooses, or the
 root views of a program with a spilled table, which reaches its views by
 address.
 
+**Images.** `image.rs` lowers `image_load`, `image_load_mip`, `image_store`
+and `image_get_resinfo` through the texture view the descriptor names in
+the host's heap, declared by the image's dimension (1D, 2D, 3D, 1D array or
+2D array, a cube only for a size query) as four floats, for writing where
+the instruction stores or the view used is one for writing. An address
+operand is a dword of the address VGPRs, or its own VGPR in the form with
+separate addresses; with 16-bit addresses two operands share a dword, the
+first in its low half.
+
+- A load reads the texel at its integer coordinates, at level 0, at the
+  level its next operand gives for `image_load_mip`, or with no level
+  through a view for writing.
+- A store writes all four channels, as floats or as halves widened, in the
+  lanes the guard holds in.
+- A size query gives the width, height, depth or layers and levels of the
+  level its first operand names: 1 for a field the kind lacks and for the
+  levels of a view for writing.
+
+Results are the channels the data mask names, in order, each as its bits,
+or two halves a dword for 16-bit data, the first in the low half, written
+under the guard. Refused: tfe and lwe, "an image access with tfe or lwe";
+a load of a cube or any multisampled image, "an image dimension (cube loads
+or MSAA)"; `image_store_mip`, "an image store to a mip level"; a store of
+fewer than four channels, "an image store of some channels"; and samples,
+gathers and atomics for now, by name.
+
 **Scalar memory.** `smem.rs` lowers `s_load_dword` to `_dwordx16` and
 `s_buffer_load_dword` to `_dwordx16`; every result is written without a
 guard, as the console's scalar loads ignore `EXEC`.
@@ -1155,6 +1182,13 @@ read of a table entry of 16-byte elements at the index and at an immediate
 offset, what a raw store wrote, and what scalar and buffer loads read of a
 constant buffer at constant and computed bytes. Each typed refusal must
 name its reason.
+
+The image tests run on WARP and on the card with textures of four floats
+in the host's heap. Every lane must store what loads read at its texel of a
+2D texture and of a 2D array: four channels, the first and third, four as
+halves, at 16-bit coordinates and at level 0 given as an operand; what a
+size query of a 2D array gives; and what stores of four floats and of four
+halves wrote, read back. Each refusal must name its reason.
 
 The double tests hold the float `v_cvt_f32_f64` makes of each lane's two
 doubles to the nearest one, on WARP and on the card and folded on

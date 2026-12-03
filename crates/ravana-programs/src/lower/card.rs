@@ -6,7 +6,7 @@
 
 use ravana_d3d::{
     Buffer, BufferView, ComputeProgram, DescriptorHeap, Gpu, MemoryKind, RootParameter as Root,
-    RootView,
+    RootView, TexelFormat, Texture, TextureView,
 };
 
 use super::options::{HostFacts, LowerSwitches};
@@ -70,18 +70,34 @@ const USER_WORDS: u32 = 16;
 /// smallest size.
 const VIEW_BYTES: usize = 256;
 
-/// A view the host's heap holds for a program: its slot, how it sees its
-/// buffer, whether it is for writing, and the buffer's dwords.
+/// A view the host's heap holds for a program: its slot, whether it is
+/// for writing, and what it sees.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct HeapView<'a> {
     /// Its slot in the heap.
     pub(super) slot: u32,
-    /// How it sees its buffer.
-    pub(super) view: BufferView,
     /// Whether it is for writing.
     pub(super) writable: bool,
-    /// The dwords of its buffer.
-    pub(super) dwords: &'a [u32],
+    /// What it sees.
+    pub(super) held: Held<'a>,
+}
+
+/// What a heap view sees.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Held<'a> {
+    /// A buffer of these dwords, seen as the view says.
+    Buffer(BufferView, &'a [u32]),
+    /// A texture of this format and width, height and layers, its first
+    /// level these texels, seen as the view says.
+    Texture(TexelFormat, [u32; 3], TextureView, &'a [u8]),
+}
+
+/// What a heap view's resource is.
+enum Resource {
+    /// A buffer.
+    Buffer(Buffer),
+    /// A texture.
+    Texture(Texture),
 }
 
 /// The dwords of such a block.
@@ -419,15 +435,29 @@ fn run(
         .iter()
         .map(|extra| filled(gpu, extra.dwords, EXTRA_BYTES))
         .collect();
-    let viewed: Vec<Buffer> = views
+    let viewed: Vec<Resource> = views
         .iter()
-        .map(|view| filled(gpu, view.dwords, VIEW_BYTES))
+        .map(|view| match view.held {
+            Held::Buffer(_, dwords) => Resource::Buffer(filled(gpu, dwords, VIEW_BYTES)),
+            Held::Texture(format, size, _, texels) => {
+                let texture = Texture::new(gpu, format, size, view.writable).unwrap();
+                texture.upload(gpu, texels).unwrap();
+                Resource::Texture(texture)
+            }
+        })
         .collect();
     let heap = views.iter().map(|view| view.slot + 1).max().map(|count| {
         let heap = DescriptorHeap::new(gpu, count).unwrap();
-        for (view, buffer) in views.iter().zip(&viewed) {
-            heap.buffer_view(gpu, view.slot, buffer, view.view, view.writable)
-                .unwrap();
+        for (view, resource) in views.iter().zip(&viewed) {
+            match (view.held, resource) {
+                (Held::Buffer(seen, _), Resource::Buffer(buffer)) => heap
+                    .buffer_view(gpu, view.slot, buffer, seen, view.writable)
+                    .unwrap(),
+                (Held::Texture(_, _, seen, _), Resource::Texture(texture)) => heap
+                    .texture_view(gpu, view.slot, texture, seen, view.writable)
+                    .unwrap(),
+                _ => unreachable!("each view holds what it was made of"),
+            }
         }
         heap
     });

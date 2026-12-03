@@ -11,7 +11,7 @@
 use ravana_d3d::{BufferView, TexelFormat};
 
 use super::card::{
-    DESCRIPTOR, Entry, HeapView, LANES, LOADED, STORED, UAV_VIEW, gpus, lane_program,
+    DESCRIPTOR, Entry, HeapView, Held, LANES, LOADED, STORED, UAV_VIEW, gpus, lane_program,
     lanes_ran_in_heap, lowered, table_program, validated_with, viewing,
 };
 use super::options::{HostFacts, LowerSwitches};
@@ -168,21 +168,18 @@ fn typed_loads_and_stores_through_a_table() {
     let views = [
         HeapView {
             slot: TABLE,
-            view: BufferView::Typed(TexelFormat::Rgba32Float),
             writable: false,
-            dwords: &floats,
+            held: Held::Buffer(BufferView::Typed(TexelFormat::Rgba32Float), &floats),
         },
         HeapView {
             slot: TABLE + 1,
-            view: BufferView::Typed(TexelFormat::Rgba32Float),
             writable: true,
-            dwords: &written,
+            held: Held::Buffer(BufferView::Typed(TexelFormat::Rgba32Float), &written),
         },
         HeapView {
             slot: TABLE + 2,
-            view: BufferView::Typed(TexelFormat::Rgba16Float),
             writable: false,
-            dwords: &halves,
+            held: Held::Buffer(BufferView::Typed(TexelFormat::Rgba16Float), &halves),
         },
     ];
     let entries = [
@@ -227,15 +224,13 @@ fn raw_accesses_through_a_table() {
     let views = [
         HeapView {
             slot: TABLE,
-            view: BufferView::Raw,
             writable: false,
-            dwords: &dwords,
+            held: Held::Buffer(BufferView::Raw, &dwords),
         },
         HeapView {
             slot: TABLE + 1,
-            view: BufferView::Raw,
             writable: true,
-            dwords: &written,
+            held: Held::Buffer(BufferView::Raw, &written),
         },
     ];
     let entries = [(ResourceKind::Srv, 0, 16), (ResourceKind::Uav, 8, 0)];
@@ -274,9 +269,8 @@ fn constant_buffers_through_a_table() {
     let dwords: Vec<u32> = (0..64).map(|dword| 0xC0B0_0000 | dword).collect();
     let views = [HeapView {
         slot: TABLE,
-        view: BufferView::Constant,
         writable: false,
-        dwords: &dwords,
+        held: Held::Buffer(BufferView::Constant, &dwords),
     }];
     let entries = [(ResourceKind::Cbv, 0, 0)];
     let body = [

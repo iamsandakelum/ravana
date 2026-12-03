@@ -9,11 +9,12 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FILTER, D3D12_GPU_DESCRIPTOR_HANDLE,
     D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
-    D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
     D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_TEX2D_ARRAY_SRV, D3D12_TEX2D_ARRAY_UAV,
-    D3D12_TEXCUBE_ARRAY_SRV, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
-    D3D12_UAV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12DescriptorHeap,
+    D3D12_TEX2D_SRV, D3D12_TEX2D_UAV, D3D12_TEXCUBE_ARRAY_SRV, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+    D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_UAV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_TEXTURE2D,
+    D3D12_UAV_DIMENSION_TEXTURE2DARRAY, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12DescriptorHeap,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 
@@ -43,6 +44,8 @@ const IDENTITY_MAPPING: u32 = 0x1688;
 /// How a texture view sees a texture's layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextureView {
+    /// As one two-dimensional texture: its first layer.
+    Single,
     /// As an array of two-dimensional layers.
     Array,
     /// As an array of cubes, six layers each.
@@ -364,17 +367,30 @@ impl DescriptorHeap {
         let format = texture.format().dxgi();
         let layers = texture.layers();
         if writable {
-            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: format,
-                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
-                        MipSlice: 0,
-                        FirstArraySlice: 0,
-                        ArraySize: layers,
-                        PlaneSlice: 0,
+            let desc = if view == TextureView::Single {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_UAV {
+                            MipSlice: 0,
+                            PlaneSlice: 0,
+                        },
                     },
-                },
+                }
+            } else {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                            MipSlice: 0,
+                            FirstArraySlice: 0,
+                            ArraySize: layers,
+                            PlaneSlice: 0,
+                        },
+                    },
+                }
             };
             unsafe {
                 gpu.device().CreateUnorderedAccessView(
@@ -387,6 +403,17 @@ impl DescriptorHeap {
             return Ok(());
         }
         let (dimension, contents) = match view {
+            TextureView::Single => (
+                D3D12_SRV_DIMENSION_TEXTURE2D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: texture.levels(),
+                        PlaneSlice: 0,
+                        ResourceMinLODClamp: 0.0,
+                    },
+                },
+            ),
             TextureView::Array => (
                 D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
                 D3D12_SHADER_RESOURCE_VIEW_DESC_0 {

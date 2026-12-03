@@ -73,6 +73,14 @@ pub(super) enum Need {
         /// Whether the access writes, or the view is one for writing.
         unordered: bool,
     },
+    /// Texels of a texture of the kind code `kind`, as four floats,
+    /// written as well as read when `unordered`.
+    Texture {
+        /// The texture kind code.
+        kind: u32,
+        /// Whether the access writes, or the view is one for writing.
+        unordered: bool,
+    },
 }
 
 /// A resource an access goes through.
@@ -257,6 +265,14 @@ impl<'a> Attempt<'a> {
                 properties::TYPED_BUFFER | properties::WRITABLE,
                 properties::FOUR_FLOATS,
             ],
+            Need::Texture { kind, unordered } => [
+                if unordered {
+                    kind | properties::WRITABLE
+                } else {
+                    kind
+                },
+                properties::FOUR_FLOATS,
+            ],
             Need::Structured => return Err(STRUCTURED_VIEW),
         };
         let key = (self.current, load, first, described);
@@ -268,7 +284,7 @@ impl<'a> Attempt<'a> {
             && match need {
                 Need::Raw { .. } => true,
                 Need::Constant => self.heap_loaded(load),
-                Need::Typed { .. } | Need::Structured => false,
+                Need::Typed { .. } | Need::Texture { .. } | Need::Structured => false,
             };
         let index = if twinned { self.twin(index) } else { index };
         let handle = self.out.heap(
