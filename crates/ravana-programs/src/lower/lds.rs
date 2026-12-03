@@ -8,6 +8,7 @@
 //! group, fencing what it shares.
 
 use super::attempt::Attempt;
+use super::quad::swizzle_lanes;
 use super::shuffle::Read;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Atomic, Binary, Predicate};
@@ -488,10 +489,16 @@ impl Attempt<'_> {
     /// offset's pattern picks within each group of 32, 0 from a lane the
     /// console holds inactive, under the guard. Bit 15 picks within quads
     /// by four 2-bit selects; else masks of and, or and exclusive or apply
-    /// to the lane's index.
+    /// to the lane's index. A pattern that stays in the quad of a program
+    /// whose quads are the host's reads the quad.
     fn swizzle(&mut self, op: &Op, memory: &Memory) -> Result<(), &'static str> {
-        self.lanes_allowed()?;
         let offset = Self::single_offset(memory);
+        if self.host_quads()
+            && let Some(lanes) = swizzle_lanes(offset)
+        {
+            return self.quad_swizzle(op, memory.address[0].ok_or(OPERATION)?, lanes);
+        }
+        self.lanes_allowed()?;
         let value = self.dword(op, memory.address[0].ok_or(OPERATION)?, 0)?;
         let lane = self.lane_index();
         let source = if offset & 0x8000 != 0 {

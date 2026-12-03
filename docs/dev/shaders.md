@@ -1183,6 +1183,22 @@ bound control or in a group of 8; else the lane keeps its value, as do the
 lanes the row and bank masks leave out. A DPP compare, a pattern only waves
 of 64 have and a permlane with modifiers are refused.
 
+`quad.rs` reads within the quads of pixel and mesh programs, whose quads
+are the host's: a pixel program's is a 2×2 block of pixels on the console
+and on the host alike, a mesh program's four threads of consecutive flat
+ids. A DPP quad permutation every lane writes, and a `ds_swizzle_b32` that
+stays in the quad (its quad mode, or a bitmask keeping the quad's bits and
+flipping none outside it), give each quad position the lane it reads. Where
+every position reads its own lane the value stands; where all read one
+lane, `QuadReadLaneAt` reads it; else each distance between a position and
+its lane in use is read across, 1 across x, 2 across y and 3 on the
+diagonal (`QuadOp`), and the lane's position (lane index & 3) picks among
+them. These need neither the console's lane layout nor the other host wave
+of a console wave of 64, and reach a pixel program's helper lanes, which
+wave operations leave out. A swizzle gives 0 from a lane the console holds
+inactive within the block, and a DPP read of one not fetching inactive
+lanes is invalid; a quad read of the guard tells which.
+
 Such a program asks for waves of 32 lanes, which the 5070 has and WARP,
 whose waves have 4, does not, and its thread ids are relabelled so the host
 lane is the console lane: the wave's first flat id, rounded down to 32,
@@ -1212,7 +1228,8 @@ lane a slot of its own, in the host wave's order. `v_mbcnt` there takes
 only -1 or a mask, and counts the bits below the host lane, of the low
 dword or the high one, on host waves of any size; another number, laid out
 as the console's lanes, refuses as "v_mbcnt of a mask that is no ballot
-(console lane layout)". Mesh programs read no mask as a number, but count
+(console lane layout)". Their quad reads are `quad.rs`'s, above. Mesh
+programs read no mask as a number, but count
 below the console lane: the console's waves hold runs of a group's flat
 ids, so a thread's lane is its flat id modulo the console wave, and
 `v_mbcnt` of -1 or of a number is exact on host waves of any size. Other
@@ -1770,6 +1787,17 @@ names, of the wave's first lane, and of the first lane `EXEC` holds after a
 VGPR and its bits counted, an empty mask's count, the SCC of a save of
 `EXEC`, and the saved `EXEC`. A program reading other lanes must ask for
 waves of 32 lanes and one in waves of 64 must be refused.
+
+The quad tests draw a pixel program over a target of 16 by 8 pixels on
+WARP and on the card, a lowered vertex program's triangle covering it,
+each pixel storing blocks of four VGPRs at its place in a root view. Every
+pixel, in console waves of 64 lanes and of 32, must read the pixel of its
+quad that each DPP quad permutation and quad-local swizzle names for its
+place: across x, across y, on the diagonal, mixed distances, one lane for
+all and each its own. Under a guard holding the left column of each quad, a
+swizzle reading the right column must give 0. A mesh program's quad-local
+swizzle and permutation take the validator; a swizzle leaving the quad is
+refused.
 
 The shuffle tests run there too, against a model of the ISA under `EXEC`
 masks a compare narrows to every lane, alternate lanes, the upper row, the

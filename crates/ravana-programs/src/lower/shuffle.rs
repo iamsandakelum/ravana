@@ -71,16 +71,31 @@ impl Attempt<'_> {
     /// Lowers the vector instruction `op`, whose source 0 the DPP shuffle
     /// `dpp` reads from another lane: the operation done on the value read,
     /// in the lanes the row and bank masks let write and whose read is
-    /// valid, or on 0 where an invalid read gives 0.
+    /// valid, or on 0 where an invalid read gives 0. A quad permutation
+    /// every lane writes, in a program whose quads are the host's, reads
+    /// the quad.
     ///
     /// # Errors
     ///
-    /// Refuses one outside compute or in waves of 64 lanes, a compare, a
-    /// source other than a VGPR, a pattern a 32-lane GPU lacks, and a
-    /// fetch of inactive lanes where not every lane runs the block; and
-    /// returns why the operation cannot be lowered.
+    /// Refuses one outside compute or in waves of 64 lanes but such a quad
+    /// permutation, a compare, a source other than a VGPR, a pattern a
+    /// 32-lane GPU lacks, and a fetch of inactive lanes where not every
+    /// lane runs the block; and returns why the operation cannot be
+    /// lowered.
     pub(super) fn shuffled(&mut self, op: &Op, dpp: Dpp) -> Result<(), &'static str> {
-        self.lanes_allowed()?;
+        let quad = match dpp {
+            Dpp::Rows {
+                ctrl: ctrl @ 0..=0xFF,
+                fetch_inactive,
+                bound_ctrl,
+                bank_mask: EVERY,
+                row_mask: EVERY,
+            } if self.host_quads() => Some((ctrl, [fetch_inactive, bound_ctrl])),
+            _ => None,
+        };
+        if quad.is_none() {
+            self.lanes_allowed()?;
+        }
         if op.machine.encoding == Encoding::Vopc || op.machine.name().starts_with("v_cmp") {
             return Err(SHUFFLED_COMPARE);
         }
@@ -90,6 +105,10 @@ impl Attempt<'_> {
         let spare = Register::vector(u16::from(SPARE));
         if register == SPARE || op.read(spare).is_some() {
             return Err(SHUFFLED_SOURCE);
+        }
+        if let Some((ctrl, flags)) = quad {
+            let (shuffled, enable) = self.quad_permuted(op, ctrl, flags)?;
+            return self.on_shuffled(op, shuffled, enable);
         }
         let value = self.dword(op, field(op, 0)?, 0)?;
         let lane = self.lane_index();
@@ -130,6 +149,24 @@ impl Attempt<'_> {
             (Some(readable), Some(masked)) => Some(self.binary(Binary::And, readable, masked)),
             (readable, masked) => readable.or(masked),
         };
+        self.on_shuffled(op, shuffled, enable)
+    }
+
+    /// Lowers `op` on `shuffled`, the value its DPP read of source 0
+    /// gives, in the lanes `enable` lets write, every lane where none: a
+    /// copy of the instruction without DPP reading a spare register that
+    /// holds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the operation cannot be lowered.
+    fn on_shuffled(
+        &mut self,
+        op: &Op,
+        shuffled: dxil::Value,
+        enable: Option<dxil::Value>,
+    ) -> Result<(), &'static str> {
+        let spare = Register::vector(u16::from(SPARE));
         let mut copy = op.clone();
         copy.fields.modifiers.dpp = None;
         copy.fields.sources[0] = Some(Field::Vector {

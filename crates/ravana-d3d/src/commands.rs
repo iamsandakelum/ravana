@@ -55,6 +55,23 @@ impl<'list> Commands<'list> {
         }
     }
 
+    /// Sets 32-bit graphics root constants at root parameter `index`.
+    pub fn graphics_root_constants(&mut self, index: u32, values: &[u32]) {
+        let count = u32::try_from(values.len()).unwrap_or(0);
+        unsafe {
+            self.list
+                .SetGraphicsRoot32BitConstants(index, count, values.as_ptr().cast(), 0);
+        }
+    }
+
+    /// Binds `buffer` as the graphics root unordered access view at `index`.
+    pub fn graphics_root_uav(&mut self, index: u32, buffer: &Buffer) {
+        unsafe {
+            self.list
+                .SetGraphicsRootUnorderedAccessView(index, buffer.gpu_address());
+        }
+    }
+
     /// Draws the first `vertices` vertices of `buffer`, `stride` bytes each,
     /// input slot `n` reading each from byte `offsets[n]` of it, as a list
     /// of triangles over `width` by `height` pixels with no render target

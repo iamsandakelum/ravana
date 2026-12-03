@@ -68,7 +68,7 @@ const EXTRA_BYTES: usize = 65_536;
 
 /// The root constants a program is given: the layout's own words and the
 /// host's words past them.
-const USER_WORDS: u32 = 16;
+pub(super) const USER_WORDS: u32 = 16;
 
 /// The bytes of a heap view's buffer at least: a constant buffer view's
 /// smallest size.
@@ -521,7 +521,7 @@ const fn root_view(kind: ResourceKind) -> RootView {
 }
 
 /// A buffer holding `dwords`, at least `least` bytes, on `gpu`.
-fn filled(gpu: &Gpu, dwords: &[u32], least: usize) -> Buffer {
+pub(super) fn filled(gpu: &Gpu, dwords: &[u32], least: usize) -> Buffer {
     let mut bytes: Vec<u8> = dwords
         .iter()
         .flat_map(|dword| dword.to_le_bytes())
@@ -655,7 +655,7 @@ fn resource(gpu: &mut Gpu, view: &HeapView<'_>) -> Resource {
 }
 
 /// The first `bytes` bytes of `buffer`, as dwords.
-fn dwords_of(buffer: &Buffer, bytes: usize) -> Vec<u32> {
+pub(super) fn dwords_of(buffer: &Buffer, bytes: usize) -> Vec<u32> {
     let mut after = vec![0; bytes];
     assert!(buffer.read(0, &mut after));
     after

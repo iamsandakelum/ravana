@@ -67,6 +67,11 @@ mod packed;
 #[cfg(test)]
 mod packed_tests;
 mod pixel;
+#[cfg(test)]
+mod pixels;
+mod quad;
+#[cfg(test)]
+mod quad_tests;
 mod sample;
 #[cfg(test)]
 mod sample_tests;

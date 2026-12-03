@@ -24,8 +24,8 @@ use crate::dxil::tests::signed;
 use crate::emit::console_signature::{ConsoleElement, ConsoleSignatures};
 use crate::emit::switches::Optimisation;
 use crate::encode::{
-    LITERAL, attribute, code, exp, int, mimg, smem, sop1, sop2, sopc, sopp, vgpr, vintrp, vop1,
-    vop2, vop3, vop3_three, vopc,
+    DPP, LITERAL, attribute, code, ds, exp, int, mimg, smem, sop1, sop2, sopc, sopp, vgpr, vintrp,
+    vop1, vop2, vop3, vop3_three, vopc,
 };
 use crate::native::{self, Mesh, Output, PixelInput, ResourceKind, Stage, StageIo, Usage, Vertex};
 use crate::prepare::prepare;
@@ -1043,4 +1043,45 @@ fn mesh_reads_first_lanes_of_values_alike_in_every_lane() {
         let refusal = lowered(&native, &signatures, false).unwrap_err();
         assert_eq!(refusal.reason, "a cross-lane operation outside compute");
     }
+}
+
+/// A mesh program in console waves of 64 lanes reading lane 2 of its
+/// quad by a bitmask swizzle and swapping across X by a DPP quad
+/// permutation takes the validator, tidied and untidied; a swizzle leaving
+/// the quad is refused.
+#[test]
+fn mesh_reads_its_quads() {
+    let words = |offset: u32| {
+        [
+            mesh_lane(),
+            ds("ds_swizzle_b32", 6, 8, offset).to_vec(),
+            vec![
+                sopp("s_waitcnt", 0),
+                vop1("v_mov_b32", 7, DPP),
+                8 | (0xB1 << 8) | (1 << 18) | (1 << 19) | (0xF << 24) | (0xF << 28),
+                vop1("v_cvt_f32_u32", 6, vgpr(6)),
+                vop1("v_cvt_f32_u32", 7, vgpr(7)),
+            ],
+            exp(PARAMETER, 0xF, [6, 7, 6, 7], false, false).to_vec(),
+            exported(POSITION),
+            vec![vop1("v_mov_b32", 7, LITERAL), 1 << 10 | 2 << 20],
+            exp(PRIMITIVE_TARGET, 0x1, [7, 7, 7, 7], true, false).to_vec(),
+            vec![sopp("s_endpgm", 0)],
+        ]
+        .concat()
+    };
+    let signatures = signatures();
+    let mut native = mesh_program(&words(0x1C | (2 << 5)), 128);
+    native.wave64 = true;
+    for untidied in [false, true] {
+        let output = lowered(&native, &signatures, untidied).unwrap();
+        assert_eq!(
+            signed(&output.finished.container),
+            output.finished.container
+        );
+    }
+    let mut leaving = mesh_program(&words(0x1F | (4 << 10)), 128);
+    leaving.wave64 = true;
+    let refusal = lowered(&leaving, &signatures, false).unwrap_err();
+    assert_eq!(refusal.reason, "a cross-lane operation outside compute");
 }
