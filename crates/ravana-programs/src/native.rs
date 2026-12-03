@@ -971,7 +971,7 @@ fn fspx_records(metadata: &[u8]) -> Result<(Vec<RootParameter>, Vec<Binding>), S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         ABSENT, FSSM_VERSION, RECORD, Stage, StageIo, TARGETS, VARIANT_DWORDS, VARIANTS,
         XBCH_VERSION, programs,
@@ -989,7 +989,7 @@ mod tests {
     }
 
     /// An FSSM blob of `(stage, code)` programs; the pixel one wave32.
-    fn fssm(programs: &[(Stage, &[u8])]) -> Vec<u8> {
+    pub(crate) fn fssm(programs: &[(Stage, &[u8])]) -> Vec<u8> {
         let mut payload = 6_u64.to_le_bytes().to_vec();
         payload.resize(0x68, 0);
         for stage in Stage::ALL {
@@ -1018,7 +1018,7 @@ mod tests {
     }
 
     /// A program part whose `XDAT` table lists `blobs` of `(kind, data)`.
-    fn part(blobs: &[(u32, &[u8])]) -> Vec<u8> {
+    pub(crate) fn part(blobs: &[(u32, &[u8])]) -> Vec<u8> {
         let mut out = vec![0; 0x18];
         out.extend(b"XDAT");
         out.extend(u32::try_from(blobs.len()).unwrap().to_le_bytes());
