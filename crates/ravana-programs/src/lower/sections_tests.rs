@@ -71,7 +71,7 @@ const fn constant(bits: u32) -> (u32, Option<u32>) {
 /// lane of the console wave, the lanes `EXEC` left out taking `identity`,
 /// into the SGPR `read`, as the console's compiler expands a wave reduction
 /// of 64 lanes.
-fn reduction(operation: &str, value: u32, identity: u32, read: u32) -> Vec<u32> {
+pub(super) fn reduction(operation: &str, value: u32, identity: u32, read: u32) -> Vec<u32> {
     let mut words = vec![sop1("s_or_saveexec_b64", SAVED, MINUS_ONE)];
     let (code, literal) = constant(identity);
     words.extend(vop3_three("v_cndmask_b32", WORK, code, vgpr(value), SAVED));

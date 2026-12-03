@@ -11,10 +11,12 @@
 //! combined, and each value leaving it is lowered by what it turned out to
 //! be: a constant, a value from before, a lane's own masked value, a
 //! reduction over the wave or a prefix sum, as the host wave's operations;
-//! the two host waves of a console wave of 64 exchange theirs. A lane read
-//! after the section of a lane holding the whole reduction takes it. A
-//! compute program's section the run does not follow, in a block every
-//! lane runs, is lowered as it is.
+//! the two host waves of a console wave of 64 exchange theirs, a mesh
+//! program's, which takes only minima and maxima, through two dwords of
+//! the memory its group shares where every thread of the group runs the
+//! section's block once. A lane read after the section of a lane holding
+//! the whole reduction takes it. A compute program's section the run does
+//! not follow, in a block every lane runs, is lowered as it is.
 
 use super::attempt::{Attempt, Form};
 use super::cross::keeps_old;
@@ -200,6 +202,16 @@ enum Shape {
     /// The reduction of a term over each lane's lanes below it, and the
     /// lane itself where inclusive.
     Prefix(Reduction, usize, bool),
+}
+
+/// What lowering the values leaving one section has made so far.
+#[derive(Debug, Default)]
+struct Made {
+    /// Each term's masked value, by its place among the run's terms.
+    terms: FastMap<usize, dxil::Value>,
+    /// Whether a mesh program's section has exchanged its halves' values
+    /// through its shared dwords already.
+    exchanged: bool,
 }
 
 /// What a value written in a section holds.
@@ -854,24 +866,29 @@ fn dpp_source(dpp: Dpp, lane: u32) -> Option<(Option<u32>, bool, bool)> {
     }
 }
 
+/// Whether `op` starts a whole-wave section: an `s_or_saveexec` of -1, or
+/// an `s_nand_saveexec` of 0, saving `EXEC` in an SGPR.
+pub(super) fn starts_section(op: &Op) -> bool {
+    let name = op.machine.name();
+    let all = match op.fields.sources[0] {
+        Some(Field::Inline(MINUS_ONE)) => name.starts_with("s_or_saveexec_"),
+        Some(Field::Inline(ZERO)) => name.starts_with("s_nand_saveexec_"),
+        _ => false,
+    };
+    all && matches!(op.fields.destination, Some(Field::Scalar { .. }))
+}
+
 impl Attempt<'_> {
     /// Where the whole-wave section starting at instruction `start` of
     /// `block` ends: the first later instruction of the block writing
     /// `EXEC` from the mask the start saved; none where `start` starts no
-    /// section, the section does not end in its block, or the program is a
-    /// mesh program's.
+    /// section or the section does not end in its block.
     pub(super) fn section_end(&self, block: usize, start: usize) -> Option<usize> {
-        if self.native.stage == Stage::Ms {
-            return None;
-        }
         let ops = &self.ir.blocks.get(block)?.ops;
         let op = ops.get(start)?;
-        let name = op.machine.name();
-        let all = match op.fields.sources[0] {
-            Some(Field::Inline(MINUS_ONE)) => name.starts_with("s_or_saveexec_"),
-            Some(Field::Inline(ZERO)) => name.starts_with("s_nand_saveexec_"),
-            _ => false,
-        };
+        if !starts_section(op) {
+            return None;
+        }
         let Some(Field::Scalar { code, .. }) = op.fields.destination else {
             return None;
         };
@@ -880,9 +897,6 @@ impl Attempt<'_> {
             .iter()
             .find(|&&(register, _)| register == Register::scalar(u16::from(code)))
             .map(|&(_, value)| value)?;
-        if !all {
-            return None;
-        }
         let exec = Register::scalar(EXEC_LOW);
         ops.iter()
             .enumerate()
@@ -938,11 +952,12 @@ impl Attempt<'_> {
         {
             return Ok(false);
         }
-        let mut made = FastMap::default();
+        let mut made = Made::default();
+        let at = Site { block, op: start };
         for &value in &written {
             let form = if leaving.contains(&value) {
                 match run.shape(value) {
-                    Some(shape) => match self.shaped(block, shape, &run.terms, &mut made) {
+                    Some(shape) => match self.shaped(at, shape, &run.terms, &mut made) {
                         Ok(number) => Form::Number(number),
                         Err(reason) => Form::Missing(reason),
                     },
@@ -954,7 +969,7 @@ impl Attempt<'_> {
             self.set(value, form);
         }
         for (site, _, shape) in reads {
-            let form = match self.shaped(block, shape, &run.terms, &mut made) {
+            let form = match self.shaped(at, shape, &run.terms, &mut made) {
                 Ok(number) => Form::Number(number),
                 Err(reason) => Form::Missing(reason),
             };
@@ -1050,9 +1065,10 @@ impl Attempt<'_> {
     }
 
     /// The dword the shape `shape` gives, in the current block, which is
-    /// `block`'s, over the run's `terms`, each term's masked value made
-    /// once in `made`: a reduction or prefix over the host wave, its halves'
-    /// combined where a console wave of 64 runs as two that exchange.
+    /// that of the section starting at `at`, over the run's `terms`, each
+    /// term's masked value made once in `made`: a reduction or prefix over
+    /// the host wave, its halves' combined where a console wave of 64 runs
+    /// as two that exchange.
     ///
     /// # Errors
     ///
@@ -1063,13 +1079,13 @@ impl Attempt<'_> {
     /// lane runs, its block needed.
     fn shaped(
         &mut self,
-        block: usize,
+        at: Site,
         shape: Shape,
         terms: &[Term],
-        made: &mut FastMap<usize, dxil::Value>,
+        made: &mut Made,
     ) -> Result<dxil::Value, &'static str> {
         let mut term = |attempt: &mut Self, index: usize| -> Result<dxil::Value, &'static str> {
-            if let Some(&known) = made.get(&index) {
+            if let Some(&known) = made.terms.get(&index) {
                 return Ok(known);
             }
             let term = terms.get(index).ok_or(UNFOLLOWED)?;
@@ -1083,7 +1099,7 @@ impl Attempt<'_> {
             let set = attempt.mask_lane(op, term.mask)?;
             let identity = attempt.int(term.identity);
             let value = attempt.select(set, source, identity);
-            made.insert(index, value);
+            made.terms.insert(index, value);
             Ok(value)
         };
         Ok(match shape {
@@ -1099,7 +1115,7 @@ impl Attempt<'_> {
                 }
                 let x = term(self, index)?;
                 let reduced = self.wave_reduced(reduction, x);
-                self.halves_combined(block, reduction, reduced)?
+                self.halves_combined(at, reduction, reduced, made)?
             }
             Shape::Prefix(reduction, index, inclusive) => {
                 if self.mesh.is_some() {
@@ -1109,31 +1125,45 @@ impl Attempt<'_> {
                     return Err(PREFIX_OPERATION);
                 }
                 let x = term(self, index)?;
-                self.prefixed(block, reduction, x, inclusive)?
+                self.prefixed(at.block, reduction, x, inclusive)?
             }
         })
     }
 
     /// The reduction `reduction` the console wave takes of `mine`, its host
-    /// wave's: as it is unless a console wave of 64 runs as two host waves
-    /// that exchange, which then exchange their halves' and combine them.
+    /// wave's, in the section starting at `at`: as it is unless a console
+    /// wave of 64 runs as two host waves that exchange, which then exchange
+    /// their halves' and combine them. A mesh program's console wave of 64
+    /// exchanges its halves' through the section's shared dwords, `made`
+    /// saying whether they served before.
     ///
     /// # Errors
     ///
-    /// Refuses where not every lane of the console wave runs `block`, its
-    /// block needed.
+    /// Refuses where not every lane of the console wave runs the section's
+    /// block, its block needed; a mesh program's where not every thread of
+    /// its group runs the block once.
     fn halves_combined(
         &mut self,
-        block: usize,
+        at: Site,
         reduction: Reduction,
         mine: dxil::Value,
+        made: &mut Made,
     ) -> Result<dxil::Value, &'static str> {
+        if self.mesh.is_some() {
+            if !self.ir.wave64 {
+                return Ok(mine);
+            }
+            let first = *self.section_exchanges.get(&at).ok_or(WHERE_NOT_EVERY)?;
+            let again = std::mem::replace(&mut made.exchanged, true);
+            let [lower, upper] = self.exchanged_halves(mine, first, again);
+            return Ok(self.combined(reduction, lower, upper));
+        }
         let exchanging = !self.modes.local && self.halves.as_ref().is_some_and(Halves::exchanging);
         if !exchanging {
             return Ok(mine);
         }
-        if !self.every_lane(block) {
-            return Err(self.need(block, WHERE_NOT_EVERY));
+        if !self.every_lane(at.block) {
+            return Err(self.need(at.block, WHERE_NOT_EVERY));
         }
         let [lower, upper] = self.exchange(mine);
         Ok(self.combined(reduction, lower, upper))
