@@ -22,13 +22,13 @@ use crate::native;
 use crate::prepare::prepare;
 
 /// The threads of a group of two console waves.
-const THREADS: u32 = 128;
+pub(super) const THREADS: u32 = 128;
 
 /// The lanes of a console wave.
-const WAVE: u32 = 64;
+pub(super) const WAVE: u32 = 64;
 
 /// The inline constant -1.
-const MINUS_ONE: u32 = 193;
+pub(super) const MINUS_ONE: u32 = 193;
 
 /// The SGPR code of VCC's low dword.
 const VCC_LOW: u32 = 106;
@@ -37,25 +37,25 @@ const VCC_LOW: u32 = 106;
 const VCC_HIGH: u32 = 107;
 
 /// The SGPR code of `EXEC`'s low dword.
-const EXEC_LOW: u32 = 126;
+pub(super) const EXEC_LOW: u32 = 126;
 
 /// The source code of an operand read through DPP.
-const DPP: u32 = 250;
+pub(super) const DPP: u32 = 250;
 
 /// The VGPR a thread's value is made in.
-const VALUE: u32 = 6;
+pub(super) const VALUE: u32 = 6;
 
 /// The VGPR a thread's byte offset into the results is made in.
-const PLACE: u32 = 7;
+pub(super) const PLACE: u32 = 7;
 
 /// The VGPR a thread's console lane is made in.
-const LANE: u32 = 8;
+pub(super) const LANE: u32 = 8;
 
 /// The first of the four VGPRs a thread stores.
-const RESULTS: u32 = 10;
+pub(super) const RESULTS: u32 = 10;
 
 /// The host every test lowers for: waves of 32 lanes.
-fn host() -> HostFacts {
+pub(super) fn host() -> HostFacts {
     HostFacts {
         widest_wave: 32,
         ..HostFacts::default()
@@ -66,7 +66,7 @@ fn host() -> HostFacts {
 /// descriptor, its value three times its thread id plus one, its console
 /// lane, `body`, then a store of the four VGPRs from [`RESULTS`] at its
 /// thread's offset.
-fn words(body: &[u32]) -> Vec<u32> {
+pub(super) fn words(body: &[u32]) -> Vec<u32> {
     [
         descriptor(Around::Plain),
         vec![
@@ -93,7 +93,7 @@ fn words(body: &[u32]) -> Vec<u32> {
 
 /// The program of `words` in a group of `threads` threads in console waves
 /// of 64 lanes, sharing `lds` bytes.
-fn program(words: &[u32], threads: u32, lds: u32) -> native::Program {
+pub(super) fn program(words: &[u32], threads: u32, lds: u32) -> native::Program {
     let mut native = viewing(words, UAV_VIEW, threads);
     native.wave64 = true;
     native.lds_bytes = lds;
@@ -102,7 +102,7 @@ fn program(words: &[u32], threads: u32, lds: u32) -> native::Program {
 
 /// The four dwords each thread of one group of `native` stores with root
 /// constants `constants`, as the card gives them.
-fn stored(native: &native::Program, constants: [u32; 4]) -> Vec<Vec<[u32; 4]>> {
+pub(super) fn stored(native: &native::Program, constants: [u32; 4]) -> Vec<Vec<[u32; 4]>> {
     let output = validated_for(native, host());
     let threads = match &native.io {
         native::StageIo::Compute(dispatch) => dispatch.threads[0],
@@ -124,7 +124,7 @@ fn stored(native: &native::Program, constants: [u32; 4]) -> Vec<Vec<[u32; 4]>> {
 }
 
 /// The first thread of `thread`'s console wave.
-const fn first_of(thread: u32) -> u32 {
+pub(super) const fn first_of(thread: u32) -> u32 {
     thread & !(WAVE - 1)
 }
 
@@ -163,7 +163,7 @@ fn halves_read_each_others_lanes() {
 
 /// The words of a branch the lanes of each console wave below 16 take,
 /// running `inside`.
-fn below_sixteen(inside: &[u32]) -> Vec<u32> {
+pub(super) fn below_sixteen(inside: &[u32]) -> Vec<u32> {
     [
         vec![
             vopc("v_cmp_gt_u32", int(16), LANE),

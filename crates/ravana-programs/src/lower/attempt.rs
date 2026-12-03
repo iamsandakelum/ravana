@@ -247,6 +247,9 @@ pub(super) struct Attempt<'a> {
     /// asked for where the program does not run in halves; none where a
     /// block leaves by an address in registers.
     pub(super) every: OnceCell<Option<Vec<bool>>>,
+    /// What a lane read after a whole-wave section takes of a lane that
+    /// holds a reduction over the wave, by the read's site.
+    pub(super) section_reads: FastMap<Site, Form>,
     /// The table entries a `glc` dword load reads a view for writing
     /// through, whose raw accesses for writing are globally coherent.
     pub(super) coherent: Vec<(Base, u32)>,
@@ -337,6 +340,7 @@ impl<'a> Attempt<'a> {
             needs: laid.needs,
             order: laid.order,
             every: OnceCell::new(),
+            section_reads: FastMap::default(),
             blocks: vec![None; blocks],
             tails: vec![None; blocks],
             place: vec![usize::MAX; blocks],
@@ -477,9 +481,10 @@ impl<'a> Attempt<'a> {
             self.instruction(op)?;
             match self.section_end(block, place) {
                 Some(end) => {
-                    self.section(block, place, end)
+                    let taken = self
+                        .section(block, place, end)
                         .map_err(|reason| refused(op.machine.offset, reason))?;
-                    place = end;
+                    place = if taken { end } else { place + 1 };
                 }
                 None => place += 1,
             }

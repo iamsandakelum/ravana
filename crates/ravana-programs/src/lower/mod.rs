@@ -98,6 +98,8 @@ mod scalar;
 mod section;
 #[cfg(test)]
 mod section_tests;
+#[cfg(test)]
+mod sections_tests;
 mod shuffle;
 #[cfg(test)]
 mod shuffle_tests;

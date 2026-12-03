@@ -140,6 +140,8 @@ pub enum Operation {
     WaveActiveOp = 119,
     /// A bitwise and, or or exclusive or over the active lanes.
     WaveActiveBit = 120,
+    /// A sum or product over the active lanes below this one.
+    WavePrefixOp = 121,
     /// A value from a lane of the quad.
     QuadReadLaneAt = 122,
     /// A value from the quad's lane across, down or diagonally.
@@ -213,7 +215,7 @@ impl Operation {
             Self::LegacyF32ToF16 => "legacyF32ToF16",
             Self::LegacyF16ToF32 => "legacyF16ToF32",
             Self::WaveAllBitCount => "waveAllOp",
-            Self::WavePrefixBitCount => "wavePrefixOp",
+            Self::WavePrefixBitCount | Self::WavePrefixOp => "wavePrefixOp",
             Self::FMad | Self::Fma => "tertiary",
             Self::CBufferLoadLegacy => "cbufferLoadLegacy",
             Self::Sample => "sample",
@@ -289,6 +291,7 @@ impl Operation {
             | Self::WaveReadLaneFirst
             | Self::WaveActiveOp
             | Self::WaveActiveBit
+            | Self::WavePrefixOp
             | Self::QuadReadLaneAt
             | Self::QuadOp
             | Self::WaveAllBitCount

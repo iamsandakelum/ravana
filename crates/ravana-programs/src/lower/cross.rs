@@ -137,6 +137,14 @@ impl Attempt<'_> {
         if !CROSS_LANE.contains(&name) {
             return None;
         }
+        if name == "v_readlane_b32"
+            && let Some(&form) = self.section_reads.get(&self.site)
+        {
+            for &(_, written) in &op.writes {
+                self.set(written, form);
+            }
+            return Some(Ok(()));
+        }
         if name == "v_readfirstlane_b32" && (self.waterfall_read(op) || self.alike_source(op)) {
             return Some(self.own_lane(op));
         }
