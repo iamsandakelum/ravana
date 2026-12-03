@@ -41,6 +41,8 @@ mod format;
 #[cfg(test)]
 mod format_tests;
 mod global;
+#[cfg(test)]
+mod global_tests;
 mod half;
 #[cfg(test)]
 mod half_tests;

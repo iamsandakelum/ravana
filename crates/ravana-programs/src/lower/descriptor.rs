@@ -152,7 +152,7 @@ impl<'a> Attempt<'a> {
     /// its dword `first` lies in: of the bindings of the load's table, the
     /// one starting latest at or before that dword. None for a load from
     /// anything but a table.
-    fn table_binding(&self, load: Site, first: u32) -> Option<Binding> {
+    pub(super) fn table_binding(&self, load: Site, first: u32) -> Option<Binding> {
         let address = self.trace.accesses.get(&load)?;
         let parameter = self.root_parameter(address)?;
         if parameter.kind != RootKind::Table {

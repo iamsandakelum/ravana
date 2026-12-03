@@ -1,28 +1,63 @@
-//! Global memory. A global load whose address the trace places in the code
-//! reads the constant table there, at the byte each lane's address gives; a
-//! load of a byte or 16 bits takes its field out of the dword holding it,
-//! widened by its sign for the signed forms. Title memory by address and
-//! root views reached through global instructions wait for the memory
-//! directory.
+//! Global memory and title memory by address. A global load whose address
+//! the trace places in the code reads the constant table there, at the byte
+//! each lane's address gives; a load of a byte or 16 bits takes its field
+//! out of the dword holding it, widened by its sign for the signed forms.
+//! Title memory by address goes through the memory directory: each 64 KiB
+//! page's entry gives its copy's place in the heap past the copies' base
+//! and the byte the page starts at there. A page without a copy reads
+//! zeros through the null view at the base and drops what is written, and
+//! is recorded in the fault list for the host to copy for later frames.
 
+use super::atomic::{Atomic, atomic_operation};
 use super::attempt::Attempt;
-use crate::dxil::{self, Binary};
+use crate::dxil::op::properties;
+use crate::dxil::{self, Binary, Cast, Predicate};
+use crate::emit::binding::HostWord;
+use crate::emit::program::HeapAccess;
 use crate::front::ir::Op;
 use crate::isa::effects::Register;
-use crate::isa::fields::Field;
+use crate::isa::fields::{Field, Memory};
 use crate::trace::Base;
 
 /// Why a global access whose address the trace does not follow is refused.
 const UNTRACKED: &str = "an untracked global address";
 
-/// Why a global access to title memory by address is refused.
-const BY_ADDRESS: &str = "a global access to title memory by address";
+/// Why a global access by address with a scalar base or to the local data
+/// share is refused.
+const SCALAR_BASE: &str = "a global address with a scalar base";
+
+/// Why a global access by address not in a pair of VGPRs is refused.
+const NOT_VGPRS: &str = "a global address not in VGPRs";
 
 /// Why a global access through a root parameter's address is refused.
 const THROUGH_ROOT: &str = "a global access through a root view";
 
 /// How many bits a dword has.
 const DWORD_BITS: u32 = 32;
+
+/// The root SRV slot of the memory directory: two dwords a 64 KiB page of
+/// title memory, its copy's place past the copies' base, bit 31 marking a
+/// copy only for reading, and the byte the page starts at in the copy.
+const DIRECTORY: u32 = 254;
+
+/// The root UAV slot of the fault list: past its sink at dword 0, a dword
+/// for each page reached without a copy.
+const FAULTS: u32 = 253;
+
+/// The last page the directory has an entry for.
+const LAST_PAGE: u32 = (1 << 21) - 1;
+
+/// The bit of a directory entry that marks a copy only for reading.
+const READ_ONLY: u32 = 1 << 31;
+
+/// The fault list's dwords past its sink.
+const FAULT_SLOTS: u32 = 4095;
+
+/// The bytes of a page within it.
+const IN_PAGE: u32 = 0xFFFF;
+
+/// The most dwords one load of title memory moves.
+const GROUP: u8 = 4;
 
 /// What a global load moves: its dwords, or one field of a dword of its
 /// width in bits and whether its sign widens it.
@@ -37,6 +72,17 @@ enum Width {
         /// Whether its sign widens it.
         signed: bool,
     },
+}
+
+/// The dwords the global store of width `width` moves; none for another.
+fn store_dwords(width: &str) -> Option<u8> {
+    Some(match width {
+        "dword" => 1,
+        "dwordx2" => 2,
+        "dwordx3" => 3,
+        "dwordx4" => 4,
+        _ => return None,
+    })
 }
 
 /// What the global load `name` moves; none for any other instruction.
@@ -78,13 +124,13 @@ impl Attempt<'_> {
     /// why the address, the table or the guard cannot be had.
     pub(super) fn global(&mut self, op: &Op) -> Result<(), &'static str> {
         let name = op.machine.name();
-        let width = width(name).ok_or(name)?;
         let address = *self.trace.accesses.get(&self.site).ok_or(UNTRACKED)?;
         match address.base {
             Base::Code => {}
-            Base::Memory => return Err(BY_ADDRESS),
+            Base::Memory => return self.global_by_address(op),
             Base::Parameter(_) => return Err(THROUGH_ROOT),
         }
+        let width = width(name).ok_or(name)?;
         let Some(Field::Vector { register, .. }) = op.fields.destination else {
             return Err(name);
         };
@@ -98,6 +144,227 @@ impl Attempt<'_> {
             self.write_vgpr(op, Register::vector(register), word, guard);
         }
         Ok(())
+    }
+
+    /// Lowers the global instruction `op` reaching title memory at the
+    /// address in its pair of VGPRs plus its immediate offset, through the
+    /// memory directory: a load of one to four dwords written under the
+    /// guard; a store of one to four dwords, or an atomic on a dword, made
+    /// in the lanes the guard holds in, the atomic's old value written back
+    /// without a guard with `glc`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a scalar base and the local data share, an address not in a
+    /// pair of VGPRs, any other instruction by its name, and returns why
+    /// the address, the data or the guard cannot be had.
+    fn global_by_address(&mut self, op: &Op) -> Result<(), &'static str> {
+        let name = op.machine.name();
+        let memory = op.fields.memory.ok_or(name)?;
+        if memory.saddr.is_some() || memory.flags.lds {
+            return Err(SCALAR_BASE);
+        }
+        let Some(pair @ Field::Vector { dwords: 2, .. }) = memory.address[0] else {
+            return Err(NOT_VGPRS);
+        };
+        let low = self.dword(op, pair, 0)?;
+        let high = self.dword(op, pair, 1)?;
+        let address = self.offset_address([low, high], i64::from(memory.offset));
+        let guard = self.guard()?;
+        if let Some(Width::Dwords(count)) = width(name) {
+            let Some(Field::Vector { register, .. }) = op.fields.destination else {
+                return Err(name);
+            };
+            let (handle, byte) = self.memory_place(address, guard, false);
+            let undefined = self.out.module.undef(self.out.types.int);
+            let words = self.load_raw(handle, [byte, undefined], count);
+            for (word, register) in words.into_iter().zip(u16::from(register)..) {
+                self.write_vgpr(op, Register::vector(register), word, guard);
+            }
+            return Ok(());
+        }
+        if let Some(count) = name.strip_prefix("global_store_").and_then(store_dwords) {
+            let data = memory.data.ok_or(name)?;
+            let words = (0..count)
+                .map(|dword| self.dword(op, data, dword))
+                .collect::<Result<Vec<_>, _>>()?;
+            let (handle, byte) = self.memory_place(address, guard, true);
+            let undefined = self.out.module.undef(self.out.types.int);
+            self.guarded(guard, |attempt| {
+                attempt.store_raw(handle, [byte, undefined], &words);
+            });
+            return Ok(());
+        }
+        let operation = name
+            .strip_prefix("global_atomic_")
+            .and_then(atomic_operation)
+            .filter(|&atomic| atomic != Atomic::CompareSwap)
+            .ok_or(name)?;
+        self.atomic_by_address(op, &memory, (address, guard), operation)
+    }
+
+    /// Lowers the global atomic `op` doing `atomic`, whose memory fields
+    /// are `memory`, on the dword of title memory at `address`, in the
+    /// lanes `guard` holds in; with `glc` its old value written to the
+    /// destination without a guard, kept where the guard does not hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the data or the destination cannot be had.
+    fn atomic_by_address(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        (address, guard): ([dxil::Value; 2], Option<dxil::Value>),
+        atomic: Atomic,
+    ) -> Result<(), &'static str> {
+        let name = op.machine.name();
+        let data = memory.data.ok_or(name)?;
+        let value = self.dword(op, data, 0)?;
+        let (code, value) = match atomic {
+            Atomic::Binary(code) => (code, value),
+            Atomic::Difference | Atomic::CompareSwap => {
+                let zero = self.int(0);
+                (0, self.binary(Binary::Sub, zero, value))
+            }
+        };
+        let (handle, byte) = self.memory_place(address, guard, true);
+        let undefined = self.out.module.undef(self.out.types.int);
+        let destination = match op.fields.destination {
+            Some(Field::Vector { register, .. }) if memory.flags.glc => {
+                Some(Register::vector(u16::from(register)))
+            }
+            _ => None,
+        };
+        let kept = match destination {
+            Some(register) => self.kept(op, register),
+            None => self.int(0),
+        };
+        let old = self.guarded_value(guard, kept, |attempt| {
+            attempt.atomic_call(handle, [byte, undefined, undefined], (code, None), value)
+        });
+        if let Some(register) = destination {
+            self.write_vgpr(op, register, old, None);
+        }
+        Ok(())
+    }
+
+    /// The `count` dwords of title memory a scalar load at the address its
+    /// base pair, scalar offset and immediate offset give reads, through
+    /// the memory directory, four at a time, for every lane.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the base or the scalar offset is missing.
+    pub(super) fn scalar_by_address(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        count: u8,
+    ) -> Result<Vec<dxil::Value>, &'static str> {
+        let name = op.machine.name();
+        let base = memory.rsrc.ok_or(name)?;
+        let low = self.dword(op, base, 0)?;
+        let high = self.dword(op, base, 1)?;
+        let mut wide = self.join(low, high);
+        if let Some(soffset) = memory.soffset {
+            let added = self.dword(op, soffset, 0)?;
+            let long = self.out.module.int(64);
+            let added = self.out.module.cast(self.current, Cast::ZExt, added, long);
+            wide = self.binary(Binary::Add, wide, added);
+        }
+        let [low, high] = self.split(wide);
+        let mut words = Vec::with_capacity(usize::from(count));
+        for first in (0..count).step_by(usize::from(GROUP)) {
+            let offset = i64::from(memory.offset) + 4 * i64::from(first);
+            let address = self.offset_address([low, high], offset);
+            let (handle, byte) = self.memory_place(address, None, false);
+            let undefined = self.out.module.undef(self.out.types.int);
+            words.extend(self.load_raw(handle, [byte, undefined], (count - first).min(GROUP)));
+        }
+        Ok(words)
+    }
+
+    /// The 64-bit address `[low, high]` plus `offset`, a borrow or carry
+    /// reaching the high dword.
+    fn offset_address(&mut self, [low, high]: [dxil::Value; 2], offset: i64) -> [dxil::Value; 2] {
+        if offset == 0 {
+            return [low, high];
+        }
+        let wide = self.join(low, high);
+        let offset = self.out.module.i64(offset.cast_unsigned());
+        let moved = self.binary(Binary::Add, wide, offset);
+        self.split(moved)
+    }
+
+    /// The raw view and byte of title memory at the 40-bit address
+    /// `[low, high]`: the copy the memory directory gives the page, past the
+    /// copies' base in the heap, and the byte the page starts at there
+    /// plus the address's within the page. A page without a copy reads
+    /// zeros through the null view at the base and drops what is written;
+    /// in the lanes `guard` holds in it is recorded in the fault list. A
+    /// store, where `store`, through a copy only for reading goes to the
+    /// null view.
+    fn memory_place(
+        &mut self,
+        [low, high]: [dxil::Value; 2],
+        guard: Option<dxil::Value>,
+        store: bool,
+    ) -> (dxil::Value, dxil::Value) {
+        let sixteen = self.int(16);
+        let low_page = self.binary(Binary::LShr, low, sixteen);
+        let high_byte = self.masked(high, 0xFF);
+        let high_page = self.binary(Binary::Shl, high_byte, sixteen);
+        let page = self.binary(Binary::Or, low_page, high_page);
+        let last = self.int(LAST_PAGE);
+        let inside = self.compare(Predicate::ULt, page, last);
+        let page = self.select(inside, page, last);
+        let eight = self.int(8);
+        let entry = self.binary(Binary::Mul, page, eight);
+        let directory = self.out.root_srv(DIRECTORY);
+        let undefined = self.out.module.undef(self.out.types.int);
+        let found = self.load_raw(directory, [entry, undefined], 2);
+        let (first, start) = (found[0], found[1]);
+        let copy = self.masked(first, !READ_ONLY);
+        let zero = self.int(0);
+        let absent = self.compare(Predicate::Eq, copy, zero);
+        let missing = match guard {
+            Some(guard) => self.binary(Binary::And, absent, guard),
+            None => absent,
+        };
+        let faults = self.out.root_uav(FAULTS);
+        self.guarded(Some(missing), |attempt| {
+            let slots = attempt.int(FAULT_SLOTS);
+            let slot = attempt.binary(Binary::URem, page, slots);
+            let one = attempt.int(1);
+            let dword = attempt.binary(Binary::Add, slot, one);
+            let four = attempt.int(4);
+            let at = attempt.binary(Binary::Mul, dword, four);
+            let undefined = attempt.out.module.undef(attempt.out.types.int);
+            attempt.store_raw(faults, [at, undefined], &[page]);
+        });
+        let copy = if store {
+            let marked = self.masked(first, READ_ONLY);
+            let read_only = self.compare(Predicate::Ne, marked, zero);
+            self.select(read_only, zero, copy)
+        } else {
+            copy
+        };
+        let base = self.host_word(HostWord::CopiesBase, 0, 0);
+        let slot = self.binary(Binary::Add, base, copy);
+        let handle = self.out.heap(
+            self.current,
+            slot,
+            HeapAccess {
+                sampler: false,
+                non_uniform: true,
+                properties: [properties::RAW_BUFFER | properties::WRITABLE, 0],
+                bounded: false,
+            },
+        );
+        let within = self.masked(low, IN_PAGE);
+        let byte = self.binary(Binary::Add, start, within);
+        (handle, byte)
     }
 
     /// The field of `bits` bits at `byte` of the constant table, read from

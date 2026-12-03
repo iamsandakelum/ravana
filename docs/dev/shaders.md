@@ -1389,7 +1389,7 @@ guard, as the console's scalar loads ignore `EXEC`.
 |---|---|
 | `s_load_*` from a table or a heap | Nothing: an instruction using the descriptor makes its handle where it uses it. The dwords are missing as numbers, "a descriptor read only as data" |
 | `s_load_*` from the code | The constant table, at the address's constant part and its computed value |
-| `s_load_*` from title memory | Refused, "a scalar load from title memory" |
+| `s_load_*` from title memory | Title memory by address, through the memory directory (below), four dwords a load, in every lane |
 | `s_buffer_load_*` of a descriptor built around the code | The constant table, at the descriptor's address plus the load's offsets |
 | `s_buffer_load_*` of a view for reading or writing | Raw loads of one dword a call, or four with the wide-loads bit |
 | `s_buffer_load_*` of anything else | A constant buffer of 64 KiB: at a constant byte each 16-byte row is read once for the dwords in it; at a computed byte each dword reads its row and three selects pick its place |
@@ -1409,10 +1409,35 @@ in the code: they read the constant table at the byte each lane's address
 gives, the base pair or SGPR pair with the lane's VGPR offset and the
 immediate offset. A byte or 16-bit load reads the dword holding the field
 and takes it out, widened by its sign for the signed forms. Results are
-written under the guard. A global access to title memory by address, "a
-global access to title memory by address", and through a root view's
-address, "a global access through a root view", are refused for now, as
-are global stores and atomics, by name.
+written under the guard.
+
+**Title memory by address.** A global access whose address is title
+memory, the pair of VGPRs it names plus its signed immediate offset with
+the carry, and a scalar load at its base pair plus its scalar and
+immediate offsets, go through the memory directory, root SRV `t254`: two
+dwords for each 64 KiB page of the 40-bit address, page `(low >> 16) |
+((high & 0xFF) << 16)`, clamped to the last of 2^21. The first dword is
+the page's copy, its place past the copies' base in the heap, bit 31
+marking a copy only for reading; the second the byte the page starts at
+in the copy. The access goes through a non-uniform raw view at host word
+`0x100` plus the copy, at that byte plus the address's within the page.
+A page without a copy reads zeros through the null view at the base and
+drops what is written, and in the lanes the guard holds in it is written
+to the fault list, root UAV `u253`, at dword 1 plus the page modulo 4095,
+for the host to copy for later frames. A store through a copy only for
+reading goes to the null view. Global loads and stores move one to four
+dwords and atomics (`add`, `sub` as a sum of the negated value, `and`,
+`or`, `xor`, the minima and maxima, `swap`) work on a dword, its old
+value written back with `glc`; a scalar base or the local data share, "a
+global address with a scalar base", and an address not in a pair of
+VGPRs, "a global address not in VGPRs", are refused, and so are the
+compare-swap and float atomics, by name. A load of at most four dwords
+that reads a buffer view whole at the start of a table entry, which
+nothing sizes, gives its dwords 0 and 1 as the view's title address, host
+words `0x101` and `0x102` for the table's slot and dword, so code that
+reads memory at a view's address reaches it this way. Global accesses
+through a root view's address are refused for now, "a global access
+through a root view".
 
 **Descriptor sizes.** The console's compiler takes sizes from a
 descriptor's bits instead of asking the hardware: HLSL's `GetDimensions` is
@@ -1533,6 +1558,16 @@ bound beside it, and must read raw dwords where the table gives a buffer
 view and a constant buffer's rows where it gives 0. Global loads from the
 constant table at a byte each lane's offset adds must read two dwords, a
 16-bit field zero-extended and an 8-bit field sign-extended.
+
+The title memory tests run on WARP and on the card with copies of pages
+in the host's heap past the copies' base, the memory directory and a
+fault list bound. Every lane must store what scalar and global loads read
+through a page's copy, 0 from a page without one, which the fault list
+then records and nothing else; what a store wrote through a copy for
+writing, read back; what a copy only for reading still holds after a
+store to it; the old value an atomic sum returns; and what a scalar and a
+global load read at a buffer view's address a table holds, its stride
+masked away.
 
 The heap tests run on WARP and on the card, the host's heap holding views
 at the slots a descriptor table names. Every lane must store what typed

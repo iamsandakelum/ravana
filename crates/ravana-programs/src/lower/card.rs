@@ -112,7 +112,26 @@ pub(super) struct Bound<'a> {
     pub(super) strides: Option<&'a [u32]>,
     /// The samplers of the host's sampler heap, by slot.
     pub(super) samplers: &'a [SamplerState],
+    /// The title memory the program reaches by address.
+    pub(super) reached: Option<Reached<'a>>,
 }
+
+/// What the host binds for title memory a program reaches by address: the
+/// memory directory's dwords, two a page, bound as root SRV 254, and a
+/// fault list of `faults` dwords, bound as root UAV 253.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Reached<'a> {
+    /// The directory's dwords.
+    pub(super) directory: &'a [u32],
+    /// The fault list's dwords.
+    pub(super) faults: usize,
+}
+
+/// The root SRV slot of the memory directory.
+const DIRECTORY: u32 = 254;
+
+/// The root UAV slot of the fault list.
+const FAULTS: u32 = 253;
 
 /// The root SRV slot of the host's stride table.
 const STRIDES: u32 = 255;
@@ -412,7 +431,7 @@ pub(super) fn ran(
     start: &[u32],
 ) -> Vec<u32> {
     let program = program_on(gpu, output, Bound::default());
-    run(gpu, &program, user_data, start, Bound::default())
+    run(gpu, &program, user_data, start, Bound::default()).0
 }
 
 /// `output`'s program made on `gpu`, its root constants, the root view, the
@@ -425,6 +444,7 @@ fn program_on(gpu: &Gpu, output: &LowerOutput, bound: Bound<'_>) -> ComputeProgr
         views,
         strides,
         samplers,
+        reached,
     } = bound;
     let mut parameters = vec![
         Root::Constants {
@@ -448,6 +468,15 @@ fn program_on(gpu: &Gpu, output: &LowerOutput, bound: Bound<'_>) -> ComputeProgr
             register,
             space: ROOT_SPACE,
         }));
+    }
+    if reached.is_some() {
+        parameters.extend([(RootView::Srv, DIRECTORY), (RootView::Uav, FAULTS)].map(
+            |(kind, register)| Root::View {
+                kind,
+                register,
+                space: ROOT_SPACE,
+            },
+        ));
     }
     ComputeProgram::from_dxil_sampled(
         gpu,
@@ -506,47 +535,36 @@ fn filled(gpu: &Gpu, dwords: &[u32], least: usize) -> Buffer {
 
 /// The buffer's dwords after one group of `program` runs on `gpu` with
 /// `user_data` as its first root constants, the rest 0, a buffer of
-/// `start`'s dwords as its root view, and what `bound` names.
+/// `start`'s dwords as its root view, and what `bound` names; and the
+/// fault list's dwords after it, none without one.
 fn run(
     gpu: &mut Gpu,
     program: &ComputeProgram,
     user_data: &[u32],
     start: &[u32],
     bound: Bound<'_>,
-) -> Vec<u32> {
+) -> (Vec<u32>, Vec<u32>) {
     let Bound {
         extras,
         views,
         strides,
         samplers,
+        reached,
     } = bound;
     let stride_table = strides.map(|dwords| filled(gpu, dwords, VIEW_BYTES));
+    let memory = reached.map(|reached| {
+        (
+            filled(gpu, reached.directory, VIEW_BYTES),
+            filled(gpu, &vec![0; reached.faults], VIEW_BYTES),
+        )
+    });
     let buffer = filled(gpu, start, 0);
     let bytes = start.len() * 4;
     let others: Vec<Buffer> = extras
         .iter()
         .map(|extra| filled(gpu, extra.dwords, EXTRA_BYTES))
         .collect();
-    let viewed: Vec<Resource> = views
-        .iter()
-        .map(|view| match view.held {
-            Held::Buffer(_, dwords) => Resource::Buffer(filled(gpu, dwords, VIEW_BYTES)),
-            Held::Texture(format, size, _, texels) => {
-                let texture = Texture::new(gpu, format, size, view.writable).unwrap();
-                texture.upload(gpu, texels).unwrap();
-                Resource::Texture(texture)
-            }
-            Held::Levels(format, size, _, levels) => {
-                let count = u32::try_from(levels.len()).unwrap();
-                let texture =
-                    Texture::with_levels(gpu, format, size, count, view.writable).unwrap();
-                for (level, texels) in (0..).zip(levels) {
-                    texture.upload_level(gpu, level, texels).unwrap();
-                }
-                Resource::Texture(texture)
-            }
-        })
-        .collect();
+    let viewed: Vec<Resource> = views.iter().map(|view| resource(gpu, view)).collect();
     let slots = views.iter().map(|view| view.slot + 1).max();
     let slots = slots.or_else(|| (!samplers.is_empty()).then_some(1));
     let heap = slots.map(|count| {
@@ -593,14 +611,47 @@ fn run(
                 _ => commands.root_uav(index, other),
             }
         }
+        let mut index = 2 + u32::try_from(extras.len()).unwrap();
         if let Some(table) = &stride_table {
-            let index = 2 + u32::try_from(extras.len()).unwrap();
             commands.root_srv(index, table);
             commands.root_srv(index + 1, table);
+            index += 2;
+        }
+        if let Some((directory, faults)) = &memory {
+            commands.root_srv(index, directory);
+            commands.root_uav(index + 1, faults);
         }
         commands.dispatch(1, 1, 1);
     })
     .unwrap();
+    let faults = memory.map_or_else(Vec::new, |(_, faults)| {
+        dwords_of(&faults, reached.map_or(0, |reached| reached.faults * 4))
+    });
+    (dwords_of(&buffer, bytes), faults)
+}
+
+/// The resource `view` sees, made on `gpu` and filled.
+fn resource(gpu: &mut Gpu, view: &HeapView<'_>) -> Resource {
+    match view.held {
+        Held::Buffer(_, dwords) => Resource::Buffer(filled(gpu, dwords, VIEW_BYTES)),
+        Held::Texture(format, size, _, texels) => {
+            let texture = Texture::new(gpu, format, size, view.writable).unwrap();
+            texture.upload(gpu, texels).unwrap();
+            Resource::Texture(texture)
+        }
+        Held::Levels(format, size, _, levels) => {
+            let count = u32::try_from(levels.len()).unwrap();
+            let texture = Texture::with_levels(gpu, format, size, count, view.writable).unwrap();
+            for (level, texels) in (0..).zip(levels) {
+                texture.upload_level(gpu, level, texels).unwrap();
+            }
+            Resource::Texture(texture)
+        }
+    }
+}
+
+/// The first `bytes` bytes of `buffer`, as dwords.
+fn dwords_of(buffer: &Buffer, bytes: usize) -> Vec<u32> {
     let mut after = vec![0; bytes];
     assert!(buffer.read(0, &mut after));
     after
@@ -722,6 +773,42 @@ pub(super) fn lanes_ran_sampling(
     lanes_ran_all(gpu, output, user_data, (lanes, blocks), bound)
 }
 
+/// The dwords each of `lanes`, one group, stores, `blocks` blocks of
+/// four, when the lane program `output` runs on `gpu` with `user_data` as
+/// its first root constants, the view heap holding `views` and the title
+/// memory `reached` behind the memory directory; and the fault list's
+/// dwords after the run.
+pub(super) fn lanes_ran_reaching(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    (lanes, blocks): (&[[u32; 4]], usize),
+    (views, reached): (&[HeapView<'_>], Reached<'_>),
+) -> (Vec<Vec<u32>>, Vec<u32>) {
+    let bound = Bound {
+        views,
+        reached: Some(reached),
+        ..Bound::default()
+    };
+    let program = program_on(gpu, output, bound);
+    let mut start = vec![0; BLOCK_DWORDS * (1 + blocks)];
+    for (place, lane) in start.chunks_mut(4).zip(lanes) {
+        place.copy_from_slice(lane);
+    }
+    let (after, faults) = run(gpu, &program, user_data, &start, bound);
+    let stored = (0..lanes.len())
+        .map(|index| {
+            (1..=blocks)
+                .flat_map(|block| {
+                    let at = BLOCK_DWORDS * block + 4 * index;
+                    after[at..at + 4].iter().copied()
+                })
+                .collect()
+        })
+        .collect();
+    (stored, faults)
+}
+
 /// As [`lanes_ran_in_heap`], with the host's stride table of `strides`.
 pub(super) fn lanes_ran_with_strides(
     gpu: &mut Gpu,
@@ -756,7 +843,7 @@ fn lanes_ran_all(
         for (place, lane) in start.chunks_mut(4).zip(group) {
             place.copy_from_slice(lane);
         }
-        let after = run(gpu, &program, user_data, &start, bound);
+        let (after, _) = run(gpu, &program, user_data, &start, bound);
         stored.extend((0..group.len()).map(|index| {
             (1..=blocks)
                 .flat_map(|block| {

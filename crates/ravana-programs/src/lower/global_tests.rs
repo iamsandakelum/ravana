@@ -1,0 +1,237 @@
+//! The tests of title memory reached by address, on WARP and on the card:
+//! the host's heap holding copies of pages past the copies' base, the
+//! memory directory giving each page its copy and the byte it starts at,
+//! and a fault list. Every lane must store what scalar and global loads
+//! read through a page's copy, 0 from a page without one, which the fault
+//! list records; what a store wrote through a copy for writing, read back;
+//! what a copy only for reading still holds after a store to it; and the
+//! old value an atomic sum returns. A buffer view's address a table holds
+//! reads as the title address the host gives it, and reaches title memory.
+
+use ravana_d3d::BufferView;
+
+use super::card::{
+    HeapView, Held, LANES, LOADED, Reached, STORED, UAV_VIEW, gpus, lane_program,
+    lanes_ran_reaching, table_program, validated_with, viewing,
+};
+use super::options::{HostFacts, LowerSwitches};
+use crate::emit::binding::{HostWord, WordKind};
+use crate::encode::{LITERAL, int, smem, sop1, sop2, vop1, vop2};
+use crate::native::ResourceKind;
+
+/// The heap slot of the copies' base: the view a page without a copy
+/// reads.
+const BASE: u32 = 8;
+
+/// The bit of a directory entry that marks a copy only for reading.
+const READ_ONLY: u32 = 1 << 31;
+
+/// The VGPR an address's low dword is made in, its high dword next.
+const AT: u32 = 14;
+
+/// The VGPR a lane's byte within a page is made in.
+const LANE_BYTE: u32 = 21;
+
+/// The VGPR a stored dword is made in.
+const DATA: u32 = 20;
+
+/// The scalar code of the null SGPR, which a global access by VGPRs names.
+const NULL: u32 = 125;
+
+/// The fault list's dwords.
+const FAULTS: usize = 4096;
+
+/// The global instruction `name` at the address in VGPRs `address` and the
+/// next, writing `vdst`, storing `data`, returning the old value where
+/// `glc`.
+fn global(name: &str, vdst: u32, address: u32, data: u32, glc: bool) -> [u32; 2] {
+    let [head, tail] = crate::encode::global(name, vdst, address, NULL, 0);
+    [head | (u32::from(glc) << 16), tail | (data << 8)]
+}
+
+/// The words putting at `AT` the address of page `page` plus `within`
+/// plus the lane's byte, its high dword 0.
+fn at_page(page: u32, within: u32) -> Vec<u32> {
+    vec![
+        vop2("v_add_nc_u32", AT, LITERAL, LANE_BYTE),
+        (page << 16) | within,
+    ]
+}
+
+/// The user-data index `output` gives the host word `word`.
+fn host_index(output: &super::LowerOutput, word: HostWord) -> usize {
+    let index = output
+        .user_data
+        .iter()
+        .find(|read| read.kind == WordKind::Host(word))
+        .unwrap()
+        .index;
+    usize::try_from(index).unwrap()
+}
+
+/// The copies the tests' heap holds past the copies' base, a null page's
+/// first: dwords marked by copy and place.
+fn copies() -> [Vec<u32>; 3] {
+    [0, 0xC100_0000, 0xC200_0000].map(|mark| {
+        (0..1024)
+            .map(|dword| if mark == 0 { 0 } else { mark | dword })
+            .collect()
+    })
+}
+
+/// The directory of the tests' title memory: page 1's copy 1, starting at
+/// byte 0x100, and page 2's copy 2 only for reading.
+fn directory() -> Vec<u32> {
+    let mut directory = vec![0; 16];
+    directory[2..4].copy_from_slice(&[1, 0x100]);
+    directory[4..6].copy_from_slice(&[2 | READ_ONLY, 0]);
+    directory
+}
+
+/// A scalar load of a buffer view's first two dwords from a table entry,
+/// its high dword's stride masked away as the title masks it, then a scalar
+/// load of title memory 4 bytes past that address and a global load at the
+/// lane's dword past it: the view's address is the host's title address of
+/// the view at that table dword, page 1's start.
+#[test]
+fn title_memory_at_a_views_address() {
+    let [null, first, second] = copies();
+    let views =
+        [(BASE, &null), (BASE + 1, &first), (BASE + 2, &second)].map(|(slot, dwords)| HeapView {
+            slot,
+            writable: true,
+            held: Held::Buffer(BufferView::Raw, dwords),
+        });
+    let directory = directory();
+    let body = [
+        vec![sop1("s_mov_b32", 12, 6), sop1("s_mov_b32", 13, int(0))],
+        smem("s_load_dwordx2", 16, 12, 0).to_vec(),
+        vec![sop2("s_and_b32", 17, 17, LITERAL), 0xFFFF],
+        smem("s_load_dword", 18, 16, 4).to_vec(),
+        vec![
+            vop1("v_mov_b32", STORED, 18),
+            vop2("v_lshlrev_b32", LANE_BYTE, int(2), LOADED),
+            vop2("v_add_nc_u32", AT, 16, LANE_BYTE),
+            vop1("v_mov_b32", AT + 1, 17),
+        ],
+        global("global_load_dword", STORED + 1, AT, 0, false).to_vec(),
+        vec![
+            vop1("v_mov_b32", STORED + 2, int(0)),
+            vop1("v_mov_b32", STORED + 3, int(0)),
+        ],
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = table_program(&words, &[(ResourceKind::Srv, 0, 0)], false);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let mut user_data = vec![0; 16];
+    user_data[host_index(&output, HostWord::CopiesBase)] = BASE;
+    user_data[host_index(&output, HostWord::ViewAddressLow)] = 0x0001_0000;
+    user_data[host_index(&output, HostWord::ViewAddressHigh)] = 0;
+    let lanes: Vec<[u32; 4]> = (0..LANES).map(|lane| [lane, 0, 0, 0]).collect();
+    let reached = Reached {
+        directory: &directory,
+        faults: FAULTS,
+    };
+    for mut gpu in gpus() {
+        let (ran, _) = lanes_ran_reaching(
+            &mut gpu,
+            &output,
+            &user_data,
+            (&lanes, 1),
+            (&views, reached),
+        );
+        for (got, lane) in ran.iter().zip(0_usize..) {
+            assert_eq!(
+                got.as_slice(),
+                [first[65], first[64 + lane], 0, 0].as_slice(),
+                "lane {lane}"
+            );
+        }
+    }
+}
+
+/// Scalar loads of two dwords from page 1 at byte 8; global loads from page
+/// 1 at the lane's dword and from page 3, which has no copy; a store at the
+/// lane's dword of page 1 past byte 0x200 read back; a store at the lane's
+/// dword of page 2, a copy only for reading, past byte 0x800, read back;
+/// and an atomic sum of 5 at the lane's dword of page 1 past byte 0x400,
+/// returning the old value. The fault list records page 3.
+#[test]
+fn title_memory_by_address() {
+    let [null, first, second] = copies();
+    let views =
+        [(BASE, &null), (BASE + 1, &first), (BASE + 2, &second)].map(|(slot, dwords)| HeapView {
+            slot,
+            writable: true,
+            held: Held::Buffer(BufferView::Raw, dwords),
+        });
+    let directory = directory();
+    let body = [
+        smem("s_load_dwordx2", 16, 0, 0).to_vec(),
+        vec![
+            vop1("v_mov_b32", STORED, 16),
+            vop1("v_mov_b32", STORED + 1, 17),
+            vop2("v_lshlrev_b32", LANE_BYTE, int(2), LOADED),
+            vop1("v_mov_b32", AT + 1, int(0)),
+        ],
+        at_page(1, 0),
+        global("global_load_dword", STORED + 2, AT, 0, false).to_vec(),
+        at_page(3, 0),
+        global("global_load_dword", STORED + 3, AT, 0, false).to_vec(),
+        at_page(1, 0x200),
+        vec![vop2("v_or_b32", DATA, LITERAL, LOADED), 0xAB00],
+        global("global_store_dword", 0, AT, DATA, false).to_vec(),
+        global("global_load_dword", STORED + 4, AT, 0, false).to_vec(),
+        at_page(2, 0x800),
+        global("global_store_dword", 0, AT, LOADED, false).to_vec(),
+        global("global_load_dword", STORED + 5, AT, 0, false).to_vec(),
+        at_page(1, 0x400),
+        vec![vop1("v_mov_b32", STORED + 6, int(5))],
+        global("global_atomic_add", STORED + 6, AT, STORED + 6, true).to_vec(),
+        vec![vop1("v_mov_b32", STORED + 7, int(0))],
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED, STORED + 4], None);
+    let native = viewing(&words, UAV_VIEW, LANES);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let mut user_data = vec![0; 16];
+    user_data[0] = 0x0001_0008;
+    user_data[host_index(&output, HostWord::CopiesBase)] = BASE;
+    let lanes: Vec<[u32; 4]> = (0..LANES).map(|lane| [lane, 0, 0, 0]).collect();
+    let reached = Reached {
+        directory: &directory,
+        faults: FAULTS,
+    };
+    for mut gpu in gpus() {
+        let (ran, faults) = lanes_ran_reaching(
+            &mut gpu,
+            &output,
+            &user_data,
+            (&lanes, 2),
+            (&views, reached),
+        );
+        for (got, lane) in ran.iter().zip(0_u32..) {
+            let at = |dword: u32| usize::try_from(dword).unwrap();
+            let expected = [
+                first[66],
+                first[67],
+                first[at(64 + lane)],
+                0,
+                lane | 0xAB00,
+                second[at(0x200 + lane)],
+                first[at(0x140 + lane)],
+                0,
+            ];
+            assert_eq!(got.as_slice(), expected.as_slice(), "lane {lane}");
+        }
+        assert_eq!(faults[4], 3, "the fault list records page 3");
+        assert!(
+            faults
+                .iter()
+                .enumerate()
+                .all(|(dword, &page)| dword == 4 || page == 0),
+            "the fault list records nothing else"
+        );
+    }
+}

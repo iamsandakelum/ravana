@@ -12,12 +12,13 @@ use super::descriptor::Need;
 use super::image::Shape;
 use crate::dxil::op::properties;
 use crate::dxil::{self, Binary};
+use crate::emit::binding::HostWord;
 use crate::front::ir::{Op, Site, Value};
 use crate::isa::Encoding;
 use crate::isa::effects::Register;
 use crate::isa::fields::Field;
-use crate::native::ResourceKind;
-use crate::trace::{Role, Source};
+use crate::native::{ResourceKind, RootKind};
+use crate::trace::{Base, Role, Source};
 
 /// Why the dwords of a descriptor load nothing uses as a descriptor are
 /// missing as numbers.
@@ -42,6 +43,9 @@ const IMAGE_DWORDS: u32 = 8;
 
 /// The dwords of a buffer descriptor.
 const BUFFER_DWORDS: u32 = 4;
+
+/// The bytes of a console view's descriptor in a table.
+const CONSOLE_VIEW_BYTES: u32 = 32;
 
 /// The identity channel swizzle of an image descriptor's dword 3.
 const IDENTITY: u32 = 0xFAC;
@@ -70,8 +74,10 @@ enum Sized {
 impl<'a> Attempt<'a> {
     /// The forms of the `count` dwords the descriptor load `op` writes, by
     /// place: where some instruction reads a dword as a number, the field
-    /// the host view's dimensions give it, or why there is none; missing
-    /// for a dword nothing reads as a number.
+    /// the host view's dimensions give it, or why there is none; for a load
+    /// nothing sizes of a buffer view whole at the start of a table entry,
+    /// dwords 0 and 1 the view's title address; missing for a dword
+    /// nothing reads as a number.
     pub(super) fn descriptor_words(&mut self, op: &Op, count: u8) -> Vec<Form> {
         let mut forms = vec![Form::Missing(AS_DATA); usize::from(count)];
         let read = self.numbers_read(op);
@@ -118,7 +124,48 @@ impl<'a> Attempt<'a> {
                 };
             }
         }
+        let sized = done.first().copied().unwrap_or(true);
+        if u32::from(count) <= BUFFER_DWORDS
+            && !sized
+            && let Some((slot, dword)) = self.view_entry(site)
+        {
+            for (place, &read) in read.iter().enumerate() {
+                let form = match place {
+                    _ if !read => continue,
+                    0 => Form::Number(self.host_word(HostWord::ViewAddressLow, slot, dword)),
+                    1 => Form::Number(self.host_word(HostWord::ViewAddressHigh, slot, dword)),
+                    _ => Form::Missing(NO_VALUE),
+                };
+                if let Some(slot) = forms.get_mut(place) {
+                    *slot = form;
+                }
+            }
+        }
         forms
+    }
+
+    /// The table's root slot and the dword the descriptor load at `site`
+    /// reads a buffer view whole from at the start of a table entry: a
+    /// load from a table at a constant offset, a multiple of a console
+    /// view's 32 bytes, whose used entry there is a four-dword view for
+    /// reading or writing.
+    fn view_entry(&self, site: Site) -> Option<(u32, u32)> {
+        let address = self.trace.accesses.get(&site)?;
+        if address.computed.is_some() || !address.offset.is_multiple_of(CONSOLE_VIEW_BYTES) {
+            return None;
+        }
+        let Base::Parameter(place) = address.base else {
+            return None;
+        };
+        let parameter = self.native.layout.get(place)?;
+        if parameter.kind != RootKind::Table {
+            return None;
+        }
+        let dword = address.offset / 4;
+        let binding = self.table_binding(site, 0)?;
+        let view = matches!(binding.kind, ResourceKind::Srv | ResourceKind::Uav)
+            && u32::from(binding.descriptor_dwords) == BUFFER_DWORDS;
+        view.then_some((u32::from(parameter.slot), dword))
     }
 
     /// Which of the dwords `op` writes some instruction reads as a number:

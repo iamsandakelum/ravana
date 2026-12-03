@@ -27,18 +27,18 @@ pub(super) enum Atomic {
 /// any other instruction and for the atomics the host has no operation
 /// for.
 pub(super) fn atomic(name: &str) -> Option<Atomic> {
-    operation(name.strip_prefix("buffer_atomic_")?)
+    atomic_operation(name.strip_prefix("buffer_atomic_")?)
 }
 
 /// The atomic image instruction `name` is, by its operation; none for any
 /// other instruction and for the atomics the host has no operation for.
 pub(super) fn image_atomic(name: &str) -> Option<Atomic> {
-    operation(name.strip_prefix("image_atomic_")?)
+    atomic_operation(name.strip_prefix("image_atomic_")?)
 }
 
 /// The atomic whose operation is named `operation`; none for one the host
 /// has no operation for.
-fn operation(operation: &str) -> Option<Atomic> {
+pub(super) fn atomic_operation(operation: &str) -> Option<Atomic> {
     Some(match operation {
         "add" => Atomic::Binary(0),
         "and" => Atomic::Binary(1),

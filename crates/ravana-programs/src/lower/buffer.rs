@@ -523,7 +523,7 @@ impl<'a> Attempt<'a> {
 
     /// Stores `words`, one to four, at `at` of the buffer `handle`, in the
     /// current block.
-    fn store_raw(&mut self, handle: dxil::Value, at: At, words: &[dxil::Value]) {
+    pub(super) fn store_raw(&mut self, handle: dxil::Value, at: At, words: &[dxil::Value]) {
         let types = self.out.types;
         let function = self.out.module.operation(
             Operation::RawBufferStore,

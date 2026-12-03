@@ -35,9 +35,6 @@ const CODE_TABLE: &str = "a code table";
 /// Why a constant table is refused when its first byte is past the code.
 const PAST_CODE: &str = "a code table past the code";
 
-/// Why a scalar load from title memory by address is refused.
-const BY_ADDRESS: &str = "a scalar load from title memory";
-
 /// The bytes of a constant buffer's row.
 const ROW_SHIFT: u32 = 4;
 
@@ -71,7 +68,7 @@ impl Attempt<'_> {
             words.into_iter().map(Form::Number).collect()
         } else if let Some(width) = name.strip_prefix("s_load_") {
             let count = dwords(width).ok_or(name)?;
-            match self.scalar_load(count)? {
+            match self.scalar_load(op, &memory, count)? {
                 Some(words) => words.into_iter().map(Form::Number).collect(),
                 None => self.descriptor_words(op, count),
             }
@@ -92,22 +89,28 @@ impl Attempt<'_> {
         Ok(())
     }
 
-    /// The `count` dwords a scalar load reads: from the constant table
-    /// for an address in the code; none for a load of descriptors from a
-    /// table or a heap, whose dwords no number is made of.
+    /// The `count` dwords the scalar load `op`, whose memory fields are
+    /// `memory`, reads: from the constant table for an address in the
+    /// code; from title memory through the memory directory for one there;
+    /// none for a load of descriptors from a table or a heap, whose dwords
+    /// no number is made of.
     ///
     /// # Errors
     ///
-    /// Refuses a load from title memory by address, and returns why the
-    /// address or the constant table cannot be had.
-    fn scalar_load(&mut self, count: u8) -> Result<Option<Vec<dxil::Value>>, &'static str> {
+    /// Returns why the address or the constant table cannot be had.
+    fn scalar_load(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        count: u8,
+    ) -> Result<Option<Vec<dxil::Value>>, &'static str> {
         let address = *self.trace.accesses.get(&self.site).ok_or(UNTRACKED)?;
         match address.base {
             Base::Code => {
                 let byte = self.address_byte(&address)?;
                 Ok(Some(self.table_dwords(byte, count)?))
             }
-            Base::Memory => Err(BY_ADDRESS),
+            Base::Memory => Ok(Some(self.scalar_by_address(op, memory, count)?)),
             Base::Parameter(_) => Ok(None),
         }
     }
