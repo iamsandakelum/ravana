@@ -2,7 +2,9 @@
 //! untidied: the console's compiler loops over descriptors that differ by
 //! lane, each pass reading the first lane's and running the access for the
 //! lanes that hold the same. Run once with every lane's own descriptor,
-//! each lane must read the texture of its own table entry.
+//! each lane must read the texture of its own table entry, whether the
+//! loop loads the entry at the first lane's offset or each lane fetches its
+//! descriptor with global loads and the loop narrows `EXEC` by compares.
 
 use ravana_d3d::{TexelFormat, TextureView};
 
@@ -11,7 +13,7 @@ use super::card::{
     validated_with,
 };
 use super::options::{HostFacts, LowerSwitches};
-use crate::encode::{int, mimg, smem_offset, sop1, sopp, vgpr, vop1, vop2, vopc};
+use crate::encode::{global, int, mimg, smem_offset, sop1, sop2, sopp, vgpr, vop1, vop2, vopc};
 use crate::native::ResourceKind;
 
 /// The heap slot the table starts at.
@@ -65,54 +67,25 @@ fn looped(body: &[u32]) -> Vec<u32> {
     words
 }
 
-/// The console compiler's waterfall over the table entry each lane's
-/// offset names, entry 0 for an even lane and 1 for an odd one: a pass
-/// reads the first lane's offset, narrows `EXEC` to the lanes holding it,
-/// loads that entry's descriptor and reads the texel through it, and keeps
-/// the other lanes for the next pass. Every lane must read its own entry's
-/// texture, 1.0 or 2.0.
-#[test]
-fn waterfall_over_first_lane_offsets() {
+/// The image load of one channel at the lanes' texel coordinates through
+/// the descriptor in the SGPRs from `descriptor`.
+fn texel_load(descriptor: u32) -> Vec<u32> {
+    let [head, tail] = mimg("image_load", STORED, AT, descriptor, 0);
+    vec![
+        (head & !(0x7 << 3) & !(0xF << 8)) | (FLAT << 3) | (1 << 8),
+        tail,
+    ]
+}
+
+/// Checks that every lane of a lane program running `body`, through the
+/// table of two image entries, each a one-texel texture, reads 1.0 where
+/// its lane is even and 2.0 where odd, in VGPR 6.
+fn check(body: &[u32]) {
     let one = 1.0_f32.to_le_bytes();
     let two = 2.0_f32.to_le_bytes();
     let views = [texel(TABLE, &one), texel(TABLE + 1, &two)];
     let entries = [(ResourceKind::Srv, 0, 0), (ResourceKind::Srv, 8, 0)];
-    let [head, tail] = mimg("image_load", STORED, AT, DESCRIPTOR, 0);
-    let load = [
-        (head & !(0x7 << 3) & !(0xF << 8)) | (FLAT << 3) | (1 << 8),
-        tail,
-    ];
-    let pass = [
-        vec![
-            vop1("v_readfirstlane_b32", PICKED, vgpr(OFFSET)),
-            sop1("s_mov_b32", REMAINING, EXEC_LO),
-            vopc("v_cmpx_eq_u32", PICKED, OFFSET),
-        ],
-        smem_offset("s_load_dwordx8", DESCRIPTOR, ADDRESS, 0, PICKED).to_vec(),
-        load.to_vec(),
-        vec![sop1("s_andn2_wrexec_b32", REMAINING, REMAINING)],
-    ]
-    .concat();
-    let body = [
-        vec![
-            sop1("s_mov_b32", ADDRESS, 6),
-            sop1("s_mov_b32", ADDRESS + 1, int(0)),
-            vop2("v_and_b32", OFFSET, int(1), LOADED),
-            vop2("v_lshlrev_b32", OFFSET, int(5), OFFSET),
-            vop1("v_mov_b32", AT, int(0)),
-            vop1("v_mov_b32", AT + 1, int(0)),
-            sop1("s_mov_b32", SAVED, EXEC_LO),
-        ],
-        looped(&pass),
-        vec![
-            sop1("s_mov_b32", EXEC_LO, SAVED),
-            vop1("v_mov_b32", STORED + 1, int(0)),
-            vop1("v_mov_b32", STORED + 2, int(0)),
-            vop1("v_mov_b32", STORED + 3, int(0)),
-        ],
-    ]
-    .concat();
-    let words = lane_program(&body, &[STORED], None);
+    let words = lane_program(body, &[STORED], None);
     let native = table_program(&words, &entries, false);
     let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
     let lanes: Vec<[u32; 4]> = (0..LANES).map(|lane| [lane, 0, 0, 0]).collect();
@@ -127,4 +100,92 @@ fn waterfall_over_first_lane_offsets() {
             );
         }
     }
+}
+
+/// The first VGPR a lane's fetched descriptor is put in.
+const FETCHED: u32 = 8;
+
+/// Each lane fetching its entry's eight-dword descriptor with two global
+/// loads at its parity's entry of the table, then a waterfall of
+/// `v_cmpx_eq_u64` narrowings over the eight first-lane reads, keeping the
+/// other lanes by `s_andn2_wrexec_b32` when `folded`, else by `s_andn2_b32`
+/// into `EXEC`: every lane must read its own entry's texture.
+#[test]
+fn waterfall_over_fetched_descriptors() {
+    for folded in [false, true] {
+        let mut pass: Vec<u32> = (0..8)
+            .map(|dword| vop1("v_readfirstlane_b32", PICKED + dword, vgpr(FETCHED + dword)))
+            .collect();
+        pass.push(sop1("s_mov_b32", REMAINING, EXEC_LO));
+        pass.extend(
+            (0..4).map(|pair| vopc("v_cmpx_eq_u64", PICKED + 2 * pair, FETCHED + 2 * pair)),
+        );
+        pass.extend(texel_load(PICKED));
+        pass.push(if folded {
+            sop1("s_andn2_wrexec_b32", REMAINING, REMAINING)
+        } else {
+            sop2("s_andn2_b32", EXEC_LO, REMAINING, EXEC_LO)
+        });
+        let body = [
+            vec![
+                sop1("s_mov_b32", ADDRESS, 6),
+                sop1("s_mov_b32", ADDRESS + 1, int(0)),
+                vop2("v_and_b32", OFFSET, int(1), LOADED),
+                vop2("v_lshlrev_b32", OFFSET, int(5), OFFSET),
+            ],
+            global("global_load_dwordx4", FETCHED, OFFSET, ADDRESS, 0).to_vec(),
+            global("global_load_dwordx4", FETCHED + 4, OFFSET, ADDRESS, 16).to_vec(),
+            vec![
+                vop1("v_mov_b32", AT, int(0)),
+                vop1("v_mov_b32", AT + 1, int(0)),
+                sop1("s_mov_b32", SAVED, EXEC_LO),
+            ],
+            looped(&pass),
+            vec![sop1("s_mov_b32", EXEC_LO, SAVED)],
+            (STORED + 1..STORED + 4)
+                .map(|register| vop1("v_mov_b32", register, int(0)))
+                .collect(),
+        ]
+        .concat();
+        check(&body);
+    }
+}
+
+/// The console compiler's waterfall over the table entry each lane's
+/// offset names, entry 0 for an even lane and 1 for an odd one: a pass
+/// reads the first lane's offset, narrows `EXEC` to the lanes holding it,
+/// loads that entry's descriptor and reads the texel through it, and keeps
+/// the other lanes for the next pass. Every lane must read its own entry's
+/// texture, 1.0 or 2.0.
+#[test]
+fn waterfall_over_first_lane_offsets() {
+    let pass = [
+        vec![
+            vop1("v_readfirstlane_b32", PICKED, vgpr(OFFSET)),
+            sop1("s_mov_b32", REMAINING, EXEC_LO),
+            vopc("v_cmpx_eq_u32", PICKED, OFFSET),
+        ],
+        smem_offset("s_load_dwordx8", DESCRIPTOR, ADDRESS, 0, PICKED).to_vec(),
+        texel_load(DESCRIPTOR),
+        vec![sop1("s_andn2_wrexec_b32", REMAINING, REMAINING)],
+    ]
+    .concat();
+    let body = [
+        vec![
+            sop1("s_mov_b32", ADDRESS, 6),
+            sop1("s_mov_b32", ADDRESS + 1, int(0)),
+            vop2("v_and_b32", OFFSET, int(1), LOADED),
+            vop2("v_lshlrev_b32", OFFSET, int(5), OFFSET),
+            vop1("v_mov_b32", AT, int(0)),
+            vop1("v_mov_b32", AT + 1, int(0)),
+            sop1("s_mov_b32", SAVED, EXEC_LO),
+        ],
+        looped(&pass),
+        vec![sop1("s_mov_b32", EXEC_LO, SAVED)],
+        (STORED + 1..STORED + 4)
+            .map(|register| vop1("v_mov_b32", register, int(0)))
+            .collect(),
+    ]
+    .concat();
+    check(&body);
 }
