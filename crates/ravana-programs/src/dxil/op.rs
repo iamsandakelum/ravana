@@ -134,6 +134,10 @@ pub enum Operation {
     WaveReadLaneAt = 117,
     /// A value from the first active lane.
     WaveReadLaneFirst = 118,
+    /// A sum, product, minimum or maximum over the active lanes.
+    WaveActiveOp = 119,
+    /// A bitwise and, or or exclusive or over the active lanes.
+    WaveActiveBit = 120,
     /// A value from a lane of the quad.
     QuadReadLaneAt = 122,
     /// A value from the quad's lane across, down or diagonally.
@@ -240,6 +244,8 @@ impl Operation {
             Self::WaveAnyTrue => "waveAnyTrue",
             Self::WaveReadLaneAt => "waveReadLaneAt",
             Self::WaveReadLaneFirst => "waveReadLaneFirst",
+            Self::WaveActiveOp => "waveActiveOp",
+            Self::WaveActiveBit => "waveActiveBit",
             Self::RawBufferLoad => "rawBufferLoad",
             Self::RawBufferStore => "rawBufferStore",
             Self::Dot4AddI8Packed => "dot4AddPacked",
@@ -277,6 +283,8 @@ impl Operation {
             | Self::WaveAnyTrue
             | Self::WaveReadLaneAt
             | Self::WaveReadLaneFirst
+            | Self::WaveActiveOp
+            | Self::WaveActiveBit
             | Self::QuadReadLaneAt
             | Self::QuadOp
             | Self::WaveAllBitCount

@@ -80,6 +80,9 @@ mod sample;
 #[cfg(test)]
 mod sample_tests;
 mod scalar;
+mod section;
+#[cfg(test)]
+mod section_tests;
 mod shuffle;
 #[cfg(test)]
 mod shuffle_tests;

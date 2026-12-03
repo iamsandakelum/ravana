@@ -10,7 +10,7 @@ use super::card::{
     Around, DESCRIPTOR, SLOT, USER_WORDS, VIEW_WORD, descriptor, dwords_of, filled, parameter,
 };
 use super::options::{HostFacts, LowerSwitches};
-use super::{LowerInput, lower_program};
+use super::{LowerInput, Refusal, lower_program};
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
 use crate::dxil::tests::signed;
 use crate::emit::binding::ROOT_SPACE;
@@ -32,7 +32,7 @@ pub(super) const COLUMN: u32 = 2;
 pub(super) const ROW: u32 = 3;
 
 /// The VGPR holding a pixel's byte offset into each block.
-const PLACE: u32 = 4;
+pub(super) const PLACE: u32 = 4;
 
 /// The SGPR holding a block's byte offset.
 const BLOCK_START: u32 = 12;
@@ -163,6 +163,21 @@ pub(super) fn pixel_signatures() -> ConsoleSignatures {
         )],
         primitives: Vec::new(),
     }
+}
+
+/// `native` lowered with `signatures`, or why it is refused.
+pub(super) fn lowered_stage(
+    native: &native::Program,
+    signatures: &ConsoleSignatures,
+) -> Result<LowerOutput, Refusal> {
+    let prepared = prepare(native).unwrap();
+    lower_program(&LowerInput {
+        native,
+        prepared: &prepared,
+        signatures,
+        host: HostFacts::default(),
+        switches: LowerSwitches::default(),
+    })
 }
 
 /// `native` lowered with `signatures`, tidied and untidied, each program

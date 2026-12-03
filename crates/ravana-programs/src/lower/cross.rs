@@ -736,7 +736,7 @@ impl Attempt<'_> {
 /// Whether the vector instruction `name` reads its destination's old
 /// value: it adds into it, or writes a half of it, a 16-bit result not
 /// packed or a 16-bit load, and keeps the other.
-fn keeps_old(name: &str) -> bool {
+pub(super) fn keeps_old(name: &str) -> bool {
     if ACCUMULATING.iter().any(|prefix| name.starts_with(prefix)) || name.contains("_d16") {
         return true;
     }

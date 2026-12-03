@@ -420,14 +420,25 @@ impl<'a> Attempt<'a> {
     }
 
     /// Lowers the reachable `block`: its joins, its instructions, then its
-    /// exit.
+    /// exit; a whole-wave section's instructions between its start and its
+    /// end by what the values leaving it turned out to be.
     fn block(&mut self, block: usize) -> Result<(), Failure> {
         self.current = self.made(block);
         self.phis(block);
         let ir = self.ir;
-        for (place, op) in ir.blocks[block].ops.iter().enumerate() {
+        let ops = &ir.blocks[block].ops;
+        let mut place = 0;
+        while let Some(op) = ops.get(place) {
             self.site = Site { block, op: place };
             self.instruction(op)?;
+            match self.section_end(block, place) {
+                Some(end) => {
+                    self.section(block, place, end)
+                        .map_err(|reason| refused(op.machine.offset, reason))?;
+                    place = end;
+                }
+                None => place += 1,
+            }
         }
         self.tails[block] = Some(self.current);
         self.exit(block)
@@ -694,7 +705,7 @@ fn early_depth(control: u32, input: &LowerInput<'_>) -> bool {
 /// an export, a global or flat access other than a global load, a store
 /// or atomic of any kind, a barrier, or a local data share access other
 /// than a read, a swizzle or a permute.
-fn has_effect(op: &Op) -> bool {
+pub(super) fn has_effect(op: &Op) -> bool {
     let name = op.machine.name();
     match op.machine.encoding {
         Encoding::Exp => true,
