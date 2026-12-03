@@ -356,6 +356,7 @@ impl<'a> Attempt<'a> {
                     kind: shape.kind,
                     unordered,
                     element: properties::FOUR_FLOATS,
+                    ordered: false,
                 };
                 let handle = self.loaded(load, first, need)?;
                 let level = if unordered {

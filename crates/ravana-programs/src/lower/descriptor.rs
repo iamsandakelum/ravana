@@ -103,6 +103,9 @@ pub(super) enum Need {
         unordered: bool,
         /// The element the texels are read and written as.
         element: u32,
+        /// Whether accesses at a pixel come in the order of the primitives
+        /// covering it.
+        ordered: bool,
     },
 }
 
@@ -570,12 +573,14 @@ impl<'a> Attempt<'a> {
                 kind,
                 unordered,
                 element,
+                ordered,
             } => [
-                if unordered {
-                    kind | properties::WRITABLE
-                } else {
-                    kind
-                },
+                kind | if unordered { properties::WRITABLE } else { 0 }
+                    | if ordered {
+                        properties::RASTERIZER_ORDERED
+                    } else {
+                        0
+                    },
                 element,
             ],
             Need::Structured { stride, unordered } => [

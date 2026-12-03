@@ -75,6 +75,9 @@ mod lds_tests;
 mod mesh;
 mod operand;
 pub mod options;
+mod ordered;
+#[cfg(test)]
+mod ordered_tests;
 mod packed;
 #[cfg(test)]
 mod packed_tests;

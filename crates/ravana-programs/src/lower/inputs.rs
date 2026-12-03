@@ -3,6 +3,7 @@
 //! made on first read.
 
 use super::attempt::{Attempt, Form};
+use super::ordered::only_taken_apart;
 use crate::dxil::op::Operation;
 use crate::dxil::signature::Semantic;
 use crate::dxil::{self, Binary};
@@ -58,14 +59,18 @@ impl Attempt<'_> {
             }
             let form = match self.io.inputs.get(&value) {
                 Some(&meaning) => self.meaning(meaning),
-                None => self.plain(register),
+                None => self.plain(register, value),
             };
             self.set(value, form);
         }
     }
 
-    /// The value an input register without a raised meaning starts with.
-    fn plain(&mut self, register: Register) -> Form {
+    /// The value the input register `register`, without a raised meaning,
+    /// starts with as `value`: 0 for a VGPR, an SGPR the hardware does not
+    /// fill, one the program form parks scalars in, and in a program with
+    /// an ordered section the collision id it only takes apart; missing for
+    /// SCC and the other SGPRs.
+    fn plain(&mut self, register: Register, value: Value) -> Form {
         if register == Register::SCC {
             return Form::Missing(SCC_ON_ENTRY);
         }
@@ -74,7 +79,12 @@ impl Attempt<'_> {
             .io
             .initialized_sgprs
             .is_some_and(|filled| code >= filled && code <= LAST_PLAIN_SGPR);
-        if register.is_vector() || unfilled || (PARKED..Register::SCC.0).contains(&code) {
+        let collision = !self.ordered.is_empty() && only_taken_apart(self.ir, value);
+        if register.is_vector()
+            || unfilled
+            || collision
+            || (PARKED..Register::SCC.0).contains(&code)
+        {
             Form::Number(self.int(0))
         } else {
             Form::Missing(HARDWARE_SGPR)
