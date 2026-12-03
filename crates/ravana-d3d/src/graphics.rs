@@ -213,7 +213,7 @@ fn root_signature(
     heap_indexed: bool,
     flags: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> D3dResult<ID3D12RootSignature> {
-    let blob = serialize_root_signature(parameters, heap_indexed, flags)?;
+    let blob = serialize_root_signature(parameters, &[], heap_indexed, flags)?;
     check("CreateRootSignature", unsafe {
         gpu.device().CreateRootSignature(0, &blob)
     })

@@ -1,0 +1,829 @@
+//! The sample tests, on WARP and on the card, lowered tidied and untidied,
+//! the host's heap holding textures at the slots a descriptor table names
+//! and its sampler heap a point and a linear sampler. Every lane must store
+//! what its samples give: through immediate samplers and heap samplers, at
+//! level 0, at a level operand and at a bias, at the corners where a linear
+//! filter blends four texels, with an offset, at 16-bit coordinates and as
+//! halves; comparisons, gathers at level 0 and at a level by hand, a cube's
+//! faces, and samples along gradients. What is refused gives its reason.
+
+use ravana_d3d::{SamplerState, TexelFormat, TextureView};
+
+use super::LowerOutput;
+use super::card::{
+    Entry, HeapView, Held, LOADED, STORED, gpus, lane_program, lanes_ran_sampling, lowered,
+    parameter, table_program, validated_with,
+};
+use super::options::{HostFacts, LowerSwitches};
+use crate::encode::{LITERAL, int, mimg, smem, sop1, vgpr, vop1, vop2};
+use crate::native::{self, Dispatch, ResourceKind, RootKind, StageIo};
+
+/// The heap slot the table starts at.
+const TABLE: u32 = 2;
+
+/// The user data a program is given: the table's start in the heap, in
+/// bytes of console descriptors, at user dword 6.
+const USER_DATA: [u32; 8] = [0, 0, 0, 0, 0, 0, TABLE * 32, 0];
+
+/// The SGPRs the table's address is built in.
+const ADDRESS: u32 = 12;
+
+/// The first SGPR the table's descriptors are loaded into, eight each.
+const DESCRIPTORS: u32 = 16;
+
+/// The SGPRs of the first sampler.
+const FIRST_SAMPLER: u32 = 40;
+
+/// The SGPRs of the second sampler.
+const SECOND_SAMPLER: u32 = 44;
+
+/// The SGPRs the sampler heap's address is built in.
+const SAMPLER_ADDRESS: u32 = 48;
+
+/// The user-data dword of the sampler heap.
+const SAMPLER_WORD: u8 = 7;
+
+/// The root parameter slot of the sampler heap.
+const SAMPLER_SLOT: u8 = 3;
+
+/// The VGPRs a sampling program has.
+const VGPRS: u16 = 48;
+
+/// The first VGPR addresses are made in.
+const AT: u32 = 24;
+
+/// The second block of VGPRs stored.
+const SECOND: u32 = STORED + 4;
+
+/// The third block of VGPRs stored.
+const THIRD: u32 = 18;
+
+/// The lane's x, in its second dword.
+const X: u32 = LOADED + 1;
+
+/// The lane's y, in its third dword.
+const Y: u32 = LOADED + 2;
+
+/// The dimension of a 2D texture.
+const FLAT: u32 = 1;
+
+/// The dimension of a 3D texture.
+const VOLUME: u32 = 2;
+
+/// The dimension of a cube.
+const CUBE: u32 = 3;
+
+/// The width and height of level 0 of the 2D textures.
+const SIDE: u32 = 8;
+
+/// The levels of the 2D texture.
+const LEVELS: u32 = 4;
+
+/// The width and height of level 0 of a cube's faces.
+const FACE: u32 = 4;
+
+/// The inline constant 0.5.
+const INLINE_HALF: u32 = 240;
+
+/// The inline constant 1.0.
+const INLINE_ONE: u32 = 242;
+
+/// The inline constant 2.0.
+const INLINE_TWO: u32 = 244;
+
+/// The words of an immediate sampler of point filters that clamps on
+/// every axis, reads levels 0 to 15, and compares less-equal.
+const POINT: [u32; 4] = [0x3092, 0x00F0_0000, 0x0400_0000, 0];
+
+/// The same with linear filters within a level.
+const LINEAR: [u32; 4] = [0x3092, 0x00F0_0000, 0x0450_0000, 0];
+
+/// The host's sampler heap: a point and a linear sampler, both clamping.
+const HEAP_SAMPLERS: [SamplerState; 2] = [
+    SamplerState {
+        linear: false,
+        wrap: false,
+        compare: false,
+    },
+    SamplerState {
+        linear: true,
+        wrap: false,
+        compare: false,
+    },
+];
+
+/// The float of the small integer `value`.
+fn small(value: u32) -> f32 {
+    f32::from(u16::try_from(value).unwrap())
+}
+
+/// Channel `channel` of texel (x, y) of level `level` of the 2D texture: a
+/// hundred a level, x plus the level's width times y, and a quarter a
+/// channel.
+fn texel(level: u32, x: u32, y: u32, channel: u32) -> f32 {
+    small(100 * level + x + (SIDE >> level) * y) + small(channel) * 0.25
+}
+
+/// The levels of the 2D texture, four floats a texel.
+fn levels() -> Vec<Vec<u8>> {
+    (0..LEVELS)
+        .map(|level| {
+            let side = SIDE >> level;
+            (0..side)
+                .flat_map(|y| (0..side).map(move |x| (x, y)))
+                .flat_map(|(x, y)| (0..4).map(move |channel| texel(level, x, y, channel)))
+                .flat_map(|value| value.to_bits().to_le_bytes())
+                .collect()
+        })
+        .collect()
+}
+
+/// Channel `channel` of the texel of level `level` at (x, y), clamped to
+/// the level.
+fn clamped(level: u32, x: i64, y: i64, channel: u32) -> f32 {
+    let last = i64::from((SIDE >> level) - 1);
+    let at = |value: i64| u32::try_from(value.clamp(0, last)).unwrap();
+    texel(level, at(x), at(y), channel)
+}
+
+/// What a linear filter of level 0 gives at the corner before texel
+/// (x, y), where it blends four texels equally.
+fn blended(x: u32, y: u32, channel: u32) -> f32 {
+    let (x, y) = (i64::from(x), i64::from(y));
+    (clamped(0, x - 1, y - 1, channel)
+        + clamped(0, x, y - 1, channel)
+        + clamped(0, x - 1, y, channel)
+        + clamped(0, x, y, channel))
+        * 0.25
+}
+
+/// Channel `channel` of the four texels a gather of level `level` gives at
+/// the corner before texel (x, y) of level 0: those at the lower and upper
+/// texel on each axis, as (lower x, upper y), (upper x, upper y), (upper
+/// x, lower y) and (lower x, lower y), clamped to the level.
+fn gathered(level: u32, x: u32, y: u32, channel: u32) -> [f32; 4] {
+    let lower = |at: u32| (2 * i64::from(at) - (1 << level)).div_euclid(2 << level);
+    let (left, top) = (lower(x), lower(y));
+    [
+        (left, top + 1),
+        (left + 1, top + 1),
+        (left + 1, top),
+        (left, top),
+    ]
+    .map(|(column, row)| clamped(level, column, row, channel))
+}
+
+/// The value of texel (x, y) of face `face` of level `level` of the cube:
+/// a hundred a level, sixteen a face, and x plus the level's width times
+/// y.
+fn cube_texel(level: u32, face: u32, x: u32, y: u32) -> f32 {
+    small(100 * level + 16 * face + x + (FACE >> level) * y)
+}
+
+/// The levels of the cube, one float a texel, six faces a level.
+fn cube_levels() -> Vec<Vec<u8>> {
+    (0..2)
+        .map(|level| {
+            let side = FACE >> level;
+            (0..6)
+                .flat_map(|face| (0..side).flat_map(move |y| (0..side).map(move |x| (face, x, y))))
+                .map(|(face, x, y)| cube_texel(level, face, x, y))
+                .flat_map(|value| value.to_bits().to_le_bytes())
+                .collect()
+        })
+        .collect()
+}
+
+/// The half of the float `x`, normal in both, exactly.
+fn half(x: f32) -> u32 {
+    let bits = x.to_bits();
+    if bits == 0 {
+        return 0;
+    }
+    ((((bits >> 23) & 0xFF) - 112) << 10) | ((bits >> 13) & 0x3FF)
+}
+
+/// The lanes of the 2D tests: the lane, its x and its y.
+fn flat_lanes() -> Vec<[u32; 4]> {
+    (0..32).map(|lane| [lane, lane & 7, lane >> 3, 0]).collect()
+}
+
+/// The words loading the eight-dword descriptors of `count` entries of the
+/// table into s16 on.
+fn loaded(count: u32) -> Vec<u32> {
+    let mut words = vec![
+        sop1("s_mov_b32", ADDRESS, 6),
+        sop1("s_mov_b32", ADDRESS + 1, int(0)),
+    ];
+    for entry in 0..count {
+        words.extend(smem(
+            "s_load_dwordx8",
+            DESCRIPTORS + 8 * entry,
+            ADDRESS,
+            32 * entry,
+        ));
+    }
+    words
+}
+
+/// The words setting the four SGPRs from `first` to the sampler `words`.
+fn immediate(first: u32, words: [u32; 4]) -> Vec<u32> {
+    (first..)
+        .zip(words)
+        .flat_map(|(register, word)| [sop1("s_mov_b32", register, LITERAL), word])
+        .collect()
+}
+
+/// The words loading the samplers at slots 0 and 1 of the sampler heap
+/// into the first and second sampler's SGPRs.
+fn from_heap() -> Vec<u32> {
+    [
+        vec![
+            sop1("s_mov_b32", SAMPLER_ADDRESS, u32::from(SAMPLER_WORD)),
+            sop1("s_mov_b32", SAMPLER_ADDRESS + 1, int(0)),
+        ],
+        smem("s_load_dwordx4", FIRST_SAMPLER, SAMPLER_ADDRESS, 0).to_vec(),
+        smem("s_load_dwordx4", SECOND_SAMPLER, SAMPLER_ADDRESS, 16).to_vec(),
+    ]
+    .concat()
+}
+
+/// The words making in `register` the float (n + 0.5) / `side`, n the
+/// integer in VGPR `from`: the centre of texel n of a level `side` wide.
+fn centre(register: u32, from: u32, side: u32) -> Vec<u32> {
+    vec![
+        vop1("v_cvt_f32_u32", register, vgpr(from)),
+        vop2("v_add_f32", register, INLINE_HALF, register),
+        vop2("v_mul_f32", register, LITERAL, register),
+        (1.0 / small(side)).to_bits(),
+    ]
+}
+
+/// The words making in `register` the float n / `side`, n the integer in
+/// VGPR `from`: the corner before texel n of a level `side` wide.
+fn corner(register: u32, from: u32, side: u32) -> Vec<u32> {
+    vec![
+        vop1("v_cvt_f32_u32", register, vgpr(from)),
+        vop2("v_mul_f32", register, LITERAL, register),
+        (1.0 / small(side)).to_bits(),
+    ]
+}
+
+/// The words setting VGPR `register` to `value`.
+fn set(register: u32, value: u32) -> Vec<u32> {
+    vec![vop1("v_mov_b32", register, LITERAL), value]
+}
+
+/// The sampling instruction `name` of data VGPR `data` at address VGPR
+/// `address` through the descriptor of entry `entry` and the sampler in
+/// the SGPRs from `sampler`: of dimension `dim`, the channels `dmask`
+/// names, halves when `d16`, 16-bit addresses when `a16`.
+fn sample(
+    name: &str,
+    [data, address, entry, sampler]: [u32; 4],
+    [dim, dmask]: [u32; 2],
+    (d16, a16): (bool, bool),
+) -> Vec<u32> {
+    let [head, tail] = mimg(name, data, address, DESCRIPTORS + 8 * entry, sampler);
+    vec![
+        (head & !(0x7 << 3) & !(0xF << 8)) | (dim << 3) | (dmask << 8),
+        tail | (u32::from(a16) << 30) | (u32::from(d16) << 31),
+    ]
+}
+
+/// A program of one wave of more VGPRs running `words` through a table of
+/// `entries` at user dword 6 and the sampler heap at user dword 7.
+fn sampling_program(words: &[u32], entries: &[Entry]) -> native::Program {
+    let mut program = table_program(words, entries, false);
+    program.layout.push(parameter(
+        RootKind::SamplerHeap,
+        SAMPLER_WORD,
+        1,
+        SAMPLER_SLOT,
+    ));
+    program.vgprs = VGPRS;
+    program.io = StageIo::Compute(Dispatch {
+        rsrc2: 8 << 1,
+        threads: [32, 1, 1],
+    });
+    program
+}
+
+/// Checks that every lane of a lane program running `body` through a table
+/// of `entries`, the heap holding `views` and the sampler heap `samplers`,
+/// stores from the blocks of VGPRs `stored` what `expected` gives of its
+/// dwords; the program lowered.
+fn check(
+    body: &[u32],
+    (entries, views): (&[Entry], &[HeapView<'_>]),
+    samplers: &[SamplerState],
+    (lanes, stored): (&[[u32; 4]], &[u32]),
+    expected: impl Fn([u32; 4]) -> Vec<u32>,
+) -> LowerOutput {
+    let words = lane_program(body, stored, None);
+    let native = sampling_program(&words, entries);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    for mut gpu in gpus() {
+        let ran = lanes_ran_sampling(
+            &mut gpu,
+            &output,
+            &USER_DATA,
+            (lanes, stored.len()),
+            (views, samplers),
+        );
+        for (got, lane) in ran.iter().zip(lanes) {
+            assert_eq!(got.as_slice(), expected(*lane).as_slice(), "lane {lane:?}");
+        }
+    }
+    output
+}
+
+/// The view at `slot` of a texture of `format` of these `levels`, the
+/// first `side` square, of `layers` layers.
+fn view(
+    slot: u32,
+    format: TexelFormat,
+    [side, layers]: [u32; 2],
+    seen: TextureView,
+    levels: &[Vec<u8>],
+) -> HeapView<'_> {
+    HeapView {
+        slot,
+        writable: false,
+        held: Held::Levels(format, [side, side, layers], seen, levels),
+    }
+}
+
+/// Bits of each of `values`.
+fn bits(values: impl IntoIterator<Item = f32>) -> Vec<u32> {
+    values.into_iter().map(f32::to_bits).collect()
+}
+
+/// Samples through immediate samplers: points at texel centres at level 0
+/// and at level 1 given as an operand, and a linear filter at the corners
+/// between texels; one slot a sampler.
+#[test]
+fn samples_through_immediate_samplers() {
+    let levels = levels();
+    let views = [view(
+        TABLE,
+        TexelFormat::Rgba32Float,
+        [SIDE, 1],
+        TextureView::Single,
+        &levels,
+    )];
+    let body = [
+        loaded(1),
+        immediate(FIRST_SAMPLER, POINT),
+        immediate(SECOND_SAMPLER, LINEAR),
+        centre(AT, X, SIDE),
+        centre(AT + 1, Y, SIDE),
+        vec![vop1("v_mov_b32", AT + 2, INLINE_ONE)],
+        corner(AT + 4, X, SIDE),
+        corner(AT + 5, Y, SIDE),
+        sample(
+            "image_sample_lz",
+            [STORED, AT, 0, FIRST_SAMPLER],
+            [FLAT, 0xF],
+            (false, false),
+        ),
+        sample(
+            "image_sample_l",
+            [SECOND, AT, 0, FIRST_SAMPLER],
+            [FLAT, 0xF],
+            (false, false),
+        ),
+        sample(
+            "image_sample_lz",
+            [THIRD, AT + 4, 0, SECOND_SAMPLER],
+            [FLAT, 0xF],
+            (false, false),
+        ),
+    ]
+    .concat();
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    let output = check(
+        &body,
+        (&entries, &views),
+        &[],
+        (&flat_lanes(), &[STORED, SECOND, THIRD]),
+        |[_, x, y, _]| {
+            let mut stored = bits((0..4).map(|channel| texel(0, x, y, channel)));
+            stored.extend(bits((0..4).map(|channel| texel(1, x / 2, y / 2, channel))));
+            stored.extend(bits((0..4).map(|channel| blended(x, y, channel))));
+            stored
+        },
+    );
+    assert_eq!(output.samplers, [POINT, LINEAR]);
+    assert_eq!(output.finished.comparisons, 0);
+}
+
+/// Samples with an offset of one across and one up, at 16-bit coordinates,
+/// and as halves.
+#[test]
+fn samples_with_offsets_and_halves() {
+    let levels = levels();
+    let views = [view(
+        TABLE,
+        TexelFormat::Rgba32Float,
+        [SIDE, 1],
+        TextureView::Single,
+        &levels,
+    )];
+    let body = [
+        loaded(1),
+        immediate(FIRST_SAMPLER, POINT),
+        set(AT, 0x3F01),
+        centre(AT + 1, X, SIDE),
+        centre(AT + 2, Y, SIDE),
+        vec![
+            vop1("v_cvt_f16_f32", AT + 4, vgpr(AT + 1)),
+            vop1("v_cvt_f16_f32", AT + 5, vgpr(AT + 2)),
+            vop2("v_lshlrev_b32", AT + 5, int(16), AT + 5),
+            vop2("v_or_b32", AT + 6, vgpr(AT + 4), AT + 5),
+            vop1("v_mov_b32", THIRD + 2, int(0)),
+            vop1("v_mov_b32", THIRD + 3, int(0)),
+        ],
+        sample(
+            "image_sample_lz_o",
+            [STORED, AT, 0, FIRST_SAMPLER],
+            [FLAT, 0xF],
+            (false, false),
+        ),
+        sample(
+            "image_sample_lz",
+            [SECOND, AT + 6, 0, FIRST_SAMPLER],
+            [FLAT, 0xF],
+            (false, true),
+        ),
+        sample(
+            "image_sample_lz",
+            [THIRD, AT + 1, 0, FIRST_SAMPLER],
+            [FLAT, 0xF],
+            (true, false),
+        ),
+    ]
+    .concat();
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    check(
+        &body,
+        (&entries, &views),
+        &[],
+        (&flat_lanes(), &[STORED, SECOND, THIRD]),
+        |[_, x, y, _]| {
+            let (column, row) = (i64::from(x) + 1, i64::from(y) - 1);
+            let mut stored = bits((0..4).map(|channel| clamped(0, column, row, channel)));
+            stored.extend(bits((0..4).map(|channel| texel(0, x, y, channel))));
+            let at = |channel| half(texel(0, x, y, channel));
+            stored.extend([at(0) | (at(1) << 16), at(2) | (at(3) << 16), 0, 0]);
+            stored
+        },
+    );
+}
+
+/// Samples through samplers the program loads from the host's sampler
+/// heap: a point and a linear one, at centres and at corners.
+#[test]
+fn samples_through_heap_samplers() {
+    let levels = levels();
+    let views = [view(
+        TABLE,
+        TexelFormat::Rgba32Float,
+        [SIDE, 1],
+        TextureView::Single,
+        &levels,
+    )];
+    let body = [
+        loaded(1),
+        from_heap(),
+        centre(AT, X, SIDE),
+        centre(AT + 1, Y, SIDE),
+        corner(AT + 4, X, SIDE),
+        corner(AT + 5, Y, SIDE),
+        sample(
+            "image_sample_lz",
+            [STORED, AT, 0, FIRST_SAMPLER],
+            [FLAT, 0xF],
+            (false, false),
+        ),
+        sample(
+            "image_sample_lz",
+            [SECOND, AT + 4, 0, SECOND_SAMPLER],
+            [FLAT, 0xF],
+            (false, false),
+        ),
+        sample(
+            "image_sample_lz",
+            [THIRD, AT, 0, SECOND_SAMPLER],
+            [FLAT, 0xF],
+            (false, false),
+        ),
+    ]
+    .concat();
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    let output = check(
+        &body,
+        (&entries, &views),
+        &HEAP_SAMPLERS,
+        (&flat_lanes(), &[STORED, SECOND, THIRD]),
+        |[_, x, y, _]| {
+            let mut stored = bits((0..4).map(|channel| texel(0, x, y, channel)));
+            stored.extend(bits((0..4).map(|channel| blended(x, y, channel))));
+            stored.extend(bits((0..4).map(|channel| texel(0, x, y, channel))));
+            stored
+        },
+    );
+    assert_eq!(output.samplers.len(), 0);
+}
+
+/// A comparison with a quarter at texel centres of a texture of depths,
+/// gathers of the first channel at level 0 and of the second at level 1 by
+/// hand, at the corners between texels; one sampler compared and plain
+/// takes two slots of the same words.
+#[test]
+fn compares_and_gathers() {
+    let levels = levels();
+    let depths: Vec<u8> = (0..SIDE * SIDE)
+        .flat_map(|texel| (small(texel) / 64.0).to_bits().to_le_bytes())
+        .collect();
+    let depth_levels = [depths];
+    let views = [
+        view(
+            TABLE,
+            TexelFormat::R32Float,
+            [SIDE, 1],
+            TextureView::Single,
+            &depth_levels,
+        ),
+        view(
+            TABLE + 1,
+            TexelFormat::Rgba32Float,
+            [SIDE, 1],
+            TextureView::Single,
+            &levels,
+        ),
+    ];
+    let body = [
+        loaded(2),
+        immediate(FIRST_SAMPLER, POINT),
+        set(AT, 0.25_f32.to_bits()),
+        centre(AT + 1, X, SIDE),
+        centre(AT + 2, Y, SIDE),
+        corner(AT + 4, X, SIDE),
+        corner(AT + 5, Y, SIDE),
+        vec![vop1("v_mov_b32", AT + 6, INLINE_ONE)],
+        sample(
+            "image_sample_c_lz",
+            [STORED, AT, 0, FIRST_SAMPLER],
+            [FLAT, 0x1],
+            (false, false),
+        ),
+        sample(
+            "image_gather4_lz",
+            [SECOND, AT + 4, 1, FIRST_SAMPLER],
+            [FLAT, 0x1],
+            (false, false),
+        ),
+        sample(
+            "image_gather4_l",
+            [THIRD, AT + 4, 1, FIRST_SAMPLER],
+            [FLAT, 0x2],
+            (false, false),
+        ),
+    ]
+    .concat();
+    let entries = [(ResourceKind::Srv, 0, 0), (ResourceKind::Srv, 8, 0)];
+    let output = check(
+        &body,
+        (&entries, &views),
+        &[],
+        (&flat_lanes(), &[STORED, SECOND, THIRD]),
+        |[lane, x, y, _]| {
+            let passed = if 0.25 <= small(lane) / 64.0 { 1.0 } else { 0.0 };
+            let mut stored = vec![f32::to_bits(passed), 0, 0, 0];
+            stored.extend(bits(gathered(0, x, y, 0)));
+            stored.extend(bits(gathered(1, x, y, 1)));
+            stored
+        },
+    );
+    assert_eq!(output.samplers, [POINT, POINT]);
+    assert_eq!(output.finished.comparisons, 1);
+}
+
+/// Samples of a cube at a texel of each face, at level 0 and along face
+/// gradients two texels long, which pick level 1.
+#[test]
+fn samples_cube_faces() {
+    let levels = cube_levels();
+    let views = [view(
+        TABLE,
+        TexelFormat::R32Float,
+        [FACE, 6],
+        TextureView::Cube,
+        &levels,
+    )];
+    let lanes: Vec<[u32; 4]> = (0..32)
+        .map(|lane| [lane % 6, lane % 4, (lane / 4) % 4, 0])
+        .collect();
+    let face_coordinate = |register, from| {
+        [
+            centre(register, from, FACE),
+            vec![vop2("v_add_f32", register, INLINE_ONE, register)],
+        ]
+        .concat()
+    };
+    let body = [
+        loaded(1),
+        immediate(FIRST_SAMPLER, POINT),
+        face_coordinate(AT, X),
+        face_coordinate(AT + 1, Y),
+        vec![vop1("v_cvt_f32_u32", AT + 2, vgpr(LOADED))],
+        set(AT + 4, 0.5_f32.to_bits()),
+        vec![
+            vop1("v_mov_b32", AT + 5, int(0)),
+            vop1("v_mov_b32", AT + 6, int(0)),
+        ],
+        set(AT + 7, 0.5_f32.to_bits()),
+        vec![
+            vop1("v_mov_b32", AT + 8, vgpr(AT)),
+            vop1("v_mov_b32", AT + 9, vgpr(AT + 1)),
+            vop1("v_mov_b32", AT + 10, vgpr(AT + 2)),
+        ],
+        (1..4)
+            .map(|register| vop1("v_mov_b32", SECOND + register, int(0)))
+            .collect(),
+        sample(
+            "image_sample_lz",
+            [STORED, AT, 0, FIRST_SAMPLER],
+            [CUBE, 0x1],
+            (false, false),
+        ),
+        sample(
+            "image_sample_d",
+            [SECOND, AT + 4, 0, FIRST_SAMPLER],
+            [CUBE, 0x1],
+            (false, false),
+        ),
+    ]
+    .concat();
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    check(
+        &body,
+        (&entries, &views),
+        &[],
+        (&lanes, &[STORED, SECOND]),
+        |[face, x, y, _]| {
+            vec![
+                cube_texel(0, face, x, y).to_bits(),
+                0,
+                0,
+                0,
+                cube_texel(1, face, x / 2, y / 2).to_bits(),
+                0,
+                0,
+                0,
+            ]
+        },
+    );
+}
+
+/// Samples of a 2D texture along gradients two texels long, at level 1;
+/// the same clamped at level 2; and at a bias of 1 taken as the level.
+#[test]
+fn samples_along_gradients_and_biases() {
+    let levels = levels();
+    let views = [view(
+        TABLE,
+        TexelFormat::Rgba32Float,
+        [SIDE, 1],
+        TextureView::Single,
+        &levels,
+    )];
+    let quarter = 0.25_f32.to_bits();
+    let body = [
+        loaded(1),
+        immediate(FIRST_SAMPLER, POINT),
+        set(AT, quarter),
+        vec![
+            vop1("v_mov_b32", AT + 1, int(0)),
+            vop1("v_mov_b32", AT + 2, int(0)),
+        ],
+        set(AT + 3, quarter),
+        centre(AT + 4, X, SIDE),
+        centre(AT + 5, Y, SIDE),
+        vec![
+            vop1("v_mov_b32", AT + 6, INLINE_TWO),
+            vop1("v_mov_b32", AT + 8, INLINE_ONE),
+            vop1("v_mov_b32", AT + 9, vgpr(AT + 4)),
+            vop1("v_mov_b32", AT + 10, vgpr(AT + 5)),
+        ],
+        sample(
+            "image_sample_d",
+            [STORED, AT, 0, FIRST_SAMPLER],
+            [FLAT, 0xF],
+            (false, false),
+        ),
+        sample(
+            "image_sample_d_cl",
+            [SECOND, AT, 0, FIRST_SAMPLER],
+            [FLAT, 0xF],
+            (false, false),
+        ),
+        sample(
+            "image_sample_b",
+            [THIRD, AT + 8, 0, FIRST_SAMPLER],
+            [FLAT, 0xF],
+            (false, false),
+        ),
+    ]
+    .concat();
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    check(
+        &body,
+        (&entries, &views),
+        &[],
+        (&flat_lanes(), &[STORED, SECOND, THIRD]),
+        |[_, x, y, _]| {
+            let mut stored = bits((0..4).map(|channel| texel(1, x / 2, y / 2, channel)));
+            stored.extend(bits((0..4).map(|channel| texel(2, x / 4, y / 4, channel))));
+            stored.extend(bits((0..4).map(|channel| texel(1, x / 2, y / 2, channel))));
+            stored
+        },
+    );
+}
+
+/// What samples refuse, by reason: sampling a view for writing, a
+/// comparison and a gather of several channels, a gather at an implicit
+/// level and of a 3D image, an offset computed at run time, a cube at texel
+/// coordinates, and forms a compute program cannot take by their names.
+#[test]
+fn refuses_samples_it_cannot_take() {
+    let read = [(ResourceKind::Srv, 0, 0)];
+    let written = [(ResourceKind::Uav, 0, 0)];
+    let plain = |name, dim, dmask| {
+        sample(
+            name,
+            [STORED, AT, 0, FIRST_SAMPLER],
+            [dim, dmask],
+            (false, false),
+        )
+    };
+    let unorm = {
+        let mut words = plain("image_sample_lz", CUBE, 0x1);
+        words[0] |= 1 << 12;
+        words
+    };
+    let cases: [(&[Entry], Vec<u32>, &str); 9] = [
+        (
+            &written,
+            plain("image_sample_lz", FLAT, 0xF),
+            "sampling a UAV",
+        ),
+        (
+            &read,
+            plain("image_sample_c_lz", FLAT, 0x3),
+            "a comparison sample of 16-bit coordinates or several channels",
+        ),
+        (
+            &read,
+            plain("image_gather4_lz", FLAT, 0x3),
+            "a gather of several channels",
+        ),
+        (
+            &read,
+            plain("image_gather4", FLAT, 0x1),
+            "a gather with implicit level",
+        ),
+        (
+            &read,
+            plain("image_gather4_lz", VOLUME, 0x1),
+            "a gather of a 1D or 3D image",
+        ),
+        (
+            &read,
+            [
+                vec![vop1("v_mov_b32", AT, vgpr(X))],
+                plain("image_sample_lz_o", FLAT, 0xF),
+            ]
+            .concat(),
+            "a sample offset outside -8..7 or computed",
+        ),
+        (
+            &read,
+            unorm,
+            "a cube sample with texel coordinates or a level query",
+        ),
+        (&read, plain("image_sample_c", FLAT, 0x1), "image_sample_c"),
+        (
+            &read,
+            plain("image_gather4_b", FLAT, 0x1),
+            "image_gather4_b",
+        ),
+    ];
+    for (entries, access, reason) in cases {
+        let body = [loaded(1), immediate(FIRST_SAMPLER, POINT), access].concat();
+        let words = lane_program(&body, &[STORED], None);
+        let refusal = lowered(&sampling_program(&words, entries), false).unwrap_err();
+        assert_eq!(refusal.reason, reason);
+    }
+}

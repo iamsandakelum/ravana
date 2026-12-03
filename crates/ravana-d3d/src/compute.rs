@@ -1,6 +1,6 @@
 //! Compute programs, compiled from HLSL with an embedded root signature or
-//! given as DXIL with a root signature of their parameters, and timestamp
-//! queries.
+//! given as DXIL with a root signature of their parameters and static
+//! samplers, and timestamp queries.
 
 use std::ffi::CString;
 use std::mem::ManuallyDrop;
@@ -11,9 +11,9 @@ use windows::Win32::Graphics::Direct3D::Fxc::{
 };
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_COMPARISON_FUNC, D3D12_COMPUTE_PIPELINE_STATE_DESC,
     D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
-    D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_DESCRIPTOR_RANGE1, D3D12_QUERY_HEAP_DESC,
+    D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_DESCRIPTOR_RANGE1, D3D12_FILTER, D3D12_QUERY_HEAP_DESC,
     D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
     D3D12_ROOT_DESCRIPTOR_TABLE1, D3D12_ROOT_DESCRIPTOR1,
     D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_CBV,
@@ -22,6 +22,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_ROOT_SIGNATURE_DESC1, D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
     D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
     D3D12_ROOT_SIGNATURE_FLAGS, D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_ALL,
+    D3D12_STATIC_BORDER_COLOR, D3D12_STATIC_SAMPLER_DESC, D3D12_TEXTURE_ADDRESS_MODE,
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0,
     D3D12SerializeVersionedRootSignature, ID3D12PipelineState, ID3D12QueryHeap,
     ID3D12RootSignature,
@@ -30,6 +31,55 @@ use windows::core::PCSTR;
 
 use crate::error::check;
 use crate::{Buffer, D3dError, D3dResult, Gpu, MemoryKind};
+
+/// A sampler a root signature holds at `s<register>` of space 0, by the
+/// fields of a D3D12 static sampler.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaticSampler {
+    /// Its register.
+    pub register: u32,
+    /// The D3D12 filter.
+    pub filter: u32,
+    /// The address modes across, down and in depth.
+    pub address: [u32; 3],
+    /// What is added to the level of detail.
+    pub mip_lod_bias: f32,
+    /// The anisotropy at most.
+    pub max_anisotropy: u32,
+    /// The comparison function.
+    pub comparison: u32,
+    /// The border colour.
+    pub border: u32,
+    /// The finest level of detail read.
+    pub min_lod: f32,
+    /// The coarsest level of detail read.
+    pub max_lod: f32,
+}
+
+impl StaticSampler {
+    /// The D3D12 description of the sampler, seen by every stage.
+    fn desc(&self) -> D3D12_STATIC_SAMPLER_DESC {
+        let code = |value: u32| i32::try_from(value).unwrap_or(0);
+        let [u, v, w] = self
+            .address
+            .map(|mode| D3D12_TEXTURE_ADDRESS_MODE(code(mode)));
+        D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER(code(self.filter)),
+            AddressU: u,
+            AddressV: v,
+            AddressW: w,
+            MipLODBias: self.mip_lod_bias,
+            MaxAnisotropy: self.max_anisotropy,
+            ComparisonFunc: D3D12_COMPARISON_FUNC(code(self.comparison)),
+            BorderColor: D3D12_STATIC_BORDER_COLOR(code(self.border)),
+            MinLOD: self.min_lod,
+            MaxLOD: self.max_lod,
+            ShaderRegister: self.register,
+            RegisterSpace: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        }
+    }
+}
 
 /// A compute pipeline and the root signature embedded in its source.
 #[derive(Debug)]
@@ -70,8 +120,28 @@ impl ComputeProgram {
         parameters: &[RootParameter],
         heap_indexed: bool,
     ) -> D3dResult<Self> {
-        let blob =
-            serialize_root_signature(parameters, heap_indexed, D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
+        Self::from_dxil_sampled(gpu, code, parameters, &[], heap_indexed)
+    }
+
+    /// As [`ComputeProgram::from_dxil`], the root signature holding
+    /// `samplers` as static samplers.
+    ///
+    /// # Errors
+    ///
+    /// As [`ComputeProgram::from_dxil`].
+    pub fn from_dxil_sampled(
+        gpu: &Gpu,
+        code: &[u8],
+        parameters: &[RootParameter],
+        samplers: &[StaticSampler],
+        heap_indexed: bool,
+    ) -> D3dResult<Self> {
+        let blob = serialize_root_signature(
+            parameters,
+            samplers,
+            heap_indexed,
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        )?;
         let root_signature: ID3D12RootSignature = check("CreateRootSignature", unsafe {
             gpu.device().CreateRootSignature(0, &blob)
         })?;
@@ -234,16 +304,20 @@ pub fn heap_views(first: u32, count: u32) -> Vec<D3D12_DESCRIPTOR_RANGE1> {
         .collect()
 }
 
-/// Serializes the root signature of `parameters`, with `flags` besides.
+/// Serializes the root signature of `parameters` and the static
+/// `samplers`, with `flags` besides.
 ///
 /// # Errors
 ///
 /// Returns [`D3dError::Compile`] with the serializer's messages.
 pub(crate) fn serialize_root_signature(
     parameters: &[RootParameter],
+    samplers: &[StaticSampler],
     heap_indexed: bool,
     flags: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> D3dResult<Vec<u8>> {
+    let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> =
+        samplers.iter().map(StaticSampler::desc).collect();
     let ranges: Vec<Vec<D3D12_DESCRIPTOR_RANGE1>> = parameters
         .iter()
         .map(|&parameter| match parameter {
@@ -262,8 +336,12 @@ pub(crate) fn serialize_root_signature(
             Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
                 NumParameters: u32::try_from(roots.len()).unwrap_or(0),
                 pParameters: roots.as_ptr(),
-                NumStaticSamplers: 0,
-                pStaticSamplers: std::ptr::null(),
+                NumStaticSamplers: u32::try_from(samplers.len()).unwrap_or(0),
+                pStaticSamplers: if samplers.is_empty() {
+                    std::ptr::null()
+                } else {
+                    samplers.as_ptr()
+                },
                 Flags: if heap_indexed {
                     D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                         | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED

@@ -47,6 +47,9 @@ mod integer;
 mod lanes;
 mod operand;
 pub mod options;
+mod sample;
+#[cfg(test)]
+mod sample_tests;
 mod scalar;
 mod smem;
 #[cfg(test)]
@@ -91,6 +94,9 @@ pub struct LowerOutput {
     pub finished: Finished,
     /// The words of user data it reads, by index.
     pub user_data: Vec<UserWord>,
+    /// The four words of each immediate sampler, by slot; which compare,
+    /// the finished program says.
+    pub samplers: Vec<[u32; 4]>,
 }
 
 /// Why a program cannot be lowered.

@@ -65,6 +65,16 @@ const BY_CONDITION: &str = "a descriptor chosen by a condition";
 /// refused.
 const BY_ADDRESS: &str = "a root view reached by address";
 
+/// Why a sample whose sampler the trace does not follow is refused.
+const UNTRACKED_SAMPLER: &str = "an untracked sampler";
+
+/// Why a sampler built around an address is refused.
+const BUILT_SAMPLER: &str = "a sampler built around an address";
+
+/// Why a program of more immediate samplers than the host binds is
+/// refused.
+const SAMPLER_SLOTS: &str = "more than 64 immediate sampler slots";
+
 /// What an access needs of the resource it goes through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Need {
@@ -191,6 +201,101 @@ impl<'a> Attempt<'a> {
             Source::Join { .. } | Source::LaneJoin { .. } => Err(BY_FLOW),
             Source::Select { .. } | Source::Lanes { .. } => Err(BY_CONDITION),
         }
+    }
+
+    /// The sampler the instruction being lowered samples with, one that
+    /// compares where `comparison`: for constant words, the static sampler
+    /// of the slot those words and whether it compares take, slots counted
+    /// by first use; for words loaded from a table or the sampler heap, the
+    /// sampler at their index in the host's sampler heap.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an untracked sampler, more immediate samplers than the host
+    /// binds, a sampler built around an address, and samplers loaded from
+    /// memory or chosen by control flow or a condition, and returns why
+    /// the heap index cannot be had.
+    pub(super) fn sampler(&mut self, comparison: bool) -> Result<dxil::Value, &'static str> {
+        let source = self.descriptor(Role::Sampler).ok_or(UNTRACKED_SAMPLER)?;
+        match source {
+            Source::Constant(words) => {
+                let words = words
+                    .get(..4)
+                    .and_then(|words| <[u32; 4]>::try_from(words).ok())
+                    .ok_or(UNTRACKED_SAMPLER)?;
+                self.immediate_sampler(words, comparison)
+            }
+            Source::Loaded { load, first } => self.heap_sampler(*load, *first, comparison),
+            Source::Built { .. } => Err(BUILT_SAMPLER),
+            Source::Fetched { .. } => Err(LOADED),
+            Source::Join { .. } | Source::LaneJoin { .. } => Err(BY_FLOW),
+            Source::Select { .. } | Source::Lanes { .. } => Err(BY_CONDITION),
+        }
+    }
+
+    /// The static sampler of the immediate sampler `words`, comparing where
+    /// `comparison`: that of the slot the pair was given, or of the next
+    /// slot when it is new.
+    ///
+    /// # Errors
+    ///
+    /// Refuses more immediate samplers than the host binds.
+    fn immediate_sampler(
+        &mut self,
+        words: [u32; 4],
+        comparison: bool,
+    ) -> Result<dxil::Value, &'static str> {
+        let pair = (words, comparison);
+        let slot = self
+            .sampler_slots
+            .iter()
+            .position(|&slot| slot == pair)
+            .unwrap_or_else(|| {
+                self.sampler_slots.push(pair);
+                self.sampler_slots.len() - 1
+            });
+        u32::try_from(slot)
+            .ok()
+            .and_then(|slot| self.out.sampler(slot, comparison))
+            .ok_or(SAMPLER_SLOTS)
+    }
+
+    /// The sampler at the index in the host's sampler heap of the
+    /// descriptor the scalar load at `load` reads from its dword `first`,
+    /// one that compares where `comparison`, made once a block.
+    ///
+    /// # Errors
+    ///
+    /// As [`Attempt::heap_index`].
+    fn heap_sampler(
+        &mut self,
+        load: Site,
+        first: u32,
+        comparison: bool,
+    ) -> Result<dxil::Value, &'static str> {
+        let kind = if comparison {
+            properties::SAMPLER | properties::COMPARISON
+        } else {
+            properties::SAMPLER
+        };
+        let described = [kind, 0];
+        let key = (self.current, load, first, described);
+        if let Some(&made) = self.heap_handles.get(&key) {
+            return Ok(made);
+        }
+        let index = self.heap_index(load, first, true)?;
+        let handle = self.out.heap(
+            self.current,
+            index,
+            HeapAccess {
+                sampler: true,
+                non_uniform: false,
+                properties: described,
+                bounded: false,
+            },
+        );
+        self.heap_handles.insert(key, handle);
+        Ok(handle)
     }
 
     /// The root parameter a built descriptor's `address` counts from.

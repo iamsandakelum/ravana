@@ -7,13 +7,15 @@
 use ravana_d3d::probe::device_capabilities;
 use ravana_d3d::{
     Buffer, BufferView, ComputeProgram, DescriptorHeap, Gpu, MemoryKind, RootParameter as Root,
-    RootView, TexelFormat, Texture, TextureView,
+    RootView, SamplerHeap, SamplerState, StaticSampler as HostSampler, TexelFormat, Texture,
+    TextureView,
 };
 
 use super::options::{HostFacts, LowerSwitches};
 use super::{LowerInput, LowerOutput, Refusal, lower_program};
 use crate::dxil::tests::signed;
 use crate::emit::binding::ROOT_SPACE;
+use crate::emit::samplers::StaticSampler;
 use crate::emit::switches::Optimisation;
 use crate::encode::{LITERAL, code, int, mubuf, sop1, sop2, sopp, vgpr, vop1, vop2};
 use crate::native::{
@@ -91,6 +93,9 @@ pub(super) enum Held<'a> {
     /// A texture of this format and width, height and layers, its first
     /// level these texels, seen as the view says.
     Texture(TexelFormat, [u32; 3], TextureView, &'a [u8]),
+    /// A texture of this format and first level's width, height and
+    /// layers, its levels these texels, seen as the view says.
+    Levels(TexelFormat, [u32; 3], TextureView, &'a [Vec<u8>]),
 }
 
 /// What a lane program is bound to besides its root constants and its
@@ -104,6 +109,8 @@ pub(super) struct Bound<'a> {
     pub(super) views: &'a [HeapView<'a>],
     /// The stride table's dwords, bound as root SRV 255.
     pub(super) strides: Option<&'a [u32]>,
+    /// The samplers of the host's sampler heap, by slot.
+    pub(super) samplers: &'a [SamplerState],
 }
 
 /// The root SRV slot of the host's stride table.
@@ -404,12 +411,14 @@ pub(super) fn ran(
 
 /// `output`'s program made on `gpu`, its root constants, the root view, the
 /// root views `bound` names and the stride table when it has one its
-/// parameters, indexing the view heap when it holds views.
+/// parameters and its immediate samplers static ones, indexing the heaps
+/// when they hold views or samplers.
 fn program_on(gpu: &Gpu, output: &LowerOutput, bound: Bound<'_>) -> ComputeProgram {
     let Bound {
         extras,
         views,
         strides,
+        samplers,
     } = bound;
     let mut parameters = vec![
         Root::Constants {
@@ -434,13 +443,37 @@ fn program_on(gpu: &Gpu, output: &LowerOutput, bound: Bound<'_>) -> ComputeProgr
             space: ROOT_SPACE,
         });
     }
-    ComputeProgram::from_dxil(
+    ComputeProgram::from_dxil_sampled(
         gpu,
         &signed(&output.finished.container),
         &parameters,
-        !views.is_empty(),
+        &static_samplers(output),
+        !views.is_empty() || !samplers.is_empty(),
     )
     .unwrap()
+}
+
+/// The static samplers of `output`'s immediate samplers, by slot, as a
+/// host without anisotropic filters of a point mip filter takes them.
+fn static_samplers(output: &LowerOutput) -> Vec<HostSampler> {
+    (0..)
+        .zip(&output.samplers)
+        .map(|(register, &words)| {
+            let comparison = (output.finished.comparisons >> register) & 1 == 1;
+            let sampler = StaticSampler::decode(words, comparison).for_host(false);
+            HostSampler {
+                register,
+                filter: sampler.filter,
+                address: sampler.address,
+                mip_lod_bias: sampler.mip_lod_bias,
+                max_anisotropy: sampler.max_anisotropy,
+                comparison: sampler.comparison,
+                border: sampler.border,
+                min_lod: sampler.min_lod,
+                max_lod: sampler.max_lod,
+            }
+        })
+        .collect()
 }
 
 /// The host's kind of root view for a view of `kind`.
@@ -479,6 +512,7 @@ fn run(
         extras,
         views,
         strides,
+        samplers,
     } = bound;
     let stride_table = strides.map(|dwords| filled(gpu, dwords, VIEW_BYTES));
     let buffer = filled(gpu, start, 0);
@@ -496,16 +530,30 @@ fn run(
                 texture.upload(gpu, texels).unwrap();
                 Resource::Texture(texture)
             }
+            Held::Levels(format, size, _, levels) => {
+                let count = u32::try_from(levels.len()).unwrap();
+                let texture =
+                    Texture::with_levels(gpu, format, size, count, view.writable).unwrap();
+                for (level, texels) in (0..).zip(levels) {
+                    texture.upload_level(gpu, level, texels).unwrap();
+                }
+                Resource::Texture(texture)
+            }
         })
         .collect();
-    let heap = views.iter().map(|view| view.slot + 1).max().map(|count| {
+    let slots = views.iter().map(|view| view.slot + 1).max();
+    let slots = slots.or_else(|| (!samplers.is_empty()).then_some(1));
+    let heap = slots.map(|count| {
         let heap = DescriptorHeap::new(gpu, count).unwrap();
         for (view, resource) in views.iter().zip(&viewed) {
             match (view.held, resource) {
                 (Held::Buffer(seen, _), Resource::Buffer(buffer)) => heap
                     .buffer_view(gpu, view.slot, buffer, seen, view.writable)
                     .unwrap(),
-                (Held::Texture(_, _, seen, _), Resource::Texture(texture)) => heap
+                (
+                    Held::Texture(_, _, seen, _) | Held::Levels(_, _, seen, _),
+                    Resource::Texture(texture),
+                ) => heap
                     .texture_view(gpu, view.slot, texture, seen, view.writable)
                     .unwrap(),
                 _ => unreachable!("each view holds what it was made of"),
@@ -513,11 +561,21 @@ fn run(
         }
         heap
     });
+    let sampler_heap = (!samplers.is_empty()).then(|| {
+        let count = u32::try_from(samplers.len()).unwrap();
+        let heap = SamplerHeap::new(gpu, count).unwrap();
+        for (slot, &state) in (0..).zip(samplers) {
+            heap.sampler(gpu, slot, state).unwrap();
+        }
+        heap
+    });
     let mut constants = [0; USER_WORDS as usize];
     constants[..user_data.len()].copy_from_slice(user_data);
     gpu.run(|commands| {
-        if let Some(heap) = &heap {
-            commands.use_heap(heap);
+        match (&heap, &sampler_heap) {
+            (Some(heap), Some(samplers)) => commands.use_heaps(heap, samplers),
+            (Some(heap), None) => commands.use_heap(heap),
+            _ => {}
         }
         commands.use_program(program);
         commands.root_constants(0, &constants);
@@ -635,6 +693,23 @@ pub(super) fn lanes_ran_in_heap(
 ) -> Vec<Vec<u32>> {
     let bound = Bound {
         views,
+        ..Bound::default()
+    };
+    lanes_ran_all(gpu, output, user_data, (lanes, blocks), bound)
+}
+
+/// As [`lanes_ran_in_heap`], with the host's sampler heap holding
+/// `samplers`.
+pub(super) fn lanes_ran_sampling(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    (lanes, blocks): (&[[u32; 4]], usize),
+    (views, samplers): (&[HeapView<'_>], &[SamplerState]),
+) -> Vec<Vec<u32>> {
+    let bound = Bound {
+        views,
+        samplers,
         ..Bound::default()
     };
     lanes_ran_all(gpu, output, user_data, (lanes, blocks), bound)

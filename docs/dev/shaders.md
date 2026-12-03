@@ -1092,8 +1092,52 @@ or two halves a dword for 16-bit data, the first in the low half, written
 under the guard. Refused: tfe and lwe, "an image access with tfe or lwe";
 a load of a cube or any multisampled image, "an image dimension (cube loads
 or MSAA)"; `image_store_mip`, "an image store to a mip level"; a store of
-fewer than four channels, "an image store of some channels"; and samples,
-gathers and atomics for now, by name.
+fewer than four channels, "an image store of some channels"; and atomics for
+now, by name.
+
+**Samples.** `sample.rs` lowers the samples and gathers through the texture
+view the descriptor names and a sampler. Constant words are an immediate
+sampler: the host binds it as the static sampler of a slot, one slot for
+each pair of words and whether a comparison samples through it, numbered by
+first use, at most 64. The lowering's output lists each slot's words, and
+the finished program says which slots compare. A sampler loaded from a
+table or the sampler heap is the one at its index in the host's sampler
+heap, 16 bytes a console sampler. A compute program has no derivatives, so
+a sample takes its level from the instruction:
+
+- `image_sample`, with a clamp or an offset, and `image_sample_lz` sample
+  level 0; `image_sample_b` takes its bias as the level and
+  `image_sample_l` its level operand.
+- `image_sample_c_lz` compares with its reference at level 0, of one
+  channel at 32-bit coordinates.
+- `image_sample_d` samples along its x and y gradients, its level at least
+  the clamp of `_cl`. A cube's gradients are the face's, so its level is
+  log2 of the longer one's length in level-0 texels, at least the clamp.
+- `image_gather4_lz` gathers the data mask's one channel of the four texels
+  a linear filter would blend, at level 0. `image_gather4_l` of a 2D texture
+  loads those four at its level operand, rounded to the nearest whole level
+  at least 0, clamped to the level's edges whatever the sampler says, in
+  the console's order: (lower x, upper y), (upper x, upper y), (upper x,
+  lower y), (lower x, lower y). Gathers of other kinds take level 0.
+
+The address dwords hold, in order, an offset word, a bias, a comparison's
+reference, the x and the y gradients, the coordinates, then a level or a
+clamp; with 16-bit addresses the gradients, coordinates, level, clamp and
+bias are halves, widened. Texel coordinates are divided by the level-0 size
+on every axis but a slice. A cube's coordinates are the face's two, each 1
+to 2 across it, and the face: with u = 2s - 3 and v = 2t - 3 they become
+the direction (1, -v, -u), (-1, -v, u), (u, 1, v), (u, -1, -v), (u, -v, 1)
+or (-u, -v, -1) for faces 0 to 5. An offset word's six-bit fields, a byte
+apart, are the host's constant offsets where they lie in -8 to 7.
+
+Refused: sampling a view for writing, "sampling a UAV"; a comparison at
+16-bit coordinates or of several channels; a gather of several channels,
+of a 1D or 3D image, or at the level derivatives would give, "a gather with
+implicit level"; an offset outside -8 to 7 or computed at run time; a cube
+at texel coordinates; more than 64 immediate samplers; a sampler loaded
+from memory or chosen by control flow or a condition; and, by name, the
+forms that compare at another level, bias a comparison or need derivatives
+in a compute program.
 
 **Scalar memory.** `smem.rs` lowers `s_load_dword` to `_dwordx16` and
 `s_buffer_load_dword` to `_dwordx16`; every result is written without a
@@ -1223,6 +1267,19 @@ in the host's heap. Every lane must store what loads read at its texel of a
 halves, at 16-bit coordinates and at level 0 given as an operand; what a
 size query of a 2D array gives; and what stores of four floats and of four
 halves wrote, read back. Each refusal must name its reason.
+
+The sample tests run on WARP and on the card with a 2D texture of four
+levels, a texture of depths and a cube of two levels in the host's heap,
+through immediate samplers and a sampler heap of a point and a linear
+sampler. Every lane must store what samples give at its texel: points at
+its centre at level 0 and at level 1 given as an operand or a bias, a
+linear filter at the corner between four texels, an offset of one across
+and one up, 16-bit coordinates and halves; a comparison with a quarter,
+gathers of one channel at level 0 and of another at level 1 by hand; a
+cube's texel on each face, at level 0 and along face gradients two texels
+long; and 2D samples along gradients, with and without a clamp. A sampler
+used plain and compared takes two slots of the same words. Each refusal
+must name its reason.
 
 The lane tests run where the host's waves have 32 lanes, the card here.
 Every lane must store what a lane write left in it, the bits of a mask

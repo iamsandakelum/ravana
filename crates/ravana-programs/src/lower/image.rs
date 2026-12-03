@@ -1,5 +1,6 @@
-//! Image instructions: loads of texels, stores of all four channels and
-//! size queries, through the texture view their descriptor names. An
+//! Image instructions: loads of texels, stores of all four channels, size
+//! queries, and samples and gathers, through the texture view their
+//! descriptor names. An
 //! address operand is a dword of the address VGPRs, or its own VGPR in the
 //! form with separate addresses; with 16-bit addresses two operands share a
 //! dword, the first in its low half. Results are the channels the data mask
@@ -20,7 +21,7 @@ use crate::trace::Role;
 const TFE_OR_LWE: &str = "an image access with tfe or lwe";
 
 /// Why an image of a dimension the access cannot have is refused.
-const DIMENSION: &str = "an image dimension (cube loads or MSAA)";
+pub(super) const DIMENSION: &str = "an image dimension (cube loads or MSAA)";
 
 /// Why an image access whose descriptor the trace does not follow is
 /// refused.
@@ -41,17 +42,17 @@ const SIZE_CHANNELS: u32 = 4;
 /// What an image's dimension makes of it: the kind of texture and how
 /// many coordinates address it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Shape {
+pub(super) struct Shape {
     /// The texture kind code of its handle.
-    kind: u32,
+    pub(super) kind: u32,
     /// The coordinates that address a texel.
-    coordinates: u8,
+    pub(super) coordinates: u8,
 }
 
 impl Shape {
     /// The shape of dimension `dim`; a cube's only where `cube`, as only
     /// samples, gathers and size queries take cubes; none for any other.
-    const fn of(dim: u8, cube: bool) -> Option<Self> {
+    pub(super) const fn of(dim: u8, cube: bool) -> Option<Self> {
         let (kind, coordinates) = match dim {
             0 => (1, 1),
             1 => (2, 2),
@@ -78,14 +79,15 @@ impl Shape {
 
 impl Attempt<'_> {
     /// Lowers the image instruction `op`: a load of texels, a store of
-    /// four channels, or a size query.
+    /// four channels, a size query, or a sample or gather.
     ///
     /// # Errors
     ///
     /// Refuses tfe and lwe, a dimension the access cannot have, an
     /// untracked descriptor, a store to a mip level or of fewer than four
-    /// channels, any other image instruction by its name, and whatever
-    /// the address, the data, the view or the guard cannot have.
+    /// channels, what a sample cannot have, any other image instruction by
+    /// its name, and whatever the address, the data, the view or the guard
+    /// cannot have.
     pub(super) fn image(&mut self, op: &Op) -> Result<(), &'static str> {
         let name = op.machine.name();
         let memory = op.fields.memory.ok_or(name)?;
@@ -98,6 +100,9 @@ impl Attempt<'_> {
             "image_store" => self.image_store(op, &memory),
             "image_store_mip" => Err(STORE_TO_LEVEL),
             "image_get_resinfo" => self.image_size(op, &memory),
+            _ if name.starts_with("image_sample") || name.starts_with("image_gather4") => {
+                self.sample(op, &memory)
+            }
             _ => Err(name),
         }
     }
@@ -109,7 +114,11 @@ impl Attempt<'_> {
     ///
     /// Refuses an untracked descriptor, and returns why the view cannot be
     /// had.
-    fn texture(&mut self, shape: Shape, store: bool) -> Result<(dxil::Value, bool), &'static str> {
+    pub(super) fn texture(
+        &mut self,
+        shape: Shape,
+        store: bool,
+    ) -> Result<(dxil::Value, bool), &'static str> {
         let source = self.descriptor(Role::Resource).ok_or(UNTRACKED)?;
         let unordered = store
             || self
@@ -252,7 +261,7 @@ impl Attempt<'_> {
     /// # Errors
     ///
     /// Returns why the operand is missing.
-    fn address_dword(
+    pub(super) fn address_dword(
         &mut self,
         op: &Op,
         memory: &Memory,
@@ -278,7 +287,7 @@ impl Attempt<'_> {
     /// # Errors
     ///
     /// Returns why the operand is missing.
-    fn address_operand(
+    pub(super) fn address_operand(
         &mut self,
         op: &Op,
         memory: &Memory,
@@ -298,7 +307,11 @@ impl Attempt<'_> {
 
     /// The channels of `texel`, four floats, the data mask of `memory`
     /// names, in order; one for an empty mask.
-    fn masked_channels(&mut self, memory: &Memory, texel: dxil::Value) -> Vec<dxil::Value> {
+    pub(super) fn masked_channels(
+        &mut self,
+        memory: &Memory,
+        texel: dxil::Value,
+    ) -> Vec<dxil::Value> {
         let mask = memory.dmask.max(1);
         (0..4)
             .filter(|&channel| (mask >> channel) & 1 == 1)
@@ -354,7 +367,7 @@ impl Attempt<'_> {
 
     /// The texel at `coordinates` of level `level` of the texture
     /// `handle`, four floats, loaded in the current block.
-    fn texture_load(
+    pub(super) fn texture_load(
         &mut self,
         handle: dxil::Value,
         level: dxil::Value,
@@ -418,7 +431,7 @@ impl Attempt<'_> {
 
     /// The size and levels of level `level` of the texture `handle`, read
     /// in the current block.
-    fn size_of(&mut self, handle: dxil::Value, level: dxil::Value) -> dxil::Value {
+    pub(super) fn size_of(&mut self, handle: dxil::Value, level: dxil::Value) -> dxil::Value {
         let types = self.out.types;
         let dimensions = self.out.module.dimensions_type();
         let function = self.out.module.operation(

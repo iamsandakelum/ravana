@@ -1,0 +1,676 @@
+//! Samples and gathers: texels a sampler filters from the texture view the
+//! descriptor names. A program other than a pixel one has no derivatives,
+//! so a sample there takes level 0, or its bias as the level, unless it
+//! names a level or gradients. The address dwords hold, in order, an offset
+//! word, a bias, a comparison's reference, the x and the y gradients, the
+//! coordinates, then a level or a clamp; with 16-bit addresses the
+//! gradients, the coordinates, the level or clamp and the bias are halves.
+//! A cube's coordinates, a face's two and the face, become a direction.
+
+use super::attempt::Attempt;
+use super::image::{DIMENSION, Shape};
+use crate::dxil::op::Operation;
+use crate::dxil::{self, Binary, Cast, Predicate};
+use crate::front::ir::Op;
+use crate::isa::fields::Memory;
+use crate::native::Stage;
+
+/// Why sampling through a view for writing is refused.
+const SAMPLED_UAV: &str = "sampling a UAV";
+
+/// Why a comparison of 16-bit coordinates or of several channels is
+/// refused.
+const COMPARED_CHANNELS: &str = "a comparison sample of 16-bit coordinates or several channels";
+
+/// Why a cube sample at texel coordinates is refused.
+const CUBE_TEXELS: &str = "a cube sample with texel coordinates or a level query";
+
+/// Why a gather of several channels is refused.
+const GATHERED_CHANNELS: &str = "a gather of several channels";
+
+/// Why a gather at the level derivatives would give is refused.
+const IMPLICIT_GATHER: &str = "a gather with implicit level";
+
+/// Why a gather of an image the host cannot gather from is refused.
+const GATHERED_KIND: &str = "a gather of a 1D or 3D image";
+
+/// Why an offset the host cannot take as its constants is refused.
+const OFFSET: &str = "a sample offset outside -8..7 or computed";
+
+/// The bits of each axis's offset in an offset word, a byte apart.
+const OFFSET_BITS: i64 = 0x3F;
+
+/// The sign bit of an axis's offset.
+const OFFSET_SIGN: i64 = 0x20;
+
+/// The offsets the host takes as constants.
+const HOST_OFFSETS: std::ops::RangeInclusive<i64> = -8..=7;
+
+/// The texture kind code of a 2D texture.
+const FLAT: u32 = 2;
+
+/// The texture kind code of a cube.
+const CUBE: u32 = 5;
+
+/// The texture kind codes of 1D and 2D arrays.
+const ARRAYS: [u32; 2] = [6, 7];
+
+/// The texture kind codes the host gathers from: 2D textures and arrays
+/// and cubes.
+const GATHERED_KINDS: [u32; 3] = [FLAT, CUBE, 7];
+
+/// The bits of the float 1.0.
+const ONE: u32 = 0x3F80_0000;
+
+/// The bits of the float -1.0.
+const MINUS_ONE: u32 = 0xBF80_0000;
+
+/// The bits of the float 0.5.
+const HALF: u32 = 0x3F00_0000;
+
+/// The bits of the float 2.0.
+const TWO: u32 = 0x4000_0000;
+
+/// The bits of the float 3.0.
+const THREE: u32 = 0x4040_0000;
+
+/// What a sampling instruction's name says of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "the parts of a name")]
+struct Form {
+    /// A gather of one channel of four texels.
+    gather: bool,
+    /// Compared with a reference: `_c`.
+    compare: bool,
+    /// Along the gradients it gives: `_d`.
+    gradients: bool,
+    /// At the level it gives: `_l`.
+    level: bool,
+    /// At level 0: `_lz`.
+    zero: bool,
+    /// With a bias: `_b`.
+    bias: bool,
+    /// With its level clamped: `_cl`.
+    clamp: bool,
+    /// With an offset word: `_o`.
+    offset: bool,
+}
+
+/// Where a filtered sample's level comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    /// Level 0.
+    Zero,
+    /// The level operand.
+    Operand,
+    /// The bias.
+    Bias,
+}
+
+/// How the host takes a sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sampling {
+    /// Filtered at a level.
+    Level(Level),
+    /// Compared with the reference at level 0.
+    Compared,
+    /// Filtered along the gradients.
+    Gradients,
+    /// One channel of four texels gathered.
+    Gather,
+}
+
+impl Form {
+    /// The form of the sampling instruction `name`; none for any other.
+    fn of(name: &str) -> Option<Self> {
+        let (gather, rest) = match name.strip_prefix("image_sample") {
+            Some(rest) => (false, rest),
+            None => (true, name.strip_prefix("image_gather4")?),
+        };
+        let mut form = Self {
+            gather,
+            ..Self::default()
+        };
+        for part in rest.split('_').filter(|part| !part.is_empty()) {
+            let flag = match part {
+                "c" => &mut form.compare,
+                "d" => &mut form.gradients,
+                "l" => &mut form.level,
+                "lz" => &mut form.zero,
+                "b" => &mut form.bias,
+                "cl" => &mut form.clamp,
+                "o" => &mut form.offset,
+                _ => return None,
+            };
+            *flag = true;
+        }
+        Some(form)
+    }
+
+    /// How a program takes the sample, a pixel one where `pixel`; none for
+    /// a form it cannot take, refused by name.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a gather at the level derivatives would give.
+    fn sampling(self, pixel: bool) -> Result<Option<Sampling>, &'static str> {
+        if self.gather {
+            return match (self.compare || self.bias, self.level || self.zero) {
+                (true, _) => Ok(None),
+                (false, true) => Ok(Some(Sampling::Gather)),
+                (false, false) => Err(IMPLICIT_GATHER),
+            };
+        }
+        if pixel && !(self.gradients || self.level || self.zero) {
+            return Ok(None);
+        }
+        Ok(match self {
+            Self {
+                compare: true,
+                zero: true,
+                ..
+            } => Some(Sampling::Compared),
+            Self { compare: true, .. } => None,
+            Self {
+                gradients: true, ..
+            } => Some(Sampling::Gradients),
+            Self { level: true, .. } => Some(Sampling::Level(Level::Operand)),
+            Self { bias: true, .. } => Some(Sampling::Level(Level::Bias)),
+            _ => Some(Sampling::Level(Level::Zero)),
+        })
+    }
+}
+
+/// Where a sampling instruction's operands lie among its address dwords.
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    /// The dword its x gradients start at, after the offset word, bias and
+    /// reference it has.
+    gradients: u8,
+    /// The dwords each of its two gradients takes.
+    gradient_dwords: u8,
+    /// The dword its coordinates start at.
+    coordinates: u8,
+    /// Its axes but an array's slice.
+    spatial: u8,
+}
+
+impl Layout {
+    /// The layout of a sampling instruction of `form` of an image of
+    /// `shape`, with 16-bit addresses where `a16`.
+    fn of(form: Form, shape: Shape, a16: bool) -> Self {
+        let gradients = u8::from(form.offset) + u8::from(form.bias) + u8::from(form.compare);
+        let spatial = shape.coordinates - u8::from(ARRAYS.contains(&shape.kind));
+        let components = if shape.kind == CUBE { 2 } else { spatial };
+        let gradient_dwords = match (form.gradients, a16) {
+            (false, _) => 0,
+            (true, false) => components,
+            (true, true) => components.div_ceil(2),
+        };
+        Self {
+            gradients,
+            gradient_dwords,
+            coordinates: gradients + 2 * gradient_dwords,
+            spatial,
+        }
+    }
+}
+
+/// What each of the host's sampling operations takes: the texture and the
+/// sampler, four coordinates and three offsets.
+#[derive(Debug, Clone, Copy)]
+struct Inputs {
+    /// The texture and the sampler.
+    handles: [dxil::Value; 2],
+    /// The coordinates, undefined past the image's.
+    coordinates: [dxil::Value; 4],
+    /// The offsets, undefined past the image's or without any.
+    offsets: [dxil::Value; 3],
+}
+
+impl Attempt<'_> {
+    /// Lowers the sample or gather `op`, whose memory fields are `memory`:
+    /// the data mask's channels of the texel filtered, the comparison's
+    /// result, or the four texels' channel gathered, written under the
+    /// guard.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a form the program's stage cannot take by its name, a
+    /// gather at an implicit level, of several channels or of a 1D or 3D
+    /// image, a comparison of 16-bit coordinates or several channels, a
+    /// cube at texel coordinates, sampling a view for writing and an
+    /// offset the host cannot take, and whatever the image, the sampler,
+    /// the address or the guard cannot have.
+    pub(super) fn sample(&mut self, op: &Op, memory: &Memory) -> Result<(), &'static str> {
+        let name = op.machine.name();
+        let form = Form::of(name).ok_or(name)?;
+        let sampling = form.sampling(self.native.stage == Stage::Ps)?.ok_or(name)?;
+        let shape = Shape::of(memory.dim, true).ok_or(DIMENSION)?;
+        let mask = memory.dmask.max(1);
+        let compared = sampling == Sampling::Compared;
+        if compared && (memory.flags.a16 || mask.count_ones() > 1) {
+            return Err(COMPARED_CHANNELS);
+        }
+        if form.gather && mask.count_ones() > 1 {
+            return Err(GATHERED_CHANNELS);
+        }
+        if form.gather && !GATHERED_KINDS.contains(&shape.kind) {
+            return Err(GATHERED_KIND);
+        }
+        if shape.kind == CUBE && memory.flags.unorm {
+            return Err(CUBE_TEXELS);
+        }
+        let (texture, unordered) = self.texture(shape, false)?;
+        if unordered {
+            return Err(SAMPLED_UAV);
+        }
+        let sampler = self.sampler(compared)?;
+        let layout = Layout::of(form, shape, memory.flags.a16);
+        let inputs = Inputs {
+            handles: [texture, sampler],
+            coordinates: self.sample_coordinates(op, memory, (shape, layout), texture)?,
+            offsets: self.offsets(op, memory, (shape, layout), form.offset)?,
+        };
+        let channels = match sampling {
+            Sampling::Level(level) => {
+                let level = match level {
+                    Level::Zero => self.float_constant(0),
+                    Level::Operand => {
+                        self.float_operand(op, memory, layout.coordinates, shape.coordinates)?
+                    }
+                    Level::Bias => self.float_operand(op, memory, u8::from(form.offset), 0)?,
+                };
+                let texel = self.sample_level(inputs, level);
+                self.masked_channels(memory, texel)
+            }
+            Sampling::Compared => {
+                let reference = self.address_dword(op, memory, layout.gradients - 1)?;
+                let reference = self.float_of(reference);
+                let texel = self.sample_compared(inputs, reference);
+                vec![self.out.module.extract(self.current, texel, 0)]
+            }
+            Sampling::Gradients => {
+                let texel = self.along_gradients(op, memory, (form, shape, layout), inputs)?;
+                self.masked_channels(memory, texel)
+            }
+            Sampling::Gather => {
+                let channel = mask.trailing_zeros();
+                if form.level && shape.kind == FLAT {
+                    let level =
+                        self.float_operand(op, memory, layout.coordinates, shape.coordinates)?;
+                    self.gathered_by_hand(inputs, level, channel)
+                } else {
+                    self.gathered(inputs, channel)
+                }
+            }
+        };
+        let guard = self.guard()?;
+        self.image_results(op, memory, &channels, guard)
+    }
+
+    /// The four coordinates of the sampling instruction `op`, whose memory
+    /// fields are `memory`, of an image of `shape` laid out as `layout`
+    /// through `texture`, as floats, undefined past its own: for texel
+    /// coordinates divided by the level-0 size on each axis but a slice,
+    /// and a cube's made a direction.
+    ///
+    /// # Errors
+    ///
+    /// Returns why an address operand is missing.
+    fn sample_coordinates(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        (shape, layout): (Shape, Layout),
+        texture: dxil::Value,
+    ) -> Result<[dxil::Value; 4], &'static str> {
+        let float = self.out.types.float;
+        let undefined = self.out.module.undef(float);
+        let mut coordinates = [undefined; 4];
+        for (index, slot) in (0..shape.coordinates).zip(coordinates.iter_mut()) {
+            *slot = self.float_operand(op, memory, layout.coordinates, index)?;
+        }
+        if memory.flags.unorm {
+            let zero = self.int(0);
+            let size = self.size_of(texture, zero);
+            for (axis, slot) in (0..u32::from(layout.spatial)).zip(coordinates.iter_mut()) {
+                let extent = self.out.module.extract(self.current, size, axis);
+                let extent = self
+                    .out
+                    .module
+                    .cast(self.current, Cast::UiToFp, extent, float);
+                *slot = self.binary(Binary::FDiv, *slot, extent);
+            }
+        }
+        if shape.kind == CUBE {
+            let [across, down, face, _] = coordinates;
+            let [x, y, z] = self.direction(across, down, face);
+            coordinates = [x, y, z, undefined];
+        }
+        Ok(coordinates)
+    }
+
+    /// The direction a cube's face coordinates `across` and `down`, each 1
+    /// to 2 over the face, and the face `face` give: with u = 2 across - 3
+    /// and v = 2 down - 3, (1, -v, -u), (-1, -v, u), (u, 1, v), (u, -1, -v),
+    /// (u, -v, 1) and (-u, -v, -1) for faces 0 to 5.
+    fn direction(
+        &mut self,
+        across: dxil::Value,
+        down: dxil::Value,
+        face: dxil::Value,
+    ) -> [dxil::Value; 3] {
+        let two = self.float_constant(TWO);
+        let three = self.float_constant(THREE);
+        let [plus_u, plus_v] = [across, down].map(|coordinate| {
+            let doubled = self.binary(Binary::FMul, coordinate, two);
+            self.binary(Binary::FSub, doubled, three)
+        });
+        let int = self.out.types.int;
+        let face = self.out.module.cast(self.current, Cast::FpToUi, face, int);
+        let is = [0, 1, 2, 3, 4, 5].map(|number| {
+            let number = self.int(number);
+            self.compare(Predicate::Eq, face, number)
+        });
+        let one = self.float_constant(ONE);
+        let minus_one = self.float_constant(MINUS_ONE);
+        let minus_u = self.negative(plus_u);
+        let minus_v = self.negative(plus_v);
+        let across_rest = self.select(is[5], minus_u, plus_u);
+        let across_rest = self.select(is[1], minus_one, across_rest);
+        let across_rest = self.select(is[0], one, across_rest);
+        let up_rest = self.select(is[3], minus_one, minus_v);
+        let up_rest = self.select(is[2], one, up_rest);
+        let deep_rest = self.select(is[4], one, minus_one);
+        let deep_rest = self.select(is[3], minus_v, deep_rest);
+        let deep_rest = self.select(is[2], plus_v, deep_rest);
+        let deep_rest = self.select(is[1], plus_u, deep_rest);
+        let deep_rest = self.select(is[0], minus_u, deep_rest);
+        [across_rest, up_rest, deep_rest]
+    }
+
+    /// The offsets of the sampling instruction `op`'s offset word, its
+    /// first address dword, as the host's constants, on each axis of an
+    /// image of `shape` laid out as `layout` but a slice; undefined without
+    /// an offset word, on a cube and past those axes. An axis's offset is
+    /// six bits, a byte apart from the next.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an offset word computed at run time or with an offset
+    /// outside -8..7, and returns why the word is missing.
+    fn offsets(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        (shape, layout): (Shape, Layout),
+        offset: bool,
+    ) -> Result<[dxil::Value; 3], &'static str> {
+        let undefined = self.out.module.undef(self.out.types.int);
+        let mut offsets = [undefined; 3];
+        if !offset || shape.kind == CUBE {
+            return Ok(offsets);
+        }
+        let word = self.address_dword(op, memory, 0)?;
+        let word = self.out.module.int_value(word).ok_or(OFFSET)?;
+        for (axis, slot) in (0..layout.spatial).zip(offsets.iter_mut()) {
+            let field = (word >> (8 * axis)) & OFFSET_BITS;
+            let signed = (field ^ OFFSET_SIGN) - OFFSET_SIGN;
+            if !HOST_OFFSETS.contains(&signed) {
+                return Err(OFFSET);
+            }
+            *slot = self.int(u32::try_from(signed & 0xFFFF_FFFF).map_err(|_| OFFSET)?);
+        }
+        Ok(offsets)
+    }
+
+    /// Operand `index` of the group of address operands from dword `first`
+    /// of the image instruction `op`, whose memory fields are `memory`, as
+    /// a float: with 16-bit addresses, its half widened.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the operand is missing.
+    fn float_operand(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        first: u8,
+        index: u8,
+    ) -> Result<dxil::Value, &'static str> {
+        let operand = self.address_operand(op, memory, first, index)?;
+        Ok(if memory.flags.a16 {
+            self.widened(operand)
+        } else {
+            self.float_of(operand)
+        })
+    }
+
+    /// The texel filtered along the gradients of the sampling instruction
+    /// `op` of `form`, whose memory fields are `memory`, of an image of
+    /// `shape` laid out as `layout`, its level clamped where the form says;
+    /// for a cube, at the level its face gradients give.
+    ///
+    /// # Errors
+    ///
+    /// Returns why an address operand is missing.
+    fn along_gradients(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        (form, shape, layout): (Form, Shape, Layout),
+        inputs: Inputs,
+    ) -> Result<dxil::Value, &'static str> {
+        let components = if shape.kind == CUBE {
+            2
+        } else {
+            layout.spatial
+        };
+        let undefined = self.out.module.undef(self.out.types.float);
+        let mut gradients = [[undefined; 3]; 2];
+        let starts = [layout.gradients, layout.gradients + layout.gradient_dwords];
+        for (gradient, first) in gradients.iter_mut().zip(starts) {
+            for (axis, slot) in (0..components).zip(gradient.iter_mut()) {
+                *slot = self.float_operand(op, memory, first, axis)?;
+            }
+        }
+        let clamp = if form.clamp {
+            Some(self.float_operand(op, memory, layout.coordinates, shape.coordinates)?)
+        } else {
+            None
+        };
+        if shape.kind == CUBE {
+            let level = self.cube_level(inputs.handles[0], gradients, clamp);
+            return Ok(self.sample_level(inputs, level));
+        }
+        Ok(self.sample_gradients(inputs, gradients, clamp.unwrap_or(undefined)))
+    }
+
+    /// The level a sample of the cube `texture` along the face gradients
+    /// `gradients` takes: log2 of the longer gradient's length in level-0
+    /// texels, at least `clamp` where there is one.
+    fn cube_level(
+        &mut self,
+        texture: dxil::Value,
+        gradients: [[dxil::Value; 3]; 2],
+        clamp: Option<dxil::Value>,
+    ) -> dxil::Value {
+        let [x, y] = gradients.map(|[s, t, _]| {
+            let across = self.binary(Binary::FMul, s, s);
+            let down = self.binary(Binary::FMul, t, t);
+            let squared = self.binary(Binary::FAdd, across, down);
+            self.float_unary(Operation::Sqrt, squared)
+        });
+        let longest = self.float_binary(Operation::FMax, x, y);
+        let zero = self.int(0);
+        let size = self.size_of(texture, zero);
+        let width = self.out.module.extract(self.current, size, 0);
+        let float = self.out.types.float;
+        let width = self
+            .out
+            .module
+            .cast(self.current, Cast::UiToFp, width, float);
+        let footprint = self.binary(Binary::FMul, longest, width);
+        let level = self.float_unary(Operation::Log, footprint);
+        match clamp {
+            Some(clamp) => self.float_binary(Operation::FMax, level, clamp),
+            None => level,
+        }
+    }
+
+    /// Channel `channel` of the four texels the host gathers for `inputs`,
+    /// at level 0.
+    fn gathered(&mut self, inputs: Inputs, channel: u32) -> Vec<dxil::Value> {
+        let Inputs {
+            handles: [texture, sampler],
+            coordinates: [c0, c1, c2, c3],
+            offsets: [o0, o1, _],
+        } = inputs;
+        let channel = self.int(channel);
+        let texel = self.sampled(
+            Operation::TextureGather,
+            &[texture, sampler, c0, c1, c2, c3, o0, o1, channel],
+        );
+        (0..4)
+            .map(|component| self.out.module.extract(self.current, texel, component))
+            .collect()
+    }
+
+    /// Channel `channel` of the four texels of the 2D texture of `inputs` a
+    /// bilinear filter would blend at level `level`, at least 0 and rounded
+    /// to the nearest even, loaded from that level: the lower and upper
+    /// texel on each axis, offset and clamped to the level, in the order
+    /// (lower x, upper y), (upper x, upper y), (upper x, lower y) and
+    /// (lower x, lower y). The edges clamp whatever the sampler says.
+    fn gathered_by_hand(
+        &mut self,
+        inputs: Inputs,
+        level: dxil::Value,
+        channel: u32,
+    ) -> Vec<dxil::Value> {
+        let types = self.out.types;
+        let nothing = self.float_constant(0);
+        let level = self.float_binary(Operation::FMax, level, nothing);
+        let level = self.float_unary(Operation::RoundNe, level);
+        let level = self
+            .out
+            .module
+            .cast(self.current, Cast::FpToUi, level, types.int);
+        let [texture, _] = inputs.handles;
+        let size = self.size_of(texture, level);
+        let half = self.float_constant(HALF);
+        let one = self.int(1);
+        let mut bounds = [[one; 2]; 2];
+        for (axis, bound) in (0..2).zip(bounds.iter_mut()) {
+            let extent = self.out.module.extract(self.current, size, axis);
+            let scale = self
+                .out
+                .module
+                .cast(self.current, Cast::UiToFp, extent, types.float);
+            let coordinate = inputs.coordinates[axis as usize];
+            let scaled = self.binary(Binary::FMul, coordinate, scale);
+            let centred = self.binary(Binary::FSub, scaled, half);
+            let floor = self.float_unary(Operation::RoundNi, centred);
+            let mut lower = self
+                .out
+                .module
+                .cast(self.current, Cast::FpToSi, floor, types.int);
+            let offset = inputs.offsets[axis as usize];
+            if self.out.module.int_value(offset).is_some() {
+                lower = self.binary(Binary::Add, lower, offset);
+            }
+            let upper = self.binary(Binary::Add, lower, one);
+            let last = self.binary(Binary::Sub, extent, one);
+            *bound = [lower, upper].map(|texel| self.within(texel, last));
+        }
+        let [[lower_x, upper_x], [lower_y, upper_y]] = bounds;
+        let undefined = self.out.module.undef(types.int);
+        [
+            (lower_x, upper_y),
+            (upper_x, upper_y),
+            (upper_x, lower_y),
+            (lower_x, lower_y),
+        ]
+        .map(|(x, y)| {
+            let texel = self.texture_load(texture, level, [x, y, undefined]);
+            self.out.module.extract(self.current, texel, channel)
+        })
+        .to_vec()
+    }
+
+    /// The signed `texel` kept within 0 and `last`.
+    fn within(&mut self, texel: dxil::Value, last: dxil::Value) -> dxil::Value {
+        let zero = self.int(0);
+        let below = self.compare(Predicate::SLt, texel, zero);
+        let low = self.select(below, zero, texel);
+        let above = self.compare(Predicate::SGt, low, last);
+        self.select(above, last, low)
+    }
+
+    /// The texel `inputs` filter at level `level`, in the current block.
+    fn sample_level(&mut self, inputs: Inputs, level: dxil::Value) -> dxil::Value {
+        let Inputs {
+            handles: [texture, sampler],
+            coordinates: [c0, c1, c2, c3],
+            offsets: [o0, o1, o2],
+        } = inputs;
+        self.sampled(
+            Operation::SampleLevel,
+            &[texture, sampler, c0, c1, c2, c3, o0, o1, o2, level],
+        )
+    }
+
+    /// The comparison with `reference` at level 0 of the texel `inputs`
+    /// name, in its first channel, in the current block.
+    fn sample_compared(&mut self, inputs: Inputs, reference: dxil::Value) -> dxil::Value {
+        let Inputs {
+            handles: [texture, sampler],
+            coordinates: [c0, c1, c2, c3],
+            offsets: [o0, o1, o2],
+        } = inputs;
+        self.sampled(
+            Operation::SampleCmpLevelZero,
+            &[texture, sampler, c0, c1, c2, c3, o0, o1, o2, reference],
+        )
+    }
+
+    /// The texel `inputs` filter along the x and y `gradients`, its level
+    /// at least `clamp`, in the current block.
+    fn sample_gradients(
+        &mut self,
+        inputs: Inputs,
+        [[x0, x1, x2], [y0, y1, y2]]: [[dxil::Value; 3]; 2],
+        clamp: dxil::Value,
+    ) -> dxil::Value {
+        let Inputs {
+            handles: [texture, sampler],
+            coordinates: [c0, c1, c2, c3],
+            offsets: [o0, o1, o2],
+        } = inputs;
+        self.sampled(
+            Operation::SampleGrad,
+            &[
+                texture, sampler, c0, c1, c2, c3, o0, o1, o2, x0, x1, x2, y0, y1, y2, clamp,
+            ],
+        )
+    }
+
+    /// The four floats the host's sampling `operation` gives of
+    /// `arguments`, in the current block.
+    fn sampled(&mut self, operation: Operation, arguments: &[dxil::Value]) -> dxil::Value {
+        let float = self.out.types.float;
+        let texel = self.out.module.result_type(float);
+        let parameters: Vec<dxil::Type> = arguments
+            .iter()
+            .map(|&argument| self.out.module.type_of(argument))
+            .collect();
+        let function = self
+            .out
+            .module
+            .operation(operation, float, texel, &parameters);
+        self.out
+            .module
+            .call_operation(self.current, function, operation, arguments)
+    }
+}

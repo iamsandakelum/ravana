@@ -20,8 +20,6 @@ pub enum Need {
     SamplerHeap,
     /// Typed loads from views for writing, of more than one channel.
     TypedUavLoad,
-    /// Samples with a level clamp.
-    TiledResources,
     /// Native 16-bit values.
     Native16,
     /// 64-bit atomics on typed resources.
@@ -50,14 +48,13 @@ pub enum Need {
 
 impl Need {
     /// Every need.
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 17] = [
         Self::Int64,
         Self::Doubles,
         Self::Wave,
         Self::ResourceHeap,
         Self::SamplerHeap,
         Self::TypedUavLoad,
-        Self::TiledResources,
         Self::Native16,
         Self::TypedAtomic64,
         Self::HeapAtomic64,
@@ -85,7 +82,6 @@ impl Need {
             Self::ResourceHeap => 0x4000_0000,
             Self::SamplerHeap => 0x8000_0000,
             Self::TypedUavLoad => 0x2000,
-            Self::TiledResources => 0x1000,
             Self::Native16 => 0x80_0020,
             Self::TypedAtomic64 => 0x800_0000,
             Self::HeapAtomic64 => 0x1_0000_0000,
@@ -109,7 +105,6 @@ impl Need {
             Self::ResourceHeap => 0x200_0000,
             Self::SamplerHeap => 0x400_0000,
             Self::TypedUavLoad => 0x800,
-            Self::TiledResources => 0x100,
             Self::Native16 => 0x4_0000,
             Self::TypedAtomic64 => 0x40_0000,
             Self::HeapAtomic64 => 0x1000_0000,
@@ -200,9 +195,6 @@ impl Module {
                     if heap {
                         usage.add(Need::HeapAtomic64);
                     }
-                }
-                if self.clamps(name, arguments) {
-                    usage.add(Need::TiledResources);
                 }
                 if name == "dx.op.annotateHandle"
                     && self
@@ -315,26 +307,6 @@ impl Module {
                 if self.functions[*function as usize].name == "dx.op.createHandleFromHeap"
         );
         (kind, heap)
-    }
-
-    /// Whether a call of function `name` with `arguments` samples with a
-    /// level clamp: its last argument is one, and given.
-    fn clamps(&self, name: &str, arguments: &[Value]) -> bool {
-        let with_clamp = [
-            "dx.op.sample.",
-            "dx.op.sampleBias.",
-            "dx.op.sampleGrad.",
-            "dx.op.sampleCmp.",
-        ]
-        .iter()
-        .any(|prefix| name.starts_with(prefix));
-        with_clamp
-            && arguments.last().is_some_and(|&last| match last {
-                Value::Constant(at) => {
-                    !matches!(self.constants.get(at as usize), Some((_, Constant::Undef)))
-                }
-                _ => true,
-            })
     }
 
     /// Notes in `usage` what a value of type `ty` needs.

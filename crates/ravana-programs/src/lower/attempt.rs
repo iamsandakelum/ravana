@@ -167,6 +167,9 @@ pub(super) struct Attempt<'a> {
     pub(super) ballots: FastMap<Value, dxil::Value>,
     /// The masks and SCCs whose number or bit is being made.
     pub(super) balloting: FastSet<Value>,
+    /// The words of each immediate sampler and whether it compares, by
+    /// slot.
+    pub(super) sampler_slots: Vec<([u32; 4], bool)>,
 }
 
 impl<'a> Attempt<'a> {
@@ -239,6 +242,7 @@ impl<'a> Attempt<'a> {
             heap_handles: FastMap::default(),
             ballots: FastMap::default(),
             balloting: FastSet::default(),
+            sampler_slots: Vec::new(),
         })
     }
 
@@ -251,6 +255,7 @@ impl<'a> Attempt<'a> {
         self.walk()?;
         Ok(LowerOutput {
             user_data: self.user_data.into_values().collect(),
+            samplers: self.sampler_slots.iter().map(|&(words, _)| words).collect(),
             finished: self.out.finish(self.switches.optimisation.passes()),
         })
     }

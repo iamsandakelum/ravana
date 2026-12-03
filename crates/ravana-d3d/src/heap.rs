@@ -9,12 +9,13 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FILTER, D3D12_GPU_DESCRIPTOR_HANDLE,
     D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
-    D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_SRV_DIMENSION, D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2D,
+    D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_SRV_DIMENSION_TEXTURECUBE,
     D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_TEX2D_ARRAY_SRV, D3D12_TEX2D_ARRAY_UAV,
-    D3D12_TEX2D_SRV, D3D12_TEX2D_UAV, D3D12_TEXCUBE_ARRAY_SRV, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-    D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_UAV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_TEXTURE2D,
-    D3D12_UAV_DIMENSION_TEXTURE2DARRAY, D3D12_UNORDERED_ACCESS_VIEW_DESC,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12DescriptorHeap,
+    D3D12_TEX2D_SRV, D3D12_TEX2D_UAV, D3D12_TEXCUBE_ARRAY_SRV, D3D12_TEXCUBE_SRV,
+    D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_UAV_DIMENSION_BUFFER,
+    D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12DescriptorHeap,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 
@@ -50,6 +51,8 @@ pub enum TextureView {
     Array,
     /// As an array of cubes, six layers each.
     Cubes,
+    /// As one cube: its first six layers.
+    Cube,
 }
 
 /// How a sampler filters and addresses texels.
@@ -402,44 +405,7 @@ impl DescriptorHeap {
             }
             return Ok(());
         }
-        let (dimension, contents) = match view {
-            TextureView::Single => (
-                D3D12_SRV_DIMENSION_TEXTURE2D,
-                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: texture.levels(),
-                        PlaneSlice: 0,
-                        ResourceMinLODClamp: 0.0,
-                    },
-                },
-            ),
-            TextureView::Array => (
-                D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: texture.levels(),
-                        FirstArraySlice: 0,
-                        ArraySize: layers,
-                        PlaneSlice: 0,
-                        ResourceMinLODClamp: 0.0,
-                    },
-                },
-            ),
-            TextureView::Cubes => (
-                D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
-                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: texture.levels(),
-                        First2DArrayFace: 0,
-                        NumCubes: layers / 6,
-                        ResourceMinLODClamp: 0.0,
-                    },
-                },
-            ),
-        };
+        let (dimension, contents) = shader_view(view, texture.levels(), layers);
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: format,
             ViewDimension: dimension,
@@ -459,5 +425,62 @@ impl DescriptorHeap {
     /// The heap.
     pub(crate) fn heap(&self) -> &ID3D12DescriptorHeap {
         &self.heap
+    }
+}
+
+/// The dimension and description of a view for reading of a texture of
+/// `levels` levels and `layers` layers, as `view` sees it.
+fn shader_view(
+    view: TextureView,
+    levels: u32,
+    layers: u32,
+) -> (D3D12_SRV_DIMENSION, D3D12_SHADER_RESOURCE_VIEW_DESC_0) {
+    match view {
+        TextureView::Single => (
+            D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: levels,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        ),
+        TextureView::Array => (
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: levels,
+                    FirstArraySlice: 0,
+                    ArraySize: layers,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        ),
+        TextureView::Cube => (
+            D3D12_SRV_DIMENSION_TEXTURECUBE,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: levels,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        ),
+        TextureView::Cubes => (
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: levels,
+                    First2DArrayFace: 0,
+                    NumCubes: layers / 6,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        ),
     }
 }
