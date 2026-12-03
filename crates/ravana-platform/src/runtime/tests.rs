@@ -1,10 +1,12 @@
 use std::path::Path;
 
+use super::calls::AsyncBlock;
 use super::storage::{FIRST_IID, PROVIDER, SECOND_IID, SpaceInfo, space, used};
 use super::{
     E_FAIL, E_INVALIDARG, E_NOT_SUFFICIENT_BUFFER, E_NOTIMPL, Guid, NOT_SUPPORTED, Object, S_OK,
     find,
 };
+use crate::com::E_ABORT;
 use crate::files::calls::get_file_attributes_ex_w;
 use crate::process::record::{self, Record, data_root, storage_folder};
 use crate::testing::{serial, wide};
@@ -46,6 +48,27 @@ fn space_info(object: &Object, out: *mut SpaceInfo) -> i32 {
         )
     };
     unsafe { call(object, out) }
+}
+
+/// Slot 0x30 of `object`: a prompt for space.
+fn prompt(object: &Object, bytes: u64, block: *mut AsyncBlock) -> i32 {
+    let call = unsafe {
+        std::mem::transmute::<
+            usize,
+            unsafe extern "system" fn(*const Object, u64, *mut AsyncBlock) -> i32,
+        >(method(object, 0x30))
+    };
+    unsafe { call(object, bytes, block) }
+}
+
+/// Slot 0x38 of `object`: a prompt's result.
+fn prompt_result(object: &Object, block: *mut AsyncBlock) -> i32 {
+    let call = unsafe {
+        std::mem::transmute::<usize, unsafe extern "system" fn(*const Object, *mut AsyncBlock) -> i32>(
+            method(object, 0x38),
+        )
+    };
+    unsafe { call(object, block) }
 }
 
 /// Slot `offset` of `object` called with the object alone.
@@ -117,6 +140,15 @@ fn persistent_local_storage() {
     assert_eq!((info.used, info.total_free, info.total), (100, 900, 1000));
     assert!(info.available_free <= 900);
     assert_eq!(space_info(object, std::ptr::null_mut()), E_INVALIDARG);
+    for (bytes, expected) in [(900, S_OK), (901, E_ABORT)] {
+        let mut block = AsyncBlock::blank();
+        assert_eq!(prompt(object, bytes, &raw mut block), S_OK);
+        assert_eq!(
+            unsafe { super::calls::status(std::ptr::null(), &raw mut block, 1) },
+            expected
+        );
+        assert_eq!(prompt_result(object, &raw mut block), expected);
+    }
     record::set_record(Record::default());
 }
 

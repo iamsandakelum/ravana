@@ -126,7 +126,11 @@ fn definitions() -> [(&'static str, &'static [&'static str], Exports); 16] {
             ],
             crate::kernel::exports,
         ),
-        ("xgameruntime", &["xgameruntime.dll"], none),
+        (
+            "xgameruntime",
+            &["xgameruntime.dll"],
+            crate::runtime::exports,
+        ),
         ("gameinput", &["gameinput.dll"], none),
         ("d3d12x", &["d3d12_xs.dll"], none),
         ("audio", &["acphal.dll"], none),

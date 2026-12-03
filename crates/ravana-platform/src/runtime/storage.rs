@@ -13,10 +13,12 @@ use std::path::Path;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::core::PCWSTR;
 
+use super::calls::{self, AsyncBlock, Payload};
 use super::{
     E_FAIL, E_INVALIDARG, E_NOT_SUFFICIENT_BUFFER, Guid, Interface, Methods, NOT_SUPPORTED, Object,
-    S_OK, add_ref, methods, missing,
+    S_OK, add_ref, identity, methods, missing,
 };
+use crate::com::E_ABORT;
 use crate::files::drives::{self, Access};
 use crate::process::record;
 
@@ -185,6 +187,39 @@ unsafe extern "system" fn space_info(_this: *const Object, out: *mut SpaceInfo) 
     S_OK
 }
 
+/// The identity of storage's own async calls: its prompts for space.
+static PROMPT: u8 = 0;
+
+/// Slot 0x30, a prompt for `bytes` of space: nobody is there to ask, so
+/// the call completes at once, `S_OK` when the bytes fit what is left of
+/// the quota, else `E_ABORT`.
+///
+/// # Safety
+///
+/// `block` must be the game's async block.
+unsafe extern "system" fn prompt_for_space(
+    _this: *const Object,
+    bytes: u64,
+    block: *mut AsyncBlock,
+) -> i32 {
+    let fits = storage().is_some_and(|(folder, quota)| bytes <= space(&folder, quota).total_free);
+    let result = if fits {
+        Ok(Payload::default())
+    } else {
+        Err(E_ABORT)
+    };
+    calls::finish(block, identity(&PROMPT), result)
+}
+
+/// Slot 0x38, a prompt's result: the block's result, with no payload.
+///
+/// # Safety
+///
+/// `block` must be the game's async block of a prompt.
+unsafe extern "system" fn prompt_result(_this: *const Object, block: *mut AsyncBlock) -> i32 {
+    unsafe { calls::take::<()>(block, identity(&PROMPT), std::ptr::null_mut()) }
+}
+
 /// The area's methods.
 static METHODS: Methods = methods([
     missing::<0> as *const (),
@@ -193,6 +228,8 @@ static METHODS: Methods = methods([
     path_size as *const (),
     path as *const (),
     space_info as *const (),
+    prompt_for_space as *const (),
+    prompt_result as *const (),
 ]);
 
 /// The area's object.
