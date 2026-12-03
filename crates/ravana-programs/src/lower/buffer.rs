@@ -1,9 +1,10 @@
 //! Buffer instructions: cache invalidations, which emit nothing; raw loads
 //! and stores of one to four dwords, at the byte their address, scalar
 //! offset and descriptor give, an index of a table entry's elements
-//! counted in its stride; typed loads and stores of one to four channels
-//! at the element their index gives; and loads of a constant buffer's
-//! rows. Each goes through the resource its descriptor names.
+//! counted in its stride; loads and stores of a byte or 16 bits, through
+//! the dwords that hold them; typed loads and stores of one to four
+//! channels at the element their index gives; and loads of a constant
+//! buffer's rows. Each goes through the resource its descriptor names.
 
 use super::atomic::atomic;
 use super::attempt::Attempt;
@@ -47,6 +48,50 @@ const ZERO: u16 = 128;
 
 /// The bytes of a constant buffer's row.
 const ROW: u32 = 16;
+
+/// Why a byte or 16-bit access by an index that does not count bytes is
+/// refused.
+const NARROW_INDEX: &str = "a byte or 16-bit buffer access by index";
+
+/// The host's atomic operation code of a bitwise and.
+const ATOMIC_AND: u32 = 1;
+
+/// The host's atomic operation code of a bitwise or.
+const ATOMIC_OR: u32 = 2;
+
+/// The bits of the next dword a 16-bit store at a dword's last byte
+/// leaves alone.
+const ABOVE_LOW_BYTE: u32 = 0xFFFF_FF00;
+
+/// A load or store of a byte or 16 bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Narrow {
+    /// Whether it stores.
+    store: bool,
+    /// Its bits: 8 or 16.
+    bits: u32,
+    /// Whether a load extends the value's sign.
+    signed: bool,
+}
+
+/// The load or store of a byte or 16 bits `name` is; none for any other
+/// instruction.
+fn narrow(name: &str) -> Option<Narrow> {
+    let (store, bits, signed) = match name {
+        "buffer_load_ubyte" => (false, 8, false),
+        "buffer_load_sbyte" => (false, 8, true),
+        "buffer_load_ushort" => (false, 16, false),
+        "buffer_load_sshort" => (false, 16, true),
+        "buffer_store_byte" => (true, 8, false),
+        "buffer_store_short" => (true, 16, false),
+        _ => return None,
+    };
+    Some(Narrow {
+        store,
+        bits,
+        signed,
+    })
+}
 
 /// What a buffer instruction moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +155,16 @@ impl<'a> Attempt<'a> {
             let source = self.descriptor(Role::Resource).ok_or(UNTRACKED)?;
             return self.buffer_atomic(op, &memory, source, atomic);
         }
-        let access = access(name).ok_or(name)?;
+        let narrow = narrow(name);
+        let access = match narrow {
+            Some(narrow) => Access {
+                store: narrow.store,
+                count: 1,
+                typed: false,
+                d16: false,
+            },
+            None => access(name).ok_or(name)?,
+        };
         let source = self.descriptor(Role::Resource).ok_or(UNTRACKED)?;
         let kind = self.used(source).map(|binding| binding.kind);
         if access.typed {
@@ -122,6 +176,9 @@ impl<'a> Attempt<'a> {
         }
         let Access { store, count, .. } = access;
         let unordered = store || kind == Some(ResourceKind::Uav);
+        if let Some(narrow) = narrow {
+            return self.narrow_access(op, &memory, source, narrow, unordered);
+        }
         let (handle, at) = self.raw_place(op, &memory, source, unordered)?;
         let data = memory.data.ok_or(name)?;
         if store {
@@ -166,6 +223,26 @@ impl<'a> Attempt<'a> {
         source: &'a Source,
         unordered: bool,
     ) -> Result<(dxil::Value, At), &'static str> {
+        self.place(op, memory, source, (unordered, false))
+    }
+
+    /// As [`Attempt::raw_place`], and where `narrow` the access moves a
+    /// byte or 16 bits, so an index must fold into the byte: one into
+    /// elements of one byte, through a view picked from the heap, or through
+    /// a table entry or a root view reached by address; any other is
+    /// refused.
+    ///
+    /// # Errors
+    ///
+    /// As [`Attempt::raw_place`], and where `narrow` refuses an index that
+    /// does not fold into the byte.
+    fn place(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        source: &'a Source,
+        (unordered, narrow): (bool, bool),
+    ) -> Result<(dxil::Value, At), &'static str> {
         let used = self.used(source);
         let (index, mut offset) = self.address(op, memory)?;
         let stride = used.map_or(0, |binding| binding.stride);
@@ -190,6 +267,9 @@ impl<'a> Attempt<'a> {
                 offset = Some(self.plus(offset, index));
                 None
             }
+            Some(_) if narrow && (stride < 4 || !stride.is_multiple_of(4) || !folded) => {
+                return Err(NARROW_INDEX);
+            }
             Some(_) if stride < 4 || !stride.is_multiple_of(4) => return Err(UNKNOWN_STRIDE),
             Some(index) if folded => {
                 let stride = self.int(stride);
@@ -213,6 +293,113 @@ impl<'a> Attempt<'a> {
             None => [offset, self.out.module.undef(self.out.types.int)],
         };
         Ok((resource.handle, at))
+    }
+
+    /// Lowers the load or store of a byte or 16 bits `op`, whose memory
+    /// fields are `memory`, through the raw view `source` names, one for
+    /// writing where `unordered`. A load reads the dword holding the byte,
+    /// shifts it down to the byte, takes a half's high byte from the next
+    /// dword where the half begins at a dword's last byte, and masks the
+    /// value or extends its sign, written under the guard. A store, in the
+    /// lanes the guard holds in, clears the field and sets it by two
+    /// atomics on each dword it touches, so lanes writing other bytes of
+    /// one dword keep theirs.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an index that does not fold into the byte and data in
+    /// anything but VGPRs, by the instruction's name; returns why the
+    /// address, the view, the data or the guard cannot be had.
+    fn narrow_access(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        source: &'a Source,
+        narrow: Narrow,
+        unordered: bool,
+    ) -> Result<(), &'static str> {
+        let name = op.machine.name();
+        let (handle, [byte, _]) = self.place(op, memory, source, (unordered, true))?;
+        let data = memory.data.ok_or(name)?;
+        let field = (1_u32 << narrow.bits) - 1;
+        let within = self.masked(byte, 3);
+        let aligned = self.masked(byte, !3);
+        let three = self.int(3);
+        let shift = self.binary(Binary::Shl, within, three);
+        if narrow.store {
+            let value = self.dword(op, data, 0)?;
+            let value = self.masked(value, field);
+            let guard = self.guard()?;
+            self.guarded(guard, |attempt| {
+                attempt.narrow_store(handle, [aligned, within, shift], value, narrow.bits);
+            });
+            return Ok(());
+        }
+        let Field::Vector { register, .. } = data else {
+            return Err(name);
+        };
+        let guard = self.guard()?;
+        let undefined = self.out.module.undef(self.out.types.int);
+        let low = self.load_raw(handle, [aligned, undefined], 1)[0];
+        let mut value = self.binary(Binary::LShr, low, shift);
+        if narrow.bits == 16 {
+            let four = self.int(4);
+            let next = self.binary(Binary::Add, aligned, four);
+            let high = self.load_raw(handle, [next, undefined], 1)[0];
+            let eight = self.int(8);
+            let high = self.binary(Binary::Shl, high, eight);
+            let straddles = self.compare(Predicate::Eq, within, three);
+            let zero = self.int(0);
+            let high = self.select(straddles, high, zero);
+            value = self.binary(Binary::Or, value, high);
+        }
+        let value = if narrow.signed {
+            let up = self.int(32 - narrow.bits);
+            let raised = self.binary(Binary::Shl, value, up);
+            self.binary(Binary::AShr, raised, up)
+        } else {
+            self.masked(value, field)
+        };
+        self.write_vgpr(op, Register::vector(u16::from(register)), value, guard);
+        Ok(())
+    }
+
+    /// Puts the `bits`-bit `value` at byte `within` of the dword at
+    /// `aligned` of the raw view `handle`, `shift` the bits it moves up: an
+    /// atomic and clears the field, an atomic or sets it; a half at the
+    /// dword's last byte does the same with its high byte in the next
+    /// dword's low byte.
+    fn narrow_store(
+        &mut self,
+        handle: dxil::Value,
+        [aligned, within, shift]: [dxil::Value; 3],
+        value: dxil::Value,
+        bits: u32,
+    ) {
+        let undefined = self.out.module.undef(self.out.types.int);
+        let field = self.int((1_u32 << bits) - 1);
+        let mask = self.binary(Binary::Shl, field, shift);
+        let all = self.int(u32::MAX);
+        let clear = self.binary(Binary::Xor, mask, all);
+        let placed = self.binary(Binary::Shl, value, shift);
+        let at = [aligned, undefined, undefined];
+        self.atomic_call(handle, at, (ATOMIC_AND, None), clear);
+        self.atomic_call(handle, at, (ATOMIC_OR, None), placed);
+        if bits != 16 {
+            return;
+        }
+        let three = self.int(3);
+        let straddles = self.compare(Predicate::Eq, within, three);
+        self.guarded(Some(straddles), |attempt| {
+            let four = attempt.int(4);
+            let next = attempt.binary(Binary::Add, aligned, four);
+            let at = [next, undefined, undefined];
+            let kept = attempt.int(ABOVE_LOW_BYTE);
+            attempt.atomic_call(handle, at, (ATOMIC_AND, None), kept);
+            let eight = attempt.int(8);
+            let high = attempt.binary(Binary::LShr, value, eight);
+            attempt.atomic_call(handle, at, (ATOMIC_OR, None), high);
+        });
     }
 
     /// Lowers the typed buffer access `op`, whose memory fields are

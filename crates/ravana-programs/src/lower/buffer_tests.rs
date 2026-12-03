@@ -1,9 +1,10 @@
 //! The buffer path's tests: raw loads and stores of one to four dwords
 //! through a root UAV move the dwords they name on WARP and on the card,
 //! at the byte the immediate, the address VGPR, the scalar offset, the
-//! descriptor's own offset and the root view's skew add up to; what the
-//! path does not take refuses a store and leaves a load's registers
-//! missing, by name.
+//! descriptor's own offset and the root view's skew add up to; loads and
+//! stores of bytes and halves read and write only their bytes, at every
+//! place in a dword; what the path does not take refuses a store and
+//! leaves a load's registers missing, by name.
 
 use ravana_d3d::Gpu;
 
@@ -12,7 +13,7 @@ use super::card::{
     Around, DESCRIPTOR, Reading, SLOT, descriptor, gpus, lowered, validated, viewing,
 };
 use crate::emit::binding::{HostWord, UserWord, WordKind};
-use crate::encode::{int, mubuf, sop1, sopp};
+use crate::encode::{LITERAL, int, mubuf, sop1, sopp, vop2};
 use crate::native::ResourceKind;
 
 /// The dwords of the buffer a card case runs on.
@@ -277,7 +278,13 @@ fn refuses_what_it_does_not_take() {
             "a write through a root SRV",
         ),
         ("buffer_store_dword", 0, 0, None, TYPED_ROOT),
-        ("buffer_store_byte", 0, 0, uav, "buffer_store_byte"),
+        (
+            "buffer_store_byte_d16_hi",
+            0,
+            0,
+            uav,
+            "buffer_store_byte_d16_hi",
+        ),
     ];
     for (name, flags, extra, binding, reason) in cases {
         let mut words = descriptor(Around::Plain);
@@ -296,4 +303,243 @@ fn refuses_what_it_does_not_take() {
     words.extend(access("buffer_load_dwordx4", 0, 0));
     words.push(sopp("s_endpgm", 0));
     validated(&viewing(&words, Some((ResourceKind::Srv, 1)), 1));
+}
+
+/// The bytes of a byte and half case's buffer.
+const NARROW_BYTES: usize = 1024;
+
+/// The bytes at the start of that buffer the loads read: a pattern with
+/// both halves of the byte range.
+const PATTERNED: usize = 256;
+
+/// The byte the loads' dwords are stored from, 16 a thread.
+const LOADED_AT: u32 = 256;
+
+/// The byte the byte stores start at, one a thread.
+const BYTES_AT: u32 = 768;
+
+/// The byte the half stores start at, three a thread.
+const HALVES_AT: u32 = 832;
+
+/// What the buffer's other bytes hold before a case.
+const UNTOUCHED: u8 = 0xEE;
+
+/// The threads of a byte and half case's group.
+const NARROW_THREADS: u32 = 32;
+
+/// The bit of a buffer instruction's first dword saying its address VGPR
+/// holds an index.
+const IDXEN: u32 = 1 << 13;
+
+/// The bit of a buffer instruction's first dword saying its address VGPR
+/// holds an offset.
+const OFFEN: u32 = 1 << 12;
+
+/// Why a byte or 16-bit access by an index that does not count bytes is
+/// refused.
+const NARROW_INDEX: &str = "a byte or 16-bit buffer access by index";
+
+/// A byte and half case's buffer before it runs: the patterned bytes, the
+/// rest untouched.
+fn narrow_start() -> Vec<u8> {
+    (0..NARROW_BYTES)
+        .map(|byte| {
+            if byte < PATTERNED {
+                u8::try_from((byte * 0x3B + 0x95) % 256).unwrap()
+            } else {
+                UNTOUCHED
+            }
+        })
+        .collect()
+}
+
+/// `bytes` as dwords.
+fn dwords(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|dword| u32::from_le_bytes(*dword))
+        .collect()
+}
+
+/// What the four loads of bytes and halves give at `byte` of `bytes`:
+/// the byte, the byte signed, the half and the half signed.
+fn narrow_loads(bytes: &[u8], byte: usize) -> [u32; 4] {
+    let half = u16::from_le_bytes([bytes[byte], bytes[byte + 1]]);
+    [
+        u32::from(bytes[byte]),
+        i32::from(bytes[byte].cast_signed()).cast_unsigned(),
+        u32::from(half),
+        i32::from(half.cast_signed()).cast_unsigned(),
+    ]
+}
+
+/// Puts `dwords` at `byte` of `bytes`.
+fn put_dwords(bytes: &mut [u8], byte: usize, dwords: &[u32]) {
+    for (place, dword) in bytes[byte..].chunks_mut(4).zip(dwords) {
+        place.copy_from_slice(&dword.to_le_bytes());
+    }
+}
+
+/// The buffer instruction `words` addressed by an index in its address
+/// VGPR instead of an offset.
+const fn by_index([head, tail]: [u32; 2]) -> [u32; 2] {
+    [(head & !OFFEN) | IDXEN, tail]
+}
+
+/// The value thread `thread` stores as a byte.
+const fn stored_byte(thread: u32) -> u32 {
+    thread * 0x15 + 0x81
+}
+
+/// The value thread `thread` stores as a half.
+const fn stored_half(thread: u32) -> u32 {
+    0x9000 + thread * 0x123
+}
+
+/// Spec 11 3.17.5, bytes and shorts: thread t loads a byte, a signed byte,
+/// a half and a signed half at byte 5t, every place in a dword and a half
+/// across two dwords among them, and stores them as dwords; it stores a
+/// byte at its own byte, four threads to a dword, and a half at byte 3t,
+/// across two dwords where it starts at a dword's last byte. Every byte the
+/// stores do not name keeps its value, on WARP and on the card.
+#[test]
+fn bytes_and_halves_at_every_place() {
+    let mut words = descriptor(Around::Plain);
+    words.push(vop2("v_mul_u32_u24", 1, int(5), 0));
+    for (name, register) in [
+        ("buffer_load_ubyte", 2),
+        ("buffer_load_sbyte", 3),
+        ("buffer_load_ushort", 4),
+        ("buffer_load_sshort", 5),
+    ] {
+        words.extend(mubuf(name, register, 1, DESCRIPTOR, int(0), 0));
+    }
+    words.push(vop2("v_lshlrev_b32", 6, int(4), 0));
+    words.extend(mubuf(
+        "buffer_store_dwordx4",
+        2,
+        6,
+        DESCRIPTOR,
+        int(0),
+        LOADED_AT,
+    ));
+    words.extend([
+        vop2("v_mul_u32_u24", 7, LITERAL, 0),
+        0x15,
+        vop2("v_add_nc_u32", 7, LITERAL, 7),
+        0x81,
+    ]);
+    words.extend(mubuf(
+        "buffer_store_byte",
+        7,
+        0,
+        DESCRIPTOR,
+        int(0),
+        BYTES_AT,
+    ));
+    words.extend([
+        vop2("v_mul_u32_u24", 8, int(3), 0),
+        vop2("v_mul_u32_u24", 9, LITERAL, 0),
+        0x123,
+        vop2("v_add_nc_u32", 9, LITERAL, 9),
+        0x9000,
+    ]);
+    words.extend(mubuf(
+        "buffer_store_short",
+        9,
+        8,
+        DESCRIPTOR,
+        int(0),
+        HALVES_AT,
+    ));
+    words.push(sopp("s_endpgm", 0));
+    let native = viewing(&words, Some((ResourceKind::Uav, 1)), NARROW_THREADS);
+    let output = validated(&native);
+    let start = narrow_start();
+    let mut expected = start.clone();
+    for thread in 0..NARROW_THREADS {
+        let at = thread as usize;
+        let loads = narrow_loads(&start, 5 * at);
+        put_dwords(&mut expected, LOADED_AT as usize + 16 * at, &loads);
+        expected[BYTES_AT as usize + at] = stored_byte(thread).to_le_bytes()[0];
+        let [low, high, ..] = stored_half(thread).to_le_bytes();
+        expected[HALVES_AT as usize + 3 * at] = low;
+        expected[HALVES_AT as usize + 3 * at + 1] = high;
+    }
+    for mut gpu in gpus() {
+        let after = super::card::ran(&mut gpu, &output, &[0; 8], &dwords(&start));
+        assert_eq!(after, dwords(&expected));
+    }
+}
+
+/// An index adds to the byte through a view of one-byte elements: thread
+/// t loads the byte at 40 + t and the half at 101 + t, across two dwords
+/// at every fourth thread; an index into elements of 16 or 6 bytes is
+/// refused.
+#[test]
+fn bytes_and_halves_by_index() {
+    let mut words = descriptor(Around::Plain);
+    words.extend(by_index(mubuf(
+        "buffer_load_ubyte",
+        2,
+        0,
+        DESCRIPTOR,
+        int(0),
+        40,
+    )));
+    words.extend(by_index(mubuf(
+        "buffer_load_ushort",
+        3,
+        0,
+        DESCRIPTOR,
+        int(0),
+        101,
+    )));
+    words.push(vop2("v_lshlrev_b32", 6, int(3), 0));
+    words.extend(mubuf(
+        "buffer_store_dwordx2",
+        2,
+        6,
+        DESCRIPTOR,
+        int(0),
+        LOADED_AT,
+    ));
+    words.push(sopp("s_endpgm", 0));
+    let native = viewing(&words, Some((ResourceKind::Uav, 1)), NARROW_THREADS);
+    let output = validated(&native);
+    let start = narrow_start();
+    let mut expected = start.clone();
+    for thread in 0..NARROW_THREADS as usize {
+        let byte = u32::from(start[40 + thread]);
+        let half = u32::from(u16::from_le_bytes([
+            start[101 + thread],
+            start[102 + thread],
+        ]));
+        put_dwords(
+            &mut expected,
+            LOADED_AT as usize + 8 * thread,
+            &[byte, half],
+        );
+    }
+    for mut gpu in gpus() {
+        let after = super::card::ran(&mut gpu, &output, &[0; 8], &dwords(&start));
+        assert_eq!(after, dwords(&expected));
+    }
+    for stride in [16, 6] {
+        let mut words = descriptor(Around::Plain);
+        words.extend(by_index(mubuf(
+            "buffer_store_byte",
+            2,
+            0,
+            DESCRIPTOR,
+            int(0),
+            0,
+        )));
+        words.push(sopp("s_endpgm", 0));
+        let native = viewing(&words, Some((ResourceKind::Uav, stride)), 1);
+        let refusal = lowered(&native, false).unwrap_err();
+        assert_eq!(refusal.reason, NARROW_INDEX, "stride {stride}");
+    }
 }
