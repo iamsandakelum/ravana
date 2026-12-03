@@ -34,10 +34,14 @@ const CROSS_LANE: [&str; 7] = [
 /// The lanes of a wave, less one, as a mask of a lane index.
 const LANE_MASK: u32 = 31;
 
-/// Whether `op` reads or writes other lanes: a cross-lane operation, or a
-/// DPP read of source 0.
+/// Whether `op` reads or writes other lanes: a cross-lane operation, a
+/// lane swizzle or permute through the data share, or a DPP read of
+/// source 0.
 pub(super) fn reads_lanes(op: &Op) -> bool {
-    CROSS_LANE.contains(&op.machine.name()) || op.fields.modifiers.dpp.is_some()
+    let name = op.machine.name();
+    CROSS_LANE.contains(&name)
+        || matches!(name, "ds_swizzle_b32" | "ds_bpermute_b32")
+        || op.fields.modifiers.dpp.is_some()
 }
 
 impl Attempt<'_> {

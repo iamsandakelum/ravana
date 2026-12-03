@@ -54,6 +54,9 @@ mod joined;
 #[cfg(test)]
 mod joined_tests;
 mod lanes;
+mod lds;
+#[cfg(test)]
+mod lds_tests;
 mod operand;
 pub mod options;
 mod sample;

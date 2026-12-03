@@ -252,15 +252,15 @@ pub enum Predicate {
     SLe = 41,
 }
 
-/// An atomic read-modify-write operation.
+/// An atomic read-modify-write operation, of those DXIL takes on the
+/// memory a thread group shares: LLVM's subtraction and not-and are not,
+/// and a card given a subtraction removes itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Atomic {
     /// Exchange.
     Exchange = 0,
     /// Addition.
     Add = 1,
-    /// Subtraction.
-    Sub = 2,
     /// Bitwise and.
     And = 3,
     /// Bitwise or.

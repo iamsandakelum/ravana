@@ -211,6 +211,9 @@ impl<'a> Attempt<'a> {
         if console_lanes {
             out.wave_size = Some(CONSOLE_WAVE);
         }
+        if native.lds_bytes >= 4 {
+            out.reserve_shared(native.lds_bytes / 4);
+        }
         let blocks = ir.blocks.len();
         Ok(Self {
             native,
@@ -388,13 +391,18 @@ impl<'a> Attempt<'a> {
     fn dispatch(&mut self, op: &'a Op) -> Result<(), &'static str> {
         match op.machine.encoding {
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => self.scalar(op),
-            Encoding::Sopp if op.machine.name() != "s_barrier" => Ok(()),
+            Encoding::Sopp if op.machine.name() == "s_barrier" => {
+                self.barrier();
+                Ok(())
+            }
+            Encoding::Sopp => Ok(()),
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vop3 | Encoding::Vop3p | Encoding::Vopc => {
                 self.vector(op)
             }
             Encoding::Mubuf | Encoding::Mtbuf => self.buffer(op),
             Encoding::Smem => self.smem(op),
             Encoding::Mimg => self.image(op),
+            Encoding::Ds => self.lds(op),
             Encoding::Flat | Encoding::Scratch => Err(FLAT),
             _ => Err(op.machine.name()),
         }

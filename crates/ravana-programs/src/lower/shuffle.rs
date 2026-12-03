@@ -56,15 +56,15 @@ const EVERY: u8 = 0xF;
 /// it may not be, whether an inactive lane is read, and whether an invalid
 /// read gives 0 rather than leaving the lane unwritten.
 #[derive(Debug, Clone, Copy)]
-struct Read {
+pub(super) struct Read {
     /// The lane read.
-    source: dxil::Value,
+    pub(super) source: dxil::Value,
     /// Whether that lane is in bounds; none where it always is.
-    bounded: Option<dxil::Value>,
+    pub(super) bounded: Option<dxil::Value>,
     /// Whether a lane the console holds inactive is read.
-    fetch_inactive: bool,
+    pub(super) fetch_inactive: bool,
     /// Whether an invalid read gives 0.
-    zero: bool,
+    pub(super) zero: bool,
 }
 
 impl Attempt<'_> {
@@ -214,7 +214,7 @@ impl Attempt<'_> {
     ///
     /// Refuses a fetch of inactive lanes where not every lane of the wave
     /// runs the block, and returns why the guard is missing.
-    fn read_valid(
+    pub(super) fn read_valid(
         &mut self,
         value: dxil::Value,
         lane: dxil::Value,

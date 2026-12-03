@@ -1083,8 +1083,8 @@ the guard enter.
 
 The lowering does not yet take `_d16` accesses of a buffer's own format,
 narrow accesses, `tbuffer` stores, structured views of
-elements that are not a whole number of dwords, or LDS and `tfe`
-accesses. Nor does it take descriptors each lane fetches or chooses, a
+elements that are not a whole number of dwords, or buffer accesses to the
+LDS or with `tfe`. Nor does it take descriptors each lane fetches or chooses, a
 condition picks or a join makes of anything but loads, or the root views of
 a program with a spilled table, which reaches its views by address.
 
@@ -1202,6 +1202,36 @@ at texel coordinates; more than 64 immediate samplers; a sampler loaded
 from memory or chosen by control flow or a condition; and, by name, the
 forms that compare at another level, bias a comparison or need derivatives
 in a compute program.
+
+**Shared memory.** `lds.rs` lowers the local data share as an array of
+dwords the thread group shares, the size of the title's LDS. A dword's
+place is the address VGPR plus the byte offset, over 4; two-address forms
+take each offset in elements, 64 apart for the `st64` forms. A read past the
+title's dwords gives 0 and a write or atomic there is dropped, as on the
+console:
+
+- `ds_read_b32` to `_b128`, `ds_read2*` load every dword, written to their
+  VGPRs under the guard; `ds_read_u8`, `_i8`, `_u16`, `_i16` shift the
+  dword down to the byte, extended or masked, into the whole VGPR or, for
+  `_d16` and `_d16_hi`, into its low or high half, the other kept.
+- `ds_write_b32` to `_b128`, `ds_write2*` store each dword in a block the
+  lanes the guard holds in, in bounds, enter; `ds_write_b8`, `_b16` and
+  their `_d16_hi` forms clear the field and set it by two atomics on the
+  dword, so lanes writing other bytes of it keep theirs.
+- The atomics `ds_add`, `_sub`, `_and`, `_or`, `_xor`, `_min` and `_max`
+  of both signs, `_wrxchg` and `_cmpst` are atomics on the shared dword;
+  their old value, 0 out of bounds and the destination's own outside the
+  guard, is written where they return one. A difference is a sum of the
+  data negated: DXIL takes no atomic difference on shared memory, and a
+  card given one removes itself.
+
+`ds_swizzle_b32` reads the address VGPR's value in the lane its offset's
+pattern picks within the 32, by quads under bit 15 or else by masks of and,
+or and exclusive or on the lane; `ds_bpermute_b32` reads the data VGPR's
+value in the lane the address names in bytes. Both read other lanes as the
+lane shuffles do, a lane the console holds inactive giving 0, and make the
+program one of console lanes. `s_barrier` makes the group wait, fencing
+what it shares, and views for writing when the program writes any.
 
 **Scalar memory.** `smem.rs` lowers `s_load_dword` to `_dwordx16` and
 `s_buffer_load_dword` to `_dwordx16`; every result is written without a
@@ -1372,6 +1402,16 @@ zeros, ones, the edges of 16-bit and 8-bit codes, halves of every class
 and a scramble. WARP widens a NaN half to its canonical NaN, where the card
 and the console keep its sign and payload, and a NaN channel may read that
 there. Each refusal must name its reason.
+
+The shared memory tests run a group of one 32-lane wave with 512 bytes of
+LDS. On WARP and on the card every lane must store what it reads of the
+dwords the group wrote before a barrier: its neighbour's dword, pairs at
+two offsets and 64 dwords apart, a 128-bit read; bytes and halves read
+whole, signed and into either half; what each atomic returns and makes on
+a dword of its own, a compare-store, and a counter every lane adds to; 0
+for reads past the LDS, where writes are dropped. On the card, what
+swizzles in quads and by masks and a back-permute read of other lanes.
+Each refusal must name its reason.
 
 The atomic tests run on WARP and on the card with a raw buffer for writing
 in the host's heap. Every lane must store the old value each operation

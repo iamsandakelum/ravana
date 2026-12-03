@@ -11,7 +11,7 @@ use super::{LowerInput, LowerOutput, Refusal, lower_program};
 use crate::dxil::tests::signed;
 use crate::emit::binding::{UserWord, WordKind};
 use crate::emit::switches::Optimisation;
-use crate::encode::{LITERAL, code, find, int, sop1, sop2, sopc, sopk, sopp, vopc, written};
+use crate::encode::{LITERAL, code, ds, find, int, sop1, sop2, sopc, sopk, sopp, vopc, written};
 use crate::front::ir::Site;
 use crate::isa::effects::Register;
 use crate::native::{self, Dispatch, RootKind, RootParameter, Stage, StageIo};
@@ -803,16 +803,18 @@ fn refuses_where_needed() {
             reason: "v_cmp_eq_f64"
         })
     );
-    let barrier = [
+    let [head, tail] = ds("ds_write_b32", 0, 1, 0);
+    let store = [
         sop1("s_mov_b32", D, int(1)),
-        sopp("s_barrier", 0),
+        head,
+        tail,
         sopp("s_endpgm", 0),
     ];
     assert_eq!(
-        lowered(&compute(&barrier), LowerSwitches::default()).map(|_| ()),
+        lowered(&compute(&store), LowerSwitches::default()).map(|_| ()),
         Err(Refusal {
             offset: 4,
-            reason: "s_barrier"
+            reason: "LDS the program does not allocate"
         })
     );
 }
