@@ -1,6 +1,7 @@
 //! Scalar memory. A load of descriptors from a table or a heap makes
 //! nothing: an instruction using a descriptor makes its handle where it
-//! uses it, and the loaded dwords are missing as numbers. A load whose
+//! uses it, and the loaded dwords are numbers only where the program reads
+//! them as sizes, which the host view gives. A load whose
 //! address lies in the program's code reads the constant table the
 //! compiler put after the code. A scalar buffer load reads its dwords
 //! through the constant buffer or raw buffer its descriptor names, or
@@ -11,6 +12,7 @@ use std::collections::BTreeMap;
 
 use super::attempt::{Attempt, Form};
 use super::descriptor::Need;
+use super::sized::AS_DATA;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Predicate};
 use crate::front::ir::Op;
@@ -26,9 +28,6 @@ const SCALAR_BUFFER: &str = "a scalar buffer load";
 /// Why a scalar buffer load whose descriptor the trace does not follow is
 /// refused.
 const UNTRACKED: &str = "an untracked descriptor";
-
-/// Why the dwords of a descriptor load are missing as numbers.
-const AS_DATA: &str = "a descriptor read only as data";
 
 /// Why a constant table is refused when no address lies in the code.
 const CODE_TABLE: &str = "a code table";
@@ -66,12 +65,16 @@ impl Attempt<'_> {
     pub(super) fn smem(&mut self, op: &Op) -> Result<(), &'static str> {
         let name = op.machine.name();
         let memory = op.fields.memory.ok_or(name)?;
-        let words = if let Some(width) = name.strip_prefix("s_buffer_load_") {
+        let forms: Vec<Form> = if let Some(width) = name.strip_prefix("s_buffer_load_") {
             let count = dwords(width).ok_or(SCALAR_BUFFER)?;
-            Some(self.scalar_buffer_load(op, &memory, count)?)
+            let words = self.scalar_buffer_load(op, &memory, count)?;
+            words.into_iter().map(Form::Number).collect()
         } else if let Some(width) = name.strip_prefix("s_load_") {
             let count = dwords(width).ok_or(name)?;
-            self.scalar_load(count)?
+            match self.scalar_load(count)? {
+                Some(words) => words.into_iter().map(Form::Number).collect(),
+                None => self.descriptor_words(op, count),
+            }
         } else {
             return Err(name);
         };
@@ -79,13 +82,11 @@ impl Attempt<'_> {
             return Err(name);
         };
         for &(register, value) in &op.writes {
-            let form = match &words {
-                Some(words) => usize::from(register.0)
-                    .checked_sub(usize::from(code))
-                    .and_then(|place| words.get(place))
-                    .map_or(Form::Missing(AS_DATA), |&word| Form::Number(word)),
-                None => Form::Missing(AS_DATA),
-            };
+            let form = usize::from(register.0)
+                .checked_sub(usize::from(code))
+                .and_then(|place| forms.get(place))
+                .copied()
+                .unwrap_or(Form::Missing(AS_DATA));
             self.set(value, form);
         }
         Ok(())

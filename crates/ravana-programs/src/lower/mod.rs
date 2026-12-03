@@ -60,6 +60,9 @@ mod scalar;
 mod shuffle;
 #[cfg(test)]
 mod shuffle_tests;
+mod sized;
+#[cfg(test)]
+mod sized_tests;
 mod smem;
 #[cfg(test)]
 mod smem_tests;

@@ -1,0 +1,300 @@
+//! The tests of descriptor dwords read as numbers, on WARP and on the
+//! card, lowered tidied and untidied, the host's heap holding the views at
+//! the slots a descriptor table names. Every lane must store the GFX10
+//! fields of a 2D texture's and a 2D array's descriptor rebuilt from the
+//! host view, the height a bit-field extract takes from them, and a raw
+//! buffer's record count in elements of its stride. What is refused gives
+//! its reason.
+
+use ravana_d3d::{BufferView, TexelFormat, TextureView};
+
+use super::card::{
+    Entry, HeapView, Held, LANES, LOADED, STORED, gpus, lane_program, lanes_ran_in_heap, lowered,
+    table_program, validated_with,
+};
+use super::options::{HostFacts, LowerSwitches};
+use crate::encode::{LITERAL, int, mimg, mubuf, smem, sop1, sop2, vgpr, vop1};
+use crate::native::ResourceKind;
+
+/// The heap slot the table starts at.
+const TABLE: u32 = 2;
+
+/// The user data: the table's start in the heap, in bytes of console
+/// descriptors, at user dword 6.
+const USER_DATA: [u32; 8] = [0, 0, 0, 0, 0, 0, TABLE * 32, 0];
+
+/// The SGPRs the table's address is built in.
+const ADDRESS: u32 = 12;
+
+/// The first SGPR the descriptors are loaded into, eight each.
+const DESCRIPTORS: u32 = 16;
+
+/// The SGPR a bit-field extract writes.
+const EXTRACTED: u32 = 40;
+
+/// The VGPRs a lane's texel is made in.
+const AT: u32 = 14;
+
+/// The second block of VGPRs stored.
+const SECOND: u32 = STORED + 4;
+
+/// The third block of VGPRs stored.
+const THIRD: u32 = 18;
+
+/// The width and height of the textures.
+const SIDE: u32 = 8;
+
+/// The levels of the textures.
+const LEVELS: u32 = 4;
+
+/// The dimension of a 2D texture.
+const FLAT: u32 = 1;
+
+/// The dimension of a 2D array.
+const ARRAY: u32 = 5;
+
+/// The texels of `layers` layers of each level, four floats a texel, all
+/// 0.
+fn levels(layers: u32) -> Vec<Vec<u8>> {
+    (0..LEVELS)
+        .map(|level| {
+            let side = SIDE >> level;
+            vec![0; usize::try_from(side * side * layers * 16).unwrap()]
+        })
+        .collect()
+}
+
+/// The words loading the descriptors of `count` entries of the table, eight
+/// SGPRs each.
+fn loaded(count: u32) -> Vec<u32> {
+    let mut words = vec![
+        sop1("s_mov_b32", ADDRESS, 6),
+        sop1("s_mov_b32", ADDRESS + 1, int(0)),
+    ];
+    for entry in 0..count {
+        words.extend(smem(
+            "s_load_dwordx8",
+            DESCRIPTORS + 8 * entry,
+            ADDRESS,
+            32 * entry,
+        ));
+    }
+    words
+}
+
+/// The words moving dwords 1 to 4 of entry `entry`'s descriptor into the
+/// four VGPRs from `to`.
+fn fields(entry: u32, to: u32) -> Vec<u32> {
+    (0..4)
+        .map(|dword| vop1("v_mov_b32", to + dword, DESCRIPTORS + 8 * entry + 1 + dword))
+        .collect()
+}
+
+/// The image load of entry `entry` at the lane's texel into the VGPRs
+/// from `data`, of dimension `dim`: the use that says what it is.
+fn used_by_image(entry: u32, data: u32, dim: u32) -> Vec<u32> {
+    let [head, tail] = mimg("image_load", data, AT, DESCRIPTORS + 8 * entry, 0);
+    vec![
+        (head & !(0x7 << 3) & !(0xF << 8)) | (dim << 3) | (0x1 << 8),
+        tail,
+    ]
+}
+
+/// The fields a 2D texture of `levels` levels, or a 2D array of `layers`
+/// layers where `array`, of [`SIDE`] square, has in dwords 1 to 4.
+fn image_fields(levels: u32, layers: u32, array: bool) -> [u32; 4] {
+    let (w, h) = (SIDE - 1, SIDE - 1);
+    let kind = if array { 13 } else { 9 };
+    let depth = if array { layers - 1 } else { 0 };
+    [
+        w << 30,
+        ((w >> 2) & 0x3FFF) | (h << 14),
+        0xFAC | ((levels - 1) << 16) | (kind << 28),
+        depth,
+    ]
+}
+
+/// Checks that every lane of `body` through a table of `entries`, the heap
+/// holding `views`, stores `expected` from three blocks of VGPRs.
+fn check(body: &[u32], entries: &[Entry], views: &[HeapView<'_>], expected: [u32; 12]) {
+    let words = lane_program(body, &[STORED, SECOND, THIRD], None);
+    let native = table_program(&words, entries, false);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let lanes: Vec<[u32; 4]> = (0..LANES).map(|lane| [0, lane, 0, 0]).collect();
+    for mut gpu in gpus() {
+        let ran = lanes_ran_in_heap(&mut gpu, &output, &USER_DATA, (&lanes, 3), views);
+        for (got, lane) in ran.iter().zip(0..) {
+            assert_eq!(got.as_slice(), expected.as_slice(), "lane {lane}");
+        }
+    }
+}
+
+/// The sizes of a 2D texture of four levels and a 2D array of two layers,
+/// their dwords 1 to 4 as an image load uses them, and the height a
+/// bit-field extract of dword 2 takes.
+#[test]
+fn image_sizes_read_as_numbers() {
+    let flat = levels(1);
+    let layered = levels(2);
+    let views = [
+        HeapView {
+            slot: TABLE,
+            writable: false,
+            held: Held::Levels(
+                TexelFormat::Rgba32Float,
+                [SIDE, SIDE, 1],
+                TextureView::Single,
+                &flat,
+            ),
+        },
+        HeapView {
+            slot: TABLE + 1,
+            writable: false,
+            held: Held::Levels(
+                TexelFormat::Rgba32Float,
+                [SIDE, SIDE, 2],
+                TextureView::Array,
+                &layered,
+            ),
+        },
+    ];
+    let entries = [(ResourceKind::Srv, 0, 0), (ResourceKind::Srv, 8, 0)];
+    let body = [
+        loaded(2),
+        vec![
+            vop1("v_mov_b32", AT, int(0)),
+            vop1("v_mov_b32", AT + 1, int(0)),
+            vop1("v_mov_b32", AT + 2, int(0)),
+        ],
+        used_by_image(0, THIRD + 2, FLAT),
+        used_by_image(1, THIRD + 3, ARRAY),
+        fields(0, STORED),
+        fields(1, SECOND),
+        vec![
+            sop2("s_bfe_u32", EXTRACTED, DESCRIPTORS + 2, LITERAL),
+            0x0010_000E,
+            sop2("s_add_u32", EXTRACTED, EXTRACTED, int(1)),
+            vop1("v_mov_b32", THIRD, EXTRACTED),
+            vop1("v_mov_b32", THIRD + 1, vgpr(LOADED)),
+            vop1("v_mov_b32", THIRD + 2, int(0)),
+            vop1("v_mov_b32", THIRD + 3, int(0)),
+        ],
+    ]
+    .concat();
+    let mut expected = [0; 12];
+    expected[..4].copy_from_slice(&image_fields(LEVELS, 1, false));
+    expected[4..8].copy_from_slice(&image_fields(LEVELS, 2, true));
+    expected[8] = SIDE;
+    check(&body, &entries, &views, expected);
+}
+
+/// A raw buffer's record count, read from dword 2 as a buffer load uses
+/// it: its bytes over its table entry's stride of 16.
+#[test]
+fn buffer_record_count_read_as_a_number() {
+    let dwords: Vec<u32> = (0..64).collect();
+    let views = [HeapView {
+        slot: TABLE,
+        writable: false,
+        held: Held::Buffer(BufferView::Raw, &dwords),
+    }];
+    let entries = [(ResourceKind::Srv, 0, 16)];
+    let body = [
+        vec![
+            sop1("s_mov_b32", ADDRESS, 6),
+            sop1("s_mov_b32", ADDRESS + 1, int(0)),
+        ],
+        smem("s_load_dwordx4", DESCRIPTORS, ADDRESS, 0).to_vec(),
+        mubuf("buffer_load_dword", THIRD, LOADED, DESCRIPTORS, int(0), 0).to_vec(),
+        vec![
+            vop1("v_mov_b32", STORED, DESCRIPTORS + 2),
+            vop1("v_mov_b32", THIRD, int(0)),
+        ],
+    ]
+    .concat();
+    check(
+        &body,
+        &entries,
+        &views,
+        [16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    );
+}
+
+/// The sizes of descriptors nothing uses: a 2D texture's dwords 1 to 3,
+/// and a raw buffer's record count over its entry's stride of 16.
+#[test]
+fn sizes_of_descriptors_nothing_uses() {
+    let flat = levels(1);
+    let dwords: Vec<u32> = (0..64).collect();
+    let views = [
+        HeapView {
+            slot: TABLE,
+            writable: false,
+            held: Held::Levels(
+                TexelFormat::Rgba32Float,
+                [SIDE, SIDE, 1],
+                TextureView::Single,
+                &flat,
+            ),
+        },
+        HeapView {
+            slot: TABLE + 1,
+            writable: false,
+            held: Held::Buffer(BufferView::Raw, &dwords),
+        },
+    ];
+    let entries = [(ResourceKind::Srv, 0, 0), (ResourceKind::Srv, 8, 16)];
+    let body = [
+        vec![
+            sop1("s_mov_b32", ADDRESS, 6),
+            sop1("s_mov_b32", ADDRESS + 1, int(0)),
+        ],
+        smem("s_load_dwordx8", DESCRIPTORS, ADDRESS, 0).to_vec(),
+        smem("s_load_dwordx4", DESCRIPTORS + 8, ADDRESS, 32).to_vec(),
+        (1..4)
+            .map(|dword| vop1("v_mov_b32", STORED + dword - 1, DESCRIPTORS + dword))
+            .collect(),
+        vec![
+            vop1("v_mov_b32", STORED + 3, DESCRIPTORS + 10),
+            vop1("v_mov_b32", SECOND, int(0)),
+            vop1("v_mov_b32", SECOND + 1, int(0)),
+            vop1("v_mov_b32", SECOND + 2, int(0)),
+            vop1("v_mov_b32", SECOND + 3, int(0)),
+        ],
+        (0..4)
+            .map(|dword| vop1("v_mov_b32", THIRD + dword, int(0)))
+            .collect(),
+    ]
+    .concat();
+    let [first, second, third, _] = image_fields(LEVELS, 1, false);
+    let mut expected = [0; 12];
+    expected[..4].copy_from_slice(&[first, second, third, 16]);
+    check(&body, &entries, &views, expected);
+}
+
+/// What descriptor dwords refuse, by reason: a texture's address read as a
+/// number, and a texture's depth nothing uses it to tell.
+#[test]
+fn refuses_descriptor_dwords_without_a_value() {
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    let cases = [
+        (
+            [
+                loaded(1),
+                used_by_image(0, THIRD, FLAT),
+                vec![vop1("v_mov_b32", STORED, DESCRIPTORS)],
+            ]
+            .concat(),
+            "a descriptor's address or format read as data",
+        ),
+        (
+            [loaded(1), vec![vop1("v_mov_b32", STORED, DESCRIPTORS + 4)]].concat(),
+            "a descriptor read only as data",
+        ),
+    ];
+    for (body, reason) in cases {
+        let words = lane_program(&body, &[STORED], None);
+        let refusal = lowered(&table_program(&words, &entries, false), false).unwrap_err();
+        assert_eq!(refusal.reason, reason);
+    }
+}

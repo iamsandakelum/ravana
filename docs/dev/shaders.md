@@ -1215,6 +1215,34 @@ before its start, reads its last. A program with no address in its code has
 no table, "a code table", and one whose least address is past the code is
 refused as "a code table past the code".
 
+**Descriptor sizes.** The console's compiler takes sizes from a
+descriptor's bits instead of asking the hardware: HLSL's `GetDimensions` is
+an `s_bfe_u32` of a texture descriptor's dwords or a buffer descriptor's
+record count. `sized.rs` makes such dwords numbers where the descriptor is
+loaded, for the dwords some instruction reads other than as a descriptor,
+joins followed. The first instruction using the descriptor, one other than
+a scalar load if there is one, says what it is: an image of its dimension,
+for writing where it stores or the entry is a UAV, or a buffer of its table
+entry's stride, typed for a typed access. Nothing using it, a whole load of
+eight dwords with some of dwords 1 to 3 read but not dword 4 is a 2D
+texture, the title reading the sizes of 2D textures only, and one of four
+dwords with dword 2 read is a raw buffer. The view's handle is made at the
+load and its dimensions asked there, at level 0 for a texture to read:
+
+| Dword | Image, with w, h, d, L the width, height, depth or layers, levels less one | Buffer |
+|---|---|---|
+| 1 | w's low two bits at the top | |
+| 2 | the rest of w, then h from bit 14 | the record count: the view's size, over the entry's stride for a raw view of elements |
+| 3 | the identity swizzle `0xFAC`, L from bit 16, the type from bit 28 | |
+| 4 | d | |
+
+A view for writing has one level; a 1D image has no height and a 2D one no
+depth, and a 1D array's layers are its depth. An address or a format has no
+host value and stays missing, "a descriptor's address or format read as
+data", and so does every dword of a load nothing tells the kind of, "a
+descriptor read only as data". A constant buffer's descriptor, a cube's
+and a multisampled image's are refused when read as numbers.
+
 **Words the host fills.** Some values exist only once the host binds the
 program. Each is a user word past the layout's own dwords, listed in the
 program's user data with what it holds, and the host writes it beside the
@@ -1334,6 +1362,13 @@ zeros, ones, the edges of 16-bit and 8-bit codes, halves of every class
 and a scramble. WARP widens a NaN half to its canonical NaN, where the card
 and the console keep its sign and payload, and a NaN channel may read that
 there. Each refusal must name its reason.
+
+The size tests run on WARP and on the card. Every lane must store the
+fields of a 2D texture of four levels and of a 2D array of two layers an
+image load uses, rebuilt from the host views, the height a bit-field
+extract takes from them, a raw buffer's record count over its entry's
+stride, and the same sizes of a texture and a buffer nothing uses. Each
+refusal must name its reason.
 
 The join tests run on WARP and on the card with two raw buffers in the
 host's heap. Every lane must store what it reads through the table entry a

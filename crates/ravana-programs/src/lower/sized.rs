@@ -1,0 +1,402 @@
+//! Descriptor dwords a program reads as numbers: the sizes the console's
+//! compiler takes from a descriptor's bits instead of asking the hardware,
+//! an image's width, height, depth or layers and levels, a buffer's record
+//! count. The instruction using the descriptor says what it is; the host
+//! view's dimensions, asked where the descriptor is loaded, are rebuilt in
+//! the GFX10 fields. A dword the host has no value for, an address or a
+//! format, stays missing, and so does every dword of a load nothing reads
+//! as a number.
+
+use super::attempt::{Attempt, Form};
+use super::descriptor::Need;
+use super::image::Shape;
+use crate::dxil::{self, Binary};
+use crate::front::ir::{Op, Site, Value};
+use crate::isa::Encoding;
+use crate::isa::effects::Register;
+use crate::isa::fields::Field;
+use crate::native::ResourceKind;
+use crate::trace::{Role, Source};
+
+/// Why the dwords of a descriptor load nothing uses as a descriptor are
+/// missing as numbers.
+pub(super) const AS_DATA: &str = "a descriptor read only as data";
+
+/// Why a descriptor dword the host has no value for is missing.
+const NO_VALUE: &str = "a descriptor's address or format read as data";
+
+/// Why a constant buffer's descriptor read as a number is missing.
+const CONSTANT: &str = "a constant buffer's descriptor read as data";
+
+/// Why a descriptor some other instruction uses, read as a number, is
+/// missing.
+const OTHER_USE: &str = "a scalar memory read as data";
+
+/// Why a cube's or a multisampled image's descriptor read as a number is
+/// missing.
+const DIMENSION: &str = "an image dimension (cube or MSAA)";
+
+/// The dwords of an image descriptor.
+const IMAGE_DWORDS: u32 = 8;
+
+/// The dwords of a buffer descriptor.
+const BUFFER_DWORDS: u32 = 4;
+
+/// The identity channel swizzle of an image descriptor's dword 3.
+const IDENTITY: u32 = 0xFAC;
+
+/// What a descriptor is, as its use says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sized {
+    /// An image of this shape, for writing where `unordered`.
+    Image {
+        /// Its shape.
+        shape: Shape,
+        /// Whether its view is one for writing.
+        unordered: bool,
+    },
+    /// A buffer of elements of `stride` bytes, read raw unless `typed`.
+    Buffer {
+        /// The bytes of an element; 0 or 1 for bytes.
+        stride: u32,
+        /// Whether its view is typed.
+        typed: bool,
+        /// Whether its view is one for writing.
+        unordered: bool,
+    },
+}
+
+impl<'a> Attempt<'a> {
+    /// The forms of the `count` dwords the descriptor load `op` writes, by
+    /// place: where some instruction reads a dword as a number, the field
+    /// the host view's dimensions give it, or why there is none; missing
+    /// for a dword nothing reads as a number.
+    pub(super) fn descriptor_words(&mut self, op: &Op, count: u8) -> Vec<Form> {
+        let mut forms = vec![Form::Missing(AS_DATA); usize::from(count)];
+        let read = self.numbers_read(op);
+        if !read.iter().any(|&read| read) {
+            return forms;
+        }
+        let site = self.site;
+        let mut done = vec![false; usize::from(count)];
+        for first in 0..u32::from(count) {
+            let at = usize::try_from(first).unwrap_or(usize::MAX);
+            if done.get(at).copied().unwrap_or(true) {
+                continue;
+            }
+            let Some(sized) = self
+                .use_of(site, first)
+                .or_else(|| self.unused_kind(site, first, (count, &read)).map(Ok))
+            else {
+                continue;
+            };
+            let span = match sized {
+                Ok(Sized::Image { .. }) => IMAGE_DWORDS,
+                _ => BUFFER_DWORDS,
+            };
+            let fields = match sized {
+                Ok(sized) => self.fields(site, first, sized),
+                Err(reason) => Err(reason),
+            };
+            for dword in 0..span {
+                let place = usize::try_from(first + dword).unwrap_or(usize::MAX);
+                let (Some(slot), Some(taken)) = (forms.get_mut(place), done.get_mut(place)) else {
+                    continue;
+                };
+                *taken = true;
+                if !read.get(place).copied().unwrap_or(false) {
+                    continue;
+                }
+                *slot = match &fields {
+                    Ok(fields) => fields
+                        .get(usize::try_from(dword).unwrap_or(usize::MAX))
+                        .copied()
+                        .flatten()
+                        .map_or(Form::Missing(NO_VALUE), Form::Number),
+                    Err(reason) => Form::Missing(reason),
+                };
+            }
+        }
+        forms
+    }
+
+    /// Which of the dwords `op` writes some instruction reads as a number:
+    /// anywhere but as a memory instruction's descriptor, joins followed.
+    fn numbers_read(&self, op: &Op) -> Vec<bool> {
+        let mut origin: Vec<(Value, usize)> = op
+            .writes
+            .iter()
+            .enumerate()
+            .map(|(place, &(_, value))| (value, place))
+            .collect();
+        let mut grown = true;
+        while grown {
+            grown = false;
+            for phi in self.ir.blocks.iter().flat_map(|block| &block.phis) {
+                if origin.iter().any(|&(value, _)| value == phi.value) {
+                    continue;
+                }
+                let joined = phi.arguments.iter().find_map(|argument| {
+                    origin
+                        .iter()
+                        .find(|&&(value, _)| value == *argument)
+                        .map(|&(_, place)| place)
+                });
+                if let Some(place) = joined {
+                    origin.push((phi.value, place));
+                    grown = true;
+                }
+            }
+        }
+        let mut read = vec![false; op.writes.len()];
+        for other in self.ir.blocks.iter().flat_map(|block| &block.ops) {
+            for &(register, value) in &other.reads {
+                let Some(&(_, place)) = origin.iter().find(|&&(known, _)| known == value) else {
+                    continue;
+                };
+                if !descriptor_operand(other, register)
+                    && let Some(slot) = read.get_mut(place)
+                {
+                    *slot = true;
+                }
+            }
+        }
+        read
+    }
+
+    /// What the descriptor the load at `load` reads from its dword `first`
+    /// is, as the first instruction using it says, one other than a
+    /// scalar load if there is one; none where nothing uses it there.
+    ///
+    /// # Errors
+    ///
+    /// Returns why a use says nothing the host can size.
+    fn use_of(&self, load: Site, first: u32) -> Option<Result<Sized, &'static str>> {
+        let uses: Vec<Site> = self
+            .trace
+            .descriptors
+            .iter()
+            .filter(|descriptor| {
+                descriptor.role == Role::Resource && reaches(&descriptor.source, load, first)
+            })
+            .map(|descriptor| descriptor.site)
+            .collect();
+        let pick = uses
+            .iter()
+            .copied()
+            .find(|&site| self.op_at(site).machine.encoding != Encoding::Smem)
+            .or_else(|| uses.first().copied())?;
+        let source = Source::Loaded { load, first };
+        let kind = self.used(&source).map(|binding| binding.kind);
+        let stride = self.used(&source).map_or(0, |binding| binding.stride);
+        let using = self.op_at(pick);
+        let name = using.machine.name();
+        let writes = name.contains("store") || name.contains("atomic");
+        let unordered = writes || kind == Some(ResourceKind::Uav);
+        Some(match using.machine.encoding {
+            Encoding::Mimg if name.starts_with("image_bvh") => Ok(Sized::Buffer {
+                stride: 0,
+                typed: false,
+                unordered,
+            }),
+            Encoding::Mimg => {
+                let dim = using.fields.memory.map_or(u8::MAX, |memory| memory.dim);
+                Shape::of(dim, false)
+                    .map(|shape| Sized::Image { shape, unordered })
+                    .ok_or(DIMENSION)
+            }
+            Encoding::Mubuf | Encoding::Mtbuf if kind == Some(ResourceKind::Cbv) => Err(CONSTANT),
+            Encoding::Mubuf | Encoding::Mtbuf => Ok(Sized::Buffer {
+                stride,
+                typed: name.starts_with("buffer_load_format")
+                    || name.starts_with("buffer_store_format"),
+                unordered,
+            }),
+            Encoding::Smem if kind == Some(ResourceKind::Srv) => Ok(Sized::Buffer {
+                stride,
+                typed: false,
+                unordered: false,
+            }),
+            Encoding::Smem => Err(CONSTANT),
+            _ => Err(OTHER_USE),
+        })
+    }
+
+    /// What the descriptor the load at `load` reads from its dword `first`
+    /// is when nothing uses it, which dwords of the load's `count` are
+    /// `read` as numbers telling: a whole load of eight dwords, some of
+    /// dwords 1 to 4 read but not dword 4, a 2D texture, the title reading
+    /// the sizes of 2D textures only; of four dwords with dword 2 read, a
+    /// raw buffer of its table entry's stride. None for a load each lane
+    /// copies, one a sampler is taken from, an entry of another kind than
+    /// a view, and anything else.
+    fn unused_kind(&self, load: Site, first: u32, (count, read): (u8, &[bool])) -> Option<Sized> {
+        if first != 0 || self.trace.lane_copied.contains(&load) {
+            return None;
+        }
+        let sampled = self.trace.descriptors.iter().any(|descriptor| {
+            descriptor.role == Role::Sampler && reaches(&descriptor.source, load, first)
+        });
+        if sampled {
+            return None;
+        }
+        let used = self.used(&Source::Loaded { load, first });
+        let kind = used.map(|binding| binding.kind);
+        if !matches!(kind, None | Some(ResourceKind::Srv | ResourceKind::Uav)) {
+            return None;
+        }
+        let unordered = kind == Some(ResourceKind::Uav);
+        let is_read = |dword: usize| read.get(dword).copied().unwrap_or(false);
+        match u32::from(count) {
+            IMAGE_DWORDS if (1..=3).any(is_read) && !is_read(4) => Some(Sized::Image {
+                shape: Shape::of(1, false)?,
+                unordered,
+            }),
+            BUFFER_DWORDS if is_read(2) => Some(Sized::Buffer {
+                stride: used.map_or(0, |binding| binding.stride),
+                typed: false,
+                unordered,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The instruction at `site`.
+    fn op_at(&self, site: Site) -> &'a Op {
+        let ir = self.ir;
+        &ir.blocks[site.block].ops[site.op]
+    }
+
+    /// The fields of the descriptor the load at `load` reads from its dword
+    /// `first`, sized as `sized` says, from its dword on: an image's dwords
+    /// 1 to 4, a buffer's record count in dword 2; none for the others.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the view cannot be had.
+    fn fields(
+        &mut self,
+        load: Site,
+        first: u32,
+        sized: Sized,
+    ) -> Result<Vec<Option<dxil::Value>>, &'static str> {
+        match sized {
+            Sized::Image { shape, unordered } => {
+                let need = Need::Texture {
+                    kind: shape.kind,
+                    unordered,
+                };
+                let handle = self.loaded(load, first, need)?;
+                let level = if unordered {
+                    self.out.module.undef(self.out.types.int)
+                } else {
+                    self.int(0)
+                };
+                let dimensions = self.size_of(handle, level);
+                Ok(self.image_fields(dimensions, shape, unordered))
+            }
+            Sized::Buffer {
+                stride,
+                typed,
+                unordered,
+            } => {
+                let need = if typed {
+                    Need::Typed { unordered }
+                } else {
+                    Need::Raw { unordered }
+                };
+                let handle = self.loaded(load, first, need)?;
+                let undefined = self.out.module.undef(self.out.types.int);
+                let dimensions = self.size_of(handle, undefined);
+                let mut size = self.out.module.extract(self.current, dimensions, 0);
+                if !typed && stride > 1 {
+                    let stride = self.int(stride);
+                    size = self.binary(Binary::UDiv, size, stride);
+                }
+                Ok(vec![None, None, Some(size), None])
+            }
+        }
+    }
+
+    /// An image's dwords 0 to 4 from the host view's `dimensions`, of
+    /// `shape`, for writing where `unordered`: with w, h, d and L the
+    /// width, height, depth or layers and levels less one, dword 1 holds
+    /// w's low two bits at its top, dword 2 the rest of w then h, dword 3
+    /// the identity swizzle, L and the type, dword 4 d. A view for writing
+    /// has one level; a kind without a height or depth has 1.
+    fn image_fields(
+        &mut self,
+        dimensions: dxil::Value,
+        shape: Shape,
+        unordered: bool,
+    ) -> Vec<Option<dxil::Value>> {
+        let one = self.int(1);
+        let field = |attempt: &mut Self, index: u32| {
+            let value = attempt
+                .out
+                .module
+                .extract(attempt.current, dimensions, index);
+            attempt.binary(Binary::Sub, value, one)
+        };
+        let width = field(self, 0);
+        let zero = self.int(0);
+        let (height, depth, kind) = match shape.kind {
+            1 => (zero, zero, 8),
+            2 => (field(self, 1), zero, 9),
+            4 => (field(self, 1), field(self, 2), 10),
+            6 => (zero, field(self, 1), 12),
+            _ => (field(self, 1), field(self, 2), 13),
+        };
+        let levels = if unordered { zero } else { field(self, 3) };
+        let thirty = self.int(30);
+        let dword1 = self.binary(Binary::Shl, width, thirty);
+        let two = self.int(2);
+        let high = self.binary(Binary::LShr, width, two);
+        let high = self.masked(high, 0x3FFF);
+        let fourteen = self.int(14);
+        let tall = self.binary(Binary::Shl, height, fourteen);
+        let dword2 = self.binary(Binary::Or, high, tall);
+        let sixteen = self.int(16);
+        let last = self.binary(Binary::Shl, levels, sixteen);
+        let fixed = self.int(IDENTITY | (kind << 28));
+        let dword3 = self.binary(Binary::Or, fixed, last);
+        vec![None, Some(dword1), Some(dword2), Some(dword3), Some(depth)]
+    }
+}
+
+/// Whether some leaf of `source` is the load at `load` from its dword
+/// `first`.
+fn reaches(source: &Source, load: Site, first: u32) -> bool {
+    match source {
+        Source::Loaded {
+            load: leaf,
+            first: dword,
+        } => *leaf == load && *dword == first,
+        Source::Join { edges, .. } => edges.iter().any(|edge| reaches(edge, load, first)),
+        Source::LaneJoin { edges, .. } => edges
+            .iter()
+            .flatten()
+            .any(|edge| reaches(edge, load, first)),
+        Source::Select { set, clear, .. } | Source::Lanes { set, clear, .. } => {
+            reaches(set, load, first) || reaches(clear, load, first)
+        }
+        Source::Constant(_) | Source::Built { .. } | Source::Fetched { .. } => false,
+    }
+}
+
+/// Whether `op` reads `register` as a memory instruction's descriptor.
+fn descriptor_operand(op: &Op, register: Register) -> bool {
+    let Some(memory) = op.fields.memory else {
+        return false;
+    };
+    [memory.rsrc, memory.sampler]
+        .into_iter()
+        .flatten()
+        .any(|field| match field {
+            Field::Scalar { code, dwords } => {
+                let first = u16::from(code);
+                (first..first + u16::from(dwords)).contains(&register.0)
+            }
+            _ => false,
+        })
+}
