@@ -422,3 +422,31 @@ fn compute_waves_read_their_lanes() {
         }
     }
 }
+
+/// A mesh program asking whether a value is alike in its wave the console
+/// compiler's way, to take a scalar path when it is, reads the mask as its
+/// host wave's ballot: each thread stores its own value, its index's low
+/// bit, whichever path its host wave takes.
+#[test]
+fn mesh_waves_ask_whether_values_are_alike() {
+    let body = [
+        vec![
+            vop2("v_and_b32", VALUE, int(1), THREAD),
+            vop1("v_readfirstlane_b32", READ, vgpr(VALUE)),
+            vopc("v_cmp_eq_u32", READ, VALUE),
+            sop2("s_xor_b64", CHOSEN, VCC_LOW, EXEC_LOW),
+            sop1("s_bcnt1_i32_b64", CHOSEN, CHOSEN),
+            sopp("s_cbranch_scc1", 2),
+            vop1("v_mov_b32", STORED, READ),
+            sopp("s_branch", 1),
+            vop1("v_mov_b32", STORED, vgpr(VALUE)),
+        ],
+        mubuf("buffer_store_dword", STORED, PLACE, DESCRIPTOR, int(0), 0).to_vec(),
+    ]
+    .concat();
+    for dwords in ran_words(&framed(&body)) {
+        for (thread, &got) in (0_u32..).zip(&dwords) {
+            assert_eq!(got, thread & 1, "thread {thread}");
+        }
+    }
+}

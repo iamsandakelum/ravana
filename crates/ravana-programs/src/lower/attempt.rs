@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::ballot::{host_wave_read, reads_mask_number};
+use super::ballot::{host_wave_read, reads_mask_number, uniform_test};
 use super::cross::reads_lanes;
 use super::exchange::reserve_exchanges;
 use super::joined::IndexJoin;
@@ -99,10 +99,6 @@ pub(super) struct DataJoin {
 
 /// One attempt's state.
 #[derive(Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent facts about the program being lowered"
-)]
 pub(super) struct Attempt<'a> {
     /// The native program.
     pub(super) native: &'a native::Program,
@@ -183,9 +179,9 @@ pub(super) struct Attempt<'a> {
     /// The host wave's ballot's first two words for each lane mask a
     /// vertex or pixel program reads as a number, by its low dword.
     pub(super) host_ballots: FastMap<Value, [dxil::Value; 2]>,
-    /// Whether a vertex or pixel program reads a lane mask as the host
-    /// wave's ballot somewhere.
-    pub(super) host_masks: bool,
+    /// The values instructions read as masks the host wave's ballot gives,
+    /// with the arguments of the joins among them.
+    pub(super) host_mask_reads: FastSet<Value>,
     /// The masks and SCCs whose number or bit is being made.
     pub(super) balloting: FastSet<Value>,
     /// The words of each immediate sampler and whether it compares, by
@@ -234,6 +230,32 @@ pub(super) struct Attempt<'a> {
     pub(super) choices: Vec<Vec<[u32; 4]>>,
 }
 
+/// The values a program of `stage` reads as lane masks its host wave's
+/// ballot gives: those a vertex or pixel program's counts, first lanes,
+/// counts below and equalities read, or a mesh program's test of whether a
+/// value is alike in the wave; and the arguments of every join among them.
+fn host_mask_reads(stage: Stage, ir: &Program, lanes: &LaneForm, defs: &[Def]) -> FastSet<Value> {
+    let mut read = FastSet::default();
+    for op in ir.blocks.iter().flat_map(|block| &block.ops) {
+        let host = host_wave_read(stage, op.machine.name()) && reads_mask_number(op, lanes);
+        if host || (stage == Stage::Ms && uniform_test(ir, defs, op)) {
+            read.extend(op.reads.iter().map(|&(_, value)| value));
+        }
+    }
+    let mut grown = true;
+    while grown {
+        grown = false;
+        for phi in ir.blocks.iter().flat_map(|block| &block.phis) {
+            if read.contains(&phi.value) {
+                for &argument in &phi.arguments {
+                    grown |= read.insert(argument);
+                }
+            }
+        }
+    }
+    read
+}
+
 impl<'a> Attempt<'a> {
     /// A fresh attempt at the program `input` names, with the joins in
     /// `missing` missing from the start, its host lanes the console's where
@@ -273,6 +295,7 @@ impl<'a> Attempt<'a> {
             out.reserve_shared(native.lds_bytes / 4);
         }
         let defs = ir.defs();
+        let host_mask_reads = host_mask_reads(native.stage, ir, &prepared.lanes, &defs);
         let group = match &native.io {
             StageIo::Compute(dispatch) => Some(dispatch.threads),
             _ => mesh.map(|outputs| outputs.threads),
@@ -340,10 +363,7 @@ impl<'a> Attempt<'a> {
             heap_handles: FastMap::default(),
             ballots: FastMap::default(),
             host_ballots: FastMap::default(),
-            host_masks: ir.blocks.iter().flat_map(|block| &block.ops).any(|op| {
-                host_wave_read(native.stage, op.machine.name())
-                    && reads_mask_number(op, &prepared.lanes)
-            }),
+            host_mask_reads,
             balloting: FastSet::default(),
             sampler_slots: Vec::new(),
         })
