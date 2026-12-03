@@ -6,6 +6,7 @@
 //! keeps the title's order, or the raw twin of that slot.
 
 use super::attempt::{Attempt, Form};
+use super::joined::BY_FLOW;
 use crate::dxil::op::properties;
 use crate::dxil::{self, Binary, Predicate};
 use crate::emit::binding::HostWord;
@@ -54,9 +55,6 @@ const LAST_STRIDE: u32 = (1 << 21) - 1;
 
 /// The bits of a stride word that hold the stride.
 const STRIDE_BITS: u32 = (1 << 30) - 1;
-
-/// Why a descriptor chosen by control flow is refused.
-const BY_FLOW: &str = "a descriptor chosen by control flow";
 
 /// Why a descriptor chosen by a condition is refused.
 const BY_CONDITION: &str = "a descriptor chosen by a condition";
@@ -187,7 +185,7 @@ impl<'a> Attempt<'a> {
     /// loaded from memory or chosen by control flow or a condition.
     pub(super) fn resource(
         &mut self,
-        source: &Source,
+        source: &'a Source,
         need: Need,
     ) -> Result<Resource, &'static str> {
         match source {
@@ -198,7 +196,11 @@ impl<'a> Attempt<'a> {
                 offset: None,
             }),
             Source::Fetched { .. } => Err(LOADED),
-            Source::Join { .. } | Source::LaneJoin { .. } => Err(BY_FLOW),
+            Source::Join { .. } => Ok(Resource {
+                handle: self.joined_view(source, need)?,
+                offset: None,
+            }),
+            Source::LaneJoin { .. } => Err(BY_FLOW),
             Source::Select { .. } | Source::Lanes { .. } => Err(BY_CONDITION),
         }
     }
@@ -228,7 +230,8 @@ impl<'a> Attempt<'a> {
             Source::Loaded { load, first } => self.heap_sampler(*load, *first, comparison),
             Source::Built { .. } => Err(BUILT_SAMPLER),
             Source::Fetched { .. } => Err(LOADED),
-            Source::Join { .. } | Source::LaneJoin { .. } => Err(BY_FLOW),
+            Source::Join { .. } => self.joined_sampler(source, comparison),
+            Source::LaneJoin { .. } => Err(BY_FLOW),
             Source::Select { .. } | Source::Lanes { .. } => Err(BY_CONDITION),
         }
     }
@@ -370,26 +373,13 @@ impl<'a> Attempt<'a> {
     ///
     /// Refuses a load from anything but a table or a heap and a structured
     /// view, and returns why the index cannot be had.
-    fn loaded(&mut self, load: Site, first: u32, need: Need) -> Result<dxil::Value, &'static str> {
-        let described = match need {
-            Need::Raw { unordered: false } => [properties::RAW_BUFFER, 0],
-            Need::Raw { unordered: true } => [properties::RAW_BUFFER | properties::WRITABLE, 0],
-            Need::Constant => [properties::CONSTANT_BUFFER, CONSTANT_BYTES],
-            Need::Typed { unordered: false } => [properties::TYPED_BUFFER, properties::FOUR_FLOATS],
-            Need::Typed { unordered: true } => [
-                properties::TYPED_BUFFER | properties::WRITABLE,
-                properties::FOUR_FLOATS,
-            ],
-            Need::Texture { kind, unordered } => [
-                if unordered {
-                    kind | properties::WRITABLE
-                } else {
-                    kind
-                },
-                properties::FOUR_FLOATS,
-            ],
-            Need::Structured => return Err(STRUCTURED_VIEW),
-        };
+    pub(super) fn loaded(
+        &mut self,
+        load: Site,
+        first: u32,
+        need: Need,
+    ) -> Result<dxil::Value, &'static str> {
+        let described = Self::described(need)?;
         let key = (self.current, load, first, described);
         if let Some(&made) = self.heap_handles.get(&key) {
             return Ok(made);
@@ -414,6 +404,34 @@ impl<'a> Attempt<'a> {
         );
         self.heap_handles.insert(key, handle);
         Ok(handle)
+    }
+
+    /// The resource properties a heap handle declares for an access
+    /// needing `need`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a structured view.
+    pub(super) const fn described(need: Need) -> Result<[u32; 2], &'static str> {
+        Ok(match need {
+            Need::Raw { unordered: false } => [properties::RAW_BUFFER, 0],
+            Need::Raw { unordered: true } => [properties::RAW_BUFFER | properties::WRITABLE, 0],
+            Need::Constant => [properties::CONSTANT_BUFFER, CONSTANT_BYTES],
+            Need::Typed { unordered: false } => [properties::TYPED_BUFFER, properties::FOUR_FLOATS],
+            Need::Typed { unordered: true } => [
+                properties::TYPED_BUFFER | properties::WRITABLE,
+                properties::FOUR_FLOATS,
+            ],
+            Need::Texture { kind, unordered } => [
+                if unordered {
+                    kind | properties::WRITABLE
+                } else {
+                    kind
+                },
+                properties::FOUR_FLOATS,
+            ],
+            Need::Structured => return Err(STRUCTURED_VIEW),
+        })
     }
 
     /// The heap index of the descriptor the scalar load at `load` reads
@@ -496,7 +514,7 @@ impl<'a> Attempt<'a> {
 
     /// The slot of the raw twin of heap slot `index`: a slot past the last
     /// title slot reads the last twin.
-    fn twin(&mut self, index: dxil::Value) -> dxil::Value {
+    pub(super) fn twin(&mut self, index: dxil::Value) -> dxil::Value {
         let base = self.host.raw_twins;
         let last = self.int(base - 1);
         let inside = self.compare(Predicate::ULt, index, last);

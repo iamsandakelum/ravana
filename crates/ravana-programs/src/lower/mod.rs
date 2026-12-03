@@ -44,6 +44,9 @@ mod image;
 mod image_tests;
 mod inputs;
 mod integer;
+mod joined;
+#[cfg(test)]
+mod joined_tests;
 mod lanes;
 mod operand;
 pub mod options;

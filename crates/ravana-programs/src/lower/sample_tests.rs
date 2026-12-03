@@ -5,7 +5,8 @@
 //! level 0, at a level operand and at a bias, at the corners where a linear
 //! filter blends four texels, with an offset, at 16-bit coordinates and as
 //! halves; comparisons, gathers at level 0 and at a level by hand, a cube's
-//! faces, and samples along gradients. What is refused gives its reason.
+//! faces, samples along gradients, and samples through the heap sampler a
+//! branch chose. What is refused gives its reason.
 
 use ravana_d3d::{SamplerState, TexelFormat, TextureView};
 
@@ -15,7 +16,7 @@ use super::card::{
     parameter, table_program, validated_with,
 };
 use super::options::{HostFacts, LowerSwitches};
-use crate::encode::{LITERAL, int, mimg, smem, sop1, vgpr, vop1, vop2};
+use crate::encode::{LITERAL, int, mimg, smem, sop1, sopc, sopp, vgpr, vop1, vop2};
 use crate::native::{self, Dispatch, ResourceKind, RootKind, StageIo};
 
 /// The heap slot the table starts at.
@@ -750,6 +751,69 @@ fn samples_along_gradients_and_biases() {
             stored
         },
     );
+}
+
+/// A uniform branch loads the heap's point sampler where the choice in
+/// user dword 0 is 0, else its linear one, and each lane samples the corner
+/// before its texel through it, under each choice.
+#[test]
+fn samples_through_a_sampler_a_branch_chose() {
+    let levels = levels();
+    let views = [view(
+        TABLE,
+        TexelFormat::Rgba32Float,
+        [SIDE, 1],
+        TextureView::Single,
+        &levels,
+    )];
+    let body = [
+        loaded(1),
+        vec![
+            sop1("s_mov_b32", SAMPLER_ADDRESS, u32::from(SAMPLER_WORD)),
+            sop1("s_mov_b32", SAMPLER_ADDRESS + 1, int(0)),
+        ],
+        corner(AT, X, SIDE),
+        corner(AT + 1, Y, SIDE),
+        vec![sopc("s_cmp_eq_u32", 0, int(0)), sopp("s_cbranch_scc0", 3)],
+        smem("s_load_dwordx4", FIRST_SAMPLER, SAMPLER_ADDRESS, 0).to_vec(),
+        vec![sopp("s_branch", 2)],
+        smem("s_load_dwordx4", FIRST_SAMPLER, SAMPLER_ADDRESS, 16).to_vec(),
+        sample(
+            "image_sample_lz",
+            [STORED, AT, 0, FIRST_SAMPLER],
+            [FLAT, 0xF],
+            (false, false),
+        ),
+    ]
+    .concat();
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    let words = lane_program(&body, &[STORED], None);
+    let native = sampling_program(&words, &entries);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let lanes = flat_lanes();
+    for mut gpu in gpus() {
+        for choice in [0, 1] {
+            let mut user_data = USER_DATA;
+            user_data[0] = choice;
+            let ran = lanes_ran_sampling(
+                &mut gpu,
+                &output,
+                &user_data,
+                (&lanes, 1),
+                (&views, &HEAP_SAMPLERS),
+            );
+            for (got, &[_, x, y, _]) in ran.iter().zip(&lanes) {
+                let want = bits((0..4).map(|channel| {
+                    if choice == 0 {
+                        texel(0, x, y, channel)
+                    } else {
+                        blended(x, y, channel)
+                    }
+                }));
+                assert_eq!(got, &want, "choice {choice}, texel ({x}, {y})");
+            }
+        }
+    }
 }
 
 /// What samples refuse, by reason: sampling a view for writing, a

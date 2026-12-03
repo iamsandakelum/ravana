@@ -220,7 +220,7 @@ impl Attempt<'_> {
 
     /// The block the edge from `from` to `to` arrives from: the edge's own
     /// block, else the block `from` ended in.
-    fn arrival(&self, from: usize, to: usize) -> Block {
+    pub(super) fn arrival(&self, from: usize, to: usize) -> Block {
         self.edges
             .get(&(from, to))
             .copied()
@@ -230,7 +230,7 @@ impl Attempt<'_> {
 
     /// The reached predecessors of `block`, each once, with the place of
     /// its first edge among the block's edges.
-    fn sources(&self, block: usize) -> Vec<(usize, usize)> {
+    pub(super) fn sources(&self, block: usize) -> Vec<(usize, usize)> {
         let predecessors = &self.ir.blocks[block].predecessors;
         predecessors
             .iter()

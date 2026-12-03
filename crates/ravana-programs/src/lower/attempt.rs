@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use super::ballot::reads_mask_number;
 use super::cross::reads_lanes;
+use super::joined::IndexJoin;
 use super::options::{HostFacts, LowerSwitches};
 use super::smem::CodeTable;
 use super::{LowerInput, LowerOutput, Refusal};
@@ -173,6 +174,9 @@ pub(super) struct Attempt<'a> {
     /// A value past the program's own, which the copy of a shuffled
     /// instruction reads its source 0 from.
     pub(super) spare: Value,
+    /// The phis of heap indices made, each filled once every block is
+    /// lowered.
+    pub(super) index_joins: Vec<IndexJoin<'a>>,
     /// The lanes a shuffle lets write, for the instruction being lowered;
     /// none for every lane.
     pub(super) enable: Option<dxil::Value>,
@@ -233,6 +237,7 @@ impl<'a> Attempt<'a> {
             defs: ir.defs(),
             values: vec![None; ir.values as usize + 1],
             spare: Value(ir.values),
+            index_joins: Vec::new(),
             enable: None,
             blocks: vec![None; blocks],
             tails: vec![None; blocks],
@@ -288,6 +293,7 @@ impl<'a> Attempt<'a> {
         for &block in &order {
             self.block(block)?;
         }
+        self.fill_index_joins()?;
         self.fill_joins()?;
         let entry = self.out.entry;
         match order.first().and_then(|&first| self.blocks[first]) {

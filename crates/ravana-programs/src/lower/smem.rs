@@ -175,7 +175,6 @@ impl Attempt<'_> {
         first: u32,
         count: u8,
     ) -> Result<Vec<dxil::Value>, &'static str> {
-        let source = Source::Loaded { load, first };
         let stride = self.heap_stride(load, first)?;
         let none = self.int(0);
         let buffer = self.compare(Predicate::Ne, stride, none);
@@ -189,12 +188,12 @@ impl Attempt<'_> {
             (constant, Need::Constant),
         ] {
             self.current = block;
-            let resource = self.resource(&source, need)?;
-            let byte = self.scalar_offsets(op, memory, resource.offset)?;
+            let handle = self.loaded(load, first, need)?;
+            let byte = self.scalar_offsets(op, memory, None)?;
             let words = if need == Need::Constant {
-                self.constant_dwords(resource.handle, byte, count)
+                self.constant_dwords(handle, byte, count)
             } else {
-                self.raw_dwords(resource.handle, byte, count)
+                self.raw_dwords(handle, byte, count)
             };
             self.out.module.jump(self.current, joined);
             arms.push((words, self.current));

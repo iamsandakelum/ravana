@@ -53,7 +53,7 @@ struct Access {
 /// or a byte and nothing.
 type At = [dxil::Value; 2];
 
-impl Attempt<'_> {
+impl<'a> Attempt<'a> {
     /// Lowers the buffer instruction `op`: a cache invalidation emits
     /// nothing; a raw load or store of one to four dwords, or a typed one
     /// of one to four channels, goes through the resource its descriptor
@@ -156,7 +156,7 @@ impl Attempt<'_> {
         &mut self,
         op: &Op,
         memory: &Memory,
-        source: &Source,
+        source: &'a Source,
         access: Access,
         kind: Option<ResourceKind>,
     ) -> Result<(), &'static str> {
@@ -218,7 +218,7 @@ impl Attempt<'_> {
         &mut self,
         op: &Op,
         memory: &Memory,
-        source: &Source,
+        source: &'a Source,
         [index, offset]: [Option<dxil::Value>; 2],
         count: u8,
     ) -> Result<(), &'static str> {

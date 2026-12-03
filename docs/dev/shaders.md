@@ -998,6 +998,12 @@ says the descriptor comes from. `descriptor.rs` makes that resource:
   host keeps raw twins, a raw access, or a constant buffer read from the
   heap, goes to the twin of that slot, past the last title slot the last
   twin.
+- A descriptor loaded on each path into a join, the same SGPRs whichever way
+  the wave came, is the view at a phi of the index each reached predecessor
+  computes at its end. A path whose descriptor is itself such a join gives
+  that join's phi, up to eight deep. `joined.rs` fills the phis once every
+  block is lowered, as a loop's back edge is lowered after its header. A
+  sampler chosen the same way is the sampler at the joined index.
 
 The byte is the sum of:
 
@@ -1035,9 +1041,9 @@ the guard enter.
 The lowering does not yet take `tbuffer` loads of a format given in the
 instruction, `_d16` accesses, narrow accesses, structured views of
 elements that are not a whole number of dwords, atomics, or LDS and `tfe`
-accesses. Nor does it take descriptors each lane fetches or chooses, or the
-root views of a program with a spilled table, which reaches its views by
-address.
+accesses. Nor does it take descriptors each lane fetches or chooses, a
+condition picks or a join makes of anything but loads, or the root views of
+a program with a spilled table, which reaches its views by address.
 
 **Lanes.** `cross.rs` lowers the cross-lane operations of a compute
 program in waves of 32 lanes, each console wave one host wave:
@@ -1283,6 +1289,12 @@ halves, at 16-bit coordinates and at level 0 given as an operand; what a
 size query of a 2D array gives; and what stores of four floats and of four
 halves wrote, read back. Each refusal must name its reason.
 
+The join tests run on WARP and on the card with two raw buffers in the
+host's heap. Every lane must store what it reads through the table entry a
+uniform branch loaded, on each side of the branch, and the sum of what it
+reads in the two rounds of a loop whose first round loads the second entry
+for the next.
+
 The sample tests run on WARP and on the card with a 2D texture of four
 levels, a texture of depths and a cube of two levels in the host's heap,
 through immediate samplers and a sampler heap of a point and a linear
@@ -1292,7 +1304,8 @@ linear filter at the corner between four texels, an offset of one across
 and one up, 16-bit coordinates and halves; a comparison with a quarter,
 gathers of one channel at level 0 and of another at level 1 by hand; a
 cube's texel on each face, at level 0 and along face gradients two texels
-long; and 2D samples along gradients, with and without a clamp. A sampler
+long; 2D samples along gradients, with and without a clamp; and a corner
+sampled through the heap sampler a uniform branch loaded. A sampler
 used plain and compared takes two slots of the same words. Each refusal
 must name its reason.
 
