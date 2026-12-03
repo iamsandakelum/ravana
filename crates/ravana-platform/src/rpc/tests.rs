@@ -52,14 +52,14 @@ fn wide_text(bytes: &[u8; 16]) -> String {
 /// pointers fine.
 #[test]
 fn uuid_text() {
-    let text = "1234abcd-00ef-4a5b-8012-3456789abcde";
-    let bytes = parsed(c"1234abcd-00ef-4a5b-8012-3456789abcde").unwrap();
-    assert_eq!(bytes[..4], [0xcd, 0xab, 0x34, 0x12]);
+    let text = "0badc0de-5eed-4c0f-9a1b-2c3d4e5f6a7b";
+    let bytes = parsed(c"0badc0de-5eed-4c0f-9a1b-2c3d4e5f6a7b").unwrap();
+    assert_eq!(bytes[..4], [0xde, 0xc0, 0xad, 0x0b]);
     assert_eq!(narrow_text(&bytes), text);
     assert_eq!(wide_text(&bytes), text);
-    assert_eq!(parsed(c"{1234ABCD-00EF-4A5B-8012-3456789ABCDE}"), Ok(bytes));
+    assert_eq!(parsed(c"{0BADC0DE-5EED-4C0F-9A1B-2C3D4E5F6A7B}"), Ok(bytes));
     let mut out = [0_u8; 16];
-    let upper = wide("{1234ABCD-00EF-4A5B-8012-3456789ABCDE}");
+    let upper = wide("{0BADC0DE-5EED-4C0F-9A1B-2C3D4E5F6A7B}");
     assert_eq!(
         unsafe { from_string_wide(upper.as_ptr(), out.as_mut_ptr()) },
         OK
@@ -67,8 +67,8 @@ fn uuid_text() {
     assert_eq!(out, bytes);
     for refused in [
         c"1234",
-        c"1234abcd-00ef-4a5b-8012-3456789abcde-",
-        c"1234abcd-00ef-4a5b-8012-3456789abcdeZ",
+        c"0badc0de-5eed-4c0f-9a1b-2c3d4e5f6a7b-",
+        c"0badc0de-5eed-4c0f-9a1b-2c3d4e5f6a7bZ",
         c"nope",
     ] {
         assert_eq!(parsed(refused), Err(INVALID_STRING_UUID), "{refused:?}");

@@ -90,7 +90,7 @@ pub fn device_iid() -> usize {
 /// log says what failed, and the process ends with
 /// `DXGI_ERROR_DEVICE_REMOVED`.
 pub fn host_gpu_failure(what: &str) -> ! {
-    crate::loader::crash_note(&format!("Ravana: host GPU failure: {what}"));
+    crate::loader::crash_note(&format!("Ravana: the graphics card failed: {what}"));
     let process = unsafe { GetCurrentProcess() };
     let _ = unsafe { TerminateProcess(process, DEVICE_REMOVED) };
     std::process::abort()
