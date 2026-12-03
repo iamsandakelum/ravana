@@ -1167,7 +1167,13 @@ either dword, or the host wave's first lane where the guard holds in none.
 A pixel program's helper lanes take their own value: the console's
 whole-quad mode keeps them in a loop that reads the first lane, while the
 host's wave operations leave them out, and a loop of helper lanes alone
-would find no lane to match.
+would find no lane to match. Its lane read of the lane `s_ff1_i32_*` found
+in a mask, which is the host wave's ballot there, reads that host lane
+(`WaveReadLaneAt`, modulo the host wave's lanes): the loop the compiler
+makes over the distinct values a wave's lanes hold visits each in the host
+wave as it did in the console's. The host wave tests draw such a loop on
+WARP and on the card: every pixel must end with its own value, visited
+once.
 
 `shuffle.rs` lowers the permlanes and DPP, which reads source 0 of a
 vector operation from another lane: in a row of 16 by a quad permutation,

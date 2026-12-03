@@ -4,7 +4,8 @@
 //! bits below the lane, and the shuffles of rows. The console lane is the
 //! host lane; such a program's thread ids are relabelled so the two agree.
 //! A vertex or pixel program counts the bits of a mask, which is the host
-//! wave's ballot, below the host lane; a mesh program counts below its
+//! wave's ballot, below the host lane, and reads the host lane `s_ff1`
+//! found in one or its host wave's first lane; a mesh program counts below its
 //! console lane, its flat id's place in its console wave. A program in
 //! waves of 64 lanes waits for the halves' exchange.
 
@@ -73,6 +74,9 @@ const ACCUMULATING: [&str; 6] = [
 /// The lanes of a ballot's dword.
 const BALLOT_LANES: u32 = 32;
 
+/// The instructions that find a mask's first lane.
+const FIRST_LANE_FOUND: &str = "s_ff1_i32_";
+
 /// Whether `op` reads or writes other lanes: a cross-lane operation, a
 /// lane swizzle or permute through the data share, or a DPP read of
 /// source 0.
@@ -100,6 +104,12 @@ impl Attempt<'_> {
         }
         if name == "v_readfirstlane_b32" && matches!(self.native.stage, Stage::Vs | Stage::Ps) {
             return Some(self.host_first_lane(op));
+        }
+        if name == "v_readlane_b32"
+            && matches!(self.native.stage, Stage::Vs | Stage::Ps)
+            && self.host_lane_source(op)
+        {
+            return Some(self.host_read_lane(op));
         }
         if name.starts_with("v_mbcnt") && matches!(self.native.stage, Stage::Vs | Stage::Ps) {
             return Some(self.host_count_below(op, name == "v_mbcnt_lo_u32_b32"));
@@ -219,6 +229,46 @@ impl Attempt<'_> {
         } else {
             read
         };
+        self.write_scalars(op, read);
+        Ok(())
+    }
+
+    /// Whether source 1 of the lane read `op` is a host lane: the first lane
+    /// `s_ff1_i32_*` found in a mask, which a vertex or pixel program reads
+    /// as its host wave's ballot.
+    fn host_lane_source(&self, op: &Op) -> bool {
+        let Some(Field::Scalar { code, .. }) = op.fields.sources[1] else {
+            return false;
+        };
+        let Some(value) = op.read(Register::scalar(u16::from(code))) else {
+            return false;
+        };
+        let ir = self.ir;
+        match self.defs.get(value.0 as usize) {
+            Some(&Def::Op { site, .. }) => ir
+                .blocks
+                .get(site.block)
+                .and_then(|block| block.ops.get(site.op))
+                .is_some_and(|found| found.machine.name().starts_with(FIRST_LANE_FOUND)),
+            _ => false,
+        }
+    }
+
+    /// Lowers a vertex or pixel program's `v_readlane_b32` of a host lane:
+    /// the value source 0 holds in that lane of the host wave, its index
+    /// taken modulo the host wave, into an SGPR without a guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns why a source is missing.
+    fn host_read_lane(&mut self, op: &Op) -> Result<(), &'static str> {
+        let value = self.dword(op, field(op, 0)?, 0)?;
+        let lane = self.dword(op, field(op, 1)?, 0)?;
+        let count = self.wave_operation(Operation::WaveGetLaneCount, &[]);
+        let one = self.int(1);
+        let last = self.binary(Binary::Sub, count, one);
+        let lane = self.binary(Binary::And, lane, last);
+        let read = self.read_lane_at(value, lane);
         self.write_scalars(op, read);
         Ok(())
     }

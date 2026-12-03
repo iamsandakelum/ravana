@@ -50,6 +50,8 @@ mod half;
 mod half_tests;
 #[cfg(test)]
 mod heap_tests;
+#[cfg(test)]
+mod host_wave_tests;
 mod image;
 #[cfg(test)]
 mod image_tests;
