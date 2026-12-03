@@ -48,6 +48,9 @@ pub(super) struct IndexJoin<'a> {
     depth: usize,
     /// The phi made for it.
     phi: dxil::Value,
+    /// For a choice among immediate samplers, its place in the attempt's
+    /// choices: each edge then brings the position of its words.
+    choice: Option<usize>,
 }
 
 /// Whether the descriptor `source` may differ between lanes: fetched by
@@ -208,8 +211,54 @@ impl<'a> Attempt<'a> {
             sampler,
             depth: depth + 1,
             phi,
+            choice: None,
         });
         phi
+    }
+
+    /// The position among the distinct samplers of choice `choice` of the
+    /// immediate sampler `source` gives, `depth` joins in: its words' own,
+    /// or for a join a phi in its block of each edge's, filled at the end.
+    ///
+    /// # Errors
+    ///
+    /// Refuses anything but immediate samplers and their joins, and joins
+    /// nested past eight.
+    pub(super) fn choice_index(
+        &mut self,
+        source: &'a Source,
+        choice: usize,
+        depth: usize,
+    ) -> Result<dxil::Value, &'static str> {
+        match source {
+            Source::Constant(words) => {
+                let position = self
+                    .choices
+                    .get(choice)
+                    .and_then(|distinct| {
+                        distinct
+                            .iter()
+                            .position(|known| words.get(..4) == Some(&known[..]))
+                    })
+                    .ok_or(BY_FLOW)?;
+                Ok(self.int(u32::try_from(position).unwrap_or(0)))
+            }
+            Source::Join { block, edges } if depth < DEPTH => {
+                let int = self.out.types.int;
+                let head = self.made(*block);
+                let phi = self.out.module.phi(head, int);
+                self.index_joins.push(IndexJoin {
+                    block: *block,
+                    edges: Edges::Wave(edges),
+                    sampler: true,
+                    depth: depth + 1,
+                    phi,
+                    choice: Some(choice),
+                });
+                Ok(phi)
+            }
+            _ => Err(BY_FLOW),
+        }
     }
 
     /// Whether every load `source` reaches reads the view heap.
@@ -243,12 +292,15 @@ impl<'a> Attempt<'a> {
                     Edges::Wave(edges) => edges.get(edge),
                     Edges::Lanes(edges) => edges.get(edge).ok_or(refused(0, BY_FLOW))?.as_ref(),
                 };
-                let index = match source {
-                    Some(source) => self
+                let index = match (source, join.choice) {
+                    (Some(source), Some(choice)) => self
+                        .choice_index(source, choice, join.depth)
+                        .map_err(|reason| refused(0, reason))?,
+                    (Some(source), None) => self
                         .source_index(source, join.sampler, join.depth)
                         .map_err(|reason| refused(0, reason))?,
-                    None if matches!(join.edges, Edges::Lanes(_)) => self.int(0),
-                    None => return Err(refused(0, BY_FLOW)),
+                    (None, _) if matches!(join.edges, Edges::Lanes(_)) => self.int(0),
+                    (None, _) => return Err(refused(0, BY_FLOW)),
                 };
                 self.out.module.incoming(join.phi, index, self.current);
             }

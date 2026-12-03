@@ -100,6 +100,21 @@ pub(super) enum Need {
     },
 }
 
+/// The samplers an instruction samples with: one, or a choice among
+/// immediate samplers by an index control flow gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Samplers {
+    /// One sampler.
+    One(dxil::Value),
+    /// The sampler at `index` of `handles`.
+    Chosen {
+        /// The index, by the path control flow came.
+        index: dxil::Value,
+        /// The static samplers, by index.
+        handles: Vec<dxil::Value>,
+    },
+}
+
 /// A resource an access goes through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Resource {
@@ -235,6 +250,39 @@ impl<'a> Attempt<'a> {
             | Source::Select { .. }
             | Source::Lanes { .. } => self.joined_sampler(source, comparison),
         }
+    }
+
+    /// The samplers the instruction being lowered samples with, comparing
+    /// where `comparison`: immediate samplers control flow joins, one
+    /// where they agree, else a choice among the distinct ones by the
+    /// position each path's words take; otherwise the one sampler.
+    ///
+    /// # Errors
+    ///
+    /// As [`Attempt::sampler`], and returns why a choice cannot be made.
+    pub(super) fn samplers(&mut self, comparison: bool) -> Result<Samplers, &'static str> {
+        let source = self.descriptor(Role::Sampler).ok_or(UNTRACKED_SAMPLER)?;
+        let mut found = Vec::new();
+        if matches!(source, Source::Join { .. }) && immediate_leaves(source, 0, &mut found) {
+            let mut distinct: Vec<[u32; 4]> = Vec::new();
+            for words in found {
+                if !distinct.contains(&words) {
+                    distinct.push(words);
+                }
+            }
+            let handles = distinct
+                .iter()
+                .map(|&words| self.immediate_sampler(words, comparison))
+                .collect::<Result<Vec<_>, _>>()?;
+            if let [one] = handles[..] {
+                return Ok(Samplers::One(one));
+            }
+            self.choices.push(distinct);
+            let choice = self.choices.len() - 1;
+            let index = self.choice_index(source, choice, 0)?;
+            return Ok(Samplers::Chosen { index, handles });
+        }
+        Ok(Samplers::One(self.sampler(comparison)?))
     }
 
     /// The static sampler of the immediate sampler `words`, comparing where
@@ -585,3 +633,28 @@ impl<'a> Attempt<'a> {
         }
     }
 }
+
+/// Whether every leaf of the join `source` is an immediate sampler,
+/// `depth` joins in, at most eight, their words pushed to `found` in
+/// order.
+fn immediate_leaves(source: &Source, depth: usize, found: &mut Vec<[u32; 4]>) -> bool {
+    match source {
+        Source::Constant(words) => {
+            let Some(words) = words
+                .get(..4)
+                .and_then(|words| <[u32; 4]>::try_from(words).ok())
+            else {
+                return false;
+            };
+            found.push(words);
+            true
+        }
+        Source::Join { edges, .. } if depth < IMMEDIATE_DEPTH => edges
+            .iter()
+            .all(|edge| immediate_leaves(edge, depth + 1, found)),
+        _ => false,
+    }
+}
+
+/// The joins of immediate samplers followed into one another.
+const IMMEDIATE_DEPTH: usize = 8;

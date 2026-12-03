@@ -1007,6 +1007,12 @@ says the descriptor comes from. `descriptor.rs` makes that resource:
   block is lowered, as a loop's back edge is lowered after its header. A
   sampler chosen the same way is the sampler at the joined index. A choice
   by an SCC is a select of the two indices.
+- Immediate samplers control flow joins, up to eight deep, give one static
+  sampler where their words agree. Otherwise each path's words take their
+  position among the distinct ones, a phi at the join gives it, and the
+  sample runs in a chain of blocks testing it against each position but
+  the last, each arm through its own static sampler, the channels joined by
+  phis after them.
 - A descriptor that differs by lane gives each lane its own index, read
   through a handle not the same in every lane: one each lane fetches with
   a global load, from its own address; one a lane mask chooses, a select by
@@ -1719,8 +1725,10 @@ and one up, 16-bit coordinates and halves; a comparison with a quarter,
 gathers of one channel at level 0 and of another at level 1 by hand; a
 cube's texel on each face, at level 0 and along face gradients two texels
 long; 2D samples along gradients, with and without a clamp; and a corner
-sampled through the heap sampler a uniform branch loaded. A sampler
-used plain and compared takes two slots of the same words. A 4×4×4
+sampled through the heap sampler a uniform branch loaded, and through the
+immediate sampler a uniform branch set, the point one or the linear one; the
+same words on both paths make one static sampler. A sampler used plain and
+compared takes two slots of the same words. A 4×4×4
 volume whose texel (x, y, z) holds (x, 10y, 100z, 1), sampled at level 0
 through the colour-grading sampler at four points, must give the
 trilinear value within 1% of 1 plus its size both through the sampler and

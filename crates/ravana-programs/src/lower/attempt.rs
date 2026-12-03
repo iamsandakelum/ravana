@@ -221,6 +221,9 @@ pub(super) struct Attempt<'a> {
     /// The table entries a `glc` dword load reads a view for writing
     /// through, whose raw accesses for writing are globally coherent.
     pub(super) coherent: Vec<(Base, u32)>,
+    /// The distinct words of each choice among immediate samplers control
+    /// flow joins, by choice.
+    pub(super) choices: Vec<Vec<[u32; 4]>>,
 }
 
 impl<'a> Attempt<'a> {
@@ -302,6 +305,7 @@ impl<'a> Attempt<'a> {
             half_rows: half_rows(&native.io, signatures),
             per_vertex: per_vertex_rows(&prepared.io),
             coherent: Vec::new(),
+            choices: Vec::new(),
             held: false,
             blocks: vec![None; blocks],
             tails: vec![None; blocks],

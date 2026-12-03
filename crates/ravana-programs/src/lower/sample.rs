@@ -9,6 +9,7 @@
 //! A cube's coordinates, a face's two and the face, become a direction.
 
 use super::attempt::Attempt;
+use super::descriptor::Samplers;
 use super::image::{DIMENSION, Shape};
 use crate::dxil::op::{Operation, properties};
 use crate::dxil::{self, Binary, Cast, Predicate};
@@ -246,6 +247,22 @@ impl Layout {
     }
 }
 
+/// What a sample asks for: its name's form, how the host takes it, the
+/// image's shape, where its operands lie, and its data mask.
+#[derive(Debug, Clone, Copy)]
+struct Request {
+    /// Its name's form.
+    form: Form,
+    /// How the host takes it.
+    sampling: Sampling,
+    /// The image's shape.
+    shape: Shape,
+    /// Where its operands lie.
+    layout: Layout,
+    /// Its data mask, 1 for none.
+    mask: u8,
+}
+
 /// What each of the host's sampling operations takes: the texture and the
 /// sampler, four coordinates and three offsets.
 #[derive(Debug, Clone, Copy)]
@@ -295,14 +312,56 @@ impl Attempt<'_> {
         if unordered {
             return Err(SAMPLED_UAV);
         }
-        let sampler = self.sampler(compared)?;
+        let samplers = self.samplers(compared)?;
         let layout = Layout::of(form, shape, memory.flags.a16);
-        let inputs = Inputs {
-            handles: [texture, sampler],
-            coordinates: self.sample_coordinates(op, memory, (shape, layout), texture)?,
-            offsets: self.offsets(op, memory, (shape, layout), form.offset)?,
+        let coordinates = self.sample_coordinates(op, memory, (shape, layout), texture)?;
+        let offsets = self.offsets(op, memory, (shape, layout), form.offset)?;
+        let request = Request {
+            form,
+            sampling,
+            shape,
+            layout,
+            mask,
         };
-        let channels = match sampling {
+        let inputs = |sampler| Inputs {
+            handles: [texture, sampler],
+            coordinates,
+            offsets,
+        };
+        let channels = match samplers {
+            Samplers::One(sampler) => self.sample_channels(op, memory, request, inputs(sampler))?,
+            Samplers::Chosen { index, handles } => {
+                self.chained(index, &handles, |attempt, sampler| {
+                    attempt.sample_channels(op, memory, request, inputs(sampler))
+                })?
+            }
+        };
+        let guard = self.guard()?;
+        self.image_results(op, memory, &channels, guard)
+    }
+
+    /// The channels the sample `op`, whose memory fields are `memory`,
+    /// asking for `request`, gives of `inputs`, in the current block.
+    ///
+    /// # Errors
+    ///
+    /// Returns why an operand is missing.
+    fn sample_channels(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        request: Request,
+        inputs: Inputs,
+    ) -> Result<Vec<dxil::Value>, &'static str> {
+        let Request {
+            form,
+            sampling,
+            shape,
+            layout,
+            mask,
+        } = request;
+        let [texture, _] = inputs.handles;
+        Ok(match sampling {
             Sampling::Level(Level::Zero) if self.hand_filtered(shape) => {
                 let texel = self.filtered_by_hand(texture, inputs.coordinates);
                 (0..4)
@@ -358,9 +417,57 @@ impl Attempt<'_> {
                     self.gathered(inputs, channel)
                 }
             }
-        };
-        let guard = self.guard()?;
-        self.image_results(op, memory, &channels, guard)
+        })
+    }
+
+    /// The channels `sample` gives through the sampler at `index` of
+    /// `handles`: a chain of blocks testing the index against each but the
+    /// last, each arm sampling through its own sampler, the last arm taking
+    /// what is left, and each channel a phi of the arms' after them.
+    ///
+    /// # Errors
+    ///
+    /// Returns why an arm's sample cannot be had.
+    fn chained(
+        &mut self,
+        index: dxil::Value,
+        handles: &[dxil::Value],
+        mut sample: impl FnMut(&mut Self, dxil::Value) -> Result<Vec<dxil::Value>, &'static str>,
+    ) -> Result<Vec<dxil::Value>, &'static str> {
+        let after = self.out.module.block();
+        let mut arms = Vec::with_capacity(handles.len());
+        for (position, &handle) in (0..).zip(handles) {
+            if position + 1 < handles.len() {
+                let wanted = self.int(u32::try_from(position).unwrap_or(0));
+                let here = self.compare(Predicate::Eq, index, wanted);
+                let arm = self.out.module.block();
+                let next = self.out.module.block();
+                self.out.module.branch(self.current, here, arm, next);
+                self.current = arm;
+                let channels = sample(self, handle)?;
+                arms.push((channels, self.current));
+                self.out.module.jump(self.current, after);
+                self.current = next;
+            } else {
+                let channels = sample(self, handle)?;
+                arms.push((channels, self.current));
+                self.out.module.jump(self.current, after);
+            }
+        }
+        self.current = after;
+        let count = arms.first().map_or(0, |(channels, _)| channels.len());
+        let float = self.out.types.float;
+        let mut joined = Vec::with_capacity(count);
+        for channel in 0..count {
+            let phi = self.out.module.phi(after, float);
+            for (channels, end) in &arms {
+                if let Some(&value) = channels.get(channel) {
+                    self.out.module.incoming(phi, value, *end);
+                }
+            }
+            joined.push(phi);
+        }
+        Ok(joined)
     }
 
     /// Lowers the level query `op`, whose memory fields are `memory`, of a

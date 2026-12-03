@@ -5,8 +5,9 @@
 //! level 0, at a level operand and at a bias, at the corners where a linear
 //! filter blends four texels, with an offset, at 16-bit coordinates and as
 //! halves; comparisons, gathers at level 0 and at a level by hand, a cube's
-//! faces, samples along gradients, and samples through the heap sampler a
-//! branch chose; and a volume sampled at level 0 through a sampler that
+//! faces, samples along gradients, samples through the heap sampler a
+//! branch chose and through the immediate sampler a branch chose; and a
+//! volume sampled at level 0 through a sampler that
 //! filters linearly, by the host and by hand where the switch asks. What
 //! is refused gives its reason.
 
@@ -860,6 +861,70 @@ fn samples_along_gradients_and_biases() {
             stored
         },
     );
+}
+
+/// A uniform branch sets the point sampler's words where the choice in
+/// user dword 0 is 0, else the linear one's, and each lane samples the
+/// corner before its texel through the immediate sampler it chose, under
+/// each choice: a chain over the two static samplers. The same words on
+/// both paths make one static sampler.
+#[test]
+fn samples_through_an_immediate_sampler_a_branch_chose() {
+    let levels = levels();
+    let views = [view(
+        TABLE,
+        TexelFormat::Rgba32Float,
+        [SIDE, 1],
+        TextureView::Single,
+        &levels,
+    )];
+    let body = |second: [u32; 4]| {
+        [
+            loaded(1),
+            corner(AT, X, SIDE),
+            corner(AT + 1, Y, SIDE),
+            vec![sopc("s_cmp_eq_u32", 0, int(0)), sopp("s_cbranch_scc0", 9)],
+            immediate(FIRST_SAMPLER, POINT),
+            vec![sopp("s_branch", 8)],
+            immediate(FIRST_SAMPLER, second),
+            sample(
+                "image_sample_lz",
+                [STORED, AT, 0, FIRST_SAMPLER],
+                [FLAT, 0xF],
+                (false, false),
+            ),
+        ]
+        .concat()
+    };
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    let same = sampling_program(&lane_program(&body(POINT), &[STORED], None), &entries);
+    let output = validated_with(&same, HostFacts::default(), LowerSwitches::default());
+    assert_eq!(output.samplers.len(), 1);
+    let native = sampling_program(&lane_program(&body(LINEAR), &[STORED], None), &entries);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    assert_eq!(output.samplers.len(), 2);
+    let lanes = flat_lanes();
+    for mut gpu in gpus() {
+        for choice in [0, 1] {
+            let mut user_data = USER_DATA;
+            user_data[0] = choice;
+            let ran = lanes_ran_sampling(&mut gpu, &output, &user_data, (&lanes, 1), (&views, &[]));
+            for (got, &[_, x, y, _]) in ran.iter().zip(&lanes) {
+                let want = bits((0..4).map(|channel| {
+                    if choice == 0 {
+                        texel(0, x, y, channel)
+                    } else {
+                        blended(x, y, channel)
+                    }
+                }));
+                assert_eq!(
+                    got.as_slice(),
+                    want.as_slice(),
+                    "choice {choice} at {x}, {y}"
+                );
+            }
+        }
+    }
 }
 
 /// A uniform branch loads the heap's point sampler where the choice in
