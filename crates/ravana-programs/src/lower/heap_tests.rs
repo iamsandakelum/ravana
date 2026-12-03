@@ -7,7 +7,8 @@
 //! of elements, the index counted in their stride, and raw stores wrote;
 //! and what scalar and buffer loads read of a constant buffer's rows, at
 //! constant and computed bytes. A view picked from the heap is read by
-//! index in the stride the host's table gives its slot.
+//! index in the stride the host's table gives its slot, and 16-bit typed
+//! loads and stores move halves two a dword.
 
 use ravana_d3d::{BufferView, TexelFormat};
 
@@ -213,6 +214,65 @@ fn typed_loads_and_stores_through_a_table() {
             widened(half),
         ]
     });
+}
+
+/// 16-bit typed loads of four channels and of one at the element a lane's
+/// index picks of a view of halves, and a 16-bit typed store of four
+/// channels at the lane's element of a view of halves for writing, read
+/// back: each returns the halves themselves, two a dword, the last alone,
+/// with the host's tables saying the views are of a float format.
+#[test]
+fn typed_halves_through_a_table() {
+    let halves = half_elements(32);
+    let written = vec![0; 64];
+    let views = [
+        HeapView {
+            slot: TABLE,
+            writable: false,
+            held: Held::Buffer(BufferView::Typed(TexelFormat::Rgba16Float), &halves),
+        },
+        HeapView {
+            slot: TABLE + 1,
+            writable: true,
+            held: Held::Buffer(BufferView::Typed(TexelFormat::Rgba16Float), &written),
+        },
+    ];
+    let entries = [(ResourceKind::Srv, 0, 0), (ResourceKind::Uav, 8, 0)];
+    let body = [
+        loaded(2),
+        vec![vop2("v_and_b32", INDEX, int(31), LOADED)],
+        indexed("buffer_load_format_d16_xyzw", STORED, INDEX, 0).to_vec(),
+        indexed("buffer_store_format_d16_xyzw", STORED, LOADED + 1, 1).to_vec(),
+        indexed("buffer_load_format_d16_xyzw", STORED + 2, LOADED + 1, 1).to_vec(),
+        indexed("buffer_load_format_d16_x", STORED + 4, INDEX, 0).to_vec(),
+        (STORED + 5..STORED + 8)
+            .map(|register| vop1("v_mov_b32", register, int(0)))
+            .collect(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED, STORED + 4], None);
+    let native = table_program(&words, &entries, false);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let lanes = lanes();
+    let strides = vec![0; 64];
+    for mut gpu in gpus() {
+        let ran = lanes_ran_with_strides(
+            &mut gpu,
+            &output,
+            &USER_DATA,
+            (&lanes, 2),
+            (&views, &strides),
+        );
+        for (got, &[first, _, _, _]) in ran.iter().zip(&lanes) {
+            let element = usize::try_from(first & 31).unwrap();
+            let [low, high] = [halves[2 * element], halves[2 * element + 1]];
+            assert_eq!(
+                got.as_slice(),
+                [low, high, low, high, low & 0xFFFF, 0, 0, 0].as_slice(),
+                "lane {first:x}"
+            );
+        }
+    }
 }
 
 /// Raw loads of an entry of 16-byte elements, the index counted in that

@@ -117,6 +117,10 @@ pub(super) struct Bound<'a> {
 /// The root SRV slot of the host's stride table.
 const STRIDES: u32 = 255;
 
+/// The root SRV slot of the host's stride table for the views tables hold,
+/// bound to the same table.
+const TABLE_STRIDES: u32 = 252;
+
 /// What a heap view's resource is.
 enum Resource {
     /// A buffer.
@@ -439,11 +443,11 @@ fn program_on(gpu: &Gpu, output: &LowerOutput, bound: Bound<'_>) -> ComputeProgr
         space: ROOT_SPACE,
     }));
     if strides.is_some() {
-        parameters.push(Root::View {
+        parameters.extend([STRIDES, TABLE_STRIDES].map(|register| Root::View {
             kind: RootView::Srv,
-            register: STRIDES,
+            register,
             space: ROOT_SPACE,
-        });
+        }));
     }
     ComputeProgram::from_dxil_sampled(
         gpu,
@@ -592,6 +596,7 @@ fn run(
         if let Some(table) = &stride_table {
             let index = 2 + u32::try_from(extras.len()).unwrap();
             commands.root_srv(index, table);
+            commands.root_srv(index + 1, table);
         }
         commands.dispatch(1, 1, 1);
     })

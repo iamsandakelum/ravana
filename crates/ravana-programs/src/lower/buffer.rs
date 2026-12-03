@@ -9,7 +9,7 @@ use super::atomic::atomic;
 use super::attempt::Attempt;
 use super::descriptor::Need;
 use super::operand::UNREAD;
-use crate::dxil::{self, Binary, op::Operation};
+use crate::dxil::{self, Binary, Predicate, op::Operation};
 use crate::front::ir::Op;
 use crate::isa::effects::Register;
 use crate::isa::fields::{Field, Memory, NULL};
@@ -22,6 +22,15 @@ const LDS_OR_TFE: &str = "a buffer access to LDS or with tfe";
 /// Why a buffer access whose descriptor the trace does not follow is
 /// refused.
 const UNTRACKED: &str = "an untracked buffer";
+
+/// The bit of the host's view word that marks an integer format.
+const INTEGER_FORMAT: u32 = 1 << 31;
+
+/// The bit of the host's view word that marks a signed integer format.
+const SIGNED_FORMAT: u32 = 1 << 30;
+
+/// The bits of a half.
+const HALF_BITS: u32 = 0xFFFF;
 
 /// Why an indexed access whose stride is not a whole number of dwords is
 /// refused.
@@ -48,6 +57,8 @@ struct Access {
     count: u8,
     /// Whether it moves elements of the view's format.
     typed: bool,
+    /// Whether its channels are 16 bits, two a dword.
+    d16: bool,
 }
 
 /// Where an access goes in its resource: an element and the byte in it,
@@ -207,7 +218,11 @@ impl<'a> Attempt<'a> {
     /// `memory`, through the view `source` names, used as `kind`: a load of
     /// `access.count` channels at the element its index gives, 0 without
     /// one, each channel's bits written under the guard; or a store of all
-    /// four channels there, made in the lanes the guard holds in.
+    /// four channels there, made in the lanes the guard holds in. 16-bit
+    /// channels are halves two a dword, low first: a float format's taken
+    /// from and given as halves, an integer format's, where the host's
+    /// table says the view has one, as the value's low 16 bits, extended
+    /// by its sign for a signed format.
     ///
     /// # Errors
     ///
@@ -243,11 +258,22 @@ impl<'a> Attempt<'a> {
             (false, _) => self.int(0),
         };
         let data = memory.data.ok_or(name)?;
+        let format = match (access.d16, source) {
+            (true, Source::Loaded { load, first }) => Some(self.view_word(*load, *first)?),
+            _ => None,
+        };
+        let integer = format.map(|word| self.format_kind(word));
         if access.store {
             let mut channels = Vec::with_capacity(4);
             for channel in 0..4 {
-                let bits = self.dword(op, data, channel)?;
-                channels.push(self.float_of(bits));
+                let value = if access.d16 {
+                    let dword = self.dword(op, data, channel / 2)?;
+                    self.stored_half(dword, channel & 1 == 1, integer)
+                } else {
+                    let bits = self.dword(op, data, channel)?;
+                    self.float_of(bits)
+                };
+                channels.push(value);
             }
             let guard = self.guard()?;
             self.guarded(guard, |attempt| {
@@ -260,12 +286,87 @@ impl<'a> Attempt<'a> {
         };
         let guard = self.guard()?;
         let element = self.load_typed(resource.handle, index);
-        for (channel, register) in (0..u32::from(access.count)).zip(u16::from(register)..) {
+        let mut words = Vec::new();
+        for channel in 0..u32::from(access.count) {
             let float = self.out.module.extract(self.current, element, channel);
             let bits = self.bits_of(float);
-            self.write_vgpr(op, Register::vector(register), bits, guard);
+            words.push(if access.d16 {
+                self.loaded_half(float, bits, integer)
+            } else {
+                bits
+            });
+        }
+        if access.d16 {
+            words = words
+                .chunks(2)
+                .map(|pair| match pair {
+                    [low, high] => {
+                        let sixteen = self.int(16);
+                        let raised = self.binary(Binary::Shl, *high, sixteen);
+                        self.binary(Binary::Or, *low, raised)
+                    }
+                    _ => pair[0],
+                })
+                .collect();
+        }
+        for (word, register) in words.into_iter().zip(u16::from(register)..) {
+            self.write_vgpr(op, Register::vector(register), word, guard);
         }
         Ok(())
+    }
+
+    /// Whether the host's view `word` says is of an integer format, and of
+    /// a signed one, as bits.
+    fn format_kind(&mut self, word: dxil::Value) -> [dxil::Value; 2] {
+        let zero = self.int(0);
+        [INTEGER_FORMAT, SIGNED_FORMAT].map(|bit| {
+            let set = self.masked(word, bit);
+            self.compare(Predicate::Ne, set, zero)
+        })
+    }
+
+    /// The channel a 16-bit typed store gives from the high half of
+    /// `dword` where `high`, else its low half: the half widened, or where
+    /// `integer` says the view has an integer format the half as an
+    /// integer, extended by its sign for a signed one, as a float's bits.
+    fn stored_half(
+        &mut self,
+        dword: dxil::Value,
+        high: bool,
+        integer: Option<[dxil::Value; 2]>,
+    ) -> dxil::Value {
+        let sixteen = self.int(16);
+        let half = if high {
+            self.binary(Binary::LShr, dword, sixteen)
+        } else {
+            self.masked(dword, HALF_BITS)
+        };
+        let widened = self.widened(half);
+        let Some([integer, signed]) = integer else {
+            return widened;
+        };
+        let raised = self.binary(Binary::Shl, half, sixteen);
+        let extended = self.binary(Binary::AShr, raised, sixteen);
+        let whole = self.select(signed, extended, half);
+        let whole = self.float_of(whole);
+        self.select(integer, whole, widened)
+    }
+
+    /// The half a 16-bit typed load gives of the channel `float` with bits
+    /// `bits`: the float narrowed, or where `integer` says the view has an
+    /// integer format its low 16 bits.
+    fn loaded_half(
+        &mut self,
+        float: dxil::Value,
+        bits: dxil::Value,
+        integer: Option<[dxil::Value; 2]>,
+    ) -> dxil::Value {
+        let narrowed = self.narrowed(float);
+        let Some([integer, _]) = integer else {
+            return narrowed;
+        };
+        let low = self.masked(bits, HALF_BITS);
+        self.select(integer, low, narrowed)
     }
 
     /// Lowers the buffer access `op`, whose memory fields are `memory`, as
@@ -470,21 +571,25 @@ fn access(name: &str) -> Option<Access> {
             name.strip_prefix("buffer_store_")
                 .map(|width| (true, width))
         })?;
-    let (typed, count) = match width {
-        "dword" => (false, 1),
-        "dwordx2" => (false, 2),
-        "dwordx3" => (false, 3),
-        "dwordx4" => (false, 4),
-        "format_x" => (true, 1),
-        "format_xy" => (true, 2),
-        "format_xyz" => (true, 3),
-        "format_xyzw" => (true, 4),
+    let (typed, d16, channels) = if let Some(channels) = width.strip_prefix("format_d16_") {
+        (true, true, channels)
+    } else if let Some(channels) = width.strip_prefix("format_") {
+        (true, false, channels)
+    } else {
+        (false, false, width)
+    };
+    let count = match (typed, channels) {
+        (false, "dword") | (true, "x") => 1,
+        (false, "dwordx2") | (true, "xy") => 2,
+        (false, "dwordx3") | (true, "xyz") => 3,
+        (false, "dwordx4") | (true, "xyzw") => 4,
         _ => return None,
     };
     Some(Access {
         store,
         count,
         typed,
+        d16,
     })
 }
 

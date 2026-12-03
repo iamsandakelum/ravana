@@ -1030,6 +1030,15 @@ offset, "a typed buffer store of some channels or at an offset". A typed
 load through a view for writing marks the program as loading typed views
 for writing.
 
+16-bit typed accesses (`_format_d16_`) move halves two a dword, low first,
+a last odd one alone. A float format's channel is a half: a load narrows
+what the view gives, a store widens the half. An integer format's is the
+value's low 16 bits, extended by its sign for a signed format on a store.
+Which one the view has comes from the host's stride word for its slot:
+bit 31 marks an integer format and bit 30 a signed one. Views picked from
+the heap read the table at `t255`, views a table holds the same words at
+`t252`; a view reached any other way is taken as a float format.
+
 An access through a constant buffer reads its rows at the byte the offsets
 give, plus sixteen bytes a row of index, each dword its row and its place
 picked by three selects, written under the guard: a load whatever the
@@ -1521,8 +1530,11 @@ read of a table entry of 16-byte elements at the index and at an immediate
 offset, what a raw store wrote, and what scalar and buffer loads read of a
 constant buffer at constant and computed bytes. A raw buffer picked from
 the heap must be read by each lane at its element, the index counted in the
-stride the host's table gives the slot, 16 bytes and 8. Each typed refusal
-must name its reason.
+stride the host's table gives the slot, 16 bytes and 8. 16-bit typed loads
+of four channels and of one, and a 16-bit typed store read back, must
+give the halves themselves, two a dword, through views of halves the
+host's tables mark as of a float format. Each typed refusal must name its
+reason.
 
 The image tests run on WARP and on the card with textures of four floats
 in the host's heap. Every lane must store what loads read at its texel of a

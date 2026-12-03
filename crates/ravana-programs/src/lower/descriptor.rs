@@ -50,6 +50,10 @@ const CONSTANT_BYTES: u32 = 65_536;
 /// bytes of the elements of the buffer view there, 0 for no buffer.
 const STRIDES: u32 = 255;
 
+/// The root SRV slot of the tables' stride table: the same words, for the
+/// views tables hold.
+const TABLE_STRIDES: u32 = 252;
+
 /// The last heap slot the stride table has a word for.
 const LAST_STRIDE: u32 = (1 << 21) - 1;
 
@@ -500,7 +504,31 @@ impl<'a> Attempt<'a> {
         load: Site,
         first: u32,
     ) -> Result<dxil::Value, &'static str> {
-        let key = (self.current, load, first, [STRIDES, 0]);
+        let word = self.view_word(load, first)?;
+        Ok(self.masked(word, STRIDE_BITS))
+    }
+
+    /// The word the host's stride table gives the view a descriptor loaded
+    /// by `load` from its dword `first` names, in the current block: its
+    /// stride in the low 30 bits, an integer format in bit 31 and a signed
+    /// one in bit 30, 0 where no buffer view is there. A view picked from
+    /// the heap reads the heap's table, one a table holds the tables'. Read
+    /// once a block.
+    ///
+    /// # Errors
+    ///
+    /// As [`Attempt::heap_index`].
+    pub(super) fn view_word(
+        &mut self,
+        load: Site,
+        first: u32,
+    ) -> Result<dxil::Value, &'static str> {
+        let register = if self.heap_loaded(load) {
+            STRIDES
+        } else {
+            TABLE_STRIDES
+        };
+        let key = (self.current, load, first, [register, 0]);
         if let Some(&made) = self.heap_handles.get(&key) {
             return Ok(made);
         }
@@ -510,12 +538,11 @@ impl<'a> Attempt<'a> {
         let slot = self.select(inside, index, last);
         let four = self.int(4);
         let byte = self.binary(Binary::Mul, slot, four);
-        let table = self.out.root_srv(STRIDES);
+        let table = self.out.root_srv(register);
         let undefined = self.out.module.undef(self.out.types.int);
         let word = self.load_raw(table, [byte, undefined], 1)[0];
-        let stride = self.masked(word, STRIDE_BITS);
-        self.heap_handles.insert(key, stride);
-        Ok(stride)
+        self.heap_handles.insert(key, word);
+        Ok(word)
     }
 
     /// The slot of the raw twin of heap slot `index`: a slot past the last
