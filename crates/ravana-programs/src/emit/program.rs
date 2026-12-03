@@ -903,7 +903,7 @@ fn list_index(list: &[Metadata]) -> u32 {
 /// the read ones packed on its row, when they agree and it can take it:
 /// elements on one row interpolate alike, and an integer only takes the
 /// constant mode.
-fn settle_packed_inputs(inputs: &mut [Element]) {
+pub(crate) fn settle_packed_inputs(inputs: &mut [Element]) {
     for at in 0..inputs.len() {
         let element = &inputs[at];
         let Some((row, _)) = element.start else {

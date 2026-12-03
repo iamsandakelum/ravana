@@ -2,7 +2,10 @@
 //! untidied and taken by the validator. A vertex program must take its
 //! vertex id from an input the signature gets where it lacks it, export
 //! its position and a parameter row, dropping the channels no element
-//! covers; what is refused gives its reason.
+//! covers. A pixel program must interpolate a pair the hardware takes with
+//! loaded barycentrics and a provoking vertex's value, export a render
+//! target, and discard the lanes a guarded last export leaves out. What is
+//! refused gives its reason.
 
 use super::LowerOutput;
 use super::options::{HostFacts, LowerSwitches};
@@ -11,8 +14,8 @@ use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
 use crate::dxil::tests::signed;
 use crate::emit::console_signature::{ConsoleElement, ConsoleSignatures};
 use crate::emit::switches::Optimisation;
-use crate::encode::{LITERAL, code, exp, sopp, vgpr, vop1};
-use crate::native::{self, Output, Stage, StageIo, Usage, Vertex};
+use crate::encode::{LITERAL, code, exp, int, sopp, vgpr, vintrp, vop1, vopc};
+use crate::native::{self, Output, PixelInput, Stage, StageIo, Usage, Vertex};
 use crate::prepare::prepare;
 
 /// The export target of the first position.
@@ -169,6 +172,140 @@ fn refuses_vertex_exports_it_cannot_take() {
         let words = [body, exported(POSITION), vec![sopp("s_endpgm", 0)]].concat();
         let native = vertex_program(&words, outputs);
         let refusal = lowered(&native, &signatures, false).unwrap_err();
+        assert_eq!(refusal.reason, reason);
+    }
+}
+
+/// The export target of render target 0.
+const TARGET: u32 = 0;
+
+/// A pixel program running `words`, its barycentrics at the pixel's
+/// centre in v0 and v1, reading attributes 0 and 1 at rows 1 and 2.
+fn pixel_program(words: &[u32]) -> native::Program {
+    let input = |attribute: u8| PixelInput {
+        usage: Usage::Generic,
+        row: attribute + 1,
+        mask: 0xF,
+        attribute,
+        flat: false,
+        half: false,
+        packed: false,
+        second_row: 0,
+    };
+    native::Program {
+        stage: Stage::Ps,
+        wave64: true,
+        vgprs: 16,
+        sgprs: 16,
+        lds_bytes: 0,
+        layout: Vec::new(),
+        bindings: Vec::new(),
+        io: StageIo::Pixel {
+            inputs: vec![input(0), input(1)],
+            input_address: 2,
+            shader_control: 0,
+            patches: Vec::new(),
+        },
+        code: code(words),
+    }
+}
+
+/// The signatures of a pixel program reading `inputs` and writing render
+/// target 0.
+fn pixel_signatures(inputs: Vec<ConsoleElement>) -> ConsoleSignatures {
+    ConsoleSignatures {
+        inputs,
+        outputs: vec![element("SV_Target", Semantic::Target, 0, 4)],
+        primitives: Vec::new(),
+    }
+}
+
+/// Two rows of four floats at rows 1 and 2, `TEXCOORD0` and `TEXCOORD1`.
+fn two_rows() -> Vec<ConsoleElement> {
+    let mut second = element("TEXCOORD", Semantic::Arbitrary, 2, 4);
+    second.element.index = 1;
+    vec![element("TEXCOORD", Semantic::Arbitrary, 1, 4), second]
+}
+
+/// The words interpolating attribute 0's x into v2 and moving attribute
+/// 1's y at the provoking vertex into v3.
+fn interpolated() -> Vec<u32> {
+    vec![
+        vintrp("v_interp_p1_f32", 2, 0, 0, 0),
+        vintrp("v_interp_p2_f32", 2, 1, 0, 0),
+        vintrp("v_interp_mov_f32", 3, 2, 1, 1),
+    ]
+}
+
+/// A pixel program writing render target 0 from an interpolated channel
+/// and a provoking vertex's, and one whose last export runs only where
+/// the interpolated channel is above 0, discarding the other lanes: both
+/// take the validator, tidied and untidied.
+#[test]
+fn pixel_interpolates_exports_and_discards() {
+    let plain = [
+        interpolated(),
+        exp(TARGET, 0xF, [2, 3, 2, 3], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let guarded = [
+        interpolated(),
+        vec![vopc("v_cmpx_lt_f32", int(0), 2)],
+        exp(TARGET, 0xF, [2, 3, 2, 3], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let signatures = pixel_signatures(two_rows());
+    for words in [plain, guarded] {
+        let native = pixel_program(&words);
+        for untidied in [false, true] {
+            let output = lowered(&native, &signatures, untidied).unwrap();
+            assert_eq!(
+                signed(&output.finished.container),
+                output.finished.container
+            );
+        }
+    }
+}
+
+/// What pixel programs refuse, by reason: two elements of one row
+/// interpolated two ways, and a render target the signature lacks.
+#[test]
+fn refuses_pixel_programs_it_cannot_take() {
+    let shared = vec![
+        element("TEXCOORD", Semantic::Arbitrary, 1, 2),
+        ConsoleElement {
+            element: Element {
+                start: Some((1, 2)),
+                ..element("COLOR", Semantic::Arbitrary, 1, 2).element
+            },
+            half: false,
+        },
+    ];
+    let mixed = [
+        vec![
+            vintrp("v_interp_p1_f32", 2, 0, 0, 0),
+            vintrp("v_interp_p2_f32", 2, 1, 0, 0),
+            vintrp("v_interp_mov_f32", 3, 2, 0, 2),
+        ],
+        exp(TARGET, 0xF, [2, 3, 2, 3], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let elsewhere = [
+        interpolated(),
+        exp(TARGET + 1, 0xF, [2, 3, 2, 3], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let cases = [
+        (mixed, shared, "inputs of one row interpolated two ways"),
+        (elsewhere, two_rows(), "an output the signature lacks"),
+    ];
+    for (words, inputs, reason) in cases {
+        let refusal =
+            lowered(&pixel_program(&words), &pixel_signatures(inputs), false).unwrap_err();
         assert_eq!(refusal.reason, reason);
     }
 }

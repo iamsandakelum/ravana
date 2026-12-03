@@ -8,8 +8,8 @@
 use super::attempt::{Attempt, Form};
 use crate::dxil::op::Operation;
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
-use crate::dxil::{self, Cast};
-use crate::front::ir::Op;
+use crate::dxil::{self, Binary, Cast};
+use crate::native::Stage;
 use crate::stage_io::Target;
 
 /// Why an attribute input no element holds is missing.
@@ -45,7 +45,6 @@ impl Attempt<'_> {
     /// unsigned column at its next free row where it lacks one or the one
     /// it has has no row.
     pub(super) fn system_input(&mut self, semantic: Semantic, name: &str) -> Form {
-        let next = next_row(&self.out.inputs);
         let id = if let Some(id) = self
             .out
             .inputs
@@ -67,12 +66,19 @@ impl Attempt<'_> {
             });
             self.out.inputs.len() - 1
         };
+        self.give_row(id);
+        Form::Number(self.load_input(id, 0, 0))
+    }
+
+    /// Gives input element `id` the input signature's next free row where
+    /// it has none.
+    pub(super) fn give_row(&mut self, id: usize) {
+        let next = next_row(&self.out.inputs);
         if let Some(element) = self.out.inputs.get_mut(id)
             && element.start.is_none()
         {
             element.start = Some((next, 0));
         }
-        Form::Number(self.load_input(id, 0, 0))
     }
 
     /// The channel `channel` of the attribute at row `row` of the input
@@ -90,7 +96,7 @@ impl Attempt<'_> {
 
     /// Input element `id`'s row `row` and column `column`, loaded in the
     /// entry block as a dword's bits; its column marked as read.
-    fn load_input(&mut self, id: usize, row: u32, column: u8) -> dxil::Value {
+    pub(super) fn load_input(&mut self, id: usize, row: u32, column: u8) -> dxil::Value {
         let types = self.out.types;
         let float = self
             .out
@@ -127,9 +133,11 @@ impl Attempt<'_> {
         }
     }
 
-    /// Lowers the export `op`: each channel it has, stored in the output
-    /// element its target names; a parameter's channels no element covers,
-    /// which nothing reads, are dropped.
+    /// Lowers the export being lowered: each channel it has, stored in the output
+    /// element its target names, a render target's row, depth, stencil or
+    /// coverage; a row's channels no element covers, which nothing reads,
+    /// are dropped. A pixel program's last export under a guard discards
+    /// the pixel in the lanes the guard leaves out.
     ///
     /// # Errors
     ///
@@ -138,7 +146,7 @@ impl Attempt<'_> {
     /// outputs, an output no element holds, and the targets the lowering
     /// does not take yet by the instruction's name; returns why a value is
     /// missing.
-    pub(super) fn export(&mut self, op: &Op) -> Result<(), &'static str> {
+    pub(super) fn export(&mut self) -> Result<(), &'static str> {
         let record = self
             .io
             .exports
@@ -148,13 +156,57 @@ impl Attempt<'_> {
         if record.compressed {
             return Err(COMPRESSED);
         }
-        if self.guard()?.is_some() {
-            return Err(CONDITIONAL);
-        }
+        let done = record.done;
         let channels = record.channels;
         let target = record.target;
+        match self.guard()? {
+            Some(guard) if done && self.native.stage == Stage::Ps => self.discard_outside(guard),
+            Some(_) => return Err(CONDITIONAL),
+            None => {}
+        }
         match target {
             Target::Null | Target::Unread => Ok(()),
+            Target::Color(row) => {
+                if !(0..4).any(|channel| covering(&self.out.outputs, row, channel).is_some()) {
+                    return Err(NO_OUTPUT);
+                }
+                for (channel, value) in (0..).zip(channels) {
+                    let (Some(value), Some((id, offset, column))) =
+                        (value, covering(&self.out.outputs, row, channel))
+                    else {
+                        continue;
+                    };
+                    let bits = self.number(value)?;
+                    self.store_output(id, offset, column, bits);
+                }
+                Ok(())
+            }
+            Target::Depth => {
+                for (channel, value) in channels.into_iter().enumerate() {
+                    let Some(value) = value else {
+                        continue;
+                    };
+                    let id = self
+                        .out
+                        .outputs
+                        .iter()
+                        .position(|element| match channel {
+                            0 => matches!(
+                                element.semantic,
+                                Semantic::Depth
+                                    | Semantic::DepthLessEqual
+                                    | Semantic::DepthGreaterEqual
+                            ),
+                            1 => element.semantic == Semantic::StencilRef,
+                            2 => element.semantic == Semantic::Coverage,
+                            _ => false,
+                        })
+                        .ok_or(NO_OUTPUT)?;
+                    let bits = self.number(value)?;
+                    self.store_output(id, 0, 0, bits);
+                }
+                Ok(())
+            }
             Target::Position(0) => {
                 let id = self
                     .out
@@ -191,8 +243,22 @@ impl Attempt<'_> {
                 Ok(())
             }
             Target::Primitive | Target::PrimitiveOutput(_) => Err(PRIMITIVE),
-            Target::Color(_) | Target::Depth => Err(op.machine.name()),
         }
+    }
+
+    /// Discards the pixel in the lanes `guard` leaves out, in the current
+    /// block.
+    fn discard_outside(&mut self, guard: dxil::Value) {
+        let types = self.out.types;
+        let held = self.out.module.bool(true);
+        let outside = self.binary(Binary::Xor, guard, held);
+        let function =
+            self.out
+                .module
+                .operation(Operation::Discard, types.void, types.void, &[types.bit]);
+        self.out
+            .module
+            .call_operation(self.current, function, Operation::Discard, &[outside]);
     }
 
     /// Stores the dword `bits` at output element `id`'s row `row` and
@@ -233,7 +299,7 @@ impl Attempt<'_> {
 
 /// The element of `elements` holding row `row` and channel `channel`, by
 /// its place, with the row within it and the column from its first.
-fn covering(elements: &[Element], row: u8, channel: u8) -> Option<(usize, u32, u8)> {
+pub(super) fn covering(elements: &[Element], row: u8, channel: u8) -> Option<(usize, u32, u8)> {
     let row = u32::from(row);
     elements.iter().enumerate().find_map(|(id, element)| {
         let (first, column) = element.start?;

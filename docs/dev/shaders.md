@@ -1217,6 +1217,24 @@ A conditional or compressed export, the positions past the first (clip
 and cull distances), a primitive export and a 16-bit output are refused;
 so is a parameter row no element covers.
 
+**Pixel programs.** `pixel.rs` gives a pixel program its position input,
+loaded from `SV_Position`, and its interpolation instructions. A second
+half the hardware interpolates with loaded barycentrics loads its input
+in that kind's mode: perspective or linear, at the centre, the centroid or
+the sample; a first half on its own gives 0, as the second computes the
+whole; the provoking vertex's value loads its input in the constant mode.
+An input takes one mode, and a row whose elements, once the unread ones
+take the modes of the read ones beside them, are interpolated two ways is
+refused, as the validator refuses it. Halves the program weighs itself,
+other vertices' values, the pull model and 16-bit interpolation are
+refused for now. Exports go to the render target's row, or to depth,
+stencil and coverage; a guarded last export discards the pixel in the
+lanes its guard leaves out. A sample without a level takes it from the
+quad's derivatives (`Sample`, `SampleBias`, `SampleCmp`, each with its
+clamp). The program asks the host to test depth before it runs where the
+console does, the program writes no depth or stencil and the early-depth
+switch is on.
+
 **Shared memory.** `lds.rs` lowers the local data share as an array of
 dwords the thread group shares, the size of the title's LDS. A dword's
 place is the address VGPR plus the byte offset, over 4; two-address forms
@@ -1419,8 +1437,10 @@ there. Each refusal must name its reason.
 
 The stage tests take a vertex program exporting its position and a
 parameter row, of which the signature holds two channels, made from its
-vertex id, through the validator tidied and untidied. Each refusal must
-name its reason.
+vertex id, and pixel programs writing a render target from a pair the
+hardware interpolates and a provoking vertex's value, one discarding the
+lanes a guarded last export leaves out, through the validator tidied and
+untidied. Each refusal must name its reason.
 
 The shared memory tests run a group of one 32-lane wave with 512 bytes of
 LDS. On WARP and on the card every lane must store what it reads of the

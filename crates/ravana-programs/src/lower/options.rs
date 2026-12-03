@@ -46,6 +46,9 @@ pub struct LowerSwitches {
     /// Whether 16-bit float results round to nearest even, as the
     /// console's do, rather than by the host's conversion.
     pub f16_nearest: bool,
+    /// Whether a pixel program whose console tests depth before it runs,
+    /// and which writes no depth or stencil, asks the host for the same.
+    pub early_depth: bool,
 }
 
 impl Default for LowerSwitches {
@@ -55,6 +58,7 @@ impl Default for LowerSwitches {
             loop_limit: LoopLimit::DEFAULT,
             strict_joins: false,
             f16_nearest: false,
+            early_depth: false,
         }
     }
 }

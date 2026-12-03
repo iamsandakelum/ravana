@@ -89,6 +89,9 @@ impl Attempt<'_> {
         if let Some(dpp) = modifiers.dpp {
             return self.shuffled(op, dpp);
         }
+        if name.starts_with("v_interp_") {
+            return self.interpolate(op);
+        }
         if let Some(done) = self.cross_lane(op, name) {
             return done;
         }

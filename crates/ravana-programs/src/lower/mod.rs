@@ -59,6 +59,7 @@ mod lds;
 mod lds_tests;
 mod operand;
 pub mod options;
+mod pixel;
 mod sample;
 #[cfg(test)]
 mod sample_tests;

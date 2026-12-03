@@ -104,6 +104,7 @@ impl Attempt<'_> {
             Meaning::VertexId => self.system_input(Semantic::VertexId, "SV_VertexID"),
             Meaning::InstanceId => self.system_input(Semantic::InstanceId, "SV_InstanceID"),
             Meaning::Attribute { row, channel, .. } => self.attribute_input(row, channel),
+            Meaning::Position(channel) => self.position_input(channel),
             _ => Form::Missing(SIGNATURE),
         }
     }

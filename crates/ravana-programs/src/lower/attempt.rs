@@ -12,6 +12,7 @@ use super::smem::CodeTable;
 use super::{LowerInput, LowerOutput, Refusal};
 use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
+use crate::dxil::signature::{Interpolation as Mode, Semantic};
 use crate::dxil::{self, Binary, Block, Predicate};
 use crate::emit::binding::UserWord;
 use crate::emit::program::{Program as Builder, Shape};
@@ -182,6 +183,8 @@ pub(super) struct Attempt<'a> {
     pub(super) enable: Option<dxil::Value>,
     /// Whether the console holds each input element in 16 bits.
     pub(super) input_halves: Vec<bool>,
+    /// The mode each input element is interpolated in, once one is.
+    pub(super) input_modes: Vec<Option<Mode>>,
     /// Whether the console holds each output element in 16 bits.
     pub(super) output_halves: Vec<bool>,
 }
@@ -198,7 +201,7 @@ impl<'a> Attempt<'a> {
         missing: &'a BTreeMap<Value, &'static str>,
     ) -> Result<Self, Refusal> {
         let native = input.native;
-        let shape = shape(native).ok_or(Refusal {
+        let shape = shape(native, input).ok_or(Refusal {
             offset: 0,
             reason: STAGE,
         })?;
@@ -234,7 +237,7 @@ impl<'a> Attempt<'a> {
             .iter()
             .map(|console| console.element.clone())
             .collect();
-        let input_halves = signatures
+        let input_halves: Vec<bool> = signatures
             .inputs
             .iter()
             .map(|console| console.half)
@@ -272,6 +275,7 @@ impl<'a> Attempt<'a> {
             spare: Value(ir.values),
             index_joins: Vec::new(),
             enable: None,
+            input_modes: vec![None; input_halves.len()],
             input_halves,
             output_halves,
             blocks: vec![None; blocks],
@@ -302,6 +306,11 @@ impl<'a> Attempt<'a> {
     /// As [`Attempt::walk`].
     pub(super) fn run(mut self) -> Result<LowerOutput, Failure> {
         self.walk()?;
+        if self.native.stage == Stage::Ps
+            && let Some(reason) = super::pixel::mixed_rows(&self.out.inputs)
+        {
+            return Err(refused(0, reason));
+        }
         Ok(LowerOutput {
             user_data: self.user_data.into_values().collect(),
             samplers: self.sampler_slots.iter().map(|&(words, _)| words).collect(),
@@ -435,9 +444,10 @@ impl<'a> Attempt<'a> {
             Encoding::Smem => self.smem(op),
             Encoding::Mimg => self.image(op),
             Encoding::Ds => self.lds(op),
-            Encoding::Exp => self.export(op),
+            Encoding::Exp => self.export(),
+            Encoding::Vintrp => self.interpolate(op),
             Encoding::Flat | Encoding::Scratch => Err(FLAT),
-            _ => Err(op.machine.name()),
+            Encoding::Global => Err(op.machine.name()),
         }
     }
 
@@ -536,14 +546,35 @@ impl<'a> Attempt<'a> {
 
 /// The shape of the program `native` is: its kind and what that kind
 /// needs; none for a stage the lowering does not take.
-fn shape(native: &native::Program) -> Option<Shape> {
+fn shape(native: &native::Program, input: &LowerInput<'_>) -> Option<Shape> {
     match (native.stage, &native.io) {
         (Stage::Cs, StageIo::Compute(dispatch)) => Some(Shape::Compute {
             threads: dispatch.threads,
         }),
         (Stage::Vs, StageIo::Vertex(_)) => Some(Shape::Vertex),
+        (Stage::Ps, StageIo::Pixel { shader_control, .. }) => Some(Shape::Pixel {
+            early_depth: early_depth(*shader_control, input),
+        }),
         _ => None,
     }
+}
+
+/// Whether a pixel program with `DB_SHADER_CONTROL` `control` asks the
+/// host to test depth before it runs: where the console does, the program
+/// writes no depth or stencil, and the switch says so.
+fn early_depth(control: u32, input: &LowerInput<'_>) -> bool {
+    let before = control & (1 << 12) != 0;
+    let exports = control & 0x7 != 0
+        || input.signatures.outputs.iter().any(|console| {
+            matches!(
+                console.element.semantic,
+                Semantic::Depth
+                    | Semantic::DepthLessEqual
+                    | Semantic::DepthGreaterEqual
+                    | Semantic::StencilRef
+            )
+        });
+    before && !exports && input.switches.early_depth
 }
 
 /// Whether `op` has an effect, so that the program fails when it does:

@@ -1,7 +1,8 @@
 //! Samples and gathers: texels a sampler filters from the texture view the
-//! descriptor names. A program other than a pixel one has no derivatives,
-//! so a sample there takes level 0, or its bias as the level, unless it
-//! names a level or gradients. The address dwords hold, in order, an offset
+//! descriptor names. A pixel program's sample without a level takes it
+//! from its quad's derivatives, by its bias and up to its clamp; a program
+//! of another stage has no derivatives, so a sample there takes level 0,
+//! or its bias as the level, unless it names a level or gradients. The address dwords hold, in order, an offset
 //! word, a bias, a comparison's reference, the x and the y gradients, the
 //! coordinates, then a level or a clamp; with 16-bit addresses the
 //! gradients, the coordinates, the level or clamp and the bias are halves.
@@ -112,8 +113,17 @@ enum Level {
 enum Sampling {
     /// Filtered at a level.
     Level(Level),
+    /// Filtered at the level the quad's derivatives give, a pixel
+    /// program's, by the bias where `biased`.
+    Derived {
+        /// Whether the bias adds to the level.
+        biased: bool,
+    },
     /// Compared with the reference at level 0.
     Compared,
+    /// Compared with the reference at the level the quad's derivatives
+    /// give.
+    DerivedCompared,
     /// Filtered along the gradients.
     Gradients,
     /// One channel of four texels gathered.
@@ -162,7 +172,15 @@ impl Form {
             };
         }
         if pixel && !(self.gradients || self.level || self.zero) {
-            return Ok(None);
+            return Ok(match self {
+                Self {
+                    compare: true,
+                    bias: false,
+                    ..
+                } => Some(Sampling::DerivedCompared),
+                Self { compare: true, .. } => None,
+                Self { bias, .. } => Some(Sampling::Derived { biased: bias }),
+            });
         }
         Ok(match self {
             Self {
@@ -248,7 +266,7 @@ impl Attempt<'_> {
         let sampling = form.sampling(self.native.stage == Stage::Ps)?.ok_or(name)?;
         let shape = Shape::of(memory.dim, true).ok_or(DIMENSION)?;
         let mask = memory.dmask.max(1);
-        let compared = sampling == Sampling::Compared;
+        let compared = matches!(sampling, Sampling::Compared | Sampling::DerivedCompared);
         if compared && (memory.flags.a16 || mask.count_ones() > 1) {
             return Err(COMPARED_CHANNELS);
         }
@@ -288,6 +306,23 @@ impl Attempt<'_> {
                 let reference = self.address_dword(op, memory, layout.gradients - 1)?;
                 let reference = self.float_of(reference);
                 let texel = self.sample_compared(inputs, reference);
+                vec![self.out.module.extract(self.current, texel, 0)]
+            }
+            Sampling::Derived { biased } => {
+                let clamp = self.clamp(op, memory, (form, shape, layout))?;
+                let texel = if biased {
+                    let bias = self.float_operand(op, memory, u8::from(form.offset), 0)?;
+                    self.derived(Operation::SampleBias, inputs, &[bias, clamp])
+                } else {
+                    self.derived(Operation::Sample, inputs, &[clamp])
+                };
+                self.masked_channels(memory, texel)
+            }
+            Sampling::DerivedCompared => {
+                let reference = self.address_dword(op, memory, layout.gradients - 1)?;
+                let reference = self.float_of(reference);
+                let clamp = self.clamp(op, memory, (form, shape, layout))?;
+                let texel = self.derived(Operation::SampleCmp, inputs, &[reference, clamp]);
                 vec![self.out.module.extract(self.current, texel, 0)]
             }
             Sampling::Gradients => {
@@ -606,6 +641,45 @@ impl Attempt<'_> {
         let low = self.select(below, zero, texel);
         let above = self.compare(Predicate::SGt, low, last);
         self.select(above, last, low)
+    }
+
+    /// The clamp of the sampling instruction `op` of `form`, whose memory
+    /// fields are `memory`, of an image of `shape` laid out as `layout`: the
+    /// operand after the coordinates for `_cl`, else undefined.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the operand is missing.
+    fn clamp(
+        &mut self,
+        op: &Op,
+        memory: &Memory,
+        (form, shape, layout): (Form, Shape, Layout),
+    ) -> Result<dxil::Value, &'static str> {
+        if form.clamp {
+            self.float_operand(op, memory, layout.coordinates, shape.coordinates)
+        } else {
+            Ok(self.out.module.undef(self.out.types.float))
+        }
+    }
+
+    /// The texel the host's sampling `operation` with derivatives gives of
+    /// `inputs` and the operands after the offsets, `rest`, in the current
+    /// block.
+    fn derived(
+        &mut self,
+        operation: Operation,
+        inputs: Inputs,
+        rest: &[dxil::Value],
+    ) -> dxil::Value {
+        let Inputs {
+            handles: [texture, sampler],
+            coordinates: [c0, c1, c2, c3],
+            offsets: [o0, o1, o2],
+        } = inputs;
+        let mut arguments = vec![texture, sampler, c0, c1, c2, c3, o0, o1, o2];
+        arguments.extend_from_slice(rest);
+        self.sampled(operation, &arguments)
     }
 
     /// The texel `inputs` filter at level `level`, in the current block.
