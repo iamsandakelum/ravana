@@ -148,7 +148,7 @@ fn definitions() -> [(&'static str, &'static [&'static str], Exports); 16] {
                 "api-ms-win-crt-time-*",
                 "msvcp140.dll",
             ],
-            none,
+            crate::files::exports,
         ),
         (
             "lifecycle",

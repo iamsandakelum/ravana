@@ -11,17 +11,23 @@ authors.workspace = true
 [dependencies]
 ravana-core.workspace = true
 ravana-sys.workspace = true
+ravana-watch.workspace = true
 tracing.workspace = true
 
 [dependencies.windows]
 workspace = true
 features = [
     "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
 ]
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
