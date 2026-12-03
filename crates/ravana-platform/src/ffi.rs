@@ -1,6 +1,19 @@
 //! Reading and writing what the game passes to the functions it imports:
 //! its strings, its buffers and the last error it sees.
 
+/// Windows' own function `$name` of `$dll` as `$type`, looked up in
+/// System32 once; a missing one ends the process at its first call.
+macro_rules! system {
+    ($dll:expr, $name:expr, $type:ty) => {{
+        static ADDRESS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let address = *ADDRESS.get_or_init(|| crate::host::procedure($dll, $name).unwrap_or(0));
+        if address == 0 {
+            crate::ffi::missing($dll, $name);
+        }
+        unsafe { std::mem::transmute::<usize, $type>(address) }
+    }};
+}
+
 use std::ffi::{CStr, c_char};
 
 use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
@@ -128,4 +141,10 @@ pub(crate) fn callers() -> String {
         })
         .collect::<Vec<_>>()
         .join(" < ")
+}
+
+/// Ends the process: Windows lacks a function the game needs.
+pub(crate) fn missing(dll: &str, name: &str) -> ! {
+    tracing::error!(dll, name, "Windows lacks a function the game needs");
+    std::process::abort()
 }

@@ -168,7 +168,7 @@ fn definitions() -> [(&'static str, &'static [&'static str], Exports); 16] {
                 "kernelbase.dll",
                 "api-ms-win-core-memory-*",
             ],
-            none,
+            crate::xmem::exports,
         ),
         (
             "xsystem",
