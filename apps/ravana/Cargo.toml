@@ -18,6 +18,7 @@ ravana-formats.workspace = true
 ravana-input.workspace = true
 ravana-loader.workspace = true
 ravana-pe.workspace = true
+ravana-programs.workspace = true
 ravana-shader.workspace = true
 ravana-sys.workspace = true
 ravana-title.workspace = true

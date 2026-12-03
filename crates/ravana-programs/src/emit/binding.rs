@@ -67,6 +67,28 @@ pub const ROOT_CBV_BYTES: u32 = 1 << 16;
 /// The most root constants the host root signature gives a stage.
 pub const ROOT_CONSTANTS: u32 = 64;
 
+/// The register space of the first table of ordered views, past the user
+/// data's and the root views'.
+pub const ORDERED_FIRST_SPACE: u32 = 2;
+
+/// The most kinds of ordered views a program takes, a register space each.
+pub const ORDERED_KINDS: u32 = 16;
+
+/// A table of every view of the view heap that a program reads and writes
+/// in the order of the primitives covering each pixel, as views of one
+/// kind: the host binds the heap from `u0` of its register space, so the
+/// program indexes it by the heap's own slots. The card hangs on such
+/// views taken from the heap by index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OrderedTable {
+    /// Its register space.
+    pub space: u32,
+    /// The resource kind code of its views.
+    pub kind: u32,
+    /// The element its texels are read and written as.
+    pub element: u32,
+}
+
 /// A word the host works out for a program at bind time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HostWord {

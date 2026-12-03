@@ -79,6 +79,9 @@ mod mesh;
 mod operand;
 pub mod options;
 mod order;
+mod ordered;
+#[cfg(test)]
+mod ordered_tests;
 mod own_bits;
 #[cfg(test)]
 mod own_bits_tests;
@@ -136,6 +139,10 @@ use crate::emit::console_signature::ConsoleSignatures;
 use crate::emit::program::Finished;
 use crate::native;
 use crate::prepare::Prepared;
+
+/// Every form the lowering names as one some lane may see differ from the
+/// console's, so a kept translation can name its forms again.
+pub const INEXACT: &[&str] = &[cross::MESH_FIRST_LANE];
 
 /// Why a program fails when a join it declared missing is found missing
 /// again.

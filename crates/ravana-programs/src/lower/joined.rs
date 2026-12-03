@@ -10,7 +10,7 @@
 //! through a handle not the same in every lane.
 
 use super::attempt::{Attempt, Failure, Form, refused};
-use super::descriptor::Need;
+use super::descriptor::{Need, ORDERED_KINDS};
 use crate::dxil::{self, Predicate, op::properties};
 use crate::emit::program::HeapAccess;
 use crate::trace::Source;
@@ -70,12 +70,13 @@ impl<'a> Attempt<'a> {
     /// The view `source`, a join of loaded descriptors, gives an access
     /// needing `need`, made in the current block: at the joined index, or
     /// its raw twin where the host keeps them and the access reads raw
-    /// bytes or a constant buffer from the view heap.
+    /// bytes or a constant buffer from the view heap; an ordered view at
+    /// that index of the table of its kind.
     ///
     /// # Errors
     ///
-    /// Refuses a join of anything but loads, and returns why an index
-    /// cannot be had.
+    /// Refuses a join of anything but loads and more kinds of ordered views
+    /// than the host's tables hold, and returns why an index cannot be had.
     pub(super) fn joined_view(
         &mut self,
         source: &'a Source,
@@ -84,6 +85,12 @@ impl<'a> Attempt<'a> {
         let described = Self::described(need);
         let index = self.source_index(source, false, 0)?;
         let non_uniform = per_lane(source, &self.trace.waterfall.loads);
+        if let Need::Texture { ordered: true, .. } = need {
+            return self
+                .out
+                .ordered_view(self.current, index, described, non_uniform)
+                .ok_or(ORDERED_KINDS);
+        }
         let twinned = self.host.raw_twins != 0
             && match need {
                 Need::Raw { .. } => true,

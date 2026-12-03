@@ -162,6 +162,7 @@ impl Attempt<'_> {
             kind: shape.kind,
             unordered,
             element,
+            ordered: unordered && self.ordered.contains(&self.site),
         };
         Ok((self.resource(source, need)?.handle, unordered))
     }

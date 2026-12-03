@@ -3,8 +3,10 @@
 //! `ravana-bench guards`, the lane form's guard runs; `ravana-bench corpus
 //! <game folder>`, every shader the game ships read through the fresh
 //! translator's crate and lowered, beside the old translator and the
-//! reference's cache in `[reference cache]`; and `ravana-bench fuzz <game
-//! folder>`, damaged copies of them.
+//! reference's cache in `[reference cache]`; `ravana-bench fuzz <game
+//! folder>`, damaged copies of them; and `ravana-bench probe <folder>`,
+//! every DXIL program there run on the card for what it stores or how long
+//! it takes.
 
 #![allow(
     clippy::print_stdout,
@@ -17,6 +19,7 @@ mod fuzz;
 mod guards;
 mod lowering;
 mod memory;
+mod probe;
 mod rate;
 mod tracking;
 
@@ -34,9 +37,10 @@ fn main() -> ExitCode {
             args.get(2).map(std::path::Path::new),
         ),
         Some("fuzz") if args.len() == 2 => fuzz::run(std::path::Path::new(&args[1])),
+        Some("probe") if args.len() == 2 => probe::run(std::path::Path::new(&args[1])),
         _ => {
             eprintln!(
-                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench corpus <game folder> [reference cache] | ravana-bench fuzz <game folder>"
+                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench corpus <game folder> [reference cache] | ravana-bench fuzz <game folder> | ravana-bench probe <folder>"
             );
             return ExitCode::FAILURE;
         }
