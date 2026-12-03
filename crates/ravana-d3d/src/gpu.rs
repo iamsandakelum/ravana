@@ -24,6 +24,7 @@ use windows::core::{Interface, PCWSTR};
 
 use crate::commands::Commands;
 use crate::error::check;
+use crate::probe::Vendor;
 use crate::{D3dError, D3dResult};
 
 /// The longest [`Gpu::run`] waits for the GPU, in milliseconds: work that
@@ -214,6 +215,20 @@ impl Gpu {
     /// Queue timestamp ticks per second.
     pub fn timestamp_frequency(&self) -> u64 {
         self.timestamp_frequency
+    }
+
+    /// The vendor of the adapter the device is on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when DXGI cannot name the device's adapter.
+    pub fn vendor(&self) -> D3dResult<Vendor> {
+        let luid = unsafe { self.device.GetAdapterLuid() };
+        let adapter: IDXGIAdapter4 = check("EnumAdapterByLuid", unsafe {
+            factory()?.EnumAdapterByLuid(luid)
+        })?;
+        let description = check("GetDesc3", unsafe { adapter.GetDesc3() })?;
+        Ok(Vendor::from_pci_id(description.VendorId))
     }
 
     /// Records commands with `record`, executes them and waits until they

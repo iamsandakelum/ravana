@@ -10,48 +10,25 @@
 use ravana_d3d::Gpu;
 
 use super::card::{
-    self, Around, DESCRIPTOR, MINUS_ONE, Reading, descriptor, gpus, lowered, validated, viewing,
+    LANES, LOADED, MINUS_ONE, STORED, UAV_VIEW, gpus, lane_program, lanes_ran, lowered, validated,
+    viewing,
 };
 use super::tests::{constant_of, walked_on};
 use crate::encode::{
-    DPP, LITERAL, Random, SDWA, find, int, mubuf, sdwa, sop1, sopp, vgpr, vop1, vop2, vop3,
-    vop3_carry, vop3_three, vop3p, vopc,
+    DPP, LITERAL, Random, SDWA, find, int, sdwa, sop1, vgpr, vop1, vop2, vop3, vop3_carry,
+    vop3_three, vop3p, vopc,
 };
 use crate::isa::Encoding;
 use crate::isa::effects::Register;
-use crate::native::ResourceKind;
-
-/// The threads of the one group a case runs, one wave.
-const LANES: u32 = 32;
 
 /// The lanes whose dwords a case is folded on.
 const FOLDED: usize = 12;
 
-/// How the programs read the root view.
-const UAV_VIEW: Reading = Some((ResourceKind::Uav, 1));
-
 /// The VGPRs a program has.
 const VGPRS: u32 = 24;
 
-/// The VGPR holding the lane's byte offset into the buffer.
-const OFFSET: u32 = 1;
-
-/// The first of the four VGPRs a lane's dwords are put in.
-const LOADED: u32 = 2;
-
-/// The first of the four VGPRs a case writes, each first given the lane's
-/// fourth dword.
-const STORED: u32 = 6;
-
 /// The first VGPR an indexed case fills.
 const INDEXED: u32 = 10;
-
-/// The bytes of a block of the buffer: the lanes' dwords, then each block
-/// of dwords stored.
-const BLOCK: u32 = 512;
-
-/// The dwords of such a block.
-const BLOCK_DWORDS: usize = 128;
 
 /// The SGPR a carry mask goes to; another goes two above it.
 const CARRY: u32 = 20;
@@ -534,47 +511,10 @@ fn inputs() -> Vec<[u32; 4]> {
     lanes
 }
 
-/// The words of `case`: the lane's offset into the buffer; its dwords
-/// loaded from there, or set as literals with the root constants when
-/// `constant` gives them; the stored VGPRs given the fourth dword; the
-/// body; and the stores.
+/// The words of `case`, its dwords set as literals with the root
+/// constants when `constant` gives them.
 fn program(case: &Case, constant: Option<([u32; 4], [u32; 4])>) -> Vec<u32> {
-    let mut words = descriptor(Around::Plain);
-    words.push(vop2("v_lshlrev_b32", OFFSET, int(4), 0));
-    match constant {
-        None => words.extend(mubuf(
-            "buffer_load_dwordx4",
-            LOADED,
-            OFFSET,
-            DESCRIPTOR,
-            int(0),
-            0,
-        )),
-        Some((lane, constants)) => {
-            for (register, constant) in (0..).zip(constants) {
-                words.extend([sop1("s_mov_b32", register, LITERAL), constant]);
-            }
-            for (register, dword) in (LOADED..).zip(lane) {
-                words.extend([vop1("v_mov_b32", register, LITERAL), dword]);
-            }
-        }
-    }
-    for register in STORED..STORED + 4 {
-        words.push(vop1("v_mov_b32", register, vgpr(LOADED + 3)));
-    }
-    words.extend_from_slice(&case.body);
-    for (block, &first) in (1..).zip(&case.stored) {
-        words.extend(mubuf(
-            "buffer_store_dwordx4",
-            first,
-            OFFSET,
-            DESCRIPTOR,
-            int(0),
-            BLOCK * block,
-        ));
-    }
-    words.push(sopp("s_endpgm", 0));
-    words
+    lane_program(&case.body, &case.stored, constant)
 }
 
 /// Checks that each run of `case` on each of `lanes` as constants stores
@@ -613,24 +553,12 @@ fn check_folded(case: &Case, lanes: &[[u32; 4]]) {
 /// `lanes`.
 fn check_card(case: &Case, gpus: &mut [Gpu], lanes: &[[u32; 4]]) {
     let output = validated(&viewing(&program(case, None), UAV_VIEW, LANES));
-    let mut start = vec![0; BLOCK_DWORDS * (1 + case.stored.len())];
-    for (place, lane) in start.chunks_mut(4).zip(lanes) {
-        place.copy_from_slice(lane);
-    }
     for &constants in &case.runs {
-        let mut user_data = [0; 8];
-        user_data[..4].copy_from_slice(&constants);
         for gpu in gpus.iter_mut() {
-            let after = card::ran(gpu, &output, &user_data, &start);
-            for (index, &lane) in lanes.iter().enumerate() {
-                let stored: Vec<u32> = (1..=case.stored.len())
-                    .flat_map(|block| {
-                        let at = BLOCK_DWORDS * block + 4 * index;
-                        after[at..at + 4].iter().copied()
-                    })
-                    .collect();
+            let stored = lanes_ran(gpu, &output, constants, lanes, case.stored.len());
+            for (index, (stored, &lane)) in stored.iter().zip(lanes).enumerate() {
                 assert_eq!(
-                    stored,
+                    *stored,
                     (case.expect)(lane, constants),
                     "{} lane {index} {lane:x?} {constants:x?}",
                     case.label
@@ -1203,29 +1131,12 @@ fn with_bits([head, tail]: [u32; 2], first: u32, second: u32) -> Vec<u32> {
     vec![head | first, tail | second]
 }
 
-/// Moves and selects of floats and modifiers an integer operation cannot
-/// take, with the reasons they refuse a store of the result.
+/// Modifiers an integer operation cannot take, with the reasons they
+/// refuse a store of the result.
 fn modifier_refusals() -> Vec<(Vec<u32>, &'static str)> {
-    let carry = vop3_carry("v_add_co_u32", INDEXED, CARRY, [PAIR[0], PAIR[1], 0]).to_vec();
     let product = vop3p("v_dot4_i32_i8", STORED, [PAIR[0], PAIR[1], 0], [0, 7, 0]);
     let two = |name: &str| vop3(name, STORED, PAIR[0], PAIR[1]);
     vec![
-        (
-            with_bits(vop3("v_mov_b32", STORED, PAIR[0], 0), 1 << 8, 0),
-            "v_mov_b32",
-        ),
-        (
-            [
-                carry,
-                with_bits(
-                    vop3_three("v_cndmask_b32", STORED, PAIR[0], PAIR[1], CARRY),
-                    0,
-                    1 << 29,
-                ),
-            ]
-            .concat(),
-            "v_cndmask_b32",
-        ),
         (with_bits(two("v_add_nc_u32"), 1 << 15, 0), INTEGER_RESULT),
         (with_bits(two("v_xor_b32"), 0, 1 << 27), INTEGER_RESULT),
         (with_bits(two("v_and_b32"), 0, 2 << 29), INTEGER_MODIFIERS),
@@ -1243,8 +1154,8 @@ fn modifier_refusals() -> Vec<(Vec<u32>, &'static str)> {
 }
 
 /// A compare, a DPP shuffle, lane masks held or read as numbers, an
-/// indexed scalar, a lane read nothing parked and operations the lowering
-/// does not take, with the reasons they refuse a store of the result.
+/// indexed scalar and a lane read nothing parked, with the reasons they
+/// refuse a store of the result.
 fn other_refusals() -> Vec<(Vec<u32>, &'static str)> {
     let carry = vop3_carry("v_add_co_u32", INDEXED, CARRY, [PAIR[0], PAIR[1], 0]).to_vec();
     let number = vec![sop1("s_mov_b32", CARRY, 0)];
@@ -1308,17 +1219,12 @@ fn other_refusals() -> Vec<(Vec<u32>, &'static str)> {
             .concat(),
             "v_readlane_b32",
         ),
-        (
-            vec![vop1("v_cvt_f32_u32", STORED, PAIR[0])],
-            "v_cvt_f32_u32",
-        ),
     ]
 }
 
-/// A compare, a DPP shuffle, a move or select of floats, modifiers an
-/// integer operation cannot take, a lane mask held or read as a number,
-/// an indexed scalar, a lane read nothing parked and an operation the
-/// lowering does not take each refuse a store of the result, by name.
+/// A compare, a DPP shuffle, modifiers an integer operation cannot take,
+/// a lane mask held or read as a number, an indexed scalar and a lane
+/// read nothing parked each refuse a store of the result, by name.
 #[test]
 fn refuses_what_it_does_not_take() {
     for (body, reason) in modifier_refusals().into_iter().chain(other_refusals()) {

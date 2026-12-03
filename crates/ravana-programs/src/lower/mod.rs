@@ -17,6 +17,10 @@ mod buffer_tests;
 #[cfg(test)]
 mod card;
 mod descriptor;
+mod exact;
+mod float;
+#[cfg(test)]
+mod float_tests;
 mod flow;
 mod inputs;
 mod integer;

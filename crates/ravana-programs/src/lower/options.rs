@@ -3,12 +3,30 @@
 
 use crate::emit::switches::{LoopLimit, Optimisation};
 
+/// The float forms a host's own operations can stand for, one bit each.
+pub mod float_forms {
+    /// Maximum and minimum order -0 below +0, as the console's do.
+    pub const MAX_MIN: u32 = 1;
+    /// A product stands for the legacy product where no factor can be an
+    /// infinity or a NaN while the other is 0.
+    pub const LEGACY: u32 = 2;
+    /// A median of a value and two constants is a clamp by them.
+    pub const MED3: u32 = 4;
+    /// The fraction never reaches 1.
+    pub const FRACT: u32 = 8;
+    /// A legacy product's zero keeps its sign exact: +0.
+    pub const ZERO_SIGN: u32 = 16;
+}
+
 /// Facts about the host a program is lowered for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct HostFacts {
     /// The view heap's slot of a view of nothing, which view indices past
     /// the heap read; 0 for none.
     pub null_slot: u32,
+    /// The float forms the host's own operations stand for, the bits of
+    /// [`float_forms`]; 0 for none.
+    pub float_forms: u32,
 }
 
 /// The switches a lowering reads.

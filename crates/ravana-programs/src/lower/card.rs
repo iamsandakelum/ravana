@@ -1,6 +1,8 @@
 //! What the lowering's card tests share: compute programs reading four
 //! root constants and a root view, lowered tidied and untidied and taken
-//! by the validator, and run once over a buffer on WARP and on the card.
+//! by the validator, and run once over a buffer on WARP and on the card;
+//! and lane programs, in which every lane of one wave loads four dwords,
+//! runs a body and stores what it wrote.
 
 use ravana_d3d::{Buffer, ComputeProgram, Gpu, MemoryKind, RootParameter as Root, RootView};
 
@@ -9,7 +11,7 @@ use super::{LowerInput, LowerOutput, Refusal, lower_program};
 use crate::dxil::tests::signed;
 use crate::emit::binding::ROOT_SPACE;
 use crate::emit::switches::Optimisation;
-use crate::encode::{LITERAL, code, int, sop1, sop2};
+use crate::encode::{LITERAL, code, int, mubuf, sop1, sop2, sopp, vgpr, vop1, vop2};
 use crate::native::{
     self, Binding, Dispatch, ResourceKind, RootKind, RootParameter, Stage, StageIo,
 };
@@ -32,6 +34,29 @@ const KIND: u32 = 0x1101_4FAC;
 
 /// The VGPRs a program has.
 const VGPRS: u16 = 24;
+
+/// The threads of the one group a lane program runs, one wave.
+pub(super) const LANES: u32 = 32;
+
+/// How lane programs read the root view.
+pub(super) const UAV_VIEW: Reading = Some((ResourceKind::Uav, 1));
+
+/// The VGPR holding a lane's byte offset into the buffer.
+const OFFSET: u32 = 1;
+
+/// The first of the four VGPRs a lane's dwords are put in.
+pub(super) const LOADED: u32 = 2;
+
+/// The first of the four VGPRs a body writes, each first given the lane's
+/// fourth dword.
+pub(super) const STORED: u32 = 6;
+
+/// The bytes of a block of the buffer: the lanes' dwords, then each block
+/// of dwords stored.
+const BLOCK: u32 = 512;
+
+/// The dwords of such a block.
+const BLOCK_DWORDS: usize = 128;
 
 /// How a program reads its root view, as its binding says: the kind and
 /// the stride; none without a binding.
@@ -125,6 +150,16 @@ pub(super) fn viewing(words: &[u32], binding: Reading, threads: u32) -> native::
 /// `native` lowered with every clean-up pass on, or with none when
 /// `untidied`.
 pub(super) fn lowered(native: &native::Program, untidied: bool) -> Result<LowerOutput, Refusal> {
+    lowered_for(native, untidied, HostFacts::default())
+}
+
+/// `native` lowered for `host`, with every clean-up pass on or with none
+/// when `untidied`.
+pub(super) fn lowered_for(
+    native: &native::Program,
+    untidied: bool,
+    host: HostFacts,
+) -> Result<LowerOutput, Refusal> {
     let prepared = prepare(native).unwrap();
     let mut switches = LowerSwitches::default();
     if untidied {
@@ -133,7 +168,7 @@ pub(super) fn lowered(native: &native::Program, untidied: bool) -> Result<LowerO
     lower_program(&LowerInput {
         native,
         prepared: &prepared,
-        host: HostFacts::default(),
+        host,
         switches,
     })
 }
@@ -141,9 +176,15 @@ pub(super) fn lowered(native: &native::Program, untidied: bool) -> Result<LowerO
 /// `native` lowered tidied and untidied, each program as the validator
 /// takes it; the tidied one.
 pub(super) fn validated(native: &native::Program) -> LowerOutput {
-    let raw = lowered(native, true).unwrap();
+    validated_for(native, HostFacts::default())
+}
+
+/// `native` lowered for `host` tidied and untidied, each program as the
+/// validator takes it; the tidied one.
+pub(super) fn validated_for(native: &native::Program, host: HostFacts) -> LowerOutput {
+    let raw = lowered_for(native, true, host).unwrap();
     assert_eq!(signed(&raw.finished.container), raw.finished.container);
-    let tidied = lowered(native, false).unwrap();
+    let tidied = lowered_for(native, false, host).unwrap();
     assert_eq!(
         signed(&tidied.finished.container),
         tidied.finished.container
@@ -165,7 +206,14 @@ pub(super) fn ran(
     user_data: &[u32; 8],
     start: &[u32],
 ) -> Vec<u32> {
-    let program = ComputeProgram::from_dxil(
+    let program = program_on(gpu, output);
+    run(gpu, &program, user_data, start)
+}
+
+/// `output`'s program made on `gpu`, eight root constants and the root
+/// view its parameters.
+fn program_on(gpu: &Gpu, output: &LowerOutput) -> ComputeProgram {
+    ComputeProgram::from_dxil(
         gpu,
         &signed(&output.finished.container),
         &[
@@ -181,13 +229,19 @@ pub(super) fn ran(
         ],
         false,
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// The buffer's dwords after one group of `program` runs on `gpu` with
+/// `user_data` as its root constants and a buffer of `start`'s dwords as
+/// its root view.
+fn run(gpu: &mut Gpu, program: &ComputeProgram, user_data: &[u32; 8], start: &[u32]) -> Vec<u32> {
     let bytes: Vec<u8> = start.iter().flat_map(|dword| dword.to_le_bytes()).collect();
     let size = u64::try_from(bytes.len()).unwrap();
     let buffer = Buffer::committed(gpu, MemoryKind::System, size, true).unwrap();
     assert!(buffer.write(0, &bytes));
     gpu.run(|commands| {
-        commands.use_program(&program);
+        commands.use_program(program);
         commands.root_constants(0, user_data);
         commands.root_uav(1, &buffer);
         commands.dispatch(1, 1, 1);
@@ -201,4 +255,85 @@ pub(super) fn ran(
         .iter()
         .map(|dword| u32::from_le_bytes(*dword))
         .collect()
+}
+
+/// The words of a lane program running `body`: the lane's offset into the
+/// buffer; its dwords loaded from there, or set as literals with the root
+/// constants when `constant` gives them; the four VGPRs from [`STORED`]
+/// given the fourth dword; the body; and a store of the four VGPRs from
+/// each of `stored`, a block each.
+pub(super) fn lane_program(
+    body: &[u32],
+    stored: &[u32],
+    constant: Option<([u32; 4], [u32; 4])>,
+) -> Vec<u32> {
+    let mut words = descriptor(Around::Plain);
+    words.push(vop2("v_lshlrev_b32", OFFSET, int(4), 0));
+    match constant {
+        None => words.extend(mubuf(
+            "buffer_load_dwordx4",
+            LOADED,
+            OFFSET,
+            DESCRIPTOR,
+            int(0),
+            0,
+        )),
+        Some((lane, constants)) => {
+            for (register, constant) in (0..).zip(constants) {
+                words.extend([sop1("s_mov_b32", register, LITERAL), constant]);
+            }
+            for (register, dword) in (LOADED..).zip(lane) {
+                words.extend([vop1("v_mov_b32", register, LITERAL), dword]);
+            }
+        }
+    }
+    for register in STORED..STORED + 4 {
+        words.push(vop1("v_mov_b32", register, vgpr(LOADED + 3)));
+    }
+    words.extend_from_slice(body);
+    for (block, &first) in (1..).zip(stored) {
+        words.extend(mubuf(
+            "buffer_store_dwordx4",
+            first,
+            OFFSET,
+            DESCRIPTOR,
+            int(0),
+            BLOCK * block,
+        ));
+    }
+    words.push(sopp("s_endpgm", 0));
+    words
+}
+
+/// The dwords each of `lanes` stores, `blocks` blocks of four, when the
+/// lane program `output` runs on `gpu` with `constants` as its root
+/// constants and each lane's dwords from `lanes`, a group for every
+/// [`LANES`] of them.
+pub(super) fn lanes_ran(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    constants: [u32; 4],
+    lanes: &[[u32; 4]],
+    blocks: usize,
+) -> Vec<Vec<u32>> {
+    let program = program_on(gpu, output);
+    let mut user_data = [0; 8];
+    user_data[..4].copy_from_slice(&constants);
+    let mut stored = Vec::with_capacity(lanes.len());
+    for group in lanes.chunks(LANES as usize) {
+        let mut start = vec![0; BLOCK_DWORDS * (1 + blocks)];
+        for (place, lane) in start.chunks_mut(4).zip(group) {
+            place.copy_from_slice(lane);
+        }
+        let after = run(gpu, &program, &user_data, &start);
+        stored.extend((0..group.len()).map(|index| {
+            (1..=blocks)
+                .flat_map(|block| {
+                    let at = BLOCK_DWORDS * block + 4 * index;
+                    after[at..at + 4].iter().copied()
+                })
+                .collect()
+        }));
+    }
+    stored
 }

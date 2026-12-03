@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use super::options::LowerSwitches;
+use super::options::{HostFacts, LowerSwitches};
 use super::{LowerInput, LowerOutput, Refusal};
 use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
@@ -94,6 +94,8 @@ pub(super) struct Attempt<'a> {
     pub(super) io: &'a Io,
     /// The switches in force.
     pub(super) switches: LowerSwitches,
+    /// What the host is.
+    pub(super) host: HostFacts,
     /// The joins declared missing, with why.
     pub(super) missing: &'a BTreeMap<Value, &'static str>,
     /// The program being built.
@@ -172,6 +174,7 @@ impl<'a> Attempt<'a> {
             trace: &prepared.trace,
             io: &prepared.io,
             switches: input.switches,
+            host: input.host,
             missing,
             kind: out.kind(),
             current: out.entry,

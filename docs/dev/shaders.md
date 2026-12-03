@@ -695,9 +695,9 @@ primitive id. The tests fail on each of eighteen bugs planted in the stage.
 
 `lower/` turns a program the front end has readied into the PC program,
 through the builder above. So far it takes compute programs, their control
-flow, the scalar ALU, the vector ALU's integer operations and moves, and raw
-buffer accesses through the title's root views; any other instruction is
-turned away by its name.
+flow, the scalar ALU, the vector ALU's integer and float operations and
+moves, and raw buffer accesses through the title's root views; any other
+instruction is turned away by its name.
 
 The blocks are walked in reverse postorder, and each machine instruction is
 emitted in turn into the PC block made for its console block. Every value of
@@ -805,9 +805,63 @@ or 0 where the program cannot have it.
   uses otherwise, so the front end leaves the lane moves in place, is the
   scalar.
 
-Compares, float operations with the float forms of `v_mov_b32` and
-`v_cndmask_b32`, 16-bit and packed operations and the cross-lane operations
-are refused by name for now, and DPP as "a DPP lane shuffle".
+**Floats.** `float.rs` lowers the float operations and `exact.rs` spells out
+the forms in which the console and the host differ. A source is read as the
+integer sources are, SDWA selection included, then taken as a float: its
+absolute value first, then negated, as the modifiers say. A result is scaled
+by the output modifier (×2, ×4 or ×0.5), clamped to [0, 1] by the host's
+saturate when the instruction says so, then placed and written under the
+guard as an integer result is. `v_mov_b32` with float modifiers is a float
+move, and `v_cndmask_b32` with source modifiers a float select. The
+conversions that give integers, halves or a byte refuse source modifiers and
+modified results as the integer operations do.
+
+Sums, differences, products, reciprocals (`v_rcp_iflag_f32` too), roots,
+logarithms, powers, roundings and conversions are the host's own. The
+conversions to integers saturate and give 0 for a NaN, as the console's do.
+`v_fma_f32`, `v_fmac_f32`, `v_fmaak_f32` and `v_fmamk_f32` are the host's
+multiply-add. `v_mad_f32`, `v_mac_f32`, `v_madak_f32`, `v_madmk_f32` and both
+legacy multiply-adds are a product and a sum, each rounded. The rest are
+spelled out:
+
+| Operation | As the console gives it |
+|---|---|
+| `v_max_f32`, `v_min_f32`, `v_max3_f32`, `v_min3_f32` | a NaN loses to a number; -0 orders below +0 |
+| `v_med3_f32` | the middle of three; with a NaN among them, the least of the others |
+| `v_mul_legacy_f32`, `v_fma_legacy_f32`, `v_fmac_legacy_f32` | +0 where either factor is 0, whatever the other |
+| `v_fract_f32` | never 1: the largest float below 1 where the host's reaches it |
+| `v_sin_f32`, `v_cos_f32` | of turns: whole turns taken off exactly, then +0 at exactly half a turn for the sine or a quarter for the cosine |
+| `v_cvt_pkrtz_f16_f32` | two halves rounded toward zero, an overflow the largest half |
+| `v_cvt_pk_u8_f32` | rounded to nearest even, clamped to 0..255, written into the byte the second source picks |
+| `v_cubeid_f32`, `v_cubesc_f32`, `v_cubetc_f32`, `v_cubema_f32` | the face, the coordinates across and down it, and twice the major axis |
+| `v_div_scale_f32`, `v_div_fmas_f32`, `v_div_fixup_f32` | the scaling by 2^64 or 2^-64 and its VCC bit, then the special quotients |
+
+`v_div_fmas_f32` reads VCC as a mask the lane form follows; any other mask
+refuses as "a lane mask held as a number".
+
+The host facts name the forms the host's own operations already give, and
+those are not spelled out:
+
+| Form | Meaning |
+|---|---|
+| `MAX_MIN` | the host's maximum and minimum order -0 below +0 |
+| `LEGACY` | the host's product stands for the legacy product where neither factor can be an infinity or a NaN while the other is 0 |
+| `MED3` | the host's clamp stands for a median of a value and two constants |
+| `FRACT` | the host's fraction never reaches 1 |
+| `ZERO_SIGN` | a legacy product's zero must be exactly +0, so its zero test stays |
+
+An NVIDIA host has `MAX_MIN`, `LEGACY`, `MED3` and `ZERO_SIGN`; an RDNA host
+`MAX_MIN`, `LEGACY`, `MED3` and `FRACT`. With `LEGACY`, a value's product
+with itself is a plain product. Without `ZERO_SIGN`, so is a product of two
+factors that cannot be infinite or a NaN, as the module's magnitude bounds
+show, or one with a nonzero constant; where only one factor is bounded, only
+it is tested for 0. With `ZERO_SIGN`, a product with a nonzero constant
+tests only the other factor.
+
+Compares, 16-bit and packed operations, conversions to and from doubles and
+single halves, the other float operations such as `v_ldexp_f32` and
+`v_frexp_mant_f32`, and the cross-lane operations are refused by name for
+now, and DPP as "a DPP lane shuffle".
 
 **Buffers.** `buffer.rs` lowers `buffer_load_dword` to `_dwordx4` and
 `buffer_store_dword` to `_dwordx4` through the resource the trace says the
@@ -866,3 +920,24 @@ encodings of an operation are run where it has two, and further cases cover
 SDWA, chained carries, 64-bit results, the relative moves with M0 in and out
 of range, swaps, a parked scalar and writes under a guard, and, folded
 only, a carry in a wave of 64 lanes. Each refusal must name its reason.
+
+The float tests run every float operation on WARP and on the card, lowered
+for a host with no forms. On an NVIDIA card they also run lowered with
+NVIDIA's forms, and the validator must take the RDNA lowering. Each lane is
+held to a model of the ISA:
+
+- Exact: sums, products, roundings, conversions and the spelled-out forms.
+- Within a few steps of the true function: the host's reciprocals, roots,
+  logarithms and powers.
+- Within 3.8e-6: sines and cosines.
+- Either rounding: the host's multiply-add, rounded once or twice.
+
+WARP rounds an unsigned dword of 2^31 or more twice, first to 25 bits; the
+card rounds once. The lanes begin with zeros of both signs, infinities,
+NaNs, the largest half and one past it, and the floats either side of 1,
+then mix a pool of short and extreme numbers. Further cases cover both
+encodings with every modifier, SDWA, a select by a carry mask, and the
+division helpers with tiny, huge, zero and infinite operands. Folded on
+constants, the VCC bit of `v_div_scale_f32` and `v_div_fixup_f32` must be
+the model's. A size test checks that each host form shortens the program
+where it stands in, and each refusal must name its reason.

@@ -1,6 +1,7 @@
 //! What the lowering asks of the module while it builds it: the integer or
-//! float a constant holds, and how large a float value can get whatever
-//! the program reads. The answers read what is built and change nothing.
+//! float a constant holds, the dword a float takes its bits from, and how
+//! large a float value can get whatever the program reads. The answers
+//! read what is built and change nothing.
 
 use super::module::{Binary, Cast, Constant, Module, Op, TypeDef, Value};
 use super::op::Operation;
@@ -55,6 +56,14 @@ impl Module {
             _ => return None,
         };
         Some(f32::from_bits(bits))
+    }
+
+    /// The value whose bits `value` takes, when it is a bitcast.
+    pub fn bits_taken(&self, value: Value) -> Option<Value> {
+        match self.op_of(value)? {
+            &Op::Cast(Cast::Bitcast, source) => Some(source),
+            _ => None,
+        }
     }
 
     /// A whole number `b` such that the 32-bit float `value` is a number of

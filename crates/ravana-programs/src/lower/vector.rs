@@ -1,9 +1,10 @@
 //! The vector ALU: what an operation gives each lane, written to the lanes
-//! its guard holds in. Sources are read as integers, the byte or word SDWA
-//! selects when it selects one; a result goes where SDWA's destination
-//! selection puts it, and a carry out is the lane's bit of the carry mask.
-//! A move restoring a scalar saved in a lane gives that scalar, and the
-//! relative moves pick their registers by M0.
+//! its guard holds in. An operation the float table takes reads floats;
+//! any other reads integers, the byte or word SDWA selects when it selects
+//! one. A result goes where SDWA's destination selection puts it, and a
+//! carry out is the lane's bit of the carry mask. A move restoring a
+//! scalar saved in a lane gives that scalar, and the relative moves pick
+//! their registers by M0.
 
 use super::attempt::{Attempt, Form, UNDEFINED};
 use super::flow::MASK_AS_DATA;
@@ -19,7 +20,7 @@ use crate::trace::Origin;
 pub(super) const INTEGER_MODIFIERS: &str = "integer operand modifiers";
 
 /// Why an integer result with clamp or an output modifier is refused.
-const INTEGER_RESULT: &str = "integer result modifiers";
+pub(super) const INTEGER_RESULT: &str = "integer result modifiers";
 
 /// Why a DPP lane shuffle is refused.
 const LANE_SHUFFLE: &str = "a DPP lane shuffle";
@@ -68,16 +69,16 @@ impl Produced {
 
 impl Attempt<'_> {
     /// Lowers the vector ALU instruction `op`: a move restoring a scalar
-    /// saved in a lane gives it; a compare, a DPP shuffle and a move or
-    /// select of floats are refused; the relative moves and the swap move
-    /// registers; any other operation is the integer table's, its result
-    /// written under the guard.
+    /// saved in a lane gives it; a compare and a DPP shuffle are refused;
+    /// the relative moves and the swap move registers; any other operation
+    /// is the float table's or the integer table's, its result written
+    /// under the guard.
     ///
     /// # Errors
     ///
     /// Returns why its results are missing: a source or the guard that is
-    /// missing, modifiers an integer operation cannot take, or an
-    /// operation the lowering does not take, by its name.
+    /// missing, modifiers an operation cannot take, or an operation the
+    /// lowering does not take, by its name.
     pub(super) fn vector(&mut self, op: &Op) -> Result<(), &'static str> {
         if let Some(&origin) = self.trace.restored.get(&self.site) {
             self.restore(op, origin);
@@ -96,13 +97,11 @@ impl Attempt<'_> {
             "v_swap_b32" => return self.swap(op),
             _ => {}
         }
-        if of_floats(name, modifiers) {
-            return Err(name);
-        }
-        if modifiers.clamp || modifiers.omod != 0 {
-            return Err(INTEGER_RESULT);
-        }
-        let produced = self.integer(op, name)?;
+        let produced = match self.float(op, name) {
+            Some(made) => made?,
+            None if modifiers.clamp || modifiers.omod != 0 => return Err(INTEGER_RESULT),
+            None => self.integer(op, name)?,
+        };
         let guard = self.guard()?;
         self.produce(op, produced, guard)
     }
@@ -173,8 +172,18 @@ impl Attempt<'_> {
     /// Refuses an absolute value or negation of the source, and returns
     /// why it is missing.
     pub(super) fn integer_source(&mut self, op: &Op, index: usize) -> Made {
+        as_integer(op.fields.modifiers, index)?;
+        self.selected_source(op, index)
+    }
+
+    /// The dword source `index` of `op` gives, or the byte or word SDWA
+    /// selects of it, extended by its sign when SDWA says so.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the source is missing.
+    pub(super) fn selected_source(&mut self, op: &Op, index: usize) -> Made {
         let modifiers = op.fields.modifiers;
-        as_integer(modifiers, index)?;
         let dword = self.dword(op, field(op, index)?, 0)?;
         let Some(sdwa) = modifiers.sdwa else {
             return Ok(dword);
@@ -358,18 +367,6 @@ impl Attempt<'_> {
         self.write_vgpr(op, Register::vector(u16::from(from)), held, guard);
         self.write_vgpr(op, Register::vector(u16::from(to)), given, guard);
         Ok(())
-    }
-}
-
-/// Whether `name` with `modifiers` moves or selects floats: an absolute
-/// value or negation of a source, or for a move clamp or an output
-/// modifier.
-fn of_floats(name: &str, modifiers: Modifiers) -> bool {
-    let signs = modifiers.abs != 0 || modifiers.neg != 0;
-    match name {
-        "v_mov_b32" => signs || modifiers.clamp || modifiers.omod != 0,
-        "v_cndmask_b32" => signs,
-        _ => false,
     }
 }
 
