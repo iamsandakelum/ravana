@@ -16,10 +16,11 @@ use super::{LowerInput, LowerOutput, Refusal};
 use crate::dxil::MeshOutputs;
 use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
-use crate::dxil::signature::{Element, Interpolation as Mode, Semantic};
+use crate::dxil::signature::{Element, Interpolation as Mode};
 use crate::dxil::{self, Binary, Block, Predicate};
 use crate::emit::binding::UserWord;
 use crate::emit::console_signature::ConsoleElement;
+use crate::emit::early_depth::EarlyDepth;
 use crate::emit::program::{Program as Builder, Shape};
 use crate::front::graph::reverse_postorder;
 use crate::front::ir::{Def, Op, Program, Site, Value};
@@ -698,7 +699,12 @@ fn shape(native: &native::Program, input: &LowerInput<'_>) -> Result<Shape, &'st
         }),
         (Stage::Vs, StageIo::Vertex(_)) => Ok(Shape::Vertex),
         (Stage::Ps, StageIo::Pixel { shader_control, .. }) => Ok(Shape::Pixel {
-            early_depth: early_depth(*shader_control, input),
+            early_depth: EarlyDepth::of(
+                *shader_control,
+                &input.signatures.outputs,
+                input.switches.early_depth,
+            )
+            .given(),
         }),
         (Stage::Ms, StageIo::Mesh(mesh)) => {
             super::mesh::mesh_outputs(mesh, input.signatures, input.switches.mesh_output_strict)
@@ -706,24 +712,6 @@ fn shape(native: &native::Program, input: &LowerInput<'_>) -> Result<Shape, &'st
         }
         _ => Err(STAGE),
     }
-}
-
-/// Whether a pixel program with `DB_SHADER_CONTROL` `control` asks the
-/// host to test depth before it runs: where the console does, the program
-/// writes no depth or stencil, and the switch says so.
-fn early_depth(control: u32, input: &LowerInput<'_>) -> bool {
-    let before = control & (1 << 12) != 0;
-    let exports = control & 0x7 != 0
-        || input.signatures.outputs.iter().any(|console| {
-            matches!(
-                console.element.semantic,
-                Semantic::Depth
-                    | Semantic::DepthLessEqual
-                    | Semantic::DepthGreaterEqual
-                    | Semantic::StencilRef
-            )
-        });
-    before && !exports && input.switches.early_depth
 }
 
 /// Whether `op` has an effect, so that the program fails when it does:

@@ -37,6 +37,8 @@ mod descriptor;
 mod double;
 #[cfg(test)]
 mod double_tests;
+#[cfg(test)]
+mod early_depth_tests;
 mod exact;
 mod exchange;
 #[cfg(test)]
