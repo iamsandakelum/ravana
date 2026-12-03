@@ -186,6 +186,15 @@ pub(super) fn validated_stage(
     native: &native::Program,
     signatures: &ConsoleSignatures,
 ) -> LowerOutput {
+    validated_stage_for(native, signatures, HostFacts::default())
+}
+
+/// As [`validated_stage`], for the host `host`.
+pub(super) fn validated_stage_for(
+    native: &native::Program,
+    signatures: &ConsoleSignatures,
+    host: HostFacts,
+) -> LowerOutput {
     let prepared = prepare(native).unwrap();
     let mut tidied = None;
     for untidied in [true, false] {
@@ -197,7 +206,7 @@ pub(super) fn validated_stage(
             native,
             prepared: &prepared,
             signatures,
-            host: HostFacts::default(),
+            host,
             switches,
         })
         .unwrap();

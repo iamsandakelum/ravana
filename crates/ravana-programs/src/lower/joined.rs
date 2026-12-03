@@ -74,21 +74,21 @@ impl<'a> Attempt<'a> {
     ///
     /// # Errors
     ///
-    /// Refuses a structured view and a join of anything but loads, and
-    /// returns why an index cannot be had.
+    /// Refuses a join of anything but loads, and returns why an index
+    /// cannot be had.
     pub(super) fn joined_view(
         &mut self,
         source: &'a Source,
         need: Need,
     ) -> Result<dxil::Value, &'static str> {
-        let described = Self::described(need)?;
+        let described = Self::described(need);
         let index = self.source_index(source, false, 0)?;
         let non_uniform = per_lane(source, &self.trace.waterfall.loads);
         let twinned = self.host.raw_twins != 0
             && match need {
                 Need::Raw { .. } => true,
                 Need::Constant => self.reads_view_heap(source),
-                Need::Typed { .. } | Need::Texture { .. } | Need::Structured => false,
+                Need::Typed { .. } | Need::Texture { .. } | Need::Structured { .. } => false,
             };
         let index = if twinned { self.twin(index) } else { index };
         Ok(self.out.heap(

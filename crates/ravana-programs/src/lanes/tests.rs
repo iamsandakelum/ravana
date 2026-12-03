@@ -55,8 +55,8 @@ fn remembered_meets_answer_as_plain_ones() {
             })
             .collect();
         for budget in budgets {
-            let plain = store.meet_within(&conditions, budget, None);
-            let remembered = store.meet_within(&conditions, budget, Some(&mut cache));
+            let plain = store.meet_inside(&conditions, budget, None);
+            let remembered = store.meet_inside(&conditions, budget, Some(&mut cache));
             assert_eq!(plain, remembered, "{conditions:?} within {budget}");
             answers[match plain.0 {
                 Meet::Never => 0,

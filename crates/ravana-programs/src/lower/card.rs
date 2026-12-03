@@ -114,6 +114,8 @@ pub(super) struct Bound<'a> {
     pub(super) samplers: &'a [SamplerState],
     /// The title memory the program reaches by address.
     pub(super) reached: Option<Reached<'a>>,
+    /// The groups dispatched along X; 0 for one.
+    pub(super) groups: u32,
 }
 
 /// What the host binds for title memory a program reaches by address: the
@@ -453,6 +455,7 @@ fn program_on(gpu: &Gpu, output: &LowerOutput, bound: Bound<'_>) -> ComputeProgr
         strides,
         samplers,
         reached,
+        groups: _,
     } = bound;
     let mut parameters = vec![
         Root::Constants {
@@ -558,6 +561,7 @@ fn run(
         strides,
         samplers,
         reached,
+        groups,
     } = bound;
     let stride_table = strides.map(|dwords| filled(gpu, dwords, VIEW_BYTES));
     let memory = reached.map(|reached| {
@@ -629,7 +633,7 @@ fn run(
             commands.root_srv(index, directory);
             commands.root_uav(index + 1, faults);
         }
-        commands.dispatch(1, 1, 1);
+        commands.dispatch(groups.max(1), 1, 1);
     })
     .unwrap();
     let faults = memory.map_or_else(Vec::new, |(_, faults)| {
@@ -648,6 +652,24 @@ fn run(
     (dwords_of(&buffer, bytes), faults, held)
 }
 
+/// The root view's dwords after one group of `output`'s program runs on
+/// `gpu` with `user_data` as its root constants, a buffer of `start`'s
+/// dwords as its root view and the view heap holding `views`.
+pub(super) fn group_ran_in_heap(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    start: &[u32],
+    views: &[HeapView<'_>],
+) -> Vec<u32> {
+    let bound = Bound {
+        views,
+        ..Bound::default()
+    };
+    let program = program_on(gpu, output, bound);
+    run(gpu, &program, user_data, start, bound).0
+}
+
 /// The dwords of each of `views`' buffers, empty for a texture, after one
 /// group of `output`'s program runs on `gpu` with `user_data` as its root
 /// constants, reaching title memory as `reached` says.
@@ -657,9 +679,21 @@ pub(super) fn group_ran_reaching(
     user_data: &[u32],
     (views, reached): (&[HeapView<'_>], Reached<'_>),
 ) -> Vec<Vec<u32>> {
+    groups_ran_reaching(gpu, output, user_data, (views, reached), 1)
+}
+
+/// As [`group_ran_reaching`], with `groups` groups dispatched along X.
+pub(super) fn groups_ran_reaching(
+    gpu: &mut Gpu,
+    output: &LowerOutput,
+    user_data: &[u32],
+    (views, reached): (&[HeapView<'_>], Reached<'_>),
+    groups: u32,
+) -> Vec<Vec<u32>> {
     let bound = Bound {
         views,
         reached: Some(reached),
+        groups,
         ..Bound::default()
     };
     let program = program_on(gpu, output, bound);

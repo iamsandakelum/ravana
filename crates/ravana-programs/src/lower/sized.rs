@@ -30,10 +30,14 @@ const NO_VALUE: &str = "a descriptor's address or format read as data";
 /// Why a constant buffer's descriptor read as a number is missing.
 const CONSTANT: &str = "a constant buffer's descriptor read as data";
 
+/// Why a sampler's descriptor read as a number is missing.
+const SAMPLER: &str = "a sampler's descriptor read as data";
+
 /// Whether a descriptor dword missing for `reason` is stale: one the host
-/// has no value for, an address, a format or a constant buffer's.
+/// has no value for, an address, a format, a constant buffer's or a
+/// sampler's.
 pub(super) fn stale(reason: &str) -> bool {
-    reason == NO_VALUE || reason == CONSTANT
+    reason == NO_VALUE || reason == CONSTANT || reason == SAMPLER
 }
 
 /// Why a descriptor some other instruction uses, read as a number, is
@@ -81,6 +85,9 @@ impl<'a> Attempt<'a> {
     /// The forms of the `count` dwords the descriptor load `op` writes, by
     /// place: where some instruction reads a dword as a number, the field
     /// the host view's dimensions give it, or why there is none; for a load
+    /// whose dwords lanes copy into VGPRs and nothing uses as a descriptor,
+    /// each dword's place, the load's dword offset plus its own; for a load
+    /// a sampler comes from that nothing else sizes, missing and stale; for a load
     /// of a buffer view whole at the start of a table entry, dwords 0 and 1
     /// the view's title address where nothing else gives them; missing for
     /// a dword nothing reads as a number.
@@ -129,6 +136,30 @@ impl<'a> Attempt<'a> {
                     Err(reason) => Form::Missing(reason),
                 };
             }
+        }
+        if !done.contains(&true)
+            && self.trace.lane_copied.binary_search(&site).is_ok()
+            && let Some(address) = self.trace.accesses.get(&site)
+        {
+            let first = address.offset / 4;
+            for (place, (&read, form)) in (0_u32..).zip(read.iter().zip(forms.iter_mut())) {
+                if read {
+                    *form = Form::Number(self.int(first + place));
+                }
+            }
+            return forms;
+        }
+        let sampled = self.trace.descriptors.iter().any(|descriptor| {
+            descriptor.role == Role::Sampler
+                && (0..u32::from(count)).any(|first| reaches(&descriptor.source, site, first))
+        });
+        if !done.contains(&true) && sampled {
+            for (form, &read) in forms.iter_mut().zip(&read) {
+                if read {
+                    *form = Form::Missing(SAMPLER);
+                }
+            }
+            return forms;
         }
         if u32::from(count) <= BUFFER_DWORDS
             && let Some((slot, dword)) = self.view_entry(site)

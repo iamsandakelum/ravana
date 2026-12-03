@@ -1,7 +1,7 @@
-//! The fresh lowering over the corpus. Each container's translated program
-//! that the front end takes is lowered for this machine's card, every PC
-//! program made goes through the validator, and its size is set beside the
-//! old translator's for the same container. The reference's shader cache,
+//! The fresh translation over the corpus. Each container whose program the
+//! front end takes is translated for this machine's card, every PC program
+//! made goes through the validator, and its size is set beside the old
+//! translator's for the same container. The reference's shader cache,
 //! when its folder is named, gives the sizes of the programs it holds, by
 //! stage.
 
@@ -10,19 +10,18 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use ravana_d3d::sign_dxil;
-use ravana_programs::container::Container as ProgramContainer;
-use ravana_programs::dxil::container::Kind;
-use ravana_programs::emit::console_signature::{self, ConsoleSignatures};
+use ravana_programs::emit::translate::{Options, TranslateError, translate};
 use ravana_programs::lower::options::float_forms::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
 use ravana_programs::lower::options::{HostFacts, LowerSwitches};
-use ravana_programs::lower::{LowerInput, lower_program};
-use ravana_programs::native::{self, Stage};
-use ravana_programs::prepare::prepare;
+use ravana_programs::native;
 use ravana_shader::container::{Container, Tag};
 use ravana_shader::signature::{Signature, Signatures};
 
 /// The float forms an NVIDIA card's operations stand for.
 const NVIDIA: u32 = MAX_MIN | LEGACY | MED3 | ZERO_SIGN;
+
+/// The most lanes an NVIDIA card's waves have.
+const NVIDIA_WAVE: u32 = 32;
 
 /// How many of the validator's refusals the report keeps.
 const KEPT: usize = 6;
@@ -47,6 +46,9 @@ pub(crate) struct Lowered {
     sizes: BTreeMap<&'static str, Vec<(u64, Option<u64>)>>,
     /// Programs the lowering refused, by reason.
     refused: BTreeMap<&'static str, u64>,
+    /// Programs lowered with a form some lane may see differ from the
+    /// console's, by why.
+    inexact: BTreeMap<&'static str, u64>,
     /// Programs the front end could not prepare, by why.
     unprepared: BTreeMap<String, u64>,
     /// Programs the lowering panicked on.
@@ -73,6 +75,9 @@ impl Lowered {
         for (reason, count) in other.refused {
             *self.refused.entry(reason).or_default() += count;
         }
+        for (why, count) in other.inexact {
+            *self.inexact.entry(why).or_default() += count;
+        }
         for (why, count) in other.unprepared {
             *self.unprepared.entry(why).or_default() += count;
         }
@@ -85,9 +90,10 @@ impl Lowered {
         self.messages.truncate(KEPT);
     }
 
-    /// Lowers `program`, the native program at `index` of the container
-    /// `data` named `name`, validates what it makes, and translates the
-    /// same program with the old translator for its size.
+    /// Translates the container `data` named `name`, whose program is
+    /// `program`, the native program at `index`, for this machine's card,
+    /// validates what it makes, and translates the same program with the
+    /// old translator for its size.
     pub(crate) fn lower(
         &mut self,
         data: &[u8],
@@ -95,24 +101,18 @@ impl Lowered {
         program: &native::Program,
         name: &str,
     ) {
-        let signatures = signatures_of(data, program.stage);
-        let outcome = std::panic::catch_unwind(|| {
-            prepare(program).map(|prepared| {
-                lower_program(&LowerInput {
-                    native: program,
-                    prepared: &prepared,
-                    signatures: &signatures,
-                    host: HostFacts {
-                        float_forms: NVIDIA,
-                        ..HostFacts::default()
-                    },
-                    switches: LowerSwitches::default(),
-                })
-            })
-        });
-        let output = match outcome {
-            Ok(Ok(Ok(output))) => output,
-            Ok(Ok(Err(refusal))) => {
+        let options = Options {
+            host: HostFacts {
+                float_forms: NVIDIA,
+                widest_wave: NVIDIA_WAVE,
+                ..HostFacts::default()
+            },
+            switches: LowerSwitches::default(),
+        };
+        let outcome = std::panic::catch_unwind(|| translate(data, &options));
+        let translated = match outcome {
+            Ok(Ok(translated)) => translated,
+            Ok(Err(TranslateError::Refused(refusal))) => {
                 *self.refused.entry(refusal.reason).or_default() += 1;
                 return;
             }
@@ -125,7 +125,10 @@ impl Lowered {
                 return;
             }
         };
-        let container = output.finished.container;
+        for &why in &translated.finished.inexact {
+            *self.inexact.entry(why).or_default() += 1;
+        }
+        let container = translated.finished.container;
         match sign_dxil(&container) {
             Some(Ok(_)) => self.valid += 1,
             Some(Err(messages))
@@ -256,6 +259,9 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
     for (why, count) in &lowered.unprepared {
         let _ = writeln!(out, "  not prepared: {why} {count}");
     }
+    for (why, count) in &lowered.inexact {
+        let _ = writeln!(out, "  inexact: {why} {count}");
+    }
     for message in &lowered.messages {
         let _ = writeln!(out, "  invalid: {message}");
     }
@@ -290,19 +296,4 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
             let _ = writeln!(out, "  {stage} {}: {}", sizes.len(), spread(sizes));
         }
     }
-}
-
-/// The console signatures of the program of `stage` in the container
-/// `data`; none where it has none or they cannot be read.
-fn signatures_of(data: &[u8], stage: Stage) -> ConsoleSignatures {
-    let kind = match stage {
-        Stage::Vs => Kind::Vertex,
-        Stage::Ps => Kind::Pixel,
-        Stage::Ms => Kind::Mesh,
-        _ => return ConsoleSignatures::default(),
-    };
-    ProgramContainer::parse(data)
-        .ok()
-        .and_then(|container| console_signature::read(&container, kind).ok())
-        .unwrap_or_default()
 }

@@ -6,22 +6,25 @@
 //! loop loads the entry at the first lane's offset, each lane fetches its
 //! descriptor with global loads and the loop narrows `EXEC` by compares,
 //! a lane mask picks each lane's of two loaded descriptors, or an if sets
-//! some lanes' descriptor over the one every lane holds. A relative move
-//! indexed by a first-lane M0 in such a loop picks each lane's own register
-//! in console waves of 64.
+//! some lanes' descriptor over the one every lane holds. Structured buffers
+//! chosen by nested arms read each lane's element through its own view. A
+//! relative move indexed by a first-lane M0 in such a loop picks each
+//! lane's own register in console waves of 64, and a loop over a descriptor
+//! every lane copied from loads of one address reads it once in every lane.
 
-use ravana_d3d::{TexelFormat, TextureView};
+use ravana_d3d::{BufferView, TexelFormat, TextureView};
 
 use super::card::{
     Around, DESCRIPTOR as VIEWED, HeapView, Held, LANES, LOADED, STORED, UAV_VIEW, descriptor,
-    gpus, lane_program, lanes_ran_in_heap, ran, table_program, validated, validated_with, viewing,
+    gpus, group_ran_in_heap, lane_program, lanes_ran_in_heap, ran, table_program, validated,
+    validated_with, viewing,
 };
 use super::options::{HostFacts, LowerSwitches};
 use crate::encode::{
     global, int, mimg, mubuf, smem, smem_offset, sop1, sop2, sopp, vgpr, vop1, vop2, vop3, vopc,
 };
 use crate::isa::fields::M0;
-use crate::native::ResourceKind;
+use crate::native::{Dispatch, ResourceKind, StageIo};
 
 /// The heap slot the table starts at.
 const TABLE: u32 = 2;
@@ -369,6 +372,177 @@ fn waterfall_over_relative_moves() {
         let dwords = ran(&mut gpu, &output, &[0; 8], &start);
         for (thread, got) in (0..THREADS).zip(dwords) {
             assert_eq!(got, thread << 2 | thread & 3, "thread {thread}");
+        }
+    }
+}
+
+/// The SGPR `EXEC` is saved in around the outer arm.
+const OUTER: u32 = 36;
+
+/// The dwords of each structured buffer the nested arms choose between.
+const ELEMENTS: u32 = 32;
+
+/// Spec 12 case 8.14.22: structured buffers of dwords, stride 4, holding
+/// 100 + i and 200 + i, chosen by nested arms: lanes below 24 enter the
+/// outer arm, where every lane takes the second buffer's descriptor and
+/// those below 16 the first's over it, and the waterfall over the joined
+/// descriptors loads each lane's element at its lane; the others store 0.
+/// Lanes 0 to 15 read 100 + lane, 16 to 23 read 200 + lane, 24 to 31 0.
+#[test]
+fn waterfall_over_structured_buffers_chosen_by_nested_arms() {
+    let first: Vec<u32> = (0..ELEMENTS).map(|element| 100 + element).collect();
+    let second: Vec<u32> = (0..ELEMENTS).map(|element| 200 + element).collect();
+    let views = [(TABLE, &first), (TABLE + 1, &second)].map(|(slot, dwords)| HeapView {
+        slot,
+        writable: false,
+        held: Held::Buffer(BufferView::Structured(4), dwords),
+    });
+    let entries = [(ResourceKind::Srv, 0, 4), (ResourceKind::Srv, 8, 4)];
+    let mut pass: Vec<u32> = (0..4)
+        .map(|dword| vop1("v_readfirstlane_b32", PICKED + dword, vgpr(PICKS + dword)))
+        .collect();
+    pass.push(vopc("v_cmp_eq_u64", PICKED, PICKS));
+    pass.extend(vop3("v_cmp_eq_u64", REMAINING, PICKED + 2, vgpr(PICKS + 2)));
+    pass.push(sop2("s_and_b32", REMAINING, VCC_LO, REMAINING));
+    pass.push(sop1("s_and_saveexec_b32", REMAINING + 2, REMAINING));
+    let [head, tail] = mubuf("buffer_load_dword", STORED, LOADED, PICKED, int(0), 0);
+    pass.extend([(head & !(1 << 12)) | (1 << 13), tail]);
+    pass.push(sop2("s_xor_b32", EXEC_LO, EXEC_LO, REMAINING + 2));
+    let mut inner: Vec<u32> = (0..4)
+        .map(|dword| vop1("v_mov_b32", PICKS + dword, DESCRIPTOR + 4 + dword))
+        .collect();
+    inner.extend([
+        vopc("v_cmp_gt_u32", int(16), LOADED),
+        sop1("s_and_saveexec_b32", AROUND, VCC_LO),
+        sopp("s_cbranch_execz", 4),
+    ]);
+    inner.extend((0..4).map(|dword| vop1("v_mov_b32", PICKS + dword, DESCRIPTOR + dword)));
+    inner.extend([
+        sop2("s_or_b32", EXEC_LO, EXEC_LO, AROUND),
+        sop1("s_mov_b32", SAVED, EXEC_LO),
+    ]);
+    inner.extend(looped(&pass));
+    inner.push(sop1("s_mov_b32", EXEC_LO, SAVED));
+    let mut body = vec![
+        sop1("s_mov_b32", ADDRESS, 6),
+        sop1("s_mov_b32", ADDRESS + 1, int(0)),
+    ];
+    body.extend(smem("s_load_dwordx4", DESCRIPTOR, ADDRESS, 0));
+    body.extend(smem("s_load_dwordx4", DESCRIPTOR + 4, ADDRESS, 32));
+    body.extend([
+        vop1("v_mov_b32", STORED, int(0)),
+        vopc("v_cmp_gt_u32", int(24), LOADED),
+        sop1("s_and_saveexec_b32", OUTER, VCC_LO),
+        sopp("s_cbranch_execz", i16::try_from(inner.len()).unwrap()),
+    ]);
+    body.extend(inner);
+    body.push(sop2("s_or_b32", EXEC_LO, EXEC_LO, OUTER));
+    let words = lane_program(&body, &[STORED], None);
+    let mut native = table_program(&words, &entries, false);
+    native.vgprs = 48;
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let lanes: Vec<[u32; 4]> = (0..LANES).map(|lane| [lane, 0, 0, 0]).collect();
+    for mut gpu in gpus() {
+        let ran = lanes_ran_in_heap(&mut gpu, &output, &USER_DATA, (&lanes, 1), &views);
+        for (got, lane) in ran.iter().zip(0_u32..) {
+            let value = match lane {
+                0..16 => 100 + lane,
+                16..24 => 200 + lane,
+                _ => 0,
+            };
+            assert_eq!(got.as_slice(), [value, 0, 0, 0].as_slice(), "lane {lane}");
+        }
+    }
+}
+
+/// The SGPRs a second load of the table's first entry fills.
+const AGAIN: u32 = 70;
+
+/// The first VGPR the second load's dwords are copied into.
+const COPIED: u32 = 40;
+
+/// The SGPRs a pass's compares are combined in.
+const COMBINED: u32 = 30;
+
+/// A compute program of two console waves of 64 loading the table's
+/// first entry twice from one address, each lane picking by a lane mask the
+/// first load's dwords or its copy of the second's, then the console
+/// compiler's loop over the picked descriptor: eight first-lane reads,
+/// 64-bit compares combined by AND, `s_and_saveexec_b64`, the texel loaded
+/// and the others left by an XOR. Every lane holds the same descriptor, so
+/// every thread must read the first entry's texture, 1.0.
+#[test]
+fn waterfall_over_descriptors_every_lane_copied() {
+    let mut pass: Vec<u32> = (0..8)
+        .map(|dword| vop1("v_readfirstlane_b32", PICKED + dword, vgpr(PICKS + dword)))
+        .collect();
+    pass.push(vopc("v_cmp_eq_u64", PICKED, PICKS));
+    for pair in [2, 4, 6] {
+        pass.extend(vop3(
+            "v_cmp_eq_u64",
+            COMBINED + 2,
+            PICKED + pair,
+            vgpr(PICKS + pair),
+        ));
+        let earlier = if pair == 2 { VCC_LO } else { COMBINED };
+        pass.push(sop2("s_and_b64", COMBINED, earlier, COMBINED + 2));
+    }
+    pass.push(sop1("s_and_saveexec_b64", AROUND, COMBINED));
+    pass.extend(texel_load(PICKED));
+    pass.push(sop2("s_xor_b64", EXEC_LO, EXEC_LO, AROUND));
+    let mut words = descriptor(Around::Plain);
+    words.extend([
+        sop1("s_mov_b32", ADDRESS, 6),
+        sop1("s_mov_b32", ADDRESS + 1, int(0)),
+    ]);
+    words.extend(smem("s_load_dwordx8", DESCRIPTOR, ADDRESS, 0));
+    words.extend(smem("s_load_dwordx8", AGAIN, ADDRESS, 0));
+    words.push(vopc("v_cmp_gt_u32", int(16), 0));
+    for dword in 0..8 {
+        words.push(vop1("v_mov_b32", COPIED + dword, AGAIN + dword));
+        words.push(vop2(
+            "v_cndmask_b32",
+            PICKS + dword,
+            DESCRIPTOR + dword,
+            COPIED + dword,
+        ));
+    }
+    words.extend([
+        vop1("v_mov_b32", AT, int(0)),
+        vop1("v_mov_b32", AT + 1, int(0)),
+        sop1("s_mov_b64", SAVED, EXEC_LO),
+    ]);
+    words.extend(looped(&pass));
+    words.extend([
+        sop1("s_mov_b64", EXEC_LO, SAVED),
+        vop2("v_lshlrev_b32", OFFSET, int(2), 0),
+    ]);
+    words.extend(mubuf(
+        "buffer_store_dword",
+        STORED,
+        OFFSET,
+        VIEWED,
+        int(0),
+        0,
+    ));
+    words.push(sopp("s_endpgm", 0));
+    let entries = [(ResourceKind::Srv, 0, 0), (ResourceKind::Srv, 8, 0)];
+    let mut native = table_program(&words, &entries, false);
+    native.wave64 = true;
+    native.vgprs = 48;
+    native.io = StageIo::Compute(Dispatch {
+        rsrc2: 7 << 1,
+        threads: [THREADS, 1, 1],
+    });
+    let output = validated(&native);
+    let one = 1.0_f32.to_le_bytes();
+    let two = 2.0_f32.to_le_bytes();
+    let views = [texel(TABLE, &one), texel(TABLE + 1, &two)];
+    let start = vec![0; THREADS as usize];
+    for mut gpu in gpus() {
+        let dwords = group_ran_in_heap(&mut gpu, &output, &USER_DATA, &start, &views);
+        for (thread, got) in (0..THREADS).zip(dwords) {
+            assert_eq!(got, 1.0_f32.to_bits(), "thread {thread}");
         }
     }
 }

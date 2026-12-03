@@ -15,7 +15,8 @@ use super::card::{
     Around, DESCRIPTOR, SLOT, UAV_VIEW, USER_WORDS, VIEW_WORD, descriptor, dwords_of, filled, gpus,
     parameter, ran as group_ran, validated, viewing,
 };
-use super::pixels::{element, lowered_stage, validated_stage};
+use super::cross::MESH_FIRST_LANE;
+use super::pixels::{element, validated_stage};
 use crate::dxil::signature::{Interpolation, Semantic};
 use crate::dxil::tests::signed;
 use crate::emit::binding::ROOT_SPACE;
@@ -333,17 +334,19 @@ fn mesh_waves_read_their_first_lane_after_a_branch() {
     }
 }
 
-/// A first-lane read inside the branch, its value kept, is refused: only
-/// some threads run it, so the group cannot wait there.
+/// A first-lane read inside the branch, its value kept, takes the host
+/// wave's own first lane: only some threads run it, so the group cannot
+/// meet there, and the program names that form among those some lane may
+/// see differ from the console's.
 #[test]
-fn refuses_first_lanes_read_in_a_branch() {
+fn takes_first_lanes_read_in_a_branch_from_the_host_wave() {
     let inside = [
         vop1("v_readfirstlane_b32", READ, vgpr(VALUE)),
         vop1("v_mov_b32", VALUE, READ),
     ];
     let words = mesh_words(&branching(&inside));
-    let refusal = lowered_stage(&mesh_program(&words), &mesh_signatures()).unwrap_err();
-    assert_eq!(refusal.reason, "a cross-lane operation outside compute");
+    let output = validated_stage(&mesh_program(&words), &mesh_signatures());
+    assert_eq!(output.finished.inexact, [MESH_FIRST_LANE]);
 }
 
 /// Inside the branch of the lanes below 16, a choice of 9 in console wave 0
@@ -416,6 +419,34 @@ fn compute_waves_read_their_lanes() {
                 [3 * first + 1, 3 * (first + NAMED) + 1, thread & 63, 0],
                 "thread {thread}"
             );
+        }
+    }
+}
+
+/// A mesh program asking whether a value is alike in its wave the console
+/// compiler's way, to take a scalar path when it is, reads the mask as its
+/// host wave's ballot: each thread stores its own value, its index's low
+/// bit, whichever path its host wave takes.
+#[test]
+fn mesh_waves_ask_whether_values_are_alike() {
+    let body = [
+        vec![
+            vop2("v_and_b32", VALUE, int(1), THREAD),
+            vop1("v_readfirstlane_b32", READ, vgpr(VALUE)),
+            vopc("v_cmp_eq_u32", READ, VALUE),
+            sop2("s_xor_b64", CHOSEN, VCC_LOW, EXEC_LOW),
+            sop1("s_bcnt1_i32_b64", CHOSEN, CHOSEN),
+            sopp("s_cbranch_scc1", 2),
+            vop1("v_mov_b32", STORED, READ),
+            sopp("s_branch", 1),
+            vop1("v_mov_b32", STORED, vgpr(VALUE)),
+        ],
+        mubuf("buffer_store_dword", STORED, PLACE, DESCRIPTOR, int(0), 0).to_vec(),
+    ]
+    .concat();
+    for dwords in ran_words(&framed(&body)) {
+        for (thread, &got) in (0_u32..).zip(&dwords) {
+            assert_eq!(got, thread & 1, "thread {thread}");
         }
     }
 }

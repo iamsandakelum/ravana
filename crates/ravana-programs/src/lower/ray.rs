@@ -21,16 +21,16 @@ use crate::trace::{Nodes, Role};
 
 /// Why a node test with 16-bit operands or a result of fewer dwords is
 /// refused.
-const PARTIAL: &str = "a ray-tracing node test with 16-bit operands or a partial result";
+const PARTIAL: &str = "a node test in 16 bits or answering in part";
 
 /// Why a node test whose operands are not its form's dwords is refused.
-const OPERANDS: &str = "a ray-tracing node test's operands";
+const OPERANDS: &str = "node test operands outside the form's dwords";
 
 /// Why a node test writing anything but four VGPRs is refused.
-const RESULT: &str = "a ray-tracing node test's result";
+const RESULT: &str = "a node test answer outside four dwords";
 
 /// Why a node test of a structure the trace did not find is refused.
-const UNTRACKED: &str = "an untracked ray-tracing structure";
+const UNTRACKED: &str = "a node test of a structure the trace does not follow";
 
 /// Why a structure in title memory whose descriptor is not in SGPRs is
 /// refused.

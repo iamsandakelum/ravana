@@ -203,6 +203,10 @@ pub struct Trace {
     pub params: BTreeMap<Value, (usize, u32)>,
     /// The loads whose descriptors VGPRs keep for each lane.
     pub lane_copied: Vec<Site>,
+    /// The first-lane reads of descriptor words VGPRs keep for each lane,
+    /// filled from the same dwords of loads from one address: every lane
+    /// holds the first lane's value, in order.
+    pub kept_reads: Vec<Value>,
     /// What the waterfall proofs found.
     pub waterfall: Waterfall,
     /// Where each `image_bvh*` instruction finds its nodes.
@@ -399,6 +403,11 @@ struct Pending {
     relative_accesses: Vec<Site>,
     /// Those reads.
     relative_reads: Vec<Value>,
+    /// The accesses whose descriptor words are first-lane reads of VGPRs
+    /// every lane fills from loads of one address.
+    kept_accesses: Vec<Site>,
+    /// Those reads.
+    kept_reads: Vec<Value>,
 }
 
 /// The trace in the making.
@@ -487,6 +496,8 @@ impl<'a> Tracer<'a> {
             trace.lane_copied = std::mem::take(&mut self.lane_copied);
             trace.views = self.views(&trace);
         }
+        trace.kept_reads.sort_unstable();
+        trace.kept_reads.dedup();
         Ok(trace)
     }
 
@@ -571,12 +582,16 @@ impl<'a> Tracer<'a> {
         let facts = self.facts(site);
         let source = self.classify(&words, &facts, &mut Vec::new(), 0)?;
         let work = pending.entry(site.block).or_default();
-        if self.kept_per_lane(&words).is_none() {
-            let reads: Option<Vec<Value>> = words
-                .iter()
-                .map(|&word| self.first_lane_read(word))
-                .collect();
-            if let Some(reads) = reads {
+        let reads: Option<Vec<Value>> = words
+            .iter()
+            .map(|&word| self.first_lane_read(word))
+            .collect();
+        if let Some(reads) = reads {
+            if self.kept_per_lane(&words).is_some() {
+                trace.kept_reads.extend(reads.iter().copied());
+                work.kept_reads.extend(reads);
+                work.kept_accesses.push(site);
+            } else {
                 work.reads.extend(reads);
                 work.accesses.push(site);
             }

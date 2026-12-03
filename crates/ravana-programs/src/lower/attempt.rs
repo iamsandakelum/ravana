@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::ballot::{host_wave_read, reads_mask_number};
+use super::ballot::{host_wave_read, reads_mask_number, uniform_test};
 use super::cross::reads_lanes;
 use super::exchange::reserve_exchanges;
 use super::joined::IndexJoin;
@@ -16,10 +16,11 @@ use super::{LowerInput, LowerOutput, Refusal};
 use crate::dxil::MeshOutputs;
 use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
-use crate::dxil::signature::{Element, Interpolation as Mode, Semantic};
+use crate::dxil::signature::{Element, Interpolation as Mode};
 use crate::dxil::{self, Binary, Block, Predicate};
 use crate::emit::binding::UserWord;
 use crate::emit::console_signature::ConsoleElement;
+use crate::emit::early_depth::EarlyDepth;
 use crate::emit::program::{Program as Builder, Shape};
 use crate::front::graph::reverse_postorder;
 use crate::front::ir::{Def, Op, Program, Site, Value};
@@ -98,10 +99,6 @@ pub(super) struct DataJoin {
 
 /// One attempt's state.
 #[derive(Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent facts about the program being lowered"
-)]
 pub(super) struct Attempt<'a> {
     /// The native program.
     pub(super) native: &'a native::Program,
@@ -182,9 +179,9 @@ pub(super) struct Attempt<'a> {
     /// The host wave's ballot's first two words for each lane mask a
     /// vertex or pixel program reads as a number, by its low dword.
     pub(super) host_ballots: FastMap<Value, [dxil::Value; 2]>,
-    /// Whether a vertex or pixel program reads a lane mask as the host
-    /// wave's ballot somewhere.
-    pub(super) host_masks: bool,
+    /// The values instructions read as masks the host wave's ballot gives,
+    /// with the arguments of the joins among them.
+    pub(super) host_mask_reads: FastSet<Value>,
     /// The masks and SCCs whose number or bit is being made.
     pub(super) balloting: FastSet<Value>,
     /// The words of each immediate sampler and whether it compares, by
@@ -233,6 +230,32 @@ pub(super) struct Attempt<'a> {
     pub(super) choices: Vec<Vec<[u32; 4]>>,
 }
 
+/// The values a program of `stage` reads as lane masks its host wave's
+/// ballot gives: those a vertex or pixel program's counts, first lanes,
+/// counts below and equalities read, or a mesh program's test of whether a
+/// value is alike in the wave; and the arguments of every join among them.
+fn host_mask_reads(stage: Stage, ir: &Program, lanes: &LaneForm, defs: &[Def]) -> FastSet<Value> {
+    let mut read = FastSet::default();
+    for op in ir.blocks.iter().flat_map(|block| &block.ops) {
+        let host = host_wave_read(stage, op.machine.name()) && reads_mask_number(op, lanes);
+        if host || (stage == Stage::Ms && uniform_test(ir, defs, op)) {
+            read.extend(op.reads.iter().map(|&(_, value)| value));
+        }
+    }
+    let mut grown = true;
+    while grown {
+        grown = false;
+        for phi in ir.blocks.iter().flat_map(|block| &block.phis) {
+            if read.contains(&phi.value) {
+                for &argument in &phi.arguments {
+                    grown |= read.insert(argument);
+                }
+            }
+        }
+    }
+    read
+}
+
 impl<'a> Attempt<'a> {
     /// A fresh attempt at the program `input` names, with the joins in
     /// `missing` missing from the start, its host lanes the console's where
@@ -259,10 +282,10 @@ impl<'a> Attempt<'a> {
             && !ir.wave64
             && (held
                 || ir.blocks.iter().flat_map(|block| &block.ops).any(|op| {
-                    let waterfall = op
-                        .writes
-                        .iter()
-                        .any(|(_, written)| prepared.trace.waterfall.reads.contains(written));
+                    let waterfall = op.writes.iter().any(|(_, written)| {
+                        prepared.trace.waterfall.reads.contains(written)
+                            || prepared.trace.kept_reads.binary_search(written).is_ok()
+                    });
                     (reads_lanes(op) && !waterfall) || reads_mask_number(op, &prepared.lanes)
                 }));
         if console_lanes {
@@ -272,6 +295,7 @@ impl<'a> Attempt<'a> {
             out.reserve_shared(native.lds_bytes / 4);
         }
         let defs = ir.defs();
+        let host_mask_reads = host_mask_reads(native.stage, ir, &prepared.lanes, &defs);
         let group = match &native.io {
             StageIo::Compute(dispatch) => Some(dispatch.threads),
             _ => mesh.map(|outputs| outputs.threads),
@@ -339,10 +363,7 @@ impl<'a> Attempt<'a> {
             heap_handles: FastMap::default(),
             ballots: FastMap::default(),
             host_ballots: FastMap::default(),
-            host_masks: ir.blocks.iter().flat_map(|block| &block.ops).any(|op| {
-                host_wave_read(native.stage, op.machine.name())
-                    && reads_mask_number(op, &prepared.lanes)
-            }),
+            host_mask_reads,
             balloting: FastSet::default(),
             sampler_slots: Vec::new(),
         })
@@ -381,7 +402,8 @@ impl<'a> Attempt<'a> {
 
     /// Lowers every block: a block for each reachable block, the counters
     /// of the loops, the input registers in the entry block, every block in
-    /// reverse postorder, then the joins.
+    /// reverse postorder, then the joins; at a dispatch counted in threads
+    /// the entry block leaves the program for a thread past the count.
     ///
     /// # Errors
     ///
@@ -412,7 +434,15 @@ impl<'a> Attempt<'a> {
             Some((start, end)) => (Some(start), Some(end)),
             None => (None, None),
         };
-        self.out.module.jump(entry, start.or(body).unwrap_or(entry));
+        let first = start.or(body);
+        match (self.counted_runs(), first) {
+            (Some(runs), Some(first)) => {
+                let leave = self.out.module.block();
+                self.out.module.ret(leave);
+                self.out.module.branch(entry, runs, first, leave);
+            }
+            _ => self.out.module.jump(entry, first.unwrap_or(entry)),
+        }
         match (end, body) {
             (Some(end), Some(first)) => self.out.module.jump(end, first),
             (Some(end), None) => self.out.module.ret(end),
@@ -689,7 +719,12 @@ fn shape(native: &native::Program, input: &LowerInput<'_>) -> Result<Shape, &'st
         }),
         (Stage::Vs, StageIo::Vertex(_)) => Ok(Shape::Vertex),
         (Stage::Ps, StageIo::Pixel { shader_control, .. }) => Ok(Shape::Pixel {
-            early_depth: early_depth(*shader_control, input),
+            early_depth: EarlyDepth::of(
+                *shader_control,
+                &input.signatures.outputs,
+                input.switches.early_depth,
+            )
+            .given(),
         }),
         (Stage::Ms, StageIo::Mesh(mesh)) => {
             super::mesh::mesh_outputs(mesh, input.signatures, input.switches.mesh_output_strict)
@@ -697,24 +732,6 @@ fn shape(native: &native::Program, input: &LowerInput<'_>) -> Result<Shape, &'st
         }
         _ => Err(STAGE),
     }
-}
-
-/// Whether a pixel program with `DB_SHADER_CONTROL` `control` asks the
-/// host to test depth before it runs: where the console does, the program
-/// writes no depth or stencil, and the switch says so.
-fn early_depth(control: u32, input: &LowerInput<'_>) -> bool {
-    let before = control & (1 << 12) != 0;
-    let exports = control & 0x7 != 0
-        || input.signatures.outputs.iter().any(|console| {
-            matches!(
-                console.element.semantic,
-                Semantic::Depth
-                    | Semantic::DepthLessEqual
-                    | Semantic::DepthGreaterEqual
-                    | Semantic::StencilRef
-            )
-        });
-    before && !exports && input.switches.early_depth
 }
 
 /// Whether `op` has an effect, so that the program fails when it does:

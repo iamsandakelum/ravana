@@ -8,6 +8,7 @@ use crate::front::ir::{Def, Op, Value};
 use crate::isa::effects::Register;
 use crate::isa::fields::{Field, NULL};
 use crate::lanes::bdd::{Atom, Node};
+use crate::native::Stage;
 
 /// Why a lane's bit of a carry result is missing when nothing made it.
 const CARRY_MASK: &str = "a lane mask from a carry";
@@ -23,6 +24,10 @@ const UNKNOWN_FACT: &str = "a lane condition the lane form does not hold";
 
 /// Why a lane-mask join whose join is not a reachable phi is refused.
 const UNJOINED: &str = "a lane-mask join outside a join";
+
+/// The lanes of the host waves a vertex or pixel program in waves of 32
+/// lanes reads its masks' bits by.
+const HOST_LANES: u32 = 32;
 
 impl Attempt<'_> {
     /// The lane boolean `node` as a bit in the current block, made once
@@ -92,7 +97,7 @@ impl Attempt<'_> {
             lanes.masks.get(&low)
         };
         let Some(&node) = node else {
-            if self.console_lanes {
+            if self.console_lanes || self.host_lanes() {
                 let word = self.number(low)?;
                 return Ok(self.own_bit(word));
             }
@@ -157,11 +162,11 @@ impl Attempt<'_> {
             },
             Atom::Join(value) => self.mask_join(value),
             Atom::Quad(_) => Ok(self.out.module.bool(true)),
-            Atom::Opaque(value) if self.console_lanes => {
+            Atom::Opaque(value) if self.console_lanes || self.host_lanes() => {
                 let word = self.number(value)?;
                 Ok(self.own_bit(word))
             }
-            Atom::Constant(lanes) if self.console_lanes => {
+            Atom::Constant(lanes) if self.console_lanes || self.host_lanes() => {
                 let word = self.int(u32::try_from(lanes & u64::from(u32::MAX)).unwrap_or(0));
                 Ok(self.own_bit(word))
             }
@@ -170,6 +175,15 @@ impl Attempt<'_> {
                 Err(OPAQUE_MASK)
             }
         }
+    }
+
+    /// Whether a vertex or pixel program's host wave is its console wave
+    /// lane for lane: a program in waves of 32 lanes on a host whose waves
+    /// have 32, whose masks the host wave's ballots give.
+    fn host_lanes(&self) -> bool {
+        matches!(self.native.stage, Stage::Vs | Stage::Ps)
+            && !self.ir.wave64
+            && self.host.widest_wave == HOST_LANES
     }
 
     /// Whether the lane's own bit of the mask dword `word` is set, in the

@@ -230,7 +230,7 @@ impl Tracer<'_> {
         depth: usize,
         sources: &[Source],
     ) -> Option<Source> {
-        let edge = self.only_edge(block, facts)?;
+        let edge = self.sole_edge(block, facts)?;
         let source = if let Some(source) = sources.get(edge) {
             source.clone()
         } else {
@@ -365,7 +365,7 @@ impl Tracer<'_> {
         let lanes: Vec<Origin> = reads
             .iter()
             .map(|&read| {
-                self.first_lane_source(read)
+                self.first_lane_vgpr(read)
                     .map(Origin::Value)
                     .ok_or(Reason::PartlyFirstLane)
             })

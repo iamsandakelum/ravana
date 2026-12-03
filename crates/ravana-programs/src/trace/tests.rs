@@ -556,7 +556,7 @@ fn image_waterfall(wave64: bool) -> Vec<Vec<u32>> {
 
 /// The same waterfall narrowing EXEC by `v_cmpx_eq_u64` and keeping the
 /// rest as what was left AND NOT EXEC, by `s_andn2_wrexec` when `folded`.
-fn cmpx_waterfall(wave64: bool, folded: bool) -> Vec<Vec<u32>> {
+fn waterfall_by_cmpx(wave64: bool, folded: bool) -> Vec<Vec<u32>> {
     let mut body: Vec<Vec<u32>> = (0..8)
         .map(|k| vec![vop1("v_readfirstlane_b32", 20 + k, vgpr(10 + k))])
         .collect();
@@ -614,8 +614,8 @@ fn proves_waterfalls_over_fetched_descriptors() {
     for wave64 in [false, true] {
         let bodies = [
             image_waterfall(wave64),
-            cmpx_waterfall(wave64, false),
-            cmpx_waterfall(wave64, true),
+            waterfall_by_cmpx(wave64, false),
+            waterfall_by_cmpx(wave64, true),
         ];
         for body in bodies {
             let words = waterfall_program(&fetched_entry(wave64), &body, wave64);

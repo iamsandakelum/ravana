@@ -162,7 +162,7 @@ impl Attempt<'_> {
         let resource = self.resource(source, need)?;
         let byte = self.scalar_offsets(op, memory, resource.offset)?;
         Ok(if raw {
-            self.raw_dwords(resource.handle, byte, count)
+            self.raw_words(resource.handle, byte, count)
         } else {
             self.constant_dwords(resource.handle, byte, count)
         })
@@ -203,7 +203,7 @@ impl Attempt<'_> {
             let words = if need == Need::Constant {
                 self.constant_dwords(handle, byte, count)
             } else {
-                self.raw_dwords(handle, byte, count)
+                self.raw_words(handle, byte, count)
             };
             self.out.module.jump(self.current, joined);
             arms.push((words, self.current));
@@ -267,12 +267,7 @@ impl Attempt<'_> {
 
     /// The `count` dwords from `byte` on of the raw buffer `handle`: one
     /// load a dword, or one a four dwords with wide loads.
-    fn raw_dwords(
-        &mut self,
-        handle: dxil::Value,
-        byte: dxil::Value,
-        count: u8,
-    ) -> Vec<dxil::Value> {
+    fn raw_words(&mut self, handle: dxil::Value, byte: dxil::Value, count: u8) -> Vec<dxil::Value> {
         let step: u8 = if self.switches.optimisation.wide_loads() {
             4
         } else {

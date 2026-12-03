@@ -95,6 +95,11 @@ pub(super) fn reads_lanes(op: &Op) -> bool {
         || op.fields.modifiers.dpp.is_some()
 }
 
+/// What a mesh program's first-lane read takes where no exact form serves
+/// it: the host wave's own first lane, which is the console wave's only
+/// where both halves hold the same value.
+pub(super) const MESH_FIRST_LANE: &str = "a mesh program's first-lane read of a value that may differ between the halves of a console wave";
+
 impl Attempt<'_> {
     /// Lowers `op` if it is a cross-lane operation.
     ///
@@ -117,6 +122,10 @@ impl Attempt<'_> {
             && let Some(&first) = self.exchanges.get(&self.site)
         {
             return Some(self.exchanged_read(op, first));
+        }
+        if name == "v_readfirstlane_b32" && self.native.stage == Stage::Ms {
+            self.out.inexact.insert(MESH_FIRST_LANE);
+            return Some(self.host_first_lane(op));
         }
         if name == "v_readlane_b32"
             && matches!(self.native.stage, Stage::Vs | Stage::Ps)
@@ -370,7 +379,7 @@ impl Attempt<'_> {
             Field::Inline(MINUS_ONE) => true,
             Field::Scalar { code, .. } => op
                 .read(Register::scalar(u16::from(code)))
-                .is_some_and(|value| self.is_mask(value)),
+                .is_some_and(|value| self.followed_mask(value)),
             _ => false,
         };
         if !ballot {
@@ -435,11 +444,14 @@ impl Attempt<'_> {
     }
 
     /// Whether `op` is a waterfall loop's first-lane read, which the loop
-    /// run once with every lane's own value makes the lane's own value.
+    /// run once with every lane's own value makes the lane's own value, or
+    /// a first-lane read of descriptor words every lane keeps alike, whose
+    /// own value is the first lane's.
     fn waterfall_read(&self, op: &Op) -> bool {
-        op.writes
-            .iter()
-            .any(|(_, written)| self.trace.waterfall.reads.contains(written))
+        op.writes.iter().any(|(_, written)| {
+            self.trace.waterfall.reads.contains(written)
+                || self.trace.kept_reads.binary_search(written).is_ok()
+        })
     }
 
     /// Whether source 0 of `op` is a value alike in every lane of the
@@ -617,7 +629,7 @@ impl Attempt<'_> {
                     pending.push(read);
                 }
             } else if !EXEC_DWORDS.contains(&register)
-                && self.is_mask(read)
+                && self.followed_mask(read)
                 && !self.alike_mask(read, known, weighed)
             {
                 return false;
@@ -685,7 +697,7 @@ impl Attempt<'_> {
     fn holds_within(&self, guard: Node, known: Node) -> bool {
         self.lanes
             .store
-            .meet_within(&[(known, true), (guard, false)], GUARD_SPLITS, None)
+            .meet_inside(&[(known, true), (guard, false)], GUARD_SPLITS, None)
             .0
             == Meet::Never
     }

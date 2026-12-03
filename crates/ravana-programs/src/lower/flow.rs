@@ -328,7 +328,7 @@ impl Attempt<'_> {
         let ir = self.ir;
         let phi = &ir.blocks[join.block].phis[join.index];
         let numbers = !join.bit
-            && !self.is_mask(phi.value)
+            && !self.followed_mask(phi.value)
             && phi
                 .arguments
                 .iter()
@@ -387,7 +387,7 @@ impl Attempt<'_> {
             _ => {}
         }
         let compute = self.kind == Kind::Compute;
-        if unmade && !shape.bit && compute && self.is_mask(value) {
+        if unmade && !shape.bit && compute && self.followed_mask(value) {
             return Err(MASK_AS_DATA);
         }
         if shape.bit && compute && self.lanes.some_lane.contains_key(&value) {
@@ -401,7 +401,7 @@ impl Attempt<'_> {
     }
 
     /// Whether `value` is a dword of a lane mask the lane form follows.
-    pub(super) fn is_mask(&self, value: Value) -> bool {
+    pub(super) fn followed_mask(&self, value: Value) -> bool {
         self.lanes.masks.contains_key(&value) || self.lanes.highs.contains_key(&value)
     }
 
@@ -409,14 +409,18 @@ impl Attempt<'_> {
     /// dword, one loaded the host has no value for, as compiled code joins
     /// numbers only with numbers and the register is dead on its way; a
     /// lane mask's dword outside a compute program, where masks are never
-    /// numbers, unless the program reads one as the host wave's ballot; or
+    /// numbers, unless an instruction reading masks as the host wave's
+    /// ballot takes it, through joins or not; or
     /// a join of only such values over the edges reached, a join met again
     /// on the way counting as one. `seen` holds the joins on the way.
     fn dead(&self, value: Value, seen: &mut FastSet<Value>) -> bool {
         if !seen.insert(value) || self.stale.contains(&value) {
             return true;
         }
-        if self.is_mask(value) && self.kind != Kind::Compute && !self.host_masks {
+        if self.followed_mask(value)
+            && self.kind != Kind::Compute
+            && !self.host_mask_reads.contains(&value)
+        {
             return true;
         }
         let Some(&Def::Phi { block, index }) = self.defs.get(value.0 as usize) else {
