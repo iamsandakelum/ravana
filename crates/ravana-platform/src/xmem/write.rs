@@ -43,7 +43,8 @@ fn slices(list: &[u64], offset: usize, len: usize) -> Option<Vec<Slice>> {
 
 /// The runs of consecutive slices of one section under `len` bytes from
 /// `offset` into `list`: the first slice of each and its pages. Empty for
-/// a length of 0; `None` as for [`slices`].
+/// a length of 0; `None` when the end overflows, the list is too short or
+/// a number names no page the game owns.
 pub fn runs(list: &[u64], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
     if len == 0 {
         return Some(Vec::new());
