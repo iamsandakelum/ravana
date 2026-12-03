@@ -241,7 +241,7 @@ fn compute_cases_agree() {
 /// compile gives: int(1e30) 0x7FFFFFFF, int(-1e30) 0x80000000, int(NaN) 0,
 /// int(3.5) 3; uint 0xFFFFFFFF, 0, 0, 3.
 #[test]
-fn float_semantics_are_the_consoles() {
+fn console_float_conversions_match() {
     let Some(console) = console_compiler() else {
         return;
     };
