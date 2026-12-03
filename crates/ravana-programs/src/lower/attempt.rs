@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use super::ballot::reads_mask_number;
+use super::ballot::{host_wave_read, reads_mask_number};
 use super::cross::reads_lanes;
 use super::joined::IndexJoin;
 use super::options::{HostFacts, LowerSwitches};
@@ -170,6 +170,12 @@ pub(super) struct Attempt<'a> {
     /// The numbers of lane masks read as numbers, and the bits of SCCs
     /// that say whether some lane of a mask is set, by value.
     pub(super) ballots: FastMap<Value, dxil::Value>,
+    /// The host wave's ballot's first two words for each lane mask a
+    /// vertex or pixel program reads as a number, by its low dword.
+    pub(super) host_ballots: FastMap<Value, [dxil::Value; 2]>,
+    /// Whether a vertex or pixel program reads a lane mask as the host
+    /// wave's ballot somewhere.
+    pub(super) host_masks: bool,
     /// The masks and SCCs whose number or bit is being made.
     pub(super) balloting: FastSet<Value>,
     /// The words of each immediate sampler and whether it compares, by
@@ -288,6 +294,11 @@ impl<'a> Attempt<'a> {
             code_table: None,
             heap_handles: FastMap::default(),
             ballots: FastMap::default(),
+            host_ballots: FastMap::default(),
+            host_masks: ir.blocks.iter().flat_map(|block| &block.ops).any(|op| {
+                host_wave_read(native.stage, op.machine.name())
+                    && reads_mask_number(op, &prepared.lanes)
+            }),
             balloting: FastSet::default(),
             sampler_slots: Vec::new(),
         })

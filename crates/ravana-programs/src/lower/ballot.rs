@@ -2,7 +2,12 @@
 //! the console's, a mask's dword read as a number is the ballot of its
 //! lane boolean, and the SCC a mask operation sets is whether some lane's
 //! bit is set, each made where the mask was written: every lane holding a
-//! bit of it still runs there. Masks are read as numbers nowhere else.
+//! bit of it still runs there. In a vertex or pixel program, whose host
+//! waves stand for the console's, a mask is a number only to an
+//! instruction whose result means the same on any wave size: a count, the
+//! first lane, the count below a lane, or an equality; its dwords are the
+//! host wave's ballot's first two words. Masks are read as numbers nowhere
+//! else.
 
 use super::attempt::Attempt;
 use super::flow::MASK_AS_DATA;
@@ -13,6 +18,7 @@ use crate::isa::Encoding;
 use crate::isa::effects::Register;
 use crate::isa::fields::{EXEC, Field};
 use crate::lanes::form::LaneForm;
+use crate::native::Stage;
 
 /// Why a mask whose lanes depend on its own number is refused.
 const OWN_NUMBER: &str = "a lane mask that depends on its own number";
@@ -22,6 +28,26 @@ const EXEC_LOW: Register = Register::scalar(EXEC as u16);
 
 /// The high dword of EXEC.
 const EXEC_HIGH: Register = Register::scalar(EXEC as u16 + 1);
+
+/// The instructions a vertex or pixel program's host wave may read a mask
+/// as a number for, by name or name's start: counts, the first lane, the
+/// count below a lane and equalities, which mean the same on any wave size.
+const HOST_WAVE_READS: [&str; 7] = [
+    "s_bcnt1_i32_",
+    "s_ff1_i32_",
+    "v_mbcnt_",
+    "s_cmp_eq_u32",
+    "s_cmp_lg_u32",
+    "s_cmp_eq_u64",
+    "s_cmp_lg_u64",
+];
+
+/// Whether a program of `stage` may read a lane mask as the host wave's
+/// ballot in instruction `name`.
+pub(super) fn host_wave_read(stage: Stage, name: &str) -> bool {
+    matches!(stage, Stage::Vs | Stage::Ps)
+        && HOST_WAVE_READS.iter().any(|read| name.starts_with(read))
+}
 
 /// Whether `op` reads a lane mask `lanes` follows as a number: a scalar
 /// operation that writes no mask, or a vector one other than a select or
@@ -66,17 +92,23 @@ pub(super) fn reads_mask_number(op: &Op, lanes: &LaneForm) -> bool {
 
 impl Attempt<'_> {
     /// The number the lane mask dword `value` holds: the ballot of its
-    /// lane boolean, made once where the mask was written.
+    /// lane boolean, made once where the mask was written; in a vertex or
+    /// pixel program, the host wave's ballot's word for the dword.
     ///
     /// # Errors
     ///
     /// Refuses a mask of a program whose host lanes are not the console's,
-    /// one the lane form does not follow, one written in a block not yet
-    /// lowered or depending on its own number, and returns why its lane
-    /// boolean cannot be had.
+    /// other than one an instruction of a vertex or pixel program reads as
+    /// the host wave's, one the lane form does not follow, one written in
+    /// a block not yet lowered or depending on its own number, and returns
+    /// why its lane boolean cannot be had.
     pub(super) fn ballot_of(&mut self, value: Value) -> Result<dxil::Value, &'static str> {
         if !self.console_lanes {
-            return Err(MASK_AS_DATA);
+            let name = self.ir.op(self.site).machine.name();
+            if !host_wave_read(self.native.stage, name) {
+                return Err(MASK_AS_DATA);
+            }
+            return self.host_ballot_of(value);
         }
         if let Some(&made) = self.ballots.get(&value) {
             return Ok(made);
@@ -89,6 +121,35 @@ impl Attempt<'_> {
         })?;
         self.ballots.insert(value, made);
         Ok(made)
+    }
+
+    /// The host wave's ballot's word for the lane mask dword `value`: the
+    /// first for a low dword, the second for a high one, both made once
+    /// where the mask was written.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a mask the lane form does not follow, one written in a
+    /// block not yet lowered or depending on its own number, and returns
+    /// why its lane boolean cannot be had.
+    fn host_ballot_of(&mut self, value: Value) -> Result<dxil::Value, &'static str> {
+        let (low, high) = match self.lanes.highs.get(&value) {
+            Some(&low) => (low, true),
+            None => (value, false),
+        };
+        let words = if let Some(&words) = self.host_ballots.get(&low) {
+            words
+        } else {
+            let node = *self.lanes.masks.get(&low).ok_or(MASK_AS_DATA)?;
+            let block = self.writing_block(low)?;
+            let words = self.in_block(block, low, |attempt| {
+                let bit = attempt.lane(node)?;
+                Ok(attempt.ballot_words(bit))
+            })?;
+            self.host_ballots.insert(low, words);
+            words
+        };
+        Ok(words[usize::from(high)])
     }
 
     /// The bit an SCC `value` holds that says whether some lane of a mask

@@ -406,14 +406,15 @@ impl Attempt<'_> {
     }
 
     /// Whether no program reads `value` as a number: a lane mask's dword
-    /// outside a compute program, where masks are never numbers, or a join
-    /// of only such values over the edges reached, a join met again on the
-    /// way counting as one. `seen` holds the joins on the way.
+    /// outside a compute program, where masks are never numbers, unless
+    /// the program reads one as the host wave's ballot, or a join of only
+    /// such values over the edges reached, a join met again on the way
+    /// counting as one. `seen` holds the joins on the way.
     fn dead(&self, value: Value, seen: &mut FastSet<Value>) -> bool {
         if !seen.insert(value) {
             return true;
         }
-        if self.is_mask(value) && self.kind != Kind::Compute {
+        if self.is_mask(value) && self.kind != Kind::Compute && !self.host_masks {
             return true;
         }
         let Some(&Def::Phi { block, index }) = self.defs.get(value.0 as usize) else {

@@ -3,7 +3,9 @@
 //! first lane under the guard, a write to one lane, the count of a mask's
 //! bits below the lane, and the shuffles of rows. The console lane is the
 //! host lane; such a program's thread ids are relabelled so the two agree.
-//! A program in waves of 64 lanes waits for the halves' exchange.
+//! A vertex or pixel program counts the bits of a mask, which is the host
+//! wave's ballot, below the host lane. A program in waves of 64 lanes
+//! waits for the halves' exchange.
 
 use super::attempt::{Attempt, Form};
 use super::scalar::field;
@@ -22,6 +24,16 @@ const OUTSIDE_COMPUTE: &str = "a cross-lane operation outside compute";
 
 /// Why a cross-lane operation of a program in waves of 64 is refused.
 const WIDE_WAVE: &str = "a cross-lane operation in a wave of 64";
+
+/// Why a vertex or pixel program's count below the lane of a number laid
+/// out as the console's lanes is refused.
+const NO_BALLOT: &str = "v_mbcnt of a mask that is no ballot (console lane layout)";
+
+/// The inline constant -1.
+const MINUS_ONE: u16 = 193;
+
+/// The lanes of a dword of a mask.
+const DWORD_LANES: u32 = 32;
 
 /// The cross-lane operations lowered.
 const CROSS_LANE: [&str; 7] = [
@@ -67,6 +79,9 @@ impl Attempt<'_> {
         }
         if name == "v_readfirstlane_b32" && (self.waterfall_read(op) || self.alike_source(op)) {
             return Some(self.own_lane(op));
+        }
+        if name.starts_with("v_mbcnt") && matches!(self.native.stage, Stage::Vs | Stage::Ps) {
+            return Some(self.host_count_below(op, name == "v_mbcnt_lo_u32_b32"));
         }
         if let Err(reason) = self.lanes_allowed() {
             return Some(Err(reason));
@@ -187,6 +202,54 @@ impl Attempt<'_> {
         } else {
             addend
         };
+        let Some(Field::Vector { register, .. }) = op.fields.destination else {
+            return Err(op.machine.name());
+        };
+        let guard = self.guard()?;
+        self.write_vgpr(op, Register::vector(u16::from(register)), made, guard);
+        Ok(())
+    }
+
+    /// Lowers a vertex or pixel program's `v_mbcnt_lo_u32_b32` when `low`,
+    /// else `_hi`: the bits of source 0, -1 or a mask the host wave's
+    /// ballot gives, below the host lane, of the low dword's lanes or the
+    /// high one's, counted and added to source 1, under the guard; right on
+    /// host waves of any size.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a source 0 laid out as the console's lanes, and returns why
+    /// a source or the guard is missing.
+    fn host_count_below(&mut self, op: &Op, low: bool) -> Result<(), &'static str> {
+        let source = field(op, 0)?;
+        let ballot = match source {
+            Field::Inline(MINUS_ONE) => true,
+            Field::Scalar { code, .. } => op
+                .read(Register::scalar(u16::from(code)))
+                .is_some_and(|value| self.is_mask(value)),
+            _ => false,
+        };
+        if !ballot {
+            return Err(NO_BALLOT);
+        }
+        let mask = self.dword(op, source, 0)?;
+        let addend = self.dword(op, field(op, 1)?, 0)?;
+        let first = self.int(if low { 0 } else { DWORD_LANES });
+        let lane = self.lane_index();
+        let before = self.compare(Predicate::ULt, lane, first);
+        let past = self.binary(Binary::Sub, lane, first);
+        let lanes = self.int(DWORD_LANES);
+        let beyond = self.compare(Predicate::UGe, past, lanes);
+        let one = self.int(1);
+        let bit = self.binary(Binary::Shl, one, past);
+        let below = self.binary(Binary::Sub, bit, one);
+        let every = self.int(u32::MAX);
+        let none = self.int(0);
+        let below = self.select(beyond, every, below);
+        let below = self.select(before, none, below);
+        let kept = self.binary(Binary::And, mask, below);
+        let count = self.unary(Operation::Countbits, kept);
+        let made = self.binary(Binary::Add, count, addend);
         let Some(Field::Vector { register, .. }) = op.fields.destination else {
             return Err(op.machine.name());
         };
@@ -331,6 +394,24 @@ impl Attempt<'_> {
         self.out
             .module
             .call_operation(self.current, function, operation, arguments)
+    }
+
+    /// The lanes of the wave in which `bit` holds, the first two dwords of
+    /// their ballot, in the current block.
+    pub(super) fn ballot_words(&mut self, bit: dxil::Value) -> [dxil::Value; 2] {
+        let types = self.out.types;
+        let four = self.out.module.four_type();
+        let function =
+            self.out
+                .module
+                .operation(Operation::WaveActiveBallot, types.void, four, &[types.bit]);
+        let ballot = self.out.module.call_operation(
+            self.current,
+            function,
+            Operation::WaveActiveBallot,
+            &[bit],
+        );
+        [0, 1].map(|word| self.out.module.extract(self.current, ballot, word))
     }
 
     /// The lanes of the wave in which `bit` holds, the low dword of their

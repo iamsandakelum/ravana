@@ -6,7 +6,8 @@
 //! program must interpolate a pair the hardware takes with loaded
 //! barycentrics and a provoking vertex's value, 16-bit inputs among them,
 //! export a render target, and discard the lanes a guarded last export
-//! leaves out. What is refused gives its reason.
+//! leaves out, and count its host wave's lanes and the lanes below its
+//! own. What is refused gives its reason.
 
 use super::LowerOutput;
 use super::options::{HostFacts, LowerSwitches};
@@ -526,6 +527,68 @@ fn first_lane_of_a_value_alike_in_every_lane() {
     let varying = vertex_program(&read(0), &[(1, false)]);
     let refusal = lowered(&varying, &signatures, false).unwrap_err();
     assert_eq!(refusal.reason, "a cross-lane operation outside compute");
+}
+
+/// The scalar code of `EXEC`'s low dword.
+const EXEC_LOW: u32 = 126;
+
+/// The inline constant -1.
+const MINUS_ONE: u32 = 193;
+
+/// The words counting the wave's lanes into s8 and the lanes below this
+/// one in the mask `source` names into v5, both written to render target
+/// 0 as floats.
+fn counted(source: u32) -> Vec<u32> {
+    [
+        vec![sop1("s_bcnt1_i32_b64", 8, EXEC_LOW)],
+        vop3("v_mbcnt_lo_u32_b32", 5, source, int(0)).to_vec(),
+        vop3("v_mbcnt_hi_u32_b32", 5, source, vgpr(5)).to_vec(),
+        vec![
+            vop1("v_mov_b32", 6, 8),
+            vop1("v_cvt_f32_u32", 5, vgpr(5)),
+            vop1("v_cvt_f32_u32", 6, vgpr(6)),
+        ],
+        exp(TARGET, 0xF, [5, 6, 5, 6], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat()
+}
+
+/// A pixel program counting its wave's lanes and the lanes below its own,
+/// in the mask -1 and in `EXEC`, takes the validator, tidied and untidied;
+/// a count below the lane of a number laid out as the console's lanes is
+/// refused, and so is a mesh program's count of its wave's lanes.
+#[test]
+fn pixel_counts_host_wave_lanes() {
+    let pixel = pixel_signatures(two_rows());
+    for source in [MINUS_ONE, EXEC_LOW] {
+        let native = pixel_program(&counted(source));
+        for untidied in [false, true] {
+            let output = lowered(&native, &pixel, untidied).unwrap();
+            assert_eq!(
+                signed(&output.finished.container),
+                output.finished.container
+            );
+        }
+    }
+    let laid_out = [vec![sop1("s_mov_b32", 9, int(15))], counted(9)].concat();
+    let refusal = lowered(&pixel_program(&laid_out), &pixel, false).unwrap_err();
+    assert_eq!(
+        refusal.reason,
+        "v_mbcnt of a mask that is no ballot (console lane layout)"
+    );
+    let mesh = [
+        vec![
+            sop1("s_bcnt1_i32_b64", 8, EXEC_LOW),
+            vop1("v_mov_b32", 6, 8),
+        ],
+        exp(PARAMETER, 0xF, [6, 6, 6, 6], false, false).to_vec(),
+        exported(POSITION),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let refusal = lowered(&mesh_program(&mesh, 32), &signatures(), false).unwrap_err();
+    assert_eq!(refusal.reason, "a lane mask read as data");
 }
 
 /// The export target of a mesh program's primitive.

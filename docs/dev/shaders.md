@@ -1137,10 +1137,25 @@ writes `EXEC` or a mask set only in lanes `EXEC` held, is whether some
 lane's bit is set (`WaveAnyTrue`). Each is made once, where the mask was
 written, as every lane holding a bit of it still runs there; a mask written
 in a block not lowered yet, or whose lanes depend on its own number, is
-refused. A cross-lane operation
-outside compute is refused, "a cross-lane operation outside compute", and
-one in waves of 64 lanes, "a cross-lane operation in a wave of 64", until
-the two halves of a console wave exchange.
+refused.
+
+A vertex or pixel program's host waves stand for the console's: its
+pixels and vertices fall into waves of the host's own size. Such a program
+reads a lane mask as a number only in an instruction whose result means the
+same on any wave size: `s_bcnt1_i32_*` counts, `s_ff1_i32_*` the first
+lane, `v_mbcnt_*` the count below a lane, and `s_cmp_eq`/`s_cmp_lg` of 32
+or 64 bits. The mask's dwords are the first two words of the host wave's
+ballot (`WaveActiveBallot`), made once where it was written. The
+allocation idiom (count the wave's lanes, let the first reserve that many
+slots, give each lane the base plus the count below it) then gives each
+lane a slot of its own, in the host wave's order. `v_mbcnt` there takes
+only -1 or a mask, and counts the bits below the host lane, of the low
+dword or the high one, on host waves of any size; another number, laid out
+as the console's lanes, refuses as "v_mbcnt of a mask that is no ballot
+(console lane layout)". Mesh programs read no mask as a number. Other
+cross-lane operations outside compute are refused, "a cross-lane operation
+outside compute", and those in waves of 64 lanes, "a cross-lane operation
+in a wave of 64", until the two halves of a console wave exchange.
 
 **Images.** `image.rs` lowers `image_load`, `image_load_mip`, `image_store`
 and `image_get_resinfo` through the texture view the descriptor names in
@@ -1491,8 +1506,9 @@ lanes a guarded last export leaves out, through the validator tidied and
 untidied, a vertex program reading back the first lane of a value alike
 in every lane, whose first-lane read of its vertex id is refused, a mesh
 group of 32 threads writing three vertices and a triangle through its
-prologue, a vertex program exporting a 16-bit row alone and a parameter
-packing two, and a pixel program interpolating two channels of a 16-bit
+prologue, a pixel program counting its host wave's lanes and the lanes
+below its own in -1 and in `EXEC`, a vertex program exporting a 16-bit row
+alone and a parameter packing two, and a pixel program interpolating two channels of a 16-bit
 row into the halves of one register and moving a packing parameter's
 dword. The layout tests check a row alone, a packing parameter whose
 elements behind others follow in it and in the next, and the rows
