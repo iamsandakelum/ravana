@@ -4,8 +4,9 @@
 //! bits below the lane, and the shuffles of rows. The console lane is the
 //! host lane; such a program's thread ids are relabelled so the two agree.
 //! A vertex or pixel program counts the bits of a mask, which is the host
-//! wave's ballot, below the host lane. A program in waves of 64 lanes
-//! waits for the halves' exchange.
+//! wave's ballot, below the host lane; a mesh program counts below its
+//! console lane, its flat id's place in its console wave. A program in
+//! waves of 64 lanes waits for the halves' exchange.
 
 use super::attempt::{Attempt, Form};
 use super::scalar::field;
@@ -82,6 +83,9 @@ impl Attempt<'_> {
         }
         if name.starts_with("v_mbcnt") && matches!(self.native.stage, Stage::Vs | Stage::Ps) {
             return Some(self.host_count_below(op, name == "v_mbcnt_lo_u32_b32"));
+        }
+        if name.starts_with("v_mbcnt") && self.native.stage == Stage::Ms {
+            return Some(self.mesh_count_below(op, name == "v_mbcnt_lo_u32_b32"));
         }
         if let Err(reason) = self.lanes_allowed() {
             return Some(Err(reason));
@@ -232,10 +236,42 @@ impl Attempt<'_> {
         if !ballot {
             return Err(NO_BALLOT);
         }
-        let mask = self.dword(op, source, 0)?;
+        let lane = self.lane_index();
+        self.counted_below(op, low, lane)
+    }
+
+    /// Lowers a mesh program's `v_mbcnt_lo_u32_b32` when `low`, else
+    /// `_hi`: the bits of source 0 below the console lane, which is the
+    /// thread's flat id within its console wave, as the console's waves
+    /// are runs of a group's flat ids; counted and added to source 1, under
+    /// the guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns why a source or the guard is missing.
+    fn mesh_count_below(&mut self, op: &Op, low: bool) -> Result<(), &'static str> {
+        let flat = self.flat_id();
+        let wave = if self.ir.wave64 {
+            2 * DWORD_LANES
+        } else {
+            DWORD_LANES
+        };
+        let lane = self.masked(flat, wave - 1);
+        self.counted_below(op, low, lane)
+    }
+
+    /// Writes for `op`, `v_mbcnt_lo_u32_b32` when `low`, else `_hi`, the
+    /// bits of source 0 below `lane`, of the low dword's lanes or the high
+    /// one's, counted and added to source 1, under the guard: none below a
+    /// lane before the dword, all past it.
+    ///
+    /// # Errors
+    ///
+    /// Returns why a source or the guard is missing.
+    fn counted_below(&mut self, op: &Op, low: bool, lane: dxil::Value) -> Result<(), &'static str> {
+        let mask = self.dword(op, field(op, 0)?, 0)?;
         let addend = self.dword(op, field(op, 1)?, 0)?;
         let first = self.int(if low { 0 } else { DWORD_LANES });
-        let lane = self.lane_index();
         let before = self.compare(Predicate::ULt, lane, first);
         let past = self.binary(Binary::Sub, lane, first);
         let lanes = self.int(DWORD_LANES);

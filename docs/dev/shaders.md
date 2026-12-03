@@ -1189,7 +1189,10 @@ lane a slot of its own, in the host wave's order. `v_mbcnt` there takes
 only -1 or a mask, and counts the bits below the host lane, of the low
 dword or the high one, on host waves of any size; another number, laid out
 as the console's lanes, refuses as "v_mbcnt of a mask that is no ballot
-(console lane layout)". Mesh programs read no mask as a number. Other
+(console lane layout)". Mesh programs read no mask as a number, but count
+below the console lane: the console's waves hold runs of a group's flat
+ids, so a thread's lane is its flat id modulo the console wave, and
+`v_mbcnt` of -1 or of a number is exact on host waves of any size. Other
 cross-lane operations outside compute are refused, "a cross-lane operation
 outside compute", and those in waves of 64 lanes, "a cross-lane operation
 in a wave of 64", until the two halves of a console wave exchange.

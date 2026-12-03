@@ -849,3 +849,38 @@ fn mesh_writes_vertices_and_a_primitive() {
     let refusal = lowered(&mesh_program(&words, 256), &signatures, false).unwrap_err();
     assert_eq!(refusal.reason, "a mesh shader beyond the host's limits");
 }
+
+/// A mesh group of two console waves of 64 lanes counting the lanes below
+/// its own in -1 and in a number, both exact from the thread's place in
+/// its console wave, and exporting the counts as a parameter row takes the
+/// validator, tidied and untidied.
+#[test]
+fn mesh_counts_console_lanes() {
+    let words = [
+        vec![sop1("s_mov_b32", 9, LITERAL), 0x0F0F_0F0F],
+        vop3("v_mbcnt_lo_u32_b32", 5, MINUS_ONE, int(0)).to_vec(),
+        vop3("v_mbcnt_hi_u32_b32", 5, MINUS_ONE, vgpr(5)).to_vec(),
+        vop3("v_mbcnt_lo_u32_b32", 6, 9, int(0)).to_vec(),
+        vop3("v_mbcnt_hi_u32_b32", 6, 9, vgpr(6)).to_vec(),
+        vec![
+            vop1("v_cvt_f32_u32", 5, vgpr(5)),
+            vop1("v_cvt_f32_u32", 6, vgpr(6)),
+        ],
+        exp(PARAMETER, 0xF, [5, 6, 5, 6], false, false).to_vec(),
+        exported(POSITION),
+        vec![vop1("v_mov_b32", 5, LITERAL), 1 << 10 | 2 << 20],
+        exp(PRIMITIVE_TARGET, 0x1, [5, 5, 5, 5], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let mut native = mesh_program(&words, 128);
+    native.wave64 = true;
+    let signatures = signatures();
+    for untidied in [false, true] {
+        let output = lowered(&native, &signatures, untidied).unwrap();
+        assert_eq!(
+            signed(&output.finished.container),
+            output.finished.container
+        );
+    }
+}
