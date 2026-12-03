@@ -5,7 +5,8 @@
 //! each lane must read the texture of its own table entry, whether the
 //! loop loads the entry at the first lane's offset, each lane fetches its
 //! descriptor with global loads and the loop narrows `EXEC` by compares,
-//! or a lane mask picks each lane's of two loaded descriptors.
+//! a lane mask picks each lane's of two loaded descriptors, or an if sets
+//! some lanes' descriptor over the one every lane holds.
 
 use ravana_d3d::{TexelFormat, TextureView};
 
@@ -179,24 +180,6 @@ const COPIES: u32 = 30;
 /// lane must read its picked entry's texture.
 #[test]
 fn waterfall_over_picked_descriptors() {
-    let mut pass: Vec<u32> = (0..8)
-        .map(|dword| vop1("v_readfirstlane_b32", PICKED + dword, vgpr(PICKS + dword)))
-        .collect();
-    pass.push(vopc("v_cmp_eq_u64", PICKED, PICKS));
-    pass.extend(vop3("v_cmp_eq_u64", REMAINING, PICKED + 2, vgpr(PICKS + 2)));
-    pass.push(sop2("s_and_b32", REMAINING, VCC_LO, REMAINING));
-    for pair in [4, 6] {
-        pass.extend(vop3(
-            "v_cmp_eq_u64",
-            REMAINING + 2,
-            PICKED + pair,
-            vgpr(PICKS + pair),
-        ));
-        pass.push(sop2("s_and_b32", REMAINING, REMAINING, REMAINING + 2));
-    }
-    pass.push(sop1("s_and_saveexec_b32", REMAINING + 2, REMAINING));
-    pass.extend(texel_load(PICKED));
-    pass.push(sop2("s_xor_b32", EXEC_LO, EXEC_LO, REMAINING + 2));
     let mut entry = vec![
         sop1("s_mov_b32", ADDRESS, 6),
         sop1("s_mov_b32", ADDRESS + 1, int(0)),
@@ -218,7 +201,33 @@ fn waterfall_over_picked_descriptors() {
         vop1("v_mov_b32", AT + 1, int(0)),
         sop1("s_mov_b32", SAVED, EXEC_LO),
     ]);
-    let body = [
+    check_with(&combined_waterfall(entry), |lane| lane < 16, 48);
+}
+
+/// `entry`, then the waterfall over the descriptor each lane holds in
+/// VGPRs 10 to 17: a pass of 64-bit compares of the first lane's eight
+/// dwords combined by AND in an SGPR, `EXEC` saved and narrowed to them, the
+/// texel loaded and the others kept by an XOR; `EXEC` restored after.
+fn combined_waterfall(entry: Vec<u32>) -> Vec<u32> {
+    let mut pass: Vec<u32> = (0..8)
+        .map(|dword| vop1("v_readfirstlane_b32", PICKED + dword, vgpr(PICKS + dword)))
+        .collect();
+    pass.push(vopc("v_cmp_eq_u64", PICKED, PICKS));
+    pass.extend(vop3("v_cmp_eq_u64", REMAINING, PICKED + 2, vgpr(PICKS + 2)));
+    pass.push(sop2("s_and_b32", REMAINING, VCC_LO, REMAINING));
+    for pair in [4, 6] {
+        pass.extend(vop3(
+            "v_cmp_eq_u64",
+            REMAINING + 2,
+            PICKED + pair,
+            vgpr(PICKS + pair),
+        ));
+        pass.push(sop2("s_and_b32", REMAINING, REMAINING, REMAINING + 2));
+    }
+    pass.push(sop1("s_and_saveexec_b32", REMAINING + 2, REMAINING));
+    pass.extend(texel_load(PICKED));
+    pass.push(sop2("s_xor_b32", EXEC_LO, EXEC_LO, REMAINING + 2));
+    [
         entry,
         looped(&pass),
         vec![sop1("s_mov_b32", EXEC_LO, SAVED)],
@@ -226,8 +235,38 @@ fn waterfall_over_picked_descriptors() {
             .map(|register| vop1("v_mov_b32", register, int(0)))
             .collect(),
     ]
-    .concat();
-    check_with(&body, |lane| lane < 16, 48);
+    .concat()
+}
+
+/// The SGPR `EXEC` is saved in around the if.
+const AROUND: u32 = 34;
+
+/// Every lane copying the second entry's descriptor into VGPRs, then an if
+/// over the lanes below 16, branched around when it holds none, copying the
+/// first entry's over it: the descriptors join per lane, and the waterfall
+/// over them leaves every lane reading its own entry's texture.
+#[test]
+fn waterfall_over_descriptors_joined_per_lane() {
+    let mut entry = vec![
+        sop1("s_mov_b32", ADDRESS, 6),
+        sop1("s_mov_b32", ADDRESS + 1, int(0)),
+    ];
+    entry.extend(smem("s_load_dwordx8", DESCRIPTOR, ADDRESS, 0));
+    entry.extend(smem("s_load_dwordx8", DESCRIPTOR + 8, ADDRESS, 32));
+    entry.extend((0..8).map(|dword| vop1("v_mov_b32", PICKS + dword, DESCRIPTOR + 8 + dword)));
+    entry.extend([
+        vopc("v_cmp_gt_u32", int(16), LOADED),
+        sop1("s_and_saveexec_b32", AROUND, VCC_LO),
+        sopp("s_cbranch_execz", 8),
+    ]);
+    entry.extend((0..8).map(|dword| vop1("v_mov_b32", PICKS + dword, DESCRIPTOR + dword)));
+    entry.extend([
+        sop2("s_or_b32", EXEC_LO, EXEC_LO, AROUND),
+        vop1("v_mov_b32", AT, int(0)),
+        vop1("v_mov_b32", AT + 1, int(0)),
+        sop1("s_mov_b32", SAVED, EXEC_LO),
+    ]);
+    check_with(&combined_waterfall(entry), |lane| lane < 16, 48);
 }
 
 /// The console compiler's waterfall over the table entry each lane's
