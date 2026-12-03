@@ -34,6 +34,10 @@ const SHUFFLED_SOURCE: &str = "a DPP source";
 /// refused.
 const PERMLANE_MODIFIERS: &str = "a permlane with modifiers";
 
+/// The `op_sel` bits a permlane takes: fetch-inactive, bound control and
+/// the destination's half select, which its 32-bit result ignores.
+const PERMLANE_OPSEL: u8 = 0b1011;
+
 /// The VGPR the copy of a shuffled instruction reads its source 0 from.
 const SPARE: u8 = 255;
 
@@ -188,13 +192,13 @@ impl Attempt<'_> {
     ///
     /// # Errors
     ///
-    /// Refuses source modifiers and flags past fetch-inactive and bound
-    /// control, and a fetch of inactive lanes where not every lane runs
-    /// the block; returns why a source, the old value or the guard is
-    /// missing.
+    /// Refuses source modifiers and flags past fetch-inactive, bound
+    /// control and the destination's half select, and a fetch of inactive
+    /// lanes where not every lane runs the block; returns why a source, the
+    /// old value or the guard is missing.
     pub(super) fn permlane(&mut self, op: &Op, crossed: bool) -> Result<(), &'static str> {
         let modifiers = op.fields.modifiers;
-        if modifiers.abs != 0 || modifiers.neg != 0 || modifiers.opsel & !3 != 0 {
+        if modifiers.abs != 0 || modifiers.neg != 0 || modifiers.opsel & !PERMLANE_OPSEL != 0 {
             return Err(PERMLANE_MODIFIERS);
         }
         let value = self.dword(op, field(op, 0)?, 0)?;

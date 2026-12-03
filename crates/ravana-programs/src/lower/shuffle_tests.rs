@@ -130,7 +130,9 @@ fn permlane(
 }
 
 /// Permlanes of each form, fetching inactive lanes or not, with bound
-/// control or not, for every selector under every mask.
+/// control or not, for every selector under every mask; a fetch of
+/// inactive lanes also sets the destination's half select, as the
+/// console's code does, which a 32-bit result ignores.
 #[test]
 fn permlanes_read_the_lanes_selectors_pick() {
     for crossed in [false, true] {
@@ -141,7 +143,7 @@ fn permlanes_read_the_lanes_selectors_pick() {
                 } else {
                     "v_permlane16_b32"
                 };
-                let flags = (u32::from(fetch_inactive) | (u32::from(bound) << 1)) << 11;
+                let flags = ((u32::from(fetch_inactive) * 0b1001) | (u32::from(bound) << 1)) << 11;
                 let mut body = old(STORED + 4..STORED + 8);
                 for (index, (low, high)) in (0..).zip(SELECTORS) {
                     body.extend([
