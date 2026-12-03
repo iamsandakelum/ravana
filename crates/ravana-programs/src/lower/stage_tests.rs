@@ -10,7 +10,10 @@
 //! and sample through a table's texture at the level the quad's
 //! derivatives give, with a bias and a comparison, and ask that level; its
 //! front face is 1 or 0, and its colour exports go to the render targets
-//! the signature holds, in row order. What is refused gives its reason.
+//! the signature holds, in row order. Halves it weighs itself, from
+//! barycentrics it reads as data, and another vertex's value of an
+//! interpolated row read the row per vertex. What is refused gives its
+//! reason.
 
 use super::LowerOutput;
 use super::card::table_program;
@@ -687,6 +690,42 @@ fn pixel_samples_at_derived_levels() {
     }
     let refusal = lowered(&table(Stage::Vs), &signatures(), false).unwrap_err();
     assert_eq!(refusal.reason, "image_get_lod");
+}
+
+/// The inline constant 0.5.
+const INLINE_HALF: u32 = 240;
+
+/// A pixel program interpolating attribute 0's x with weights it makes
+/// from its barycentrics, halved, attribute 1's x as the hardware does and
+/// its value at vertex 1 less the provoking vertex's, and writing those
+/// and its barycentrics read as data to render target 0: both rows are
+/// read per vertex, and it takes the validator, tidied and untidied.
+#[test]
+fn pixel_weighs_halves_and_reads_vertices() {
+    let words = [
+        vec![
+            vop2("v_mul_f32", 6, INLINE_HALF, 0),
+            vop2("v_mul_f32", 7, INLINE_HALF, 1),
+            vintrp("v_interp_p1_f32", 2, 6, 0, 0),
+            vintrp("v_interp_p2_f32", 2, 7, 0, 0),
+            vintrp("v_interp_p1_f32", 3, 0, 1, 0),
+            vintrp("v_interp_p2_f32", 3, 1, 1, 0),
+            vintrp("v_interp_mov_f32", 4, 0, 1, 0),
+            vop1("v_mov_b32", 5, vgpr(1)),
+        ],
+        exp(TARGET, 0xF, [2, 3, 4, 5], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let native = pixel_program(&words);
+    let signatures = pixel_signatures(two_rows());
+    for untidied in [false, true] {
+        let output = lowered(&native, &signatures, untidied).unwrap();
+        assert_eq!(
+            signed(&output.finished.container),
+            output.finished.container
+        );
+    }
 }
 
 /// The bit of `SPI_PS_INPUT_ADDR` that loads the front face.

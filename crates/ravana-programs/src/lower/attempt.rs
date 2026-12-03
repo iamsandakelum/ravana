@@ -2,7 +2,7 @@
 //! each attempt, the walk over the blocks in reverse postorder and the
 //! instructions taken in turn.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::ballot::{host_wave_read, reads_mask_number};
 use super::cross::reads_lanes;
@@ -10,6 +10,7 @@ use super::joined::IndexJoin;
 use super::options::{HostFacts, LowerSwitches};
 use super::packed::{HalfRows, half_rows};
 use super::smem::CodeTable;
+use super::weights::per_vertex_rows;
 use super::{LowerInput, LowerOutput, Refusal};
 use crate::dxil::MeshOutputs;
 use crate::dxil::container::Kind;
@@ -204,6 +205,8 @@ pub(super) struct Attempt<'a> {
     /// The stage's 16-bit rows: a pixel program's inputs, or the others'
     /// per-vertex outputs.
     pub(super) half_rows: HalfRows,
+    /// The input rows a pixel program reads per vertex.
+    pub(super) per_vertex: BTreeSet<u8>,
 }
 
 impl<'a> Attempt<'a> {
@@ -278,6 +281,7 @@ impl<'a> Attempt<'a> {
             output_halves,
             primitive_halves,
             half_rows: half_rows(&native.io, signatures),
+            per_vertex: per_vertex_rows(&prepared.io),
             blocks: vec![None; blocks],
             tails: vec![None; blocks],
             place: vec![usize::MAX; blocks],
@@ -492,7 +496,10 @@ impl<'a> Attempt<'a> {
         if let Some(form) = self.values.get(value.0 as usize).copied().flatten() {
             return Some(form);
         }
-        let made = self.parameter(value)?;
+        let made = match self.parameter(value) {
+            Some(made) => made,
+            None => self.barycentric_of(value)?,
+        };
         self.set(value, made);
         Some(made)
     }

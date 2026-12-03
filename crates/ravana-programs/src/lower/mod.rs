@@ -85,6 +85,7 @@ mod tests;
 mod vector;
 #[cfg(test)]
 mod vector_tests;
+mod weights;
 
 use std::collections::BTreeMap;
 

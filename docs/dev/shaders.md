@@ -1271,8 +1271,24 @@ the sample; a first half on its own gives 0, as the second computes the
 whole; the provoking vertex's value loads its input in the constant mode.
 An input takes one mode, and a row whose elements, once the unread ones
 take the modes of the read ones beside them, are interpolated two ways is
-refused, as the validator refuses it. Halves the program weighs itself,
-other vertices' values and the pull model are refused for now. A 16-bit
+refused, as the validator refuses it. The pull model is refused.
+
+The console interpolates P0 + i (P1 - P0) + j (P2 - P0): i and j weigh
+vertices 1 and 2, and the provoking vertex P0 takes the rest. The host's
+barycentrics weigh its vertices 0, 1 and 2, vertex 0 the provoking one,
+so `weights.rs` reads i and j as channels y and z of `SV_Barycentrics` in
+the kind's mode, an element of each mode the program reads, made on first
+read so unread barycentrics declare nothing; a third mode is refused. A
+row some half weighs with weights the program makes, or whose P10 or P20
+(`v_interp_mov_f32` of vertex 0 or 1) is read while it is interpolated, is
+read per vertex: its element is declared flat and each vertex's value
+taken with `attributeAtVertex`. A weighed first half gives
+P0 + i (P1 - P0), a second half its accumulator (the destination's old
+value, or a long form's third source) plus j (P2 - P0), each a `FMad`; a
+half the hardware interpolates on such a row weighs P0 with the
+barycentrics; P10 and P20 are the vertex's value less P0's. P10 or P20 of a
+row nothing interpolates, and a weighed half of a 16-bit input, are
+refused. A 16-bit
 input's half `2 × channel + high` comes from the row and column its
 layout gives: `v_interp_p2_f16` narrows the value it loads, scaled and
 clamped as it says, into the destination half its `op_sel` names, keeping
@@ -1546,7 +1562,10 @@ packing parameter's dword, a pixel program sampling a table's texture
 at the level the quad's derivatives give, with a bias and a comparison,
 and asking that level, whose level query a vertex program refuses, and a
 pixel program writing its front face to colour exports 1 and 0 under a
-signature holding targets 0 and 2, where a colour export 2 is refused. The layout tests check a row alone, a packing parameter whose
+signature holding targets 0 and 2, where a colour export 2 is refused, and
+a pixel program weighing a row with halved barycentrics it reads as data,
+and interpolating another while reading its P10, both rows read per
+vertex. The layout tests check a row alone, a packing parameter whose
 elements behind others follow in it and in the next, and the rows
 packing outputs take. Each refusal must name its reason.
 

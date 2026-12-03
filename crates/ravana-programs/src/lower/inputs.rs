@@ -48,7 +48,12 @@ impl Attempt<'_> {
     pub(super) fn inputs(&mut self) {
         let ir = self.ir;
         for &(register, value) in &ir.inputs {
-            if self.trace.params.contains_key(&value) {
+            if self.trace.params.contains_key(&value)
+                || matches!(
+                    self.io.inputs.get(&value),
+                    Some(Meaning::Barycentric { .. })
+                )
+            {
                 continue;
             }
             let form = match self.io.inputs.get(&value) {

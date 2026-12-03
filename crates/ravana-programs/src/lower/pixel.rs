@@ -14,6 +14,7 @@ use crate::dxil::signature::{Component, Element, Interpolation as Mode, Semantic
 use crate::dxil::{self, Binary, Cast, Predicate};
 use crate::emit::program::settle_packed_inputs;
 use crate::front::ir::Op;
+use crate::isa::Encoding;
 use crate::isa::effects::Register;
 use crate::isa::fields::Field;
 use crate::stage_io::{Barycentric, Interpolation};
@@ -27,17 +28,14 @@ const FIRST_HALF: &str = "the first half of an interpolation";
 /// Why a vertex's value other than the provoking one's is refused.
 const NON_PROVOKING: &str = "a non-provoking vertex value";
 
-/// Why a half the program weighs itself is refused.
+/// Why a half the program weighs itself of a 16-bit input is refused.
 const WEIGHTED: &str = "weighted interpolation";
 
 /// Why the pull model's barycentrics are refused.
-const PULL: &str = "pull-model barycentrics";
+pub(super) const PULL: &str = "pull-model barycentrics";
 
 /// Why an input no element holds is refused.
-const INPUT_LACKS: &str = "an input the signature lacks";
-
-/// Why an input interpolated in two modes is refused.
-const TWO_WAYS: &str = "one input interpolated two ways";
+pub(super) const INPUT_LACKS: &str = "an input the signature lacks";
 
 /// Why a 16-bit form or a high half of a 32-bit input is refused.
 const NARROW_READ: &str = "a 16-bit read of a 32-bit input";
@@ -91,7 +89,7 @@ pub(super) fn mixed_rows(inputs: &[Element]) -> Option<&'static str> {
 
 /// The interpolation mode of barycentrics of `kind`; none for the pull
 /// model's.
-const fn mode(kind: Barycentric) -> Option<Mode> {
+pub(super) const fn mode(kind: Barycentric) -> Option<Mode> {
     Some(match kind {
         Barycentric::PerspectiveCenter => Mode::Linear,
         Barycentric::PerspectiveCentroid => Mode::LinearCentroid,
@@ -179,18 +177,63 @@ impl Attempt<'_> {
         if name.contains("f16") || attribute.high {
             return Err(NARROW_READ);
         }
+        let source = (attribute.row, attribute.channel);
+        let per_vertex = self.per_vertex.contains(&attribute.row);
         let value = match record {
+            Interpolation::Interpolated { kind, .. } if per_vertex => {
+                let weights = [self.barycentric(kind, 0)?, self.barycentric(kind, 1)?];
+                let made = self.weighed(source, None, weights.map(Some))?;
+                self.bits_of(made)
+            }
             Interpolation::Interpolated { kind, .. } => {
                 self.moded_input(attribute.row, attribute.channel, mode(kind).ok_or(PULL)?)?
             }
             Interpolation::Vertex { vertex: 2, .. } => {
                 self.moded_input(attribute.row, attribute.channel, Mode::Constant)?
             }
+            Interpolation::Vertex { vertex, .. } if per_vertex => {
+                let step = self.vertex_step(attribute.row, attribute.channel, vertex + 1)?;
+                self.bits_of(step)
+            }
             Interpolation::Vertex { .. } => return Err(NON_PROVOKING),
-            Interpolation::Weighted { .. } => return Err(WEIGHTED),
+            Interpolation::Weighted { .. } => {
+                let short = op.machine.encoding == Encoding::Vintrp;
+                let weight = self.interpolation_source(op, usize::from(!short))?;
+                let made = if FIRST_HALVES.contains(&name) {
+                    self.weighed(source, None, [Some(weight), None])?
+                } else {
+                    let accumulator = if short {
+                        let old = self.kept(op, destination);
+                        self.float_of(old)
+                    } else {
+                        self.interpolation_source(op, 2)?
+                    };
+                    self.weighed(source, Some(accumulator), [None, Some(weight)])?
+                };
+                self.bits_of(made)
+            }
         };
         self.write_vgpr(op, destination, value, None);
         Ok(())
+    }
+
+    /// The float source `index` of the interpolation `op` holds: its weight
+    /// at the first source after the attribute, or a long form's
+    /// accumulator at source 2.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the source is missing.
+    fn interpolation_source(&mut self, op: &Op, index: usize) -> Result<dxil::Value, &'static str> {
+        let field = op
+            .fields
+            .sources
+            .get(index)
+            .copied()
+            .flatten()
+            .ok_or(op.machine.name())?;
+        let bits = self.dword(op, field, 0)?;
+        Ok(self.float_of(bits))
     }
 
     /// Lowers the interpolation `op`, `name`, of `record`, reading a 16-bit
@@ -320,16 +363,7 @@ impl Attempt<'_> {
         mode: Mode,
     ) -> Result<dxil::Value, &'static str> {
         let (id, row, column) = covering(&self.out.inputs, row, channel).ok_or(INPUT_LACKS)?;
-        match self.input_modes.get(id).copied().flatten() {
-            Some(given) if given != mode => return Err(TWO_WAYS),
-            _ => {}
-        }
-        if let Some(slot) = self.input_modes.get_mut(id) {
-            *slot = Some(mode);
-        }
-        if let Some(element) = self.out.inputs.get_mut(id) {
-            element.interpolation = mode;
-        }
+        self.take_mode(id, mode)?;
         Ok(self.load_input(id, row, column))
     }
 }
