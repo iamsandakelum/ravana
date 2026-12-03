@@ -42,6 +42,38 @@ game's own code on your PC.
 
 </div>
 
+<br>
+
+<div align="center">
+
+### Built by one person, over weeks of work
+
+</div>
+
+> [!TIP]
+> **Thank you for being here.** Ravana is the work of a single developer. Every part
+> of it, from the loader and the console's platform services to the graphics layer
+> and the shader translator, was designed, measured and tested by one person, on
+> real hardware, over many weeks.
+>
+> In a world full of vibe-coded ports thrown together in a weekend, Ravana is, as
+> far as I know, the first AI-assisted port built the slow way: weeks of careful
+> design and lots of effort. We have gone to great lengths to make it a smooth PC
+> port with solid gameplay: steady pacing at the game's own frame rate, shaders and
+> pipelines built before you play, the keyboard and mouse beside the controller,
+> and every change checked on a real card before it lands.
+>
+> If you love this project and recognise the work that went into it, please
+> [sponsor it on GitHub](https://github.com/sponsors/iamsandakelum) and
+> [give it a star](https://github.com/iamsandakelum/ravana). It keeps the work going.
+
+<div align="center">
+
+<a href="https://github.com/sponsors/iamsandakelum"><img alt="Sponsor Ravana on GitHub" src="https://img.shields.io/badge/sponsor-Ravana-DB61A2?style=for-the-badge&logo=githubsponsors&logoColor=white"></a>
+<a href="https://github.com/iamsandakelum/ravana"><img alt="Star Ravana on GitHub" src="https://img.shields.io/github/stars/iamsandakelum/ravana?style=for-the-badge&logo=github&label=star%20ravana&color=E3B341"></a>
+
+</div>
+
 > [!IMPORTANT]
 > **Ravana is in early development and the story is not playable yet.** Today the
 > game boots on Ravana and plays its intro video, start screen and first-start
