@@ -23,7 +23,7 @@ use crate::front::graph::reverse_postorder;
 use crate::front::ir::{Def, Op, Program, Site, Value};
 use crate::isa::Encoding;
 use crate::isa::effects::Register;
-use crate::isa::fields::Field;
+use crate::isa::fields::{Field, M0};
 use crate::lanes::bdd::{MeetCache, Node};
 use crate::lanes::form::LaneForm;
 use crate::native::{RootKind, RootParameter, Stage};
@@ -395,6 +395,10 @@ struct Pending {
     offset_accesses: Vec<Site>,
     /// Those offsets, each with its load.
     offsets: Vec<(Value, Site)>,
+    /// The relative moves whose M0 is a first-lane read.
+    relative_accesses: Vec<Site>,
+    /// Those reads.
+    relative_reads: Vec<Value>,
 }
 
 /// The trace in the making.
@@ -498,6 +502,16 @@ impl<'a> Tracer<'a> {
             trace.restored.insert(site, scalar);
         }
         let op = self.op(site);
+        if matches!(
+            op.machine.name(),
+            "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32"
+        ) && let Some(index) = op.read(Register::scalar(u16::from(M0)))
+            && let Some(read) = self.first_lane_read(self.origin(index))
+        {
+            let work = pending.entry(site.block).or_default();
+            work.relative_reads.push(read);
+            work.relative_accesses.push(site);
+        }
         let Some(memory) = op.fields.memory else {
             return Ok(());
         };

@@ -6,18 +6,21 @@
 //! loop loads the entry at the first lane's offset, each lane fetches its
 //! descriptor with global loads and the loop narrows `EXEC` by compares,
 //! a lane mask picks each lane's of two loaded descriptors, or an if sets
-//! some lanes' descriptor over the one every lane holds.
+//! some lanes' descriptor over the one every lane holds. A relative move
+//! indexed by a first-lane M0 in such a loop picks each lane's own register
+//! in console waves of 64.
 
 use ravana_d3d::{TexelFormat, TextureView};
 
 use super::card::{
-    HeapView, Held, LANES, LOADED, STORED, gpus, lane_program, lanes_ran_in_heap, table_program,
-    validated_with,
+    Around, DESCRIPTOR as VIEWED, HeapView, Held, LANES, LOADED, STORED, UAV_VIEW, descriptor,
+    gpus, lane_program, lanes_ran_in_heap, ran, table_program, validated, validated_with, viewing,
 };
 use super::options::{HostFacts, LowerSwitches};
 use crate::encode::{
-    global, int, mimg, smem, smem_offset, sop1, sop2, sopp, vgpr, vop1, vop2, vop3, vopc,
+    global, int, mimg, mubuf, smem, smem_offset, sop1, sop2, sopp, vgpr, vop1, vop2, vop3, vopc,
 };
+use crate::isa::fields::M0;
 use crate::native::ResourceKind;
 
 /// The heap slot the table starts at.
@@ -306,4 +309,66 @@ fn waterfall_over_first_lane_offsets() {
     ]
     .concat();
     check(&body);
+}
+
+/// The threads of a group of console waves of 64: two waves.
+const THREADS: u32 = 128;
+
+/// The VGPR each lane's pick among four registers is made in.
+const CHOICE: u32 = 10;
+
+/// The first of the four VGPRs a lane picks from.
+const CHOICES: u32 = 20;
+
+/// The VGPR the picked register is moved into.
+const MOVED: u32 = 30;
+
+/// A compute program in console waves of 64 moving `v[20 + (thread & 3)]`
+/// with `v_movrels_b32` through the console compiler's loop: a pass reads
+/// the first lane's pick into M0, narrows `EXEC` to the lanes holding it by
+/// a compare and `s_and_saveexec_b64`, moves the register M0 names and
+/// leaves the other lanes for the next pass by an XOR. Every thread must
+/// store its own pick, `thread << 2 | thread & 3`.
+#[test]
+fn waterfall_over_relative_moves() {
+    let pass = [
+        vop1("v_readfirstlane_b32", PICKED, vgpr(CHOICE)),
+        vopc("v_cmp_eq_u32", PICKED, CHOICE),
+        sop1("s_and_saveexec_b64", AROUND, VCC_LO),
+        sop1("s_mov_b32", u32::from(M0), PICKED),
+        vop1("v_movrels_b32", MOVED, vgpr(CHOICES)),
+        sop2("s_xor_b64", EXEC_LO, EXEC_LO, AROUND),
+    ];
+    let words = [
+        descriptor(Around::Plain),
+        vec![vop2("v_and_b32", CHOICE, int(3), 0)],
+        (0..4)
+            .flat_map(|pick| {
+                [
+                    vop2("v_lshlrev_b32", CHOICES + pick, int(2), 0),
+                    vop2("v_or_b32", CHOICES + pick, int(pick), CHOICES + pick),
+                ]
+            })
+            .collect(),
+        vec![sop1("s_mov_b64", SAVED, EXEC_LO)],
+        looped(&pass),
+        vec![
+            sop1("s_mov_b64", EXEC_LO, SAVED),
+            vop2("v_lshlrev_b32", STORED, int(2), 0),
+        ],
+        mubuf("buffer_store_dword", MOVED, STORED, VIEWED, int(0), 0).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let mut native = viewing(&words, UAV_VIEW, THREADS);
+    native.wave64 = true;
+    native.vgprs = 32;
+    let output = validated(&native);
+    let start = vec![0; THREADS as usize];
+    for mut gpu in gpus() {
+        let dwords = ran(&mut gpu, &output, &[0; 8], &start);
+        for (thread, got) in (0..THREADS).zip(dwords) {
+            assert_eq!(got, thread << 2 | thread & 3, "thread {thread}");
+        }
+    }
 }

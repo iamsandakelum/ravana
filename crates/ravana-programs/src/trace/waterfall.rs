@@ -25,7 +25,8 @@ type Proven = (Vec<Site>, Vec<Value>);
 impl Tracer<'_> {
     /// Proves the waterfall of every block with first-lane descriptor
     /// words, then of every block whose descriptors are loaded at a
-    /// first-lane offset, the latter only where it holds.
+    /// first-lane offset or whose relative moves index by a first-lane
+    /// M0, the latter two only where they hold.
     ///
     /// # Errors
     ///
@@ -63,6 +64,22 @@ impl Tracer<'_> {
                 compares.extend(found);
                 reads.extend(used);
                 loads.extend(work.offsets.iter().map(|&(_, load)| load));
+            }
+        }
+        for work in pending.values() {
+            if work.relative_accesses.is_empty() {
+                continue;
+            }
+            let Some(&first) = work.relative_accesses.first() else {
+                continue;
+            };
+            let block = first.block;
+            let mut wanted = work.relative_reads.clone();
+            wanted.sort_unstable();
+            wanted.dedup();
+            if let Ok((found, used)) = self.waterfall(block, &work.relative_accesses, &wanted) {
+                compares.extend(found);
+                reads.extend(used);
             }
         }
         trace.waterfall = Waterfall {
