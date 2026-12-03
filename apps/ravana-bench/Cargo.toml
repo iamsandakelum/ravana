@@ -15,6 +15,7 @@ ravana-d3d.workspace = true
 ravana-programs.workspace = true
 ravana-shader.workspace = true
 ravana-sys.workspace = true
+ravana-watch.workspace = true
 
 [lints]
 workspace = true

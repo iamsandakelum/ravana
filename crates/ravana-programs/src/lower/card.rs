@@ -382,6 +382,7 @@ pub(super) fn lowered_with(
         signatures: &ConsoleSignatures::default(),
         host,
         switches,
+        modes: crate::lower::options::LowerModes::default(),
     })
 }
 

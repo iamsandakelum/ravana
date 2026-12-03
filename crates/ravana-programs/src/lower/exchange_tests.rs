@@ -7,16 +7,22 @@
 //! there, chosen by a mask of `EXEC` or none on the console wave's SCC,
 //! gives each lane its console wave's choice; one of a value that differs
 //! there is refused. A compute program's lane read gives the named lane's
-//! value and its lane count the lane's place in its console wave.
+//! value and its lane count the lane's place in its console wave. A mesh
+//! program's minimum or maximum over each console wave, as its compiler
+//! expands one, gives every thread its console wave's on the card; a sum
+//! there is refused, and so is a reduction in a block not every thread
+//! runs.
 
-use ravana_d3d::{GraphicsProgram, RootParameter as Root, RootView};
+use ravana_d3d::{Gpu, GraphicsProgram, RootParameter as Root, RootView};
 
 use super::card::{
     Around, DESCRIPTOR, SLOT, UAV_VIEW, USER_WORDS, VIEW_WORD, descriptor, dwords_of, filled, gpus,
-    parameter, ran as group_ran, validated, viewing,
+    gpus_of_wave, parameter, ran as group_ran, validated_for, viewing,
 };
 use super::cross::MESH_FIRST_LANE;
-use super::pixels::{element, validated_stage};
+use super::options::HostFacts;
+use super::pixels::{element, lowered_stage, validated_stage};
+use super::sections_tests::reduction;
 use crate::dxil::signature::{Interpolation, Semantic};
 use crate::dxil::tests::signed;
 use crate::emit::binding::ROOT_SPACE;
@@ -93,6 +99,12 @@ const TARGET: u32 = 0;
 /// The lanes below which a branch's lanes run it.
 const BELOW: u32 = 16;
 
+/// The SGPR a section's reduction is read into.
+const REDUCED: u32 = 34;
+
+/// What a falling value starts from, less each thread's index.
+const TOP: u32 = 0x1000;
+
 /// The words of a mesh program running `body`, then reading back the
 /// first lane of [`VALUE`] and storing it at its offset, as [`framed`]
 /// says.
@@ -151,8 +163,8 @@ fn mesh_program(words: &[u32]) -> native::Program {
     native::Program {
         stage: Stage::Ms,
         wave64: true,
-        vgprs: 16,
-        sgprs: 32,
+        vgprs: 24,
+        sgprs: 40,
         lds_bytes: 0,
         layout: vec![
             parameter(RootKind::Constants, 0, 4, 0),
@@ -239,6 +251,13 @@ fn ran(body: &[u32]) -> Vec<Vec<u32>> {
 /// program of `words` runs in [`GROUPS`] groups, as WARP and the card give
 /// them.
 fn ran_words(words: &[u32]) -> Vec<Vec<u32>> {
+    ran_on(words, gpus())
+}
+
+/// The dword each thread stores, 0 where it stores none, when the mesh
+/// program of `words` runs in [`GROUPS`] groups, as each of `gpus` gives
+/// them.
+fn ran_on(words: &[u32], gpus: Vec<Gpu>) -> Vec<Vec<u32>> {
     let mesh = validated_stage(&mesh_program(words), &mesh_signatures());
     let pixel = quiet_pixel();
     let parameters = [
@@ -253,8 +272,7 @@ fn ran_words(words: &[u32]) -> Vec<Vec<u32>> {
         },
     ];
     let bytes = usize::try_from(4 * THREADS * GROUPS).unwrap();
-    gpus()
-        .into_iter()
+    gpus.into_iter()
         .map(|mut gpu| {
             let program = GraphicsProgram::mesh(
                 &gpu,
@@ -380,9 +398,10 @@ fn mesh_regions_read_values_alike_there() {
 const NAMED: u32 = 37;
 
 /// A compute group of two console waves of 64 lanes, each thread's value
-/// three times its id plus one: every lane reads its console wave's first
-/// lane's and lane 37's values, and counts its own place in its console
-/// wave below it.
+/// three times its id plus one, on a host whose waves have 32: every lane
+/// reads its console wave's first lane's and lane 37's values, the halves
+/// exchanging them, and counts its own place in its console wave below
+/// it.
 #[test]
 fn compute_waves_read_their_lanes() {
     let words = [
@@ -408,9 +427,13 @@ fn compute_waves_read_their_lanes() {
     .concat();
     let mut native = viewing(&words, UAV_VIEW, THREADS);
     native.wave64 = true;
-    let output = validated(&native);
+    let host = HostFacts {
+        widest_wave: 32,
+        ..HostFacts::default()
+    };
+    let output = validated_for(&native, host);
     let start = vec![0; 4 * THREADS as usize];
-    for mut gpu in gpus() {
+    for mut gpu in gpus_of_wave(32) {
         let dwords = group_ran(&mut gpu, &output, &[0; 8], &start);
         for (thread, got) in (0..THREADS).zip(dwords.chunks(4)) {
             let first = first_of(thread);
@@ -421,4 +444,106 @@ fn compute_waves_read_their_lanes() {
             );
         }
     }
+}
+
+/// A mesh program asking whether a value is alike in its wave the console
+/// compiler's way, to take a scalar path when it is, reads the mask as its
+/// host wave's ballot: each thread stores its own value, its index's low
+/// bit, whichever path its host wave takes.
+#[test]
+fn mesh_waves_ask_whether_values_are_alike() {
+    let body = [
+        vec![
+            vop2("v_and_b32", VALUE, int(1), THREAD),
+            vop1("v_readfirstlane_b32", READ, vgpr(VALUE)),
+            vopc("v_cmp_eq_u32", READ, VALUE),
+            sop2("s_xor_b64", CHOSEN, VCC_LOW, EXEC_LOW),
+            sop1("s_bcnt1_i32_b64", CHOSEN, CHOSEN),
+            sopp("s_cbranch_scc1", 2),
+            vop1("v_mov_b32", STORED, READ),
+            sopp("s_branch", 1),
+            vop1("v_mov_b32", STORED, vgpr(VALUE)),
+        ],
+        mubuf("buffer_store_dword", STORED, PLACE, DESCRIPTOR, int(0), 0).to_vec(),
+    ]
+    .concat();
+    for dwords in ran_words(&framed(&body)) {
+        for (thread, &got) in (0_u32..).zip(&dwords) {
+            assert_eq!(got, thread & 1, "thread {thread}");
+        }
+    }
+}
+
+/// The words putting in [`VALUE`] each thread's index among all groups, or
+/// [`TOP`] less it where `falling`, reducing it by `operation` over the
+/// console wave, the lanes `EXEC` leaves out taking `identity`, as its
+/// compiler does, and storing the reduction.
+fn reducing(operation: &str, falling: bool, identity: u32) -> Vec<u32> {
+    let value = if falling {
+        vec![vop2("v_sub_nc_u32", VALUE, LITERAL, THREAD), TOP]
+    } else {
+        vec![vop1("v_mov_b32", VALUE, vgpr(THREAD))]
+    };
+    [
+        value,
+        reduction(operation, VALUE, identity, REDUCED),
+        vec![vop1("v_mov_b32", STORED, REDUCED)],
+        mubuf("buffer_store_dword", STORED, PLACE, DESCRIPTOR, int(0), 0).to_vec(),
+    ]
+    .concat()
+}
+
+/// Spec 11 3.13.2: a mesh program's unsigned minima and maxima over each
+/// console wave of 64 lanes, as its compiler expands them, by DPP8, a row
+/// mirror, a permlane across rows and a lane read across halves, each half
+/// taken over its host wave and exchanged through the memory the group
+/// shares, give every thread of both console waves of each group its
+/// console wave's, whether it lies in the lower half or the upper.
+#[test]
+fn mesh_waves_reduce_their_console_waves() {
+    let cases = [
+        ("v_min_u32", false, u32::MAX),
+        ("v_min_u32", true, u32::MAX),
+        ("v_max_u32", false, 0),
+        ("v_max_u32", true, 0),
+    ];
+    for (operation, falling, identity) in cases {
+        let words = framed(&reducing(operation, falling, identity));
+        for dwords in ran_on(&words, gpus_of_wave(32)) {
+            for (thread, &got) in (0..).zip(&dwords) {
+                let first = first_of(thread);
+                let values =
+                    (first..first + 64).map(|other| if falling { TOP - other } else { other });
+                let expected = if operation == "v_min_u32" {
+                    values.min()
+                } else {
+                    values.max()
+                };
+                assert_eq!(
+                    Some(got),
+                    expected,
+                    "{operation} falling {falling}, thread {thread}"
+                );
+            }
+        }
+    }
+}
+
+/// Spec 11 3.13.2 step 2: a mesh program's sum over the console wave is
+/// refused, as only minima and maxima are taken there.
+#[test]
+fn refuses_mesh_wave_sums() {
+    let words = framed(&reducing("v_add_nc_u32", false, 0));
+    let refusal = lowered_stage(&mesh_program(&words), &mesh_signatures()).unwrap_err();
+    assert_eq!(refusal.reason, "a wave reduction in a mesh shader");
+}
+
+/// Spec 11 3.13.2 step 8: a mesh program's minimum over the console wave
+/// inside a branch only some threads take is refused, as the group cannot
+/// meet there to exchange the halves'.
+#[test]
+fn refuses_mesh_reductions_where_not_every_thread_runs() {
+    let words = framed(&branching(&reducing("v_min_u32", false, u32::MAX)));
+    let refusal = lowered_stage(&mesh_program(&words), &mesh_signatures()).unwrap_err();
+    assert_eq!(refusal.reason, "a wave reduction where not every lane runs");
 }

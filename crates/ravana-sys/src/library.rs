@@ -1,0 +1,67 @@
+//! Windows' own libraries: loaded from System32 only, their functions found
+//! by name or ordinal, and their files named.
+
+use std::ffi::c_void;
+
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+};
+use windows::core::PCSTR;
+
+/// The module handle of the address `module`.
+fn handle(module: usize) -> HMODULE {
+    HMODULE(std::ptr::with_exposed_provenance_mut::<c_void>(module))
+}
+
+/// Loads DLL `name` from System32 and no other folder; its handle, or
+/// `None` when it cannot be loaded.
+pub fn load_system32(name: &str) -> Option<usize> {
+    let mut text = name.as_bytes().to_vec();
+    text.push(0);
+    let module =
+        unsafe { LoadLibraryExA(PCSTR(text.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?;
+    Some(module.0.expose_provenance())
+}
+
+/// The function `name` the module at `module` exports.
+pub fn procedure(module: usize, name: &str) -> Option<usize> {
+    let mut text = name.as_bytes().to_vec();
+    text.push(0);
+    let function = unsafe { GetProcAddress(handle(module), PCSTR(text.as_ptr())) }?;
+    Some(function as usize)
+}
+
+/// The function the module at `module` exports as ordinal `ordinal`.
+pub fn procedure_ordinal(module: usize, ordinal: u16) -> Option<usize> {
+    let pointer = std::ptr::without_provenance::<u8>(usize::from(ordinal));
+    let function = unsafe { GetProcAddress(handle(module), PCSTR(pointer)) }?;
+    Some(function as usize)
+}
+
+/// The path of the file the module at `module` was loaded from.
+pub fn file_name(module: usize) -> Option<String> {
+    let mut name = [0_u16; 260];
+    let length = unsafe { GetModuleFileNameW(Some(handle(module)), &mut name) };
+    let length = usize::try_from(length).ok().filter(|&length| length > 0)?;
+    Some(String::from_utf16_lossy(&name[..length]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{file_name, load_system32, procedure, procedure_ordinal};
+
+    /// System32's `kernel32.dll` loads, exports `GetTickCount` and names its
+    /// own file; a DLL that is not there does not load.
+    #[test]
+    fn loads_from_system32() {
+        let kernel = load_system32("kernel32.dll").unwrap();
+        assert!(procedure(kernel, "GetTickCount").is_some());
+        assert!(procedure(kernel, "NoSuchFunctionAnywhere").is_none());
+        let path = file_name(kernel).unwrap().to_ascii_lowercase();
+        assert!(path.ends_with("kernel32.dll"), "{path}");
+        let sockets = load_system32("ws2_32.dll").unwrap();
+        assert!(procedure_ordinal(sockets, 4).is_some());
+        assert!(load_system32("no-such-library-anywhere.dll").is_none());
+    }
+}

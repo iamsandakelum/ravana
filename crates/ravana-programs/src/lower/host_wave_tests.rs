@@ -1,13 +1,17 @@
 //! Pixel programs' host waves standing for the console's, on WARP and the
 //! card: a loop over the distinct values a wave's pixels hold, finding a
 //! lane with `s_ff1_i32_b64` and reading it with `v_readlane_b32`, leaves
-//! every pixel its own value, matched once.
+//! every pixel its own value, matched once; a program in waves of 32 lanes
+//! takes a constant set of lanes by the host lane's own bit; a mask meeting
+//! a number at a join that no ballot read takes is dead on its path.
 
-use super::card::gpus;
+use super::card::{gpus, gpus_of_wave};
+use super::options::HostFacts;
 use super::pixels::{
     COLUMN, WIDTH, pixel_program, pixel_signatures, pixel_words, pixels_ran, validated_stage,
+    validated_stage_for,
 };
-use crate::encode::{int, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3, vopc};
+use crate::encode::{LITERAL, int, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3, vopc};
 
 /// The VGPR a pixel's value is made in.
 const VALUE: u32 = 7;
@@ -70,6 +74,61 @@ fn pixels_loop_over_their_waves_values() {
         for (pixel, got) in (0..).zip(&ran) {
             let value = (pixel % WIDTH) & 3;
             assert_eq!(got[..3], [value, value, 1], "pixel {pixel}");
+        }
+    }
+}
+
+/// A pixel program in waves of 32 lanes narrowing `EXEC` by the constant
+/// lane set of the even lanes, on a host whose waves have 32: the even
+/// lanes of a quad are its left pixels, so every pixel of an even column
+/// stores 1 and every other 0.
+#[test]
+fn pixels_take_constant_lane_sets_by_their_lanes() {
+    let body = [
+        vop1("v_mov_b32", VALUE, int(0)),
+        sop1("s_mov_b32", REMAINING, LITERAL),
+        0x5555_5555,
+        sop1("s_and_saveexec_b32", SAVED, REMAINING),
+        vop1("v_mov_b32", VALUE, int(1)),
+        sop1("s_mov_b32", EXEC_LOW, SAVED),
+    ];
+    let native = pixel_program(&pixel_words(&body, &[VALUE]), false);
+    let host = HostFacts {
+        widest_wave: 32,
+        ..HostFacts::default()
+    };
+    let output = validated_stage_for(&native, &pixel_signatures(), host);
+    for mut gpu in gpus_of_wave(32) {
+        let ran = pixels_ran(&mut gpu, &output, 1);
+        for (pixel, got) in (0..).zip(&ran) {
+            let expected = u32::from((pixel % WIDTH).is_multiple_of(2));
+            assert_eq!(got[0], expected, "pixel {pixel}");
+        }
+    }
+}
+
+/// A pixel program counting its host wave's lanes, which reads `EXEC` as a
+/// ballot, then joining the mask of its columns below 2 with that count at
+/// a branch on it, the join read as a plain number: compiled code joins
+/// numbers only with numbers, so the mask's register is dead on the path
+/// every wave with lanes takes, and every pixel stores 0.
+#[test]
+fn pixels_take_masks_meeting_numbers_as_dead() {
+    let body = [
+        vopc("v_cmp_gt_u32", int(2), COLUMN),
+        sop1("s_mov_b64", REMAINING, VCC_LOW),
+        sop1("s_bcnt1_i32_b64", FOUND, EXEC_LOW),
+        sopc("s_cmp_lg_u32", FOUND, int(0)),
+        sopp("s_cbranch_scc1", 1),
+        sop1("s_mov_b32", REMAINING, FOUND),
+        vop1("v_mov_b32", VALUE, REMAINING),
+    ];
+    let native = pixel_program(&pixel_words(&body, &[VALUE]), true);
+    let output = validated_stage(&native, &pixel_signatures());
+    for mut gpu in gpus() {
+        let ran = pixels_ran(&mut gpu, &output, 1);
+        for (pixel, got) in (0..).zip(&ran) {
+            assert_eq!(got[0], 0, "pixel {pixel}");
         }
     }
 }

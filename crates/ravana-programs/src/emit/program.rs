@@ -655,6 +655,11 @@ impl Program {
             .call_operation(block, minimum, Operation::UMin, &[value, limit])
     }
 
+    /// The dwords of the memory the thread group shares, so far.
+    pub const fn shared_dwords(&self) -> u32 {
+        self.shared_dwords
+    }
+
     /// Adds `dwords` to the memory the thread group shares, giving the
     /// first of them; none once that memory is made, its size then fixed.
     pub fn reserve_shared(&mut self, dwords: u32) -> Option<u32> {

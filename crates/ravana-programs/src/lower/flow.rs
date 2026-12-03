@@ -4,6 +4,7 @@
 //! lowered.
 
 use super::attempt::{Attempt, DataJoin, Failure, Form, refused};
+use super::sized::stale;
 use crate::dxil::container::Kind;
 use crate::dxil::{self, Binary, Block, Predicate};
 use crate::front::ir::{Def, Value};
@@ -14,8 +15,9 @@ use crate::lanes::form::LaneExit;
 /// Why a block leaving by an address in registers is refused.
 const INDIRECT: &str = "an indirect jump";
 
-/// Why a branch the whole wave takes together is refused.
-const WAVE_WIDE: &str = "a wave-wide branch";
+/// Why a branch a whole wave is to take as one, with no rule in the lane
+/// form for when the wave takes it, is refused.
+const WAVE_WIDE: &str = "a branch for a whole wave with no rule for taking it";
 
 /// Why a lane-mask join the lane form gives no incoming conditions for is
 /// refused.
@@ -115,12 +117,14 @@ impl Attempt<'_> {
         }
     }
 
-    /// Branches from `from` per lane on `when` to `taken` or `not_taken`.
-    /// A condition that is the negation of one fact branches on the fact
-    /// the other way. A loop's closing edge holds only below the limit
-    /// when taken, and always at the limit when not taken, so that a lane
-    /// at the limit leaves by the other edge. A forward edge into a block
-    /// that more than one block reaches goes through a block of its own.
+    /// Branches from `from` per lane on `when` to `taken` or `not_taken`,
+    /// or as the whole console wave, or each host wave, takes a branch the
+    /// driver asked to be taken so. A condition that is the negation of one
+    /// fact branches on the fact the other way. A loop's closing edge holds
+    /// only below the limit when taken, and always at the limit when not
+    /// taken, so that a lane at the limit leaves by the other edge. A
+    /// forward edge into a block that more than one block reaches goes
+    /// through a block of its own.
     fn branch(
         &mut self,
         from: usize,
@@ -129,13 +133,21 @@ impl Attempt<'_> {
         not_taken: usize,
     ) -> Result<(), Failure> {
         let offset = self.exit_offset(from);
-        if self.lanes.wide.contains(&from) || self.lanes.host.contains(&from) {
-            return Err(refused(offset, WAVE_WIDE));
-        }
-        let (condition, taken, not_taken) = match self.negated(when) {
-            Some(fact) => (fact, not_taken, taken),
-            None => (self.lane(when), taken, not_taken),
-        };
+        let (condition, taken, not_taken) =
+            if self.lanes.wide.contains(&from) || self.lanes.host.contains(&from) {
+                let decision = *self
+                    .lanes
+                    .decisions
+                    .get(&from)
+                    .ok_or_else(|| refused(offset, WAVE_WIDE))?;
+                let lane = self.lane(when).map_err(|reason| refused(offset, reason))?;
+                (self.wave_taken(from, lane, decision), taken, not_taken)
+            } else {
+                match self.negated(when) {
+                    Some(fact) => (fact, not_taken, taken),
+                    None => (self.lane(when), taken, not_taken),
+                }
+            };
         let mut condition = condition.map_err(|reason| refused(offset, reason))?;
         let block = self.current;
         let taken_closes = self.closes(from, taken);
@@ -264,7 +276,10 @@ impl Attempt<'_> {
     /// Fills the lane-mask join `value`'s phi `phi` with the condition the
     /// lane form gives each edge, made in the block the edge arrives from.
     /// A branch to the join both ways brings the taken edge's condition
-    /// where the branch is taken and the other edge's elsewhere.
+    /// where the branch is taken and the other edge's elsewhere. An edge
+    /// whose condition needs a stale descriptor dword, a register its path
+    /// holds a descriptor in, brings false, as compiled code joins masks
+    /// only with masks and the register is dead as one there.
     fn fill_mask(&mut self, value: Value, phi: dxil::Value) -> Result<(), Failure> {
         let (ir, lanes) = (self.ir, self.lanes);
         let Some(&Def::Phi { block, .. }) = self.defs.get(value.0 as usize) else {
@@ -294,7 +309,10 @@ impl Attempt<'_> {
                 }
                 _ => condition(self, edge),
             };
-            let made = made.map_err(|reason| refused(0, reason))?;
+            let made = match made {
+                Err(reason) if stale(reason) => self.out.module.bool(false),
+                made => made.map_err(|reason| refused(0, reason))?,
+            };
             self.out.module.incoming(phi, made, self.current);
         }
         Ok(())
@@ -409,14 +427,18 @@ impl Attempt<'_> {
     /// dword, one loaded the host has no value for, as compiled code joins
     /// numbers only with numbers and the register is dead on its way; a
     /// lane mask's dword outside a compute program, where masks are never
-    /// numbers, unless the program reads one as the host wave's ballot; or
+    /// numbers, unless an instruction reading masks as the host wave's
+    /// ballot takes it, through joins or not; or
     /// a join of only such values over the edges reached, a join met again
     /// on the way counting as one. `seen` holds the joins on the way.
     fn dead(&self, value: Value, seen: &mut FastSet<Value>) -> bool {
         if !seen.insert(value) || self.stale.contains(&value) {
             return true;
         }
-        if self.followed_mask(value) && self.kind != Kind::Compute && !self.host_masks {
+        if self.followed_mask(value)
+            && self.kind != Kind::Compute
+            && !self.host_mask_reads.contains(&value)
+        {
             return true;
         }
         let Some(&Def::Phi { block, index }) = self.defs.get(value.0 as usize) else {

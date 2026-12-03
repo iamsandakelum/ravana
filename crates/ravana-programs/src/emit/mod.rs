@@ -4,7 +4,10 @@
 //! program is given the host's early depth test, the static samplers of
 //! the samplers a program writes into its code, the geometry stage that
 //! draws rectangle lists, the switches the emitter reads, the patches of
-//! named programs, and the translation of a whole console container.
+//! named programs, the programs that complete a pipeline of one
+//! translated program, the translation of a whole console container, and
+//! the ladder of the forms a program stuck for want of every lane is
+//! emitted in again.
 
 use crate::ShaderError;
 
@@ -12,6 +15,7 @@ pub mod binding;
 pub mod console_signature;
 pub mod early_depth;
 pub mod feeder;
+pub mod ladder;
 pub mod named;
 pub mod program;
 pub mod rectangles;

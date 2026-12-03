@@ -133,6 +133,7 @@ fn lowered(
         signatures,
         host: HostFacts::default(),
         switches,
+        modes: crate::lower::options::LowerModes::default(),
     })
 }
 
@@ -1251,6 +1252,7 @@ fn mesh_outputs_past_32_kib() {
             mesh_output_strict: true,
             ..LowerSwitches::default()
         },
+        modes: crate::lower::options::LowerModes::default(),
     })
     .unwrap_err();
     assert_eq!(

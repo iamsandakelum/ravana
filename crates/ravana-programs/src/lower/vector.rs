@@ -116,10 +116,15 @@ impl Attempt<'_> {
     }
 
     /// Writes the scalar the restored lane's move `op` takes back: the
-    /// constant, or the form of the value, a bit widened.
+    /// constant, a lane mask's dword as the number its ballot gives, or the
+    /// form of the value, a bit widened.
     fn restore(&mut self, op: &Op, origin: Origin) {
         let form = match origin {
             Origin::Constant(constant) => Form::Number(self.int(constant)),
+            Origin::Value(value) if self.followed_mask(value) => match self.ballot_of(value) {
+                Ok(number) => Form::Number(number),
+                Err(reason) => Form::Missing(reason),
+            },
             Origin::Value(value) => match self.form(value) {
                 Some(Form::Bit(bit)) => Form::Number(self.widen(bit)),
                 Some(form) => form,

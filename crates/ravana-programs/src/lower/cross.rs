@@ -10,6 +10,7 @@
 //! waves of 64 lanes waits for the halves' exchange.
 
 use super::attempt::{Attempt, Form};
+use super::halves::{HALF_FIRST_LANE, LOCAL_WRITE};
 use super::scalar::field;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Predicate};
@@ -48,9 +49,6 @@ const CROSS_LANE: [&str; 7] = [
     "v_permlane16_b32",
     "v_permlanex16_b32",
 ];
-
-/// The lanes of a wave, less one, as a mask of a lane index.
-const LANE_MASK: u32 = 31;
 
 /// How many values a test of a value alike in every lane follows.
 const ALIKE_VALUES: usize = 4096;
@@ -95,6 +93,33 @@ pub(super) fn reads_lanes(op: &Op) -> bool {
         || op.fields.modifiers.dpp.is_some()
 }
 
+/// Whether `op` makes a compute program in waves of 64 lanes read other
+/// lanes as the console lays them out: a lane swizzle or permute through
+/// the data share, a permlane, a count of a mask's lanes below the lane, a
+/// lane read or write, or a DPP read of source 0. A first-lane read does
+/// not.
+pub(super) fn reads_console_lanes(op: &Op) -> bool {
+    let name = op.machine.name();
+    name.starts_with("ds_swizzle")
+        || name.contains("permute")
+        || name.starts_with("v_permlane")
+        || name.starts_with("v_mbcnt")
+        || matches!(name, "v_readlane_b32" | "v_writelane_b32")
+        || op.fields.modifiers.dpp.is_some()
+}
+
+/// Whether `op` ties the two halves of a console wave of 64 lanes run as
+/// two host waves: a count of a mask's lanes below the lane, a lane read
+/// or write, or a permute through the data share. Swizzles, permlanes and
+/// DPP reads stay within a half.
+pub(super) fn crosses_halves(op: &Op) -> bool {
+    let name = op.machine.name();
+    name.starts_with("v_mbcnt")
+        || matches!(name, "v_readlane_b32" | "v_writelane_b32")
+        || name.starts_with("ds_permute")
+        || name.starts_with("ds_bpermute")
+}
+
 /// What a mesh program's first-lane read takes where no exact form serves
 /// it: the host wave's own first lane, which is the console wave's only
 /// where both halves hold the same value.
@@ -112,7 +137,17 @@ impl Attempt<'_> {
         if !CROSS_LANE.contains(&name) {
             return None;
         }
-        if name == "v_readfirstlane_b32" && (self.waterfall_read(op) || self.alike_source(op)) {
+        if name == "v_readlane_b32"
+            && let Some(&form) = self.section_reads.get(&self.site)
+        {
+            for &(_, written) in &op.writes {
+                self.set(written, form);
+            }
+            return Some(Ok(()));
+        }
+        if name == "v_readfirstlane_b32"
+            && (self.waterfall_read(op) || self.alike_source(op) || self.own_alike_read(op))
+        {
             return Some(self.own_lane(op));
         }
         if name == "v_readfirstlane_b32" && matches!(self.native.stage, Stage::Vs | Stage::Ps) {
@@ -136,16 +171,25 @@ impl Attempt<'_> {
         if name.starts_with("v_mbcnt") && matches!(self.native.stage, Stage::Vs | Stage::Ps) {
             return Some(self.host_count_below(op, name == "v_mbcnt_lo_u32_b32"));
         }
-        let groups =
-            self.native.stage == Stage::Ms || (self.native.stage == Stage::Cs && self.ir.wave64);
-        if name.starts_with("v_mbcnt") && groups {
+        if name.starts_with("v_mbcnt") && self.native.stage == Stage::Ms {
             return Some(self.console_count_below(op, name == "v_mbcnt_lo_u32_b32"));
+        }
+        if name == "v_readfirstlane_b32"
+            && self.native.stage == Stage::Cs
+            && self.ir.wave64
+            && !self.console_lanes
+        {
+            self.out.inexact.insert(HALF_FIRST_LANE);
+            return Some(self.read_first_lane(op));
         }
         if let Err(reason) = self.lanes_allowed() {
             return Some(Err(reason));
         }
+        let halves = self.halves.is_some();
         Some(match name {
+            "v_readlane_b32" if halves => self.halves_read_lane(op),
             "v_readlane_b32" => self.read_lane(op),
+            "v_readfirstlane_b32" if halves => self.halves_first_lane(op),
             "v_readfirstlane_b32" => self.read_first_lane(op),
             "v_writelane_b32" => self.write_lane(op),
             "v_permlane16_b32" => self.permlane(op, false),
@@ -154,17 +198,19 @@ impl Attempt<'_> {
         })
     }
 
-    /// Whether the program may read other lanes: only a compute program in
-    /// waves of 32 lanes.
+    /// Whether the program may read other lanes: only a compute program,
+    /// whose lanes are lowered as the console's, in waves of 32 lanes or
+    /// of 64, whole or in halves.
     ///
     /// # Errors
     ///
-    /// Refuses a program of another stage or in waves of 64 lanes.
+    /// Refuses a program of another stage, and one in waves of 64 lanes
+    /// not lowered with its console's lanes.
     pub(super) fn lanes_allowed(&self) -> Result<(), &'static str> {
         if self.native.stage != Stage::Cs {
             return Err(OUTSIDE_COMPUTE);
         }
-        if self.ir.wave64 {
+        if self.ir.wave64 && !self.console_lanes {
             return Err(WIDE_WAVE);
         }
         Ok(())
@@ -180,7 +226,7 @@ impl Attempt<'_> {
     fn read_lane(&mut self, op: &Op) -> Result<(), &'static str> {
         let value = self.dword(op, field(op, 0)?, 0)?;
         let lane = self.dword(op, field(op, 1)?, 0)?;
-        let lane = self.masked(lane, LANE_MASK);
+        let lane = self.masked(lane, self.wave - 1);
         let read = self.read_lane_at(value, lane);
         self.write_scalars(op, read);
         Ok(())
@@ -196,20 +242,8 @@ impl Attempt<'_> {
     /// Returns why the source or the guard is missing.
     fn read_first_lane(&mut self, op: &Op) -> Result<(), &'static str> {
         let value = self.dword(op, field(op, 0)?, 0)?;
-        let first = self.wave_operation(Operation::WaveReadLaneFirst, &[value]);
-        let read = match self.guard()? {
-            None => first,
-            Some(guard) => {
-                let ballot = self.ballot(guard);
-                let none = self.int(0);
-                let any = self.compare(Predicate::Ne, ballot, none);
-                let lowest = self.unary(Operation::FirstbitLo, ballot);
-                let own = self.lane_index();
-                let lane = self.select(any, lowest, own);
-                let read = self.read_lane_at(value, lane);
-                self.select(any, read, first)
-            }
-        };
+        let guard = self.guard()?;
+        let (read, _) = self.first_under(value, guard);
         self.write_scalars(op, read);
         Ok(())
     }
@@ -309,22 +343,26 @@ impl Attempt<'_> {
             .call_operation(self.current, function, Operation::IsHelperLane, &[])
     }
 
-    /// Lowers `v_writelane_b32`: source 0 in the lane source 1 names, its
-    /// index taken modulo the wave, the destination's old value in the
-    /// others, without a guard.
+    /// Lowers `v_writelane_b32`: source 0 in the console lane source 1
+    /// names, its index taken modulo the console wave, the destination's
+    /// old value in the others, without a guard.
     ///
     /// # Errors
     ///
     /// Returns why a source is missing, and refuses a destination other
-    /// than a VGPR by the instruction's name.
+    /// than a VGPR by the instruction's name, and a lane write in local
+    /// waves that do not take every lane write per host wave.
     fn write_lane(&mut self, op: &Op) -> Result<(), &'static str> {
         let Some(Field::Vector { register, .. }) = op.fields.destination else {
             return Err(op.machine.name());
         };
+        if self.modes.local && !self.modes.local_any {
+            return Err(LOCAL_WRITE);
+        }
         let value = self.dword(op, field(op, 0)?, 0)?;
         let lane = self.dword(op, field(op, 1)?, 0)?;
-        let lane = self.masked(lane, LANE_MASK);
-        let own = self.lane_index();
+        let lane = self.masked(lane, self.wave - 1);
+        let own = self.console_lane();
         let here = self.compare(Predicate::Eq, own, lane);
         let register = Register::vector(u16::from(register));
         let old = self.kept(op, register);
@@ -333,34 +371,18 @@ impl Attempt<'_> {
         Ok(())
     }
 
-    /// Lowers `v_mbcnt_lo_u32_b32` when `low`, else `_hi`: the bits of
-    /// source 0 below the lane, of the low dword's lanes or the high one's,
-    /// counted and added to source 1, under the guard. In a wave of 32 no
-    /// lane is below a high dword's lane.
+    /// Lowers `v_mbcnt_lo_u32_b32` when `low`, else `_hi`, of a compute
+    /// program: the bits of source 0 below the console lane, of the low
+    /// dword's lanes or the high one's, counted and added to source 1,
+    /// under the guard. In a wave of 32 no lane is below a high dword's
+    /// lane.
     ///
     /// # Errors
     ///
     /// Returns why a source or the guard is missing.
     fn count_below(&mut self, op: &Op, low: bool) -> Result<(), &'static str> {
-        let mask = self.dword(op, field(op, 0)?, 0)?;
-        let addend = self.dword(op, field(op, 1)?, 0)?;
-        let made = if low {
-            let lane = self.lane_index();
-            let one = self.int(1);
-            let bit = self.binary(Binary::Shl, one, lane);
-            let below = self.binary(Binary::Sub, bit, one);
-            let kept = self.binary(Binary::And, mask, below);
-            let count = self.unary(Operation::Countbits, kept);
-            self.binary(Binary::Add, count, addend)
-        } else {
-            addend
-        };
-        let Some(Field::Vector { register, .. }) = op.fields.destination else {
-            return Err(op.machine.name());
-        };
-        let guard = self.guard()?;
-        self.write_vgpr(op, Register::vector(u16::from(register)), made, guard);
-        Ok(())
+        let lane = self.console_lane();
+        self.counted_below(op, low, lane)
     }
 
     /// Lowers a vertex or pixel program's `v_mbcnt_lo_u32_b32` when `low`,
@@ -441,6 +463,17 @@ impl Attempt<'_> {
         let guard = self.guard()?;
         self.write_vgpr(op, Register::vector(u16::from(register)), made, guard);
         Ok(())
+    }
+
+    /// Whether `op` reads the first lane of a VGPR value every lane of a
+    /// proven own-bit loop holds alike: the bits still to visit.
+    fn own_alike_read(&self, op: &Op) -> bool {
+        match op.fields.sources[0] {
+            Some(Field::Vector { register, .. }) => op
+                .read(Register::vector(u16::from(register)))
+                .is_some_and(|value| self.own_alike.contains(&value)),
+            _ => false,
+        }
     }
 
     /// Whether `op` is a waterfall loop's first-lane read, which the loop
@@ -767,16 +800,46 @@ impl Attempt<'_> {
     }
 
     /// Component `component` of the thread's id in its group for a program
-    /// reading other lanes: the thread whose flat id is the wave's first
-    /// flat id, rounded down to the wave, plus the host lane, so the host
-    /// lane is the console lane; made in the entry block.
+    /// reading other lanes, from its console thread number; made in the
+    /// entry block.
     pub(super) fn console_thread(&mut self, component: u8) -> dxil::Value {
         let entry = self.out.entry;
-        let int = self.out.types.int;
         let threads = match &self.native.io {
             StageIo::Compute(dispatch) => dispatch.threads,
             _ => [1, 1, 1],
         };
+        let console = self.console_number();
+        let [width, height, _] = threads.map(|count| count.max(1));
+        let (divisor, modulus) = match component {
+            0 => (1, Some(width)),
+            1 => (width, Some(height)),
+            _ => (width.saturating_mul(height), None),
+        };
+        let divisor = self.int(divisor);
+        let scaled = self
+            .out
+            .module
+            .binary(entry, Binary::UDiv, console, divisor);
+        match modulus {
+            Some(modulus) => {
+                let modulus = self.int(modulus);
+                self.out.module.binary(entry, Binary::URem, scaled, modulus)
+            }
+            None => scaled,
+        }
+    }
+
+    /// The thread's console thread number for a program reading other
+    /// lanes, made in the entry block: in halves the number its host wave
+    /// claimed plus its host lane; else the wave's first flat id, rounded
+    /// down to the console wave, plus the host lane, so the host lane is
+    /// the console lane.
+    pub(super) fn console_number(&mut self) -> dxil::Value {
+        if let Some(numbers) = self.numbers() {
+            return numbers.thread;
+        }
+        let entry = self.out.entry;
+        let int = self.out.types.int;
         let flat = {
             let function =
                 self.out
@@ -807,27 +870,9 @@ impl Attempt<'_> {
                 .module
                 .call_operation(entry, function, Operation::WaveGetLaneIndex, &[])
         };
-        let base_mask = self.int(!LANE_MASK);
+        let base_mask = self.int(!(self.wave - 1));
         let base = self.out.module.binary(entry, Binary::And, first, base_mask);
-        let console = self.out.module.binary(entry, Binary::Add, base, lane);
-        let [width, height, _] = threads.map(|count| count.max(1));
-        let (divisor, modulus) = match component {
-            0 => (1, Some(width)),
-            1 => (width, Some(height)),
-            _ => (width.saturating_mul(height), None),
-        };
-        let divisor = self.int(divisor);
-        let scaled = self
-            .out
-            .module
-            .binary(entry, Binary::UDiv, console, divisor);
-        match modulus {
-            Some(modulus) => {
-                let modulus = self.int(modulus);
-                self.out.module.binary(entry, Binary::URem, scaled, modulus)
-            }
-            None => scaled,
-        }
+        self.out.module.binary(entry, Binary::Add, base, lane)
     }
 }
 

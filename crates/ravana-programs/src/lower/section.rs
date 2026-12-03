@@ -1,22 +1,30 @@
 //! Whole-wave sections: the console compiler's expansion of a wave
-//! reduction. A section starts at an `s_or_saveexec` of -1, or an
-//! `s_nand_saveexec` of 0, that saves `EXEC` in an SGPR and runs every lane
-//! of the wave, and ends at the next instruction of its block that writes
-//! `EXEC` back from the saved mask. Inside, the console puts each lane's
-//! value where a mask within the saved one holds, an identity elsewhere,
-//! and combines lanes by DPP, permlanes and lane reads, which host lanes on
-//! other paths cannot follow. The section is run over the console's lanes
-//! on symbols, each lane holding which lanes' values a reduction has
+//! reduction or prefix sum. A section starts at an `s_or_saveexec` of -1,
+//! or an `s_nand_saveexec` of 0, that saves `EXEC` in an SGPR and runs every
+//! lane of the wave, and ends at the first later instruction of its block
+//! that writes `EXEC` back from the saved mask. Inside, the console puts
+//! each lane's value where a mask within the saved one holds, an identity
+//! elsewhere, and combines lanes by DPP, permlanes and lane reads, which
+//! host lanes on other paths cannot follow; it may narrow `EXEC` to
+//! constants on the way. The section is run over the console's lanes on
+//! symbols, each lane holding which lanes' values a reduction has
 //! combined, and each value leaving it is lowered by what it turned out to
-//! be: a constant, a value from before, a lane's own masked value or a
-//! reduction over the wave, as the host wave's operations. Reductions are
-//! those of integers, which no order of the lanes changes.
+//! be: a constant, a value from before, a lane's own masked value, a
+//! reduction over the wave or a prefix sum, as the host wave's operations;
+//! the two host waves of a console wave of 64 exchange theirs, a mesh
+//! program's, which takes only minima and maxima, through two dwords of
+//! the memory its group shares where every thread of the group runs the
+//! section's block once. A lane read after the section of a lane holding
+//! the whole reduction takes it. A compute program's section the run does
+//! not follow, in a block every lane runs, is lowered as it is.
 
 use super::attempt::{Attempt, Form};
 use super::cross::keeps_old;
+use super::halves::Halves;
 use super::operand::inline;
-use crate::dxil;
+use super::own_bits::prove_own_bits;
 use crate::dxil::op::Operation;
+use crate::dxil::{self, Binary, Predicate};
 use crate::front::ir::{Op, Site, Value};
 use crate::hash::{FastMap, FastSet};
 use crate::isa::Encoding;
@@ -28,6 +36,20 @@ use crate::native::Stage;
 /// Why a value a section leaves no shape for is missing.
 pub(super) const UNFOLLOWED: &str = "a whole-wave section step the simulation does not follow";
 
+/// Why a mesh program's wave reduction other than a minimum or maximum,
+/// or its prefix, is refused.
+const MESH_REDUCTION: &str = "a wave reduction in a mesh shader";
+
+/// Why a wave prefix of anything but a sum is refused.
+const PREFIX_OPERATION: &str = "a wave prefix of an operation other than a sum";
+
+/// Why a reduction the halves of a console wave would exchange where not
+/// every lane runs is refused.
+const WHERE_NOT_EVERY: &str = "a wave reduction where not every lane runs";
+
+/// Why a wave sum of 16-bit floats is refused.
+const HALF_SUM: &str = "a wave sum of 16-bit floats";
+
 /// The source code of the inline constant -1.
 const MINUS_ONE: u16 = 193;
 
@@ -37,14 +59,24 @@ const ZERO: u16 = 128;
 /// The SGPR code of `EXEC`'s low dword.
 const EXEC_LOW: u16 = 126;
 
+/// The SGPR code of `EXEC`'s high dword.
+const EXEC_HIGH: u16 = 127;
+
+/// The SGPR code that reads as 0.
+const NULL: u8 = 125;
+
 /// The lanes of a DPP row, less one.
 const ROW: u32 = 15;
 
 /// A reduction a section combines lanes by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reduction {
+pub(super) enum Reduction {
     /// An integer sum.
     Add,
+    /// A sum of 32-bit floats.
+    AddFloat,
+    /// A sum of the 16-bit floats in the low halves, rounded at each step.
+    AddHalf,
     /// The unsigned minimum.
     MinU,
     /// The unsigned maximum.
@@ -53,6 +85,10 @@ enum Reduction {
     MinI,
     /// The signed maximum.
     MaxI,
+    /// The minimum of 32-bit floats.
+    MinFloat,
+    /// The maximum of 32-bit floats.
+    MaxFloat,
     /// Bitwise or.
     Or,
     /// Bitwise and.
@@ -69,10 +105,14 @@ impl Reduction {
             .or_else(|| name.strip_prefix("s_"))?;
         Some(match body {
             "add_nc_u32" | "add_co_u32" | "add_u32" | "add_i32" => Self::Add,
+            "add_f32" if name.starts_with("v_") => Self::AddFloat,
+            "add_f16" if name.starts_with("v_") => Self::AddHalf,
             "min_u32" => Self::MinU,
             "max_u32" => Self::MaxU,
             "min_i32" => Self::MinI,
             "max_i32" => Self::MaxI,
+            "min_f32" if name.starts_with("v_") => Self::MinFloat,
+            "max_f32" if name.starts_with("v_") => Self::MaxFloat,
             "or_b32" => Self::Or,
             "and_b32" => Self::And,
             "xor_b32" => Self::Xor,
@@ -84,15 +124,32 @@ impl Reduction {
     const fn takes(self, bits: u32) -> bool {
         match self {
             Self::Add | Self::MaxU | Self::Or | Self::Xor => bits == 0,
+            Self::AddFloat => bits == 0 || bits == 0x8000_0000,
+            Self::AddHalf => bits.trailing_zeros() >= 16,
             Self::MinU | Self::And => bits == u32::MAX,
             Self::MinI => bits == 0x7FFF_FFFF,
             Self::MaxI => bits == 0x8000_0000,
+            Self::MinFloat => bits == 0x7F80_0000,
+            Self::MaxFloat => bits == 0xFF80_0000,
         }
     }
 
     /// Whether combining a lane twice gives the same.
     const fn idempotent(self) -> bool {
-        !matches!(self, Self::Add | Self::Xor)
+        !matches!(self, Self::Add | Self::AddFloat | Self::AddHalf | Self::Xor)
+    }
+
+    /// Whether it is a minimum or a maximum.
+    const fn bounds(self) -> bool {
+        matches!(
+            self,
+            Self::MinU | Self::MaxU | Self::MinI | Self::MaxI | Self::MinFloat | Self::MaxFloat
+        )
+    }
+
+    /// Whether it combines 32-bit floats.
+    const fn float(self) -> bool {
+        matches!(self, Self::AddFloat | Self::MinFloat | Self::MaxFloat)
     }
 }
 
@@ -143,6 +200,19 @@ enum Shape {
     Masked(usize),
     /// The reduction of a term over every lane of the wave.
     Active(Reduction, usize),
+    /// The reduction of a term over each lane's lanes below it, and the
+    /// lane itself where inclusive.
+    Prefix(Reduction, usize, bool),
+}
+
+/// What lowering the values leaving one section has made so far.
+#[derive(Debug, Default)]
+struct Made {
+    /// Each term's masked value, by its place among the run's terms.
+    terms: FastMap<usize, dxil::Value>,
+    /// Whether a mesh program's section has exchanged its halves' values
+    /// through its shared dwords already.
+    exchanged: bool,
 }
 
 /// What a value written in a section holds.
@@ -158,6 +228,9 @@ enum Written {
 struct Run {
     /// The console wave's lanes.
     lanes: u32,
+    /// The lanes `EXEC` holds, a bit each; none once a write the run does
+    /// not follow ends it.
+    exec: Option<u64>,
     /// The SGPRs, by their mask's low dword, holding a mask within the one
     /// the start saved: the lanes outside that one run elsewhere on the
     /// host, so a term takes no lane outside it.
@@ -176,8 +249,14 @@ impl Run {
     /// A run over a console wave of `lanes` lanes, the start having saved
     /// `EXEC` in the SGPR `saved`.
     fn new(lanes: u32, saved: u16) -> Self {
+        let every = if lanes >= 64 {
+            u64::MAX
+        } else {
+            (1 << lanes) - 1
+        };
         Self {
             lanes,
+            exec: Some(every),
             within: FastSet::from_iter([saved]),
             vectors: FastMap::default(),
             scalars: FastMap::default(),
@@ -237,9 +316,17 @@ impl Run {
 
     /// Runs `op`, at `site`, over the lanes, recording what each value it
     /// writes holds: its destination, its first write, what the step
-    /// made, anything else nothing the run follows.
+    /// made, in the lanes `EXEC` holds, anything else nothing the run
+    /// follows. A write of `EXEC` sets it, or ends the run.
     fn step(&mut self, op: &Op, site: Site) {
         let name = op.machine.name();
+        let exec_written = op
+            .writes
+            .iter()
+            .any(|&(register, _)| matches!(register.0, EXEC_LOW | EXEC_HIGH));
+        if exec_written {
+            self.exec = self.exec.and_then(|exec| self.exec_after(op, name, exec));
+        }
         let plain = op.fields.modifiers.sdwa.is_none()
             && op.fields.modifiers.abs == 0
             && op.fields.modifiers.neg == 0
@@ -249,10 +336,11 @@ impl Run {
             op.machine.encoding,
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vop3
         );
-        let result = if !plain {
+        let result = if !plain || exec_written || self.exec.is_none() {
             None
         } else if vector {
             self.vector_step(op, site, name)
+                .map(|written| self.within_exec(op, written))
         } else if matches!(op.machine.encoding, Encoding::Sop1 | Encoding::Sop2) {
             self.scalar_step(op, name).map(Written::Scalar)
         } else {
@@ -291,6 +379,55 @@ impl Run {
             }
             self.written.insert(value, here);
         }
+    }
+
+    /// `EXEC` after `op`, named `name`, writes it, from `exec` before: a
+    /// move of a constant into both dwords or either; none for any other
+    /// write, which ends the run. A 64-bit move takes an inline integer
+    /// sign-extended and no inline float; a 32-bit one either as its bits.
+    fn exec_after(&self, op: &Op, name: &str, exec: u64) -> Option<u64> {
+        let Some(Field::Scalar { code, .. }) = op.fields.destination else {
+            return None;
+        };
+        let wide = match name {
+            "s_mov_b64" => true,
+            "s_mov_b32" => false,
+            _ => return None,
+        };
+        let value = moved_mask(op.fields.sources[0]?, wide)?;
+        let low = u64::from(u32::MAX);
+        let made = match (wide, u16::from(code)) {
+            (true, EXEC_LOW) => value,
+            (false, EXEC_LOW) => (exec & !low) | (value & low),
+            (false, EXEC_HIGH) => (exec & low) | (value << 32),
+            _ => return None,
+        };
+        Some(made & self.every())
+    }
+
+    /// `written`, what a vector step of `op` made in every lane, kept only
+    /// in the lanes `EXEC` holds: the others keep the destination's old
+    /// value.
+    fn within_exec(&self, op: &Op, written: Written) -> Written {
+        let (Written::Vector(lanes), Some(exec)) = (&written, self.exec) else {
+            return written;
+        };
+        let Some(Field::Vector { register, .. }) = op.fields.destination else {
+            return written;
+        };
+        if exec == self.every() {
+            return written;
+        }
+        let register = Register::vector(u16::from(register));
+        let old = self.vectors.get(&register).cloned().unwrap_or_else(|| {
+            vec![op.read(register).map_or(Held::Unknown, Held::Own); lanes.len()]
+        });
+        Written::Vector(
+            (0..)
+                .zip(lanes.iter().zip(old))
+                .map(|(lane, (&new, old))| if (exec >> lane) & 1 == 1 { new } else { old })
+                .collect(),
+        )
     }
 
     /// The SGPR the scalar instruction `op` writes a mask within the saved
@@ -348,6 +485,25 @@ impl Run {
                 ))
             }
             "v_cndmask_b32" => self.masked(op, site).map(Written::Vector),
+            "v_bfrev_b32" => Some(Written::Vector(
+                self.source(op, 0)
+                    .into_iter()
+                    .map(|held| match held {
+                        Held::Constant(bits) => Held::Constant(bits.reverse_bits()),
+                        _ => Held::Unknown,
+                    })
+                    .collect(),
+            )),
+            "v_sub_nc_u32" | "v_sub_co_u32" => {
+                let [ahead, behind] = [0, 1].map(|index| self.source(op, index));
+                Some(Written::Vector(
+                    ahead
+                        .into_iter()
+                        .zip(behind)
+                        .map(|(ahead, behind)| difference(ahead, behind))
+                        .collect(),
+                ))
+            }
             "v_mov_b32" => {
                 let moved = self.moved(op)?;
                 Some(Written::Vector(
@@ -376,8 +532,12 @@ impl Run {
     }
 
     /// Each lane's source 0 of `op` as its DPP moves it, none where the
-    /// lane does not write, with the destination's old value.
+    /// lane does not write, with the destination's old value; nothing the
+    /// run follows for a DPP read with `EXEC` not full.
     fn moved(&self, op: &Op) -> Option<Vec<(Option<Held>, Held)>> {
+        if op.fields.modifiers.dpp.is_some() && self.exec != Some(self.every()) {
+            return None;
+        }
         let lanes = self.source(op, 0);
         let old = match op.fields.destination {
             Some(Field::Vector { register, .. }) => {
@@ -484,26 +644,85 @@ impl Run {
     }
 
     /// The shape of a VGPR whose lanes hold `lanes`: the same constant,
-    /// value from before or reduction over every lane in each, or each
-    /// lane's own masked term.
+    /// value from before or reduction over every lane in each, each lane's
+    /// own masked term, or a prefix.
     fn vector_shape(&self, lanes: &[Held]) -> Option<Shape> {
         let first = *lanes.first()?;
         if lanes.iter().all(|&held| held == first) {
             return self.scalar_shape(first);
         }
-        let Held::Lanes { term, .. } = first else {
-            return None;
-        };
-        (0..)
-            .zip(lanes)
-            .all(|(lane, &held)| {
+        if let Held::Lanes { term, .. } = first
+            && (0..).zip(lanes).all(|(lane, &held)| {
                 held == Held::Lanes {
                     term,
                     reduction: None,
                     lanes: 1 << lane,
                 }
             })
-            .then_some(Shape::Masked(term))
+        {
+            return Some(Shape::Masked(term));
+        }
+        self.prefix_shape(lanes)
+    }
+
+    /// The prefix the lanes `lanes` hold: each lane the reduction of one
+    /// term over the lanes below it and itself, lane 0 its own one-lane
+    /// term; or over the lanes below it, lane 0 the identity and lane 1 a
+    /// one-lane term. One reduction throughout, its identity the term's.
+    fn prefix_shape(&self, lanes: &[Held]) -> Option<Shape> {
+        let one = |held: Held| match held {
+            Held::Lanes {
+                term,
+                reduction: None,
+                lanes: 1,
+            } => Some(term),
+            _ => None,
+        };
+        let (inclusive, term) = match *lanes.first()? {
+            Held::Constant(_) => (false, one(*lanes.get(1)?)?),
+            held => (true, one(held)?),
+        };
+        let mut reduction = None;
+        for (lane, &held) in (0_u32..).zip(lanes) {
+            let count = if inclusive { lane + 1 } else { lane };
+            let below = if count >= 64 {
+                u64::MAX
+            } else {
+                (1 << count) - 1
+            };
+            let fits = match held {
+                Held::Constant(bits) => {
+                    count == 0 && reduction.is_none_or(|r: Reduction| r.takes(bits))
+                }
+                Held::Lanes {
+                    term: found,
+                    reduction: None,
+                    lanes,
+                } => found == term && lanes == below && count == 1,
+                Held::Lanes {
+                    term: found,
+                    reduction: Some(made),
+                    lanes,
+                } => {
+                    found == term
+                        && lanes == below
+                        && count > 1
+                        && *reduction.get_or_insert(made) == made
+                }
+                Held::Unknown | Held::Own(_) => false,
+            };
+            if !fits {
+                return None;
+            }
+        }
+        let reduction = reduction?;
+        if let Some(&Held::Constant(bits)) = lanes.first()
+            && !reduction.takes(bits)
+        {
+            return None;
+        }
+        self.identity_fits(term, reduction)
+            .then_some(Shape::Prefix(reduction, term, inclusive))
     }
 
     /// Whether the identity term `term` puts in the lanes its mask leaves
@@ -549,6 +768,68 @@ fn combine(a: Held, b: Held, reduction: Reduction) -> Held {
     }
 }
 
+/// What a lane holds of `ahead` less `behind`: two sums of one term, the
+/// second's lanes among the first's, give the sum over the lanes between,
+/// 0 for none; less 0, the first as it is.
+fn difference(ahead: Held, behind: Held) -> Held {
+    match (ahead, behind) {
+        (held, Held::Constant(0)) => held,
+        (
+            Held::Lanes {
+                term,
+                reduction: first,
+                lanes: all,
+            },
+            Held::Lanes {
+                term: other,
+                reduction: second,
+                lanes: some,
+            },
+        ) if term == other
+            && first.is_none_or(|first| first == Reduction::Add)
+            && second.is_none_or(|second| second == Reduction::Add)
+            && some & !all == 0 =>
+        {
+            let left = all & !some;
+            match left.count_ones() {
+                0 => Held::Constant(0),
+                1 => Held::Lanes {
+                    term,
+                    reduction: None,
+                    lanes: left,
+                },
+                _ => Held::Lanes {
+                    term,
+                    reduction: Some(Reduction::Add),
+                    lanes: left,
+                },
+            }
+        }
+        _ => Held::Unknown,
+    }
+}
+
+/// The lanes a move into `EXEC` of the operand `field` sets, a 64-bit one
+/// when `wide`: an inline integer, sign-extended for 64 bits; an inline
+/// float as its bits, for 32 bits only; a literal as it is; the null SGPR
+/// as none. None for anything else.
+fn moved_mask(field: Field, wide: bool) -> Option<u64> {
+    match field {
+        Field::Scalar { code: NULL, .. } => Some(0),
+        Field::Inline(code @ 128..=208) => {
+            let bits = inline(code)?;
+            Some(if wide {
+                i64::from(bits.cast_signed()).cast_unsigned()
+            } else {
+                u64::from(bits)
+            })
+        }
+        Field::Inline(code) if !wide => inline(code).map(u64::from),
+        Field::Literal(literal) => Some(u64::from(literal)),
+        _ => None,
+    }
+}
+
 /// The lane `lane` reads by the DPP shuffle `dpp`, none where the read is
 /// out of its row; whether the lane writes; and whether an invalid read
 /// gives 0. None for a pattern the run does not follow.
@@ -586,23 +867,29 @@ fn dpp_source(dpp: Dpp, lane: u32) -> Option<(Option<u32>, bool, bool)> {
     }
 }
 
+/// Whether `op` starts a whole-wave section: an `s_or_saveexec` of -1, or
+/// an `s_nand_saveexec` of 0, saving `EXEC` in an SGPR.
+pub(super) fn starts_section(op: &Op) -> bool {
+    let name = op.machine.name();
+    let all = match op.fields.sources[0] {
+        Some(Field::Inline(MINUS_ONE)) => name.starts_with("s_or_saveexec_"),
+        Some(Field::Inline(ZERO)) => name.starts_with("s_nand_saveexec_"),
+        _ => false,
+    };
+    all && matches!(op.fields.destination, Some(Field::Scalar { .. }))
+}
+
 impl Attempt<'_> {
     /// Where the whole-wave section starting at instruction `start` of
-    /// `block` ends: the next instruction of the block writing `EXEC` from
-    /// the mask the start saved; none where `start` starts no section or a
-    /// vertex or pixel program's does not end in its block.
+    /// `block` ends: the first later instruction of the block writing
+    /// `EXEC` from the mask the start saved; none where `start` starts no
+    /// section or the section does not end in its block.
     pub(super) fn section_end(&self, block: usize, start: usize) -> Option<usize> {
-        if !matches!(self.native.stage, Stage::Vs | Stage::Ps) {
-            return None;
-        }
         let ops = &self.ir.blocks.get(block)?.ops;
         let op = ops.get(start)?;
-        let name = op.machine.name();
-        let all = match op.fields.sources[0] {
-            Some(Field::Inline(MINUS_ONE)) => name.starts_with("s_or_saveexec_"),
-            Some(Field::Inline(ZERO)) => name.starts_with("s_nand_saveexec_"),
-            _ => false,
-        };
+        if !starts_section(op) {
+            return None;
+        }
         let Some(Field::Scalar { code, .. }) = op.fields.destination else {
             return None;
         };
@@ -611,22 +898,25 @@ impl Attempt<'_> {
             .iter()
             .find(|&&(register, _)| register == Register::scalar(u16::from(code)))
             .map(|&(_, value)| value)?;
-        if !all {
-            return None;
-        }
         let exec = Register::scalar(EXEC_LOW);
         ops.iter()
             .enumerate()
             .skip(start + 1)
-            .find(|(_, op)| op.writes.iter().any(|&(register, _)| register == exec))
-            .filter(|(_, op)| op.reads.iter().any(|&(_, value)| value == saved))
+            .find(|(_, op)| {
+                op.writes.iter().any(|&(register, _)| register == exec)
+                    && op.reads.iter().any(|&(_, value)| value == saved)
+            })
             .map(|(end, _)| end)
     }
 
     /// Lowers the instructions of `block` between the section's start and
     /// its `end`, after the start: every value that leaves the section,
     /// read by an instruction outside it or a join, made from its shape in
-    /// the current block, the rest missing.
+    /// the current block, the rest missing; and a later lane read in the
+    /// block of a lane a reduction left whole. Where some value leaving a
+    /// compute program's section has no shape, but every lane of its console
+    /// wave runs the block, the section is left to be lowered as it is, and
+    /// false given.
     ///
     /// # Errors
     ///
@@ -636,7 +926,7 @@ impl Attempt<'_> {
         block: usize,
         start: usize,
         end: usize,
-    ) -> Result<(), &'static str> {
+    ) -> Result<bool, &'static str> {
         let ir = self.ir;
         let ops = &ir.blocks[block].ops;
         let lanes = if ir.wave64 { 64 } else { 32 };
@@ -652,11 +942,24 @@ impl Attempt<'_> {
         }
         let written: FastSet<Value> = run.written.keys().copied().collect();
         let leaving = self.leaving(block, start + 1..end, &written);
-        let mut made = FastMap::default();
+        let reads = self.reads_after(&run, block, end);
+        let followed = leaving.iter().all(|&value| {
+            run.shape(value).is_some() || reads.iter().any(|&(_, read, _)| read == value)
+        });
+        if !followed
+            && self.native.stage == Stage::Cs
+            && self.console_lanes
+            && self.every_lane(block)
+        {
+            return Ok(false);
+        }
+        let mut made = Made::default();
+        let at = Site { block, op: start };
         for &value in &written {
             let form = if leaving.contains(&value) {
                 match run.shape(value) {
-                    Some(shape) => match self.shaped(shape, &run.terms, &mut made) {
+                    Some(shape) => match self.shaped(at, shape, Some(value), &run.terms, &mut made)
+                    {
                         Ok(number) => Form::Number(number),
                         Err(reason) => Form::Missing(reason),
                     },
@@ -667,7 +970,46 @@ impl Attempt<'_> {
             };
             self.set(value, form);
         }
-        Ok(())
+        for (site, _, shape) in reads {
+            let or = self.ir.op(site).writes.first().map(|&(_, value)| value);
+            let form = match self.shaped(at, shape, or, &run.terms, &mut made) {
+                Ok(number) => Form::Number(number),
+                Err(reason) => Form::Missing(reason),
+            };
+            self.section_reads.insert(site, form);
+        }
+        Ok(true)
+    }
+
+    /// The lane reads after `end` in `block` of a VGPR the section `run`
+    /// left, at a constant lane holding a whole wave's reduction, a
+    /// constant or a value from before: each read's site, the value it
+    /// reads and that lane's shape.
+    fn reads_after(&self, run: &Run, block: usize, end: usize) -> Vec<(Site, Value, Shape)> {
+        let ops = &self.ir.blocks[block].ops;
+        let mut found = Vec::new();
+        for (place, op) in ops.iter().enumerate().skip(end + 1) {
+            if op.machine.name() != "v_readlane_b32" {
+                continue;
+            }
+            let Some(Field::Vector { register, .. }) = op.fields.sources[0] else {
+                continue;
+            };
+            let Some(value) = op.read(Register::vector(u16::from(register))) else {
+                continue;
+            };
+            let Some(Written::Vector(lanes)) = run.written.get(&value) else {
+                continue;
+            };
+            let Some(lane) = Run::constant(op, 1) else {
+                continue;
+            };
+            let held = lanes.get((lane % run.lanes) as usize).copied();
+            if let Some(shape) = held.and_then(|held| run.scalar_shape(held)) {
+                found.push((Site { block, op: place }, value, shape));
+            }
+        }
+        found
     }
 
     /// The values of `written` that an instruction outside the range
@@ -725,21 +1067,30 @@ impl Attempt<'_> {
         found
     }
 
-    /// The dword the shape `shape` gives, in the current block, over the
-    /// run's `terms`, each term's masked value made once in `made`.
+    /// The dword the shape `shape` gives, in the current block, which is
+    /// that of the section starting at `at`, over the run's `terms`, each
+    /// term's masked value made once in `made`: a reduction or prefix over
+    /// the host wave, its halves' combined where a console wave of 64 runs
+    /// as two that exchange, but for a wave OR `or` the own-bit proof shows
+    /// only steers a loop over each lane's own bits, the host wave's own.
     ///
     /// # Errors
     ///
     /// Returns why a value from before or a mask's lane boolean is
-    /// missing.
+    /// missing; refuses a mesh program's reduction other than a minimum or
+    /// maximum and its prefixes, a prefix of anything but a sum, the 16-bit
+    /// float sum, and a reduction the halves would exchange where not every
+    /// lane runs, its block needed.
     fn shaped(
         &mut self,
+        at: Site,
         shape: Shape,
+        or: Option<Value>,
         terms: &[Term],
-        made: &mut FastMap<usize, dxil::Value>,
+        made: &mut Made,
     ) -> Result<dxil::Value, &'static str> {
         let mut term = |attempt: &mut Self, index: usize| -> Result<dxil::Value, &'static str> {
-            if let Some(&known) = made.get(&index) {
+            if let Some(&known) = made.terms.get(&index) {
                 return Ok(known);
             }
             let term = terms.get(index).ok_or(UNFOLLOWED)?;
@@ -753,7 +1104,7 @@ impl Attempt<'_> {
             let set = attempt.mask_lane(op, term.mask)?;
             let identity = attempt.int(term.identity);
             let value = attempt.select(set, source, identity);
-            made.insert(index, value);
+            made.terms.insert(index, value);
             Ok(value)
         };
         Ok(match shape {
@@ -761,13 +1112,223 @@ impl Attempt<'_> {
             Shape::Own(value) => self.number(value)?,
             Shape::Masked(index) => term(self, index)?,
             Shape::Active(reduction, index) => {
+                if self.mesh.is_some() && !reduction.bounds() {
+                    return Err(MESH_REDUCTION);
+                }
+                if reduction == Reduction::AddHalf {
+                    return Err(HALF_SUM);
+                }
                 let x = term(self, index)?;
-                self.wave_reduced(reduction, x)
+                let reduced = self.wave_reduced(reduction, x);
+                let own = reduction == Reduction::Or
+                    && or.is_some_and(|or| self.own_bits(at.block, or, terms.get(index)));
+                if own {
+                    reduced
+                } else {
+                    self.halves_combined(at, reduction, reduced, made)?
+                }
+            }
+            Shape::Prefix(reduction, index, inclusive) => {
+                if self.mesh.is_some() {
+                    return Err(MESH_REDUCTION);
+                }
+                if !matches!(reduction, Reduction::Add | Reduction::AddFloat) {
+                    return Err(PREFIX_OPERATION);
+                }
+                let x = term(self, index)?;
+                self.prefixed(at.block, reduction, x, inclusive)?
             }
         })
     }
 
-    /// The host wave's `reduction` of the dword `x` over its active lanes.
+    /// Whether the wave OR `or`, which the section's term `term` leaves in
+    /// `block`, a block not every lane of a console wave run as two host
+    /// waves that exchange runs, only steers a loop over each lane's own
+    /// bits (spec 12 3.25), so the host wave's own OR is final; the loop's
+    /// alike values are kept for its first-lane reads.
+    fn own_bits(&mut self, block: usize, or: Value, term: Option<&Term>) -> bool {
+        let exchanging = !self.modes.local && self.halves.as_ref().is_some_and(Halves::exchanging);
+        let Some(term) = term else {
+            return false;
+        };
+        if !exchanging || self.every_lane(block) {
+            return false;
+        }
+        let Field::Scalar { code, .. } = term.mask else {
+            return false;
+        };
+        let Some(mask) = self
+            .ir
+            .op(term.site)
+            .read(Register::scalar(u16::from(code)))
+        else {
+            return false;
+        };
+        match prove_own_bits(self.ir, self.lanes, &self.defs, (or, term.source, mask)) {
+            Ok(found) => {
+                self.own_alike.extend(found.alike);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The reduction `reduction` the console wave takes of `mine`, its host
+    /// wave's, in the section starting at `at`: as it is unless a console
+    /// wave of 64 runs as two host waves that exchange, which then exchange
+    /// their halves' and combine them. A mesh program's console wave of 64
+    /// exchanges its halves' through the section's shared dwords, `made`
+    /// saying whether they served before.
+    ///
+    /// # Errors
+    ///
+    /// Refuses where not every lane of the console wave runs the section's
+    /// block, its block needed; a mesh program's where not every thread of
+    /// its group runs the block once.
+    fn halves_combined(
+        &mut self,
+        at: Site,
+        reduction: Reduction,
+        mine: dxil::Value,
+        made: &mut Made,
+    ) -> Result<dxil::Value, &'static str> {
+        if self.mesh.is_some() {
+            if !self.ir.wave64 {
+                return Ok(mine);
+            }
+            let first = *self.section_exchanges.get(&at).ok_or(WHERE_NOT_EVERY)?;
+            let again = std::mem::replace(&mut made.exchanged, true);
+            let [lower, upper] = self.exchanged_halves(mine, first, again);
+            return Ok(self.combined(reduction, lower, upper));
+        }
+        let exchanging = !self.modes.local && self.halves.as_ref().is_some_and(Halves::exchanging);
+        if !exchanging {
+            return Ok(mine);
+        }
+        if !self.every_lane(at.block) {
+            return Err(self.need(at.block, WHERE_NOT_EVERY));
+        }
+        let [lower, upper] = self.exchange(mine);
+        Ok(self.combined(reduction, lower, upper))
+    }
+
+    /// `a` and `b` combined by `reduction`.
+    fn combined(&mut self, reduction: Reduction, a: dxil::Value, b: dxil::Value) -> dxil::Value {
+        let float_operation = match reduction {
+            Reduction::MinFloat => Some(Operation::FMin),
+            Reduction::MaxFloat => Some(Operation::FMax),
+            _ => None,
+        };
+        if let Some(operation) = float_operation {
+            let [a, b] = [a, b].map(|bits| self.float_of(bits));
+            let made = self.float_binary(operation, a, b);
+            return self.bits_of(made);
+        }
+        match reduction {
+            Reduction::AddFloat => {
+                let [a, b] = [a, b].map(|bits| self.float_of(bits));
+                let made = self.binary(Binary::FAdd, a, b);
+                self.bits_of(made)
+            }
+            Reduction::Or => self.binary(Binary::Or, a, b),
+            Reduction::And => self.binary(Binary::And, a, b),
+            Reduction::Xor => self.binary(Binary::Xor, a, b),
+            Reduction::MinU => self.integer_binary(Operation::UMin, a, b),
+            Reduction::MaxU => self.integer_binary(Operation::UMax, a, b),
+            Reduction::MinI => self.integer_binary(Operation::IMin, a, b),
+            Reduction::MaxI => self.integer_binary(Operation::IMax, a, b),
+            _ => self.binary(Binary::Add, a, b),
+        }
+    }
+
+    /// The integer operation `operation` of the dwords `a` and `b`.
+    fn integer_binary(
+        &mut self,
+        operation: Operation,
+        a: dxil::Value,
+        b: dxil::Value,
+    ) -> dxil::Value {
+        let int = self.out.types.int;
+        let function = self.out.module.operation(operation, int, int, &[int, int]);
+        self.out
+            .module
+            .call_operation(self.current, function, operation, &[a, b])
+    }
+
+    /// The prefix sum `reduction` makes of `x` below each lane, and of the
+    /// lane itself where `inclusive`, over the host wave; where a console
+    /// wave of 64 runs as two host waves that exchange, the upper half's
+    /// lanes add the lower half's total.
+    ///
+    /// # Errors
+    ///
+    /// Refuses where not every lane of the console wave runs `block`, its
+    /// block needed.
+    fn prefixed(
+        &mut self,
+        block: usize,
+        reduction: Reduction,
+        x: dxil::Value,
+        inclusive: bool,
+    ) -> Result<dxil::Value, &'static str> {
+        let below = self.wave_summed(Operation::WavePrefixOp, reduction, x);
+        let mine = if inclusive {
+            self.combined(reduction, below, x)
+        } else {
+            below
+        };
+        let exchanging = !self.modes.local && self.halves.as_ref().is_some_and(Halves::exchanging);
+        if !exchanging {
+            return Ok(mine);
+        }
+        if !self.every_lane(block) {
+            return Err(self.need(block, WHERE_NOT_EVERY));
+        }
+        let total = self.wave_summed(Operation::WaveActiveOp, reduction, x);
+        let [lower, _] = self.exchange(total);
+        let half = self.numbers().map(|numbers| numbers.half);
+        let Some(half) = half else {
+            return Ok(mine);
+        };
+        let carried = self.combined(reduction, mine, lower);
+        let zero = self.int(0);
+        let upper = self.compare(Predicate::Ne, half, zero);
+        Ok(self.select(upper, carried, mine))
+    }
+
+    /// The sum `operation`, a wave's sum or its prefix, makes of the dword
+    /// `x`, a 32-bit float's bits for a float sum.
+    fn wave_summed(
+        &mut self,
+        operation: Operation,
+        reduction: Reduction,
+        x: dxil::Value,
+    ) -> dxil::Value {
+        let byte = self.out.types.byte;
+        let (ty, value, sign) = if reduction.float() {
+            (self.out.types.float, self.float_of(x), 0)
+        } else {
+            (self.out.types.int, x, 1)
+        };
+        let function = self
+            .out
+            .module
+            .operation(operation, ty, ty, &[ty, byte, byte]);
+        let kind = self.out.module.i8(0);
+        let sign = self.out.module.i8(sign);
+        let made =
+            self.out
+                .module
+                .call_operation(self.current, function, operation, &[value, kind, sign]);
+        if reduction.float() {
+            self.bits_of(made)
+        } else {
+            made
+        }
+    }
+
+    /// The host wave's `reduction` of the dword `x` over its active lanes,
+    /// of 32-bit floats' bits for a float reduction.
     fn wave_reduced(&mut self, reduction: Reduction, x: dxil::Value) -> dxil::Value {
         let int = self.out.types.int;
         let byte = self.out.types.byte;
@@ -775,19 +1336,34 @@ impl Attempt<'_> {
             Reduction::And => (Operation::WaveActiveBit, &[0]),
             Reduction::Or => (Operation::WaveActiveBit, &[1]),
             Reduction::Xor => (Operation::WaveActiveBit, &[2]),
-            Reduction::Add => (Operation::WaveActiveOp, &[0, 1]),
+            Reduction::Add | Reduction::AddHalf => (Operation::WaveActiveOp, &[0, 1]),
             Reduction::MinU => (Operation::WaveActiveOp, &[2, 1]),
             Reduction::MaxU => (Operation::WaveActiveOp, &[3, 1]),
-            Reduction::MinI => (Operation::WaveActiveOp, &[2, 0]),
-            Reduction::MaxI => (Operation::WaveActiveOp, &[3, 0]),
+            Reduction::MinI | Reduction::MinFloat => (Operation::WaveActiveOp, &[2, 0]),
+            Reduction::MaxI | Reduction::MaxFloat => (Operation::WaveActiveOp, &[3, 0]),
+            Reduction::AddFloat => (Operation::WaveActiveOp, &[0, 0]),
         };
-        let mut parameters = vec![int];
+        let (ty, value) = if reduction.float() {
+            (self.out.types.float, self.float_of(x))
+        } else {
+            (int, x)
+        };
+        let mut parameters = vec![ty];
         parameters.extend(kinds.iter().map(|_| byte));
-        let function = self.out.module.operation(operation, int, int, &parameters);
-        let mut arguments = vec![x];
+        let function = self.out.module.operation(operation, ty, ty, &parameters);
+        let mut arguments = vec![value];
         arguments.extend(kinds.iter().map(|&kind| self.out.module.i8(kind)));
-        self.out
+        let made = self
+            .out
             .module
-            .call_operation(self.current, function, operation, &arguments)
+            .call_operation(self.current, function, operation, &arguments);
+        if reduction.float() {
+            self.bits_of(made)
+        } else {
+            made
+        }
     }
 }
+
+#[cfg(test)]
+mod tests;

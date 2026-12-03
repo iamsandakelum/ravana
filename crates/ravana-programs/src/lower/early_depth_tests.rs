@@ -37,6 +37,7 @@ fn emitted(
         signatures,
         host: HostFacts::default(),
         switches,
+        modes: crate::lower::options::LowerModes::default(),
     })
     .unwrap();
     assert_eq!(

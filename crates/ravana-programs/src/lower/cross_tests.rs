@@ -6,14 +6,15 @@
 //! `v_cmpx`; and what lane masks read as numbers give: a compare's mask
 //! moved to a VGPR and its bits counted, the SCC of a save of EXEC that
 //! says whether some lane is set, and the saved EXEC. A program reading
-//! other lanes asks for waves of 32 lanes; one in waves of 64 is refused
-//! until the halves exchange. `EXEC` set from a number or a constant gives
-//! each lane its own bit.
+//! other lanes asks for waves of 32 lanes; one in waves of 64 asks for 64,
+//! or for halves of 32 on a host whose waves have 32. `EXEC` set from a
+//! number or a constant gives each lane its own bit.
 
 use super::card::{
-    LANES, LOADED, STORED, UAV_VIEW, gpus_of_wave, lane_program, lanes_ran, lowered, validated,
+    LANES, LOADED, STORED, UAV_VIEW, gpus_of_wave, lane_program, lanes_ran, lowered_for, validated,
     viewing,
 };
+use super::options::HostFacts;
 use super::tests::walked_on;
 use crate::encode::{LITERAL, int, sop1, sop2, vgpr, vop1, vop3, vop3_carry, vop3_three, vopc};
 
@@ -170,15 +171,36 @@ fn masks_held_as_numbers() {
     }
 }
 
-/// A mask held as a number in a program in waves of 64 lanes, whose host
-/// lanes are not the console's, is refused.
+/// The wave sizes a program in waves of 64 lanes lowers to: on a host
+/// whose waves are unknown, 64; on one whose waves have 32, 32, in halves.
+fn wave_sizes(native: &crate::native::Program) -> [Option<u32>; 2] {
+    let narrow = HostFacts {
+        widest_wave: 32,
+        ..HostFacts::default()
+    };
+    [HostFacts::default(), narrow]
+        .map(|host| lowered_for(native, false, host).unwrap().finished.wave_size)
+}
+
+/// A mask held as a number in a program in waves of 64 lanes gives each
+/// lane its own bit of it, its host lanes the console's: `EXEC` set from
+/// root constants 2 and 3 and a select by them, in waves of 64 lanes where
+/// the host's are unknown, in halves of 32 where they have 32.
 #[test]
-fn refuses_masks_held_as_numbers_in_waves_of_64() {
-    let words = lane_program(&held(), &[STORED], None);
+fn masks_held_as_numbers_in_waves_of_64() {
+    let body = [
+        vec![
+            sop1("s_mov_b64", EXEC_LO, 2),
+            vop1("v_mov_b32", STORED, int(1)),
+            sop1("s_mov_b64", EXEC_LO, MINUS_ONE),
+        ],
+        vop3_three("v_cndmask_b32", STORED + 1, int(1), int(2), 2).to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
     let mut native = viewing(&words, UAV_VIEW, 2 * LANES);
     native.wave64 = true;
-    let refusal = lowered(&native, false).unwrap_err();
-    assert_eq!(refusal.reason, "a lane mask held as a number");
+    assert_eq!(wave_sizes(&native), [Some(64), Some(32)]);
 }
 
 /// A program reading other lanes asks for waves of 32 lanes; one that
@@ -194,13 +216,24 @@ fn reading_other_lanes_asks_for_waves_of_32() {
     assert_eq!(walked_on(&plain, |_, attempt| attempt.out.wave_size), None);
 }
 
-/// A lane read of a program in waves of 64 lanes is refused until the
-/// halves exchange.
+/// Lane reads of a program in waves of 64 lanes lower in waves of 64 lanes
+/// where the host's are unknown, and in halves of 32 that exchange where
+/// they have 32.
 #[test]
-fn refuses_lane_reads_in_waves_of_64() {
-    let words = lane_program(&body(), &[STORED, STORED + 4], None);
+fn lane_reads_in_waves_of_64() {
+    let body = [
+        vop3("v_readlane_b32", READS, vgpr(LOADED), int(37)).to_vec(),
+        vop3("v_mbcnt_lo_u32_b32", STORED, MINUS_ONE, int(0)).to_vec(),
+        vop3("v_mbcnt_hi_u32_b32", STORED, MINUS_ONE, vgpr(STORED)).to_vec(),
+        vec![
+            vop1("v_readfirstlane_b32", READS + 1, vgpr(LOADED)),
+            vop1("v_mov_b32", STORED + 1, READS),
+            vop1("v_mov_b32", STORED + 2, READS + 1),
+        ],
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
     let mut native = viewing(&words, UAV_VIEW, 2 * LANES);
     native.wave64 = true;
-    let refusal = lowered(&native, false).unwrap_err();
-    assert_eq!(refusal.reason, "a cross-lane operation in a wave of 64");
+    assert_eq!(wave_sizes(&native), [Some(64), Some(32)]);
 }

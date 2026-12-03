@@ -431,6 +431,7 @@ dependencies = [
  "ravana-programs",
  "ravana-shader",
  "ravana-sys",
+ "ravana-watch",
 ]
 
 [[package]]
@@ -526,6 +527,12 @@ dependencies = [
 [[package]]
 name = "ravana-platform"
 version = "1.0.0"
+dependencies = [
+ "ravana-core",
+ "ravana-sys",
+ "tracing",
+ "windows",
+]
 
 [[package]]
 name = "ravana-programs"
@@ -602,6 +609,12 @@ dependencies = [
 [[package]]
 name = "ravana-watch"
 version = "1.0.0"
+dependencies = [
+ "ravana-core",
+ "ravana-sys",
+ "tempfile",
+ "tracing",
+]
 
 [[package]]
 name = "regex-automata"

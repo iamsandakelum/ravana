@@ -20,7 +20,7 @@ use ravana_programs::dxil::signature::{Component, Semantic};
 use ravana_programs::emit::binding::ROOT_SPACE;
 use ravana_programs::emit::console_signature;
 use ravana_programs::emit::feeder;
-use ravana_programs::emit::switches::{host_float, lower_switches, rdna_float};
+use ravana_programs::emit::switches::{LadderSwitches, host_float, lower_switches, rdna_float};
 use ravana_programs::emit::translate::{HostProgram, Options, translate};
 use ravana_programs::fingerprint::fingerprint;
 use ravana_programs::lower::options::HostFacts;
@@ -56,6 +56,7 @@ impl Translator {
         let options = Options {
             host: gpu.map_or_else(HostFacts::default, host_facts),
             switches: lower_switches(|name| std::env::var(name).ok()),
+            ladder: LadderSwitches::default(),
         };
         let cache = Cache::open(cache, &fingerprint(&options)).ok();
         Self { options, cache }

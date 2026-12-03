@@ -8,7 +8,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-    MapViewOfFile3, PAGE_READWRITE, SEC_COMMIT, UnmapViewOfFile, VIRTUAL_ALLOCATION_TYPE,
+    MapViewOfFile3, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, SEC_COMMIT, SEC_RESERVE,
+    UnmapViewOfFile, VIRTUAL_ALLOCATION_TYPE,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::PCWSTR;
@@ -32,10 +33,31 @@ impl Section {
     ///
     /// Returns an error when Windows cannot create the section.
     pub fn new(size: usize) -> SysResult<Self> {
+        Self::create(size, SEC_COMMIT)
+    }
+
+    /// Creates a section of `size` bytes whose pages are only reserved: a
+    /// page is committed through a view of it, and then counts as
+    /// committed in every view.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Windows cannot create the section.
+    pub fn reserved(size: usize) -> SysResult<Self> {
+        Self::create(size, SEC_RESERVE)
+    }
+
+    /// Creates a section of `size` bytes, its pages committed or reserved
+    /// as `kind` says.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Windows cannot create the section.
+    fn create(size: usize, kind: PAGE_PROTECTION_FLAGS) -> SysResult<Self> {
         let bytes = u64::try_from(size).unwrap_or(u64::MAX);
         let high = u32::try_from(bytes >> 32).unwrap_or(u32::MAX);
         let low = u32::try_from(bytes & 0xFFFF_FFFF).unwrap_or(u32::MAX);
-        let protection = PAGE_READWRITE | SEC_COMMIT;
+        let protection = PAGE_READWRITE | kind;
         let handle = unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
@@ -217,6 +239,30 @@ mod tests {
         assert!(second.read(100, &mut out));
         assert_eq!(&out, b"ravana");
         assert!(!first.write(section.size() - 2, b"abc"));
+    }
+
+    /// A reserved section's page is committed through one view and is
+    /// then there in another; the pages beside it are not.
+    #[test]
+    fn reserved_sections_commit_through_views() {
+        let section = Section::reserved(1 << 16).unwrap();
+        let first = section.map().unwrap();
+        let second = section.map().unwrap();
+        let at = first.as_ptr() as usize + 0x2000;
+        assert!(!crate::vm::readable(at, 1));
+        crate::vm::allocate(
+            Some(at),
+            0x1000,
+            0x1000,
+            0x04,
+            crate::vm::Placement::ANYWHERE,
+        )
+        .unwrap();
+        assert!(first.write(0x2000, b"seen"));
+        let mut out = [0_u8; 4];
+        assert!(second.read(0x2000, &mut out));
+        assert_eq!(&out, b"seen");
+        assert!(!crate::vm::readable(second.as_ptr() as usize + 0x3000, 1));
     }
 
     /// A duplicate names the same memory and outlives the original.

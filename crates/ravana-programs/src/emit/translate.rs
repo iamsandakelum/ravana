@@ -1,8 +1,9 @@
 //! Translating a console container: the native program its `DXIL` part
 //! holds, else its `ACCC` part, the first of a stage the translation
-//! takes, readied by the front end and emitted once with the container's
-//! signatures. A program that comes out needing waves of 64 lanes on a
-//! host whose waves have 32 is refused.
+//! takes, readied by the front end and emitted with the container's
+//! signatures, on the ladder's other forms where the first emission is
+//! stuck. A program that comes out needing waves of 64 lanes on a host
+//! whose waves have 32 is refused.
 
 use crate::ShaderError;
 use crate::container::{Container, Tag};
@@ -11,11 +12,13 @@ use crate::emit::EmitError;
 use crate::emit::binding::UserWord;
 use crate::emit::console_signature::{self, ConsoleSignatures};
 use crate::emit::early_depth::{EARLY_DEPTH, EarlyDepth};
+use crate::emit::ladder::{Emitted, Ladder, Rung};
 use crate::emit::program::Finished;
 use crate::emit::samplers::StaticSampler;
+use crate::emit::switches::LadderSwitches;
 use crate::front::FrontError;
-use crate::lower::options::{HostFacts, LowerSwitches};
-use crate::lower::{LowerInput, Refusal, lower_program};
+use crate::lower::options::{HostFacts, LowerModes, LowerSwitches};
+use crate::lower::{LowerInput, LowerOutput, Refusal, lower};
 use crate::native::{self, Stage};
 use crate::prepare::{Prepared, prepare};
 use crate::trace::View;
@@ -31,12 +34,6 @@ pub const NO_WAVE32: &str = "no wave32 lowering for this wave64 program";
 /// Why a container with neither a `DXIL` nor an `ACCC` part is malformed.
 const NO_PART: &str = "no DXIL part";
 
-/// The lanes of a console wave run as two host waves.
-const WIDE: u32 = 64;
-
-/// The lanes of the host waves that run a console wave of 64 as two.
-const NARROW: u32 = 32;
-
 /// What a translation is told besides the container: the host it is for
 /// and the switches in force, each read once by the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -45,6 +42,8 @@ pub struct Options {
     pub host: HostFacts,
     /// The lowering's switches.
     pub switches: LowerSwitches,
+    /// The ladder's switches.
+    pub ladder: LadderSwitches,
 }
 
 /// A translated program and what the host binds for it.
@@ -91,6 +90,42 @@ pub enum TranslateError {
 /// Returns why the container cannot be read, the front end's error, a
 /// signature the translation does not take, or the lowering's refusal.
 pub fn translate(data: &[u8], options: &Options) -> Result<HostProgram, TranslateError> {
+    translate_ranked(data, options).0
+}
+
+/// Translates the console container `data` as [`translate`] does, with the
+/// rung of the ladder its program was emitted on, none where the ladder was
+/// not reached.
+pub fn translate_ranked(
+    data: &[u8],
+    options: &Options,
+) -> (Result<HostProgram, TranslateError>, Option<Rung>) {
+    match readied(data) {
+        Ok((container, program, prepared, signatures)) => {
+            let ladder = Ladder {
+                native: &program,
+                signatures: &signatures,
+                options,
+                digest: container.digest,
+                accc_only: container.part(Tag::DXIL).is_none(),
+            };
+            let (result, rung) = ladder.run(&prepared);
+            (result.map_err(Into::into), Some(rung))
+        }
+        Err(error) => (Err(error), None),
+    }
+}
+
+/// The container `data` holds, its program, the program readied by the
+/// front end and its signatures.
+///
+/// # Errors
+///
+/// Returns why the container cannot be read, the front end's error, or a
+/// signature the translation does not take.
+fn readied(
+    data: &[u8],
+) -> Result<(Container<'_>, native::Program, Prepared, ConsoleSignatures), TranslateError> {
     let container = Container::parse(data)?;
     let part = container
         .part(Tag::DXIL)
@@ -98,15 +133,15 @@ pub fn translate(data: &[u8], options: &Options) -> Result<HostProgram, Translat
         .ok_or(ShaderError::Malformed(NO_PART))?;
     let programs = native::programs(part)?;
     let program = programs
-        .iter()
+        .into_iter()
         .find(|program| kind_of(program.stage).is_some())
         .ok_or(Refusal {
             offset: 0,
             reason: NO_STAGE,
         })?;
-    let prepared = prepare(program)?;
+    let prepared = prepare(&program)?;
     let signatures = signatures_of(&container, program.stage)?;
-    emitted(program, &prepared, &signatures, options).map_err(Into::into)
+    Ok((container, program, prepared, signatures))
 }
 
 /// The kind of program a native program of `stage` translates to; none
@@ -136,65 +171,59 @@ fn signatures_of(container: &Container<'_>, stage: Stage) -> Result<ConsoleSigna
     }
 }
 
-/// The emissions of `program`, readied as `prepared`, with `signatures`:
-/// one, refused where it needs waves of 64 lanes on a host whose waves
-/// have 32.
-///
-/// # Errors
-///
-/// Returns the lowering's refusal, or [`NO_WAVE32`] at byte 0.
-fn emitted(
+/// One emission of `program`, readied as `prepared`, with `signatures`, in
+/// `modes`: the early test a pixel program is given decided, the lowering
+/// and its host program, the decision counted where the lowering
+/// succeeds, with the blocks where code needed every lane of a console
+/// wave and did not have them.
+pub(super) fn emit(
     program: &native::Program,
     prepared: &Prepared,
     signatures: &ConsoleSignatures,
-    options: &Options,
-) -> Result<HostProgram, Refusal> {
-    let made = emit(program, prepared, signatures, options)?;
-    if made.finished.wave_size == Some(WIDE) && options.host.widest_wave == NARROW {
-        return Err(Refusal {
-            offset: 0,
-            reason: NO_WAVE32,
-        });
-    }
-    Ok(made)
-}
-
-/// One emission of `program`, readied as `prepared`, with `signatures`: the
-/// early test a pixel program is given decided, the lowering, the decision
-/// counted once the lowering succeeds, and the static samplers of its
-/// sampler words, comparing where the program compares.
-///
-/// # Errors
-///
-/// Returns the lowering's refusal.
-fn emit(
-    program: &native::Program,
-    prepared: &Prepared,
-    signatures: &ConsoleSignatures,
-    options: &Options,
-) -> Result<HostProgram, Refusal> {
+    (options, modes): (&Options, LowerModes),
+) -> Emitted {
     let early = EarlyDepth::of_program(program, &signatures.outputs, options.switches.early_depth);
-    let lowered = lower_program(&LowerInput {
+    let lowered = lower(&LowerInput {
         native: program,
         prepared,
         signatures,
         host: options.host,
         switches: options.switches,
-    })?;
-    early.count(&EARLY_DEPTH);
+        modes,
+    });
+    if lowered.outcome.is_ok() {
+        early.count(&EARLY_DEPTH);
+    }
+    Emitted {
+        outcome: lowered
+            .outcome
+            .map(|output| host_program(program, prepared, output)),
+        needs: lowered.needs,
+        loop_wide: false,
+    }
+}
+
+/// The host program `lowered` makes of `program`, readied as `prepared`:
+/// the static samplers of its sampler words, comparing where the program
+/// compares, and the table descriptors a root constant indexes.
+fn host_program(
+    program: &native::Program,
+    prepared: &Prepared,
+    lowered: LowerOutput,
+) -> HostProgram {
     let comparisons = lowered.finished.comparisons;
     let static_samplers = (0_u32..)
         .zip(&lowered.samplers)
         .map(|(slot, &words)| StaticSampler::decode(words, (comparisons >> slot) & 1 == 1))
         .collect();
-    Ok(HostProgram {
+    HostProgram {
         kind: kind_of(program.stage).unwrap_or(Kind::Compute),
         finished: lowered.finished,
         user_words: lowered.user_data,
         sampler_words: lowered.samplers,
         static_samplers,
         views: prepared.trace.views.clone(),
-    })
+    }
 }
 
 #[cfg(test)]
