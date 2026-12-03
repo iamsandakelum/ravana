@@ -6,7 +6,8 @@
 //! read back through the view for writing; what raw loads read of an entry
 //! of elements, the index counted in their stride, and raw stores wrote;
 //! and what scalar and buffer loads read of a constant buffer's rows, at
-//! constant and computed bytes.
+//! constant and computed bytes. A view picked from the heap is read by
+//! index in the stride the host's table gives its slot.
 
 use ravana_d3d::{BufferView, TexelFormat};
 
@@ -340,6 +341,50 @@ fn refuses_typed_accesses_it_does_not_take() {
     for (native, reason) in cases {
         let refusal = lowered(&native, false).unwrap_err();
         assert_eq!(refusal.reason, reason);
+    }
+}
+
+/// Raw loads by index through a descriptor picked from the heap at the
+/// slot root constant 1 names: each lane reads its element, the index
+/// counted in the stride the host's table gives that slot, 16 bytes or 8.
+#[test]
+fn raw_buffers_picked_from_the_heap_by_index() {
+    let raw: Vec<u32> = (0..256).map(|dword| 0xC000_0000 | dword).collect();
+    let views = [HeapView {
+        slot: 5,
+        writable: false,
+        held: Held::Buffer(BufferView::Raw, &raw),
+    }];
+    let body = [
+        vec![
+            sop1("s_mov_b32", ADDRESS, 6),
+            sop1("s_mov_b32", ADDRESS + 1, int(0)),
+        ],
+        smem_offset("s_load_dwordx4", LOADED_DESCRIPTORS, ADDRESS, 0, 1).to_vec(),
+        vec![vop1("v_mov_b32", INDEX, vgpr(LOADED + 1))],
+        indexed("buffer_load_dwordx4", STORED, INDEX, 0).to_vec(),
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = table_program(&words, &[], true);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let lanes = lanes();
+    for mut gpu in gpus() {
+        for stride in [16, 8] {
+            let mut strides = vec![0; 64];
+            strides[5] = stride;
+            let ran = lanes_ran_with_strides(
+                &mut gpu,
+                &output,
+                &[0, 5 * 32],
+                (&lanes, 1),
+                (&views, &strides),
+            );
+            for (got, &[_, lane, _, _]) in ran.iter().zip(&lanes) {
+                let first = (lane * stride / 4) as usize;
+                assert_eq!(got.as_slice(), &raw[first..first + 4], "stride {stride}");
+            }
+        }
     }
 }
 

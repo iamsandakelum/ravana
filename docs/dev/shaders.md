@@ -1014,7 +1014,9 @@ The byte is the sum of:
 
 An index adds to the byte through a view of one-byte elements, and through
 a table entry of elements a whole number of dwords long it adds itself
-times their size, so the access stays raw. An index into elements of
+times their size, so the access stays raw. Through a view picked from the
+heap with no entry of the program's, it adds itself times the stride the
+host's stride table gives that slot, read once a block. An index into elements of
 another size needs a structured view, which a root view is not, and a size
 that is not a whole number of dwords is refused.
 
@@ -1517,8 +1519,10 @@ element its index picks, what a typed store of four channels wrote, read
 back two channels at a time through the view for writing, what raw loads
 read of a table entry of 16-byte elements at the index and at an immediate
 offset, what a raw store wrote, and what scalar and buffer loads read of a
-constant buffer at constant and computed bytes. Each typed refusal must
-name its reason.
+constant buffer at constant and computed bytes. A raw buffer picked from
+the heap must be read by each lane at its element, the index counted in the
+stride the host's table gives the slot, 16 bytes and 8. Each typed refusal
+must name its reason.
 
 The image tests run on WARP and on the card with textures of four floats
 in the host's heap. Every lane must store what loads read at its texel of a

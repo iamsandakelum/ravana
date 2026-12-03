@@ -137,14 +137,17 @@ impl<'a> Attempt<'a> {
     /// The view and place a raw access `op`, whose memory fields are
     /// `memory`, reaches through the view `source` names, one for writing
     /// where `unordered`: an index adds to the byte through elements of one
-    /// byte, and through a table entry of elements a whole number of dwords
-    /// long it adds itself times their size; any other index stays one
-    /// into a structured view.
+    /// byte; through a view picked from the heap with no entry of the
+    /// program's, it adds itself times the stride the host's table gives
+    /// that slot; through a table entry of elements a whole number of
+    /// dwords long it adds itself times their size; any other index stays
+    /// one into a structured view.
     ///
     /// # Errors
     ///
     /// Refuses an index into elements of a size that is not a whole number
-    /// of dwords, and returns why the address or the view cannot be had.
+    /// of dwords, and returns why the address, the stride or the view
+    /// cannot be had.
     pub(super) fn raw_place(
         &mut self,
         op: &Op,
@@ -156,6 +159,20 @@ impl<'a> Attempt<'a> {
         let (index, mut offset) = self.address(op, memory)?;
         let stride = used.map_or(0, |binding| binding.stride);
         let table = matches!(source, Source::Loaded { .. }) && used.is_some();
+        let picked = match source {
+            Source::Loaded { load, first } if used.is_none() && self.heap_loaded(*load) => {
+                Some((*load, *first))
+            }
+            _ => None,
+        };
+        let index = if let (Some(index), Some((load, first))) = (index, picked) {
+            let stride = self.heap_stride(load, first)?;
+            let bytes = self.binary(Binary::Mul, index, stride);
+            offset = Some(self.plus(offset, bytes));
+            None
+        } else {
+            index
+        };
         let index = match index {
             Some(index) if stride == 1 => {
                 offset = Some(self.plus(offset, index));
