@@ -260,7 +260,7 @@ static TITLE_OBJECT: Object = Object::new("title", &TITLE_METHODS);
 static FEATURES_OBJECT: Object = Object::new("features", &FEATURES_METHODS);
 
 /// The invites area's object.
-static INVITES_OBJECT: Object = Object::new("invites", &INVITES_METHODS);
+static INVITATIONS_OBJECT: Object = Object::new("invites", &INVITES_METHODS);
 
 /// The events area's object.
 static EVENTS_OBJECT: Object = Object::new("events", &EVENTS_METHODS);
@@ -269,7 +269,7 @@ static EVENTS_OBJECT: Object = Object::new("events", &EVENTS_METHODS);
 pub(super) static INTERFACES: &[Interface] = &[
     (TITLE_PROVIDER, TITLE_IID, &TITLE_OBJECT),
     (FEATURES, FEATURES, &FEATURES_OBJECT),
-    (INVITES, INVITES, &INVITES_OBJECT),
+    (INVITES, INVITES, &INVITATIONS_OBJECT),
     (EVENTS, EVENTS, &EVENTS_OBJECT),
 ];
 

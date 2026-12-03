@@ -5,7 +5,7 @@
 use std::ffi::{c_char, c_void};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use super::{literal, lookup_allowed, loopback, loopback_name, refused, v4, v6};
+use super::{literal, lookup_allowed, loopback, names_this_machine, refused, v4, v6};
 use crate::ffi::{narrow, wide};
 
 /// `SOCKET_ERROR`.
@@ -250,7 +250,7 @@ unsafe extern "system" fn join_leaf(
 /// the error: unreachable for an address, not found for a name.
 fn name_vetted(name: Option<&str>) -> bool {
     let name = name.unwrap_or_default();
-    if loopback_name(name) {
+    if names_this_machine(name) {
         return true;
     }
     refused("connect by name", name);

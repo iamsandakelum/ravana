@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 
-use super::{loopback_name, refused};
+use super::{names_this_machine, refused};
 use crate::ffi::{set_last_error, wide};
 
 /// `ERROR_WINHTTP_CANNOT_CONNECT`.
@@ -32,7 +32,7 @@ unsafe extern "system" fn connect(
     reserved: u32,
 ) -> *mut c_void {
     let name = unsafe { wide(server) }.unwrap_or_default();
-    if !loopback_name(&name) {
+    if !names_this_machine(&name) {
         refused("http", &name);
         set_last_error(CANNOT_CONNECT);
         return std::ptr::null_mut();

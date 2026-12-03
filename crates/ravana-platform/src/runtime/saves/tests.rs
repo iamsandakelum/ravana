@@ -280,8 +280,8 @@ fn names() {
     }
 }
 
-/// The folders and manifests of the reference layout, as the `story-port`
-/// fixture holds them.
+/// The folders and manifests of the reference layout, as the fixture of
+/// saves in the older layout holds them.
 #[test]
 fn the_reference_layout() {
     assert_eq!(container_folder("Player"), "Player~333dc56ddffd8ea0");
@@ -845,22 +845,23 @@ fn saves_through_the_area() {
 }
 
 /// Copies the folder `from` with everything in it to `to`.
-fn copy_tree(from: &Path, to: &Path) {
+fn copy_folder(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap().flatten() {
         let target = to.join(entry.file_name());
         if entry.path().is_dir() {
-            copy_tree(&entry.path(), &target);
+            copy_folder(&entry.path(), &target);
         } else {
             fs::copy(entry.path(), &target).unwrap();
         }
     }
 }
 
-/// The `story-port` fixture, when `RAVANA_TEST_SAVES_FIXTURE` names its
-/// folder, reads back through the area from a copy: its two containers
-/// list with their blobs' sizes and each blob reads as the fixture holds
-/// it. The fixture itself is only read.
+/// The fixture of saves in the older layout, when
+/// `RAVANA_TEST_SAVES_FIXTURE` names its folder, reads back through the
+/// area from a copy: its two containers list with their blobs' sizes and
+/// each blob reads as the fixture holds it. The fixture itself is only
+/// read.
 #[test]
 fn the_story_fixture_reads_back() {
     let Some(fixture) = std::env::var_os("RAVANA_TEST_SAVES_FIXTURE") else {
@@ -872,7 +873,7 @@ fn the_story_fixture_reads_back() {
     let saves = fixture.join("7952987A").join("saves");
     let held = saves.join("0009000000000001").join(configuration);
     let root = tempfile::tempdir().unwrap();
-    copy_tree(&fixture.join("7952987A"), &root.path().join("7952987A"));
+    copy_folder(&fixture.join("7952987A"), &root.path().join("7952987A"));
     keep_under(root.path());
     let (code, provider) = open_provider(Some(c"00000000-0000-0000-0000-00007952987a"));
     assert_eq!(code, S_OK);

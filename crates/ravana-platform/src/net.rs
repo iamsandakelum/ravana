@@ -41,7 +41,7 @@ fn literal(name: &str) -> Option<IpAddr> {
 
 /// Whether the host name `name` is loopback: `localhost` in any case, or a
 /// loopback literal.
-fn loopback_name(name: &str) -> bool {
+fn names_this_machine(name: &str) -> bool {
     name.eq_ignore_ascii_case("localhost") || literal(name).is_some_and(loopback)
 }
 
