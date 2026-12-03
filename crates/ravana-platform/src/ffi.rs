@@ -1,9 +1,22 @@
 //! Reading and writing what the game passes to the functions it imports:
 //! its strings, its buffers and the last error it sees.
 
+/// Windows' own function `$name` of `$dll` as `$type`, looked up in
+/// System32 once; a missing one ends the process at its first call.
+macro_rules! system {
+    ($dll:expr, $name:expr, $type:ty) => {{
+        static ADDRESS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let address = *ADDRESS.get_or_init(|| crate::host::procedure($dll, $name).unwrap_or(0));
+        if address == 0 {
+            crate::ffi::missing($dll, $name);
+        }
+        unsafe { std::mem::transmute::<usize, $type>(address) }
+    }};
+}
+
 use std::ffi::{CStr, c_char};
 
-use windows::Win32::Foundation::{SetLastError, WIN32_ERROR};
+use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
 
 /// The longest string read from the game, in characters.
 const LONGEST: usize = 32_768;
@@ -14,13 +27,13 @@ pub(crate) const INSUFFICIENT_BUFFER: u32 = 122;
 /// `ERROR_MOD_NOT_FOUND`.
 pub(crate) const MOD_NOT_FOUND: u32 = 126;
 
-/// The UTF-16 string at `pointer`, up to its NUL; `None` for a null
+/// The UTF-16 units at `pointer`, up to its NUL; `None` for a null
 /// pointer.
 ///
 /// # Safety
 ///
 /// `pointer` must be null or point at a NUL-terminated UTF-16 string.
-pub(crate) unsafe fn wide(pointer: *const u16) -> Option<String> {
+pub(crate) unsafe fn wide_units(pointer: *const u16) -> Option<Vec<u16>> {
     if pointer.is_null() {
         return None;
     }
@@ -29,7 +42,18 @@ pub(crate) unsafe fn wide(pointer: *const u16) -> Option<String> {
         length += 1;
     }
     let units = unsafe { std::slice::from_raw_parts(pointer, length) };
-    Some(String::from_utf16_lossy(units))
+    Some(units.to_vec())
+}
+
+/// The UTF-16 string at `pointer`, up to its NUL; `None` for a null
+/// pointer.
+///
+/// # Safety
+///
+/// `pointer` must be null or point at a NUL-terminated UTF-16 string.
+pub(crate) unsafe fn wide(pointer: *const u16) -> Option<String> {
+    let units = unsafe { wide_units(pointer) }?;
+    Some(String::from_utf16_lossy(&units))
 }
 
 /// The narrow string at `pointer`, up to its NUL, read as UTF-8 where it
@@ -46,9 +70,28 @@ pub(crate) unsafe fn narrow(pointer: *const c_char) -> Option<String> {
     Some(text.to_string_lossy().into_owned())
 }
 
+/// The bytes of the narrow string at `pointer`, up to its NUL; `None` for
+/// a null pointer.
+///
+/// # Safety
+///
+/// `pointer` must be null or point at a NUL-terminated string.
+pub(crate) unsafe fn narrow_bytes(pointer: *const c_char) -> Option<Vec<u8>> {
+    if pointer.is_null() {
+        return None;
+    }
+    let text = unsafe { CStr::from_ptr(pointer) };
+    Some(text.to_bytes().to_vec())
+}
+
 /// Sets the game thread's last error.
 pub(crate) fn set_last_error(code: u32) {
     unsafe { SetLastError(WIN32_ERROR(code)) };
+}
+
+/// The calling thread's last error.
+pub(crate) fn last_error() -> u32 {
+    unsafe { GetLastError() }.0
 }
 
 /// Copies `units` into the game's buffer of `size` units at `buffer` as a
@@ -98,4 +141,10 @@ pub(crate) fn callers() -> String {
         })
         .collect::<Vec<_>>()
         .join(" < ")
+}
+
+/// Ends the process: Windows lacks a function the game needs.
+pub(crate) fn missing(dll: &str, name: &str) -> ! {
+    tracing::error!(dll, name, "Windows lacks a function the game needs");
+    std::process::abort()
 }

@@ -3,6 +3,7 @@
 //! quota), the arguments its `main` sees, and the late loader the runtime
 //! installs for DLLs the game loads while it runs.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -27,6 +28,22 @@ impl Record {
             .parent()
             .map_or_else(|| PathBuf::from("saves"), |root| root.join("saves"))
     }
+}
+
+/// The folder holding each title's storage and saves: `saves_switch`,
+/// the value of `RAVANA_SAVES`, when set and not empty (test runs keep
+/// the player's saves apart this way), else Ravana's data folder `data`.
+pub fn data_root(saves_switch: Option<OsString>, data: &Path) -> PathBuf {
+    saves_switch
+        .filter(|folder| !folder.is_empty())
+        .map_or_else(|| data.to_path_buf(), PathBuf::from)
+}
+
+/// The title's storage folder under `root`:
+/// `<root>\<TITLEID as 8 upper-case hex digits>\storage`. Its saves go to
+/// the sibling `saves`.
+pub fn storage_folder(root: &Path, title_id: u32) -> PathBuf {
+    root.join(format!("{title_id:08X}")).join("storage")
 }
 
 /// What a late load of a DLL came to.

@@ -145,7 +145,9 @@ impl Attempt<'_> {
             }
             return Some(Ok(()));
         }
-        if name == "v_readfirstlane_b32" && (self.waterfall_read(op) || self.alike_source(op)) {
+        if name == "v_readfirstlane_b32"
+            && (self.waterfall_read(op) || self.alike_source(op) || self.own_alike_read(op))
+        {
             return Some(self.own_lane(op));
         }
         if name == "v_readfirstlane_b32" && matches!(self.native.stage, Stage::Vs | Stage::Ps) {
@@ -461,6 +463,17 @@ impl Attempt<'_> {
         let guard = self.guard()?;
         self.write_vgpr(op, Register::vector(u16::from(register)), made, guard);
         Ok(())
+    }
+
+    /// Whether `op` reads the first lane of a VGPR value every lane of a
+    /// proven own-bit loop holds alike: the bits still to visit.
+    fn own_alike_read(&self, op: &Op) -> bool {
+        match op.fields.sources[0] {
+            Some(Field::Vector { register, .. }) => op
+                .read(Register::vector(u16::from(register)))
+                .is_some_and(|value| self.own_alike.contains(&value)),
+            _ => false,
+        }
     }
 
     /// Whether `op` is a waterfall loop's first-lane read, which the loop

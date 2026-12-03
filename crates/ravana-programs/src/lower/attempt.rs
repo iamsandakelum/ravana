@@ -238,6 +238,9 @@ pub(super) struct Attempt<'a> {
     /// How a console wave of 64 lanes runs as two host waves of 32; none
     /// where it does not.
     pub(super) halves: Option<Halves>,
+    /// The VGPR values every lane of a proven own-bit loop holds alike,
+    /// whose first-lane reads give the lane's own value.
+    pub(super) own_alike: FastSet<Value>,
     /// The blocks where code needed every lane of a console wave and did
     /// not have them.
     pub(super) needs: BTreeSet<usize>,
@@ -365,6 +368,7 @@ impl<'a> Attempt<'a> {
             modes: input.modes,
             wave: laid.wave,
             halves: laid.halves,
+            own_alike: FastSet::default(),
             needs: laid.needs,
             order: laid.order,
             every: OnceCell::new(),

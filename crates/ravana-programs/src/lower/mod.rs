@@ -79,6 +79,9 @@ mod mesh;
 mod operand;
 pub mod options;
 mod order;
+mod own_bits;
+#[cfg(test)]
+mod own_bits_tests;
 mod packed;
 #[cfg(test)]
 mod packed_tests;

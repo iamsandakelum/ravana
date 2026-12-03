@@ -126,7 +126,11 @@ fn definitions() -> [(&'static str, &'static [&'static str], Exports); 16] {
             ],
             crate::kernel::exports,
         ),
-        ("xgameruntime", &["xgameruntime.dll"], none),
+        (
+            "xgameruntime",
+            &["xgameruntime.dll"],
+            crate::runtime::exports,
+        ),
         ("gameinput", &["gameinput.dll"], none),
         ("d3d12x", &["d3d12_xs.dll"], none),
         ("audio", &["acphal.dll"], none),
@@ -134,7 +138,7 @@ fn definitions() -> [(&'static str, &'static [&'static str], Exports); 16] {
         ("xg", &["xg_xs.dll"], none),
         ("apu", &["xapu.dll"], none),
         ("media", &["mfplat.dll"], none),
-        ("dstorage", &["xcrdapi.dll"], none),
+        ("dstorage", &["xcrdapi.dll"], crate::dstorage::exports),
         (
             "files",
             &[
@@ -148,7 +152,7 @@ fn definitions() -> [(&'static str, &'static [&'static str], Exports); 16] {
                 "api-ms-win-crt-time-*",
                 "msvcp140.dll",
             ],
-            none,
+            crate::files::exports,
         ),
         (
             "lifecycle",
@@ -168,7 +172,7 @@ fn definitions() -> [(&'static str, &'static [&'static str], Exports); 16] {
                 "kernelbase.dll",
                 "api-ms-win-core-memory-*",
             ],
-            none,
+            crate::xmem::exports,
         ),
         (
             "xsystem",
