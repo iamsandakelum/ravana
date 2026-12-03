@@ -9,9 +9,12 @@ use super::attempt::{Attempt, Form};
 use super::scalar::field;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Predicate};
-use crate::front::ir::Op;
+use crate::front::ir::{Def, Op, Value};
+use crate::hash::FastSet;
+use crate::isa::Encoding;
 use crate::isa::effects::Register;
 use crate::isa::fields::Field;
+use crate::lanes::bdd::Node;
 use crate::native::{Stage, StageIo};
 
 /// Why a cross-lane operation of a program other than compute is refused.
@@ -34,6 +37,12 @@ const CROSS_LANE: [&str; 7] = [
 /// The lanes of a wave, less one, as a mask of a lane index.
 const LANE_MASK: u32 = 31;
 
+/// How many values a test of a value alike in every lane follows.
+const ALIKE_VALUES: usize = 4096;
+
+/// The registers of `EXEC`, which every vector operation reads.
+const EXEC_DWORDS: [Register; 2] = [Register::scalar(126), Register::scalar(127)];
+
 /// Whether `op` reads or writes other lanes: a cross-lane operation, a
 /// lane swizzle or permute through the data share, or a DPP read of
 /// source 0.
@@ -55,6 +64,9 @@ impl Attempt<'_> {
     pub(super) fn cross_lane(&mut self, op: &Op, name: &str) -> Option<Result<(), &'static str>> {
         if !CROSS_LANE.contains(&name) {
             return None;
+        }
+        if name == "v_readfirstlane_b32" && (self.waterfall_read(op) || self.alike_source(op)) {
+            return Some(self.own_lane(op));
         }
         if let Err(reason) = self.lanes_allowed() {
             return Some(Err(reason));
@@ -111,14 +123,6 @@ impl Attempt<'_> {
     /// Returns why the source or the guard is missing.
     fn read_first_lane(&mut self, op: &Op) -> Result<(), &'static str> {
         let value = self.dword(op, field(op, 0)?, 0)?;
-        let waterfall = op
-            .writes
-            .iter()
-            .any(|(_, written)| self.trace.waterfall.reads.contains(written));
-        if waterfall {
-            self.write_scalars(op, value);
-            return Ok(());
-        }
         let first = self.wave_operation(Operation::WaveReadLaneFirst, &[value]);
         let read = match self.guard()? {
             None => first,
@@ -189,6 +193,116 @@ impl Attempt<'_> {
         let guard = self.guard()?;
         self.write_vgpr(op, Register::vector(u16::from(register)), made, guard);
         Ok(())
+    }
+
+    /// Whether `op` is a waterfall loop's first-lane read, which the loop
+    /// run once with every lane's own value makes the lane's own value.
+    fn waterfall_read(&self, op: &Op) -> bool {
+        op.writes
+            .iter()
+            .any(|(_, written)| self.trace.waterfall.reads.contains(written))
+    }
+
+    /// Whether source 0 of `op` is a value alike in every lane of the
+    /// console wave, a VGPR's or not.
+    fn alike_source(&self, op: &Op) -> bool {
+        match op.fields.sources[0] {
+            Some(Field::Vector { register, .. }) => op
+                .read(Register::vector(u16::from(register)))
+                .is_some_and(|value| self.alike(value)),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Lowers a first-lane read `op` of a value alike in every lane: the
+    /// lane's own value, into the SGPRs without a guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the source is missing.
+    fn own_lane(&mut self, op: &Op) -> Result<(), &'static str> {
+        let value = self.dword(op, field(op, 0)?, 0)?;
+        self.write_scalars(op, value);
+        Ok(())
+    }
+
+    /// Whether `value` is alike in every lane of the console wave: every
+    /// value its VGPR sources reach, at most a bound of them, is a
+    /// scalar's, an input SGPR's, or the result of a vector operation no
+    /// guard narrows, with no lane shuffle or part-dword selection, that
+    /// reads no lane mask; such an operation writes every lane, so its
+    /// destination's old value does not count. The compiler keeps
+    /// wave-uniform data in VGPRs so and takes it back with
+    /// `v_readfirstlane_b32`.
+    fn alike(&self, value: Value) -> bool {
+        let mut seen = FastSet::default();
+        let mut pending = vec![value];
+        while let Some(value) = pending.pop() {
+            if !seen.insert(value) {
+                continue;
+            }
+            if seen.len() > ALIKE_VALUES {
+                return false;
+            }
+            let op = match self.defs.get(value.0 as usize) {
+                Some(Def::Input(register))
+                    if !register.is_vector() && *register != Register::SCC =>
+                {
+                    continue;
+                }
+                Some(&Def::Op { site, .. }) => {
+                    let ir = self.ir;
+                    match ir
+                        .blocks
+                        .get(site.block)
+                        .and_then(|block| block.ops.get(site.op))
+                    {
+                        Some(op) => (site, op),
+                        None => return false,
+                    }
+                }
+                _ => return false,
+            };
+            let (site, op) = op;
+            let name = op.machine.name();
+            match op.machine.encoding {
+                Encoding::Sop1
+                | Encoding::Sop2
+                | Encoding::Sopc
+                | Encoding::Sopk
+                | Encoding::Smem => {}
+                Encoding::Vop1 | Encoding::Vop2 | Encoding::Vop3 | Encoding::Vop3p => {
+                    let plain = op.fields.modifiers.dpp.is_none()
+                        && op.fields.modifiers.sdwa.is_none()
+                        && !name.starts_with("v_mbcnt")
+                        && !name.starts_with("v_cmpx")
+                        && !name.contains("lane");
+                    let guarded = self
+                        .lanes
+                        .guards
+                        .get(site.block)
+                        .and_then(|guards| guards.get(site.op))
+                        .copied()
+                        .flatten()
+                        .is_some_and(|node| node != Node::TRUE);
+                    if !plain || guarded {
+                        return false;
+                    }
+                    let written =
+                        |register: Register| op.writes.iter().any(|&(at, _)| at == register);
+                    for &(register, read) in &op.reads {
+                        if register.is_vector() && !written(register) {
+                            pending.push(read);
+                        } else if !EXEC_DWORDS.contains(&register) && self.is_mask(read) {
+                            return false;
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// Records `value` as every dword `op` writes, without a guard.

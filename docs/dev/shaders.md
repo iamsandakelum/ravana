@@ -1094,11 +1094,20 @@ program in waves of 32 lanes, each console wave one host wave:
 | Instruction | Lowering |
 |---|---|
 | `v_readlane_b32` | `WaveReadLaneAt` of the value at the lane source 1 names, modulo 32, into an SGPR without a guard |
-| `v_readfirstlane_b32` | the lane's own value for a waterfall loop's read; else `WaveReadLaneFirst`, or under a guard the first lane of its ballot, `FirstbitLo`, read with `WaveReadLaneAt`, into an SGPR without a guard |
+| `v_readfirstlane_b32` | the lane's own value for a waterfall loop's read or a value alike in every lane, in any stage and wave; else `WaveReadLaneFirst`, or under a guard the first lane of its ballot, `FirstbitLo`, read with `WaveReadLaneAt`, into an SGPR without a guard |
 | `v_writelane_b32` | the value in the lane source 1 names, the old value elsewhere, without a guard |
 | `v_mbcnt_lo_u32_b32` | the bits of the mask below the lane counted, plus source 1, under the guard |
 | `v_mbcnt_hi_u32_b32` | source 1, as no lane of a wave of 32 has high bits below it |
 | `v_permlane16_b32`, `v_permlanex16_b32` | source 0 of the lane of the row of 16, or of the other row for `x16`, that nibble (lane mod 16) of the selector in sources 1 and 2 picks, under the guard |
+
+A value is alike in every lane of the console wave when every value its
+VGPR sources reach is a scalar's, an input SGPR's, or the result of a
+vector operation no guard narrows, with no lane shuffle, part-dword
+selection or lane operation, that reads no lane mask; such an operation
+writes every lane, so its destination's old value does not count. The
+console's compiler keeps wave-uniform data in VGPRs and takes it back with
+`v_readfirstlane_b32`; that read is then the lane's own value and needs no
+other lane, which a program of any stage or wave may have.
 
 `shuffle.rs` lowers the permlanes and DPP, which reads source 0 of a
 vector operation from another lane: in a row of 16 by a quad permutation,
@@ -1440,7 +1449,9 @@ parameter row, of which the signature holds two channels, made from its
 vertex id, and pixel programs writing a render target from a pair the
 hardware interpolates and a provoking vertex's value, one discarding the
 lanes a guarded last export leaves out, through the validator tidied and
-untidied. Each refusal must name its reason.
+untidied, and a vertex program reading back the first lane of a value
+alike in every lane, whose first-lane read of its vertex id is refused.
+Each refusal must name its reason.
 
 The shared memory tests run a group of one 32-lane wave with 512 bytes of
 LDS. On WARP and on the card every lane must store what it reads of the

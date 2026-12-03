@@ -14,7 +14,7 @@ use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
 use crate::dxil::tests::signed;
 use crate::emit::console_signature::{ConsoleElement, ConsoleSignatures};
 use crate::emit::switches::Optimisation;
-use crate::encode::{LITERAL, code, exp, int, sopp, vgpr, vintrp, vop1, vopc};
+use crate::encode::{LITERAL, code, exp, int, sop1, sopp, vgpr, vintrp, vop1, vopc};
 use crate::native::{self, Output, PixelInput, Stage, StageIo, Usage, Vertex};
 use crate::prepare::prepare;
 
@@ -308,4 +308,36 @@ fn refuses_pixel_programs_it_cannot_take() {
             lowered(&pixel_program(&words), &pixel_signatures(inputs), false).unwrap_err();
         assert_eq!(refusal.reason, reason);
     }
+}
+
+/// A vertex program reading back the first lane of a VGPR holding a value
+/// alike in every lane, moved from an SGPR, takes the lane's own value
+/// and needs no other lane: it takes the validator; one reading the first
+/// lane of its vertex id is refused outside compute.
+#[test]
+fn first_lane_of_a_value_alike_in_every_lane() {
+    let read = |source: u32| {
+        [
+            vec![
+                sop1("s_mov_b32", 8, int(7)),
+                vop1("v_mov_b32", 5, 8),
+                vop1("v_readfirstlane_b32", 6, vgpr(source)),
+                vop1("v_mov_b32", 7, 6),
+            ],
+            exp(PARAMETER, 0x3, [7, 7, 7, 7], false, false).to_vec(),
+            exported(POSITION),
+            vec![sopp("s_endpgm", 0)],
+        ]
+        .concat()
+    };
+    let signatures = signatures();
+    let alike = vertex_program(&read(5), &[(1, false)]);
+    let output = lowered(&alike, &signatures, false).unwrap();
+    assert_eq!(
+        signed(&output.finished.container),
+        output.finished.container
+    );
+    let varying = vertex_program(&read(0), &[(1, false)]);
+    let refusal = lowered(&varying, &signatures, false).unwrap_err();
+    assert_eq!(refusal.reason, "a cross-lane operation outside compute");
 }
