@@ -27,13 +27,13 @@ const UNALLOCATED: &str = "LDS the program does not allocate";
 const OPERATION: &str = "an LDS operation";
 
 /// The barrier's mode bits: wait for the group.
-const WAIT: u32 = 1;
+pub(super) const WAIT: u32 = 1;
 
 /// The barrier's mode bits: fence views for writing.
 const UAV_FENCE: u32 = 2;
 
 /// The barrier's mode bits: fence the memory the group shares.
-const SHARED_FENCE: u32 = 8;
+pub(super) const SHARED_FENCE: u32 = 8;
 
 /// The message id of a mesh program's allocation request.
 const ALLOCATION: u16 = 9;
@@ -588,7 +588,11 @@ impl Attempt<'_> {
                         | Encoding::Flat
                 ) && (name.contains("store") || name.contains("atomic"))
             });
-        let mode = WAIT | SHARED_FENCE | if writes { UAV_FENCE } else { 0 };
+        self.group_wait(WAIT | SHARED_FENCE | if writes { UAV_FENCE } else { 0 });
+    }
+
+    /// The group's barrier of the mode bits `mode`, in the current block.
+    pub(super) fn group_wait(&mut self, mode: u32) {
         let int = self.out.types.int;
         let void = self.out.types.void;
         let function = self

@@ -6,8 +6,9 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_QUERY_TYPE_TIMESTAMP, D3D12_TEXTURE_COPY_LOCATION, D3D12_VERTEX_BUFFER_VIEW,
-    D3D12_VIEWPORT, ID3D12GraphicsCommandList,
+    D3D12_VIEWPORT, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList6,
 };
+use windows::core::Interface;
 
 use crate::{Buffer, ComputeProgram, DescriptorHeap, GraphicsProgram, SamplerHeap, Timestamps};
 
@@ -91,6 +92,29 @@ impl<'list> Commands<'list> {
                 StrideInBytes: stride,
             })
             .collect();
+        unsafe {
+            self.list
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        }
+        unsafe { self.list.IASetVertexBuffers(0, Some(&views)) };
+        self.set_area([width, height]);
+        unsafe { self.list.DrawInstanced(vertices, 1, 0, 0) };
+    }
+
+    /// Dispatches `groups` thread groups of the bound mesh program over
+    /// `area`, a width and height in pixels, with no render target bound,
+    /// so what its programs write to views is all they leave; nothing where
+    /// the list cannot dispatch mesh programs.
+    pub fn dispatch_mesh(&mut self, [x, y, z]: [u32; 3], area: [u32; 2]) {
+        self.set_area(area);
+        if let Ok(list) = self.list.cast::<ID3D12GraphicsCommandList6>() {
+            unsafe { list.DispatchMesh(x, y, z) };
+        }
+    }
+
+    /// Sets the viewport and scissor to `width` by `height` pixels and
+    /// binds no render target.
+    fn set_area(&mut self, [width, height]: [u32; 2]) {
         let float = |pixels: u32| f32::from(u16::try_from(pixels).unwrap_or(u16::MAX));
         let viewport = D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -107,15 +131,9 @@ impl<'list> Commands<'list> {
             right: edge(width),
             bottom: edge(height),
         };
-        unsafe {
-            self.list
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        }
-        unsafe { self.list.IASetVertexBuffers(0, Some(&views)) };
         unsafe { self.list.RSSetViewports(&[viewport]) };
         unsafe { self.list.RSSetScissorRects(&[scissor]) };
         unsafe { self.list.OMSetRenderTargets(0, None, false, None) };
-        unsafe { self.list.DrawInstanced(vertices, 1, 0, 0) };
     }
 
     /// Sets 32-bit root constants at root parameter `index`.

@@ -57,7 +57,7 @@ impl Transfer {
     /// The bytes the descriptor adds.
     const fn around(self) -> u32 {
         match self.around {
-            Around::Plain => 0,
+            Around::Plain | Around::Mesh => 0,
             Around::Constant(offset) => offset,
             Around::Computed => self.computed,
         }

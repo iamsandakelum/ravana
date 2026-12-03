@@ -978,8 +978,10 @@ fn mesh_lane() -> Vec<u32> {
 /// sets in every lane or none, the group's input, the arms of a branch on
 /// an SCC joined, and an accumulation into a value alike; these take the
 /// validator. A select by a compare of the lane, the arms of a branch on it
-/// joined, an accumulation into the lane and a sum reading it are refused,
-/// as its first lane may lie in the other host wave.
+/// joined, an accumulation into the lane and a sum reading it, read where
+/// every thread runs once, take it too, exchanged through the memory the
+/// group shares; a read inside the branch is refused, as only some threads
+/// run it.
 #[test]
 fn mesh_reads_first_lanes_of_values_alike_in_every_lane() {
     let alike = [
@@ -1057,9 +1059,31 @@ fn mesh_reads_first_lanes_of_values_alike_in_every_lane() {
     for body in varying {
         let mut native = mesh_program(&mesh_first_lane(body, 6), 128);
         native.wave64 = true;
-        let refusal = lowered(&native, &signatures, false).unwrap_err();
-        assert_eq!(refusal.reason, "a cross-lane operation outside compute");
+        for untidied in [false, true] {
+            let output = lowered(&native, &signatures, untidied).unwrap();
+            assert_eq!(
+                signed(&output.finished.container),
+                output.finished.container
+            );
+        }
     }
+    let inside = [
+        mesh_lane(),
+        vec![
+            vopc("v_cmp_gt_u32", int(16), 8),
+            vop1("v_mov_b32", 6, int(4)),
+            sop1("s_and_saveexec_b64", 12, VCC_LOW),
+            sopp("s_cbranch_execz", 2),
+            vop1("v_readfirstlane_b32", 14, vgpr(8)),
+            vop1("v_mov_b32", 6, 14),
+            sop2("s_or_b64", EXEC_LOW, EXEC_LOW, 12),
+        ],
+    ]
+    .concat();
+    let mut native = mesh_program(&mesh_first_lane(inside, 6), 128);
+    native.wave64 = true;
+    let refusal = lowered(&native, &signatures, false).unwrap_err();
+    assert_eq!(refusal.reason, "a cross-lane operation outside compute");
 }
 
 /// A mesh program in console waves of 64 lanes reading lane 2 of its

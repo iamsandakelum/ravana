@@ -175,6 +175,9 @@ pub(super) struct Extra<'a> {
 pub(super) enum Around {
     /// At the address.
     Plain,
+    /// At the address a mesh program finds in s12 and s13, its user data
+    /// starting at s8.
+    Mesh,
     /// At the address plus a constant.
     Constant(u32),
     /// At the address plus root constant 2.
@@ -182,12 +185,17 @@ pub(super) enum Around {
 }
 
 /// The words building a descriptor in s8 to s11 around the root view's
-/// address in s4 and s5, as `around` says.
+/// address in s4 and s5, or a mesh program's in s12 and s13, as `around`
+/// says.
 pub(super) fn descriptor(around: Around) -> Vec<u32> {
     let mut words = match around {
         Around::Plain => vec![
             sop1("s_mov_b32", DESCRIPTOR, 4),
             sop1("s_mov_b32", DESCRIPTOR + 1, 5),
+        ],
+        Around::Mesh => vec![
+            sop1("s_mov_b32", DESCRIPTOR, 12),
+            sop1("s_mov_b32", DESCRIPTOR + 1, 13),
         ],
         Around::Constant(offset) => vec![
             sop2("s_add_u32", DESCRIPTOR, 4, LITERAL),

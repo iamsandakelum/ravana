@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::ballot::{host_wave_read, reads_mask_number};
 use super::cross::reads_lanes;
+use super::exchange::reserve_exchanges;
 use super::joined::IndexJoin;
 use super::options::{HostFacts, LowerSwitches};
 use super::packed::{HalfRows, half_rows};
@@ -202,6 +203,9 @@ pub(super) struct Attempt<'a> {
     pub(super) input_halves: Vec<bool>,
     /// A mesh program's maxima and group.
     pub(super) mesh: Option<MeshOutputs>,
+    /// The first shared dword of each first-lane read a mesh program in
+    /// waves of 64 lanes exchanges, one a console wave, by site.
+    pub(super) exchanges: FastMap<Site, u32>,
     /// The mode each input element is interpolated in, once one is.
     pub(super) input_modes: Vec<Option<Mode>>,
     /// Whether the console holds each output element in 16 bits.
@@ -264,6 +268,8 @@ impl<'a> Attempt<'a> {
         if native.lds_bytes >= 4 {
             out.reserve_shared(native.lds_bytes / 4);
         }
+        let defs = ir.defs();
+        let exchanges = reserve_exchanges(&mut out, (ir, &prepared.lanes, &defs), mesh);
         let signatures = input.signatures;
         let (inputs, input_halves) = declared(&signatures.inputs);
         let (outputs, output_halves) = declared(&signatures.outputs);
@@ -292,13 +298,14 @@ impl<'a> Attempt<'a> {
             out,
             spilled: user_table::has_table(native),
             console_lanes,
-            defs: ir.defs(),
+            defs,
             values: vec![None; ir.values as usize + 1],
             spare: Value(ir.values),
             index_joins: Vec::new(),
             enable: None,
             input_modes: vec![None; input_halves.len()],
             mesh,
+            exchanges,
             input_halves,
             output_halves,
             primitive_halves,

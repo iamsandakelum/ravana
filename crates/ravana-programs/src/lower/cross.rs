@@ -105,6 +105,11 @@ impl Attempt<'_> {
         if name == "v_readfirstlane_b32" && matches!(self.native.stage, Stage::Vs | Stage::Ps) {
             return Some(self.host_first_lane(op));
         }
+        if name == "v_readfirstlane_b32"
+            && let Some(&first) = self.exchanges.get(&self.site)
+        {
+            return Some(self.exchanged_first_lane(op, first));
+        }
         if name == "v_readlane_b32"
             && matches!(self.native.stage, Stage::Vs | Stage::Ps)
             && self.host_lane_source(op)
@@ -605,7 +610,7 @@ impl Attempt<'_> {
     }
 
     /// Records `value` as every dword `op` writes, without a guard.
-    fn write_scalars(&mut self, op: &Op, value: dxil::Value) {
+    pub(super) fn write_scalars(&mut self, op: &Op, value: dxil::Value) {
         for &(_, written) in &op.writes {
             self.set(written, Form::Number(value));
         }

@@ -1,0 +1,317 @@
+//! Console waves of 64 lanes in mesh programs on WARP and the card: a
+//! first-lane read of a value that differs between lanes, in a block every
+//! thread of the group runs once, gives every lane its console wave's lane
+//! 0's value, each of a group's two console waves and each group its own,
+//! whether the value is made straight or joined after a branch some lanes
+//! take; a read inside that branch is refused.
+
+use ravana_d3d::{GraphicsProgram, RootParameter as Root, RootView};
+
+use super::card::{
+    Around, DESCRIPTOR, SLOT, USER_WORDS, VIEW_WORD, descriptor, dwords_of, filled, gpus, parameter,
+};
+use super::pixels::{element, lowered_stage, validated_stage};
+use crate::dxil::signature::{Interpolation, Semantic};
+use crate::dxil::tests::signed;
+use crate::emit::binding::ROOT_SPACE;
+use crate::emit::console_signature::ConsoleSignatures;
+use crate::encode::{
+    LITERAL, code, exp, int, mubuf, sop1, sop2, sopp, vgpr, vop1, vop2, vop3, vop3_three, vopc,
+};
+use crate::native::{self, Binding, Mesh, ResourceKind, RootKind, Stage, StageIo};
+
+/// The threads of a group: two console waves.
+const THREADS: u32 = 128;
+
+/// The groups dispatched.
+const GROUPS: u32 = 2;
+
+/// The VGPR a mesh program finds its group's first thread in.
+const GROUP: u32 = 5;
+
+/// The VGPR the value read back is made in.
+const VALUE: u32 = 6;
+
+/// The VGPR the value read back is stored from.
+const STORED: u32 = 7;
+
+/// The VGPR the console lane is made in.
+const LANE: u32 = 8;
+
+/// The VGPR the thread's flat id in its group is made in.
+const FLAT: u32 = 10;
+
+/// The VGPR the thread's index among all groups is made in.
+const THREAD: u32 = 11;
+
+/// The VGPR the thread's byte offset into the results is made in.
+const PLACE: u32 = 12;
+
+/// The SGPR a mesh program finds its wave's index in, in bits 24 to 27.
+const WAVE_INFO: u32 = 3;
+
+/// The SGPR the console wave's index is made in.
+const WAVE: u32 = 20;
+
+/// The SGPR the group's first thread is read into.
+const BASE: u32 = 24;
+
+/// The SGPR the first lane's value is read into.
+const READ: u32 = 21;
+
+/// The SGPR pair a branch saves `EXEC` in.
+const SAVED: u32 = 22;
+
+/// The SGPR code of VCC's low dword.
+const VCC_LOW: u32 = 106;
+
+/// The SGPR code of `EXEC`'s low dword.
+const EXEC_LOW: u32 = 126;
+
+/// The inline constant -1.
+const MINUS_ONE: u32 = 193;
+
+/// The export target of the position.
+const POSITION: u32 = 12;
+
+/// The export target of the primitive.
+const PRIMITIVE: u32 = 20;
+
+/// The export target of render target 0.
+const TARGET: u32 = 0;
+
+/// The lanes below which a branch's lanes run it.
+const BELOW: u32 = 16;
+
+/// The words of a mesh program putting its console lane, flat id, index
+/// among all groups and byte offset in their VGPRs, running `body`, reading
+/// back the first lane of [`VALUE`] and storing it at its offset, then
+/// exporting a position and a triangle.
+fn mesh_words(body: &[u32]) -> Vec<u32> {
+    [
+        descriptor(Around::Mesh),
+        vec![sop2("s_bfe_u32", WAVE, WAVE_INFO, LITERAL), 0x0004_0018],
+        vop3("v_mbcnt_lo_u32_b32", LANE, MINUS_ONE, int(0)).to_vec(),
+        vop3("v_mbcnt_hi_u32_b32", LANE, MINUS_ONE, vgpr(LANE)).to_vec(),
+        vop3_three("v_lshl_add_u32", FLAT, WAVE, int(6), vgpr(LANE)).to_vec(),
+        vec![
+            vop1("v_readfirstlane_b32", BASE, vgpr(GROUP)),
+            vop2("v_add_nc_u32", THREAD, BASE, FLAT),
+            vop2("v_lshlrev_b32", PLACE, int(2), THREAD),
+        ],
+        body.to_vec(),
+        vec![
+            vop1("v_readfirstlane_b32", READ, vgpr(VALUE)),
+            vop1("v_mov_b32", STORED, READ),
+        ],
+        mubuf("buffer_store_dword", STORED, PLACE, DESCRIPTOR, int(0), 0).to_vec(),
+        vec![
+            vop1("v_mov_b32", 1, int(0)),
+            vop1("v_mov_b32", 2, int(0)),
+            vop1("v_mov_b32", 3, int(0)),
+            vop1("v_mov_b32", 4, LITERAL),
+            1.0_f32.to_bits(),
+        ],
+        exp(POSITION, 0xF, [1, 2, 3, 4], true, false).to_vec(),
+        vec![vop1("v_mov_b32", STORED, LITERAL), 1 << 10 | 2 << 20],
+        exp(PRIMITIVE, 0x1, [7, 7, 7, 7], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat()
+}
+
+/// A mesh program of [`THREADS`] threads in console waves of 64 lanes
+/// running `words`, reading its root view's address in s12 and s13 as a
+/// buffer for writing.
+fn mesh_program(words: &[u32]) -> native::Program {
+    native::Program {
+        stage: Stage::Ms,
+        wave64: true,
+        vgprs: 16,
+        sgprs: 32,
+        lds_bytes: 0,
+        layout: vec![
+            parameter(RootKind::Constants, 0, 4, 0),
+            parameter(RootKind::Descriptor, VIEW_WORD, 2, SLOT),
+        ],
+        bindings: vec![Binding {
+            kind: ResourceKind::Uav,
+            root: RootKind::Descriptor,
+            table_offset: 0,
+            lower_bound: 0,
+            stride: 1,
+            descriptor_dwords: 4,
+            user_data: VIEW_WORD,
+            slot: SLOT,
+        }],
+        io: StageIo::Mesh(Mesh {
+            outputs: Vec::new(),
+            clip_control: 0,
+            threads: THREADS,
+            most_vertices: 3,
+            most_primitives: 1,
+            topology: 2,
+            user_sgprs: 16,
+        }),
+        code: code(words),
+    }
+}
+
+/// The signatures of the mesh program: its position.
+fn mesh_signatures() -> ConsoleSignatures {
+    ConsoleSignatures {
+        inputs: Vec::new(),
+        outputs: vec![element(
+            "SV_Position",
+            Semantic::Position,
+            Interpolation::Undefined,
+        )],
+        primitives: Vec::new(),
+    }
+}
+
+/// A pixel program writing render target 0 and nothing else.
+fn quiet_pixel() -> crate::lower::LowerOutput {
+    let words = [
+        exp(TARGET, 0xF, [1, 1, 1, 1], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let native = native::Program {
+        stage: Stage::Ps,
+        wave64: true,
+        vgprs: 16,
+        sgprs: 16,
+        lds_bytes: 0,
+        layout: Vec::new(),
+        bindings: Vec::new(),
+        io: StageIo::Pixel {
+            inputs: Vec::new(),
+            input_address: 2,
+            shader_control: 0,
+            patches: Vec::new(),
+        },
+        code: code(&words),
+    };
+    let signatures = ConsoleSignatures {
+        inputs: Vec::new(),
+        outputs: vec![element(
+            "SV_Target",
+            Semantic::Target,
+            Interpolation::Undefined,
+        )],
+        primitives: Vec::new(),
+    };
+    validated_stage(&native, &signatures)
+}
+
+/// The dword each thread stores when `body` runs in [`GROUPS`] groups, as
+/// WARP and the card give them.
+fn ran(body: &[u32]) -> Vec<Vec<u32>> {
+    let mesh = validated_stage(&mesh_program(&mesh_words(body)), &mesh_signatures());
+    let pixel = quiet_pixel();
+    let parameters = [
+        Root::Constants {
+            register: 0,
+            count: USER_WORDS,
+        },
+        Root::View {
+            kind: RootView::Uav,
+            register: u32::from(SLOT),
+            space: ROOT_SPACE,
+        },
+    ];
+    let bytes = usize::try_from(4 * THREADS * GROUPS).unwrap();
+    gpus()
+        .into_iter()
+        .map(|mut gpu| {
+            let program = GraphicsProgram::mesh(
+                &gpu,
+                &signed(&mesh.finished.container),
+                &signed(&pixel.finished.container),
+                &parameters,
+                false,
+            )
+            .unwrap();
+            let buffer = filled(&gpu, &[], bytes);
+            let constants = [0; USER_WORDS as usize];
+            gpu.run(|commands| {
+                commands.use_graphics(&program);
+                commands.graphics_root_constants(0, &constants);
+                commands.graphics_root_uav(1, &buffer);
+                commands.dispatch_mesh([GROUPS, 1, 1], [16, 16]);
+            })
+            .unwrap();
+            dwords_of(&buffer, bytes)
+        })
+        .collect()
+}
+
+/// The index among all groups of the first lane of thread `thread`'s
+/// console wave.
+const fn first_of(thread: u32) -> u32 {
+    thread & !63
+}
+
+/// The words of a branch the lanes below [`BELOW`] take, putting their
+/// index among all groups in [`VALUE`] where the others keep 4.
+fn branching(inside: &[u32]) -> Vec<u32> {
+    let mut words = vec![
+        vop1("v_mov_b32", VALUE, int(4)),
+        vopc("v_cmp_gt_u32", int(BELOW), LANE),
+        sop1("s_and_saveexec_b64", SAVED, VCC_LOW),
+    ];
+    let skipped = [
+        vec![vop1("v_mov_b32", VALUE, vgpr(THREAD))],
+        inside.to_vec(),
+    ]
+    .concat();
+    words.push(sopp(
+        "s_cbranch_execz",
+        i16::try_from(skipped.len()).unwrap(),
+    ));
+    words.extend(skipped);
+    words.push(sop2("s_or_b64", EXEC_LOW, EXEC_LOW, SAVED));
+    words
+}
+
+/// Each thread's value, three times its index among all groups plus one,
+/// read back from its console wave's first lane: every lane reads that of
+/// the lowest thread of its console wave.
+#[test]
+fn mesh_waves_read_their_first_lane() {
+    let body = [
+        vop2("v_mul_u32_u24", VALUE, int(3), THREAD),
+        vop2("v_add_nc_u32", VALUE, int(1), VALUE),
+    ];
+    for dwords in ran(&body) {
+        for (thread, &got) in (0..).zip(&dwords) {
+            assert_eq!(got, 3 * first_of(thread) + 1, "thread {thread}");
+        }
+    }
+}
+
+/// A value the lanes below 16 set to their index in a branch and the
+/// others keep, read back after the branch joins: every lane reads its
+/// console wave's lowest thread's index, which took the branch.
+#[test]
+fn mesh_waves_read_their_first_lane_after_a_branch() {
+    for dwords in ran(&branching(&[])) {
+        for (thread, &got) in (0..).zip(&dwords) {
+            assert_eq!(got, first_of(thread), "thread {thread}");
+        }
+    }
+}
+
+/// A first-lane read inside the branch, its value kept, is refused: only
+/// some threads run it, so the group cannot wait there.
+#[test]
+fn refuses_first_lanes_read_in_a_branch() {
+    let inside = [
+        vop1("v_readfirstlane_b32", READ, vgpr(VALUE)),
+        vop1("v_mov_b32", VALUE, READ),
+    ];
+    let words = mesh_words(&branching(&inside));
+    let refusal = lowered_stage(&mesh_program(&words), &mesh_signatures()).unwrap_err();
+    assert_eq!(refusal.reason, "a cross-lane operation outside compute");
+}

@@ -35,6 +35,9 @@ mod double;
 #[cfg(test)]
 mod double_tests;
 mod exact;
+mod exchange;
+#[cfg(test)]
+mod exchange_tests;
 mod float;
 #[cfg(test)]
 mod float_tests;
