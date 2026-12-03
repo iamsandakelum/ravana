@@ -1,16 +1,19 @@
 //! The fresh translation over the corpus. Each container whose program the
 //! front end takes is translated for this machine's card, every PC program
 //! made goes through the validator, and its size is set beside the old
-//! translator's for the same container. The reference's shader cache,
-//! when its folder is named, gives the sizes of the programs it holds, by
-//! stage.
+//! translator's for the same container; the programs the ladder gives on
+//! a rung past the plain emission are counted by rung. The reference's
+//! shader cache, when its folder is named, gives the sizes of the programs
+//! it holds, by stage.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
 use ravana_d3d::sign_dxil;
-use ravana_programs::emit::translate::{Options, TranslateError, translate};
+use ravana_programs::emit::ladder::Rung;
+use ravana_programs::emit::switches::LadderSwitches;
+use ravana_programs::emit::translate::{Options, TranslateError, translate_ranked};
 use ravana_programs::lower::options::float_forms::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
 use ravana_programs::lower::options::{HostFacts, LowerSwitches};
 use ravana_programs::native;
@@ -49,6 +52,9 @@ pub(crate) struct Lowered {
     /// Programs lowered with a form some lane may see differ from the
     /// console's, by why.
     inexact: BTreeMap<&'static str, u64>,
+    /// Programs lowered on a rung of the ladder past the plain one, by the
+    /// rung's name.
+    rungs: BTreeMap<&'static str, u64>,
     /// Programs the front end could not prepare, by why.
     unprepared: BTreeMap<String, u64>,
     /// Programs the lowering panicked on.
@@ -77,6 +83,9 @@ impl Lowered {
         }
         for (why, count) in other.inexact {
             *self.inexact.entry(why).or_default() += count;
+        }
+        for (rung, count) in other.rungs {
+            *self.rungs.entry(rung).or_default() += count;
         }
         for (why, count) in other.unprepared {
             *self.unprepared.entry(why).or_default() += count;
@@ -108,15 +117,16 @@ impl Lowered {
                 ..HostFacts::default()
             },
             switches: LowerSwitches::default(),
+            ladder: LadderSwitches::default(),
         };
-        let outcome = std::panic::catch_unwind(|| translate(data, &options));
-        let translated = match outcome {
-            Ok(Ok(translated)) => translated,
-            Ok(Err(TranslateError::Refused(refusal))) => {
+        let outcome = std::panic::catch_unwind(|| translate_ranked(data, &options));
+        let (translated, rung) = match outcome {
+            Ok((Ok(translated), rung)) => (translated, rung),
+            Ok((Err(TranslateError::Refused(refusal)), _)) => {
                 *self.refused.entry(refusal.reason).or_default() += 1;
                 return;
             }
-            Ok(Err(error)) => {
+            Ok((Err(error), _)) => {
                 *self.unprepared.entry(error.to_string()).or_default() += 1;
                 return;
             }
@@ -127,6 +137,9 @@ impl Lowered {
         };
         for &why in &translated.finished.inexact {
             *self.inexact.entry(why).or_default() += 1;
+        }
+        if let Some(rung) = rung.filter(|&rung| rung != Rung::Plain) {
+            *self.rungs.entry(rung.name()).or_default() += 1;
         }
         let container = translated.finished.container;
         match sign_dxil(&container) {
@@ -261,6 +274,9 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
     }
     for (why, count) in &lowered.inexact {
         let _ = writeln!(out, "  inexact: {why} {count}");
+    }
+    for (rung, count) in &lowered.rungs {
+        let _ = writeln!(out, "  ladder: {rung} {count}");
     }
     for message in &lowered.messages {
         let _ = writeln!(out, "  invalid: {message}");

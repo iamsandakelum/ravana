@@ -120,6 +120,8 @@ mod vector_tests;
 #[cfg(test)]
 mod waterfall_tests;
 mod weights;
+#[cfg(test)]
+mod widen_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 

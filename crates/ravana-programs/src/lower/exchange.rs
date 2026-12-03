@@ -5,12 +5,15 @@
 //! the group runs exactly once, on every path from the entry to an end and
 //! on no cycle, and for a first-lane read one every lane of its console
 //! wave runs, is read so: the lane read stores its value in the read's
-//! dword of its console wave, the group waits, and every lane loads it.
+//! dword of its console wave, the group waits, and every lane loads it. A
+//! mesh program's whole-wave section in such a block exchanges its halves'
+//! values through two dwords of its console wave.
 
 use super::attempt::Attempt;
 use super::lds::{SHARED_FENCE, WAIT};
 use super::scalar::field;
-use crate::dxil::{Binary, Predicate};
+use super::section::starts_section;
+use crate::dxil::{self, Binary, Predicate};
 use crate::emit::program::Program as Builder;
 use crate::front::ir::{Def, Op, Program, Site};
 use crate::hash::FastMap;
@@ -27,6 +30,15 @@ const WAVE_SHIFT: u32 = 6;
 
 /// The bits of a thread's flat id that are its console lane.
 const LANE_BITS: u32 = 63;
+
+/// The lanes of a host wave holding half of a console wave.
+const HALF: u32 = 32;
+
+/// The shift from a thread's flat id to its half of all the group's.
+const HALF_SHIFT: u32 = 5;
+
+/// The bits of a thread's flat id that are its lane in its half.
+const HALF_BITS: u32 = 31;
 
 /// The first shared dword of each lane read the program `ir`, in waves of
 /// 64 lanes and of a group of `threads`, exchanges, reserved in `out` one a
@@ -45,6 +57,37 @@ pub(super) fn reserve_exchanges(
         .into_iter()
         .filter_map(|site| Some((site, out.reserve_shared(waves)?)))
         .collect()
+}
+
+/// The first shared dword of each whole-wave section the program `ir`, in
+/// waves of 64 lanes and of a group of `threads`, starts in a block every
+/// thread of the group runs exactly once, reserved in `out` two a console
+/// wave, by the site of its start; none for a program in waves of 32 or
+/// without a group.
+pub(super) fn reserve_sections(
+    out: &mut Builder,
+    (ir, lanes): (&Program, &LaneForm),
+    threads: Option<[u32; 3]>,
+) -> FastMap<Site, u32> {
+    let Some(threads) = threads.filter(|_| ir.wave64) else {
+        return FastMap::default();
+    };
+    let dwords = 2 * console_waves(threads);
+    let once = once_everywhere(&lanes.exits);
+    let mut found = FastMap::default();
+    for (block, code) in ir.blocks.iter().enumerate() {
+        if !once.get(block).copied().unwrap_or(false) {
+            continue;
+        }
+        for (place, op) in code.ops.iter().enumerate() {
+            if starts_section(op)
+                && let Some(first) = out.reserve_shared(dwords)
+            {
+                found.insert(Site { block, op: place }, first);
+            }
+        }
+    }
+    found
 }
 
 /// The console waves of a group of `threads`.
@@ -193,5 +236,60 @@ impl Attempt<'_> {
         let read = self.out.module.load(self.current, pointer, false);
         self.write_scalars(op, read);
         Ok(())
+    }
+
+    /// The values of `mine` the two halves of a mesh thread's console wave
+    /// of 64 lanes hold, the lower half's first, each host wave holding one
+    /// half, through the two shared dwords of its console wave from `first`
+    /// on: each half's first lane stores its value in its half's dword, the
+    /// group waits, and every lane loads both. A console wave the group has
+    /// no upper half of takes the lower half's for it. Where `again`, the
+    /// dwords having served before, the group first waits for every lane
+    /// to have loaded them.
+    pub(super) fn exchanged_halves(
+        &mut self,
+        mine: dxil::Value,
+        first: u32,
+        again: bool,
+    ) -> [dxil::Value; 2] {
+        if again {
+            self.group_wait(WAIT | SHARED_FENCE);
+        }
+        let flat = self.flat_id();
+        let shift = self.int(WAVE_SHIFT);
+        let wave = self.binary(Binary::LShr, flat, shift);
+        let one = self.int(1);
+        let pair = self.binary(Binary::Shl, wave, one);
+        let first = self.int(first);
+        let lower = self.binary(Binary::Add, first, pair);
+        let upper = self.binary(Binary::Add, lower, one);
+        let half_shift = self.int(HALF_SHIFT);
+        let above = self.binary(Binary::LShr, flat, half_shift);
+        let half = self.masked(above, 1);
+        let own = self.binary(Binary::Add, lower, half);
+        let shared = self.out.shared();
+        let zero = self.int(0);
+        let pointer = self.out.module.element(self.current, shared, &[zero, own]);
+        let lane = self.masked(flat, HALF_BITS);
+        let leads = self.compare(Predicate::Eq, lane, zero);
+        self.guarded(Some(leads), |attempt| {
+            attempt.out.module.store(attempt.current, pointer, mine);
+        });
+        self.group_wait(WAIT | SHARED_FENCE);
+        let [lower, upper] = [lower, upper].map(|at| {
+            let pointer = self.out.module.element(self.current, shared, &[zero, at]);
+            self.out.module.load(self.current, pointer, false)
+        });
+        let threads = self.mesh.map_or(CONSOLE_WAVE, |outputs| {
+            outputs.threads.iter().map(|&count| count.max(1)).product()
+        });
+        let tail = threads % CONSOLE_WAVE;
+        if tail == 0 || tail > HALF {
+            return [lower, upper];
+        }
+        let last = self.int(threads / CONSOLE_WAVE);
+        let alone = self.compare(Predicate::Eq, wave, last);
+        let upper = self.select(alone, lower, upper);
+        [lower, upper]
     }
 }

@@ -41,6 +41,11 @@ pub(super) const DIVERGENT: &str = "a lane mask exchanged where not every lane r
 /// allocation idiom, is refused.
 pub(super) const HALF_WAVE: &str = "a lane mask read as data in a half-wave";
 
+/// The instructions local waves read a mask as a number for, by name's
+/// start, as the allocation idiom does: a count, the first lane and the
+/// count below a lane.
+const LOCAL_READS: [&str; 3] = ["s_bcnt1_i32_", "s_ff1_i32_", "v_mbcnt_"];
+
 /// The low dword of EXEC.
 const EXEC_LOW: Register = Register::scalar(EXEC as u16);
 
@@ -158,13 +163,20 @@ impl Attempt<'_> {
     /// not yet lowered or depending on its own number; a mask with bits for
     /// lanes that do not run where it was written, unless every lane runs
     /// there and the halves exchange; one the halves would exchange where
-    /// not every lane runs, its block needed; one read in local waves; and
-    /// returns why its lane boolean cannot be had.
+    /// not every lane runs, its block needed; one read in local waves by
+    /// other than a count, the first lane or the count below a lane, unless
+    /// they take every mask per host wave; and returns why its lane boolean
+    /// cannot be had.
     fn console_ballot_of(&mut self, value: Value) -> Result<dxil::Value, &'static str> {
         let (low, high) = match self.lanes.highs.get(&value) {
             Some(&low) => (low, true),
             None => (value, false),
         };
+        let name = self.ir.op(self.site).machine.name();
+        let local_read = LOCAL_READS.iter().any(|read| name.starts_with(read));
+        if self.modes.local && self.halves.is_some() && !self.modes.local_any && !local_read {
+            return Err(HALF_WAVE);
+        }
         if let Some(words) = self.host_ballots.get(&low) {
             return Ok(words[usize::from(high)]);
         }
@@ -178,9 +190,6 @@ impl Attempt<'_> {
                 self.needs.insert(written);
             }
             return Err(ELSEWHERE);
-        }
-        if self.modes.local && self.halves.is_some() && !self.modes.local_any {
-            return Err(HALF_WAVE);
         }
         if exchanging && !every {
             return Err(self.need(written.unwrap_or_default(), DIVERGENT));
