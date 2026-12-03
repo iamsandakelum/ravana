@@ -695,9 +695,9 @@ primitive id. The tests fail on each of eighteen bugs planted in the stage.
 
 `lower/` turns a program the front end has readied into the PC program,
 through the builder above. So far it takes compute programs, their control
-flow, the scalar ALU, the vector ALU's integer and float operations and
-moves, and raw buffer accesses through the title's root views; any other
-instruction is turned away by its name.
+flow, the scalar ALU, the vector ALU's integer, float, 16-bit and packed
+operations and moves, and raw buffer accesses through the title's root
+views; any other instruction is turned away by its name.
 
 The blocks are walked in reverse postorder, and each machine instruction is
 emitted in turn into the PC block made for its console block. Every value of
@@ -858,10 +858,74 @@ show, or one with a nonzero constant; where only one factor is bounded, only
 it is tested for 0. With `ZERO_SIGN`, a product with a nonzero constant
 tests only the other factor.
 
-Compares, 16-bit and packed operations, conversions to and from doubles and
-single halves, the other float operations such as `v_ldexp_f32` and
-`v_frexp_mant_f32`, and the cross-lane operations are refused by name for
-now, and DPP as "a DPP lane shuffle".
+**Halves.** `half.rs` lowers the 16-bit and packed operations. A 16-bit
+source is the low half of its dword, or the high half where `op_sel` or an
+SDWA word selection picks it; selecting a byte refuses as "a byte of a 16-bit
+operand". A float inline constant is a half there (0.5 is `0x3800`), so its
+high half is 0. A float half is widened exactly and worked as a float, its
+absolute value taken and then negated as the modifiers say; the result is
+scaled by the output modifier, clamped, and rounded once to a half. A
+product of halves is exact as a float, and a float holds twice a half's bits
+and two more, so a sum or difference rounded to a float first still rounds
+to nearest even as it would at once. The half goes to the destination's low
+half, or to its high half where `op_sel`'s destination bit or an SDWA word
+selection says. The other half is kept unless SDWA's fill clears it, and a
+byte destination refuses as "a byte of a 16-bit result".
+
+| Operations | As lowered |
+|---|---|
+| `v_add_f16`, `v_sub_f16`, `v_subrev_f16`, `v_mul_f16` | the float operation |
+| `v_max_f16`, `v_min_f16`, `v_max3_f16`, `v_min3_f16`, `v_med3_f16` | as the float forms above, with the same host facts |
+| `v_fma_f16`, `v_fmac_f16` | the host's multiply-add; `v_fmac_f16` adds the destination's half that `op_sel` names |
+| `v_rcp_f16`, `v_sqrt_f16`, `v_rsq_f16`, `v_log_f16`, `v_exp_f16` and the roundings | the host's |
+| `v_fract_f16` | the largest half below 1 where the host's fraction would round to 1 |
+| `v_sin_f16`, `v_cos_f16` | of turns, as the float forms |
+| `v_cvt_f16_u16`, `v_cvt_f16_i16` | the 16-bit integer as a half; source modifiers refuse |
+| `v_cvt_f32_f16`, `v_cvt_f16_f32` | widened exactly, or rounded |
+| `v_cvt_u16_f16`, `v_cvt_i16_f16` | saturated, toward zero, 0 for a NaN |
+| `v_cvt_norm_u16_f16`, `v_cvt_norm_i16_f16` | worked in integers and rounded to nearest even, as the console does; as floats the product would round first |
+| `v_add_nc_u16`, `v_sub_nc_u16`, `v_mul_lo_u16`, the shifts, `v_max_u16`, `v_min_u16`, `v_max_i16`, `v_min_i16` | the low 16 bits, shifts by the first source's low four bits; modifiers refuse as on the 32-bit integer operations |
+
+By default a 16-bit float result takes the host's conversion,
+`legacyF32ToF16`, which rounds toward zero on NVIDIA, so an inexact result
+can be one step below the console's in its last place. The `f16_nearest`
+switch rounds to nearest even instead, as the console does: from the half
+toward zero and the next one up, whichever is nearer. It adds a few
+instructions to every such operation. Packed results and the mixed
+multiply-adds take the host's conversion either way.
+
+**Packed operations.** A `v_pk_` operation makes both halves of its dword.
+Each half of the result reads source k's half that bit k of `op_sel` picks
+for the low result and of `op_sel_hi` for the high one; neg negates the low
+result's operands and `neg_hi` the high one's.
+
+- The float forms, `v_pk_add_f16`, `v_pk_mul_f16`, `v_pk_max_f16`,
+  `v_pk_min_f16`, `v_pk_fma_f16` and `v_pk_fmac_f16`, read inline floats as
+  halves and clamp with the host's saturate. `v_pk_fmac_f16` adds the
+  destination's same half and refuses a constant operand.
+- The integer forms, sums, differences, low products, multiply-adds, shifts,
+  maxima and minima, read an inline float as its float's bits. Clamp
+  refuses as "integer result modifiers" and a negation as "integer operand
+  modifiers".
+- `v_fma_mix_f32`, `v_fma_mixlo_f16` and `v_fma_mixhi_f16` are the host's
+  multiply-add of three sources, each a float or, where `op_sel_hi` says,
+  the half `op_sel` picks, its absolute value taken where `neg_hi` says and
+  then negated where neg says. The `lo` and `hi` forms round to the half
+  they name and keep the other.
+- `v_pack_b32_f16` packs the two halves `op_sel` picks, their modifiers
+  taken on the bits; clamp or an output modifier refuses.
+
+NVIDIA's driver folds a multiply-add whose factor and addend are both
+constant zeros to 0, even for an infinite or NaN operand, and drops a
+constant +0 addend, so -0 × 4 + 0 gives -0 where the console gives +0.
+Console code meets this only through constant zeros, such as the high half
+of an inline constant that `op_sel` picks; the tests keep clear of it.
+
+Compares, conversions to and from doubles, the other float operations such
+as `v_ldexp_f32` and `v_frexp_mant_f32`, the 16-bit and packed operations
+not named above, such as `v_mad_u16`, `v_ldexp_f16` and the dot products of
+halves, and the cross-lane operations are refused by name for now, and DPP
+as "a DPP lane shuffle".
 
 **Buffers.** `buffer.rs` lowers `buffer_load_dword` to `_dwordx4` and
 `buffer_store_dword` to `_dwordx4` through the resource the trace says the
@@ -941,3 +1005,18 @@ division helpers with tiny, huge, zero and infinite operands. Folded on
 constants, the VCC bit of `v_div_scale_f32` and `v_div_fixup_f32` must be
 the model's. A size test checks that each host form shortens the program
 where it stands in, and each refusal must name its reason.
+
+The half tests run every 16-bit and packed operation on WARP and on the
+card the same way. The lanes begin with edges of the 16-bit integers and of
+halves (zeros of both signs, infinities, NaNs, the largest half, the least
+normal and subnormal ones, the halves either side of 1), then every pair
+from a pool of 34 halves, then seeded random dwords. A rounded result may be the host's toward zero or to nearest
+even; with `f16_nearest`, only to nearest even. Reciprocals, roots,
+logarithms and powers are held within a few steps, sines and cosines as the
+float ones. The 16-bit integer operations, `v_pack_b32_f16` and the
+normalized conversions also fold on constants to the model's answer.
+Further cases cover both encodings with every modifier, sources and results
+in either half, SDWA's word selections and fills, `op_sel`, `op_sel_hi`,
+neg and `neg_hi`, the accumulating forms, the mixed multiply-adds with
+sources of both kinds, and halves of floats about the largest half, the
+least one and the ties beside 1; each refusal must name its reason.

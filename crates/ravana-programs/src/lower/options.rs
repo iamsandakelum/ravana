@@ -39,6 +39,9 @@ pub struct LowerSwitches {
     /// Whether every join feeding a join an instruction reads must have a
     /// value too, not only the joins read.
     pub strict_joins: bool,
+    /// Whether 16-bit float results round to nearest even, as the
+    /// console's do, rather than by the host's conversion.
+    pub f16_nearest: bool,
 }
 
 impl Default for LowerSwitches {
@@ -47,6 +50,7 @@ impl Default for LowerSwitches {
             optimisation: Optimisation::DEFAULT,
             loop_limit: LoopLimit::DEFAULT,
             strict_joins: false,
+            f16_nearest: false,
         }
     }
 }

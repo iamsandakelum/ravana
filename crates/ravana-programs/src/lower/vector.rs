@@ -1,7 +1,7 @@
 //! The vector ALU: what an operation gives each lane, written to the lanes
-//! its guard holds in. An operation the float table takes reads floats;
-//! any other reads integers, the byte or word SDWA selects when it selects
-//! one. A result goes where SDWA's destination selection puts it, and a
+//! its guard holds in. An operation the 16-bit and packed table takes reads
+//! halves; one the float table takes reads floats; any other reads
+//! integers, the byte or word SDWA selects when it selects one. A result goes where SDWA's destination selection puts it, and a
 //! carry out is the lane's bit of the carry mask. A move restoring a
 //! scalar saved in a lane gives that scalar, and the relative moves pick
 //! their registers by M0.
@@ -30,7 +30,7 @@ const LANE_SHUFFLE: &str = "a DPP lane shuffle";
 const SIGN_FILL: u8 = 1;
 
 /// The SDWA destination fill that keeps the register's other bits.
-const KEEP_FILL: u8 = 2;
+pub(super) const KEEP_FILL: u8 = 2;
 
 /// What an integer operation gives a lane.
 #[derive(Debug)]
@@ -71,8 +71,8 @@ impl Attempt<'_> {
     /// Lowers the vector ALU instruction `op`: a move restoring a scalar
     /// saved in a lane gives it; a compare and a DPP shuffle are refused;
     /// the relative moves and the swap move registers; any other operation
-    /// is the float table's or the integer table's, its result written
-    /// under the guard.
+    /// is the 16-bit and packed table's, the float table's or the integer
+    /// table's, its result written under the guard.
     ///
     /// # Errors
     ///
@@ -96,6 +96,9 @@ impl Attempt<'_> {
             "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32" => return self.relative(op, name),
             "v_swap_b32" => return self.swap(op),
             _ => {}
+        }
+        if let Some(done) = self.narrow(op, name) {
+            return done;
         }
         let produced = match self.float(op, name) {
             Some(made) => made?,
@@ -129,7 +132,7 @@ impl Attempt<'_> {
     /// # Errors
     ///
     /// Refuses a destination other than VGPRs, by the instruction's name.
-    fn produce(
+    pub(super) fn produce(
         &mut self,
         op: &Op,
         produced: Produced,
@@ -372,7 +375,7 @@ impl Attempt<'_> {
 
 /// Refuses an absolute value or negation of source `index` in
 /// `modifiers`.
-fn as_integer(modifiers: Modifiers, index: usize) -> Result<(), &'static str> {
+pub(super) fn as_integer(modifiers: Modifiers, index: usize) -> Result<(), &'static str> {
     if (modifiers.abs | modifiers.neg) & (1 << index) == 0 {
         Ok(())
     } else {

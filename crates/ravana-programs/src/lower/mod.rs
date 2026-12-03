@@ -16,12 +16,17 @@ mod buffer;
 mod buffer_tests;
 #[cfg(test)]
 mod card;
+#[cfg(test)]
+mod checks;
 mod descriptor;
 mod exact;
 mod float;
 #[cfg(test)]
 mod float_tests;
 mod flow;
+mod half;
+#[cfg(test)]
+mod half_tests;
 mod inputs;
 mod integer;
 mod lanes;

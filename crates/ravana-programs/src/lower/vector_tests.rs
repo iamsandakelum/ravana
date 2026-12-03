@@ -13,6 +13,7 @@ use super::card::{
     LANES, LOADED, MINUS_ONE, STORED, UAV_VIEW, gpus, lane_program, lanes_ran, lowered, validated,
     viewing,
 };
+use super::checks::{INTEGER_MODIFIERS, INTEGER_RESULT};
 use super::tests::{constant_of, walked_on};
 use crate::encode::{
     DPP, LITERAL, Random, SDWA, find, int, sdwa, sop1, vgpr, vop1, vop2, vop3, vop3_carry,
@@ -59,12 +60,6 @@ const MASK_AS_DATA: &str = "a lane mask read as data";
 
 /// Why a lane mask held as a number is refused.
 const OPAQUE_MASK: &str = "a lane mask held as a number";
-
-/// Why an integer source with modifiers is refused.
-const INTEGER_MODIFIERS: &str = "integer operand modifiers";
-
-/// Why an integer result with modifiers is refused.
-const INTEGER_RESULT: &str = "integer result modifiers";
 
 /// The table's integer operations of one dword that fold.
 const TABLE: &[&str] = &[

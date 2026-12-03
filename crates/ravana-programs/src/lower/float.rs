@@ -264,7 +264,14 @@ impl Attempt<'_> {
 
     /// The float result `made` of `op` scaled by its output modifier, then
     /// clamped to [0, 1] when it says so, as its bits.
-    fn finished(&mut self, op: &Op, made: dxil::Value) -> dxil::Value {
+    pub(super) fn finished(&mut self, op: &Op, made: dxil::Value) -> dxil::Value {
+        let modified = self.modified(op, made);
+        self.bits_of(modified)
+    }
+
+    /// The float result `made` of `op` scaled by its output modifier, then
+    /// clamped to [0, 1] when it says so.
+    pub(super) fn modified(&mut self, op: &Op, made: dxil::Value) -> dxil::Value {
         let modifiers = op.fields.modifiers;
         let factor = match modifiers.omod {
             1 => Some(TWO),
@@ -279,12 +286,11 @@ impl Attempt<'_> {
             }
             None => made,
         };
-        let clamped = if modifiers.clamp {
+        if modifiers.clamp {
             self.float_unary(Operation::Saturate, scaled)
         } else {
             scaled
-        };
-        self.bits_of(clamped)
+        }
     }
 
     /// What the float operation `float` of `op` gives a lane, before the
@@ -459,7 +465,12 @@ impl Attempt<'_> {
 
     /// The float `x` as source `index`'s bits in `modifiers` make it: its
     /// absolute value, then negated.
-    fn signed(&mut self, x: dxil::Value, modifiers: Modifiers, index: usize) -> dxil::Value {
+    pub(super) fn signed(
+        &mut self,
+        x: dxil::Value,
+        modifiers: Modifiers,
+        index: usize,
+    ) -> dxil::Value {
         let bit = 1 << index;
         let magnitude = if modifiers.abs & bit == 0 {
             x

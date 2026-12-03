@@ -41,6 +41,12 @@ const FLOATS: [u32; 9] = [
     0x3E22_F983,
 ];
 
+/// The halves of the float inline constants from source code 240 on, as a
+/// 16-bit float operation reads them.
+const HALVES: [u32; 9] = [
+    0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118,
+];
+
 /// The dword inline source `code` gives: 0 to 64 from 128, -1 to -16 from
 /// 193, the float constants from 240; none for any other code.
 pub(super) fn inline(code: u16) -> Option<u32> {
@@ -84,6 +90,27 @@ impl Attempt<'_> {
                 .ok_or(SPECIAL),
             Field::Literal(constant) | Field::Immediate(constant) => Ok(self.int(constant)),
             Field::Attribute { .. } => Err(ATTRIBUTE),
+        }
+    }
+
+    /// The dword the source `field` of `op` gives a 16-bit float operation:
+    /// as [`Attempt::dword`] gives it, but a float inline constant is the
+    /// half in its low bits, 0 above.
+    ///
+    /// # Errors
+    ///
+    /// As [`Attempt::dword`].
+    pub(super) fn half_dword(
+        &mut self,
+        op: &Op,
+        field: Field,
+    ) -> Result<dxil::Value, &'static str> {
+        match field {
+            Field::Inline(code @ 240..=248) => HALVES
+                .get(usize::from(code) - 240)
+                .map(|&half| self.int(half))
+                .ok_or(SPECIAL),
+            _ => self.dword(op, field, 0),
         }
     }
 

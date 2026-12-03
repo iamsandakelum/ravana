@@ -2,9 +2,9 @@
 //! do not give at once, spelled out in them: maximum and minimum with -0
 //! below +0, the median with a NaN among its operands, the fraction below
 //! 1, the legacy product, sine and cosine of turns, halves rounded toward
-//! zero and the division helpers. Where the host facts say the host's own
-//! operations agree, they stand in. A NaN is tested on the bits, as
-//! drivers fold an unordered comparison away.
+//! zero and to nearest even, and the division helpers. Where the host facts
+//! say the host's own operations agree, they stand in. A NaN is tested on
+//! the bits, as drivers fold an unordered comparison away.
 
 use super::attempt::Attempt;
 use super::float::{HALF, NEGATIVE_ZERO, ONE};
@@ -23,6 +23,22 @@ const INFINITY: u32 = 0x7F80_0000;
 
 /// The largest float below 1.
 const BELOW_ONE: u32 = 0x3F7F_FFFF;
+
+/// The float from which a fraction rounds to 1 as a half: 1 - 2^-12.
+const HALF_ROUNDS_UP: u32 = 0x3F7F_F000;
+
+/// The largest half below 1, as a float: 1 - 2^-11.
+const HALF_BELOW_ONE: u32 = 0x3F7F_E000;
+
+/// The bits of a half but its sign.
+const HALF_MAGNITUDE: u32 = 0x7FFF;
+
+/// The bits of a half's infinity.
+const HALF_INFINITY: u32 = 0x7C00;
+
+/// The bits of 2^16, the bound past the largest half from which a float
+/// rounds to infinity.
+const HALF_BOUND: u32 = 0x4780_0000;
 
 /// The bits of 0.25.
 const QUARTER: u32 = 0x3E80_0000;
@@ -149,9 +165,23 @@ impl Attempt<'_> {
         if self.host.float_forms & FRACT != 0 {
             return made;
         }
-        let one = self.float_constant(ONE);
-        let below = self.float_constant(BELOW_ONE);
-        let over = self.compare(Predicate::Oge, made, one);
+        self.kept_below(made, ONE, BELOW_ONE)
+    }
+
+    /// The console's fraction of the widened half `x`: the host's, but the
+    /// largest half below 1 where that would round to 1 as a half; never
+    /// the host's alone.
+    pub(super) fn half_fraction(&mut self, x: dxil::Value) -> dxil::Value {
+        let made = self.float_unary(Operation::Frc, x);
+        self.kept_below(made, HALF_ROUNDS_UP, HALF_BELOW_ONE)
+    }
+
+    /// `made`, or the float with bits `below` where `made` is at least the
+    /// float with bits `limit`.
+    fn kept_below(&mut self, made: dxil::Value, limit: u32, below: u32) -> dxil::Value {
+        let limit = self.float_constant(limit);
+        let below = self.float_constant(below);
+        let over = self.compare(Predicate::Oge, made, limit);
         self.select(over, below, made)
     }
 
@@ -248,29 +278,72 @@ impl Attempt<'_> {
     /// the host's conversion, one step toward zero where it rounded away,
     /// which also makes an overflow the largest finite half.
     pub(super) fn toward_zero(&mut self, x: dxil::Value) -> dxil::Value {
+        let half = self.narrowed(x);
+        let back = self.widened(half);
+        let [given, made] = [x, back].map(|value| self.float_unary(Operation::FAbs, value));
+        let away = self.compare(Predicate::Ogt, made, given);
+        let one = self.int(1);
+        let lower = self.binary(Binary::Sub, half, one);
+        self.select(away, lower, half)
+    }
+
+    /// The float `x` as a half in a dword's low bits, rounded to nearest,
+    /// ties to even, whatever the host's conversion does: the half toward
+    /// zero or the next one away, whichever is nearer, the next one where
+    /// both are as near and the first is odd. Past the largest half the
+    /// next one counts as 2^16, so 65520 and above become infinity.
+    pub(super) fn nearest_half(&mut self, x: dxil::Value) -> dxil::Value {
+        let lower = self.toward_zero(x);
+        let one = self.int(1);
+        let upper = self.binary(Binary::Add, lower, one);
+        let [below, beyond] = [lower, upper].map(|half| {
+            let wide = self.widened(half);
+            self.float_unary(Operation::FAbs, wide)
+        });
+        let top = self.masked(upper, HALF_MAGNITUDE);
+        let infinity = self.int(HALF_INFINITY);
+        let overflows = self.compare(Predicate::Eq, top, infinity);
+        let bound = self.float_constant(HALF_BOUND);
+        let above = self.select(overflows, bound, beyond);
+        let size = self.float_unary(Operation::FAbs, x);
+        let under = self.binary(Binary::FSub, size, below);
+        let over = self.binary(Binary::FSub, above, size);
+        let nearer = self.compare(Predicate::Olt, over, under);
+        let level = self.compare(Predicate::Oeq, over, under);
+        let parity = self.masked(lower, 1);
+        let zero = self.int(0);
+        let odd = self.compare(Predicate::Ne, parity, zero);
+        let tie = self.binary(Binary::And, level, odd);
+        let up = self.binary(Binary::Or, nearer, tie);
+        self.select(up, upper, lower)
+    }
+
+    /// The float `x` as a half in a dword's low bits, by the host's
+    /// conversion.
+    pub(super) fn narrowed(&mut self, x: dxil::Value) -> dxil::Value {
         let int = self.out.types.int;
         let float = self.out.types.float;
         let narrow = self
             .out
             .module
             .operation(Operation::LegacyF32ToF16, float, int, &[float]);
-        let half =
-            self.out
-                .module
-                .call_operation(self.current, narrow, Operation::LegacyF32ToF16, &[x]);
+        self.out
+            .module
+            .call_operation(self.current, narrow, Operation::LegacyF32ToF16, &[x])
+    }
+
+    /// The half in the low bits of the dword `half`, widened exactly to a
+    /// float.
+    pub(super) fn widened(&mut self, half: dxil::Value) -> dxil::Value {
+        let int = self.out.types.int;
+        let float = self.out.types.float;
         let widen = self
             .out
             .module
             .operation(Operation::LegacyF16ToF32, float, float, &[int]);
-        let back =
-            self.out
-                .module
-                .call_operation(self.current, widen, Operation::LegacyF16ToF32, &[half]);
-        let [given, made] = [x, back].map(|value| self.float_unary(Operation::FAbs, value));
-        let away = self.compare(Predicate::Ogt, made, given);
-        let one = self.int(1);
-        let lower = self.binary(Binary::Sub, half, one);
-        self.select(away, lower, half)
+        self.out
+            .module
+            .call_operation(self.current, widen, Operation::LegacyF16ToF32, &[half])
     }
 
     /// `v_div_scale_f32` of `op`'s value, denominator and numerator, the

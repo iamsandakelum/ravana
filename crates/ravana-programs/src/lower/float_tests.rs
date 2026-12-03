@@ -11,48 +11,15 @@
 //! helpers with the mask they make, folded where they fold, what the host
 //! forms save, and what is refused, by reason.
 
-use std::f64::consts::TAU;
-
-use ravana_d3d::Gpu;
-use ravana_d3d::probe::Vendor;
-
-use super::LowerOutput;
-use super::card::{
-    LANES, LOADED, STORED, UAV_VIEW, gpus, lane_program, lanes_ran, lowered, lowered_for,
-    validated_for, viewing,
+use super::card::{LOADED, STORED, lowered, lowered_for};
+use super::checks::{
+    A, B, C, Case, D, GROUP, INTEGER_MODIFIERS, INTEGER_RESULT, Mods, NEGATIVE_ZERO, NVIDIA, RDNA,
+    Want, among, check_all, check_folded, extreme, floats, half_toward_zero, host, is_nan, medians,
+    narrow, program, turned,
 };
-use super::options::HostFacts;
-use super::options::float_forms::{FRACT, LEGACY, MAX_MIN, MED3, ZERO_SIGN};
-use super::tests::{constant_of, walked_on};
 use crate::encode::{
-    Random, SDWA, find, int, sdwa, sop1, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three, vop3p,
+    Random, SDWA, int, sdwa, sop1, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three,
 };
-use crate::isa::effects::Register;
-use crate::native;
-
-/// The float forms an NVIDIA host's operations stand for.
-const NVIDIA: u32 = MAX_MIN | LEGACY | MED3 | ZERO_SIGN;
-
-/// The float forms an RDNA host's operations stand for.
-const RDNA: u32 = MAX_MIN | LEGACY | MED3 | FRACT;
-
-/// The lanes of one group.
-const GROUP: usize = LANES as usize;
-
-/// The lanes of a case whose stores are folded.
-const FOLDED: usize = 20;
-
-/// The source field of a lane's first dword.
-const A: u32 = vgpr(LOADED);
-
-/// The source field of a lane's second dword.
-const B: u32 = vgpr(LOADED + 1);
-
-/// The source field of a lane's third dword.
-const C: u32 = vgpr(LOADED + 2);
-
-/// The source field of a lane's fourth dword.
-const D: u32 = vgpr(LOADED + 3);
 
 /// The first VGPR of those a case writes and does not store.
 const SCRATCH: u32 = 12;
@@ -96,9 +63,6 @@ const SDWA_NEGATE_FIRST: u32 = 1 << 20;
 /// The SDWA bit taking source 1's absolute value.
 const SDWA_ABS_SECOND: u32 = 1 << 29;
 
-/// The bits of -0.0.
-const NEGATIVE_ZERO: u32 = 0x8000_0000;
-
 /// The bits of a quiet NaN, standing for any NaN.
 const QUIET_NAN: u32 = 0x7FC0_0000;
 
@@ -110,15 +74,6 @@ const SCALE_UP: u32 = 0x5F80_0000;
 
 /// The bits of 2^-64.
 const SCALE_DOWN: u32 = 0x1F80_0000;
-
-/// How far a sine or cosine may be from the true one.
-const TURN_ERROR: f32 = 3.8e-6;
-
-/// Why an integer source with modifiers is refused.
-const INTEGER_MODIFIERS: &str = "integer operand modifiers";
-
-/// Why an integer result with modifiers is refused.
-const INTEGER_RESULT: &str = "integer result modifiers";
 
 /// Why a lane mask held as a number is refused.
 const OPAQUE_MASK: &str = "a lane mask held as a number";
@@ -193,243 +148,6 @@ const DIVISIONS: [[f32; 4]; 20] = [
     [-1e38, -1e38, 1e-30, 3.0],
 ];
 
-/// What a lane must store in a dword.
-#[derive(Debug, Clone, Copy)]
-enum Want {
-    /// These bits, any NaN for a NaN.
-    Bits(u32),
-    /// Any of these, any NaN for a NaN: where the host may round once or
-    /// twice, or a zero clamped keep its sign.
-    Among([u32; 4]),
-    /// A float at most this many steps from this one: a NaN for a NaN, an
-    /// infinity for itself and either zero for a zero.
-    Near(f32, u32),
-    /// A float at most this far from this one: a NaN for a NaN and an
-    /// infinity for itself.
-    Within(f32, f32),
-    /// Two halves, each these bits or any NaN for a NaN.
-    Halves(u32),
-}
-
-impl Want {
-    /// The float `x`, any NaN for a NaN.
-    fn of(x: f32) -> Self {
-        Self::Bits(x.to_bits())
-    }
-
-    /// Whether the dword `got` is as wanted.
-    fn takes(self, got: u32) -> bool {
-        match self {
-            Self::Bits(bits) => got == bits || is_nan(bits) && is_nan(got),
-            Self::Among(values) => values.into_iter().any(|bits| Self::Bits(bits).takes(got)),
-            Self::Near(want, steps) => near(want, f32::from_bits(got), |made| {
-                ordered(want).abs_diff(ordered(made)) <= u64::from(steps)
-            }),
-            Self::Within(want, by) => {
-                near(want, f32::from_bits(got), |made| (made - want).abs() <= by)
-            }
-            Self::Halves(bits) => [0, 16].into_iter().all(|at| {
-                let [wanted, made] = [bits, got].map(|dword| (dword >> at) & 0xFFFF);
-                wanted == made || is_half_nan(wanted) && is_half_nan(made)
-            }),
-        }
-    }
-}
-
-/// Whether `got` is `want` when both are numbers and `close` takes it: a
-/// NaN only for a NaN and an infinity only for itself.
-fn near(want: f32, got: f32, close: impl Fn(f32) -> bool) -> bool {
-    if want.is_nan() || got.is_nan() {
-        return want.is_nan() && got.is_nan();
-    }
-    if want.is_infinite() || got.is_infinite() {
-        return want.to_bits() == got.to_bits();
-    }
-    close(got)
-}
-
-/// The place of `x` among the floats, both zeros at 0.
-fn ordered(x: f32) -> i64 {
-    let magnitude = i64::from(x.to_bits() & 0x7FFF_FFFF);
-    if x.is_sign_negative() {
-        -magnitude
-    } else {
-        magnitude
-    }
-}
-
-/// Whether the float bits `bits` are a NaN.
-fn is_nan(bits: u32) -> bool {
-    bits & 0x7FFF_FFFF > 0x7F80_0000
-}
-
-/// Whether the half bits `bits` are a NaN.
-fn is_half_nan(bits: u32) -> bool {
-    bits & 0x7FFF > 0x7C00
-}
-
-/// Any of `values`, one to four of them.
-fn among(values: &[u32]) -> Want {
-    if let [one] = *values {
-        return Want::Bits(one);
-    }
-    let mut four = [values[0]; 4];
-    for (place, &value) in four.iter_mut().zip(values) {
-        *place = value;
-    }
-    Want::Among(four)
-}
-
-/// The modifiers of a long encoding.
-#[derive(Debug, Clone, Copy, Default)]
-struct Mods {
-    /// The sources whose absolute value is taken, one bit each.
-    abs: u32,
-    /// The sources negated after that, one bit each.
-    neg: u32,
-    /// Whether the result is clamped to [0, 1].
-    clamp: bool,
-    /// The output modifier: ×2, ×4 or ×0.5 for 1, 2 or 3.
-    omod: u32,
-}
-
-impl Mods {
-    /// No modifiers.
-    const NONE: Self = Self {
-        abs: 0,
-        neg: 0,
-        clamp: false,
-        omod: 0,
-    };
-
-    /// Clamp alone.
-    const CLAMP: Self = Self {
-        clamp: true,
-        ..Self::NONE
-    };
-
-    /// The words of a long encoding with these modifiers set: abs from bit
-    /// 8 and clamp at bit 15 of the first; the output modifier from bit 27
-    /// and neg from bit 29 of the second.
-    fn on(self, [head, tail]: [u32; 2]) -> Vec<u32> {
-        vec![
-            head | (self.abs << 8) | (u32::from(self.clamp) << 15),
-            tail | (self.omod << 27) | (self.neg << 29),
-        ]
-    }
-
-    /// The float `x` as source `index` reads it: its absolute value, then
-    /// negated.
-    fn source(self, x: f32, index: u32) -> f32 {
-        let size = if (self.abs >> index) & 1 == 1 {
-            x.abs()
-        } else {
-            x
-        };
-        if (self.neg >> index) & 1 == 1 {
-            -size
-        } else {
-            size
-        }
-    }
-
-    /// What the result `x` may become: scaled by the output modifier,
-    /// then clamped, a NaN to 0 and a zero with either sign.
-    fn finished(self, x: f32) -> Vec<u32> {
-        let scaled = match self.omod {
-            1 => x * 2.0,
-            2 => x * 4.0,
-            3 => x * 0.5,
-            _ => x,
-        };
-        if !self.clamp {
-            vec![scaled.to_bits()]
-        } else if scaled.is_nan() {
-            vec![0]
-        } else if scaled == 0.0 {
-            vec![0, NEGATIVE_ZERO]
-        } else {
-            vec![scaled.clamp(0.0, 1.0).to_bits()]
-        }
-    }
-
-    /// What the result `x` must become, as [`Mods::finished`] says.
-    fn plain(self, x: f32) -> Want {
-        among(&self.finished(x))
-    }
-
-    /// What the host's multiply-add of `a`, `b` and `c` may give, rounded
-    /// once or twice, then finished.
-    fn fused(self, a: f32, b: f32, c: f32) -> Want {
-        self.either(a.mul_add(b, c), a * b + c)
-    }
-
-    /// What the result `x` or `y` may become, each finished.
-    fn either(self, x: f32, y: f32) -> Want {
-        let mut values = self.finished(x);
-        for value in self.finished(y) {
-            if !values.contains(&value) {
-                values.push(value);
-            }
-        }
-        among(&values)
-    }
-}
-
-/// What the instructions a case runs must store in a lane, from its
-/// dwords.
-type Expect = Box<dyn Fn([u32; 4]) -> [Want; 4]>;
-
-/// Instructions run once a lane's four dwords are in VGPRs 2 to 5 and
-/// VGPRs 6 to 9 hold the fourth, the lanes they run in, and what each must
-/// then store from VGPRs 6 to 9.
-struct Case {
-    /// What it checks.
-    label: &'static str,
-    /// Its instructions.
-    body: Vec<u32>,
-    /// Each lane's dwords.
-    lanes: Vec<[u32; 4]>,
-    /// What a lane stores.
-    expect: Expect,
-}
-
-impl Case {
-    /// The case `label` running `body` in `lanes`, each storing what
-    /// `expect` says of its dwords.
-    fn dwords(
-        label: &'static str,
-        body: Vec<u32>,
-        lanes: Vec<[u32; 4]>,
-        expect: impl Fn([u32; 4]) -> [Want; 4] + 'static,
-    ) -> Self {
-        Self {
-            label,
-            body,
-            lanes,
-            expect: Box::new(expect),
-        }
-    }
-
-    /// The case `label` running `body` in `lanes`, each storing what
-    /// `expect` says of its dwords taken as floats.
-    fn new(
-        label: &'static str,
-        body: Vec<u32>,
-        lanes: Vec<[u32; 4]>,
-        expect: impl Fn([f32; 4]) -> [Want; 4] + 'static,
-    ) -> Self {
-        Self::dwords(label, body, lanes, move |lane| {
-            expect(lane.map(f32::from_bits))
-        })
-    }
-}
-
-/// The dwords of four floats.
-fn floats(lane: [f32; 4]) -> [u32; 4] {
-    lane.map(f32::to_bits)
-}
-
 /// `edges`, then lanes of `pool`'s floats in other and other orders, up to
 /// two groups at least and a whole number of them.
 fn lanes_of(pool: &[f32], edges: &[[f32; 4]]) -> Vec<[u32; 4]> {
@@ -481,43 +199,10 @@ fn integer_lanes() -> Vec<[u32; 4]> {
     lanes
 }
 
-/// The console's maximum, or minimum, of `x` and `y`: a NaN loses to a
-/// number, and -0 orders below +0.
-fn extreme(max: bool, x: f32, y: f32) -> f32 {
-    if x.is_nan() {
-        return y;
-    }
-    if y.is_nan() {
-        return x;
-    }
-    if x == 0.0 && y == 0.0 {
-        let negative = if max {
-            x.is_sign_negative() && y.is_sign_negative()
-        } else {
-            x.is_sign_negative() || y.is_sign_negative()
-        };
-        return if negative { -0.0 } else { 0.0 };
-    }
-    if max { x.max(y) } else { x.min(y) }
-}
-
-/// The console's median of `three`: with NaNs among them the least of the
-/// others, a NaN when all are; else the middle one; a zero of either sign
-/// where zeros of both signs meet.
+/// The console's median of `three`, as [`medians`] gives it.
 fn median(three: [f32; 3]) -> Want {
-    let mut numbers: Vec<f32> = three.into_iter().filter(|value| !value.is_nan()).collect();
-    numbers.sort_by(f32::total_cmp);
-    let made = match numbers.len() {
-        0 => f32::NAN,
-        3 => numbers[1],
-        _ => numbers[0],
-    };
-    let signs = [0, NEGATIVE_ZERO].map(|zero| three.iter().any(|value| value.to_bits() == zero));
-    if made == 0.0 && signs == [true, true] {
-        among(&[0, NEGATIVE_ZERO])
-    } else {
-        Want::of(made)
-    }
+    let made: Vec<u32> = medians(three).into_iter().map(f32::to_bits).collect();
+    among(&made)
 }
 
 /// The legacy product of `x` and `y`: +0 where either is 0.
@@ -549,30 +234,14 @@ fn fraction(x: f32) -> f32 {
     }
 }
 
-/// The console's sine, or cosine, of `x` turns: whole turns taken off
-/// exactly, a zero kept; exactly +0 at half a turn for the sine or a
-/// quarter for the cosine, and the sine of a zero that zero.
+/// The console's sine, or cosine, of `x` turns, as [`turned`] gives it.
 fn turns(x: f32, cosine: bool) -> Want {
-    if !x.is_finite() {
-        return Want::Bits(QUIET_NAN);
+    let (made, error) = turned(x, cosine);
+    if error == 0.0 {
+        Want::of(made)
+    } else {
+        Want::Within(made, error)
     }
-    let part = if x == 0.0 { x } else { x - x.round_ties_even() };
-    let exact: f32 = if cosine { 0.25 } else { 0.5 };
-    if part.abs().to_bits() == exact.to_bits() {
-        return Want::Bits(0);
-    }
-    if x == 0.0 && !cosine {
-        return Want::of(x);
-    }
-    let angle = f64::from(part) * TAU;
-    let made = if cosine { angle.cos() } else { angle.sin() };
-    Want::Within(narrow(made), TURN_ERROR)
-}
-
-/// The double `x` rounded to a float.
-#[expect(clippy::cast_possible_truncation, reason = "a double to a float")]
-fn narrow(x: f64) -> f32 {
-    x as f32
 }
 
 /// The base-2 logarithm of `x`, near enough.
@@ -621,32 +290,6 @@ fn unsigned_float(a: u32, mods: Mods) -> Want {
         low
     };
     mods.either(a as f32, twice)
-}
-
-/// The half nearest `x` toward zero, as bits: an overflow the largest
-/// half, an infinity one and a NaN one.
-fn half_toward_zero(x: f32) -> u32 {
-    let bits = x.to_bits();
-    let sign = (bits >> 16) & 0x8000;
-    let magnitude = bits & 0x7FFF_FFFF;
-    if magnitude > 0x7F80_0000 {
-        return sign | 0x7E00;
-    }
-    if magnitude == 0x7F80_0000 {
-        return sign | 0x7C00;
-    }
-    let exponent = (magnitude >> 23).cast_signed() - 127;
-    let mantissa = (magnitude & 0x7F_FFFF) | 0x80_0000;
-    let half = if exponent > 15 {
-        0x7BFF
-    } else if exponent >= -14 {
-        ((exponent + 15).cast_unsigned() << 10) | ((magnitude >> 13) & 0x3FF)
-    } else if exponent >= -24 {
-        mantissa >> (-exponent - 1).cast_unsigned()
-    } else {
-        0
-    };
-    sign | half
 }
 
 /// `held` with byte `picker & 3` the float `x` rounded to nearest even
@@ -783,104 +426,6 @@ fn divide_fixup(quotient: u32, denominator: u32, numerator: u32) -> u32 {
         sign
     } else {
         sign | (quotient & 0x7FFF_FFFF)
-    }
-}
-
-/// The facts of a host whose operations stand for the float forms
-/// `forms`.
-fn host(forms: u32) -> HostFacts {
-    HostFacts {
-        float_forms: forms,
-        ..HostFacts::default()
-    }
-}
-
-/// The lane program running `body` and storing VGPRs 6 to 9.
-fn program(body: &[u32]) -> native::Program {
-    viewing(&lane_program(body, &[STORED], None), UAV_VIEW, LANES)
-}
-
-/// Checks each case: lowered for a host without float forms, every lane
-/// stores what it must on WARP and the card; lowered for an NVIDIA host,
-/// the same on an NVIDIA card; lowered for an RDNA host, the validator
-/// takes it.
-fn check_all(cases: &[Case]) {
-    let mut gpus = gpus();
-    let vendors: Vec<Option<Vendor>> = gpus.iter().map(|gpu| gpu.vendor().ok()).collect();
-    for case in cases {
-        let native = program(&case.body);
-        let plain = validated_for(&native, host(0));
-        let forms = validated_for(&native, host(NVIDIA));
-        validated_for(&native, host(RDNA));
-        for (gpu, &vendor) in gpus.iter_mut().zip(&vendors) {
-            check_ran(case, gpu, &plain, (vendor, ""));
-            let nvidia = vendor == Some(Vendor::Nvidia);
-            if nvidia && forms.finished.container != plain.finished.container {
-                check_ran(case, gpu, &forms, (vendor, ", NVIDIA forms"));
-            }
-        }
-    }
-}
-
-/// Checks that every lane of `case` stores what it must when `output`
-/// runs on `gpu`, made by `vendor` and lowered with the forms `forms`
-/// names.
-fn check_ran(
-    case: &Case,
-    gpu: &mut Gpu,
-    output: &LowerOutput,
-    (vendor, forms): (Option<Vendor>, &str),
-) {
-    let stored = lanes_ran(gpu, output, [0; 4], &case.lanes, 1);
-    let wrong: Vec<String> = stored
-        .iter()
-        .zip(&case.lanes)
-        .enumerate()
-        .filter_map(|(index, (stored, &lane))| {
-            let expected = (case.expect)(lane);
-            let taken = expected
-                .iter()
-                .zip(stored)
-                .all(|(expected, &got)| expected.takes(got));
-            (!taken).then(|| format!("lane {index} {lane:x?}: {stored:x?} for {expected:x?}"))
-        })
-        .collect();
-    assert!(
-        wrong.is_empty(),
-        "{} on {vendor:?}{forms}:\n{}",
-        case.label,
-        wrong.join("\n")
-    );
-}
-
-/// Checks that each of the first lanes of `case`, its dwords constants,
-/// stores at each index of `folding` the constant it must.
-fn check_folded(case: &Case, folding: &[usize]) {
-    for &lane in &case.lanes[..FOLDED] {
-        let words = lane_program(&case.body, &[STORED], Some((lane, [0; 4])));
-        let stored = walked_on(&viewing(&words, UAV_VIEW, LANES), |prepared, attempt| {
-            let program = &prepared.program;
-            let op = program.op(find(program, "buffer_store_dwordx4", 0));
-            (STORED..STORED + 4)
-                .map(|register| {
-                    let register = Register::vector(u16::try_from(register).unwrap());
-                    let value = op.read(register).unwrap();
-                    constant_of(attempt, attempt.values[value.0 as usize])
-                })
-                .collect::<Vec<_>>()
-        });
-        let expected = (case.expect)(lane);
-        for &index in folding {
-            let Want::Bits(bits) = expected[index] else {
-                panic!("{} folds only exact bits", case.label);
-            };
-            assert_eq!(
-                stored[index],
-                Some(Ok(bits)),
-                "{} {lane:x?} dword {index}",
-                case.label
-            );
-        }
     }
 }
 
@@ -1490,7 +1035,7 @@ fn halves_and_bytes() -> Case {
         move |[a, b, c, d]| {
             let [first, second] = [a, b].map(f32::from_bits);
             let pair = |low: f32, high: f32| {
-                Want::Halves(half_toward_zero(low) | (half_toward_zero(high) << 16))
+                Want::halves(half_toward_zero(low) | (half_toward_zero(high) << 16))
             };
             [
                 pair(first, second),
@@ -1753,17 +1298,8 @@ fn refusals() -> Vec<(Vec<u32>, &'static str)> {
             .concat(),
             OPAQUE_MASK,
         ),
-        (
-            vop3p("v_fma_mix_f32", STORED, [A, B, C], [0, 0, 0]).to_vec(),
-            "v_fma_mix_f32",
-        ),
         (vec![vop1("v_cvt_f32_f64", STORED, A)], "v_cvt_f32_f64"),
-        (vec![vop1("v_cvt_f16_f32", STORED, A)], "v_cvt_f16_f32"),
         (vop3("v_ldexp_f32", STORED, A, B).to_vec(), "v_ldexp_f32"),
-        (
-            vop3("v_pack_b32_f16", STORED, A, B).to_vec(),
-            "v_pack_b32_f16",
-        ),
     ]
 }
 

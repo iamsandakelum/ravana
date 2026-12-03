@@ -160,8 +160,18 @@ pub(super) fn lowered_for(
     untidied: bool,
     host: HostFacts,
 ) -> Result<LowerOutput, Refusal> {
+    lowered_with(native, untidied, host, LowerSwitches::default())
+}
+
+/// `native` lowered for `host` with `switches`, or with no clean-up pass
+/// when `untidied`.
+pub(super) fn lowered_with(
+    native: &native::Program,
+    untidied: bool,
+    host: HostFacts,
+    mut switches: LowerSwitches,
+) -> Result<LowerOutput, Refusal> {
     let prepared = prepare(native).unwrap();
-    let mut switches = LowerSwitches::default();
     if untidied {
         switches.optimisation = Optimisation::parse(Some("0"));
     }
@@ -182,9 +192,19 @@ pub(super) fn validated(native: &native::Program) -> LowerOutput {
 /// `native` lowered for `host` tidied and untidied, each program as the
 /// validator takes it; the tidied one.
 pub(super) fn validated_for(native: &native::Program, host: HostFacts) -> LowerOutput {
-    let raw = lowered_for(native, true, host).unwrap();
+    validated_with(native, host, LowerSwitches::default())
+}
+
+/// `native` lowered for `host` with `switches`, tidied and untidied, each
+/// program as the validator takes it; the tidied one.
+pub(super) fn validated_with(
+    native: &native::Program,
+    host: HostFacts,
+    switches: LowerSwitches,
+) -> LowerOutput {
+    let raw = lowered_with(native, true, host, switches).unwrap();
     assert_eq!(signed(&raw.finished.container), raw.finished.container);
-    let tidied = lowered_for(native, false, host).unwrap();
+    let tidied = lowered_with(native, false, host, switches).unwrap();
     assert_eq!(
         signed(&tidied.finished.container),
         tidied.finished.container
