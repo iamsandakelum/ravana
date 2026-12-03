@@ -280,7 +280,7 @@ impl<'a> Attempt<'a> {
             other => other,
         };
         let need = match index {
-            Some(_) => Need::Structured,
+            Some(_) => Need::Structured { stride, unordered },
             None => Need::Raw { unordered },
         };
         let resource = self.resource(source, need)?;

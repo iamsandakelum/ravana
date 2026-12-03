@@ -30,9 +30,6 @@ const CONSTANT_RESOURCE: &str = "a constant resource descriptor";
 /// Why a descriptor loaded from anything but a table or a heap is refused.
 const OUTSIDE_HEAPS: &str = "a descriptor outside the heaps";
 
-/// Why a structured view loaded from a table or a heap is refused.
-const STRUCTURED_VIEW: &str = "a structured view";
-
 /// The bytes of a console view descriptor, as a shift.
 const VIEW_SHIFT: u32 = 5;
 
@@ -81,8 +78,14 @@ pub(super) enum Need {
         /// Whether the access writes, or the view is one for writing.
         unordered: bool,
     },
-    /// Elements of a known stride.
-    Structured,
+    /// Elements of `stride` bytes, written as well as read when
+    /// `unordered`.
+    Structured {
+        /// The bytes of an element.
+        stride: u32,
+        /// Whether the access writes, or the view is one for writing.
+        unordered: bool,
+    },
     /// Rows of a constant buffer.
     Constant,
     /// Elements of the view's format, as four floats, written as well as
@@ -490,15 +493,15 @@ impl<'a> Attempt<'a> {
     ///
     /// # Errors
     ///
-    /// Refuses a load from anything but a table or a heap and a structured
-    /// view, and returns why the index cannot be had.
+    /// Refuses a load from anything but a table or a heap, and returns why
+    /// the index cannot be had.
     pub(super) fn loaded(
         &mut self,
         load: Site,
         first: u32,
         need: Need,
     ) -> Result<dxil::Value, &'static str> {
-        let mut described = Self::described(need)?;
+        let mut described = Self::described(need);
         if matches!(need, Need::Raw { unordered: true }) && self.coherent_entry(load, first) {
             described[0] |= properties::GLOBALLY_COHERENT;
         }
@@ -511,7 +514,7 @@ impl<'a> Attempt<'a> {
             && match need {
                 Need::Raw { .. } => true,
                 Need::Constant => self.heap_loaded(load),
-                Need::Typed { .. } | Need::Texture { .. } | Need::Structured => false,
+                Need::Typed { .. } | Need::Texture { .. } | Need::Structured { .. } => false,
             };
         let index = if twinned { self.twin(index) } else { index };
         let handle = self.out.heap(
@@ -553,12 +556,8 @@ impl<'a> Attempt<'a> {
 
     /// The resource properties a heap handle declares for an access
     /// needing `need`.
-    ///
-    /// # Errors
-    ///
-    /// Refuses a structured view.
-    pub(super) const fn described(need: Need) -> Result<[u32; 2], &'static str> {
-        Ok(match need {
+    pub(super) const fn described(need: Need) -> [u32; 2] {
+        match need {
             Need::Raw { unordered: false } => [properties::RAW_BUFFER, 0],
             Need::Raw { unordered: true } => [properties::RAW_BUFFER | properties::WRITABLE, 0],
             Need::Constant => [properties::CONSTANT_BUFFER, CONSTANT_BYTES],
@@ -579,8 +578,15 @@ impl<'a> Attempt<'a> {
                 },
                 element,
             ],
-            Need::Structured => return Err(STRUCTURED_VIEW),
-        })
+            Need::Structured { stride, unordered } => [
+                if unordered {
+                    properties::STRUCTURED_BUFFER | properties::WRITABLE
+                } else {
+                    properties::STRUCTURED_BUFFER
+                },
+                stride,
+            ],
+        }
     }
 
     /// The heap index of the descriptor the scalar load at `load` reads

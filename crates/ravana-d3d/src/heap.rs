@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_UAV_DIMENSION_TEXTURE2DARRAY, D3D12_UNORDERED_ACCESS_VIEW_DESC,
     D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12DescriptorHeap,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
 
 use crate::error::check;
 use crate::{Buffer, D3dError, D3dResult, Gpu, TexelFormat, Texture};
@@ -38,6 +38,8 @@ pub enum BufferView {
     Typed(TexelFormat),
     /// The rows of a constant buffer.
     Constant,
+    /// Elements of this many bytes, a structure each.
+    Structured(u32),
 }
 
 /// The mapping that reads each channel as itself.
@@ -304,6 +306,13 @@ impl DescriptorHeap {
             BufferView::Raw if writable => return self.raw_view(gpu, index, Some(buffer)),
             BufferView::Raw => (DXGI_FORMAT_R32_TYPELESS, 4, true),
             BufferView::Typed(format) => (format.dxgi(), u64::from(format.bytes()), false),
+            BufferView::Structured(stride) => {
+                (DXGI_FORMAT_UNKNOWN, u64::from(stride.max(1)), false)
+            }
+        };
+        let structure = match view {
+            BufferView::Structured(stride) => stride,
+            _ => 0,
         };
         let elements =
             u32::try_from(buffer.size() / element).map_err(|_| D3dError::Range("view size"))?;
@@ -315,7 +324,7 @@ impl DescriptorHeap {
                     Buffer: D3D12_BUFFER_UAV {
                         FirstElement: 0,
                         NumElements: elements,
-                        StructureByteStride: 0,
+                        StructureByteStride: structure,
                         CounterOffsetInBytes: 0,
                         Flags: D3D12_BUFFER_UAV_FLAG_NONE,
                     },
@@ -339,7 +348,7 @@ impl DescriptorHeap {
                 Buffer: D3D12_BUFFER_SRV {
                     FirstElement: 0,
                     NumElements: elements,
-                    StructureByteStride: 0,
+                    StructureByteStride: structure,
                     Flags: if raw {
                         D3D12_BUFFER_SRV_FLAG_RAW
                     } else {
