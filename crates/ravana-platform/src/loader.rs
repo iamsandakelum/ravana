@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 pub struct Hooks {
     /// `DisableThreadLibraryCalls` for the title image at a base: whether
     /// its thread notices are left out from now on.
-    pub disable_thread_calls: fn(usize) -> bool,
+    pub stop_thread_notices: fn(usize) -> bool,
     /// Notes what the title said last, for crash reports.
     pub title_output: fn(&str),
     /// Reports an unhandled exception, given its `EXCEPTION_POINTERS`'
@@ -28,10 +28,10 @@ pub fn install(hooks: Hooks) -> bool {
 
 /// Whether the title image at `base` leaves its thread notices out; true
 /// when no runtime answers.
-pub fn disable_thread_calls(base: usize) -> bool {
+pub fn stop_thread_notices(base: usize) -> bool {
     HOOKS
         .get()
-        .is_none_or(|hooks| (hooks.disable_thread_calls)(base))
+        .is_none_or(|hooks| (hooks.stop_thread_notices)(base))
 }
 
 /// Notes the title's debug output for crash reports.

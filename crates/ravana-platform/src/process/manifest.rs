@@ -38,7 +38,7 @@ pub fn read(text: &str) -> Manifest {
             at = start + skip;
             continue;
         }
-        let end = tag_end(rest);
+        let end = tag_length(rest);
         at = start + end;
         let tag = rest.get(1..end.saturating_sub(1)).unwrap_or_default();
         if let Some(closing) = tag.strip_prefix('/') {
@@ -86,7 +86,7 @@ fn passed_over(rest: &str) -> Option<usize> {
     } else if rest.starts_with("<![CDATA[") {
         "]]>"
     } else if rest.starts_with("<!") || rest.starts_with("<?") {
-        return Some(tag_end(rest));
+        return Some(tag_length(rest));
     } else {
         return None;
     };
@@ -95,7 +95,7 @@ fn passed_over(rest: &str) -> Option<usize> {
 
 /// The length of the tag at the start of `rest`, to just past the first
 /// `>` that is not inside a quoted attribute value.
-fn tag_end(rest: &str) -> usize {
+fn tag_length(rest: &str) -> usize {
     let mut quote: Option<char> = None;
     for (at, character) in rest.char_indices().skip(1) {
         match (quote, character) {

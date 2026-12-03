@@ -59,7 +59,7 @@ static ARGUMENTS: OnceLock<Vec<String>> = OnceLock::new();
 static LATE: OnceLock<LateLoader> = OnceLock::new();
 
 /// Notes the main image's base and the original file it came from.
-pub fn set_main_image(base: usize, path: &Path) {
+pub fn note_main_image(base: usize, path: &Path) {
     MAIN_BASE.store(base, Ordering::Release);
     set_image(base, path);
     crate::diag::image_watch::start(base);
@@ -79,7 +79,7 @@ pub fn set_image(base: usize, path: &Path) {
 }
 
 /// Forgets the title image at `base`.
-pub fn forget_image(base: usize) {
+pub fn remove_image(base: usize) {
     IMAGES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -98,7 +98,7 @@ pub fn image_path(base: usize) -> Option<PathBuf> {
 
 /// The base of the title image whose original file name is `file` (ASCII
 /// case aside).
-pub fn image_named(file: &str) -> Option<usize> {
+pub fn image_of_file(file: &str) -> Option<usize> {
     IMAGES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

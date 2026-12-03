@@ -114,7 +114,7 @@ fn flags_match_the_processor() {
 
 /// Stores `value` at `address` with `mov dword ptr [rcx], edx`, as the
 /// game's code does. Only ever given memory a test made for the game.
-fn store32(address: usize, value: u32) {
+fn write_dword(address: usize, value: u32) {
     unsafe {
         std::arch::asm!(
             "mov dword ptr [rcx], edx",
@@ -169,11 +169,11 @@ fn stores_and_copies_leave_the_guard(unlocked: bool) {
     let both = |view: (usize, usize)| vec![block_of(view.0), block_of(view.0) + 1];
     let mut stayed = 0;
     let mut counter: u32 = 1_000_000;
-    store32(b.0 + 0x100, counter);
+    write_dword(b.0 + 0x100, counter);
     reported(a.0, a.1).unwrap();
     reported(b.0, b.1).unwrap();
     for round in 0..200_u32 {
-        store32(a.0 + 0x40, round);
+        write_dword(a.0 + 0x40, round);
         locked_decrement(b.0 + 0x100);
         counter -= 1;
         let source = (round.wrapping_mul(0x9E37_79B9) | 1)
@@ -200,7 +200,7 @@ fn stores_and_copies_leave_the_guard(unlocked: bool) {
     assert!(!ravana_sys::vm::writable(a.0, 1) && !ravana_sys::vm::writable(b.0, 1));
     assert_eq!(reported(a.0, a.1).unwrap(), Vec::<u64>::new());
     for round in 0..20 {
-        store32(a.0 + 0x200 + round * 4, 7 + u32::try_from(round).unwrap());
+        write_dword(a.0 + 0x200 + round * 4, 7 + u32::try_from(round).unwrap());
     }
     assert!(ravana_sys::vm::writable(a.0, 1));
     settings.copy_beside.store(copying, Ordering::Relaxed);

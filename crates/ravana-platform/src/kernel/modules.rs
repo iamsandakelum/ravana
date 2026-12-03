@@ -56,7 +56,7 @@ pub fn find(name: &str, load: bool) -> Found {
             LateLoad::NotTitle => {}
         }
     }
-    if let Some(base) = record::image_named(&file) {
+    if let Some(base) = record::image_of_file(&file) {
         return Found::Handle(base);
     }
     if imports::passes_through(&file) {
@@ -298,7 +298,7 @@ pub unsafe extern "system" fn free_library(module: usize) -> i32 {
 /// `module` must be a handle the game holds.
 pub unsafe extern "system" fn disable_thread_library_calls(module: usize) -> i32 {
     if record::is_image(module) {
-        return i32::from(loader::disable_thread_calls(module));
+        return i32::from(loader::stop_thread_notices(module));
     }
     let handle = HMODULE(std::ptr::with_exposed_provenance_mut::<c_void>(module));
     i32::from(unsafe { DisableThreadLibraryCalls(handle) }.is_ok())

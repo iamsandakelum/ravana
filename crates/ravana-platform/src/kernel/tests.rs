@@ -86,7 +86,7 @@ fn title_image_paths() {
         0
     );
     assert_eq!(last_error(), 122);
-    record::forget_image(base);
+    record::remove_image(base);
 }
 
 /// Case 8.3.3: the title's arguments follow the program name, then a null
@@ -178,5 +178,5 @@ fn title_images_late_loads_and_pseudo_modules() {
         0
     );
     assert_eq!(unsafe { free_library(pseudo) }, 1);
-    record::forget_image(MAPPED);
+    record::remove_image(MAPPED);
 }
