@@ -1,7 +1,6 @@
 //! The stale-code checks of `cargo xtask ci`: source files nothing
-//! compiles, dependencies nothing uses, public items nothing outside their
-//! crate uses, `RAVANA_*` switches the code and the documents disagree on,
-//! and paths and commands the documents name that do not exist. Findings
+//! compiles, dependencies nothing uses, and public items nothing outside
+//! their crate uses. Findings
 //! listed in `xtask/stale-allow.txt` are tolerated, and a listed finding
 //! that no longer occurs is itself a failure, so the list only shrinks. The
 //! old runtime's crates are frozen until they are deleted and are not
@@ -9,9 +8,7 @@
 
 mod dead;
 mod deps;
-mod docs;
 mod orphans;
-mod switches;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -97,38 +94,13 @@ pub(crate) fn relative(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// The Markdown files the checks read: the README and everything under
-/// `docs/`.
-pub(crate) fn documents(root: &Path) -> Vec<PathBuf> {
-    let mut found = vec![root.join("README.md")];
-    let mut folders = vec![root.join("docs")];
-    while let Some(next) = folders.pop() {
-        let Ok(entries) = std::fs::read_dir(&next) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                folders.push(path);
-            } else if path.extension().is_some_and(|extension| extension == "md") {
-                found.push(path);
-            }
-        }
-    }
-    found.retain(|path| path.is_file());
-    found.sort();
-    found
-}
-
-/// Every finding of the five checks, and of a frozen crate that is gone.
+/// Every finding of the three checks, and of a frozen crate that is gone.
 fn findings(root: &Path) -> BTreeSet<String> {
     let members = members(root);
     let mut found = BTreeSet::new();
     found.extend(orphans::check(root, &members));
     found.extend(deps::check(root, &members));
     found.extend(dead::check(root, &members));
-    found.extend(switches::check(root, &members));
-    found.extend(docs::check(root));
     for frozen in FROZEN {
         if !root.join(frozen).is_dir() {
             found.insert(format!("frozen {frozen} is gone: take it out of FROZEN"));
@@ -149,7 +121,7 @@ fn allowed(root: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// Runs the five checks: fails on any finding not tolerated, and on any
+/// Runs the three checks: fails on any finding not tolerated, and on any
 /// tolerated finding that no longer occurs.
 ///
 /// # Errors

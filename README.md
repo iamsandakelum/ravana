@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="crates/ravana-gpu/src/splash/logo.png">
-  <img alt="Project Ravana" src="docs/images/logo-ink.png" width="520">
+  <img alt="Project Ravana" src=".github/logo-ink.png" width="520">
 </picture>
 
 <h3>Play your own Xbox Series copy of a supported game, natively on Windows.</h3>
@@ -38,8 +38,7 @@ game's own code on your PC.
 <a href="#faq">FAQ</a> ·
 <a href="#troubleshooting">Troubleshooting</a> ·
 <a href="#status">Status</a> ·
-<a href="#for-developers">For developers</a> ·
-<a href="docs/README.md">Documentation</a>
+<a href="#for-developers">For developers</a>
 
 </div>
 
@@ -788,11 +787,6 @@ that are slow to build are kept on disk so the next start loads them at once.
 ---
 
 ## For developers
-
-The [documentation](docs/README.md) goes deeper: the
-[architecture](docs/dev/architecture.md), the
-[shader translator and pipelines](docs/dev/shaders.md), and
-[diagnostics](docs/dev/diagnostics.md).
 
 ### How it works
 
