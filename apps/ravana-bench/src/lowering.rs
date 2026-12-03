@@ -1,0 +1,276 @@
+//! The fresh lowering over the corpus. Each container's translated program
+//! that the front end takes is lowered for this machine's card, every PC
+//! program made goes through the validator, and its size is set beside the
+//! old translator's for the same container. The reference's shader cache,
+//! when its folder is named, gives the sizes of the programs it holds, by
+//! stage.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use ravana_d3d::sign_dxil;
+use ravana_programs::lower::options::float_forms::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
+use ravana_programs::lower::options::{HostFacts, LowerSwitches};
+use ravana_programs::lower::{LowerInput, lower_program};
+use ravana_programs::native;
+use ravana_programs::prepare::prepare;
+use ravana_shader::container::{Container, Tag};
+use ravana_shader::signature::{Signature, Signatures};
+
+/// The float forms an NVIDIA card's operations stand for.
+const NVIDIA: u32 = MAX_MIN | LEGACY | MED3 | ZERO_SIGN;
+
+/// How many of the validator's refusals the report keeps.
+const KEPT: usize = 6;
+
+/// How many refusal reasons the report lists, the commonest first.
+const LISTED: usize = 16;
+
+/// The magic of the reference's shader cache entries.
+const CACHED: &[u8; 4] = b"VSH1";
+
+/// The stages of the reference's cache entries, by their number there.
+const CACHED_STAGES: [&str; 8] = ["ls", "hs", "es", "gs", "vs", "ps", "ms", "cs"];
+
+/// What lowering the corpus came to, per worker and then in all.
+#[derive(Debug, Default)]
+pub(crate) struct Lowered {
+    /// Programs lowered, by stage: each one's size, and the old
+    /// translator's for the same container where it translates it.
+    sizes: BTreeMap<&'static str, Vec<(u64, Option<u64>)>>,
+    /// Programs the lowering refused, by reason.
+    refused: BTreeMap<&'static str, u64>,
+    /// Programs the front end could not prepare, by why.
+    unprepared: BTreeMap<String, u64>,
+    /// Programs the lowering panicked on.
+    panics: u64,
+    /// Programs the validator passed.
+    valid: u64,
+    /// Programs the validator refused.
+    invalid: u64,
+    /// The first of its refusals.
+    messages: Vec<String>,
+    /// Programs no validator could check.
+    unchecked: u64,
+}
+
+impl Lowered {
+    /// Adds another worker's findings.
+    pub(crate) fn merge(&mut self, other: Self) {
+        for (stage, sizes) in other.sizes {
+            self.sizes.entry(stage).or_default().extend(sizes);
+        }
+        for (reason, count) in other.refused {
+            *self.refused.entry(reason).or_default() += count;
+        }
+        for (why, count) in other.unprepared {
+            *self.unprepared.entry(why).or_default() += count;
+        }
+        self.panics += other.panics;
+        self.valid += other.valid;
+        self.invalid += other.invalid;
+        self.unchecked += other.unchecked;
+        self.messages.extend(other.messages);
+        self.messages.truncate(KEPT);
+    }
+
+    /// Lowers `program`, the native program at `index` of the container
+    /// `data` named `name`, validates what it makes, and translates the
+    /// same program with the old translator for its size.
+    pub(crate) fn lower(
+        &mut self,
+        data: &[u8],
+        index: usize,
+        program: &native::Program,
+        name: &str,
+    ) {
+        let outcome = std::panic::catch_unwind(|| {
+            prepare(program).map(|prepared| {
+                lower_program(&LowerInput {
+                    native: program,
+                    prepared: &prepared,
+                    host: HostFacts {
+                        float_forms: NVIDIA,
+                        ..HostFacts::default()
+                    },
+                    switches: LowerSwitches::default(),
+                })
+            })
+        });
+        let output = match outcome {
+            Ok(Ok(Ok(output))) => output,
+            Ok(Ok(Err(refusal))) => {
+                *self.refused.entry(refusal.reason).or_default() += 1;
+                return;
+            }
+            Ok(Err(error)) => {
+                *self.unprepared.entry(error.to_string()).or_default() += 1;
+                return;
+            }
+            Err(_) => {
+                self.panics += 1;
+                return;
+            }
+        };
+        let container = output.finished.container;
+        match sign_dxil(&container) {
+            Some(Ok(_)) => self.valid += 1,
+            Some(Err(messages)) => {
+                self.invalid += 1;
+                if self.messages.len() < KEPT {
+                    self.messages.push(format!("{name}: {messages}"));
+                }
+            }
+            None => self.unchecked += 1,
+        }
+        self.sizes
+            .entry(program.stage.name())
+            .or_default()
+            .push((container.len() as u64, old_size(data, index)));
+    }
+}
+
+/// The size of the PC program the old translator makes of the native
+/// program at `index` of the container `data`; none where it does not.
+fn old_size(data: &[u8], index: usize) -> Option<u64> {
+    let container = Container::parse(data).ok()?;
+    let read = |tag: Tag| container.part(tag).map(Signature::parse).transpose();
+    let signatures = Signatures {
+        input: read(Tag::ISG1).ok()?.unwrap_or_default(),
+        output: read(Tag::OSG1).ok()?.unwrap_or_default(),
+        primitive: read(Tag::PSG1).ok()?.unwrap_or_default(),
+    };
+    let part = [Tag::DXIL, Tag::STAT, Tag::ACCC]
+        .into_iter()
+        .find_map(|tag| container.part(tag))?;
+    let programs = ravana_shader::native::programs(part).ok()?;
+    let program = programs.get(index)?;
+    let translation = ravana_shader::translate::translate(program, &signatures).ok()?;
+    Some(translation.container.len() as u64)
+}
+
+/// `bytes` in KiB.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "program sizes are far below 2^52 bytes"
+)]
+fn kib(bytes: u64) -> f64 {
+    bytes as f64 / 1024.0
+}
+
+/// The median, 90th and 99th percentiles and largest of `sizes`, sorted,
+/// in KiB.
+fn spread(sizes: &[u64]) -> String {
+    let at = |share: usize| {
+        let place = (sizes.len() * share / 100).min(sizes.len().saturating_sub(1));
+        sizes.get(place).map_or(0.0, |&size| kib(size))
+    };
+    format!(
+        "median {:.1} KiB, p90 {:.1}, p99 {:.1}, max {:.1}",
+        at(50),
+        at(90),
+        at(99),
+        at(100)
+    )
+}
+
+/// The sizes of the programs in the reference's shader cache in `folder`,
+/// by stage; none when it is not there.
+fn cached_sizes(folder: &Path) -> BTreeMap<&'static str, Vec<u64>> {
+    let mut sizes: BTreeMap<&'static str, Vec<u64>> = BTreeMap::new();
+    let Ok(shelves) = std::fs::read_dir(folder) else {
+        return sizes;
+    };
+    for entry in shelves
+        .flatten()
+        .flat_map(|shelf| std::fs::read_dir(shelf.path()))
+        .flatten()
+        .flatten()
+    {
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let word = |at: usize| {
+            bytes
+                .get(at..at + 4)
+                .and_then(|word| word.try_into().ok())
+                .map(u32::from_le_bytes)
+        };
+        if bytes.get(..4) != Some(CACHED.as_slice()) {
+            continue;
+        }
+        let (Some(stage), Some(size)) = (word(4), word(8)) else {
+            continue;
+        };
+        if let Some(&stage) = usize::try_from(stage)
+            .ok()
+            .and_then(|stage| CACHED_STAGES.get(stage))
+        {
+            sizes.entry(stage).or_default().push(u64::from(size));
+        }
+    }
+    for list in sizes.values_mut() {
+        list.sort_unstable();
+    }
+    sizes
+}
+
+/// The rows of `lowered`, and of the reference's cache in `reference` when
+/// one is named.
+pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Path>) {
+    let made: usize = lowered.sizes.values().map(Vec::len).sum();
+    let refused: u64 = lowered.refused.values().sum();
+    let unprepared: u64 = lowered.unprepared.values().sum();
+    let _ = writeln!(
+        out,
+        "lowering {made} programs for the card's float forms, {refused} refused, {unprepared} not prepared, {} panics; validator {} pass, {} fail, {} unchecked",
+        lowered.panics, lowered.valid, lowered.invalid, lowered.unchecked
+    );
+    let mut reasons: Vec<(&&str, &u64)> = lowered.refused.iter().collect();
+    reasons.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    for (reason, count) in reasons.iter().take(LISTED) {
+        let _ = writeln!(out, "  {reason} {count}");
+    }
+    if reasons.len() > LISTED {
+        let rest: u64 = reasons.iter().skip(LISTED).map(|&(_, count)| *count).sum();
+        let _ = writeln!(out, "  {} other reasons {rest}", reasons.len() - LISTED);
+    }
+    for (why, count) in &lowered.unprepared {
+        let _ = writeln!(out, "  not prepared: {why} {count}");
+    }
+    for message in &lowered.messages {
+        let _ = writeln!(out, "  invalid: {message}");
+    }
+    for (stage, pairs) in &lowered.sizes {
+        let mut fresh: Vec<u64> = pairs.iter().map(|&(size, _)| size).collect();
+        fresh.sort_unstable();
+        let mut old: Vec<u64> = pairs.iter().filter_map(|&(_, size)| size).collect();
+        old.sort_unstable();
+        let both: Vec<(u64, u64)> = pairs
+            .iter()
+            .filter_map(|&(size, old)| old.map(|old| (size, old)))
+            .collect();
+        let ratio = kib(both.iter().map(|&(size, _)| size).sum())
+            / kib(both.iter().map(|&(_, old)| old).sum::<u64>().max(1));
+        let _ = writeln!(
+            out,
+            "  {stage} lowered {}: {}; the old translator, {} of them: {}; together {ratio:.2} of its size",
+            fresh.len(),
+            spread(&fresh),
+            old.len(),
+            spread(&old)
+        );
+    }
+    if let Some(folder) = reference {
+        let cached = cached_sizes(folder);
+        let held: usize = cached.values().map(Vec::len).sum();
+        let _ = writeln!(
+            out,
+            "the reference's cache {held} programs, those one run translated"
+        );
+        for (stage, sizes) in &cached {
+            let _ = writeln!(out, "  {stage} {}: {}", sizes.len(), spread(sizes));
+        }
+    }
+}

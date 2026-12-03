@@ -1,8 +1,9 @@
 //! Measurements on the local machine: `ravana-bench memory`;
 //! `ravana-bench guards`, the lane form's guard runs; `ravana-bench corpus
 //! <game folder>`, every shader the game ships read through the fresh
-//! translator's crate; and `ravana-bench fuzz <game folder>`, damaged
-//! copies of them.
+//! translator's crate and lowered, beside the old translator and the
+//! reference's cache in `[reference cache]`; and `ravana-bench fuzz <game
+//! folder>`, damaged copies of them.
 
 #![allow(
     clippy::print_stdout,
@@ -13,6 +14,7 @@
 mod corpus;
 mod fuzz;
 mod guards;
+mod lowering;
 mod memory;
 mod rate;
 
@@ -24,11 +26,14 @@ fn main() -> ExitCode {
     let outcome = match args.first().map(String::as_str) {
         Some("memory") => memory::run(),
         Some("guards") => guards::run(),
-        Some("corpus") if args.len() == 2 => corpus::run(std::path::Path::new(&args[1])),
+        Some("corpus") if (2..=3).contains(&args.len()) => corpus::run(
+            std::path::Path::new(&args[1]),
+            args.get(2).map(std::path::Path::new),
+        ),
         Some("fuzz") if args.len() == 2 => fuzz::run(std::path::Path::new(&args[1])),
         _ => {
             eprintln!(
-                "usage: ravana-bench memory | ravana-bench guards | ravana-bench corpus <game folder> | ravana-bench fuzz <game folder>"
+                "usage: ravana-bench memory | ravana-bench guards | ravana-bench corpus <game folder> [reference cache] | ravana-bench fuzz <game folder>"
             );
             return ExitCode::FAILURE;
         }

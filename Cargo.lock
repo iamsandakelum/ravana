@@ -428,6 +428,7 @@ dependencies = [
  "blake3",
  "ravana-d3d",
  "ravana-programs",
+ "ravana-shader",
  "ravana-sys",
 ]
 

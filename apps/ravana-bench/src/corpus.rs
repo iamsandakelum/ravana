@@ -10,7 +10,9 @@
 //! its resources traced with that lane form, and its stage I/O raised.
 //! The program a container is translated from has its console signatures
 //! read as the PC program will declare them, and gets the front end's
-//! verdict, its errors in the order the translation reports them.
+//! verdict, its errors in the order the translation reports them; where
+//! the front end takes it, it is lowered and validated, and its size set
+//! beside the old translator's.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -20,6 +22,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+
+use crate::lowering::{self, Lowered};
 use ravana_programs::archive::{self, Record};
 use ravana_programs::container::{Container, Tag};
 use ravana_programs::dxil::container::Kind;
@@ -145,6 +149,8 @@ struct Tally {
     signature_errors: BTreeMap<String, u64>,
     /// Containers whose program the front end takes.
     taken: u64,
+    /// What lowering those programs came to.
+    lowered: Lowered,
     /// The others, by the kind of the error the translation reports first.
     turned: BTreeMap<String, u64>,
     /// Programs the front end panicked on.
@@ -225,6 +231,7 @@ impl Tally {
             *self.signature_errors.entry(reason).or_default() += count;
         }
         self.taken += other.taken;
+        self.lowered.merge(other.lowered);
         for (reason, count) in other.turned {
             *self.turned.entry(reason).or_default() += count;
         }
@@ -379,12 +386,13 @@ impl Held {
     }
 }
 
-/// Reads the corpus of the game in `game_dir` and prints its totals.
+/// Reads the corpus of the game in `game_dir` and prints its totals, the
+/// reference's cache in `reference` among them when one is named.
 ///
 /// # Errors
 ///
 /// Returns an error when the archive cannot be read.
-pub(crate) fn run(game_dir: &Path) -> Result<()> {
+pub(crate) fn run(game_dir: &Path, reference: Option<&Path>) -> Result<()> {
     let began = Instant::now();
     let path = game_dir.join(ARCHIVE);
     let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -410,7 +418,8 @@ pub(crate) fn run(game_dir: &Path) -> Result<()> {
             &tally,
             &builder,
             records.len(),
-            began.elapsed().as_secs_f64()
+            began.elapsed().as_secs_f64(),
+            reference
         )
     );
     Ok(())
@@ -544,6 +553,9 @@ fn examine(data: &[u8], name: &str, tally: &mut Tally) {
                 }
                 let verdict = build(program, lanes, tally);
                 if judged == Some(index) {
+                    if verdict.is_ok() {
+                        tally.lowered.lower(data, index, program, name);
+                    }
                     tally.judge(verdict);
                 }
             }
@@ -825,9 +837,16 @@ fn verdict_report(out: &mut String, tally: &Tally) {
     }
 }
 
-/// The totals as text, one row each: the archive's, then the structure
-/// builder's library's.
-fn report(tally: &Tally, builder: &Tally, records: usize, seconds: f64) -> String {
+/// The totals as text, one row each: the archive's, with the reference's
+/// cache in `reference` when one is named, then the structure builder's
+/// library's.
+fn report(
+    tally: &Tally,
+    builder: &Tally,
+    records: usize,
+    seconds: f64,
+    reference: Option<&Path>,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "records {records}");
     let _ = writeln!(
@@ -899,6 +918,7 @@ fn report(tally: &Tally, builder: &Tally, records: usize, seconds: f64) -> Strin
     io_report(&mut out, tally);
     signature_report(&mut out, tally);
     verdict_report(&mut out, tally);
+    lowering::report(&mut out, &tally.lowered, reference);
     let _ = writeln!(out, "not read {}", tally.failed);
     for failure in &tally.failures {
         let _ = writeln!(out, "  {failure}");
@@ -914,6 +934,7 @@ fn report(tally: &Tally, builder: &Tally, records: usize, seconds: f64) -> Strin
     trace_report(&mut out, builder);
     io_report(&mut out, builder);
     verdict_report(&mut out, builder);
+    lowering::report(&mut out, &builder.lowered, None);
     for (reason, count) in &builder.front {
         let _ = writeln!(out, "  {reason} {count}");
     }

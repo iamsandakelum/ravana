@@ -262,7 +262,7 @@ it, without writing anything:
 
 | Command | What it does |
 |---|---|
-| `corpus <game folder>` | Reads each unique container of the shader archive once, decodes every program and builds its program form: blocks, values written once, scalars parked in VGPR lanes taken back to scalar moves. Makes the forms of every wave64 compute program, the lane form of every program, its resource trace and its stage I/O, and the console signatures of the program each container is translated from, then reads the console's ray-tracing structure builder, `XboxBvhBuilder.dll` in the game folder, the same way and replaces its user-table loads. Prints programs by stage and wave width, instructions by encoding, refusals by reason, forms, lane forms with the size of their stores, traces, stage I/O, console signatures, user tables, the containers the front end takes or turns away and why, and the time taken |
+| `corpus <game folder> [reference cache]` | Reads each unique container of the shader archive once, decodes every program and builds its program form: blocks, values written once, scalars parked in VGPR lanes taken back to scalar moves. Makes the forms of every wave64 compute program, the lane form of every program, its resource trace and its stage I/O, and the console signatures of the program each container is translated from. Where the front end takes that program, lowers it for an NVIDIA card's float forms, passes the PC program through the validator and translates the same container with the old translator for its size. Then reads the console's ray-tracing structure builder, `XboxBvhBuilder.dll` in the game folder, the same way and replaces its user-table loads. Prints programs by stage and wave width, instructions by encoding, refusals by reason, forms, lane forms with the size of their stores, traces, stage I/O, console signatures, user tables, the containers the front end takes or turns away and why, the programs lowered and the refusals by reason, the validator's verdicts, the lowered programs' sizes by stage beside the old translator's (median, 90th and 99th percentiles, largest), the sizes of the programs a reference build's shader cache holds when its folder is named, and the time taken |
 | `guards` | Makes the lane form of three made-up programs in a wave of 64, 201 times each: 512 vector instructions under no mask, eight compares into `EXEC` each followed by one instruction, and the same with runs of 64. Prints the median of each, what an instruction costs in the unmasked program, and what one costs past the first of each masked run |
 | `fuzz <game folder>` | Damages the first 10,000 unique containers: four copies of each with bytes changed, zeroed or cut off, and four copies of each program's code with words replaced, bits flipped, cut short or run on, sometimes with the wave width or VGPR count changed. Every copy must take the program form or be turned away with a reason; one that takes it also has its user-table loads replaced, its forms made, its lane form made or turned away with a reason, its resources traced with that lane form and without one, and its stage I/O raised. Each program of a damaged container is also prepared whole, as translation does |
 
@@ -277,7 +277,14 @@ cargo run --release -p ravana-bench -- guards
 ```
 
 On the supported build all 26,084 programs take the program form and the lane
-form, none refused and none panicking, in 40 seconds on the reference laptop.
+form, none refused and none panicking. The lowering so far takes compute
+programs of the scalar and vector ALU and raw buffer accesses through root
+views: 5 of the archive's programs, all of which the validator passes, at 0.85
+of the old translator's size for the same containers. Each of the others is
+refused with its reason, the commonest a stage the lowering does not take yet
+(23,012), then typed and scalar buffer loads, images, LDS and lane reads. The
+whole run takes about a minute on the reference laptop.
+
 The fuzz turns away 17,847 of its 44,130 damaged programs, each with a reason,
 makes 69,374 forms, 26,283 lane forms, 49,753 traces and 25,396 stage I/Os
 from the rest, and panics on none.
