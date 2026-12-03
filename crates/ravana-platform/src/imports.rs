@@ -132,12 +132,12 @@ fn definitions() -> [(&'static str, &'static [&'static str], Exports); 16] {
             crate::runtime::exports,
         ),
         ("gameinput", &["gameinput.dll"], none),
-        ("d3d12x", &["d3d12_xs.dll"], none),
+        ("d3d12x", &["d3d12_xs.dll"], crate::d3d12x::exports),
         ("audio", &["acphal.dll"], none),
         ("dsp", &["chad.dll"], none),
         ("xg", &["xg_xs.dll"], none),
         ("apu", &["xapu.dll"], none),
-        ("media", &["mfplat.dll"], none),
+        ("media", &["mfplat.dll"], crate::media::exports),
         ("dstorage", &["xcrdapi.dll"], crate::dstorage::exports),
         (
             "files",
@@ -163,7 +163,7 @@ fn definitions() -> [(&'static str, &'static [&'static str], Exports); 16] {
             crate::lifecycle::exports,
         ),
         ("net", &["ws2_32.dll", "winhttp.dll"], crate::net::exports),
-        ("rpcrt4", &["rpcrt4.dll"], none),
+        ("rpcrt4", &["rpcrt4.dll"], crate::rpc::exports),
         (
             "xmem",
             &[
@@ -177,7 +177,7 @@ fn definitions() -> [(&'static str, &'static [&'static str], Exports); 16] {
         (
             "xsystem",
             &["advapi32.dll", "api-ms-win-core-registry-*"],
-            none,
+            crate::registry::exports,
         ),
     ]
 }
