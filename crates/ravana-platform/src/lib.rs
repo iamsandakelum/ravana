@@ -3,7 +3,8 @@
 //! library loads, exits and filters, thread priorities and the argument
 //! list, the console's drives and the game's file calls through them, and
 //! persistent local storage, the console's memory manager, DirectStorage,
-//! the game runtime's areas, and the title's life cycle and window.
+//! the game runtime's areas, the title's life cycle and window, and the
+//! network guard.
 //!
 //! Part of the fresh runtime, which is being written.
 
@@ -18,6 +19,7 @@ pub mod imports;
 pub mod kernel;
 pub mod lifecycle;
 pub mod loader;
+pub mod net;
 pub mod process;
 pub mod runtime;
 pub mod window;

@@ -162,7 +162,7 @@ fn definitions() -> [(&'static str, &'static [&'static str], Exports); 16] {
             ],
             crate::lifecycle::exports,
         ),
-        ("net", &["ws2_32.dll", "winhttp.dll"], none),
+        ("net", &["ws2_32.dll", "winhttp.dll"], crate::net::exports),
         ("rpcrt4", &["rpcrt4.dll"], none),
         (
             "xmem",

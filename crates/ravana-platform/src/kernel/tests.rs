@@ -8,6 +8,7 @@ use super::modules::{
     get_module_handle_w, get_proc_address, load_library_a, load_library_ex_w, load_library_w,
 };
 use super::threads::{argc_address, argv_address, lifted, set_thread_priority};
+use crate::imports;
 use crate::process::record::{self, LateLoad};
 
 /// A NUL-terminated UTF-16 string.
@@ -111,9 +112,9 @@ fn argument_list() {
     assert!(unsafe { array.wrapping_add(3).read() }.is_null());
 }
 
-/// Case 8.3.4, as far as the platform's modules reach in this step:
-/// Windows' functions come from Windows; libraries off the list are
-/// refused with error 126; listed ones load.
+/// Case 8.3.4: Ravana's functions come from Ravana, by name and by
+/// ordinal, and Windows' from Windows; libraries off the list are refused
+/// with error 126; listed ones load.
 #[test]
 fn refuses_libraries_off_the_list() {
     let kernel = unsafe { load_library_w(wide("kernel32").as_ptr()) };
@@ -122,6 +123,17 @@ fn refuses_libraries_off_the_list() {
     assert_eq!(
         Some(tick),
         ravana_sys::library::procedure(kernel, "GetTickCount")
+    );
+    let create = unsafe { get_proc_address(kernel, narrow("CreateFileW").as_ptr().cast()) };
+    assert_eq!(Some(create), imports::ravana("kernel32.dll", "CreateFileW"));
+    let sockets = unsafe { load_library_w(wide("ws2_32.dll").as_ptr()) };
+    assert_ne!(sockets, 0);
+    let fourth = std::ptr::without_provenance::<std::ffi::c_char>(4);
+    let connect = unsafe { get_proc_address(sockets, fourth) };
+    assert_eq!(Some(connect), imports::ravana("ws2_32.dll", "connect"));
+    assert_ne!(
+        Some(connect),
+        ravana_sys::library::procedure(sockets, "connect")
     );
     assert_eq!(unsafe { load_library_w(wide("wininet.dll").as_ptr()) }, 0);
     let urlmon = narrow(r"C:\Windows\System32\urlmon");
