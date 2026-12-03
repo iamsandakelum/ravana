@@ -6,7 +6,6 @@
 //! keeps the title's order, or the raw twin of that slot.
 
 use super::attempt::{Attempt, Form};
-use super::joined::BY_FLOW;
 use crate::dxil::op::properties;
 use crate::dxil::{self, Binary, Predicate};
 use crate::emit::binding::HostWord;
@@ -27,9 +26,6 @@ const TYPED_ROOT: &str = "a typed root view";
 
 /// Why a resource descriptor made of constants is refused.
 const CONSTANT_RESOURCE: &str = "a constant resource descriptor";
-
-/// Why a descriptor each lane fetches is refused.
-const LOADED: &str = "a descriptor loaded from memory";
 
 /// Why a descriptor loaded from anything but a table or a heap is refused.
 const OUTSIDE_HEAPS: &str = "a descriptor outside the heaps";
@@ -59,9 +55,6 @@ const LAST_STRIDE: u32 = (1 << 21) - 1;
 
 /// The bits of a stride word that hold the stride.
 const STRIDE_BITS: u32 = (1 << 30) - 1;
-
-/// Why a descriptor chosen by a condition is refused.
-const BY_CONDITION: &str = "a descriptor chosen by a condition";
 
 /// Why a view a program with a spilled table reaches by address is
 /// refused.
@@ -201,13 +194,14 @@ impl<'a> Attempt<'a> {
                 handle: self.loaded(*load, *first, need)?,
                 offset: None,
             }),
-            Source::Fetched { .. } => Err(LOADED),
-            Source::Join { .. } => Ok(Resource {
+            Source::Fetched { .. }
+            | Source::Join { .. }
+            | Source::LaneJoin { .. }
+            | Source::Select { .. }
+            | Source::Lanes { .. } => Ok(Resource {
                 handle: self.joined_view(source, need)?,
                 offset: None,
             }),
-            Source::LaneJoin { .. } => Err(BY_FLOW),
-            Source::Select { .. } | Source::Lanes { .. } => Err(BY_CONDITION),
         }
     }
 
@@ -235,10 +229,11 @@ impl<'a> Attempt<'a> {
             }
             Source::Loaded { load, first } => self.heap_sampler(*load, *first, comparison),
             Source::Built { .. } => Err(BUILT_SAMPLER),
-            Source::Fetched { .. } => Err(LOADED),
-            Source::Join { .. } => self.joined_sampler(source, comparison),
-            Source::LaneJoin { .. } => Err(BY_FLOW),
-            Source::Select { .. } | Source::Lanes { .. } => Err(BY_CONDITION),
+            Source::Fetched { .. }
+            | Source::Join { .. }
+            | Source::LaneJoin { .. }
+            | Source::Select { .. }
+            | Source::Lanes { .. } => self.joined_sampler(source, comparison),
         }
     }
 
@@ -298,7 +293,7 @@ impl<'a> Attempt<'a> {
             index,
             HeapAccess {
                 sampler: true,
-                non_uniform: false,
+                non_uniform: self.trace.waterfall.loads.contains(&load),
                 properties: described,
                 bounded: false,
             },
@@ -403,7 +398,7 @@ impl<'a> Attempt<'a> {
             index,
             HeapAccess {
                 sampler: false,
-                non_uniform: false,
+                non_uniform: self.trace.waterfall.loads.contains(&load),
                 properties: described,
                 bounded: twinned,
             },

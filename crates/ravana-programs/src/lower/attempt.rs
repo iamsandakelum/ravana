@@ -245,11 +245,13 @@ impl<'a> Attempt<'a> {
         let console_lanes = native.stage == Stage::Cs
             && !ir.wave64
             && (held
-                || ir
-                    .blocks
-                    .iter()
-                    .flat_map(|block| &block.ops)
-                    .any(|op| reads_lanes(op) || reads_mask_number(op, &prepared.lanes)));
+                || ir.blocks.iter().flat_map(|block| &block.ops).any(|op| {
+                    let waterfall = op
+                        .writes
+                        .iter()
+                        .any(|(_, written)| prepared.trace.waterfall.reads.contains(written));
+                    (reads_lanes(op) && !waterfall) || reads_mask_number(op, &prepared.lanes)
+                }));
         if console_lanes {
             out.wave_size = Some(CONSOLE_WAVE);
         }

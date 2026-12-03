@@ -88,6 +88,8 @@ mod tests;
 mod vector;
 #[cfg(test)]
 mod vector_tests;
+#[cfg(test)]
+mod waterfall_tests;
 mod weights;
 
 use std::collections::BTreeMap;

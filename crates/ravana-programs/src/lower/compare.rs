@@ -137,7 +137,9 @@ impl Compare {
 
 impl Attempt<'_> {
     /// Lowers `op` if it is a vector compare: the lane's bit of the mask it
-    /// writes, every dword it writes missing as a number.
+    /// writes, every dword it writes missing as a number. A waterfall
+    /// loop's compare holds in every lane, as each lane's descriptor is its
+    /// own: the loop runs once.
     ///
     /// # Errors
     ///
@@ -151,6 +153,11 @@ impl Attempt<'_> {
     ) -> Option<Result<(), &'static str>> {
         if !name.starts_with("v_cmp") {
             return None;
+        }
+        if self.trace.waterfall.compares.contains(&self.site) {
+            let every = self.out.module.bool(true);
+            self.mask_written(op, name, every);
+            return Some(Ok(()));
         }
         let Some(compare) = Compare::of(name) else {
             return Some(Err(name));

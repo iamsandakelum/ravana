@@ -1005,7 +1005,20 @@ says the descriptor comes from. `descriptor.rs` makes that resource:
   computes at its end. A path whose descriptor is itself such a join gives
   that join's phi, up to eight deep. `joined.rs` fills the phis once every
   block is lowered, as a loop's back edge is lowered after its header. A
-  sampler chosen the same way is the sampler at the joined index.
+  sampler chosen the same way is the sampler at the joined index. A choice
+  by an SCC is a select of the two indices.
+- A descriptor that differs by lane gives each lane its own index, read
+  through a handle not the same in every lane: one each lane fetches with
+  a global load, from its own address; one a lane mask chooses, a select by
+  the mask's lane boolean; one joined per lane, a phi of each
+  predecessor's index, 0 for an edge no lane takes.
+- The console's compiler loops over descriptors that differ by lane: a
+  pass reads the first lane's, runs the access for the lanes holding the
+  same, and leaves the rest for the next pass. The lowering runs the loop
+  once with every lane's own descriptor: a load the loop addresses by the
+  first lane's offset reads the lane's own entry through a per-lane handle,
+  the loop's compares hold in every lane, and its first-lane reads give the
+  lane's own value, which needs no other lane.
 
 The byte is the sum of:
 
@@ -1251,8 +1264,9 @@ Refused: sampling a view for writing, "sampling a UAV"; a comparison at
 16-bit coordinates or of several channels; a gather of several channels,
 of a 1D or 3D image, or at the level derivatives would give, "a gather with
 implicit level"; an offset outside -8 to 7 or computed at run time; a cube
-at texel coordinates; more than 64 immediate samplers; a sampler loaded
-from memory or chosen by control flow or a condition; and, by name, the
+at texel coordinates; more than 64 immediate samplers; a sampler built
+around an address, or chosen by an SCC without a bit or a lane mask the lane
+form does not follow; and, by name, the
 forms that compare at another level, bias a comparison or need derivatives
 in a compute program.
 
@@ -1571,6 +1585,11 @@ writing, read back; what a copy only for reading still holds after a
 store to it; the old value an atomic sum returns; and what a scalar and a
 global load read at a buffer view's address a table holds, its stride
 masked away.
+
+The waterfall tests run on WARP and on the card: the console compiler's
+loop over the table entry each lane's offset names, a pass narrowing `EXEC`
+to the lanes of the first lane's offset, must leave every lane reading its
+own entry's texture.
 
 The heap tests run on WARP and on the card, the host's heap holding views
 at the slots a descriptor table names. Every lane must store what typed
