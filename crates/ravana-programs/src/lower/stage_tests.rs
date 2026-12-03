@@ -15,7 +15,7 @@ use crate::dxil::tests::signed;
 use crate::emit::console_signature::{ConsoleElement, ConsoleSignatures};
 use crate::emit::switches::Optimisation;
 use crate::encode::{LITERAL, code, exp, int, sop1, sopp, vgpr, vintrp, vop1, vopc};
-use crate::native::{self, Output, PixelInput, Stage, StageIo, Usage, Vertex};
+use crate::native::{self, Mesh, Output, PixelInput, Stage, StageIo, Usage, Vertex};
 use crate::prepare::prepare;
 
 /// The export target of the first position.
@@ -340,4 +340,65 @@ fn first_lane_of_a_value_alike_in_every_lane() {
     let varying = vertex_program(&read(0), &[(1, false)]);
     let refusal = lowered(&varying, &signatures, false).unwrap_err();
     assert_eq!(refusal.reason, "a cross-lane operation outside compute");
+}
+
+/// The export target of a mesh program's primitive.
+const PRIMITIVE_TARGET: u32 = 20;
+
+/// A mesh program of `threads` threads running `words`, writing at most
+/// three vertices and one primitive, its parameter row 1.
+fn mesh_program(words: &[u32], threads: u32) -> native::Program {
+    native::Program {
+        stage: Stage::Ms,
+        wave64: false,
+        vgprs: 16,
+        sgprs: 16,
+        lds_bytes: 0,
+        layout: Vec::new(),
+        bindings: Vec::new(),
+        io: StageIo::Mesh(Mesh {
+            outputs: vec![Output {
+                usage: Usage::Generic,
+                row: 1,
+                parameter: 0,
+                half: false,
+                packed: false,
+            }],
+            clip_control: 0,
+            threads,
+            most_vertices: 3,
+            most_primitives: 1,
+            topology: 2,
+            user_sgprs: 0,
+        }),
+        code: code(words),
+    }
+}
+
+/// A mesh group of 32 threads, more than the three vertices and the one
+/// primitive it writes, exporting each lane's position and parameter row
+/// and a triangle of vertices 0, 1 and 2: its prologue sets the counts and
+/// culls the primitive slot, and it takes the validator, tidied and
+/// untidied.
+#[test]
+fn mesh_writes_vertices_and_a_primitive() {
+    let words = [
+        exported(PARAMETER),
+        exported(POSITION),
+        vec![vop1("v_mov_b32", 5, LITERAL), 1 << 10 | 2 << 20],
+        exp(PRIMITIVE_TARGET, 0x1, [5, 5, 5, 5], true, false).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let native = mesh_program(&words, 32);
+    let signatures = signatures();
+    for untidied in [false, true] {
+        let output = lowered(&native, &signatures, untidied).unwrap();
+        assert_eq!(
+            signed(&output.finished.container),
+            output.finished.container
+        );
+    }
+    let refusal = lowered(&mesh_program(&words, 256), &signatures, false).unwrap_err();
+    assert_eq!(refusal.reason, "a mesh shader beyond the host's limits");
 }

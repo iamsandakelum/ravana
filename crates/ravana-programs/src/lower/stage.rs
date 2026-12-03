@@ -6,6 +6,7 @@
 //! the parameter row an output entry gives.
 
 use super::attempt::{Attempt, Form};
+use crate::dxil::MeshOutputs;
 use crate::dxil::op::Operation;
 use crate::dxil::signature::{Component, Element, Interpolation, Semantic};
 use crate::dxil::{self, Binary, Cast};
@@ -159,6 +160,9 @@ impl Attempt<'_> {
         let done = record.done;
         let channels = record.channels;
         let target = record.target;
+        if let Some(outputs) = self.mesh {
+            return self.mesh_export(target, channels, outputs);
+        }
         match self.guard()? {
             Some(guard) if done && self.native.stage == Stage::Ps => self.discard_outside(guard),
             Some(_) => return Err(CONDITIONAL),
@@ -243,6 +247,148 @@ impl Attempt<'_> {
                 Ok(())
             }
             Target::Primitive | Target::PrimitiveOutput(_) => Err(PRIMITIVE),
+        }
+    }
+
+    /// Lowers a mesh program's export to `target` of `channels`, with the
+    /// group's maxima `outputs`: the position and parameters to the vertex
+    /// the thread's flat id names, per-primitive parameters and the
+    /// primitive's indices to that primitive, in a block the lanes the
+    /// guard holds in enter, up to the maxima.
+    ///
+    /// # Errors
+    ///
+    /// Refuses positions past the first, an output no element holds and a
+    /// 16-bit output; returns why a value or the guard is missing.
+    fn mesh_export(
+        &mut self,
+        target: Target,
+        channels: [Option<crate::front::ir::Value>; 4],
+        outputs: MeshOutputs,
+    ) -> Result<(), &'static str> {
+        let guard = self.guard()?;
+        let (primitive, count) = match target {
+            Target::Primitive | Target::PrimitiveOutput(_) => (true, outputs.primitives),
+            _ => (false, outputs.vertices),
+        };
+        let below = self.below_count(count);
+        let held = match (guard, below) {
+            (Some(guard), Some(below)) => Some(self.binary(Binary::And, guard, below)),
+            (guard, below) => guard.or(below),
+        };
+        let mut stores = Vec::new();
+        match target {
+            Target::Null | Target::Unread => return Ok(()),
+            Target::Primitive => {
+                let word = channels[0].ok_or(NO_OUTPUT)?;
+                let word = self.number(word)?;
+                self.primitive_export(word, held);
+                return Ok(());
+            }
+            Target::Position(0) => {
+                let id = self
+                    .out
+                    .outputs
+                    .iter()
+                    .position(|element| element.semantic == Semantic::Position)
+                    .ok_or(NO_OUTPUT)?;
+                for (column, value) in (0..).zip(channels) {
+                    if let Some(value) = value {
+                        stores.push((id, 0, column, self.number(value)?));
+                    }
+                }
+            }
+            Target::Position(_) => return Err(CLIP_CULL),
+            Target::Parameter(output) | Target::PrimitiveOutput(output) => {
+                let list = if primitive {
+                    &self.out.primitives
+                } else {
+                    &self.out.outputs
+                };
+                if !(0..4).any(|channel| covering(list, output.row, channel).is_some()) {
+                    return Err(NO_OUTPUT);
+                }
+                if output.half {
+                    return Err(HALF_OUTPUT);
+                }
+                for (channel, value) in (0..).zip(channels) {
+                    let list = if primitive {
+                        &self.out.primitives
+                    } else {
+                        &self.out.outputs
+                    };
+                    let (Some(value), Some((id, row, column))) =
+                        (value, covering(list, output.row, channel))
+                    else {
+                        continue;
+                    };
+                    stores.push((id, row, column, self.number(value)?));
+                }
+            }
+            Target::Color(_) | Target::Depth => return Err(NO_OUTPUT),
+        }
+        let flat = self.flat_id();
+        self.guarded(held, |attempt| {
+            for (id, row, column, bits) in stores {
+                attempt.store_mesh_output(primitive, (id, row, column), bits, flat);
+            }
+        });
+        Ok(())
+    }
+
+    /// Stores the dword `bits` at row `row` and column `column` of element
+    /// `id` of the per-primitive outputs where `primitive`, else of the
+    /// per-vertex ones, for the vertex or primitive `index`, a float
+    /// element's as a float, in the current block; its column marked as
+    /// written.
+    fn store_mesh_output(
+        &mut self,
+        primitive: bool,
+        (id, row, column): (usize, u32, u8),
+        bits: dxil::Value,
+        index: dxil::Value,
+    ) {
+        let types = self.out.types;
+        let list = if primitive {
+            &self.out.primitives
+        } else {
+            &self.out.outputs
+        };
+        let float = list
+            .get(id)
+            .is_some_and(|element| element.component == Component::F32);
+        let (ty, value) = if float {
+            (types.float, self.float_of(bits))
+        } else {
+            (types.int, bits)
+        };
+        let operation = if primitive {
+            Operation::StorePrimitiveOutput
+        } else {
+            Operation::StoreVertexOutput
+        };
+        let function = self.out.module.operation(
+            operation,
+            ty,
+            types.void,
+            &[types.int, types.int, types.byte, ty, types.int],
+        );
+        let element = self.int(u32::try_from(id).unwrap_or(0));
+        let row = self.int(row);
+        let column_value = self.out.module.i8(column);
+        self.out.module.call_operation(
+            self.current,
+            function,
+            operation,
+            &[element, row, column_value, value, index],
+        );
+        let list = if primitive {
+            &mut self.out.primitives
+        } else {
+            &mut self.out.outputs
+        };
+        if let Some(element) = list.get_mut(id) {
+            element.used |= 1 << column;
         }
     }
 

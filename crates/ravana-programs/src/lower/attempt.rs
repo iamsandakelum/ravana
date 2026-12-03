@@ -10,6 +10,7 @@ use super::joined::IndexJoin;
 use super::options::{HostFacts, LowerSwitches};
 use super::smem::CodeTable;
 use super::{LowerInput, LowerOutput, Refusal};
+use crate::dxil::MeshOutputs;
 use crate::dxil::container::Kind;
 use crate::dxil::op::Operation;
 use crate::dxil::signature::{Interpolation as Mode, Semantic};
@@ -183,6 +184,8 @@ pub(super) struct Attempt<'a> {
     pub(super) enable: Option<dxil::Value>,
     /// Whether the console holds each input element in 16 bits.
     pub(super) input_halves: Vec<bool>,
+    /// A mesh program's maxima and group.
+    pub(super) mesh: Option<MeshOutputs>,
     /// The mode each input element is interpolated in, once one is.
     pub(super) input_modes: Vec<Option<Mode>>,
     /// Whether the console holds each output element in 16 bits.
@@ -201,10 +204,11 @@ impl<'a> Attempt<'a> {
         missing: &'a BTreeMap<Value, &'static str>,
     ) -> Result<Self, Refusal> {
         let native = input.native;
-        let shape = shape(native, input).ok_or(Refusal {
-            offset: 0,
-            reason: STAGE,
-        })?;
+        let shape = shape(native, input).map_err(|reason| Refusal { offset: 0, reason })?;
+        let mesh = match shape {
+            Shape::Mesh(outputs) => Some(outputs),
+            _ => None,
+        };
         let mut out = Builder::new(shape, input.host.null_slot);
         let prepared = input.prepared;
         let ir = &prepared.program;
@@ -276,6 +280,7 @@ impl<'a> Attempt<'a> {
             index_joins: Vec::new(),
             enable: None,
             input_modes: vec![None; input_halves.len()],
+            mesh,
             input_halves,
             output_halves,
             blocks: vec![None; blocks],
@@ -334,15 +339,29 @@ impl<'a> Attempt<'a> {
         }
         self.loop_headers(&order);
         self.inputs();
+        let prologue = self.mesh.map(|outputs| {
+            let start = self.out.module.block();
+            self.current = start;
+            self.mesh_prologue(outputs);
+            (start, self.current)
+        });
         for &block in &order {
             self.block(block)?;
         }
         self.fill_index_joins()?;
         self.fill_joins()?;
         let entry = self.out.entry;
-        match order.first().and_then(|&first| self.blocks[first]) {
-            Some(first) => self.out.module.jump(entry, first),
-            None => self.out.module.ret(entry),
+        let body = order.first().and_then(|&first| self.blocks[first]);
+        let (start, end) = match prologue {
+            Some((start, end)) => (Some(start), Some(end)),
+            None => (None, None),
+        };
+        self.out.module.jump(entry, start.or(body).unwrap_or(entry));
+        match (end, body) {
+            (Some(end), Some(first)) => self.out.module.jump(end, first),
+            (Some(end), None) => self.out.module.ret(end),
+            (None, None) => self.out.module.ret(entry),
+            (None, Some(_)) => {}
         }
         Ok(())
     }
@@ -433,7 +452,7 @@ impl<'a> Attempt<'a> {
         match op.machine.encoding {
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => self.scalar(op),
             Encoding::Sopp if op.machine.name() == "s_barrier" => {
-                self.barrier();
+                self.barrier(op.machine.offset);
                 Ok(())
             }
             Encoding::Sopp => Ok(()),
@@ -546,16 +565,19 @@ impl<'a> Attempt<'a> {
 
 /// The shape of the program `native` is: its kind and what that kind
 /// needs; none for a stage the lowering does not take.
-fn shape(native: &native::Program, input: &LowerInput<'_>) -> Option<Shape> {
+fn shape(native: &native::Program, input: &LowerInput<'_>) -> Result<Shape, &'static str> {
     match (native.stage, &native.io) {
-        (Stage::Cs, StageIo::Compute(dispatch)) => Some(Shape::Compute {
+        (Stage::Cs, StageIo::Compute(dispatch)) => Ok(Shape::Compute {
             threads: dispatch.threads,
         }),
-        (Stage::Vs, StageIo::Vertex(_)) => Some(Shape::Vertex),
-        (Stage::Ps, StageIo::Pixel { shader_control, .. }) => Some(Shape::Pixel {
+        (Stage::Vs, StageIo::Vertex(_)) => Ok(Shape::Vertex),
+        (Stage::Ps, StageIo::Pixel { shader_control, .. }) => Ok(Shape::Pixel {
             early_depth: early_depth(*shader_control, input),
         }),
-        _ => None,
+        (Stage::Ms, StageIo::Mesh(mesh)) => {
+            super::mesh::mesh_outputs(mesh, input.signatures).map(Shape::Mesh)
+        }
+        _ => Err(STAGE),
     }
 }
 

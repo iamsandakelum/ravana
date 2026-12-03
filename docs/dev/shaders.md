@@ -1244,6 +1244,22 @@ clamp). The program asks the host to test depth before it runs where the
 console does, the program writes no depth or stencil and the early-depth
 switch is on.
 
+**Mesh programs.** `mesh.rs` takes mesh programs drawing triangles, of at
+most 128 threads and 256 vertices and primitives. Where the outputs at the
+maxima pass the host's 32 KiB, 16 bytes a signature row a vertex or
+primitive and 12 a triangle's indices, both maxima drop to the thread
+count, and outputs still too large are refused. The console's counts come
+from one lane's allocation request, which DXIL cannot express, so a
+prologue before the body sets the maxima and culls every primitive slot, a
+group's worth a pass. A lane writes the vertex and the primitive its flat
+thread id names, in a block the lanes the guard holds in enter and, where
+the group has more threads than vertices or primitives, only up to those.
+A primitive export holds three 10-bit fields, each a 9-bit vertex index
+under its edge flag; bit 31, or an index past the vertices a lane writes,
+culls it. A mesh program's group input is its group id times its thread
+count. `s_barrier` waits nowhere in a mesh program without LDS, nor past its
+allocation request, past which lanes the console counts out may have left.
+
 **Shared memory.** `lds.rs` lowers the local data share as an array of
 dwords the thread group shares, the size of the title's LDS. A dword's
 place is the address VGPR plus the byte offset, over 4; two-address forms
@@ -1449,8 +1465,10 @@ parameter row, of which the signature holds two channels, made from its
 vertex id, and pixel programs writing a render target from a pair the
 hardware interpolates and a provoking vertex's value, one discarding the
 lanes a guarded last export leaves out, through the validator tidied and
-untidied, and a vertex program reading back the first lane of a value
-alike in every lane, whose first-lane read of its vertex id is refused.
+untidied, a vertex program reading back the first lane of a value alike
+in every lane, whose first-lane read of its vertex id is refused, and a
+mesh group of 32 threads writing three vertices and a triangle through its
+prologue.
 Each refusal must name its reason.
 
 The shared memory tests run a group of one 32-lane wave with 512 bytes of

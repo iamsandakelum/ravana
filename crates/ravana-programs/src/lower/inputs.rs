@@ -105,6 +105,13 @@ impl Attempt<'_> {
             Meaning::InstanceId => self.system_input(Semantic::InstanceId, "SV_InstanceID"),
             Meaning::Attribute { row, channel, .. } => self.attribute_input(row, channel),
             Meaning::Position(channel) => self.position_input(channel),
+            Meaning::MeshGroup => {
+                let group = self.system(Operation::GroupId, Some(0));
+                let threads = self.mesh.map_or(1, |outputs| outputs.threads[0]);
+                let threads = self.int(threads);
+                let entry = self.out.entry;
+                Form::Number(self.out.module.binary(entry, Binary::Mul, group, threads))
+            }
             _ => Form::Missing(SIGNATURE),
         }
     }

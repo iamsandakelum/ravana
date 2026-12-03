@@ -34,6 +34,12 @@ const UAV_FENCE: u32 = 2;
 /// The barrier's mode bits: fence the memory the group shares.
 const SHARED_FENCE: u32 = 8;
 
+/// The message id of a mesh program's allocation request.
+const ALLOCATION: u16 = 9;
+
+/// The bits of a message's id in `s_sendmsg`'s immediate.
+const MESSAGE_ID: u16 = 0xF;
+
 /// The lanes of a wave, less one.
 const WAVE: u32 = 31;
 
@@ -464,6 +470,20 @@ impl Attempt<'_> {
         Ok(())
     }
 
+    /// Whether the program sends its allocation request before the byte
+    /// `offset` of its code.
+    fn allocated_before(&self, offset: u32) -> bool {
+        self.ir
+            .blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .any(|op| {
+                op.machine.name() == "s_sendmsg"
+                    && op.machine.offset < offset
+                    && op.fields.immediate & MESSAGE_ID == ALLOCATION
+            })
+    }
+
     /// Lowers `ds_swizzle_b32`: the address VGPR's value in the lane its
     /// offset's pattern picks within each group of 32, 0 from a lane the
     /// console holds inactive, under the guard. Bit 15 picks within quads
@@ -535,9 +555,16 @@ impl Attempt<'_> {
         Ok(())
     }
 
-    /// Lowers `s_barrier`: the group waits there, fencing the memory it
-    /// shares, and views for writing when the program writes any.
-    pub(super) fn barrier(&mut self) {
+    /// Lowers `s_barrier` at the byte `offset` of the code: the group waits
+    /// there, fencing the memory it shares, and views for writing when the
+    /// program writes any. A mesh program without LDS waits nowhere, and
+    /// one with it not after its allocation request, past which lanes the
+    /// console counts out may have left: a host's wait some thread never
+    /// reaches holds the group.
+    pub(super) fn barrier(&mut self, offset: u32) {
+        if self.mesh.is_some() && (self.native.lds_bytes < 4 || self.allocated_before(offset)) {
+            return;
+        }
         let writes = self
             .ir
             .blocks
