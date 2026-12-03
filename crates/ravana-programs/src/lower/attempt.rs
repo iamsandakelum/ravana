@@ -2,13 +2,16 @@
 //! each attempt, the walk over the blocks in reverse postorder and the
 //! instructions taken in turn.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::ballot::{host_wave_read, reads_mask_number, uniform_test};
-use super::cross::reads_lanes;
-use super::exchange::reserve_exchanges;
+use super::cross::{crosses_halves, reads_console_lanes, reads_lanes};
+use super::exchange::{reserve_exchanges, reserve_sections};
+use super::halves::{HALF, Halves, WIDE, Weighed, decide};
 use super::joined::IndexJoin;
-use super::options::{HostFacts, LowerSwitches};
+use super::options::{HostFacts, LowerModes, LowerSwitches};
+use super::order::{LdsOrder, lds_order, orders};
 use super::packed::{HalfRows, half_rows};
 use super::smem::CodeTable;
 use super::weights::per_vertex_rows;
@@ -32,6 +35,7 @@ use crate::isa::fields::EXEC;
 use crate::lanes::bdd::Node;
 use crate::lanes::form::LaneForm;
 use crate::native::{self, ResourceKind, Stage, StageIo};
+use crate::prepare::Prepared;
 use crate::stage_io::Io;
 use crate::trace::{Base, Role, Source, Trace};
 
@@ -206,6 +210,10 @@ pub(super) struct Attempt<'a> {
     /// The first shared dword of each lane read a mesh or compute program in
     /// waves of 64 lanes exchanges, one a console wave, by site.
     pub(super) exchanges: FastMap<Site, u32>,
+    /// The first shared dword of each whole-wave section a mesh program in
+    /// waves of 64 lanes exchanges its halves' values through, two a
+    /// console wave, by the site of its start.
+    pub(super) section_exchanges: FastMap<Site, u32>,
     /// The mode each input element is interpolated in, once one is.
     pub(super) input_modes: Vec<Option<Mode>>,
     /// Whether the console holds each output element in 16 bits.
@@ -222,6 +230,29 @@ pub(super) struct Attempt<'a> {
     pub(super) held: bool,
     /// The input rows a pixel program reads per vertex.
     pub(super) per_vertex: BTreeSet<u8>,
+    /// The modes the driver lowers the program in.
+    pub(super) modes: LowerModes,
+    /// The lanes of the console wave the program's lanes are lowered for:
+    /// 32, or 64 where a console wave of 64 runs as one host wave.
+    pub(super) wave: u32,
+    /// How a console wave of 64 lanes runs as two host waves of 32; none
+    /// where it does not.
+    pub(super) halves: Option<Halves>,
+    /// The VGPR values every lane of a proven own-bit loop holds alike,
+    /// whose first-lane reads give the lane's own value.
+    pub(super) own_alike: FastSet<Value>,
+    /// The blocks where code needed every lane of a console wave and did
+    /// not have them.
+    pub(super) needs: BTreeSet<usize>,
+    /// What the order of the program's LDS accesses allows.
+    pub(super) order: LdsOrder,
+    /// Whether every lane of the console wave runs each block, made once
+    /// asked for where the program does not run in halves; none where a
+    /// block leaves by an address in registers.
+    pub(super) every: OnceCell<Option<Vec<bool>>>,
+    /// What a lane read after a whole-wave section takes of a lane that
+    /// holds a reduction over the wave, by the read's site.
+    pub(super) section_reads: FastMap<Site, Form>,
     /// The table entries a `glc` dword load reads a view for writing
     /// through, whose raw accesses for writing are globally coherent.
     pub(super) coherent: Vec<(Base, u32)>,
@@ -263,14 +294,17 @@ impl<'a> Attempt<'a> {
     ///
     /// # Errors
     ///
-    /// Refuses a program of a stage the lowering does not take.
+    /// Refuses a program of a stage the lowering does not take, and one
+    /// whose halves' shared dwords pass what the host gives a group, with
+    /// the blocks the form decision found needing every lane.
     pub(super) fn new(
         input: &LowerInput<'a>,
         missing: &'a BTreeMap<Value, &'static str>,
         held: bool,
-    ) -> Result<Self, Refusal> {
+    ) -> Result<Self, (Refusal, BTreeSet<usize>)> {
         let native = input.native;
-        let shape = shape(native, input).map_err(|reason| Refusal { offset: 0, reason })?;
+        let refused = |reason| (Refusal { offset: 0, reason }, BTreeSet::new());
+        let shape = shape(native, input).map_err(refused)?;
         let mesh = match shape {
             Shape::Mesh(outputs) => Some(outputs),
             _ => None,
@@ -278,29 +312,13 @@ impl<'a> Attempt<'a> {
         let mut out = Builder::new(shape, input.host.null_slot);
         let prepared = input.prepared;
         let ir = &prepared.program;
-        let console_lanes = native.stage == Stage::Cs
-            && !ir.wave64
-            && (held
-                || ir.blocks.iter().flat_map(|block| &block.ops).any(|op| {
-                    let waterfall = op.writes.iter().any(|(_, written)| {
-                        prepared.trace.waterfall.reads.contains(written)
-                            || prepared.trace.kept_reads.binary_search(written).is_ok()
-                    });
-                    (reads_lanes(op) && !waterfall) || reads_mask_number(op, &prepared.lanes)
-                }));
-        if console_lanes {
-            out.wave_size = Some(CONSOLE_WAVE);
-        }
-        if native.lds_bytes >= 4 {
-            out.reserve_shared(native.lds_bytes / 4);
-        }
         let defs = ir.defs();
         let host_mask_reads = host_mask_reads(native.stage, ir, &prepared.lanes, &defs);
         let group = match &native.io {
             StageIo::Compute(dispatch) => Some(dispatch.threads),
             _ => mesh.map(|outputs| outputs.threads),
         };
-        let exchanges = reserve_exchanges(&mut out, (ir, &prepared.lanes, &defs), group);
+        let laid = Laid::out(&mut out, input, (held, group), &defs)?;
         let signatures = input.signatures;
         let (inputs, input_halves) = declared(&signatures.inputs);
         let (outputs, output_halves) = declared(&signatures.outputs);
@@ -328,7 +346,7 @@ impl<'a> Attempt<'a> {
                 .collect(),
             out,
             spilled: user_table::has_table(native),
-            console_lanes,
+            console_lanes: laid.console_lanes,
             defs,
             values: vec![None; ir.values as usize + 1],
             spare: Value(ir.values),
@@ -337,7 +355,8 @@ impl<'a> Attempt<'a> {
             input_modes: vec![None; input_halves.len()],
             mesh,
             stale: FastSet::default(),
-            exchanges,
+            exchanges: laid.exchanges,
+            section_exchanges: laid.sections,
             input_halves,
             output_halves,
             primitive_halves,
@@ -346,6 +365,14 @@ impl<'a> Attempt<'a> {
             coherent: Vec::new(),
             choices: Vec::new(),
             held: false,
+            modes: input.modes,
+            wave: laid.wave,
+            halves: laid.halves,
+            own_alike: FastSet::default(),
+            needs: laid.needs,
+            order: laid.order,
+            every: OnceCell::new(),
+            section_reads: FastMap::default(),
             blocks: vec![None; blocks],
             tails: vec![None; blocks],
             place: vec![usize::MAX; blocks],
@@ -369,35 +396,37 @@ impl<'a> Attempt<'a> {
         })
     }
 
-    /// Lowers the program and finishes it.
+    /// Lowers the program and finishes it, with the blocks where code
+    /// needed every lane of a console wave and did not have them.
     ///
     /// # Errors
     ///
     /// As [`Attempt::walk`].
-    pub(super) fn run(mut self) -> Result<LowerOutput, Failure> {
+    pub(super) fn run(mut self) -> (Result<LowerOutput, Failure>, BTreeSet<usize>) {
         self.coherent = self.coherent_entries();
         if let Err(failure) = self.walk() {
             let retry = matches!(failure, Failure::Refused(_))
                 && self.held
                 && !self.console_lanes
-                && self.native.stage == Stage::Cs
-                && !self.ir.wave64;
-            return Err(if retry {
+                && self.native.stage == Stage::Cs;
+            let failure = if retry {
                 Failure::ConsoleLanes
             } else {
                 failure
-            });
+            };
+            return (Err(failure), self.needs);
         }
         if self.native.stage == Stage::Ps
             && let Some(reason) = super::pixel::mixed_rows(&self.out.inputs)
         {
-            return Err(refused(0, reason));
+            return (Err(refused(0, reason)), self.needs);
         }
-        Ok(LowerOutput {
+        let output = LowerOutput {
             user_data: self.user_data.into_values().collect(),
             samplers: self.sampler_slots.iter().map(|&(words, _)| words).collect(),
             finished: self.out.finish(self.switches.optimisation.passes()),
-        })
+        };
+        (Ok(output), self.needs)
     }
 
     /// Lowers every block: a block for each reachable block, the counters
@@ -470,6 +499,9 @@ impl<'a> Attempt<'a> {
     fn block(&mut self, block: usize) -> Result<(), Failure> {
         self.current = self.made(block);
         self.phis(block);
+        if self.planned_meeting(block, true) {
+            self.meet();
+        }
         let ir = self.ir;
         let ops = &ir.blocks[block].ops;
         let mut place = 0;
@@ -478,12 +510,16 @@ impl<'a> Attempt<'a> {
             self.instruction(op)?;
             match self.section_end(block, place) {
                 Some(end) => {
-                    self.section(block, place, end)
+                    let taken = self
+                        .section(block, place, end)
                         .map_err(|reason| refused(op.machine.offset, reason))?;
-                    place = end;
+                    place = if taken { end } else { place + 1 };
                 }
                 None => place += 1,
             }
+        }
+        if self.planned_meeting(block, false) {
+            self.meet();
         }
         self.tails[block] = Some(self.current);
         self.exit(block)
@@ -524,11 +560,13 @@ impl<'a> Attempt<'a> {
         }
     }
 
-    /// Lowers the instruction `op`. When it fails, an effect or a node
+    /// Lowers the instruction `op`, the halves meeting first where the
+    /// order of an LDS access needs it. When it fails, an effect or a node
     /// test refuses the program at its offset; otherwise every value it
     /// writes is missing for the reason, which is also why a lane's bit of
     /// it is.
     fn instruction(&mut self, op: &'a Op) -> Result<(), Failure> {
+        self.split_meeting(op);
         let Err(reason) = self.dispatch(op) else {
             return Ok(());
         };
@@ -695,6 +733,186 @@ impl Attempt<'_> {
         }
         entries
     }
+}
+
+/// How an attempt lays out a program's lanes and the memory its group
+/// shares.
+struct Laid {
+    /// Whether the program reads other lanes as the console lays them out,
+    /// so its host lanes are the console's.
+    console_lanes: bool,
+    /// The first shared dword of each lane read exchanged by flat ids, by
+    /// site.
+    exchanges: FastMap<Site, u32>,
+    /// The first shared dword of each whole-wave section a mesh program's
+    /// halves exchange through, by the site of its start.
+    sections: FastMap<Site, u32>,
+    /// What the order of its LDS accesses allows.
+    order: LdsOrder,
+    /// The lanes of the console wave its lanes are lowered for.
+    wave: u32,
+    /// How its console waves of 64 run as two host waves of 32, if they do.
+    halves: Option<Halves>,
+    /// The blocks the form decision found needing every lane.
+    needs: BTreeSet<usize>,
+}
+
+impl Laid {
+    /// How the attempt `input` describes lays out its program's lanes and
+    /// shared memory in `out`: the title's LDS first, then the dwords of
+    /// lane reads exchanged by flat ids, then those of a mesh program's
+    /// whole-wave sections, then those of the halves; `held` says a lane
+    /// needs its own bit of a mask held as a number, `group` is the
+    /// program's thread group, `defs` what defines each value.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a program whose halves' shared dwords pass what the host
+    /// gives a group, with the blocks the form decision found needing
+    /// every lane.
+    fn out(
+        out: &mut Builder,
+        input: &LowerInput<'_>,
+        (held, group): (bool, Option<[u32; 3]>),
+        defs: &[Def],
+    ) -> Result<Self, (Refusal, BTreeSet<usize>)> {
+        let native = input.native;
+        let prepared = input.prepared;
+        let (ir, lanes) = (&prepared.program, &prepared.lanes);
+        let console_lanes = native.stage == Stage::Cs && (held || reads_console(prepared));
+        if native.lds_bytes >= 4 {
+            out.reserve_shared(native.lds_bytes / 4);
+        }
+        let unlabelled = group.filter(|_| !console_lanes);
+        let exchanges = reserve_exchanges(out, (ir, lanes, defs), unlabelled);
+        let meshed = group.filter(|_| native.stage == Stage::Ms);
+        let sections = reserve_sections(out, (ir, lanes), meshed);
+        let threads = group.map_or(1, |threads| {
+            threads.iter().map(|&count| count.max(1)).product::<u32>()
+        });
+        let order = lds_order_kept(ir, lanes, input.modes, input.switches);
+        let mut needs = BTreeSet::new();
+        match waves(
+            out,
+            input,
+            (console_lanes, held),
+            (threads, &order),
+            &mut needs,
+        ) {
+            Ok((wave, halves)) => Ok(Self {
+                console_lanes,
+                exchanges,
+                sections,
+                order,
+                wave,
+                halves,
+                needs,
+            }),
+            Err(reason) => Err((Refusal { offset: 0, reason }, needs)),
+        }
+    }
+}
+
+/// Whether the program `prepared` readies, of compute, reads other lanes
+/// as the console lays them out, so its host lanes must be the console's:
+/// in waves of 64 lanes, by a lane count, read or write, a swizzle, a
+/// permute, a permlane, a DPP read, a mask read as a number or a branch
+/// taken by whole waves; in waves of 32, by any of those, a first-lane
+/// read but a waterfall loop's included.
+fn reads_console(prepared: &Prepared) -> bool {
+    let (ir, lanes) = (&prepared.program, &prepared.lanes);
+    let mut ops = ir.blocks.iter().flat_map(|block| &block.ops);
+    if ir.wave64 {
+        return !lanes.wide.is_empty()
+            || !lanes.host.is_empty()
+            || ops.any(|op| reads_console_lanes(op) || reads_mask_number(op, lanes));
+    }
+    ops.any(|op| {
+        let waterfall = op.writes.iter().any(|(_, written)| {
+            prepared.trace.waterfall.reads.contains(written)
+                || prepared.trace.kept_reads.binary_search(written).is_ok()
+        });
+        (reads_lanes(op) && !waterfall) || reads_mask_number(op, lanes)
+    })
+}
+
+/// The console wave a program's lanes are lowered for, and how its
+/// console waves of 64 lanes run as two host waves, their shared dwords
+/// reserved in `out` and the wave size it needs asked of `out`: a compute
+/// program in waves of 64 lanes on a host whose waves have 32, reading
+/// other lanes or a group of one console wave sharing LDS, takes the form
+/// decision, the blocks it found needing every lane going to `needs`; the
+/// wave a program lowered with its console's lanes, or such a group, runs
+/// in is asked for. The first pair says whether the program reads other
+/// lanes and whether a lane needs its own bit of a mask held as a number;
+/// the second gives the threads of its group and the order of its LDS
+/// accesses.
+///
+/// # Errors
+///
+/// Refuses a program whose halves' shared dwords pass what the host gives
+/// a group.
+fn waves(
+    out: &mut Builder,
+    input: &LowerInput<'_>,
+    (console_lanes, held): (bool, bool),
+    (threads, order): (u32, &LdsOrder),
+    needs: &mut BTreeSet<usize>,
+) -> Result<(u32, Option<Halves>), &'static str> {
+    let native = input.native;
+    let (ir, lanes) = (&input.prepared.program, &input.prepared.lanes);
+    let mut ops = ir.blocks.iter().flat_map(|block| &block.ops);
+    let compute = native.stage == Stage::Cs;
+    let shares = native.lds_bytes >= 4 && ops.clone().any(orders);
+    let one_wave = compute && ir.wave64 && threads <= WIDE && shares;
+    let mut wave = if ir.wave64 { WIDE } else { CONSOLE_WAVE };
+    let mut halves = None;
+    if compute && ir.wave64 && input.host.widest_wave == HALF && (console_lanes || one_wave) {
+        let weighed = Weighed {
+            ir,
+            lanes,
+            group: threads,
+            crosses: held
+                || !lanes.wide.is_empty()
+                || !lanes.host.is_empty()
+                || ops.any(|op| crosses_halves(op) || reads_mask_number(op, lanes)),
+            shares,
+            unordered: &order.unordered,
+            pairs: input.modes.pairs,
+        };
+        halves = decide(out, &weighed, needs)?;
+        if halves.is_some() {
+            wave = HALF;
+        }
+    }
+    if console_lanes || one_wave {
+        out.wave_size = Some(wave);
+    }
+    Ok((wave, halves))
+}
+
+/// The order of the LDS accesses of `ir`, whose lane form is `lanes`, an
+/// attempt in `modes` with `switches` keeps: what needs no meeting only
+/// where each console wave's halves meet on their own, the atomics of
+/// loops only where they take fences; nothing where neither.
+fn lds_order_kept(
+    ir: &Program,
+    lanes: &LaneForm,
+    modes: LowerModes,
+    switches: LowerSwitches,
+) -> LdsOrder {
+    if !modes.pairs && !switches.loop_atomics {
+        return LdsOrder::default();
+    }
+    let mut order = lds_order(ir, &lanes.exits);
+    if !modes.pairs {
+        order.unordered.clear();
+        order.unstable.clear();
+    }
+    if !switches.loop_atomics {
+        order.looped.clear();
+    }
+    order
 }
 
 /// The PC elements of the console signature `list`, with whether the

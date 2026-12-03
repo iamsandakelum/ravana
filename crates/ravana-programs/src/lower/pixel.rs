@@ -23,7 +23,7 @@ use crate::stage_io::{Barycentric, Interpolation};
 const PIXEL_SYSTEM: &str = "a pixel system input the signature lacks";
 
 /// Why a lone first half other than a 32-bit or packed one is refused.
-const FIRST_HALF: &str = "the first half of an interpolation";
+pub(super) const FIRST_HALF: &str = "the first half of an interpolation";
 
 /// Why a vertex's value other than the provoking one's is refused.
 const NON_PROVOKING: &str = "a non-provoking vertex value";

@@ -1,7 +1,8 @@
 //! What a lowering is told besides the program: facts about the host it is
-//! for and the switches in force, each read once by the caller.
+//! for, the switches in force, each read once by the caller, and the modes
+//! the driver lowers a console wave of 64 lanes in.
 
-use crate::emit::switches::{LoopLimit, Optimisation};
+use crate::emit::switches::{GroupSync, LoopLimit, Optimisation};
 
 /// The float forms a host's own operations can stand for, one bit each.
 pub mod float_forms {
@@ -63,6 +64,16 @@ pub struct LowerSwitches {
     /// Whether a mesh program whose outputs pass the host's 32 KiB even at
     /// its thread count is refused, rather than given those maxima.
     pub mesh_output_strict: bool,
+    /// How far barriers wait for the group.
+    pub group_sync: GroupSync,
+    /// Whether LDS atomics in a loop no plain LDS access leads into or
+    /// stands in take a fence where the halves of a console wave would
+    /// otherwise meet.
+    pub loop_atomics: bool,
+    /// Whether a first-lane read where not every lane of a console wave of
+    /// 64 runs takes the host wave's own first lane, rather than being
+    /// refused.
+    pub firstlane_own: bool,
 }
 
 impl Default for LowerSwitches {
@@ -75,6 +86,31 @@ impl Default for LowerSwitches {
             early_depth: false,
             filter_3d: false,
             mesh_output_strict: false,
+            group_sync: GroupSync::DEFAULT,
+            loop_atomics: true,
+            firstlane_own: false,
         }
     }
+}
+
+/// The modes the driver lowers a program in, one attempt at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent modes, each one setting"
+)]
+pub struct LowerModes {
+    /// Each host wave of a console wave of 64 lanes acts as a console wave
+    /// of its own: no exchanges, no meetings, and masks read as numbers
+    /// only by the allocation idiom.
+    pub local: bool,
+    /// Besides, every other mask read as a number and every lane read and
+    /// write taken per host wave.
+    pub local_any: bool,
+    /// The two host waves of each console wave meet on their own rather
+    /// than with the whole group.
+    pub pairs: bool,
+    /// A first half of an interpolation is evaluated as the whole
+    /// interpolation it starts.
+    pub first_half: bool,
 }

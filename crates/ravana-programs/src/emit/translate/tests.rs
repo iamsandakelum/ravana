@@ -1,15 +1,16 @@
 //! Whole containers translated: the part a program is taken from and the
 //! stage taken, the host program made of a compute program's `ACCC` part,
-//! and what a container that is none, or holds no program the translation
-//! takes, gives.
+//! the rung of the ladder it is made on, and what a container that is
+//! none, or holds no program the translation takes, gives.
 
-use super::{NO_STAGE, Options, TranslateError, translate};
+use super::{NO_STAGE, Options, TranslateError, translate, translate_ranked};
 use crate::ShaderError;
 use crate::container::Tag;
 use crate::container::tests::build;
 use crate::dxil::container::Kind;
 use crate::dxil::tests::signed;
 use crate::emit::binding::WordKind;
+use crate::emit::ladder::Rung;
 use crate::encode::{LITERAL, int, mubuf, sop1, sopp, vgpr, vop1, vop2};
 use crate::lower::Refusal;
 use crate::native::Stage;
@@ -124,6 +125,19 @@ fn translates_waves_of_64_whose_halves_nothing_ties() {
     options.host.widest_wave = 32;
     let program = translate(&data, &options).unwrap();
     assert_eq!(program.finished.wave_size, None);
+}
+
+/// Spec 12 3.4: a program the first emission takes is made on the plain
+/// rung of the ladder; bytes that are no container reach no rung.
+#[test]
+fn ranks_first_emissions_plain() {
+    let data = build(&[(Tag::ACCC, &fspx(&storing(), false))]);
+    let mut options = Options::default();
+    options.host.widest_wave = 32;
+    let (program, rung) = translate_ranked(&data, &options);
+    assert!(program.is_ok());
+    assert_eq!(rung, Some(Rung::Plain));
+    assert_eq!(translate_ranked(b"no container", &options).1, None);
 }
 
 /// Bytes that are no container, and a container with neither a `DXIL` nor

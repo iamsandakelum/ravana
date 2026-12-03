@@ -56,6 +56,9 @@ mod global_tests;
 mod half;
 #[cfg(test)]
 mod half_tests;
+mod halves;
+#[cfg(test)]
+mod halves_tests;
 #[cfg(test)]
 mod heap_tests;
 #[cfg(test)]
@@ -75,6 +78,10 @@ mod lds_tests;
 mod mesh;
 mod operand;
 pub mod options;
+mod order;
+mod own_bits;
+#[cfg(test)]
+mod own_bits_tests;
 mod packed;
 #[cfg(test)]
 mod packed_tests;
@@ -94,6 +101,8 @@ mod scalar;
 mod section;
 #[cfg(test)]
 mod section_tests;
+#[cfg(test)]
+mod sections_tests;
 mod shuffle;
 #[cfg(test)]
 mod shuffle_tests;
@@ -114,11 +123,13 @@ mod vector_tests;
 #[cfg(test)]
 mod waterfall_tests;
 mod weights;
+#[cfg(test)]
+mod widen_tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use attempt::{Attempt, Failure};
-use options::{HostFacts, LowerSwitches};
+use options::{HostFacts, LowerModes, LowerSwitches};
 
 use crate::emit::binding::UserWord;
 use crate::emit::console_signature::ConsoleSignatures;
@@ -129,6 +140,10 @@ use crate::prepare::Prepared;
 /// Why a program fails when a join it declared missing is found missing
 /// again.
 const UNSETTLED: &str = "a join that does not settle";
+
+/// The end of the reasons of refusals that needed every lane of a console
+/// wave where not every lane runs.
+const NOT_EVERY_LANE: &str = "where not every lane runs";
 
 /// What one lowering takes.
 #[derive(Debug, Clone, Copy)]
@@ -144,6 +159,8 @@ pub struct LowerInput<'a> {
     pub host: HostFacts,
     /// The switches in force.
     pub switches: LowerSwitches,
+    /// The modes the driver lowers it in.
+    pub modes: LowerModes,
 }
 
 /// A lowered program.
@@ -169,6 +186,48 @@ pub struct Refusal {
     pub reason: &'static str,
 }
 
+impl Refusal {
+    /// Whether code needed every lane of a console wave where they do not
+    /// all run: a block taken by the whole wave might give them.
+    pub fn needs_every_lane(&self) -> bool {
+        self.reason.ends_with(NOT_EVERY_LANE) || self.exact_only()
+    }
+
+    /// Whether a mask holding lanes that run elsewhere was read as a
+    /// number, which only an exact form can give.
+    pub fn exact_only(&self) -> bool {
+        self.reason == ballot::ELSEWHERE
+    }
+
+    /// Whether a lane mask was read as a number where it cannot be one.
+    pub fn mask_as_data(&self) -> bool {
+        self.reason == flow::MASK_AS_DATA
+    }
+
+    /// Whether a lane mask was exchanged between halves where not every
+    /// lane runs.
+    pub fn divergent_exchange(&self) -> bool {
+        self.reason == ballot::DIVERGENT
+    }
+
+    /// Whether the first half of an interpolation was read as data, which
+    /// the whole interpolation it starts may give.
+    pub fn first_half(&self) -> bool {
+        self.reason == pixel::FIRST_HALF
+    }
+}
+
+/// What lowering a program came to: the program or why not, and the
+/// blocks where code needed every lane of a console wave of 64 and did not
+/// have them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lowered {
+    /// The program, or why not.
+    pub outcome: Result<LowerOutput, Refusal>,
+    /// The blocks that needed every lane, by index.
+    pub needs: BTreeSet<usize>,
+}
+
 /// Lowers the program `input` names, again for each join found missing
 /// late, until an attempt makes the program or fails for another reason.
 ///
@@ -178,22 +237,38 @@ pub struct Refusal {
 /// join found missing, or "a join that does not settle" at offset 0 when
 /// a join already declared missing is found missing again.
 pub fn lower_program(input: &LowerInput<'_>) -> Result<LowerOutput, Refusal> {
+    lower(input).outcome
+}
+
+/// Lowers the program `input` names as [`lower_program`] does, with the
+/// blocks its attempts needed every lane in.
+pub fn lower(input: &LowerInput<'_>) -> Lowered {
     let mut missing = BTreeMap::new();
     let mut held = false;
+    let mut needs = BTreeSet::new();
     loop {
-        let attempt = Attempt::new(input, &missing, held).map_err(Failure::Refused);
-        match attempt.and_then(Attempt::run) {
-            Ok(output) => return Ok(output),
-            Err(Failure::Refused(refusal)) => return Err(refusal),
-            Err(Failure::ConsoleLanes) => held = true,
-            Err(Failure::Retry { join, reason }) => {
-                if missing.insert(join, reason).is_some() {
-                    return Err(Refusal {
-                        offset: 0,
-                        reason: UNSETTLED,
-                    });
-                }
+        let (outcome, needed) = match Attempt::new(input, &missing, held) {
+            Ok(attempt) => attempt.run(),
+            Err((refusal, needed)) => (Err(Failure::Refused(refusal)), needed),
+        };
+        needs.extend(needed);
+        let outcome = match outcome {
+            Ok(output) => Ok(output),
+            Err(Failure::Refused(refusal)) => Err(refusal),
+            Err(Failure::ConsoleLanes) => {
+                held = true;
+                continue;
             }
-        }
+            Err(Failure::Retry { join, reason }) => {
+                if missing.insert(join, reason).is_none() {
+                    continue;
+                }
+                Err(Refusal {
+                    offset: 0,
+                    reason: UNSETTLED,
+                })
+            }
+        };
+        return Lowered { outcome, needs };
     }
 }

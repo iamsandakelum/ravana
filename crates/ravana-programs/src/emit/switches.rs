@@ -1,7 +1,8 @@
 //! The emitter's switches as text sets them: how far a program is tidied
-//! and which shortcuts the lowering takes, and how many rounds a loop runs
-//! before the program gives it up. A number is decimal or `0x`
-//! hexadecimal, spaces around it ignored.
+//! and which shortcuts the lowering takes, how many rounds a loop runs
+//! before the program gives it up, how far barriers wait, and which forms
+//! the ladder tries. A number is decimal or `0x` hexadecimal, spaces
+//! around it ignored.
 
 use crate::dxil::Passes;
 use crate::dxil::container::Kind;
@@ -94,6 +95,136 @@ impl LoopLimit {
     }
 }
 
+/// How far barriers wait for the whole thread group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupSync {
+    /// None waits: barriers and meetings only fence.
+    Fences,
+    /// The title's barriers wait only in blocks every lane runs of a
+    /// program no lane can be cut out of at a loop's limit; meetings wait.
+    Partly,
+    /// Every barrier and meeting waits.
+    Every,
+}
+
+impl GroupSync {
+    /// Every barrier waits.
+    pub const DEFAULT: Self = Self::Every;
+
+    /// The setting `text` makes, spaces around it ignored: `0` fences only,
+    /// `1` waits partly, anything else or nothing waits everywhere.
+    pub fn parse(text: Option<&str>) -> Self {
+        match text.map(str::trim) {
+            Some("0") => Self::Fences,
+            Some("1") => Self::Partly,
+            _ => Self::Every,
+        }
+    }
+
+    /// Whether any barrier waits.
+    pub const fn waits(self) -> bool {
+        !matches!(self, Self::Fences)
+    }
+}
+
+/// Whether and how the ladder lowers a program in local waves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WaveLocal {
+    /// Never.
+    Off,
+    /// Only where the allocation idiom is proven; no approximate forms.
+    Idiom,
+    /// Where the idiom is proven, then where it is not, then with every
+    /// mask read per host wave.
+    On,
+}
+
+impl WaveLocal {
+    /// The setting `text` makes: `0` off, `idiom` only where proven,
+    /// anything else or nothing on.
+    pub fn parse(text: Option<&str>) -> Self {
+        match text {
+            Some("0") => Self::Off,
+            Some("idiom") => Self::Idiom,
+            _ => Self::On,
+        }
+    }
+}
+
+/// Which programs the ladder takes branches of by the whole console wave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WaveWide {
+    /// Unset: the scene kernels, the compiler's wave loops of programs it
+    /// made natively, and programs reading a lane mask as data.
+    Unset,
+    /// Every program in console waves of 64 on a host of 32.
+    Every,
+    /// None.
+    Never,
+    /// Only programs reading a lane mask as data.
+    MaskOnly,
+}
+
+impl WaveWide {
+    /// The setting `text` makes: unset, `1` every program, `0` none, and
+    /// anything else only programs reading a lane mask as data.
+    pub fn parse(text: Option<&str>) -> Self {
+        match text {
+            None => Self::Unset,
+            Some("1") => Self::Every,
+            Some("0") => Self::Never,
+            Some(_) => Self::MaskOnly,
+        }
+    }
+}
+
+/// Which programs the loop-wide retry takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LoopsWave {
+    /// None.
+    Never,
+    /// Compute programs in console waves of 64 on a host of 32.
+    Halves,
+    /// Every compute program.
+    Compute,
+}
+
+impl LoopsWave {
+    /// The setting `text` makes, spaces around it ignored: `0` none, `2`
+    /// every compute program, anything else or nothing those in halves.
+    pub fn parse(text: Option<&str>) -> Self {
+        match text.map(str::trim) {
+            Some("0") => Self::Never,
+            Some("2") => Self::Compute,
+            _ => Self::Halves,
+        }
+    }
+}
+
+/// The switches the ladder reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LadderSwitches {
+    /// Whether and how local waves are tried.
+    pub local: WaveLocal,
+    /// Which programs are widened.
+    pub wide: WaveWide,
+    /// Whether the form without skips with scalars followed is tried.
+    pub deep_skips: bool,
+    /// Which programs take the loop-wide retry.
+    pub loops: LoopsWave,
+}
+
+impl Default for LadderSwitches {
+    fn default() -> Self {
+        Self {
+            local: WaveLocal::On,
+            wide: WaveWide::Unset,
+            deep_skips: true,
+            loops: LoopsWave::Halves,
+        }
+    }
+}
+
 /// The number `text` holds, spaces around it ignored: decimal, or
 /// hexadecimal after `0x`; none when it holds anything else or more than
 /// 32 bits.
@@ -107,7 +238,7 @@ fn number(text: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LoopLimit, Optimisation};
+    use super::{GroupSync, LoopLimit, LoopsWave, Optimisation, WaveLocal, WaveWide};
     use crate::dxil::Passes;
     use crate::dxil::container::Kind;
 
@@ -188,5 +319,42 @@ mod tests {
             [128, 256, 256, 4096, 256]
         );
         assert_eq!(rounds(LoopLimit::parse(Some("7"))), [7; 5]);
+    }
+
+    /// Barriers wait unless set to 0, which fences only, or 1, which waits
+    /// partly; spaces around the value are ignored.
+    #[test]
+    fn reads_the_group_sync() {
+        let cases = [
+            (None, GroupSync::Every),
+            (Some("2"), GroupSync::Every),
+            (Some(" 0 "), GroupSync::Fences),
+            (Some("1"), GroupSync::Partly),
+            (Some("yes"), GroupSync::Every),
+        ];
+        for (text, sync) in cases {
+            assert_eq!(GroupSync::parse(text), sync, "{text:?}");
+        }
+        assert!(!GroupSync::Fences.waits() && GroupSync::Partly.waits());
+    }
+
+    /// Spec 12 5.1: local waves are off at `0` and only proven at `idiom`;
+    /// widening is unset, every program at `1`, none at `0`, else lane
+    /// masks only; the loop-wide retry never at `0`, every compute program
+    /// at `2`, else those in halves.
+    #[test]
+    fn reads_the_ladder_switches() {
+        assert_eq!(WaveLocal::parse(None), WaveLocal::On);
+        assert_eq!(WaveLocal::parse(Some("0")), WaveLocal::Off);
+        assert_eq!(WaveLocal::parse(Some("idiom")), WaveLocal::Idiom);
+        assert_eq!(WaveLocal::parse(Some("1")), WaveLocal::On);
+        assert_eq!(WaveWide::parse(None), WaveWide::Unset);
+        assert_eq!(WaveWide::parse(Some("1")), WaveWide::Every);
+        assert_eq!(WaveWide::parse(Some("0")), WaveWide::Never);
+        assert_eq!(WaveWide::parse(Some("yes")), WaveWide::MaskOnly);
+        assert_eq!(LoopsWave::parse(None), LoopsWave::Halves);
+        assert_eq!(LoopsWave::parse(Some(" 0 ")), LoopsWave::Never);
+        assert_eq!(LoopsWave::parse(Some("2")), LoopsWave::Compute);
+        assert_eq!(LoopsWave::parse(Some("1")), LoopsWave::Halves);
     }
 }
