@@ -472,7 +472,7 @@ impl<'a> Tracer<'a> {
     }
 
     /// The VGPR value the first-lane read `value` reads.
-    pub(super) fn first_lane_source(&self, value: Value) -> Option<Value> {
+    pub(super) fn first_lane_vgpr(&self, value: Value) -> Option<Value> {
         let op = self.made_by(Origin::Value(value), "v_readfirstlane_b32")?;
         let Some(Field::Vector { register, .. }) = op.fields.sources[0] else {
             return None;

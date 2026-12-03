@@ -385,14 +385,14 @@ mod meet {
         /// and whether it holds, within a query's splits, the sets `cache`
         /// remembers to have no lane spared.
         pub(crate) fn meet(&self, conditions: &[(Node, bool)], cache: &mut MeetCache) -> Meet {
-            self.meet_within(conditions, MEET_SPLITS, Some(cache)).0
+            self.meet_inside(conditions, MEET_SPLITS, Some(cache)).0
         }
 
         /// Whether some lane meets every condition at once, each a function
         /// and whether it holds, in at most `splits` splits, with or without
         /// the sets a cache remembers to have no lane: what the search came
         /// to and the splits it left.
-        pub(crate) fn meet_within(
+        pub(crate) fn meet_inside(
             &self,
             conditions: &[(Node, bool)],
             splits: u32,

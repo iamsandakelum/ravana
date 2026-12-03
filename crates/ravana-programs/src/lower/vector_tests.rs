@@ -17,7 +17,7 @@ use super::card::{
     lowered, validated, viewing,
 };
 use super::checks::{INTEGER_MODIFIERS, INTEGER_RESULT};
-use super::tests::{constant_of, walked_on};
+use super::tests::{constant_in, walked_on};
 use crate::encode::{
     LITERAL, Random, SDWA, find, int, sdwa, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3,
     vop3_carry, vop3_three, vop3p, vopc,
@@ -526,7 +526,7 @@ fn check_folded(case: &Case, lanes: &[[u32; 4]]) {
                     for register in first..first + 4 {
                         let register = Register::vector(u16::try_from(register).unwrap());
                         let value = op.read(register).unwrap();
-                        dwords.push(constant_of(attempt, attempt.values[value.0 as usize]));
+                        dwords.push(constant_in(attempt, attempt.values[value.0 as usize]));
                     }
                 }
                 dwords
@@ -1109,7 +1109,7 @@ fn wave64_carries() {
                     let value = op
                         .read(Register::vector(u16::try_from(register).unwrap()))
                         .unwrap();
-                    constant_of(attempt, attempt.values[value.0 as usize])
+                    constant_in(attempt, attempt.values[value.0 as usize])
                 })
                 .collect::<Vec<_>>()
         });

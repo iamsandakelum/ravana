@@ -220,7 +220,7 @@ impl Tracer<'_> {
                     if site.block != block || site.op >= index {
                         return None;
                     }
-                    let source = self.first_lane_source(first)?;
+                    let source = self.first_lane_vgpr(first)?;
                     let lane = op.read(Register::vector(u16::from(register) + dword))?;
                     (self.through_copies(Origin::Value(source))
                         == self.through_copies(Origin::Value(lane)))

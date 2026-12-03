@@ -85,7 +85,7 @@ fn pixel(native: &native::Program) -> Vec<(Register, Meaning)> {
                 12 => Meaning::FrontFace,
                 13 => Meaning::Ancillary,
                 14 => Meaning::SampleCoverage,
-                _ => Meaning::FixedPosition,
+                _ => Meaning::FixedPointPosition,
             }),
         }
     }

@@ -16,7 +16,7 @@ use super::card::{
 };
 use super::options::float_forms::{FRACT, LEGACY, MAX_MIN, MED3, ZERO_SIGN};
 use super::options::{HostFacts, LowerSwitches};
-use super::tests::{constant_of, walked_on};
+use super::tests::{constant_in, walked_on};
 use crate::encode::{find, vgpr};
 use crate::isa::effects::Register;
 use crate::native;
@@ -642,7 +642,7 @@ fn folded(case: &Case, folding: &[usize], wave64: bool) {
                 .map(|register| {
                     let register = Register::vector(u16::try_from(register).unwrap());
                     let value = op.read(register).unwrap();
-                    constant_of(attempt, attempt.values[value.0 as usize])
+                    constant_in(attempt, attempt.values[value.0 as usize])
                 })
                 .collect::<Vec<_>>()
         });

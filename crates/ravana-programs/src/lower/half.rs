@@ -334,7 +334,7 @@ impl Attempt<'_> {
                 let operands = self.half_operands(op, halves)?;
                 let made = self.halves_made(halves, operands);
                 let half = self.half_result(op, made);
-                self.write_half(op, half)
+                self.put_half(op, half)
             }
             Narrow::FromShort { signed } => {
                 as_integer(modifiers, 0)?;
@@ -348,7 +348,7 @@ impl Attempt<'_> {
                 let float = self.out.types.float;
                 let made = self.out.module.cast(self.current, cast, whole, float);
                 let half = self.half_result(op, made);
-                self.write_half(op, half)
+                self.put_half(op, half)
             }
             Narrow::Widen => {
                 let wide = self.half_float_source(op, 0)?;
@@ -359,27 +359,27 @@ impl Attempt<'_> {
             Narrow::Round => {
                 let float = self.float_source(op, 0)?;
                 let half = self.half_result(op, float);
-                self.write_half(op, half)
+                self.put_half(op, half)
             }
             Narrow::Whole { signed } => {
                 whole_result(modifiers)?;
                 let wide = self.half_float_source(op, 0)?;
                 let whole = self.whole(wide, signed);
-                self.write_half(op, whole)
+                self.put_half(op, whole)
             }
             Narrow::Normalized { signed } => {
                 whole_result(modifiers)?;
                 let half = self.half_source(op, 0)?;
                 let signs = self.half_signs(op, half, 0);
                 let made = self.normalized(signs, signed);
-                self.write_half(op, made)
+                self.put_half(op, made)
             }
             Narrow::Integer(short) => {
                 plain_integers(modifiers)?;
                 let a = self.half_source(op, 0)?;
                 let b = self.half_source(op, 1)?;
                 let made = self.short_made(short, [a, b, a]);
-                self.write_half(op, made)
+                self.put_half(op, made)
             }
             Narrow::Packed(each) => self.packed(op, each),
             Narrow::Mix(place) => self.mix(op, place),
@@ -533,7 +533,7 @@ impl Attempt<'_> {
     ///
     /// Refuses an SDWA destination of a byte and a destination other than
     /// a VGPR, and returns why the guard is missing.
-    fn write_half(&mut self, op: &Op, made: dxil::Value) -> Result<(), &'static str> {
+    fn put_half(&mut self, op: &Op, made: dxil::Value) -> Result<(), &'static str> {
         let modifiers = op.fields.modifiers;
         let mut high = modifiers.opsel & HIGH_RESULT != 0;
         let mut keep = true;

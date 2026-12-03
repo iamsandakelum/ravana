@@ -73,7 +73,7 @@ impl Attempt<'_> {
     /// each reads its own; a quad read of the lane all read; else the
     /// value read across each distance in use, chosen by the lane's
     /// position.
-    pub(super) fn quad_read(&mut self, value: dxil::Value, lanes: [u32; 4]) -> dxil::Value {
+    pub(super) fn quad_pick(&mut self, value: dxil::Value, lanes: [u32; 4]) -> dxil::Value {
         if lanes == OWN {
             return value;
         }
@@ -114,7 +114,7 @@ impl Attempt<'_> {
     /// is one the guard `guard` holds in, in the current block.
     pub(super) fn quad_active(&mut self, guard: dxil::Value, lanes: [u32; 4]) -> dxil::Value {
         let held = self.widen(guard);
-        let read = self.quad_read(held, lanes);
+        let read = self.quad_pick(held, lanes);
         let none = self.int(0);
         self.compare(Predicate::Ne, read, none)
     }
@@ -135,7 +135,7 @@ impl Attempt<'_> {
         lanes: [u32; 4],
     ) -> Result<(), &'static str> {
         let value = self.dword(op, address, 0)?;
-        let read = self.quad_read(value, lanes);
+        let read = self.quad_pick(value, lanes);
         let guard = self.guard()?;
         let made = match guard {
             Some(guard) => {
@@ -169,7 +169,7 @@ impl Attempt<'_> {
     ) -> Result<(dxil::Value, Option<dxil::Value>), &'static str> {
         let lanes = permuted_lanes(ctrl);
         let value = self.dword(op, field(op, 0)?, 0)?;
-        let read = self.quad_read(value, lanes);
+        let read = self.quad_pick(value, lanes);
         if fetch_inactive {
             return Ok((read, None));
         }

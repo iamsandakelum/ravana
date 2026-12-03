@@ -1098,7 +1098,7 @@ impl<'a> Pass<'a> {
             }
             MaskOp::Select => {
                 let condition = read(op, Register::SCC)?;
-                let result = if self.clear_after_loop(condition) {
+                let result = if self.loop_left_empty(condition) {
                     second
                 } else {
                     let set = self.uniform(condition);
@@ -1128,7 +1128,7 @@ impl<'a> Pass<'a> {
     /// instruction just before a block's closing `s_cbranch_execnz` back
     /// into a loop wrote it with EXEC, and the branch reads that EXEC, so
     /// the wave leaves the loop with EXEC empty and SCC clear.
-    fn clear_after_loop(&self, scc: Value) -> bool {
+    fn loop_left_empty(&self, scc: Value) -> bool {
         let shape = self.shape;
         let Site::Op { block, op, .. } = shape.site(scc) else {
             return false;

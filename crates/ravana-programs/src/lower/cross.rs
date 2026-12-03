@@ -370,7 +370,7 @@ impl Attempt<'_> {
             Field::Inline(MINUS_ONE) => true,
             Field::Scalar { code, .. } => op
                 .read(Register::scalar(u16::from(code)))
-                .is_some_and(|value| self.is_mask(value)),
+                .is_some_and(|value| self.followed_mask(value)),
             _ => false,
         };
         if !ballot {
@@ -620,7 +620,7 @@ impl Attempt<'_> {
                     pending.push(read);
                 }
             } else if !EXEC_DWORDS.contains(&register)
-                && self.is_mask(read)
+                && self.followed_mask(read)
                 && !self.alike_mask(read, known, weighed)
             {
                 return false;
@@ -688,7 +688,7 @@ impl Attempt<'_> {
     fn holds_within(&self, guard: Node, known: Node) -> bool {
         self.lanes
             .store
-            .meet_within(&[(known, true), (guard, false)], GUARD_SPLITS, None)
+            .meet_inside(&[(known, true), (guard, false)], GUARD_SPLITS, None)
             .0
             == Meet::Never
     }
