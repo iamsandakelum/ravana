@@ -8,7 +8,7 @@ use windows::Win32::System::SystemInformation::{
 };
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, GetThreadGroupAffinity, GetThreadPriority,
-    SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_ABOVE_NORMAL,
+    SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL,
     THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
 };
 
@@ -189,6 +189,47 @@ pub fn performance_sets() -> SysResult<Vec<u32>> {
         .collect())
 }
 
+/// The CPU set ids of processor group 0's fastest cores, those of the
+/// highest efficiency class; empty when every core there is of one kind,
+/// where a preference would change nothing.
+///
+/// # Errors
+///
+/// Returns an error when Windows cannot report the CPU sets.
+pub fn fast_sets() -> SysResult<Vec<u32>> {
+    let sets: Vec<(u32, u32)> = cpu_sets_of_groups()?
+        .into_iter()
+        .filter(|&(_, _, group)| group == 0)
+        .map(|(id, class, _)| (id, class))
+        .collect();
+    let fastest = sets
+        .iter()
+        .map(|&(_, class)| class)
+        .max()
+        .unwrap_or_default();
+    if sets.iter().all(|&(_, class)| class == fastest) {
+        return Ok(Vec::new());
+    }
+    Ok(sets
+        .into_iter()
+        .filter(|&(_, class)| class == fastest)
+        .map(|(id, _)| id)
+        .collect())
+}
+
+/// Sets the calling thread's priority to `level`, from -2 (lowest) to 2
+/// (highest), 0 being normal; levels outside are taken as the nearest
+/// end.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses it.
+pub fn set_current_thread_level(level: i32) -> SysResult<()> {
+    let thread = unsafe { GetCurrentThread() };
+    unsafe { SetThreadPriority(thread, THREAD_PRIORITY(level.clamp(-2, 2))) }
+        .map_err(|source| SysError::new("SetThreadPriority", source))
+}
+
 /// Keeps the calling thread on the CPU sets `sets`; any processor when
 /// `sets` is empty.
 ///
@@ -261,6 +302,19 @@ pub fn current_thread() -> ThreadPlacement {
 ///
 /// Returns an error when Windows cannot report the CPU sets.
 fn cpu_sets() -> SysResult<Vec<(u32, u32)>> {
+    Ok(cpu_sets_of_groups()?
+        .into_iter()
+        .map(|(id, class, _)| (id, class))
+        .collect())
+}
+
+/// The id, efficiency class and processor group of every logical
+/// processor's CPU set.
+///
+/// # Errors
+///
+/// Returns an error when Windows cannot report the CPU sets.
+fn cpu_sets_of_groups() -> SysResult<Vec<(u32, u32, u16)>> {
     let buffer = cpu_set_buffer()?;
     let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
     let mut classes = Vec::new();
@@ -282,7 +336,11 @@ fn cpu_sets() -> SysResult<Vec<(u32, u32)>> {
         if let Some(record) = read_cpu_set(entry)
             && record.Type == CpuSetInformation
         {
-            classes.push((id_of(&record), u32::from(efficiency_class_of(&record))));
+            classes.push((
+                id_of(&record),
+                u32::from(efficiency_class_of(&record)),
+                group_of(&record),
+            ));
         }
         offset += size;
     }
@@ -324,6 +382,11 @@ fn efficiency_class_of(record: &SYSTEM_CPU_SET_INFORMATION) -> u8 {
     unsafe { record.Anonymous.CpuSet.EfficiencyClass }
 }
 
+/// The processor group of a CPU set record of type `CpuSetInformation`.
+fn group_of(record: &SYSTEM_CPU_SET_INFORMATION) -> u16 {
+    unsafe { record.Anonymous.CpuSet.Group }
+}
+
 /// The id of a CPU set record of type `CpuSetInformation`.
 fn id_of(record: &SYSTEM_CPU_SET_INFORMATION) -> u32 {
     unsafe { record.Anonymous.CpuSet.Id }
@@ -332,8 +395,8 @@ fn id_of(record: &SYSTEM_CPU_SET_INFORMATION) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Extension, Priority, brand, core_layout, current_thread, efficiency_sets,
-        keep_current_thread_on, set_current_thread_priority,
+        Extension, Priority, brand, core_layout, current_thread, efficiency_sets, fast_sets,
+        keep_current_thread_on, set_current_thread_level, set_current_thread_priority,
     };
 
     /// Every machine that builds Ravana has a brand string and the required
@@ -367,6 +430,27 @@ mod tests {
             set_current_thread_priority(Priority::BelowNormal).unwrap();
             set_current_thread_priority(Priority::Normal).unwrap();
             keep_current_thread_on(&[]).unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Group 0's fast sets are the performance cores of a hybrid processor
+    /// and none on a uniform one; levels are clamped to -2..2.
+    #[test]
+    fn finds_fast_cores_and_sets_levels() {
+        let layout = core_layout().unwrap();
+        let fast = fast_sets().unwrap();
+        if layout.is_hybrid() {
+            assert!(!fast.is_empty() && fast.len() < layout.logical);
+        }
+        std::thread::spawn(|| {
+            set_current_thread_level(7).unwrap();
+            assert_eq!(current_thread().priority, 2);
+            set_current_thread_level(-1).unwrap();
+            assert_eq!(current_thread().priority, -1);
+            set_current_thread_level(-9).unwrap();
+            assert_eq!(current_thread().priority, -2);
         })
         .join()
         .unwrap();

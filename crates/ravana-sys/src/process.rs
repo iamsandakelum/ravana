@@ -6,14 +6,18 @@
 use std::fs::File;
 use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
 
-use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HMODULE,
+};
 use windows::Win32::Media::timeBeginPeriod;
 use windows::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+use windows::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW};
 use windows::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -115,12 +119,74 @@ pub fn keep_full_speed() -> SysResult<()> {
     .map_err(|source| SysError::new("SetProcessInformation", source))
 }
 
+/// Keeps Windows from coarsening the process's timers while its window is
+/// hidden, and, unless `efficiency` allows it, from running the process in
+/// efficiency mode.
+///
+/// # Errors
+///
+/// Returns an error when Windows refuses the setting.
+pub fn keep_timers(efficiency: bool) -> SysResult<()> {
+    let control = if efficiency {
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    } else {
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: control,
+        StateMask: 0,
+    };
+    let size = u32::try_from(size_of::<PROCESS_POWER_THROTTLING_STATE>()).unwrap_or(0);
+    let process = unsafe { GetCurrentProcess() };
+    unsafe {
+        SetProcessInformation(
+            process,
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size,
+        )
+    }
+    .map_err(|source| SysError::new("SetProcessInformation", source))
+}
+
+/// The return addresses of the calling thread's stack, `skip` frames above
+/// the caller, at most `most` of them.
+pub fn return_addresses(skip: u32, most: usize) -> Vec<usize> {
+    let mut frames = vec![std::ptr::null_mut(); most];
+    let count = unsafe { RtlCaptureStackBackTrace(skip + 1, &mut frames, None) };
+    frames
+        .iter()
+        .take(usize::from(count))
+        .map(|frame| frame.addr())
+        .collect()
+}
+
 /// Asks for timer ticks of one millisecond for the rest of the run, as the
 /// console's timers have, so short sleeps end on time instead of on ticks
 /// of 15.6 ms; whether Windows granted it.
 pub fn fine_timers() -> bool {
     let answer = unsafe { timeBeginPeriod(1) };
     answer == 0
+}
+
+/// The file name of the module mapped at `address`, such as `game.exe`, and
+/// where it begins; `None` when no module holds the address.
+pub fn module_at(address: usize) -> Option<(String, usize)> {
+    const FROM_ADDRESS: u32 = 0x4;
+    const UNCHANGED_REFCOUNT: u32 = 0x2;
+    let mut module = HMODULE::default();
+    let pointer = PCWSTR(std::ptr::with_exposed_provenance::<u16>(address));
+    unsafe { GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT, pointer, &raw mut module) }
+        .ok()?;
+    let mut name = [0_u16; 1024];
+    let length = unsafe { GetModuleFileNameW(Some(module), &mut name) };
+    let length = usize::try_from(length).ok().filter(|&length| length > 0)?;
+    let path = String::from_utf16_lossy(&name[..length]);
+    let file = std::path::Path::new(&path)
+        .file_name()
+        .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
+    Some((file, module.0.addr()))
 }
 
 /// Bytes a process has read and written through files, pipes and devices.
@@ -183,6 +249,25 @@ mod tests {
     use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
 
     use super::{inheritable, inherited_pipe, io_of};
+
+    /// The test program holds its own code, and nothing holds address 16.
+    #[test]
+    fn finds_modules_by_address() {
+        let at = finds_modules_by_address as *const () as usize;
+        let (name, base) = super::module_at(at).unwrap();
+        assert!(name.to_ascii_lowercase().ends_with(".exe"), "{name}");
+        assert!(base > 0 && base <= at);
+        assert!(super::module_at(16).is_none());
+    }
+
+    /// Stacks name their callers, and timer settings are taken.
+    #[test]
+    fn stacks_and_timers() {
+        let callers = super::return_addresses(0, 8);
+        assert_ne!(callers.len(), 0);
+        assert!(super::keep_timers(true).is_ok());
+        assert!(super::keep_timers(false).is_ok());
+    }
 
     /// A process's reads and writes are counted.
     #[test]

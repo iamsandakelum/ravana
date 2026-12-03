@@ -9,6 +9,12 @@ publish.workspace = true
 authors.workspace = true
 
 [dependencies]
+ravana-core.workspace = true
+ravana-sys.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

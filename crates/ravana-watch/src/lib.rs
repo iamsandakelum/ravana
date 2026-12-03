@@ -1,4 +1,72 @@
-//! What the game writes to its memory, and when: the write log, write-watch
-//! queries, guards and the one fault handler, kernel-write windows, the
-//! mapping-change lock and the book of views. Part of the fresh runtime,
-//! which is being written; nothing uses it yet.
+//! What the game writes to its memory, and when. Private memory is watched
+//! by the kernel, views of sections by guards (read-only blocks whose first
+//! write faults into the one fault handler), and the writes neither can see
+//! are told by the platform. Every answer goes into one write log keyed by
+//! stamps, which every copy of the game's memory compares with its own.
+//! Beside it: the mapping-change lock, the book of views, kernel-write
+//! windows, and the notices the platform sends of every change.
+//!
+//! Part of the fresh runtime, which is being written.
+
+pub mod ask;
+pub mod beside;
+pub mod decode;
+pub mod fault;
+pub mod guards;
+pub mod hash;
+pub mod hooks;
+pub mod kernel;
+mod log;
+pub mod mapping;
+pub mod merge;
+pub mod notices;
+mod os;
+mod place;
+mod quiet;
+mod settings;
+mod sites;
+pub mod trackers;
+pub mod views;
+
+#[cfg(test)]
+mod tests;
+
+/// Bytes of a block: the unit of guards and of the write log's pages.
+pub const BLOCK: usize = quiet::BLOCK;
+
+/// Whether the submission query stands.
+pub fn standing() -> bool {
+    log::LOG.standing()
+}
+
+/// A shared hold of the write log, for many questions at once: a whole
+/// refresh flush asks under one hold.
+#[derive(Debug)]
+pub struct Reading(std::sync::RwLockReadGuard<'static, log::State>);
+
+/// Takes a shared hold of the write log.
+pub fn reading() -> Reading {
+    Reading(log::LOG.read())
+}
+
+impl Reading {
+    /// Whether a copy whose taken stamps for pages `[first, last)` are
+    /// `notes` (from the range's first page), and whose latest whole-range
+    /// note holding the range is `whole` (0: none), holds every byte written
+    /// there: the range is quiet or covered by a query, and nothing was
+    /// found written after the copy took it.
+    pub fn nothing_new(&self, first: u64, last: u64, notes: &[u64], whole: u64) -> bool {
+        self.0.nothing_new(first, last, notes, whole)
+    }
+
+    /// The 4 KiB parts of `page` written after a copy took it at `taken`, as
+    /// bit `n` for part `n`: all of them where the log does not know which.
+    pub fn parts_after(&self, page: u64, taken: u64) -> u16 {
+        self.0.parts_after(page, taken)
+    }
+}
+
+/// Times a reader or writer found the write log's lock taken.
+pub fn log_waits() -> u64 {
+    log::LOG.waits()
+}
