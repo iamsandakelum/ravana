@@ -19,6 +19,8 @@ pub mod switches;
 pub mod translate;
 
 #[cfg(test)]
+mod differential_tests;
+#[cfg(test)]
 mod tests;
 
 /// Why a program is not emitted.
