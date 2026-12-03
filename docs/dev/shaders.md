@@ -1434,10 +1434,11 @@ value written back with `glc`; a scalar base or the local data share, "a
 global address with a scalar base", and an address not in a pair of
 VGPRs, "a global address not in VGPRs", are refused, and so are the
 compare-swap and float atomics, by name. A load of at most four dwords
-that reads a buffer view whole at the start of a table entry, which
-nothing sizes, gives its dwords 0 and 1 as the view's title address, host
-words `0x101` and `0x102` for the table's slot and dword, so code that
-reads memory at a view's address reaches it this way. Global accesses
+that reads a buffer view whole at the start of a table entry gives its
+dwords 0 and 1, where nothing else gives them, as the view's title address,
+host words `0x101` and `0x102` for the table's slot and dword, whether or
+not an instruction uses the view, so code that reads memory at a view's
+address reaches it this way. Global accesses
 through a root view's address are refused for now, "a global access
 through a root view".
 

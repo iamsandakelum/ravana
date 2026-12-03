@@ -75,9 +75,9 @@ impl<'a> Attempt<'a> {
     /// The forms of the `count` dwords the descriptor load `op` writes, by
     /// place: where some instruction reads a dword as a number, the field
     /// the host view's dimensions give it, or why there is none; for a load
-    /// nothing sizes of a buffer view whole at the start of a table entry,
-    /// dwords 0 and 1 the view's title address; missing for a dword
-    /// nothing reads as a number.
+    /// of a buffer view whole at the start of a table entry, dwords 0 and 1
+    /// the view's title address where nothing else gives them; missing for
+    /// a dword nothing reads as a number.
     pub(super) fn descriptor_words(&mut self, op: &Op, count: u8) -> Vec<Form> {
         let mut forms = vec![Form::Missing(AS_DATA); usize::from(count)];
         let read = self.numbers_read(op);
@@ -124,14 +124,16 @@ impl<'a> Attempt<'a> {
                 };
             }
         }
-        let sized = done.first().copied().unwrap_or(true);
         if u32::from(count) <= BUFFER_DWORDS
-            && !sized
             && let Some((slot, dword)) = self.view_entry(site)
         {
             for (place, &read) in read.iter().enumerate() {
+                let unmade = matches!(
+                    forms.get(place),
+                    Some(Form::Missing(reason)) if *reason == AS_DATA || *reason == NO_VALUE
+                );
                 let form = match place {
-                    _ if !read => continue,
+                    _ if !read || !unmade => continue,
                     0 => Form::Number(self.host_word(HostWord::ViewAddressLow, slot, dword)),
                     1 => Form::Number(self.host_word(HostWord::ViewAddressHigh, slot, dword)),
                     _ => Form::Missing(NO_VALUE),
