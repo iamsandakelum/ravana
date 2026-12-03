@@ -79,6 +79,9 @@ mod pixels;
 mod quad;
 #[cfg(test)]
 mod quad_tests;
+mod ray;
+#[cfg(test)]
+mod ray_tests;
 mod sample;
 #[cfg(test)]
 mod sample_tests;

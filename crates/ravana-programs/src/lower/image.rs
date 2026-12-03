@@ -134,6 +134,7 @@ impl Attempt<'_> {
             }
             _ if name.starts_with("image_atomic_") => self.image_atomic(op, &memory),
             "image_get_lod" => self.level_query(op, &memory),
+            "image_bvh_intersect_ray" | "image_bvh64_intersect_ray" => self.ray_test(op, &memory),
             _ => Err(name),
         }
     }

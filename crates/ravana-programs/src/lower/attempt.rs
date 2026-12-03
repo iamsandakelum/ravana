@@ -494,14 +494,15 @@ impl<'a> Attempt<'a> {
         }
     }
 
-    /// Lowers the instruction `op`. When it fails, an effect refuses the
-    /// program at its offset; otherwise every value it writes is missing
-    /// for the reason, which is also why a lane's bit of it is.
+    /// Lowers the instruction `op`. When it fails, an effect or a node
+    /// test refuses the program at its offset; otherwise every value it
+    /// writes is missing for the reason, which is also why a lane's bit of
+    /// it is.
     fn instruction(&mut self, op: &'a Op) -> Result<(), Failure> {
         let Err(reason) = self.dispatch(op) else {
             return Ok(());
         };
-        if has_effect(op) {
+        if has_effect(op) || op.machine.name().starts_with("image_bvh") {
             return Err(refused(op.machine.offset, reason));
         }
         for &(_, value) in &op.writes {

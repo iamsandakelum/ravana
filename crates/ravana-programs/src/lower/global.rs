@@ -297,20 +297,32 @@ impl Attempt<'_> {
         self.split(moved)
     }
 
-    /// The raw view and byte of title memory at the 40-bit address
-    /// `[low, high]`: the copy the memory directory gives the page, past the
-    /// copies' base in the heap, and the byte the page starts at there
-    /// plus the address's within the page. A page without a copy reads
-    /// zeros through the null view at the base and drops what is written;
-    /// in the lanes `guard` holds in it is recorded in the fault list. A
-    /// store, where `store`, through a copy only for reading goes to the
-    /// null view.
+    /// The raw view and byte of title memory at `address`, as
+    /// [`Attempt::memory_lookup`] gives them.
     fn memory_place(
+        &mut self,
+        address: [dxil::Value; 2],
+        guard: Option<dxil::Value>,
+        store: bool,
+    ) -> (dxil::Value, dxil::Value) {
+        let (handle, byte, _) = self.memory_lookup(address, guard, store);
+        (handle, byte)
+    }
+
+    /// The raw view and byte of title memory at the 40-bit address
+    /// `[low, high]`, and whether its page has a copy: the copy the memory
+    /// directory gives the page, past the copies' base in the heap, and the
+    /// byte the page starts at there plus the address's within the page. A
+    /// page without a copy reads zeros through the null view at the base
+    /// and drops what is written; in the lanes `guard` holds in it is
+    /// recorded in the fault list. A store, where `store`, through a copy
+    /// only for reading goes to the null view.
+    pub(super) fn memory_lookup(
         &mut self,
         [low, high]: [dxil::Value; 2],
         guard: Option<dxil::Value>,
         store: bool,
-    ) -> (dxil::Value, dxil::Value) {
+    ) -> (dxil::Value, dxil::Value, dxil::Value) {
         let sixteen = self.int(16);
         let low_page = self.binary(Binary::LShr, low, sixteen);
         let high_byte = self.masked(high, 0xFF);
@@ -328,6 +340,7 @@ impl Attempt<'_> {
         let copy = self.masked(first, !READ_ONLY);
         let zero = self.int(0);
         let absent = self.compare(Predicate::Eq, copy, zero);
+        let present = self.compare(Predicate::Ne, copy, zero);
         let missing = match guard {
             Some(guard) => self.binary(Binary::And, absent, guard),
             None => absent,
@@ -364,7 +377,7 @@ impl Attempt<'_> {
         );
         let within = self.masked(low, IN_PAGE);
         let byte = self.binary(Binary::Add, start, within);
-        (handle, byte)
+        (handle, byte, present)
     }
 
     /// The field of `bits` bits at `byte` of the constant table, read from
