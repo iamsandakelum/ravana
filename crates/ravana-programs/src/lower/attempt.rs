@@ -203,7 +203,7 @@ pub(super) struct Attempt<'a> {
     pub(super) input_halves: Vec<bool>,
     /// A mesh program's maxima and group.
     pub(super) mesh: Option<MeshOutputs>,
-    /// The first shared dword of each first-lane read a mesh program in
+    /// The first shared dword of each lane read a mesh or compute program in
     /// waves of 64 lanes exchanges, one a console wave, by site.
     pub(super) exchanges: FastMap<Site, u32>,
     /// The mode each input element is interpolated in, once one is.
@@ -269,7 +269,11 @@ impl<'a> Attempt<'a> {
             out.reserve_shared(native.lds_bytes / 4);
         }
         let defs = ir.defs();
-        let exchanges = reserve_exchanges(&mut out, (ir, &prepared.lanes, &defs), mesh);
+        let group = match &native.io {
+            StageIo::Compute(dispatch) => Some(dispatch.threads),
+            _ => mesh.map(|outputs| outputs.threads),
+        };
+        let exchanges = reserve_exchanges(&mut out, (ir, &prepared.lanes, &defs), group);
         let signatures = input.signatures;
         let (inputs, input_halves) = declared(&signatures.inputs);
         let (outputs, output_halves) = declared(&signatures.outputs);

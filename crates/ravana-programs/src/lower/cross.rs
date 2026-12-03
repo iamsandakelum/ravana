@@ -113,10 +113,10 @@ impl Attempt<'_> {
         if name == "v_readfirstlane_b32" && matches!(self.native.stage, Stage::Vs | Stage::Ps) {
             return Some(self.host_first_lane(op));
         }
-        if name == "v_readfirstlane_b32"
+        if matches!(name, "v_readfirstlane_b32" | "v_readlane_b32")
             && let Some(&first) = self.exchanges.get(&self.site)
         {
-            return Some(self.exchanged_first_lane(op, first));
+            return Some(self.exchanged_read(op, first));
         }
         if name == "v_readlane_b32"
             && matches!(self.native.stage, Stage::Vs | Stage::Ps)
@@ -127,8 +127,10 @@ impl Attempt<'_> {
         if name.starts_with("v_mbcnt") && matches!(self.native.stage, Stage::Vs | Stage::Ps) {
             return Some(self.host_count_below(op, name == "v_mbcnt_lo_u32_b32"));
         }
-        if name.starts_with("v_mbcnt") && self.native.stage == Stage::Ms {
-            return Some(self.mesh_count_below(op, name == "v_mbcnt_lo_u32_b32"));
+        let groups =
+            self.native.stage == Stage::Ms || (self.native.stage == Stage::Cs && self.ir.wave64);
+        if name.starts_with("v_mbcnt") && groups {
+            return Some(self.console_count_below(op, name == "v_mbcnt_lo_u32_b32"));
         }
         if let Err(reason) = self.lanes_allowed() {
             return Some(Err(reason));
@@ -379,15 +381,15 @@ impl Attempt<'_> {
     }
 
     /// Lowers a mesh program's `v_mbcnt_lo_u32_b32` when `low`, else
-    /// `_hi`: the bits of source 0 below the console lane, which is the
-    /// thread's flat id within its console wave, as the console's waves
-    /// are runs of a group's flat ids; counted and added to source 1, under
-    /// the guard.
+    /// `_hi`, or a compute program's in waves of 64 lanes: the bits of
+    /// source 0 below the console lane, which is the thread's flat id within
+    /// its console wave, as the console's waves are runs of a group's flat
+    /// ids; counted and added to source 1, under the guard.
     ///
     /// # Errors
     ///
     /// Returns why a source or the guard is missing.
-    fn mesh_count_below(&mut self, op: &Op, low: bool) -> Result<(), &'static str> {
+    fn console_count_below(&mut self, op: &Op, low: bool) -> Result<(), &'static str> {
         let flat = self.flat_id();
         let wave = if self.ir.wave64 {
             2 * DWORD_LANES

@@ -1,15 +1,16 @@
-//! Console waves of 64 lanes in mesh programs, each host wave holding half
-//! of one: a first-lane read of a value that differs between lanes takes
-//! console lane 0's value through the memory the group shares. Only a read
-//! every lane of its console wave runs, in a block every thread of the
-//! group runs exactly once, on every path from the entry to an end and on
-//! no cycle, is read so: console lane 0 stores its value in the read's
+//! Console waves of 64 lanes in mesh and compute programs, each host wave
+//! holding half of one: a first-lane read of a value that differs between
+//! lanes takes console lane 0's value through the memory the group shares,
+//! and a lane read the named lane's. Only a read in a block every thread of
+//! the group runs exactly once, on every path from the entry to an end and
+//! on no cycle, and for a first-lane read one every lane of its console
+//! wave runs, is read so: the lane read stores its value in the read's
 //! dword of its console wave, the group waits, and every lane loads it.
 
 use super::attempt::Attempt;
 use super::lds::{SHARED_FENCE, WAIT};
 use super::scalar::field;
-use crate::dxil::{Binary, MeshOutputs, Predicate};
+use crate::dxil::{Binary, Predicate};
 use crate::emit::program::Program as Builder;
 use crate::front::ir::{Def, Op, Program, Site};
 use crate::hash::FastMap;
@@ -27,18 +28,19 @@ const WAVE_SHIFT: u32 = 6;
 /// The bits of a thread's flat id that are its console lane.
 const LANE_BITS: u32 = 63;
 
-/// The first shared dword of each first-lane read the mesh program `ir`,
-/// of `mesh`'s group and in waves of 64 lanes, exchanges, reserved in
-/// `out` one a console wave, by site; none for other programs.
+/// The first shared dword of each lane read the program `ir`, in waves of
+/// 64 lanes and of a group of `threads`, exchanges, reserved in `out` one a
+/// console wave, by site; none for a program in waves of 32 or without a
+/// group.
 pub(super) fn reserve_exchanges(
     out: &mut Builder,
     (ir, lanes, defs): (&Program, &LaneForm, &[Def]),
-    mesh: Option<MeshOutputs>,
+    threads: Option<[u32; 3]>,
 ) -> FastMap<Site, u32> {
-    let Some(outputs) = mesh.filter(|_| ir.wave64) else {
+    let Some(threads) = threads.filter(|_| ir.wave64) else {
         return FastMap::default();
     };
-    let waves = console_waves(outputs.threads);
+    let waves = console_waves(threads);
     exchanged_reads(ir, lanes, defs)
         .into_iter()
         .filter_map(|site| Some((site, out.reserve_shared(waves)?)))
@@ -54,10 +56,10 @@ fn console_waves(threads: [u32; 3]) -> u32 {
         .div_ceil(CONSOLE_WAVE)
 }
 
-/// The first-lane reads of `program`, whose values `defs` defines, that
-/// exchange their value: those every lane entering their block runs, in
-/// blocks every thread of the group runs exactly once, of anything but an
-/// input, which a mesh program's lanes hold alike.
+/// The lane reads of `program`, whose values `defs` defines, that exchange
+/// their value, in blocks every thread of the group runs exactly once:
+/// every lane read, and the first-lane reads every lane entering their
+/// block runs, of anything but an input, which the lanes hold alike.
 fn exchanged_reads(program: &Program, lanes: &LaneForm, defs: &[Def]) -> Vec<Site> {
     let once = once_everywhere(&lanes.exits);
     let mut sites = Vec::new();
@@ -79,7 +81,9 @@ fn exchanged_reads(program: &Program, lanes: &LaneForm, defs: &[Def]) -> Vec<Sit
                     .is_some_and(|value| matches!(defs.get(value.0 as usize), Some(Def::Input(_)))),
                 _ => false,
             };
-            if every && !input && op.machine.name() == "v_readfirstlane_b32" {
+            let name = op.machine.name();
+            let first = every && !input && name == "v_readfirstlane_b32";
+            if first || name == "v_readlane_b32" {
                 sites.push(Site { block, op: place });
             }
         }
@@ -152,16 +156,23 @@ fn cyclic(exits: &[LaneExit], block: usize) -> bool {
 }
 
 impl Attempt<'_> {
-    /// Lowers the first-lane read `op` through the shared dwords from
-    /// `first` on, one a console wave: console lane 0 stores its value of
-    /// source 0, the group waits, and every lane loads its console wave's,
-    /// into an SGPR without a guard.
+    /// Lowers the lane read `op` through the shared dwords from `first` on,
+    /// one a console wave: the console lane it reads, 0 for a first-lane
+    /// read, else source 1's modulo the wave, stores its value of source 0,
+    /// the group waits, and every lane loads its console wave's, into an
+    /// SGPR without a guard.
     ///
     /// # Errors
     ///
-    /// Returns why the source is missing.
-    pub(super) fn exchanged_first_lane(&mut self, op: &Op, first: u32) -> Result<(), &'static str> {
+    /// Returns why a source is missing.
+    pub(super) fn exchanged_read(&mut self, op: &Op, first: u32) -> Result<(), &'static str> {
         let value = self.dword(op, field(op, 0)?, 0)?;
+        let read = if op.machine.name() == "v_readlane_b32" {
+            let named = self.dword(op, field(op, 1)?, 0)?;
+            Some(self.masked(named, LANE_BITS))
+        } else {
+            None
+        };
         let flat = self.flat_id();
         let shift = self.int(WAVE_SHIFT);
         let wave = self.binary(Binary::LShr, flat, shift);
@@ -174,7 +185,7 @@ impl Attempt<'_> {
             .module
             .element(self.current, shared, &[zero, index]);
         let lane = self.masked(flat, LANE_BITS);
-        let lowest = self.compare(Predicate::Eq, lane, zero);
+        let lowest = self.compare(Predicate::Eq, lane, read.unwrap_or(zero));
         self.guarded(Some(lowest), |attempt| {
             attempt.out.module.store(attempt.current, pointer, value);
         });

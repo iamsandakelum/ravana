@@ -1,17 +1,19 @@
-//! Console waves of 64 lanes in mesh programs on WARP and the card: a
-//! first-lane read of a value that differs between lanes, in a block every
-//! thread of the group runs once, gives every lane its console wave's lane
-//! 0's value, each of a group's two console waves and each group its own,
-//! whether the value is made straight or joined after a branch some lanes
-//! take; a read inside that branch of a value alike in the lanes there,
-//! chosen by a mask of `EXEC` or none on the console wave's SCC, gives
-//! each lane its console wave's choice; one of a value that differs there
-//! is refused.
+//! Console waves of 64 lanes in mesh and compute programs on WARP and the
+//! card: a first-lane read of a value that differs between lanes, in a
+//! block every thread of the group runs once, gives every lane its console
+//! wave's lane 0's value, each of a group's two console waves and each group
+//! its own, whether the value is made straight or joined after a branch
+//! some lanes take; a read inside that branch of a value alike in the lanes
+//! there, chosen by a mask of `EXEC` or none on the console wave's SCC,
+//! gives each lane its console wave's choice; one of a value that differs
+//! there is refused. A compute program's lane read gives the named lane's
+//! value and its lane count the lane's place in its console wave.
 
 use ravana_d3d::{GraphicsProgram, RootParameter as Root, RootView};
 
 use super::card::{
-    Around, DESCRIPTOR, SLOT, USER_WORDS, VIEW_WORD, descriptor, dwords_of, filled, gpus, parameter,
+    Around, DESCRIPTOR, SLOT, UAV_VIEW, USER_WORDS, VIEW_WORD, descriptor, dwords_of, filled, gpus,
+    parameter, ran as group_ran, validated, viewing,
 };
 use super::pixels::{element, lowered_stage, validated_stage};
 use crate::dxil::signature::{Interpolation, Semantic};
@@ -367,6 +369,53 @@ fn mesh_regions_read_values_alike_there() {
                 (true, false) => 5,
             };
             assert_eq!(got, expected, "thread {thread}");
+        }
+    }
+}
+
+/// The lane a compute test's lane read names.
+const NAMED: u32 = 37;
+
+/// A compute group of two console waves of 64 lanes, each thread's value
+/// three times its id plus one: every lane reads its console wave's first
+/// lane's and lane 37's values, and counts its own place in its console
+/// wave below it.
+#[test]
+fn compute_waves_read_their_lanes() {
+    let words = [
+        descriptor(Around::Plain),
+        vec![
+            vop2("v_mul_u32_u24", VALUE, int(3), 0),
+            vop2("v_add_nc_u32", VALUE, int(1), VALUE),
+            vop1("v_readfirstlane_b32", READ, vgpr(VALUE)),
+        ],
+        vop3("v_readlane_b32", READ + 1, vgpr(VALUE), int(NAMED)).to_vec(),
+        vop3("v_mbcnt_lo_u32_b32", LANE, MINUS_ONE, int(0)).to_vec(),
+        vop3("v_mbcnt_hi_u32_b32", LANE, MINUS_ONE, vgpr(LANE)).to_vec(),
+        vec![
+            vop1("v_mov_b32", FLAT, READ),
+            vop1("v_mov_b32", FLAT + 1, READ + 1),
+            vop1("v_mov_b32", FLAT + 2, vgpr(LANE)),
+            vop1("v_mov_b32", FLAT + 3, int(0)),
+            vop2("v_lshlrev_b32", STORED, int(4), 0),
+        ],
+        mubuf("buffer_store_dwordx4", FLAT, STORED, DESCRIPTOR, int(0), 0).to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat();
+    let mut native = viewing(&words, UAV_VIEW, THREADS);
+    native.wave64 = true;
+    let output = validated(&native);
+    let start = vec![0; 4 * THREADS as usize];
+    for mut gpu in gpus() {
+        let dwords = group_ran(&mut gpu, &output, &[0; 8], &start);
+        for (thread, got) in (0..THREADS).zip(dwords.chunks(4)) {
+            let first = first_of(thread);
+            assert_eq!(
+                got,
+                [3 * first + 1, 3 * (first + NAMED) + 1, thread & 63, 0],
+                "thread {thread}"
+            );
         }
     }
 }
