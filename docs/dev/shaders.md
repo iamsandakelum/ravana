@@ -1033,13 +1033,46 @@ give, plus sixteen bytes a row of index, each dword its row and its place
 picked by three selects, written under the guard: a load whatever the
 instruction's name.
 
+**Formats.** `format.rs` lowers `tbuffer_load_format_x` to `_xyzw` and
+their `_d16` forms, which name the element's format in the instruction: it
+is read raw at the load's byte and decoded in the program. The GFX10
+formats are numbered from 1 in families of channel widths, low bits first,
+each in its numeric kinds:
+
+| Formats | Widths | Kinds |
+|---|---|---|
+| 1-6, 14-19, 56-61 | 8; 8, 8; 8, 8, 8, 8 | unorm, snorm, uscaled, sscaled, uint, sint |
+| 44-49, 50-55 | 2, 10, 10, 10; 10, 10, 10, 2 | the same |
+| 7-13, 23-29, 65-71 | 16; 16, 16; four of 16 | the same and float |
+| 30-36, 37-43 | 11, 11, 10; 10, 11, 11 | the same and float |
+| 20-22, 62-64, 72-77 | one to four of 32 | uint, sint, float |
+
+An element below 32 bits is the dword holding it shifted down to its first
+byte; a wider one is its whole dwords. Integers keep their bits, sign
+extended for sint; scaled kinds are the integer as a float; a 16-bit float
+widens as a half, an 11- or 10-bit one shifted up to a half's mantissa. A
+channel the format lacks reads 0, or 1 for the fourth. A unorm code is its
+quotient over `2^w - 1`, a snorm magnitude over `2^(w-1) - 1` with the sign
+put back, 1.0 or -1.0 at and past the ends; the top unorm code is exactly
+1.0. The quotient must be the float nearest it, as the console's buffer
+unit gives it, which the host's division is not: a title truncating `x * d`
+back to the code finds the code below where a quotient falls one ulp short.
+Its 32 fraction bits are `code * K + floor(code * r / d)` with
+`K = floor(2^32 / d)` and `r = 2^32 mod d`, rounded up to 24 significant
+bits where the highest bit dropped is set, converted (at most 2^24, so
+exactly) and scaled by a power of two; that is the nearest float for every
+code of every width but 11 and 12 bits, and an 11-bit normalized channel is
+refused. As halves, an integer keeps its low bits, a half or smaller float
+its own bits and any other is narrowed, two a dword. A format field naming
+no format and a load by index are refused.
+
 `buffer_gl0_inv` and `buffer_gl1_inv` emit nothing. A load is written under
 the guard: lanes outside it keep the register's old value, or 0 where the
 program cannot have it. A store is made in a block that only the lanes in
 the guard enter.
 
-The lowering does not yet take `tbuffer` loads of a format given in the
-instruction, `_d16` accesses, narrow accesses, structured views of
+The lowering does not yet take `_d16` accesses of a buffer's own format,
+narrow accesses, `tbuffer` stores, structured views of
 elements that are not a whole number of dwords, atomics, or LDS and `tfe`
 accesses. Nor does it take descriptors each lane fetches or chooses, a
 condition picks or a join makes of anything but loads, or the root views of
@@ -1288,6 +1321,19 @@ in the host's heap. Every lane must store what loads read at its texel of a
 halves, at 16-bit coordinates and at level 0 given as an operand; what a
 size query of a 2D array gives; and what stores of four floats and of four
 halves wrote, read back. Each refusal must name its reason.
+
+The format tests hold the quotient's float form, on the CPU, to the float
+nearest every code of every width the normalized channels divide by but 11
+bits. On WARP and on the card, every lane must store what a `tbuffer` load
+of each family gives of its element of a raw buffer, against a model of the
+formats: every kind of 16-bit pairs, their missing channels and their
+halves; 8-bit singles at an odd byte, pairs at a half dword and fours;
+16-bit singles and fours; packed 11- and 10-bit floats, 10-bit and 2-bit
+channels; and 32-bit channels of one to four dwords. The elements hold
+zeros, ones, the edges of 16-bit and 8-bit codes, halves of every class
+and a scramble. WARP widens a NaN half to its canonical NaN, where the card
+and the console keep its sign and payload, and a NaN channel may read that
+there. Each refusal must name its reason.
 
 The join tests run on WARP and on the card with two raw buffers in the
 host's heap. Every lane must store what it reads through the table entry a

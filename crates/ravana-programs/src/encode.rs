@@ -214,6 +214,21 @@ pub(crate) fn mimg(name: &str, vdata: u32, vaddr: u32, srsrc: u32, ssamp: u32) -
     ]
 }
 
+/// `name vdata, vaddr, s[srsrc:srsrc + 3], soffset format:format offen
+/// offset:offset`.
+pub(crate) fn mtbuf(
+    name: &str,
+    [vdata, vaddr, srsrc, soffset]: [u32; 4],
+    format: u32,
+    offset: u32,
+) -> [u32; 2] {
+    let op = opcode(Encoding::Mtbuf, name);
+    [
+        0xE800_0000 | (format << 19) | ((op & 7) << 16) | (1 << 12) | offset,
+        vaddr | (vdata << 8) | ((srsrc / 4) << 16) | ((op >> 3) << 21) | (soffset << 24),
+    ]
+}
+
 /// `name vdst, vaddr, s[saddr:saddr + 1] offset:offset`; `saddr` 125 for
 /// none, the address then a VGPR pair.
 pub(crate) fn global(name: &str, vdst: u32, vaddr: u32, saddr: u32, offset: u32) -> [u32; 2] {

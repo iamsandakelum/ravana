@@ -59,7 +59,7 @@ impl<'a> Attempt<'a> {
     /// of one to four channels, goes through the resource its descriptor
     /// names, a load written under the guard and a store made only in the
     /// lanes the guard holds in. A load through a constant buffer reads
-    /// its rows.
+    /// its rows; a `tbuffer` load decodes the format it names.
     ///
     /// # Errors
     ///
@@ -76,6 +76,22 @@ impl<'a> Attempt<'a> {
         let memory = op.fields.memory.ok_or(name)?;
         if memory.flags.lds || memory.flags.tfe {
             return Err(LDS_OR_TFE);
+        }
+        if let Some(width) = name.strip_prefix("tbuffer_load_format_") {
+            let (d16, width) = match width.strip_prefix("d16_") {
+                Some(rest) => (true, rest),
+                None => (false, width),
+            };
+            let count = match width {
+                "x" => 1,
+                "xy" => 2,
+                "xyz" => 3,
+                "xyzw" => 4,
+                _ => return Err(name),
+            };
+            let source = self.descriptor(Role::Resource).ok_or(UNTRACKED)?;
+            let kind = self.used(source).map(|binding| binding.kind);
+            return self.formatted(op, &memory, source, (count, d16), kind);
         }
         let access = access(name).ok_or(name)?;
         let source = self.descriptor(Role::Resource).ok_or(UNTRACKED)?;
@@ -305,7 +321,7 @@ impl<'a> Attempt<'a> {
     /// # Errors
     ///
     /// Returns why a register it reads is missing.
-    fn address(
+    pub(super) fn address(
         &mut self,
         op: &Op,
         memory: &Memory,
