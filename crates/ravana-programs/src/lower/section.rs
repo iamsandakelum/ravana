@@ -22,6 +22,7 @@ use super::attempt::{Attempt, Form};
 use super::cross::keeps_old;
 use super::halves::Halves;
 use super::operand::inline;
+use super::own_bits::prove_own_bits;
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Predicate};
 use crate::front::ir::{Op, Site, Value};
@@ -957,7 +958,8 @@ impl Attempt<'_> {
         for &value in &written {
             let form = if leaving.contains(&value) {
                 match run.shape(value) {
-                    Some(shape) => match self.shaped(at, shape, &run.terms, &mut made) {
+                    Some(shape) => match self.shaped(at, shape, Some(value), &run.terms, &mut made)
+                    {
                         Ok(number) => Form::Number(number),
                         Err(reason) => Form::Missing(reason),
                     },
@@ -969,7 +971,8 @@ impl Attempt<'_> {
             self.set(value, form);
         }
         for (site, _, shape) in reads {
-            let form = match self.shaped(at, shape, &run.terms, &mut made) {
+            let or = self.ir.op(site).writes.first().map(|&(_, value)| value);
+            let form = match self.shaped(at, shape, or, &run.terms, &mut made) {
                 Ok(number) => Form::Number(number),
                 Err(reason) => Form::Missing(reason),
             };
@@ -1068,7 +1071,8 @@ impl Attempt<'_> {
     /// that of the section starting at `at`, over the run's `terms`, each
     /// term's masked value made once in `made`: a reduction or prefix over
     /// the host wave, its halves' combined where a console wave of 64 runs
-    /// as two that exchange.
+    /// as two that exchange, but for a wave OR `or` the own-bit proof shows
+    /// only steers a loop over each lane's own bits, the host wave's own.
     ///
     /// # Errors
     ///
@@ -1081,6 +1085,7 @@ impl Attempt<'_> {
         &mut self,
         at: Site,
         shape: Shape,
+        or: Option<Value>,
         terms: &[Term],
         made: &mut Made,
     ) -> Result<dxil::Value, &'static str> {
@@ -1115,7 +1120,13 @@ impl Attempt<'_> {
                 }
                 let x = term(self, index)?;
                 let reduced = self.wave_reduced(reduction, x);
-                self.halves_combined(at, reduction, reduced, made)?
+                let own = reduction == Reduction::Or
+                    && or.is_some_and(|or| self.own_bits(at.block, or, terms.get(index)));
+                if own {
+                    reduced
+                } else {
+                    self.halves_combined(at, reduction, reduced, made)?
+                }
             }
             Shape::Prefix(reduction, index, inclusive) => {
                 if self.mesh.is_some() {
@@ -1128,6 +1139,38 @@ impl Attempt<'_> {
                 self.prefixed(at.block, reduction, x, inclusive)?
             }
         })
+    }
+
+    /// Whether the wave OR `or`, which the section's term `term` leaves in
+    /// `block`, a block not every lane of a console wave run as two host
+    /// waves that exchange runs, only steers a loop over each lane's own
+    /// bits (spec 12 3.25), so the host wave's own OR is final; the loop's
+    /// alike values are kept for its first-lane reads.
+    fn own_bits(&mut self, block: usize, or: Value, term: Option<&Term>) -> bool {
+        let exchanging = !self.modes.local && self.halves.as_ref().is_some_and(Halves::exchanging);
+        let Some(term) = term else {
+            return false;
+        };
+        if !exchanging || self.every_lane(block) {
+            return false;
+        }
+        let Field::Scalar { code, .. } = term.mask else {
+            return false;
+        };
+        let Some(mask) = self
+            .ir
+            .op(term.site)
+            .read(Register::scalar(u16::from(code)))
+        else {
+            return false;
+        };
+        match prove_own_bits(self.ir, self.lanes, &self.defs, (or, term.source, mask)) {
+            Ok(found) => {
+                self.own_alike.extend(found.alike);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     /// The reduction `reduction` the console wave takes of `mine`, its host
