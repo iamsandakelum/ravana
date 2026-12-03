@@ -334,6 +334,19 @@ extern "system" fn consumable_balance_async(
     offline(block, "consumable balance")
 }
 
+/// `XStoreReportConsumableFulfillmentAsync(context, store id, quantity,
+/// tracking id, block)`.
+extern "system" fn consumable_fulfil_async(
+    _this: *const Object,
+    _context: *const c_void,
+    _store_id: *const c_char,
+    _quantity: u32,
+    _tracking: *const c_void,
+    block: *mut AsyncBlock,
+) -> i32 {
+    offline(block, "consumable fulfilment")
+}
+
 /// `XStoreGetUserCollectionsIdAsync` and `XStoreGetUserPurchaseIdAsync`
 /// `(context, ticket, publisher user id, block)`.
 extern "system" fn user_id_async(
@@ -491,7 +504,7 @@ static METHODS: Methods = methods([
     missing::<32> as *const (),
     consumable_balance_async as *const (),
     status_of_one as *const (),
-    missing::<35> as *const (),
+    consumable_fulfil_async as *const (),
     status_of_one as *const (),
     user_id_async as *const (),
     status_of_one as *const (),

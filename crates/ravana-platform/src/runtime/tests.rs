@@ -1,3 +1,4 @@
+use std::ffi::{c_char, c_void};
 use std::path::Path;
 
 use super::calls::AsyncBlock;
@@ -198,4 +199,247 @@ fn storage_and_saves_folders() {
         storage_folder(data, 0xA),
         Path::new("C:\\Ravana\\data\\0000000A\\storage")
     );
+}
+
+/// The object answering `provider` and `iid`, given by their fields.
+fn area(provider: (u32, u16, u16, [u8; 8]), iid: (u32, u16, u16, [u8; 8])) -> &'static Object {
+    let provider = Guid::new(provider.0, provider.1, provider.2, provider.3);
+    let iid = Guid::new(iid.0, iid.1, iid.2, iid.3);
+    find(provider, iid).unwrap()
+}
+
+/// The user area's provider.
+const USER: (u32, u16, u16, [u8; 8]) = (
+    0x01ac_d177,
+    0x91f9,
+    0x4763,
+    [0xa3, 0x8e, 0xcc, 0xbb, 0x55, 0xce, 0x32, 0xe0],
+);
+
+/// The networking area's provider.
+const NETWORKING: (u32, u16, u16, [u8; 8]) = (
+    0x37e5_6907,
+    0x2f10,
+    0x41e8,
+    [0xb7, 0x2f, 0x36, 0xed, 0xb1, 0x85, 0x33, 0x1a],
+);
+
+/// A gamertag call: (object, user, component, size, buffer, used).
+type Gamertag =
+    unsafe extern "system" fn(*const Object, *const c_void, u32, usize, *mut u8, *mut usize) -> i32;
+
+/// A registration: (object, queue, context, callback, token out).
+type Register = unsafe extern "system" fn(
+    *const Object,
+    *const c_void,
+    *mut c_void,
+    *const c_void,
+    *mut u64,
+) -> i32;
+
+/// An unregistration: (object, token, wait).
+type Unregister = unsafe extern "system" fn(*const Object, u64, u8) -> bool;
+
+/// A find for a device: (object, device, user out).
+type FindForDevice =
+    unsafe extern "system" fn(*const Object, *const c_void, *mut *const c_void) -> i32;
+
+/// Slot `offset` of `object` as `F`.
+fn slot<F: Copy>(object: &Object, offset: usize) -> F {
+    let address = method(object, offset);
+    assert_eq!(size_of::<F>(), size_of::<usize>());
+    unsafe { std::mem::transmute_copy::<usize, F>(&address) }
+}
+
+/// Registering at `offset` on `object` gives a token other than 0, and
+/// unregistering at the next slot is done.
+fn registers(object: &Object, offset: usize) {
+    let register: Register = slot(object, offset);
+    let unregister: Unregister = slot(object, offset + 8);
+    let none = std::ptr::null();
+    let mut token = 0_u64;
+    assert_eq!(
+        unsafe { register(object, none, std::ptr::null_mut(), none, &raw mut token) },
+        S_OK
+    );
+    assert_ne!(token, 0);
+    assert!(unsafe { unregister(object, token, 1) });
+}
+
+/// Case 8.6.4 in part: the gamertag through the user area's slot 0x78 and
+/// the gamertag object's 0x18 alike, for a null user too: components 0, 1
+/// and 3 the gamertag, 2 empty. Both of the user area's ids give it, and
+/// its devices object finds no user for a device.
+#[test]
+fn user_areas() {
+    let user_object = area(
+        USER,
+        (
+            0xeb9b_f948,
+            0x18dc,
+            0x4d82,
+            [0xbb, 0xcc, 0x40, 0xe0, 0xa8, 0x09, 0xc4, 0xc0],
+        ),
+    );
+    assert!(std::ptr::eq(user_object, area(USER, USER)));
+    let gamertag_object = area(
+        USER,
+        (
+            0xcef4_fac0,
+            0x7676,
+            0x4a94,
+            [0xa1, 0x19, 0x4c, 0x43, 0xf9, 0xeb, 0x5b, 0x74],
+        ),
+    );
+    let expected =
+        std::env::var("RAVANA_GAMERTAG").map_or_else(|_| String::from("Player"), |_| String::new());
+    for (object, offset) in [(user_object, 0x78), (gamertag_object, 0x18)] {
+        let gamertag: Gamertag = slot(object, offset);
+        for component in [0, 1, 2, 3] {
+            let mut buffer = [0xff_u8; 16];
+            let mut used = 0_usize;
+            let code = unsafe {
+                gamertag(
+                    object,
+                    std::ptr::null(),
+                    component,
+                    16,
+                    buffer.as_mut_ptr(),
+                    &raw mut used,
+                )
+            };
+            assert_eq!(code, S_OK);
+            let text = String::from_utf8(buffer[..used - 1].to_vec()).unwrap();
+            if component == 2 {
+                assert_eq!(text, "");
+            } else if !expected.is_empty() {
+                assert_eq!(text, expected);
+            }
+        }
+    }
+    let devices = area(
+        (
+            0x7d82_4997,
+            0x10dc,
+            0x45ab,
+            [0x86, 0xb7, 0x27, 0x37, 0x76, 0x7c, 0x0b, 0xf1],
+        ),
+        (
+            0x0cc6_a956,
+            0xe7e1,
+            0x4fdf,
+            [0x93, 0x41, 0x9d, 0x5d, 0xa6, 0x49, 0xeb, 0xc8],
+        ),
+    );
+    let find_for_device: FindForDevice = slot(devices, 0x18);
+    let mut found = std::ptr::null();
+    let code = unsafe { find_for_device(devices, std::ptr::null(), &raw mut found) };
+    assert_eq!(code, 0x8924_5104_u32.cast_signed());
+    registers(devices, 0x20);
+}
+
+/// Both of the system area's ids give the same object.
+#[test]
+fn system_area_ids() {
+    let provider = (
+        0xe349_bd1a,
+        0xfc20,
+        0x4e40,
+        [0xb9, 0x9c, 0x41, 0x78, 0xcc, 0x6b, 0x40, 0x9f],
+    );
+    let older = area(
+        provider,
+        (
+            0x6fd7_1f09,
+            0x7513,
+            0x49f0,
+            [0x89, 0xbc, 0xbf, 0xaf, 0x5d, 0xf6, 0xf8, 0x52],
+        ),
+    );
+    let newer = area(
+        provider,
+        (
+            0x1861_cf2e,
+            0xe18b,
+            0x4834,
+            [0xa9, 0xf5, 0xb4, 0xa4, 0xe6, 0xef, 0xb4, 0xcf],
+        ),
+    );
+    assert!(std::ptr::eq(older, newer));
+}
+
+/// Case 8.6.9 in part: the networking area answers at its provider's own
+/// id too; the port's change registrations give tokens; the security
+/// information of a UTF-16 address completes unreachable.
+#[test]
+fn networking_area() {
+    type Security = unsafe extern "system" fn(*const Object, *const u16, *mut AsyncBlock) -> i32;
+    let networking = area(NETWORKING, NETWORKING);
+    let newer = area(
+        NETWORKING,
+        (
+            0xbf23_46b2,
+            0x39af,
+            0x4658,
+            [0xb5, 0xea, 0x44, 0x71, 0x3c, 0x7e, 0x83, 0xb3],
+        ),
+    );
+    assert!(std::ptr::eq(networking, newer));
+    registers(networking, 0x30);
+    registers(networking, 0x80);
+    let security: Security = slot(networking, 0x58);
+    let address = wide("https://example.com/");
+    let mut block = AsyncBlock::blank();
+    assert_eq!(
+        unsafe { security(networking, address.as_ptr(), &raw mut block) },
+        S_OK
+    );
+    let status = unsafe { super::calls::status(std::ptr::null(), &raw mut block, 1) };
+    assert_eq!(status, 0x8007_04CF_u32.cast_signed());
+}
+
+/// The store's report of a consumable's fulfilment fails as the store is
+/// out of reach.
+#[test]
+fn store_fulfilment() {
+    type Fulfil = unsafe extern "system" fn(
+        *const Object,
+        *const c_void,
+        *const c_char,
+        u32,
+        *const c_void,
+        *mut AsyncBlock,
+    ) -> i32;
+    let store = area(
+        (
+            0x0dd1_12ac,
+            0x7c24,
+            0x448c,
+            [0xb9, 0x2b, 0x39, 0x60, 0xfb, 0x5b, 0xd3, 0x0c],
+        ),
+        (
+            0xb09d_803c,
+            0x2414,
+            0x4a05,
+            [0x82, 0xc6, 0x66, 0xdf, 0xdc, 0x9e, 0x9a, 0x44],
+        ),
+    );
+    let fulfil: Fulfil = slot(store, 0x118);
+    let mut block = AsyncBlock::blank();
+    let none = std::ptr::null();
+    assert_eq!(
+        unsafe {
+            fulfil(
+                store,
+                none,
+                c"9NBLGGH4R315".as_ptr(),
+                1,
+                none,
+                &raw mut block,
+            )
+        },
+        S_OK
+    );
+    let status = unsafe { super::calls::status(std::ptr::null(), &raw mut block, 1) };
+    assert_eq!(status, 0x8924_5301_u32.cast_signed());
 }

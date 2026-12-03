@@ -13,6 +13,15 @@ const PROVIDER: Guid = Guid::new(
     [0xb9, 0x9c, 0x41, 0x78, 0xcc, 0x6b, 0x40, 0x9f],
 );
 
+/// The system area's interface id in the older table, with the same
+/// slots.
+const OLDER_IID: Guid = Guid::new(
+    0x6fd7_1f09,
+    0x7513,
+    0x49f0,
+    [0x89, 0xbc, 0xbf, 0xaf, 0x5d, 0xf6, 0xf8, 0x52],
+);
+
 /// The system area's interface id.
 const IID: Guid = Guid::new(
     0x1861_cf2e,
@@ -172,6 +181,7 @@ static ANALYTICS_OBJECT: Object = Object::new("analytics", &ANALYTICS_METHODS);
 
 /// Both areas' interfaces.
 pub(super) static INTERFACES: &[Interface] = &[
+    (PROVIDER, OLDER_IID, &OBJECT),
     (PROVIDER, IID, &OBJECT),
     (ANALYTICS, ANALYTICS, &ANALYTICS_OBJECT),
 ];

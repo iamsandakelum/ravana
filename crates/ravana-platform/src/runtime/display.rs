@@ -63,6 +63,13 @@ const NOT_SUPPORTED: i32 = 0x8007_0032_u32.cast_signed();
 /// `XDisplayHdrModeResult::Disabled`.
 const HDR_DISABLED: u32 = 2;
 
+/// `XDisplayHdrModeResult::Enabled`.
+const HDR_ENABLED: u32 = 1;
+
+/// The documented HDR display range, in nits: what `RAVANA_HDR_INFO=1`
+/// gives the title.
+const HDR_DEFAULTS: [f32; 3] = [0.01, 1000.0, 1000.0];
+
 /// `XDisplayHdrModeInfo`, in nits.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -95,26 +102,52 @@ impl Drop for Deferral {
 /// The deferrals the game holds.
 static DEFERRALS: Handles<Deferral> = Handles::new();
 
-/// `XDisplayTryEnableHdrMode(preference, info out)`: off, as frames are
-/// presented in SDR. The information describes an SDR display, whose range
-/// the game's tone mapping divides by.
+/// The display range `RAVANA_HDR_INFO` gives the title: `1` for the
+/// documented HDR defaults, or exactly three numbers, the darkest, the
+/// brightest and the brightest over the whole screen.
+fn info_switch(value: &str) -> Option<HdrModeInfo> {
+    let numbers: Vec<f32> = if value.trim() == "1" {
+        HDR_DEFAULTS.to_vec()
+    } else {
+        value
+            .split(',')
+            .map(|number| number.trim().parse().ok())
+            .collect::<Option<Vec<f32>>>()?
+    };
+    let [darkest, brightest, brightest_full_frame] = numbers[..] else {
+        return None;
+    };
+    Some(HdrModeInfo {
+        darkest,
+        brightest,
+        brightest_full_frame,
+    })
+}
+
+/// `XDisplayTryEnableHdrMode(preference, info)`: disabled, as frames are
+/// presented in SDR, and the title's display range left as it had it,
+/// unless `RAVANA_HDR_INFO` gives one; `RAVANA_HDR_ENABLED=1` answers
+/// enabled instead, for tests only.
 ///
 /// # Safety
 ///
-/// `info` is null or room for the information.
+/// `info` is null or the title's information.
 unsafe extern "system" fn try_enable_hdr(
     _this: *const Object,
     preference: u32,
     info: *mut HdrModeInfo,
 ) -> u32 {
-    tracing::info!(target: "runtime", preference, "the game asked for HDR; frames are presented in SDR");
-    let sdr = HdrModeInfo {
-        darkest: 0.0,
-        brightest: 100.0,
-        brightest_full_frame: 100.0,
-    };
-    let _ = unsafe { put(info, sdr) };
-    HDR_DISABLED
+    let before = (!info.is_null()).then(|| unsafe { info.read_unaligned() });
+    let given = std::env::var("RAVANA_HDR_INFO")
+        .ok()
+        .and_then(|value| info_switch(&value));
+    if let Some(given) = given {
+        let _ = unsafe { put(info, given) };
+    }
+    let after = (!info.is_null()).then(|| unsafe { info.read_unaligned() });
+    let enabled = std::env::var_os("RAVANA_HDR_ENABLED").is_some_and(|value| value == "1");
+    tracing::info!(target: "runtime", preference, ?before, ?after, enabled, "the game asked for HDR; frames are presented in SDR");
+    if enabled { HDR_ENABLED } else { HDR_DISABLED }
 }
 
 /// `XLaunchUri(user, address)`: an offline console opens no addresses.
@@ -225,10 +258,11 @@ pub(super) static INTERFACES: &[Interface] = &[
 mod tests {
     use super::{
         DEFERRALS, HDR_DISABLED, HdrModeInfo, NOT_SUPPORTED, acquire_deferral, close_deferral,
-        launch_uri, try_enable_hdr,
+        info_switch, launch_uri, try_enable_hdr,
     };
 
-    /// HDR stays off, with an SDR display's range; addresses stay closed.
+    /// Case 8.6.11: HDR stays off with the title's display range left as
+    /// it was; addresses stay closed.
     #[test]
     fn sdr_and_offline() {
         let this = std::ptr::null();
@@ -241,12 +275,28 @@ mod tests {
             unsafe { try_enable_hdr(this, 0, &raw mut info) },
             HDR_DISABLED
         );
-        assert!((info.brightest - 100.0).abs() < f32::EPSILON);
+        if std::env::var_os("RAVANA_HDR_INFO").is_none() {
+            assert!((info.brightest + 1.0).abs() < f32::EPSILON);
+        }
         let uri = c"https://example.com".as_ptr();
         assert_eq!(
             unsafe { launch_uri(this, std::ptr::null(), uri) },
             NOT_SUPPORTED
         );
+    }
+
+    /// `RAVANA_HDR_INFO`: `1` gives the documented HDR range, three
+    /// numbers give themselves, anything else nothing.
+    #[test]
+    fn hdr_info_switch() {
+        let defaults = info_switch("1").unwrap();
+        assert!((defaults.darkest - 0.01).abs() < f32::EPSILON);
+        assert!((defaults.brightest_full_frame - 1000.0).abs() < f32::EPSILON);
+        let given = info_switch(" 0.5, 600 ,400").unwrap();
+        assert!((given.brightest - 600.0).abs() < f32::EPSILON);
+        for refused in ["", "2", "1,2", "1,2,3,4", "a,b,c"] {
+            assert!(info_switch(refused).is_none(), "{refused}");
+        }
     }
 
     /// A deferral is held until closed.
