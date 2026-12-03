@@ -1029,7 +1029,12 @@ selector bytes for the permute and zero bytes for the masked sum. Both
 encodings of an operation are run where it has two, and further cases cover
 SDWA, chained carries, 64-bit results, the relative moves with M0 in and out
 of range, swaps, a parked scalar and writes under a guard, and, folded
-only, a carry in a wave of 64 lanes. Each refusal must name its reason.
+only, a carry in a wave of 64 lanes. The three-source minima, maxima and
+medians run over every triple of 0, 1 and the dwords at each sign's
+edges. The scalar cases the card must run take their operands from root
+constants: the quad masks of both widths with the SCC they set, a signed
+field of a whole dword and of fields running past it, and SCC kept across
+a branch to its own fall-through. Each refusal must name its reason.
 
 The float tests run every float operation on WARP and on the card, lowered
 for a host with no forms. On an NVIDIA card they also run lowered with
@@ -1065,8 +1070,11 @@ constants to the model's answer. Further cases cover both encodings with
 every modifier, sources and results in either half, SDWA's word selections
 and fills, `op_sel`, `op_sel_hi`, neg and `neg_hi`, the accumulating forms,
 the mixed multiply-adds with sources of both kinds, and halves of floats
-about the largest half, the least one and the ties beside 1; each refusal
-must name its reason.
+about the largest half, the least one and the ties beside 1. Packed sums
+with 1/(2π) must give the card's dwords: 0x31183118 or 0x00003118 as
+`op_sel_hi` picks, and the float's bits 0x3E22F983 for the integer form;
+and an output modifier must scale a sum before clamp takes it. Each
+refusal must name its reason.
 
 The double tests hold the float `v_cvt_f32_f64` makes of each lane's two
 doubles to the nearest one, on WARP and on the card and folded on

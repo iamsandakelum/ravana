@@ -4,8 +4,11 @@
 //! through a root view and stores back through it. They cover the short
 //! and long encodings, SDWA, carries and selects by the masks carries
 //! make, 64-bit results, relative moves, swaps, a parked scalar taken
-//! back and writes under a guard. What the lowering does not take refuses
-//! a store of what it would have written, by name.
+//! back and writes under a guard; the three-source extremes over every
+//! triple of the dwords at each sign's edges; and the scalar cases the
+//! card must run: quad masks, a field of a whole dword and SCC across a
+//! branch to its own fall-through. What the lowering does not take
+//! refuses a store of what it would have written, by name.
 
 use ravana_d3d::Gpu;
 
@@ -16,8 +19,8 @@ use super::card::{
 use super::checks::{INTEGER_MODIFIERS, INTEGER_RESULT};
 use super::tests::{constant_of, walked_on};
 use crate::encode::{
-    DPP, LITERAL, Random, SDWA, find, int, sdwa, sop1, vgpr, vop1, vop2, vop3, vop3_carry,
-    vop3_three, vop3p, vopc,
+    DPP, LITERAL, Random, SDWA, find, int, sdwa, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3,
+    vop3_carry, vop3_three, vop3p, vopc,
 };
 use crate::isa::Encoding;
 use crate::isa::effects::Register;
@@ -1217,9 +1220,10 @@ fn other_refusals() -> Vec<(Vec<u32>, &'static str)> {
     ]
 }
 
-/// A compare, a DPP shuffle, modifiers an integer operation cannot take,
-/// a lane mask held or read as a number, an indexed scalar and a lane
-/// read nothing parked each refuse a store of the result, by name.
+/// A compare of doubles, a DPP shuffle, modifiers an integer operation
+/// cannot take, a lane mask held or read as a number, an indexed scalar
+/// and a lane read nothing parked each refuse a store of the result, by
+/// name.
 #[test]
 fn refuses_what_it_does_not_take() {
     for (body, reason) in modifier_refusals().into_iter().chain(other_refusals()) {
@@ -1227,4 +1231,134 @@ fn refuses_what_it_does_not_take() {
         let refusal = lowered(&viewing(&program(&case, None), UAV_VIEW, LANES), false).unwrap_err();
         assert_eq!(refusal.reason, reason);
     }
+}
+
+/// The scalar card cases' root constants and what each run stores: the
+/// quad masks of s0 and of s0 and s1 with SCC in bit 16, the second's
+/// high dword, and the field of s2 that s3 names, signed, a whole dword
+/// among them.
+const SCALAR_RUNS: [([u32; 4], [u32; 4]); 4] = [
+    ([0, 0, 0x8000_1234, 0x0020_0000], [0, 0, 0, 0x8000_1234]),
+    (
+        [0x8000_0420, 0x0100_0001, 0x0000_F000, 0x0004_000C],
+        [0x1_0086, 0x1_4186, 0, u32::MAX],
+    ),
+    (
+        [0, 0x8000_0000, 0x8000_0000, 0x0008_001C],
+        [0, 0x1_8000, 0, 0xFFFF_FFF8],
+    ),
+    (
+        [u32::MAX, u32::MAX, 0x0000_F000, 0x0000_000C],
+        [0x1_00FF, 0x1_FFFF, 0, 0],
+    ),
+];
+
+/// The scalar cases run on the card from root constants, folded and run:
+/// `s_quadmask_b32` and `_b64` with the SCC they set and the latter's
+/// high dword 0, `s_bfe_i32` of a whole dword and of fields running past
+/// it, and SCC kept across a branch to its own fall-through, so a lane
+/// stores whether s0 and s1 are equal.
+#[test]
+fn scalar_card_cases() {
+    let scc = 13;
+    let flagged = |to: u32| {
+        vec![
+            sop2("s_cselect_b32", scc, LITERAL, int(0)),
+            0x1_0000,
+            sop2("s_or_b32", to, to, scc),
+        ]
+    };
+    let masks = [
+        vec![sop1("s_quadmask_b32", 12, 0)],
+        flagged(12),
+        vec![sop1("s_quadmask_b64", 14, 0)],
+        flagged(14),
+        vec![
+            sop2("s_bfe_i32", 16, 2, 3),
+            vop1("v_mov_b32", STORED, 12),
+            vop1("v_mov_b32", STORED + 1, 14),
+            vop1("v_mov_b32", STORED + 2, 15),
+            vop1("v_mov_b32", STORED + 3, 16),
+        ],
+    ]
+    .concat();
+    let branch = vec![
+        sopc("s_cmp_eq_u32", 0, 1),
+        sopp("s_cbranch_scc1", 0),
+        sop2("s_cselect_b32", 12, int(1), int(0)),
+        vop1("v_mov_b32", STORED, 12),
+    ];
+    let pairs = vec![
+        [5, 5, 0, 0],
+        [5, 6, 0, 0],
+        [0, u32::MAX, 0, 0],
+        [u32::MAX, u32::MAX, 0, 0],
+    ];
+    check_all(&[
+        Case::runs(
+            "scalar quad masks and fields",
+            masks,
+            vec![STORED],
+            SCALAR_RUNS.map(|(run, _)| run).to_vec(),
+            |_, constants| {
+                let (_, stored) = SCALAR_RUNS
+                    .iter()
+                    .find(|(run, _)| *run == constants)
+                    .unwrap();
+                stored.to_vec()
+            },
+        ),
+        Case::runs(
+            "a branch to its fall-through",
+            branch,
+            vec![STORED],
+            pairs,
+            |lane, [first, second, ..]| vec![u32::from(first == second), lane[3], lane[3], lane[3]],
+        ),
+    ]);
+}
+
+/// The three-source minima, maxima and medians of 32-bit integers, signed
+/// and not, over every triple of 0, 1 and the largest and least dwords of
+/// each sign, the medians also of the triple rotated; folded and run.
+#[test]
+fn three_source_extremes() {
+    let values = [0, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX];
+    let lanes: Vec<[u32; 4]> = (0..125)
+        .map(|index| {
+            [
+                values[index / 25],
+                values[index / 5 % 5],
+                values[index % 5],
+                0,
+            ]
+        })
+        .collect();
+    let ops: [(&str, [usize; 3]); 8] = [
+        ("v_min3_i32", [0, 1, 2]),
+        ("v_min3_u32", [0, 1, 2]),
+        ("v_max3_i32", [0, 1, 2]),
+        ("v_max3_u32", [0, 1, 2]),
+        ("v_med3_i32", [0, 1, 2]),
+        ("v_med3_u32", [0, 1, 2]),
+        ("v_med3_i32", [2, 0, 1]),
+        ("v_med3_u32", [1, 2, 0]),
+    ];
+    let source = |index: usize| vgpr(LOADED + u32::try_from(index).unwrap());
+    let body = (STORED..)
+        .zip(ops)
+        .flat_map(|(to, (name, [a, b, c]))| vop3_three(name, to, source(a), source(b), source(c)))
+        .collect();
+    let case = Case::runs(
+        "three-source extremes over the edges",
+        body,
+        vec![STORED, STORED + 4],
+        vec![[0; 4]],
+        move |lane, _| {
+            ops.map(|(name, picks)| ternary(name, picks.map(|pick| lane[pick])).unwrap())
+                .to_vec()
+        },
+    );
+    check_folded(&case, &lanes);
+    check_card(&case, &mut gpus(), &lanes);
 }

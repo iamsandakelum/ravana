@@ -10,9 +10,10 @@
 //! sources from either half by `op_sel` and SDWA, float inline constants as
 //! halves, results to either half with the other kept or cleared, every
 //! modifier, packed halves picked, negated and clamped, packed integers
-//! seeing a float constant's bits, the mixed multiply-adds of floats and
-//! halves, packing, the integer operations folded, and what is refused, by
-//! reason.
+//! seeing a float constant's bits, 1/(2π) in packed sums as the card
+//! cases give it, an output modifier scaling a sum before clamp, the mixed
+//! multiply-adds of floats and halves, packing, the integer operations
+//! folded, and what is refused, by reason.
 
 use super::card::{LOADED, MINUS_ONE, STORED, lowered};
 use super::checks::{
@@ -1239,6 +1240,59 @@ fn packed_integers() {
         check_folded(case, &[0, 1, 2, 3]);
     }
     check_all(&cases);
+}
+
+/// The inline constant 1/(2π) in packed sums with 0, as the card cases
+/// give it: a float sum reads the half 0x3118 with 0 above, so `op_sel_hi`
+/// makes the high result 0x3118 or 0; an integer one reads the float's
+/// bits 0x3E22F983 as halves. The integer sums fold.
+#[test]
+fn packed_inverse_turns() {
+    let ops = [
+        Packed::new("v_pk_add_f16", [INLINE_TURN, int(0), 0], [0, 0, 0, 0]),
+        Packed::new("v_pk_add_f16", [INLINE_TURN, int(0), 0], [0, 0b11, 0, 0]),
+        Packed::new("v_pk_add_u16", [INLINE_TURN, int(0), 0], [0, 0b11, 0, 0]),
+        Packed::new("v_pk_add_u16", [INLINE_TURN, int(0), 0], [0, 0, 0, 0]),
+    ];
+    let body = (STORED..)
+        .zip(ops)
+        .flat_map(|(to, op)| op.words(to))
+        .collect();
+    let case = Case::dwords("packed 1/(2π)", body, lanes(&EDGES), |_| {
+        [0x3118_3118, 0x0000_3118, 0x3E22_F983, 0xF983_F983].map(Want::Bits)
+    });
+    check_folded(&case, &[2, 3]);
+    check_all(&[case]);
+}
+
+/// An output modifier scales a sum, difference or product of halves before
+/// clamp takes it into [0, 1]: 1.5 and 1.5 summed and halved clamp to 1.0,
+/// -0.5 and -0.5 to 0; in lanes of every pair of halves about the clamp's
+/// ends, low and high.
+#[test]
+fn scaled_before_clamped() {
+    let pool = [
+        0x3E00, 0xB800, 0x3C00, 0x3800, 0x3A00, 0xBC00, 0x4000, 0x3400,
+    ];
+    let mut lanes = Vec::new();
+    for (index, &first) in pool.iter().enumerate() {
+        for (other, &second) in pool.iter().enumerate() {
+            let third = pool[(index + 3 * other + 1) % pool.len()];
+            let fourth = pool[(5 * index + other + 2) % pool.len()];
+            lanes.push([first | (third << 16), second | (fourth << 16), 0, 0]);
+        }
+    }
+    check_all(&[narrow_case(
+        "scaled before clamped",
+        [
+            Narrow::long("v_add_f16", mods(0, 0, true, 3), 0),
+            Narrow::long("v_sub_f16", mods(0, 0, true, 1), 0),
+            Narrow::long("v_mul_f16", mods(0, 0, true, 2), 0b0011),
+            Narrow::long("v_add_f16", mods(0, 3, true, 3), 0b1000),
+        ],
+        lanes,
+        false,
+    )]);
 }
 
 /// Mixed multiply-adds of floats and halves, picked, with absolute values,

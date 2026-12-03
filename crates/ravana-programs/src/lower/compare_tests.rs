@@ -67,6 +67,9 @@ const SDWA_SGPR: u32 = 1 << 15;
 /// The SDWA bit negating source 0.
 const SDWA_NEGATE_FIRST: u32 = 1 << 20;
 
+/// The SDWA bit taking source 0's absolute value.
+const SDWA_ABS_FIRST: u32 = 1 << 21;
+
 /// The SDWA bit taking source 1's absolute value.
 const SDWA_ABS_SECOND: u32 = 1 << 29;
 
@@ -901,14 +904,14 @@ fn class_tests() {
             "v_cmp_class_f16",
             MASK,
             [A, B],
-            (CLASS_MODS[1], 0b01),
-            |[a, b, ..]| bit(in_class(b, half_class(half(a, true) & !HALF_SIGN))),
+            (CLASS_MODS[2], 0b01),
+            |[a, b, ..]| bit(in_class(b, half_class(half(a, true) ^ HALF_SIGN))),
         ),
         Check::sub_dword(
             "v_cmp_class_f16",
             Some(MASK + 1),
-            ([HIGH_WORD, DWORD], 0, SDWA_NEGATE_FIRST),
-            |[a, b, ..]| bit(in_class(b, half_class(half(a, true) ^ HALF_SIGN))),
+            ([HIGH_WORD, DWORD], 0, SDWA_ABS_FIRST),
+            |[a, b, ..]| bit(in_class(b, half_class(half(a, true) & !HALF_SIGN))),
         ),
         Check::long(
             "v_cmp_class_f16",
