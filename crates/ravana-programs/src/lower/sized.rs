@@ -30,6 +30,12 @@ const NO_VALUE: &str = "a descriptor's address or format read as data";
 /// Why a constant buffer's descriptor read as a number is missing.
 const CONSTANT: &str = "a constant buffer's descriptor read as data";
 
+/// Whether a descriptor dword missing for `reason` is stale: one the host
+/// has no value for, an address, a format or a constant buffer's.
+pub(super) fn stale(reason: &str) -> bool {
+    reason == NO_VALUE || reason == CONSTANT
+}
+
 /// Why a descriptor some other instruction uses, read as a number, is
 /// missing.
 const OTHER_USE: &str = "a scalar memory read as data";

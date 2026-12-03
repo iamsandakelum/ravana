@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use super::attempt::{Attempt, Form};
 use super::descriptor::Need;
-use super::sized::AS_DATA;
+use super::sized::{AS_DATA, stale};
 use crate::dxil::op::Operation;
 use crate::dxil::{self, Binary, Predicate};
 use crate::front::ir::Op;
@@ -62,15 +62,18 @@ impl Attempt<'_> {
     pub(super) fn smem(&mut self, op: &Op) -> Result<(), &'static str> {
         let name = op.machine.name();
         let memory = op.fields.memory.ok_or(name)?;
+        let mut described = false;
         let forms: Vec<Form> = if let Some(width) = name.strip_prefix("s_buffer_load_") {
             let count = dwords(width).ok_or(SCALAR_BUFFER)?;
             let words = self.scalar_buffer_load(op, &memory, count)?;
             words.into_iter().map(Form::Number).collect()
         } else if let Some(width) = name.strip_prefix("s_load_") {
             let count = dwords(width).ok_or(name)?;
-            match self.scalar_load(op, &memory, count)? {
-                Some(words) => words.into_iter().map(Form::Number).collect(),
-                None => self.descriptor_words(op, count),
+            if let Some(words) = self.scalar_load(op, &memory, count)? {
+                words.into_iter().map(Form::Number).collect()
+            } else {
+                described = true;
+                self.descriptor_words(op, count)
             }
         } else {
             return Err(name);
@@ -84,6 +87,9 @@ impl Attempt<'_> {
                 .and_then(|place| forms.get(place))
                 .copied()
                 .unwrap_or(Form::Missing(AS_DATA));
+            if described && matches!(form, Form::Missing(reason) if stale(reason)) {
+                self.stale.insert(value);
+            }
             self.set(value, form);
         }
         Ok(())

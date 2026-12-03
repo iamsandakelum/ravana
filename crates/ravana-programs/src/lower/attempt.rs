@@ -203,6 +203,9 @@ pub(super) struct Attempt<'a> {
     pub(super) input_halves: Vec<bool>,
     /// A mesh program's maxima and group.
     pub(super) mesh: Option<MeshOutputs>,
+    /// The descriptor dwords loaded that the host has no value for, which
+    /// no program reads as numbers where they meet numbers at a join.
+    pub(super) stale: FastSet<Value>,
     /// The first shared dword of each lane read a mesh or compute program in
     /// waves of 64 lanes exchanges, one a console wave, by site.
     pub(super) exchanges: FastMap<Site, u32>,
@@ -309,6 +312,7 @@ impl<'a> Attempt<'a> {
             enable: None,
             input_modes: vec![None; input_halves.len()],
             mesh,
+            stale: FastSet::default(),
             exchanges,
             input_halves,
             output_halves,

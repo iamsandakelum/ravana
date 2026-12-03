@@ -3,8 +3,10 @@
 //! the slots a descriptor table names. Every lane must store the GFX10
 //! fields of a 2D texture's and a 2D array's descriptor rebuilt from the
 //! host view, the height a bit-field extract takes from them, and a raw
-//! buffer's record count in elements of its stride. What is refused gives
-//! its reason.
+//! buffer's record count in elements of its stride; a texture's address
+//! dword joined with a number at a branch reads as the number on its path
+//! and as 0 on the address's, where its register is dead. What is refused
+//! gives its reason.
 
 use ravana_d3d::{BufferView, TexelFormat, TextureView};
 
@@ -13,7 +15,7 @@ use super::card::{
     table_program, validated_with,
 };
 use super::options::{HostFacts, LowerSwitches};
-use crate::encode::{LITERAL, int, mimg, mubuf, smem, sop1, sop2, vgpr, vop1};
+use crate::encode::{LITERAL, int, mimg, mubuf, smem, sop1, sop2, sopc, sopp, vgpr, vop1};
 use crate::native::ResourceKind;
 
 /// The heap slot the table starts at.
@@ -296,5 +298,56 @@ fn refuses_descriptor_dwords_without_a_value() {
         let words = lane_program(&body, &[STORED], None);
         let refusal = lowered(&table_program(&words, &entries, false), false).unwrap_err();
         assert_eq!(refusal.reason, reason);
+    }
+}
+
+/// A 2D texture's address dword, which the host has no value for, joined
+/// with 7 at a branch on root constant 0, the join read after: compiled
+/// code joins numbers only with numbers, so the address's register is dead
+/// on its path and the program lowers, each lane storing 7 where the
+/// constant takes the branch that sets it and 0 where it does not.
+#[test]
+fn stale_dwords_meeting_numbers_read_as_0() {
+    let flat = levels(1);
+    let views = [HeapView {
+        slot: TABLE,
+        writable: false,
+        held: Held::Levels(
+            TexelFormat::Rgba32Float,
+            [SIDE, SIDE, 1],
+            TextureView::Single,
+            &flat,
+        ),
+    }];
+    let entries = [(ResourceKind::Srv, 0, 0)];
+    let body = [
+        loaded(1),
+        vec![
+            vop1("v_mov_b32", AT, int(0)),
+            vop1("v_mov_b32", AT + 1, int(0)),
+            vop1("v_mov_b32", AT + 2, int(0)),
+        ],
+        used_by_image(0, THIRD, FLAT),
+        vec![
+            sopc("s_cmp_eq_u32", 0, int(0)),
+            sopp("s_cbranch_scc1", 1),
+            sop1("s_mov_b32", DESCRIPTORS, int(7)),
+            vop1("v_mov_b32", STORED, DESCRIPTORS),
+        ],
+    ]
+    .concat();
+    let words = lane_program(&body, &[STORED], None);
+    let native = table_program(&words, &entries, false);
+    let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
+    let lanes: Vec<[u32; 4]> = (0..LANES).map(|lane| [0, lane, 0, 0]).collect();
+    for (constant, expected) in [(1, 7), (0, 0)] {
+        let mut user_data = USER_DATA;
+        user_data[0] = constant;
+        for mut gpu in gpus() {
+            let ran = lanes_ran_in_heap(&mut gpu, &output, &user_data, (&lanes, 1), &views);
+            for (got, lane) in ran.iter().zip(0..) {
+                assert_eq!(got[0], expected, "lane {lane}, constant {constant}");
+            }
+        }
     }
 }
