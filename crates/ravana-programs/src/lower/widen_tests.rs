@@ -50,7 +50,7 @@ const COUNT: u32 = 14;
 const ROUNDS: u32 = 13;
 
 /// The SGPR a first-lane read after the loop reads into.
-const FIRST: u32 = 21;
+const FIRST_READ: u32 = 21;
 
 /// The VGPR holding the byte address of a thread's own LDS dword.
 const OWN: u32 = 9;
@@ -63,7 +63,7 @@ const OTHER: u32 = 12;
 const GOT: u32 = 18;
 
 /// The SGPR a loop counts its rounds down in.
-const LEFT: u32 = 20;
+const COUNTDOWN: u32 = 20;
 
 /// The rounds of the loop exchanging LDS.
 const ROUNDS_LEFT: u16 = 4;
@@ -87,14 +87,14 @@ fn exchanging_below() -> Vec<u32> {
         vec![
             sopp("s_waitcnt", 0),
             vop2("v_add_nc_u32", VALUE, vgpr(GOT), VALUE),
-            sop2("s_sub_u32", LEFT, LEFT, int(1)),
-            sopc("s_cmp_lg_u32", LEFT, int(0)),
+            sop2("s_sub_u32", COUNTDOWN, COUNTDOWN, int(1)),
+            sopc("s_cmp_lg_u32", COUNTDOWN, int(0)),
         ],
     ]
     .concat();
     let back = -i16::try_from(rounds.len() + 1).unwrap();
     let inside = [
-        vec![sopk("s_movk_i32", LEFT, ROUNDS_LEFT)],
+        vec![sopk("s_movk_i32", COUNTDOWN, ROUNDS_LEFT)],
         rounds,
         vec![sopp("s_cbranch_scc1", back)],
     ]
@@ -405,9 +405,9 @@ fn takes_loops_by_each_host_wave() {
         sop2("s_and_b64", EXEC_LOW, EXEC_LOW, VCC_LOW),
         sopp("s_cbranch_execnz", -4),
         sop1("s_mov_b64", EXEC_LOW, LOOP_SAVED),
-        vop1("v_readfirstlane_b32", FIRST, vgpr(VALUE)),
+        vop1("v_readfirstlane_b32", FIRST_READ, vgpr(VALUE)),
         vop1("v_mov_b32", RESULTS, vgpr(COUNT)),
-        vop1("v_mov_b32", RESULTS + 1, FIRST),
+        vop1("v_mov_b32", RESULTS + 1, FIRST_READ),
         vop1("v_mov_b32", RESULTS + 2, int(0)),
         vop1("v_mov_b32", RESULTS + 3, int(0)),
     ];
