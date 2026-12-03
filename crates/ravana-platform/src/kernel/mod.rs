@@ -1,0 +1,86 @@
+//! The kernel module of Ravana's import table: module handles, paths,
+//! procedures and library loads; debug output, exits and the unhandled-
+//! exception filter; thread priorities and the argument list. Every export
+//! is bound for every DLL the module serves.
+
+pub mod exits;
+pub mod modules;
+pub mod threads;
+
+/// The module's exports, by name.
+pub fn exports() -> Vec<(&'static str, usize)> {
+    vec![
+        (
+            "GetModuleHandleW",
+            modules::get_module_handle_w as *const () as usize,
+        ),
+        (
+            "GetModuleHandleA",
+            modules::get_module_handle_a as *const () as usize,
+        ),
+        (
+            "GetModuleFileNameW",
+            modules::get_module_file_name_w as *const () as usize,
+        ),
+        (
+            "GetModuleFileNameA",
+            modules::get_module_file_name_a as *const () as usize,
+        ),
+        (
+            "LoadLibraryExW",
+            modules::load_library_ex_w as *const () as usize,
+        ),
+        (
+            "LoadLibraryExA",
+            modules::load_library_ex_a as *const () as usize,
+        ),
+        (
+            "LoadLibraryW",
+            modules::load_library_w as *const () as usize,
+        ),
+        (
+            "LoadLibraryA",
+            modules::load_library_a as *const () as usize,
+        ),
+        (
+            "GetProcAddress",
+            modules::get_proc_address as *const () as usize,
+        ),
+        ("FreeLibrary", modules::free_library as *const () as usize),
+        (
+            "DisableThreadLibraryCalls",
+            modules::disable_thread_library_calls as *const () as usize,
+        ),
+        (
+            "OutputDebugStringA",
+            exits::output_debug_string_a as *const () as usize,
+        ),
+        (
+            "OutputDebugStringW",
+            exits::output_debug_string_w as *const () as usize,
+        ),
+        ("exit", exits::exit as *const () as usize),
+        ("abort", exits::abort as *const () as usize),
+        ("terminate", exits::terminate as *const () as usize),
+        (
+            "_invalid_parameter_noinfo_noreturn",
+            exits::invalid_parameter as *const () as usize,
+        ),
+        (
+            "TerminateProcess",
+            exits::terminate_process as *const () as usize,
+        ),
+        (
+            "SetUnhandledExceptionFilter",
+            exits::set_unhandled_exception_filter as *const () as usize,
+        ),
+        (
+            "SetThreadPriority",
+            threads::set_thread_priority as *const () as usize,
+        ),
+        ("__p___argc", threads::argc_address as *const () as usize),
+        ("__p___argv", threads::argv_address as *const () as usize),
+    ]
+}
+#[cfg(test)]
+mod tests;

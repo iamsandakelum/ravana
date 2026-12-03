@@ -9,6 +9,19 @@ publish.workspace = true
 authors.workspace = true
 
 [dependencies]
+ravana-core.workspace = true
+ravana-sys.workspace = true
+tracing.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+]
 
 [lints]
 workspace = true
