@@ -3,8 +3,9 @@
 //! lane, each pass reading the first lane's and running the access for the
 //! lanes that hold the same. Run once with every lane's own descriptor,
 //! each lane must read the texture of its own table entry, whether the
-//! loop loads the entry at the first lane's offset or each lane fetches its
-//! descriptor with global loads and the loop narrows `EXEC` by compares.
+//! loop loads the entry at the first lane's offset, each lane fetches its
+//! descriptor with global loads and the loop narrows `EXEC` by compares,
+//! or a lane mask picks each lane's of two loaded descriptors.
 
 use ravana_d3d::{TexelFormat, TextureView};
 
@@ -13,7 +14,9 @@ use super::card::{
     validated_with,
 };
 use super::options::{HostFacts, LowerSwitches};
-use crate::encode::{global, int, mimg, smem_offset, sop1, sop2, sopp, vgpr, vop1, vop2, vopc};
+use crate::encode::{
+    global, int, mimg, smem, smem_offset, sop1, sop2, sopp, vgpr, vop1, vop2, vop3, vopc,
+};
 use crate::native::ResourceKind;
 
 /// The heap slot the table starts at.
@@ -81,18 +84,27 @@ fn texel_load(descriptor: u32) -> Vec<u32> {
 /// table of two image entries, each a one-texel texture, reads 1.0 where
 /// its lane is even and 2.0 where odd, in VGPR 6.
 fn check(body: &[u32]) {
+    check_with(body, |lane| lane & 1 == 0, 24);
+}
+
+/// Checks that every lane of a lane program of `vgprs` VGPRs running
+/// `body`, through the table of two image entries, each a one-texel
+/// texture, reads 1.0 where `first` says its lane takes the first entry
+/// and 2.0 elsewhere, in VGPR 6.
+fn check_with(body: &[u32], first: impl Fn(u32) -> bool, vgprs: u16) {
     let one = 1.0_f32.to_le_bytes();
     let two = 2.0_f32.to_le_bytes();
     let views = [texel(TABLE, &one), texel(TABLE + 1, &two)];
     let entries = [(ResourceKind::Srv, 0, 0), (ResourceKind::Srv, 8, 0)];
     let words = lane_program(body, &[STORED], None);
-    let native = table_program(&words, &entries, false);
+    let mut native = table_program(&words, &entries, false);
+    native.vgprs = vgprs;
     let output = validated_with(&native, HostFacts::default(), LowerSwitches::default());
     let lanes: Vec<[u32; 4]> = (0..LANES).map(|lane| [lane, 0, 0, 0]).collect();
     for mut gpu in gpus() {
         let ran = lanes_ran_in_heap(&mut gpu, &output, &USER_DATA, (&lanes, 1), &views);
         for (got, lane) in ran.iter().zip(0_u32..) {
-            let value = if lane & 1 == 0 { 1.0_f32 } else { 2.0 };
+            let value = if first(lane) { 1.0_f32 } else { 2.0 };
             assert_eq!(
                 got.as_slice(),
                 [value.to_bits(), 0, 0, 0].as_slice(),
@@ -149,6 +161,73 @@ fn waterfall_over_fetched_descriptors() {
         .concat();
         check(&body);
     }
+}
+
+/// The SGPR code of VCC's low dword.
+const VCC_LO: u32 = 106;
+
+/// The first VGPR a lane's picked descriptor is made in.
+const PICKS: u32 = 10;
+
+/// The first VGPR the first entry's descriptor is copied into.
+const COPIES: u32 = 30;
+
+/// Each lane picking, by its bit of a compare's mask, the first entry's
+/// descriptor below lane 16 and the second's from there, then a waterfall
+/// of 64-bit compares of the first lane's eight dwords ANDed into an SGPR,
+/// `EXEC` saved and narrowed to them and the others kept by an XOR: every
+/// lane must read its picked entry's texture.
+#[test]
+fn waterfall_over_picked_descriptors() {
+    let mut pass: Vec<u32> = (0..8)
+        .map(|dword| vop1("v_readfirstlane_b32", PICKED + dword, vgpr(PICKS + dword)))
+        .collect();
+    pass.push(vopc("v_cmp_eq_u64", PICKED, PICKS));
+    pass.extend(vop3("v_cmp_eq_u64", REMAINING, PICKED + 2, vgpr(PICKS + 2)));
+    pass.push(sop2("s_and_b32", REMAINING, VCC_LO, REMAINING));
+    for pair in [4, 6] {
+        pass.extend(vop3(
+            "v_cmp_eq_u64",
+            REMAINING + 2,
+            PICKED + pair,
+            vgpr(PICKS + pair),
+        ));
+        pass.push(sop2("s_and_b32", REMAINING, REMAINING, REMAINING + 2));
+    }
+    pass.push(sop1("s_and_saveexec_b32", REMAINING + 2, REMAINING));
+    pass.extend(texel_load(PICKED));
+    pass.push(sop2("s_xor_b32", EXEC_LO, EXEC_LO, REMAINING + 2));
+    let mut entry = vec![
+        sop1("s_mov_b32", ADDRESS, 6),
+        sop1("s_mov_b32", ADDRESS + 1, int(0)),
+    ];
+    entry.extend(smem("s_load_dwordx8", DESCRIPTOR, ADDRESS, 0));
+    entry.extend(smem("s_load_dwordx8", DESCRIPTOR + 8, ADDRESS, 32));
+    entry.push(vopc("v_cmp_gt_u32", int(16), LOADED));
+    entry.extend((0..8).map(|dword| vop1("v_mov_b32", COPIES + dword, DESCRIPTOR + dword)));
+    entry.extend((0..8).map(|dword| {
+        vop2(
+            "v_cndmask_b32",
+            PICKS + dword,
+            DESCRIPTOR + 8 + dword,
+            COPIES + dword,
+        )
+    }));
+    entry.extend([
+        vop1("v_mov_b32", AT, int(0)),
+        vop1("v_mov_b32", AT + 1, int(0)),
+        sop1("s_mov_b32", SAVED, EXEC_LO),
+    ]);
+    let body = [
+        entry,
+        looped(&pass),
+        vec![sop1("s_mov_b32", EXEC_LO, SAVED)],
+        (STORED + 1..STORED + 4)
+            .map(|register| vop1("v_mov_b32", register, int(0)))
+            .collect(),
+    ]
+    .concat();
+    check_with(&body, |lane| lane < 16, 48);
 }
 
 /// The console compiler's waterfall over the table entry each lane's

@@ -1607,8 +1607,10 @@ loop over the table entry each lane's offset names, a pass narrowing `EXEC`
 to the lanes of the first lane's offset, and a loop over descriptors each
 lane fetches with global loads, a pass narrowing `EXEC` by 64-bit compares
 of the first lane's dwords and keeping the rest by `s_andn2_wrexec` or by
-`s_andn2` into `EXEC`, must leave every lane reading its own entry's
-texture.
+`s_andn2` into `EXEC`, and a loop over the descriptor a compare's mask
+picks for each lane of two loaded ones, its compares ANDed and `EXEC`
+saved, narrowed and the rest kept by an XOR, must leave every lane reading
+its own entry's texture.
 
 The heap tests run on WARP and on the card, the host's heap holding views
 at the slots a descriptor table names. Every lane must store what typed
