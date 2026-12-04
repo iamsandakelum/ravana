@@ -4,7 +4,7 @@
 //! then prints the census as a sheet. With `--check` (`--build`) it builds
 //! a pipeline of every translated program on this PC's card, see
 //! [`check`]; with `--show` it prints the code of the shaders asked for,
-//! see [`show`]. The game's archive is only read.
+//! see [`show`](mod@show). The game's archive is only read.
 
 mod check;
 mod show;
