@@ -19,6 +19,7 @@ pub mod failure;
 pub mod features;
 pub mod host;
 pub mod object;
+pub mod queue;
 pub mod residency;
 pub mod video;
 pub mod views;
