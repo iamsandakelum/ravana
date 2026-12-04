@@ -511,6 +511,7 @@ dependencies = [
 name = "ravana-loader"
 version = "1.0.0"
 dependencies = [
+ "blake3",
  "ravana-pe",
  "thiserror",
 ]
@@ -579,6 +580,20 @@ dependencies = [
 [[package]]
 name = "ravana-runtime"
 version = "1.0.0"
+dependencies = [
+ "blake3",
+ "ravana-core",
+ "ravana-input",
+ "ravana-loader",
+ "ravana-platform",
+ "ravana-prompts",
+ "ravana-sys",
+ "ravana-title",
+ "ravana-watch",
+ "tempfile",
+ "tracing",
+ "windows",
+]
 
 [[package]]
 name = "ravana-shader"
