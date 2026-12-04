@@ -8,7 +8,7 @@
 //! have run.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use ravana_core::switches::Number;
@@ -36,8 +36,9 @@ use super::write::view_at;
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::resource::copies::{self, Ask};
-use crate::resource::formats::{family, pc_format};
+use crate::resource::formats::{element, family, pc_format, typeless};
 use crate::resource::objects::buffer_memory_at;
+use crate::resource::placed::placed_texture;
 
 /// The view limit at or above which a card is not capped.
 const UNCAPPED: u32 = 1_000_000;
@@ -561,7 +562,7 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
         if pc.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
             plain_sampler(device, staging);
         } else {
-            null_texture_view(device, staging);
+            null_of(device, staging, view.as_ref());
         }
     }
     unsafe { device.CopyDescriptorsSimple(1, pc.cpu(slot), staging, pc.kind) };
@@ -598,7 +599,40 @@ pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u
         Some(TitleView::Unordered { resource, .. }) => unsafe {
             read_resource(host, list, resource, Some(stores));
         },
+        Some(TitleView::Placed {
+            unordered,
+            resource,
+            view,
+        }) => read_placed(host, list, &resource, &view, unordered.then_some(stores)),
         _ => {}
+    }
+}
+
+/// Makes the placed view of `resource` words over `view` readable by the
+/// commands of `list`, as [`readable`] says: placed buffer memory asked
+/// of its copy over the width its resource words give, a texture through
+/// the resource object standing for it.
+fn read_placed(
+    host: &Host,
+    list: &mut HostList,
+    resource: &[u32; 14],
+    view: &[u32; 16],
+    unordered: Option<bool>,
+) {
+    let address = placed_address(view);
+    if resource[0] == 1 {
+        let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+        let Some(copy) = crate::memory::table::find(host, address, width) else {
+            return;
+        };
+        list.refresh(&copy, address, width);
+        if unordered == Some(true) {
+            crate::memory::back::declare(&copy, address, width);
+        }
+        return;
+    }
+    if let Some(object) = placed_texture(address, resource) {
+        unsafe { read_resource(host, list, object, unordered) };
     }
 }
 
@@ -639,6 +673,96 @@ unsafe fn read_resource(
     }
 }
 
+/// The 32-bit unsigned format a null unordered view reads.
+const NULL_UNORDERED_FORMAT: u32 = 42;
+
+/// The format a null texture view reads.
+const NULL_TEXTURE_FORMAT: u32 = 28;
+
+/// Whether the resource object at `resource` with the title's view
+/// `description` is a buffer: its memory says so, or the view's
+/// dimension does.
+fn is_buffer(resource: usize, description: Option<[u32; 10]>) -> bool {
+    unsafe { buffer_memory_at(resource) }.is_some()
+        || description.is_some_and(|words| words[1] == 1)
+}
+
+/// Makes at `at` the null of the kind of `view`, spec 05 3.14.9, so a
+/// shader reads zeros and its writes are dropped: an unordered view's
+/// null of its buffer or texture dimension in 32-bit unsigned words, a
+/// buffer's shader view as raw dwords, a texture's in 8-bit RGBA of its
+/// dimension with one level and one slice, a constant view's with no
+/// buffer, and the plain 2D null for anything else.
+fn null_of(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, view: Option<&TitleView>) {
+    let (unordered, buffer, dimension) = match view {
+        Some(TitleView::Constant { .. }) => {
+            unsafe { device.CreateConstantBufferView(None, at) };
+            return;
+        }
+        Some(&TitleView::Resource {
+            resource,
+            description,
+        }) => (
+            false,
+            is_buffer(resource, description),
+            description.map_or(0, |words| words[1]),
+        ),
+        Some(&TitleView::Unordered {
+            resource,
+            description,
+            ..
+        }) => (
+            true,
+            is_buffer(resource, description),
+            description.map_or(0, |words| words[1]),
+        ),
+        Some(TitleView::Placed {
+            unordered,
+            resource,
+            view,
+        }) => (*unordered, resource[0] == 1, view[1]),
+        _ => {
+            null_texture_view(device, at);
+            return;
+        }
+    };
+    let mut words = [0_u32; 10];
+    words[1] = dimension;
+    if unordered {
+        words[0] = NULL_UNORDERED_FORMAT;
+        if buffer {
+            words[1] = 1;
+            words[4] = 1;
+        } else {
+            match dimension {
+                2 | 4 => {}
+                3 | 5 => words[4] = 1,
+                8 => words[4] = u32::MAX,
+                _ => words[1] = 4,
+            }
+        }
+        let description: D3D12_UNORDERED_ACCESS_VIEW_DESC = unsafe { std::mem::transmute(words) };
+        unsafe { device.CreateUnorderedAccessView(None, None, Some(&raw const description), at) };
+    } else if buffer {
+        null_raw_view(device, at);
+    } else if (2..=10).contains(&dimension) {
+        words[0] = NULL_TEXTURE_FORMAT;
+        words[2] = IDENTITY;
+        match dimension {
+            6 => {}
+            3 | 5 | 10 => {
+                words[5] = 1;
+                words[7] = 1;
+            }
+            _ => words[5] = 1,
+        }
+        let description: D3D12_SHADER_RESOURCE_VIEW_DESC = unsafe { std::mem::transmute(words) };
+        unsafe { device.CreateShaderResourceView(None, Some(&raw const description), at) };
+    } else {
+        null_texture_view(device, at);
+    }
+}
+
 /// Makes the PC descriptor of `view` at `at`: whether it was made.
 fn make_view(
     host: &Host,
@@ -652,12 +776,18 @@ fn make_view(
         TitleView::Resource {
             resource,
             description,
-        } => texture_view(device, at, resource, description, for_draw, false),
+        } => {
+            buffer_view(host, at, resource, description, false)
+                || texture_view(device, at, resource, description, for_draw, false)
+        }
         TitleView::Unordered {
             resource,
             description,
             ..
-        } => texture_view(device, at, resource, description, for_draw, true),
+        } => {
+            buffer_view(host, at, resource, description, true)
+                || texture_view(device, at, resource, description, for_draw, true)
+        }
         TitleView::PcSampler(words) => {
             sampler_view(device, at, &words);
             true
@@ -666,8 +796,254 @@ fn make_view(
             sampler_view(device, at, &pc_sampler(&words));
             true
         }
-        TitleView::Placed { .. } => false,
+        TitleView::Placed {
+            unordered,
+            resource,
+            view,
+        } => {
+            placed_buffer_view(host, at, unordered, &resource, &view)
+                || placed_texture_view(device, at, unordered, &resource, &view, for_draw)
+        }
     }
+}
+
+/// The title address a placed view names, its words 10 and 11.
+fn placed_address(view: &[u32; 16]) -> u64 {
+    u64::from(view[11]) << 32 | u64::from(view[10])
+}
+
+/// A view of a placed texture, spec 07 3.7: the view's first ten words
+/// over the resource object standing for the texture at its address, made
+/// as [`texture_view`] makes a view of a texture object.
+fn placed_texture_view(
+    device: &ID3D12Device,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    unordered: bool,
+    resource: &[u32; 14],
+    view: &[u32; 16],
+    for_draw: bool,
+) -> bool {
+    let Some(object) = placed_texture(placed_address(view), resource) else {
+        return false;
+    };
+    let mut words = [0_u32; 10];
+    words.copy_from_slice(&view[..10]);
+    texture_view(device, at, object, Some(words), for_draw, unordered)
+}
+
+/// A buffer view's fields as the PC's description holds them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BufferView {
+    /// Its DXGI format.
+    pub format: u32,
+    /// Its first element.
+    pub first: u64,
+    /// Its elements.
+    pub count: u32,
+    /// The bytes of a structure; 0 for none.
+    pub stride: u32,
+    /// Whether it reads raw dwords.
+    pub raw: bool,
+}
+
+impl BufferView {
+    /// The fields of a buffer view's description `words` in the PC's
+    /// layout: a shader-resource view's union at word 4, an
+    /// unordered-access view's at word 2, the flags at word 8.
+    pub fn of(words: &[u32; 10], unordered: bool) -> Self {
+        let union = if unordered { 2 } else { 4 };
+        Self {
+            format: pc_format(words[0]),
+            first: u64::from(words[union]) | u64::from(words[union + 1]) << 32,
+            count: words[union + 2],
+            stride: words[union + 3],
+            raw: words[8] & 1 != 0,
+        }
+    }
+
+    /// Writes the fields into the description `words` of a buffer view,
+    /// an unordered one's counter at offset 0.
+    pub fn write(&self, words: &mut [u32; 10], unordered: bool) {
+        let union = if unordered { 2 } else { 4 };
+        words[0] = self.format;
+        words[union] = u32::try_from(self.first & u64::from(u32::MAX)).unwrap_or(0);
+        words[union + 1] = u32::try_from(self.first >> 32).unwrap_or(0);
+        words[union + 2] = self.count;
+        words[union + 3] = self.stride;
+        if unordered {
+            words[6] = 0;
+            words[7] = 0;
+        }
+        words[8] = u32::from(self.raw);
+    }
+
+    /// The bytes of one of its elements: the stride, 4 for raw dwords,
+    /// else its format's; 0 when unknown.
+    pub fn element(&self) -> u64 {
+        if self.stride != 0 {
+            u64::from(self.stride)
+        } else if self.raw {
+            4
+        } else {
+            match element(self.format) {
+                Some((bytes, 1)) => bytes,
+                _ => 0,
+            }
+        }
+    }
+}
+
+/// The typeless format of 32-bit words a raw view reads.
+const RAW_FORMAT: u32 = 39;
+
+/// The identity mapping of a shader-resource view's four components.
+const IDENTITY: u32 = 0x1688;
+
+/// Whether a buffer view the PC would not take was said.
+static BUFFER_REFUSED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// `view` over a copy of title memory `length` bytes long in which its
+/// buffer starts `offset` bytes in, spec 05 3.14.5 steps 2, 4, 5 and 7: a
+/// structured view starting on 16 bytes over whole dwords made raw, else
+/// its first element moved by the offset; none where the offset lies off
+/// an element or the PC would not take the view.
+pub fn placed_in_copy(view: BufferView, offset: u64, length: u64) -> Option<BufferView> {
+    if view.format == 0 && view.stride != 0 && !view.raw {
+        let start = view
+            .first
+            .checked_mul(u64::from(view.stride))?
+            .checked_add(offset)?;
+        let bytes = u64::from(view.count) * u64::from(view.stride);
+        if start.is_multiple_of(16)
+            && bytes.is_multiple_of(4)
+            && let Ok(count) = u32::try_from(bytes / 4)
+        {
+            let raw = BufferView {
+                format: RAW_FORMAT,
+                first: start / 4,
+                count,
+                stride: 0,
+                raw: true,
+            };
+            return taken(raw, length);
+        }
+    }
+    let element = view.element();
+    if element == 0 || !offset.is_multiple_of(element) {
+        return None;
+    }
+    let moved = BufferView {
+        first: view.first.checked_add(offset / element)?,
+        ..view
+    };
+    taken(moved, length)
+}
+
+/// `view` when the PC takes it over a buffer `length` bytes long, spec 05
+/// 3.14.5 step 7: raw over 32-bit typeless words with no stride from a
+/// first element on 16 bytes, structured with no format and a stride of
+/// at most 2,048 in whole dwords, typed in a typed format of single-texel
+/// elements; never empty or past the buffer's end.
+fn taken(view: BufferView, length: u64) -> Option<BufferView> {
+    let element = view.element();
+    let kind = if view.raw {
+        view.format == RAW_FORMAT && view.stride == 0 && view.first.is_multiple_of(4)
+    } else if view.stride != 0 {
+        view.format == 0 && view.stride <= 2048 && view.stride.is_multiple_of(4)
+    } else {
+        view.format != 0 && !typeless(view.format) && element != 0
+    };
+    let end = view
+        .first
+        .checked_add(u64::from(view.count))?
+        .checked_mul(element)?;
+    (kind && view.count > 0 && end <= length).then_some(view)
+}
+
+/// A shader or unordered view of the buffer object at `resource` with the
+/// title's `description` (ten words in the PC's layout), spec 05 3.14.5
+/// at its plainest, as [`buffer_view_at`] makes it; refused for a texture,
+/// an object with no description, or a view of another dimension.
+fn buffer_view(
+    host: &Host,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    resource: usize,
+    description: Option<[u32; 10]>,
+    unordered: bool,
+) -> bool {
+    let (Some(mut words), Some((address, width))) =
+        (description, unsafe { buffer_memory_at(resource) })
+    else {
+        return false;
+    };
+    buffer_view_at(host, at, address, width, &mut words, unordered)
+}
+
+/// A view of placed buffer memory, spec 05 3.4 and 3.14.5: the view's
+/// first ten words over `width` bytes at its address, words 10 and 11,
+/// the width the resource's words 4 and 5; refused where the resource is
+/// no buffer.
+fn placed_buffer_view(
+    host: &Host,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    unordered: bool,
+    resource: &[u32; 14],
+    view: &[u32; 16],
+) -> bool {
+    if resource[0] != 1 {
+        return false;
+    }
+    let address = placed_address(view);
+    let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+    let mut words = [0_u32; 10];
+    words.copy_from_slice(&view[..10]);
+    buffer_view_at(host, at, address, width, &mut words, unordered)
+}
+
+/// Makes at `at` the buffer view `words` of the `width` bytes of title
+/// memory at `address`, spec 05 3.14.5 at its plainest: over the copy of
+/// title memory holding them, its first element moved by where the
+/// buffer starts in the copy, a structured view on 16 bytes made raw, and
+/// a shader-resource view's components in their own places; refused,
+/// said once, where the PC would not take the view, and for a view of
+/// another dimension than a buffer.
+fn buffer_view_at(
+    host: &Host,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    address: u64,
+    width: u64,
+    words: &mut [u32; 10],
+    unordered: bool,
+) -> bool {
+    if words[1] != 1 {
+        return false;
+    }
+    let Some(copy) = crate::memory::table::find(host, address, width) else {
+        return false;
+    };
+    let (start, length) = copy.range();
+    let Some(offset) = address.checked_sub(start) else {
+        return false;
+    };
+    let Some(view) = placed_in_copy(BufferView::of(words, unordered), offset, length) else {
+        if !BUFFER_REFUSED_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", format = words[0], unordered, "a buffer view the PC would not take is left null");
+        }
+        return false;
+    };
+    view.write(words, unordered);
+    let buffer = &copy.shader_buffer().resource;
+    let device = host.device();
+    if unordered {
+        let description: D3D12_UNORDERED_ACCESS_VIEW_DESC = unsafe { std::mem::transmute(*words) };
+        let described = Some(&raw const description);
+        unsafe { device.CreateUnorderedAccessView(buffer, None, described, at) };
+    } else {
+        words[2] = IDENTITY;
+        let description: D3D12_SHADER_RESOURCE_VIEW_DESC = unsafe { std::mem::transmute(*words) };
+        unsafe { device.CreateShaderResourceView(buffer, Some(&raw const description), at) };
+    }
+    true
 }
 
 /// A constant view of `size` bytes at title `address`, spec 05 3.14.2:
