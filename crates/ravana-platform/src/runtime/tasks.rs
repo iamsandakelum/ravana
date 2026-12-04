@@ -706,7 +706,7 @@ pub(super) unsafe extern "system" fn create(
 /// # Safety
 ///
 /// `out` is null or room for a handle.
-unsafe extern "system" fn create_composite(
+pub(super) unsafe extern "system" fn create_composite(
     _this: *const Object,
     work: *const c_void,
     completion: *const c_void,
@@ -729,7 +729,7 @@ unsafe extern "system" fn create_composite(
 /// # Safety
 ///
 /// `out` is null or room for a handle.
-unsafe extern "system" fn get_port(
+pub(super) unsafe extern "system" fn get_port(
     _this: *const Object,
     handle: *const c_void,
     port: u32,
@@ -788,7 +788,7 @@ pub(super) extern "system" fn close(_this: *const Object, handle: *const c_void)
 }
 
 /// `XTaskQueueSubmitCallback(queue, port, context, callback)`.
-extern "system" fn submit(
+pub(super) extern "system" fn submit(
     this: *const Object,
     handle: *const c_void,
     port: u32,
@@ -799,7 +799,7 @@ extern "system" fn submit(
 }
 
 /// `XTaskQueueSubmitDelayedCallback(queue, port, delay, context, callback)`.
-extern "system" fn submit_delayed(
+pub(super) extern "system" fn submit_delayed(
     _this: *const Object,
     handle: *const c_void,
     port: u32,
@@ -814,7 +814,7 @@ extern "system" fn submit_delayed(
 }
 
 /// `XTaskQueueTerminate(queue, wait, context, callback)`.
-extern "system" fn terminate(
+pub(super) extern "system" fn terminate(
     _this: *const Object,
     handle: *const c_void,
     wait: u8,

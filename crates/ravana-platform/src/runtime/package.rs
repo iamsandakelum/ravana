@@ -203,7 +203,7 @@ extern "system" fn unregister_progress(
     _this: *const Object,
     _monitor: *const c_void,
     _token: u64,
-    _wait: bool,
+    _wait: u8,
 ) -> bool {
     true
 }
@@ -434,3 +434,69 @@ static OBJECT: Object = Object::new("package", &METHODS);
 
 /// The area's interfaces.
 pub(super) static INTERFACES: &[Interface] = &[(PROVIDER, IID, &OBJECT)];
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        NO_PACKAGE, Progress, chunk_availability, create_monitor, current_identifier, is_packaged,
+        progress, register_progress, unregister_progress,
+    };
+    use crate::com::S_OK;
+    use crate::process::record::{self, Record};
+    use crate::testing::serial;
+
+    /// Case 8.6.6: progress registrations give a token and unregister at
+    /// once with or without waiting; the identifier is the title id's eight
+    /// hex digits and fits 33 bytes; the game is packaged; its own chunks
+    /// are ready and another package's are no package; the progress is
+    /// complete and launchable with all three counts equal.
+    #[test]
+    fn the_package_is_complete() {
+        let _serial = serial();
+        record::set_record(Record {
+            title_id: 0x7952_987A,
+            ..Record::default()
+        });
+        let this = std::ptr::null();
+        let none = std::ptr::null();
+        let mut token = 0_u64;
+        let registered =
+            unsafe { register_progress(this, none, std::ptr::null_mut(), none, &raw mut token) };
+        assert_eq!(registered, S_OK);
+        assert_ne!(token, 0);
+        assert!(unregister_progress(this, none, token, 0));
+        assert!(unregister_progress(this, none, token, 1));
+        let mut identifier = [0xff_u8; 33];
+        let written = unsafe { current_identifier(this, 33, identifier.as_mut_ptr()) };
+        assert_eq!(written, S_OK);
+        assert_eq!(&identifier[..9], b"7952987A\0");
+        assert!(is_packaged(this));
+        let mut ready = 7_u32;
+        let own = c"7952987A".as_ptr();
+        assert_eq!(
+            unsafe { chunk_availability(this, own, 0, none, &raw mut ready) },
+            S_OK
+        );
+        assert_eq!(ready, 0);
+        let other = c"dlc".as_ptr();
+        assert_eq!(
+            unsafe { chunk_availability(this, other, 0, none, &raw mut ready) },
+            NO_PACKAGE
+        );
+        let mut monitor = std::ptr::null();
+        let made = unsafe { create_monitor(this, own, 0, none, 0, none, &raw mut monitor) };
+        assert_eq!(made, S_OK);
+        let mut seen = Progress {
+            total: 1,
+            installed: 2,
+            launch: 3,
+            launchable: false,
+            completed: false,
+        };
+        unsafe { progress(this, monitor, &raw mut seen) };
+        assert_eq!(seen.total, seen.installed);
+        assert_eq!(seen.total, seen.launch);
+        assert!(seen.launchable && seen.completed);
+        record::set_record(Record::default());
+    }
+}

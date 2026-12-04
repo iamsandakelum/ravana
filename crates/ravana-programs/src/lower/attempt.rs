@@ -259,6 +259,9 @@ pub(super) struct Attempt<'a> {
     /// The distinct words of each choice among immediate samplers control
     /// flow joins, by choice.
     pub(super) choices: Vec<Vec<[u32; 4]>>,
+    /// The instructions inside a pixel program's primitive-ordered
+    /// sections; none in another program or one without a section.
+    pub(super) ordered: BTreeSet<Site>,
 }
 
 /// The values a program of `stage` reads as lane masks its host wave's
@@ -337,13 +340,7 @@ impl<'a> Attempt<'a> {
             kind: out.kind(),
             current: out.entry,
             site: Site { block: 0, op: 0 },
-            descriptors: prepared
-                .trace
-                .descriptors
-                .iter()
-                .enumerate()
-                .map(|(place, descriptor)| ((descriptor.site, descriptor.role), place))
-                .collect(),
+            descriptors: descriptor_places(&prepared.trace),
             out,
             spilled: user_table::has_table(native),
             console_lanes: laid.console_lanes,
@@ -364,6 +361,11 @@ impl<'a> Attempt<'a> {
             per_vertex: per_vertex_rows(&prepared.io),
             coherent: Vec::new(),
             choices: Vec::new(),
+            ordered: if native.stage == Stage::Ps {
+                super::ordered::ordered_section(ir)
+            } else {
+                BTreeSet::new()
+            },
             held: false,
             modes: input.modes,
             wave: laid.wave,
@@ -736,6 +738,17 @@ impl Attempt<'_> {
         }
         entries
     }
+}
+
+/// The place of each descriptor `trace` gives, by the instruction reading
+/// it and how.
+fn descriptor_places(trace: &Trace) -> FastMap<(Site, Role), usize> {
+    trace
+        .descriptors
+        .iter()
+        .enumerate()
+        .map(|(place, descriptor)| ((descriptor.site, descriptor.role), place))
+        .collect()
 }
 
 /// How an attempt lays out a program's lanes and the memory its group

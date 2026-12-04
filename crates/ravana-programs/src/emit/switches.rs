@@ -1,11 +1,22 @@
 //! The emitter's switches as text sets them: how far a program is tidied
 //! and which shortcuts the lowering takes, how many rounds a loop runs
 //! before the program gives it up, how far barriers wait, and which forms
-//! the ladder tries. A number is decimal or `0x` hexadecimal, spaces
-//! around it ignored.
+//! the ladder tries; the lowering's and the ladder's switches read by
+//! name, and the float forms a host takes. A number is decimal or `0x`
+//! hexadecimal, spaces around it ignored.
 
 use crate::dxil::Passes;
 use crate::dxil::container::Kind;
+use crate::emit::early_depth::early_depth_switch;
+use crate::lower::options::LowerSwitches;
+
+/// The float forms an NVIDIA host takes by default, and the bits that
+/// mean something there.
+const NVIDIA_FLOAT: u32 = 0x17;
+
+/// The float forms an RDNA host takes by default, and the bits that mean
+/// something there.
+const RDNA_FLOAT: u32 = 15;
 
 /// What the emitter does beyond the plain translation: the clean-up passes
 /// in the low five bits, then the lowering's first-lane shortcut and wide
@@ -95,6 +106,57 @@ impl LoopLimit {
     }
 }
 
+/// The lowering's switches as `read` gives each one's text by name:
+/// `RAVANA_SHADER_OPT` the optimisation; `RAVANA_STRICT_JOINS` and
+/// `RAVANA_MESH_OUTPUT_STRICT` on at any value; `RAVANA_F16_NEAREST`,
+/// `RAVANA_EARLY_DEPTH`, `RAVANA_FILTER_3D` and `RAVANA_FIRSTLANE_OWN` on
+/// at `1`; `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops
+/// fenced unless `RAVANA_LDS_LOOP_ATOMICS` is `0`. The loop limit keeps
+/// its default, as only a diagnostics build reads it.
+pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
+    let one = |name: &str| read(name).as_deref() == Some("1");
+    LowerSwitches {
+        optimisation: Optimisation::parse(read("RAVANA_SHADER_OPT").as_deref()),
+        strict_joins: read("RAVANA_STRICT_JOINS").is_some(),
+        f16_nearest: one("RAVANA_F16_NEAREST"),
+        early_depth: early_depth_switch(read("RAVANA_EARLY_DEPTH").as_deref()),
+        filter_3d: one("RAVANA_FILTER_3D"),
+        mesh_output_strict: read("RAVANA_MESH_OUTPUT_STRICT").is_some(),
+        group_sync: GroupSync::parse(read("RAVANA_GROUP_SYNC").as_deref()),
+        loop_atomics: read("RAVANA_LDS_LOOP_ATOMICS").as_deref() != Some("0"),
+        firstlane_own: one("RAVANA_FIRSTLANE_OWN"),
+        ..LowerSwitches::default()
+    }
+}
+
+/// The ladder's switches as `read` gives each one's text by name:
+/// `RAVANA_WAVE_LOCAL`, `RAVANA_WAVE_WIDE` and `RAVANA_LOOPS_WAVE` as
+/// their settings read; the form without skips with scalars followed
+/// tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`.
+pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches {
+    LadderSwitches {
+        local: WaveLocal::parse(read("RAVANA_WAVE_LOCAL").as_deref()),
+        wide: WaveWide::parse(read("RAVANA_WAVE_WIDE").as_deref()),
+        deep_skips: read("RAVANA_WAVE_DEEP_SKIPS").as_deref() != Some("0"),
+        loops: LoopsWave::parse(read("RAVANA_LOOPS_WAVE").as_deref()),
+    }
+}
+
+/// The float forms an NVIDIA host takes, as `RAVANA_HOST_FLOAT`'s `text`
+/// sets them: masked to the bits exact there; all of them when unset or
+/// unreadable, none at 0.
+pub fn host_float(text: Option<&str>) -> u32 {
+    text.and_then(number)
+        .map_or(NVIDIA_FLOAT, |bits| bits & NVIDIA_FLOAT)
+}
+
+/// The float forms an RDNA host takes, as `RAVANA_RDNA_FLOAT`'s `text`
+/// sets them: masked to 15; all of them when unset or unreadable.
+pub fn rdna_float(text: Option<&str>) -> u32 {
+    text.and_then(number)
+        .map_or(RDNA_FLOAT, |bits| bits & RDNA_FLOAT)
+}
+
 /// How far barriers wait for the whole thread group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GroupSync {
@@ -154,11 +216,13 @@ impl WaveLocal {
 /// Which programs the ladder takes branches of by the whole console wave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WaveWide {
-    /// Unset: the scene kernels, the compiler's wave loops of programs it
-    /// made natively, and programs reading a lane mask as data.
-    Unset,
-    /// Every program in console waves of 64 on a host of 32.
+    /// Every program in console waves of 64 on a host of 32 that is stuck
+    /// otherwise: widening takes the branches as the console does, so it
+    /// is exact, only slower, where a refusal drops the dispatch.
     Every,
+    /// The scene kernels, the compiler's wave loops of programs it made
+    /// natively, and programs reading a lane mask as data.
+    Scenes,
     /// None.
     Never,
     /// Only programs reading a lane mask as data.
@@ -166,12 +230,13 @@ pub enum WaveWide {
 }
 
 impl WaveWide {
-    /// The setting `text` makes: unset, `1` every program, `0` none, and
-    /// anything else only programs reading a lane mask as data.
+    /// The setting `text` makes: unset or `1` every program, `scenes` the
+    /// scene kernels, `0` none, and anything else only programs reading a
+    /// lane mask as data.
     pub fn parse(text: Option<&str>) -> Self {
         match text {
-            None => Self::Unset,
-            Some("1") => Self::Every,
+            None | Some("1") => Self::Every,
+            Some("scenes") => Self::Scenes,
             Some("0") => Self::Never,
             Some(_) => Self::MaskOnly,
         }
@@ -218,7 +283,7 @@ impl Default for LadderSwitches {
     fn default() -> Self {
         Self {
             local: WaveLocal::On,
-            wide: WaveWide::Unset,
+            wide: WaveWide::Every,
             deep_skips: true,
             loops: LoopsWave::Halves,
         }
@@ -238,7 +303,10 @@ fn number(text: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GroupSync, LoopLimit, LoopsWave, Optimisation, WaveLocal, WaveWide};
+    use super::{
+        GroupSync, LadderSwitches, LoopLimit, LoopsWave, Optimisation, WaveLocal, WaveWide,
+        host_float, ladder_switches, lower_switches, rdna_float,
+    };
     use crate::dxil::Passes;
     use crate::dxil::container::Kind;
 
@@ -321,6 +389,74 @@ mod tests {
         assert_eq!(rounds(LoopLimit::parse(Some("7"))), [7; 5]);
     }
 
+    /// The lowering's switches read by name: the optimisation's number,
+    /// strict joins and strict mesh outputs at any value, the 16-bit
+    /// rounding, early depth, the hand filter and the host wave's own first
+    /// lane only at 1, the group sync as it reads, the atomics of loops
+    /// fenced but at 0; nothing set gives the defaults.
+    #[test]
+    fn reads_the_lowering_switches() {
+        let none = lower_switches(|_| None);
+        assert_eq!(none, super::LowerSwitches::default());
+        let set = lower_switches(|name| {
+            Some(String::from(match name {
+                "RAVANA_SHADER_OPT" => "0x3",
+                "RAVANA_STRICT_JOINS" | "RAVANA_MESH_OUTPUT_STRICT" => "no",
+                _ => "1",
+            }))
+        });
+        assert_eq!(set.optimisation.bits(), 3);
+        assert!(set.strict_joins && set.mesh_output_strict);
+        assert!(set.f16_nearest && set.early_depth && set.filter_3d);
+        assert!(set.firstlane_own && set.loop_atomics);
+        assert_eq!(set.group_sync, GroupSync::Partly);
+        let other = lower_switches(|name| (name != "RAVANA_SHADER_OPT").then(|| String::from("2")));
+        assert!(!other.f16_nearest && !other.early_depth && !other.filter_3d);
+        assert!(other.strict_joins && other.loop_atomics && !other.firstlane_own);
+        assert_eq!(other.group_sync, GroupSync::Every);
+        let off = lower_switches(|_| Some(String::from("0")));
+        assert!(!off.loop_atomics);
+        assert_eq!(off.group_sync, GroupSync::Fences);
+    }
+
+    /// The ladder's switches read by name: nothing set gives the defaults;
+    /// each set reads as its setting does, the deep skips off only at 0.
+    #[test]
+    fn reads_the_ladder_switches_by_name() {
+        assert_eq!(ladder_switches(|_| None), LadderSwitches::default());
+        let set = ladder_switches(|name| {
+            Some(String::from(match name {
+                "RAVANA_WAVE_LOCAL" => "idiom",
+                "RAVANA_LOOPS_WAVE" => "2",
+                _ => "0",
+            }))
+        });
+        let expected = LadderSwitches {
+            local: WaveLocal::Idiom,
+            wide: WaveWide::Never,
+            deep_skips: false,
+            loops: LoopsWave::Compute,
+        };
+        assert_eq!(set, expected);
+        let other = ladder_switches(|_| Some(String::from("1")));
+        assert_eq!(other.wide, WaveWide::Every);
+        assert!(other.deep_skips);
+    }
+
+    /// The host float forms: NVIDIA's all four exact bits by default, masked
+    /// to them, none at 0; RDNA's 15 by default, masked to 15.
+    #[test]
+    fn reads_the_float_forms() {
+        assert_eq!(host_float(None), 0x17);
+        assert_eq!(host_float(Some("0")), 0);
+        assert_eq!(host_float(Some("0xff")), 0x17);
+        assert_eq!(host_float(Some(" 3 ")), 3);
+        assert_eq!(host_float(Some("all")), 0x17);
+        assert_eq!(rdna_float(None), 15);
+        assert_eq!(rdna_float(Some("0x1f")), 15);
+        assert_eq!(rdna_float(Some("8")), 8);
+    }
+
     /// Barriers wait unless set to 0, which fences only, or 1, which waits
     /// partly; spaces around the value are ignored.
     #[test]
@@ -348,8 +484,9 @@ mod tests {
         assert_eq!(WaveLocal::parse(Some("0")), WaveLocal::Off);
         assert_eq!(WaveLocal::parse(Some("idiom")), WaveLocal::Idiom);
         assert_eq!(WaveLocal::parse(Some("1")), WaveLocal::On);
-        assert_eq!(WaveWide::parse(None), WaveWide::Unset);
+        assert_eq!(WaveWide::parse(None), WaveWide::Every);
         assert_eq!(WaveWide::parse(Some("1")), WaveWide::Every);
+        assert_eq!(WaveWide::parse(Some("scenes")), WaveWide::Scenes);
         assert_eq!(WaveWide::parse(Some("0")), WaveWide::Never);
         assert_eq!(WaveWide::parse(Some("yes")), WaveWide::MaskOnly);
         assert_eq!(LoopsWave::parse(None), LoopsWave::Halves);

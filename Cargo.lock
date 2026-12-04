@@ -401,6 +401,7 @@ dependencies = [
  "ravana-input",
  "ravana-loader",
  "ravana-pe",
+ "ravana-programs",
  "ravana-shader",
  "ravana-sys",
  "ravana-title",

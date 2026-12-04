@@ -18,6 +18,7 @@ mod run;
 mod session;
 mod shaders;
 mod terminal;
+mod translation;
 mod units;
 mod warm;
 mod zip;

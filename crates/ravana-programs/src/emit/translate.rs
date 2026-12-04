@@ -11,6 +11,7 @@ use crate::dxil::container::Kind;
 use crate::emit::EmitError;
 use crate::emit::binding::UserWord;
 use crate::emit::console_signature::{self, ConsoleSignatures};
+use crate::emit::early_depth::{EARLY_DEPTH, EarlyDepth};
 use crate::emit::ladder::{Emitted, Ladder, Rung};
 use crate::emit::program::Finished;
 use crate::emit::samplers::StaticSampler;
@@ -171,14 +172,17 @@ fn signatures_of(container: &Container<'_>, stage: Stage) -> Result<ConsoleSigna
 }
 
 /// One emission of `program`, readied as `prepared`, with `signatures`, in
-/// `modes`: the lowering and its host program, with the blocks where code
-/// needed every lane of a console wave and did not have them.
+/// `modes`: the early test a pixel program is given decided, the lowering
+/// and its host program, the decision counted where the lowering
+/// succeeds, with the blocks where code needed every lane of a console
+/// wave and did not have them.
 pub(super) fn emit(
     program: &native::Program,
     prepared: &Prepared,
     signatures: &ConsoleSignatures,
     (options, modes): (&Options, LowerModes),
 ) -> Emitted {
+    let early = EarlyDepth::of_program(program, &signatures.outputs, options.switches.early_depth);
     let lowered = lower(&LowerInput {
         native: program,
         prepared,
@@ -187,6 +191,9 @@ pub(super) fn emit(
         switches: options.switches,
         modes,
     });
+    if lowered.outcome.is_ok() {
+        early.count(&EARLY_DEPTH);
+    }
     Emitted {
         outcome: lowered
             .outcome

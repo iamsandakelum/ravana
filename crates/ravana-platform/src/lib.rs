@@ -2,12 +2,15 @@
 //! bind to, the process's own facts and pace, module handles, paths and
 //! library loads, exits and filters, thread priorities and the argument
 //! list, the console's drives and the game's file calls through them, and
-//! persistent local storage, and the console's memory manager.
-//! DirectStorage and the other game runtime areas follow.
+//! persistent local storage, the console's memory manager, DirectStorage,
+//! the game runtime's areas, the title's life cycle and window, the
+//! network guard, the GUID calls, the media source resolver's guard, the
+//! graphics entry points and the registry's console model.
 //!
 //! Part of the fresh runtime, which is being written.
 
 pub mod com;
+pub mod d3d12x;
 pub mod diag;
 pub mod dstorage;
 #[macro_use]
@@ -16,9 +19,15 @@ pub mod files;
 pub mod host;
 pub mod imports;
 pub mod kernel;
+pub mod lifecycle;
 pub mod loader;
+pub mod media;
+pub mod net;
 pub mod process;
+pub mod registry;
+pub mod rpc;
 pub mod runtime;
+pub mod window;
 pub mod xmem;
 
 #[cfg(test)]

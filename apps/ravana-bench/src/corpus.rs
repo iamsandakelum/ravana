@@ -34,6 +34,7 @@ use ravana_programs::isa::fields::fields;
 use ravana_programs::isa::{self, Encoding};
 use ravana_programs::lanes::form::LaneForm;
 use ravana_programs::native::{self, Stage};
+use ravana_programs::picked;
 use ravana_programs::stage_io::{self, Interpolation, Io};
 use ravana_programs::trace::{self, Trace};
 
@@ -155,6 +156,11 @@ struct Tally {
     turned: BTreeMap<String, u64>,
     /// Programs the front end panicked on.
     panics: u64,
+    /// Programs that store and have the view heap among their parameters.
+    heap_stores: u64,
+    /// Of them, those that store through buffer views they pick from the
+    /// heap, by stage.
+    picked: BTreeMap<Stage, u64>,
     /// Records, containers and programs that could not be read.
     failed: u64,
     /// The first of them, and why.
@@ -165,6 +171,10 @@ impl Tally {
     /// Adds another worker's findings.
     fn merge(&mut self, other: Self) {
         self.containers += other.containers;
+        self.heap_stores += other.heap_stores;
+        for (stage, count) in other.picked {
+            *self.picked.entry(stage).or_default() += count;
+        }
         self.repeats += other.repeats;
         self.without_native += other.without_native;
         self.code_bytes += other.code_bytes;
@@ -521,6 +531,12 @@ fn examine(data: &[u8], name: &str, tally: &mut Tally) {
             .programs
             .entry((program.stage, program.wave64))
             .or_default() += 1;
+        if picked::has_view_heap(program) && picked::stores(program).any {
+            tally.heap_stores += 1;
+            if picked::stores_through_picked_views(program) {
+                *tally.picked.entry(program.stage).or_default() += 1;
+            }
+        }
         tally.code_bytes += program.code.len() as u64;
         match isa::decode(&program.patched_code()) {
             Ok(instructions) => {
@@ -782,6 +798,18 @@ fn trace_report(out: &mut String, tally: &Tally) {
     for (reason, count) in &tally.trace_errors {
         let _ = writeln!(out, "  {reason} {count}");
     }
+    let picked: u64 = tally.picked.values().sum();
+    let stages: Vec<String> = tally
+        .picked
+        .iter()
+        .map(|(stage, count)| format!("{} {count}", stage.name()))
+        .collect();
+    let _ = writeln!(
+        out,
+        "picked writes: {} programs store with the view heap among their parameters, {picked} of them through buffer views they pick from it ({})",
+        tally.heap_stores,
+        stages.join(", ")
+    );
 }
 
 /// The rows of the stage I/O of `tally`'s programs.

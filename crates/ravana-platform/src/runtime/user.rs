@@ -2,7 +2,6 @@
 //! adult with every privilege. Calls that need the online services, such
 //! as tokens for them, fail as they do on a console that is offline.
 
-use std::cmp::Ordering;
 use std::ffi::{CStr, c_char, c_void};
 
 use super::calls::{self, AsyncBlock, Payload};
@@ -17,6 +16,30 @@ const PROVIDER: Guid = Guid::new(
     0x91f9,
     0x4763,
     [0xa3, 0x8e, 0xcc, 0xbb, 0x55, 0xce, 0x32, 0xe0],
+);
+
+/// The area's interface id in the table both ids share.
+const IID: Guid = Guid::new(
+    0xeb9b_f948,
+    0x18dc,
+    0x4d82,
+    [0xbb, 0xcc, 0x40, 0xe0, 0xa8, 0x09, 0xc4, 0xc0],
+);
+
+/// The devices area's provider.
+const DEVICES_PROVIDER: Guid = Guid::new(
+    0x7d82_4997,
+    0x10dc,
+    0x45ab,
+    [0x86, 0xb7, 0x27, 0x37, 0x76, 0x7c, 0x0b, 0xf1],
+);
+
+/// The devices area's interface id.
+const DEVICES_IID: Guid = Guid::new(
+    0x0cc6_a956,
+    0xe7e1,
+    0x4fdf,
+    [0x93, 0x41, 0x9d, 0x5d, 0xa6, 0x49, 0xeb, 0xc8],
 );
 
 /// The interface for reading a gamertag.
@@ -39,8 +62,11 @@ pub const XUID: u64 = 0x0009_0000_0000_0001;
 /// The user's local id.
 const LOCAL_ID: u64 = 1;
 
-/// The user's gamertag.
+/// The gamertag of a user who names none.
 const GAMERTAG: &str = "Player";
+
+/// The longest gamertag, in characters.
+const GAMERTAG_MOST: usize = 15;
 
 /// `XUserGamertagComponent::ModernSuffix`: the user's gamertag has none.
 const MODERN_SUFFIX: u32 = 2;
@@ -87,17 +113,36 @@ unsafe extern "system" fn duplicate(
 /// `XUserCloseHandle(user)`: the user stays.
 extern "system" fn close(_this: *const Object, _handle: *const c_void) {}
 
-/// `XUserCompare(first, second)`: zero for the same user.
+/// `XUserCompare(first, second)`: 0 for the same user, else 1.
 extern "system" fn compare(
     _this: *const Object,
     first: *const c_void,
     second: *const c_void,
 ) -> i32 {
-    match first.addr().cmp(&second.addr()) {
-        Ordering::Less => -1,
-        Ordering::Equal => 0,
-        Ordering::Greater => 1,
+    i32::from(first != second)
+}
+
+/// The gamertag `asked` gives: its ASCII letters, digits and spaces, at
+/// most 15, trimmed; `Player` when nothing is left.
+fn gamertag_of(asked: &str) -> String {
+    let kept: String = asked
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || *character == ' ')
+        .take(GAMERTAG_MOST)
+        .collect();
+    let trimmed = kept.trim();
+    if trimmed.is_empty() {
+        String::from(GAMERTAG)
+    } else {
+        trimmed.to_owned()
     }
+}
+
+/// The user's gamertag: `RAVANA_GAMERTAG` as [`gamertag_of`] keeps it,
+/// read once.
+fn user_gamertag() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| gamertag_of(&std::env::var("RAVANA_GAMERTAG").unwrap_or_default()))
 }
 
 /// `XUserGetMaxUsers(count out)`.
@@ -234,7 +279,7 @@ unsafe extern "system" fn gamertag(
     let text = if component == MODERN_SUFFIX {
         ""
     } else {
-        GAMERTAG
+        user_gamertag()
     };
     unsafe { put_text(text, size, buffer, used) }
 }
@@ -377,6 +422,15 @@ extern "system" fn unregister_changes(_this: *const Object, _token: u64, _wait: 
     true
 }
 
+/// `XUserFindForDevice(device, user out)`: no device belongs to the user.
+extern "system" fn find_for_device(
+    _this: *const Object,
+    _device: *const c_void,
+    _out: *mut *const c_void,
+) -> i32 {
+    USER_NOT_FOUND
+}
+
 /// The user area's methods.
 static METHODS: Methods = methods([
     missing::<0> as *const (),
@@ -394,7 +448,7 @@ static METHODS: Methods = methods([
     find_by_id as *const (),
     is_guest as *const (),
     state as *const (),
-    missing::<15> as *const (),
+    gamertag as *const (),
     missing::<16> as *const (),
     missing::<17> as *const (),
     missing::<18> as *const (),
@@ -424,6 +478,19 @@ static GAMERTAG_METHODS: Methods = methods([
     gamertag as *const (),
 ]);
 
+/// The devices area's methods.
+static DEVICES_METHODS: Methods = methods([
+    missing::<0> as *const (),
+    add_ref as *const (),
+    add_ref as *const (),
+    find_for_device as *const (),
+    register_changes as *const (),
+    unregister_changes as *const (),
+]);
+
+/// The devices area's object.
+static DEVICES_OBJECT: Object = Object::new("user devices", &DEVICES_METHODS);
+
 /// The user area's object.
 static OBJECT: Object = Object::new("user", &METHODS);
 
@@ -432,8 +499,10 @@ static GAMERTAG_OBJECT: Object = Object::new("user gamertag", &GAMERTAG_METHODS)
 
 /// The area's interfaces.
 pub(super) static INTERFACES: &[Interface] = &[
+    (PROVIDER, IID, &OBJECT),
     (PROVIDER, PROVIDER, &OBJECT),
     (PROVIDER, GAMERTAG_IID, &GAMERTAG_OBJECT),
+    (DEVICES_PROVIDER, DEVICES_IID, &DEVICES_OBJECT),
 ];
 
 #[cfg(test)]
@@ -441,8 +510,8 @@ mod tests {
     use super::super::calls::AsyncBlock;
     use super::{
         FAILED_TO_GET_TOKEN, USER_NOT_FOUND, XUID, add_async, add_result, check_privilege, compare,
-        find_by_id, find_by_local_id, gamertag, resolve_privilege_async, resolve_result,
-        token_async, token_result, token_size, user,
+        find_by_id, find_by_local_id, gamertag, gamertag_of, resolve_privilege_async,
+        resolve_result, token_async, token_result, token_size, user,
     };
     use crate::com::S_OK;
 
@@ -464,6 +533,27 @@ mod tests {
             unsafe { find_by_local_id(this, 7, &raw mut found) },
             USER_NOT_FOUND
         );
+    }
+
+    /// `RAVANA_GAMERTAG` keeps its ASCII letters, digits and spaces, at
+    /// most 15, trimmed; nothing left gives `Player`.
+    #[test]
+    fn gamertags_are_kept_plain() {
+        assert_eq!(gamertag_of(""), "Player");
+        assert_eq!(gamertag_of("  !!  "), "Player");
+        assert_eq!(gamertag_of(" Ab_c!d 12 "), "Abcd 12");
+        assert_eq!(gamertag_of("abcdefghij klmnopq"), "abcdefghij klmn");
+        assert_eq!(gamertag_of("étoile"), "toile");
+    }
+
+    /// Two handles to the same user compare 0, any other pair 1.
+    #[test]
+    fn compare_is_zero_or_one() {
+        let this = std::ptr::null();
+        let other = std::ptr::dangling::<std::ffi::c_void>();
+        assert_eq!(compare(this, user(), user()), 0);
+        assert_eq!(compare(this, user(), other), 1);
+        assert_eq!(compare(this, other, user()), 1);
     }
 
     /// The gamertag has no suffix; every privilege is granted, nothing

@@ -77,10 +77,17 @@ impl<'list> Commands<'list> {
     /// input slot `n` reading each from byte `offsets[n]` of it, as a list
     /// of triangles over `width` by `height` pixels with no render target
     /// bound, so what the pixel programs write to views is all they leave.
-    pub fn draw_triangles(
+    pub fn draw_triangles(&mut self, input: (&Buffer, u32, &[u32]), vertices: u32, area: [u32; 2]) {
+        self.draw_instances(input, [vertices, 1], area);
+    }
+
+    /// Draws `instances` instances of the first `vertices` vertices of
+    /// `buffer`, as [`Commands::draw_triangles`] draws one, each instance's
+    /// triangles after those of the one before.
+    pub fn draw_instances(
         &mut self,
         (buffer, stride, offsets): (&Buffer, u32, &[u32]),
-        vertices: u32,
+        [vertices, instances]: [u32; 2],
         [width, height]: [u32; 2],
     ) {
         let size = u32::try_from(buffer.size()).unwrap_or(u32::MAX);
@@ -98,7 +105,7 @@ impl<'list> Commands<'list> {
         }
         unsafe { self.list.IASetVertexBuffers(0, Some(&views)) };
         self.set_area([width, height]);
-        unsafe { self.list.DrawInstanced(vertices, 1, 0, 0) };
+        unsafe { self.list.DrawInstanced(vertices, instances, 0, 0) };
     }
 
     /// Dispatches `groups` thread groups of the bound mesh program over

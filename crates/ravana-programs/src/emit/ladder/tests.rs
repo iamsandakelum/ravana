@@ -1,6 +1,6 @@
-//! The ladder's own parts: the digests of the scene kernels it widens by
-//! default, read from their hexadecimal spelling, and the names its rungs
-//! are reported by.
+//! The ladder's own parts: the digests of the scene kernels it widens alone
+//! when its switch says `scenes`, read from their hexadecimal spelling, and
+//! the names its rungs are reported by.
 
 use super::{Rung, SCENE_KERNEL_128, SCENE_KERNELS, digest};
 
