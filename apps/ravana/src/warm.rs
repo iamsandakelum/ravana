@@ -61,15 +61,30 @@ const EMPTY: &str = "the book is empty";
 /// The name of the warm's stage that translates the shaders.
 pub(crate) const SHADERS: &str = "shaders";
 
+/// The name of the warm's stage that records the book by starting the
+/// game, when the book is empty.
+pub(crate) const RECORD: &str = "record";
+
 /// The name of the warm's stage that reads the book.
 pub(crate) const BOOK: &str = "book";
+
+/// What the recording stage says while the game records the book.
+const RECORDING: &str = "the game starts for a minute and closes itself";
+
+/// The longest the warm waits for a recording run, past the run's own
+/// four minutes.
+const MOST_RECORDING: Duration = Duration::from_secs(360);
+
+/// How often the warm counts the book while the game records it.
+const COUNT_EVERY: Duration = Duration::from_millis(500);
 
 /// The name of the warm's stage that builds the pipelines.
 pub(crate) const PIPELINES: &str = "pipelines";
 
 /// The warm's stages, as its live panel shows them: the shaders
-/// translated, the book read and the pipelines built.
-const STAGES: [Spec; 3] = [
+/// translated, the book recorded by starting the game when it is empty,
+/// the book read and the pipelines built.
+const STAGES: [Spec; 4] = [
     Spec {
         name: SHADERS,
         unit: Unit::Items,
@@ -77,10 +92,16 @@ const STAGES: [Spec; 3] = [
         waits: "waiting",
     },
     Spec {
+        name: RECORD,
+        unit: Unit::Items,
+        did: "recorded",
+        waits: "after the shaders",
+    },
+    Spec {
         name: BOOK,
         unit: Unit::Bytes,
         did: "read",
-        waits: "after the shaders",
+        waits: "after recording",
     },
     Spec {
         name: PIPELINES,
@@ -190,6 +211,9 @@ pub(crate) struct Options {
     /// Builds every record of the book, not only those earlier play asked
     /// for.
     pub(crate) all: bool,
+    /// Records an empty book by starting the game, as `ravana warm` does;
+    /// a warm before play does not, as the game is about to start anyway.
+    pub(crate) record: bool,
 }
 
 /// What a warm did, or found it had no need to do.
@@ -827,7 +851,8 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     let (marks, (done, bad)) = marks_of(&folder, &fingerprint, options.again);
     let total = book_records(&folder.join(BOOK_PIPELINES)).unwrap_or(0);
     let built = (0..total).all(|record| done.contains(&record) || bad.contains(&record));
-    if built && crate::shaders::all_kept(&config.cache_dir(), gpu.as_ref()) {
+    let records = total == 0 && options.record;
+    if built && !records && crate::shaders::all_kept(&config.cache_dir(), gpu.as_ref()) {
         let outcome = Outcome {
             total: total as u64,
             before: (0..total).filter(|record| done.contains(record)).count() as u64,
@@ -927,14 +952,21 @@ impl Work<'_> {
     /// written, or the image cannot build pipelines.
     fn build(&self, progress: &Progress, lines: &[Arc<Line>; 2]) -> Result<Outcome> {
         crate::shaders::keep_all(&self.archive, &self.config.cache_dir(), &progress.stage(0))?;
-        let reading = progress.stage(1);
+        let recorded = progress.stage(1);
+        let known = book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0);
+        if known == 0 && self.options.record {
+            record_book(self.config, self.game, &self.folder, &recorded)?;
+        } else {
+            recorded.kept(known as u64);
+        }
+        let reading = progress.stage(2);
         let bytes = book_bytes(&self.folder);
         reading.begin(bytes);
         let total = book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0);
         reading.reach(bytes);
         reading.finish();
         if total == 0 {
-            progress.stage(2).short(EMPTY);
+            progress.stage(3).short(EMPTY);
             return Ok(Outcome::default());
         }
         let pending: Vec<usize> = (0..total)
@@ -950,7 +982,7 @@ impl Work<'_> {
         } else {
             0
         };
-        let stage = progress.stage(2);
+        let stage = progress.stage(3);
         stage.tell_tenths();
         stage.begin(total as u64);
         stage.reach((total - pending.len()) as u64);
@@ -1076,6 +1108,62 @@ fn run_workers(shared: &Shared<'_>, lines: &[Arc<Line>; 2], jobs: usize) {
         }
         over.store(true, Ordering::Release);
     });
+}
+
+/// Records the book in `folder` by starting the game once, as `ravana
+/// warm` does when it is empty: the prepared image starts as a start from
+/// Ravana does, its saves in a temporary folder of their own, and ends
+/// itself once the book has taken nothing new for 20 s after the first
+/// frame, or after 4 minutes; the records so far shown on `stage`
+/// meanwhile. A run past six minutes is ended. The pipelines recorded.
+///
+/// # Errors
+///
+/// Returns an error when the game cannot be started.
+fn record_book(config: &Config, game: &Prepared, folder: &Path, stage: &Stage) -> Result<u64> {
+    stage.open();
+    stage.show(RECORDING);
+    let saves = std::env::temp_dir().join(format!("ravana-record-saves-{}", std::process::id()));
+    std::fs::create_dir_all(&saves).with_context(|| format!("making {}", saves.display()))?;
+    let log = config.logs_dir().join(format!(
+        "record-{}.log",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
+    ));
+    config.create_dir(&config.logs_dir())?;
+    let (output, _, _) = crate::run::output(config, game.known);
+    let mut command = crate::run::game_command(config, game, output, &log, false);
+    command
+        .env("RAVANA_RECORD_BOOK", "1")
+        .env("RAVANA_PIPELINE_BOOK", "1")
+        .env("RAVANA_SAVES", &saves)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("starting {}", game.image.display()))?;
+    let started = Instant::now();
+    let pipelines = folder.join(BOOK_PIPELINES);
+    loop {
+        let count = book_records(&pipelines).unwrap_or(0) as u64;
+        stage.reach(count);
+        if child.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        if started.elapsed() > MOST_RECORDING {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(COUNT_EVERY);
+    }
+    let _ = std::fs::remove_dir_all(&saves);
+    let recorded = book_records(&pipelines).unwrap_or(0) as u64;
+    stage.reach(recorded);
+    stage.finish();
+    Ok(recorded)
 }
 
 /// How many whole records the book's pipelines file at `path` holds,
