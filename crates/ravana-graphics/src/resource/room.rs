@@ -51,6 +51,42 @@ pub fn room_at(used: u64, budget: u64, percent: Option<i64>) -> bool {
     budget == 0 || used < line(budget, percent)
 }
 
+/// Whether the PC's memory the card reads had room for copies at the last
+/// sweep.
+static PC_ROOM: AtomicBool = AtomicBool::new(false);
+
+/// Whether the PC's memory the card reads had room for copies when a
+/// sweep last read its figures, spec 07 3.13's PC room; no until a sweep
+/// has read them.
+pub fn pc_has_room() -> bool {
+    PC_ROOM.load(Ordering::Relaxed)
+}
+
+/// Whether `used` bytes of a shared `budget` leave the PC's memory room
+/// for copies: a budget known and under three quarters of it used.
+pub fn pc_room_at(used: u64, budget: u64) -> bool {
+    budget > 0 && used < budget / 4 * 3
+}
+
+/// The most bytes of copies one sweep sends back to the card.
+const BACK_PER_SWEEP: u64 = 64 << 20;
+
+/// How long, in milliseconds, a copy in the PC's memory stands idle
+/// before it goes back to the card.
+const BACK_IDLE_MS: u64 = 2_000;
+
+/// The room a sweep may give copies going back to the card from the PC's
+/// memory with the card at `used` of `budget`: what is left under its
+/// line, at most 64 MiB; none at or over the line or with no budget.
+pub fn back_room(used: u64, budget: u64, percent: Option<i64>) -> u64 {
+    if budget == 0 {
+        return 0;
+    }
+    line(budget, percent)
+        .saturating_sub(used)
+        .min(BACK_PER_SWEEP)
+}
+
 /// Milliseconds since the first time anything here asked.
 pub fn now_ms() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -96,7 +132,9 @@ pub fn terms(used: u64, budget: u64, percent: Option<i64>) -> (u64, Option<u64>)
 
 /// Sweeps the copies as a submission starts, at most once a second: the
 /// card's figures give the idle time and the cap, and copies are let go
-/// as [`sweep_with`] says; a line told when any went.
+/// as [`sweep_with`] says; with room under the line, idle copies in the
+/// PC's memory go too, to be made on the card at their next use, spec 07
+/// 3.14 step 7; a line told when any went.
 pub fn sweep(host: &Host) {
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -111,15 +149,28 @@ pub fn sweep(host: &Host) {
     if let Some(memory) = memory {
         let room = room_at(memory.used, memory.budget, ROOM_PERCENT.get());
         ROOM.store(room, Ordering::Relaxed);
+        let pc_room = pc_room_at(memory.shared_used, memory.shared_budget);
+        PC_ROOM.store(pc_room, Ordering::Relaxed);
     }
+    let frame = crate::queue::presents();
     let (idle, cap) = memory.map_or((5_000, None), |memory| {
         terms(memory.used, memory.budget, ROOM_PERCENT.get())
     });
-    let (count, bytes) = sweep_with(now, crate::queue::presents(), idle, cap);
+    let (count, bytes) = sweep_with(now, frame, idle, cap);
     if count > 0 {
         let total = GONE[0].fetch_add(count, Ordering::Relaxed) + count;
         GONE[1].fetch_add(bytes, Ordering::Relaxed);
         tracing::info!(target: "d3d12", count, mib = bytes >> 20, idle_ms = idle, total, used_mib = memory.map_or(0, |memory| memory.used >> 20), budget_mib = memory.map_or(0, |memory| memory.budget >> 20), "idle copies of the title's textures let go");
+    }
+    let room = memory.map_or(0, |memory| {
+        back_room(memory.used, memory.budget, ROOM_PERCENT.get())
+    });
+    if room > 0 {
+        let before = now.saturating_sub(BACK_IDLE_MS);
+        let (count, bytes) = copies::back_to_card(before, frame.saturating_sub(IDLE_FRAMES), room);
+        if count > 0 {
+            tracing::info!(target: "d3d12", count, mib = bytes >> 20, "copies in the PC's memory let go to be made on the card again");
+        }
     }
 }
 

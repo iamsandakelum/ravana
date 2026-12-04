@@ -5,9 +5,9 @@
 //! the first one viewed. A view asking a level its copy does not hold grows
 //! it: the copy leaves the texture's slot for one holding the levels asked,
 //! the slots showing the old copy keep it until the new one is filled, and
-//! once the submission that filled it has run they are made again. Copies
-//! taken out are kept a second and four frames, as a thread that has just
-//! looked one up may yet record a use of it.
+//! once the submission that filled it has run they are made again. The
+//! copy taken out is kept beside the texture's own until then, so a
+//! texture made later at a freed one's address never shows its copy.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -27,28 +27,6 @@ static HELD: Flag = Flag::new("RAVANA_HELD_LEVELS", Rule::OnUnlessZero);
 
 /// The most detailed level a view may name as its first.
 pub const MOST_FIRST: u32 = 15;
-
-/// How long a copy taken out is kept, in milliseconds.
-const HELD_COPY_MS: u64 = 1_000;
-
-/// The frames a copy taken out is kept at least.
-const HELD_COPY_FRAMES: u64 = 4;
-
-/// A copy taken out of its texture's slot for a copy with more levels.
-#[derive(Debug)]
-struct Taken {
-    /// The title texture.
-    resource: usize,
-    /// The copy.
-    copy: Arc<PcTexture>,
-    /// When it was taken out, in the sweep's milliseconds.
-    at: u64,
-    /// The frame it was taken out in.
-    frame: u64,
-}
-
-/// Copies taken out of their textures' slots for copies with more levels.
-static REPLACED: Mutex<Vec<Taken>> = Mutex::new(Vec::new());
 
 /// Copies made in place of ones with fewer levels whose slots wait to be
 /// made again once they are filled, with their title textures.
@@ -176,22 +154,6 @@ pub fn count(base: u32, bytes: u64, whole: u64) {
     }
 }
 
-/// Keeps `copy`, taken out of the slot of the title texture at
-/// `resource` for one with more levels, a second and four frames.
-pub fn replaced(resource: usize, copy: Arc<PcTexture>) {
-    let now = super::room::now_ms();
-    let frame = crate::queue::presents();
-    REPLACED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(Taken {
-            resource,
-            copy,
-            at: now,
-            frame,
-        });
-}
-
 /// Notes `copy`, made in place of one with fewer levels for the title
 /// texture at `resource`, so the slots showing the old one are made again
 /// once it is filled.
@@ -202,16 +164,10 @@ pub fn grown(resource: usize, copy: &Arc<PcTexture>) {
         .push((resource, Arc::downgrade(copy)));
 }
 
-/// The copy taken out last of the slot of the title texture at
-/// `resource`, while it is kept.
+/// The copy taken out last of the slot of the live title texture at
+/// `resource`, while the copy that replaced it waits to be filled.
 pub fn latest(resource: usize) -> Option<Arc<PcTexture>> {
-    REPLACED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .rev()
-        .find(|taken| taken.resource == resource)
-        .map(|taken| Arc::clone(&taken.copy))
+    unsafe { super::copies::replaced_of(resource) }
 }
 
 /// The copy views of the title texture at `resource` show while its copy
@@ -225,45 +181,32 @@ pub fn shown(resource: usize, copy: &Arc<PcTexture>) -> Arc<PcTexture> {
 }
 
 /// After a submission has run: the slots showing copies that grown copies,
-/// filled now, replaced are made again from their records, and the copies
-/// taken out a second and four frames ago are let go, but for those whose
-/// grown copies wait to be filled.
+/// filled now, replaced are made again from their records, the copies
+/// replaced given up by their textures; grown copies of textures let go
+/// or no longer named are forgotten.
 pub fn settle(host: &Host) {
-    let (filled, waiting) = {
+    let filled: Vec<(usize, Arc<PcTexture>)> = {
         let mut grown = GROWN.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut filled = HashSet::new();
-        let mut waiting = HashSet::new();
+        let mut filled = Vec::new();
         grown.retain(|(resource, copy)| match copy.upgrade() {
             Some(copy) if copy.filled() => {
                 copy.settle();
-                filled.insert(*resource);
+                filled.push((*resource, copy));
                 false
             }
-            Some(_) => {
-                waiting.insert(*resource);
-                true
-            }
+            Some(_) => true,
             None => false,
         });
-        (filled, waiting)
+        filled
     };
-    let now = super::room::now_ms();
-    let frame = crate::queue::presents();
-    let old: HashSet<usize> = {
-        let mut replaced = REPLACED.lock().unwrap_or_else(PoisonError::into_inner);
-        let old = replaced
-            .iter()
-            .filter(|taken| filled.contains(&taken.resource))
-            .map(|taken| Arc::as_ptr(&taken.copy).addr())
-            .collect();
-        replaced.retain(|taken| {
-            waiting.contains(&taken.resource)
-                || now < taken.at.saturating_add(HELD_COPY_MS)
-                || frame < taken.frame.saturating_add(HELD_COPY_FRAMES)
-        });
-        old
-    };
-    if !old.is_empty() {
-        crate::descriptor::pc::remake_holding(host, |copy| old.contains(&Arc::as_ptr(copy).addr()));
+    let old: Vec<Arc<PcTexture>> = filled
+        .iter()
+        .filter_map(|(resource, copy)| unsafe { super::copies::give_up_replaced(*resource, copy) })
+        .collect();
+    if old.is_empty() {
+        return;
     }
+    let picked: HashSet<usize> = old.iter().map(|copy| Arc::as_ptr(copy).addr()).collect();
+    crate::descriptor::pc::remake_holding(host, |copy| picked.contains(&Arc::as_ptr(copy).addr()));
+    drop(old);
 }

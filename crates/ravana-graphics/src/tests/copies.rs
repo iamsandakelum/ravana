@@ -485,3 +485,84 @@ fn uploads_bring_title_bytes_to_the_card() {
     assert_eq!(unsafe { release(out) }, 0);
     drop(title);
 }
+
+/// On the card, spec 07 3.4 step 9 and 3.14 step 7: a copy made while this
+/// thread asks for the PC's memory lies there, in a custom heap of the
+/// PC's pool, takes its upload and reads back as the rows its title memory
+/// was tiled from; let go on the way back to the card, it is made on the
+/// card at its next use.
+#[test]
+fn copies_in_pc_memory_go_back_to_the_card() {
+    use crate::resource::copies::{back_to_card, in_pc_mode};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 16,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let texture = formats::layout(&description).unwrap();
+    let layer = &texture.planes[0];
+    let start = usize::try_from(layer.offset).unwrap();
+    let mut title = vec![0_u8; usize::try_from(texture.size).unwrap() + (64 << 10)];
+    let base = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10);
+    let skip = base - title.as_ptr().expose_provenance();
+    let rows = pattern(64, 16, 7);
+    layer
+        .layout
+        .tile(&mut title[skip + start..], 0, 0, &rows, 256, 256 * 16)
+        .unwrap();
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            base as u64,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let resource = out.expose_provenance();
+    let (copy, _) = in_pc_mode(|| unsafe { copy_of(resource, Ask::Make) }).unwrap();
+    assert!(copy.in_pc());
+    let mut properties = D3D12_HEAP_PROPERTIES::default();
+    unsafe {
+        copy.texture()
+            .GetHeapProperties(Some(&raw mut properties), None)
+    }
+    .unwrap();
+    assert_eq!(
+        (properties.Type, properties.MemoryPoolPreference),
+        (D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0)
+    );
+    drop(copy);
+    assert_eq!(upload_round(host, resource).0, rows);
+    assert!(back_to_card(u64::MAX, u64::MAX, u64::MAX).0 >= 1);
+    assert!(unsafe { copy_of(resource, Ask::Peek) }.is_none());
+    let (again, _) = unsafe { copy_of(resource, Ask::Make) }.unwrap();
+    assert!(!again.in_pc());
+    drop(again);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
+    assert_eq!(unsafe { release(out) }, 0);
+    drop(title);
+}
