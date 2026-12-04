@@ -25,9 +25,33 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use ravana_core::Config;
-use ravana_core::progress::{self, Line, Progress, Stage, Surface, Tone, Unit};
+use ravana_core::panel::Surface;
+use ravana_core::progress::{self, Line, Progress, Spec, Stage, Tone, Unit};
 
 use crate::run::Prepared;
+
+/// The warm's stages, as its live panel shows them: the shaders
+/// translated, the pack read and the pipelines built.
+const STAGES: [Spec; 3] = [
+    Spec {
+        name: "shaders",
+        unit: Unit::Items,
+        did: "translated",
+        waits: "waiting",
+    },
+    Spec {
+        name: "pack",
+        unit: Unit::Bytes,
+        did: "read",
+        waits: "after the shaders",
+    },
+    Spec {
+        name: "pipelines",
+        unit: Unit::Items,
+        did: "built",
+        waits: "after the pack",
+    },
+];
 
 /// Records a process builds before another takes its place, so that the
 /// compiler's memory goes with it now and then.
@@ -446,14 +470,11 @@ fn warm(config: &Config, game: &Prepared, options: Options, plain: bool) -> Resu
         }
     }
     let began = Instant::now();
-    let panel = Progress::start_with_lines(
+    let panel = Progress::start(
         "warming pipelines",
-        card,
-        &[
-            ("shaders", Unit::Items),
-            ("pack", Unit::Bytes),
-            ("pipelines", Unit::Items),
-        ],
+        &card,
+        Vec::new(),
+        &STAGES,
         2,
         surface(plain),
     );
@@ -611,10 +632,10 @@ fn run_workers(shared: &Shared<'_>, lines: &[Arc<Line>; 2], jobs: usize) {
     });
 }
 
-/// The live panel on standard error, when it is a console and `plain`
-/// does not ask for lines.
-fn surface(plain: bool) -> Option<Surface> {
-    crate::terminal::progress(plain)
+/// The surface of the live panel on standard error: a console, or lines
+/// when there is none or `plain` asks for them.
+fn surface(plain: bool) -> Surface {
+    crate::terminal::live(plain)
 }
 
 /// Where the pack of the archive at `archive` is kept unpacked: in Ravana's

@@ -5,7 +5,6 @@
 use std::io::{IsTerminal as _, Write as _};
 
 use ravana_core::panel::{Glyphs, Mark, Surface};
-use ravana_core::progress;
 use ravana_core::sheet::Sheet;
 use ravana_sys::console::{self, Stream};
 
@@ -70,21 +69,15 @@ pub(crate) fn note(mark: Mark, text: &str, plain: bool) {
     eprintln!("{}", surface.glyphs().draw(&format!("{glyph} {text}")));
 }
 
-/// A live progress panel's surface on standard error, when it takes
-/// panels and `plain` does not ask for lines; the cursor is then restored
-/// when Ctrl+C ends Ravana.
-pub(crate) fn progress(plain: bool) -> Option<progress::Surface> {
-    match surface(Stream::Error, plain) {
-        Surface::Console { colour, glyphs, .. } => {
-            guard_cursor();
-            Some(progress::Surface {
-                colour,
-                width: error_columns,
-                glyphs,
-            })
-        }
-        Surface::Lines { .. } => None,
+/// The surface of a live panel on standard error, lines when `plain`
+/// asks for them; on a console the cursor is restored when Ctrl+C ends
+/// Ravana.
+pub(crate) fn live(plain: bool) -> Surface {
+    let surface = surface(Stream::Error, plain);
+    if matches!(surface, Surface::Console { .. }) {
+        guard_cursor();
     }
+    surface
 }
 
 /// Whether `stream` is a console that takes colour codes and draws box
@@ -122,9 +115,4 @@ fn error_size() -> Option<(u16, u16)> {
         console::width(Stream::Error)?,
         console::height(Stream::Error)?,
     ))
-}
-
-/// The columns of standard error's console window.
-fn error_columns() -> Option<u16> {
-    console::width(Stream::Error)
 }

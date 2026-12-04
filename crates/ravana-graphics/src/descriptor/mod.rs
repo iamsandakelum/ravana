@@ -8,6 +8,7 @@ pub mod copy;
 pub mod heap;
 pub mod pc;
 pub mod record;
+pub mod round;
 pub mod sampler;
 pub mod signature;
 pub mod table;

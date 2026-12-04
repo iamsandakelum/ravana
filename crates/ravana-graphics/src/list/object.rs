@@ -566,8 +566,19 @@ unsafe fn record_wait(this: *mut c_void, wait: ValueWait) {
             "a list's commands were refused when it was cut at a wait: {error}"
         ));
     }
-    if let Some(current) = fields.host.as_ref() {
-        record::replay(current, &fields.recorded);
+    let ListState {
+        host,
+        recorded,
+        state,
+        ..
+    } = &mut *fields;
+    if let Some(current) = host.as_mut() {
+        record::replay(current, recorded);
+        if let Some(device) = crate::host::made() {
+            unsafe {
+                crate::draw::targets::bind_targets(device, current, &state.targets, state.depth);
+            }
+        }
     }
     let waits = std::mem::replace(&mut fields.gate, vec![wait]);
     fields.earlier.push(Part {
