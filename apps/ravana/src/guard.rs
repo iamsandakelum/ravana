@@ -1,15 +1,15 @@
 //! The last guard over every view ravana.exe draws: the sources of the app
 //! and of the kit it draws with use only glyphs of the rounded set; every
 //! view's fixture sheet is exactly as wide as its frame at every width a
-//! frame takes, coloured or not, and keeps to the glyphs every console font
-//! has once drawn in the square set; and the help speaks of the game in
-//! plain words.
+//! frame takes, coloured or not, ends with the credits, and keeps to the
+//! glyphs every console font has once drawn in the square set; and the
+//! help speaks of the game in plain words.
 
 use std::path::{Path, PathBuf};
 
 use clap::CommandFactory as _;
 use ravana_core::panel::{
-    COLOURED, Glyphs, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
+    self, COLOURED, Glyphs, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
 };
 use ravana_core::sheet::Sheet;
 
@@ -104,8 +104,9 @@ fn sources_draw_safe_glyphs() {
 }
 
 /// Every view's fixture sheet has every line exactly as wide as its frame
-/// at every width a frame takes, coloured or not, and once drawn in the
-/// square set keeps to the glyphs every console font has.
+/// at every width a frame takes, coloured or not, ends with the credits in
+/// a section of their own, and once drawn in the square set keeps to the
+/// glyphs every console font has.
 #[test]
 fn views_line_up() {
     for (view, sheets) in views() {
@@ -113,9 +114,14 @@ fn views_line_up() {
         for sheet in &sheets {
             for width in NARROWEST..=WIDEST {
                 for palette in [&COLOURED, &PLAIN] {
-                    for line in sheet.framed(width + 1, palette) {
-                        assert_eq!(visible_width(&line), width, "{view} at {width}: {line}");
+                    let lines = sheet.framed(width + 1, palette);
+                    for line in &lines {
+                        assert_eq!(visible_width(line), width, "{view} at {width}: {line}");
                     }
+                    assert!(
+                        lines.ends_with(&panel::bottom(width, palette)),
+                        "{view} at {width}: {lines:#?}"
+                    );
                 }
                 for line in sheet.framed(width + 1, &PLAIN) {
                     let square = Glyphs::Square.draw(&line);

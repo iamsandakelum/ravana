@@ -514,7 +514,11 @@ pub(crate) mod tests {
             .map(|line| Glyphs::Square.draw(line))
             .collect();
         let text = square.join("\n");
-        let bottom = Glyphs::Square.draw(&panel::bottom(80, &PLAIN));
+        let bottom = panel::bottom(80, &PLAIN)
+            .iter()
+            .map(|line| Glyphs::Square.draw(line))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.starts_with(HEAD), "{text}");
         assert!(text.ends_with(&format!("{TAIL}\n{bottom}")), "{text}");
         for name in ["pixel", "mesh", "compute"] {

@@ -173,6 +173,10 @@ pub struct Copy {
     /// The card buffer of its pieces' hashes, made at its first declared
     /// write.
     hashes: Mutex<Option<Buffer>>,
+    /// When it was last asked for, in the sweep's milliseconds.
+    used: AtomicU64,
+    /// The frame it was last asked for in.
+    used_frame: AtomicU64,
 }
 
 /// Puts the runs where `merged` differs from `title`, both of title
@@ -307,6 +311,8 @@ impl Copy {
             myself,
             pending: Mutex::new(Vec::new()),
             hashes: Mutex::new(None),
+            used: AtomicU64::new(0),
+            used_frame: AtomicU64::new(0),
         }
     }
 
@@ -503,6 +509,28 @@ impl Copy {
     /// Notes a send to its card side: true the first time.
     pub fn first_send(&self) -> bool {
         !self.sent.swap(true, Ordering::Relaxed)
+    }
+
+    /// Notes it asked for at `now` milliseconds of the sweep's clock and
+    /// frame `frame`, each stored only when it changed.
+    pub fn touch(&self, now: u64, frame: u64) {
+        if self.used.load(Ordering::Relaxed) != now {
+            self.used.store(now, Ordering::Relaxed);
+        }
+        if self.used_frame.load(Ordering::Relaxed) != frame {
+            self.used_frame.store(frame, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether it was last asked for at or before `before` milliseconds
+    /// and `frames` frames or more before frame `frame`.
+    pub fn idle(&self, before: u64, frame: u64, frames: u64) -> bool {
+        self.used.load(Ordering::Relaxed) <= before
+            && self
+                .used_frame
+                .load(Ordering::Relaxed)
+                .saturating_add(frames)
+                <= frame
     }
 
     /// Its serial number.
