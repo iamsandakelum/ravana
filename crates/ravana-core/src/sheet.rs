@@ -1,0 +1,1017 @@
+//! A view printed once, in the look of the run's live panel: what a
+//! command found or did, under a title, with header rows, blocks of rows
+//! and a footer. On a console wide enough it is framed; on a narrower one
+//! it takes the compact form, unframed; for scripts, logs and `--plain` it
+//! is plain lines. A sheet never cuts its rows' text: it wraps under its
+//! column instead.
+
+use crate::panel::{
+    self, BRAND, FIELD, Glyphs, LABEL, Mark, NAME, NAME_TEXT, Palette, Piece, ROW_FIXED, Surface,
+    Tone,
+};
+
+/// The fewest columns a row's text is wrapped to beside its head; on a
+/// narrower row the text goes under the head.
+const TEXT_LEAST: usize = 10;
+
+/// The fewest cells a gauge's bar is drawn with.
+const BAR_LEAST: usize = 4;
+
+/// How far text under a head that leaves no room beside it is set in.
+const INDENT: usize = 2;
+
+/// The columns a console is taken to have when it does not say.
+const COLUMNS: usize = 80;
+
+/// A row of a sheet.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Row {
+    /// A mark, a name and text, a bar when the row is a gauge, and lines
+    /// under the text.
+    Status {
+        /// Its mark.
+        mark: Mark,
+        /// Its name: lower case, eleven columns at most.
+        name: String,
+        /// How full its bar is and the bar's tone, when it has one.
+        bar: Option<(f64, Tone)>,
+        /// Its text.
+        text: Vec<Piece>,
+        /// Lines under its text.
+        more: Vec<Vec<Piece>>,
+    },
+    /// A mark, a field of five columns, such as a count or a clock, text,
+    /// a detail on the right, and lines under the text.
+    Timed {
+        /// Its mark.
+        mark: Mark,
+        /// Its field.
+        field: String,
+        /// Its text.
+        text: String,
+        /// Its detail.
+        detail: String,
+        /// Lines under its text.
+        more: Vec<Vec<Piece>>,
+    },
+    /// A mark, text and a detail on the right, such as a file and its
+    /// size.
+    Item {
+        /// Its mark.
+        mark: Mark,
+        /// Its text.
+        text: String,
+        /// Its detail.
+        detail: String,
+    },
+    /// Free pieces, for listings.
+    Text(Vec<Piece>),
+}
+
+impl Row {
+    /// A status row: `mark`, `name` and `text`.
+    pub fn status(mark: Mark, name: &str, text: Vec<Piece>) -> Self {
+        Self::Status {
+            mark,
+            name: name.to_owned(),
+            bar: None,
+            text,
+            more: Vec::new(),
+        }
+    }
+
+    /// A gauge: a status row with a bar filled to `fraction` in the tone
+    /// of `mark`.
+    pub fn gauge(mark: Mark, name: &str, fraction: f64, text: Vec<Piece>) -> Self {
+        Self::Status {
+            mark,
+            name: name.to_owned(),
+            bar: Some((fraction, mark.tone())),
+            text,
+            more: Vec::new(),
+        }
+    }
+
+    /// A timed row: `mark`, `field`, `text` and `detail`.
+    pub fn timed(mark: Mark, field: &str, text: &str, detail: &str) -> Self {
+        Self::Timed {
+            mark,
+            field: field.to_owned(),
+            text: text.to_owned(),
+            detail: detail.to_owned(),
+            more: Vec::new(),
+        }
+    }
+
+    /// An item row: `mark`, `text` and `detail`.
+    pub fn item(mark: Mark, text: &str, detail: &str) -> Self {
+        Self::Item {
+            mark,
+            text: text.to_owned(),
+            detail: detail.to_owned(),
+        }
+    }
+
+    /// A row of free pieces.
+    pub fn text(pieces: Vec<Piece>) -> Self {
+        Self::Text(pieces)
+    }
+
+    /// The row with `lines` added under its text; item rows and free
+    /// pieces take none.
+    #[must_use]
+    pub fn more(mut self, lines: Vec<Vec<Piece>>) -> Self {
+        match &mut self {
+            Self::Status { more, .. } | Self::Timed { more, .. } => more.extend(lines),
+            Self::Item { .. } | Self::Text(_) => {}
+        }
+        self
+    }
+
+    /// Its mark; `None` for free pieces.
+    pub fn mark(&self) -> Option<Mark> {
+        match self {
+            Self::Status { mark, .. } | Self::Timed { mark, .. } | Self::Item { mark, .. } => {
+                Some(*mark)
+            }
+            Self::Text(_) => None,
+        }
+    }
+}
+
+/// A view printed once: a title, header rows, blocks of rows and a
+/// footer.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Sheet {
+    /// What the view is or does, in lower-case words.
+    words: String,
+    /// What it works on, on the right of the title.
+    context: String,
+    /// The header's rows: each label and its value.
+    header: Vec<(String, Vec<Piece>)>,
+    /// The blocks of rows, a rule between each two.
+    blocks: Vec<Vec<Row>>,
+    /// The footer: what the view holds or how long it took, then a hint.
+    footer: Option<(Vec<Piece>, String)>,
+}
+
+impl Sheet {
+    /// An empty sheet titled `words`.
+    pub fn new(words: &str) -> Self {
+        Self {
+            words: words.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// The sheet with `text` on the right of its title.
+    #[must_use]
+    pub fn context(mut self, text: &str) -> Self {
+        text.clone_into(&mut self.context);
+        self
+    }
+
+    /// The sheet with a header row of `label` and `value`.
+    #[must_use]
+    pub fn label(mut self, label: &str, value: Vec<Piece>) -> Self {
+        self.header.push((label.to_owned(), value));
+        self
+    }
+
+    /// The sheet with a block of `rows`; an empty block is left out.
+    #[must_use]
+    pub fn block(mut self, rows: Vec<Row>) -> Self {
+        if !rows.is_empty() {
+            self.blocks.push(rows);
+        }
+        self
+    }
+
+    /// The sheet with a footer: `left`, then `hint` quietly on the right.
+    #[must_use]
+    pub fn footer(mut self, left: Vec<Piece>, hint: &str) -> Self {
+        self.footer = Some((left, hint.to_owned()));
+        self
+    }
+
+    /// The worst mark of its rows; the waiting mark when none has one.
+    pub fn worst(&self) -> Mark {
+        self.blocks
+            .iter()
+            .flatten()
+            .filter_map(Row::mark)
+            .max()
+            .unwrap_or(Mark::Waiting)
+    }
+
+    /// The title's words in their tone: failed when a row failed.
+    fn words(&self) -> Piece {
+        let tone = if self.worst() == Mark::Failed {
+            Tone::Failed
+        } else {
+            Tone::Plain
+        };
+        (tone, self.words.clone())
+    }
+
+    /// The sheet in a frame for a console `columns` wide, in the rounded
+    /// set; every line exactly as wide as the frame. A console of
+    /// [`panel::NARROWEST`] columns or fewer gets the narrowest frame.
+    pub fn framed(&self, columns: usize, palette: &Palette) -> Vec<String> {
+        let width = panel::frame_width(columns).unwrap_or(panel::NARROWEST);
+        let inner = width - 4;
+        let mut sections = vec![vec![panel::title_row(
+            &[self.words()],
+            &self.context,
+            inner,
+            palette,
+        )]];
+        if !self.header.is_empty() {
+            sections.push(self.header_lines(inner, palette));
+        }
+        for block in &self.blocks {
+            sections.push(block_lines(block, inner, palette));
+        }
+        if let Some((left, hint)) = &self.footer {
+            sections.push(vec![panel::spread(
+                left,
+                &[(Tone::Quiet, hint.clone())],
+                inner,
+                palette,
+            )]);
+        }
+        let mut lines = vec![panel::top(width, palette)];
+        for (index, section) in sections.iter().enumerate() {
+            if index > 0 {
+                lines.push(panel::rule(width, palette));
+            }
+            lines.extend(section.iter().map(|line| panel::edge(line, palette)));
+        }
+        lines.push(panel::bottom(width, palette));
+        lines
+    }
+
+    /// The sheet unframed for a console `columns` wide, too narrow for a
+    /// frame: the title with its context after it, the rows as in the
+    /// frame, a blank line between blocks, and the footer with its hint
+    /// after it; no line reaches the console's last column.
+    pub fn compact(&self, columns: usize, palette: &Palette) -> Vec<String> {
+        let width = columns.saturating_sub(1).max(1);
+        let mut title = vec![
+            (Tone::Title, BRAND.to_owned()),
+            (Tone::Quiet, String::from(" · ")),
+            self.words(),
+        ];
+        follow(&mut title, &self.context, width);
+        let mut lines = vec![trimmed(&panel::fit(&title, width, palette))];
+        let mut blocks = Vec::new();
+        if !self.header.is_empty() {
+            blocks.push(self.header_lines(width, palette));
+        }
+        for block in &self.blocks {
+            blocks.push(block_lines(block, width, palette));
+        }
+        for (index, block) in blocks.iter().enumerate() {
+            if index > 0 {
+                lines.push(String::new());
+            }
+            lines.extend(block.iter().map(|line| trimmed(line)));
+        }
+        if let Some((left, hint)) = &self.footer {
+            let mut footer = left.clone();
+            follow(&mut footer, hint, width);
+            lines.push(trimmed(&panel::fit(&footer, width, palette)));
+        }
+        lines
+    }
+
+    /// The sheet as plain lines for scripts and logs: the title and its
+    /// context, the header rows, each row on a line of its own without a
+    /// graphic and each line under a row on its own, and the footer and its
+    /// hint, a blank line between each two parts; never wrapped and never
+    /// coloured.
+    pub fn lines(&self) -> Vec<String> {
+        let mut title = format!("{BRAND} · {}", self.words);
+        if !self.context.is_empty() {
+            title.push_str(" · ");
+            title.push_str(&self.context);
+        }
+        let mut sections = vec![vec![title]];
+        if !self.header.is_empty() {
+            sections.push(
+                self.header
+                    .iter()
+                    .map(|(label, value)| trimmed(&format!("{label:<LABEL$}{}", text_of(value))))
+                    .collect(),
+            );
+        }
+        for block in &self.blocks {
+            sections.push(block.iter().flat_map(row_text).collect());
+        }
+        if let Some((left, hint)) = &self.footer {
+            let mut footer = text_of(left);
+            if !hint.is_empty() {
+                footer.push_str("  ");
+                footer.push_str(hint);
+            }
+            sections.push(vec![footer]);
+        }
+        sections.join(&String::new())
+    }
+
+    /// The sheet as `surface` shows it: framed on a console wide enough,
+    /// compact on a narrower one, plain lines otherwise; in its glyphs.
+    pub fn draw(&self, surface: &Surface) -> Vec<String> {
+        let lines = match surface {
+            Surface::Console { .. } => {
+                let columns = surface
+                    .size()
+                    .map_or(COLUMNS, |(columns, _)| usize::from(columns));
+                if panel::frame_width(columns).is_some() {
+                    self.framed(columns, surface.palette())
+                } else {
+                    self.compact(columns, surface.palette())
+                }
+            }
+            Surface::Lines { .. } => self.lines(),
+        };
+        let glyphs: Glyphs = surface.glyphs();
+        lines.iter().map(|line| glyphs.draw(line)).collect()
+    }
+
+    /// The header's rows, each `inner` columns wide: the label in its
+    /// column and the value wrapped under itself.
+    fn header_lines(&self, inner: usize, palette: &Palette) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (label, value) in &self.header {
+            if inner < LABEL + TEXT_LEAST {
+                let head = panel::fit(&[(Tone::Quiet, label.clone())], inner, palette);
+                lines.extend(stacked(head, value, "", &[], inner, palette));
+                continue;
+            }
+            let room = inner - LABEL;
+            for (index, line) in panel::wrap_pieces(value, room, room).iter().enumerate() {
+                lines.push(if index == 0 {
+                    panel::label_row(label, line, inner, palette)
+                } else {
+                    format!("{}{}", " ".repeat(LABEL), panel::fit(line, room, palette))
+                });
+            }
+        }
+        lines
+    }
+}
+
+/// Adds `text` after `pieces`, quietly behind a separator, when it fits
+/// in `width` columns with them.
+fn follow(pieces: &mut Vec<Piece>, text: &str, width: usize) {
+    if !text.is_empty() && panel::pieces_width(pieces) + 3 + text.chars().count() <= width {
+        pieces.push((Tone::Quiet, format!(" · {text}")));
+    }
+}
+
+/// `line` without the spaces at its end.
+fn trimmed(line: &str) -> String {
+    line.trim_end_matches(' ').to_owned()
+}
+
+/// The text of `pieces`, without their tones.
+fn text_of(pieces: &[Piece]) -> String {
+    pieces.iter().map(|(_, text)| text.as_str()).collect()
+}
+
+/// The lines of the rows of `block`, each `inner` columns wide.
+fn block_lines(block: &[Row], inner: usize, palette: &Palette) -> Vec<String> {
+    block
+        .iter()
+        .flat_map(|row| row_lines(row, inner, palette))
+        .collect()
+}
+
+/// The lines of `row`, each `inner` columns wide.
+fn row_lines(row: &Row, inner: usize, palette: &Palette) -> Vec<String> {
+    match row {
+        Row::Status {
+            mark,
+            name,
+            bar,
+            text,
+            more,
+        } => status_lines(*mark, name, *bar, text, more, inner, palette),
+        Row::Timed {
+            mark,
+            field,
+            text,
+            detail,
+            more,
+        } => {
+            let field = format!("{field:>FIELD$}");
+            let indent = 4 + field.chars().count();
+            let first = |text: &str, detail: &str| {
+                panel::timed_row(*mark, &field, text, detail, inner, palette)
+            };
+            if inner < indent + TEXT_LEAST {
+                stacked(first("", ""), &plain(text), detail, more, inner, palette)
+            } else {
+                beside(indent, text, detail, more, inner, palette, &first)
+            }
+        }
+        Row::Item { mark, text, detail } => {
+            let first =
+                |text: &str, detail: &str| panel::item_row(*mark, text, detail, inner, palette);
+            if inner < INDENT + TEXT_LEAST {
+                stacked(first("", ""), &plain(text), detail, &[], inner, palette)
+            } else {
+                beside(INDENT, text, detail, &[], inner, palette, &first)
+            }
+        }
+        Row::Text(pieces) => panel::wrap_pieces(pieces, inner, inner)
+            .iter()
+            .map(|line| panel::fit(line, inner, palette))
+            .collect(),
+    }
+}
+
+/// `text` as one plain piece.
+fn plain(text: &str) -> Vec<Piece> {
+    vec![(Tone::Plain, text.to_owned())]
+}
+
+/// The lines of a status row, each `inner` columns wide: its mark, name,
+/// bar when it has one and room for it, and text wrapped under itself,
+/// then the lines under it; on a row too narrow for text beside the name,
+/// the text goes under it.
+fn status_lines(
+    mark: Mark,
+    name: &str,
+    bar: Option<(f64, Tone)>,
+    text: &[Piece],
+    more: &[Vec<Piece>],
+    inner: usize,
+    palette: &Palette,
+) -> Vec<String> {
+    if inner < NAME + TEXT_LEAST {
+        let head = panel::fit(
+            &[
+                (mark.tone(), mark.glyph().to_string()),
+                (Tone::Plain, String::from(" ")),
+                (Tone::Bold, name.to_owned()),
+            ],
+            inner,
+            palette,
+        );
+        return stacked(head, text, "", more, inner, palette);
+    }
+    let cells = inner.saturating_sub(ROW_FIXED);
+    let graphic = bar
+        .filter(|_| cells >= BAR_LEAST)
+        .map(|(fraction, tone)| panel::bar(fraction, cells, tone, palette));
+    let room = inner - NAME;
+    let first = if graphic.is_some() {
+        room - cells - 1
+    } else {
+        room
+    };
+    let mut lines: Vec<String> = panel::wrap_pieces(text, first, room)
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            if index == 0 {
+                panel::status_row(mark, name, graphic.as_deref(), line, inner, palette)
+            } else {
+                panel::continued(line, inner, palette)
+            }
+        })
+        .collect();
+    lines.extend(under(more, NAME, inner, palette));
+    lines
+}
+
+/// The lines of a timed or item row with room for its text beside its
+/// head, each `inner` columns wide: `first` draws the first line from the
+/// text and detail on it; the text wraps under itself, `indent` columns
+/// in, with `detail` on the right of its last line, or right-aligned on a
+/// line of its own when it does not fit there; then each of `more` wraps
+/// under the text.
+fn beside(
+    indent: usize,
+    text: &str,
+    detail: &str,
+    more: &[Vec<Piece>],
+    inner: usize,
+    palette: &Palette,
+    first: &dyn Fn(&str, &str) -> String,
+) -> Vec<String> {
+    let room = inner - indent;
+    let wrapped: Vec<String> = panel::wrap_pieces(&plain(text), room, room)
+        .iter()
+        .map(|line| text_of(line))
+        .collect();
+    let last = wrapped.len() - 1;
+    let detail_width = detail.chars().count();
+    let fits = detail.is_empty()
+        || (wrapped[last].chars().count() + 1 + detail_width <= room && detail_width + 2 <= room);
+    let mut lines = Vec::new();
+    for (index, line) in wrapped.iter().enumerate() {
+        let here = if index == last && fits { detail } else { "" };
+        lines.push(if index == 0 {
+            first(line, here)
+        } else {
+            panel::spread(
+                &[
+                    (Tone::Plain, " ".repeat(indent)),
+                    (Tone::Plain, line.clone()),
+                ],
+                &[(Tone::Quiet, here.to_owned())],
+                inner,
+                palette,
+            )
+        });
+    }
+    if !fits {
+        lines.extend(own_line(detail, inner, palette));
+    }
+    lines.extend(under(more, indent, inner, palette));
+    lines
+}
+
+/// `detail` right-aligned on a line of its own, `inner` columns wide, or
+/// wrapped over several when it is wider.
+fn own_line(detail: &str, inner: usize, palette: &Palette) -> Vec<String> {
+    let pieces = [(Tone::Quiet, detail.to_owned())];
+    if detail.chars().count() < inner {
+        vec![panel::spread(&[], &pieces, inner, palette)]
+    } else {
+        panel::wrap_pieces(&pieces, inner, inner)
+            .iter()
+            .map(|line| panel::fit(line, inner, palette))
+            .collect()
+    }
+}
+
+/// Each of `more` wrapped `indent` columns in, every line `inner` columns
+/// wide.
+fn under(more: &[Vec<Piece>], indent: usize, inner: usize, palette: &Palette) -> Vec<String> {
+    let indent = indent.min(inner.saturating_sub(1));
+    let room = inner - indent;
+    more.iter()
+        .flat_map(|line| panel::wrap_pieces(line, room, room))
+        .map(|line| format!("{}{}", " ".repeat(indent), panel::fit(&line, room, palette)))
+        .collect()
+}
+
+/// The lines of a row too narrow for text beside its head, each `inner`
+/// columns wide: `head` on a line of its own, then `text`, `detail` and
+/// each of `more` wrapped under it, set in where there is room.
+fn stacked(
+    head: String,
+    text: &[Piece],
+    detail: &str,
+    more: &[Vec<Piece>],
+    inner: usize,
+    palette: &Palette,
+) -> Vec<String> {
+    let indent = if inner > 2 * INDENT { INDENT } else { 0 };
+    let mut parts: Vec<Vec<Piece>> = Vec::new();
+    if panel::pieces_width(text) > 0 {
+        parts.push(text.to_vec());
+    }
+    if !detail.is_empty() {
+        parts.push(vec![(Tone::Quiet, detail.to_owned())]);
+    }
+    parts.extend(more.iter().cloned());
+    let mut lines = vec![head];
+    lines.extend(under(&parts, indent, inner, palette));
+    lines
+}
+
+/// The plain lines of `row`: the row on one line without a graphic, then
+/// each line under it on its own, set in under the row's text.
+fn row_text(row: &Row) -> Vec<String> {
+    let (line, indent, more): (String, usize, &[Vec<Piece>]) = match row {
+        Row::Status {
+            mark,
+            name,
+            text,
+            more,
+            ..
+        } => (
+            format!("{} {name:<NAME_TEXT$} {}", mark.glyph(), text_of(text)),
+            NAME,
+            more,
+        ),
+        Row::Timed {
+            mark,
+            field,
+            text,
+            detail,
+            more,
+        } => {
+            let field = format!("{field:>FIELD$}");
+            (
+                with_detail(format!("{} {field}  {text}", mark.glyph()), detail),
+                4 + field.chars().count(),
+                more,
+            )
+        }
+        Row::Item { mark, text, detail } => (
+            with_detail(format!("{} {text}", mark.glyph()), detail),
+            INDENT,
+            &[],
+        ),
+        Row::Text(pieces) => (text_of(pieces), 0, &[]),
+    };
+    std::iter::once(trimmed(&line))
+        .chain(
+            more.iter()
+                .map(|line| trimmed(&format!("{}{}", " ".repeat(indent), text_of(line)))),
+        )
+        .collect()
+}
+
+/// `line` with `detail` after it, two spaces between, when there is one.
+fn with_detail(mut line: String, detail: &str) -> String {
+    if !detail.is_empty() {
+        line.push_str("  ");
+        line.push_str(detail);
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Row, Sheet};
+    use crate::panel::{
+        BRAND, COLOURED, Glyphs, Mark, NAME, PLAIN, Palette, Piece, Surface, Tone, frame_width,
+        square_glyph, stray_glyphs, visible_width,
+    };
+
+    /// `text` in `tone`.
+    fn piece(tone: Tone, text: &str) -> Piece {
+        (tone, text.to_owned())
+    }
+
+    /// The quiet dot between facts.
+    fn dot() -> Piece {
+        piece(Tone::Quiet, " · ")
+    }
+
+    /// Status rows: short text, long text, a gauge and a line under a row.
+    fn statuses() -> Vec<Row> {
+        vec![
+            Row::status(
+                Mark::Done,
+                "windows",
+                vec![
+                    piece(Tone::Plain, "Windows 11 Pro 26H2"),
+                    dot(),
+                    piece(Tone::Plain, "build 26300.10075"),
+                ],
+            ),
+            Row::status(
+                Mark::Info,
+                "processor",
+                vec![
+                    piece(Tone::Plain, "Intel(R) Core(TM) i9-14900HX"),
+                    dot(),
+                    piece(Tone::Plain, "16 performance and 16 efficiency threads"),
+                    dot(),
+                    piece(
+                        Tone::Quiet,
+                        "the game's busy threads stay on performance cores",
+                    ),
+                ],
+            ),
+            Row::gauge(
+                Mark::Done,
+                "memory",
+                0.55,
+                vec![
+                    piece(Tone::Plain, "17.3 of 31.6 GiB"),
+                    piece(Tone::Quiet, " in use · "),
+                    piece(Tone::Plain, "14.3 GiB free"),
+                ],
+            ),
+            Row::status(
+                Mark::Warning,
+                "BCPack",
+                vec![piece(
+                    Tone::Plain,
+                    "not imported: streamed textures need the tables",
+                )],
+            )
+            .more(vec![vec![piece(
+                Tone::Quiet,
+                "ravana get bcpack FILE imports them",
+            )]]),
+        ]
+    }
+
+    /// Timed rows, item rows with details too wide for their row at the
+    /// narrowest widths, a failure and free pieces.
+    fn listing() -> Vec<Row> {
+        vec![
+            Row::timed(Mark::Info, "162", "msvcp140.dll", "beside the game").more(vec![vec![
+                piece(
+                    Tone::Quiet,
+                    "imported by XboxBvhBuilder.dll · amd_fidelityfx_upscaler_xbox.dll · \
+                     concrt140.dll · vccorlib140.dll",
+                ),
+            ]]),
+            Row::timed(Mark::Done, "00:03", "graphics device ready", "2.6 s"),
+            Row::item(
+                Mark::Done,
+                "amd_fidelityfx_framegeneration_dx12.dll",
+                "5.4 MiB · signed by AMD",
+            ),
+            Row::item(
+                Mark::Failed,
+                "x.bin",
+                "4.0 KiB · not the tables Ravana knows",
+            ),
+            Row::text(vec![piece(
+                Tone::Plain,
+                "built 1,186 · queued 1,324 · refused 0 · set aside 0",
+            )]),
+        ]
+    }
+
+    /// A sheet with a header, every kind of row and a footer.
+    fn sample() -> Sheet {
+        Sheet::new("doctor")
+            .context("1.0.2.1 · Xbox Series X")
+            .label(
+                "game",
+                vec![
+                    piece(Tone::Plain, r"D:\Games\MyDump"),
+                    dot(),
+                    piece(Tone::Plain, "the folder ravana.exe is in"),
+                ],
+            )
+            .label(
+                "log",
+                vec![piece(
+                    Tone::Plain,
+                    r"%LOCALAPPDATA%\Ravana\logs\game-1796057086.log",
+                )],
+            )
+            .block(statuses())
+            .block(listing())
+            .footer(
+                vec![
+                    piece(Tone::Plain, "27 checks"),
+                    piece(Tone::Warning, " · 1 warning"),
+                    piece(Tone::Failed, " · 1 failure"),
+                ],
+                "the failures keep Ravana from running",
+            )
+    }
+
+    /// `line` without its colour codes.
+    fn visible(line: &str) -> String {
+        let mut out = String::new();
+        let mut escaped = false;
+        for glyph in line.chars() {
+            match (escaped, glyph) {
+                (false, '\x1b') => escaped = true,
+                (true, glyph) if glyph.is_ascii_alphabetic() => escaped = false,
+                (true, _) => {}
+                (false, glyph) => out.push(glyph),
+            }
+        }
+        out
+    }
+
+    /// The sample drawn for a console `columns` wide, framed or compact
+    /// as the console allows.
+    fn drawn(columns: usize, palette: &Palette) -> Vec<String> {
+        let sheet = sample();
+        if frame_width(columns).is_some() {
+            sheet.framed(columns, palette)
+        } else {
+            sheet.compact(columns, palette)
+        }
+    }
+
+    /// Every line of the framed sheet is exactly as wide as the frame, at
+    /// every width a frame takes, coloured or not.
+    #[test]
+    fn lines_align() {
+        for width in 64..=104 {
+            for palette in [&COLOURED, &PLAIN] {
+                let lines = sample().framed(width + 1, palette);
+                assert!(lines.len() > 20);
+                for line in &lines {
+                    assert_eq!(visible_width(line), width, "{width}: {line}");
+                }
+            }
+        }
+    }
+
+    /// Every word of every row, its details and the lines under it are in
+    /// the sheet at any width that leaves its words room, framed or
+    /// compact.
+    #[test]
+    fn sheets_never_cut() {
+        let sheet = sample();
+        let mut words: Vec<String> = Vec::new();
+        let mut add = |pieces: &[Piece]| {
+            for (_, text) in pieces {
+                words.extend(
+                    text.split(' ')
+                        .filter(|word| !word.is_empty() && *word != "·")
+                        .map(str::to_owned),
+                );
+            }
+        };
+        for (_, value) in &sheet.header {
+            add(value);
+        }
+        for row in sheet.blocks.iter().flatten() {
+            let more: &[Vec<Piece>] = match row {
+                Row::Status { text, more, .. } => {
+                    add(text);
+                    more.as_slice()
+                }
+                Row::Timed {
+                    field,
+                    text,
+                    detail,
+                    more,
+                    ..
+                } => {
+                    add(&[(Tone::Plain, format!("{field} {text} {detail}"))]);
+                    more.as_slice()
+                }
+                Row::Item { text, detail, .. } => {
+                    add(&[(Tone::Plain, format!("{text} {detail}"))]);
+                    &[]
+                }
+                Row::Text(pieces) => {
+                    add(pieces);
+                    &[]
+                }
+            };
+            for line in more {
+                add(line);
+            }
+        }
+        for columns in 40..=300 {
+            let inner = frame_width(columns).map_or(columns - 1, |width| width - 4);
+            let room = inner - NAME;
+            let shown: String = drawn(columns, &PLAIN)
+                .iter()
+                .map(|line| visible(line))
+                .collect::<Vec<_>>()
+                .join(" ");
+            for word in words.iter().filter(|word| word.chars().count() <= room) {
+                assert!(shown.contains(word.as_str()), "{columns}: {word}");
+            }
+        }
+    }
+
+    /// A console too narrow for a frame gets the compact form: unframed,
+    /// the title with its context after it, and no line reaching the last
+    /// column; a wider one gets the frame.
+    #[test]
+    fn compact_below_narrowest() {
+        let narrow = Surface::Console {
+            colour: false,
+            glyphs: Glyphs::Rounded,
+            size: || Some((60, 30)),
+        };
+        let lines = sample().draw(&narrow);
+        assert_eq!(
+            lines[0],
+            format!("{BRAND} · doctor · 1.0.2.1 · Xbox Series X")
+        );
+        assert!(lines.iter().any(String::is_empty));
+        for line in &lines {
+            assert!(visible_width(line) < 60, "{line}");
+            assert!(!line.contains('│') && !line.contains('╭'), "{line}");
+        }
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("27 checks · 1 warning · 1 failure")
+        );
+        assert_eq!(lines, sample().compact(60, &PLAIN));
+        let wide = Surface::Console {
+            colour: false,
+            glyphs: Glyphs::Square,
+            size: || Some((81, 40)),
+        };
+        let framed = sample().draw(&wide);
+        assert!(framed[0].starts_with('┌'), "{}", framed[0]);
+        assert_eq!(visible_width(&framed[0]), 80);
+        let short = Sheet::new("doctor").footer(
+            vec![piece(Tone::Plain, "27 checks")],
+            "everything Ravana checks is in order",
+        );
+        assert_eq!(
+            short.compact(60, &PLAIN).last().map(String::as_str),
+            Some("27 checks · everything Ravana checks is in order")
+        );
+    }
+
+    /// Any console width draws, and no line reaches the console's last
+    /// column.
+    #[test]
+    fn draws_at_any_size() {
+        for columns in 1..=300 {
+            for line in drawn(columns, &COLOURED) {
+                assert!(visible_width(&line) < columns.max(2), "{columns}: {line}");
+            }
+        }
+    }
+
+    /// The lines for scripts carry no colour codes and no box drawing,
+    /// one line a row and one for each line under a row, a blank line
+    /// between parts; in the ASCII set they are ASCII alone.
+    #[test]
+    fn lines_for_scripts() {
+        let sheet = sample();
+        let lines = sheet.lines();
+        for line in &lines {
+            assert!(!line.contains('\x1b'), "{line}");
+            assert!(
+                !line
+                    .chars()
+                    .any(|glyph| ('\u{2500}'..='\u{257f}').contains(&glyph)),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            lines[0],
+            format!("{BRAND} · doctor · 1.0.2.1 · Xbox Series X")
+        );
+        assert_eq!(lines[1], "");
+        assert_eq!(
+            lines[2],
+            r"game      D:\Games\MyDump · the folder ravana.exe is in"
+        );
+        assert!(lines.contains(&String::from(
+            "√ windows     Windows 11 Pro 26H2 · build 26300.10075"
+        )));
+        assert!(lines.contains(&String::from(
+            "√ memory      17.3 of 31.6 GiB in use · 14.3 GiB free"
+        )));
+        assert!(lines.contains(&String::from(
+            "              ravana get bcpack FILE imports them"
+        )));
+        assert!(lines.contains(&String::from("»   162  msvcp140.dll  beside the game")));
+        assert!(lines.contains(&String::from(
+            "× x.bin  4.0 KiB · not the tables Ravana knows"
+        )));
+        let rows: usize = sheet
+            .blocks
+            .iter()
+            .flatten()
+            .map(|row| match row {
+                Row::Status { more, .. } | Row::Timed { more, .. } => 1 + more.len(),
+                Row::Item { .. } | Row::Text(_) => 1,
+            })
+            .sum();
+        let parts = 1 + 1 + sheet.blocks.len() + 1;
+        assert_eq!(lines.len(), 1 + sheet.header.len() + rows + 1 + (parts - 1));
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("27 checks · 1 warning · 1 failure  the failures keep Ravana from running")
+        );
+        let ascii = Surface::Lines {
+            glyphs: Glyphs::Ascii,
+        };
+        let drawn = sheet.draw(&ascii);
+        assert!(drawn.iter().all(|line| line.is_ascii()));
+        assert_eq!(
+            drawn[0],
+            format!("{BRAND} - doctor - 1.0.2.1 - Xbox Series X")
+        );
+    }
+
+    /// The title's words take the failed tone when a row failed, and the
+    /// worst mark is the most serious of the rows'.
+    #[test]
+    fn title_tells_the_worst() {
+        let sheet = sample();
+        assert_eq!(sheet.worst(), Mark::Failed);
+        assert!(sheet.framed(81, &COLOURED)[1].contains("\x1b[31mdoctor"));
+        let fine = Sheet::new("paths").block(vec![Row::status(Mark::Done, "game", Vec::new())]);
+        assert_eq!(fine.worst(), Mark::Done);
+        assert!(!fine.framed(81, &COLOURED)[1].contains("\x1b[31m"));
+        assert_eq!(Sheet::new("help").worst(), Mark::Waiting);
+    }
+
+    /// The sheet draws only glyphs of the rounded set, and of the square
+    /// set once drawn in it; so does its source.
+    #[test]
+    fn draws_only_safe_glyphs() {
+        assert_eq!(stray_glyphs(include_str!("sheet.rs")), Vec::<char>::new());
+        for columns in [40, 81, 105] {
+            for line in drawn(columns, &PLAIN) {
+                assert_eq!(stray_glyphs(&line), Vec::<char>::new(), "{line}");
+                let square = Glyphs::Square.draw(&line);
+                assert!(square.chars().all(square_glyph), "{square}");
+            }
+        }
+    }
+}

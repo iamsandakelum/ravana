@@ -103,6 +103,9 @@ pub(crate) enum Ending {
     NotStarted,
     /// The game exited with an error code.
     Exited(i32),
+    /// Ravana stopped the run with an error, in words, before the game
+    /// started or while it ran.
+    Stopped(String),
 }
 
 impl Ending {
