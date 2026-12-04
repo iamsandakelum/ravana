@@ -93,6 +93,8 @@ pub struct PcTexture {
     written: AtomicBool,
     /// Uploads recorded into it.
     uploads: AtomicU32,
+    /// Its host resource flags.
+    flags: u32,
 }
 
 impl PcTexture {
@@ -136,6 +138,17 @@ impl PcTexture {
     /// Whether the card wrote it.
     pub fn is_written(&self) -> bool {
         self.written.load(Ordering::Acquire)
+    }
+
+    /// Its host resource flags.
+    pub fn flags(&self) -> u32 {
+        self.flags
+    }
+
+    /// The state it can take for `state`: the PC's texture bits only,
+    /// less what its flags forbid, as [`initial_state`] keeps them.
+    pub fn legal(&self, state: u32) -> u32 {
+        initial_state(state, self.flags)
     }
 
     /// Uploads recorded into it so far.
@@ -205,6 +218,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             digest: AtomicU64::new(0),
             written: AtomicBool::new(false),
             uploads: AtomicU32::new(0),
+            flags: host_flags(state.description().flags),
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         if made.is_power_of_two() {
@@ -267,11 +281,17 @@ pub fn host_format(format: u32, flags: u32, stands_in: impl Fn(u32) -> bool) -> 
             other => other,
         };
     }
-    if flags & UNORDERED != 0 && matches!(host, 29 | 91 | 93) {
+    if CASTABLE.contains(&family(host)) {
         host = family(host);
     }
     host
 }
+
+/// The typeless families that hold an sRGB format and its linear one:
+/// copies in them are made typeless, so each view names the format of the
+/// pair the title asks for, written and read with or without the sRGB
+/// conversion as it asks.
+const CASTABLE: [u32; 7] = [27, 90, 92, 70, 73, 76, 97];
 
 /// `format` with its stand-in where `flags` render or write and
 /// `stands_in` says the host takes neither: R8G8B8A8 for the two 16-bit

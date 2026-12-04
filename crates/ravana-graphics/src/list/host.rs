@@ -125,6 +125,8 @@ pub struct HostList {
     /// The title textures it reads whose uploads are decided at
     /// submission, one for each copy.
     uploads: Vec<Upload>,
+    /// The PC descriptor heaps its commands bind, kept while it may run.
+    kept: Vec<Arc<PcHeap>>,
 }
 
 /// A copy a PC list moves.
@@ -171,6 +173,7 @@ impl HostList {
             steps: Vec::new(),
             refreshing: HashMap::new(),
             uploads: Vec::new(),
+            kept: Vec::new(),
         })
     }
 
@@ -195,11 +198,21 @@ impl HostList {
         self.deferred.push(write);
     }
 
-    /// Moves `copy` to `wanted` in this list: its first use notes the
-    /// state the list takes it in, which the lead-in list brings it to at
+    /// Keeps `heap`, which its commands bind, while the list may run, spec
+    /// 05 3.26.2; once for each heap.
+    pub fn keep_heap(&mut self, heap: &Arc<PcHeap>) {
+        if !self.kept.iter().any(|known| Arc::ptr_eq(known, heap)) {
+            self.kept.push(Arc::clone(heap));
+        }
+    }
+
+    /// Moves `copy` to `wanted` in this list, the bits its flags forbid
+    /// dropped as spec 03 3.6 drops them: its first use notes the state
+    /// the list takes it in, which the lead-in list brings it to at
     /// submission, and records nothing; a later one records the move from
     /// the state the list left it in, when that differs.
     pub fn want(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
+        let wanted = copy.legal(wanted);
         if let Some(noted) = self
             .states
             .iter_mut()
@@ -402,7 +415,8 @@ impl HostList {
             && self.states.is_empty()
             && self.slots.is_empty()
             && self.steps.is_empty()
-            && self.uploads.is_empty();
+            && self.uploads.is_empty()
+            && self.kept.is_empty();
         self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed);
         self.deferred.clear();
         self.held.clear();
@@ -410,6 +424,7 @@ impl HostList {
         self.steps.clear();
         self.refreshing.clear();
         self.uploads.clear();
+        self.kept.clear();
         self.give_back_slots();
         self.worked = false;
         if untouched {

@@ -34,7 +34,7 @@ use crate::resource::objects::create_at;
 fn host_formats() {
     let refuses = |_: u32| true;
     let takes = |_: u32| false;
-    assert_eq!(host_format(86, RENDER_TARGET, refuses), 28);
+    assert_eq!(host_format(86, RENDER_TARGET, refuses), 27);
     assert_eq!(host_format(86, RENDER_TARGET, takes), 86);
     assert_eq!(host_format(115, 0, refuses), 115);
     assert_eq!(host_format(67, UNORDERED, refuses), 10);
@@ -44,7 +44,10 @@ fn host_formats() {
     assert_eq!(host_format(119, DEPTH_STENCIL, takes), 46);
     assert_eq!(host_format(55, DEPTH_STENCIL, takes), 53);
     assert_eq!(host_format(29, UNORDERED, takes), 27);
-    assert_eq!(host_format(29, RENDER_TARGET, takes), 29);
+    assert_eq!(host_format(29, RENDER_TARGET, takes), 27);
+    assert_eq!(host_format(28, 0, takes), 27);
+    assert_eq!(host_format(71, 0, takes), 70);
+    assert_eq!(host_format(10, RENDER_TARGET, takes), 10);
 }
 
 /// The flags and states a copy starts with: the console's own flags go,
@@ -129,7 +132,7 @@ fn copies_are_made_once() {
         panic!("no copy of a 64 by 32 texture");
     };
     assert!(twin.is_none());
-    assert_eq!(copy.format(), 28);
+    assert_eq!(copy.format(), 27);
     let again = unsafe { copy_of(at, Ask::Peek) };
     assert_eq!(again.map(|(found, _)| found.serial()), Some(copy.serial()));
     assert!(unsafe { copy_of(second.expose_provenance(), Ask::Peek) }.is_none());

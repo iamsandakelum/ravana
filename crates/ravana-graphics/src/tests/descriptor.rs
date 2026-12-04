@@ -16,8 +16,9 @@ use super::{ask, method};
 use crate::descriptor::copy::{many, poured};
 use crate::descriptor::heap::{DescriptorHeap, create, follow, follow_range, gpu_table, heap_of};
 use crate::descriptor::pc::{
-    BufferView, Ring, SHADER_READ, UNORDERED_ACCESS, constant_view, make_slot_at, placed_in_copy,
-    readable, rebuild_slot, stride_word, view_address, view_format, view_sizing,
+    BufferView, Ring, SHADER_READ, UNORDERED_ACCESS, constant_view, fallback_heaps, heaps_for,
+    make_slot_at, placed_in_copy, readable, rebuild_slot, stride_word, view_address, view_format,
+    view_sizing,
 };
 use crate::descriptor::record::{
     self, DEPTH_TAG, Named, TARGET_TAG, VIEW_TAG, size_code, size_of_code,
@@ -842,6 +843,10 @@ fn view_formats() {
     assert_eq!(view_format(28, 29), Some(28));
     assert_eq!(view_format(28, 41), None);
     assert_eq!(view_format(44, 119), Some(46));
+    assert_eq!(view_format(27, 0), None);
+    assert_eq!(view_format(27, 86), Some(28));
+    assert_eq!(view_format(10, 67), Some(10));
+    assert_eq!(view_format(27, 41), None);
 }
 
 /// On the card: a shader-visible sampler heap gets its card side at its
@@ -1285,6 +1290,9 @@ fn view_addresses() {
     assert_eq!(unsafe { view_address(handle(1)) }, Some(start + 24));
     assert_eq!(unsafe { view_address(handle(2)) }, Some(start + 256));
     assert_eq!(unsafe { view_address(handle(3)) }, None);
+    let structure: [u32; 10] = [0, 11, 0x1688, 0, 0x5000, 0x77, 0, 0, 0, 0];
+    unsafe { shader_resource(null, null, &raw const structure, handle(4)) };
+    assert_eq!(unsafe { view_address(handle(4)) }, Some(0x77_0000_5000));
     for made in [object, views] {
         assert_eq!(release(made), 0);
     }
@@ -1320,6 +1328,80 @@ fn views_made_into_other_slots() {
     assert!(!make_slot_at(host, &card, state, 5, scratch, true));
     assert_eq!(card.stride(scratch), 0);
     card.give_back(scratch, 1);
+    drop(card);
+    for made in [object, views] {
+        assert_eq!(release(made), 0);
+    }
+    drop(title);
+}
+
+/// On the card, spec 05 3.26.2 step 2: with no title heaps the fallback
+/// heaps are bound, one shader-visible descriptor each; a view heap with
+/// its card side takes the views' place and is kept by the list while the
+/// samplers' fallback stays.
+#[test]
+fn heaps_bound_with_fallbacks() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (made, views) = heap(0, 8, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        assert_eq!(release(views), 0);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let [view_fallback, sampler_fallback] = fallback_heaps(host).unwrap().clone();
+    for fallback in [&view_fallback, &sampler_fallback] {
+        let description = unsafe { fallback.GetDesc() };
+        assert_eq!(description.NumDescriptors, 1);
+        assert_eq!(description.Flags.0, 1);
+    }
+    let mut list = HostList::fresh(host).unwrap();
+    let none = heaps_for(host, &mut list, [0, 0]).unwrap();
+    assert!(none[0] == view_fallback && none[1] == sampler_fallback);
+    let before = std::sync::Arc::strong_count(&card);
+    let bound = heaps_for(host, &mut list, [views.expose_provenance(), 0]).unwrap();
+    assert!(bound[0] == *card.heap() && bound[1] == sampler_fallback);
+    assert_eq!(std::sync::Arc::strong_count(&card), before + 1);
+    drop(list);
+    assert_eq!(std::sync::Arc::strong_count(&card), before);
+    drop(card);
+    assert_eq!(release(views), 0);
+}
+
+/// On the card, spec 05 3.27.1: a constant view near the end of a buffer
+/// object is found in that object's copy by its own bytes, not by the
+/// 256 bytes it is rounded to, so its card address lies on 256 bytes and
+/// the slot shows it.
+#[test]
+fn constant_views_find_their_buffers() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (made, views) = heap(0, 8, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        assert_eq!(release(views), 0);
+        return;
+    };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let title = vec![0_u8; 8192];
+    let base = title.as_ptr().expose_provenance().next_multiple_of(256) + 16;
+    let start = base as u64;
+    let object = resource_at(start, 1, 3900, 0);
+    let address = start + 3840;
+    let words = [
+        u32::try_from(address & 0xFFFF_FFFF).unwrap(),
+        u32::try_from(address >> 32).unwrap(),
+        32,
+        0,
+    ];
+    let null = std::ptr::null_mut();
+    unsafe { constant(null, &raw const words, state.handle(1).unwrap()) };
+    assert!(card.shows(1));
     drop(card);
     for made in [object, views] {
         assert_eq!(release(made), 0);

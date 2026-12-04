@@ -24,7 +24,7 @@ use crate::list::record::{clear_depth, clear_target};
 use crate::memory::factory::{Kind, make};
 use crate::object::{Object, S_OK};
 use crate::resource::copies::{Ask, DEPTH_STENCIL, RENDER_TARGET, copy_of};
-use crate::resource::formats::{ResourceDescription, typeless};
+use crate::resource::formats::{ResourceDescription, linear, read_format, typeless};
 use crate::resource::objects::create_at;
 use crate::resource::targets::{
     DEPTH_READ, DEPTH_WRITE, Target, depth_format, depth_state, in_ring, target_format, target_view,
@@ -39,6 +39,8 @@ fn target_formats() {
     assert_eq!(target_format(28, 0, false), Some(28));
     assert_eq!(target_format(28, 29, false), Some(28));
     assert_eq!(target_format(28, 86, false), Some(28));
+    assert_eq!(target_format(27, 86, false), Some(28));
+    assert_eq!(target_format(27, 28, false), Some(28));
     assert_eq!(target_format(27, 29, false), Some(29));
     assert_eq!(target_format(27, 0, false), None);
     assert_eq!(target_format(27, 41, false), None);
@@ -374,4 +376,175 @@ fn title_barriers_move_copies() {
             unsafe { method(object, 0x10) };
         assert_eq!(unsafe { release(object) }, 0);
     }
+}
+
+/// On the card, spec 03 3.6: a list wanting a state a copy's flags forbid
+/// takes the copy in what is left of it: a texture that is no render
+/// target, asked for the render-target state, in the common state; a
+/// depth texture denied to shaders, asked for the shader-read states, in
+/// the common state too, and in depth write where that is asked beside
+/// them.
+#[test]
+fn wanted_states_lose_forbidden_bits() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let plain = resource(0x7720_0080_0000, 28, 0, 3);
+    let denied = resource(0x7720_0090_0000, 45, DEPTH_STENCIL | 0x8, 3);
+    let copies: Vec<_> = [plain, denied]
+        .iter()
+        .map(|&made| {
+            unsafe { copy_of(made.expose_provenance(), Ask::Make) }
+                .unwrap()
+                .0
+        })
+        .collect();
+    let mut list = HostList::fresh(host).unwrap();
+    list.want(&copies[0], 0x4);
+    list.want(&copies[1], 0xC0);
+    let starts: Vec<u32> = list.noted().iter().map(|noted| noted.start).collect();
+    assert_eq!(starts, [0, 0]);
+    list.want(&copies[1], 0x10 | 0xC0);
+    assert_eq!(list.noted()[1].end, 0x10);
+    drop((list, copies));
+    for object in [plain, denied] {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { method(object, 0x10) };
+        assert_eq!(unsafe { release(object) }, 0);
+    }
+}
+
+/// The formats views read with: a depth format's depth through its own
+/// readable format, an sRGB format written through its linear one.
+#[test]
+fn read_and_linear_formats() {
+    assert_eq!(
+        (
+            read_format(45),
+            read_format(44),
+            read_format(40),
+            read_format(55)
+        ),
+        (46, 46, 41, 56)
+    );
+    assert_eq!((read_format(20), read_format(28)), (21, 28));
+    assert_eq!(
+        (linear(29), linear(91), linear(99), linear(28)),
+        (28, 87, 98, 28)
+    );
+}
+
+/// A shader-visible view heap of `count` slots: the heap object.
+fn view_heap(count: u32) -> *mut c_void {
+    let description = [u64::from(count) << 32, 1, 0, 0];
+    let mut out = std::ptr::null_mut();
+    let id = windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap::IID;
+    let made = unsafe {
+        crate::descriptor::heap::create(
+            std::ptr::null_mut(),
+            description.as_ptr().cast(),
+            &raw const id,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// On the card, spec 05 3.14.6: an undescribed view of a typeless copy is
+/// made in the title texture's own format, a depth texture's in the
+/// format that reads its depth; a view asking the sRGB format of a
+/// typeless copy takes it; an unordered view of a copy without unordered
+/// access stays null.
+#[test]
+fn views_fit_their_copies() {
+    use crate::descriptor::heap::{DescriptorHeap, heap_of};
+    use crate::descriptor::pc::rebuild_slot;
+    use crate::descriptor::write::{shader_resource, unordered};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let views = view_heap(8);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(views, 0x10) };
+        assert_eq!(unsafe { release(views) }, 0);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let colour = resource(0x7720_00A0_0000, 28, 0, 3);
+    let depths = resource(0x7720_00B0_0000, 45, DEPTH_STENCIL, 3);
+    let handle = |slot: u32| state.handle(slot).unwrap();
+    let null = std::ptr::null_mut();
+    let srgb: [u32; 10] = [29, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0];
+    unsafe { shader_resource(null, colour, std::ptr::null(), handle(0)) };
+    unsafe { unordered(null, colour, null, std::ptr::null(), handle(1)) };
+    unsafe { shader_resource(null, depths, std::ptr::null(), handle(2)) };
+    unsafe { shader_resource(null, colour, &raw const srgb, handle(3)) };
+    let heap: &DescriptorHeap = state;
+    for slot in 0..4 {
+        rebuild_slot(host, &card, heap, slot, true);
+    }
+    assert_eq!(
+        (card.shows(0), card.shows(1), card.shows(2), card.shows(3)),
+        (true, false, true, true)
+    );
+    let (copy, _) = unsafe { copy_of(colour.expose_provenance(), Ask::Peek) }.unwrap();
+    assert!(typeless(copy.format()));
+    drop((copy, card));
+    for object in [colour, depths, views] {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { method(object, 0x10) };
+        assert_eq!(unsafe { release(object) }, 0);
+    }
+}
+
+/// On the card, spec 05 2.8: a slot keeps the copy its view shows alive
+/// after the title lets its texture go, and lets the copy go once the
+/// slot shows something else.
+#[test]
+fn slots_keep_their_copies() {
+    use crate::descriptor::heap::{DescriptorHeap, heap_of};
+    use crate::descriptor::pc::rebuild_slot;
+    use crate::descriptor::write::shader_resource;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let views = view_heap(8);
+    let release = |object: *mut c_void| {
+        let call: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(object, 0x10) };
+        unsafe { call(object) }
+    };
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        assert_eq!(release(views), 0);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let state: &DescriptorHeap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let texture = resource(0x7720_00C0_0000, 28, 0, 3);
+    let handle = state.handle(0).unwrap();
+    let null = std::ptr::null_mut();
+    unsafe { shader_resource(null, texture, std::ptr::null(), handle) };
+    rebuild_slot(host, &card, state, 0, true);
+    assert!(card.holds(0));
+    let (copy, _) = unsafe { copy_of(texture.expose_provenance(), Ask::Peek) }.unwrap();
+    assert_eq!(release(texture), 0);
+    assert_eq!(std::sync::Arc::strong_count(&copy), 2);
+    let other = resource(0x7720_00D0_0000, 28, 0, 3);
+    unsafe { shader_resource(null, other, std::ptr::null(), handle) };
+    assert!(!card.holds(0));
+    assert_eq!(std::sync::Arc::strong_count(&copy), 1);
+    drop((copy, card));
+    assert_eq!(release(other), 0);
+    assert_eq!(release(views), 0);
 }

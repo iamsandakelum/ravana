@@ -8,7 +8,9 @@
 //! lists' writes when they have run, its upload memory back, and its PC
 //! lists to the pool.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use super::host::{HostList, Noted};
 use super::object::List;
@@ -16,6 +18,15 @@ use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::host::Host;
 use crate::resource::copies::{self, Staged, transition};
+
+/// The turn of submissions: one runs at a time, from its lists' steps to
+/// the write-back after them, spec 03 3.7.
+static SUBMITTING: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// Whether this thread is inside a submission already.
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Whether a list named twice whose second naming was dropped was said.
 static DROPPED_SAID: AtomicBool = AtomicBool::new(false);
@@ -57,6 +68,18 @@ impl Run {
     /// the card refuses is logged and the submission goes on, as nothing
     /// waits for it then.
     pub fn run(self, host: &Host) {
+        if INSIDE.with(Cell::get) {
+            self.run_in_turn(host);
+            return;
+        }
+        let _turn = SUBMITTING.lock().unwrap_or_else(PoisonError::into_inner);
+        INSIDE.with(|inside| inside.set(true));
+        self.run_in_turn(host);
+        INSIDE.with(|inside| inside.set(false));
+    }
+
+    /// Runs the lists as [`Run::run`] says, the turn of submissions held.
+    fn run_in_turn(self, host: &Host) {
         for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
             side.host.prepare();
         }
