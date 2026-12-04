@@ -62,15 +62,26 @@ fn programs(field: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// What a window of runs spent the card's time on.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Ranking {
+    /// The programs by their share of the card's time, the largest first.
+    pub(crate) programs: Vec<Heavy>,
+    /// The card's time per frame in all draws and dispatches, a value a
+    /// second of the window.
+    pub(crate) frames: Vec<f64>,
+}
+
 /// The programs of `logs` by their share of the card's time between `from`
-/// and `to` seconds after the presses start, the largest first.
+/// and `to` seconds after the presses start, the largest first, with the
+/// card's time per frame each second.
 ///
 /// # Errors
 ///
 /// Returns an error when a log never says the presses start.
-pub(crate) fn heavy(logs: &[String], (from, to): (f64, f64)) -> Result<Vec<Heavy>> {
+pub(crate) fn heavy(logs: &[String], (from, to): (f64, f64)) -> Result<Ranking> {
     let mut by_digest: BTreeMap<String, (String, f64)> = BTreeMap::new();
-    let mut total = 0.0;
+    let mut frames = Vec::new();
     for log in logs {
         let lines: Vec<Line<'_>> = log.lines().filter_map(line).collect();
         let opened = presses_start(&lines).context("a log never says the presses start")?;
@@ -79,7 +90,7 @@ pub(crate) fn heavy(logs: &[String], (from, to): (f64, f64)) -> Result<Vec<Heavy
             .filter(|line| (from..to).contains(&(line.seconds - opened)))
         {
             if line.message == TOTAL {
-                total += number(line, "ms_per_frame").unwrap_or(0.0);
+                frames.push(number(line, "ms_per_frame").unwrap_or(0.0));
             } else if line.message == ONE {
                 let time = number(line, "ms_per_frame").unwrap_or(0.0);
                 for (digest, name) in programs(text(line, "programs").unwrap_or_default()) {
@@ -89,7 +100,8 @@ pub(crate) fn heavy(logs: &[String], (from, to): (f64, f64)) -> Result<Vec<Heavy
             }
         }
     }
-    let mut out: Vec<Heavy> = by_digest
+    let total: f64 = frames.iter().sum();
+    let mut programs: Vec<Heavy> = by_digest
         .into_iter()
         .map(|(digest, (name, time))| Heavy {
             digest,
@@ -98,8 +110,21 @@ pub(crate) fn heavy(logs: &[String], (from, to): (f64, f64)) -> Result<Vec<Heavy
             share: if total > 0.0 { time / total } else { 0.0 },
         })
         .collect();
-    out.sort_by(|first, second| second.time.total_cmp(&first.time));
-    Ok(out)
+    programs.sort_by(|first, second| second.time.total_cmp(&first.time));
+    Ok(Ranking { programs, frames })
+}
+
+/// The value at `share` percent of `values`, by the rank below; 0 for none.
+fn percentile(values: &[f64], share: usize) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    match sorted.len() {
+        0 => 0.0,
+        count => sorted
+            .get((count - 1) * share / 100)
+            .copied()
+            .unwrap_or(0.0),
+    }
 }
 
 /// Runs `ravana-bench heavy` with the arguments after its name: `--window
@@ -134,8 +159,14 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
         })
         .collect::<Result<Vec<String>>>()?;
-    let mut out = String::new();
-    for (rank, program) in heavy(&logs, (from, to))?.iter().take(top).enumerate() {
+    let ranking = heavy(&logs, (from, to))?;
+    let mut out = format!(
+        "the card's time per frame over {} seconds: median {:.2} ms, p90 {:.2} ms\n",
+        ranking.frames.len(),
+        percentile(&ranking.frames, 50),
+        percentile(&ranking.frames, 90)
+    );
+    for (rank, program) in ranking.programs.iter().take(top).enumerate() {
         let _ = writeln!(
             out,
             "{:>3}  {:>5.1} %  {:>9.3} ms  {}  {}",
@@ -152,7 +183,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{heavy, programs};
+    use super::{heavy, percentile, programs};
 
     /// A log whose presses start at 1 s, with two seconds of card times.
     const LOG: &str = "    1.000  INFO   input      pressing at set times  presses=1
@@ -174,7 +205,10 @@ mod tests {
                 (String::from("0044"), String::new())
             ]
         );
-        let ranked = heavy(&[String::from(LOG)], (0.0, 5.0)).unwrap();
+        let ranking = heavy(&[String::from(LOG)], (0.0, 5.0)).unwrap();
+        assert_eq!(ranking.frames, vec![20.0, 20.0]);
+        assert!((percentile(&ranking.frames, 90) - 20.0).abs() < 1e-12);
+        let ranked = ranking.programs;
         assert_eq!(ranked.len(), 3);
         assert_eq!(ranked[0].digest, "0033");
         assert!((ranked[0].share - 0.225).abs() < 1e-12);
