@@ -1,19 +1,22 @@
 //! The last guard over every view ravana.exe draws: the sources of the app
 //! and of the kit it draws with use only glyphs of the rounded set; every
-//! view's fixture sheet is exactly as wide as its frame at every width a
-//! frame takes, coloured or not, ends with the credits, and keeps to the
-//! glyphs every console font has once drawn in the square set; and the
-//! help speaks of the game in plain words.
+//! view's fixture sheet is exactly as wide as its frame at every width
+//! from the narrowest frame to [`WIDEST`] columns, coloured or not, ends
+//! with the credits, and keeps to the glyphs every console font has once
+//! drawn in the square set; and the help speaks of the game in plain words.
 
 use std::path::{Path, PathBuf};
 
 use clap::CommandFactory as _;
 use ravana_core::panel::{
-    self, COLOURED, Glyphs, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
+    self, COLOURED, Glyphs, NARROWEST, PLAIN, square_glyph, stray_glyphs, visible_width,
 };
 use ravana_core::sheet::Sheet;
 
 use crate::cli::Cli;
+
+/// The widest console the tests draw every view for.
+pub(crate) const WIDEST: usize = 300;
 
 /// The Rust files under `folder`, at any depth.
 fn sources(folder: &Path) -> Vec<PathBuf> {
@@ -104,9 +107,9 @@ fn sources_draw_safe_glyphs() {
 }
 
 /// Every view's fixture sheet has every line exactly as wide as its frame
-/// at every width a frame takes, coloured or not, ends with the credits in
-/// a section of their own, and once drawn in the square set keeps to the
-/// glyphs every console font has.
+/// at every width from the narrowest frame to [`WIDEST`] columns, coloured
+/// or not, ends with the credits in a section of their own, and once drawn
+/// in the square set keeps to the glyphs every console font has.
 #[test]
 fn views_line_up() {
     for (view, sheets) in views() {

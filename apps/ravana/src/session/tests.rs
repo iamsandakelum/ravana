@@ -8,8 +8,8 @@
 use std::time::Duration;
 
 use ravana_core::panel::{
-    COLOURED, Glyphs, LOWEST, NARROWEST, PLAIN, Palette, Surface, WIDEST, base, bottom,
-    square_glyph, stray_glyphs, visible_width,
+    COLOURED, Glyphs, LOWEST, NARROWEST, PLAIN, Palette, Surface, base, bottom, square_glyph,
+    stray_glyphs, visible_width,
 };
 use ravana_core::progress::{Glance, Unit};
 use ravana_core::relay::{Event, Level, Record, Tick};
@@ -20,11 +20,16 @@ use super::ending::Ending;
 use super::model::{Above, Header, Lines, Mark, Model, Phase, Sample, Step, Taken, Window};
 use super::render::{View, above, above_lines, render};
 use super::{Drawn, Options, WIPE};
+use crate::guard::WIDEST;
 use crate::run::Renewed;
 use crate::words::FIX;
 
 /// Bytes in a gibibyte.
 const GIB: f64 = 1_073_741_824.0;
+
+/// The rows of a console the whole panel just fits at its own height, its
+/// feed of eight rows, as the README draws it.
+const ROWS: usize = 29;
 
 /// `gib` gibibytes in bytes.
 #[expect(
@@ -434,14 +439,15 @@ fn paint(model: &mut Model, drawn: &mut Drawn, now: Duration) -> Option<String> 
 }
 
 /// Every line of the panel is exactly as wide as the panel, coloured or
-/// not, at any width it is drawn at.
+/// not, at any width it is drawn at, and the panel takes every row of a
+/// console 40 rows high but its last.
 #[test]
 fn lines_align() {
     for (name, model, now) in states() {
         for width in NARROWEST..=WIDEST {
             for palette in [&COLOURED, &PLAIN] {
                 let lines = draw(&model, now, width + 1, 40, palette);
-                assert_eq!(lines.len(), 28, "{name} at {width}");
+                assert_eq!(lines.len(), 39, "{name} at {width}");
                 for line in &lines {
                     assert_eq!(visible_width(line), width, "{name} at {width}: {line}");
                 }
@@ -450,30 +456,47 @@ fn lines_align() {
     }
 }
 
-/// The panel is never taller than the console leaves room for, leaving out
-/// its credits first and keeping the plain bottom edge, then shrinking its
-/// feed, its header and its status rows; below that the compact view takes
-/// its place.
+/// The panel takes every row of the console but its last, at every height
+/// from [`LOWEST`] up: a console too low for the whole panel sees it leave
+/// out its credits first, keeping the plain bottom edge, then shrink its
+/// feed, its header and its status rows, the feed taking whatever rows the
+/// rest leaves; a taller one sees the feed grow by empty rows under its
+/// own, the rest as it was. Below that the compact view takes its place.
 #[test]
 fn fits_height() {
     let model = readme_sample();
     let now = at(24.0);
-    let heights: Vec<usize> = (LOWEST..=30)
-        .map(|rows| draw(&model, now, 81, rows, &PLAIN).len())
-        .collect();
-    for (rows, height) in (LOWEST..=30).zip(&heights) {
-        assert!(*height < rows, "{height} rows on a console {rows} high");
+    assert_eq!(model.feed.rows().len(), 8);
+    let whole = draw(&model, now, 81, ROWS, &PLAIN);
+    assert_eq!(whole.len(), ROWS - 1);
+    assert_eq!(whole[25..], bottom(80, &PLAIN));
+    let has = |lines: &[String], text: &str| lines.iter().any(|line| line.contains(text));
+    for rows in LOWEST..=80 {
+        let lines = draw(&model, now, 81, rows, &PLAIN);
+        assert_eq!(lines.len(), rows - 1, "{rows}: {lines:#?}");
+        assert_eq!(lines.last(), whole.last(), "{rows}");
+        assert_eq!(has(&lines, "Made with"), rows >= ROWS, "{rows}");
+        assert_eq!(has(&lines, "│ graphics  "), rows >= 22, "{rows}");
+        assert!(has(&lines, "│ log  "), "{rows}");
+        assert_eq!(has(&lines, "│ √ streaming "), rows >= 20, "{rows}");
+        assert!(has(&lines, "elapsed · L shows the log"), "{rows}");
+        if rows < ROWS {
+            continue;
+        }
+        let spare = rows - ROWS;
+        assert_eq!(lines[..23], whole[..23], "{rows}");
+        let empty = format!("│{}│", " ".repeat(78));
+        assert!(
+            lines[23..23 + spare].iter().all(|line| *line == empty),
+            "{rows}: {lines:#?}"
+        );
+        assert_eq!(lines[23 + spare..], whole[23..], "{rows}");
     }
-    let credited = draw(&model, now, 81, 29, &PLAIN);
-    assert_eq!(credited.len(), 28);
-    assert_eq!(credited[25..], bottom(80, &PLAIN));
-    let uncredited = draw(&model, now, 81, 28, &PLAIN);
-    assert_eq!(uncredited[..25], credited[..25]);
-    assert_eq!(uncredited[25..], [base(80, &PLAIN)]);
-    assert_eq!(draw(&model, now, 81, 27, &PLAIN).len(), 26);
-    assert_eq!(draw(&model, now, 81, 26, &PLAIN).len(), 21);
-    assert_eq!(draw(&model, now, 81, 21, &PLAIN).len(), 19);
-    assert_eq!(draw(&model, now, 81, 19, &PLAIN).len(), 17);
+    let uncredited = draw(&model, now, 81, ROWS - 1, &PLAIN);
+    assert_eq!(uncredited[..23], whole[..23]);
+    assert_eq!(uncredited[23], format!("│{}│", " ".repeat(78)));
+    assert_eq!(uncredited[24..26], whole[23..25]);
+    assert_eq!(uncredited[26..], [base(80, &PLAIN)]);
     let compact = draw(&model, now, 81, LOWEST - 1, &PLAIN);
     assert!(compact.len() <= 4);
     let narrow = draw(&model, now, NARROWEST, 40, &PLAIN);
@@ -563,10 +586,10 @@ fn feed_rows_fit() {
 }
 
 /// The README shows the panel exactly as it is drawn at the start screen,
-/// 80 columns wide and without colour.
+/// 80 columns wide on a console just tall enough for it, without colour.
 #[test]
 fn readme_shows_the_panel() {
-    let block = draw(&readme_sample(), at(24.0), 81, 40, &PLAIN).join("\n");
+    let block = draw(&readme_sample(), at(24.0), 81, ROWS, &PLAIN).join("\n");
     let readme = include_str!("../../../../README.md").replace("\r\n", "\n");
     assert!(
         readme.contains(&block),
@@ -575,7 +598,8 @@ fn readme_shows_the_panel() {
 }
 
 /// The frame a run stopped before the game started leaves on a console of
-/// Ravana's own, 80 columns wide and without colour.
+/// Ravana's own, 80 columns wide and without colour, at its own height on
+/// any console taller.
 const STOPPED: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 1.0.0 · stopped                                         Xbox Series X │
@@ -595,6 +619,42 @@ const STOPPED: &str = "\
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
 ╰──────────────────────────────────────────────────────────────────────────────╯";
+
+/// On a console 160 columns wide and 50 rows high the panel is as wide
+/// and as tall as the console allows: every line 159 columns, 49 of them;
+/// each bar and the frames' trace at their widest, 46 cells, the text after
+/// them at column 61 with the room past it; the feed's own rows followed by
+/// empty ones down to the footer, its hint on the frame's right edge, and
+/// the credits on the console's last rows.
+#[test]
+fn fills_a_wide_tall_console() {
+    let model = readme_sample();
+    let lines = draw(&model, at(24.0), 160, 50, &PLAIN);
+    assert_eq!(lines.len(), 49);
+    for line in &lines {
+        assert_eq!(visible_width(line), 159, "{line}");
+    }
+    let starts = |at: usize, text: &str| assert!(lines[at].starts_with(text), "{}", lines[at]);
+    let ends = |at: usize, text: &str| assert!(lines[at].ends_with(text), "{}", lines[at]);
+    let text = |at: usize| -> String { lines[at].chars().skip(2 + 60).collect() };
+    assert!(text(7).starts_with(" 30.0 fps · 1% low "), "{}", lines[7]);
+    assert!(
+        text(8).starts_with(" game 13.2 of 31.6 GiB"),
+        "{}",
+        lines[8]
+    );
+    ends(16, " 84,600 of 84,663 │");
+    starts(22, "│ √ 00:07  saves ready ");
+    let empty = format!("│{}│", " ".repeat(157));
+    assert!(
+        lines[23..44].iter().all(|line| *line == empty),
+        "{lines:#?}"
+    );
+    starts(45, "│ 0:24 elapsed · L shows the log ");
+    ends(45, " Ctrl+C here closes the game and saves │");
+    ends(47, " Made with ♥ in Sri Lanka │");
+    assert_eq!(lines[48], base(159, &PLAIN));
+}
 
 /// A run stopped before the game started keeps its last frame: the phase
 /// stopped, the ending alone in the status block and whole at every width,
@@ -979,7 +1039,8 @@ fn keeps_nothing_above_the_panel() {
         } else {
             "│ 0:26 elapsed · 1 warning · 1 error "
         };
-        assert!(panel[24].starts_with(footer), "{}", panel[24]);
+        let last = &panel[panel.len() - 4];
+        assert!(last.starts_with(footer), "{last}");
         assert_eq!(model.take_above(100, at(27.0)), Taken::default());
     }
 }
@@ -987,8 +1048,8 @@ fn keeps_nothing_above_the_panel() {
 /// The run's panel while the warm before play builds the pipelines not yet
 /// built, as its mockup has it: no panel of its own, the pipelines row and
 /// a busy row of the feed following its watch, the footer saying Ctrl+C
-/// stops it; 80 columns wide and without colour, the lines that end it left
-/// to [`bottom`].
+/// stops it; 80 columns wide at its own height and without colour, the
+/// lines that end it left to [`bottom`].
 const WARMING: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 1.0.0 · preparing                             1.0.2.1 · Xbox Series X │
@@ -1084,7 +1145,7 @@ fn warm_feeds_the_panel() {
     ];
     model.warming(&building, at(1.5));
     assert_eq!(
-        draw(&model, at(258.0), 81, 40, &PLAIN).join("\n"),
+        draw(&model, at(258.0), 81, ROWS, &PLAIN).join("\n"),
         format!("{WARMING}\n{}", bottom(80, &PLAIN).join("\n"))
     );
     model.happened(Step::Warmed(2_526, 2_526), at(259.0));
@@ -1099,7 +1160,7 @@ fn warm_feeds_the_panel() {
             "2,526 of 2,526"
         )
     );
-    let done = draw(&model, at(260.0), 81, 40, &PLAIN);
+    let done = draw(&model, at(260.0), 81, ROWS, &PLAIN);
     assert!(
         has(
             &done,
@@ -1181,7 +1242,7 @@ fn repeats_fold() {
 #[test]
 fn the_key_switches_the_view() {
     let mut model = readme_sample();
-    let wide = draw(&model, at(24.0), 105, 40, &PLAIN);
+    let wide = draw(&model, at(24.0), 105, ROWS, &PLAIN);
     assert_eq!(wide.len(), 28);
     assert!(
         wide[24].starts_with("│ 0:24 elapsed · L shows the log ")
@@ -1205,7 +1266,7 @@ fn the_key_switches_the_view() {
     );
     model.switch();
     assert_eq!(model.lines, Some(PANEL_VIEW));
-    let whole = draw(&model, at(24.0), 81, 40, &PLAIN);
+    let whole = draw(&model, at(24.0), 81, ROWS, &PLAIN);
     assert_eq!(whole.len(), 28, "{whole:#?}");
     assert!(
         whole[24].starts_with("│ 0:24 elapsed · 1 warning · L shows the log "),
@@ -1230,7 +1291,7 @@ fn the_key_switches_the_view() {
     ended.switch();
     assert_eq!(ended.lines, Some(PANEL_VIEW));
     ended.lines = Some(LOG_VIEW);
-    let summary = draw(&ended, at(41.0), 81, 40, &PLAIN);
+    let summary = draw(&ended, at(41.0), 81, ROWS, &PLAIN);
     assert_eq!(summary.len(), 28);
     assert!(summary.iter().all(|line| !line.contains("L shows")));
 }
@@ -1351,12 +1412,12 @@ fn switching_back_draws_the_panel_alone() {
     let back = paint(&mut model, &mut drawn, at(24.6)).unwrap();
     assert!(back.starts_with(WIPE), "{back:?}");
     let panel = draw(&model, at(24.6), 81, 40, &PLAIN);
-    assert_eq!(panel.len(), 28, "{panel:#?}");
+    assert_eq!(panel.len(), 39, "{panel:#?}");
     assert_eq!(shown(&back), panel);
     assert!(
-        panel[24].starts_with("│ 0:24 elapsed · 1 warning · L shows the log "),
+        panel[35].starts_with("│ 0:24 elapsed · 1 warning · L shows the log "),
         "{}",
-        panel[24]
+        panel[35]
     );
     model.event(
         &event(24_700, Level::WARN, "storage", "a slower read", &[]),
@@ -1386,7 +1447,7 @@ fn the_footer_names_the_view_at_every_width() {
             model.lines = Some(Lines { log, ..PANEL_VIEW });
         }
         let (words, hinted, warned, dropped) = if log {
-            ("the log · L shows the panel", 80, 75, usize::MAX)
+            ("the log · L shows the panel", 80, 75, 107)
         } else {
             ("L shows the log", 72, 67, 99)
         };
@@ -1449,7 +1510,7 @@ fn verbose_starts_in_the_log_view() {
     assert_eq!(quiet.lines(true), PANEL_VIEW);
     let mut model = Model::new(header(), Some(verbose.lines(true)));
     model.happened(Step::Prepared(at(0.3)), at(0.3));
-    let before = draw(&model, at(0.5), 81, 40, &PLAIN);
+    let before = draw(&model, at(0.5), 81, ROWS, &PLAIN);
     assert_eq!(before.len(), 28, "{before:#?}");
     assert!(before.iter().all(|line| !line.contains("L shows")));
     model.happened(Step::Started, at(0.6));
@@ -1478,7 +1539,7 @@ fn verbose_starts_in_the_log_view() {
     }
     model.switch();
     assert!(model.take_above(10, at(1.1)).fresh);
-    let panel = draw(&model, at(1.1), 81, 40, &PLAIN);
+    let panel = draw(&model, at(1.1), 81, ROWS, &PLAIN);
     assert_eq!(panel.len(), 28, "{panel:#?}");
     assert!(
         panel[24].starts_with("│ 0:01 elapsed · L shows the log "),

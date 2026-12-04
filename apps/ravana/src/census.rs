@@ -246,12 +246,13 @@ pub(crate) mod tests {
     use std::path::PathBuf;
 
     use ravana_core::panel::{
-        self, COLOURED, Glyphs, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
+        self, COLOURED, Glyphs, NARROWEST, PLAIN, square_glyph, stray_glyphs, visible_width,
     };
     use ravana_core::sheet::Sheet;
     use ravana_pe::Symbol;
 
     use super::{Census, Imported, layout};
+    use crate::guard::WIDEST;
 
     /// The census's top, down to the row of xmem.dll, as the mockup draws
     /// it: 80 columns wide, without colour, in the square set.

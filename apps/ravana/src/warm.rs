@@ -1969,7 +1969,7 @@ pub(crate) mod tests {
     use std::collections::{HashMap, HashSet};
     use std::time::Instant;
 
-    use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Piece, WIDEST, visible_width};
+    use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Piece, visible_width};
     use ravana_core::sheet::{Row, Sheet};
 
     use super::{
@@ -1977,6 +1977,7 @@ pub(crate) mod tests {
         SLOW_FILE, Slot, Source, Tally, book_bytes, book_records, book_source, counts, crashed,
         fits, nothing_sheet, runs, slow_of, tally_rows,
     };
+    use crate::guard::WIDEST;
 
     /// Records fall into runs in their order, none longer than a process
     /// takes.

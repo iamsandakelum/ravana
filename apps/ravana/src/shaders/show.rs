@@ -997,8 +997,8 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use ravana_core::panel::{
-        self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, WIDEST, frame_width, square_glyph,
-        stray_glyphs, visible_width,
+        self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, frame_width, square_glyph, stray_glyphs,
+        visible_width,
     };
     use ravana_core::sheet::Sheet;
     use ravana_shader::native::{
@@ -1010,6 +1010,7 @@ pub(crate) mod tests {
         HINT, Parts, WORDS, arrivals, built_row, created, listing, pack_words, parts, refused_row,
         root_row, signature_rows, translated_row,
     };
+    use crate::guard::WIDEST;
     use crate::shaders::plain;
 
     /// The header of the mockup's pixel program, and where its attribute
@@ -1252,8 +1253,9 @@ pub(crate) mod tests {
 
     /// A root parameter and an instruction of three dwords too long for
     /// their line wrap under the text of status rows, framed without the
-    /// credits at every width a frame takes and compact from 40 columns, so
-    /// that no line but a row's first starts at the row's start.
+    /// credits at every width from the narrowest frame to 104 columns and
+    /// compact from 40 columns, so that no line but a row's first starts at
+    /// the row's start.
     #[test]
     fn long_rows_hang() {
         let mut rows = vec![root_row(&RootParameter {
@@ -1271,7 +1273,7 @@ pub(crate) mod tests {
         );
         let count = rows.len();
         let sheet = Sheet::new(WORDS).block(rows).credits(false);
-        for columns in 40..=WIDEST + 1 {
+        for columns in 40..=105 {
             let lines: Vec<String> = if frame_width(columns).is_some() {
                 sheet
                     .framed(columns, &PLAIN)
