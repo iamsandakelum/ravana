@@ -37,8 +37,9 @@ struct Lists {
     cold: bool,
     /// The keys of the early list.
     early: HashSet<String>,
-    /// The slow pipelines' keys, each with the milliseconds it took.
-    slow: HashMap<String, u64>,
+    /// The slow pipelines' keys, each with the milliseconds it took and the
+    /// most memory a warm saw its making take, in MiB, 0 when none did.
+    slow: HashMap<String, (u64, u64)>,
     /// Whether either changed since read or written.
     changed: bool,
 }
@@ -55,20 +56,39 @@ pub fn early_keys(text: &str) -> HashSet<String> {
         .collect()
 }
 
-/// The slow pipelines of a slow list's `text`, lines of a key and the
-/// milliseconds it took, a later line of a key standing over an earlier;
-/// lines that do not read are left out.
-pub fn slow_keys(text: &str) -> HashMap<String, u64> {
+/// The slow pipelines of a slow list's `text`, lines of a key, the
+/// milliseconds it took and, from a warm, the MiB its making took, a later
+/// line of a key standing over an earlier; lines that do not read are left
+/// out.
+pub fn slow_keys(text: &str) -> HashMap<String, (u64, u64)> {
     let mut slow = HashMap::new();
     for line in text.lines() {
         let mut words = line.split_whitespace();
         if let (Some(key), Some(ms)) = (words.next(), words.next())
             && let Ok(ms) = ms.parse::<u64>()
         {
-            slow.insert(key.to_owned(), ms);
+            let mib = words.next().and_then(|mib| mib.parse().ok()).unwrap_or(0);
+            slow.insert(key.to_owned(), (ms, mib));
         }
     }
     slow
+}
+
+/// The slow list's text of `slow`: a line a key, in key order, with its
+/// milliseconds and, when a warm saw it, the MiB its making took.
+fn slow_text(slow: &HashMap<String, (u64, u64)>) -> String {
+    let mut lines: Vec<(&String, &(u64, u64))> = slow.iter().collect();
+    lines.sort_unstable();
+    lines
+        .iter()
+        .fold(String::new(), |mut text, &(key, &(ms, mib))| {
+            let _ = if mib == 0 {
+                writeln!(text, "{key} {ms}")
+            } else {
+                writeln!(text, "{key} {ms} {mib}")
+            };
+            text
+        })
 }
 
 /// The folder the lists lie in: the pipeline library's, under the cache.
@@ -125,8 +145,10 @@ pub fn note_made(key: &str, ms: u64) {
         return;
     }
     let mut lists = lists();
-    if lists.slow.get(key).is_none_or(|&known| ms > known) {
-        lists.slow.insert(key.to_owned(), ms);
+    let known = lists.slow.get(key).copied();
+    if known.is_none_or(|(known, _)| ms > known) {
+        let mib = known.map_or(0, |(_, mib)| mib);
+        lists.slow.insert(key.to_owned(), (ms, mib));
         lists.changed = true;
     }
 }
@@ -146,12 +168,7 @@ pub fn save() {
         let _ = writeln!(text, "{key}");
         text
     });
-    let mut slow: Vec<(&String, &u64)> = lists.slow.iter().collect();
-    slow.sort_unstable();
-    let slow = slow.iter().fold(String::new(), |mut text, (key, ms)| {
-        let _ = writeln!(text, "{key} {ms}");
-        text
-    });
+    let slow = slow_text(&lists.slow);
     let written = std::fs::create_dir_all(&folder)
         .and_then(|()| std::fs::write(folder.join(EARLY), early))
         .and_then(|()| std::fs::write(folder.join(SLOW), slow));
@@ -165,19 +182,25 @@ pub fn save() {
 
 #[cfg(test)]
 mod tests {
-    use super::{early_keys, slow_keys};
+    use super::{early_keys, slow_keys, slow_text};
 
     /// An early list's keys, a line each, blank lines and spaces left out;
-    /// a slow list's later line of a key standing, lines that do not read
-    /// left out.
+    /// a slow list's later line of a key standing, a warm's memory kept
+    /// and lines that do not read left out; the slow list written reads
+    /// back the same.
     #[test]
     fn reads_lists() {
         let early = early_keys("aa11\n\n  bb22 \ncc33\n");
         assert_eq!(early.len(), 3);
         assert!(early.contains("bb22"));
-        let slow = slow_keys("aa11 1200\nbb22 x\ncc33\naa11 1500\ndd44 2000 extra\n");
-        assert_eq!(slow.len(), 2);
-        assert_eq!(slow.get("aa11"), Some(&1500));
-        assert_eq!(slow.get("dd44"), Some(&2000));
+        let slow =
+            slow_keys("aa11 1200\nbb22 x\ncc33\naa11 1500\ndd44 2000 extra\nee55 3000 700\n");
+        assert_eq!(slow.len(), 3);
+        assert_eq!(slow.get("aa11"), Some(&(1500, 0)));
+        assert_eq!(slow.get("dd44"), Some(&(2000, 0)));
+        assert_eq!(slow.get("ee55"), Some(&(3000, 700)));
+        let text = slow_text(&slow);
+        assert_eq!(text, "aa11 1500\ndd44 2000\nee55 3000 700\n");
+        assert_eq!(slow_keys(&text), slow);
     }
 }
