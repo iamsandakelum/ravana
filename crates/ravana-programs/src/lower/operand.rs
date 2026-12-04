@@ -1,15 +1,38 @@
 //! Operands: the dwords an instruction's source fields give, read as 32 or
 //! 64 bits, and SCC as a bit; and results: what a vector instruction
 //! writes in the lanes its guard holds in, and code only those lanes run.
+//! A guarded VGPR write keeps the value it made before its select; a later
+//! vector instruction that reads only its own lane, under a guard whose
+//! lanes all ran that write, in the same loops or more, takes that value,
+//! and every other reader the select.
+
+use std::collections::BTreeSet;
 
 use super::attempt::{Attempt, Form, UNDEFINED};
 use super::flow::MASK_AS_DATA;
 use super::ordered::EXITING_WAVE;
 use crate::dxil::{self, Binary};
-use crate::front::ir::Op;
+use crate::front::ir::{Op, Program, Value};
+use crate::hash::FastSet;
+use crate::isa::Encoding;
 use crate::isa::effects::Register;
 use crate::isa::fields::{Field, NULL};
-use crate::lanes::bdd::Node;
+use crate::lanes::bdd::{Node, Store};
+
+/// The most pairs of nodes [`within`] looks at before it answers no.
+const WITHIN_BUDGET: usize = 4096;
+
+/// What a guarded VGPR write made before the lanes outside its guard were
+/// given their old value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Unchosen {
+    /// The value made.
+    pub(super) made: dxil::Value,
+    /// The write's guard.
+    pub(super) guard: Node,
+    /// The IR block it was made in.
+    pub(super) block: usize,
+}
 
 /// Why a special source such as `vccz`, `execz` or `lds_direct` is
 /// refused.
@@ -219,6 +242,11 @@ impl Attempt<'_> {
         if self.followed_mask(value) {
             return self.ballot_of(value);
         }
+        if register.is_vector()
+            && let Some(made) = self.unchosen_for(op, value)
+        {
+            return Ok(made);
+        }
         self.number(value)
     }
 
@@ -283,14 +311,114 @@ impl Attempt<'_> {
         let made = match guard {
             None => made,
             Some(guard) => {
+                if let Some(node) = self.own_lane_guard(op) {
+                    let unchosen = Unchosen {
+                        made,
+                        guard: node,
+                        block: self.site.block,
+                    };
+                    for &(written, value) in &op.writes {
+                        if written == register {
+                            self.unchosen.insert(value, unchosen);
+                        }
+                    }
+                }
                 let old = self.kept(op, register);
-                self.select(guard, made, old)
+                self.under_guard(guard, made, old)
             }
         };
         for &(written, value) in &op.writes {
             if written == register {
                 self.set(value, Form::Number(made));
             }
+        }
+    }
+
+    /// The guard of `op`, from the lane form, where `op` is a vector ALU
+    /// instruction that reads only its own lane (no DPP, no lane read,
+    /// permute or swizzle) and writes VGPRs, or a compare's or carry's mask,
+    /// whose bits outside the guard the lane form clears; none for any
+    /// other instruction, for an instruction every lane runs, for one
+    /// lowered away from its own place (as a whole-wave section's are), and
+    /// where the lane form's store overflowed.
+    fn own_lane_guard(&self, op: &Op) -> Option<Node> {
+        let site = self.site;
+        let in_place = self
+            .ir
+            .blocks
+            .get(site.block)
+            .and_then(|block| block.ops.get(site.op))
+            .is_some_and(|here| std::ptr::eq(here, op));
+        if !in_place {
+            return None;
+        }
+        let vector = matches!(
+            op.machine.encoding,
+            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vop3 | Encoding::Vop3p | Encoding::Vopc
+        );
+        let name = op.machine.name();
+        let other_lanes = name.contains("lane")
+            || name.starts_with("v_mbcnt")
+            || name.contains("permute")
+            || name.contains("swizzle");
+        let masks = op.machine.encoding == Encoding::Vopc
+            || name.starts_with("v_cmp")
+            || op.fields.carry.is_some();
+        let writes = masks || op.writes.iter().all(|&(written, _)| written.is_vector());
+        let plain = op.fields.modifiers.dpp.is_none() && self.enable.is_none();
+        if !vector || other_lanes || !writes || !plain || self.lanes.store.overflowed() {
+            return None;
+        }
+        self.lanes
+            .guards
+            .get(site.block)
+            .and_then(|guards| guards.get(site.op))
+            .copied()
+            .flatten()
+            .filter(|&node| node != Node::TRUE)
+    }
+
+    /// What the VGPR value `value` gives `op` without the select of its
+    /// guarded write: where `op` reads only its own lane, under a guard
+    /// every lane of which ran that write, the diagram says so within its
+    /// budget, and `op` lies in every loop the write lies in, the lanes the
+    /// select gave their old value cannot reach `op`'s result; none
+    /// otherwise.
+    fn unchosen_for(&mut self, op: &Op, value: Value) -> Option<dxil::Value> {
+        let unchosen = *self.unchosen.get(&value)?;
+        let reading = self.own_lane_guard(op)?;
+        if !within(&self.lanes.store, reading, unchosen.guard) {
+            return None;
+        }
+        if self.nests.is_empty() {
+            self.nests = loop_nests(self.ir, &self.place);
+        }
+        let nests = &self.nests;
+        let written = nests.get(unchosen.block)?;
+        let read = nests.get(self.site.block)?;
+        written
+            .iter()
+            .all(|header| read.contains(header))
+            .then_some(unchosen.made)
+    }
+
+    /// `made` in the lanes `guard` holds in, `old` in the others. Where
+    /// `made` is a float result's bits the choice is made between floats,
+    /// the old dword read as one, so that its float form is the choice and
+    /// a float reader takes it without converting it back.
+    fn under_guard(
+        &mut self,
+        guard: dxil::Value,
+        made: dxil::Value,
+        old: dxil::Value,
+    ) -> dxil::Value {
+        match self.out.module.bitcast_of(made) {
+            Some(float) if self.out.module.type_of(float) == self.out.types.float => {
+                let old = self.float_of(old);
+                let choice = self.select(guard, float, old);
+                self.bits_of(choice)
+            }
+            _ => self.select(guard, made, old),
         }
     }
 
@@ -375,4 +503,67 @@ const fn sign(constant: u32, signed: bool) -> u32 {
     } else {
         0
     }
+}
+
+/// Whether every lane `inner` holds in is one `outer` holds in, read from
+/// `store` without making a node; no where it cannot tell within
+/// [`WITHIN_BUDGET`] pairs of nodes.
+fn within(store: &Store, inner: Node, outer: Node) -> bool {
+    let mut seen: FastSet<(Node, Node)> = FastSet::default();
+    let mut pending = vec![(inner, outer)];
+    while let Some((a, b)) = pending.pop() {
+        if a == Node::FALSE || b == Node::TRUE || a == b {
+            continue;
+        }
+        if a == Node::TRUE || b == Node::FALSE || seen.len() >= WITHIN_BUDGET {
+            return false;
+        }
+        if !seen.insert((a, b)) {
+            continue;
+        }
+        let variable = store.variable(a).min(store.variable(b));
+        let (a_low, a_high) = store.cofactors(a, variable);
+        let (b_low, b_high) = store.cofactors(b, variable);
+        pending.push((a_low, b_low));
+        pending.push((a_high, b_high));
+    }
+    true
+}
+
+/// The headers of the loops each block of `ir` lies in, by block: each
+/// edge that does not go forward in the reverse postorder `place` closes a
+/// loop of its target and every block that reaches its source without
+/// passing the target; a block `place` leaves unreached lies in none.
+fn loop_nests(ir: &Program, place: &[usize]) -> Vec<BTreeSet<usize>> {
+    let reached = |block: usize| place.get(block).is_some_and(|&at| at != usize::MAX);
+    let mut nests = vec![BTreeSet::new(); ir.blocks.len()];
+    for (from, body) in ir.blocks.iter().enumerate() {
+        if !reached(from) {
+            continue;
+        }
+        for header in body.exit.successors() {
+            if !reached(header) || place[header] > place[from] {
+                continue;
+            }
+            let mut inside = BTreeSet::from([header]);
+            let mut pending = vec![from];
+            while let Some(block) = pending.pop() {
+                if inside.insert(block) {
+                    pending.extend(
+                        ir.blocks[block]
+                            .predecessors
+                            .iter()
+                            .copied()
+                            .filter(|&before| reached(before)),
+                    );
+                }
+            }
+            for block in inside {
+                if let Some(nest) = nests.get_mut(block) {
+                    nest.insert(header);
+                }
+            }
+        }
+    }
+    nests
 }

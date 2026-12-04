@@ -75,6 +75,14 @@ impl Module {
         }
     }
 
+    /// The value the instruction `value` reinterprets, if it is a bitcast.
+    pub(crate) fn bitcast_of(&self, value: Value) -> Option<Value> {
+        match self.op_of(value) {
+            Some(&Op::Cast(Cast::Bitcast, inner)) => Some(inner),
+            _ => None,
+        }
+    }
+
     /// `value` cut to `bits` bits, as an unsigned number.
     pub(super) const fn unsigned(value: i64, bits: u32) -> u64 {
         let raw = value.cast_unsigned();

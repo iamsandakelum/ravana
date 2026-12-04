@@ -565,7 +565,7 @@ unsafe extern "system" fn window_procedure(
 #[cfg(test)]
 mod tests {
     use std::ffi::c_void;
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::PoisonError;
 
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -576,9 +576,6 @@ mod tests {
 
     use super::{adopt, set_window_text_narrow, set_window_text_wide, shrink};
     use crate::{TRUE, caption};
-
-    /// Held by each test that makes a window the game's, one at a time.
-    static GAME: Mutex<()> = Mutex::new(());
 
     /// A hidden window taking ANSI text as the game's does, made on this
     /// thread.
@@ -620,7 +617,7 @@ mod tests {
     /// Ravana's stays; other windows take theirs.
     #[test]
     fn keeps_the_games_titles_out() {
-        let _game = GAME.lock().unwrap_or_else(PoisonError::into_inner);
+        let _game = caption::GAME.lock().unwrap_or_else(PoisonError::into_inner);
         let (game, other) = (hidden(), hidden());
         caption::adopt(game.expose_provenance());
         let ours = text(game);
@@ -649,7 +646,7 @@ mod tests {
     /// thread takes, not from the thread that counts the frames.
     #[test]
     fn shows_the_frame_rate_on_the_windows_thread() {
-        let _game = GAME.lock().unwrap_or_else(PoisonError::into_inner);
+        let _game = caption::GAME.lock().unwrap_or_else(PoisonError::into_inner);
         let game = hidden();
         unsafe { adopt(HWND(game), false) };
         caption::show_rate(30.0, 3408.4);
@@ -669,7 +666,7 @@ mod tests {
     /// sent another.
     #[test]
     fn window_procedure_keeps_the_title() {
-        let _game = GAME.lock().unwrap_or_else(PoisonError::into_inner);
+        let _game = caption::GAME.lock().unwrap_or_else(PoisonError::into_inner);
         let game = hidden();
         unsafe { adopt(HWND(game), false) };
         let ours = text(game);

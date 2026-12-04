@@ -10,6 +10,7 @@ use super::cross::{crosses_halves, reads_console_lanes, reads_lanes};
 use super::exchange::{reserve_exchanges, reserve_mesh_pairs};
 use super::halves::{HALF, Halves, Numbers, Pairs, WIDE, Weighed, decide};
 use super::joined::IndexJoin;
+use super::operand::Unchosen;
 use super::options::{HostFacts, LowerModes, LowerSwitches};
 use super::order::{LdsOrder, lds_order, orders};
 use super::packed::{HalfRows, half_rows};
@@ -156,6 +157,12 @@ pub(super) struct Attempt<'a> {
     /// Why a vector compare could not make its lane's bit, by the result's
     /// low dword.
     pub(super) lane_failures: FastMap<Value, &'static str>,
+    /// What each guarded VGPR write that only its own lane read made before
+    /// its select, by the value written.
+    pub(super) unchosen: FastMap<Value, Unchosen>,
+    /// The headers of the loops each block lies in, by block, once a reader
+    /// of an unchosen value asks; empty before.
+    pub(super) nests: Vec<BTreeSet<usize>>,
     /// The phi made for each lane-mask join, by the join's value, in the
     /// order made.
     pub(super) mask_joins: Vec<(Value, dxil::Value)>,
@@ -257,9 +264,15 @@ pub(super) struct Attempt<'a> {
     /// The regions of the branches each lane takes its own way, made once
     /// asked for; none where a block leaves by an address in registers.
     pub(super) regions: OnceCell<Option<Regions>>,
+    /// Whether every thread of the group runs each block alike, made once
+    /// asked for; none where a block leaves by an address in registers.
+    pub(super) group_alike: OnceCell<Option<Vec<bool>>>,
     /// What a lane read after a whole-wave section takes of a lane that
     /// holds a reduction over the wave, by the read's site.
     pub(super) section_reads: FastMap<Site, Form>,
+    /// Whether each whole-wave section, by its start, is a minimum
+    /// waterfall's minimum, once asked.
+    pub(super) minima: FastMap<Site, bool>,
     /// The table entries a `glc` dword load reads a view for writing
     /// through, whose raw accesses for writing are globally coherent.
     pub(super) coherent: Vec<(Base, u32)>,
@@ -382,13 +395,17 @@ impl<'a> Attempt<'a> {
             needs: laid.needs,
             order: laid.order,
             regions: OnceCell::new(),
+            group_alike: OnceCell::new(),
             section_reads: FastMap::default(),
+            minima: FastMap::default(),
             blocks: vec![None; blocks],
             tails: vec![None; blocks],
             place: vec![usize::MAX; blocks],
             booleans: FastMap::default(),
             lane_bits: FastMap::default(),
             lane_failures: FastMap::default(),
+            unchosen: FastMap::default(),
+            nests: Vec::new(),
             mask_joins: Vec::new(),
             data_joins: Vec::new(),
             read_joins: FastSet::default(),
