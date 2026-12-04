@@ -6,8 +6,9 @@
 //! reference's cache in `[reference cache]`; `ravana-bench fuzz <game
 //! folder>`, damaged copies of them; and `ravana-bench probe <folder>`,
 //! every DXIL program there run on the card for what it stores or how long
-//! it takes; and `ravana-bench shots`, the pictures of a run judged against
-//! a baseline run's by the rules of plan 3.3.
+//! it takes; `ravana-bench shots`, the pictures of a run judged against a
+//! baseline run's by the rules of plan 3.3; and `ravana-bench frames`, the
+//! measure window of a scene's runs as rows of plan 3.4's table.
 
 #![allow(
     clippy::print_stdout,
@@ -16,6 +17,7 @@
 )]
 
 mod corpus;
+mod frames;
 mod fuzz;
 mod guards;
 mod lowering;
@@ -42,9 +44,10 @@ fn main() -> ExitCode {
         Some("fuzz") if args.len() == 2 => fuzz::run(std::path::Path::new(&args[1])),
         Some("probe") if args.len() == 2 => probe::run(std::path::Path::new(&args[1])),
         Some("shots") => shots::run(&args[1..]),
+        Some("frames") => frames::run(&args[1..]),
         _ => {
             eprintln!(
-                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench corpus <game folder> [reference cache] | ravana-bench fuzz <game folder> | ravana-bench probe <folder> | ravana-bench shots <kind> <baseline folder> <candidate folder> [options]"
+                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench corpus <game folder> [reference cache] | ravana-bench fuzz <game folder> | ravana-bench probe <folder> | ravana-bench shots <kind> <baseline folder> <candidate folder> [options] | ravana-bench frames --window <from>-<to> <run folder>..."
             );
             return ExitCode::FAILURE;
         }
