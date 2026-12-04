@@ -27,7 +27,8 @@ use crate::resource::copies::{Ask, DEPTH_STENCIL, RENDER_TARGET, copy_of};
 use crate::resource::formats::{ResourceDescription, linear, read_format, typeless};
 use crate::resource::objects::create_at;
 use crate::resource::targets::{
-    DEPTH_READ, DEPTH_WRITE, Target, depth_format, depth_state, in_ring, target_format, target_view,
+    DEPTH_READ, DEPTH_WRITE, Shape, Target, depth_format, depth_state, fit, in_ring, target_format,
+    target_view, whole,
 };
 
 /// Target formats: a typed copy keeps its own, a stand-in's among them; a
@@ -803,4 +804,140 @@ fn alias_copies_fill_placed_textures() {
     drop((written, placed));
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(writer, 0x10) };
     assert_eq!(unsafe { release(writer) }, 0);
+}
+
+/// Target views fit their copies, with shapes of our own: whole views
+/// take the kind each shape needs; a 2D view of an array is its first
+/// slice; slices past the end are cut, a first slice or level past it
+/// refused; kinds of another dimension or samples are refused; a colour
+/// view's plane is the first, and a depth view keeps a read-only stencil
+/// only for a format with stencil.
+#[test]
+fn target_views_fit_their_shapes() {
+    let flat = Shape {
+        dimension: 3,
+        samples: 1,
+        slices: 1,
+        levels: 4,
+    };
+    let array = Shape { slices: 6, ..flat };
+    let sampled = Shape {
+        samples: 4,
+        levels: 1,
+        ..flat
+    };
+    let volume = Shape {
+        dimension: 4,
+        slices: 8,
+        ..flat
+    };
+    assert_eq!(whole(28, flat, false), Some([28, 4, 0, 0, 0, 0]));
+    assert_eq!(whole(40, flat, true), Some([40, 3, 0, 0, 0, 0]));
+    assert_eq!(whole(28, array, false), Some([28, 5, 0, 0, 6, 0]));
+    assert_eq!(whole(40, array, true), Some([40, 4, 0, 0, 0, 6]));
+    assert_eq!(whole(28, sampled, false), Some([28, 6, 0, 0, 0, 0]));
+    assert_eq!(
+        whole(
+            28,
+            Shape {
+                slices: 2,
+                ..sampled
+            },
+            false
+        ),
+        Some([28, 7, 0, 2, 0, 0])
+    );
+    assert_eq!(whole(28, volume, false), Some([28, 8, 0, 0, u32::MAX, 0]));
+    assert_eq!(whole(40, volume, true), None);
+    assert_eq!(
+        fit([28, 4, 2, 1, 0, 0], array, false),
+        Some([28, 5, 2, 0, 1, 0])
+    );
+    assert_eq!(
+        fit([40, 3, 0, 1, 0, 0], array, true),
+        Some([40, 4, 0, 1, 0, 1])
+    );
+    assert_eq!(fit([28, 4, 4, 0, 0, 0], flat, false), None);
+    assert_eq!(
+        fit([28, 5, 0, 4, 10, 0], array, false),
+        Some([28, 5, 0, 4, 2, 0])
+    );
+    assert_eq!(fit([28, 5, 0, 6, 1, 0], array, false), None);
+    assert_eq!(
+        fit([28, 5, 0, 1, 0, 0], array, false),
+        Some([28, 5, 0, 1, 5, 0])
+    );
+    assert_eq!(fit([28, 4, 0, 0, 0, 0], sampled, false), None);
+    assert_eq!(fit([28, 6, 0, 0, 0, 0], flat, false), None);
+    assert_eq!(fit([28, 8, 0, 0, 0, 0], flat, false), None);
+    assert_eq!(fit([28, 1, 0, 0, 0, 0], flat, false), None);
+    assert_eq!(
+        fit([28, 4, 1, 1, 0, 0], flat, false),
+        Some([28, 4, 1, 0, 0, 0])
+    );
+    assert_eq!(
+        fit([28, 8, 1, 2, u32::MAX, 0], volume, false),
+        Some([28, 8, 1, 2, u32::MAX, 0])
+    );
+    assert_eq!(
+        fit([28, 8, 1, 2, 9, 0], volume, false),
+        Some([28, 8, 1, 2, 2, 0])
+    );
+    assert_eq!(
+        fit([40, 3, 3, 0, 0, 0], flat, true),
+        Some([40, 3, 1, 0, 0, 0])
+    );
+    assert_eq!(
+        fit([45, 3, 3, 0, 0, 0], flat, true),
+        Some([45, 3, 3, 0, 0, 0])
+    );
+}
+
+/// On the card, a colour view of a texture made without render targets
+/// is left out, and a 2D colour view the title described for an array's
+/// copy is made of its first slice.
+#[test]
+fn target_views_fit_their_copies() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let plain = resource(0x7730_0000_0000, 28, 0, 3);
+    let layered = ResourceDescription {
+        depth_or_array: 4,
+        ..square(28, RENDER_TARGET)
+    };
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            0x7730_0010_0000,
+            &raw const layered,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let mut slots = [0_u64; 2 * 5];
+    let base = slots.as_mut_ptr().expose_provenance();
+    let null = std::ptr::null_mut();
+    let described = [28_u32, 4, 0, 0, 0, 0];
+    unsafe { render_target(null, plain, std::ptr::null(), base) };
+    unsafe { render_target(null, out, &raw const described, base + 40) };
+    assert!(view(host, base, TARGET_TAG).is_none());
+    let Some(first) = view(host, base + 40, TARGET_TAG) else {
+        panic!("no view of an array's copy");
+    };
+    assert!(first.copy.is_some());
+    drop(first);
+    for object in [plain, out] {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { method(object, 0x10) };
+        assert_eq!(unsafe { release(object) }, 0);
+    }
 }

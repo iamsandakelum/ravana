@@ -216,6 +216,8 @@ impl Host {
     /// made.
     pub fn on(adapter: Option<&IDXGIAdapter1>) -> Result<Self, GraphicsError> {
         failure::note_timeout_policy();
+        let kept = crate::removal::turn_on();
+        tracing::info!(target: "d3d12", kept, "the device's removal records");
         let chosen = adapter.and_then(|adapter| match device_on(Some(adapter)) {
             Ok(device) => Some(device),
             Err(error) => {
@@ -248,9 +250,10 @@ impl Host {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         };
-        let queue = check("CreateCommandQueue", unsafe {
+        let queue: ID3D12CommandQueue = check("CreateCommandQueue", unsafe {
             device.CreateCommandQueue(&raw const direct)
         })?;
+        crate::removal::name(&queue, || String::from("the host queue"));
         let submit_fence = check("CreateFence", unsafe {
             device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
         })?;

@@ -282,6 +282,17 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             side.refused.store(true, Ordering::Release);
             return None;
         };
+        crate::removal::name(&texture, || {
+            let shape = state.description();
+            format!(
+                "copy of the title texture at {:#x}, {}x{}x{} in format {}",
+                state.address(),
+                shape.width,
+                shape.height,
+                shape.depth_or_array,
+                shape.format
+            )
+        });
         let copy = PcTexture {
             texture,
             state: AtomicU32::new(initial),
@@ -460,7 +471,8 @@ pub fn clear_of(clear: [u32; 5], flags: u32, stands_in: impl Fn(u32) -> bool) ->
 /// creation `state` with `clear` where the copy renders or holds depth:
 /// committed in the card's own memory, made resident and mapped before it
 /// is named. The texture, its host format and the state it is in; none,
-/// warned of, when the host refuses.
+/// warned of with the host's error, when the host refuses, and the run
+/// ended when it refused for a lost device.
 fn make_texture(
     host: &Host,
     description: &ResourceDescription,
@@ -510,9 +522,19 @@ fn make_texture(
             &raw mut made,
         )
     };
-    let Some(texture) = created.ok().and(made) else {
-        tracing::warn!(target: "d3d12", width = description.width, height = description.height, format, flags, "no host texture");
-        return None;
+    let texture = match (created, made) {
+        (Ok(()), Some(texture)) => texture,
+        (created, _) => {
+            crate::failure::if_lost(|| {
+                format!(
+                    "making a host texture of {}x{} in format {format}",
+                    description.width, description.height
+                )
+            });
+            let error = created.err().map_or(0, |error| error.code().0);
+            tracing::warn!(target: "d3d12", width = description.width, height = description.height, format, flags, error = format_args!("{error:#010x}"), "no host texture");
+            return None;
+        }
     };
     let resident = texture
         .cast::<ID3D12Pageable>()

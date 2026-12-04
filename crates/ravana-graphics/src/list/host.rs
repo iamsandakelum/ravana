@@ -34,6 +34,9 @@ const MOST_KEPT: usize = 512;
 /// depends on changes.
 static EPOCHS: AtomicU64 = AtomicU64::new(1);
 
+/// Lists made so far, which number them in the device's removal records.
+static LISTS_MADE: AtomicU64 = AtomicU64::new(0);
+
 /// Lists that have run and were reset, for the next title list.
 static IDLE: Mutex<Vec<HostList>> = Mutex::new(Vec::new());
 
@@ -177,6 +180,8 @@ impl HostList {
             device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
         })?;
         let newest = list.cast().ok();
+        let number = LISTS_MADE.fetch_add(1, Ordering::Relaxed);
+        crate::removal::name(&list, || format!("host list {number}"));
         Ok(Self {
             allocator,
             list,
