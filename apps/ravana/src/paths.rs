@@ -207,7 +207,7 @@ mod tests {
 │               in %LOCALAPPDATA%\\Ravana                                       │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Ravana writes only under its home             --home or RAVANA_HOME moves it │
-╰──────────────────────────────────────────────────────────────────────────────╯";
+╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯";
 
     /// A configuration with its home at [`HOME`], the game folder `named`
     /// and the settings file `source`.

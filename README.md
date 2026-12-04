@@ -240,7 +240,7 @@ the PC above:
 │ √ BCPack      tables imported and checked                                    │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 27 checks                               everything Ravana checks is in order │
-╰──────────────────────────────────────────────────────────────────────────────╯
+╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯
 ```
 
 </details>
@@ -329,7 +329,7 @@ game starts, so the game never waits for them while you play. A live panel shows
 │ workers ■■■■■■■■■■■■■■■■  16 of 16 building · 13.9 GiB of commit left        │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 4:18 elapsed · about 3:51 left      Ctrl+C here stops; the next warm goes on │
-╰──────────────────────────────────────────────────────────────────────────────╯
+╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯
 ```
 
 First every shader the game ships is translated on every core, about a minute
@@ -368,7 +368,7 @@ and the window becomes its panel:
 │ √ 00:07  saves ready                                                         │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 0:24 elapsed                           Ctrl+C here closes the game and saves │
-╰──────────────────────────────────────────────────────────────────────────────╯
+╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯
 ```
 
 The panel is drawn again a few times a second. The frames row traces the last
