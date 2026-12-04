@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
 
 use super::formats::{ResourceDescription, family, layout, pc_format};
-use super::objects::{Resource, is_resource};
+use super::objects::{Resource, description_at, is_resource};
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::memory::factory::{self, Buffer, Kind};
@@ -296,6 +296,19 @@ pub const fn host_flags(flags: u32) -> u32 {
     } else {
         kept
     }
+}
+
+/// The state the copy of the title texture at `resource` can take for the
+/// title's `state`, as [`initial_state`] keeps it for the copy's flags.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+pub unsafe fn legal_state(resource: usize, state: u32) -> u32 {
+    let flags =
+        unsafe { description_at(resource) }.map_or(0, |description| host_flags(description.flags));
+    initial_state(state, flags)
 }
 
 /// The state a copy starts in: the title's creation `state` with the PC's

@@ -49,10 +49,10 @@ impl Run {
     }
 
     /// Runs the lists in order on `host`'s queue and waits for them: each
-    /// first does what it asked of title memory, the title's own writes
-    /// into its placed descriptor heaps are followed, the copies' changes
-    /// are sent, each list runs behind its lead-in, and what shaders wrote
-    /// is brought back after them; then each does the writes it deferred,
+    /// first does what it asked of title memory, the title's own writes into
+    /// its placed descriptor heaps are followed, the copies' changes are
+    /// sent, each list runs behind its lead-in, and what shaders wrote is
+    /// brought back after them; then each does the writes it deferred,
     /// gives its upload memory back and goes to the pool. A signal or event
     /// the card refuses is logged and the submission goes on, as nothing
     /// waits for it then.

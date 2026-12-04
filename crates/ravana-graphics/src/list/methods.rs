@@ -20,9 +20,9 @@ use super::record::{
     set_viewports,
 };
 use super::state::{
-    dispatch, draw, set_compute_constant, set_compute_constants, set_compute_table,
-    set_compute_view, set_graphics_constant, set_graphics_constants, set_graphics_table,
-    set_graphics_view, set_index_buffer, set_pipeline, set_render_targets, set_vertex_buffers,
+    set_compute_constant, set_compute_constants, set_compute_table, set_compute_view,
+    set_graphics_constant, set_graphics_constants, set_graphics_table, set_graphics_view,
+    set_index_buffer, set_pipeline, set_render_targets, set_vertex_buffers,
 };
 use crate::object::{self, Kind, S_OK, SLOTS, Table, unwritten_slots};
 
@@ -203,9 +203,9 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[slot::GET_TYPE] = get_type as *const ();
     slots[slot::CLOSE] = close as *const ();
     slots[slot::RESET] = reset as *const ();
-    slots[slot::DRAW] = draw as *const ();
-    slots[slot::DRAW_INDEXED] = draw as *const ();
-    slots[slot::DISPATCH] = dispatch as *const ();
+    slots[slot::DRAW] = crate::draw::run::draw_instanced as *const ();
+    slots[slot::DRAW_INDEXED] = crate::draw::run::draw_indexed as *const ();
+    slots[slot::DISPATCH] = crate::draw::run::dispatch as *const ();
     slots[slot::COPY_BUFFER_REGION] = copy_buffer_region as *const ();
     slots[slot::COPY_TEXTURE_REGION] = copy_texture_region as *const ();
     slots[slot::COPY_RESOURCE] = copy_resource as *const ();
@@ -228,10 +228,11 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[slot::INDEX_BUFFER] = set_index_buffer as *const ();
     slots[slot::VERTEX_BUFFERS] = set_vertex_buffers as *const ();
     slots[slot::RENDER_TARGETS] = set_render_targets as *const ();
-    slots[in_layout(slot::EXECUTE_INDIRECT, newer)] = draw as *const ();
-    slots[in_layout(slot::DISPATCH_X, newer)] = dispatch as *const ();
-    slots[in_layout(slot::DISPATCH_MESH_X, newer)] = draw as *const ();
-    slots[in_layout(slot::DISPATCH_MESH, newer)] = draw as *const ();
+    slots[in_layout(slot::EXECUTE_INDIRECT, newer)] =
+        crate::draw::run::execute_indirect as *const ();
+    slots[in_layout(slot::DISPATCH_X, newer)] = crate::draw::run::dispatch_x as *const ();
+    slots[in_layout(slot::DISPATCH_MESH_X, newer)] = crate::draw::run::dispatch_mesh_x as *const ();
+    slots[in_layout(slot::DISPATCH_MESH, newer)] = crate::draw::run::dispatch_mesh as *const ();
     slots[slot::TOPOLOGY] = set_topology as *const ();
     slots[slot::VIEWPORTS] = set_viewports as *const ();
     slots[slot::SCISSORS] = set_scissors as *const ();

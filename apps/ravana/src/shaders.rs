@@ -18,7 +18,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use ravana_core::Config;
 use ravana_core::logging::banner;
-use ravana_core::progress::{self, Progress, Surface, Unit, bytes, duration, grouped};
+use ravana_core::panel::Surface;
+use ravana_core::progress::{self, Progress, Spec, Unit, bytes, duration, grouped};
 use ravana_programs::dxil::container::Kind;
 use ravana_programs::emit::translate::HostProgram;
 use ravana_shader::archive::{self, Record};
@@ -38,13 +39,23 @@ const ARCHIVE: &str = "shaders.rpf";
 const READ_CHUNK: u64 = 8 << 20;
 
 /// The census's stages, as the progress panel shows them.
-const STAGES: [(&str, Unit); 5] = [
-    ("Reading", Unit::Bytes),
-    ("Finding", Unit::Bytes),
-    ("Unpacking", Unit::Items),
-    ("Decoding", Unit::Items),
-    ("Translating", Unit::Items),
+const STAGES: [Spec; 5] = [
+    stage("Reading", Unit::Bytes),
+    stage("Finding", Unit::Bytes),
+    stage("Unpacking", Unit::Items),
+    stage("Decoding", Unit::Items),
+    stage("Translating", Unit::Items),
 ];
+
+/// A stage of the census named `name`, counting in `unit`.
+const fn stage(name: &'static str, unit: Unit) -> Spec {
+    Spec {
+        name,
+        unit,
+        did: "",
+        waits: "waiting",
+    }
+}
 
 /// The stack each worker gets: translation recurses through the blocks.
 const WORKER_STACK: usize = 64 << 20;
@@ -138,10 +149,10 @@ fn archive_path(config: &Config) -> Result<PathBuf> {
     Ok(crate::locate::game_dir(config)?.join(ARCHIVE))
 }
 
-/// The live panel on standard error, when it is a console and `plain`
-/// does not ask for lines.
-fn surface(plain: bool) -> Option<Surface> {
-    crate::terminal::progress(plain)
+/// The surface of the live panel on standard error: a console, or lines
+/// when there is none or `plain` asks for them.
+fn surface(plain: bool) -> Surface {
+    crate::terminal::live(plain)
 }
 
 /// Reads `path` whole, showing its progress on `stage`.
@@ -398,8 +409,10 @@ pub(crate) fn census(config: &Config, check: bool, plain: bool) -> Result<String
         .len();
     let progress = Progress::start(
         "Shader census",
-        format!("{ARCHIVE} · {}", bytes(size)),
+        &format!("{ARCHIVE} · {}", bytes(size)),
+        Vec::new(),
         &STAGES,
+        0,
         surface(plain),
     );
     let data = read(&path, &progress.stage(0))?;

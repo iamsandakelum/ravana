@@ -20,7 +20,7 @@ pub trait Copies {
     /// The card address of title `address` in the copy holding it, brought
     /// up to date over `length` bytes or to its end, with the bytes from
     /// `address` to the copy's end; none when no copy holds it.
-    fn find(&self, address: u64, length: u64) -> Option<(u64, u64)>;
+    fn find(&mut self, address: u64, length: u64) -> Option<(u64, u64)>;
 }
 
 /// The title address in a vertex or index buffer view's words.
@@ -35,7 +35,7 @@ const fn address(view: &View) -> u64 {
 pub fn vertex_views(
     views: &[View; VERTEX_SLOTS],
     slots: u32,
-    copies: &dyn Copies,
+    copies: &mut dyn Copies,
 ) -> Vec<D3D12_VERTEX_BUFFER_VIEW> {
     let count = usize::try_from(slots.bit_width()).unwrap_or(0);
     views
@@ -61,7 +61,7 @@ pub fn vertex_views(
 
 /// The view of the index buffer `view`, found in its copy and cut to what
 /// the copy holds, in the title's format; none when no copy covers it.
-pub fn index_view(view: &View, copies: &dyn Copies) -> Option<D3D12_INDEX_BUFFER_VIEW> {
+pub fn index_view(view: &View, copies: &mut dyn Copies) -> Option<D3D12_INDEX_BUFFER_VIEW> {
     let size = u64::from(view[2]);
     let (gpu, rest) = copies.find(address(view), size)?;
     Some(D3D12_INDEX_BUFFER_VIEW {
@@ -79,7 +79,7 @@ pub fn root_view(
     address: u64,
     constants: bool,
     limit: Option<u64>,
-    copies: &dyn Copies,
+    copies: &mut dyn Copies,
 ) -> Option<u64> {
     let most = if constants {
         ROOT_CBV_BYTES
@@ -99,7 +99,7 @@ mod tests {
     struct One;
 
     impl Copies for One {
-        fn find(&self, address: u64, _length: u64) -> Option<(u64, u64)> {
+        fn find(&mut self, address: u64, _length: u64) -> Option<(u64, u64)> {
             (0x1000..0x9000)
                 .contains(&address)
                 .then(|| (0x7000_0000 + address - 0x1000, 0x9000 - address))
@@ -126,7 +126,7 @@ mod tests {
         views[1] = view(0x3000, 0x100, 32);
         views[2] = view(0xA000, 0x100, 16);
         views[3] = view(0x8F00, 0x100, 12);
-        let made = vertex_views(&views, 0b1101, &One);
+        let made = vertex_views(&views, 0b1101, &mut One);
         assert_eq!(made.len(), 4);
         assert_eq!(
             (
@@ -142,7 +142,7 @@ mod tests {
             (made[3].BufferLocation, made[3].SizeInBytes),
             (0x7000_7F00, 0x100)
         );
-        assert_eq!(vertex_views(&views, 0, &One).len(), 0);
+        assert_eq!(vertex_views(&views, 0, &mut One).len(), 0);
     }
 
     /// Spec 06 3.7 step 5 and 3.6.4: an index buffer binds in its format or
@@ -150,18 +150,18 @@ mod tests {
     /// without a copy.
     #[test]
     fn binds_index_buffers_and_root_views() {
-        let made = index_view(&view(0x4000, 0x40, 42), &One).unwrap();
+        let made = index_view(&view(0x4000, 0x40, 42), &mut One).unwrap();
         assert_eq!(
             (made.BufferLocation, made.SizeInBytes, made.Format.0),
             (0x7000_3000, 0x40, 42)
         );
-        assert!(index_view(&view(0xA000, 0x40, 42), &One).is_none());
-        assert_eq!(root_view(0x2000, false, None, &One), Some(0x7000_1000));
-        assert_eq!(root_view(0x2000, true, None, &One), Some(0x7000_1000));
+        assert!(index_view(&view(0xA000, 0x40, 42), &mut One).is_none());
+        assert_eq!(root_view(0x2000, false, None, &mut One), Some(0x7000_1000));
+        assert_eq!(root_view(0x2000, true, None, &mut One), Some(0x7000_1000));
         assert_eq!(
-            root_view(0x2000, false, Some(0x8000), &One),
+            root_view(0x2000, false, Some(0x8000), &mut One),
             Some(0x7000_1000)
         );
-        assert_eq!(root_view(0xA000, true, None, &One), None);
+        assert_eq!(root_view(0xA000, true, None, &mut One), None);
     }
 }

@@ -151,6 +151,12 @@ impl Row {
         self
     }
 
+    /// The row as lines for scripts and logs: on one line without a
+    /// graphic, then each line under it with its detail.
+    pub fn lines(&self) -> Vec<String> {
+        row_text(self)
+    }
+
     /// Its mark; `None` for free pieces.
     pub fn mark(&self) -> Option<Mark> {
         match self {
