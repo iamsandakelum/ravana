@@ -174,6 +174,14 @@ pub(crate) fn meter(line: &Line<'_>) -> Option<Meter> {
     None
 }
 
+/// When the presses start in `lines`: the seconds of the line saying so.
+pub(crate) fn presses_start(lines: &[Line<'_>]) -> Option<f64> {
+    lines
+        .iter()
+        .find(|line| line.message == OPENED)
+        .map(|line| line.seconds)
+}
+
 /// The meter of `log` between `from` and `to` seconds after the presses
 /// start: the seconds of frame times, each with its frame rate, and the
 /// other lines.
@@ -183,11 +191,7 @@ pub(crate) fn meter(line: &Line<'_>) -> Option<Meter> {
 /// Returns an error when the log never says the presses start.
 pub(crate) fn window(log: &str, (from, to): (f64, f64)) -> Result<(Vec<Second>, Vec<Meter>)> {
     let lines: Vec<Line<'_>> = log.lines().filter_map(line).collect();
-    let opened = lines
-        .iter()
-        .find(|line| line.message == OPENED)
-        .map(|line| line.seconds)
-        .context("the log never says the presses start")?;
+    let opened = presses_start(&lines).context("the log never says the presses start")?;
     let mut seconds = Vec::new();
     let mut others = Vec::new();
     let mut last_times = None;
@@ -389,7 +393,7 @@ fn shown(name: &str, row: &Row) -> String {
 /// # Errors
 ///
 /// Returns an error when the folder holds none.
-fn game_log(run: &Path) -> Result<PathBuf> {
+pub(crate) fn game_log(run: &Path) -> Result<PathBuf> {
     let mut logs: Vec<PathBuf> = std::fs::read_dir(run)
         .with_context(|| format!("reading {}", run.display()))?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
