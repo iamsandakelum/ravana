@@ -146,7 +146,7 @@ impl Run {
             lead.recycle();
         }
         let bringing_back = Instant::now();
-        crate::memory::back::after(host, &plan);
+        crate::memory::back::after(host, plan);
         costs::add(Cost::CopyBack, bringing_back.elapsed(), 0);
         for &index in &self.order {
             if let Some(side) = self.sides.get(index) {

@@ -814,7 +814,7 @@ fn the_host_device_writes_back_what_shaders_wrote() {
     });
     let near = usize::try_from(offset).unwrap_or(0) + 5000;
     title[near] = 0x77;
-    crate::memory::back::after(host, &plan);
+    crate::memory::back::after(host, plan);
     let place = usize::try_from(offset).unwrap_or(0) + 1000;
     assert_eq!(title[place..place + 16], written);
     assert_eq!(
@@ -846,7 +846,7 @@ fn the_host_device_writes_back_copies_without_card_sides() {
     let shader = std::ptr::with_exposed_provenance_mut::<u8>(copy.buffer().cpu + 71_000);
     unsafe { shader.write_bytes(0xD5, 8) };
     title[72_000] = 0x99;
-    crate::memory::back::after(host, &plan);
+    crate::memory::back::after(host, plan);
     assert_eq!(title[71_000..71_008], [0xD5; 8]);
     assert_eq!(
         (title[70_999], title[71_008], title[72_000]),
@@ -882,12 +882,12 @@ fn declarations_go_with_their_lists() {
     first.declare_written(&copy, start + 4096, 256);
     assert_eq!(first.declared().len(), 1);
     let plan = crate::memory::back::before(host, second.declared().to_vec());
-    crate::memory::back::after(host, &plan);
+    crate::memory::back::after(host, plan);
     assert_eq!(copy.pending(), [(4096, 4352)]);
     let plan = crate::memory::back::before(host, first.declared().to_vec());
     let shader = std::ptr::with_exposed_provenance_mut::<u8>(copy.buffer().cpu + 4200);
     unsafe { shader.write_bytes(0xAB, 4) };
-    crate::memory::back::after(host, &plan);
+    crate::memory::back::after(host, plan);
     let landed: Vec<u8> = (4198..4206)
         .map(|index| unsafe { title.as_ptr().wrapping_add(index).read_volatile() })
         .collect();
@@ -895,6 +895,54 @@ fn declarations_go_with_their_lists() {
     assert_eq!(copy.pending(), [] as [(u64, u64); 0]);
     first.recycle();
     second.recycle();
+}
+
+/// Spec 01 3.11 step 5 on the card: each byte is snapshotted once. One
+/// list declares the same 1 MiB of a copy without a card side a thousand
+/// times and a range overlapping it once; the submission takes one
+/// snapshot of the joined range. A "shader" write of 8 bytes reaches title
+/// memory with the title's own byte beside it kept, and only its 64 KiB
+/// piece is counted as copied back; nothing written, nothing is.
+#[test]
+fn each_byte_is_snapshotted_once() {
+    use crate::output::costs::{self, Cost};
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 2_usize << 20;
+    let title = vec![0x44_u8; length];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let copy = one_sided(host, start, length as u64);
+    assert_eq!(copy.refresh(start, length as u64), length as u64);
+    let Ok(mut list) = crate::list::host::HostList::fresh(host) else {
+        panic!("no PC list");
+    };
+    for _ in 0..1_000 {
+        list.declare_written(&copy, start, 1 << 20);
+    }
+    list.declare_written(&copy, start + (1 << 19), 1 << 20);
+    let back = Cost::CopyBack as usize;
+    let _ = costs::take();
+    let plan = crate::memory::back::before(host, list.declared().to_vec());
+    assert_eq!(plan.snapshots(), 1);
+    crate::memory::back::after(host, plan);
+    assert_eq!(costs::take().bytes[back], 0);
+    list.declare_written(&copy, start, 1 << 20);
+    let plan = crate::memory::back::before(host, list.declared().to_vec());
+    let shader = std::ptr::with_exposed_provenance_mut::<u8>(copy.buffer().cpu + 300_000);
+    unsafe { shader.write_bytes(0x9D, 8) };
+    crate::memory::back::after(host, plan);
+    assert_eq!(costs::take().bytes[back], 64 << 10);
+    let landed: Vec<u8> = (299_999..300_009)
+        .map(|index| unsafe { title.as_ptr().wrapping_add(index).read_volatile() })
+        .collect();
+    assert_eq!(
+        landed,
+        [0x44, 0x9D, 0x9D, 0x9D, 0x9D, 0x9D, 0x9D, 0x9D, 0x9D, 0x44]
+    );
+    list.recycle();
 }
 
 /// A copy of the `length` bytes of title memory at `start` with no card

@@ -423,6 +423,34 @@ impl Copy {
             .map(|buffer| buffer.gpu)
     }
 
+    /// Puts the PC side's bytes from offset `from` to `to` into `out` in
+    /// place of what it held; nothing without a PC mapping.
+    pub fn hold_into(&self, from: u64, to: u64, out: &mut Vec<u8>) {
+        out.clear();
+        let (Ok(offset), Ok(bytes)) = (
+            usize::try_from(from),
+            usize::try_from(to.saturating_sub(from)),
+        ) else {
+            return;
+        };
+        if self.buffer.cpu == 0 {
+            return;
+        }
+        let at = std::ptr::with_exposed_provenance::<u8>(self.buffer.cpu + offset);
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(at, bytes) });
+    }
+
+    /// Whether the PC side's bytes from offset `from` are still those of
+    /// `before`; yes without a PC mapping.
+    pub fn unchanged(&self, from: u64, before: &[u8]) -> bool {
+        let (Ok(offset), true) = (usize::try_from(from), self.buffer.cpu != 0) else {
+            return true;
+        };
+        let at = std::ptr::with_exposed_provenance::<u8>(self.buffer.cpu + offset);
+        let now = unsafe { std::slice::from_raw_parts(at, before.len()) };
+        now == before
+    }
+
     /// The PC side's bytes from offset `from` to `to`; none without a PC
     /// mapping.
     pub fn held(&self, from: u64, to: u64) -> Vec<u8> {
