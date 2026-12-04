@@ -180,7 +180,52 @@ impl<'a> Attempt<'a> {
                 }
             }
         }
+        self.read_from_heap(site, &read, &mut forms);
         forms
+    }
+
+    /// Gives each dword of the descriptor load at `site` that `read` says
+    /// is read as a number and nothing else gave in `forms` the title's own
+    /// dword from its heap, where the load's table has one.
+    fn read_from_heap(&mut self, site: Site, read: &[bool], forms: &mut [Form]) {
+        let unmade = |form: &Form| matches!(form, Form::Missing(reason) if *reason == AS_DATA);
+        let wanted = forms
+            .iter()
+            .zip(read)
+            .any(|(form, &read)| read && unmade(form));
+        let count = u8::try_from(forms.len()).unwrap_or(u8::MAX);
+        if wanted && let Some(words) = self.heap_dwords(site, count) {
+            for ((form, &read), word) in forms.iter_mut().zip(read).zip(words) {
+                if read && unmade(form) {
+                    *form = Form::Number(word);
+                }
+            }
+        }
+    }
+
+    /// The `count` dwords the descriptor load at `site` reads, as the title
+    /// wrote them into its heap: from title memory at the title address of
+    /// the load's table, which the host gives for its root slot, past the
+    /// tracked offset and the computed part; none where the load's base is
+    /// no table or resource heap, or the computed part is missing.
+    fn heap_dwords(&mut self, site: Site, count: u8) -> Option<Vec<dxil::Value>> {
+        let address = *self.trace.accesses.get(&site)?;
+        let Base::Parameter(place) = address.base else {
+            return None;
+        };
+        let parameter = *self.native.layout.get(place)?;
+        if !matches!(parameter.kind, RootKind::Table | RootKind::ResourceHeap) {
+            return None;
+        }
+        let slot = u32::from(parameter.slot);
+        let low = self.host_word(HostWord::TableAddressLow, slot, 0);
+        let high = self.host_word(HostWord::TableAddressHigh, slot, 0);
+        let mut byte = self.int(address.offset);
+        if let Some(computed) = address.computed {
+            let computed = self.number(computed).ok()?;
+            byte = self.binary(Binary::Add, byte, computed);
+        }
+        Some(self.title_dwords([low, high], byte, count))
     }
 
     /// The table's root slot and the dword the descriptor load at `site`
@@ -236,19 +281,34 @@ impl<'a> Attempt<'a> {
             }
         }
         let mut read = vec![false; op.writes.len()];
-        for other in self.ir.blocks.iter().flat_map(|block| &block.ops) {
-            for &(register, value) in &other.reads {
-                let Some(&(_, place)) = origin.iter().find(|&&(known, _)| known == value) else {
-                    continue;
-                };
-                if !descriptor_operand(other, register)
-                    && let Some(slot) = read.get_mut(place)
-                {
-                    *slot = true;
+        for (block, code) in self.ir.blocks.iter().enumerate() {
+            for (at, other) in code.ops.iter().enumerate() {
+                let site = Site { block, op: at };
+                for &(register, value) in &other.reads {
+                    let Some(&(_, place)) = origin.iter().find(|&&(known, _)| known == value)
+                    else {
+                        continue;
+                    };
+                    let number =
+                        !descriptor_operand(other, register) || self.address_base(site, other);
+                    if number && let Some(slot) = read.get_mut(place) {
+                        *slot = true;
+                    }
                 }
             }
         }
         read
+    }
+
+    /// Whether `op`, at `site`, is a scalar load the trace places in title
+    /// memory by address, so that the SGPRs of its base hold an address.
+    fn address_base(&self, site: Site, op: &Op) -> bool {
+        op.machine.name().starts_with("s_load_")
+            && self
+                .trace
+                .accesses
+                .get(&site)
+                .is_some_and(|address| address.base == Base::Memory)
     }
 
     /// What the descriptor the load at `load` reads from its dword `first`
