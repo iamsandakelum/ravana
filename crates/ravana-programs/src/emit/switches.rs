@@ -1,8 +1,9 @@
 //! The emitter's switches as text sets them: how far a program is tidied
 //! and which shortcuts the lowering takes, how many rounds a loop runs
 //! before the program gives it up, how far barriers wait, and which forms
-//! the ladder tries. A number is decimal or `0x` hexadecimal, spaces
-//! around it ignored.
+//! the ladder tries; the lowering's and the ladder's switches read by
+//! name, and the float forms a host takes. A number is decimal or `0x`
+//! hexadecimal, spaces around it ignored.
 
 use crate::dxil::Passes;
 use crate::dxil::container::Kind;
@@ -108,8 +109,10 @@ impl LoopLimit {
 /// The lowering's switches as `read` gives each one's text by name:
 /// `RAVANA_SHADER_OPT` the optimisation; `RAVANA_STRICT_JOINS` and
 /// `RAVANA_MESH_OUTPUT_STRICT` on at any value; `RAVANA_F16_NEAREST`,
-/// `RAVANA_EARLY_DEPTH` and `RAVANA_FILTER_3D` on at `1`. The loop limit
-/// keeps its default, as only a diagnostics build reads it.
+/// `RAVANA_EARLY_DEPTH`, `RAVANA_FILTER_3D` and `RAVANA_FIRSTLANE_OWN` on
+/// at `1`; `RAVANA_GROUP_SYNC` how far barriers wait; the atomics of loops
+/// fenced unless `RAVANA_LDS_LOOP_ATOMICS` is `0`. The loop limit keeps
+/// its default, as only a diagnostics build reads it.
 pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
     let one = |name: &str| read(name).as_deref() == Some("1");
     LowerSwitches {
@@ -119,7 +122,23 @@ pub fn lower_switches(read: impl Fn(&str) -> Option<String>) -> LowerSwitches {
         early_depth: early_depth_switch(read("RAVANA_EARLY_DEPTH").as_deref()),
         filter_3d: one("RAVANA_FILTER_3D"),
         mesh_output_strict: read("RAVANA_MESH_OUTPUT_STRICT").is_some(),
+        group_sync: GroupSync::parse(read("RAVANA_GROUP_SYNC").as_deref()),
+        loop_atomics: read("RAVANA_LDS_LOOP_ATOMICS").as_deref() != Some("0"),
+        firstlane_own: one("RAVANA_FIRSTLANE_OWN"),
         ..LowerSwitches::default()
+    }
+}
+
+/// The ladder's switches as `read` gives each one's text by name:
+/// `RAVANA_WAVE_LOCAL`, `RAVANA_WAVE_WIDE` and `RAVANA_LOOPS_WAVE` as
+/// their settings read; the form without skips with scalars followed
+/// tried unless `RAVANA_WAVE_DEEP_SKIPS` is `0`.
+pub fn ladder_switches(read: impl Fn(&str) -> Option<String>) -> LadderSwitches {
+    LadderSwitches {
+        local: WaveLocal::parse(read("RAVANA_WAVE_LOCAL").as_deref()),
+        wide: WaveWide::parse(read("RAVANA_WAVE_WIDE").as_deref()),
+        deep_skips: read("RAVANA_WAVE_DEEP_SKIPS").as_deref() != Some("0"),
+        loops: LoopsWave::parse(read("RAVANA_LOOPS_WAVE").as_deref()),
     }
 }
 
@@ -282,8 +301,8 @@ fn number(text: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        GroupSync, LoopLimit, LoopsWave, Optimisation, WaveLocal, WaveWide, host_float,
-        lower_switches, rdna_float,
+        GroupSync, LadderSwitches, LoopLimit, LoopsWave, Optimisation, WaveLocal, WaveWide,
+        host_float, ladder_switches, lower_switches, rdna_float,
     };
     use crate::dxil::Passes;
     use crate::dxil::container::Kind;
@@ -369,8 +388,9 @@ mod tests {
 
     /// The lowering's switches read by name: the optimisation's number,
     /// strict joins and strict mesh outputs at any value, the 16-bit
-    /// rounding, early depth and the hand filter only at 1; nothing set
-    /// gives the defaults.
+    /// rounding, early depth, the hand filter and the host wave's own first
+    /// lane only at 1, the group sync as it reads, the atomics of loops
+    /// fenced but at 0; nothing set gives the defaults.
     #[test]
     fn reads_the_lowering_switches() {
         let none = lower_switches(|_| None);
@@ -385,9 +405,39 @@ mod tests {
         assert_eq!(set.optimisation.bits(), 3);
         assert!(set.strict_joins && set.mesh_output_strict);
         assert!(set.f16_nearest && set.early_depth && set.filter_3d);
+        assert!(set.firstlane_own && set.loop_atomics);
+        assert_eq!(set.group_sync, GroupSync::Partly);
         let other = lower_switches(|name| (name != "RAVANA_SHADER_OPT").then(|| String::from("2")));
         assert!(!other.f16_nearest && !other.early_depth && !other.filter_3d);
-        assert!(other.strict_joins);
+        assert!(other.strict_joins && other.loop_atomics && !other.firstlane_own);
+        assert_eq!(other.group_sync, GroupSync::Every);
+        let off = lower_switches(|_| Some(String::from("0")));
+        assert!(!off.loop_atomics);
+        assert_eq!(off.group_sync, GroupSync::Fences);
+    }
+
+    /// The ladder's switches read by name: nothing set gives the defaults;
+    /// each set reads as its setting does, the deep skips off only at 0.
+    #[test]
+    fn reads_the_ladder_switches_by_name() {
+        assert_eq!(ladder_switches(|_| None), LadderSwitches::default());
+        let set = ladder_switches(|name| {
+            Some(String::from(match name {
+                "RAVANA_WAVE_LOCAL" => "idiom",
+                "RAVANA_LOOPS_WAVE" => "2",
+                _ => "0",
+            }))
+        });
+        let expected = LadderSwitches {
+            local: WaveLocal::Idiom,
+            wide: WaveWide::Never,
+            deep_skips: false,
+            loops: LoopsWave::Compute,
+        };
+        assert_eq!(set, expected);
+        let other = ladder_switches(|_| Some(String::from("1")));
+        assert_eq!(other.wide, WaveWide::Every);
+        assert!(other.deep_skips);
     }
 
     /// The host float forms: NVIDIA's all four exact bits by default, masked

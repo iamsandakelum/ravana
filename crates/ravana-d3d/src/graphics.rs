@@ -4,6 +4,7 @@
 
 use std::ffi::CString;
 use std::mem::ManuallyDrop;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BLEND_DESC, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD, D3D12_BLEND_ZERO,
@@ -72,6 +73,8 @@ pub struct GraphicsProgram {
     root_signature: ID3D12RootSignature,
     /// The pipeline.
     pipeline: ID3D12PipelineState,
+    /// How long the runtime and the driver took to create the pipeline.
+    created_in: Duration,
 }
 
 /// One part of a pipeline state stream, aligned as the runtime reads it.
@@ -353,11 +356,14 @@ impl GraphicsProgram {
             },
             ..Default::default()
         };
+        let started = Instant::now();
         let pipeline = unsafe { gpu.device().CreateGraphicsPipelineState(&raw const desc) };
+        let created_in = started.elapsed();
         drop(ManuallyDrop::into_inner(desc.pRootSignature));
         Ok(Self {
             root_signature,
             pipeline: check("CreateGraphicsPipelineState", pipeline)?,
+            created_in,
         })
     }
 
@@ -442,12 +448,21 @@ impl GraphicsProgram {
             SizeInBytes: size_of::<MeshStream>(),
             pPipelineStateSubobjectStream: (&raw const stream).cast_mut().cast(),
         };
+        let started = Instant::now();
         let pipeline = unsafe { device.CreatePipelineState(&raw const desc) };
+        let created_in = started.elapsed();
         drop(ManuallyDrop::into_inner(stream.root_signature.value));
         Ok(Self {
             root_signature,
             pipeline: check("CreatePipelineState", pipeline)?,
+            created_in,
         })
+    }
+
+    /// How long the runtime and the driver took to create the pipeline,
+    /// its programs compiled for the card among it.
+    pub fn created_in(&self) -> Duration {
+        self.created_in
     }
 
     /// The root signature.

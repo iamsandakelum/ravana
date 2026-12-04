@@ -6,6 +6,7 @@
 //! earlier translator.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ravana_d3d::probe::{Vendor, device_capabilities};
@@ -20,7 +21,7 @@ use ravana_programs::dxil::signature::{Component, Semantic};
 use ravana_programs::emit::binding::ROOT_SPACE;
 use ravana_programs::emit::console_signature;
 use ravana_programs::emit::feeder;
-use ravana_programs::emit::switches::{LadderSwitches, host_float, lower_switches, rdna_float};
+use ravana_programs::emit::switches::{host_float, ladder_switches, lower_switches, rdna_float};
 use ravana_programs::emit::translate::{HostProgram, Options, translate};
 use ravana_programs::fingerprint::fingerprint;
 use ravana_programs::lower::options::HostFacts;
@@ -56,7 +57,7 @@ impl Translator {
         let options = Options {
             host: gpu.map_or_else(HostFacts::default, host_facts),
             switches: lower_switches(|name| std::env::var(name).ok()),
-            ladder: LadderSwitches::default(),
+            ladder: ladder_switches(|name| std::env::var(name).ok()),
         };
         let cache = Cache::open(cache, &fingerprint(&options)).ok();
         Self { options, cache }
@@ -186,17 +187,19 @@ fn vertex_inputs(container: &[u8]) -> Result<Vec<VertexInput>> {
 /// Builds the pipeline of the translated program `program` alone on `gpu`:
 /// a compute program's own; a vertex or mesh program with a pixel program
 /// writing 0; a pixel program fed by a vertex program writing 0 to what it
-/// reads.
+/// reads. Gives how long the runtime and the driver took to create the
+/// pipeline; none for a geometry program, which is not built.
 ///
 /// # Errors
 ///
 /// Returns why the runtime or driver refuses it.
-pub(crate) fn build(gpu: &Gpu, program: &HostProgram) -> Result<()> {
+pub(crate) fn build(gpu: &Gpu, program: &HostProgram) -> Result<Option<Duration>> {
     let (parameters, samplers) = bound(program);
     let container = program.finished.container.as_slice();
-    match program.kind {
+    let created_in = match program.kind {
         Kind::Compute => {
-            ComputeProgram::from_dxil_sampled(gpu, container, &parameters, &samplers, true)?;
+            ComputeProgram::from_dxil_sampled(gpu, container, &parameters, &samplers, true)?
+                .created_in()
         }
         Kind::Vertex => {
             let pixel = feeder::plain_pixel();
@@ -208,7 +211,8 @@ pub(crate) fn build(gpu: &Gpu, program: &HostProgram) -> Result<()> {
                 &parameters,
                 &samplers,
                 true,
-            )?;
+            )?
+            .created_in()
         }
         Kind::Mesh => {
             let pixel = feeder::plain_pixel();
@@ -217,7 +221,8 @@ pub(crate) fn build(gpu: &Gpu, program: &HostProgram) -> Result<()> {
                 [container, &pixel.container],
                 (&parameters, &samplers),
                 true,
-            )?;
+            )?
+            .created_in()
         }
         Kind::Pixel => {
             let parsed = Container::parse(container)?;
@@ -231,9 +236,28 @@ pub(crate) fn build(gpu: &Gpu, program: &HostProgram) -> Result<()> {
                 &parameters,
                 &samplers,
                 true,
-            )?;
+            )?
+            .created_in()
         }
-        Kind::Geometry => {}
+        Kind::Geometry => return Ok(None),
+    };
+    Ok(Some(created_in))
+}
+
+/// Why `error` was raised, its causes after it unless the one before
+/// already ends with them, as the runtime's errors name their cause
+/// themselves.
+pub(crate) fn reason(error: &anyhow::Error) -> String {
+    let mut out = String::new();
+    for cause in error.chain() {
+        let text = cause.to_string();
+        if out.ends_with(&text) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(": ");
+        }
+        out.push_str(&text);
     }
-    Ok(())
+    out
 }
