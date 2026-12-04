@@ -1,13 +1,17 @@
 //! The console window.
 
 use std::io::Write as _;
+use std::time::Duration;
 
+use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::System::Console::{
     CONSOLE_FONT_INFOEX, CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, CTRL_BREAK_EVENT, CTRL_C_EVENT,
     ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetConsoleOutputCP,
-    GetConsoleScreenBufferInfo, GetCurrentConsoleFontEx, GetStdHandle, STD_ERROR_HANDLE,
-    STD_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
+    GetConsoleScreenBufferInfo, GetCurrentConsoleFontEx, GetStdHandle, INPUT_RECORD, KEY_EVENT,
+    ReadConsoleInputW, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    SetConsoleCtrlHandler, SetConsoleMode,
 };
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::BOOL;
 
 /// Code pages in which the console host draws box drawing two columns
@@ -157,4 +161,81 @@ unsafe extern "system" fn restore(_event: u32) -> BOOL {
 /// Shows the cursor and resets colours on standard error at once.
 pub fn restore_now() {
     let _ = std::io::stderr().write_all(b"\x1b[?25h\x1b[0m\n");
+}
+
+/// The characters of the keys pressed on standard input's console within
+/// `wait`, read as they go down and never echoed; Ctrl+C keeps its meaning,
+/// as the console takes it before any read. `None` when standard input is
+/// not a console or cannot be read.
+pub fn typed(wait: Duration) -> Option<Vec<char>> {
+    let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) }.ok()?;
+    let mut mode = CONSOLE_MODE(0);
+    unsafe { GetConsoleMode(input, &raw mut mode) }.ok()?;
+    let millis = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+    if unsafe { WaitForSingleObject(input, millis) } != WAIT_OBJECT_0 {
+        return Some(Vec::new());
+    }
+    let mut events = [INPUT_RECORD::default(); 16];
+    let mut read = 0_u32;
+    unsafe { ReadConsoleInputW(input, &mut events, &raw mut read) }.ok()?;
+    Some(
+        events
+            .iter()
+            .take(usize::try_from(read).unwrap_or(0))
+            .filter_map(typed_char)
+            .collect(),
+    )
+}
+
+/// The character `event` types, when it is a key going down that types
+/// one.
+fn typed_char(event: &INPUT_RECORD) -> Option<char> {
+    if u32::from(event.EventType) != KEY_EVENT {
+        return None;
+    }
+    let key = unsafe { event.Event.KeyEvent };
+    if !key.bKeyDown.as_bool() {
+        return None;
+    }
+    let unit = unsafe { key.uChar.UnicodeChar };
+    char::from_u32(u32::from(unit)).filter(|glyph| !glyph.is_control())
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Console::{
+        INPUT_RECORD, INPUT_RECORD_0, KEY_EVENT_RECORD, KEY_EVENT_RECORD_0,
+    };
+    use windows::core::BOOL;
+
+    use super::typed_char;
+
+    /// A key event typing `unit`, going down when `down`.
+    fn key(unit: u16, down: bool) -> INPUT_RECORD {
+        INPUT_RECORD {
+            EventType: 1,
+            Event: INPUT_RECORD_0 {
+                KeyEvent: KEY_EVENT_RECORD {
+                    bKeyDown: BOOL::from(down),
+                    uChar: KEY_EVENT_RECORD_0 { UnicodeChar: unit },
+                    ..KEY_EVENT_RECORD::default()
+                },
+            },
+        }
+    }
+
+    /// A key going down types its character, either case; going up, a
+    /// control character or a mouse event types none.
+    #[test]
+    fn keys_type_their_characters() {
+        assert_eq!(typed_char(&key(u16::from(b'l'), true)), Some('l'));
+        assert_eq!(typed_char(&key(u16::from(b'L'), true)), Some('L'));
+        assert_eq!(typed_char(&key(u16::from(b'l'), false)), None);
+        assert_eq!(typed_char(&key(3, true)), None);
+        let mouse = INPUT_RECORD {
+            EventType: 2,
+            ..INPUT_RECORD::default()
+        };
+        assert_eq!(typed_char(&mouse), None);
+    }
 }

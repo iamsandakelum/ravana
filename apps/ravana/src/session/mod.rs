@@ -1,8 +1,9 @@
 //! `ravana run` on a console: a live panel the launcher draws while the
 //! game runs, from what the game relays on a pipe of its own, the PC's
-//! figures and the launcher's own steps. The launcher is its one writer,
-//! and it outlives the game, so the panel stays as the run's summary
-//! however the game ended.
+//! figures and the launcher's own steps, with the game's log lines above
+//! it, which L in the console switches between warnings and errors and
+//! every line. The launcher is its one writer, and it outlives the game,
+//! so the panel stays as the run's summary however the game ended.
 
 mod catalogue;
 mod ending;
@@ -13,11 +14,11 @@ mod render;
 mod tests;
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead as _, BufReader, PipeReader, Write as _};
+use std::io::{BufRead as _, BufReader, IsTerminal as _, PipeReader, Write as _};
 use std::os::windows::io::{AsHandle as _, AsRawHandle as _, OwnedHandle};
 use std::path::Path;
 use std::process::{Child, ExitCode};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{JoinHandle, Thread};
@@ -66,12 +67,16 @@ const ERASE: u8 = 2;
 /// that the frame it leaves names it.
 const NAMING: Duration = Duration::from_secs(2);
 
+/// How long the reader of keys waits for one before it looks again whether
+/// the run is over.
+const KEY_WAIT: Duration = Duration::from_millis(100);
+
 /// What a run on a console is asked to do.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Options {
     /// Builds the pipelines not yet built before the game starts.
     pub(crate) warm: bool,
-    /// Prints every one of the game's log lines above the panel, not
+    /// Starts with every one of the game's log lines above the panel, not
     /// only its warnings and errors.
     pub(crate) verbose: bool,
     /// Ravana has its console to itself, so a run stopped by an error is
@@ -85,8 +90,6 @@ pub(crate) struct Options {
 struct Canvas<'a> {
     /// The console.
     surface: Surface,
-    /// Whether lines show above the panel.
-    verbose: bool,
     /// The file each frame is copied to, when asked.
     copy: Option<&'a File>,
 }
@@ -139,9 +142,9 @@ struct Painter {
 }
 
 impl Painter {
-    /// Starts drawing `shared` on `surface`, with room for lines above it
-    /// when `verbose`, writing each frame to `copy` too when given.
-    fn start(shared: &Arc<Shared>, surface: Surface, verbose: bool, copy: Option<&File>) -> Self {
+    /// Starts drawing `shared` on `surface`, writing each frame to `copy`
+    /// too when given.
+    fn start(shared: &Arc<Shared>, surface: Surface, copy: Option<&File>) -> Self {
         let state = Arc::new(AtomicU8::new(DRAWING));
         let copy = copy.and_then(|file| file.try_clone().ok());
         let thread = {
@@ -149,7 +152,7 @@ impl Painter {
             let state = Arc::clone(&state);
             std::thread::Builder::new()
                 .name(String::from("ravana panel"))
-                .spawn(move || paint(&shared, surface, &state, copy, verbose))
+                .spawn(move || paint(&shared, surface, &state, copy))
                 .ok()
         };
         *shared
@@ -208,13 +211,15 @@ fn sample(game: Option<&OwnedHandle>) -> Sample {
 }
 
 /// The painter's thread: samples the PC, draws the panel over its last
-/// frame when it changed, with the lines waiting above it, and copies it
-/// when asked; until told to stop.
-fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>, verbose: bool) {
+/// frame when it changed, with the lines waiting above it drawn by the kit
+/// to the console's width, and copies it when asked; until told to stop.
+fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>) {
     let mut copy = copy;
     let mut redraw = Redraw::default();
     let mut last: Vec<String> = Vec::new();
     let mut console = std::io::stderr();
+    let palette = surface.palette();
+    let glyphs = surface.glyphs();
     let _ = console.write_all(b"\x1b[?25l");
     loop {
         let asked = state.load(Ordering::Acquire);
@@ -233,14 +238,13 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
         let (lines, above, plain) = {
             let mut model = shared.model();
             model.sample(figures, now);
-            let above = model.take_raw(LINES_A_FRAME);
+            let above = model.take_above(LINES_A_FRAME, now);
             let mut view = View {
                 model: &model,
                 now,
                 columns,
                 rows,
-                palette: surface.palette(),
-                lines_above: verbose,
+                palette,
             };
             let lines = render::render(&view);
             let plain = copy.as_ref().map(|_| {
@@ -249,8 +253,12 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
             });
             (lines, above, plain)
         };
-        let glyphs = surface.glyphs();
         let lines: Vec<String> = lines.iter().map(|line| glyphs.draw(line)).collect();
+        let above: Vec<String> = above
+            .iter()
+            .flat_map(|entry| render::above(entry, columns, palette))
+            .map(|line| glyphs.draw(&line))
+            .collect();
         if lines != last || !above.is_empty() {
             let text = redraw.frame(&above, &lines, columns);
             let _ = console.write_all(text.as_bytes());
@@ -296,6 +304,29 @@ fn read_relay(shared: &Shared, pipe: PipeReader, done: &std::sync::mpsc::Sender<
         }
     }
     let _ = done.send(());
+}
+
+/// Reads the console's keys until `over`: each L or l switches the view
+/// above the panel, and the painter draws at once. Standard input that is
+/// not a console ends it.
+fn read_keys(shared: &Shared, over: &AtomicBool) {
+    while !over.load(Ordering::Acquire) {
+        let Some(typed) = ravana_sys::console::typed(KEY_WAIT) else {
+            return;
+        };
+        let presses = typed
+            .iter()
+            .filter(|key| key.eq_ignore_ascii_case(&'l'))
+            .count();
+        if presses > 0 {
+            let mut model = shared.model();
+            for _ in 0..presses {
+                model.switch();
+            }
+            drop(model);
+            shared.wake();
+        }
+    }
 }
 
 /// The graphics card the game will run on and its driver, in words.
@@ -352,7 +383,8 @@ fn restore_on_panic() {
 
 /// Prepares and starts the game with the live panel on `surface`, after
 /// building the pipelines not yet built unless asked not to; waits for it,
-/// and leaves the panel as the run's summary. An error stops the run in the
+/// and leaves the panel as the run's summary. While it runs, L in the
+/// console switches the view above the panel. An error stops the run in the
 /// panel, whose last frame is left with the error as its ending.
 ///
 /// # Errors
@@ -372,8 +404,8 @@ pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result
         ..Header::default()
     };
     let lines = Lines {
-        colour: matches!(surface, Surface::Console { colour: true, .. }),
         every: options.verbose,
+        key: std::io::stdin().is_terminal(),
     };
     let mut model = Model::new(header, Some(lines));
     model.window = if options.alone {
@@ -399,14 +431,29 @@ pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result
                 let _ = named.send(());
             });
     }
+    let over = Arc::new(AtomicBool::new(false));
+    let keys = if lines.key {
+        let shared = Arc::clone(&shared);
+        let over = Arc::clone(&over);
+        std::thread::Builder::new()
+            .name(String::from("ravana keys"))
+            .spawn(move || read_keys(&shared, &over))
+            .ok()
+    } else {
+        None
+    };
     let copy = std::env::var_os(COPY).and_then(|path| File::create(path).ok());
     let canvas = Canvas {
         surface,
-        verbose: options.verbose,
         copy: copy.as_ref(),
     };
-    let mut painter = Painter::start(&shared, canvas.surface, canvas.verbose, canvas.copy);
-    match play(config, &shared, &mut painter, canvas, options.warm, &log) {
+    let mut painter = Painter::start(&shared, canvas.surface, canvas.copy);
+    let played = play(config, &shared, &mut painter, canvas, options.warm, &log);
+    over.store(true, Ordering::Release);
+    if let Some(keys) = keys {
+        let _ = keys.join();
+    }
+    match played {
         Ok(code) => {
             painter.finish();
             eprintln!("Every line of the run is in {}", log.display());
@@ -456,7 +503,7 @@ fn play(
     if warm {
         painter.stop(false);
         let ahead = crate::warm::before_play(config, &game, true);
-        *painter = Painter::start(shared, canvas.surface, canvas.verbose, canvas.copy);
+        *painter = Painter::start(shared, canvas.surface, canvas.copy);
         let step = match ahead {
             Some(crate::warm::Ahead::Ready { ready, total }) => Step::Warmed(ready, total),
             Some(crate::warm::Ahead::Failed) => Step::WarmFailed,
@@ -525,7 +572,7 @@ fn start_game(
         .append(true)
         .open(log)
         .with_context(|| format!("opening {}", log.display()))?;
-    let mut command = crate::run::game_command(config, game, output, log);
+    let mut command = crate::run::game_command(config, game, output, log, false);
     command
         .env(relay::ENV, relay_end.as_raw_handle().addr().to_string())
         .stdout(written.try_clone()?)

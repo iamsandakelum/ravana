@@ -212,12 +212,14 @@ pub(crate) fn run(config: &Config, options: Options, alone: bool) -> Result<Exit
 /// Ravana's home and the game are, its build, the settings file read, the
 /// console to imitate, the `output` to make unless it makes its own, the
 /// `[graphics]` settings where Ravana's own environment does not set them,
-/// and the log `log` to write.
+/// the log `log` to write, and whether its lines on the console are in
+/// `colour`.
 pub(crate) fn game_command(
     config: &Config,
     game: &Prepared,
     output: Option<Output>,
     log: &Path,
+    colour: bool,
 ) -> Command {
     let mut command = Command::new(&game.image);
     command
@@ -228,6 +230,7 @@ pub(crate) fn game_command(
         .env("RAVANA_GAME_DIR", &game.game_dir)
         .env("RAVANA_GAME_FROM", crate::locate::origin(config))
         .env("RAVANA_CONSOLE", config.console.key())
+        .env(logging::COLOUR, if colour { "1" } else { "0" })
         .env_remove("RAVANA_WARM");
     match output {
         Some(output) => command.env("RAVANA_OUTPUT", output.key()),
@@ -246,9 +249,9 @@ pub(crate) fn game_command(
 }
 
 /// Prepares and starts the game, after building the pipelines not yet
-/// built for it unless `warm` is false, with its log lines as they come
-/// under a banner that names the `controls` in use; waits for it, and says
-/// how it ended.
+/// built for it unless `warm` is false, with its log lines as they come,
+/// coloured as the console takes, under a banner that names the `controls`
+/// in use; waits for it, and says how it ended.
 ///
 /// # Errors
 ///
@@ -269,7 +272,11 @@ fn plain(config: &Config, warm: bool, controls: &str) -> Result<ExitCode> {
     let log = config
         .logs_dir()
         .join(format!("game-{}.log", unix_seconds()));
-    let mut command = game_command(config, &game, output, &log);
+    let colour = matches!(
+        crate::terminal::surface(Stream::Error, false),
+        Surface::Console { colour: true, .. }
+    );
+    let mut command = game_command(config, &game, output, &log, colour);
     let Prepared {
         image: prepared,
         build,
