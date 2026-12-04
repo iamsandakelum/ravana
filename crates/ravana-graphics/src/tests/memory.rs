@@ -392,3 +392,21 @@ fn copies_without_card_sides_do_not_wait() {
     unregister(start, object);
     drop(memory);
 }
+
+/// Title copies go through the safe path: bytes copied between places in
+/// a buffer of our own land whole, overlapping ranges as if through a
+/// buffer between, and a copy from memory nothing maps is left out with
+/// its destination as it was.
+#[test]
+fn title_copies_go_through_the_safe_path() {
+    use crate::memory::copy::copy_title;
+    ravana_sys::safe::install();
+    let mut bytes: Vec<u8> = (0..=255).collect();
+    let base = u64::try_from(bytes.as_mut_ptr().expose_provenance()).unwrap();
+    assert!(copy_title(base + 128, base, 64));
+    assert_eq!(bytes[128..192], (0..64).collect::<Vec<u8>>()[..]);
+    assert!(copy_title(base + 8, base, 16));
+    assert_eq!(bytes[8..24], (0..16).collect::<Vec<u8>>()[..]);
+    assert!(!copy_title(base + 200, 0x1000, 16));
+    assert_eq!(bytes[200..216], (200..216).collect::<Vec<u8>>()[..]);
+}
