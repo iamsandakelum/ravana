@@ -473,6 +473,9 @@ fn blocks_written_again_rest_longer() {
     reported(a.0, a.1).unwrap();
     reported(b.0, b.1).unwrap();
     std::thread::sleep(Duration::from_millis(1_010));
+    reported(b.0, b.1).unwrap();
+    reported(a.0, a.1).unwrap();
+    assert!(!writable(b.0));
     poke(b.0 + 3, 3);
     std::thread::sleep(Duration::from_millis(10));
     reported(b.0, b.1).unwrap();

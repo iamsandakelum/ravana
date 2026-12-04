@@ -10,6 +10,7 @@
 
 pub mod ask;
 pub mod beside;
+pub mod combined;
 pub mod decode;
 pub mod fault;
 pub mod guards;
