@@ -1214,7 +1214,11 @@ pub(crate) mod tests {
             .map(|line| Glyphs::Square.draw(line))
             .collect();
         let text = square.join("\n");
-        let bottom = Glyphs::Square.draw(&panel::bottom(80, &PLAIN));
+        let bottom = panel::bottom(80, &PLAIN)
+            .iter()
+            .map(|line| Glyphs::Square.draw(line))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.starts_with(DRAWN), "{text}");
         assert!(text.ends_with(&format!("{TAIL}\n{bottom}")), "{text}");
         for line in &square {
@@ -1247,9 +1251,9 @@ pub(crate) mod tests {
     }
 
     /// A root parameter and an instruction of three dwords too long for
-    /// their line wrap under the text of status rows, framed at every width
-    /// a frame takes and compact from 40 columns, so that no line but a
-    /// row's first starts at the row's start.
+    /// their line wrap under the text of status rows, framed without the
+    /// credits at every width a frame takes and compact from 40 columns, so
+    /// that no line but a row's first starts at the row's start.
     #[test]
     fn long_rows_hang() {
         let mut rows = vec![root_row(&RootParameter {
@@ -1266,7 +1270,7 @@ pub(crate) mod tests {
             ]
         );
         let count = rows.len();
-        let sheet = Sheet::new(WORDS).block(rows);
+        let sheet = Sheet::new(WORDS).block(rows).credits(false);
         for columns in 40..=WIDEST + 1 {
             let lines: Vec<String> = if frame_width(columns).is_some() {
                 sheet

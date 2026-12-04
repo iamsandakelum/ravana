@@ -266,7 +266,9 @@ pub(crate) mod tests {
 │ » --plain     lines instead of panels, as when run from a script             │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 8 commands                           ravana COMMAND --help shows its options │
-└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘";
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+└──────────────────────────────────────────────────────────────────────────────┘";
 
     /// The help of ravana warm, as the mockup draws it.
     const WARM: &str = "\
@@ -288,7 +290,9 @@ pub(crate) mod tests {
 │               aside too                                                      │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 5 options of its own                  the options for every command work too │
-└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘";
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+└──────────────────────────────────────────────────────────────────────────────┘";
 
     /// Every help: the whole line's, then each command's.
     pub(crate) fn samples() -> Vec<Sheet> {
