@@ -112,13 +112,18 @@ fn bcpack(config: &Config, file: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// The folder downloads go into, each in a folder of its own.
+pub(crate) fn extras(config: &Config) -> PathBuf {
+    config.data_dir().join("redist")
+}
+
 /// The folder a download goes into, made if needed.
 ///
 /// # Errors
 ///
 /// Returns an error when the folder cannot be made.
 fn folder(config: &Config, name: &str) -> Result<PathBuf> {
-    let folder = config.data_dir().join("redist").join(name);
+    let folder = extras(config).join(name);
     config.create_dir(&folder)?;
     Ok(folder)
 }

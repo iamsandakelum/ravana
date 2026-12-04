@@ -153,22 +153,6 @@ pub(crate) fn shown(config: &Config) -> String {
     )
 }
 
-/// The game folder of `config`, where it came from and whether it holds
-/// the game, or how to show Ravana the game when none was found.
-pub(crate) fn described(config: &Config) -> String {
-    let Some(folder) = config.game_dir.as_deref() else {
-        return format!("none found: {FIX}");
-    };
-    match dump::check(folder) {
-        Ok(_) => format!("{} ({})", folder.display(), origin(config)),
-        Err(why) => format!(
-            "{} ({}; it does not hold the game: {why})",
-            folder.display(),
-            origin(config)
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -178,7 +162,7 @@ mod tests {
     use ravana_title::dump::TITLE_ID;
     use ravana_title::manifest::FILE_NAME;
 
-    use super::{FIX, Places, absolute, described, game_dir, missing, settle, shown};
+    use super::{FIX, Places, absolute, game_dir, missing, origin, settle, shown};
 
     /// Makes `folder` hold a minimal game: a manifest and an empty
     /// executable.
@@ -270,7 +254,7 @@ mod tests {
             let error = game_dir(&named).unwrap_err().to_string();
             assert!(error.contains(&format!("{from}, does not hold the game")));
             assert!(error.ends_with(&format!("it has no {FILE_NAME}")));
-            assert!(described(&named).contains("it does not hold the game"));
+            assert_eq!(origin(&named), from.to_string());
         }
     }
 
@@ -292,7 +276,7 @@ mod tests {
         settle(&mut kept, &places(tools.path(), tools.path()));
         assert_eq!(kept.game_dir.as_deref(), Some(listed.path()));
         assert_eq!(kept.game_from, Some(file));
-        assert!(described(&kept).ends_with("(named in ravana.toml)"));
+        assert!(shown(&kept).ends_with("(named in ravana.toml)"));
     }
 
     /// With no game anywhere, the error names each place looked in and says
@@ -321,7 +305,7 @@ mod tests {
             }),
             format!("no game found: {FIX}")
         );
-        assert!(described(&config(None, home.path())).starts_with("none found: put ravana.exe"));
+        assert_eq!(shown(&config(None, home.path())), "none found");
     }
 
     /// The write guard refuses the folder found beside ravana.exe exactly as

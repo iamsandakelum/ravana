@@ -84,7 +84,7 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             })
         }
         Command::Paths => {
-            print!("{}", paths::render(&config));
+            terminal::print(&paths::sheet(&config), Stream::Output, cli.plain)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Run { no_warm, verbose } => run::run(
