@@ -6,10 +6,13 @@
 //! on no cycle, and for a first-lane read one every lane of its console
 //! wave runs, is read so: the lane read stores its value in the read's
 //! dword of its console wave, the group waits, and every lane loads it. A
-//! mesh program's whole-wave section in such a block exchanges its halves'
-//! values through two dwords of its console wave.
+//! mesh program's whole-wave section, or another first-lane read, in a
+//! block every lane of its console wave runs exchanges its halves' values
+//! at a meeting of the two on their own, on a counter of their console
+//! wave, its threads numbered by flat id.
 
 use super::attempt::Attempt;
+use super::halves::{Numbers, Pairs};
 use super::lds::{SHARED_FENCE, WAIT};
 use super::scalar::field;
 use super::section::starts_section;
@@ -37,8 +40,9 @@ const HALF: u32 = 32;
 /// The shift from a thread's flat id to its half of all the group's.
 const HALF_SHIFT: u32 = 5;
 
-/// The bits of a thread's flat id that are its lane in its half.
-const HALF_BITS: u32 = 31;
+/// The shared dwords each console wave's halves meeting on their own take:
+/// a counter and two buffers of four.
+const PAIR_DWORDS: u32 = 9;
 
 /// The first shared dword of each lane read the program `ir`, in waves of
 /// 64 lanes and of a group of `threads`, exchanges, reserved in `out` one a
@@ -59,35 +63,30 @@ pub(super) fn reserve_exchanges(
         .collect()
 }
 
-/// The first shared dword of each whole-wave section the program `ir`, in
-/// waves of 64 lanes and of a group of `threads`, starts in a block every
-/// thread of the group runs exactly once, reserved in `out` two a console
-/// wave, by the site of its start; none for a program in waves of 32 or
-/// without a group.
-pub(super) fn reserve_sections(
+/// Where the halves of each console wave of the mesh program `ir`, in waves
+/// of 64 lanes and of a group of `threads`, meet on their own to exchange
+/// their sections' values and first lanes, its shared dwords reserved in
+/// `out`: nine a console wave; none for a program in waves of 32, without
+/// a group, a whole-wave section or a first-lane read, or whose last
+/// console wave has no upper half.
+pub(super) fn reserve_mesh_pairs(
     out: &mut Builder,
-    (ir, lanes): (&Program, &LaneForm),
+    ir: &Program,
     threads: Option<[u32; 3]>,
-) -> FastMap<Site, u32> {
-    let Some(threads) = threads.filter(|_| ir.wave64) else {
-        return FastMap::default();
-    };
-    let dwords = 2 * console_waves(threads);
-    let once = once_everywhere(&lanes.exits);
-    let mut found = FastMap::default();
-    for (block, code) in ir.blocks.iter().enumerate() {
-        if !once.get(block).copied().unwrap_or(false) {
-            continue;
-        }
-        for (place, op) in code.ops.iter().enumerate() {
-            if starts_section(op)
-                && let Some(first) = out.reserve_shared(dwords)
-            {
-                found.insert(Site { block, op: place }, first);
-            }
-        }
+) -> Option<Pairs> {
+    let threads = threads.filter(|_| ir.wave64)?;
+    let count: u32 = threads.iter().map(|&count| count.max(1)).product();
+    let wanted = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.ops)
+        .any(|op| starts_section(op) || op.machine.name() == "v_readfirstlane_b32");
+    if !wanted || (1..=HALF).contains(&(count % CONSOLE_WAVE)) {
+        return None;
     }
-    found
+    let waves = console_waves(threads);
+    let first = out.reserve_shared(PAIR_DWORDS * waves)?;
+    Some(Pairs { first, waves })
 }
 
 /// The console waves of a group of `threads`.
@@ -238,58 +237,90 @@ impl Attempt<'_> {
         Ok(())
     }
 
-    /// The values of `mine` the two halves of a mesh thread's console wave
-    /// of 64 lanes hold, the lower half's first, each host wave holding one
-    /// half, through the two shared dwords of its console wave from `first`
-    /// on: each half's first lane stores its value in its half's dword, the
-    /// group waits, and every lane loads both. A console wave the group has
-    /// no upper half of takes the lower half's for it. Where `again`, the
-    /// dwords having served before, the group first waits for every lane
-    /// to have loaded them.
-    pub(super) fn exchanged_halves(
-        &mut self,
-        mine: dxil::Value,
-        first: u32,
-        again: bool,
-    ) -> [dxil::Value; 2] {
-        if again {
-            self.group_wait(WAIT | SHARED_FENCE);
-        }
-        let flat = self.flat_id();
-        let shift = self.int(WAVE_SHIFT);
-        let wave = self.binary(Binary::LShr, flat, shift);
-        let one = self.int(1);
-        let pair = self.binary(Binary::Shl, wave, one);
-        let first = self.int(first);
-        let lower = self.binary(Binary::Add, first, pair);
-        let upper = self.binary(Binary::Add, lower, one);
-        let half_shift = self.int(HALF_SHIFT);
-        let above = self.binary(Binary::LShr, flat, half_shift);
-        let half = self.masked(above, 1);
-        let own = self.binary(Binary::Add, lower, half);
-        let shared = self.out.shared();
+    /// The values of `mine`, a dword the same in each host wave's lanes, the
+    /// two halves of a mesh thread's console wave of 64 lanes hold, the
+    /// lower half's first, each host wave holding one half: exchanged at a
+    /// meeting of the halves on their own; none where the program's halves
+    /// have no shared dwords to meet in.
+    pub(super) fn mesh_halves(&mut self, mine: dxil::Value) -> Option<[dxil::Value; 2]> {
+        let pairs = self.mesh_pairs?;
+        let numbers = self.mesh_numbers(pairs);
         let zero = self.int(0);
-        let pointer = self.out.module.element(self.current, shared, &[zero, own]);
-        let lane = self.masked(flat, HALF_BITS);
-        let leads = self.compare(Predicate::Eq, lane, zero);
-        self.guarded(Some(leads), |attempt| {
-            attempt.out.module.store(attempt.current, pointer, mine);
-        });
-        self.group_wait(WAIT | SHARED_FENCE);
-        let [lower, upper] = [lower, upper].map(|at| {
-            let pointer = self.out.module.element(self.current, shared, &[zero, at]);
-            self.out.module.load(self.current, pointer, false)
-        });
-        let threads = self.mesh.map_or(CONSOLE_WAVE, |outputs| {
-            outputs.threads.iter().map(|&count| count.max(1)).product()
-        });
-        let tail = threads % CONSOLE_WAVE;
-        if tail == 0 || tail > HALF {
-            return [lower, upper];
+        let [values, _] = self.pair_exchange(pairs, numbers, [mine, zero]);
+        Some(values)
+    }
+
+    /// A mesh thread's place in its console wave by its flat id, made once
+    /// in the entry block, which every thread runs: there each thread also
+    /// zeroes the meeting counter of the console wave its flat id names,
+    /// the last past them, and the group waits, so that the halves may meet
+    /// on the counters.
+    fn mesh_numbers(&mut self, pairs: Pairs) -> Numbers {
+        if let Some(numbers) = self.mesh_numbers {
+            return numbers;
         }
-        let last = self.int(threads / CONSOLE_WAVE);
-        let alone = self.compare(Predicate::Eq, wave, last);
-        let upper = self.select(alone, lower, upper);
-        [lower, upper]
+        let entry = self.out.entry;
+        let flat = self.flat_id();
+        let module = &mut self.out.module;
+        let lanes = module.i32(LANE_BITS);
+        let lane = module.binary(entry, Binary::And, flat, lanes);
+        let shift = module.i32(WAVE_SHIFT);
+        let wave = module.binary(entry, Binary::LShr, flat, shift);
+        let half_shift = module.i32(HALF_SHIFT);
+        let above = module.binary(entry, Binary::LShr, flat, half_shift);
+        let one = module.i32(1);
+        let half = module.binary(entry, Binary::And, above, one);
+        let last = module.i32(pairs.waves - 1);
+        let past = module.compare(entry, Predicate::UGt, wave, last);
+        let named = module.select(entry, past, last, wave);
+        let first = module.i32(pairs.first);
+        let at = module.binary(entry, Binary::Add, first, named);
+        let zero = module.i32(0);
+        let shared = self.out.shared();
+        let pointer = self.out.module.element(entry, shared, &[zero, at]);
+        self.out.module.store(entry, pointer, zero);
+        self.barrier_in(entry, self.meeting_mode());
+        let numbers = Numbers {
+            thread: flat,
+            lane,
+            wave,
+            half,
+        };
+        self.mesh_numbers = Some(numbers);
+        numbers
+    }
+
+    /// Lowers a mesh program's `v_readfirstlane_b32` `op` where every lane
+    /// of its console wave of 64 runs the block and the halves have dwords
+    /// to meet in: each half's first lane under the guard, and whether it
+    /// has one, exchanged at one meeting of the two on their own, the lower
+    /// half's value where it has a lane and the upper's where not; none
+    /// elsewhere.
+    pub(super) fn mesh_first_lane(&mut self, op: &Op) -> Option<Result<(), &'static str>> {
+        let pairs = self.mesh_pairs?;
+        if !self.every_lane(self.site.block) {
+            return None;
+        }
+        Some(self.paired_first_lane(op, pairs))
+    }
+
+    /// The first lane of source 0 of `op` under the guard over the console
+    /// wave whose halves meet in `pairs`, into an SGPR without a guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the source or the guard is missing.
+    fn paired_first_lane(&mut self, op: &Op, pairs: Pairs) -> Result<(), &'static str> {
+        let value = self.dword(op, field(op, 0)?, 0)?;
+        let guard = self.guard()?;
+        let (mine, any) = self.first_under(value, guard);
+        let has = self.widen(any);
+        let numbers = self.mesh_numbers(pairs);
+        let [[lower_has, _], [lower, upper]] = self.pair_exchange(pairs, numbers, [has, mine]);
+        let zero = self.int(0);
+        let held = self.compare(Predicate::Ne, lower_has, zero);
+        let read = self.select(held, lower, upper);
+        self.write_scalars(op, read);
+        Ok(())
     }
 }
