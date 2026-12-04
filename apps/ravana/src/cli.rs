@@ -96,7 +96,8 @@ pub(crate) enum Command {
         /// plays.
         #[arg(long)]
         no_warm: bool,
-        /// Prints the game's log lines above the live panel.
+        /// Prints every one of the game's log lines above the live panel, not only its
+        /// warnings and errors.
         #[arg(long)]
         verbose: bool,
         /// Prints the game's log lines instead of the live panel, as when run from a script.

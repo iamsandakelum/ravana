@@ -79,6 +79,7 @@ fn bootstrap() -> Result<u32, String> {
     ravana_gpu::use_allocator(alloc, free);
     ravana_gpu::use_game_memory(ravana_hle::memory_held);
     ravana_hle::on_window(window_made);
+    ravana_gpu::on_rate(ravana_hle::show_rate);
     ravana_hle::on_window_message(ravana_input::window_message);
     tracing::info!(console = console.name(), "runtime started");
     mount_drives();
@@ -133,9 +134,11 @@ fn left_start_screen(buttons: u32) {
     }
 }
 
-/// Tells whoever presents frames and the input system of the game's
-/// window.
+/// Gives the game's window Ravana's icon, filed in the prepared
+/// executable, and tells whoever presents frames and the input system of
+/// it.
 fn window_made(window: usize) {
+    let _ = ravana_sys::window::set_icon(window, ravana_loader::ICON_GROUP);
     ravana_gpu::use_window(window);
     ravana_input::use_window(window);
 }

@@ -38,6 +38,9 @@ const BUILT_FOR_TRANSLATOR: [&str; 4] = [
     "pipelines/library",
 ];
 
+/// Ravana's icon, filed in the executable it prepares.
+const ICON: &[u8] = include_bytes!("../ravana.ico");
+
 /// The play history earlier builds kept in the cache's pipelines folder,
 /// by name: the lists of pipelines play waited for and drew with.
 const HISTORY_LISTS: [&str; 2] = ["early-pipelines.txt", "used.txt"];
@@ -332,7 +335,7 @@ fn prepare(original: &Path, target: &Path, module: &str, runtime: Runtime) -> Re
     }
     let bytes =
         std::fs::read(original).with_context(|| format!("reading {}", original.display()))?;
-    let (prepared, _) = prepare_executable(&bytes, module, runtime)?;
+    let (prepared, _) = prepare_executable(&bytes, module, runtime, Some(ICON))?;
     let partial = target.with_extension("partial");
     std::fs::write(&partial, prepared).with_context(|| format!("writing {}", partial.display()))?;
     std::fs::rename(&partial, target)

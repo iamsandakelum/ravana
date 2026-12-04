@@ -23,7 +23,7 @@ const MOVE_AFTER: Duration = Duration::from_secs(10);
 /// Crash reports kept.
 const REPORTS: usize = 8;
 
-/// Lines kept for the verbose view between frames, at most.
+/// Lines kept for the view above the panel between frames, at most.
 const RAW_LINES: usize = 1000;
 
 /// How long without a new frame, or without word from the game, before the
@@ -483,15 +483,24 @@ pub(crate) struct Model {
     pub(crate) not_started: bool,
     /// How the run ended, and when.
     pub(crate) ending: Option<(Ending, Duration)>,
-    /// Lines for the verbose view, coloured when `Some(true)`; none kept
-    /// when `None`.
-    pub(crate) verbose: Option<bool>,
-    /// Lines waiting for the verbose view.
+    /// The game's lines shown above the panel; none kept when `None`.
+    pub(crate) lines: Option<Lines>,
+    /// Lines waiting to be shown above the panel.
     pub(crate) raw: VecDeque<String>,
-    /// Lines the verbose view could not keep up with, only in the log.
+    /// Lines the view above the panel could not keep up with, only in the
+    /// log.
     pub(crate) raw_dropped: u64,
     /// Things already told.
     told: Told,
+}
+
+/// The game's log lines shown above the panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Lines {
+    /// Whether in colour.
+    pub(crate) colour: bool,
+    /// Whether every line shows, not only warnings and errors.
+    pub(crate) every: bool,
 }
 
 /// A step the launcher takes.
@@ -512,12 +521,12 @@ pub(crate) enum Step {
 }
 
 impl Model {
-    /// A model with `header`, keeping lines for a verbose view when
-    /// `verbose` says so, coloured when it says true.
-    pub(crate) fn new(header: Header, verbose: Option<bool>) -> Self {
+    /// A model with `header`, keeping the game's lines for the view above
+    /// the panel that `lines` describes.
+    pub(crate) fn new(header: Header, lines: Option<Lines>) -> Self {
         Self {
             header,
-            verbose,
+            lines,
             ..Self::default()
         }
     }
@@ -607,10 +616,10 @@ impl Model {
         }
     }
 
-    /// Keeps `line` for the verbose view, when there is one, or when the
-    /// relay never greeted, as then nothing else is known.
+    /// Keeps `line` for the view above the panel, when there is one, or
+    /// when the relay never greeted, as then nothing else is known.
     fn keep_raw(&mut self, line: String) {
-        if self.verbose.is_none() && self.greeted {
+        if self.lines.is_none() && self.greeted {
             return;
         }
         if self.raw.len() == RAW_LINES {
@@ -620,9 +629,13 @@ impl Model {
         self.raw.push_back(line);
     }
 
-    /// Takes an event logged by the game; whether the feed changed.
+    /// Takes an event logged by the game, kept for the view above the
+    /// panel when it shows every line or the event is a warning or an
+    /// error; whether the feed changed.
     pub(crate) fn event(&mut self, event: &Event, now: Duration) -> bool {
-        if let Some(colour) = self.verbose {
+        if let Some(lines) = self.lines
+            && (lines.every || event.level <= Level::WARN)
+        {
             self.keep_raw(logging::line(
                 Duration::from_millis(event.ms),
                 event.level,
@@ -632,7 +645,7 @@ impl Model {
                     .fields
                     .iter()
                     .map(|(name, value)| (name.as_str(), value.as_str())),
-                colour,
+                lines.colour,
             ));
         }
         self.latest = Some(self.latest.unwrap_or(0).max(event.ms));

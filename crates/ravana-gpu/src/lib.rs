@@ -86,6 +86,7 @@ use ravana_core::Console;
 use ravana_formats::Pipes;
 
 pub use memory::{AllocRoutine, FreeRoutine, use_allocator};
+pub use queue::on_rate;
 pub use title::memory_event;
 pub use waits::release as release_waits;
 

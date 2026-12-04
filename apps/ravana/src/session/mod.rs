@@ -31,7 +31,7 @@ use ravana_core::{Config, Output};
 
 use ending::Ending;
 pub(crate) use ending::describe_exit;
-use model::{Header, Model, Sample, Step};
+use model::{Header, Lines, Model, Sample, Step};
 use render::View;
 
 use crate::run::Prepared;
@@ -67,7 +67,8 @@ const ERASE: u8 = 2;
 pub(crate) struct Options {
     /// Builds the pipelines not yet built before the game starts.
     pub(crate) warm: bool,
-    /// Prints the game's log lines above the panel.
+    /// Prints every one of the game's log lines above the panel, not
+    /// only its warnings and errors.
     pub(crate) verbose: bool,
 }
 
@@ -398,9 +399,12 @@ pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result
         log: shown_path(&log),
         ..Header::default()
     };
-    let verbose = options.verbose.then_some(surface.colour);
+    let lines = Lines {
+        colour: surface.colour,
+        every: options.verbose,
+    };
     let shared = Arc::new(Shared {
-        model: Mutex::new(Model::new(header, verbose)),
+        model: Mutex::new(Model::new(header, Some(lines))),
         began: Instant::now(),
         game: Mutex::new(None),
         painter: Mutex::new(None),

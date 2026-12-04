@@ -12,7 +12,7 @@ use ravana_core::vitals::bucket;
 
 use super::catalogue::{self, KEYS, Meaning};
 use super::ending::Ending;
-use super::model::{Header, Mark, Model, Phase, Sample, Step};
+use super::model::{Header, Lines, Mark, Model, Phase, Sample, Step};
 use super::render::{LOWEST, NARROWEST, View, render};
 
 /// Bytes in a gibibyte.
@@ -745,4 +745,31 @@ fn sums_up() {
     );
     assert_eq!(crashed.phase, Phase::Crashed);
     assert_eq!(catalogue::area("cpu"), "processor");
+}
+
+/// Above the panel, warnings and errors show as they come, and every line
+/// does with `--verbose`.
+#[test]
+fn shows_warnings_and_errors_above_the_panel() {
+    let problems_only = Lines {
+        colour: false,
+        every: false,
+    };
+    let mut problems = Model::new(header(), Some(problems_only));
+    let mut every = Model::new(
+        header(),
+        Some(Lines {
+            every: true,
+            ..problems_only
+        }),
+    );
+    for model in [&mut problems, &mut every] {
+        for (ms, level) in [(10, Level::INFO), (20, Level::WARN), (30, Level::ERROR)] {
+            model.event(&event(ms, level, "storage", "a line", &[]), at(1.0));
+        }
+    }
+    let shown = problems.take_raw(10);
+    assert_eq!(shown.len(), 2);
+    assert!(shown.iter().all(|line| !line.contains("INFO")));
+    assert_eq!(every.take_raw(10).len(), 3);
 }
