@@ -1,6 +1,8 @@
 //! The fresh runtime library. The prepared game executable imports
 //! [`rv_bootstrap`] and enters through it, as the launcher picks with
-//! `RAVANA_RUNTIME=fresh`. The runtime finds the title's record and drives,
+//! `RAVANA_RUNTIME=fresh`. The runtime first keeps address space below
+//! 4 GiB for the title's 32-bit requests, before the graphics driver and
+//! its libraries can take it; then it finds the title's record and drives,
 //! puts its fault handlers and hooks in place, maps and binds the title's
 //! own libraries and its executable through the platform's table, writes
 //! the changes the run asks for over the executable, attaches the
@@ -219,6 +221,7 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// started.
 fn bootstrap() -> Result<u32, String> {
     init_logging();
+    ravana_platform::xmem::low::keep();
     if !std::arch::is_x86_feature_detected!("avx2") {
         return Err(String::from(
             "the game's code needs AVX2, which this processor does not have",

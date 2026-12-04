@@ -6,7 +6,10 @@
 //! width the flags name. Such memory is write-watched so the GPU side can
 //! ask Windows which pages were written. The console's page-size and
 //! protection bits are taken off before Windows sees them, and a request
-//! for 64 KiB pages without a commit is a placeholder for physical pages.
+//! for 64 KiB pages without a commit is a placeholder for physical pages,
+//! never write-watched, as no placeholder is. A 32-bit request Windows'
+//! own placement refuses is made once more in the address space the
+//! runtime kept below 4 GiB at start ([`low`]).
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -16,6 +19,7 @@ use ravana_sys::vm::{self, Placement};
 use ravana_watch::notices;
 
 use super::books::{self, Touch};
+use super::low;
 use super::refused::{self, Commit};
 use super::views;
 
@@ -177,10 +181,11 @@ pub unsafe extern "system" fn virtual_alloc(
         known => known,
     };
     let placeholder = kind & PAGE_SIZE_BITS == PAGE_SIZE_BITS && kind & MEM_COMMIT == 0;
-    if placeholder {
-        if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            return std::ptr::with_exposed_provenance_mut(base);
-        }
+    if placeholder && kind & MEM_REPLACE_PLACEHOLDER != 0 {
+        return std::ptr::with_exposed_provenance_mut(base);
+    }
+    let reserves_placeholder = placeholder || kind & MEM_RESERVE_PLACEHOLDER != 0;
+    if reserves_placeholder {
         host_protect = PAGE_NOACCESS;
     }
     let mut host_kind = kind & !PAGE_SIZE_BITS;
@@ -190,7 +195,7 @@ pub unsafe extern "system" fn virtual_alloc(
     let constrained = base == 0;
     let placement = if constrained {
         host_kind |= MEM_RESERVE;
-        if !placeholder {
+        if !reserves_placeholder {
             host_kind |= MEM_WRITE_WATCH;
         }
         let (lowest, highest) = range(flags);
@@ -204,7 +209,21 @@ pub unsafe extern "system" fn virtual_alloc(
         Placement::ANYWHERE
     };
     let given = (!constrained).then_some(base);
-    let address = match vm::allocate(given, size, host_kind, host_protect, placement) {
+    let windows = || vm::allocate(given, size, host_kind, host_protect, placement);
+    let placed = if constrained && flags & ADDRESS_32 != 0 {
+        low::place(size, alignment, windows, |start| {
+            vm::allocate(
+                Some(start),
+                size,
+                host_kind,
+                host_protect,
+                Placement::ANYWHERE,
+            )
+        })
+    } else {
+        windows()
+    };
+    let address = match placed {
         Ok(address) => address,
         Err(error) => {
             if host_kind & MEM_COMMIT != 0 {
@@ -218,7 +237,7 @@ pub unsafe extern "system" fn virtual_alloc(
     if constrained {
         tracing::debug!(target: "xmem", size, kind = format_args!("{host_kind:#x}"), flags = format_args!("{flags:#x}"), address = format_args!("{address:#x}"), "game memory placed");
     }
-    if !placeholder {
+    if !reserves_placeholder {
         notices::allocated(address, size);
     }
     if protect & WRITE_COMBINED != 0 {
