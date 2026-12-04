@@ -20,7 +20,6 @@ use super::ending::Ending;
 use super::model::{Above, Header, Lines, Mark, Model, Phase, Sample, Step, Taken, Window};
 use super::render::{View, above, above_lines, render};
 use super::{Drawn, Options, WIPE};
-use crate::run::Renewed;
 use crate::words::FIX;
 
 /// Bytes in a gibibyte.
@@ -668,43 +667,6 @@ fn stops_before_the_game_starts() {
     assert_eq!(compact[2], "log none: the game did not start");
 }
 
-/// News of the cache renewed for this build's translator is a row of the
-/// feed under the program prepared, never a line printed under the panel:
-/// cleared is news, not cleared a warning, and nothing to clear no row.
-#[test]
-fn cache_notice_is_a_feed_row() {
-    let mut model = Model::new(header(), None);
-    model.happened(Step::Prepared(at(0.3)), at(0.3));
-    model.happened(Step::Renewed(Renewed::Cleared), at(0.3));
-    let row = model.feed.rows().next_back().unwrap();
-    assert_eq!(
-        (row.mark, row.text.as_str()),
-        (Mark::Info, "shaders are translated again for this build")
-    );
-    let lines = draw(&model, at(1.0), 81, 40, &PLAIN);
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("│ » 00:00  shaders are translated again for this build ")),
-        "{lines:#?}"
-    );
-    let rows = model.feed.rows().len();
-    model.happened(Step::Renewed(Renewed::Nothing), at(0.4));
-    assert_eq!(model.feed.rows().len(), rows);
-    model.happened(
-        Step::Renewed(Renewed::Failed(String::from(
-            "Access is denied. (os error 5)",
-        ))),
-        at(0.4),
-    );
-    let row = model.feed.rows().next_back().unwrap();
-    assert_eq!(row.mark, Mark::Warning);
-    assert_eq!(
-        row.text,
-        "the old shader cache was not cleared: Access is denied. (os error 5)"
-    );
-}
-
 /// The phase only moves forward.
 #[test]
 fn phases_move_forward() {
@@ -1006,8 +968,8 @@ const WARMING: &str = "\
 │ · output      frames known once shown                                        │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ √ 00:00  the game's program is prepared                                      │
-│ » 00:00  shaders are translated again for this build                         │
 │ ● 00:01  building pipelines ahead of play                     1,186 of 2,526 │
+│                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │
@@ -1020,7 +982,7 @@ const WARMING: &str = "\
 fn glance(name: &'static str, mark: Mark, done: u64, total: u64, rate: Option<f64>) -> Glance {
     Glance {
         name,
-        unit: if name == "pack" {
+        unit: if name == "book" {
             Unit::Bytes
         } else {
             Unit::Items
@@ -1042,7 +1004,6 @@ fn glance(name: &'static str, mark: Mark, done: u64, total: u64, rate: Option<f6
 fn warm_feeds_the_panel() {
     let mut model = Model::new(header(), Some(PANEL_VIEW));
     model.happened(Step::Prepared(at(0.3)), at(0.3));
-    model.happened(Step::Renewed(Renewed::Cleared), at(0.3));
     model.sample(
         Sample {
             total_ram: gib(31.6),
@@ -1055,7 +1016,7 @@ fn warm_feeds_the_panel() {
     );
     let translating = [
         glance("shaders", Mark::Busy, 12_000, 26_503, Some(400.0)),
-        glance("pack", Mark::Waiting, 0, 0, None),
+        glance("book", Mark::Waiting, 0, 0, None),
         glance("pipelines", Mark::Waiting, 0, 0, None),
     ];
     model.warming(&translating, at(1.0));
@@ -1079,7 +1040,7 @@ fn warm_feeds_the_panel() {
     );
     let building = [
         glance("shaders", Mark::Done, 26_503, 26_503, None),
-        glance("pack", Mark::Done, 411_670_118, 411_670_118, None),
+        glance("book", Mark::Done, 411_670_118, 411_670_118, None),
         glance("pipelines", Mark::Busy, 1_186, 2_526, Some(5.8)),
     ];
     model.warming(&building, at(1.5));

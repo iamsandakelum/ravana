@@ -226,7 +226,7 @@ fn setting_rows(screen: &Screen, parts: Parts) -> Vec<Row> {
         .filter(|&(index, _)| parts != Parts::Least || index == screen.row)
         .map(|(index, &row)| {
             let chosen = index == screen.row;
-            let honoured = row.honoured(screen.runtime);
+            let honoured = row.honoured();
             let shown = model::shown(row, &screen.config, here);
             let name = format!("{:<NAME$}", row.label());
             let mut text = vec![if chosen {
@@ -718,17 +718,17 @@ mod tests {
 │   preset              recommended                      not in this build yet │
 │   upscaling           auto                             not in this build yet │
 │   frame generation    off                              not in this build yet │
-│   frame rate          30 a second                      not in this build yet │
-│ » display           < fullscreen >                                           │
+│ » frame rate        < 30 a second >                           as the console │
+│   display             fullscreen                                             │
 │   output              auto                        2560x1440 for this display │
-│   textures            auto                       on demand on this 8 GB card │
+│   textures            auto                             not in this build yet │
 │   card memory         auto                                 8 GB on this card │
-│   dark areas          0.8                                   Ravana's default │
+│   dark areas          0.8                              not in this build yet │
 │   console             Xbox Series X                                          │
 │   pipelines           built before play                                      │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ Fullscreen sends frames straight to the display, so a laptop's panel can     │
-│ switch to the graphics card. A window keeps the desktop around the game.     │
+│ How often the game makes a frame. It was made for 30; faster rates are       │
+│ untested and can change how it plays.                                        │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Enter play · Esc quit · S saves · L log · R reset   arrows choose and change │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -852,7 +852,7 @@ mod tests {
         let lower = render(&screen, 81, 25, &PLAIN);
         assert_eq!(lower.len(), 20);
         assert!(!lower.iter().any(|line| line.contains("graphics  ")));
-        assert!(lower.iter().any(|line| line.contains("laptop's panel")));
+        assert!(lower.iter().any(|line| line.contains("faster rates")));
         assert!(!credited(&lower));
         let bare = render(&screen, 81, 20, &PLAIN);
         assert_eq!(bare.len(), 17);
@@ -860,7 +860,7 @@ mod tests {
         assert!(bare.iter().any(|line| line.contains("Enter play")));
         let least = render(&screen, 81, 9, &PLAIN);
         assert_eq!(least.len(), 7);
-        assert!(least.iter().any(|line| line.contains("< fullscreen >")));
+        assert!(least.iter().any(|line| line.contains("< 30 a second >")));
         let full = render(&logged, 81, 40, &PLAIN);
         assert!(full.iter().any(|line| line.contains(r"Ravana\logs")));
         let whole = render(&logged, 81, full.len(), &PLAIN);

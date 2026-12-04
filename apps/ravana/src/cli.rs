@@ -293,8 +293,8 @@ pub(crate) enum Command {
     /// has them when the game asks; a warm stopped before goes on where it
     /// stopped.
     Warm {
-        /// builds every pipeline the game has, not only those earlier play drew
-        /// with or waited for.
+        /// builds every pipeline the book holds, not only those earlier play
+        /// asked for.
         #[arg(long)]
         all: bool,
         /// builds at once; two thirds of the processor's threads unless set.
@@ -363,8 +363,7 @@ pub(crate) enum Command {
     /// nothing in the game's folder.
     Shaders {
         /// prints the code of the shaders whose name holds this text, or whose
-        /// digest starts with it, and translates them; programs a run kept are
-        /// found by their digest too.
+        /// digest starts with it, and translates them.
         #[arg(long, value_name = "NAME")]
         show: Option<String>,
         /// also builds a pipeline of every translated program on this PC's

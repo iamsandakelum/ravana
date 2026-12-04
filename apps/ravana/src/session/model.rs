@@ -13,7 +13,6 @@ use ravana_core::relay::{Event, Level, Record, Tick};
 use super::catalogue::{self, Meaning};
 use super::ending::{Ending, Report};
 use super::frames::{Frames, real};
-use crate::run::Renewed;
 
 /// Rows the feed keeps.
 const FEED_ROWS: usize = 64;
@@ -621,7 +620,7 @@ pub(crate) enum Warm {
     /// Nothing known of it yet.
     #[default]
     Unknown,
-    /// Under way, its pipelines next: the shaders and the pack come first.
+    /// Under way, its pipelines next: the shaders and the book come first.
     Next,
     /// Under way, its pipelines being built: so many of so many, at a rate
     /// once measured.
@@ -662,8 +661,6 @@ impl Warm {
 pub(crate) enum Step {
     /// The game's program was prepared in this long.
     Prepared(Duration),
-    /// The cache was renewed for this build's translator, as this says.
-    Renewed(Renewed),
     /// Pipelines were built ahead: so many of so many are ready.
     Warmed(u64, u64),
     /// Pipelines could not be built ahead, for this reason.
@@ -711,11 +708,6 @@ impl Model {
                 };
                 self.feed
                     .push(Mark::Done, now, "the game's program is prepared", detail);
-            }
-            Step::Renewed(renewed) => {
-                if let Some((mark, text)) = renewed.row() {
-                    self.feed.push(mark, now, text, String::new());
-                }
             }
             Step::Warmed(ready, total) => {
                 if total == 0 {
@@ -1440,7 +1432,7 @@ impl Model {
         if let Some(busy) = glances.iter().find(|glance| glance.mark == Mark::Busy) {
             let text = match busy.name {
                 crate::warm::SHADERS => "translating shaders ahead of play",
-                crate::warm::PACK => "reading the pipeline pack",
+                crate::warm::BOOK => "reading the book of pipelines",
                 _ => "building pipelines ahead of play",
             };
             let detail = if busy.total == 0 {

@@ -215,7 +215,6 @@ fn run(cli: &Cli, alone: bool) -> anyhow::Result<ExitCode> {
                 most: *most,
                 limit: seconds.map(Duration::from_secs),
                 all: *all,
-                early: false,
             },
             cli.plain,
             alone,

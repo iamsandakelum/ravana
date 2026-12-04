@@ -1,25 +1,21 @@
 //! `ravana warm`: the game's pipelines built on this PC ahead of play, so
 //! that the game finds them in the graphics driver's cache instead of
-//! waiting for them. Only those earlier play drew with or waited for are
-//! built unless every one is asked for: a few thousand of the pack's tens of
-//! thousands and the many more the game derives. Those waited for come first,
-//! then those drawn with in the most runs, so a warm cut short has built what
-//! matters. The driver keeps what it builds by program and card,
-//! so the builds run in processes started as the prepared game image: each
-//! builds a run of the records of the game's pipeline pack, one after
-//! another, and tells of each on its output. A process that crashes or
-//! stops answering costs only the record it was at, which is set aside
-//! until the translator, the driver, the card or the game changes. For the
-//! new runtime the records are those of the book of created pipelines it
-//! keeps in its pipelines folder, in the book's order, and those its draws
-//! asked for in earlier runs come first; its translations are made first
-//! the same way, and its processes build from the book.
+//! waiting for them. The records are those of the book of created pipelines
+//! the runtime keeps in its pipelines folder, in the book's order; only
+//! those its draws asked for in earlier runs are built unless every one is
+//! asked for, the slowest to build first, so a warm cut short has built
+//! what matters. The shaders are translated first, as the runtime does.
+//! The driver keeps what it builds by program and card, so the builds run
+//! in processes started as the prepared game image: each builds a run of
+//! the book's records, one after another, and tells of each on its output.
+//! A process that crashes or stops answering costs only the record it was
+//! at, which is set aside until the translator, the driver, the card or the
+//! game changes.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead as _, BufReader, IsTerminal as _, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, IsTerminal as _, Write as _};
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -34,7 +30,6 @@ use ravana_core::progress::{self, Ending, Line, Progress, Spec, Stage, Tone, Uni
 use ravana_core::sheet::{Row, Sheet};
 use ravana_core::switches::{Flag, Rule};
 use ravana_d3d::probe::DriverVersion;
-use ravana_loader::Runtime;
 use ravana_sys::console::Stream;
 
 use crate::run::Prepared;
@@ -55,14 +50,14 @@ const AGAIN: &str = "ravana warm --again builds them all again";
 /// The name of the warm's stage that translates the shaders.
 pub(crate) const SHADERS: &str = "shaders";
 
-/// The name of the warm's stage that reads the pipeline pack.
-pub(crate) const PACK: &str = "pack";
+/// The name of the warm's stage that reads the book.
+pub(crate) const BOOK: &str = "book";
 
 /// The name of the warm's stage that builds the pipelines.
 pub(crate) const PIPELINES: &str = "pipelines";
 
 /// The warm's stages, as its live panel shows them: the shaders
-/// translated, the pack read and the pipelines built.
+/// translated, the book read and the pipelines built.
 const STAGES: [Spec; 3] = [
     Spec {
         name: SHADERS,
@@ -71,7 +66,7 @@ const STAGES: [Spec; 3] = [
         waits: "waiting",
     },
     Spec {
-        name: PACK,
+        name: BOOK,
         unit: Unit::Bytes,
         did: "read",
         waits: "after the shaders",
@@ -80,7 +75,7 @@ const STAGES: [Spec; 3] = [
         name: PIPELINES,
         unit: Unit::Items,
         did: "built",
-        waits: "after the pack",
+        waits: "after the book",
     },
 ];
 
@@ -143,11 +138,11 @@ const IDLE_PRIORITY_CLASS: u32 = 0x40;
 /// A process without a console window.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// The game's shader archive, which holds the pipeline pack.
+/// The game's shader archive.
 const ARCHIVE: &str = "shaders.rpf";
 
-/// The new runtime's pipelines folder under the cache, which holds its
-/// book of created pipelines, its play history and its pipeline library.
+/// The runtime's pipelines folder under the cache, which holds its book of
+/// created pipelines, its play history and its pipeline library.
 const BOOK_FOLDER: &str = "host-pipelines";
 
 /// The book's file of pipelines, each a record of its length and then its
@@ -157,36 +152,17 @@ const BOOK_PIPELINES: &str = "known-pipelines.bin";
 /// The book's file of shaders.
 const BOOK_SHADERS: &str = "known-shaders.bin";
 
-/// The new runtime's early list: the keys of the pipelines its draws asked
-/// for in earlier runs, a line each.
+/// The runtime's early list: the keys of the pipelines its draws asked for
+/// in earlier runs, a line each.
 const BOOK_EARLY: &str = "early-pipelines.txt";
 
-/// The new runtime's list of static samplers, in the order every one of its
+/// The runtime's list of static samplers, in the order every one of its
 /// processes makes them.
 const BOOK_SAMPLERS: &str = "static-samplers.txt";
 
-/// The new runtime makes its static samplers in one order: on unless
+/// The runtime makes its static samplers in one order: on unless
 /// `RAVANA_SAMPLER_ORDER=0`.
 static SAMPLER_ORDER: Flag = Flag::new("RAVANA_SAMPLER_ORDER", Rule::OnUnlessZero);
-
-/// Where a warm's records come from.
-#[derive(Debug, Clone)]
-enum Source {
-    /// The pipeline pack of the game's shader archive and the pipelines the
-    /// game's runs derived from it, for the runtime the game plays on by
-    /// default.
-    Pack {
-        /// Where the pack is kept unpacked.
-        pack: PathBuf,
-        /// Where the game's runs keep the pipelines they derived.
-        derived: PathBuf,
-    },
-    /// The book of created pipelines the new runtime keeps.
-    Book {
-        /// Its pipelines folder.
-        folder: PathBuf,
-    },
-}
 
 /// What a warm is asked to do.
 #[derive(Debug, Clone, Copy, Default)]
@@ -200,12 +176,9 @@ pub(crate) struct Options {
     pub(crate) most: Option<usize>,
     /// Gives out records for at most this long.
     pub(crate) limit: Option<Duration>,
-    /// Builds every record of the pack and every derived pipeline, not only
-    /// those earlier play drew with or waited for.
+    /// Builds every record of the book, not only those earlier play asked
+    /// for.
     pub(crate) all: bool,
-    /// Builds only the pipelines earlier play waited for, as a start of the
-    /// game does: the game builds the others it draws with while it plays.
-    pub(crate) early: bool,
 }
 
 /// What a warm did, or found it had no need to do.
@@ -213,7 +186,7 @@ pub(crate) struct Options {
 struct Outcome {
     /// Whether it had anything to build.
     started: bool,
-    /// The records it took in: every record of the pack, or those earlier
+    /// The records it took in: every record of the book, or those earlier
     /// play asked for with those built before.
     total: u64,
     /// Those of them built or refused before.
@@ -289,7 +262,7 @@ impl Outcome {
     }
 
     /// The gauge of a warm that found nothing to build: how many of the
-    /// pack's records are ready.
+    /// book's records are ready.
     fn nothing_row(&self) -> Row {
         let mark = if self.ready() >= self.total {
             Mark::Done
@@ -457,16 +430,16 @@ fn nothing_sheet(outcome: &Outcome, face: &Face) -> Sheet {
 /// `ravana warm`: builds the pipelines not yet built for the game on this
 /// PC, with a live panel unless `plain` asks for lines, whose last frame
 /// says what it did; the rows of that go to standard output unless the
-/// frame shows them there already. News of the cache is a row before it; a
-/// warm with nothing to build prints a sheet on standard output instead.
-/// The frame of a warm stopped by an error says that a key closes the
-/// window when Ravana has its console to itself, `alone`.
+/// frame shows them there already. A warm with nothing to build prints a
+/// sheet on standard output instead. The frame of a warm stopped by an
+/// error says that a key closes the window when Ravana has its console to
+/// itself, `alone`.
 ///
 /// # Errors
 ///
-/// Returns an error when the game cannot be prepared, its pack cannot be
-/// read, or its image cannot build pipelines; one the panel showed as
-/// [`Shown`].
+/// Returns an error when the game cannot be prepared, the book's folder
+/// cannot be written, or its image cannot build pipelines; one the panel
+/// showed as [`Shown`].
 pub(crate) fn command(
     config: &Config,
     options: Options,
@@ -474,9 +447,6 @@ pub(crate) fn command(
     alone: bool,
 ) -> Result<ExitCode> {
     let game = crate::run::prepare_game(config)?;
-    if let Some((mark, text)) = game.renewed.row() {
-        crate::terminal::note(mark, &text, plain);
-    }
     let surface = crate::terminal::live(plain);
     match warm(config, &game, options, Shows::Panel { surface, alone })? {
         Warmed::Nothing(outcome, face) => {
@@ -537,11 +507,12 @@ pub(crate) fn before_play<'a>(
     game: &Prepared,
     watch: impl FnOnce(Watch) + 'a,
 ) -> Ahead {
-    let early = Options {
-        early: true,
-        ..Options::default()
-    };
-    match warm(config, game, early, Shows::Watched(Box::new(watch))) {
+    match warm(
+        config,
+        game,
+        Options::default(),
+        Shows::Watched(Box::new(watch)),
+    ) {
         Ok(warmed) => Ahead::of(&warmed),
         Err(error) => Ahead::Failed(format!("{error:#}")),
     }
@@ -555,14 +526,15 @@ pub(crate) fn before_play_in_lines(config: &Config, game: &Prepared) -> Option<A
     if !std::io::stderr().is_terminal() {
         return None;
     }
-    let early = Options {
-        early: true,
-        ..Options::default()
-    };
     let surface = crate::terminal::live(true);
     let alone = false;
     Some(
-        match warm(config, game, early, Shows::Panel { surface, alone }) {
+        match warm(
+            config,
+            game,
+            Options::default(),
+            Shows::Panel { surface, alone },
+        ) {
             Ok(warmed) => {
                 if let Warmed::Done(_, lines) = &warmed {
                     for line in lines {
@@ -600,8 +572,8 @@ struct Shared<'a> {
     game: &'a Prepared,
     /// Ravana's configuration.
     config: &'a Config,
-    /// Where the records come from.
-    source: &'a Source,
+    /// The pipelines folder holding the book.
+    folder: &'a Path,
     /// Runs of records not yet given to a process, in the order to build
     /// them.
     queue: Mutex<VecDeque<Vec<usize>>>,
@@ -800,51 +772,35 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 ///
 /// # Errors
 ///
-/// Returns an error when the pack cannot be read or written, or the image
-/// cannot build pipelines; one a panel on a console showed as [`Shown`].
+/// Returns an error when the book's folder or its marks cannot be written,
+/// or the image cannot build pipelines; one a panel on a console showed as
+/// [`Shown`].
 fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) -> Result<Warmed> {
     let archive = game.game_dir.join(ARCHIVE);
     let card = Card::preferred();
     let face = Face::of(config, game, &card);
-    let (source, fingerprint, folder) = if crate::run::runtime() == Runtime::Fresh {
-        let folder = config.cache_dir().join(BOOK_FOLDER);
-        let gpu = ravana_d3d::Gpu::new().ok();
-        let translator = crate::translation::fingerprint_on(gpu.as_ref());
-        let source = book_source(&folder, SAMPLER_ORDER.on());
-        let fingerprint = fingerprint(game, &translator, &source, &card);
-        (
-            Source::Book {
-                folder: folder.clone(),
-            },
-            fingerprint,
-            folder,
-        )
-    } else {
-        let pack = pack_path(config, &archive)?;
-        let derived = derived_path(config, &pack);
-        let name = pack
-            .file_name()
-            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-        let fingerprint = fingerprint(game, &ravana_shader::fingerprint(), &name, &card);
-        let folder = config.cache_dir().join("pipelines");
-        (Source::Pack { pack, derived }, fingerprint, folder)
-    };
+    let folder = config.cache_dir().join(BOOK_FOLDER);
+    let gpu = ravana_d3d::Gpu::new().ok();
+    let translator = crate::translation::fingerprint_on(gpu.as_ref());
+    let fingerprint = fingerprint(
+        game,
+        &translator,
+        &book_source(&folder, SAMPLER_ORDER.on()),
+        &card,
+    );
     config.create_dir(&folder)?;
     let (marks, (done, bad)) = marks_of(&folder, &fingerprint, options.again);
-    let (known, played) = counts(&source);
-    if let Some(records) = known {
-        let total = records + played;
-        if (0..total).all(|record| done.contains(&record) || bad.contains(&record)) {
-            let outcome = Outcome {
-                total: total as u64,
-                before: (0..total).filter(|record| done.contains(record)).count() as u64,
-                earlier: (0..total)
-                    .filter(|record| !done.contains(record) && bad.contains(record))
-                    .count() as u64,
-                ..Outcome::default()
-            };
-            return Ok(Warmed::Nothing(outcome, face));
-        }
+    let total = book_records(&folder.join(BOOK_PIPELINES)).unwrap_or(0);
+    if (0..total).all(|record| done.contains(&record) || bad.contains(&record)) {
+        let outcome = Outcome {
+            total: total as u64,
+            before: (0..total).filter(|record| done.contains(record)).count() as u64,
+            earlier: (0..total)
+                .filter(|record| !done.contains(record) && bad.contains(record))
+                .count() as u64,
+            ..Outcome::default()
+        };
+        return Ok(Warmed::Nothing(outcome, face));
     }
     let (console, alone) = match &shows {
         Shows::Panel { surface, alone } => (matches!(surface, Surface::Console { .. }), *alone),
@@ -869,14 +825,11 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         config,
         game,
         archive,
-        source,
-        played,
         fingerprint,
         folder,
         marks,
         done,
         bad,
-        known: known.is_some(),
         jobs,
         options,
     };
@@ -901,9 +854,8 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
 }
 
 /// A warm under way: the game and Ravana's configuration, the archive,
-/// where its records come from, what the marks of built records hold for
-/// and where they are kept, the records built or set aside before, and what
-/// was asked.
+/// what the marks of built records hold for and where they are kept, with
+/// the book, the records built or set aside before, and what was asked.
 struct Work<'a> {
     /// Ravana's configuration.
     config: &'a Config,
@@ -911,13 +863,9 @@ struct Work<'a> {
     game: &'a Prepared,
     /// The game's shader archive.
     archive: PathBuf,
-    /// Where the records come from.
-    source: Source,
-    /// How many pipelines the game's runs derived, which follow the pack's.
-    played: usize,
     /// What the records are built for, which their marks start with.
     fingerprint: String,
-    /// The cache's pipelines folder.
+    /// The runtime's pipelines folder, which holds the book.
     folder: PathBuf,
     /// The files the marks of built and set-aside records go in.
     marks: (PathBuf, PathBuf),
@@ -925,9 +873,6 @@ struct Work<'a> {
     done: HashSet<usize>,
     /// The records set aside before.
     bad: HashSet<usize>,
-    /// Whether the records were counted already: the pack unpacked, or the
-    /// book there.
-    known: bool,
     /// Processes building at once.
     jobs: usize,
     /// What was asked.
@@ -935,39 +880,18 @@ struct Work<'a> {
 }
 
 impl Work<'_> {
-    /// Translates the shaders, unpacks the pack or reads the book, and
-    /// builds the records on `progress`, keeping its `lines` up to date
-    /// while the workers build; what it did.
+    /// Translates the shaders, reads the book, and builds the records on
+    /// `progress`, keeping its `lines` up to date while the workers build;
+    /// what it did.
     ///
     /// # Errors
     ///
-    /// Returns an error when the archive, the pack or the book cannot be
-    /// read or written, or the image cannot build pipelines.
+    /// Returns an error when the archive cannot be read, a mark cannot be
+    /// written, or the image cannot build pipelines.
     fn build(&self, progress: &Progress, lines: &[Arc<Line>; 2]) -> Result<Outcome> {
-        let records = match &self.source {
-            Source::Pack { pack, .. } => {
-                crate::shaders::keep_all(
-                    &self.archive,
-                    &self.config.cache_dir(),
-                    &progress.stage(0),
-                )?;
-                ready_pack(&self.archive, pack, self.known, &progress.stage(1))?;
-                let header = read_header(pack)?;
-                let (graphics, compute) = ravana_shader::pack::record_counts(&header)
-                    .with_context(|| format!("reading {}", pack.display()))?;
-                graphics + compute
-            }
-            Source::Book { folder } => {
-                crate::shaders::keep_all_fresh(
-                    &self.archive,
-                    &self.config.cache_dir(),
-                    &progress.stage(0),
-                )?;
-                progress.stage(1).kept(book_bytes(folder));
-                book_records(&folder.join(BOOK_PIPELINES)).unwrap_or(0)
-            }
-        };
-        let total = records + self.played;
+        crate::shaders::keep_all(&self.archive, &self.config.cache_dir(), &progress.stage(0))?;
+        progress.stage(1).kept(book_bytes(&self.folder));
+        let total = book_records(&self.folder.join(BOOK_PIPELINES)).unwrap_or(0);
         let pending: Vec<usize> = (0..total)
             .filter(|record| !self.done.contains(record) && !self.bad.contains(record))
             .collect();
@@ -989,7 +913,7 @@ impl Work<'_> {
         let shared = Shared {
             game: self.game,
             config: self.config,
-            source: &self.source,
+            folder: &self.folder,
             queue: Mutex::new(VecDeque::new()),
             slots: Mutex::new(vec![Slot::Idle; self.jobs]),
             running: AtomicUsize::new(0),
@@ -1014,14 +938,8 @@ impl Work<'_> {
             most: self.options.most.unwrap_or(usize::MAX),
             until: self.options.limit.map(|limit| Instant::now() + limit),
         };
-        let keys = greet(&shared, records)?;
-        let shown = line_up(
-            &shared,
-            pending,
-            (&keys, records),
-            (before, total),
-            self.options,
-        );
+        let keys = greet(&shared, total)?;
+        let shown = line_up(&shared, pending, &keys, (before, total), self.options.all);
         run_workers(&shared, lines, self.jobs);
         if let Some(why) = lock(&shared.failed).take() {
             bail!(why);
@@ -1041,25 +959,22 @@ impl Work<'_> {
 }
 
 /// Puts `pending` in the queue of `shared` in the order earlier play and
-/// earlier warms say, the slow ones each in a run of its own; the pack's
-/// `pack` records have the keys in `keys`. The count the panel shows, as
-/// [`scope`] gives it, `before` of `total` built before.
+/// earlier warms say, the slow ones each in a run of its own; the book's
+/// records have the keys in `keys`. The count the panel shows, as
+/// [`scope`] gives it, `before` of `total` built before, every record when
+/// `all` is asked.
 fn line_up(
     shared: &Shared<'_>,
     pending: Vec<usize>,
-    (keys, pack): (&[Option<String>], usize),
+    keys: &[Option<String>],
     (before, total): (u64, usize),
-    options: Options,
+    all: bool,
 ) -> u64 {
-    let earlier = match shared.source {
-        Source::Pack { derived, .. } => Order::read(shared.config, derived),
-        Source::Book { folder } => Order::read_book(folder),
-    };
-    let _ = shared.keys.set(earlier.every_key(keys));
-    let (mut order, waited, asked) = earlier.sorted(pending, keys, pack);
-    let asked = if options.early { waited } else { asked };
-    let shown = scope(&mut order, asked, (before, total), options.all, shared);
-    let slow = earlier.slow_records(&order[..asked.min(order.len())], keys, pack);
+    let earlier = Order::read(shared.folder);
+    let _ = shared.keys.set(keys.to_vec());
+    let (mut order, asked) = earlier.sorted(pending, keys);
+    let shown = scope(&mut order, asked, (before, total), all, shared);
+    let slow = earlier.slow_records(&order[..asked.min(order.len())], keys);
     *lock(&shared.queue) = runs(&order, asked, &slow.keys().copied().collect());
     let _ = shared.heavy.set(slow);
     shown
@@ -1067,8 +982,8 @@ fn line_up(
 
 /// The count the panel shows: every record when `all` is asked, `total`
 /// of them; otherwise `order` cut to its first `asked` records, those
-/// earlier play drew with or waited for, with the panel's stage and the
-/// count left told what that leaves, `before` of them built before.
+/// earlier play asked for, with the panel's stage and the count left told
+/// what that leaves, `before` of them built before.
 fn scope(
     order: &mut Vec<usize>,
     asked: usize,
@@ -1084,21 +999,6 @@ fn scope(
     shared.stage.reach(before);
     shared.left.store(asked as u64, Ordering::Relaxed);
     before + asked as u64
-}
-
-/// Shows on `stage` the pack of the archive at `archive` kept at `pack`:
-/// unpacked now unless it is `kept` already, when its size is what an
-/// earlier warm kept.
-///
-/// # Errors
-///
-/// Returns an error when it cannot be unpacked.
-fn ready_pack(archive: &Path, pack: &Path, kept: bool, stage: &Stage) -> Result<()> {
-    if !kept {
-        return unpack(archive, pack, stage);
-    }
-    stage.kept(std::fs::metadata(pack).map_or(0, |meta| meta.len()));
-    Ok(())
 }
 
 /// The processes building at once: `asked`, or two thirds of the
@@ -1133,101 +1033,6 @@ fn run_workers(shared: &Shared<'_>, lines: &[Arc<Line>; 2], jobs: usize) {
     });
 }
 
-/// Where the pack of the archive at `archive` is kept unpacked: in Ravana's
-/// cache, under the archive's size and time, so a changed archive is
-/// unpacked again.
-///
-/// # Errors
-///
-/// Returns an error when the archive is missing.
-fn pack_path(config: &Config, archive: &Path) -> Result<PathBuf> {
-    let identity = ravana_shader::pack::derived::identity(archive)
-        .with_context(|| format!("reading {}", archive.display()))?;
-    Ok(config
-        .cache_dir()
-        .join("pipelines")
-        .join(format!("pack-{identity}.bin")))
-}
-
-/// Where the game's runs write down the pipelines it derives from those of
-/// the pack at `pack`: in the play history.
-fn derived_path(config: &Config, pack: &Path) -> PathBuf {
-    let name = pack
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    config
-        .play_history_dir()
-        .join(name.replacen("pack-", "derived-", 1))
-}
-
-/// Unpacks the pack of the archive at `archive` into `pack`, showing it on
-/// `stage`, and removes packs of other archives.
-///
-/// # Errors
-///
-/// Returns an error when the archive cannot be read, holds no pack, or the
-/// pack cannot be written.
-fn unpack(archive: &Path, pack: &Path, stage: &Stage) -> Result<()> {
-    let mut file = File::open(archive).with_context(|| format!("opening {}", archive.display()))?;
-    let size = file
-        .metadata()
-        .with_context(|| format!("reading {}", archive.display()))?
-        .len();
-    stage.begin(size);
-    let mut bytes = Vec::with_capacity(usize::try_from(size)?);
-    loop {
-        let read = (&mut file)
-            .take(8 << 20)
-            .read_to_end(&mut bytes)
-            .with_context(|| format!("reading {}", archive.display()))?;
-        if read == 0 {
-            break;
-        }
-        stage.reach(bytes.len() as u64);
-    }
-    let unpacked = ravana_shader::pack::find(&bytes)
-        .with_context(|| format!("finding the pipeline pack in {}", archive.display()))?;
-    drop(bytes);
-    let folder = pack.parent().context("the pack has no folder")?;
-    if let Ok(entries) = std::fs::read_dir(folder) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("pack-") && entry.path() != pack {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-    let partial = pack.with_extension("partial");
-    std::fs::write(&partial, &unpacked)
-        .with_context(|| format!("writing {}", partial.display()))?;
-    std::fs::rename(&partial, pack).with_context(|| format!("publishing {}", pack.display()))?;
-    stage.finish();
-    Ok(())
-}
-
-/// The records `source` holds when they can be counted without building
-/// anything: the pack's once it is unpacked, or the book's, none for a
-/// book not there yet; and how many pipelines the game's runs derived from
-/// the pack.
-fn counts(source: &Source) -> (Option<usize>, usize) {
-    match source {
-        Source::Pack { pack, derived } => {
-            let played = std::fs::read(derived)
-                .map_or(0, |bytes| ravana_shader::pack::derived::count(&bytes));
-            let known = read_header(pack)
-                .ok()
-                .and_then(|header| ravana_shader::pack::record_counts(&header).ok())
-                .map(|(graphics, compute)| graphics + compute);
-            (known, played)
-        }
-        Source::Book { folder } => (
-            Some(book_records(&folder.join(BOOK_PIPELINES)).unwrap_or(0)),
-            0,
-        ),
-    }
-}
-
 /// How many whole records the book's pipelines file at `path` holds,
 /// counted by the lengths each starts with, up to a torn last one; none
 /// when it cannot be read.
@@ -1250,7 +1055,7 @@ fn book_records(path: &Path) -> Option<usize> {
 }
 
 /// Where a warm of the book in `folder` says its records come from, for
-/// its fingerprint: the book and, while the new runtime makes its static
+/// its fingerprint: the book and, while the runtime makes its static
 /// samplers in one order, `ordered`, their list as it stands, as a
 /// pipeline the driver keeps holds its samplers' places in that order.
 fn book_source(folder: &Path, ordered: bool) -> String {
@@ -1270,23 +1075,10 @@ fn book_bytes(folder: &Path) -> u64 {
         .sum()
 }
 
-/// The first bytes of the pack at `pack`, enough for its counts.
-///
-/// # Errors
-///
-/// Returns an error when the pack cannot be read.
-fn read_header(pack: &Path) -> Result<Vec<u8>> {
-    let mut header = Vec::with_capacity(0x80);
-    File::open(pack)
-        .and_then(|file| file.take(0x80).read_to_end(&mut header))
-        .with_context(|| format!("reading {}", pack.display()))?;
-    Ok(header)
-}
-
 /// What the marks of records built on `card` for `game` hold for: the
 /// `translator`'s fingerprint, the card and its driver, the program the
 /// driver keeps them for, and where the records come from, `source`: the
-/// pack's file name, or the book; as 16 hex digits.
+/// book; as 16 hex digits.
 fn fingerprint(game: &Prepared, translator: &str, source: &str, card: &Card) -> String {
     let driver = card
         .driver
@@ -1387,145 +1179,68 @@ fn runs(records: &[usize], asked: usize, slow: &HashSet<usize>) -> VecDeque<Vec<
     runs
 }
 
-/// What earlier play said of the pipelines: the keys of those draws waited
-/// for, and in how many runs a draw drew with each, from the lists the
-/// game's runs keep; the keys of the pipelines it derived; and how long
+/// What earlier play said of the pipelines: the keys of those its draws
+/// asked for, from the runtime's early list, and how long its runs and
 /// earlier warms took to build the slow ones.
 #[derive(Debug, Default)]
 struct Order {
-    /// Keys draws waited for, in hex.
-    waited: HashSet<String>,
-    /// Runs that drew with each key, by key in hex.
-    used: HashMap<String, u32>,
-    /// The keys of the derived pipelines, in hex, in the file's order.
-    derived: Vec<String>,
+    /// Keys draws asked for, in hex.
+    asked: HashSet<String>,
     /// The longest an earlier warm took to build each slow pipeline, in
     /// milliseconds, and the most memory it took, in MiB, by key in hex.
     slow: HashMap<String, (u32, u32)>,
 }
 
 impl Order {
-    /// What the game's runs kept in the play history, the slow builds
-    /// earlier warms kept in Ravana's cache, and the derivations in the
-    /// file at `derived`.
-    fn read(config: &Config, derived: &Path) -> Self {
-        let folder = config.cache_dir().join("pipelines");
-        let history = config.play_history_dir();
-        let lines = |file: &str| std::fs::read_to_string(folder.join(file)).unwrap_or_default();
-        let played = |file: &str| std::fs::read_to_string(history.join(file)).unwrap_or_default();
-        let waited = played("early-pipelines.txt")
-            .lines()
-            .map(|line| line.trim().to_owned())
-            .collect();
-        let mut used: HashMap<String, u32> = HashMap::new();
-        for line in played("used.txt").lines() {
-            *used.entry(line.trim().to_owned()).or_default() += 1;
-        }
-        let derived = std::fs::read(derived)
-            .map_or_else(
-                |_| Vec::new(),
-                |bytes| ravana_shader::pack::derived::decode(&bytes).0,
-            )
-            .iter()
-            .map(|derivation| hex(&derivation.key))
-            .collect();
-        Self {
-            waited,
-            used,
-            derived,
-            slow: slow_of(&lines(SLOW_FILE)),
-        }
-    }
-
-    /// What the new runtime's pipelines folder `folder` says of earlier
-    /// play: the keys its draws asked for, which count as waited for, and
-    /// how long its runs and earlier warms took to build the slow ones.
-    fn read_book(folder: &Path) -> Self {
+    /// What the runtime's pipelines folder `folder` says of earlier play:
+    /// the keys its draws asked for, and how long its runs and earlier
+    /// warms took to build the slow ones.
+    fn read(folder: &Path) -> Self {
         let lines = |file: &str| std::fs::read_to_string(folder.join(file)).unwrap_or_default();
         Self {
-            waited: lines(BOOK_EARLY)
+            asked: lines(BOOK_EARLY)
                 .lines()
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
                 .map(str::to_owned)
                 .collect(),
             slow: slow_of(&lines(SLOW_FILE)),
-            ..Self::default()
         }
-    }
-
-    /// The key of `record`: the pack's `pack` records have the keys in
-    /// `keys`, and the derived ones come after them.
-    fn key<'a>(
-        &'a self,
-        record: usize,
-        keys: &'a [Option<String>],
-        pack: usize,
-    ) -> Option<&'a str> {
-        if record < pack {
-            keys.get(record).and_then(Option::as_deref)
-        } else {
-            self.derived.get(record - pack).map(String::as_str)
-        }
-    }
-
-    /// Every record's key: the pack's, in `keys`, then the derived ones.
-    fn every_key(&self, keys: &[Option<String>]) -> Vec<Option<String>> {
-        keys.iter()
-            .cloned()
-            .chain(self.derived.iter().cloned().map(Some))
-            .collect()
     }
 
     /// Those of `records` an earlier warm took long to build, with the
-    /// memory their builds took at most, in bytes; the pack's `pack`
-    /// records have the keys in `keys`.
-    fn slow_records(
-        &self,
-        records: &[usize],
-        keys: &[Option<String>],
-        pack: usize,
-    ) -> HashMap<usize, u64> {
+    /// memory their builds took at most, in bytes; the records have the
+    /// keys in `keys`.
+    fn slow_records(&self, records: &[usize], keys: &[Option<String>]) -> HashMap<usize, u64> {
         records
             .iter()
             .filter_map(|&record| {
-                let (_, mib) = self.slow.get(self.key(record, keys, pack)?)?;
+                let key = keys.get(record)?.as_deref()?;
+                let (_, mib) = self.slow.get(key)?;
                 Some((record, u64::from(*mib) << 20))
             })
             .collect()
     }
 
-    /// `records` in the order to build them: those draws waited for first,
-    /// then those drawn with in the most runs, then the rest, the slowest
-    /// to build first within each and then in record order; how many draws
-    /// waited for; and how many earlier play asked for. The pack's `pack`
-    /// records have the keys in `keys`; the derived ones come after them.
-    fn sorted(
-        &self,
-        mut records: Vec<usize>,
-        keys: &[Option<String>],
-        pack: usize,
-    ) -> (Vec<usize>, usize, usize) {
+    /// `records` in the order to build them: those earlier play asked for
+    /// first, then the rest, the slowest to build first within each and
+    /// then in record order; and how many earlier play asked for. The
+    /// records have the keys in `keys`.
+    fn sorted(&self, mut records: Vec<usize>, keys: &[Option<String>]) -> (Vec<usize>, usize) {
         let rank = |record: usize| {
-            let key = self.key(record, keys, pack);
-            let waited = key.is_some_and(|key| self.waited.contains(key));
-            let used = key.and_then(|key| self.used.get(key)).copied().unwrap_or(0);
+            let key = keys.get(record).and_then(Option::as_deref);
+            let asked = key.is_some_and(|key| self.asked.contains(key));
             let slow = key
                 .and_then(|key| self.slow.get(key))
                 .map_or(0, |&(ms, _)| ms);
-            let unasked = !waited && used == 0;
-            (!waited, unasked, Reverse(slow), Reverse(used))
+            (!asked, Reverse(slow))
         };
         records.sort_by_cached_key(|&record| (rank(record), record));
-        let waited = records
+        let asked = records
             .iter()
             .take_while(|&&record| !rank(record).0)
             .count();
-        let asked = records
-            .iter()
-            .take_while(|&&record| !rank(record).1)
-            .count();
-        (records, waited, asked)
+        (records, asked)
     }
 }
 
@@ -1545,17 +1260,9 @@ fn slow_of(text: &str) -> HashMap<String, (u32, u32)> {
     slow
 }
 
-/// `bytes` in lowercase hex.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut text, byte| {
-        let _ = write!(text, "{byte:02x}");
-        text
-    })
-}
-
 /// A process of the image building `records`, or telling the keys of the
-/// pack's or the book's records when there are none, told where Ravana's
-/// home, its settings file and the game are.
+/// book's records when there are none, told where Ravana's home, its
+/// settings file and the game are.
 ///
 /// # Errors
 ///
@@ -1571,11 +1278,6 @@ fn start(shared: &Shared<'_>, records: &[usize]) -> Result<Child> {
             .join(",")
     };
     let mut command = Command::new(&shared.game.image);
-    if let Source::Pack { pack, derived } = shared.source {
-        command
-            .env("RAVANA_WARM_PACK", pack)
-            .env("RAVANA_WARM_DERIVED", derived);
-    }
     match &shared.config.source {
         Some(source) => command.env("RAVANA_CONFIG", source),
         None => command.env_remove("RAVANA_CONFIG"),
@@ -1598,18 +1300,17 @@ fn start(shared: &Shared<'_>, records: &[usize]) -> Result<Child> {
     Ok(child)
 }
 
-/// Has a first process tell how many records the pack or the book holds
-/// and each one's key before the others start, so an image that cannot
-/// build pipelines stops the warm at once; `total` is the records counted
-/// here. The keys, by record. A book may have grown since it was counted
-/// here, or end sooner for an entry its runtime cannot read, so its count
-/// is not held against it: records past what the process knows are
-/// refused as they come.
+/// Has a first process tell how many records the book holds and each
+/// one's key before the others start, so an image that cannot build
+/// pipelines stops the warm at once; `total` is the records counted here.
+/// The keys, by record. The book may have grown since it was counted here,
+/// or end sooner for an entry the runtime cannot read, so its count is not
+/// held against it: records past what the process knows are refused as
+/// they come.
 ///
 /// # Errors
 ///
-/// Returns an error when the image does not answer, or counts the pack
-/// otherwise.
+/// Returns an error when the image does not answer as a pipeline builder.
 fn greet(shared: &Shared<'_>, total: usize) -> Result<Vec<Option<String>>> {
     let mut child = start(shared, &[])?;
     let stdout = child
@@ -1638,11 +1339,8 @@ fn greet(shared: &Shared<'_>, total: usize) -> Result<Vec<Option<String>>> {
         let _ = child.kill();
         None
     };
-    let book = matches!(shared.source, Source::Book { .. });
     match counted {
-        Some(count)
-            if (count == total || book) && status.is_some_and(|status| status.success()) =>
-        {
+        Some(_) if status.is_some_and(|status| status.success()) => {
             let mut keys = vec![None; total];
             for line in told.unwrap_or_default().lines() {
                 let mut words = line.split(' ');
@@ -1657,10 +1355,7 @@ fn greet(shared: &Shared<'_>, total: usize) -> Result<Vec<Option<String>>> {
             }
             Ok(keys)
         }
-        Some(count) => bail!(
-            "the game image counts {count} pipelines in the pack where this launcher counts {total}"
-        ),
-        None => bail!(
+        _ => bail!(
             "the game image did not answer as a pipeline builder; its runtime may be older than \
              this launcher"
         ),
@@ -1974,8 +1669,8 @@ pub(crate) mod tests {
 
     use super::{
         BOOK_EARLY, BOOK_PIPELINES, BOOK_SAMPLERS, BOOK_SHADERS, CHUNK, Face, Order, Outcome,
-        SLOW_FILE, Slot, Source, Tally, book_bytes, book_records, book_source, counts, crashed,
-        fits, nothing_sheet, runs, slow_of, tally_rows,
+        SLOW_FILE, Slot, Tally, book_bytes, book_records, book_source, crashed, fits,
+        nothing_sheet, runs, slow_of, tally_rows,
     };
 
     /// Records fall into runs in their order, none longer than a process
@@ -2005,22 +1700,16 @@ pub(crate) mod tests {
         assert_eq!(alone[4].len(), records.len() - 12);
     }
 
-    /// Those draws waited for come first, then those drawn with in the most
-    /// runs, then the rest in record order; pack records by their keys, and
-    /// derived ones after them by theirs.
+    /// Those earlier play asked for come first, then the rest in record
+    /// order, records without a key last among them.
     #[test]
     fn earlier_play_orders_the_warm() {
         let order = Order {
-            waited: HashSet::from([String::from("d1")]),
-            used: HashMap::from([(String::from("p2"), 1), (String::from("d0"), 3)]),
-            derived: vec![String::from("d0"), String::from("d1")],
+            asked: HashSet::from([String::from("p2")]),
             slow: HashMap::new(),
         };
         let keys = vec![Some(String::from("p0")), None, Some(String::from("p2"))];
-        assert_eq!(
-            order.sorted(vec![0, 1, 2, 3, 4], &keys, 3),
-            (vec![4, 3, 2, 0, 1], 1, 3)
-        );
+        assert_eq!(order.sorted(vec![0, 1, 2], &keys), (vec![2, 0, 1], 1));
     }
 
     /// Within those earlier play asked for, the slowest builds go first,
@@ -2028,9 +1717,7 @@ pub(crate) mod tests {
     #[test]
     fn slow_builds_go_first() {
         let order = Order {
-            waited: HashSet::from([String::from("p0"), String::from("p1")]),
-            used: HashMap::from([(String::from("p2"), 1), (String::from("p3"), 1)]),
-            derived: Vec::new(),
+            asked: HashSet::from([String::from("p0"), String::from("p1"), String::from("p3")]),
             slow: HashMap::from([
                 (String::from("p1"), (4000, 9000)),
                 (String::from("p3"), (1500, 0)),
@@ -2038,28 +1725,23 @@ pub(crate) mod tests {
             ]),
         };
         let keys: Vec<Option<String>> = (0..5).map(|key| Some(format!("p{key}"))).collect();
-        let (records, waited, asked) = order.sorted(vec![0, 1, 2, 3, 4], &keys, 5);
-        assert_eq!(records, vec![1, 0, 3, 2, 4]);
-        assert_eq!((waited, asked), (2, 4));
+        let (records, asked) = order.sorted(vec![0, 1, 2, 3, 4], &keys);
+        assert_eq!(records, vec![1, 3, 0, 4, 2]);
+        assert_eq!(asked, 3);
         assert_eq!(
-            order.slow_records(&records[..asked], &keys, 5),
+            order.slow_records(&records[..asked], &keys),
             HashMap::from([(1, 9000 << 20), (3, 0)])
         );
-        assert_eq!(order.every_key(&keys).len(), 5);
     }
 
     /// The book's records are counted by the lengths they start with, a
-    /// torn last one left out and an empty book counting none; a book not
-    /// there counts none and none were derived; its bytes are both files'.
+    /// torn last one left out and an empty book counting none, a book not
+    /// there none at all; its bytes are both files'.
     #[test]
     fn counts_the_book() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join(BOOK_PIPELINES);
         assert_eq!(book_records(&path), None);
-        let book = Source::Book {
-            folder: folder.path().to_path_buf(),
-        };
-        assert_eq!(counts(&book), (Some(0), 0));
         let mut bytes = Vec::new();
         for length in [3_u32, 0, 5] {
             bytes.extend(length.to_le_bytes());
@@ -2070,7 +1752,6 @@ pub(crate) mod tests {
         bytes.extend([1, 2]);
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(book_records(&path), Some(3));
-        assert_eq!(counts(&book), (Some(3), 0));
         std::fs::write(&path, &bytes[..whole + 2]).unwrap();
         assert_eq!(book_records(&path), Some(3));
         std::fs::write(&path, []).unwrap();
@@ -2095,10 +1776,9 @@ pub(crate) mod tests {
         assert_eq!(book_source(folder.path(), false), "book");
     }
 
-    /// The new runtime's early list orders a warm of its book as draws
-    /// waited for, blank lines left out; its slow list, written by its runs
-    /// without memory and by warms with it, keeps the longest and the most
-    /// of each key.
+    /// The runtime's early list orders a warm of its book, blank lines left
+    /// out; its slow list, written by its runs without memory and by warms
+    /// with it, keeps the longest and the most of each key.
     #[test]
     fn the_book_is_ordered_by_its_history() {
         let folder = tempfile::tempdir().unwrap();
@@ -2108,9 +1788,9 @@ pub(crate) mod tests {
             "k3 1200\nk3 1100 640\nk4 2500\nk5 x\n",
         )
         .unwrap();
-        let order = Order::read_book(folder.path());
+        let order = Order::read(folder.path());
         assert_eq!(
-            order.waited,
+            order.asked,
             HashSet::from([String::from("k1"), String::from("k3")])
         );
         assert_eq!(
@@ -2122,9 +1802,9 @@ pub(crate) mod tests {
         );
         assert_eq!(slow_of(""), HashMap::new());
         let keys: Vec<Option<String>> = (0..5).map(|key| Some(format!("k{key}"))).collect();
-        let (records, waited, asked) = order.sorted(vec![0, 1, 2, 3, 4], &keys, 5);
+        let (records, asked) = order.sorted(vec![0, 1, 2, 3, 4], &keys);
         assert_eq!(records, vec![3, 1, 4, 0, 2]);
-        assert_eq!((waited, asked), (2, 2));
+        assert_eq!(asked, 2);
     }
 
     /// A process starts only while it leaves the PC at least 4 GiB of free
