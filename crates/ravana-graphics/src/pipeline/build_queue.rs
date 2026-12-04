@@ -367,10 +367,16 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12PipelineState};
+    use windows::core::Interface;
+
     use super::{Queue, general_workers, slow_limit};
-    use crate::pipeline::intern;
+    use crate::list::object::{List, make_list};
+    use crate::list::state::{draw, set_pipeline};
+    use crate::object::{Object, S_OK, release};
     use crate::pipeline::record::{EARLY, MAKING, REQUESTED, Record};
     use crate::pipeline::state::GraphicsState;
+    use crate::pipeline::{Bytecode, GraphicsHead, Pipeline, create_graphics, intern};
 
     /// A record of a compute shader of `tag`'s bytes.
     fn record(tag: u8) -> Arc<Record> {
@@ -478,5 +484,41 @@ mod tests {
         let made = record.wait(Some(Duration::from_secs(10)));
         assert!(made.is_some_and(Result::is_err));
         assert!(super::ask(&record).is_none());
+    }
+
+    /// A draw on a list binding a pipeline asks for its host pipeline and
+    /// goes on without waiting; a worker refuses a pipeline with no
+    /// shaders within seconds.
+    #[test]
+    fn draws_ask_for_their_pipelines() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let null = std::ptr::null_mut();
+        let mut list = null;
+        let id = ID3D12GraphicsCommandList::IID;
+        assert_eq!(
+            unsafe { make_list(0, false, &raw const id, &raw mut list) },
+            S_OK
+        );
+        let head = GraphicsHead {
+            root: 0,
+            stages: [Bytecode {
+                at: std::ptr::null(),
+                length: 0,
+            }; 5],
+        };
+        let mut pipeline = null;
+        let id = ID3D12PipelineState::IID;
+        let made =
+            unsafe { create_graphics(null, &raw const head, &raw const id, &raw mut pipeline) };
+        assert_eq!(made, S_OK);
+        let record = Arc::clone(unsafe { Object::<Pipeline>::state(pipeline) }.record());
+        unsafe { set_pipeline(list, pipeline) };
+        unsafe { draw(list) };
+        let result = record.wait(Some(Duration::from_secs(10)));
+        assert!(result.is_some_and(Result::is_err));
+        assert_eq!(unsafe { release::<List>(list) }, 0);
+        assert_eq!(unsafe { release::<Pipeline>(pipeline) }, 0);
     }
 }
