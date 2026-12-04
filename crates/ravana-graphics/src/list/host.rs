@@ -6,7 +6,7 @@
 //! next, at most 512, as making them cost tens of milliseconds a frame.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
@@ -18,6 +18,7 @@ use windows::core::Interface;
 use crate::error::{GraphicsError, check};
 use crate::host::Host;
 use crate::queue::values::{self, Written};
+use crate::resource::copies::{PcTexture, transition};
 
 /// The most lists the pool keeps.
 const MOST_KEPT: usize = 512;
@@ -71,6 +72,22 @@ pub struct HostList {
     left_open: (u64, u64),
     /// Whether it is open, recording.
     open: bool,
+    /// Buffers its commands read, kept until its next reset.
+    held: Vec<crate::memory::factory::Buffer>,
+    /// The title textures' copies it moves, each with the state it takes
+    /// the copy in and the one it leaves it in.
+    states: Vec<Noted>,
+}
+
+/// A copy a PC list moves.
+#[derive(Debug)]
+pub struct Noted {
+    /// The copy, kept alive while the list may name it.
+    pub copy: Arc<PcTexture>,
+    /// The state the list takes it in at its start.
+    pub start: u32,
+    /// The state the list leaves it in.
+    pub end: u32,
 }
 
 impl HostList {
@@ -99,6 +116,8 @@ impl HostList {
             title_calls: 0,
             left_open: (0, 0),
             open: true,
+            held: Vec::new(),
+            states: Vec::new(),
         })
     }
 
@@ -121,6 +140,42 @@ impl HostList {
     pub fn defer(&mut self, write: Deferred) {
         self.worked = true;
         self.deferred.push(write);
+    }
+
+    /// Moves `copy` to `wanted` in this list: its first use notes the
+    /// state the list takes it in, which the lead-in list brings it to at
+    /// submission, and records nothing; a later one records the move from
+    /// the state the list left it in, when that differs.
+    pub fn want(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
+        if let Some(noted) = self
+            .states
+            .iter_mut()
+            .find(|noted| Arc::ptr_eq(&noted.copy, copy))
+        {
+            if noted.end != wanted {
+                transition(&self.list, copy.texture(), noted.end, wanted);
+                noted.end = wanted;
+            }
+            return;
+        }
+        self.worked = true;
+        self.states.push(Noted {
+            copy: Arc::clone(copy),
+            start: wanted,
+            end: wanted,
+        });
+    }
+
+    /// The copies this list moves.
+    pub fn noted(&self) -> &[Noted] {
+        &self.states
+    }
+
+    /// Keeps `buffer`, which a recorded command reads, until the list is
+    /// next reset, when its commands have run.
+    pub fn hold(&mut self, buffer: crate::memory::factory::Buffer) {
+        self.worked = true;
+        self.held.push(buffer);
     }
 
     /// Whether anything that does work was recorded since it was opened.
@@ -160,17 +215,23 @@ impl HostList {
 
     /// Resets the list once its last submission has finished: nothing is
     /// done in the driver when it was left open and nothing was recorded
-    /// since; a list still open, left so or reset again by the title
-    /// without a close between, is closed first.
+    /// since, no buffer held among it; a list still open, left so or reset
+    /// again by the title without a close between, is closed first. The
+    /// buffers it held go.
     ///
     /// # Errors
     ///
     /// [`GraphicsError::Call`] when the driver refuses.
     pub fn reset(&mut self) -> Result<(), GraphicsError> {
         let marks = std::mem::take(&mut self.left_open);
-        let untouched = marks != (0, 0) && marks == (self.title_calls + 1, self.epoch + 1);
+        let untouched = marks != (0, 0)
+            && marks == (self.title_calls + 1, self.epoch + 1)
+            && self.held.is_empty()
+            && self.states.is_empty();
         self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed);
         self.deferred.clear();
+        self.held.clear();
+        self.states.clear();
         self.worked = false;
         if untouched {
             self.left_open = (0, 0);

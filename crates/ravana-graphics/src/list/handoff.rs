@@ -8,14 +8,18 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::host::HostList;
+use super::host::{HostList, Noted};
 use super::object::List;
 use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::host::Host;
+use crate::resource::copies::transition;
 
 /// Whether a list named twice whose second naming was dropped was said.
 static DROPPED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether a lead-in list that could not be made was said.
+static LEAD_REFUSED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// A list's PC side taken out for a submission: the PC list and the
 /// upload memory its commands read.
@@ -50,14 +54,20 @@ impl Run {
     /// it then.
     pub fn run(self, host: &Host) {
         let plan = crate::memory::back::before(host);
-        let lists: Vec<_> = self
-            .order
-            .iter()
-            .filter_map(|&index| self.sides.get(index))
-            .map(|side| side.host.command_list())
-            .collect();
+        let mut leads = Vec::new();
+        let mut lists = Vec::new();
+        for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
+            if let Some(lead) = lead_in(host, side.host.noted()) {
+                lists.push(lead.command_list());
+                leads.push(lead);
+            }
+            lists.push(side.host.command_list());
+        }
         if let Err(error) = host.run_now(&lists) {
             tracing::warn!(target: "d3d12", %error, lists = lists.len(), "a submission was not waited for");
+        }
+        for lead in leads {
+            lead.recycle();
         }
         crate::memory::back::after(host, &plan);
         for &index in &self.order {
@@ -72,6 +82,37 @@ impl Run {
             side.host.recycle();
         }
     }
+}
+
+/// The lead-in list of a PC list that moves the `noted` copies, spec 03:
+/// a fresh PC list, closed, moving each copy from the state the lists
+/// submitted before it leave it in to the state this list takes it in;
+/// none when no copy moves, or, said once, when no list could be made.
+/// Each copy's tracked state is then the state this list leaves it in.
+fn lead_in(host: &Host, noted: &[Noted]) -> Option<HostList> {
+    let moves: Vec<_> = noted
+        .iter()
+        .map(|noted| (noted, noted.copy.state()))
+        .filter(|&(noted, real)| real != noted.start)
+        .collect();
+    let lead = if moves.is_empty() {
+        None
+    } else {
+        let made = HostList::fresh(host).ok().and_then(|mut lead| {
+            for &(noted, real) in &moves {
+                transition(lead.list(), noted.copy.texture(), real, noted.start);
+            }
+            lead.close().ok().map(|()| lead)
+        });
+        if made.is_none() && !LEAD_REFUSED_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", "a lead-in list could not be made: copies are left where the lists before left them");
+        }
+        made
+    };
+    for noted in noted {
+        noted.copy.swap_state(noted.end);
+    }
+    lead
 }
 
 /// Swaps a fresh PC list, left open, for the list's current one, closing

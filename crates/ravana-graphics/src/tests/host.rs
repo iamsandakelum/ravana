@@ -31,7 +31,7 @@ use crate::{residency, video};
 
 /// One test at a time at the card: work from several threads at once, each
 /// on a queue of its own, now and then never finishes.
-static CARD: Mutex<()> = Mutex::new(());
+pub(super) static CARD: Mutex<()> = Mutex::new(());
 
 /// The card is chosen by a name it holds, in any case, else by the most
 /// memory of its own, the first of equals; a name nothing holds falls
