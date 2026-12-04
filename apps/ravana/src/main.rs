@@ -166,10 +166,9 @@ fn run(cli: &Cli, alone: bool) -> anyhow::Result<ExitCode> {
             alone,
         ),
         Command::Controls { defaults } => {
-            print!(
-                "{}",
-                controls::render(&controls::table(&config, *defaults)?)
-            );
+            let table = controls::table(&config, *defaults)?;
+            let sheet = controls::sheet(&table, config.source.as_deref(), *defaults);
+            terminal::print(&sheet, Stream::Output, cli.plain)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Warm {

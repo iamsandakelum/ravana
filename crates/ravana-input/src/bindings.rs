@@ -110,6 +110,10 @@ struct Resolved {
     keys: Vec<Vec<Key>>,
     /// Each key's output.
     outputs: Vec<Option<Output>>,
+    /// Whether `[controls]` changed each action's keys, by the action's
+    /// number: the set of actions the file changed, not those inheriting a
+    /// change.
+    changed: Vec<bool>,
 }
 
 /// The table.
@@ -177,10 +181,20 @@ impl Table {
                 );
             }
             let outputs = outputs_of(layer, own, &keys, settings.layout, controls, &mut problems);
+            let changed = own
+                .iter()
+                .map(|action| {
+                    controls
+                        .changes
+                        .iter()
+                        .any(|change| change.layer == layer && change.action == action.name)
+                })
+                .collect();
             layers.push(Resolved {
                 actions: own.clone(),
                 keys,
                 outputs,
+                changed,
             });
         }
         if !problems.is_empty() {
@@ -212,6 +226,7 @@ impl Table {
                     actions: Vec::new(),
                     keys: Vec::new(),
                     outputs: vec![None; KEYS],
+                    changed: Vec::new(),
                 })
                 .collect(),
             forward: vec![None; STACKS * KEYS],
@@ -356,6 +371,17 @@ impl Table {
     #[must_use]
     pub fn output(&self, layer: Layer, key: Key) -> Option<Output> {
         self.layers[layer.index()].outputs[key.index()]
+    }
+
+    /// Whether `[controls]` changed the keys of `layer`'s action number
+    /// `action` itself, rather than the layer inheriting them.
+    #[must_use]
+    pub fn changed(&self, layer: Layer, action: usize) -> bool {
+        self.layers[layer.index()]
+            .changed
+            .get(action)
+            .copied()
+            .unwrap_or(false)
     }
 }
 
