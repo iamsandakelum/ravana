@@ -290,9 +290,7 @@ impl Copies for CardHeaps<'_> {
 
 impl Heaps for CardHeaps<'_> {
     fn pc_heaps(&mut self, title: [usize; 2]) -> Vec<ID3D12DescriptorHeap> {
-        heaps_for(self.host, self.list, title)
-            .map(Vec::from)
-            .unwrap_or_default()
+        heaps_for(self.host, self.list, title).map_or_default(Vec::from)
     }
 
     fn bound(&self, title: usize) -> Option<BoundHeap> {
