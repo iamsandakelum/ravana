@@ -8,6 +8,7 @@ use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Memory::{GetProcessHeap, HEAP_SUMMARY, HeapSummary};
 use windows::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    PROCESS_MEMORY_COUNTERS_EX2,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetCurrentProcess;
@@ -174,6 +175,9 @@ pub struct ProcessMemory {
     pub peak_private: u64,
     /// The most of its pages in physical memory so far.
     pub peak_working_set: u64,
+    /// Its pages in physical memory no other process can share; 0 where
+    /// Windows does not tell.
+    pub private_working_set: u64,
 }
 
 /// This process's memory figures; zero where Windows does not give them.
@@ -187,21 +191,24 @@ pub fn process_of(process: BorrowedHandle<'_>) -> ProcessMemory {
     figures(HANDLE(process.as_raw_handle()))
 }
 
-/// The memory figures of the process `process` names; zero where Windows
-/// does not give them.
+/// The memory figures of the process `process` names, the newer counters
+/// first and the older where those are refused; zero where Windows does
+/// not give them.
 fn figures(process: HANDLE) -> ProcessMemory {
-    let mut counters = PROCESS_MEMORY_COUNTERS_EX {
-        cb: u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS_EX>()).unwrap_or(u32::MAX),
-        ..Default::default()
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2::default();
+    let mut ask = |size: usize| {
+        counters.cb = u32::try_from(size).unwrap_or(u32::MAX);
+        unsafe {
+            K32GetProcessMemoryInfo(
+                process,
+                (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+                counters.cb,
+            )
+        }
+        .as_bool()
     };
-    let answered = unsafe {
-        K32GetProcessMemoryInfo(
-            process,
-            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
-            counters.cb,
-        )
-    };
-    if !answered.as_bool() {
+    let newer = ask(size_of::<PROCESS_MEMORY_COUNTERS_EX2>());
+    if !newer && !ask(size_of::<PROCESS_MEMORY_COUNTERS_EX>()) {
         return ProcessMemory::default();
     }
     let bytes = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
@@ -210,6 +217,11 @@ fn figures(process: HANDLE) -> ProcessMemory {
         working_set: bytes(counters.WorkingSetSize),
         peak_private: bytes(counters.PeakPagefileUsage),
         peak_working_set: bytes(counters.PeakWorkingSetSize),
+        private_working_set: if newer {
+            bytes(counters.PrivateWorkingSetSize)
+        } else {
+            0
+        },
     }
 }
 
@@ -256,13 +268,15 @@ mod tests {
     }
 
     /// The process has private memory and a working set, at most their
-    /// peaks; asked through a handle, the same.
+    /// peaks, the private part of the set within it; asked through a
+    /// handle, the same.
     #[test]
     fn process_figures() {
         let memory = process();
         assert!(memory.private > 0);
         assert!(memory.working_set > 0);
         assert!(memory.peak_working_set >= memory.working_set);
+        assert!(memory.private_working_set > 0 && memory.private_working_set <= memory.working_set);
         let child = std::process::Command::new("cmd.exe")
             .args(["/c", "exit"])
             .spawn()
