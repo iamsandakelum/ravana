@@ -132,6 +132,9 @@ pub struct HostList {
     /// The upload memory its commands read and the processor fills, held
     /// until it is reset (spec 03's scratch memory).
     pub scratch: crate::draw::scratch::Scratch,
+    /// The tables its draws made afresh in scratch slots, until it is
+    /// reset (spec 06 3.6.2).
+    pub tables: crate::draw::tables::FreshTables,
     /// What it asks of title memory at submission, in order.
     steps: Vec<Step>,
     /// Where the refresh of each copy asked since the last title copy lies
@@ -184,6 +187,7 @@ impl HostList {
             slots: Vec::new(),
             indirect: crate::draw::clamp::ListIndirect::default(),
             scratch: crate::draw::scratch::Scratch::default(),
+            tables: crate::draw::tables::FreshTables::default(),
             steps: Vec::new(),
             refreshing: HashMap::new(),
             uploads: Vec::new(),
@@ -394,6 +398,12 @@ impl HostList {
         self.worked
     }
 
+    /// Notes that a command doing work was recorded, a draw or a
+    /// dispatch, so a wait recorded after it cuts the list there.
+    pub fn note_work(&mut self) {
+        self.worked = true;
+    }
+
     /// Leaves the list open and empty for the title's next reset, or with
     /// `RAVANA_FRESH_OPEN=0` closes it at once for that reset to undo.
     ///
@@ -447,6 +457,7 @@ impl HostList {
         self.deferred.clear();
         self.held.clear();
         self.scratch.reset();
+        self.tables.reset();
         self.states.clear();
         self.steps.clear();
         self.refreshing.clear();

@@ -69,7 +69,7 @@ fn cuts_pieces() {
 /// that cannot be read fill as zeros.
 #[test]
 fn fills_at_submission() {
-    ravana_sys::probe::install();
+    ravana_sys::safe::install();
     let host = warp();
     let mut title: Vec<u8> = (0..1024_u32)
         .map(|index| u8::try_from(index * 7 % 251).unwrap_or(0))

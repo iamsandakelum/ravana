@@ -1,38 +1,88 @@
-//! Spec 06 3.6 step 8 for one stage, with stand-ins for the heaps, the
-//! copies, the host words and the PC list: user data first, then root
-//! constant buffer views as root views, root shader-resource and
+//! Spec 06 3.6 step 8 and 3.6.2 for one stage, with stand-ins for the
+//! heaps, the copies, the host words and the PC list: user data first,
+//! then root constant buffer views as root views, root shader-resource and
 //! unordered-access views as tables of one view or, direct, as root
-//! views; a stage reading Ravana's own slots, or a table with no free
-//! slot, drops the call.
+//! views; tables made afresh or from the mirrored slots; Ravana's own
+//! slots bound with title memory by address and the stride table; a
+//! table, root view or own slot that cannot be had drops the call.
 
 use std::sync::Arc;
 
 use ravana_programs::dxil::container::Kind;
-use ravana_programs::emit::binding::{UserWord, WordKind};
+use ravana_programs::emit::binding::{HostWord, UserWord, WordKind};
 use ravana_programs::emit::program::Finished;
 use ravana_programs::emit::translate::HostProgram;
+use ravana_programs::native::{Binding, ResourceKind, RootKind};
 use ravana_programs::picked::Stores;
+use ravana_programs::trace::View;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_INDEX_BUFFER_VIEW, D3D12_VERTEX_BUFFER_VIEW, ID3D12DescriptorHeap, ID3D12PipelineState,
     ID3D12RootSignature,
 };
 
-use super::{Bind, Heaps, Inputs, Recorder, bind_stage, prepare_draw};
+use super::{Bind, Fresh, Heaps, Inputs, Recorder, Table, bind_stage, prepare_draw, table_of};
 use crate::draw::buffers::Copies;
+use crate::draw::plan::{Entry, SlotPlan};
 use crate::draw::words::{BoundHeap, HostWords};
 use crate::list::state::{DrawState, Root};
+use crate::memory::address::{Ready, ReadyInputs, Use};
 use crate::pipeline::host_build::StageBinding;
 use crate::pipeline::intern;
 use crate::pipeline::root::{RootView, StageRoots, ViewKind};
 use crate::pipeline::translation::Translation;
 
+/// The title view heap the stand-ins bind: its first descriptor's handle.
+const HEAP: u64 = 0x10_0000;
+
+/// The view heap as user data count in it: 1,000 descriptors.
+const BOUND: BoundHeap = BoundHeap {
+    start: HEAP,
+    descriptor: 32,
+    count: 1000,
+};
+
 /// Heaps that give one-view tables at handles from `0xD000`, none once
-/// `free` runs out.
+/// `free` runs out; a view heap mirroring `mirrored` slots, making
+/// `tables` tables afresh at most, the first at byte offset `0x80_0000`;
+/// and title memory by address and a stride table when given them.
+#[derive(Default)]
 struct Slots {
-    /// Tables still free.
+    /// Tables of one view still free.
     free: u32,
-    /// The tables given: address and whether written.
+    /// The tables of one view given: address and whether written.
     given: Vec<(Option<u64>, bool)>,
+    /// The slots the view heap mirrors; none without one.
+    mirrored: Option<u32>,
+    /// Tables it may still make afresh.
+    tables: u32,
+    /// The tables made afresh: first handle, descriptors, those picked,
+    /// whether the stage stores.
+    made: Vec<(u64, u32, Vec<u32>, bool)>,
+    /// The entries readied: table handle and dword.
+    readied: Vec<(u64, u32)>,
+    /// What title memory by address gives.
+    memory: Option<Ready>,
+    /// What title memory by address was asked with.
+    asked: Vec<Asked>,
+    /// The stride table's card address.
+    strides: Option<u64>,
+}
+
+/// What title memory by address was asked with.
+#[derive(Debug, PartialEq, Eq)]
+struct Asked {
+    /// The root views' addresses.
+    roots: Vec<u64>,
+    /// The root unordered views' addresses stored to.
+    written: Vec<u64>,
+    /// The root constants.
+    constants: Vec<Vec<u32>>,
+    /// The addresses of buffer views.
+    views: Vec<u64>,
+    /// The use.
+    used: Use,
+    /// The thread-group size.
+    group: [u32; 3],
 }
 
 impl Heaps for Slots {
@@ -44,12 +94,49 @@ impl Heaps for Slots {
         None
     }
 
-    fn ready(&mut self, _handle: u64, _dword: u32, _stores: bool) {}
+    fn ready(&mut self, handle: u64, dword: u32, _stores: bool) {
+        self.readied.push((handle, dword));
+    }
 
     fn one_view(&mut self, address: Option<u64>, writes: bool) -> Option<u64> {
         self.free = self.free.checked_sub(1)?;
         self.given.push((address, writes));
         Some(0xD000 + 32 * (u64::try_from(self.given.len()).unwrap_or(0) - 1))
+    }
+
+    fn mirrored(&self) -> Option<u32> {
+        self.mirrored
+    }
+
+    fn fresh(&mut self, table: &Fresh<'_>) -> Option<u32> {
+        self.tables = self.tables.checked_sub(1)?;
+        self.made.push((
+            table.handle,
+            table.count,
+            table.selected.to_vec(),
+            table.stores,
+        ));
+        Some(0x80_0000 + 0x1000 * (u32::try_from(self.made.len()).unwrap_or(0) - 1))
+    }
+
+    fn strides(&mut self) -> Option<u64> {
+        self.strides
+    }
+
+    fn memory(&mut self, inputs: &ReadyInputs<'_>) -> Option<Ready> {
+        self.asked.push(Asked {
+            roots: inputs.roots.to_vec(),
+            written: inputs.written.to_vec(),
+            constants: inputs
+                .constants
+                .iter()
+                .map(|words| words.to_vec())
+                .collect(),
+            views: inputs.views.to_vec(),
+            used: inputs.used,
+            group: inputs.group,
+        });
+        self.memory
     }
 }
 
@@ -87,7 +174,8 @@ impl Copies for One {
     }
 }
 
-/// Host words that are all 0.
+/// Host words that are all 0, but for buffer view addresses: the table's
+/// handle and dword, joined.
 struct Zero;
 
 impl HostWords for Zero {
@@ -95,8 +183,8 @@ impl HostWords for Zero {
         0
     }
 
-    fn view_address(&self, _table: u64, _dword: u32) -> Option<u64> {
-        None
+    fn view_address(&self, table: u64, dword: u32) -> Option<u64> {
+        Some(table << 8 | u64::from(dword))
     }
 
     fn root_skew(&self, _address: u64) -> u32 {
@@ -132,9 +220,19 @@ impl Recorder for Kept {
     }
 }
 
-/// A stage reading a constant at user dword 0 from root slot 0, with the
-/// root views `cbvs`, `srvs` and `uavs`.
-fn stage(cbvs: Vec<RootView>, srvs: Vec<RootView>, uavs: Vec<RootView>) -> StageBinding {
+/// The root views of a stage: constant buffers, shader-resource and
+/// unordered-access views.
+type Views = (Vec<RootView>, Vec<RootView>, Vec<RootView>);
+
+/// A stage of four user dwords reading `words`, the table entries
+/// `resources`, the root views `views` and the views `picked` picks by a
+/// root constant.
+fn program_stage(
+    words: Vec<UserWord>,
+    resources: Vec<Binding>,
+    (cbvs, srvs, uavs): Views,
+    picked: Vec<View>,
+) -> StageBinding {
     let program = HostProgram {
         kind: Kind::Pixel,
         finished: Finished {
@@ -149,15 +247,10 @@ fn stage(cbvs: Vec<RootView>, srvs: Vec<RootView>, uavs: Vec<RootView>) -> Stage
             inexact: Vec::new(),
             ordered: Vec::new(),
         },
-        user_words: vec![UserWord {
-            index: 0,
-            slot: 0,
-            kind: WordKind::Constants,
-            dword: 1,
-        }],
+        user_words: words,
         sampler_words: Vec::new(),
         static_samplers: Vec::new(),
-        views: Vec::new(),
+        views: picked,
     };
     StageBinding {
         shader: intern("pixel", &[0xB1; 32]),
@@ -165,7 +258,7 @@ fn stage(cbvs: Vec<RootView>, srvs: Vec<RootView>, uavs: Vec<RootView>) -> Stage
             program,
             stores: Stores::default(),
             group: [0; 3],
-            resources: Vec::new(),
+            resources,
         }),
         roots: StageRoots {
             user: Some((0, 4)),
@@ -174,6 +267,41 @@ fn stage(cbvs: Vec<RootView>, srvs: Vec<RootView>, uavs: Vec<RootView>) -> Stage
             uavs,
             ordered: None,
         },
+    }
+}
+
+/// A user word at `index` of `kind` from root `slot` at `dword`.
+const fn word(index: u32, slot: u32, kind: WordKind, dword: u32) -> UserWord {
+    UserWord {
+        index,
+        slot,
+        kind,
+        dword,
+    }
+}
+
+/// A stage reading a constant at user dword 0 from root slot 0, with the
+/// root views `cbvs`, `srvs` and `uavs`.
+fn stage(cbvs: Vec<RootView>, srvs: Vec<RootView>, uavs: Vec<RootView>) -> StageBinding {
+    program_stage(
+        vec![word(0, 0, WordKind::Constants, 1)],
+        Vec::new(),
+        (cbvs, srvs, uavs),
+        Vec::new(),
+    )
+}
+
+/// A table entry of `kind` at dword `offset` of the table in root `slot`.
+fn entry(slot: u8, offset: u32, kind: ResourceKind) -> Binding {
+    Binding {
+        kind,
+        root: RootKind::Table,
+        table_offset: offset,
+        lower_bound: 0,
+        stride: 32,
+        descriptor_dwords: 8,
+        user_data: 0,
+        slot,
     }
 }
 
@@ -197,9 +325,19 @@ fn roots() -> Vec<Root> {
     roots
 }
 
+/// Inputs of `roots` for a draw, root views tabled.
+const fn inputs(roots: &[Root]) -> Inputs<'_> {
+    Inputs {
+        roots,
+        title_heaps: [0, 0],
+        compute: false,
+        direct: false,
+    }
+}
+
 /// User data, then the constant buffer as a root view, the buffers to read
 /// and write as one-view tables in order; a stage reading title memory by
-/// address drops the call until that is bound.
+/// address that cannot be readied drops the call.
 #[test]
 fn binds_a_stage() {
     let stage = stage(
@@ -208,15 +346,10 @@ fn binds_a_stage() {
         vec![view(4, 4, true)],
     );
     let roots = roots();
-    let inputs = Inputs {
-        roots: &roots,
-        title_heaps: [0, 0],
-        compute: false,
-        direct: false,
-    };
+    let inputs = inputs(&roots);
     let mut heaps = Slots {
         free: 8,
-        given: Vec::new(),
+        ..Slots::default()
     };
     let mut kept = Kept::default();
     assert!(bind_stage(
@@ -284,15 +417,11 @@ fn binds_direct_views_and_drops_without_slots() {
     );
     let roots = roots();
     let direct = Inputs {
-        roots: &roots,
-        title_heaps: [0, 0],
         compute: true,
         direct: true,
+        ..inputs(&roots)
     };
-    let mut heaps = Slots {
-        free: 0,
-        given: Vec::new(),
-    };
+    let mut heaps = Slots::default();
     let mut kept = Kept::default();
     assert!(bind_stage(
         &stage,
@@ -324,6 +453,256 @@ fn binds_direct_views_and_drops_without_slots() {
         (&mut heaps, &Zero),
         &mut kept
     ));
+}
+
+/// What a program reads of the table in root slot 1: entries at the
+/// dwords of `offsets`, a constant buffer when `cbv`, and the views
+/// `views` picks.
+fn slot_plan(offsets: &[u32], cbv: bool, views: Vec<View>) -> SlotPlan {
+    let entries: Vec<Entry> = offsets
+        .iter()
+        .map(|&offset| Entry {
+            offset,
+            kind: if cbv {
+                ResourceKind::Cbv
+            } else {
+                ResourceKind::Srv
+            },
+        })
+        .collect();
+    SlotPlan {
+        slot: 1,
+        cbv,
+        uav: false,
+        highest: offsets.iter().copied().max().unwrap_or(0),
+        descriptors: offsets
+            .iter()
+            .enumerate()
+            .map(|(place, &offset)| (offset / 8, place))
+            .collect(),
+        entries,
+        views,
+    }
+}
+
+/// Spec 06 3.6.2 steps 1 and 3.1 to 3.2: a table within the mirrored
+/// slots without constant buffers is mirrored; one holding a constant
+/// buffer, or reaching past the mirrored slots, is made afresh over as
+/// many descriptors as it reads, those a root constant picks among them;
+/// off a descriptor's boundary, or reaching past the heap, it is skipped;
+/// without a view heap holding it, mirrored.
+#[test]
+fn decides_tables() {
+    let roots = vec![Root::Constants(vec![0, 3])];
+    let plain = slot_plan(&[0, 8], false, Vec::new());
+    let constants = slot_plan(&[0, 8], true, Vec::new());
+    let mirrored = Some(100);
+    let at = |descriptor: u64| HEAP + 32 * descriptor;
+    assert_eq!(
+        table_of(&plain, at(2), &roots, Some(BOUND), mirrored),
+        Table::Mirrored
+    );
+    assert_eq!(
+        table_of(&constants, at(2), &roots, Some(BOUND), mirrored),
+        Table::Fresh {
+            count: 2,
+            selected: Vec::new()
+        }
+    );
+    assert_eq!(
+        table_of(&plain, at(99), &roots, Some(BOUND), mirrored),
+        Table::Fresh {
+            count: 2,
+            selected: Vec::new()
+        }
+    );
+    assert_eq!(
+        table_of(&constants, at(2) + 4, &roots, Some(BOUND), mirrored),
+        Table::Skipped
+    );
+    assert_eq!(
+        table_of(&constants, at(999), &roots, Some(BOUND), mirrored),
+        Table::Skipped
+    );
+    let picking = slot_plan(
+        &[0],
+        true,
+        vec![View {
+            table: 1,
+            constant: 0,
+            dword: 1,
+            offset: 64,
+            shift: 5,
+        }],
+    );
+    assert_eq!(
+        table_of(&picking, at(2), &roots, Some(BOUND), mirrored),
+        Table::Fresh {
+            count: 6,
+            selected: vec![5]
+        }
+    );
+    assert_eq!(
+        table_of(&constants, at(2), &roots, None, mirrored),
+        Table::Mirrored
+    );
+    assert_eq!(
+        table_of(&constants, at(2), &roots, Some(BOUND), None),
+        Table::Mirrored
+    );
+    assert_eq!(
+        table_of(&constants, 0x10, &roots, Some(BOUND), mirrored),
+        Table::Mirrored
+    );
+}
+
+/// A table holding a constant buffer is made afresh and its user word
+/// gives the place of its slots; a mirrored one has its entries readied
+/// and its word its offset in the heap; with no scratch slots left the
+/// call is dropped.
+#[test]
+fn makes_tables_afresh() {
+    let stage = program_stage(
+        vec![
+            word(0, 1, WordKind::Table, 0),
+            word(1, 2, WordKind::Table, 0),
+        ],
+        vec![
+            entry(1, 0, ResourceKind::Cbv),
+            entry(1, 8, ResourceKind::Srv),
+            entry(2, 8, ResourceKind::Srv),
+        ],
+        (Vec::new(), Vec::new(), Vec::new()),
+        Vec::new(),
+    );
+    let mut roots = vec![Root::None; 3];
+    roots[1] = Root::Table(HEAP + 32 * 4);
+    roots[2] = Root::Table(HEAP + 32 * 10);
+    let inputs = inputs(&roots);
+    let mut heaps = Slots {
+        mirrored: Some(100),
+        tables: 1,
+        ..Slots::default()
+    };
+    let mut kept = Kept::default();
+    assert!(bind_stage(
+        &stage,
+        &inputs,
+        [Some(BOUND), None],
+        (&mut heaps, &Zero),
+        &mut kept
+    ));
+    assert_eq!(heaps.made, [(HEAP + 32 * 4, 2, Vec::new(), false)]);
+    assert_eq!(heaps.readied, [(HEAP + 32 * 10, 8)]);
+    assert_eq!(
+        kept.0,
+        [(
+            false,
+            Bind::Constants {
+                parameter: 0,
+                words: vec![0x80_0000, 32 * 10, 0, 0]
+            }
+        )]
+    );
+    let mut kept = Kept::default();
+    assert!(!bind_stage(
+        &stage,
+        &inputs,
+        [Some(BOUND), None],
+        (&mut heaps, &Zero),
+        &mut kept
+    ));
+    assert_eq!(kept.0.len(), 0);
+}
+
+/// A root view a draw binds at host `parameter`.
+fn root_view(parameter: u32, kind: ViewKind, gpu: u64) -> (bool, Bind) {
+    (
+        false,
+        Bind::View {
+            parameter,
+            kind,
+            gpu,
+        },
+    )
+}
+
+/// What binding `stage` from `inputs` asking `heaps` records; none when
+/// the call is dropped.
+fn bound(
+    stage: &StageBinding,
+    inputs: &Inputs<'_>,
+    heaps: &mut Slots,
+) -> Option<Vec<(bool, Bind)>> {
+    let mut kept = Kept::default();
+    bind_stage(stage, inputs, [None, None], (heaps, &Zero), &mut kept).then_some(kept.0)
+}
+
+/// Ravana's own slots: a stage reading title memory by address asks for
+/// it with every root constant and the buffer views its user words take
+/// the address of, reading only, and binds the directory, the fault buffer
+/// and the run's first slot in its user words; both strides slots bind the
+/// stride table. Without title memory, or without a stride table, the call
+/// is dropped.
+#[test]
+fn binds_own_slots() {
+    let stage = program_stage(
+        vec![
+            word(0, 0, WordKind::Constants, 1),
+            word(1, 1, WordKind::Host(HostWord::ViewAddressLow), 8),
+            word(2, 1, WordKind::Host(HostWord::ViewAddressHigh), 8),
+            word(3, 0, WordKind::Host(HostWord::CopiesBase), 0),
+        ],
+        Vec::new(),
+        (
+            Vec::new(),
+            vec![view(254, 5, false), view(255, 6, false)],
+            vec![view(253, 7, false)],
+        ),
+        Vec::new(),
+    );
+    let mut roots = roots();
+    roots[1] = Root::Table(0x1234);
+    let inputs = inputs(&roots);
+    let mut heaps = Slots {
+        memory: Some(Ready {
+            directory: 0xD1D1_0000,
+            faults: 0xFA00_0000,
+            slot_base: 77,
+        }),
+        strides: Some(0x5757_0000),
+        ..Slots::default()
+    };
+    let kept = bound(&stage, &inputs, &mut heaps).unwrap();
+    assert_eq!(
+        heaps.asked,
+        [Asked {
+            roots: Vec::new(),
+            written: Vec::new(),
+            constants: vec![vec![5, 6]],
+            views: vec![0x1234 << 8 | 8],
+            used: Use::Reads,
+            group: [0; 3],
+        }]
+    );
+    let words = Bind::Constants {
+        parameter: 0,
+        words: vec![6, 0x0012_3408, 0, 77],
+    };
+    assert_eq!(
+        kept,
+        [
+            (false, words),
+            root_view(5, ViewKind::Srv, 0xD1D1_0000),
+            root_view(6, ViewKind::Srv, 0x5757_0000),
+            root_view(7, ViewKind::Uav, 0xFA00_0000),
+        ]
+    );
+    heaps.memory = None;
+    assert_eq!(bound(&stage, &inputs, &mut heaps), None);
+    let strides_only = self::stage(Vec::new(), vec![view(252, 3, false)], Vec::new());
+    heaps.strides = None;
+    assert_eq!(bound(&strides_only, &inputs, &mut heaps), None);
 }
 
 /// Spec 06 3.7 steps 4 and 5: vertex buffers in the slots read, up to the

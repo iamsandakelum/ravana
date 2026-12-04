@@ -20,7 +20,8 @@ use ravana_core::switches::Flag;
 use ravana_core::switches::Rule;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV, D3D12_BUFFER_UAV_FLAG_RAW,
-    D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_INDEX_BUFFER_VIEW,
+    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_INDEX_BUFFER_VIEW,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_SHADER_RESOURCE_VIEW_DESC,
     D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER, D3D12_UAV_DIMENSION_BUFFER,
     D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0, D3D12_VERTEX_BUFFER_VIEW,
@@ -29,20 +30,27 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 
-use super::binder::{self, Bind, Call, Heaps, Inputs, Recorder};
+use super::binder::{self, Bind, Call, DESCRIPTOR_BYTES, Fresh, Heaps, Inputs, Recorder};
 use super::buffers::Copies;
 use super::clamp::Records;
 use super::dispatch::{counts_threads, groups, mesh_groups};
 use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
+use super::plan::DESCRIPTOR_DWORDS;
 use super::primitive::{Element, Expansion};
+use super::tables::{FreshKey, RECORD_BYTES, records_hash};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
-use crate::descriptor::pc::{readable, rebuild_slot};
+use crate::descriptor::pc::{
+    PcHeap, constant_view, make_slot_at, readable, rebuild_slot, stride_word, view_address,
+};
+use crate::descriptor::view::TitleView;
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::list::object::{List, ListState};
 use crate::list::record::RECTANGLE_LIST;
 use crate::list::state::DrawState;
+use crate::memory::address::{self, Ready, ReadyInputs};
+use crate::memory::copy::read_title;
 use crate::memory::table;
 use crate::object::Object;
 use crate::pipeline::Pipeline;
@@ -78,6 +86,9 @@ const ONE_PASS_DISPATCH: u32 = 105;
 /// Whether a root unordered-access view over a copy shaders cannot write
 /// was said.
 static UNWRITABLE_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The largest constant view a slot makes: what a shader can index.
+const MOST_CONSTANT: u32 = 65_536;
 
 /// Calls recorded on the card and calls dropped so far.
 pub fn counts() -> (u64, u64) {
@@ -166,13 +177,13 @@ impl Recorder for CardRecorder {
 }
 
 /// The title's heaps as a bind asks for them, on a PC list.
-struct CardHeaps<'a> {
+pub(crate) struct CardHeaps<'a> {
     /// The host the heaps are on.
-    host: &'a Host,
+    pub(crate) host: &'a Host,
     /// The PC list that holds the scratch slots it takes.
-    list: &'a mut HostList,
+    pub(crate) list: &'a mut HostList,
     /// The title view and sampler heaps bound, 0 for none.
-    title: [usize; 2],
+    pub(crate) title: [usize; 2],
 }
 
 /// The title heap object at `heap`.
@@ -185,6 +196,55 @@ unsafe fn title_heap<'a>(heap: usize) -> &'a DescriptorHeap {
 }
 
 impl CardHeaps<'_> {
+    /// The title view heap bound and its PC heap, when there are both.
+    fn view_heap(&self) -> Option<(&'static DescriptorHeap, Arc<PcHeap>)> {
+        let views = self.title[0];
+        if views == 0 {
+            return None;
+        }
+        let pc = unsafe { heap_of(views) }?;
+        Some((unsafe { title_heap(views) }, pc))
+    }
+
+    /// Makes the view of title slot `title_slot` of `heap` into slot
+    /// `pc_slot` of `pc`, a scratch slot of a table made afresh: a constant
+    /// view over a copy of its bytes on 256 filled into the list's scratch
+    /// at submission, as the PC wants constant buffers there where the
+    /// console has 16, and a null one when there is no scratch; any other
+    /// as the PC heap makes it.
+    fn make_fresh_slot(
+        &mut self,
+        pc: &PcHeap,
+        heap: &DescriptorHeap,
+        title_slot: u32,
+        pc_slot: u32,
+    ) {
+        let constant = heap
+            .handle(title_slot)
+            .and_then(|handle| unsafe { constant_view(handle) });
+        let Some((address, size)) = constant else {
+            make_slot_at(self.host, pc, heap, title_slot, pc_slot, true);
+            return;
+        };
+        let bytes = size.clamp(1, MOST_CONSTANT).next_multiple_of(256);
+        let description = self
+            .list
+            .fill(self.host, address, u64::from(bytes))
+            .map(|gpu| D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                BufferLocation: gpu,
+                SizeInBytes: bytes,
+            });
+        let described = description
+            .as_ref()
+            .map(|description| &raw const *description);
+        let device = self.host.device();
+        unsafe { device.CreateConstantBufferView(described, pc.cpu(pc_slot)) };
+        pc.set_stride(
+            pc_slot,
+            stride_word(Some(&TitleView::Constant { address, size })),
+        );
+    }
+
     /// The resource, byte offset and bytes of the PC copy holding title
     /// `address` from it, all of it asked to be brought up to date at
     /// submission: none when no copy holds it or it is not on 16 bytes, as
@@ -325,12 +385,64 @@ impl Heaps for CardHeaps<'_> {
             return;
         }
     }
+
+    fn mirrored(&self) -> Option<u32> {
+        self.view_heap().map(|(_, pc)| pc.sizing().mirrored)
+    }
+
+    fn fresh(&mut self, table: &Fresh<'_>) -> Option<u32> {
+        let (heap, pc) = self.view_heap()?;
+        let start = usize::try_from(table.handle).ok()?;
+        let first_title = heap.slot(start)?;
+        let mut records = vec![0; usize::try_from(table.count).ok()? * RECORD_BYTES];
+        read_title(start, &mut records);
+        let key = FreshKey {
+            handle: table.handle,
+            count: table.count,
+            hash: records_hash(&records),
+            written: self.list.scratch.written(),
+        };
+        let first = if let Some(first) = self.list.tables.get(&key) {
+            first
+        } else {
+            let first = self.list.take_slots(&pc, table.count)?;
+            for number in 0..table.count {
+                self.make_fresh_slot(&pc, heap, first_title + number, first + number);
+            }
+            self.list.tables.insert(key, first);
+            first
+        };
+        for number in (0..table.count).filter(|&number| table.reads(number)) {
+            let slot = first_title + number;
+            let constant = heap
+                .handle(slot)
+                .is_some_and(|handle| unsafe { constant_view(handle) }.is_some());
+            if !constant {
+                readable(self.host, self.list, heap, slot, table.stores);
+            }
+        }
+        first.checked_mul(DESCRIPTOR_BYTES)
+    }
+
+    fn strides(&mut self) -> Option<u64> {
+        self.view_heap()?.1.strides()
+    }
+
+    fn memory(&mut self, inputs: &ReadyInputs<'_>) -> Option<Ready> {
+        let (_, pc) = self.view_heap()?;
+        address::ready(self.host, self.list, &pc, inputs)
+    }
 }
 
-/// Host words as a draw works them out: the threads of a dispatch counted
-/// in threads; the memory-by-address words are not worked out yet.
+/// Host words as a draw works them out: the title address of the buffer
+/// view a table's dword lies in, in the view heap bound, and the threads
+/// of a dispatch counted in threads; the memory copies' base comes from
+/// the binder, the bytes a raw root view begins early are not worked out
+/// yet.
 #[derive(Debug, Clone, Copy)]
 struct DrawWords {
+    /// The title view heap bound, 0 for none.
+    views: usize,
     /// The threads along X of a dispatch counted in threads, 0 for all.
     threads: u32,
 }
@@ -340,8 +452,14 @@ impl HostWords for DrawWords {
         0
     }
 
-    fn view_address(&self, _table: u64, _dword: u32) -> Option<u64> {
-        None
+    fn view_address(&self, table: u64, dword: u32) -> Option<u64> {
+        if self.views == 0 {
+            return None;
+        }
+        let descriptor = u64::from(dword / DESCRIPTOR_DWORDS) * u64::from(DESCRIPTOR_BYTES);
+        let handle = usize::try_from(table.checked_add(descriptor)?).ok()?;
+        unsafe { title_heap(self.views) }.slot(handle)?;
+        unsafe { view_address(handle) }
     }
 
     fn root_skew(&self, _address: u64) -> u32 {
@@ -383,7 +501,10 @@ fn bind_call(
     let mut recorder = CardRecorder {
         list: pc.list().clone(),
     };
-    let words = DrawWords { threads };
+    let words = DrawWords {
+        views: heaps[0],
+        threads,
+    };
     let mut card = CardHeaps {
         host,
         list: pc,
@@ -448,6 +569,7 @@ unsafe fn run(
     }
     pc.indirect.keep(Arc::clone(&made));
     if record(pc, state, recorded.topology, &made) {
+        pc.note_work();
         RAN.fetch_add(1, Ordering::Relaxed);
     } else {
         dropped();
@@ -776,6 +898,7 @@ unsafe fn run_indirect(
         dropped();
         return;
     }
+    pc.note_work();
     if !bind_call(host, pc, (state, *heaps), &made, (call, kind == INDEXED, 0)) {
         dropped();
         return;

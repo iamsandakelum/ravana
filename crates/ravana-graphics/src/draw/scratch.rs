@@ -83,6 +83,8 @@ pub struct Scratch {
     /// The card address of each piece filled from title memory, by the
     /// title address and bytes filled.
     fills: HashMap<(u64, u64), u64>,
+    /// The times the list wrote title memory.
+    written: u64,
 }
 
 /// The identity of `host`'s device.
@@ -195,6 +197,12 @@ impl Scratch {
     /// Forgets what was filled, as the list writes title memory.
     pub fn forget_fills(&mut self) {
         self.fills.clear();
+        self.written += 1;
+    }
+
+    /// The times the list wrote title memory since it was reset.
+    pub const fn written(&self) -> u64 {
+        self.written
     }
 
     /// Lets every piece go once the list has run: the chunks back to the
@@ -205,6 +213,7 @@ impl Scratch {
         self.used = 0;
         self.own.clear();
         self.fills.clear();
+        self.written = 0;
         if SCRATCH_POOL.on() {
             for chunk in self.chunks.drain(..) {
                 give_back(self.device, chunk);

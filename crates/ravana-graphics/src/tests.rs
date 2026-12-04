@@ -9,6 +9,7 @@ mod device;
 mod dxgi;
 mod features;
 mod fence;
+mod fresh_tables;
 mod host;
 mod line;
 mod list;
