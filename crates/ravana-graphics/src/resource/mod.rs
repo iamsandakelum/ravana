@@ -11,6 +11,7 @@ pub mod copies;
 pub mod formats;
 pub mod objects;
 pub mod sizes;
+pub mod targets;
 
 /// `D3D12_HEAP_TYPE_DEFAULT`.
 const DEFAULT: i32 = 1;
