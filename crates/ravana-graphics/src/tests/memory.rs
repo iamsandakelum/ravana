@@ -319,28 +319,32 @@ fn buffer_objects_and_windows() {
 }
 
 /// Spec 01 3.16's limits with budgets of their own: an unknown card, cards
-/// of 6, 8, 11 and 12 GiB, 14 and 18 GiB, and 24 and 48 GiB.
+/// of 6, 8, 11 and 12 GiB, 14 and 18 GiB, and 24 and 48 GiB, every known
+/// one giving card sides from 64 KiB, PLAN decision 6.1.28; this laptop's
+/// budget of 7,123 MiB keeps copies' sides within 1,282 MiB.
 #[test]
 fn card_side_limits() {
+    const KIB: u64 = 1 << 10;
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     let limits = |budget: Option<u64>| {
         let found = limits_for(budget);
-        (found.least / MIB, found.most / MIB, found.windows / MIB)
+        (found.least / KIB, found.most / MIB, found.windows / MIB)
     };
-    assert_eq!(limits(None), (16, 512, 0));
-    assert_eq!(limits(Some(6 * GIB)), (16, 1105, 0));
-    assert_eq!(limits(Some(8 * GIB)), (16, 1474, 737));
-    assert_eq!(limits(Some(11 * GIB)), (16, 2027, 1013));
-    assert_eq!(limits(Some(12 * GIB)), (16, 2048, 1024));
-    assert_eq!(limits(Some(14 * GIB)), (4, 2048, 1024));
-    assert_eq!(limits(Some(18 * GIB)), (4, 2048, 1024));
-    assert_eq!(limits(Some(24 * GIB)), (1, 6144, 1024));
-    assert_eq!(limits(Some(48 * GIB)), (1, 8192, 1024));
+    assert_eq!(limits(None), (16_384, 512, 0));
+    assert_eq!(limits(Some(6 * GIB)), (64, 1105, 0));
+    assert_eq!(limits(Some(7_123 * MIB)), (64, 1282, 0));
+    assert_eq!(limits(Some(8 * GIB)), (64, 1474, 737));
+    assert_eq!(limits(Some(11 * GIB)), (64, 2027, 1013));
+    assert_eq!(limits(Some(12 * GIB)), (64, 2048, 1024));
+    assert_eq!(limits(Some(14 * GIB)), (64, 2048, 1024));
+    assert_eq!(limits(Some(18 * GIB)), (64, 2048, 1024));
+    assert_eq!(limits(Some(24 * GIB)), (64, 6144, 1024));
+    assert_eq!(limits(Some(48 * GIB)), (64, 8192, 1024));
     assert_eq!(
         limits_for(Some(2 * GIB)),
         Limits {
-            least: 16 * MIB,
+            least: 64 * KIB,
             most: 512 * MIB,
             windows: 0
         }
@@ -367,9 +371,10 @@ fn the_compare_program_compiles() {
     assert!(crate::memory::compare::compiled().is_some());
 }
 
-/// On the card, a copy of a buffer object too small for a card side does
-/// not wait in the first-show meter, as shaders read its PC buffer: the
-/// meter's waiting count stands as it was.
+/// On the card, a window, which has no card side on a card of under 8 GiB,
+/// does not wait in the first-show meter, as shaders read its PC buffer:
+/// the meter's waiting count stands as it was. On a larger card, whose
+/// windows have sides, there is nothing to see.
 #[test]
 fn copies_without_card_sides_do_not_wait() {
     let _turn = super::host::CARD
@@ -382,14 +387,12 @@ fn copies_without_card_sides_do_not_wait() {
     let start = u64::try_from(memory.as_ptr().expose_provenance())
         .unwrap()
         .next_multiple_of(PAGE_BYTES);
-    let object = 0x5150_0010_usize;
-    register(start, PAGE_BYTES, object);
     let before = crate::memory::meter::read().waiting;
     let copy = crate::memory::table::find(host, start, 16).unwrap();
-    assert!(copy.card().is_none());
-    assert_eq!(crate::memory::meter::read().waiting, before);
+    if copy.card().is_none() {
+        assert_eq!(crate::memory::meter::read().waiting, before);
+    }
     drop(copy);
-    unregister(start, object);
     drop(memory);
 }
 
