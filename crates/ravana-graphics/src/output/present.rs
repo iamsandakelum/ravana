@@ -3,10 +3,11 @@
 //! made again after a failure. Each present plans its picture, resizes the
 //! swap chain to the window's client area and the picture's format when
 //! either changed, records the picture into the back buffer on a list it
-//! runs and waits for, and shows it paced by decision 6.1.4: waiting for
-//! the refresh where the display refreshes a whole number of times a
-//! frame, going out at once within the display's variable refresh range
-//! otherwise, the display looked at now and then. A minimised window is
+//! runs and waits for, and shows it as the variable refresh setting
+//! chooses (spec 15 3.8.4): by default waiting for the refresh where the
+//! display refreshes a whole number of times a frame, going out at once
+//! within the display's variable refresh range otherwise, the display
+//! looked at now and then. A minimised window is
 //! shown nothing until it is restored, and on a first start frames are
 //! held while the pipelines it asks for are made. Ravana's logo is drawn over the start screen's picture while
 //! it shows, and the frames asked for are kept. The frame meter counts
@@ -17,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
+use ravana_core::refresh::Choice;
 use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D12::{
@@ -29,8 +31,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
+    DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, DXGI_USAGE_SHADER_INPUT, IDXGIFactory1, IDXGIFactory2,
     IDXGISwapChain3,
@@ -47,9 +49,9 @@ use super::formats::{self, Plane};
 use super::hold::{self, Hold};
 use super::logo::Splash;
 use super::meter;
-use super::pacing::{Pacing, pacing};
 use super::plan::{self, Given, Overlay, Path, Plan, plan};
 use super::route::{Route, Showing};
+use super::vrr::{self, Refresh};
 use crate::error::{GraphicsError, check};
 use crate::host::Host;
 use crate::queue::Present;
@@ -139,7 +141,9 @@ struct Presenter {
     /// Whether frames may go out between refreshes.
     tearing: Tearing,
     /// How frames go to the display, once chosen.
-    pacing: Option<Pacing>,
+    choice: Option<Choice>,
+    /// The variable refresh setting and the last choice said.
+    refresh: Refresh,
     /// Presents so far.
     presents: u64,
     /// The composer for the swap chain's format, once made.
@@ -220,6 +224,10 @@ impl Presenter {
             factory.CreateSwapChainForHwnd(host.queue(), handle, &raw const description, None, None)
         })?;
         let chain: IDXGISwapChain3 = check("a swap chain's newer interface", made.cast())?;
+        if let Err(error) = unsafe { factory.MakeWindowAssociation(handle, DXGI_MWA_NO_ALT_ENTER) }
+        {
+            tracing::warn!(target: "d3d12", %error, "DXGI may still take Alt+Enter to full screen of its own");
+        }
         let views_description = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
             NumDescriptors: BUFFERS,
@@ -254,7 +262,8 @@ impl Presenter {
             allocator,
             list,
             tearing,
-            pacing: None,
+            choice: None,
+            refresh: Refresh::default(),
             presents: 0,
             composer: None,
             splash: Splash::new(host.device(), usize::try_from(BUFFERS).unwrap_or(0)),
@@ -483,7 +492,8 @@ impl Presenter {
     }
 
     /// Chooses how frames go to the display containing the window, drawn
-    /// on `host`'s device, and says so when it changes; the display is
+    /// on `host`'s device, by the variable refresh setting and the rate
+    /// frames are shown at, and says so when it changes; the display is
     /// looked at now and then, as [`Route`] says.
     fn choose_pacing(&mut self, host: &Host) {
         let factory: &IDXGIFactory1 = &self.factory;
@@ -493,21 +503,14 @@ impl Presenter {
             device: host.device(),
             window: self.window,
         };
-        let Some(screen) = self.route.screen(showing) else {
+        let Some((screen, direct)) = self.route.screen(showing) else {
             return;
         };
-        let refresh = screen.refresh;
-        let rate = meter::rate();
-        let chosen = pacing(
-            rate,
-            refresh,
-            screen.range,
-            self.tearing == Tearing::Allowed,
+        let tearing = self.tearing == Tearing::Allowed;
+        self.choice = Some(
+            self.refresh
+                .choose(screen, vrr::shown_rate(), tearing, direct),
         );
-        if self.pacing != Some(chosen) {
-            self.pacing = Some(chosen);
-            tracing::info!(target: "host", ?chosen, refresh, rate = format_args!("{rate:.0}"), "frames are paced to the display");
-        }
     }
 
     /// Notes whether the window can be seen, saying each change.
@@ -523,19 +526,20 @@ impl Presenter {
         }
     }
 
-    /// Presents the back buffer as the pacing says; a present refused
+    /// Presents the back buffer as the choice says; a present refused
     /// while asking to tear stops presents asking for good.
     fn present(&mut self) {
-        let pacing = self.pacing.unwrap_or(Pacing::Uneven);
-        if pacing.tears() && self.tearing == Tearing::Allowed {
+        let mut choice = self.choice.unwrap_or(Choice::Uneven);
+        if choice.tears() && self.tearing == Tearing::Allowed {
             if unsafe { self.chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) }.is_ok() {
                 return;
             }
-            tracing::warn!(target: "host", "the card refused a frame going out between refreshes; frames wait for the refresh from now on");
+            vrr::refused();
             self.tearing = Tearing::Refused;
-            self.pacing = Some(Pacing::Uneven);
+            choice = Choice::Uneven;
+            self.choice = Some(choice);
         }
-        let _ = unsafe { self.chain.Present(1, DXGI_PRESENT(0)) };
+        let _ = unsafe { self.chain.Present(choice.sync_interval(), DXGI_PRESENT(0)) };
     }
 }
 

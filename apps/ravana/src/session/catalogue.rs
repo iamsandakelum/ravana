@@ -27,6 +27,12 @@ pub(crate) enum Meaning {
     Route,
     /// The card refused frames shown between refreshes.
     VrrRefused,
+    /// Frames wait for whole refreshes: no variable refresh is needed.
+    VrrNotNeeded,
+    /// The variable refresh paces frames.
+    VrrOn,
+    /// Frames wait for an uneven number of refreshes.
+    VrrOff,
     /// The game set its frame interval.
     FrameInterval,
     /// The game's first frame.
@@ -65,7 +71,7 @@ pub(crate) enum Match {
 /// The events of note: target, the message or the text it starts or ends
 /// with past its filled-in part, how it matches, and what it means; the
 /// first that matches counts.
-pub(crate) const KEYS: [(&str, &str, Match, Meaning); 20] = [
+pub(crate) const KEYS: [(&str, &str, Match, Meaning); 23] = [
     (
         "imports",
         "the executable's imports are bound",
@@ -103,13 +109,21 @@ pub(crate) const KEYS: [(&str, &str, Match, Meaning); 20] = [
         Match::Start,
         Meaning::FramesOff,
     ),
-    ("host", "presented through: ", Match::Start, Meaning::Route),
+    ("d3d12", "presented through: ", Match::Start, Meaning::Route),
     (
-        "host",
-        "the card refused a frame going out between refreshes; frames wait for the refresh from now on",
+        "d3d12",
+        "vrr: off, the card refused a frame shown at once",
         Match::Whole,
         Meaning::VrrRefused,
     ),
+    (
+        "d3d12",
+        "vrr: not needed; ",
+        Match::Start,
+        Meaning::VrrNotNeeded,
+    ),
+    ("d3d12", "vrr: on (range ", Match::Start, Meaning::VrrOn),
+    ("d3d12", "vrr: off; ", Match::Start, Meaning::VrrOff),
     (
         "pace",
         "the title set its frame interval",
@@ -213,6 +227,9 @@ pub(crate) const fn row(meaning: Meaning) -> Option<(Mark, &'static str)> {
         | Meaning::UpscalingRefused
         | Meaning::Upscaling
         | Meaning::FramesOff
+        | Meaning::VrrNotNeeded
+        | Meaning::VrrOn
+        | Meaning::VrrOff
         | Meaning::Route
         | Meaning::FrameInterval
         | Meaning::Hidden
@@ -304,7 +321,7 @@ mod tests {
     #[test]
     fn matches_messages() {
         assert_eq!(
-            meaning(&event("host", Level::INFO, "presented through: composed")),
+            meaning(&event("d3d12", Level::INFO, "presented through: composed")),
             Some(Meaning::Route)
         );
         assert_eq!(
@@ -318,30 +335,6 @@ mod tests {
         assert_eq!(
             meaning(&event("d3d12", Level::INFO, "the card's device is ready")),
             Some(Meaning::DeviceReady)
-        );
-        assert_eq!(
-            meaning(&event(
-                "d3d12",
-                Level::WARN,
-                "upscaling: refused; asked dlss-quality: not in this build yet"
-            )),
-            Some(Meaning::UpscalingRefused)
-        );
-        assert_eq!(
-            meaning(&event(
-                "d3d12",
-                Level::INFO,
-                "upscaling: the game's own upscaler, as the console"
-            )),
-            Some(Meaning::Upscaling)
-        );
-        assert_eq!(
-            meaning(&event(
-                "d3d12",
-                Level::WARN,
-                "frame generation: runs off; asked dlss-2x: not in this build yet"
-            )),
-            Some(Meaning::FramesOff)
         );
         assert_eq!(
             meaning(&event(
@@ -382,6 +375,73 @@ mod tests {
                 "title suspended; ending the title"
             )),
             Some(Meaning::Ended)
+        );
+    }
+
+    /// Spec 15's lines under `d3d12` take their own rows: the start lines,
+    /// the variable refresh lines and the route, which no longer counts
+    /// under `host`.
+    #[test]
+    fn matches_the_spec_15_lines() {
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::INFO,
+                "vrr: not needed; 8 refreshes a frame at 240 Hz and 30 frames a second"
+            )),
+            Some(Meaning::VrrNotNeeded)
+        );
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::INFO,
+                "vrr: on (range 48 to 100 Hz); 30 frames a second, each shown twice"
+            )),
+            Some(Meaning::VrrOn)
+        );
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::WARN,
+                "vrr: off; built-in panel has no variable refresh"
+            )),
+            Some(Meaning::VrrOff)
+        );
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::WARN,
+                "vrr: off, the card refused a frame shown at once"
+            )),
+            Some(Meaning::VrrRefused)
+        );
+        assert_eq!(
+            meaning(&event("host", Level::INFO, "presented through: composed")),
+            None
+        );
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::WARN,
+                "upscaling: refused; asked dlss-quality: not in this build yet"
+            )),
+            Some(Meaning::UpscalingRefused)
+        );
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::INFO,
+                "upscaling: the game's own upscaler, as the console"
+            )),
+            Some(Meaning::Upscaling)
+        );
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::WARN,
+                "frame generation: runs off; asked dlss-2x: not in this build yet"
+            )),
+            Some(Meaning::FramesOff)
         );
     }
 

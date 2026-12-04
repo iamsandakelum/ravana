@@ -103,6 +103,14 @@ fn interval(length: u32) -> Duration {
     })
 }
 
+/// The interval frames take now: the clock's once the title set one,
+/// else the one the switches ask for, else a sixtieth of a second; zero
+/// for no wait at all.
+pub fn frame_interval() -> Duration {
+    let clock = *CLOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    clock.map_or_else(|| asked().unwrap_or(SIXTIETH), |clock| clock.interval)
+}
+
 /// The last tick of `kind`.
 fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[usize::try_from(kind).unwrap_or(KINDS).min(KINDS - 1)]

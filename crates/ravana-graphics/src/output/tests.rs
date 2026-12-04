@@ -10,7 +10,6 @@ use super::fit::{Place, fit, whole};
 use super::formats::{self, Plane, swap_family, swap_format, view_format};
 use super::hold::{Hold, LONGEST};
 use super::meter::{Figures, Meter};
-use super::pacing::{Pacing, pacing};
 use super::plan::{CANNOT_PRESENT, Composer, Given, Overlay, Path, plan};
 
 /// Spec 04 3.11.5: a picture is scaled to the largest size of its shape
@@ -196,23 +195,6 @@ fn picks_the_formats_shown() {
         }),
         None
     );
-}
-
-/// PLAN decision 6.1.4: a display refreshing a whole number of times a
-/// frame waits for the refresh each frame; otherwise with a variable range
-/// and frames allowed between refreshes each goes out at once, else waits
-/// for an uneven number of refreshes.
-#[test]
-fn paces_frames_to_the_display() {
-    assert_eq!(pacing(30.0, 240, Some((48, 240)), true), Pacing::Whole(8));
-    assert_eq!(pacing(59.98, 120, None, false), Pacing::Whole(2));
-    assert_eq!(pacing(45.0, 240, Some((48, 240)), true), Pacing::AtOnce);
-    assert_eq!(pacing(45.0, 240, Some((48, 240)), false), Pacing::Uneven);
-    assert_eq!(pacing(45.0, 100, None, true), Pacing::Uneven);
-    assert_eq!(Pacing::AtOnce.sync_interval(), 0);
-    assert!(Pacing::AtOnce.tears());
-    assert_eq!(Pacing::Whole(4).sync_interval(), 1);
-    assert!(!Pacing::Uneven.tears());
 }
 
 /// What a single 1600x900 bytes picture on a 2560x1600 client is given.
