@@ -192,6 +192,9 @@ static BEING_MADE: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), Atomi
 /// Whether a call dropped for its pipeline being made was said.
 static BEING_MADE_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Calls dropped because their pipeline is left out on purpose.
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
 /// Host pipelines draws made themselves after waiting in vain.
 static RECOVERED: AtomicU64 = AtomicU64::new(0);
 
@@ -499,6 +502,9 @@ fn waiting() -> usize {
 /// screen list; one an earlier run asked for, or any with
 /// `RAVANA_EARLY_ALL=1`, as early.
 pub fn created(record: &Arc<Record>) {
+    if record.left_out().is_some() {
+        return;
+    }
     if record.scene_input() {
         start(record, REQUESTED);
     } else if EARLY_ALL.on() || super::history::wanted_early(&record.key_hex()) {
@@ -509,7 +515,7 @@ pub fn created(record: &Arc<Record>) {
 /// Starts making `record` as asked for by a draw or dispatch, without
 /// waiting for it.
 pub fn request(record: &Arc<Record>) {
-    if record.result().is_none() {
+    if record.result().is_none() && record.left_out().is_none() {
         start(record, REQUESTED);
     }
 }
@@ -532,6 +538,10 @@ fn ask_patiently(
     patience: Duration,
     budget: fn(Kind) -> Duration,
 ) -> Option<Arc<HostPipeline>> {
+    if record.left_out().is_some() {
+        LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     if record.note_asked() {
         super::history::note_used(&record.key_hex());
     }
@@ -653,6 +663,11 @@ fn recover(record: &Record, patience: Duration) -> Option<&super::record::Made> 
     record.result()
 }
 
+/// Calls dropped so far because their pipeline is left out on purpose.
+pub fn dropped_left_out() -> u64 {
+    LEFT_OUT.load(Ordering::Relaxed)
+}
+
 /// Calls dropped so far because their pipeline was still being made.
 pub fn dropped_being_made() -> u64 {
     dropped_by_kind().iter().sum()
@@ -718,11 +733,11 @@ mod tests {
     use crate::list::object::{List, make_list};
     use crate::list::state::{draw, set_pipeline};
     use crate::object::{Object, S_OK, release};
-    use crate::pipeline::Shader;
     use crate::pipeline::record::{EARLY, MAKING, NOT_QUEUED, REQUESTED, Record, SCENE_INPUTS};
     use crate::pipeline::state::GraphicsState;
     use crate::pipeline::translation::Slot;
     use crate::pipeline::{Bytecode, GraphicsHead, Pipeline, create_graphics, intern};
+    use crate::pipeline::{Shader, host_build, left_out};
     use std::sync::atomic::AtomicU64;
 
     /// A record of a compute shader of `tag`'s bytes.
@@ -953,6 +968,30 @@ mod tests {
         assert_eq!(Kind::of(&record), Kind::Screen);
         super::created(&record);
         assert!(record.priority() != NOT_QUEUED || record.result().is_some());
+    }
+
+    /// Spec 09 case 8: a record left out on purpose is never queued or
+    /// made; asked for twice it has no host pipeline either time and both
+    /// are counted; made directly it says why.
+    #[test]
+    fn leaves_out_on_purpose() {
+        let shader = Arc::new(Shader {
+            stage: "compute",
+            short: String::from(left_out::DEFAULT[0]),
+            bytes: vec![0x02; 24],
+            translation: Slot::default(),
+        });
+        let record = Arc::new(Record::new(vec![shader], None));
+        assert!(record.left_out().is_some());
+        let before = super::dropped_left_out();
+        super::created(&record);
+        assert!(super::ask(&record).is_none());
+        assert!(super::ask(&record).is_none());
+        assert_eq!(record.priority(), NOT_QUEUED);
+        assert!(record.result().is_none());
+        assert!(super::dropped_left_out() >= before + 2);
+        let made = host_build::make(&record);
+        assert!(made.is_err_and(|why| why.starts_with("left out on purpose: ")));
     }
 
     /// The calls dropped a frame are counted by kind since the counts were

@@ -22,6 +22,7 @@ pub mod book;
 pub mod build_queue;
 pub mod history;
 pub mod host_build;
+pub mod left_out;
 pub mod library;
 pub mod record;
 pub mod root;

@@ -1,0 +1,99 @@
+//! Spec 09 3.18's pipelines left out on purpose: the FNV-1a 64 of a name,
+//! names found after `CS_`, the short hashes a list gives, and the first
+//! reason that applies to a pipeline's stages.
+
+use std::collections::HashSet;
+
+use super::{Named, Rules, fnv1a, listed, names};
+use crate::pipeline::intern;
+
+/// The rules leaving out `listed`, resolves and probe rays named `resolve`
+/// and `rays`, kept as `keep` says.
+fn rules(listed: &[&str], keep: (bool, bool), resolve: &[u8], rays: &[u8]) -> Rules {
+    let named = |name: &[u8]| Named {
+        length: name.len(),
+        hash: fnv1a(name),
+    };
+    Rules {
+        listed: listed.iter().map(|&short| short.to_owned()).collect(),
+        keep_resolves: keep.0,
+        keep_probe_rays: keep.1,
+        resolve: named(resolve),
+        probe_rays: named(rays),
+    }
+}
+
+/// FNV-1a 64 as its offset basis and prime give it.
+#[test]
+fn hashes_names() {
+    assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+    assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+}
+
+/// A name is found from any `CS_` whose bytes of its length hash to it,
+/// not at another length nor cut short by the container's end.
+#[test]
+fn finds_names_after_cs() {
+    let container = b"..CS_Other\0..CS_Wanted_Name\0";
+    let wanted = Named {
+        length: 14,
+        hash: fnv1a(b"CS_Wanted_Name"),
+    };
+    assert!(names(container, wanted));
+    assert!(!names(
+        container,
+        Named {
+            length: 13,
+            ..wanted
+        }
+    ));
+    assert!(!names(&container[..20], wanted));
+    assert!(!names(b"no such program", wanted));
+}
+
+/// A list keeps 16 hex digits an entry, trimmed and lowercased, and drops
+/// the rest, `none` among them.
+#[test]
+fn lists_short_hashes() {
+    assert_eq!(
+        listed(" 02384A60FDA6F2D0 , none, 731a39171b568298,xyz,0123"),
+        HashSet::from([
+            String::from("02384a60fda6f2d0"),
+            String::from("731a39171b568298")
+        ])
+    );
+    assert!(listed("").is_empty());
+}
+
+/// A stage the list names leaves its pipeline out first; a compute stage
+/// naming the hit resolve does unless resolves are kept, and the probes'
+/// rays only when they are not; other pipelines are made.
+#[test]
+fn leaves_out_by_the_first_reason() {
+    let vertex = intern("vertex", b"a vertex program for the left-out test");
+    let resolve = intern("compute", b"..CS_Test_Resolve\0 left-out test");
+    let rays = intern("compute", b"..CS_Test_Rays\0 left-out test");
+    let plain = rules(&[], (false, true), b"CS_Test_Resolve", b"CS_Test_Rays");
+    assert_eq!(plain.reason(std::slice::from_ref(&vertex)), None);
+    assert!(
+        plain
+            .reason(std::slice::from_ref(&resolve))
+            .unwrap()
+            .contains("resolve")
+    );
+    assert_eq!(plain.reason(std::slice::from_ref(&rays)), None);
+    let named = rules(
+        &[vertex.short.as_str()],
+        (true, false),
+        b"CS_Test_Resolve",
+        b"CS_Test_Rays",
+    );
+    assert!(
+        named
+            .reason(&[vertex])
+            .unwrap()
+            .contains("RAVANA_LEAVE_OUT")
+    );
+    assert_eq!(named.reason(&[resolve]), None);
+    assert!(named.reason(&[rays]).unwrap().contains("probes"));
+}
