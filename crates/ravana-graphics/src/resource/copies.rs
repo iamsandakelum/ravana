@@ -270,6 +270,9 @@ pub struct PcSide {
     /// Whether its copies may hold only some levels, once asked: 0 not
     /// asked yet, 1 no, 2 yes.
     fits: AtomicU8,
+    /// The base level last worked out, with the first level it was for:
+    /// the first level plus one in the high half, 0 for none.
+    last_base: AtomicU64,
 }
 
 impl Default for PcSide {
@@ -282,6 +285,7 @@ impl Default for PcSide {
             wanted: AtomicU32::new(u32::MAX),
             grown: AtomicBool::new(false),
             fits: AtomicU8::new(0),
+            last_base: AtomicU64::new(0),
         }
     }
 }
@@ -299,6 +303,21 @@ impl PcSide {
                 fits
             }
         }
+    }
+
+    /// The base level of the texture of `description` for views from
+    /// `first`, worked out again only when the first level differs from
+    /// the last asked, as most views of a texture share theirs.
+    fn base_for(&self, description: &ResourceDescription, first: u32) -> u32 {
+        let tag = u64::from(first) + 1;
+        let last = self.last_base.load(Ordering::Relaxed);
+        if last >> 32 == tag {
+            return u32::try_from(last & u64::from(u32::MAX)).unwrap_or(0);
+        }
+        let base = super::levels::base_level(description, first);
+        self.last_base
+            .store(tag << 32 | u64::from(base), Ordering::Relaxed);
+        base
     }
 }
 
@@ -492,7 +511,7 @@ pub unsafe fn want_level(resource: usize, first: u32) -> Option<Arc<PcTexture>> 
         side.wanted.fetch_min(first, Ordering::AcqRel);
         return None;
     };
-    if copy.base == 0 || copy.base <= super::levels::base_level(state.description(), first) {
+    if copy.base == 0 || copy.base <= side.base_for(state.description(), first) {
         return None;
     }
     let (old, _) = slot.take()?;
