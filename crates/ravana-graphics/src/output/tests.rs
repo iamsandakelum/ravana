@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use super::caption::{self, caption};
 use super::fit::{Place, fit, whole};
 use super::formats::{self, Plane, swap_family, swap_format, view_format};
-use super::meter::{Figures, Meter, rate_line, times_line};
+use super::meter::Meter;
 use super::pacing::{Pacing, pacing};
 use super::plan::{CANNOT_PRESENT, Composer, Given, Overlay, Path, plan};
 
@@ -89,33 +89,8 @@ fn meters_a_second_of_presents() {
     assert_eq!(second.presents, 23);
     assert!((second.fps() - 23.0 / 1.0).abs() < 1e-9);
     assert!((second.milliseconds() - 1000.0 / 23.0).abs() < 1e-9);
-    assert_eq!(
-        times_line(&times),
-        "frame times: 22 frames, median 40.0 ms, p95 60.0, p99 140.0, longest 140.0; 2 over 50 ms, 1 over 100 ms"
-    );
     at += Duration::from_millis(50);
     assert!(meter.present(at).is_none());
-}
-
-/// The frame-rate line gives the rate, the milliseconds a frame, the
-/// preparing split, the card's and the copying back's milliseconds, and
-/// the draws, in the words the measuring harness reads.
-#[test]
-fn says_the_frame_rate() {
-    let figures = Figures {
-        preparing: 2.5,
-        copies: (0.4, 1.26),
-        textures: (1.0, 3.5),
-        card: 21.75,
-        copying_back: (0.3, 0.5),
-        draws: 1234.4,
-        dropped: (7.0, 2.0),
-        indirect: 12.0,
-    };
-    assert_eq!(
-        rate_line(24.4, 41.0, &figures),
-        "24.4 fps, 41.0 ms/frame (2.5 preparing: copies 0.4 ms 1.3 MB, textures 1.0 ms 3.5 MB; 21.8 on the GPU; 0.3 copying back 0.5 MB), 1234 draws/frame, dropped 7 without a host pipeline (2 being made) and 12 indirect"
-    );
 }
 
 /// What the test's caption setter was given.

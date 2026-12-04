@@ -1,10 +1,10 @@
 //! The frame meter (spec 03 3.16, spec 04 3.11.7). Each present is counted
 //! with the milliseconds since the one before. Once a second has passed
-//! the meter speaks: a line of the frame times, a line of the frame rate
-//! with what the frames cost, then the line each other part of the
-//! runtime gives for the second, with its longer line every five seconds;
-//! and the window's caption follows the frame rate. The lines keep the
-//! words the measuring harness reads, so both builds' runs read alike.
+//! the meter speaks: the frames presented with their rate and times, what
+//! a frame cost, then the line each other part of the runtime gives for
+//! the second, with its longer line every five seconds; and the window's
+//! caption follows the frame rate. The lines are written as the old
+//! runtime's heartbeat is, a message and named figures.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -235,40 +235,6 @@ fn times(intervals: &mut [f64]) -> Times {
     }
 }
 
-/// The frame-times line of `times`.
-pub fn times_line(times: &Times) -> String {
-    format!(
-        "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms",
-        times.frames,
-        times.median,
-        times.p95,
-        times.p99,
-        times.longest,
-        times.over_50,
-        times.over_100
-    )
-}
-
-/// The frame-rate line of a second at `fps` frames a second and
-/// `milliseconds` a frame, with `figures` per frame.
-pub fn rate_line(fps: f64, milliseconds: f64, figures: &Figures) -> String {
-    format!(
-        "{fps:.1} fps, {milliseconds:.1} ms/frame ({:.1} preparing: copies {:.1} ms {:.1} MB, textures {:.1} ms {:.1} MB; {:.1} on the GPU; {:.1} copying back {:.1} MB), {:.0} draws/frame, dropped {:.0} without a host pipeline ({:.0} being made) and {:.0} indirect",
-        figures.preparing,
-        figures.copies.0,
-        figures.copies.1,
-        figures.textures.0,
-        figures.textures.1,
-        figures.card,
-        figures.copying_back.0,
-        figures.copying_back.1,
-        figures.draws,
-        figures.dropped.0,
-        figures.dropped.1,
-        figures.indirect
-    )
-}
-
 /// Speaks `second`: its frame times and frame rate, then every other
 /// part's line, and parks the caption of `window` (an address; 0 for
 /// none).
@@ -278,8 +244,36 @@ pub fn speak(second: &Second, window: usize) {
         .unwrap_or_else(PoisonError::into_inner)
         .map_or_else(Figures::default, |source| source(second.presents));
     let (fps, milliseconds) = (second.fps(), second.milliseconds());
-    tracing::info!(target: "frame_times", "{}", times_line(&second.times));
-    tracing::info!(target: "host", "{}", rate_line(fps, milliseconds, &figures));
+    let times = &second.times;
+    tracing::info!(
+        target: "frame_times",
+        frames = times.frames,
+        fps = format_args!("{fps:.1}"),
+        frame_ms_p50 = format_args!("{:.1}", times.median),
+        frame_ms_p95 = format_args!("{:.1}", times.p95),
+        frame_ms_p99 = format_args!("{:.1}", times.p99),
+        frame_ms_max = format_args!("{:.1}", times.longest),
+        over_50_ms = times.over_50,
+        over_100_ms = times.over_100,
+        "frames presented"
+    );
+    tracing::info!(
+        target: "host",
+        ms_per_frame = format_args!("{milliseconds:.1}"),
+        preparing_ms = format_args!("{:.1}", figures.preparing),
+        copies_ms = format_args!("{:.1}", figures.copies.0),
+        copies_mb = format_args!("{:.1}", figures.copies.1),
+        textures_ms = format_args!("{:.1}", figures.textures.0),
+        textures_mb = format_args!("{:.1}", figures.textures.1),
+        card_ms = format_args!("{:.1}", figures.card),
+        copy_back_ms = format_args!("{:.1}", figures.copying_back.0),
+        copy_back_mb = format_args!("{:.1}", figures.copying_back.1),
+        draws = format_args!("{:.0}", figures.draws),
+        dropped = format_args!("{:.0}", figures.dropped.0),
+        dropped_being_made = format_args!("{:.0}", figures.dropped.1),
+        indirect = format_args!("{:.0}", figures.indirect),
+        "frame costs"
+    );
     let speakers = SPEAKERS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
