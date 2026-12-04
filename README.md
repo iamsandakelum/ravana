@@ -478,6 +478,8 @@ game_dir = 'D:\Games\MyDump'      # your dump
 [game]
 console = "series-x"              # or "series-s"
 output = "auto"                   # or "2160p", "1440p", "1080p"
+display = "fullscreen"            # or "windowed"
+frame_rate = 30                   # or 40, 60, "unlimited"; the new runtime only
 
 [graphics]
 vram_limit = "auto"               # or the card memory to plan for, 6 to 24 (GB)
@@ -506,7 +508,7 @@ place wins:
 | Light in dark areas | | `RAVANA_AMBIENT` | `[graphics] dark_areas` |
 | Settings file | `--config` | `RAVANA_CONFIG` | |
 | Log detail, when a bug report asks for it | | `RAVANA_LOG` | |
-| Start in a window | | `RAVANA_WINDOWED=1` | |
+| Start in a window | | `RAVANA_WINDOWED=1` | `[game] display = "windowed"` |
 | Wait for each refresh even on a variable-refresh display | | `RAVANA_PRESENT=vsync` | |
 | No Ravana logo on the start screen | | `RAVANA_LOGO=0` | |
 
@@ -523,9 +525,8 @@ The other environment variables Ravana reads are its [switches](#switches).
 
 A switch is an environment variable that changes one thing Ravana, or the game
 under it, does. The defaults are right for play, and switches are for testing
-and troubleshooting: set one in the terminal you start Ravana from,
-`set "RAVANA_LOGO=0"` in cmd or `$env:RAVANA_LOGO = "0"` in PowerShell, and the
-`ravana run` that follows there takes it.
+and troubleshooting. Set one in the terminal you start Ravana from, and the
+`ravana run` that follows there takes it:
 
 ```powershell
 $env:RAVANA_LOGO = "0"          # in cmd: set "RAVANA_LOGO=0"
@@ -547,7 +548,7 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_CONFIG` | a file | the first `ravana.toml` found | The settings file, as `--config` names it. The game is handed the file read, for its keys |
 | `RAVANA_CONSOLE` | `series-x`, `series-s` | `[game] console`, else `series-x` | The console the game is told it runs on, as `--console` names it: its memory budget, output size and texture layouts follow. An unknown name is refused |
 | `RAVANA_OUTPUT` | `auto`, `2160p`, `1440p`, `1080p` | `[game] output`, else `auto` | The size the game makes its picture at; `auto` is the largest the display takes. Only a Series X on the supported build changes size: a Series S keeps its own 1080p |
-| `RAVANA_SAVES` | a folder | `data` in Ravana's folder | Keeps the game's saves there instead, and on the new runtime its stored settings too, so test runs never touch your own. The launch screen lists the saves of the same folder |
+| `RAVANA_SAVES` | a folder | `data\saves` in Ravana's folder on the first runtime, `data` on the new one | Keeps the game's saves there instead, and on the new runtime its stored settings too, so test runs never touch your own. The launch screen lists the saves of the same folder |
 | `RAVANA_RUNTIME` | `fresh` | the first runtime | Starts the game on the new runtime, to try it while it is built |
 
 **The window and the picture**
@@ -753,7 +754,7 @@ setting in `ravana.toml` that does the same thing.
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_STREAM_NOTICE` | `0` | on | DirectStorage's writes into the game's memory are told to the write watch as the kernel's, so copies taken before the data came are made again. `0` tells them as plain page writes, which `RAVANA_PAGE_WRITES` then decides about |
-| `RAVANA_PAGE_WRITES` | `guards`, `slots`, `1`, `all`, `0` | `guards` | With `RAVANA_STREAM_NOTICE=0`, what a page write the guards cannot see does: `guards` opens the guarded memory under it and keeps the range for the next skin and decoration bake, `slots` makes the textures there due again two frames on, `1` both, `all` both and for finished plain file reads too, `0` nothing |
+| `RAVANA_PAGE_WRITES` | `guards`, `slots`, `1`, `all`, `0` | `guards` | With `RAVANA_STREAM_NOTICE=0`, what a page write the guards cannot see does: `guards` opens the guarded memory under it and keeps the range for the next skin and decoration bake; `slots` makes the textures there due again two frames on instead, opening nothing; `1` opens the memory and makes them due; `all` does as `1` for finished plain file reads too; `0` nothing |
 | `RAVANA_WRITE_SITES` | a file | none | A list of the game's stores that keep writing what is already there. While the game runs, a store is added once it has done so 256 times with few changes; at the next start each listed store is rewritten to compare before it writes, saving a fault and a copy each time. Learns nothing with `RAVANA_STORE_BESIDE=0` |
 | `RAVANA_STORE_BESIDE` | `0` | on | A store by the game that faults on guarded memory is done through Ravana's own view of the page, which stays guarded; a store that would change nothing is skipped. `0` opens the memory instead, at about 5 µs a time |
 | `RAVANA_COPY_BESIDE` | `1` | off | Lets the game's memory copies write their guarded parts beside the guards. Only tests reach it so far |
@@ -858,9 +859,10 @@ setting in `ravana.toml` that does the same thing.
 <details>
 <summary><b>The shader translator</b></summary>
 
-The new translator makes the shaders for `ravana warm`, `ravana shaders` and the
-new runtime. Every switch in the first table is part of its translation
-fingerprint, so a change translates every shader again.
+The new translator makes the shaders for the new runtime, for `ravana shaders`,
+and for `ravana warm` under `RAVANA_RUNTIME=fresh`. Every switch in the first
+table is part of its translation fingerprint, so a change translates every
+shader again.
 
 | Switch | Values | Default | What it does |
 |---|---|---|---|
