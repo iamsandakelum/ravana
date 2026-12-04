@@ -4,10 +4,11 @@
 //! dispatches, table plans of translated shaders, the pieces of tables
 //! made afresh, indirect layouts with their command signatures, and the
 //! clamp that bounds indirect arguments on the card, the user data a
-//! stage is given, the binder that sets them, render targets, and the
-//! draws and dispatches run on the card through them, and the scratch
-//! memory of PC lists the processor fills.
+//! stage is given, the binder that sets them, render targets, the draws
+//! and dispatches run on the card through them, the texture passes ahead
+//! of draws, and the scratch memory of PC lists the processor fills.
 
+pub mod bake;
 pub mod binder;
 pub mod buffers;
 pub mod clamp;
