@@ -145,13 +145,16 @@ fn worker(shown: &Shown, counts: &Counts, frame: &AtomicU64, thread: u64, setup:
             counts.quiet.fetch_add(1, Ordering::Relaxed);
         }
         let mut found = Vec::new();
+        let was_quiet = quiet(block_of(from), block_of(to));
         let stamp = crate::ask::query(from, to, true, &mut found).unwrap();
         let page = block_of(shown.at(looked, block, 0));
         let noted = LOG.read().stamp_of(page);
         assert!(
             noted > copied[looked][block],
-            "a write was lost: page {page:#x} noted {noted}, copied {}, answer {stamp}, action {action}, view {view}, looked {looked}, {setup:?}",
+            "a write was lost: page {page:#x} noted {noted}, copied {}, answer {stamp}, action {action}, view {view}, looked {looked}, {setup:?}, quiet before {was_quiet}, views at {:x?}; {}",
             copied[looked][block],
+            shown.views,
+            super::describe(page),
         );
         copied[looked] = [stamp; 12];
     }

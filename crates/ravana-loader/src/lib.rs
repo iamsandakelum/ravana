@@ -5,6 +5,7 @@
 mod boot;
 mod bytes;
 mod error;
+pub mod patch;
 mod prepare;
 
 pub use boot::{BOOT_MAGIC, BootRecord};

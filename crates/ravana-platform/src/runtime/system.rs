@@ -13,6 +13,15 @@ const PROVIDER: Guid = Guid::new(
     [0xb9, 0x9c, 0x41, 0x78, 0xcc, 0x6b, 0x40, 0x9f],
 );
 
+/// The system area's interface id in the older table, with the same
+/// slots.
+const OLDER_IID: Guid = Guid::new(
+    0x6fd7_1f09,
+    0x7513,
+    0x49f0,
+    [0x89, 0xbc, 0xbf, 0xaf, 0x5d, 0xf6, 0xf8, 0x52],
+);
+
 /// The system area's interface id.
 const IID: Guid = Guid::new(
     0x1861_cf2e,
@@ -38,12 +47,12 @@ const SANDBOX: &str = "RETAIL";
 /// The id this game has for the device: 32 bytes in base64.
 const DEVICE_ID: &str = "UmF2YW5hIG9mZmxpbmUgY29uc29sZSBpZGVudGl0eS4=";
 
-/// The console system's version: one the game treats as current.
+/// The console system's version, as the console reports it.
 const SYSTEM_VERSION: Version = Version {
     major: 10,
     minor: 0,
-    build: 26_100,
-    revision: 9_628,
+    build: 22_000,
+    revision: 0,
 };
 
 /// `XVersion`, as the game reads it: major first.
@@ -172,6 +181,7 @@ static ANALYTICS_OBJECT: Object = Object::new("analytics", &ANALYTICS_METHODS);
 
 /// Both areas' interfaces.
 pub(super) static INTERFACES: &[Interface] = &[
+    (PROVIDER, OLDER_IID, &OBJECT),
     (PROVIDER, IID, &OBJECT),
     (ANALYTICS, ANALYTICS, &ANALYTICS_OBJECT),
 ];
@@ -218,7 +228,7 @@ mod tests {
         let out = unsafe { analytics_info(std::ptr::null(), info.as_mut_ptr()) };
         assert_eq!(out, info.as_mut_ptr());
         let info = unsafe { info.assume_init() };
-        assert_eq!((info.system.major, info.system.build), (10, 26_100));
+        assert_eq!((info.system.major, info.system.build), (10, 22_000));
         assert_eq!(&info.family[..5], b"Xbox\0");
         assert!(info.form.starts_with(b"Xbox Series "));
     }

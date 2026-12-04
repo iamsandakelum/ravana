@@ -153,6 +153,23 @@ unsafe extern "system" fn security_result(
     unsafe { calls::result(std::ptr::null(), block, identity, size, buffer.cast(), used) }
 }
 
+/// `XNetworkingQuerySecurityInformationForUrlUtf16Async(address, block)`:
+/// as [`security_async`].
+///
+/// # Safety
+///
+/// `url` is null or a NUL-terminated UTF-16 string; `block` is null or an
+/// async block.
+unsafe extern "system" fn security_async_wide(
+    _this: *const Object,
+    url: *const u16,
+    block: *mut AsyncBlock,
+) -> i32 {
+    let url = unsafe { crate::ffi::wide(url) }.unwrap_or_default();
+    tracing::debug!(target: "runtime", url, "security information for an address is unreachable offline");
+    calls::finish(block, identity(&SECURITY), Err(UNREACHABLE))
+}
+
 /// `XNetworkingVerifyServerCertificate(request, information)`: without
 /// security information, no certificate passes.
 extern "system" fn verify_certificate(
@@ -176,7 +193,8 @@ unsafe extern "system" fn connectivity_hint(
 }
 
 /// `XNetworkingRegisterConnectivityHintChanged(queue, context, callback,
-/// token out)`: the hint never changes, so the callback never runs.
+/// token out)` and `XNetworkingRegisterPreferredLocalUdpMultiplayerPortChanged`
+/// alike: neither ever changes, so the callback never runs.
 ///
 /// # Safety
 ///
@@ -191,7 +209,8 @@ unsafe extern "system" fn register_hint(
     unsafe { put(out, token()) }
 }
 
-/// `XNetworkingUnregisterConnectivityHintChanged(token, wait)`.
+/// `XNetworkingUnregisterConnectivityHintChanged(token, wait)`, and the
+/// port's.
 extern "system" fn unregister_hint(_this: *const Object, _token: u64, _wait: u8) -> bool {
     true
 }
@@ -204,14 +223,14 @@ static METHODS: Methods = methods([
     udp_port as *const (),
     udp_port_async as *const (),
     udp_port_result as *const (),
-    missing::<6> as *const (),
-    missing::<7> as *const (),
+    register_hint as *const (),
+    unregister_hint as *const (),
     security_async as *const (),
     security_size as *const (),
     security_result as *const (),
-    missing::<11> as *const (),
-    missing::<12> as *const (),
-    missing::<13> as *const (),
+    security_async_wide as *const (),
+    security_size as *const (),
+    security_result as *const (),
     verify_certificate as *const (),
     connectivity_hint as *const (),
     register_hint as *const (),
@@ -221,8 +240,9 @@ static METHODS: Methods = methods([
 /// The area's object.
 static OBJECT: Object = Object::new("networking", &METHODS);
 
-/// The area's interfaces.
-pub(super) static INTERFACES: &[Interface] = &[(PROVIDER, IID, &OBJECT)];
+/// The area's interfaces: the provider's own id, and the 2026 one.
+pub(super) static INTERFACES: &[Interface] =
+    &[(PROVIDER, PROVIDER, &OBJECT), (PROVIDER, IID, &OBJECT)];
 
 #[cfg(test)]
 mod tests {

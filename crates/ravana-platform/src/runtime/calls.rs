@@ -1,10 +1,14 @@
 //! Async calls (`XAsync`). The game begins a call on an async block with a
 //! provider; the provider schedules its work on the block's queue and
 //! completes the call, and the block's completion routine then runs on the
-//! queue's completion port. Calls are filed by block address until they
-//! are over; a block's status and result size also live in its system
-//! words, so they can be read after that. Ravana's own asynchronous
-//! functions complete calls with their result's bytes the same way.
+//! queue's completion port. Calls are filed by block address until their
+//! result is taken, or until they are published when they fail or have
+//! none; a block's status and result size also live in its system words,
+//! so they can be read after that. The first completion claims a call; a
+//! failure or an empty result is published once the provider's cleanup is
+//! over, a result with bytes at once, and waiting for a call ends when it
+//! is published. Ravana's own asynchronous functions complete calls with
+//! their result's bytes the same way.
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
@@ -155,10 +159,22 @@ enum Cleanup {
     Done,
 }
 
+/// A failure or an empty result a completion claimed, published once the
+/// provider's cleanup is over.
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    /// The status.
+    status: i32,
+    /// The block's completion routine, read when the call was claimed.
+    routine: Option<CompletionRoutine>,
+}
+
 /// Where a call is.
 #[derive(Debug, Default)]
 struct State {
-    /// The result, once complete.
+    /// Whether a completion claimed the call: the first one wins.
+    claimed: bool,
+    /// The published result, once the call is over.
     status: Option<i32>,
     /// The result's size in bytes.
     size: usize,
@@ -168,11 +184,8 @@ struct State {
     cleanup: Cleanup,
     /// Whether the result was taken.
     taken: bool,
-    /// Whether the game began another call on the block while this one was
-    /// pending: it then ends unseen.
-    orphaned: bool,
-    /// Whether the completion routine has run, or there is none.
-    signaled: bool,
+    /// A claimed failure or empty result waiting for the cleanup.
+    held: Option<Held>,
 }
 
 impl State {
@@ -186,8 +199,8 @@ impl State {
     }
 }
 
-/// One call, from its begin until it is over: cleaned up, and its routine
-/// run.
+/// One call, from its begin until its result is taken, or until it is
+/// published when it fails or has none.
 struct Call {
     /// The block's address.
     block: usize,
@@ -199,7 +212,7 @@ struct Call {
     queue: Arc<Queue>,
     /// Where it is.
     state: Mutex<State>,
-    /// Woken when its routine has run.
+    /// Woken when its result is published.
     finished: Condvar,
 }
 
@@ -212,9 +225,14 @@ impl Call {
         std::ptr::with_exposed_provenance_mut(self.block)
     }
 
-    /// Whether the call is complete.
+    /// Whether the call is over: its result published.
     fn over(&self) -> bool {
         lock(&self.state).status.is_some()
+    }
+
+    /// Whether a completion claimed the call.
+    fn claimed(&self) -> bool {
+        lock(&self.state).claimed
     }
 
     /// The status, `E_PENDING` until complete, and the result's size.
@@ -289,76 +307,86 @@ impl Call {
         }
     }
 
-    /// The provider's cleanup, once.
+    /// The provider's cleanup, once; then a held failure or empty result
+    /// is recorded in the block, the call unfiled, and the result
+    /// published.
     fn clean(self: &Arc<Self>) {
         self.invoke(CLEANUP, 0, std::ptr::null_mut());
-        lock(&self.state).cleanup = Cleanup::Done;
-        self.settle();
+        let held = {
+            let mut state = lock(&self.state);
+            state.cleanup = Cleanup::Done;
+            state.held.take()
+        };
+        let Some(held) = held else {
+            return;
+        };
+        {
+            let mut calls = lock(&CALLS);
+            unsafe { record(self.block(), held.status, 0) };
+            self.unfile(&mut calls);
+        }
+        self.publish(held.status, 0, held.routine);
     }
 
-    /// Completes the call, unless it is complete already: the first
-    /// completion wins. The block records the result before anyone can
-    /// learn of it and is not touched after, as the game may free it from
-    /// then on. A failure, an empty result or an orphaned call is cleaned
-    /// up at once; then the routine runs on the completion port, or here
-    /// when the queue refuses it.
+    /// Takes the call out of `calls`, when it is the one filed for its
+    /// block.
+    fn unfile(self: &Arc<Self>, calls: &mut HashMap<usize, Arc<Self>>) {
+        if calls
+            .get(&self.block)
+            .is_some_and(|filed| Arc::ptr_eq(filed, self))
+        {
+            calls.remove(&self.block);
+        }
+    }
+
+    /// Completes the call, unless a completion claimed it already: the
+    /// first one wins. The block's routine is read as it is claimed; a
+    /// failure or an empty result waits for the provider's cleanup, which
+    /// then records it in the block and publishes it; a result with bytes
+    /// is recorded and published at once, and the call stays filed until
+    /// its result is taken. The block is not touched after it is
+    /// published, as the game may free it from then on.
     fn complete(self: &Arc<Self>, result: i32, size: usize) {
         if result == E_PENDING {
             return;
         }
         let size = if result < 0 { 0 } else { size };
-        let (routine, orphaned) = {
+        {
             let mut state = lock(&self.state);
-            if state.status.is_some() {
+            if state.claimed {
                 return;
             }
-            let routine = if state.orphaned {
-                None
-            } else {
-                let block = self.block();
-                let routine = unsafe { (*block).callback };
-                unsafe { record(block, result, size) };
-                routine
-            };
-            state.status = Some(result);
-            state.size = size;
-            (routine, state.orphaned)
-        };
-        if size == 0 || orphaned {
-            self.release();
+            state.claimed = true;
         }
+        let routine = unsafe { (*self.block()).callback };
+        if size == 0 {
+            lock(&self.state).held = Some(Held {
+                status: result,
+                routine,
+            });
+            self.release();
+            return;
+        }
+        unsafe { record(self.block(), result, size) };
+        self.publish(result, size, routine);
+    }
+
+    /// Publishes the result and wakes the call's waiters; then the routine
+    /// runs on the completion port, or here when the queue refuses it.
+    fn publish(self: &Arc<Self>, status: i32, size: usize, routine: Option<CompletionRoutine>) {
+        {
+            let mut state = lock(&self.state);
+            state.status = Some(status);
+            state.size = size;
+        }
+        self.finished.notify_all();
         let Some(routine) = routine else {
-            self.signal();
             return;
         };
         let context = Box::into_raw(Box::new((Arc::clone(self), routine)));
         let task = Task::new(context.cast(), run_routine);
         if self.queue.submit(COMPLETION, 0, task.clone()) != S_OK {
             task.run(true);
-        }
-    }
-
-    /// The routine has run, or there was none: waiters go.
-    fn signal(self: &Arc<Self>) {
-        lock(&self.state).signaled = true;
-        self.finished.notify_all();
-        self.settle();
-    }
-
-    /// Unfiles the call once it is over: cleaned up and signaled.
-    fn settle(self: &Arc<Self>) {
-        let over = {
-            let state = lock(&self.state);
-            state.signaled && state.cleanup == Cleanup::Done
-        };
-        if over {
-            let mut calls = lock(&CALLS);
-            if calls
-                .get(&self.block)
-                .is_some_and(|filed| Arc::ptr_eq(filed, self))
-            {
-                calls.remove(&self.block);
-            }
         }
     }
 
@@ -384,7 +412,7 @@ impl Call {
 /// `context` is a call boxed by [`Call::schedule`]; a task runs once.
 unsafe extern "system" fn run_work(context: *mut c_void, canceled: bool) {
     let call = *unsafe { Box::from_raw(context.cast::<Arc<Call>>()) };
-    if call.over() {
+    if call.claimed() {
         return;
     }
     if canceled {
@@ -397,17 +425,16 @@ unsafe extern "system" fn run_work(context: *mut c_void, canceled: bool) {
 }
 
 /// Runs a call's completion routine from its queue, canceled or not: a
-/// routine always runs. Then the call's waiters go.
+/// routine always runs.
 ///
 /// # Safety
 ///
-/// `context` is a call and routine boxed by [`Call::complete`]; a task
+/// `context` is a call and routine boxed by [`Call::publish`]; a task
 /// runs once.
 unsafe extern "system" fn run_routine(context: *mut c_void, _canceled: bool) {
     let (call, routine) =
         *unsafe { Box::from_raw(context.cast::<(Arc<Call>, CompletionRoutine)>()) };
     unsafe { routine(call.block()) };
-    call.signal();
 }
 
 /// The call filed under `block`.
@@ -472,10 +499,10 @@ unsafe fn status_of(block: *mut AsyncBlock, call: Option<&Arc<Call>>) -> (i32, u
     }
 }
 
-/// Files a new call on `block`, recorded as pending. A block in use
-/// refuses, its call pending or its result not yet taken, unless the game
-/// zeroed it for a new call: a pending call left behind then ends unseen,
-/// and a result left behind is dropped.
+/// Files a new call on `block`, recorded as pending. A block whose call is
+/// filed refuses, unless that call is over and the game zeroed the block
+/// for a new call: the result left behind is then dropped, its provider's
+/// cleanup run.
 fn open(block: *mut AsyncBlock, identity: usize, provider: Provider) -> Result<Arc<Call>, i32> {
     if block.is_null() {
         return Err(E_INVALIDARG);
@@ -492,19 +519,15 @@ fn open(block: *mut AsyncBlock, identity: usize, provider: Provider) -> Result<A
     });
     let left = {
         let mut calls = lock(&CALLS);
-        if let Some(left) = calls.get(&block.addr()) {
-            let zeroed = unsafe { zeroed(block) };
-            let mut state = lock(&left.state);
-            let in_use = state.status.is_none() || (state.size > 0 && !state.taken);
-            if in_use && !zeroed {
-                return Err(E_INVALIDARG);
-            }
-            state.orphaned |= state.status.is_none();
+        if let Some(left) = calls.get(&block.addr())
+            && !(left.over() && unsafe { zeroed(block) })
+        {
+            return Err(E_INVALIDARG);
         }
         unsafe { record(block, E_PENDING, 0) };
         calls.insert(block.addr(), Arc::clone(&call))
     };
-    if let Some(left) = left.filter(|left| left.over()) {
+    if let Some(left) = left {
         left.release();
     }
     Ok(call)
@@ -525,8 +548,9 @@ fn start(block: *mut AsyncBlock, identity: usize, provider: Provider) -> i32 {
     S_OK
 }
 
-/// `XAsyncGetStatus(block, wait)`: `E_PENDING` until the call completes.
-/// Waiting on a pending call returns once its completion routine has run.
+/// `XAsyncGetStatus(block, wait)`: `E_PENDING` until the call is
+/// published. Waiting on a pending call returns once it is, which for a
+/// failure or an empty result is after the provider's cleanup.
 ///
 /// # Safety
 ///
@@ -547,7 +571,7 @@ pub(super) unsafe extern "system" fn status(
         return state.status.unwrap_or(E_PENDING);
     }
     call.finished
-        .wait_while(state, |state| !state.signaled)
+        .wait_while(state, |state| state.status.is_none())
         .unwrap_or_else(PoisonError::into_inner)
         .status
         .unwrap_or(E_PENDING)
@@ -573,8 +597,9 @@ pub(super) unsafe extern "system" fn result_size(
     status
 }
 
-/// `XAsyncCancel(block)`: the provider is asked to cancel, and the call
-/// fails with `E_ABORT` unless it completed first.
+/// `XAsyncCancel(block)`: the provider of a call no completion claimed yet
+/// is asked to cancel, and the call fails with `E_ABORT` unless it
+/// completed meanwhile; a completed call is left alone.
 ///
 /// # Safety
 ///
@@ -583,7 +608,7 @@ pub(super) unsafe extern "system" fn cancel(_this: *const Object, block: *mut As
     if block.is_null() {
         return;
     }
-    let Some(call) = filed(block).filter(|call| !call.over()) else {
+    let Some(call) = filed(block).filter(|call| !call.claimed()) else {
         return;
     };
     let _ = call.operate(CANCEL, 0, std::ptr::null_mut());
@@ -690,7 +715,7 @@ pub(super) unsafe extern "system" fn schedule(
         return E_INVALIDARG;
     }
     match filed(block) {
-        Some(call) if !call.over() => call.schedule(delay_ms),
+        Some(call) if !call.claimed() => call.schedule(delay_ms),
         _ => E_INVALIDARG,
     }
 }
@@ -765,6 +790,7 @@ pub(super) unsafe extern "system" fn result(
     if !used.is_null() {
         unsafe { used.write_unaligned(size) };
     }
+    call.unfile(&mut lock(&CALLS));
     call.release();
     outcome
 }
@@ -1154,9 +1180,11 @@ mod tests {
         tasks::close(this, queue);
     }
 
-    /// Waiting on a pending call returns after its routine has run.
+    /// Waiting on a pending call returns once it is published; its
+    /// routine, on an immediate completion port, has run by the time the
+    /// dispatch that completed it returns.
     #[test]
-    fn waiting_ends_after_the_routine() {
+    fn waiting_ends_when_published() {
         let this = std::ptr::null();
         let seen = Seen::default();
         let queue = queue(0, 3);
@@ -1179,12 +1207,12 @@ mod tests {
         std::thread::scope(|scope| {
             let waiter = scope.spawn(|| {
                 let block = std::ptr::with_exposed_provenance_mut::<AsyncBlock>(address);
-                let status = unsafe { status(std::ptr::null(), block, 1) };
-                (status, Seen::of(&seen.routines))
+                unsafe { status(std::ptr::null(), block, 1) }
             });
             std::thread::sleep(Duration::from_millis(50));
             assert!(tasks::dispatch(this, queue, WORK, 0));
-            assert_eq!(waiter.join().ok(), Some((S_OK, 1)));
+            assert_eq!(Seen::of(&seen.routines), 1);
+            assert_eq!(waiter.join().ok(), Some(S_OK));
         });
         tasks::close(this, queue);
     }
@@ -1343,3 +1371,6 @@ mod tests {
         assert_eq!(value, VALUE);
     }
 }
+
+#[cfg(test)]
+mod cases;

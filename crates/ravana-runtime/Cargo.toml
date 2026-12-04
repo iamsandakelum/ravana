@@ -13,6 +13,33 @@ name = "ravana_runtime"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+ravana-core.workspace = true
+ravana-input.workspace = true
+ravana-loader.workspace = true
+ravana-platform.workspace = true
+ravana-prompts.workspace = true
+ravana-sys.workspace = true
+ravana-title.workspace = true
+ravana-watch.workspace = true
+tracing.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+]
+
+[dev-dependencies]
+blake3.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

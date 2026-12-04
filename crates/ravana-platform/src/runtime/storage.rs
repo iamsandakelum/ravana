@@ -100,7 +100,7 @@ pub fn used(folder: &Path) -> u64 {
 
 /// The bytes the caller may still write on the disk holding `folder`;
 /// unlimited when Windows cannot say.
-fn disk_free(folder: &Path) -> u64 {
+pub(super) fn disk_free(folder: &Path) -> u64 {
     let wide: Vec<u16> = folder
         .as_os_str()
         .encode_wide()

@@ -12,6 +12,7 @@ use super::card::{
     Around, DESCRIPTOR, UAV_VIEW, descriptor, gpus, gpus_of_wave, lowered_for, ran, validated_for,
     viewing,
 };
+use super::halves::HALF_FIRST_LANE;
 use super::options::{HostFacts, LowerModes, LowerSwitches};
 use super::{LowerInput, lower};
 use crate::emit::console_signature::ConsoleSignatures;
@@ -450,4 +451,70 @@ fn permlanes_fetch_inactive_lanes_only_where_every_lane_runs() {
     let after = [below_sixteen(&[vop1("v_mov_b32", 12, int(1))]), fetch].concat();
     let output = lowered_for(&program(&words(&after), THREADS, 0), false, host()).unwrap();
     assert_eq!(output.finished.wave_size, Some(32));
+}
+
+/// The words of a compute program in console waves of 64 lanes reading no
+/// lane but by `body`: its descriptor, its value three times its thread id
+/// plus one, `body`, then a store of the four VGPRs from [`RESULTS`].
+fn plain_words(body: &[u32]) -> Vec<u32> {
+    [
+        descriptor(Around::Plain),
+        vec![
+            vop2("v_mul_u32_u24", VALUE, int(3), 0),
+            vop2("v_add_nc_u32", VALUE, int(1), VALUE),
+            vop2("v_lshlrev_b32", PLACE, int(4), 0),
+            vop1("v_mov_b32", RESULTS, int(0)),
+            vop1("v_mov_b32", RESULTS + 1, int(0)),
+            vop1("v_mov_b32", RESULTS + 2, int(0)),
+            vop1("v_mov_b32", RESULTS + 3, int(0)),
+        ],
+        body.to_vec(),
+        mubuf(
+            "buffer_store_dwordx4",
+            RESULTS,
+            PLACE,
+            DESCRIPTOR,
+            int(0),
+            0,
+        )
+        .to_vec(),
+        vec![sopp("s_endpgm", 0)],
+    ]
+    .concat()
+}
+
+/// A compute program in console waves of 64 whose only read of other lanes
+/// is a first-lane read of each thread's value, in a block every lane
+/// runs, takes its console's lanes: every lane reads its console wave's
+/// first lane's value, the halves exchanging theirs, and the program names
+/// no inexact form. The same read in a branch only the threads below 16
+/// take keeps each host wave's own first lane there, named inexact.
+#[test]
+fn first_lane_reads_tie_the_halves() {
+    let read = [
+        vop1("v_readfirstlane_b32", 21, vgpr(VALUE)),
+        vop1("v_mov_b32", RESULTS, 21),
+    ];
+    let native = program(&plain_words(&read), THREADS, 0);
+    let output = lowered_for(&native, false, host()).unwrap();
+    assert_eq!(output.finished.inexact, [] as [&str; 0]);
+    assert_eq!(output.finished.wave_size, Some(32));
+    for found in stored(&native, [0; 4]) {
+        for (thread, got) in (0..THREADS).zip(found) {
+            assert_eq!(got[0], 3 * first_of(thread) + 1, "thread {thread}");
+        }
+    }
+    let branched = [
+        vec![
+            vopc("v_cmp_gt_u32", int(16), 0),
+            sop1("s_and_saveexec_b64", 24, VCC_LOW),
+            sopp("s_cbranch_execz", 2),
+        ],
+        read.to_vec(),
+        vec![sop2("s_or_b64", EXEC_LOW, EXEC_LOW, 24)],
+    ]
+    .concat();
+    let native = program(&plain_words(&branched), THREADS, 0);
+    let output = lowered_for(&native, false, host()).unwrap();
+    assert_eq!(output.finished.inexact, [HALF_FIRST_LANE]);
 }

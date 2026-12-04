@@ -8,8 +8,8 @@
 //! them, the raw twin's where the host keeps raw twins and the load reads
 //! raw, and the table's start is the user word the host fills; the
 //! validator takes those programs. Global loads read the constant table at
-//! the byte each lane's address gives, dwords and fields. What is refused
-//! gives its reason.
+//! the byte each lane's address gives, dwords and fields. A descriptor's
+//! dwords read only as data come from the title's heap.
 
 use super::card::{
     Entry, Extra, LANES, STORED, UAV_VIEW, gpus, lane_program, lanes_ran_with, lowered,
@@ -17,7 +17,7 @@ use super::card::{
 };
 use super::options::{HostFacts, LowerSwitches};
 use super::tests::walked_on;
-use crate::emit::binding::{UserWord, WordKind};
+use crate::emit::binding::{HostWord, UserWord, WordKind};
 use crate::emit::switches::Optimisation;
 use crate::encode::{LITERAL, global, int, smem, smem_offset, sop1, sop2, vop1, vop2};
 use crate::native::{self, ResourceKind};
@@ -337,10 +337,12 @@ fn descriptors_loaded_from_a_table() {
     }
 }
 
-/// What scalar memory refuses, by reason: a descriptor's dwords read as
-/// data, among them an address a table holds for a scalar load.
+/// A descriptor's dwords read only as data, among them an address a table
+/// holds for a scalar load, are read as the title wrote them into its
+/// heap: the program lowers, asking the host for the table's title
+/// address.
 #[test]
-fn refuses_scalar_memory_it_does_not_take() {
+fn reads_descriptor_dwords_from_the_titles_heap() {
     let table = [
         sop1("s_mov_b32", BUILT, u32::from(EXTRA_WORD)),
         sop1("s_mov_b32", BUILT + 1, int(0)),
@@ -358,18 +360,11 @@ fn refuses_scalar_memory_it_does_not_take() {
         &moved(LOADS, 1),
     ]
     .concat();
-    let cases = [
-        (
-            tabled(&by_address, &[], false),
-            "a descriptor read only as data",
-        ),
-        (
-            tabled(&as_data, &[], false),
-            "a descriptor read only as data",
-        ),
-    ];
-    for (native, reason) in cases {
-        let refusal = lowered(&native, false).unwrap_err();
-        assert_eq!(refusal.reason, reason);
+    for body in [by_address, as_data] {
+        let output = lowered(&tabled(&body, &[], false), false).unwrap();
+        let kinds: Vec<WordKind> = output.user_data.iter().map(|word| word.kind).collect();
+        for word in [HostWord::TableAddressLow, HostWord::TableAddressHigh] {
+            assert!(kinds.contains(&WordKind::Host(word)), "{word:?}");
+        }
     }
 }

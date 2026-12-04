@@ -15,6 +15,7 @@ use super::card::{
     lanes_ran_in_heap, lowered, table_program, validated_with,
 };
 use super::options::{HostFacts, LowerSwitches};
+use crate::emit::binding::{HostWord, WordKind};
 use crate::encode::{LITERAL, int, mimg, mubuf, smem, sop1, sop2, sopc, sopp, vgpr, vop1};
 use crate::native::ResourceKind;
 
@@ -274,30 +275,31 @@ fn sizes_of_descriptors_nothing_uses() {
     check(&body, &entries, &views, expected);
 }
 
-/// What descriptor dwords refuse, by reason: a texture's address read as a
-/// number, and a texture's depth nothing uses it to tell.
+/// A texture's address read as a number, which the host has no value
+/// for where the texture is used, is refused; a texture's depth nothing
+/// uses the descriptor to tell is read as the title wrote it into its
+/// heap, at the table's title address the host gives.
 #[test]
 fn refuses_descriptor_dwords_without_a_value() {
     let entries = [(ResourceKind::Srv, 0, 0)];
-    let cases = [
-        (
-            [
-                loaded(1),
-                used_by_image(0, THIRD, FLAT),
-                vec![vop1("v_mov_b32", STORED, DESCRIPTORS)],
-            ]
-            .concat(),
-            "a descriptor's address or format read as data",
-        ),
-        (
-            [loaded(1), vec![vop1("v_mov_b32", STORED, DESCRIPTORS + 4)]].concat(),
-            "a descriptor read only as data",
-        ),
-    ];
-    for (body, reason) in cases {
-        let words = lane_program(&body, &[STORED], None);
-        let refusal = lowered(&table_program(&words, &entries, false), false).unwrap_err();
-        assert_eq!(refusal.reason, reason);
+    let used = [
+        loaded(1),
+        used_by_image(0, THIRD, FLAT),
+        vec![vop1("v_mov_b32", STORED, DESCRIPTORS)],
+    ]
+    .concat();
+    let words = lane_program(&used, &[STORED], None);
+    let refusal = lowered(&table_program(&words, &entries, false), false).unwrap_err();
+    assert_eq!(
+        refusal.reason,
+        "a descriptor's address or format read as data"
+    );
+    let unused = [loaded(1), vec![vop1("v_mov_b32", STORED, DESCRIPTORS + 4)]].concat();
+    let words = lane_program(&unused, &[STORED], None);
+    let output = lowered(&table_program(&words, &entries, false), false).unwrap();
+    let kinds: Vec<WordKind> = output.user_data.iter().map(|word| word.kind).collect();
+    for word in [HostWord::TableAddressLow, HostWord::TableAddressHigh] {
+        assert!(kinds.contains(&WordKind::Host(word)), "{word:?}");
     }
 }
 

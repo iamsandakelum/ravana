@@ -109,11 +109,16 @@ pub enum HostWord {
     /// The threads along X of a dispatch counted in threads, 0 for all;
     /// the word's dword holds the group width.
     DispatchThreads,
+    /// The low 32 bits of the title address where a root slot's table
+    /// starts, its heap's start plus its byte offset.
+    TableAddressLow,
+    /// The high 32 bits of that address.
+    TableAddressHigh,
 }
 
 impl HostWord {
     /// Every host word, by code.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::CopiesBase,
         Self::ViewAddressLow,
         Self::ViewAddressHigh,
@@ -121,6 +126,8 @@ impl HostWord {
         Self::RootAddressLow,
         Self::RootAddressHigh,
         Self::DispatchThreads,
+        Self::TableAddressLow,
+        Self::TableAddressHigh,
     ];
 
     /// Its code.
@@ -199,11 +206,11 @@ mod tests {
     #[test]
     fn numbers_host_words() {
         let codes: Vec<u32> = HostWord::ALL.iter().map(|word| word.code()).collect();
-        assert_eq!(codes, (0x100..=0x106).collect::<Vec<_>>());
+        assert_eq!(codes, (0x100..=0x108).collect::<Vec<_>>());
         for word in HostWord::ALL {
             assert_eq!(HostWord::of(word.code()), Some(word));
         }
-        assert_eq!(HostWord::of(0x107), None);
+        assert_eq!(HostWord::of(0x109), None);
         assert_eq!(HostWord::of(0xFF), None);
     }
 
