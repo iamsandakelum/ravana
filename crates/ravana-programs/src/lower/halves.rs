@@ -89,6 +89,11 @@ pub(super) struct Halves {
     /// Whether the group has at most 32 threads, so no console wave has an
     /// upper half.
     pub(super) small: bool,
+    /// Whether only first-lane reads tie the halves, so one where not
+    /// every lane runs takes the host wave's own first lane instead of
+    /// refusing, as the program lowered before its first-lane reads tied
+    /// them.
+    pub(super) lone_first_lanes: bool,
     /// Whether every lane of the console wave runs each block; none where
     /// a block leaves by an address in registers.
     pub(super) every: Option<Vec<bool>>,
@@ -145,6 +150,10 @@ impl Halves {
 }
 
 /// What the form decision weighs of a program in waves of 64 lanes.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about the program weighed"
+)]
 pub(super) struct Weighed<'a> {
     /// Its program form.
     pub(super) ir: &'a Program,
@@ -156,6 +165,9 @@ pub(super) struct Weighed<'a> {
     /// write, a permute, a mask read as a number, a mask held as a number,
     /// or a branch the whole wave takes.
     pub(super) crosses: bool,
+    /// Whether it reads a value's first lane where no waterfall loop serves
+    /// the read.
+    pub(super) first_lanes: bool,
     /// Whether it reads or writes LDS.
     pub(super) shares: bool,
     /// The LDS accesses that need no meeting.
@@ -192,7 +204,8 @@ pub(super) fn decide(
     });
     let split = weighed.shares && !small;
     let mut plan = None;
-    if weighed.crosses || split {
+    let crosses = weighed.crosses || weighed.first_lanes;
+    if crosses || split {
         let Some(every) = &every else {
             return Ok(None);
         };
@@ -220,7 +233,7 @@ pub(super) fn decide(
         }
     }
     let waves = weighed.group.div_ceil(WIDE);
-    let pairs = if weighed.pairs && !small && (weighed.crosses || split) {
+    let pairs = if weighed.pairs && !small && (crosses || split) {
         Some(Pairs {
             first: reserve(out, PAIR_DWORDS * waves)?,
             waves,
@@ -228,7 +241,7 @@ pub(super) fn decide(
     } else {
         None
     };
-    let exchange = match (weighed.crosses, pairs) {
+    let exchange = match (crosses, pairs) {
         (false, _) => None,
         (true, Some(pairs)) => Some(pairs.first),
         (true, None) => Some(reserve(out, 2 * waves)?),
@@ -238,6 +251,7 @@ pub(super) fn decide(
         exchange,
         pairs,
         small,
+        lone_first_lanes: weighed.first_lanes && !weighed.crosses,
         every,
         counter,
         split,
@@ -647,8 +661,9 @@ impl Attempt<'_> {
     /// the lower half's where it has a lane under the guard, the upper
     /// half's where not, both answers exchanged at one meeting where the
     /// halves meet on their own. Where not every lane runs, the host wave's
-    /// own first lane when the switch says so. In local waves, or where the
-    /// halves do not exchange, the host wave's own.
+    /// own first lane, named inexact, when the switch says so or only
+    /// first-lane reads tie the halves. In local waves, or where the halves
+    /// do not exchange, the host wave's own.
     ///
     /// # Errors
     ///
@@ -663,7 +678,11 @@ impl Attempt<'_> {
         let read = if !exchanging {
             mine
         } else if !self.every_lane(self.site.block) {
-            if !self.switches.firstlane_own {
+            let lone = self
+                .halves
+                .as_ref()
+                .is_some_and(|halves| halves.lone_first_lanes);
+            if !self.switches.firstlane_own && !lone {
                 return Err(self.need(self.site.block, FIRST_LANE));
             }
             self.out.inexact.insert(HALF_FIRST_LANE);
