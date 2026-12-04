@@ -21,9 +21,6 @@ thiserror.workspace = true
 tracing.workspace = true
 zlib-rs.workspace = true
 
-[dev-dependencies]
-ravana-d3d.workspace = true
-
 [dependencies.windows]
 workspace = true
 features = [
