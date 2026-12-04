@@ -15,6 +15,11 @@ use windows::core::{GUID, IUnknown, Interface};
 /// Whether every creator's answer is logged: `RAVANA_LOG_CREATES=1`.
 static LOG_CREATES: Flag = Flag::new("RAVANA_LOG_CREATES", Rule::OnlyIfOne);
 
+/// Whether boxed objects are kept whole past their last release instead of
+/// freed: `RAVANA_KEEP_FREED=1`, so that a pointer the title keeps past it
+/// still finds the object, and a run shows whether that was its fault.
+static KEEP_FREED: Flag = Flag::new("RAVANA_KEEP_FREED", Rule::OnlyIfOne);
+
 /// `S_OK`.
 pub const S_OK: i32 = 0;
 
@@ -162,17 +167,23 @@ static PRIVATE: Mutex<Store> = Mutex::new(BTreeMap::new());
 
 /// What the title's inlined code expects at the start of every object:
 /// the method table, bookkeeping bits (the device index in the lowest
-/// three, always 0) and a reference count.
+/// three, always 0, and [`LET_GO`] once the last reference is gone) and a
+/// reference count.
 #[repr(C)]
 #[derive(Debug)]
 pub struct Header {
     /// The method table.
     table: *const *const (),
     /// The device index and bookkeeping bits.
-    bits: u32,
+    bits: AtomicU32,
     /// References held.
     count: AtomicU32,
 }
+
+/// The bookkeeping bit marking an object whose last reference is gone:
+/// a reference taken or given back after that is refused and told, so a
+/// pointer the title keeps past the last release frees nothing twice.
+pub const LET_GO: u32 = 1 << 31;
 
 /// A method table.
 #[repr(transparent)]
@@ -203,7 +214,7 @@ impl<T> Object<T> {
         Self {
             header: Header {
                 table: table.0.as_ptr(),
-                bits: 0,
+                bits: AtomicU32::new(0),
                 count: AtomicU32::new(0),
             },
             inner,
@@ -259,25 +270,39 @@ pub unsafe fn read_id(iid: *const GUID) -> Option<GUID> {
     (!iid.is_null()).then(|| unsafe { iid.read_unaligned() })
 }
 
-/// `AddRef`: one reference more; the count after.
+/// `AddRef`: one reference more; the count after. An object already let
+/// go keeps its count of 0, and the call is told, as it would bring the
+/// object back for a second free.
 ///
 /// # Safety
 ///
-/// `this` is a live object.
+/// `this` is a live object, or one let go whose memory is still there.
 pub unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
     let header = unsafe { &*this.cast::<Header>() };
+    if header.bits.load(Ordering::Acquire) & LET_GO != 0 {
+        tell_misuse(this.addr(), "AddRef");
+        return 0;
+    }
     header.count.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
 }
 
 /// `Release` of a boxed object with state `T`: one reference fewer unless
-/// none is left; the last one removes the object's private data, then
-/// frees it, told with `RAVANA_LOG_CREATES=1`. The count after.
+/// none is left; the last one lets the object go: it removes the object's
+/// private data, then frees it, told with `RAVANA_LOG_CREATES=1`, or with
+/// `RAVANA_KEEP_FREED=1` keeps it whole, its memory and state as they
+/// were, and tells so. A release of an object already let go, or of one
+/// holding no reference, changes nothing and is told. The count after.
 ///
 /// # Safety
 ///
-/// `this` is a live object made by [`Object::boxed`] with state `T`.
+/// `this` is a live object made by [`Object::boxed`] with state `T`, or
+/// one let go whose memory is still there.
 pub unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
     let header = unsafe { &*this.cast::<Header>() };
+    if header.bits.load(Ordering::Acquire) & LET_GO != 0 {
+        tell_misuse(this.addr(), "Release");
+        return 0;
+    }
     let before = header
         .count
         .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
@@ -285,14 +310,36 @@ pub unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
         });
     match before {
         Ok(1) => {
-            forget_private(this.addr());
-            drop(unsafe { Box::from_raw(this.cast::<Object<T>>()) });
-            tell_freed(this.addr());
+            unsafe { let_go::<T>(this, KEEP_FREED.on()) };
             0
         }
         Ok(count) => count - 1,
-        Err(_) => 0,
+        Err(_) => {
+            tell_misuse(this.addr(), "Release with no reference held");
+            0
+        }
     }
+}
+
+/// What the last release of the boxed object at `this` does: it marks the
+/// object [`LET_GO`]; then with `keep` it keeps the object whole and tells
+/// so, else it removes the object's private data, frees it and tells so
+/// with `RAVANA_LOG_CREATES=1`.
+///
+/// # Safety
+///
+/// `this` is a live object made by [`Object::boxed`] with state `T`, and
+/// no reference to it is left; unless `keep`, it is gone after.
+pub unsafe fn let_go<T>(this: *mut c_void, keep: bool) {
+    let header = unsafe { &*this.cast::<Header>() };
+    header.bits.fetch_or(LET_GO, Ordering::AcqRel);
+    if keep {
+        tell_kept(this.addr());
+        return;
+    }
+    forget_private(this.addr());
+    drop(unsafe { Box::from_raw(this.cast::<Object<T>>()) });
+    tell_freed(this.addr());
 }
 
 /// `Release` of an object that lives as long as the process: one
@@ -635,6 +682,22 @@ fn tell_freed(address: usize) {
     }
     let caller = title_caller().map_or_else(String::new, place);
     tracing::info!(target: "d3d12", object = format_args!("{address:#x}"), caller, "an object was freed at its last release");
+}
+
+/// Warns that the title called `call` on the object at `address` after its
+/// last reference was gone, and where it called from: the reference it
+/// keeps is one Ravana never counted, or one it gave back already.
+fn tell_misuse(address: usize, call: &str) {
+    let caller = title_caller().map_or_else(String::new, place);
+    tracing::warn!(target: "d3d12", object = format_args!("{address:#x}"), call, caller, "the title used an object's reference count after its last reference was gone");
+}
+
+/// Logs in one line that the object at `address` was kept whole at its
+/// last release, as `RAVANA_KEEP_FREED=1` asks, and where the title called
+/// from.
+fn tell_kept(address: usize) {
+    let caller = title_caller().map_or_else(String::new, place);
+    tracing::info!(target: "d3d12", object = format_args!("{address:#x}"), caller, "an object was kept whole past its last release");
 }
 
 /// `address` as the module holding it and the offset into it, such as
