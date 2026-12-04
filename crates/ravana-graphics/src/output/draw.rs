@@ -10,12 +10,13 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_BOX, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
     D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT,
-    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER,
-    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 
+use super::composer::{Composer, Read};
 use super::plan::{Path, Plan};
 
 /// Opaque black, the screen around a picture.
@@ -173,4 +174,51 @@ pub fn finish(list: &ID3D12GraphicsCommandList, target: Target<'_>) {
             D3D12_RESOURCE_STATE_PRESENT,
         )]);
     }
+}
+
+/// Records into `list` the base drawn scaled into its place by `composer`
+/// (spec 04 3.11.3 step 13.3), read in `format`: the base readable by
+/// pixel shaders, the back buffer cleared to black and drawn into, then
+/// the base back in its state and the back buffer left a copy
+/// destination. A draw that cannot be recorded leaves the frame black.
+pub fn record_scaled(
+    list: &ID3D12GraphicsCommandList,
+    plan: &Plan,
+    (base, format): (&Shown, u32),
+    target: Target<'_>,
+    composer: &mut Composer,
+) {
+    let moves = base.state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    let mut before = vec![transition(
+        target.resource,
+        D3D12_RESOURCE_STATE_PRESENT,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+    )];
+    let mut after = vec![transition(
+        target.resource,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    )];
+    if moves {
+        before.push(transition(
+            &base.resource,
+            base.state,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        ));
+        after.push(transition(
+            &base.resource,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            base.state,
+        ));
+    }
+    unsafe { list.ResourceBarrier(&before) };
+    unsafe { list.ClearRenderTargetView(target.view, &OPAQUE_BLACK, None) };
+    let read = Read {
+        texture: &base.resource,
+        format,
+    };
+    if let Err(error) = composer.record(list, 0, (read, None), target.view, plan.place) {
+        tracing::warn!(target: "host", %error, "the scaled picture was not recorded; this frame stays black");
+    }
+    unsafe { list.ResourceBarrier(&after) };
 }

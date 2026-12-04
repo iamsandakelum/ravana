@@ -1,0 +1,504 @@
+//! The presenter (spec 04 3.11.2 and 3.11.3): the swap chain in the
+//! title's window on the PC's direct queue, made at the first present and
+//! made again after a failure. Each present plans its picture, resizes the
+//! swap chain to the window's client area and the picture's format when
+//! either changed, records the picture into the back buffer on a list it
+//! runs and waits for, and shows it paced by decision 6.1.4: waiting for
+//! the refresh where the display refreshes a whole number of times a
+//! frame, going out at once within the display's variable refresh range
+//! otherwise. The frame meter counts each present and the launcher's live
+//! panel is told of it.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
+
+use ravana_core::switches::{Flag, Rule};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, ID3D12CommandAllocator, ID3D12DescriptorHeap,
+    ID3D12GraphicsCommandList, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, DXGI_USAGE_SHADER_INPUT, IDXGIFactory2, IDXGIFactory5,
+    IDXGISwapChain3,
+};
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::core::Interface;
+
+use super::composer::Composer;
+use super::display;
+use super::draw::{self, Shown, Target};
+use super::meter::{self, Meter};
+use super::pacing::{Pacing, pacing};
+use super::plan::{self, Given, Overlay, Path, Plan, plan};
+use crate::error::{GraphicsError, check};
+use crate::host::Host;
+
+/// Buffers in the swap chain.
+const BUFFERS: u32 = 2;
+
+/// The frame rate taken before the meter has measured one.
+const FIRST_RATE: f64 = 30.0;
+
+/// Whether presents may ask to go out between refreshes.
+static TEARING: Flag = Flag::new("RAVANA_TEARING", Rule::OnUnlessZero);
+
+/// The title's window, once the runtime gives it, as an address.
+static WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+/// The presenter, once made.
+static PRESENTER: Mutex<Option<Presenter>> = Mutex::new(None);
+
+/// Takes `window`, the title's window as an address, for the presenter.
+pub fn use_window(window: usize) {
+    WINDOW.store(window, Ordering::Release);
+}
+
+/// Whether frames may go out between refreshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tearing {
+    /// The swap chain cannot, or the switch says not to.
+    Never,
+    /// They may.
+    Allowed,
+    /// The card refused a present asking for it; none asks any more.
+    Refused,
+}
+
+/// A picture a present is given: the base's PC texture with the state it
+/// is in, its format, and the format it is read in when drawn.
+#[derive(Debug, Clone)]
+pub struct Picture {
+    /// The texture.
+    pub shown: Shown,
+    /// Its format.
+    pub format: u32,
+    /// Its view format, when it can be drawn.
+    pub view: Option<u32>,
+}
+
+/// The swap chain and what drawing into it takes.
+#[derive(Debug)]
+struct Presenter {
+    /// The window, as an address.
+    window: usize,
+    /// The swap chain.
+    chain: IDXGISwapChain3,
+    /// The factory it was made from.
+    factory: IDXGIFactory2,
+    /// Its buffers' width and height.
+    size: (u32, u32),
+    /// Its buffers' format.
+    format: u32,
+    /// A render-target view of each buffer.
+    views: ID3D12DescriptorHeap,
+    /// The distance between two views.
+    step: usize,
+    /// The allocator of the present list.
+    allocator: ID3D12CommandAllocator,
+    /// The present list.
+    list: ID3D12GraphicsCommandList,
+    /// Whether frames may go out between refreshes.
+    tearing: Tearing,
+    /// How frames go to the display, once chosen.
+    pacing: Option<Pacing>,
+    /// Presents so far.
+    presents: u64,
+    /// The frame meter.
+    meter: Meter,
+    /// The frame rate the meter last measured.
+    rate: f64,
+    /// The last present.
+    last: Option<Instant>,
+    /// The composer for the swap chain's format, once made.
+    composer: Option<Composer>,
+}
+
+/// The client size of `window`, an address; none while it has no area.
+fn client_size(window: usize) -> Option<(u32, u32)> {
+    let mut area = RECT::default();
+    let handle = HWND(std::ptr::with_exposed_provenance_mut(window));
+    unsafe { GetClientRect(handle, &raw mut area) }.ok()?;
+    let width = u32::try_from(area.right - area.left).ok()?;
+    let height = u32::try_from(area.bottom - area.top).ok()?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// Whether `factory`'s swap chains may show frames between refreshes.
+fn allows_tearing(factory: &IDXGIFactory2) -> bool {
+    let Ok(factory) = factory.cast::<IDXGIFactory5>() else {
+        return false;
+    };
+    let mut allowed = windows::core::BOOL::default();
+    let size = u32::try_from(size_of::<windows::core::BOOL>()).unwrap_or(0);
+    let answered = unsafe {
+        factory.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut allowed).cast(),
+            size,
+        )
+    };
+    answered.is_ok() && allowed.as_bool()
+}
+
+/// The swap chain's flags when `tearing`.
+const fn chain_flags(tearing: Tearing) -> DXGI_SWAP_CHAIN_FLAG {
+    match tearing {
+        Tearing::Never => DXGI_SWAP_CHAIN_FLAG(0),
+        Tearing::Allowed | Tearing::Refused => DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    }
+}
+
+impl Presenter {
+    /// The presenter of `window` (an address) on `host`, its swap chain
+    /// `size` and `format`.
+    ///
+    /// # Errors
+    ///
+    /// The call that refused.
+    fn new(
+        host: &Host,
+        window: usize,
+        size: (u32, u32),
+        format: u32,
+    ) -> Result<Self, GraphicsError> {
+        let factory: IDXGIFactory2 = check("CreateDXGIFactory2", unsafe {
+            CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
+        })?;
+        let tearing = if TEARING.on() && allows_tearing(&factory) {
+            Tearing::Allowed
+        } else {
+            Tearing::Never
+        };
+        if let Ok(listing) = factory.cast() {
+            display::log(&listing);
+        }
+        tracing::info!(target: "host", tearing = tearing == Tearing::Allowed, "frames may go out between refreshes where the display paces them");
+        let description = DXGI_SWAP_CHAIN_DESC1 {
+            Width: size.0,
+            Height: size.1,
+            Format: DXGI_FORMAT(i32::try_from(format).unwrap_or(0)),
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT,
+            BufferCount: BUFFERS,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            Flags: u32::try_from(chain_flags(tearing).0).unwrap_or(0),
+        };
+        let handle = HWND(std::ptr::with_exposed_provenance_mut(window));
+        let made = check("CreateSwapChainForHwnd", unsafe {
+            factory.CreateSwapChainForHwnd(host.queue(), handle, &raw const description, None, None)
+        })?;
+        let chain: IDXGISwapChain3 = check("a swap chain's newer interface", made.cast())?;
+        let views_description = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            NumDescriptors: BUFFERS,
+            ..Default::default()
+        };
+        let views: ID3D12DescriptorHeap = check("CreateDescriptorHeap", unsafe {
+            host.device()
+                .CreateDescriptorHeap(&raw const views_description)
+        })?;
+        let step = usize::try_from(unsafe {
+            host.device()
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
+        })
+        .unwrap_or(0);
+        let allocator: ID3D12CommandAllocator = check("CreateCommandAllocator", unsafe {
+            host.device()
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        })?;
+        let list: ID3D12GraphicsCommandList = check("CreateCommandList", unsafe {
+            host.device()
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+        })?;
+        check("Close", unsafe { list.Close() })?;
+        let presenter = Self {
+            window,
+            chain,
+            factory,
+            size,
+            format,
+            views,
+            step,
+            allocator,
+            list,
+            tearing,
+            pacing: None,
+            presents: 0,
+            meter: Meter::new(Instant::now()),
+            rate: FIRST_RATE,
+            last: None,
+            composer: None,
+        };
+        presenter.make_views(host)?;
+        tracing::info!(target: "host", width = size.0, height = size.1, format, "the swap chain is made");
+        Ok(presenter)
+    }
+
+    /// The render-target view of buffer `index`.
+    fn view(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let start = unsafe { self.views.GetCPUDescriptorHandleForHeapStart() };
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start.ptr + self.step * usize::try_from(index).unwrap_or(0),
+        }
+    }
+
+    /// Makes a render-target view of each buffer.
+    ///
+    /// # Errors
+    ///
+    /// The call that refused.
+    fn make_views(&self, host: &Host) -> Result<(), GraphicsError> {
+        for index in 0..BUFFERS {
+            let buffer: ID3D12Resource =
+                check("GetBuffer", unsafe { self.chain.GetBuffer(index) })?;
+            let view = self.view(index);
+            unsafe { host.device().CreateRenderTargetView(&buffer, None, view) };
+        }
+        Ok(())
+    }
+
+    /// Resizes the swap chain to `size` and `format`, once the card is
+    /// done with every frame.
+    ///
+    /// # Errors
+    ///
+    /// The call that refused.
+    fn resize(&mut self, host: &Host, size: (u32, u32), format: u32) -> Result<(), GraphicsError> {
+        host.run_now(&[])?;
+        check("ResizeBuffers", unsafe {
+            self.chain.ResizeBuffers(
+                BUFFERS,
+                size.0,
+                size.1,
+                DXGI_FORMAT(i32::try_from(format).unwrap_or(0)),
+                chain_flags(self.tearing),
+            )
+        })?;
+        if self
+            .composer
+            .as_ref()
+            .is_some_and(|made| made.format() != format)
+        {
+            self.composer = None;
+        }
+        self.size = size;
+        self.format = format;
+        self.make_views(host)?;
+        tracing::info!(target: "host", width = size.0, height = size.1, format, "the swap chain is resized");
+        Ok(())
+    }
+
+    /// Shows `picture` by `planned` on `host`; whether it was shown.
+    fn show(&mut self, host: &Host, planned: &Plan, picture: &Picture) -> bool {
+        if planned.resize
+            && let Err(error) = self.resize(host, planned.screen, planned.format)
+        {
+            tracing::warn!(target: "host", %error, "the swap chain does not resize; nothing is shown");
+            return false;
+        }
+        let index = unsafe { self.chain.GetCurrentBackBufferIndex() };
+        let Ok(back) = (unsafe { self.chain.GetBuffer::<ID3D12Resource>(index) }) else {
+            return false;
+        };
+        self.presents += 1;
+        let target = Target {
+            resource: &back,
+            view: self.view(index),
+        };
+        if unsafe { self.allocator.Reset() }.is_err()
+            || unsafe { self.list.Reset(&self.allocator, None) }.is_err()
+        {
+            return false;
+        }
+        match (planned.path, picture.view, self.composer.as_mut()) {
+            (Path::Scaled, Some(format), Some(composer)) => draw::record_scaled(
+                &self.list,
+                planned,
+                (&picture.shown, format),
+                target,
+                composer,
+            ),
+            _ => {
+                if !draw::record(&self.list, planned, &picture.shown, target) {
+                    let _ = unsafe { self.list.Close() };
+                    return false;
+                }
+            }
+        }
+        draw::finish(&self.list, target);
+        if unsafe { self.list.Close() }.is_err() {
+            return false;
+        }
+        let Ok(list) = self.list.cast() else {
+            return false;
+        };
+        if host.run_now(&[Some(list)]).is_err() {
+            return false;
+        }
+        self.choose_pacing();
+        self.present();
+        self.count();
+        true
+    }
+
+    /// Chooses how frames go to the display containing the window, and
+    /// says so when it changes.
+    fn choose_pacing(&mut self) {
+        let screen = unsafe { self.chain.GetContainingOutput() }
+            .ok()
+            .and_then(|output| unsafe { output.GetDesc() }.ok())
+            .and_then(|description| {
+                display::named(
+                    &self.factory.cast().ok()?,
+                    &display::text(&description.DeviceName),
+                )
+            });
+        let Some(screen) = screen else {
+            return;
+        };
+        let chosen = pacing(
+            self.rate,
+            screen.refresh,
+            screen.range,
+            self.tearing == Tearing::Allowed,
+        );
+        if self.pacing != Some(chosen) {
+            self.pacing = Some(chosen);
+            tracing::info!(target: "host", ?chosen, refresh = screen.refresh, rate = format_args!("{:.0}", self.rate), "frames are paced to the display");
+        }
+    }
+
+    /// Presents the back buffer as the pacing says; a present refused
+    /// while asking to tear stops presents asking for good.
+    fn present(&mut self) {
+        let pacing = self.pacing.unwrap_or(Pacing::Uneven);
+        if pacing.tears() && self.tearing == Tearing::Allowed {
+            if unsafe { self.chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) }.is_ok() {
+                return;
+            }
+            tracing::warn!(target: "host", "the card refused a frame going out between refreshes; frames wait for the refresh from now on");
+            self.tearing = Tearing::Refused;
+            self.pacing = Some(Pacing::Uneven);
+        }
+        let _ = unsafe { self.chain.Present(1, DXGI_PRESENT(0)) };
+    }
+
+    /// Counts the present in the meter and the live panel's vitals.
+    fn count(&mut self) {
+        let now = Instant::now();
+        let gap = self.last.map(|last| {
+            u32::try_from(now.saturating_duration_since(last).as_micros()).unwrap_or(u32::MAX)
+        });
+        self.last = Some(now);
+        ravana_core::vitals::presented(gap);
+        if let Some(second) = self.meter.present(now) {
+            self.rate = second.fps();
+            meter::speak(&second, self.window);
+        }
+    }
+}
+
+/// Whether `presenter` has a composer drawing into `format`, made on
+/// `host` here when it has none; a composer that cannot be made is said
+/// once and the picture is shown at its own size.
+fn composer_for(presenter: &mut Presenter, host: &Host, format: u32) -> bool {
+    if presenter
+        .composer
+        .as_ref()
+        .is_some_and(|made| made.format() == format)
+    {
+        return true;
+    }
+    match Composer::new(host.device(), format) {
+        Ok(made) => {
+            presenter.composer = Some(made);
+            true
+        }
+        Err(error) => {
+            tracing::warn!(target: "host", %error, "the composer is not made; pictures are shown at their own size");
+            false
+        }
+    }
+}
+
+/// The swap chain's width, height and format, once it is made.
+pub fn chain() -> Option<(u32, u32, u32)> {
+    PRESENTER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(|made| (made.size.0, made.size.1, made.format))
+}
+
+/// Shows `picture`, the title's frame; whether it was shown. The first
+/// present makes the presenter; one that cannot be made is tried again at
+/// the next.
+pub fn show(picture: &Picture) -> bool {
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let window = WINDOW.load(Ordering::Acquire);
+    if window == 0 {
+        return false;
+    }
+    let mut presenter = PRESENTER.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut given = Given {
+        picture: picture.shown.size,
+        format: picture.format,
+        base_view: picture.view,
+        overlay: Overlay::Absent,
+        composer: plan::Composer::Missing,
+        chain: presenter
+            .as_ref()
+            .map(|made| (made.size.0, made.size.1, made.format)),
+        client: client_size(window),
+    };
+    let planned = match plan(&given) {
+        Ok(planned) => planned,
+        Err(why) => {
+            tracing::warn!(target: "host", format = picture.format, "{why}");
+            return false;
+        }
+    };
+    if presenter.is_none() {
+        match Presenter::new(host, window, planned.screen, planned.format) {
+            Ok(made) => *presenter = Some(made),
+            Err(error) => {
+                tracing::warn!(target: "host", %error, "no swap chain");
+                return false;
+            }
+        }
+    }
+    let Some(made) = presenter.as_mut() else {
+        return false;
+    };
+    let scaling = planned.path == Path::AtOwnSize
+        && (planned.place.width, planned.place.height) != picture.shown.size
+        && picture.view.is_some();
+    let planned = if scaling && composer_for(made, host, planned.format) {
+        given.composer = plan::Composer::Ready;
+        plan(&given).unwrap_or(planned)
+    } else {
+        planned
+    };
+    let fresh = Plan {
+        resize: planned.resize && (made.size, made.format) != (planned.screen, planned.format),
+        ..planned
+    };
+    made.show(host, &fresh, picture)
+}

@@ -1,18 +1,25 @@
 //! The picture on the display (spec 03 3.16, spec 04 3.11, PLAN step
 //! D10): where a picture goes on the screen, the formats it is shown in,
-//! how frames are paced to the display, what each present does, the
-//! frame meter and the window's caption that follows it.
+//! the displays and how frames are paced to them, what each present does,
+//! the presenter and its swap chain, the composer drawing planes, the frame
+//! meter and the window's caption that follows it.
 
 pub mod caption;
+pub mod composer;
+pub mod display;
 pub mod draw;
 pub mod fit;
 pub mod formats;
 pub mod meter;
 pub mod pacing;
 pub mod plan;
+pub mod present;
 
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod draw_tests;
+
+#[cfg(test)]
+mod present_tests;

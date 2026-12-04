@@ -7,11 +7,16 @@
 use std::sync::{Mutex, Once, PoisonError};
 use std::time::Duration;
 
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+use windows::core::PCWSTR;
+
 /// How often the caption thread looks for a new caption.
 const POLL: Duration = Duration::from_millis(100);
 
-/// What sets a window's text from any thread: the window, as an address,
-/// and the text; whether it was set.
+/// What sets a window's text from the caption thread, in place of
+/// `SetWindowTextW`: the window, as an address, and the text; whether it
+/// was set.
 pub type Setter = fn(usize, &str) -> bool;
 
 /// The newest caption not yet set, with its window.
@@ -20,7 +25,7 @@ static PENDING: Mutex<Option<(usize, String)>> = Mutex::new(None);
 /// The newest window's own text, read once.
 static OWN: Mutex<Option<(usize, String)>> = Mutex::new(None);
 
-/// What sets the captions, once one is given.
+/// What sets the captions in place of `SetWindowTextW`, once one is given.
 static SETTER: Mutex<Option<Setter>> = Mutex::new(None);
 
 /// The caption of a window whose own text is `own`, at `fps` frames a
@@ -29,7 +34,8 @@ pub fn caption(own: &str, fps: f64, milliseconds: f64, draws: f64) -> String {
     format!("{own} | Ravana ({fps:.0} fps, {milliseconds:.1} ms/frame {draws:.0} draws/frame)")
 }
 
-/// Gives what sets the captions from the caption thread.
+/// Gives what sets the captions from the caption thread in place of
+/// `SetWindowTextW`.
 pub fn set_setter(setter: Setter) {
     *SETTER.lock().unwrap_or_else(PoisonError::into_inner) = Some(setter);
 }
@@ -77,12 +83,22 @@ fn run() {
     }
 }
 
-/// Sets the caption waiting, if any, with the setter given; one parked
-/// before a setter was given waits for it.
+/// Sets `window`'s text to `text` from this thread, the window's own
+/// thread taking the message as it next reads its messages; whether it
+/// was set.
+fn set_window_text(window: usize, text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let handle = HWND(std::ptr::with_exposed_provenance_mut(window));
+    unsafe { SetWindowTextW(handle, PCWSTR(wide.as_ptr())) }.is_ok()
+}
+
+/// Sets the caption waiting, if any, with the setter given, else through
+/// the window's own text.
 fn set_pending() {
-    let Some(setter) = *SETTER.lock().unwrap_or_else(PoisonError::into_inner) else {
-        return;
-    };
+    let setter = SETTER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .unwrap_or(set_window_text);
     let pending = PENDING
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

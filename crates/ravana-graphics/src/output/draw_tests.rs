@@ -13,10 +13,11 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
     D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION,
-    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-    ID3D12CommandAllocator, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator, ID3D12DescriptorHeap,
+    ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -24,8 +25,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
+use super::composer::{Composer, Read};
 use super::draw::{self, Shown, Target};
-use super::plan::{Composer, Given, Overlay, Path, plan};
+use super::plan::{self, Given, Overlay, Path, plan};
 use crate::host::Host;
 
 /// One drawing test at a time on a card.
@@ -200,6 +202,12 @@ fn run(host: &Host, list: &ID3D12GraphicsCommandList) {
 /// A base texture of `size` holding [`base_pixel`]s, in the pixel shader
 /// resource state.
 fn base(host: &Host, size: (u32, u32)) -> ID3D12Resource {
+    filled(host, size, base_pixel)
+}
+
+/// A texture of `size` whose pixel at each column and row `pixel` gives,
+/// in the pixel shader resource state.
+fn filled(host: &Host, size: (u32, u32), pixel: fn(u32, u32) -> [u8; 4]) -> ID3D12Resource {
     let made = texture(host, size, D3D12_RESOURCE_STATE_COPY_DEST, false);
     let (layout, total) = footprint(host, &made);
     let upload = buffer(
@@ -214,9 +222,9 @@ fn base(host: &Host, size: (u32, u32)) -> ID3D12Resource {
     for row in 0..size.1 {
         for column in 0..size.0 {
             let at = row as usize * pitch + column as usize * 4;
-            let pixel = base_pixel(column, row);
+            let value = pixel(column, row);
             let place = unsafe { mapped.cast::<u8>().add(at) };
-            unsafe { std::ptr::copy_nonoverlapping(pixel.as_ptr(), place, 4) };
+            unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), place, 4) };
         }
     }
     unsafe { upload.Unmap(0, None) };
@@ -297,7 +305,7 @@ fn shown_on(host: &Host, picture: (u32, u32), screen: (u32, u32)) -> (Path, Vec<
         format: 28,
         base_view: Some(28),
         overlay: Overlay::Absent,
-        composer: Composer::Missing,
+        composer: plan::Composer::Missing,
         chain: Some((screen.0, screen.1, 28)),
         client: Some(screen),
     })
@@ -349,6 +357,127 @@ fn draws_pictures_into_the_back_buffer() {
                     BLACK_READ
                 };
                 assert_eq!(*pixel, expected, "boxed at {column}, {row}");
+            }
+        }
+    }
+}
+
+/// The scene plane's colour in the composer test.
+fn scene_pixel(_column: u32, _row: u32) -> [u8; 4] {
+    [102, 102, 102, 255]
+}
+
+/// The interface plane's colour in the composer test: dark red at about
+/// half cover, premultiplied.
+fn interface_pixel(_column: u32, _row: u32) -> [u8; 4] {
+    [64, 0, 0, 128]
+}
+
+/// A render target of `size` in the present state with a view, on `host`.
+fn render_target(host: &Host, size: (u32, u32)) -> (ID3D12Resource, ID3D12DescriptorHeap) {
+    let target = texture(host, size, D3D12_RESOURCE_STATE_PRESENT, true);
+    let views = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        NumDescriptors: 1,
+        ..Default::default()
+    };
+    let heap: ID3D12DescriptorHeap =
+        unsafe { host.device().CreateDescriptorHeap(&raw const views) }.unwrap();
+    let view = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    unsafe { host.device().CreateRenderTargetView(&target, None, view) };
+    (target, heap)
+}
+
+/// Whether two read-back pixels agree within one step a channel.
+fn near(got: [u8; 4], wanted: [u8; 4]) -> bool {
+    got.iter()
+        .zip(wanted)
+        .all(|(&got, wanted)| got.abs_diff(wanted) <= 1)
+}
+
+/// Spec 04 3.11.4 and 3.11.3 step 13.3 on WARP and the card: a picture of
+/// one colour drawn scaled by the composer fills its place with that
+/// colour, opaque, the rest of the screen black; two planes drawn
+/// together give the interface's premultiplied colour over the scene's.
+#[test]
+fn composes_and_scales_pictures() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut adapters = vec![warp()];
+    if let Some(card) = crate::adapter::chosen() {
+        adapters.push(card.adapter);
+    }
+    for adapter in adapters {
+        let host = Host::on(Some(&adapter)).unwrap();
+        let mut composer = Composer::new(host.device(), 28).unwrap();
+        let scene = filled(&host, (4, 2), scene_pixel);
+        let (target, heap) = render_target(&host, (8, 8));
+        let view = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let planned = plan(&Given {
+            picture: (4, 2),
+            format: 28,
+            base_view: Some(28),
+            overlay: Overlay::Absent,
+            composer: plan::Composer::Ready,
+            chain: Some((8, 8, 28)),
+            client: Some((8, 8)),
+        })
+        .unwrap();
+        assert_eq!(planned.path, Path::Scaled);
+        let shown = Shown {
+            resource: scene.clone(),
+            state: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            size: (4, 2),
+        };
+        let into = Target {
+            resource: &target,
+            view,
+        };
+        let (_allocator, list) = open_list(&host);
+        draw::record_scaled(&list, &planned, (&shown, 28), into, &mut composer);
+        draw::finish(&list, into);
+        run(&host, &list);
+        for (row, line) in (0_u32..).zip(&pixels(&host, &target)) {
+            for (column, &pixel) in (0_u32..).zip(line) {
+                let wanted = if (2..6).contains(&row) {
+                    scene_pixel(column, row)
+                } else {
+                    BLACK_READ
+                };
+                assert!(near(pixel, wanted), "scaled at {column}, {row}: {pixel:?}");
+            }
+        }
+        let interface = filled(&host, (4, 2), interface_pixel);
+        let (both, both_heap) = render_target(&host, (4, 2));
+        let both_view = unsafe { both_heap.GetCPUDescriptorHandleForHeapStart() };
+        let (_allocator, list) = open_list(&host);
+        let into_target = draw::transition(
+            &both,
+            D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        );
+        let back_to_present = draw::transition(
+            &both,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PRESENT,
+        );
+        let whole = super::fit::fit((4, 2), (4, 2));
+        let planes = (
+            Read {
+                texture: &scene,
+                format: 28,
+            },
+            Some(Read {
+                texture: &interface,
+                format: 28,
+            }),
+        );
+        unsafe { list.ResourceBarrier(&[into_target]) };
+        composer.record(&list, 1, planes, both_view, whole).unwrap();
+        unsafe { list.ResourceBarrier(&[back_to_present]) };
+        run(&host, &list);
+        for line in &pixels(&host, &both) {
+            for &pixel in line {
+                assert!(near(pixel, [115, 51, 51, 255]), "composed: {pixel:?}");
             }
         }
     }
