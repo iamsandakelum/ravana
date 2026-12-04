@@ -4,8 +4,16 @@
 mod device;
 mod dxgi;
 mod features;
+mod fence;
 mod host;
+mod line;
+mod list;
 mod object;
+mod pacing;
+mod pages;
+mod queue;
+mod resource;
+mod values;
 
 use std::ffi::c_void;
 

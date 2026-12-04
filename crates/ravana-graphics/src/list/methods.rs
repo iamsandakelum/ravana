@@ -1,0 +1,131 @@
+//! The tables of allocators, query heaps and lists. A list's table has 160
+//! slots in two layouts: devices made as `ID3D12Device11` give their lists
+//! the newer one, with two methods after the clears, every older slot from
+//! 59 on two further, and three methods of its own. Recording methods come
+//! with the host lists they record into; until then they stay unwritten.
+
+use super::object::{
+    Allocator, List, QueryHeap, allocate, close, driver_hint, get_type, nothing, reset,
+};
+use crate::object::{self, Kind, S_OK, SLOTS, Table, unwritten_slots};
+
+/// The first older slot the newer layout moves.
+const MOVED_FROM: usize = 59;
+
+/// How far it moves them.
+const MOVED_BY: usize = 2;
+
+/// The list methods by their older slot.
+pub mod slot {
+    /// `GetDevice`.
+    pub const GET_DEVICE: usize = 7;
+    /// `GetType`.
+    pub const GET_TYPE: usize = 8;
+    /// `Close`.
+    pub const CLOSE: usize = 9;
+    /// `Reset`.
+    pub const RESET: usize = 10;
+    /// `BeginQuery`.
+    pub const BEGIN_QUERY: usize = 28;
+    /// `EndQuery`.
+    pub const END_QUERY: usize = 29;
+    /// `SetComputeRootSignature`.
+    pub const SET_COMPUTE_ROOT_SIGNATURE: usize = 33;
+    /// `SetGraphicsRootSignature`.
+    pub const SET_GRAPHICS_ROOT_SIGNATURE: usize = 34;
+    /// `ExecuteIndirect`, the first slot the newer layout moves.
+    pub const EXECUTE_INDIRECT: usize = 59;
+    /// `SetPixelShaderDepthForceZOrderX`.
+    pub const DEPTH_FORCE_Z_ORDER: usize = 73;
+    /// `DriverHintX`.
+    pub const DRIVER_HINT: usize = 99;
+    /// The shading rate.
+    pub const SHADING_RATE: usize = 124;
+    /// `ResetX`.
+    pub const RESET_X: usize = 137;
+}
+
+/// The methods only the newer layout has, at their slots there.
+pub mod newer_only {
+    /// A method the title's state flush calls, its result unused.
+    pub const STATE_FLUSH_HELPER: usize = 142;
+    /// `Barrier`, the enhanced barriers.
+    pub const BARRIER: usize = 146;
+    /// `AllocateFromCommandAllocatorX`.
+    pub const ALLOCATE: usize = 148;
+}
+
+/// The slot of the method at older slot `old` in the newer layout when
+/// `newer`, else in the older one.
+pub const fn in_layout(old: usize, newer: bool) -> usize {
+    if newer && old >= MOVED_FROM {
+        old + MOVED_BY
+    } else {
+        old
+    }
+}
+
+/// `Reset` of an allocator: nothing is held by it.
+extern "system" fn reset_allocator(_this: *mut std::ffi::c_void) -> i32 {
+    S_OK
+}
+
+/// The allocators' table.
+pub static ALLOCATOR: Table = Table({
+    let mut slots = object::table(
+        unwritten_slots!(Kind::Allocator),
+        object::query::<Allocator> as *const (),
+        object::release::<Allocator> as *const (),
+    );
+    slots[7] = object::get_device::<Allocator> as *const ();
+    slots[8] = reset_allocator as *const ();
+    slots
+});
+
+/// The query heaps' table.
+pub static QUERY_HEAP: Table = Table({
+    let mut slots = object::table(
+        unwritten_slots!(Kind::QueryHeap),
+        object::query::<QueryHeap> as *const (),
+        object::release::<QueryHeap> as *const (),
+    );
+    slots[7] = object::get_device::<QueryHeap> as *const ();
+    slots
+});
+
+/// A list table in the newer layout when `newer`, else in the older one.
+const fn list(newer: bool) -> [*const (); SLOTS] {
+    let mut slots = object::table(
+        unwritten_slots!(Kind::List),
+        object::query::<List> as *const (),
+        object::release::<List> as *const (),
+    );
+    slots[slot::GET_DEVICE] = object::get_device::<List> as *const ();
+    slots[slot::GET_TYPE] = get_type as *const ();
+    slots[slot::CLOSE] = close as *const ();
+    slots[slot::RESET] = reset as *const ();
+    slots[slot::BEGIN_QUERY] = nothing as *const ();
+    slots[slot::END_QUERY] = nothing as *const ();
+    slots[slot::SET_COMPUTE_ROOT_SIGNATURE] = nothing as *const ();
+    slots[slot::SET_GRAPHICS_ROOT_SIGNATURE] = nothing as *const ();
+    slots[in_layout(slot::DEPTH_FORCE_Z_ORDER, newer)] = nothing as *const ();
+    slots[in_layout(slot::DRIVER_HINT, newer)] = driver_hint as *const ();
+    slots[in_layout(slot::SHADING_RATE, newer)] = nothing as *const ();
+    slots[in_layout(slot::RESET_X, newer)] = reset as *const ();
+    if newer {
+        slots[newer_only::STATE_FLUSH_HELPER] = nothing as *const ();
+        slots[newer_only::ALLOCATE] = allocate as *const ();
+    }
+    slots
+}
+
+/// The lists' table in the older layout.
+static OLDER: Table = Table(list(false));
+
+/// The lists' table in the newer layout.
+static NEWER: Table = Table(list(true));
+
+/// The list table of the newer layout when `newer`, else the older.
+pub fn list_table(newer: bool) -> &'static Table {
+    if newer { &NEWER } else { &OLDER }
+}

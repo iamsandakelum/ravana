@@ -1,0 +1,442 @@
+//! Spec 08 cases 8.16 to 8.20: the line's rules on a kind of work of the
+//! tests' own (waits on a fence, runs, a slow run behind a gate, signals,
+//! presents, groups that join up to three), with values of their own.
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::queue::line::{LineWork, SubmitLine};
+
+/// The mark the next batch with a submission takes.
+static MARK_NOW: AtomicU64 = AtomicU64::new(0);
+
+/// The mark a wait that goes now raises its queue's floor to.
+static MARK_LATER: AtomicU64 = AtomicU64::new(0);
+
+/// A test's fence.
+type Fence = Arc<AtomicU64>;
+
+/// What a test's work did: names in the order they ran, the marks
+/// submissions were told, and the waits passed by force.
+#[derive(Debug, Default)]
+struct Record {
+    /// Names, in the order they ran.
+    ran: Mutex<Vec<String>>,
+    /// `name@mark` for each submission told its mark.
+    marks: Mutex<Vec<String>>,
+    /// Waits passed by force.
+    forced: AtomicUsize,
+}
+
+impl Record {
+    /// The names that ran.
+    fn ran(&self) -> Vec<String> {
+        self.ran
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The marks submissions were told.
+    fn marks(&self) -> Vec<String> {
+        self.marks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Notes that `name` ran.
+    fn note(&self, name: String) {
+        self.ran
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(name);
+    }
+}
+
+/// A gate a slow run waits behind: whether it is running, whether it is
+/// open.
+#[derive(Debug, Default)]
+struct Gate {
+    /// Running, open.
+    state: Mutex<(bool, bool)>,
+    /// Wakes the run when the gate opens.
+    opened: Condvar,
+}
+
+/// The tests' work.
+#[derive(Debug)]
+enum Fake {
+    /// A wait for `fence` to reach a value.
+    Wait(Fence, u64, Arc<Record>),
+    /// A run that takes nothing along, and the mark it was told.
+    Run(String, Arc<Record>, Option<u64>),
+    /// A run that waits behind a gate.
+    Slow(String, Arc<Record>, Arc<Gate>),
+    /// A signal of a fence to a value.
+    Signal(Fence, u64, Arc<Record>),
+    /// A present.
+    Present(String, Arc<Record>),
+    /// Runs joined, the signals they took along to set after, and the
+    /// mark they were told.
+    Group(Vec<String>, Vec<(Fence, u64)>, Arc<Record>, Option<u64>),
+}
+
+/// What the tests' work stands at: a fence reaching a value.
+#[derive(Debug, Clone)]
+struct Reaches(Fence, u64);
+
+impl LineWork for Fake {
+    type Condition = Reaches;
+
+    fn condition(&self) -> Option<Reaches> {
+        match self {
+            Self::Wait(fence, value, _) => Some(Reaches(Arc::clone(fence), *value)),
+            _ => None,
+        }
+    }
+
+    fn is_met(condition: &Reaches) -> bool {
+        condition.0.load(Ordering::Acquire) >= condition.1
+    }
+
+    fn is_present(&self) -> bool {
+        matches!(self, Self::Present(..))
+    }
+
+    fn is_submission(&self) -> bool {
+        matches!(self, Self::Run(..) | Self::Slow(..) | Self::Group(..))
+    }
+
+    fn take_along(&mut self, next: Self) -> Result<bool, Self> {
+        let Self::Group(names, signals, _, _) = self else {
+            return Err(next);
+        };
+        match next {
+            Self::Wait(fence, value, record) => {
+                let signalled = signals
+                    .iter()
+                    .any(|(set, to)| Arc::ptr_eq(set, &fence) && *to >= value);
+                if fence.load(Ordering::Acquire) >= value || signalled {
+                    Ok(false)
+                } else {
+                    Err(Self::Wait(fence, value, record))
+                }
+            }
+            Self::Signal(fence, value, _) => {
+                signals.push((fence, value));
+                Ok(false)
+            }
+            Self::Group(more, more_signals, record, mark) if names.len() + more.len() <= 3 => {
+                names.extend(more);
+                signals.extend(more_signals);
+                drop((record, mark));
+                Ok(true)
+            }
+            other => Err(other),
+        }
+    }
+
+    fn run(self, forced: bool) {
+        match self {
+            Self::Wait(_, _, record) => {
+                if forced {
+                    record.forced.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+            Self::Run(name, record, mark) => finish(&record, name, mark),
+            Self::Slow(name, record, gate) => {
+                let mut state = gate.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.0 = true;
+                while !state.1 {
+                    state = gate
+                        .opened
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                drop(state);
+                record.note(name);
+            }
+            Self::Signal(fence, value, record) => {
+                fence.store(value, Ordering::Release);
+                record.note(format!("signal {value}"));
+            }
+            Self::Present(name, record) => record.note(name),
+            Self::Group(names, signals, record, mark) => {
+                finish(&record, names.join("+"), mark);
+                for (fence, value) in signals {
+                    fence.fetch_max(value, Ordering::AcqRel);
+                }
+            }
+        }
+    }
+
+    fn mark_now() -> u64 {
+        MARK_NOW.load(Ordering::Acquire)
+    }
+
+    fn mark_later() -> u64 {
+        MARK_LATER.load(Ordering::Acquire)
+    }
+
+    fn marked(&mut self, mark: u64) {
+        if let Self::Run(_, _, told) | Self::Group(_, _, _, told) = self {
+            *told = Some(mark);
+        }
+    }
+}
+
+/// Notes that `name` ran, with the mark it was told.
+fn finish(record: &Record, name: String, mark: Option<u64>) {
+    if let Some(mark) = mark {
+        record
+            .marks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(format!("{name}@{mark}"));
+    }
+    record.note(name);
+}
+
+/// A run named `name`.
+fn run(name: &str, record: &Arc<Record>) -> Fake {
+    Fake::Run(name.to_owned(), Arc::clone(record), None)
+}
+
+/// A group named `name`.
+fn group(name: &str, record: &Arc<Record>) -> Fake {
+    Fake::Group(vec![name.to_owned()], Vec::new(), Arc::clone(record), None)
+}
+
+/// A wait for `fence` to reach `value`.
+fn wait(fence: &Fence, value: u64, record: &Arc<Record>) -> Fake {
+    Fake::Wait(Arc::clone(fence), value, Arc::clone(record))
+}
+
+/// A signal of `fence` to `value`.
+fn signal(fence: &Fence, value: u64, record: &Arc<Record>) -> Fake {
+    Fake::Signal(Arc::clone(fence), value, Arc::clone(record))
+}
+
+/// A present named `name`.
+fn present(name: &str, record: &Arc<Record>) -> Fake {
+    Fake::Present(name.to_owned(), Arc::clone(record))
+}
+
+/// A line that passes waits by force, a record and a fence at 0.
+fn parts() -> (SubmitLine<Fake>, Arc<Record>, Fence) {
+    (
+        SubmitLine::new(true),
+        Arc::new(Record::default()),
+        Fence::default(),
+    )
+}
+
+/// Looks as far as the line goes now.
+fn look(line: &SubmitLine<Fake>) {
+    line.look(line.limit());
+}
+
+/// Case 8.16: a batch with a submission takes one mark when it is put; a
+/// wait that goes raises its queue's floor to the later mark; a
+/// submission is told the highest of its marks, those of what it took
+/// along, and its queue's floor; a present is told none.
+#[test]
+fn marks_follow_the_floor() {
+    let (line, record, fence) = parts();
+    MARK_NOW.store(11, Ordering::Release);
+    line.put(4, vec![run("p", &record)]);
+    MARK_NOW.store(12, Ordering::Release);
+    line.put(4, vec![wait(&fence, 1, &record), run("q", &record)]);
+    look(&line);
+    assert_eq!(record.ran(), ["p"]);
+    MARK_LATER.store(15, Ordering::Release);
+    fence.store(1, Ordering::Release);
+    look(&line);
+    MARK_NOW.store(13, Ordering::Release);
+    line.put(5, vec![run("r", &record)]);
+    MARK_NOW.store(2, Ordering::Release);
+    line.put(4, vec![run("s", &record)]);
+    look(&line);
+    MARK_NOW.store(20, Ordering::Release);
+    MARK_LATER.store(22, Ordering::Release);
+    let batch = vec![
+        group("u", &record),
+        wait(&fence, 1, &record),
+        group("v", &record),
+    ];
+    line.put(6, batch);
+    line.put(6, vec![present("shown", &record)]);
+    look(&line);
+    assert_eq!(record.ran(), ["p", "q", "r", "s", "u+v", "shown"]);
+    assert_eq!(record.marks(), ["p@11", "q@15", "r@13", "s@15", "u+v@22"]);
+}
+
+/// Case 8.17: a signal put behind a queue with work in the line keeps its
+/// place, its action left alone, and frees another queue's wait in order;
+/// put behind an idle queue, its action runs at once.
+#[test]
+fn signals_keep_their_place() {
+    let (line, record, fence) = parts();
+    let actions = AtomicUsize::new(0);
+    line.put(8, vec![wait(&fence, 1, &record), run("blend", &record)]);
+    line.put(7, vec![run("pass 1", &record)]);
+    line.put_behind(7, signal(&fence, 1, &record), false, || {
+        actions.fetch_add(1, Ordering::AcqRel);
+    });
+    line.put(7, vec![run("pass 2", &record)]);
+    look(&line);
+    assert_eq!(record.ran(), ["pass 1", "signal 1", "blend", "pass 2"]);
+    assert_eq!(fence.load(Ordering::Acquire), 1);
+    assert_eq!(actions.load(Ordering::Acquire), 0);
+    line.put_behind(7, signal(&fence, 2, &record), false, || {
+        actions.fetch_add(1, Ordering::AcqRel);
+    });
+    assert_eq!(actions.load(Ordering::Acquire), 1);
+    assert_eq!(line.counts(), (0, 0, 0));
+}
+
+/// Case 8.18: a submission takes along what follows it of its queue (met
+/// waits, signals, waits a signal it took meets, runs up to the group's
+/// size); a wait nothing meets is passed by force while a present waits;
+/// work put after the look's limit waits for the next look; the counts
+/// come back to nothing.
+#[test]
+fn submissions_join_what_follows() {
+    let (line, record, fence) = parts();
+    let first = vec![
+        group("a", &record),
+        wait(&fence, 0, &record),
+        group("b", &record),
+    ];
+    line.put(1, first);
+    let other = vec![
+        group("other", &record),
+        wait(&fence, 1, &record),
+        group("behind", &record),
+    ];
+    line.put(2, other);
+    let more = vec![
+        signal(&fence, 1, &record),
+        wait(&fence, 1, &record),
+        group("c", &record),
+        group("d", &record),
+    ];
+    line.put(1, more);
+    let last = vec![
+        wait(&fence, 9, &record),
+        group("held", &record),
+        present("present", &record),
+        group("next frame", &record),
+    ];
+    line.put(1, last);
+    let limit = line.limit();
+    line.put(1, vec![group("later", &record)]);
+    line.look(limit);
+    let order = [
+        "a+b+c",
+        "other+behind",
+        "d",
+        "held",
+        "present",
+        "next frame",
+    ];
+    assert_eq!(record.ran(), order);
+    assert_eq!(record.forced.load(Ordering::Acquire), 1);
+    look(&line);
+    assert_eq!(record.ran().last().map(String::as_str), Some("later"));
+    assert_eq!(line.counts(), (0, 0, 0));
+}
+
+/// Case 8.19: a wait nothing meets holds its own queue and no other; with
+/// a present in the line it is passed by force once; a later wait stays
+/// until its fence is reached, with no more forcing.
+#[test]
+fn a_wait_holds_its_own_queue() {
+    let (line, record, fence) = parts();
+    line.put(2, vec![wait(&fence, 9, &record), run("held", &record)]);
+    line.put(1, vec![run("draw", &record)]);
+    look(&line);
+    assert_eq!(record.ran(), ["draw"]);
+    line.put(
+        1,
+        vec![present("present", &record), run("next frame", &record)],
+    );
+    line.put(
+        2,
+        vec![wait(&fence, 10, &record), run("held again", &record)],
+    );
+    look(&line);
+    assert_eq!(record.ran(), ["draw", "held", "present", "next frame"]);
+    assert_eq!(record.forced.load(Ordering::Acquire), 1);
+    fence.store(10, Ordering::Release);
+    look(&line);
+    assert_eq!(record.ran().last().map(String::as_str), Some("held again"));
+    assert_eq!(record.forced.load(Ordering::Acquire), 1);
+    assert_eq!(line.counts(), (0, 0, 0));
+}
+
+/// Waits until `done` holds, for a second at the most.
+fn within_a_second(done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "not within a second"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Case 8.20, with the serving thread: waiting for at most one present
+/// returns at once while one is in the line, and after a second one only
+/// once the first was done; a drain returns once everything free has run;
+/// room is given while the line stands at a wait; a fence the processor
+/// sets is seen within the line's re-look.
+#[test]
+fn the_serving_thread() {
+    let line = Arc::new(SubmitLine::new(true));
+    let (record, fence, gate) = (
+        Arc::new(Record::default()),
+        Fence::default(),
+        Arc::new(Gate::default()),
+    );
+    let server = Arc::clone(&line);
+    std::thread::spawn(move || server.serve());
+    let slow = Fake::Slow(String::from("slow"), Arc::clone(&record), Arc::clone(&gate));
+    line.put(3, vec![slow]);
+    line.put_behind(3, signal(&fence, 1, &record), false, || {});
+    line.put(3, vec![present("present 1", &record)]);
+    line.wait_for_presents(1);
+    assert_eq!(fence.load(Ordering::Acquire), 0);
+    assert_eq!(record.ran().len(), 0);
+    within_a_second(|| gate.state.lock().unwrap_or_else(PoisonError::into_inner).0);
+    line.put(3, vec![run("second", &record)]);
+    line.put(3, vec![present("present 2", &record)]);
+    let opener = Arc::clone(&gate);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        opener
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1 = true;
+        opener.opened.notify_all();
+    });
+    line.wait_for_presents(1);
+    assert_eq!(fence.load(Ordering::Acquire), 1);
+    line.drain();
+    let order = ["slow", "signal 1", "present 1", "second", "present 2"];
+    assert_eq!(record.ran(), order);
+    line.put(
+        3,
+        vec![wait(&fence, 5, &record), run("after the wait", &record)],
+    );
+    line.drain();
+    assert_eq!(record.ran().len(), 5);
+    line.wait_for_room(0);
+    fence.store(5, Ordering::Release);
+    within_a_second(|| record.ran().len() == 6);
+    assert_eq!(record.ran()[5], "after the wait");
+}

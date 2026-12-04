@@ -75,11 +75,33 @@ static TABLE: Table = Table({
         object::release_fixed as *const (),
     );
     slots[7] = node_count as *const ();
+    slots[8] = crate::queue::create as *const ();
+    slots[9] = crate::list::object::create_allocator as *const ();
+    slots[12] = crate::list::object::create_list as *const ();
     slots[13] = crate::features::check as *const ();
+    slots[25] = crate::resource::sizes::allocation_info as *const ();
+    slots[26] = crate::resource::custom_heap_properties as *const ();
+    slots[27] = crate::resource::objects::create_committed as *const ();
+    slots[28] = crate::resource::objects::create_heap as *const ();
+    slots[29] = crate::resource::objects::create_placed as *const ();
+    slots[36] = crate::fence::create as *const ();
     slots[37] = removed_reason as *const ();
+    slots[38] = crate::resource::sizes::copyable_footprints as *const ();
+    slots[39] = crate::list::object::create_query_heap as *const ();
+    slots[48] = crate::queue::create_x as *const ();
     slots[57] = refuse_graphics as *const ();
     slots[67] = refuse_compute as *const ();
     slots[69] = accept as *const ();
+    slots[73] = crate::list::object::create_list_x as *const ();
+    slots[74] = crate::resource::objects::register_pool as *const ();
+    slots[75] = crate::resource::objects::unregister_pool as *const ();
+    slots[76] = crate::resource::objects::create_committed as *const ();
+    slots[78] = crate::pacing::set_interval as *const ();
+    slots[79] = crate::pacing::schedule as *const ();
+    slots[80] = crate::pacing::wait as *const ();
+    slots[81] = crate::pacing::statistics as *const ();
+    slots[127] = crate::resource::objects::create_committed_3 as *const ();
+    slots[133] = crate::resource::objects::create_at as *const ();
     slots
 });
 

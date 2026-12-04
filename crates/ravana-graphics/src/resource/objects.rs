@@ -1,0 +1,685 @@
+//! The title's heaps and resources. Heap memory comes from Ravana's own
+//! title allocator, zeroed; a committed resource's from the title's own
+//! allocator, which the game hooks to place graphics memory itself, with
+//! the allocation attributes the console's runtime would plausibly give,
+//! then zeroed; a placed resource lies in its heap, which it keeps; a
+//! resource at an address lies in memory the title mapped itself. Both
+//! allocators are the platform's, handed over when the device is made.
+//! The card's side of that memory is not written yet: the first buffer
+//! and the first texture say so.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12DeviceChild, ID3D12Heap, ID3D12Object, ID3D12Pageable, ID3D12Resource,
+};
+use windows::core::{GUID, Interface};
+
+use super::HeapProperties;
+use super::formats::{BUFFER, ResourceDescription, footprint};
+use crate::object::{self, Answers, E_INVALIDARG, Kind, Object, S_OK, Table, unwritten_slots};
+
+/// `E_OUTOFMEMORY`.
+const E_OUTOFMEMORY: i32 = 0x8007_000E_u32.cast_signed();
+
+/// `D3D12_HEAP_TYPE_DEFAULT`.
+const DEFAULT: i32 = 1;
+
+/// The least alignment of heap memory.
+const HEAP_ALIGNMENT: u64 = 1 << 16;
+
+/// Heap memory from this size on is logged.
+const LARGE_HEAP: u64 = 32 << 20;
+
+/// Resources this large take large pages.
+const LARGE_PAGE: u64 = 2 << 20;
+
+/// The allocator id of the graphics runtime in the attributes.
+const GRAPHICS_ALLOCATOR: u64 = 128;
+
+/// Refusals logged before only every 64th is.
+const REFUSALS_LOGGED: u32 = 8;
+
+/// `D3D12_RESOURCE_STATE_COMMON`.
+const COMMON: u32 = 0;
+
+/// Refusals of memory so far, shared by every kind.
+static REFUSALS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the missing card side of buffers and of textures was said.
+static CARD_SIDE_SAID: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+
+/// The page pools the title registered: each its first address and pages,
+/// `None` once unregistered; a pool's handle is its index plus 1.
+static POOLS: Mutex<Vec<Option<(u64, u32)>>> = Mutex::new(Vec::new());
+
+/// A title allocator: allocation and free routines taking the console's
+/// allocation attributes.
+#[derive(Debug, Clone, Copy)]
+pub struct Allocator {
+    /// Allocates `size` bytes as `attributes` ask; null when refused.
+    pub allocate: unsafe extern "system" fn(usize, u64) -> *mut c_void,
+    /// Frees what `allocate` gave, with the same attributes.
+    pub free: unsafe extern "system" fn(*mut c_void, u64),
+}
+
+/// The two title allocators the platform hands over.
+#[derive(Debug, Clone, Copy)]
+pub struct Allocators {
+    /// The title's own, its hooks honoured: committed resources.
+    pub game: Allocator,
+    /// Ravana's own: heaps.
+    pub own: Allocator,
+}
+
+/// The allocators, once handed over.
+static ALLOCATORS: OnceLock<Allocators> = OnceLock::new();
+
+/// Hands the platform's title allocators over; only the first counts.
+pub fn set_allocators(allocators: Allocators) -> bool {
+    ALLOCATORS.set(allocators).is_ok()
+}
+
+/// The allocation attributes of `size` bytes at `alignment` for a heap of
+/// `kind`: the graphics runtime's allocator id, large pages from 2 MiB, the
+/// alignment's log2 and the memory type, write-combined for the card's own
+/// heaps and cacheable for the rest.
+pub const fn attributes(size: u64, alignment: u64, kind: i32) -> u64 {
+    let pages: u64 = if size >= LARGE_PAGE { 2 } else { 1 };
+    let memory: u64 = if kind == DEFAULT { 1 } else { 3 };
+    let log2 = if alignment == 0 {
+        0
+    } else {
+        alignment.trailing_zeros() as u64
+    };
+    pages << 14 | GRAPHICS_ALLOCATOR << 16 | (log2 & 0x1F) << 24 | memory << 29
+}
+
+/// Logs a refusal of title memory: the first 8 and every 64th after.
+fn refused(result: i32, size: u64, kind: i32, dimension: u32) {
+    let count = REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= REFUSALS_LOGGED || count.is_multiple_of(64) {
+        tracing::warn!(target: "d3d12", result = format_args!("{result:#010x}"), size, kind, dimension, count, "memory for the title could not be had");
+    }
+}
+
+/// `size` zeroed bytes at `attributes` from `allocator`; `None` when it
+/// refuses.
+fn zeroed(allocator: Allocator, size: u64, attributes: u64) -> Option<usize> {
+    let length = usize::try_from(size).ok()?;
+    let block = unsafe { (allocator.allocate)(length, attributes) };
+    if block.is_null() {
+        return None;
+    }
+    unsafe { std::ptr::write_bytes(block.cast::<u8>(), 0, length) };
+    Some(block.expose_provenance())
+}
+
+/// Says once for each kind, buffers and textures, that the card does not
+/// see the title memory resources lie in yet.
+fn card_side_missing(dimension: u32) {
+    let kind = usize::from(dimension != BUFFER);
+    if !CARD_SIDE_SAID[kind].swap(true, Ordering::Relaxed) {
+        let what = if kind == 0 { "buffers" } else { "textures" };
+        tracing::warn!(target: "d3d12", what, "the card's side of title memory is not written yet: the card does not see the memory this kind of resource lies in");
+    }
+}
+
+/// `D3D12_HEAP_DESC`, 48 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeapDescription {
+    /// Its bytes.
+    pub size: u64,
+    /// Its properties.
+    pub properties: HeapProperties,
+    /// The alignment asked for; 0 for the default.
+    pub alignment: u64,
+    /// Its flags.
+    pub flags: u32,
+}
+
+/// A heap: its description and its title memory.
+#[derive(Debug)]
+pub struct Heap {
+    /// Its description, the alignment as made.
+    description: HeapDescription,
+    /// Its memory's first byte.
+    address: usize,
+    /// The attributes its memory was asked with.
+    attributes: u64,
+}
+
+impl Answers for Heap {
+    const KIND: Kind = Kind::Heap;
+    const IDS: &'static [GUID] = &[
+        ID3D12Heap::IID,
+        ID3D12Pageable::IID,
+        ID3D12DeviceChild::IID,
+        ID3D12Object::IID,
+    ];
+}
+
+impl Drop for Heap {
+    /// Gives the heap's memory back to Ravana's allocator.
+    fn drop(&mut self) {
+        if let Some(allocators) = ALLOCATORS.get() {
+            let block = std::ptr::with_exposed_provenance_mut(self.address);
+            unsafe { (allocators.own.free)(block, self.attributes) };
+        }
+    }
+}
+
+/// How a resource holds its memory.
+#[derive(Debug)]
+enum Backing {
+    /// Its own block from the title's allocator, freed with these attributes.
+    Committed {
+        /// The block's first byte.
+        address: usize,
+        /// The attributes it was asked with.
+        attributes: u64,
+    },
+    /// In a heap, which it keeps a reference to.
+    Placed {
+        /// The heap.
+        heap: usize,
+        /// Where in it.
+        offset: u64,
+    },
+    /// Memory the title mapped itself.
+    At {
+        /// The first byte.
+        address: usize,
+    },
+}
+
+/// A resource: its description, heap properties and flags, how it holds
+/// its memory, and the state and clear value a PC copy is made with.
+#[derive(Debug)]
+pub struct Resource {
+    /// Its description.
+    description: ResourceDescription,
+    /// Its heap's properties.
+    properties: HeapProperties,
+    /// Its heap's flags.
+    heap_flags: u32,
+    /// Its memory.
+    backing: Backing,
+    /// The state it was made in.
+    creation_state: u32,
+    /// Its clear value: format then four words.
+    clear: [u32; 5],
+}
+
+impl Answers for Resource {
+    const KIND: Kind = Kind::Resource;
+    const IDS: &'static [GUID] = &[
+        ID3D12Resource::IID,
+        ID3D12Pageable::IID,
+        ID3D12DeviceChild::IID,
+        ID3D12Object::IID,
+    ];
+}
+
+impl Resource {
+    /// The state it was made in, which its PC copy starts in.
+    pub fn creation_state(&self) -> u32 {
+        self.creation_state
+    }
+
+    /// Its clear value, format then four words, which its PC copy is made
+    /// with.
+    pub fn clear_value(&self) -> [u32; 5] {
+        self.clear
+    }
+
+    /// The title address its memory starts at.
+    fn address(&self) -> u64 {
+        match self.backing {
+            Backing::Committed { address, .. } | Backing::At { address } => address as u64,
+            Backing::Placed { heap, offset } => {
+                let heap =
+                    unsafe { Object::<Heap>::state(std::ptr::with_exposed_provenance(heap)) };
+                heap.address as u64 + offset
+            }
+        }
+    }
+}
+
+impl Drop for Resource {
+    /// Gives its memory back: a committed block to the title's allocator
+    /// with the same attributes, a placed resource's reference to its heap.
+    fn drop(&mut self) {
+        match self.backing {
+            Backing::Committed {
+                address,
+                attributes,
+            } => {
+                if let Some(allocators) = ALLOCATORS.get() {
+                    let block = std::ptr::with_exposed_provenance_mut(address);
+                    unsafe { (allocators.game.free)(block, attributes) };
+                }
+            }
+            Backing::Placed { heap, .. } => {
+                unsafe { object::release::<Heap>(std::ptr::with_exposed_provenance_mut(heap)) };
+            }
+            Backing::At { .. } => {}
+        }
+    }
+}
+
+/// The heaps' table: the object methods, `GetDevice` and `GetDesc`.
+static HEAP_TABLE: Table = Table({
+    let mut slots = object::table(
+        unwritten_slots!(Kind::Heap),
+        object::query::<Heap> as *const (),
+        object::release::<Heap> as *const (),
+    );
+    slots[7] = object::get_device::<Heap> as *const ();
+    slots[8] = heap_description as *const ();
+    slots
+});
+
+/// The resources' table: the object methods, `GetDevice`, `Map`,
+/// `Unmap`, `GetDesc`, `GetGPUVirtualAddress` and `GetHeapProperties`.
+static RESOURCE_TABLE: Table = Table({
+    let mut slots = object::table(
+        unwritten_slots!(Kind::Resource),
+        object::query::<Resource> as *const (),
+        object::release::<Resource> as *const (),
+    );
+    slots[7] = object::get_device::<Resource> as *const ();
+    slots[8] = map as *const ();
+    slots[9] = unmap as *const ();
+    slots[10] = resource_description as *const ();
+    slots[11] = gpu_address as *const ();
+    slots[14] = heap_properties as *const ();
+    slots
+});
+
+/// A heap's `GetDesc`, which returns a structure: written to `out`, and
+/// `out` back.
+///
+/// # Safety
+///
+/// `this` is a live heap; `out` is null or room for a description.
+unsafe extern "system" fn heap_description(
+    this: *mut c_void,
+    out: *mut HeapDescription,
+) -> *mut HeapDescription {
+    if !out.is_null() {
+        let heap = unsafe { Object::<Heap>::state(this) };
+        unsafe { out.write_unaligned(heap.description) };
+    }
+    out
+}
+
+/// `CreateHeap(description, iid, out)`, device slot 28: zeroed memory of
+/// the size asked at an alignment of at least 64 KiB from Ravana's own
+/// title allocator; no description, an alignment that is no power of two
+/// or a size of 0 is invalid, and memory refused is out of memory.
+///
+/// # Safety
+///
+/// `description` is null or a heap description; `iid` is null or an id;
+/// `out` is null or room for a pointer.
+pub unsafe extern "system" fn create_heap(
+    _device: *mut c_void,
+    description: *const HeapDescription,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    if description.is_null() {
+        return E_INVALIDARG;
+    }
+    let description = unsafe { description.read_unaligned() };
+    let aligned = description.alignment == 0 || description.alignment.is_power_of_two();
+    if description.size == 0 || !aligned {
+        return E_INVALIDARG;
+    }
+    let alignment = description.alignment.max(HEAP_ALIGNMENT);
+    let attributes = attributes(description.size, alignment, description.properties.kind);
+    let memory = ALLOCATORS
+        .get()
+        .and_then(|allocators| zeroed(allocators.own, description.size, attributes));
+    let Some(address) = memory else {
+        refused(
+            E_OUTOFMEMORY,
+            description.size,
+            description.properties.kind,
+            0,
+        );
+        return E_OUTOFMEMORY;
+    };
+    if description.size >= LARGE_HEAP {
+        tracing::info!(target: "d3d12", mib = description.size >> 20, kind = description.properties.kind, "the title made a large heap");
+    }
+    let heap = Heap {
+        description,
+        address,
+        attributes,
+    };
+    unsafe { object::give::<Heap>(Object::boxed(&HEAP_TABLE, heap), iid, out) }
+}
+
+/// A new resource handed to the title as `iid`, the missing card side
+/// said once for its kind.
+///
+/// # Safety
+///
+/// `iid` is null or an id; `out` is null or room for a pointer.
+unsafe fn make(resource: Resource, iid: *const GUID, out: *mut *mut c_void) -> i32 {
+    card_side_missing(resource.description.dimension);
+    let made = Object::boxed(&RESOURCE_TABLE, resource);
+    unsafe { object::give::<Resource>(made, iid, out) }
+}
+
+/// The clear value at `clear`: format then four words; zeros for none.
+///
+/// # Safety
+///
+/// `clear` is null or five readable words.
+unsafe fn clear_value(clear: *const [u32; 5]) -> [u32; 5] {
+    if clear.is_null() {
+        [0; 5]
+    } else {
+        unsafe { clear.read_unaligned() }
+    }
+}
+
+/// A committed resource of `description` in a heap of `properties` and
+/// `flags`, made in `state`: its footprint's bytes from the title's
+/// allocator, zeroed; no size is invalid with a warning, and memory
+/// refused is out of memory.
+///
+/// # Safety
+///
+/// `clear` is null or a clear value; `iid` is null or an id; `out` is
+/// null or room for a pointer.
+unsafe fn committed(
+    properties: HeapProperties,
+    flags: u32,
+    description: ResourceDescription,
+    state: u32,
+    clear: *const [u32; 5],
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    let Some((size, alignment)) = footprint(&description) else {
+        tracing::warn!(target: "d3d12", dimension = description.dimension, format = description.format, layout = format_args!("{:#x}", description.layout), "no size for this resource");
+        return E_INVALIDARG;
+    };
+    let attributes = attributes(size, alignment, properties.kind);
+    let memory = ALLOCATORS
+        .get()
+        .and_then(|allocators| zeroed(allocators.game, size, attributes));
+    let Some(address) = memory else {
+        refused(E_OUTOFMEMORY, size, properties.kind, description.dimension);
+        return E_OUTOFMEMORY;
+    };
+    let resource = Resource {
+        description,
+        properties,
+        heap_flags: flags,
+        backing: Backing::Committed {
+            address,
+            attributes,
+        },
+        creation_state: state,
+        clear: unsafe { clear_value(clear) },
+    };
+    unsafe { make(resource, iid, out) }
+}
+
+/// `CreateCommittedResource` and `CreateCommittedResourceX(properties,
+/// flags, description, state, clear, iid, out)`, device slots 27 and 76.
+///
+/// # Safety
+///
+/// The title's arguments, each null or what it names.
+pub unsafe extern "system" fn create_committed(
+    _device: *mut c_void,
+    properties: *const HeapProperties,
+    flags: u32,
+    description: *const ResourceDescription,
+    state: u32,
+    clear: *const [u32; 5],
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    if properties.is_null() || description.is_null() {
+        return E_INVALIDARG;
+    }
+    let properties = unsafe { properties.read_unaligned() };
+    let description = unsafe { description.read_unaligned() };
+    unsafe { committed(properties, flags, description, state, clear, iid, out) }
+}
+
+/// `CreateCommittedResource3(properties, flags, description, layout, clear,
+/// protected session, castable count, castable formats, iid, out)`, device
+/// slot 127: as `CreateCommittedResource`, from the newer description's
+/// plain start, made in the common state.
+///
+/// # Safety
+///
+/// The title's arguments, each null or what it names.
+pub unsafe extern "system" fn create_committed_3(
+    _device: *mut c_void,
+    properties: *const HeapProperties,
+    flags: u32,
+    description: *const ResourceDescription,
+    _layout: u32,
+    clear: *const [u32; 5],
+    _session: *mut c_void,
+    _castable_count: u32,
+    _castable: *const u32,
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    if properties.is_null() || description.is_null() {
+        return E_INVALIDARG;
+    }
+    let properties = unsafe { properties.read_unaligned() };
+    let description = unsafe { description.read_unaligned() };
+    unsafe { committed(properties, flags, description, COMMON, clear, iid, out) }
+}
+
+/// `CreatePlacedResource(heap, offset, description, state, clear, iid,
+/// out)`, device slot 29: the resource must fit its heap, from an offset
+/// its alignment divides; it keeps a reference to the heap.
+///
+/// # Safety
+///
+/// `heap` is null or a live heap; the rest the title's arguments.
+pub unsafe extern "system" fn create_placed(
+    _device: *mut c_void,
+    heap: *mut c_void,
+    offset: u64,
+    description: *const ResourceDescription,
+    state: u32,
+    clear: *const [u32; 5],
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    if heap.is_null() || description.is_null() {
+        return E_INVALIDARG;
+    }
+    let description = unsafe { description.read_unaligned() };
+    let held = unsafe { Object::<Heap>::state(heap) };
+    let fits = footprint(&description).is_some_and(|(size, alignment)| {
+        let end = offset.checked_add(size);
+        offset.is_multiple_of(alignment) && end.is_some_and(|end| end <= held.description.size)
+    });
+    if !fits {
+        tracing::warn!(target: "d3d12", dimension = description.dimension, format = description.format, offset, heap_size = held.description.size, "placed resource does not fit");
+        return E_INVALIDARG;
+    }
+    unsafe { object::add_ref(heap) };
+    let resource = Resource {
+        description,
+        properties: held.description.properties,
+        heap_flags: held.description.flags,
+        backing: Backing::Placed {
+            heap: heap.expose_provenance(),
+            offset,
+        },
+        creation_state: state,
+        clear: unsafe { clear_value(clear) },
+    };
+    unsafe { make(resource, iid, out) }
+}
+
+/// A resource at an address (`CreatePlacedResourceX`, device slot 133):
+/// the newer description's plain start, in the card's own memory as a
+/// default heap gives, made in the common state; no description or
+/// address 0 is invalid.
+///
+/// # Safety
+///
+/// `description` is null or a newer resource description; the rest the
+/// title's arguments.
+pub unsafe extern "system" fn create_at(
+    _device: *mut c_void,
+    address: u64,
+    description: *const ResourceDescription,
+    _layout: u32,
+    clear: *const [u32; 5],
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    if description.is_null() || address == 0 {
+        return E_INVALIDARG;
+    }
+    let Ok(address) = usize::try_from(address) else {
+        return E_INVALIDARG;
+    };
+    let description = unsafe { description.read_unaligned() };
+    let properties = HeapProperties {
+        kind: DEFAULT,
+        cpu_page: 0,
+        pool: 0,
+        creation_nodes: 1,
+        visible_nodes: 1,
+    };
+    let resource = Resource {
+        description,
+        properties,
+        heap_flags: 0,
+        backing: Backing::At { address },
+        creation_state: COMMON,
+        clear: unsafe { clear_value(clear) },
+    };
+    unsafe { make(resource, iid, out) }
+}
+
+/// `Map(subresource, range, out)`: the memory is always mapped; its
+/// address is written to `out` when there is one.
+///
+/// # Safety
+///
+/// `this` is a live resource; `out` is null or room for a pointer.
+unsafe extern "system" fn map(
+    this: *mut c_void,
+    _subresource: u32,
+    _range: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if !out.is_null() {
+        let resource = unsafe { Object::<Resource>::state(this) };
+        let address = usize::try_from(resource.address()).unwrap_or(0);
+        unsafe { out.write(std::ptr::with_exposed_provenance_mut(address)) };
+    }
+    S_OK
+}
+
+/// `Unmap`: nothing.
+extern "system" fn unmap(_this: *mut c_void) {}
+
+/// A resource's `GetDesc`, which returns a structure: written to `out`,
+/// and `out` back.
+///
+/// # Safety
+///
+/// `this` is a live resource; `out` is null or room for a description.
+unsafe extern "system" fn resource_description(
+    this: *mut c_void,
+    out: *mut ResourceDescription,
+) -> *mut ResourceDescription {
+    if !out.is_null() {
+        let resource = unsafe { Object::<Resource>::state(this) };
+        unsafe { out.write_unaligned(resource.description) };
+    }
+    out
+}
+
+/// `GetGPUVirtualAddress`: the address of its memory, the title's own.
+///
+/// # Safety
+///
+/// `this` is a live resource.
+unsafe extern "system" fn gpu_address(this: *mut c_void) -> u64 {
+    unsafe { Object::<Resource>::state(this) }.address()
+}
+
+/// `GetHeapProperties(properties, flags)`: its heap's.
+///
+/// # Safety
+///
+/// `this` is a live resource; each pointer is null or room for its value.
+unsafe extern "system" fn heap_properties(
+    this: *mut c_void,
+    properties: *mut HeapProperties,
+    flags: *mut u32,
+) -> i32 {
+    let resource = unsafe { Object::<Resource>::state(this) };
+    if !properties.is_null() {
+        unsafe { properties.write_unaligned(resource.properties) };
+    }
+    if !flags.is_null() {
+        unsafe { flags.write_unaligned(resource.heap_flags) };
+    }
+    S_OK
+}
+
+/// `RegisterPagePoolX(address, pages, handle)`, device slot 74: no handle
+/// pointer, no pages or an address 64 KiB does not divide is invalid;
+/// else the handle is the pool's index plus 1.
+///
+/// # Safety
+///
+/// `handle` is null or room for a handle.
+pub unsafe extern "system" fn register_pool(
+    _device: *mut c_void,
+    address: u64,
+    pages: u32,
+    handle: *mut u64,
+) -> i32 {
+    if handle.is_null() || pages == 0 || !address.is_multiple_of(HEAP_ALIGNMENT) {
+        return E_INVALIDARG;
+    }
+    let mut pools = POOLS.lock().unwrap_or_else(PoisonError::into_inner);
+    pools.push(Some((address, pages)));
+    let given = u64::try_from(pools.len()).unwrap_or(u64::MAX);
+    unsafe { handle.write_unaligned(given) };
+    S_OK
+}
+
+/// `UnregisterPagePoolX(handle)`, device slot 75: a pool registered is let
+/// go; any other handle is invalid.
+pub extern "system" fn unregister_pool(_device: *mut c_void, handle: u64) -> i32 {
+    let mut pools = POOLS.lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = usize::try_from(handle)
+        .ok()
+        .and_then(|handle| handle.checked_sub(1))
+        .and_then(|index| pools.get_mut(index));
+    match entry {
+        Some(pool @ Some(_)) => {
+            *pool = None;
+            S_OK
+        }
+        _ => E_INVALIDARG,
+    }
+}

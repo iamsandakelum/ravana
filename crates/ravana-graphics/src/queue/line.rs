@@ -1,0 +1,555 @@
+//! The submission line: one line of work for every title queue, in the
+//! order of the title's calls, served by one thread. Each queue's work
+//! goes in its own order; across queues the oldest work that is free goes
+//! first; a present goes only once everything before it, in every queue,
+//! has gone; and when nothing is free while a present waits, the oldest
+//! wait is passed by force, as the title would otherwise stand at its
+//! present for ever. The rules live here, generic over the work, so that
+//! tests can run them on a kind of work of their own.
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+/// How long the serving thread waits for work before it looks again
+/// anyway: memory values the processor writes wake nobody.
+const RELOOK: Duration = Duration::from_millis(1);
+
+thread_local! {
+    /// Whether this thread must never wait for the line: the line's own
+    /// thread and the threads it waits for.
+    static NEVER_DRAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the calling thread as one that never waits for the line: a
+/// drain asked on it returns at once.
+pub fn never_drain_here() {
+    NEVER_DRAIN.set(true);
+}
+
+/// What the line needs of the work it holds.
+pub trait LineWork: Send + Sized {
+    /// What a job may stand at: a fence and a value, a memory wait, or
+    /// recordings being translated.
+    type Condition: Clone + Send;
+
+    /// What the job stands at, if anything.
+    fn condition(&self) -> Option<Self::Condition> {
+        None
+    }
+
+    /// Whether `condition` holds now; it may block briefly.
+    fn is_met(condition: &Self::Condition) -> bool;
+
+    /// Whether the job is a present.
+    fn is_present(&self) -> bool;
+
+    /// Whether the job counts toward the submission bound.
+    fn is_submission(&self) -> bool;
+
+    /// Whether the job stands for jobs not known yet: a translation.
+    fn is_placeholder(&self) -> bool {
+        false
+    }
+
+    /// The jobs a placeholder becomes, in order.
+    fn expand(self) -> Vec<Self> {
+        vec![self]
+    }
+
+    /// Blocks until a placeholder's `condition` holds; drains use it.
+    fn wait_until_free(_condition: &Self::Condition) {}
+
+    /// Absorbs `next`, the following job of the same queue, or gives it
+    /// back; whether a submission was absorbed.
+    ///
+    /// # Errors
+    ///
+    /// `next` itself, given back, when it cannot be taken along.
+    fn take_along(&mut self, next: Self) -> Result<bool, Self> {
+        Err(next)
+    }
+
+    /// Does the job; `forced` when what it stood at was not met.
+    fn run(self, forced: bool);
+
+    /// The heap-sync mark a batch with a submission takes when it is put.
+    fn mark_now() -> u64 {
+        0
+    }
+
+    /// The mark a wait that goes now raises its queue's floor to.
+    fn mark_later() -> u64 {
+        0
+    }
+
+    /// Whether passing what the job stands at lifts its queue's floor.
+    fn raises(&self) -> bool {
+        true
+    }
+
+    /// Tells a submission the mark it needs, just before it is done.
+    fn marked(&mut self, _mark: u64) {}
+}
+
+/// One entry of the line.
+#[derive(Debug)]
+struct Entry<W> {
+    /// Its number, in the order of the title's calls.
+    number: u64,
+    /// The queue it was given to.
+    queue: usize,
+    /// The work.
+    work: W,
+    /// The heap-sync mark taken when it was put.
+    mark: u64,
+}
+
+/// What a step knows of a queue's first entry.
+#[derive(Debug)]
+struct Head<C> {
+    /// The entry's number.
+    number: u64,
+    /// What it stands at.
+    condition: Option<C>,
+    /// Whether it is a present.
+    present: bool,
+    /// Whether it is a translation.
+    placeholder: bool,
+}
+
+/// The line's state, under its lock.
+#[derive(Debug)]
+struct State<W> {
+    /// The entries, in number order.
+    entries: VecDeque<Entry<W>>,
+    /// The next entry's number.
+    next: u64,
+    /// The queue whose entry is being done now.
+    running: Option<usize>,
+    /// Looks asked for.
+    asked: u64,
+    /// The last ask a whole look has followed.
+    served: u64,
+    /// Presents in the line or being done.
+    presents: usize,
+    /// Submissions in the line or being done.
+    submissions: usize,
+    /// Per queue, the highest mark taken when one of its waits went.
+    floors: Vec<(usize, u64)>,
+}
+
+impl<W: LineWork> State<W> {
+    /// Gives `work` for `queue` the next number and appends it with
+    /// `mark`, counted.
+    fn append(&mut self, queue: usize, work: W, mark: u64) {
+        self.presents += usize::from(work.is_present());
+        self.submissions += usize::from(work.is_submission());
+        let number = self.next;
+        self.next += 1;
+        self.entries.push_back(Entry {
+            number,
+            queue,
+            work,
+            mark,
+        });
+    }
+
+    /// `queue`'s floor.
+    fn floor(&self, queue: usize) -> u64 {
+        self.floors
+            .iter()
+            .find(|&&(owner, _)| owner == queue)
+            .map_or(0, |&(_, mark)| mark)
+    }
+
+    /// Raises `queue`'s floor to at least `mark`.
+    fn raise(&mut self, queue: usize, mark: u64) {
+        match self.floors.iter_mut().find(|(owner, _)| *owner == queue) {
+            Some((_, floor)) => *floor = (*floor).max(mark),
+            None => self.floors.push((queue, mark)),
+        }
+    }
+
+    /// Puts the parts the translation `placeholder` becomes where it was,
+    /// at `index`, each with its number, queue and mark, and counts them
+    /// in its place.
+    fn expand_at(&mut self, index: usize, placeholder: Entry<W>) {
+        let Entry {
+            number,
+            queue,
+            work,
+            mark,
+        } = placeholder;
+        self.submissions -= usize::from(work.is_submission());
+        for (offset, part) in work.expand().into_iter().enumerate() {
+            self.presents += usize::from(part.is_present());
+            self.submissions += usize::from(part.is_submission());
+            let entry = Entry {
+                number,
+                queue,
+                work: part,
+                mark,
+            };
+            self.entries.insert(index + offset, entry);
+        }
+    }
+
+    /// Takes along into `work`, the submission of `queue` being done, the
+    /// entries of that queue below `limit` that follow it, one by one, until
+    /// one is given back; a translation that is done is turned into its
+    /// parts first, and one that is not stops the taking. The highest of
+    /// `mark` and the marks taken, and the submissions taken along.
+    fn join(&mut self, queue: usize, limit: u64, work: &mut W, mut mark: u64) -> (u64, usize) {
+        let mut submissions = 0;
+        while let Some(next) = self
+            .entries
+            .iter()
+            .position(|entry| entry.queue == queue && entry.number < limit)
+        {
+            let Some(entry) = self.entries.remove(next) else {
+                break;
+            };
+            if entry.work.is_placeholder() {
+                let done = entry
+                    .work
+                    .condition()
+                    .is_some_and(|condition| W::is_met(&condition));
+                if !done {
+                    self.entries.insert(next, entry);
+                    break;
+                }
+                self.expand_at(next, entry);
+                continue;
+            }
+            let Entry {
+                number,
+                work: taken,
+                mark: taken_mark,
+                ..
+            } = entry;
+            let raises = taken.condition().is_some() && taken.raises();
+            match work.take_along(taken) {
+                Ok(took_submission) => {
+                    mark = mark.max(taken_mark);
+                    submissions += usize::from(took_submission);
+                    if raises {
+                        self.raise(queue, W::mark_later());
+                    }
+                }
+                Err(back) => {
+                    let entry = Entry {
+                        number,
+                        queue,
+                        work: back,
+                        mark: taken_mark,
+                    };
+                    self.entries.insert(next, entry);
+                    break;
+                }
+            }
+        }
+        (mark, submissions)
+    }
+}
+
+/// The line, its lock and the two conditions threads wait on.
+#[derive(Debug)]
+pub struct SubmitLine<W> {
+    /// The state.
+    state: Mutex<State<W>>,
+    /// Wakes the serving thread: something to look at.
+    work: Condvar,
+    /// Wakes waiting title threads: something moved.
+    moved: Condvar,
+    /// Whether the oldest wait is passed by force when a present waits.
+    forcing: bool,
+}
+
+impl<W: LineWork> SubmitLine<W> {
+    /// An empty line; `forcing` passes the oldest wait by force when
+    /// nothing is free while a present waits.
+    pub const fn new(forcing: bool) -> Self {
+        Self {
+            state: Mutex::new(State {
+                entries: VecDeque::new(),
+                next: 0,
+                running: None,
+                asked: 0,
+                served: 0,
+                presents: 0,
+                submissions: 0,
+                floors: Vec::new(),
+            }),
+            work: Condvar::new(),
+            moved: Condvar::new(),
+            forcing,
+        }
+    }
+
+    /// The state, locked.
+    fn lock(&self) -> MutexGuard<'_, State<W>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts one more ask and wakes the serving thread.
+    fn ask(&self, mut state: MutexGuard<'_, State<W>>) {
+        state.asked += 1;
+        drop(state);
+        self.work.notify_one();
+    }
+
+    /// Puts `jobs` for `queue`, in order, each with the one mark the batch
+    /// takes when it holds a submission; the mark is taken before the lock.
+    pub fn put(&self, queue: usize, jobs: Vec<W>) {
+        let mark = if jobs.iter().any(W::is_submission) {
+            W::mark_now()
+        } else {
+            0
+        };
+        let mut state = self.lock();
+        for work in jobs {
+            state.append(queue, work, mark);
+        }
+        self.ask(state);
+    }
+
+    /// Puts `job` behind `queue`'s work, with no mark, when `always`, or
+    /// when that queue's work is being done or waits in the line;
+    /// otherwise runs `now` at once, under the lock, so that nothing of the
+    /// queue can come in between.
+    pub fn put_behind(&self, queue: usize, job: W, always: bool, now: impl FnOnce()) {
+        let mut state = self.lock();
+        let behind = always
+            || state.running == Some(queue)
+            || state.entries.iter().any(|entry| entry.queue == queue);
+        if behind {
+            state.append(queue, job, 0);
+        } else {
+            now();
+        }
+        self.ask(state);
+    }
+
+    /// Wakes the serving thread when the line holds anything.
+    pub fn wake(&self) {
+        let state = self.lock();
+        if !state.entries.is_empty() {
+            self.ask(state);
+        }
+    }
+
+    /// Waits until everything in the line that is free to run has been
+    /// done; work put after the call may not be. Translations still going
+    /// are waited for first, outside the lock. Returns at once on a thread
+    /// that must never wait for the line.
+    pub fn drain(&self) {
+        if NEVER_DRAIN.get() {
+            return;
+        }
+        let translating: Vec<W::Condition> = self
+            .lock()
+            .entries
+            .iter()
+            .filter(|entry| entry.work.is_placeholder())
+            .filter_map(|entry| entry.work.condition())
+            .collect();
+        for condition in &translating {
+            W::wait_until_free(condition);
+        }
+        let mut state = self.lock();
+        if state.entries.is_empty() && state.running.is_none() {
+            return;
+        }
+        state.asked += 1;
+        let ticket = state.asked;
+        self.work.notify_one();
+        while state.served < ticket {
+            state = self
+                .moved
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Waits while more than `most` presents are in the line or being
+    /// done.
+    pub fn wait_for_presents(&self, most: usize) {
+        let mut state = self.lock();
+        while state.presents > most {
+            state = self
+                .moved
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Waits while more than `most` submissions are in the line and the
+    /// line has not followed every ask: when everything left stands at
+    /// something, a title thread whose later work would meet it is never
+    /// kept waiting.
+    pub fn wait_for_room(&self, most: usize) {
+        let mut state = self.lock();
+        while state.submissions > most && state.served < state.asked {
+            state = self
+                .moved
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// The number the next entry will get: a look's limit.
+    pub fn limit(&self) -> u64 {
+        self.lock().next
+    }
+
+    /// Presents, submissions and entries in the line now.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let state = self.lock();
+        (state.presents, state.submissions, state.entries.len())
+    }
+
+    /// Looks: steps among the entries numbered below `limit` until a step
+    /// finds nothing to do. Only one thread looks.
+    pub fn look(&self, limit: u64) {
+        while self.step(limit) {}
+    }
+
+    /// The first entry of each queue below `limit`, whether a present is
+    /// among the entries below it, and whether a head is a translation.
+    fn heads(&self, limit: u64) -> (Vec<Head<W::Condition>>, bool) {
+        let state = self.lock();
+        let mut seen: Vec<usize> = Vec::new();
+        let mut heads = Vec::new();
+        let mut present = false;
+        for entry in state
+            .entries
+            .iter()
+            .take_while(|entry| entry.number < limit)
+        {
+            present |= entry.work.is_present();
+            if seen.contains(&entry.queue) {
+                continue;
+            }
+            seen.push(entry.queue);
+            heads.push(Head {
+                number: entry.number,
+                condition: entry.work.condition(),
+                present: entry.work.is_present(),
+                placeholder: entry.work.is_placeholder(),
+            });
+        }
+        (heads, present)
+    }
+
+    /// The number of the entry a step does, and whether by force; `None`
+    /// when nothing is to be done.
+    fn choose(&self, heads: &[Head<W::Condition>], present_waits: bool) -> Option<(u64, bool)> {
+        let oldest = heads.first()?.number;
+        let free = heads.iter().find(|head| match &head.condition {
+            Some(condition) => W::is_met(condition),
+            None => !(self.forcing && head.present && head.number != oldest),
+        });
+        if let Some(head) = free {
+            return Some((head.number, false));
+        }
+        if heads.iter().any(|head| head.placeholder) || !self.forcing || !present_waits {
+            return None;
+        }
+        Some((oldest, true))
+    }
+
+    /// One step: the first free head is taken out and done, a translation
+    /// turned into its parts, a submission joined with what follows it of
+    /// its queue; whether anything was done.
+    fn step(&self, limit: u64) -> bool {
+        let (heads, present_waits) = self.heads(limit);
+        let Some((number, forced)) = self.choose(&heads, present_waits) else {
+            return false;
+        };
+        let mut state = self.lock();
+        let Some(index) = state
+            .entries
+            .iter()
+            .position(|entry| entry.number == number)
+        else {
+            return false;
+        };
+        let Some(entry) = state.entries.remove(index) else {
+            return false;
+        };
+        if entry.work.is_placeholder() {
+            state.expand_at(index, entry);
+            drop(state);
+            self.moved.notify_all();
+            return true;
+        }
+        state.running = Some(entry.queue);
+        let Entry {
+            queue,
+            mut work,
+            mark,
+            ..
+        } = entry;
+        if work.condition().is_some() && work.raises() {
+            state.raise(queue, W::mark_later());
+        }
+        let (mark, joined) = if work.is_submission() && !forced {
+            state.join(queue, limit, &mut work, mark)
+        } else {
+            (mark, 0)
+        };
+        let submissions = usize::from(work.is_submission()) + joined;
+        let floor = state.floor(queue);
+        drop(state);
+        if submissions > 0 {
+            work.marked(mark.max(floor));
+        }
+        let presents = usize::from(work.is_present());
+        work.run(forced);
+        let mut state = self.lock();
+        state.running = None;
+        state.presents -= presents;
+        state.submissions -= submissions;
+        drop(state);
+        self.moved.notify_all();
+        true
+    }
+
+    /// Serves the line on the calling thread for ever: waits for asks (or
+    /// a millisecond while the line holds anything), looks as far as the
+    /// line went when it woke, then marks the asks it followed and wakes
+    /// the title threads waiting.
+    pub fn serve(&self) -> ! {
+        never_drain_here();
+        loop {
+            let (asked, limit) = {
+                let mut state = self.lock();
+                while state.asked == state.served {
+                    if state.entries.is_empty() {
+                        state = self
+                            .work
+                            .wait(state)
+                            .unwrap_or_else(PoisonError::into_inner);
+                    } else {
+                        let (guard, waited) = self
+                            .work
+                            .wait_timeout(state, RELOOK)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        state = guard;
+                        if waited.timed_out() {
+                            break;
+                        }
+                    }
+                }
+                (state.asked, state.next)
+            };
+            self.look(limit);
+            let mut state = self.lock();
+            state.served = state.served.max(asked);
+            drop(state);
+            self.moved.notify_all();
+        }
+    }
+}
