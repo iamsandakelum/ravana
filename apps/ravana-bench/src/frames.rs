@@ -12,8 +12,10 @@
 //! frames over the time since the line before), the medians of their
 //! median, 95th and 99th percentile frame times, the longest frame, the
 //! frames over 50 and 100 ms summed, the medians of the per-frame figures,
-//! and the peaks of the game's working set and of the system's commit; the
-//! last row is the median of the runs. The old runtime's heartbeat, which
+//! and the peaks of the game's working set, of the system's commit and of
+//! the card memory the game held, the card's own and the PC's (none in
+//! samples from before the sampler read it); the last row is the median of
+//! the runs. The old runtime's heartbeat, which
 //! gives the frame rate and times as fields, is read too.
 
 use std::fmt::Write as _;
@@ -254,6 +256,10 @@ pub(crate) struct Row {
     pub(crate) ram: f64,
     /// The system's largest commit, in MiB.
     pub(crate) commit: f64,
+    /// The most of the card's own memory the game held, in MiB.
+    pub(crate) card_memory: f64,
+    /// The most of the PC's memory the game held for the card, in MiB.
+    pub(crate) card_shared: f64,
 }
 
 /// The value at `share` percent of `values`, by the rank below; 0 for
@@ -278,6 +284,7 @@ pub(crate) fn row(seconds: &[Second], others: &[Meter], memory: &str) -> Row {
     let median_of =
         |pick: fn(&Meter) -> Option<f64>| percentile(others.iter().filter_map(pick).collect(), 50);
     let (mut ram, mut commit) = (0.0_f64, 0.0_f64);
+    let (mut card_memory, mut card_shared) = (0.0_f64, 0.0_f64);
     for sample in memory.lines().skip(1) {
         let columns: Vec<f64> = sample
             .split(',')
@@ -286,6 +293,10 @@ pub(crate) fn row(seconds: &[Second], others: &[Meter], memory: &str) -> Row {
         if let (Some(&game), Some(&committed)) = (columns.get(1), columns.get(5)) {
             ram = ram.max(game);
             commit = commit.max(committed);
+        }
+        if let (Some(&own), Some(&shared)) = (columns.get(8), columns.get(9)) {
+            card_memory = card_memory.max(own);
+            card_shared = card_shared.max(shared);
         }
     }
     Row {
@@ -334,6 +345,8 @@ pub(crate) fn row(seconds: &[Second], others: &[Meter], memory: &str) -> Row {
         }),
         ram,
         commit,
+        card_memory,
+        card_shared,
     }
 }
 
@@ -360,13 +373,15 @@ pub(crate) fn median(rows: &[Row]) -> Row {
         drains: column(|row| row.drains),
         ram: column(|row| row.ram),
         commit: column(|row| row.commit),
+        card_memory: column(|row| row.card_memory),
+        card_shared: column(|row| row.card_shared),
     }
 }
 
 /// `row` as a line of the table, named `name`.
 fn shown(name: &str, row: &Row) -> String {
     format!(
-        "{name}\n  {} s: fps {:.1} (p10 {:.1}); frame ms median {:.1}, p95 {:.1}, p99 {:.1}, longest {:.1}; over 50 ms {}, over 100 ms {}; preparing {:.1} ms a frame (write watch {:.1}, refreshes {:.1}); card {:.1} ms, copying back {:.1} ms, idle {:.1} ms; drains {:.2} a frame; RAM {:.0} MiB, commit {:.0} MiB",
+        "{name}\n  {} s: fps {:.1} (p10 {:.1}); frame ms median {:.1}, p95 {:.1}, p99 {:.1}, longest {:.1}; over 50 ms {}, over 100 ms {}; preparing {:.1} ms a frame (write watch {:.1}, refreshes {:.1}); card {:.1} ms, copying back {:.1} ms, idle {:.1} ms; drains {:.2} a frame; RAM {:.0} MiB, commit {:.0} MiB; card memory {:.0} MiB, the PC's for the card {:.0} MiB",
         row.seconds,
         row.fps,
         row.fps_p10,
@@ -384,7 +399,9 @@ fn shown(name: &str, row: &Row) -> String {
         row.idle,
         row.drains,
         row.ram,
-        row.commit
+        row.commit,
+        row.card_memory,
+        row.card_shared
     )
 }
 
@@ -525,13 +542,19 @@ mod tests {
 
     /// The window counts from the presses' start; each second's rate is
     /// its frames over the time since the line before; the row takes the
-    /// medians, the 10th percentile, the longest, the sums and the peaks.
+    /// medians, the 10th percentile, the longest, the sums and the peaks,
+    /// card memory among them where the samples have it.
     #[test]
     fn makes_a_row_of_a_window() {
         let (seconds, others) = window(&log(), (2.0, 8.0)).unwrap();
         assert_eq!(seconds.len(), 6);
-        let memory = "seconds,game_ws_mib,game_private_mib,launcher_ws_mib,launcher_private_mib,committed_mib,free_commit_mib\n0,100,50,10,5,20000,30000\n10,9000,8000,10,5,41000,10000\n";
+        let earlier = "seconds,game_ws_mib,game_private_mib,launcher_ws_mib,launcher_private_mib,committed_mib,free_commit_mib\n0,100,50,10,5,20000,30000\n";
+        assert!(row(&seconds, &others, earlier).card_memory.abs() < 1e-9);
+        let memory = "seconds,game_ws_mib,game_private_mib,launcher_ws_mib,launcher_private_mib,committed_mib,free_commit_mib,game_in_front,game_card_mib,game_card_shared_mib\n0,100,50,10,5,20000,30000,1,700,90\n10,9000,8000,10,5,41000,10000,1,6900,350\n20,8000,8000,10,5,39000,12000,0,6100,410\n";
         let made = row(&seconds, &others, memory);
+        assert!(
+            (made.card_memory - 6900.0).abs() < 1e-9 && (made.card_shared - 410.0).abs() < 1e-9
+        );
         assert!((made.fps - 25.0).abs() < 1e-9);
         assert!((made.fps_p10 - 10.0).abs() < 1e-9);
         assert!((made.median - 40.0).abs() < 1e-9 && (made.p95 - 41.0).abs() < 1e-9);

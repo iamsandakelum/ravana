@@ -13,8 +13,8 @@
 //! a scene's runs; `ravana-bench join`, the spec build's cached programs
 //! beside this translator's and the old one's, for gate M1; `ravana-bench
 //! count`, both sides' DXIL instruction counts for gate M1; and
-//! `ravana-bench sample` and `ravana-bench shot`, a game run's memory, focus
-//! and window seen from outside its processes.
+//! `ravana-bench sample` and `ravana-bench shot`, a game run's memory, card
+//! memory, focus and window seen from outside its processes.
 
 #![allow(
     clippy::print_stdout,
@@ -22,6 +22,7 @@
     reason = "command line tool"
 )]
 
+mod card_memory;
 mod corpus;
 mod count;
 mod frames;

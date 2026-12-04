@@ -5,9 +5,10 @@
 //! file>` writes a row every 10 s: the seconds since it started, the
 //! working set and private commit of the game and of its launcher, whose
 //! Windows ids the harness writes to the ids file as `game launcher`, the
-//! system's commit and its free commit, all in MiB, and whether the game's
-//! window is the foreground window; it ends after the seconds or when the
-//! stop file appears. `ravana-bench shot <out.png> <id>` saves the client
+//! system's commit and its free commit, all in MiB, whether the game's
+//! window is the foreground window, and the card memory the game holds, of
+//! the card's own and of the PC's, in MiB; it ends after the seconds or when
+//! the stop file appears. `ravana-bench shot <out.png> <id>` saves the client
 //! area of the largest visible window of the process with Windows id `id`,
 //! as Windows composes it.
 
@@ -33,6 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
+use crate::card_memory::CardMemory;
 use crate::picture::Picture;
 
 /// How often a sample is taken.
@@ -81,8 +83,8 @@ fn ids(text: &str) -> [u32; 2] {
 }
 
 /// One sample's row, `seconds` after the start, of the game and launcher
-/// with Windows ids `ids`.
-fn row(seconds: u64, [game, launcher]: [u32; 2]) -> String {
+/// with Windows ids `ids`, the game's card memory read through `card`.
+fn row(seconds: u64, [game, launcher]: [u32; 2], card: Option<&CardMemory>) -> String {
     let (game_memory, launcher_memory) = (memory_of(game), memory_of(launcher));
     let (committed, free) = memory::status().map_or((0, 0), |status| {
         (
@@ -91,14 +93,17 @@ fn row(seconds: u64, [game, launcher]: [u32; 2]) -> String {
         )
     });
     let in_front = u8::from(game != 0 && front() == game);
+    let [own, shared] = card.map_or([0, 0], |card| card.of(game));
     format!(
-        "{seconds},{},{},{},{},{},{},{in_front}",
+        "{seconds},{},{},{},{},{},{},{in_front},{},{}",
         game_memory.working_set / MIB,
         game_memory.private / MIB,
         launcher_memory.working_set / MIB,
         launcher_memory.private / MIB,
         committed / MIB,
-        free / MIB
+        free / MIB,
+        own / MIB,
+        shared / MIB
     )
 }
 
@@ -115,14 +120,19 @@ pub(crate) fn sample(args: &[String]) -> Result<()> {
     let seconds: u64 = seconds.parse().context("the seconds are a whole number")?;
     let (out, stop, ids_file) = (Path::new(out), Path::new(stop), Path::new(ids_file));
     let mut text = String::from(
-        "seconds,game_ws_mib,game_private_mib,launcher_ws_mib,launcher_private_mib,committed_mib,free_commit_mib,game_in_front\n",
+        "seconds,game_ws_mib,game_private_mib,launcher_ws_mib,launcher_private_mib,committed_mib,free_commit_mib,game_in_front,game_card_mib,game_card_shared_mib\n",
     );
     std::fs::write(out, &text).with_context(|| format!("writing {}", out.display()))?;
+    let card = CardMemory::open();
     let started = Instant::now();
     let going = || started.elapsed().as_secs() < seconds && !stop.exists();
     while going() {
         let told = ids(&std::fs::read_to_string(ids_file).unwrap_or_default());
-        let _ = writeln!(text, "{}", row(started.elapsed().as_secs(), told));
+        let _ = writeln!(
+            text,
+            "{}",
+            row(started.elapsed().as_secs(), told, card.as_ref())
+        );
         std::fs::write(out, &text).with_context(|| format!("writing {}", out.display()))?;
         let next = Instant::now() + EVERY;
         while Instant::now() < next && going() {
@@ -252,20 +262,22 @@ pub(crate) fn shot(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ids, row};
+    use super::{CardMemory, ids, row};
 
     /// The ids file reads as `game launcher`, missing or unreadable ones 0;
-    /// a row of no processes has their figures 0 and the system's commit.
+    /// a row of no processes has their figures 0, card memory too, and the
+    /// system's commit.
     #[test]
     fn reads_ids_and_makes_rows() {
         assert_eq!(ids("123 456\n"), [123, 456]);
         assert_eq!(ids("123"), [123, 0]);
         assert_eq!(ids("x 7"), [0, 7]);
-        let made = row(20, [0, 0]);
+        let card = CardMemory::open();
+        let made = row(20, [0, 0], card.as_ref());
         let columns: Vec<&str> = made.split(',').collect();
-        assert_eq!(columns.len(), 8);
+        assert_eq!(columns.len(), 10);
         assert_eq!(&columns[..5], &["20", "0", "0", "0", "0"]);
         assert!(columns[5].parse::<u64>().unwrap() > 0);
-        assert_eq!(columns[7], "0");
+        assert_eq!(&columns[7..], &["0", "0", "0"]);
     }
 }
