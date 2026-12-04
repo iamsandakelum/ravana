@@ -121,15 +121,7 @@ impl Lowered {
         program: &native::Program,
         name: &str,
     ) {
-        let options = Options {
-            host: HostFacts {
-                float_forms: NVIDIA,
-                widest_wave: NVIDIA_WAVE,
-                ..HostFacts::default()
-            },
-            switches: LowerSwitches::default(),
-            ladder: LadderSwitches::default(),
-        };
+        let options = card_options();
         count_water(self, data, program, &options);
         let outcome = std::panic::catch_unwind(|| translate_ranked(data, &options));
         let (translated, rung) = match outcome {
@@ -213,9 +205,23 @@ fn count_water(lowered: &mut Lowered, data: &[u8], program: &native::Program, op
     }
 }
 
+/// What the translation is told of this machine's card, an NVIDIA one:
+/// its float forms and waves of 32 lanes, the switches at their defaults.
+pub(crate) fn card_options() -> Options {
+    Options {
+        host: HostFacts {
+            float_forms: NVIDIA,
+            widest_wave: NVIDIA_WAVE,
+            ..HostFacts::default()
+        },
+        switches: LowerSwitches::default(),
+        ladder: LadderSwitches::default(),
+    }
+}
+
 /// The size of the PC program the old translator makes of the native
 /// program at `index` of the container `data`; none where it does not.
-fn old_size(data: &[u8], index: usize) -> Option<u64> {
+pub(crate) fn old_size(data: &[u8], index: usize) -> Option<u64> {
     let container = Container::parse(data).ok()?;
     let read = |tag: Tag| container.part(tag).map(Signature::parse).transpose();
     let signatures = Signatures {
