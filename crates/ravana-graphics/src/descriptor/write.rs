@@ -1,0 +1,274 @@
+//! Writing views, samplers and targets at descriptor handles. A view or
+//! sampler becomes a record naming it, and the card side of a
+//! shader-visible heap holding the handle follows. A render-target or
+//! depth view becomes a target record of 40 bytes: tag, whether the title
+//! described it, the resource and the six description words; targets
+//! have no card side of their own. Handle 0 writes nothing.
+
+use std::ffi::c_void;
+
+use super::heap;
+use super::record::{self, DEPTH_TAG, TARGET_TAG, VIEW_TAG};
+use super::table;
+use super::view::TitleView;
+
+/// A target record as it lies at its handle.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TargetRecord {
+    /// The render-target or depth tag.
+    pub tag: u32,
+    /// 1 when the title described the view.
+    pub described: u32,
+    /// The resource object.
+    pub resource: u64,
+    /// The view's description in the PC's layout; zeros when not given.
+    pub words: [u32; 6],
+}
+
+/// Writes the record naming `view` at `handle` and makes the card side
+/// follow; nothing for handle 0.
+///
+/// # Safety
+///
+/// `handle` is 0 or a descriptor slot.
+unsafe fn put(handle: usize, view: TitleView) {
+    if handle == 0 {
+        return;
+    }
+    let words = table::encode(view);
+    unsafe { record::write(handle, VIEW_TAG, words) };
+    heap::follow(handle);
+}
+
+/// The `N` words at `words`, when it is not null.
+///
+/// # Safety
+///
+/// `words` is null or `N` readable words.
+unsafe fn given<const N: usize>(words: *const [u32; N]) -> Option<[u32; N]> {
+    (!words.is_null()).then(|| unsafe { words.read_unaligned() })
+}
+
+/// `CreateConstantBufferView(description, handle)`, device slot 0x88: a
+/// whole constant view of the address and size the description gives;
+/// nothing without one.
+///
+/// # Safety
+///
+/// `description` is null or four words; `handle` is 0 or a slot.
+pub unsafe extern "system" fn constant(
+    _device: *mut c_void,
+    description: *const [u32; 4],
+    handle: usize,
+) {
+    let Some(words) = (unsafe { given(description) }) else {
+        return;
+    };
+    let view = TitleView::Constant {
+        address: u64::from(words[1]) << 32 | u64::from(words[0]),
+        size: words[2],
+    };
+    unsafe { put(handle, view) };
+}
+
+/// `CreateShaderResourceView(resource, description, handle)`, device slot
+/// 0x90: the resource may be none and the description absent.
+///
+/// # Safety
+///
+/// `description` is null or ten words; `handle` is 0 or a slot.
+pub unsafe extern "system" fn shader_resource(
+    _device: *mut c_void,
+    resource: *mut c_void,
+    description: *const [u32; 10],
+    handle: usize,
+) {
+    let view = TitleView::Resource {
+        resource: resource.expose_provenance(),
+        description: unsafe { given(description) },
+    };
+    unsafe { put(handle, view) };
+}
+
+/// `CreateUnorderedAccessView(resource, counter, description, handle)`,
+/// device slot 0x98.
+///
+/// # Safety
+///
+/// `description` is null or ten words; `handle` is 0 or a slot.
+pub unsafe extern "system" fn unordered(
+    _device: *mut c_void,
+    resource: *mut c_void,
+    counter: *mut c_void,
+    description: *const [u32; 10],
+    handle: usize,
+) {
+    let view = TitleView::Unordered {
+        resource: resource.expose_provenance(),
+        counter: counter.expose_provenance(),
+        description: unsafe { given(description) },
+    };
+    unsafe { put(handle, view) };
+}
+
+/// `CreateSampler(description, handle)`, device slot 0xb0: a sampler in
+/// the PC's description; nothing without one.
+///
+/// # Safety
+///
+/// `description` is null or thirteen words; `handle` is 0 or a slot.
+pub unsafe extern "system" fn sampler(
+    _device: *mut c_void,
+    description: *const [u32; 13],
+    handle: usize,
+) {
+    if let Some(words) = unsafe { given(description) } {
+        unsafe { put(handle, TitleView::PcSampler(words)) };
+    }
+}
+
+/// `CreateSamplerX(description, handle)`, device slot 0x1e8: a sampler in
+/// the console's description; nothing without one.
+///
+/// # Safety
+///
+/// `description` is null or 27 words; `handle` is 0 or a slot.
+pub unsafe extern "system" fn console_sampler(
+    _device: *mut c_void,
+    description: *const [u32; 27],
+    handle: usize,
+) {
+    if let Some(words) = unsafe { given(description) } {
+        unsafe { put(handle, TitleView::ConsoleSampler(words)) };
+    }
+}
+
+/// A view of placed memory, unordered when `unordered`; nothing when
+/// either description is absent.
+///
+/// # Safety
+///
+/// `resource` is null or 14 words; `description` is null or 16 words;
+/// `handle` is 0 or a slot.
+unsafe fn placed(
+    unordered: bool,
+    resource: *const [u32; 14],
+    description: *const [u32; 16],
+    handle: usize,
+) {
+    let (Some(resource), Some(view)) = (unsafe { given(resource) }, unsafe { given(description) })
+    else {
+        return;
+    };
+    let view = TitleView::Placed {
+        unordered,
+        resource,
+        view,
+    };
+    unsafe { put(handle, view) };
+}
+
+/// The placed shader-resource view, device slot 0x230.
+///
+/// # Safety
+///
+/// `resource` is null or 14 words; `description` is null or 16 words;
+/// `handle` is 0 or a slot.
+pub unsafe extern "system" fn placed_resource(
+    _device: *mut c_void,
+    resource: *const [u32; 14],
+    description: *const [u32; 16],
+    handle: usize,
+) {
+    unsafe { placed(false, resource, description, handle) };
+}
+
+/// The placed unordered-access view, device slot 0x238.
+///
+/// # Safety
+///
+/// `resource` is null or 14 words; `description` is null or 16 words;
+/// `handle` is 0 or a slot.
+pub unsafe extern "system" fn placed_unordered(
+    _device: *mut c_void,
+    resource: *const [u32; 14],
+    description: *const [u32; 16],
+    handle: usize,
+) {
+    unsafe { placed(true, resource, description, handle) };
+}
+
+/// Writes a target record with `tag` at `handle`; nothing for handle 0.
+///
+/// # Safety
+///
+/// `description` is null or six words; `handle` is 0 or a 40-byte slot.
+unsafe fn target(tag: u32, resource: *mut c_void, description: *const [u32; 6], handle: usize) {
+    if handle == 0 {
+        return;
+    }
+    let words = unsafe { given(description) };
+    let record = TargetRecord {
+        tag,
+        described: u32::from(words.is_some()),
+        resource: resource.expose_provenance() as u64,
+        words: words.unwrap_or_default(),
+    };
+    let at = std::ptr::with_exposed_provenance_mut::<TargetRecord>(handle);
+    unsafe { at.write_unaligned(record) };
+}
+
+/// `CreateRenderTargetView(resource, description, handle)`, device slot
+/// 0xa0.
+///
+/// # Safety
+///
+/// `description` is null or six words; `handle` is 0 or a 40-byte slot.
+pub unsafe extern "system" fn render_target(
+    _device: *mut c_void,
+    resource: *mut c_void,
+    description: *const [u32; 6],
+    handle: usize,
+) {
+    unsafe { target(TARGET_TAG, resource, description, handle) };
+}
+
+/// `CreateDepthStencilView(resource, description, handle)`, device slot
+/// 0xa8.
+///
+/// # Safety
+///
+/// `description` is null or six words; `handle` is 0 or a 40-byte slot.
+pub unsafe extern "system" fn depth(
+    _device: *mut c_void,
+    resource: *mut c_void,
+    description: *const [u32; 6],
+    handle: usize,
+) {
+    unsafe { target(DEPTH_TAG, resource, description, handle) };
+}
+
+/// The target record at `handle` with `tag`, when there is one.
+///
+/// # Safety
+///
+/// `handle` is 0 or 40 readable bytes.
+pub unsafe fn target_record(handle: usize, tag: u32) -> Option<TargetRecord> {
+    if handle == 0 {
+        return None;
+    }
+    let at = std::ptr::with_exposed_provenance::<TargetRecord>(handle);
+    let record = unsafe { at.read_unaligned() };
+    (record.tag == tag).then_some(record)
+}
+
+/// The view the record at `handle` names, when there is one.
+///
+/// # Safety
+///
+/// `handle` is 0 or twelve readable bytes.
+pub unsafe fn view_at(handle: usize) -> Option<TitleView> {
+    let (i, g) = unsafe { record::read(handle, VIEW_TAG) }?;
+    table::decode(i, g)
+}

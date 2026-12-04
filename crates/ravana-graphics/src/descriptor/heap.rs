@@ -1,0 +1,333 @@
+//! The title's descriptor heaps. A heap's slots lie at the title's
+//! placement address when it gives one of the heap's exact size, else in
+//! zeroed memory of Ravana's own, 64-byte aligned. Shader-visible heaps of
+//! views or samplers are in a registry the writers of descriptors look
+//! them up in; their card side is made at first use, and slots written
+//! before it exists wait for it in the heap's pending list.
+
+use std::alloc::Layout;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError, RwLock};
+
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12DescriptorHeap, ID3D12DeviceChild, ID3D12Object, ID3D12Pageable,
+};
+use windows::core::{GUID, Interface};
+
+use super::{SAMPLERS, VIEWS, increment};
+use crate::object::{
+    self, Answers, E_INVALIDARG, E_OUTOFMEMORY, Kind, Object, Table, unwritten_slots,
+};
+
+/// The alignment of a heap's own memory.
+const ALIGNMENT: usize = 64;
+
+/// The flag of a shader-visible heap.
+const SHADER_VISIBLE: u32 = 1;
+
+/// The shader-visible heaps of views or samplers: start, end and the heap
+/// object.
+static REGISTRY: RwLock<Vec<(usize, usize, usize)>> = RwLock::new(Vec::new());
+
+/// Whether slots waiting for a card side were said.
+static WAITING_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether a placed shader-visible heap was said.
+static UNWATCHED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Slots written before the heap's card side exists, each once.
+#[derive(Debug, Default)]
+pub struct Pending {
+    /// The slots, in the order first written.
+    slots: Vec<u32>,
+    /// A bit per slot: whether it is in `slots`.
+    marked: Vec<u64>,
+}
+
+impl Pending {
+    /// Notes `slot`, once.
+    fn note(&mut self, slot: u32) {
+        let word = usize::try_from(slot / 64).unwrap_or(usize::MAX);
+        if self.marked.len() <= word {
+            self.marked.resize(word + 1, 0);
+        }
+        let bit = 1_u64 << (slot % 64);
+        if let Some(marks) = self.marked.get_mut(word)
+            && *marks & bit == 0
+        {
+            *marks |= bit;
+            self.slots.push(slot);
+        }
+    }
+}
+
+/// A title descriptor heap.
+#[repr(C)]
+#[derive(Debug)]
+pub struct DescriptorHeap {
+    /// The title's description: kind, count, flags, node mask.
+    description: [u32; 4],
+    /// The address of slot 0.
+    start: usize,
+    /// Its own memory's layout, when it is not placed.
+    own: Option<Layout>,
+    /// Whether it is a shader-visible heap of views or samplers.
+    visible: bool,
+    /// Slots written before its card side exists.
+    pending: Mutex<Pending>,
+}
+
+impl Answers for DescriptorHeap {
+    const KIND: Kind = Kind::DescriptorHeap;
+    const IDS: &'static [GUID] = &[
+        ID3D12DescriptorHeap::IID,
+        ID3D12Pageable::IID,
+        ID3D12DeviceChild::IID,
+        ID3D12Object::IID,
+    ];
+}
+
+impl DescriptorHeap {
+    /// The bytes between its slots.
+    pub const fn increment(&self) -> u32 {
+        increment(self.description[0])
+    }
+
+    /// Its slots.
+    pub const fn count(&self) -> u32 {
+        self.description[1]
+    }
+
+    /// The address of slot 0.
+    pub const fn start(&self) -> usize {
+        self.start
+    }
+
+    /// The slot at `handle`, when it lies in the heap.
+    pub fn slot(&self, handle: usize) -> Option<u32> {
+        let step = usize::try_from(self.increment())
+            .ok()
+            .filter(|&step| step > 0)?;
+        let slot = u32::try_from(handle.checked_sub(self.start)? / step).ok()?;
+        (slot < self.count()).then_some(slot)
+    }
+
+    /// The handle of `slot`, when the heap has it.
+    pub fn handle(&self, slot: u32) -> Option<usize> {
+        if slot >= self.count() {
+            return None;
+        }
+        let offset = usize::try_from(u64::from(slot) * u64::from(self.increment())).ok()?;
+        self.start.checked_add(offset)
+    }
+
+    /// The slots written before its card side exists, in order.
+    pub fn pending(&self) -> Vec<u32> {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .slots
+            .clone()
+    }
+
+    /// Notes slots `first` on, `count` of them at most to the heap's end,
+    /// as waiting for the card side, said once.
+    fn wait(&self, first: u32, count: u32) {
+        if !WAITING_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", "the card's side of descriptor heaps is not written yet: slots written wait for it");
+        }
+        let end = first.saturating_add(count).min(self.count());
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        for slot in first..end {
+            pending.note(slot);
+        }
+    }
+}
+
+impl Drop for DescriptorHeap {
+    /// Takes it out of the registry and gives its own memory back.
+    fn drop(&mut self) {
+        if self.visible {
+            let object = Object::<Self>::address_of(self);
+            REGISTRY
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|&(_, _, heap)| heap != object);
+        }
+        if let Some(layout) = self.own {
+            let memory = std::ptr::with_exposed_provenance_mut(self.start);
+            unsafe { std::alloc::dealloc(memory, layout) };
+        }
+    }
+}
+
+/// `GetDesc`: the description written through `out` when it is not null,
+/// and `out`, as the PC returns structures.
+///
+/// # Safety
+///
+/// `this` is a live heap; `out` is null or room for four words.
+unsafe extern "system" fn description(this: *mut c_void, out: *mut [u32; 4]) -> *mut [u32; 4] {
+    let heap = unsafe { Object::<DescriptorHeap>::state(this) };
+    if !out.is_null() {
+        unsafe { out.write_unaligned(heap.description) };
+    }
+    out
+}
+
+/// The CPU and GPU start, alike: the address of slot 0, in a register.
+///
+/// # Safety
+///
+/// `this` is a live heap.
+unsafe extern "system" fn start(this: *mut c_void) -> usize {
+    unsafe { Object::<DescriptorHeap>::state(this) }.start
+}
+
+/// The heaps' table.
+static TABLE: Table = Table({
+    let mut slots = object::table(
+        unwritten_slots!(Kind::DescriptorHeap),
+        object::query::<DescriptorHeap> as *const (),
+        object::release::<DescriptorHeap> as *const (),
+    );
+    slots[7] = object::get_device::<DescriptorHeap> as *const ();
+    slots[8] = description as *const ();
+    slots[9] = start as *const ();
+    slots[10] = start as *const ();
+    slots
+});
+
+/// The placement address and size a newer title puts after the
+/// description, zeros when they cannot be read.
+///
+/// # Safety
+///
+/// `description` points at a description.
+unsafe fn placement(description: *const [u32; 4]) -> (u64, u64) {
+    let after = description.addr() + 16;
+    let read = |at: usize| ravana_sys::probe::read_u64(at).unwrap_or(0);
+    (read(after), read(after + 8))
+}
+
+/// `CreateDescriptorHeap(description, iid, out)`, device slot 0x70: a
+/// heap of the description's kind and count, at least one slot; placed at
+/// the title's address when it gives a placement of exactly the heap's
+/// size; invalid for no description, an unknown kind or a placement that
+/// runs past the end of memory.
+///
+/// # Safety
+///
+/// `description` is null or a description; `iid` is null or an id; `out`
+/// is null or room for a pointer.
+pub unsafe extern "system" fn create(
+    _device: *mut c_void,
+    description: *const [u32; 4],
+    iid: *const GUID,
+    out: *mut *mut c_void,
+) -> i32 {
+    if description.is_null() {
+        return E_INVALIDARG;
+    }
+    let words = unsafe { description.read_unaligned() };
+    let step = u64::from(increment(words[0]));
+    if step == 0 {
+        return E_INVALIDARG;
+    }
+    let bytes = step * u64::from(words[1].max(1));
+    let Ok(size) = usize::try_from(bytes) else {
+        return E_INVALIDARG;
+    };
+    let (address, placed_size) = unsafe { placement(description) };
+    let placed = address != 0 && placed_size == bytes;
+    let (start, own) = if placed {
+        let Some(start) = usize::try_from(address)
+            .ok()
+            .filter(|start| start.checked_add(size).is_some())
+        else {
+            return E_INVALIDARG;
+        };
+        (start, None)
+    } else {
+        let Ok(layout) = Layout::from_size_align(size, ALIGNMENT) else {
+            return E_INVALIDARG;
+        };
+        let memory = unsafe { std::alloc::alloc_zeroed(layout) };
+        if memory.is_null() {
+            return E_OUTOFMEMORY;
+        }
+        (memory.expose_provenance(), Some(layout))
+    };
+    let visible = words[2] & SHADER_VISIBLE != 0 && matches!(words[0], VIEWS | SAMPLERS);
+    if placed && visible && !UNWATCHED_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", "the title's own writes into a placed shader-visible descriptor heap are not watched yet");
+    }
+    let heap = DescriptorHeap {
+        description: words,
+        start,
+        own,
+        visible,
+        pending: Mutex::new(Pending::default()),
+    };
+    let made = Object::boxed(&TABLE, heap);
+    if visible {
+        REGISTRY
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((start, start + size, made.expose_provenance()));
+    }
+    unsafe { object::give::<DescriptorHeap>(made, iid, out) }
+}
+
+/// Makes the card side follow a write at `handle`: in the first
+/// registered heap holding it, the slot waits for the card side.
+pub fn follow(handle: usize) {
+    let registry = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    let Some(&(_, _, heap)) = registry
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&handle))
+    else {
+        return;
+    };
+    let heap = unsafe { Object::<DescriptorHeap>::state(std::ptr::with_exposed_provenance(heap)) };
+    if let Some(slot) = heap.slot(handle) {
+        heap.wait(slot, 1);
+    }
+}
+
+/// Makes the card side follow a write of `count` slots from `first`,
+/// `step` bytes apart: as one range when it lies inside one registered
+/// heap of that increment from a slot's start, else slot by slot.
+pub fn follow_range(first: usize, count: u32, step: u32) {
+    match count {
+        0 => return,
+        1 => return follow(first),
+        _ => {}
+    }
+    let bytes = usize::try_from(u64::from(count) * u64::from(step)).unwrap_or(usize::MAX);
+    let end = first.saturating_add(bytes);
+    let registry = REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    let mut found = registry
+        .iter()
+        .filter(|&&(start, stop, _)| start < end && first < stop);
+    if let (Some(&(start, stop, heap)), None) = (found.next(), found.next())
+        && start <= first
+        && end <= stop
+    {
+        let heap =
+            unsafe { Object::<DescriptorHeap>::state(std::ptr::with_exposed_provenance(heap)) };
+        if heap.increment() == step
+            && let Some(slot) = heap.slot(first)
+            && heap.handle(slot) == Some(first)
+        {
+            heap.wait(slot, count);
+            return;
+        }
+    }
+    drop(registry);
+    for index in 0..count {
+        let offset = usize::try_from(u64::from(index) * u64::from(step)).unwrap_or(0);
+        follow(first.wrapping_add(offset));
+    }
+}

@@ -6,12 +6,11 @@
 //! graphics crate does not write yet: each fails, said once.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
-use crate::com::{E_FAIL, E_INVALIDARG, S_OK};
+use crate::com::{E_INVALIDARG, S_OK};
 
 /// `IID_ID3D12Device`, the interface id the graphics layer creates
 /// devices by, as its 16 bytes.
@@ -38,10 +37,6 @@ pub struct VirtualMemory {
     /// Out: the highest graphics address.
     highest: u64,
 }
-
-/// The root-signature entry points the title called, each warned of once:
-/// serializing, serializing a versioned one, and making a deserializer.
-static ROOT_SIGNATURES_CALLED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 
 /// The address of the device interface id the title imports as data.
 pub fn device_iid() -> usize {
@@ -134,51 +129,6 @@ unsafe extern "system" fn create_device(
     unsafe { ravana_graphics::device::create(adapter, parameters, iid.cast(), out) }
 }
 
-/// A root-signature entry point the graphics crate does not write yet,
-/// numbered `index` and named `name`: warned of the first time, and
-/// failed.
-fn root_signatures_unwritten(index: usize, name: &'static str) -> i32 {
-    let called = ROOT_SIGNATURES_CALLED
-        .get(index)
-        .is_none_or(|called| called.swap(true, Ordering::Relaxed));
-    if !called {
-        tracing::warn!(target: "d3d12", export = name, "the title called a root-signature entry point Ravana has not written");
-    }
-    E_FAIL
-}
-
-/// `D3D12SerializeRootSignature(description, version, blob out, error
-/// out)`: not written yet.
-extern "system" fn serialize(
-    _description: *const c_void,
-    _version: u32,
-    _blob: *mut *mut c_void,
-    _error: *mut *mut c_void,
-) -> i32 {
-    root_signatures_unwritten(0, "D3D12SerializeRootSignature")
-}
-
-/// `D3D12SerializeVersionedRootSignature(description, blob out, error
-/// out)`: not written yet.
-extern "system" fn serialize_versioned(
-    _description: *const c_void,
-    _blob: *mut *mut c_void,
-    _error: *mut *mut c_void,
-) -> i32 {
-    root_signatures_unwritten(1, "D3D12SerializeVersionedRootSignature")
-}
-
-/// `D3D12CreateRootSignatureDeserializer(data, size, iid, deserializer
-/// out)`: not written yet.
-extern "system" fn create_deserializer(
-    _data: *const c_void,
-    _size: usize,
-    _iid: *const c_void,
-    _out: *mut *mut c_void,
-) -> i32 {
-    root_signatures_unwritten(2, "D3D12CreateRootSignatureDeserializer")
-}
-
 /// The graphics entry points, and the device interface id as data.
 pub fn exports() -> Vec<(&'static str, usize)> {
     vec![
@@ -189,15 +139,15 @@ pub fn exports() -> Vec<(&'static str, usize)> {
         ("D3D12XboxCreateDevice", create_device as *const () as usize),
         (
             "D3D12SerializeRootSignature",
-            serialize as *const () as usize,
+            ravana_graphics::descriptor::signature::serialize as *const () as usize,
         ),
         (
             "D3D12SerializeVersionedRootSignature",
-            serialize_versioned as *const () as usize,
+            ravana_graphics::descriptor::signature::serialize_versioned as *const () as usize,
         ),
         (
             "D3D12CreateRootSignatureDeserializer",
-            create_deserializer as *const () as usize,
+            ravana_graphics::descriptor::signature::create_deserializer as *const () as usize,
         ),
         ("IID_ID3D12Device", device_iid()),
     ]
@@ -227,22 +177,36 @@ mod tests {
         assert!(unsafe { configure_virtual_memory(std::ptr::null_mut()) } < 0);
     }
 
-    /// The root-signature entry points the graphics crate does not write
-    /// yet fail, every time.
+    /// The root-signature entry points the title imports are the graphics
+    /// crate's: a missing description or blob is refused as invalid.
     #[test]
-    fn root_signatures_fail_for_now() {
-        for _ in 0..2 {
-            let failed = super::serialize(
-                std::ptr::null(),
-                1,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-            assert_eq!(failed, crate::com::E_FAIL);
-        }
-        let failed =
-            super::create_deserializer(std::ptr::null(), 0, std::ptr::null(), std::ptr::null_mut());
-        assert_eq!(failed, crate::com::E_FAIL);
+    fn root_signatures_go_to_graphics() {
+        type Serialize = unsafe extern "system" fn(
+            *const std::ffi::c_void,
+            u32,
+            *mut *mut std::ffi::c_void,
+            *mut *mut std::ffi::c_void,
+        ) -> i32;
+        type Deserializer = unsafe extern "system" fn(
+            *const std::ffi::c_void,
+            usize,
+            *const std::ffi::c_void,
+            *mut *mut std::ffi::c_void,
+        ) -> i32;
+        let bound = imports::ravana("d3d12_xs.dll", "D3D12SerializeRootSignature").unwrap();
+        let serialize = unsafe { std::mem::transmute::<usize, Serialize>(bound) };
+        let null = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { serialize(std::ptr::null(), 1, null, null) },
+            crate::com::E_INVALIDARG
+        );
+        let bound =
+            imports::ravana("d3d12_xs.dll", "D3D12CreateRootSignatureDeserializer").unwrap();
+        let deserializer = unsafe { std::mem::transmute::<usize, Deserializer>(bound) };
+        assert_eq!(
+            unsafe { deserializer(std::ptr::null(), 4, std::ptr::null(), null) },
+            crate::com::E_INVALIDARG
+        );
     }
 
     /// Case 8.9.1: `IID_ID3D12Device` binds to the 16 bytes of the device

@@ -262,9 +262,11 @@ impl Resource {
 }
 
 impl Drop for Resource {
-    /// Gives its memory back: a committed block to the title's allocator
-    /// with the same attributes, a placed resource's reference to its heap.
+    /// Lets the views naming it go, then gives its memory back: a
+    /// committed block to the title's allocator with the same attributes,
+    /// a placed resource's reference to its heap.
     fn drop(&mut self) {
+        crate::descriptor::table::released(Object::<Self>::address_of(self));
         match self.backing {
             Backing::Committed {
                 address,
