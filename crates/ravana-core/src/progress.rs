@@ -676,11 +676,12 @@ impl Progress {
         self.shared.errors.fetch_add(count, Ordering::Relaxed);
     }
 
-    /// Ends the work as `ending` says: on a console the last frame stays,
-    /// drawn as a sheet, never cut, with the ending's rows in place of the
-    /// lines. The ending's rows and footer as lines, for standard output
-    /// when it is not the panel's console.
+    /// Ends the work as `ending` says: any stage still running fails, and
+    /// on a console the last frame stays, drawn as a sheet, never cut, with
+    /// the ending's rows in place of the lines. The ending's rows and footer
+    /// as lines, for standard output when it is not the panel's console.
     pub fn end(mut self, ending: Ending) -> Vec<String> {
+        self.fail_running();
         let now = Instant::now();
         let mut lines: Vec<String> = ending
             .blocks
@@ -711,6 +712,15 @@ impl Progress {
         self.stop(Last::Erase);
     }
 
+    /// Marks every stage still running failed.
+    fn fail_running(&self) {
+        for stage in &self.shared.stages {
+            if stage.state() == State::Running {
+                stage.fail();
+            }
+        }
+    }
+
     /// Leaves the last frame, the lines as they are.
     fn keep(&mut self) {
         let rows = self.shared.lines.iter().map(|line| line.row()).collect();
@@ -739,11 +749,7 @@ impl Drop for Progress {
         if self.ended {
             return;
         }
-        for stage in &self.shared.stages {
-            if stage.state() == State::Running {
-                stage.fail();
-            }
-        }
+        self.fail_running();
         self.keep();
     }
 }
@@ -1042,6 +1048,12 @@ fn live(row: &Row, inner: usize, palette: &Palette) -> Vec<String> {
             vec![panel::item_row(*mark, text, detail, inner, palette)]
         }
         Row::Text(pieces) => vec![panel::fit(pieces, inner, palette)],
+        Row::Line(line) => vec![panel::spread(
+            &line.text,
+            &[quiet(line.detail.clone())],
+            inner,
+            palette,
+        )],
     }
 }
 
@@ -1164,6 +1176,13 @@ fn flat(row: &Row) -> Vec<Piece> {
         } => marked(mark, format!(" {field:>FIELD$}  {text}"), detail),
         Row::Item { mark, text, detail } => marked(mark, format!(" {text}"), detail),
         Row::Text(pieces) => pieces.clone(),
+        Row::Line(line) => {
+            let mut pieces = line.text.clone();
+            if !line.detail.is_empty() {
+                pieces.push(quiet(format!("  {}", line.detail)));
+            }
+            pieces
+        }
     }
 }
 
@@ -1711,7 +1730,8 @@ mod tests {
     }
 
     /// Work that stops while a stage runs marks the stage failed, with how
-    /// far it got, and the title's words take the failed tone.
+    /// far it got, whether it is dropped or ended with the error's row, and
+    /// the title's words take the failed tone.
     #[test]
     fn early_error_marks_the_stage() {
         let (progress, captured) = told(&[SHADERS, PIPELINES], Glyphs::Rounded);
@@ -1723,6 +1743,22 @@ mod tests {
             last.starts_with("× pipelines   0 of 28,164 built · stopped after "),
             "{last}"
         );
+        let (progress, captured) = told(&[PIPELINES], Glyphs::Rounded);
+        progress.stage(0).begin(10);
+        progress.error(1);
+        let ending = progress.end(Ending::new(Vec::new()).block(vec![Row::status(
+            Mark::Failed,
+            "stopped",
+            vec![plain("the game's image did not answer")],
+        )]));
+        let lines = captured.lines();
+        let last = lines.last().unwrap();
+        assert!(
+            last.starts_with("× pipelines   0 of 10 built · stopped after "),
+            "{last}"
+        );
+        assert_eq!(ending[0], "× stopped     the game's image did not answer");
+        assert_eq!(ending[1], "0:00 taken · 1 error");
         let shared = warm_sample(Instant::now());
         shared.stages[2].fail();
         assert!(

@@ -177,7 +177,9 @@ fn unwinding_three_nested_helpers() {
 
 /// Case 8.4.4: what lies at an address, as reports say it: a reserved
 /// page, read-only, guard and no-access pages, a released range, address
-/// 0, the highest address and code in an image.
+/// 0, the highest address and code in an image. A released page may be
+/// taken again at once by another test's thread, so it is tried afresh a
+/// few times.
 #[test]
 fn addresses_are_described() {
     ravana_sys::safe::install();
@@ -189,9 +191,15 @@ fn addresses_are_described() {
     assert_eq!(crash::describe(guard), "guard-page protected");
     let no_access = vm::allocate(None, 0x1000, COMMIT_RESERVE, 0x01, Placement::ANYWHERE).unwrap();
     assert_eq!(crash::describe(no_access), "PAGE_NOACCESS");
-    let released = vm::allocate(None, 0x1000, COMMIT_RESERVE, 0x04, Placement::ANYWHERE).unwrap();
-    unsafe { vm::free(released, 0, RELEASE) }.unwrap();
-    assert_eq!(crash::describe(released), "unmapped");
+    let released = (0..8).find_map(|_| {
+        let page = vm::allocate(None, 0x1000, COMMIT_RESERVE, 0x04, Placement::ANYWHERE).unwrap();
+        unsafe { vm::free(page, 0, RELEASE) }.unwrap();
+        (crash::describe(page) == "unmapped").then_some(page)
+    });
+    assert!(
+        released.is_some(),
+        "a released page read as mapped eight times over: other threads took it each time"
+    );
     assert_eq!(crash::describe(0), "unmapped");
     assert_eq!(crash::describe(usize::MAX), "beyond the address space");
     let code = crash::describe(addresses_are_described as *const () as usize);

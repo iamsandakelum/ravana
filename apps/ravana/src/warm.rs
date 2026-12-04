@@ -25,10 +25,26 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use ravana_core::Config;
-use ravana_core::panel::Surface;
-use ravana_core::progress::{self, Line, Progress, Spec, Stage, Tone, Unit};
+use ravana_core::panel::{Mark, Piece, Surface};
+use ravana_core::progress::{self, Ending, Line, Progress, Spec, Stage, Tone, Unit};
+use ravana_core::sheet::{Row, Sheet};
+use ravana_d3d::probe::DriverVersion;
+use ravana_sys::console::Stream;
 
 use crate::run::Prepared;
+use crate::stopped::{KEY, Shown};
+
+/// The warm, in its views' titles.
+const WORDS: &str = "warming pipelines";
+
+/// What the live panel's footer says while the warm runs.
+const STOPPING: &str = "Ctrl+C here stops; the next warm goes on";
+
+/// What the last frame's footer says of the next warm.
+const NEXT: &str = "the next warm builds only what is new";
+
+/// What a warm with nothing to build says of building again.
+const AGAIN: &str = "ravana warm --again builds them all again";
 
 /// The warm's stages, as its live panel shows them: the shaders
 /// translated, the pack read and the pipelines built.
@@ -135,84 +151,282 @@ pub(crate) struct Options {
     pub(crate) early: bool,
 }
 
-/// What a warm did.
-#[derive(Debug, Default)]
+/// What a warm did, or found it had no need to do.
+#[derive(Debug, Default, PartialEq, Eq)]
 struct Outcome {
     /// Whether it had anything to build.
     started: bool,
-    /// The pack's records.
+    /// The records it took in: every record of the pack, or those earlier
+    /// play asked for with those built before.
     total: u64,
-    /// Those built or refused before.
+    /// Those of them built or refused before.
     before: u64,
     /// Those built now.
     built: u64,
-    /// Those the PC has no pipeline for, or the game makes another way.
+    /// Those the PC has no pipeline for, or the game makes another way,
+    /// found now.
     refused: u64,
-    /// Those set aside for ending their process.
+    /// Those set aside now for ending their process.
     set_aside: u64,
-    /// How long it took.
-    taken: Duration,
+    /// Those of them an earlier warm set aside.
+    earlier: u64,
     /// The physical memory builds took at their most, in whole MiB rounded
     /// down, sorted; a share is told as under the MiB above its value.
     memory: Vec<u32>,
 }
 
 impl Outcome {
-    /// What it did, in one line.
-    fn summary(&self) -> String {
-        let ready = progress::grouped(self.before + self.built + self.refused);
-        let total = progress::grouped(self.total);
-        if !self.started {
-            let mut summary =
-                format!("Pipelines: {ready} of {total} ready for this game, driver and card.");
-            if self.set_aside > 0 {
-                let _ = write!(
-                    summary,
-                    " {} were set aside earlier when their build process failed; `ravana warm --again` builds them again.",
-                    progress::grouped(self.set_aside)
-                );
-            }
-            return summary;
-        }
-        let mut summary = format!(
-            "Pipelines: {} built, {} refused, {} set aside in {}; {ready} of {total} ready.",
-            progress::grouped(self.built),
-            progress::grouped(self.refused),
-            progress::grouped(self.set_aside),
-            progress::duration(self.taken)
-        );
-        if let Some(&most) = self.memory.last() {
-            let at = |share: usize| {
-                let mib = self.memory[(self.memory.len() - 1) * share / 100];
-                progress::bytes((u64::from(mib) + 1) << 20)
-            };
-            let _ = write!(
-                summary,
-                " Memory a build took: half took under {}, 99 in 100 under {}, the most {}.",
-                at(50),
-                at(99),
-                progress::bytes(u64::from(most) << 20)
+    /// The records ready for this game, driver and card.
+    const fn ready(&self) -> u64 {
+        self.before + self.built + self.refused
+    }
+
+    /// The records not given out yet, which the next warm goes on with.
+    const fn left(&self) -> u64 {
+        self.total
+            .saturating_sub(self.ready() + self.set_aside + self.earlier)
+    }
+
+    /// What it did, as rows: how many are ready, or that none were left to
+    /// build, then those set aside and the memory builds took.
+    fn rows(&self) -> Vec<Row> {
+        let first = if self.started {
+            self.ready_row()
+        } else {
+            self.nothing_row()
+        };
+        std::iter::once(first)
+            .chain(self.aside_row())
+            .chain(self.memory_row())
+            .collect()
+    }
+
+    /// The row of a warm that ran: how many of its records are ready, and
+    /// that the next warm goes on when some were not given out; or, with
+    /// none taken in, that earlier play named none.
+    fn ready_row(&self) -> Row {
+        if self.total == 0 {
+            return Row::status(
+                Mark::Info,
+                "ready",
+                vec![
+                    quiet("none named by earlier play: "),
+                    plain("ravana warm --all"),
+                    quiet(" builds every one"),
+                ],
             );
         }
-        summary
+        let mark = if self.ready() >= self.total {
+            Mark::Done
+        } else {
+            Mark::Info
+        };
+        let mut text = vec![
+            plain(self.part()),
+            quiet(" ready for this game, driver and card"),
+        ];
+        if self.left() > 0 {
+            text.push(quiet(" · the next warm goes on"));
+        }
+        Row::status(mark, "ready", text)
+    }
+
+    /// The gauge of a warm that found nothing to build: how many of the
+    /// pack's records are ready.
+    fn nothing_row(&self) -> Row {
+        let mark = if self.ready() >= self.total {
+            Mark::Done
+        } else {
+            Mark::Info
+        };
+        let fraction = if self.total == 0 {
+            1.0
+        } else {
+            share(self.ready(), self.total)
+        };
+        Row::gauge(
+            mark,
+            "pipelines",
+            fraction,
+            vec![plain(self.part()), quiet(" ready · none to build")],
+        )
+    }
+
+    /// The ready records of all it took in: 2,526 of 2,526.
+    fn part(&self) -> String {
+        progress::part(Unit::Items, self.ready(), self.total)
+    }
+
+    /// The row of the records set aside, now or by an earlier warm, when
+    /// there are any.
+    fn aside_row(&self) -> Option<Row> {
+        let count = |count: u64| plain(progress::grouped(count));
+        let text = match (self.set_aside, self.earlier) {
+            (0, 0) => return None,
+            (now, 0) => vec![count(now), quiet(" failed in this warm")],
+            (0, earlier) => vec![count(earlier), quiet(" failed in an earlier warm")],
+            (now, earlier) => vec![
+                count(now),
+                quiet(" failed in this warm and "),
+                count(earlier),
+                quiet(" in an earlier one"),
+            ],
+        };
+        Some(Row::status(Mark::Warning, "set aside", text))
+    }
+
+    /// The row of the memory builds took, when any was measured: under
+    /// what half and 99 in 100 of them stayed, and the most.
+    fn memory_row(&self) -> Option<Row> {
+        let &most = self.memory.last()?;
+        let under = |share: usize| {
+            let mib = self.memory[(self.memory.len() - 1) * share / 100];
+            plain(progress::bytes((u64::from(mib) + 1) << 20))
+        };
+        Some(Row::status(
+            Mark::Info,
+            "memory",
+            vec![
+                quiet("half under "),
+                under(50),
+                quiet(" · 99 in 100 under "),
+                under(99),
+                quiet(" · most "),
+                plain(progress::bytes(u64::from(most) << 20)),
+            ],
+        ))
     }
 }
 
+/// `part` over `whole`, at most one.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "counts are far below 2^52, the bar is coarse"
+)]
+fn share(part: u64, whole: u64) -> f64 {
+    (part as f64 / whole as f64).min(1.0)
+}
+
+/// `text`, plain.
+fn plain(text: impl Into<String>) -> Piece {
+    (Tone::Plain, text.into())
+}
+
+/// `text`, quiet.
+fn quiet(text: impl Into<String>) -> Piece {
+    (Tone::Quiet, text.into())
+}
+
+/// The graphics card the pipelines are built on, as Windows names it.
+#[derive(Debug, Clone)]
+struct Card {
+    /// Its name.
+    name: String,
+    /// Its driver's version, when Windows gives one.
+    driver: Option<DriverVersion>,
+}
+
+impl Card {
+    /// The card Ravana runs the game on.
+    fn preferred() -> Self {
+        let (name, driver) = ravana_d3d::probe::preferred_adapter()
+            .unwrap_or_else(|_| (String::from("no graphics card"), None));
+        Self { name, driver }
+    }
+}
+
+/// What a warm's views show above its work: the game's build and the
+/// console on the title's right, and the card and its driver in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Face {
+    /// The build and the console.
+    context: String,
+    /// The card and its driver.
+    card: String,
+}
+
+impl Face {
+    /// The face of a warm of `game`, imitating the console `config` names,
+    /// on `card`.
+    fn of(config: &Config, game: &Prepared, card: &Card) -> Self {
+        Self {
+            context: format!(
+                "{} · {}",
+                crate::words::build(&game.build),
+                config.console.name()
+            ),
+            card: crate::words::card(&card.name, card.driver),
+        }
+    }
+
+    /// The header's rows: the card and its driver.
+    fn header(&self) -> Vec<(&'static str, Vec<Piece>)> {
+        vec![("graphics", crate::words::facts(&self.card))]
+    }
+}
+
+/// What a warm came to.
+#[derive(Debug)]
+enum Warmed {
+    /// Nothing was left to build: what it found, and its face.
+    Nothing(Outcome, Face),
+    /// The work was done: what it did, and its ending as lines for
+    /// standard output.
+    Done(Outcome, Vec<String>),
+}
+
+impl Warmed {
+    /// What it found or did.
+    const fn outcome(&self) -> &Outcome {
+        match self {
+            Self::Nothing(outcome, _) | Self::Done(outcome, _) => outcome,
+        }
+    }
+}
+
+/// The sheet of a warm that found nothing to build, as `outcome` says,
+/// under `face`.
+fn nothing_sheet(outcome: &Outcome, face: &Face) -> Sheet {
+    face.header()
+        .into_iter()
+        .fold(
+            Sheet::new(WORDS).context(&face.context),
+            |sheet, (label, value)| sheet.label(label, value),
+        )
+        .block(outcome.rows())
+        .footer(vec![plain("nothing to build")], AGAIN)
+}
+
 /// `ravana warm`: builds the pipelines not yet built for the game on this
-/// PC, with a live panel unless `plain` asks for lines; news of the cache
-/// is a row before it.
+/// PC, with a live panel unless `plain` asks for lines, whose last frame
+/// says what it did; the rows of that go to standard output unless the
+/// frame shows them there already. News of the cache is a row before it; a
+/// warm with nothing to build prints a sheet on standard output instead.
+/// The frame of a warm stopped by an error says that a key closes the
+/// window when Ravana has its console to itself, `alone`.
 ///
 /// # Errors
 ///
 /// Returns an error when the game cannot be prepared, its pack cannot be
-/// read, or its image cannot build pipelines.
-pub(crate) fn command(config: &Config, options: Options, plain: bool) -> Result<ExitCode> {
+/// read, or its image cannot build pipelines; one the panel showed as
+/// [`Shown`].
+pub(crate) fn command(
+    config: &Config,
+    options: Options,
+    plain: bool,
+    alone: bool,
+) -> Result<ExitCode> {
     let game = crate::run::prepare_game(config)?;
     if let Some((mark, text)) = game.renewed.row() {
         crate::terminal::note(mark, &text, plain);
     }
-    let outcome = warm(config, &game, options, plain)?;
-    println!("{}", outcome.summary());
+    let surface = crate::terminal::live(plain);
+    match warm(config, &game, options, surface, alone)? {
+        Warmed::Nothing(outcome, face) => {
+            crate::terminal::print(&nothing_sheet(&outcome, &face), Stream::Output, plain)?;
+        }
+        Warmed::Done(_, lines) => crate::terminal::result(&lines, &surface, plain)?,
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -231,9 +445,10 @@ pub(crate) enum Ahead {
 }
 
 /// Before `ravana run` starts the game: builds the pipelines not yet built
-/// for it, on a console only, where the panel shows it. A warm that cannot
-/// go on is told of, unless `quiet`, and the game starts all the same;
-/// what the warm did, when it ran.
+/// for it, on a console only, where the panel shows it. Unless `quiet`, a
+/// warm told in lines ends with its rows, and one that cannot go on and
+/// whose panel did not show why is told of; the game starts all the same.
+/// What the warm did, when it ran.
 pub(crate) fn before_play(config: &Config, game: &Prepared, quiet: bool) -> Option<Ahead> {
     if !std::io::stderr().is_terminal() {
         return None;
@@ -242,20 +457,30 @@ pub(crate) fn before_play(config: &Config, game: &Prepared, quiet: bool) -> Opti
         early: true,
         ..Options::default()
     };
-    match warm(config, game, early, false) {
-        Ok(outcome) => {
-            if outcome.started && !quiet {
-                eprintln!("{}\n", outcome.summary());
+    let surface = crate::terminal::live(false);
+    match warm(config, game, early, surface, false) {
+        Ok(warmed) => {
+            if let (false, Warmed::Done(_, lines), Surface::Lines { glyphs }) =
+                (quiet, &warmed, surface)
+            {
+                for line in lines {
+                    eprintln!("{}", glyphs.draw(line));
+                }
             }
+            let outcome = warmed.outcome();
             Some(Ahead::Ready {
-                ready: outcome.before + outcome.built + outcome.refused,
+                ready: outcome.ready(),
                 total: outcome.total,
             })
         }
         Err(error) => {
-            if !quiet {
-                eprintln!(
-                    "Pipelines were not built ahead: {error:#}. They are built while the game plays.\n"
+            if !quiet && error.downcast_ref::<Shown>().is_none() {
+                crate::terminal::note(
+                    Mark::Warning,
+                    &format!(
+                        "pipelines were not built ahead: {error:#} · they are built as the game asks"
+                    ),
+                    false,
                 );
             }
             Some(Ahead::Failed)
@@ -326,6 +551,9 @@ struct Shared<'a> {
     reserved: AtomicU64,
     /// The panel's stage of records.
     stage: Arc<Stage>,
+    /// The panel, which counts the records refused and set aside as
+    /// warnings.
+    panel: &'a Progress,
     /// Ends the processes with this one.
     group: ravana_sys::process::Group,
     /// Processes in a row that ended without telling of a record.
@@ -379,10 +607,14 @@ impl Shared<'_> {
     }
 
     /// Records what became of `record`, which took `ms` milliseconds and
-    /// `mib` of memory at its most; a slow build's time is kept by its key.
+    /// `mib` of memory at its most; a slow build's time is kept by its key,
+    /// and a refusal counts as a warning.
     fn told(&self, record: usize, ms: u32, mib: u32, outcome: &str, rest: &str) {
         lock(&self.memory).push(mib);
         let built = outcome == "built";
+        if !built {
+            self.panel.warn(1);
+        }
         if built
             && ms >= SLOW_MS
             && let Some(key) = self
@@ -405,8 +637,8 @@ impl Shared<'_> {
     }
 
     /// What the warm did: `shown` records on the panel, `before` of them
-    /// built before, since `began`.
-    fn outcome(&self, shown: u64, before: u64, began: Instant) -> Outcome {
+    /// built before and `earlier` set aside by an earlier warm.
+    fn outcome(&self, shown: u64, before: u64, earlier: u64) -> Outcome {
         let mut memory = std::mem::take(&mut *lock(&self.memory));
         memory.sort_unstable();
         Outcome {
@@ -416,17 +648,55 @@ impl Shared<'_> {
             built: self.built.load(Ordering::Relaxed),
             refused: self.refused.load(Ordering::Relaxed),
             set_aside: self.set_aside.load(Ordering::Relaxed),
-            taken: began.elapsed(),
+            earlier,
             memory,
         }
     }
 
-    /// Sets `record` aside for `why`.
+    /// Sets `record` aside for `why`, counting it as a warning.
     fn set_aside(&self, record: usize, why: &str) {
         self.set_aside.fetch_add(1, Ordering::Relaxed);
         self.left.fetch_sub(1, Ordering::Relaxed);
         self.stage.advance(1);
+        self.panel.warn(1);
         let _ = writeln!(lock(&self.bad), "{} {record} {why}", self.fingerprint);
+    }
+
+    /// What the panel's lines tell of the workers now.
+    fn tally(&self) -> Tally {
+        Tally {
+            built: self.built.load(Ordering::Relaxed),
+            queued: self.left.load(Ordering::Relaxed),
+            refused: self.refused.load(Ordering::Relaxed),
+            set_aside: self.set_aside.load(Ordering::Relaxed),
+            slots: lock(&self.slots).clone(),
+        }
+    }
+}
+
+/// What the panel's lines tell of the workers: the records built, queued,
+/// refused and set aside so far, and what each worker is doing.
+#[derive(Debug, Clone, Default)]
+struct Tally {
+    /// Records built.
+    built: u64,
+    /// Records not yet told of.
+    queued: u64,
+    /// Records refused.
+    refused: u64,
+    /// Records set aside.
+    set_aside: u64,
+    /// What each worker is doing.
+    slots: Vec<Slot>,
+}
+
+impl Tally {
+    /// Nothing done yet, by `jobs` workers none of which has begun.
+    fn idle(jobs: usize) -> Self {
+        Self {
+            slots: vec![Slot::Idle; jobs],
+            ..Self::default()
+        }
     }
 }
 
@@ -435,109 +705,214 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Builds the pipelines not yet built for `game` on this PC, showing them
-/// on a live panel when there is a console and `plain` does not ask for
-/// lines.
+/// Builds the pipelines not yet built for `game` on this PC, on a live
+/// panel on `surface` when it is a console, else told in lines; the panel
+/// is left with the rows of what the warm did, or with the error that
+/// stopped it, whose hint says that a key closes the window when `alone`.
+/// A warm with nothing to build starts no panel.
 ///
 /// # Errors
 ///
 /// Returns an error when the pack cannot be read or written, or the image
-/// cannot build pipelines.
-fn warm(config: &Config, game: &Prepared, options: Options, plain: bool) -> Result<Outcome> {
+/// cannot build pipelines; one a panel on a console showed as [`Shown`].
+fn warm(
+    config: &Config,
+    game: &Prepared,
+    options: Options,
+    surface: Surface,
+    alone: bool,
+) -> Result<Warmed> {
     let archive = game.game_dir.join(ARCHIVE);
     let pack = pack_path(config, &archive)?;
     let derived = derived_path(config, &pack);
     let played =
         std::fs::read(&derived).map_or(0, |bytes| ravana_shader::pack::derived::count(&bytes));
-    let (card, fingerprint) = fingerprint(game, &pack);
+    let card = Card::preferred();
+    let face = Face::of(config, game, &card);
+    let fingerprint = fingerprint(game, &pack, &card);
     let folder = config.cache_dir().join("pipelines");
     config.create_dir(&folder)?;
-    let ((marks_path, bad_path), (done, bad)) = marks_of(&folder, &fingerprint, options.again);
+    let (marks, (done, bad)) = marks_of(&folder, &fingerprint, options.again);
     let known = read_header(&pack)
         .ok()
         .and_then(|header| ravana_shader::pack::record_counts(&header).ok());
     if let Some((graphics, compute)) = known {
         let total = graphics + compute + played;
         if (0..total).all(|record| done.contains(&record) || bad.contains(&record)) {
-            return Ok(Outcome {
+            let outcome = Outcome {
                 total: total as u64,
                 before: (0..total).filter(|record| done.contains(record)).count() as u64,
-                set_aside: (0..total)
+                earlier: (0..total)
                     .filter(|record| !done.contains(record) && bad.contains(record))
                     .count() as u64,
                 ..Outcome::default()
-            });
+            };
+            return Ok(Warmed::Nothing(outcome, face));
         }
     }
-    let began = Instant::now();
-    let panel = Progress::start(
-        "warming pipelines",
-        &card,
-        Vec::new(),
-        &STAGES,
-        2,
-        surface(plain),
-    );
-    crate::shaders::keep_all(&archive, &config.cache_dir(), &panel.stage(0))?;
-    ready_pack(&archive, &pack, known.is_some(), &panel.stage(1))?;
-    let header = read_header(&pack)?;
-    let (graphics, compute) = ravana_shader::pack::record_counts(&header)
-        .with_context(|| format!("reading {}", pack.display()))?;
-    let total = graphics + compute + played;
-    let pending: Vec<usize> = (0..total)
-        .filter(|record| !done.contains(record) && !bad.contains(record))
-        .collect();
-    let before = (0..total).filter(|record| done.contains(record)).count() as u64;
-    let stage = panel.stage(2);
-    stage.tell_tenths();
-    stage.begin(total as u64);
-    stage.reach((total - pending.len()) as u64);
+    let progress = Progress::start(WORDS, &face.context, face.header(), &STAGES, 2, surface);
+    progress.hint(STOPPING);
     let jobs = jobs(options.jobs);
-    let shared = Shared {
-        game,
+    let lines = [progress.line(0), progress.line(1)];
+    show(&Tally::idle(jobs), &lines);
+    let work = Work {
         config,
-        pack: &pack,
-        derived: &derived,
-        queue: Mutex::new(VecDeque::new()),
-        slots: Mutex::new(vec![Slot::Idle; jobs]),
-        running: AtomicUsize::new(0),
-        built: AtomicU64::new(0),
-        refused: AtomicU64::new(0),
-        set_aside: AtomicU64::new(0),
-        left: AtomicU64::new(pending.len() as u64),
-        memory: Mutex::new(Vec::new()),
-        fingerprint: fingerprint.clone(),
-        marks: Mutex::new(append(&marks_path, options.again)?),
-        bad: Mutex::new(append(&bad_path, options.again)?),
-        slow: Mutex::new(append(&folder.join(SLOW_FILE), false)?),
-        keys: OnceLock::new(),
-        heavy: OnceLock::new(),
-        reserved: AtomicU64::new(0),
-        stage: Arc::clone(&stage),
-        group: ravana_sys::process::Group::new().context("grouping the build processes")?,
-        fruitless: AtomicUsize::new(0),
-        failed: Mutex::new(None),
-        handed: AtomicUsize::new(0),
-        most: options.most.unwrap_or(usize::MAX),
-        until: options.limit.map(|limit| Instant::now() + limit),
-    };
-    let keys = greet(&shared, graphics + compute)?;
-    let shown = line_up(
-        &shared,
-        pending,
-        (&keys, graphics + compute),
-        (before, total),
+        game,
+        archive,
+        pack,
+        derived,
+        played,
+        fingerprint,
+        folder,
+        marks,
+        done,
+        bad,
+        known: known.is_some(),
+        jobs,
         options,
-    );
-    run_workers(&shared, &[panel.line(0), panel.line(1)], jobs);
-    if let Some(why) = lock(&shared.failed).take() {
-        stage.fail();
-        drop(panel);
-        bail!(why);
+    };
+    match work.build(&progress, &lines) {
+        Ok(outcome) => {
+            let lines = progress.end(Ending::new(outcome.rows()).hint(NEXT));
+            Ok(Warmed::Done(outcome, lines))
+        }
+        Err(error) => {
+            progress.error(1);
+            let stopped = Ending::new(Vec::new())
+                .block(vec![crate::stopped::row(&format!("{error:#}"))])
+                .hint(if alone { KEY } else { "" });
+            let _ = progress.end(stopped);
+            Err(if matches!(surface, Surface::Console { .. }) {
+                anyhow::Error::new(Shown(error))
+            } else {
+                error
+            })
+        }
     }
-    stage.finish();
-    let _ = panel.finish();
-    Ok(shared.outcome(shown, before, began))
+}
+
+/// A warm under way: the game and Ravana's configuration, the archive, its
+/// pack unpacked and the pipelines play derived from it, what the marks of
+/// built records hold for and where they are kept, the records built or set
+/// aside before, and what was asked.
+struct Work<'a> {
+    /// Ravana's configuration.
+    config: &'a Config,
+    /// The game.
+    game: &'a Prepared,
+    /// The game's shader archive.
+    archive: PathBuf,
+    /// Where its pack is kept unpacked.
+    pack: PathBuf,
+    /// Where the game's runs keep the pipelines they derived.
+    derived: PathBuf,
+    /// How many those are.
+    played: usize,
+    /// What the records are built for, which their marks start with.
+    fingerprint: String,
+    /// The cache's pipelines folder.
+    folder: PathBuf,
+    /// The files the marks of built and set-aside records go in.
+    marks: (PathBuf, PathBuf),
+    /// The records built before.
+    done: HashSet<usize>,
+    /// The records set aside before.
+    bad: HashSet<usize>,
+    /// Whether the pack is unpacked already.
+    known: bool,
+    /// Processes building at once.
+    jobs: usize,
+    /// What was asked.
+    options: Options,
+}
+
+impl Work<'_> {
+    /// Translates the shaders, unpacks the pack and builds the records on
+    /// `progress`, keeping its `lines` up to date while the workers build;
+    /// what it did.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the archive or the pack cannot be read or
+    /// written, or the image cannot build pipelines.
+    fn build(&self, progress: &Progress, lines: &[Arc<Line>; 2]) -> Result<Outcome> {
+        crate::shaders::keep_all(&self.archive, &self.config.cache_dir(), &progress.stage(0))?;
+        ready_pack(&self.archive, &self.pack, self.known, &progress.stage(1))?;
+        let header = read_header(&self.pack)?;
+        let (graphics, compute) = ravana_shader::pack::record_counts(&header)
+            .with_context(|| format!("reading {}", self.pack.display()))?;
+        let total = graphics + compute + self.played;
+        let pending: Vec<usize> = (0..total)
+            .filter(|record| !self.done.contains(record) && !self.bad.contains(record))
+            .collect();
+        let before = (0..total)
+            .filter(|record| self.done.contains(record))
+            .count() as u64;
+        let earlier = if self.options.all {
+            (0..total)
+                .filter(|record| !self.done.contains(record) && self.bad.contains(record))
+                .count() as u64
+        } else {
+            0
+        };
+        let stage = progress.stage(2);
+        stage.tell_tenths();
+        stage.begin(total as u64);
+        stage.reach((total - pending.len()) as u64);
+        let (marks, bad) = &self.marks;
+        let shared = Shared {
+            game: self.game,
+            config: self.config,
+            pack: &self.pack,
+            derived: &self.derived,
+            queue: Mutex::new(VecDeque::new()),
+            slots: Mutex::new(vec![Slot::Idle; self.jobs]),
+            running: AtomicUsize::new(0),
+            built: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+            set_aside: AtomicU64::new(0),
+            left: AtomicU64::new(pending.len() as u64),
+            memory: Mutex::new(Vec::new()),
+            fingerprint: self.fingerprint.clone(),
+            marks: Mutex::new(append(marks, self.options.again)?),
+            bad: Mutex::new(append(bad, self.options.again)?),
+            slow: Mutex::new(append(&self.folder.join(SLOW_FILE), false)?),
+            keys: OnceLock::new(),
+            heavy: OnceLock::new(),
+            reserved: AtomicU64::new(0),
+            stage: Arc::clone(&stage),
+            panel: progress,
+            group: ravana_sys::process::Group::new().context("grouping the build processes")?,
+            fruitless: AtomicUsize::new(0),
+            failed: Mutex::new(None),
+            handed: AtomicUsize::new(0),
+            most: self.options.most.unwrap_or(usize::MAX),
+            until: self.options.limit.map(|limit| Instant::now() + limit),
+        };
+        let keys = greet(&shared, graphics + compute)?;
+        let shown = line_up(
+            &shared,
+            pending,
+            (&keys, graphics + compute),
+            (before, total),
+            self.options,
+        );
+        run_workers(&shared, lines, self.jobs);
+        if let Some(why) = lock(&shared.failed).take() {
+            bail!(why);
+        }
+        let outcome = shared.outcome(shown, before, earlier);
+        stage.reach(outcome.built);
+        if outcome.set_aside > 0 {
+            stage.short(&format!(
+                "{} set aside",
+                progress::grouped(outcome.set_aside)
+            ));
+        } else {
+            stage.finish();
+        }
+        Ok(outcome)
+    }
 }
 
 /// Puts `pending` in the queue of `shared` in the order earlier play and
@@ -584,7 +959,8 @@ fn scope(
 }
 
 /// Shows on `stage` the pack of the archive at `archive` kept at `pack`:
-/// unpacked now unless it is `kept` already.
+/// unpacked now unless it is `kept` already, when its size is what an
+/// earlier warm kept.
 ///
 /// # Errors
 ///
@@ -593,10 +969,7 @@ fn ready_pack(archive: &Path, pack: &Path, kept: bool, stage: &Stage) -> Result<
     if !kept {
         return unpack(archive, pack, stage);
     }
-    let size = std::fs::metadata(pack).map_or(0, |meta| meta.len());
-    stage.begin(size);
-    stage.reach(size);
-    stage.finish();
+    stage.kept(std::fs::metadata(pack).map_or(0, |meta| meta.len()));
     Ok(())
 }
 
@@ -620,22 +993,16 @@ fn run_workers(shared: &Shared<'_>, lines: &[Arc<Line>; 2], jobs: usize) {
             .collect();
         scope.spawn(|| {
             while !over.load(Ordering::Acquire) {
-                show(shared, lines);
+                show(&shared.tally(), lines);
                 std::thread::park_timeout(LINES_EVERY);
             }
-            show(shared, lines);
+            show(&shared.tally(), lines);
         });
         for worker in workers {
             let _ = worker.join();
         }
         over.store(true, Ordering::Release);
     });
-}
-
-/// The surface of the live panel on standard error: a console, or lines
-/// when there is none or `plain` asks for them.
-fn surface(plain: bool) -> Surface {
-    crate::terminal::live(plain)
 }
 
 /// Where the pack of the archive at `archive` is kept unpacked: in Ravana's
@@ -724,13 +1091,13 @@ fn read_header(pack: &Path) -> Result<Vec<u8>> {
     Ok(header)
 }
 
-/// The card the pipelines are built on, in words, and what the marks of
-/// built ones hold for: the translator, the card and its driver, the
-/// program the driver keeps them for, and the pack, as 16 hex digits.
-fn fingerprint(game: &Prepared, pack: &Path) -> (String, String) {
-    let (name, driver) = ravana_d3d::probe::preferred_adapter()
-        .unwrap_or_else(|_| (String::from("no graphics card"), None));
-    let driver = driver.map_or_else(String::new, |driver| driver.to_string());
+/// What the marks of records built on `card` for `game`'s pack at `pack`
+/// hold for: the translator, the card and its driver, the program the
+/// driver keeps them for, and the pack, as 16 hex digits.
+fn fingerprint(game: &Prepared, pack: &Path, card: &Card) -> String {
+    let driver = card
+        .driver
+        .map_or_else(String::new, |driver| driver.to_string());
     let program = game.image.to_string_lossy().to_lowercase();
     let pack = pack
         .file_name()
@@ -738,7 +1105,7 @@ fn fingerprint(game: &Prepared, pack: &Path) -> (String, String) {
     let translator = ravana_shader::fingerprint();
     let parts = [
         translator.as_str(),
-        name.as_str(),
+        card.name.as_str(),
         driver.as_str(),
         program.as_str(),
         pack.as_str(),
@@ -748,12 +1115,7 @@ fn fingerprint(game: &Prepared, pack: &Path) -> (String, String) {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    let card = if driver.is_empty() {
-        name
-    } else {
-        format!("{name} · driver {driver}")
-    };
-    (card, format!("{hash:016x}"))
+    format!("{hash:016x}")
 }
 
 /// The files under `folder` the marks of built and set-aside records go
@@ -1292,30 +1654,41 @@ fn work(shared: &Shared<'_>, index: usize) {
     shared.slot(index, Slot::Idle);
 }
 
-/// Brings the panel's `lines` up to date: the counts, and what each
-/// worker is doing.
-fn show(shared: &Shared<'_>, lines: &[Arc<Line>; 2]) {
-    let quiet = |text: &str| (Tone::Quiet, text.to_owned());
+/// Brings the panel's `lines` up to date with `tally`: the counts, and
+/// what each worker is doing.
+fn show(tally: &Tally, lines: &[Arc<Line>; 2]) {
+    let commit = ravana_sys::memory::status()
+        .ok()
+        .map(|status| status.commit_available);
+    let [counts, workers] = tally_rows(tally, commit, Instant::now());
+    lines[0].set(counts);
+    lines[1].set(workers);
+}
+
+/// The panel's two lines for `tally` at `now`: the records built, queued,
+/// refused and set aside, then a cell for each worker, how many build,
+/// those waiting for memory, the slowest build at hand and the `commit`
+/// left, when known.
+fn tally_rows(tally: &Tally, commit: Option<u64>, now: Instant) -> [Vec<Piece>; 2] {
     let count = |tone: Tone, value: u64| {
         let tone = if value == 0 { Tone::Plain } else { tone };
         (tone, progress::grouped(value))
     };
-    lines[0].set(vec![
+    let counts = vec![
         quiet("built "),
-        count(Tone::Done, shared.built.load(Ordering::Relaxed)),
+        count(Tone::Done, tally.built),
         quiet(" · queued "),
-        count(Tone::Plain, shared.left.load(Ordering::Relaxed)),
+        count(Tone::Plain, tally.queued),
         quiet(" · refused "),
-        count(Tone::Warning, shared.refused.load(Ordering::Relaxed)),
+        count(Tone::Warning, tally.refused),
         quiet(" · set aside "),
-        count(Tone::Failed, shared.set_aside.load(Ordering::Relaxed)),
-    ]);
-    let slots = lock(&shared.slots).clone();
-    let now = Instant::now();
+        count(Tone::Failed, tally.set_aside),
+    ];
+    let slots = &tally.slots;
     let mut pieces = vec![quiet("workers ")];
     let mut busy = 0;
     let mut slowest: Option<(usize, Duration)> = None;
-    for slot in &slots {
+    for slot in slots {
         let (tone, glyph) = match *slot {
             Slot::Idle => (Tone::Quiet, progress::EMPTY),
             Slot::Memory => (Tone::Warning, progress::EMPTY),
@@ -1356,18 +1729,25 @@ fn show(shared: &Shared<'_>, lines: &[Arc<Line>; 2]) {
             ),
         ));
     }
-    if let Ok(status) = ravana_sys::memory::status() {
-        pieces.push(quiet(" · free memory "));
-        pieces.push((Tone::Plain, progress::bytes(status.commit_available)));
+    if let Some(commit) = commit {
+        pieces.push(quiet(" · "));
+        pieces.push(plain(progress::bytes(commit)));
+        pieces.push(quiet(" of commit left"));
     }
-    lines[1].set(pieces);
+    [counts, pieces]
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
+    use std::time::Instant;
 
-    use super::{CHUNK, Order, Outcome, crashed, fits, runs};
+    use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Piece, WIDEST, visible_width};
+    use ravana_core::sheet::Row;
+
+    use super::{
+        CHUNK, Face, Order, Outcome, Slot, Tally, crashed, fits, nothing_sheet, runs, tally_rows,
+    };
 
     /// Records fall into runs in their order, none longer than a process
     /// takes.
@@ -1465,63 +1845,169 @@ mod tests {
         assert!(!crashed(None));
     }
 
-    /// The summary counts what was built and what is ready.
+    /// The rows of `outcome` as lines.
+    fn lines(outcome: &Outcome) -> Vec<String> {
+        outcome.rows().iter().flat_map(Row::lines).collect()
+    }
+
+    /// The text of `pieces`, without their tones.
+    fn text(pieces: &[Piece]) -> String {
+        pieces.iter().map(|(_, text)| text.as_str()).collect()
+    }
+
+    /// What a warm did reads as rows: how many are ready, that the next
+    /// warm goes on when some were not given out, those set aside now and
+    /// earlier, and the memory builds took; a warm earlier play named
+    /// nothing for says so, and one with nothing to build has a gauge of
+    /// what is ready.
     #[test]
-    fn sums_up() {
-        let outcome = Outcome {
+    fn outcome_rows() {
+        let done = Outcome {
             started: true,
-            total: 84_663,
-            before: 40_000,
-            built: 44_000,
-            refused: 600,
-            set_aside: 63,
-            taken: std::time::Duration::from_secs(462),
-            memory: Vec::new(),
+            total: 2_526,
+            before: 1_186,
+            built: 1_340,
+            memory: [vec![0; 60], vec![20; 40], vec![1_126]].concat(),
+            ..Outcome::default()
         };
         assert_eq!(
-            outcome.summary(),
-            "Pipelines: 44,000 built, 600 refused, 63 set aside in 7:42; 84,600 of 84,663 ready."
+            lines(&done),
+            [
+                "√ ready       2,526 of 2,526 ready for this game, driver and card",
+                "» memory      half under 1.0 MiB · 99 in 100 under 21.0 MiB · most 1.1 GiB",
+            ]
         );
         let measured = Outcome {
             memory: (1..=100).collect(),
-            ..outcome
-        };
-        assert!(
-            measured.summary().ends_with(
-                "half took under 51.0 MiB, 99 in 100 under 100.0 MiB, the most 100.0 MiB."
-            ),
-            "{}",
-            measured.summary()
-        );
-        let small = Outcome {
-            memory: vec![0, 0, 0, 3],
-            ..measured
-        };
-        assert!(
-            small
-                .summary()
-                .ends_with("half took under 1.0 MiB, 99 in 100 under 1.0 MiB, the most 3.0 MiB."),
-            "{}",
-            small.summary()
-        );
-        let idle = Outcome {
-            total: 10,
-            before: 10,
             ..Outcome::default()
         };
         assert_eq!(
-            idle.summary(),
-            "Pipelines: 10 of 10 ready for this game, driver and card."
+            measured.memory_row().as_ref().map(Row::lines),
+            Some(vec![String::from(
+                "» memory      half under 51.0 MiB · 99 in 100 under 100.0 MiB · most 100.0 MiB"
+            )])
         );
-        let stuck = Outcome {
+        let partial = Outcome {
+            started: true,
+            total: 28_164,
+            built: 11_404,
+            ..Outcome::default()
+        };
+        assert_eq!(
+            lines(&partial),
+            [
+                "» ready       11,404 of 28,164 ready for this game, driver and card · the next warm goes on"
+            ]
+        );
+        let aside = Outcome {
+            started: true,
             total: 10,
             before: 4,
-            set_aside: 6,
+            built: 3,
+            set_aside: 1,
+            earlier: 2,
             ..Outcome::default()
         };
         assert_eq!(
-            stuck.summary(),
-            "Pipelines: 4 of 10 ready for this game, driver and card. 6 were set aside earlier when their build process failed; `ravana warm --again` builds them again."
+            lines(&aside),
+            [
+                "» ready       7 of 10 ready for this game, driver and card",
+                "! set aside   1 failed in this warm and 2 in an earlier one",
+            ]
+        );
+        let unasked = Outcome {
+            started: true,
+            ..Outcome::default()
+        };
+        assert_eq!(
+            lines(&unasked),
+            ["» ready       none named by earlier play: ravana warm --all builds every one"]
+        );
+        let nothing = Outcome {
+            total: 2_526,
+            before: 2_514,
+            earlier: 12,
+            ..Outcome::default()
+        };
+        assert_eq!(
+            lines(&nothing),
+            [
+                "» pipelines   2,514 of 2,526 ready · none to build",
+                "! set aside   12 failed in an earlier warm",
+            ]
+        );
+    }
+
+    /// A warm with nothing to build prints the sheet of its mockup, 80
+    /// columns wide and without colour.
+    #[test]
+    fn nothing_to_build() {
+        let face = Face {
+            context: String::from("1.0.2.1 · Xbox Series X"),
+            card: String::from("NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44"),
+        };
+        let outcome = Outcome {
+            total: 2_526,
+            before: 2_526,
+            ..Outcome::default()
+        };
+        assert_eq!(
+            nothing_sheet(&outcome, &face).framed(81, &PLAIN).join("\n"),
+            NOTHING
+        );
+        for width in NARROWEST..=WIDEST {
+            for palette in [&COLOURED, &PLAIN] {
+                for line in nothing_sheet(&outcome, &face).framed(width + 1, palette) {
+                    assert_eq!(visible_width(&line), width, "{width}: {line}");
+                }
+            }
+        }
+    }
+
+    /// The sheet of a warm with nothing to build, as the mockup has it.
+    const NOTHING: &str = "\
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · warming pipelines                     1.0.2.1 · Xbox Series X │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ pipelines   ━━━━━━━━━━━━━━━━━━━━━━ 2,526 of 2,526 ready · none to build    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ nothing to build                   ravana warm --again builds them all again │
+╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯";
+
+    /// The workers' lines read from the start, before any process builds:
+    /// nothing counted, every worker idle and the commit left; then each
+    /// worker building.
+    #[test]
+    fn workers_show_from_the_start() {
+        let commit = Some((139_u64 << 30) / 10);
+        let now = Instant::now();
+        let [counts, workers] = tally_rows(&Tally::idle(16), commit, now);
+        assert_eq!(
+            text(&counts),
+            "built 0 · queued 0 · refused 0 · set aside 0"
+        );
+        assert_eq!(
+            text(&workers),
+            "workers □□□□□□□□□□□□□□□□  0 of 16 building · 13.9 GiB of commit left"
+        );
+        let busy = Tally {
+            built: 1_186,
+            queued: 1_324,
+            slots: (0..16)
+                .map(|record| Slot::Building { record, since: now })
+                .collect(),
+            ..Tally::default()
+        };
+        let [counts, workers] = tally_rows(&busy, commit, now);
+        assert_eq!(
+            text(&counts),
+            "built 1,186 · queued 1,324 · refused 0 · set aside 0"
+        );
+        assert_eq!(
+            text(&workers),
+            "workers ■■■■■■■■■■■■■■■■  16 of 16 building · 13.9 GiB of commit left"
         );
     }
 }

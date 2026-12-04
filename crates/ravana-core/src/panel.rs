@@ -93,7 +93,7 @@ const SQUARE: [(char, char); 10] = [
 
 /// Marks besides ASCII, Latin-1 and the box and block ranges that panels
 /// may draw.
-const MARKS: [char; 7] = ['—', '•', '…', '√', '■', '□', '●'];
+const MARKS: [char; 8] = ['—', '•', '…', '√', '■', '□', '●', '♥'];
 
 /// Marks of the rounded set that some console fonts lack.
 const ROUNDED_MARKS: [char; 2] = ['●', '□'];
@@ -129,6 +129,21 @@ const ASCII: [(char, &str); 15] = [
 /// The box drawing range, whose corners and joins the ASCII set draws as a
 /// plus.
 const BOX_DRAWING: std::ops::RangeInclusive<char> = '\u{2500}'..='\u{257f}';
+
+/// What the bottom of a frame says on its left.
+const LICENCE: &str = "Released under GPL-3.0 license";
+
+/// What the bottom of a frame says on its right before the heart.
+const MADE_WITH: &str = "Made with ";
+
+/// The heart on the bottom of a frame.
+const HEART: &str = "♥";
+
+/// What the ASCII set, which has no heart, says in its place.
+const LOVE: &str = "love";
+
+/// What the bottom of a frame says on its right after the heart.
+const IN_SRI_LANKA: &str = " in Sri Lanka";
 
 /// How a piece of a line is coloured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,7 +346,9 @@ impl Glyphs {
         }
     }
 
-    /// `line`, drawn in the rounded set, in this set.
+    /// `line`, drawn in the rounded set, in this set. The ASCII set has no
+    /// heart: a frame's bottom says love in its place, laid out again for
+    /// the columns the word takes.
     pub fn draw(self, line: &str) -> String {
         match self {
             Self::Rounded => line.to_owned(),
@@ -345,6 +362,8 @@ impl Glyphs {
                 })
                 .collect(),
             Self::Ascii => {
+                let laid = ascii_bottom(line);
+                let line = laid.as_deref().unwrap_or(line);
                 let mut out = String::with_capacity(line.len());
                 for glyph in line.chars() {
                     match ASCII.iter().find(|&&(wide, _)| wide == glyph) {
@@ -558,12 +577,60 @@ pub fn rule(width: usize, palette: &Palette) -> String {
     )
 }
 
-/// The bottom of a frame `width` columns wide.
+/// The bottom of a frame `width` columns wide, quiet: the licence on its
+/// left and the origin on its right, its heart in the failures' red. A
+/// frame too narrow for both leaves out the origin, then the licence; a
+/// text is never cut.
 pub fn bottom(width: usize, palette: &Palette) -> String {
-    palette.paint(
-        Tone::Quiet,
-        &format!("╰{}╯", "─".repeat(width.saturating_sub(2))),
-    )
+    bottom_with(width, HEART, palette)
+}
+
+/// The bottom of a frame `width` columns wide with `heart` in its origin:
+/// `╰─ `, the licence, a space, a fill of one line or more, a space, the
+/// origin and ` ─╯`; without room for that, `╰─ `, the licence, a space,
+/// the fill and `╯`; without room for that either, the bare edge.
+fn bottom_with(width: usize, heart: &str, palette: &Palette) -> String {
+    let head = format!("╰─ {LICENCE} ");
+    let both = columns(&[head.as_str(), " ", MADE_WITH, heart, IN_SRI_LANKA, " ─╯"]);
+    let alone = columns(&[head.as_str(), "╯"]);
+    if width > both {
+        let fill = "─".repeat(width - both);
+        format!(
+            "{}{}{}",
+            palette.paint(Tone::Quiet, &format!("{head}{fill} {MADE_WITH}")),
+            palette.paint(Tone::Failed, heart),
+            palette.paint(Tone::Quiet, &format!("{IN_SRI_LANKA} ─╯"))
+        )
+    } else if width > alone {
+        palette.paint(
+            Tone::Quiet,
+            &format!("{head}{}╯", "─".repeat(width - alone)),
+        )
+    } else {
+        palette.paint(
+            Tone::Quiet,
+            &format!("╰{}╯", "─".repeat(width.saturating_sub(2))),
+        )
+    }
+}
+
+/// `line` laid out again for the ASCII set, love in place of the heart,
+/// when it is the bottom of a frame that [`bottom`] drew in either
+/// palette; `None` for any other line.
+fn ascii_bottom(line: &str) -> Option<String> {
+    if !line.contains(HEART) {
+        return None;
+    }
+    let width = visible_width(line);
+    [&COLOURED, &PLAIN]
+        .into_iter()
+        .find(|palette| bottom(width, palette) == line)
+        .map(|palette| bottom_with(width, LOVE, palette))
+}
+
+/// The columns `texts` take together.
+fn columns(texts: &[&str]) -> usize {
+    texts.iter().map(|text| text.chars().count()).sum()
 }
 
 /// `text`, already as wide as the frame's inside, between its edges.
@@ -1047,10 +1114,10 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        COLOURED, Glyphs, Mark, NAME, PLAIN, ROW_FIXED, Redraw, SQUARE, Tone, bar, bytes, clean,
-        clip, clip_middle, clock, counted, duration, fit, frame_width, gib, grouped, item_row,
-        rounded_glyph, spread, square_glyph, status_row, stray_glyphs, timed_row, visible_width,
-        wrap_pieces,
+        COLOURED, Glyphs, Mark, NAME, PLAIN, ROW_FIXED, Redraw, SQUARE, Tone, bar, bottom, bytes,
+        clean, clip, clip_middle, clock, counted, duration, fit, frame_width, gib, grouped,
+        item_row, rounded_glyph, spread, square_glyph, status_row, stray_glyphs, timed_row,
+        visible_width, wrap_pieces,
     };
 
     /// `line` without its colour codes.
@@ -1291,6 +1358,106 @@ mod tests {
                     .unwrap()
             ));
         }
+    }
+
+    /// The bottom of a frame at every width from 20 to 200, in every set
+    /// and palette, is exactly as wide as the frame: `╰─ `, the licence, a
+    /// fill, the origin and ` ─╯` while both fit with a line of fill
+    /// between them; then the licence alone with its fill, then the bare
+    /// edge; in the ASCII set the origin says love for the heart.
+    #[test]
+    fn bottom_carries_the_bar() {
+        let sets = [
+            (Glyphs::Rounded, ['╰', '╯'], '─', "Made with ♥ in Sri Lanka"),
+            (Glyphs::Square, ['└', '┘'], '─', "Made with ♥ in Sri Lanka"),
+            (
+                Glyphs::Ascii,
+                ['+', '+'],
+                '-',
+                "Made with love in Sri Lanka",
+            ),
+        ];
+        let licence = "Released under GPL-3.0 license";
+        for (glyphs, [left, right], line, origin) in sets {
+            let fill = |count: usize| line.to_string().repeat(count);
+            let both = 38 + origin.chars().count();
+            for width in 20..=200 {
+                let expected = if width > both {
+                    format!(
+                        "{left}{line} {licence} {} {origin} {line}{right}",
+                        fill(width - both)
+                    )
+                } else if width > 35 {
+                    format!("{left}{line} {licence} {}{right}", fill(width - 35))
+                } else {
+                    format!("{left}{}{right}", fill(width - 2))
+                };
+                for palette in [&COLOURED, &PLAIN] {
+                    let drawn = glyphs.draw(&bottom(width, palette));
+                    assert_eq!(visible_width(&drawn), width, "{glyphs:?} at {width}");
+                    assert_eq!(visible(&drawn), expected, "{glyphs:?} at {width}");
+                }
+            }
+        }
+    }
+
+    /// As a frame narrows its bottom leaves out the origin first, below 63
+    /// columns in the rounded and square sets and below 66 in the ASCII
+    /// set, whose word is wider than the heart; then the licence, below 36.
+    /// Every set draws the same bar at 80 columns in its own glyphs; the
+    /// heart, or the ASCII set's word for it, is red where there is colour
+    /// and the rest quiet.
+    #[test]
+    fn bottom_drops_the_origin_first() {
+        let shows = |glyphs: Glyphs, width: usize, text: &str| {
+            visible(&glyphs.draw(&bottom(width, &PLAIN))).contains(text)
+        };
+        for (glyphs, least) in [
+            (Glyphs::Rounded, 63),
+            (Glyphs::Square, 63),
+            (Glyphs::Ascii, 66),
+        ] {
+            assert!(shows(glyphs, least, "Sri Lanka"), "{glyphs:?}");
+            assert!(!shows(glyphs, least - 1, "Made"), "{glyphs:?}");
+            assert!(shows(glyphs, least - 1, "GPL-3.0 license"), "{glyphs:?}");
+            assert!(
+                shows(glyphs, 36, "Released under GPL-3.0 license"),
+                "{glyphs:?}"
+            );
+            assert!(!shows(glyphs, 35, "Released"), "{glyphs:?}");
+        }
+        assert_eq!(
+            bottom(80, &PLAIN),
+            "╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯"
+        );
+        assert_eq!(
+            Glyphs::Square.draw(&bottom(80, &PLAIN)),
+            "└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘"
+        );
+        assert_eq!(
+            Glyphs::Ascii.draw(&bottom(80, &PLAIN)),
+            "+- Released under GPL-3.0 license --------------- Made with love in Sri Lanka -+"
+        );
+        assert_eq!(
+            bottom(63, &PLAIN),
+            "╰─ Released under GPL-3.0 license ─ Made with ♥ in Sri Lanka ─╯"
+        );
+        assert_eq!(
+            Glyphs::Ascii.draw(&bottom(65, &PLAIN)),
+            "+- Released under GPL-3.0 license ------------------------------+"
+        );
+        assert_eq!(bottom(36, &PLAIN), "╰─ Released under GPL-3.0 license ─╯");
+        assert_eq!(bottom(35, &PLAIN), format!("╰{}╯", "─".repeat(33)));
+        assert_eq!(
+            bottom(80, &COLOURED),
+            "\x1b[90m╰─ Released under GPL-3.0 license ────────────────── Made with \x1b[0m\
+             \x1b[31m♥\x1b[0m\x1b[90m in Sri Lanka ─╯\x1b[0m"
+        );
+        assert!(
+            Glyphs::Ascii
+                .draw(&bottom(80, &COLOURED))
+                .contains("\x1b[31mlove\x1b[0m")
+        );
     }
 
     /// Windows Terminal and the console host with Consolas or Cascadia

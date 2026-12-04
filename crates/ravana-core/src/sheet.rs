@@ -77,6 +77,9 @@ pub enum Row {
     },
     /// Free pieces, for listings.
     Text(Vec<Piece>),
+    /// Free pieces with a detail quietly on their right, such as a setting
+    /// and what it comes to.
+    Line(Under),
 }
 
 impl Row {
@@ -128,8 +131,16 @@ impl Row {
         Self::Text(pieces)
     }
 
-    /// The row with `lines` added under its text; item rows and free
-    /// pieces take none.
+    /// A row of free pieces, `text`, with `detail` quietly on their right.
+    pub fn line(text: Vec<Piece>, detail: &str) -> Self {
+        Self::Line(Under {
+            text,
+            detail: detail.to_owned(),
+        })
+    }
+
+    /// The row with `lines` added under its text; item rows, free pieces
+    /// and lines take none.
     #[must_use]
     pub fn more(self, lines: Vec<Vec<Piece>>) -> Self {
         lines
@@ -138,7 +149,7 @@ impl Row {
     }
 
     /// The row with a line of `text` added under its text, `detail`
-    /// quietly on its right; item rows and free pieces take none.
+    /// quietly on its right; item rows, free pieces and lines take none.
     #[must_use]
     pub fn under(mut self, text: Vec<Piece>, detail: &str) -> Self {
         match &mut self {
@@ -146,7 +157,7 @@ impl Row {
                 text,
                 detail: detail.to_owned(),
             }),
-            Self::Item { .. } | Self::Text(_) => {}
+            Self::Item { .. } | Self::Text(_) | Self::Line(_) => {}
         }
         self
     }
@@ -157,13 +168,13 @@ impl Row {
         row_text(self)
     }
 
-    /// Its mark; `None` for free pieces.
+    /// Its mark; `None` for free pieces and lines.
     pub fn mark(&self) -> Option<Mark> {
         match self {
             Self::Status { mark, .. } | Self::Timed { mark, .. } | Self::Item { mark, .. } => {
                 Some(*mark)
             }
-            Self::Text(_) => None,
+            Self::Text(_) | Self::Line(_) => None,
         }
     }
 }
@@ -458,6 +469,7 @@ fn row_lines(row: &Row, inner: usize, palette: &Palette) -> Vec<String> {
             .iter()
             .map(|line| panel::fit(line, inner, palette))
             .collect(),
+        Row::Line(line) => under(std::slice::from_ref(line), 0, inner, palette),
     }
 }
 
@@ -668,6 +680,7 @@ fn row_text(row: &Row) -> Vec<String> {
             &[],
         ),
         Row::Text(pieces) => (text_of(pieces), 0, &[]),
+        Row::Line(Under { text, detail }) => (with_detail(text_of(text), detail), 0, &[]),
     };
     std::iter::once(trimmed(&line))
         .chain(more.iter().map(|line| {
@@ -925,6 +938,7 @@ mod tests {
                     add(pieces);
                     &[]
                 }
+                Row::Line(line) => std::slice::from_ref(line),
             };
             for line in more {
                 add(&line.text);
@@ -1043,7 +1057,7 @@ mod tests {
             .flatten()
             .map(|row| match row {
                 Row::Status { more, .. } | Row::Timed { more, .. } => 1 + more.len(),
-                Row::Item { .. } | Row::Text(_) => 1,
+                Row::Item { .. } | Row::Text(_) | Row::Line(_) => 1,
             })
             .sum();
         let parts = 1 + 1 + sheet.blocks.len() + 1;
@@ -1096,6 +1110,47 @@ mod tests {
             Row::item(Mark::Done, "a", "b").under(changed_jump(), "changed"),
             Row::item(Mark::Done, "a", "b")
         );
+    }
+
+    /// A line keeps its pieces' tones and its detail quietly on its right,
+    /// or right-aligned on a line of its own where the two do not fit, at
+    /// every width a frame takes; the lines for scripts keep the detail
+    /// after two spaces.
+    #[test]
+    fn lines_keep_their_details() {
+        let text = vec![
+            piece(Tone::Accent, "» "),
+            piece(Tone::Bold, "frame rate        "),
+            piece(Tone::Accent, "< 30 a second >"),
+        ];
+        let sheet = Sheet::new("ready to play").block(vec![
+            Row::line(text.clone(), "as the console"),
+            Row::line(vec![piece(Tone::Plain, "  output")], ""),
+        ]);
+        assert_eq!(
+            sheet.framed(81, &PLAIN)[3],
+            "│ » frame rate        < 30 a second >                           as the console │"
+        );
+        for width in 64..=104 {
+            for palette in [&COLOURED, &PLAIN] {
+                for line in sheet.framed(width + 1, palette) {
+                    assert_eq!(visible_width(&line), width, "{width}: {line}");
+                }
+            }
+        }
+        let narrow = Sheet::new("ready to play").block(vec![Row::line(
+            text,
+            "a detail too long to sit beside the text",
+        )]);
+        let shown: Vec<String> = narrow.framed(65, &PLAIN);
+        assert_eq!(shown.len(), 6, "{shown:#?}");
+        assert!(shown[4].ends_with("a detail too long to sit beside the text │"));
+        assert!(narrow.framed(81, &COLOURED)[3].contains("\x1b[36m< 30 a second >\x1b[0m"));
+        assert_eq!(
+            sheet.lines()[2],
+            "» frame rate        < 30 a second >  as the console"
+        );
+        assert_eq!(Row::line(Vec::new(), "x").mark(), None);
     }
 
     /// The title's words take the failed tone when a row failed, and the
