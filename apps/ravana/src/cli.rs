@@ -13,7 +13,9 @@ use ravana_core::{ConfigOverrides, Console};
     name = "ravana",
     version,
     override_usage = "ravana [OPTIONS] [COMMAND]",
-    after_help = "With no command, ravana runs the game, as `ravana run` does."
+    after_help = "With no command, ravana runs the game, as `ravana run` does; started on a \
+                  console of its own, as a double click starts it, it first shows its settings \
+                  and saves, and Enter starts the game."
 )]
 pub(crate) struct Cli {
     /// Where the game and Ravana's own data are.
@@ -25,6 +27,9 @@ pub(crate) struct Cli {
     /// What to do.
     #[command(subcommand)]
     pub(crate) command: Command,
+    /// Whether the line named no command, so that `run` stands for it.
+    #[arg(skip)]
+    pub(crate) bare: bool,
 }
 
 /// Locations that override the environment and the configuration file.
@@ -46,7 +51,8 @@ pub(crate) struct PathArgs {
 }
 
 /// Parses `args`, the program's name first; when they give no command, they
-/// are read again with `run` after the program's name.
+/// are read again with `run` after the program's name, and the line is
+/// marked bare.
 ///
 /// # Errors
 ///
@@ -63,6 +69,7 @@ pub(crate) fn parse_from(args: impl IntoIterator<Item = OsString>) -> Result<Cli
             let mut rest = args.into_iter();
             let program = rest.next().unwrap_or_else(|| OsString::from("ravana"));
             Cli::try_parse_from([program, OsString::from("run")].into_iter().chain(rest))
+                .map(|cli| Cli { bare: true, ..cli })
         }
         parsed => parsed,
     }

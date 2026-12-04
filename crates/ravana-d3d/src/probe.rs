@@ -229,11 +229,23 @@ pub struct Adapter {
     pub capabilities: Option<Capabilities>,
 }
 
-/// The size in pixels of the main display, the one whose part of the
-/// desktop starts at its origin, without making a device; `None` when no
-/// adapter drives it.
+/// The graphics card Ravana makes its device on, as known without making
+/// one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    /// Its name, such as `NVIDIA GeForce RTX 5070 Laptop GPU`.
+    pub name: String,
+    /// Its own memory, in bytes.
+    pub memory: u64,
+    /// Its user-mode driver's version, if DXGI reports one.
+    pub driver: Option<DriverVersion>,
+}
+
+/// The main display, the one whose part of the desktop starts at its
+/// origin, with its device name and size, without making a device; `None`
+/// when no adapter drives it.
 #[must_use]
-pub fn main_display() -> Option<(u32, u32)> {
+pub fn main_output() -> Option<Output> {
     let factory: IDXGIFactory6 =
         unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
     (0_u32..)
@@ -248,11 +260,43 @@ pub fn main_display() -> Option<(u32, u32)> {
         })
         .and_then(|description| {
             let area = description.DesktopCoordinates;
-            Some((
-                u32::try_from(area.right - area.left).ok()?,
-                u32::try_from(area.bottom - area.top).ok()?,
-            ))
+            Some(Output {
+                device_name: wide_text(&description.DeviceName),
+                attached_to_desktop: true,
+                width: u32::try_from(area.right - area.left).ok()?,
+                height: u32::try_from(area.bottom - area.top).ok()?,
+            })
         })
+}
+
+/// The size in pixels of the main display, the one whose part of the
+/// desktop starts at its origin, without making a device; `None` when no
+/// adapter drives it.
+#[must_use]
+pub fn main_display() -> Option<(u32, u32)> {
+    main_output().map(|output| (output.width, output.height))
+}
+
+/// The graphics card DXGI ranks first for high performance, which Ravana
+/// makes its device on: its name, memory and driver, without making a
+/// device.
+///
+/// # Errors
+///
+/// Returns an error when DXGI cannot create a factory or finds no adapter.
+pub fn preferred_card() -> D3dResult<Card> {
+    let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
+        .map_err(|source| D3dError::new("CreateDXGIFactory2", source))?;
+    let adapter: IDXGIAdapter4 =
+        unsafe { factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }
+            .map_err(|source| D3dError::new("EnumAdapterByGpuPreference", source))?;
+    let description =
+        unsafe { adapter.GetDesc3() }.map_err(|source| D3dError::new("GetDesc3", source))?;
+    Ok(Card {
+        name: wide_text(&description.Description),
+        memory: u64::try_from(description.DedicatedVideoMemory).unwrap_or(0),
+        driver: driver_version(&adapter),
+    })
 }
 
 /// The name and driver of the adapter DXGI ranks first for high
@@ -262,17 +306,7 @@ pub fn main_display() -> Option<(u32, u32)> {
 ///
 /// Returns an error when DXGI cannot create a factory or finds no adapter.
 pub fn preferred_adapter() -> D3dResult<(String, Option<DriverVersion>)> {
-    let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
-        .map_err(|source| D3dError::new("CreateDXGIFactory2", source))?;
-    let adapter: IDXGIAdapter4 =
-        unsafe { factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }
-            .map_err(|source| D3dError::new("EnumAdapterByGpuPreference", source))?;
-    let description =
-        unsafe { adapter.GetDesc3() }.map_err(|source| D3dError::new("GetDesc3", source))?;
-    Ok((
-        wide_text(&description.Description),
-        driver_version(&adapter),
-    ))
+    preferred_card().map(|card| (card.name, card.driver))
 }
 
 /// Every adapter, in DXGI's high-performance order.
@@ -472,7 +506,7 @@ fn wide_text(units: &[u16]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DriverVersion, Vendor, adapters, main_display};
+    use super::{DriverVersion, Vendor, adapters, main_display, main_output, preferred_card};
 
     /// The packed driver version splits into its four parts and NVIDIA's
     /// release number.
@@ -497,11 +531,30 @@ mod tests {
         assert_ne!(adapters().unwrap().len(), 0);
     }
 
-    /// A main display, where there is one, has a size.
+    /// A main display, where there is one, has a size and a device name.
     #[test]
     fn main_display_has_a_size() {
         if let Some((width, height)) = main_display() {
             assert!(width > 0 && height > 0);
         }
+        if let Some(output) = main_output() {
+            assert!(
+                output.device_name.starts_with(r"\\.\"),
+                "{}",
+                output.device_name
+            );
+        }
+    }
+
+    /// The card Ravana runs on is named the way the full list names it.
+    #[test]
+    fn preferred_card_is_listed() {
+        let card = preferred_card().unwrap();
+        assert!(
+            adapters()
+                .unwrap()
+                .iter()
+                .any(|adapter| adapter.name == card.name)
+        );
     }
 }
