@@ -848,14 +848,6 @@ pub unsafe extern "system" fn dispatch_mesh_x(
     unsafe { mesh(this, x) };
 }
 
-/// The resource and byte offset of the PC copy holding title `address`.
-fn copy_at(host: &Host, address: u64) -> Option<(ID3D12Resource, u64)> {
-    let copy = table::find(host, address, 1)?;
-    let buffer = copy.shader_buffer();
-    let offset = copy.gpu_at(address)?.checked_sub(buffer.gpu)?;
-    Some((buffer.resource.clone(), offset))
-}
-
 /// The title address of the buffer `resource` at byte `offset`, none for
 /// no resource.
 ///
@@ -872,9 +864,11 @@ unsafe fn title_address(resource: *mut c_void, offset: u64) -> Option<u64> {
 
 /// Runs the indirect execution of up to `most` records of argument
 /// `kind` at `stride` from title `arguments`, bounded by the count at
-/// title `count` when given, on the list at `this`: clamped into the
-/// list's scratch, bound as a draw, mesh dispatch or dispatch, and
-/// executed from the scratch with the count's PC copy.
+/// title `count` when given and by the records the copy of the arguments
+/// holds, on the list at `this`: clamped into the list's scratch, bound as
+/// a draw, mesh dispatch or dispatch, and executed from the scratch with
+/// the count the clamp wrote there, so the execution reads no title
+/// memory and no record the clamp did not write.
 ///
 /// # Safety
 ///
@@ -916,13 +910,17 @@ unsafe fn run_indirect(
         return;
     };
     let bytes = u64::from(stride) * u64::from(most.max(1));
-    let source = pc.find(host, arguments, bytes).map(|(gpu, _)| gpu);
+    let found = pc.find(host, arguments, bytes);
     let counted = count.map(|count| pc.find(host, count, 4).map(|(gpu, _)| gpu));
     let made_signature = signature(host.device(), kind, stride);
-    let (Some(source), Some(made_signature)) = (source, made_signature) else {
+    let (Some((source, rest)), Some(made_signature)) = (found, made_signature) else {
         dropped();
         return;
     };
+    let most = most.min(u32::try_from(rest / u64::from(stride.max(1))).unwrap_or(u32::MAX));
+    if most == 0 {
+        return;
+    }
     if !binder::fits(&made, call) || counted == Some(None) {
         dropped();
         return;
@@ -950,17 +948,14 @@ unsafe fn run_indirect(
         dropped();
         return;
     };
-    let count_copy = count.and_then(|count| copy_at(host, count));
-    let (count_resource, count_offset) =
-        count_copy.map_or((None, 0), |(resource, offset)| (Some(resource), offset));
     unsafe {
         pc.list().ExecuteIndirect(
             made_signature,
             most,
             &scratch,
             0,
-            count_resource.as_ref(),
-            count_offset,
+            &scratch,
+            super::clamp::count_place(&records),
         );
     }
     pc.indirect.keep(Arc::clone(&made));
