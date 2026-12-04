@@ -182,10 +182,8 @@ fn install_handlers(home: &Path) {
     });
 }
 
-/// Gives the title's window Ravana's icon, filed in the prepared
-/// executable, and tells the presenter and the input system of it.
+/// Tells the presenter and the input system of the title's window.
 fn window_made(window: usize) {
-    let _ = ravana_sys::window::set_icon(window, ravana_loader::ICON_GROUP);
     ravana_graphics::output::present::use_window(window);
     ravana_input::use_window(window);
 }
