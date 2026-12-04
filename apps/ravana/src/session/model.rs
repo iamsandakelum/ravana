@@ -25,8 +25,12 @@ const MOVE_AFTER: Duration = Duration::from_secs(10);
 /// Crash reports kept.
 const REPORTS: usize = 8;
 
-/// Lines kept for the view above the panel between frames, at most.
+/// Lines waiting to be drawn in the log view between frames, at most.
 const RAW_LINES: usize = 1000;
+
+/// The game's last lines kept in every view for the log view to start
+/// from, at most.
+const RECENT: usize = 1000;
 
 /// How long a line folded with the one before may stay away before the row
 /// saying how many more times it came is drawn.
@@ -493,12 +497,11 @@ pub(crate) struct Model {
     pub(crate) not_started: bool,
     /// How the run ended, and when.
     pub(crate) ending: Option<(Ending, Duration)>,
-    /// The game's lines shown above the panel; none kept when `None`.
+    /// How the game's lines show while it runs; none kept when `None`.
     pub(crate) lines: Option<Lines>,
-    /// Lines waiting to be drawn above the panel.
-    pub(crate) above: VecDeque<Above>,
-    /// Lines the view above the panel could not keep up with, only in the
-    /// log.
+    /// The game's lines kept for the log view.
+    kept: Kept,
+    /// Lines the log view could not keep up with, only in the log.
     pub(crate) above_dropped: u64,
     /// The run of one line coming again and again, drawn once.
     run: Option<Run>,
@@ -511,18 +514,84 @@ pub(crate) struct Model {
     told: Told,
 }
 
-/// The game's log lines shown above the panel, and how.
+/// How the game's log lines show while it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Lines {
-    /// Whether the log view shows: every one of the game's log lines above
-    /// the panel cut to its compact form. The panel view, the default, has
-    /// no line above it.
-    pub(crate) every: bool,
+    /// Whether the log view shows, every one of the game's lines over the
+    /// panel cut to its compact form, not the panel view, the whole panel
+    /// alone.
+    pub(crate) log: bool,
     /// Whether L in the console switches between the two views.
     pub(crate) key: bool,
 }
 
-/// A line waiting to be drawn above the panel.
+/// The game's lines a frame takes for the log view.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Taken {
+    /// Whether the view switched since the frame before: the console is
+    /// cleared and the view drawn from its top, the log view starting from
+    /// the last lines kept in every view.
+    pub(crate) fresh: bool,
+    /// The lines to draw above the panel, oldest first.
+    pub(crate) lines: Vec<Above>,
+}
+
+/// The game's lines kept for the log view: the last of them in every
+/// view, and while it shows, those waiting to be drawn.
+#[derive(Debug, Default)]
+struct Kept {
+    /// The last lines, oldest first, for the log view to start from.
+    recent: VecDeque<Above>,
+    /// Lines waiting to be drawn in the log view.
+    waiting: VecDeque<Above>,
+    /// Whether the view switched since a frame last took the lines.
+    switched: bool,
+}
+
+impl Kept {
+    /// Keeps `entry` among the last lines, and for the log view to draw
+    /// next while it shows, `log`; whether the oldest line waiting was
+    /// left out for it, the view not keeping up.
+    fn keep(&mut self, entry: Above, log: bool) -> bool {
+        let mut left_out = false;
+        if log {
+            if self.waiting.len() == RAW_LINES {
+                self.waiting.pop_front();
+                left_out = true;
+            }
+            self.waiting.push_back(entry.clone());
+        }
+        if self.recent.len() == RECENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(entry);
+        left_out
+    }
+
+    /// The lines a frame takes, at most `most`, while the log view shows
+    /// when `log`: those waiting, oldest first. The first frame after the
+    /// view switched is fresh and takes the newest of the last lines in
+    /// the log view, none in the panel view.
+    fn take(&mut self, most: usize, log: bool) -> Taken {
+        if std::mem::take(&mut self.switched) {
+            self.waiting.clear();
+            let lines = if log {
+                let skip = self.recent.len().saturating_sub(most);
+                self.recent.iter().skip(skip).cloned().collect()
+            } else {
+                Vec::new()
+            };
+            return Taken { fresh: true, lines };
+        }
+        let count = self.waiting.len().min(most);
+        Taken {
+            fresh: false,
+            lines: self.waiting.drain(..count).collect(),
+        }
+    }
+}
+
+/// One of the game's lines as the log view draws it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Above {
     /// A line of the game's log.
@@ -608,8 +677,8 @@ pub(crate) enum Step {
 }
 
 impl Model {
-    /// A model with `header`, keeping the game's lines for the view above
-    /// the panel that `lines` describes.
+    /// A model with `header`, keeping the game's lines for the views that
+    /// `lines` describes.
     pub(crate) fn new(header: Header, lines: Option<Lines>) -> Self {
         Self {
             header,
@@ -733,20 +802,18 @@ impl Model {
         }
     }
 
-    /// Keeps `line`, as the relay passed it, for the log view while it
-    /// shows, or with no view at all when the relay never greeted, as then
-    /// nothing else is known.
+    /// Keeps `line`, as the relay passed it, when the game's lines are
+    /// kept.
     fn keep_raw(&mut self, line: String) {
-        if !self.lines.map_or(!self.greeted, |lines| lines.every) {
+        if self.lines.is_none() {
             return;
         }
         self.fold();
         self.keep(Above::Raw(line));
     }
 
-    /// Keeps `line` of the game's log for the view above the panel at
-    /// `now`, unless it says what the line before it said: then it is only
-    /// counted.
+    /// Keeps `line` of the game's log at `now`, unless it says what the
+    /// line before it said: then it is only counted.
     fn log(&mut self, line: Logged, now: Duration) {
         if let Some(run) = self.run.as_mut().filter(|run| run.line.same(&line)) {
             run.more += 1;
@@ -772,21 +839,22 @@ impl Model {
         }
     }
 
-    /// Keeps `entry` for the view above the panel, the oldest left out when
-    /// it cannot keep up.
+    /// Keeps `entry` among the game's last lines, and while the log view
+    /// shows, for it to draw next, counting the oldest waiting left out
+    /// when it cannot keep up.
     fn keep(&mut self, entry: Above) {
-        if self.above.len() == RAW_LINES {
-            self.above.pop_front();
+        if self
+            .kept
+            .keep(entry, self.lines.is_some_and(|lines| lines.log))
+        {
             self.above_dropped += 1;
         }
-        self.above.push_back(entry);
     }
 
-    /// Takes an event logged by the game, kept only while the log view
-    /// shows: the panel view has no line above the panel, its warnings and
-    /// errors counted in the footer; whether the feed changed.
+    /// Takes an event logged by the game, kept among its lines whatever its
+    /// level when they are kept; whether the feed changed.
     pub(crate) fn event(&mut self, event: &Event, now: Duration) -> bool {
-        if self.lines.is_some_and(|lines| lines.every) {
+        if self.lines.is_some() {
             let line = Logged::new(
                 Duration::from_millis(event.ms),
                 event.level,
@@ -1306,10 +1374,14 @@ impl Model {
         self.started.is_none() && self.ending.is_some()
     }
 
-    /// Takes the lines waiting to be drawn above the panel at `now`, at
-    /// most `most`: a line that came again and has stayed away a second,
-    /// or any once the run ended, first gets its row of how many more times.
-    pub(crate) fn take_above(&mut self, most: usize, now: Duration) -> Vec<Above> {
+    /// Takes the game's lines a frame draws above the panel at `now`, at
+    /// most `most`: in the log view those that came since the frame before,
+    /// in the panel view none. The first frame after the view switched is
+    /// fresh, and the log view then starts from the newest of the lines
+    /// kept in every view instead. A line that came again and has stayed
+    /// away a second, or any once the run ended, first gets its row of how
+    /// many more times.
+    pub(crate) fn take_above(&mut self, most: usize, now: Duration) -> Taken {
         let over = self.ending.is_some()
             || self
                 .run
@@ -1318,11 +1390,11 @@ impl Model {
         if over {
             self.fold();
         }
-        let count = self.above.len().min(most);
-        self.above.drain(..count).collect()
+        self.kept
+            .take(most, self.lines.is_some_and(|lines| lines.log))
     }
 
-    /// The view above the panel while the game runs, when there is one:
+    /// How the game's lines show while the game runs, when they are kept:
     /// before the game starts there is no log to show, and once the run
     /// ended the whole panel stays as its summary.
     pub(crate) fn log_lines(&self) -> Option<Lines> {
@@ -1330,16 +1402,14 @@ impl Model {
             .filter(|_| self.started.is_some() && self.ending.is_none())
     }
 
-    /// Switches between the panel view and the log view, when L switches
-    /// them: the lines not yet drawn are let go, and the painter clears the
-    /// console for the view it draws next.
+    /// Switches between the panel view and the log view while the game
+    /// runs, when L switches them; the next frame is fresh.
     pub(crate) fn switch(&mut self) {
-        if let Some(lines) = &mut self.lines
-            && lines.key
+        if self.log_lines().is_some_and(|lines| lines.key)
+            && let Some(lines) = &mut self.lines
         {
-            lines.every = !lines.every;
-            self.above.clear();
-            self.run = None;
+            lines.log = !lines.log;
+            self.kept.switched = true;
         }
     }
 

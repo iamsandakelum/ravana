@@ -1,10 +1,10 @@
 //! `ravana run` on a console: a live panel the launcher draws while the
 //! game runs, from what the game relays on a pipe of its own, the PC's
 //! figures and the launcher's own steps, with the warm before play inside
-//! it. Nothing is printed above it: L in the console switches to the log
-//! view, every one of the game's log lines above a compact panel, and back
-//! to the panel alone. The launcher is its one writer, and it outlives the
-//! game, so the panel stays as the run's summary however the game ended.
+//! it. The panel shows alone; L in the console switches to the log view,
+//! the game's log lines over the panel cut to its compact form, and back.
+//! The launcher is its one writer, and it outlives the game, so the panel
+//! stays as the run's summary however the game ended.
 
 mod catalogue;
 mod ending;
@@ -33,7 +33,7 @@ use ravana_core::relay::{self, Level, Record};
 use ravana_core::{Config, Output};
 
 use ending::Ending;
-use model::{Header, Lines, Model, Sample, Step, Window};
+use model::{Header, Lines, Model, Sample, Step, Taken, Window};
 use render::View;
 
 use crate::run::Prepared;
@@ -48,8 +48,12 @@ const SOONEST: Duration = Duration::from_millis(100);
 /// How long the relay is read after the game's process ended, at most.
 const DRAIN: Duration = Duration::from_secs(1);
 
-/// Lines printed above the panel in one frame, at most.
+/// The game's lines the log view prints in one frame, at most.
 const LINES_A_FRAME: usize = 200;
+
+/// Clears the console's visible screen and puts the cursor at its top, in
+/// one update with the frame drawn after it.
+const WIPE: &str = "\x1b[?2026h\x1b[H\x1b[2J";
 
 /// Names a file each frame of the panel is written to without colour, for
 /// checking the panel from a script.
@@ -81,17 +85,25 @@ const STATUSES: u32 = 0x8000_0000;
 pub(crate) struct Options {
     /// Builds the pipelines not yet built before the game starts.
     pub(crate) warm: bool,
-    /// Starts in the log view, every one of the game's log lines above the
-    /// panel.
+    /// Starts in the log view, every one of the game's log lines over the
+    /// panel cut to its compact form, not in the panel view.
     pub(crate) verbose: bool,
     /// Ravana has its console to itself, so a run stopped by an error is
     /// left on screen until a key is pressed.
     pub(crate) alone: bool,
 }
 
-/// Clears the console and what scrolled off it and puts the cursor home,
-/// so a view L switches to starts on an empty console.
-const WIPE: &str = "\x1b[H\x1b[2J\x1b[3J";
+impl Options {
+    /// How the game's lines show, L switching the views when the console's
+    /// keys are read, `key`: the log view first when verbose, else the
+    /// panel view.
+    const fn lines(self, key: bool) -> Lines {
+        Lines {
+            log: self.verbose,
+            key,
+        }
+    }
+}
 
 /// What the run's threads share.
 #[derive(Debug)]
@@ -208,6 +220,58 @@ impl Drop for Painter {
     }
 }
 
+/// The frames the painter drew on the console.
+#[derive(Debug, Default)]
+struct Drawn {
+    /// Draws each frame over the one before.
+    redraw: Redraw,
+    /// The lines of the last frame.
+    last: Vec<String>,
+}
+
+impl Drawn {
+    /// The text that draws a frame on `surface`, `columns` by `rows`: the
+    /// panel's `lines`, the game's lines `taken` printed before them, over
+    /// the last frame. A fresh frame, the first after the view switched,
+    /// clears the console's visible screen first and is drawn from its
+    /// top, with the newest of the game's lines alone that fit above the
+    /// panel. `None` when nothing changed.
+    fn frame(
+        &mut self,
+        taken: &Taken,
+        lines: &[String],
+        (columns, rows): (usize, usize),
+        surface: &Surface,
+    ) -> Option<String> {
+        let glyphs = surface.glyphs();
+        let lines: Vec<String> = lines.iter().map(|line| glyphs.draw(line)).collect();
+        let room = taken.fresh.then(|| rows.saturating_sub(lines.len() + 1));
+        let above: Vec<String> =
+            render::above_lines(&taken.lines, columns, room, surface.palette())
+                .iter()
+                .map(|line| glyphs.draw(line))
+                .collect();
+        if taken.fresh {
+            self.redraw = Redraw::default();
+        } else if above.is_empty() && lines == self.last {
+            return None;
+        }
+        let text = self.redraw.frame(&above, &lines, columns);
+        self.last = lines;
+        Some(if taken.fresh {
+            format!("{WIPE}{text}")
+        } else {
+            text
+        })
+    }
+
+    /// The text that erases the last frame on a console `columns` wide.
+    fn clear(&mut self, columns: usize) -> String {
+        self.last.clear();
+        self.redraw.clear(columns)
+    }
+}
+
 /// The PC's and the game's figures now.
 fn sample(game: Option<&OwnedHandle>) -> Sample {
     let mut sample = Sample::default();
@@ -227,14 +291,15 @@ fn sample(game: Option<&OwnedHandle>) -> Sample {
 }
 
 /// The painter's thread: samples the PC and the warm before play, draws
-/// the panel over its last frame when it changed, with the lines waiting
-/// above it drawn by the kit to the console's width, on a cleared console
-/// when L switched the view, and copies it when asked; until told to stop.
+/// the panel over its last frame when it changed, with the log view's
+/// lines above it drawn by the kit to the console's width, and copies it
+/// when asked; until told to stop. The frame after the view switched
+/// clears the console's visible screen and is drawn from its top: the
+/// panel alone, or the newest of the game's lines that fit over the log
+/// view's panel.
 fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>) {
     let mut copy = copy;
-    let mut redraw = Redraw::default();
-    let mut last: Vec<String> = Vec::new();
-    let mut shown = None;
+    let mut drawn = Drawn::default();
     let mut console = std::io::stderr();
     let palette = surface.palette();
     let glyphs = surface.glyphs();
@@ -245,7 +310,7 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
             (usize::from(columns).max(1), usize::from(rows))
         });
         if asked == ERASE {
-            let _ = console.write_all(redraw.clear(columns).as_bytes());
+            let _ = console.write_all(drawn.clear(columns).as_bytes());
             break;
         }
         let figures = {
@@ -254,14 +319,13 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
         };
         let glances = shared.glances();
         let now = shared.now();
-        let (lines, above, plain, every) = {
+        let (lines, taken, plain) = {
             let mut model = shared.model();
             model.sample(figures, now);
             if let Some(glances) = &glances {
                 model.warming(glances, now);
             }
-            let every = model.lines.map(|lines| lines.every);
-            let above = model.take_above(LINES_A_FRAME, now);
+            let taken = model.take_above(LINES_A_FRAME, now);
             let mut view = View {
                 model: &model,
                 now,
@@ -274,22 +338,9 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
                 view.palette = &PLAIN;
                 render::render(&view)
             });
-            (lines, above, plain, every)
+            (lines, taken, plain)
         };
-        if shown.is_some() && shown != every {
-            let _ = console.write_all(WIPE.as_bytes());
-            redraw.keep();
-            last.clear();
-        }
-        shown = every;
-        let lines: Vec<String> = lines.iter().map(|line| glyphs.draw(line)).collect();
-        let above: Vec<String> = above
-            .iter()
-            .flat_map(|entry| render::above(entry, columns, palette))
-            .map(|line| glyphs.draw(&line))
-            .collect();
-        if lines != last || !above.is_empty() {
-            let text = redraw.frame(&above, &lines, columns);
+        if let Some(text) = drawn.frame(&taken, &lines, (columns, rows), &surface) {
             let _ = console.write_all(text.as_bytes());
             if let (Some(file), Some(plain)) = (copy.as_mut(), plain) {
                 let _ = writeln!(file, "@@ {}", ravana_core::panel::clock(now, false));
@@ -297,14 +348,13 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
                     let _ = writeln!(file, "{}", glyphs.draw(&line));
                 }
             }
-            last = lines;
         }
         if asked == KEEP {
             break;
         }
-        let drawn = Instant::now();
+        let painted = Instant::now();
         std::thread::park_timeout(FRAME);
-        let rest = SOONEST.saturating_sub(drawn.elapsed());
+        let rest = SOONEST.saturating_sub(painted.elapsed());
         if !rest.is_zero() && state.load(Ordering::Acquire) == DRAWING {
             std::thread::sleep(rest);
         }
@@ -336,8 +386,8 @@ fn read_relay(shared: &Shared, pipe: PipeReader, done: &std::sync::mpsc::Sender<
 }
 
 /// Reads the console's keys until `over`: each L or l switches between the
-/// panel and the log view, and the painter draws at once. Standard input that is
-/// not a console ends it.
+/// panel view and the log view, and the painter draws at once. Standard
+/// input that is not a console ends it.
 fn read_keys(shared: &Shared, over: &AtomicBool) {
     while !over.load(Ordering::Acquire) {
         let Some(typed) = ravana_sys::console::typed(KEY_WAIT) else {
@@ -418,8 +468,8 @@ fn restore_on_panic() {
 /// building the pipelines not yet built unless asked not to, the warm shown
 /// inside the panel; waits for it, and leaves the panel as the run's
 /// summary. While it runs, L in the console switches between the panel
-/// and the log view. An error stops the run in the panel, whose last frame is left
-/// with the error as its ending.
+/// view and the log view. An error stops the run in the panel, whose last
+/// frame is left with the error as its ending.
 ///
 /// # Errors
 ///
@@ -437,10 +487,7 @@ pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result
         log: crate::words::shown_path(&log),
         ..Header::default()
     };
-    let lines = Lines {
-        every: options.verbose,
-        key: std::io::stdin().is_terminal(),
-    };
+    let lines = options.lines(std::io::stdin().is_terminal());
     let mut model = Model::new(header, Some(lines));
     model.window = if options.alone {
         Window::Own

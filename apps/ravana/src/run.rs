@@ -178,7 +178,7 @@ pub(crate) fn prepare_game(config: &Config) -> Result<Prepared> {
 pub(crate) struct Options {
     /// Builds the pipelines not yet built before the game starts.
     pub(crate) warm: bool,
-    /// Prints the game's log lines above the live panel.
+    /// Starts the live panel in its log view.
     pub(crate) verbose: bool,
     /// Prints the game's log lines without the live panel, even on a
     /// console.
