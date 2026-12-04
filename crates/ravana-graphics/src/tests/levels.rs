@@ -190,7 +190,7 @@ fn held_levels_detile_from_their_base() {
 }
 
 /// A view heap of `count` slots the shaders see.
-fn view_heap(count: u32) -> *mut c_void {
+pub(super) fn view_heap(count: u32) -> *mut c_void {
     let description = [u64::from(count) << 32, 1, 0, 0];
     let mut out = std::ptr::null_mut();
     let id = windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap::IID;
@@ -207,7 +207,7 @@ fn view_heap(count: u32) -> *mut c_void {
 }
 
 /// Releases the title object at `object`, its last reference.
-fn release(object: *mut c_void) {
+pub(super) fn release(object: *mut c_void) {
     let call: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(object, 0x10) };
     assert_eq!(unsafe { call(object) }, 0);
 }

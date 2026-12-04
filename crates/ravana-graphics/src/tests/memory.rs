@@ -477,7 +477,7 @@ fn exact_copy_limits() {
 /// no element of the object's copy, so it reads an exact copy of its own
 /// 64 bytes, counted from its first; bringing the object's memory up to
 /// date brings the title's bytes into the exact copy too. An unordered
-/// view of the same bytes is still refused.
+/// view of the same bytes writes that same exact copy, counted alike.
 #[test]
 fn views_off_their_elements_read_exact_copies() {
     use crate::descriptor::pc::buffer_source;
@@ -501,7 +501,10 @@ fn views_off_their_elements_read_exact_copies() {
     let (exact, view) = buffer_source(host, base + 8, 64, &read, false).unwrap();
     assert_eq!(exact.range(), (base + 8, 64));
     assert_eq!((view.first, view.count), (0, 4));
-    assert!(buffer_source(host, base + 8, 64, &written, true).is_none());
+    let (writes, view) = buffer_source(host, base + 8, 64, &written, true).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&writes, &exact));
+    assert_eq!((view.first, view.count), (0, 4));
+    drop(writes);
     assert!(refresh_within(base, base + (256 << 10)) >= 64);
     let landed = std::ptr::with_exposed_provenance::<u8>(exact.buffer().cpu);
     let landed = unsafe { std::slice::from_raw_parts(landed, 64) };
@@ -628,4 +631,76 @@ fn nothing_new_takes_nothing() {
     drop(copy);
     unregister(base, object);
     let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, spec 01 3.5: a placed unordered view of four 16-byte
+/// elements 8 bytes into a buffer object of title memory starts on no
+/// element of the object's copy, so it writes an exact copy of its own 64
+/// bytes. Made readable for storing, the object's memory is asked to be
+/// brought up to date and the exact copy declared written; what the list
+/// writes into the exact copy reaches title memory after the submission,
+/// and the bytes beside it keep the title's own.
+#[test]
+fn unordered_exact_copies_write_back() {
+    use crate::descriptor::heap::DescriptorHeap;
+    use crate::descriptor::pc::{buffer_source, readable};
+    use crate::descriptor::write::placed_unordered;
+    use crate::list::handoff::{Run, Side};
+    use crate::list::host::HostList;
+    use crate::memory::factory::{self, Kind};
+    use crate::object::Object;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut memory = vec![0x22_u8; 256 << 10];
+    let base = u64::try_from(memory.as_mut_ptr().expose_provenance()).unwrap();
+    let object = 0x5150_0060_usize;
+    register(base, 256 << 10, object);
+    let views = super::levels::view_heap(4);
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let words: [u32; 10] = [2, 1, 0, 0, 4, 0, 0, 0, 0, 0];
+    let mut resource = [0_u32; 14];
+    resource[0] = 1;
+    resource[4] = 64;
+    let mut view = [0_u32; 16];
+    view[..10].copy_from_slice(&words);
+    view[10] = u32::try_from((base + 8) & 0xFFFF_FFFF).unwrap();
+    view[11] = u32::try_from((base + 8) >> 32).unwrap();
+    let null = std::ptr::null_mut();
+    let at = state.handle(0).unwrap();
+    unsafe { placed_unordered(null, &raw const resource, &raw const view, at) };
+    let mut list = HostList::fresh(host).unwrap();
+    readable(host, &mut list, state, 0, true);
+    let (exact, _) = buffer_source(host, base + 8, 64, &words, true).unwrap();
+    assert_eq!(exact.range(), (base + 8, 64));
+    let upload = factory::make(host, Kind::Upload, 256).unwrap();
+    let values: Vec<u8> = (0..64_u8)
+        .map(|at| at.wrapping_mul(5).wrapping_add(7))
+        .collect();
+    let into = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
+    unsafe { into.copy_from_nonoverlapping(values.as_ptr(), 64) };
+    let target = &exact.buffer().resource;
+    unsafe {
+        list.list()
+            .CopyBufferRegion(target, 0, &upload.resource, 0, 64);
+    }
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    assert_eq!(&memory[8..72], &values[..]);
+    assert_eq!((memory[7], memory[72]), (0x22, 0x22));
+    drop((exact, upload));
+    unregister(base, object);
+    super::levels::release(views);
+    drop(memory);
 }

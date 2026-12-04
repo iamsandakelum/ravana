@@ -4,9 +4,11 @@
 //! element of its buffer's copy was refused and its slot read zeros. An
 //! exact copy starts at the view's own address and holds the view's bytes
 //! alone; whenever a list brings title memory over it up to date, the
-//! exact copies inside are brought up to date with it. Copies are kept by
-//! address and length; once 256 are kept, a make lets go of those that
-//! stood two frames unasked and that the table alone holds.
+//! exact copies inside are brought up to date with it, and what shaders
+//! write into one through an unordered view goes back to title memory as
+//! any copy's writes do. Copies are kept by address and length; once 256
+//! are kept, a make lets go of those that stood two frames unasked and
+//! that the table alone holds.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
