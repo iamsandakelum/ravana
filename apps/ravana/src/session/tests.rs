@@ -532,7 +532,7 @@ const STOPPED: &str = "\
 │ × 00:00  stopped before the game started                                     │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 0:00 elapsed                                 any key here closes this window │
-╰──────────────────────────────────────────────────────────────────────────────╯";
+╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯";
 
 /// A run stopped before the game started keeps its last frame: the phase
 /// stopped, the ending alone in the status block and whole at every width,
