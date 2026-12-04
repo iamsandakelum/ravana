@@ -21,7 +21,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -635,12 +634,6 @@ fn split_off(pieces: &mut Vec<Piece>, at: usize) -> Vec<Piece> {
     rest
 }
 
-/// Whether the console takes colour codes: standard error is a terminal and
-/// `NO_COLOR` is unset; for [`banner`].
-fn console_has_colour() -> bool {
-    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
-}
-
 /// The filter `RAVANA_LOG` sets, else `default`.
 fn filter(default: &str) -> EnvFilter {
     EnvFilter::try_from_env("RAVANA_LOG").unwrap_or_else(|_| EnvFilter::new(default))
@@ -715,39 +708,6 @@ where
     })
 }
 
-/// A boxed banner with `title` and aligned `(label, value)` rows, coloured
-/// when the console takes colour.
-pub fn banner(title: &str, rows: &[(&str, String)]) -> String {
-    let label_width = rows
-        .iter()
-        .map(|(label, _)| label.chars().count())
-        .max()
-        .unwrap_or(0);
-    let lines: Vec<String> = rows
-        .iter()
-        .map(|(label, value)| format!("{label:<label_width$}   {value}"))
-        .collect();
-    let width = lines
-        .iter()
-        .map(|line| line.chars().count())
-        .chain(std::iter::once(title.chars().count()))
-        .max()
-        .unwrap_or(0);
-    let rule = "─".repeat(width + 2);
-    let title_line = format!("{title:<width$}");
-    let title_text = if console_has_colour() {
-        format!("\x1b[1;36m{title_line}\x1b[0m")
-    } else {
-        title_line
-    };
-    let mut out = format!("╭{rule}╮\n│ {title_text} │\n├{rule}┤\n");
-    for line in lines {
-        let _ = writeln!(out, "│ {line:<width$} │");
-    }
-    let _ = writeln!(out, "╰{rule}╯");
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -755,8 +715,8 @@ mod tests {
     use tracing::Level;
 
     use super::{
-        BURST, Capped, FILE_MOST, LEFT_OUT, LEVEL, Logged, PER_SECOND, admit, again, banner,
-        component, level_tone, level_word, line, prune, raw_rows, rows,
+        BURST, Capped, FILE_MOST, LEFT_OUT, LEVEL, Logged, PER_SECOND, admit, again, component,
+        level_tone, level_word, line, prune, raw_rows, rows,
     };
     use crate::panel::{COLOURED, NARROWEST, PLAIN, Tone, WIDEST, visible_width};
 
@@ -1021,19 +981,5 @@ mod tests {
         assert!(left.contains(&String::from("frame-1-1.png")));
         assert!(left.contains(&String::from("game-13.log")));
         assert!(!left.contains(&String::from("game-3.log")));
-    }
-
-    /// Every banner line has the same width.
-    #[test]
-    fn banner_is_boxed() {
-        let text = banner(
-            "RAVANA",
-            &[
-                ("game", String::from("1.0.2.1")),
-                ("log", String::from("x")),
-            ],
-        );
-        let widths: Vec<usize> = text.lines().map(|line| line.chars().count()).collect();
-        assert!(widths.windows(2).all(|pair| pair[0] == pair[1]));
     }
 }
