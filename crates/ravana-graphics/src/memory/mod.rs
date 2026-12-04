@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 pub mod card;
+pub mod compare;
 pub mod copy;
 pub mod factory;
 pub mod meter;

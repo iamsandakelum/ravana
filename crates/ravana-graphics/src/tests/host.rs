@@ -620,3 +620,110 @@ fn the_host_device_sends_copies_to_their_card_sides() {
     assert_eq!(bytes, &title[at..at + 4096]);
     crate::memory::table::unregister(start, object);
 }
+
+/// Runs `record` on a fresh PC list on the card and waits for it.
+fn run_on_card(host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+    let Ok(mut list) = crate::list::host::HostList::fresh(host) else {
+        panic!("no PC list");
+    };
+    record(list.list());
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    list.recycle();
+}
+
+/// The words of the read-back buffer `back`, `count` of them.
+fn read_words(back: &crate::memory::factory::Buffer, count: usize) -> Vec<u32> {
+    let at = std::ptr::with_exposed_provenance::<u32>(back.cpu);
+    unsafe { std::slice::from_raw_parts(at, count) }.to_vec()
+}
+
+/// Spec 03 3.8 on the card: the compare program hashes every piece of a
+/// copy that starts inside its first piece exactly as the watch's
+/// processor hash does; after one byte of a piece changes, its compare
+/// flags that piece alone and every result carries the folded hash.
+#[test]
+fn the_host_device_hashes_pieces_as_the_processor_does() {
+    use crate::memory::factory::{Kind, make};
+    use crate::memory::pieces::{count, hashed};
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(kit) = crate::memory::compare::kit(host) else {
+        panic!("no compare program");
+    };
+    let start = 0x3_0000_1230_u64;
+    let length = 5 * (64_u64 << 10) + 4096;
+    let size = length.div_ceil(16) * 16;
+    let pieces = count(start, length);
+    let Some(copy) = make(host, Kind::Shared, size) else {
+        panic!("no copy buffer");
+    };
+    let bytes = |copy: &crate::memory::factory::Buffer| {
+        let at = std::ptr::with_exposed_provenance_mut::<u8>(copy.cpu);
+        unsafe { std::slice::from_raw_parts_mut(at, usize::try_from(size).unwrap_or(0)) }
+    };
+    let mut seed = 0x2468_ACE1_u32;
+    for byte in bytes(&copy).iter_mut() {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        *byte = (seed >> 16).to_le_bytes()[0];
+    }
+    let hash_bytes = (pieces + 2) * 16;
+    let (Some(hashes), Some(results), Some(back)) = (
+        make(host, Kind::Unordered, hash_bytes),
+        make(host, Kind::Unordered, pieces * 4),
+        make(host, Kind::ReadBack, hash_bytes),
+    ) else {
+        panic!("no compare buffers");
+    };
+    let pass = |mode: u32| crate::memory::compare::Pass {
+        mode,
+        first: 0,
+        count: u32::try_from(pieces).unwrap_or(0),
+        skew: u32::try_from(start % (64 << 10)).unwrap_or(0),
+        size: u32::try_from(size).unwrap_or(0),
+        result: 0,
+    };
+    let addresses = (copy.gpu, hashes.gpu, results.gpu);
+    run_on_card(host, |list| unsafe {
+        crate::memory::compare::record(kit, list, pass(0), addresses);
+    });
+    run_on_card(host, |list| unsafe {
+        list.CopyBufferRegion(&back.resource, 0, &hashes.resource, 0, hash_bytes);
+    });
+    let stored = read_words(&back, usize::try_from(pieces * 4).unwrap_or(0));
+    for piece in 0..pieces {
+        let (low, high) = hashed(start, length, piece, size);
+        let (low, high) = (
+            usize::try_from(low).unwrap_or(0),
+            usize::try_from(high).unwrap_or(0),
+        );
+        let expected = ravana_watch::hash::piece(&bytes(&copy)[low..high]);
+        let at = usize::try_from(piece * 4).unwrap_or(0);
+        assert_eq!(stored[at..at + 4], expected, "piece {piece}");
+    }
+    bytes(&copy)[2 * (64 << 10) + 100] ^= 0xFF;
+    run_on_card(host, |list| unsafe {
+        crate::memory::compare::record(kit, list, pass(1), addresses);
+    });
+    run_on_card(host, |list| unsafe {
+        list.CopyBufferRegion(&back.resource, 0, &results.resource, 0, pieces * 4);
+    });
+    let words = read_words(&back, usize::try_from(pieces).unwrap_or(0));
+    for piece in 0..pieces {
+        let (low, high) = hashed(start, length, piece, size);
+        let (low, high) = (
+            usize::try_from(low).unwrap_or(0),
+            usize::try_from(high).unwrap_or(0),
+        );
+        let folded = ravana_watch::hash::fold(ravana_watch::hash::piece(&bytes(&copy)[low..high]));
+        let word = words[usize::try_from(piece).unwrap_or(0)];
+        assert_eq!(
+            (word & 1, word >> 1),
+            (u32::from(piece == 2), folded),
+            "piece {piece}"
+        );
+    }
+}
