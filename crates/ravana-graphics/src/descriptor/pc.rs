@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ravana_core::switches::Number;
 use windows::Win32::Graphics::Direct3D12::{
@@ -247,10 +247,22 @@ pub struct PcHeap {
     /// What each slot's view keeps alive while the slot names it, spec 05
     /// 2.8, in shards by slot.
     held: Box<[Mutex<HashMap<u32, Held>>]>,
+    /// The gates of its slots, in shards by slot: a thread making a slot,
+    /// or making it null, holds the slot's gate, so no other thread's view,
+    /// stride word or held copy comes between its own.
+    gates: Box<[Mutex<()>]>,
 }
 
-/// The shards a heap's held copies are kept in.
+/// The shards a heap's held copies and gates are kept in.
 const HELD_SHARDS: u32 = 64;
+
+/// A view made in a staging slot, with the copy it shows, which its slot
+/// keeps alive; none for a sampler.
+#[derive(Debug)]
+struct Shows {
+    /// The copy the view shows.
+    held: Option<Held>,
+}
 
 /// What a PC slot's view keeps alive while the slot names it.
 #[derive(Debug, Clone)]
@@ -375,6 +387,16 @@ impl PcHeap {
         drop(before);
     }
 
+    /// The gate of slot `slot`, held while the slot is made or made null;
+    /// its view, stride word and held copy are seen whole under it. A holder
+    /// makes no slot and makes none null until it lets go.
+    pub fn gate(&self, slot: u32) -> Option<MutexGuard<'_, ()>> {
+        let shard = usize::try_from(slot % HELD_SHARDS).unwrap_or(0);
+        self.gates
+            .get(shard)
+            .map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     /// Whether slot `slot` keeps something alive.
     pub fn holds(&self, slot: u32) -> bool {
         let shard = usize::try_from(slot % HELD_SHARDS).unwrap_or(0);
@@ -494,81 +516,8 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
         held: (0..HELD_SHARDS)
             .map(|_| Mutex::new(HashMap::new()))
             .collect(),
+        gates: (0..HELD_SHARDS).map(|_| Mutex::new(())).collect(),
     })
-}
-
-/// What the view `view` of a slot names, which the slot keeps alive while
-/// it shows the view: a texture's copy, the one a view shows while a grown
-/// copy waits to be filled, or the copy of title memory a constant or
-/// buffer view reads, found as the view's maker found it.
-fn held_by(host: &Host, view: &TitleView) -> Option<Held> {
-    let memory = |address: u64, length: u64| {
-        crate::memory::table::find(host, address, length).map(Held::Memory)
-    };
-    match *view {
-        TitleView::Constant { address, size } => memory(address, u64::from(size.max(1))),
-        TitleView::Resource {
-            resource,
-            description,
-        } => match unsafe { buffer_memory_at(resource) } {
-            Some((address, width)) => buffer_held(host, address, width, description, false),
-            None => shown_copy(resource).map(Held::Texture),
-        },
-        TitleView::Unordered {
-            resource,
-            description,
-            ..
-        } => match unsafe { buffer_memory_at(resource) } {
-            Some((address, width)) => buffer_held(host, address, width, description, true),
-            None => shown_copy(resource).map(Held::Texture),
-        },
-        TitleView::Placed {
-            unordered,
-            resource,
-            view,
-        } => {
-            let address = placed_address(&view);
-            if resource[0] == 1 {
-                let width = u64::from(resource[5]) << 32 | u64::from(resource[4]);
-                let mut words = [0_u32; 10];
-                words.copy_from_slice(&view[..10]);
-                buffer_held(host, address, width, Some(words), unordered)
-            } else {
-                shown_copy(placed_texture(address, &resource)?).map(Held::Texture)
-            }
-        }
-        TitleView::PcSampler(_) | TitleView::ConsoleSampler(_) => None,
-    }
-}
-
-/// The copy a buffer view of the `width` bytes of title memory at
-/// `address`, described by `description` or by nothing, reads, which its
-/// slot keeps alive: the one [`buffer_source`] finds for a buffer view's
-/// description, else the copy holding the buffer.
-fn buffer_held(
-    host: &Host,
-    address: u64,
-    width: u64,
-    description: Option<[u32; 10]>,
-    unordered: bool,
-) -> Option<Held> {
-    let copy = match description {
-        Some(words) if words[1] == 1 => {
-            buffer_source(host, address, width, &words, unordered).map(|(copy, _)| copy)
-        }
-        _ => crate::memory::table::find(host, address, width),
-    };
-    copy.map(Held::Memory)
-}
-
-/// The copy views of the title texture at `resource` show now: its copy,
-/// or the one it replaced while that is a grown copy not yet filled, or,
-/// with no copy, the one taken out of its slot last while it is kept.
-fn shown_copy(resource: usize) -> Option<Arc<copies::PcTexture>> {
-    unsafe { copies::copy_of(resource, Ask::Peek) }
-        .map(|(copy, _)| copy)
-        .or_else(|| levels::latest(resource))
-        .map(|copy| levels::shown(resource, &copy))
 }
 
 /// The integer formats of buffer views shaders read with their bits as
@@ -783,7 +732,10 @@ fn staging_slot(
 /// shows the null until a draw asks for the slot. A slot past the mirrored
 /// ones is left, and one already made from the same record is left as it
 /// is, unless it showed a copy taken out for a grown one, which is made
-/// again at its next asking.
+/// again at its next asking. The slot's gate is held from a second look at
+/// what it was made from to the store of the record it is made from now,
+/// so a thread that waited there while another made the same record
+/// leaves the slot as that one made it.
 pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, for_draw: bool) {
     let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) else {
         return;
@@ -796,8 +748,12 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
     if key != 0 && built.load(Ordering::Acquire) == key {
         return;
     }
+    let gate = pc.gate(slot);
+    if key != 0 && built.load(Ordering::Acquire) == key {
+        return;
+    }
     levels::take_interim();
-    let made = make_slot_at(host, pc, heap, slot, slot, for_draw);
+    let made = make_slot_in(host, pc, heap, slot, slot, for_draw);
     let interim = levels::take_interim();
     let view = unsafe { view_at(handle) };
     if !made
@@ -807,6 +763,7 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
         super::waits::note_view(view, handle);
     }
     built.store(if made && !interim { key } else { 0 }, Ordering::Release);
+    drop(gate);
     for stale in crate::draw::heap_pass::slot_made(heap, slot, view.as_ref(), for_draw) {
         null_slot(host, pc, stale);
     }
@@ -832,13 +789,14 @@ pub fn remake_holding(host: &Host, picked: impl Fn(&Arc<copies::PcTexture>) -> b
 
 /// Makes slot `slot` of `pc` the null of a texture view, its record and
 /// what it held let go, as a slot the heap pass found stale is made,
-/// spec 05 3.18.
+/// spec 05 3.18, under the slot's gate.
 pub fn null_slot(host: &Host, pc: &PcHeap, slot: u32) {
     let device = host.device();
     let Some(staging) = staging_slot(device, pc.kind) else {
         return;
     };
     null_texture_view(device, staging);
+    let _gate = pc.gate(slot);
     unsafe { device.CopyDescriptorsSimple(1, pc.cpu(slot), staging, pc.kind) };
     if let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) {
         built.store(0, Ordering::Release);
@@ -851,9 +809,23 @@ pub fn null_slot(host: &Host, pc: &PcHeap, slot: u32) {
 /// `pc_slot` of `pc`, spec 05 3.12 and 3.13 at their plainest: built in
 /// this thread's staging slot and copied in, or the null of its kind when
 /// the record names nothing the card can show, and the slot's stride word
-/// written. A texture view makes the texture's copy only `for_draw`.
-/// Whether a view was made.
+/// written, under the slot's gate. A texture view makes the texture's
+/// copy only `for_draw`. Whether a view was made.
 pub fn make_slot_at(
+    host: &Host,
+    pc: &PcHeap,
+    heap: &DescriptorHeap,
+    title_slot: u32,
+    pc_slot: u32,
+    for_draw: bool,
+) -> bool {
+    let _gate = pc.gate(pc_slot);
+    make_slot_in(host, pc, heap, title_slot, pc_slot, for_draw)
+}
+
+/// [`make_slot_at`] with the gate of `pc_slot` held: the slot keeps alive
+/// the very copy its view was made over.
+fn make_slot_in(
     host: &Host,
     pc: &PcHeap,
     heap: &DescriptorHeap,
@@ -869,9 +841,10 @@ pub fn make_slot_at(
         return false;
     };
     let view = unsafe { view_at(handle) };
-    let made = view
+    let shows = view
         .as_ref()
-        .is_some_and(|view| make_view(host, staging, view, for_draw));
+        .and_then(|view| make_view(host, staging, view, for_draw));
+    let made = shows.is_some();
     if !made {
         if pc.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
             plain_sampler(device, staging);
@@ -883,11 +856,7 @@ pub fn make_slot_at(
     if pc.kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
         pc.set_stride(pc_slot, if made { stride_word(view.as_ref()) } else { 0 });
     }
-    let held = view
-        .as_ref()
-        .filter(|_| made)
-        .and_then(|view| held_by(host, view));
-    pc.hold(pc_slot, held);
+    pc.hold(pc_slot, shows.and_then(|shows| shows.held));
     made
 }
 
@@ -1231,55 +1200,50 @@ fn null_of(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, view: Option<
 /// Says once that a view of a copy in `copy` the PC would not take is
 /// left null, spec 05 3.14.6 rules 1, 2 and 7: an unordered view of a
 /// copy without unordered access, a shader view of one denied to shaders,
-/// a view in another family than the copy's, or a typeless one. False.
-fn unfit(copy: u32, asked: u32, unordered: bool) -> bool {
+/// a view in another family than the copy's, or a typeless one. None.
+fn unfit(copy: u32, asked: u32, unordered: bool) -> Option<Shows> {
     if !UNFIT_SAID.swap(true, Ordering::Relaxed) {
         tracing::warn!(target: "d3d12", copy, asked, unordered, "a view the PC would not take of a texture's copy is left null");
     }
-    false
+    None
 }
 
-/// Makes the PC descriptor of `view` at `at`: whether it was made.
+/// Makes the PC descriptor of `view` at `at`: what it shows when it was
+/// made.
 fn make_view(
     host: &Host,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     view: &TitleView,
     for_draw: bool,
-) -> bool {
+) -> Option<Shows> {
     let device = host.device();
     match *view {
         TitleView::Constant { address, size } => make_constant_view(host, at, address, size),
         TitleView::Resource {
             resource,
             description,
-        } => {
-            buffer_view(host, at, resource, description, false)
-                || texture_view(device, at, resource, description, for_draw, false)
-        }
+        } => buffer_view(host, at, resource, description, false)
+            .or_else(|| texture_view(device, at, resource, description, for_draw, false)),
         TitleView::Unordered {
             resource,
             description,
             ..
-        } => {
-            buffer_view(host, at, resource, description, true)
-                || texture_view(device, at, resource, description, for_draw, true)
-        }
+        } => buffer_view(host, at, resource, description, true)
+            .or_else(|| texture_view(device, at, resource, description, for_draw, true)),
         TitleView::PcSampler(words) => {
             sampler_view(device, at, &words);
-            true
+            Some(Shows { held: None })
         }
         TitleView::ConsoleSampler(words) => {
             sampler_view(device, at, &pc_sampler(&words));
-            true
+            Some(Shows { held: None })
         }
         TitleView::Placed {
             unordered,
             resource,
             view,
-        } => {
-            placed_buffer_view(host, at, unordered, &resource, &view)
-                || placed_texture_view(device, at, unordered, &resource, &view, for_draw)
-        }
+        } => placed_buffer_view(host, at, unordered, &resource, &view)
+            .or_else(|| placed_texture_view(device, at, unordered, &resource, &view, for_draw)),
     }
 }
 
@@ -1298,10 +1262,8 @@ fn placed_texture_view(
     resource: &[u32; 14],
     view: &[u32; 16],
     for_draw: bool,
-) -> bool {
-    let Some(object) = placed_texture(placed_address(view), resource) else {
-        return false;
-    };
+) -> Option<Shows> {
+    let object = placed_texture(placed_address(view), resource)?;
     let mut words = [0_u32; 10];
     words.copy_from_slice(&view[..10]);
     texture_view(device, at, object, Some(words), for_draw, unordered)
@@ -1446,12 +1408,9 @@ fn buffer_view(
     resource: usize,
     description: Option<[u32; 10]>,
     unordered: bool,
-) -> bool {
-    let (Some(mut words), Some((address, width))) =
-        (description, unsafe { buffer_memory_at(resource) })
-    else {
-        return false;
-    };
+) -> Option<Shows> {
+    let mut words = description?;
+    let (address, width) = unsafe { buffer_memory_at(resource) }?;
     buffer_view_at(host, at, address, width, &mut words, unordered)
 }
 
@@ -1465,9 +1424,9 @@ fn placed_buffer_view(
     unordered: bool,
     resource: &[u32; 14],
     view: &[u32; 16],
-) -> bool {
+) -> Option<Shows> {
     if resource[0] != 1 {
-        return false;
+        return None;
     }
     let address = placed_address(view);
     let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
@@ -1491,16 +1450,16 @@ fn buffer_view_at(
     width: u64,
     words: &mut [u32; 10],
     unordered: bool,
-) -> bool {
+) -> Option<Shows> {
     if words[1] != 1 {
-        return false;
+        return None;
     }
     let Some((copy, view)) = buffer_source(host, address, width, words, unordered) else {
         if !BUFFER_REFUSED_SAID.swap(true, Ordering::Relaxed) {
             let asked = BufferView::of(words, unordered);
             tracing::warn!(target: "d3d12", format = words[0], unordered, first = asked.first, count = asked.count, stride = asked.stride, raw = asked.raw, "a buffer view the PC would not take is left null");
         }
-        return false;
+        return None;
     };
     view.write(words, unordered);
     let buffer = &copy.shader_buffer().resource;
@@ -1514,7 +1473,9 @@ fn buffer_view_at(
         let description: D3D12_SHADER_RESOURCE_VIEW_DESC = unsafe { std::mem::transmute(*words) };
         unsafe { device.CreateShaderResourceView(buffer, Some(&raw const description), at) };
     }
-    true
+    Some(Shows {
+        held: Some(Held::Memory(copy)),
+    })
 }
 
 /// The copy a buffer view of the `width` bytes of title memory at
@@ -1555,16 +1516,12 @@ fn make_constant_view(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     address: u64,
     size: u32,
-) -> bool {
+) -> Option<Shows> {
     let bytes = size.clamp(1, MOST_CONSTANT).next_multiple_of(256);
-    let Some(copy) = crate::memory::table::find(host, address, u64::from(size.max(1))) else {
-        return false;
-    };
-    let Some(gpu) = copy.gpu_at(address) else {
-        return false;
-    };
+    let copy = crate::memory::table::find(host, address, u64::from(size.max(1)))?;
+    let gpu = copy.gpu_at(address)?;
     if !gpu.is_multiple_of(256) {
-        return false;
+        return None;
     }
     let description = D3D12_CONSTANT_BUFFER_VIEW_DESC {
         BufferLocation: gpu,
@@ -1572,7 +1529,9 @@ fn make_constant_view(
     };
     let device = host.device();
     unsafe { device.CreateConstantBufferView(Some(&raw const description), at) };
-    true
+    Some(Shows {
+        held: Some(Held::Memory(copy)),
+    })
 }
 
 /// A shader or unordered view of the title texture at `resource` with the
@@ -1588,7 +1547,7 @@ fn texture_view(
     description: Option<[u32; 10]>,
     for_draw: bool,
     unordered: bool,
-) -> bool {
+) -> Option<Shows> {
     let ask = if for_draw { Ask::Make } else { Ask::Peek };
     let taken = if unordered {
         None
@@ -1599,17 +1558,20 @@ fn texture_view(
     let found = current
         .clone()
         .or(taken)
-        .or_else(|| levels::latest(resource));
-    let Some(copy) = found else {
-        return false;
-    };
-    let copy = if unordered {
-        copy.twin().map_or_else(|| Arc::clone(&copy), Arc::clone)
+        .or_else(|| levels::latest(resource))?;
+    let (copy, kept) = if unordered {
+        (
+            found.twin().map_or_else(|| Arc::clone(&found), Arc::clone),
+            found,
+        )
     } else {
-        let shown = levels::shown(resource, &copy);
+        let shown = levels::shown(resource, &found);
         let interim = current.is_none_or(|current| !Arc::ptr_eq(&current, &shown));
         levels::note_interim(interim);
-        shown
+        (Arc::clone(&shown), shown)
+    };
+    let shows = Shows {
+        held: Some(Held::Texture(kept)),
     };
     let allowed = if unordered {
         copy.flags() & copies::UNORDERED != 0
@@ -1653,7 +1615,7 @@ fn texture_view(
         } else {
             unsafe { device.CreateShaderResourceView(copy.texture(), None, at) };
         }
-        return true;
+        return Some(shows);
     };
     let shape = Shape::of(copy.texture());
     let words = shifted(words, copy.base(), unordered);
@@ -1668,7 +1630,7 @@ fn texture_view(
         let view: D3D12_SHADER_RESOURCE_VIEW_DESC = unsafe { std::mem::transmute(words) };
         unsafe { device.CreateShaderResourceView(copy.texture(), Some(&raw const view), at) };
     }
-    true
+    Some(shows)
 }
 
 /// The first level a shader view of `description` shows, spec 07 3.5: a
@@ -1704,12 +1666,12 @@ pub fn shifted(mut words: [u32; 10], base: u32, unordered: bool) -> [u32; 10] {
 }
 
 /// Says once that a view of `dimension` that does not fit a copy of
-/// `shape` is left null. False.
-fn misshapen(dimension: u32, shape: Shape, unordered: bool) -> bool {
+/// `shape` is left null. None.
+fn misshapen(dimension: u32, shape: Shape, unordered: bool) -> Option<Shows> {
     if !MISSHAPEN_SAID.swap(true, Ordering::Relaxed) {
         tracing::warn!(target: "d3d12", dimension, ?shape, unordered, "a view that does not fit its texture's copy is left null");
     }
-    false
+    None
 }
 
 /// The format a view of a copy in `copy` may use for the title's `asked`
