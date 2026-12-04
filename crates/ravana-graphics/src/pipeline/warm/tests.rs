@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use super::{Request, build, one_line, parse, tell_keys};
 use crate::pipeline::book::Entry;
 
-/// Requests read as keys, a first pipeline and a count, or a list; others,
-/// and a count that runs past the numbers, do not.
+/// Requests read as keys, hosts of numbers, a first pipeline and a count,
+/// or a list; others, and a count that runs past the numbers, do not.
 #[test]
 fn reads_requests() {
     assert_eq!(parse("keys"), Some(Request::Keys));
@@ -15,6 +15,9 @@ fn reads_requests() {
     assert_eq!(parse(" 0+1\n"), Some(Request::Build(vec![0])));
     assert_eq!(parse("7,3,30000"), Some(Request::Build(vec![7, 3, 30_000])));
     assert_eq!(parse("12"), Some(Request::Build(vec![12])));
+    assert_eq!(parse("hosts:3,5"), Some(Request::Hosts(vec![3, 5])));
+    assert_eq!(parse("hosts:2+2"), Some(Request::Hosts(vec![2, 3])));
+    assert_eq!(parse("hosts:x"), None);
     assert_eq!(parse("a+1"), None);
     assert_eq!(parse("1,x"), None);
     assert_eq!(parse(&format!("1+{}", usize::MAX)), None);
