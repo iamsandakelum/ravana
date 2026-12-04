@@ -75,7 +75,8 @@ pub enum Row {
         /// Its detail.
         detail: String,
     },
-    /// Free pieces, for listings.
+    /// Free pieces, for listings; a line too long for the row wraps under
+    /// the text of status rows.
     Text(Vec<Piece>),
 }
 
@@ -262,12 +263,7 @@ impl Sheet {
             sections.push(block_lines(block, inner, palette));
         }
         if let Some((left, hint)) = &self.footer {
-            sections.push(vec![panel::spread(
-                left,
-                &[(Tone::Quiet, hint.clone())],
-                inner,
-                palette,
-            )]);
+            sections.push(footer_lines(left, hint, inner, palette));
         }
         let mut lines = vec![panel::top(width, palette)];
         for (index, section) in sections.iter().enumerate() {
@@ -282,8 +278,8 @@ impl Sheet {
 
     /// The sheet unframed for a console `columns` wide, too narrow for a
     /// frame: the title with its context after it, the rows as in the
-    /// frame, a blank line between blocks, and the footer with its hint
-    /// after it; no line reaches the console's last column.
+    /// frame, a blank line between blocks, and the footer wrapped, with its
+    /// hint after its last line; no line reaches the console's last column.
     pub fn compact(&self, columns: usize, palette: &Palette) -> Vec<String> {
         let width = columns.saturating_sub(1).max(1);
         let mut title = vec![
@@ -307,9 +303,15 @@ impl Sheet {
             lines.extend(block.iter().map(|line| trimmed(line)));
         }
         if let Some((left, hint)) = &self.footer {
-            let mut footer = left.clone();
-            follow(&mut footer, hint, width);
-            lines.push(trimmed(&panel::fit(&footer, width, palette)));
+            let mut footer = panel::wrap_pieces(left, width, width);
+            if let Some(last) = footer.last_mut() {
+                follow(last, hint, width);
+            }
+            lines.extend(
+                footer
+                    .iter()
+                    .map(|line| trimmed(&panel::fit(line, width, palette))),
+            );
         }
         lines
     }
@@ -399,6 +401,25 @@ fn follow(pieces: &mut Vec<Piece>, text: &str, width: usize) {
     }
 }
 
+/// The footer's lines in a frame, each `inner` columns wide: `left`
+/// wrapped, and `hint` quietly on the right of its last line, left out
+/// whole when it does not fit there after a space.
+fn footer_lines(left: &[Piece], hint: &str, inner: usize, palette: &Palette) -> Vec<String> {
+    let wrapped = panel::wrap_pieces(left, inner, inner);
+    let last = wrapped.len() - 1;
+    wrapped
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            if index == last {
+                panel::spread(line, &[(Tone::Quiet, hint.to_owned())], inner, palette)
+            } else {
+                panel::fit(line, inner, palette)
+            }
+        })
+        .collect()
+}
+
 /// `line` without the spaces at its end.
 fn trimmed(line: &str) -> String {
     line.trim_end_matches(' ').to_owned()
@@ -454,11 +475,32 @@ fn row_lines(row: &Row, inner: usize, palette: &Palette) -> Vec<String> {
                 beside(INDENT, text, detail, &[], inner, palette, &first)
             }
         }
-        Row::Text(pieces) => panel::wrap_pieces(pieces, inner, inner)
-            .iter()
-            .map(|line| panel::fit(line, inner, palette))
-            .collect(),
+        Row::Text(pieces) => text_lines(pieces, inner, palette),
     }
+}
+
+/// The lines of a row of free pieces, each `inner` columns wide: its first
+/// at the row's start, the rest set in under the text of status rows, or
+/// a little where the row is too narrow for that, so that no line but its
+/// first looks like a row of its own.
+fn text_lines(pieces: &[Piece], inner: usize, palette: &Palette) -> Vec<String> {
+    let indent = if inner >= NAME + TEXT_LEAST {
+        NAME
+    } else {
+        INDENT.min(inner / 2)
+    };
+    let room = inner - indent;
+    panel::wrap_pieces(pieces, inner, room)
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            if index == 0 {
+                panel::fit(line, inner, palette)
+            } else {
+                format!("{}{}", " ".repeat(indent), panel::fit(line, room, palette))
+            }
+        })
+        .collect()
 }
 
 /// `text` as one plain piece.
@@ -1096,6 +1138,84 @@ mod tests {
             Row::item(Mark::Done, "a", "b").under(changed_jump(), "changed"),
             Row::item(Mark::Done, "a", "b")
         );
+    }
+
+    /// The text of each line of `sheet` drawn without colour for a console
+    /// `columns` wide: inside the frame's edges, its rules left out, or
+    /// compact on a console too narrow for a frame.
+    fn inside(sheet: &Sheet, columns: usize) -> Vec<String> {
+        if frame_width(columns).is_none() {
+            return sheet.compact(columns, &PLAIN);
+        }
+        sheet
+            .framed(columns, &PLAIN)
+            .iter()
+            .filter(|line| line.starts_with('│'))
+            .map(|line| {
+                let glyphs: Vec<char> = line.chars().collect();
+                glyphs[2..glyphs.len() - 2].iter().collect()
+            })
+            .collect()
+    }
+
+    /// The words of `text`, in order.
+    fn words_of(text: &str) -> Vec<&str> {
+        text.split_whitespace().collect()
+    }
+
+    /// A row of free pieces too long for its line wraps under the text of
+    /// status rows, so that only its first line starts at the row's start;
+    /// a footer too long for its line wraps rather than being cut, its hint
+    /// on the right of its last line or left out whole; framed or compact,
+    /// at every width from the compact form's 40 columns up.
+    #[test]
+    fn long_text_and_footers_wrap() {
+        let listing = "000000  f090070a 01016b6d 00006c6b  image_sample_l v[107:109], [v109, \
+                       v107, v108], s[4:11], s[32:35] dmask:0x7 dim:SQ_RSRC_IMG_2D";
+        let text = Sheet::new("shader code").block(vec![Row::text(vec![
+            piece(Tone::Quiet, "000000  "),
+            piece(Tone::Plain, &listing[8..]),
+        ])]);
+        let left = "2:13 on 32 threads · 318 refused · 1 unknown opcode · 1 not read";
+        let hint = "--show NAME prints one program";
+        let footer = Sheet::new("shader census").footer(
+            vec![
+                piece(Tone::Plain, &left[..18]),
+                piece(Tone::Warning, &left[18..]),
+            ],
+            hint,
+        );
+        let set_in = " ".repeat(NAME);
+        for columns in 40..=105 {
+            let lines = inside(&text, columns);
+            assert!(lines.len() > 2, "{columns}: {lines:#?}");
+            assert!(
+                lines[1].starts_with("000000  f090070a"),
+                "{columns}: {lines:#?}"
+            );
+            for line in &lines[2..] {
+                assert!(line.starts_with(&set_in), "{columns}: {line}");
+                assert!(!line[NAME..].starts_with(' '), "{columns}: {line}");
+            }
+            assert_eq!(words_of(&lines[1..].join(" ")), words_of(listing));
+            let lines = inside(&footer, columns);
+            let shown = lines[1..].join(" ");
+            assert!(!shown.contains('…'), "{columns}: {shown}");
+            let mut whole = words_of(left);
+            if shown.contains(hint) {
+                assert!(
+                    lines[lines.len() - 1].trim_end().ends_with(hint),
+                    "{columns}"
+                );
+                if frame_width(columns).is_none() {
+                    whole.push("·");
+                }
+                whole.extend(words_of(hint));
+            }
+            assert_eq!(words_of(&shown), whole, "{columns}");
+        }
+        assert_eq!(inside(&footer, 81)[1].trim_end(), left);
+        assert!(inside(&footer, 65).len() > 2);
     }
 
     /// The title's words take the failed tone when a row failed, and the

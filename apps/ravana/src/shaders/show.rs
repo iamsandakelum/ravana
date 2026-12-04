@@ -508,9 +508,9 @@ fn built_row(built: Result<Option<Duration>, String>, took: Duration) -> Row {
             "built",
             vec![
                 quiet("on the card in "),
-                plain(duration(took)),
+                plain(build_time(took)),
                 quiet(", "),
-                plain(time(created_in)),
+                plain(created(created_in)),
                 quiet(" of it creating the pipeline"),
             ],
         ),
@@ -528,6 +528,28 @@ fn built_row(built: Result<Option<Duration>, String>, took: Duration) -> Row {
                 panel::clean(&reason.replace('\n', " "))
             ))],
         ),
+    }
+}
+
+/// How long a build on the card took, as people read a time, rounded up
+/// to what it shows so that the part of it creating the pipeline is never
+/// more: 0.4 s, 3.6 s, 34 s.
+fn build_time(took: Duration) -> String {
+    let millis = took.as_micros().div_ceil(1_000);
+    let step = if millis < 10_000 { 100 } else { 1_000 };
+    duration(Duration::from_millis(
+        u64::try_from(millis.div_ceil(step) * step).unwrap_or(u64::MAX),
+    ))
+}
+
+/// How long creating one pipeline took: to the nearest tenth of a
+/// millisecond under a second, 52.1 ms, else as [`time`] gives it.
+fn created(value: Duration) -> String {
+    let tenths = (value.as_micros() + 50) / 100;
+    if tenths < 10_000 {
+        format!("{}.{} ms", tenths / 10, tenths % 10)
+    } else {
+        time(value)
     }
 }
 
@@ -720,28 +742,44 @@ fn pack_rows(
         rows.extend(listing(code, program.wave64).context("decoding a pack compile")?);
         blocks.push(rows);
     }
-    let mark = if compiles.is_empty() {
-        text.extend([plain("no record"), quiet(" compiles it")]);
-        Mark::Info
-    } else if other == 0 {
+    let (mark, words) = pack_words(own, other);
+    text.extend(words);
+    Ok((Row::status(mark, "pack", text), blocks))
+}
+
+/// What a pack row says of `own` records holding the container's own code
+/// and `other` records holding other code, leaving out a part that counts
+/// none, and its mark: done when every record holds the container's own
+/// code.
+fn pack_words(own: u64, other: u64) -> (Mark, Vec<Piece>) {
+    let records = |count: u64| noun(count, "record", "records");
+    if own == 0 && other == 0 {
+        return (Mark::Info, vec![plain("no record"), quiet(" compiles it")]);
+    }
+    if other == 0 {
+        return (
+            Mark::Done,
+            vec![
+                plain(grouped(own)),
+                quiet(format!(" {} · the container's own code", records(own))),
+            ],
+        );
+    }
+    let mut text = Vec::new();
+    if own > 0 {
         text.extend([
             plain(grouped(own)),
             quiet(format!(
-                " {} · the container's own code",
-                noun(own, "record", "records")
+                " {} with the container's own code · ",
+                records(own)
             )),
         ]);
-        Mark::Done
-    } else {
-        text.extend([
-            plain(grouped(own)),
-            quiet(" with the container's own code · "),
-            plain(grouped(other)),
-            quiet(" with other code"),
-        ]);
-        Mark::Info
-    };
-    Ok((Row::status(mark, "pack", text), blocks))
+    }
+    text.extend([
+        plain(grouped(other)),
+        quiet(format!(" {} with other code", records(other))),
+    ]);
+    (Mark::Info, text)
 }
 
 /// Where `program`'s inputs and root parameters arrive, a row each: its
@@ -959,16 +997,18 @@ mod tests {
     use std::time::Duration;
 
     use ravana_core::panel::{
-        COLOURED, Glyphs, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
+        self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, WIDEST, frame_width, square_glyph,
+        stray_glyphs, visible_width,
     };
+    use ravana_core::sheet::Sheet;
     use ravana_shader::native::{
         PixelInput, Program, RootKind, RootParameter, Stage, StageIo, Usage, Vertex, VertexInput,
     };
     use ravana_shader::signature::{Signature, SignatureElement, Signatures};
 
     use super::{
-        HINT, Parts, arrivals, built_row, listing, parts, refused_row, signature_rows,
-        translated_row,
+        HINT, Parts, WORDS, arrivals, built_row, created, listing, pack_words, parts, refused_row,
+        root_row, signature_rows, translated_row,
     };
     use crate::shaders::plain;
 
@@ -991,17 +1031,17 @@ mod tests {
 │ 000000  bf8c0070  s_waitcnt vmcnt(0) lgkmcnt(0)                              │
 │ 000004  bf800000  s_nop                                                      │";
 
-    /// The last block of the mockup and its footer.
+    /// The last block of the mockup and its footer, above the frame's
+    /// bottom.
     const TAIL: &str = "\
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ » pack        not found in shaders.rpf                                       │
 │ √ translated  %LOCALAPPDATA%\\Ravana\\cache\\translated\\                        │
 │               PS_Example_0123abcd_Wrapped_ps.dxil · 18.2 KiB of PC program · │
 │               made now                                                       │
-│ √ built       on the card in 0.4 s, 52 ms of it creating the pipeline        │
+│ √ built       on the card in 0.4 s, 52.1 ms of it creating the pipeline      │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ 1 of 1 shown                                   --check builds it on the card │
-└──────────────────────────────────────────────────────────────────────────────┘";
+│ 1 of 1 shown                                   --check builds it on the card │";
 
     /// `words` as the little-endian bytes of machine code.
     fn code(words: &[u32]) -> Vec<u8> {
@@ -1086,7 +1126,7 @@ mod tests {
 
     /// The sheet of `parts` as the one match there is, a translation and
     /// a build on the card added to its last block.
-    fn finished(mut parts: Parts) -> ravana_core::sheet::Sheet {
+    fn finished(mut parts: Parts) -> Sheet {
         parts.last.push(translated_row(
             Path::new(
                 r"%LOCALAPPDATA%\Ravana\cache\translated\PS_Example_0123abcd_Wrapped_ps.dxil",
@@ -1168,8 +1208,9 @@ mod tests {
             .map(|line| Glyphs::Square.draw(line))
             .collect();
         let text = square.join("\n");
+        let bottom = Glyphs::Square.draw(&panel::bottom(80, &PLAIN));
         assert!(text.starts_with(DRAWN), "{text}");
-        assert!(text.ends_with(TAIL), "{text}");
+        assert!(text.ends_with(&format!("{TAIL}\n{bottom}")), "{text}");
         for line in &square {
             assert!(line.chars().all(square_glyph), "{line}");
         }
@@ -1197,6 +1238,98 @@ mod tests {
             assert!(!said.contains(name), "{name}: {said}");
         }
         assert_eq!(stray_glyphs(include_str!("show.rs")), Vec::<char>::new());
+    }
+
+    /// A root parameter and an instruction of three dwords too long for
+    /// their line wrap under the text of status rows, framed at every width
+    /// a frame takes and compact from 40 columns, so that no line but a
+    /// row's first starts at the row's start.
+    #[test]
+    fn long_rows_hang() {
+        let mut rows = vec![root_row(&RootParameter {
+            base_register: 28,
+            ..root(RootKind::StaticSampler, 12, 0, 0)
+        })];
+        rows.extend(listing(&code(&[0xF090_070A, 0x0101_6B6D, 0x0000_6C6B]), true).unwrap());
+        assert_eq!(
+            shown(&rows),
+            [
+                "root static sampler slot 12 to user dwords 0..0 · table offset 0 · register 28",
+                "000000  f090070a 01016b6d 00006c6b  image_sample_l v[107:109], [v109, v107, \
+                 v108], s[4:11], s[32:35] dmask:0x7 dim:SQ_RSRC_IMG_2D",
+            ]
+        );
+        let count = rows.len();
+        let sheet = Sheet::new(WORDS).block(rows);
+        for columns in 40..=WIDEST + 1 {
+            let lines: Vec<String> = if frame_width(columns).is_some() {
+                sheet
+                    .framed(columns, &PLAIN)
+                    .iter()
+                    .filter(|line| line.starts_with('│'))
+                    .map(|line| line.chars().skip(2).collect())
+                    .collect()
+            } else {
+                sheet.compact(columns, &PLAIN)
+            };
+            let starts = lines[1..]
+                .iter()
+                .filter(|line| !line.starts_with(' '))
+                .count();
+            assert_eq!(starts, count, "{columns}: {lines:#?}");
+            assert!(lines.len() > count + 1, "{columns}: {lines:#?}");
+        }
+    }
+
+    /// The pack row counts records in words and leaves out a part that
+    /// counts none; creating a pipeline is timed in tenths of a millisecond
+    /// under a second, and the build it is part of rounded up, so that the
+    /// part is never said to be more than the whole.
+    #[test]
+    fn pack_and_build_words() {
+        let said = |own, other| {
+            let (mark, text) = pack_words(own, other);
+            let text: String = text.iter().map(|(_, text)| text.as_str()).collect();
+            (mark, text)
+        };
+        for (own, other, mark, text) in [
+            (0, 0, Mark::Info, "no record compiles it"),
+            (12, 0, Mark::Done, "12 records · the container's own code"),
+            (0, 1, Mark::Info, "1 record with other code"),
+            (
+                3,
+                1,
+                Mark::Info,
+                "3 records with the container's own code · 1 record with other code",
+            ),
+            (
+                1,
+                2,
+                Mark::Info,
+                "1 record with the container's own code · 2 records with other code",
+            ),
+        ] {
+            assert_eq!(said(own, other), (mark, String::from(text)));
+        }
+        assert_eq!(created(Duration::from_micros(52_100)), "52.1 ms");
+        assert_eq!(created(Duration::from_micros(999_940)), "999.9 ms");
+        assert_eq!(created(Duration::from_micros(999_960)), "1.0 s");
+        assert_eq!(created(Duration::from_millis(1_890)), "1.9 s");
+        for (took, part, said) in [
+            (440, 430, "0.5 s, 430.0 ms"),
+            (3_580, 3_560, "3.6 s, 3.6 s"),
+            (33_600, 33_550, "34 s, 34 s"),
+        ] {
+            assert_eq!(
+                shown(&[built_row(
+                    Ok(Some(Duration::from_millis(part))),
+                    Duration::from_millis(took),
+                )]),
+                [format!(
+                    "√ built       on the card in {said} of it creating the pipeline"
+                )]
+            );
+        }
     }
 
     /// Root parameters and inputs of every kind arrive in words, and a
