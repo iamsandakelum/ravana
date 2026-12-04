@@ -339,6 +339,7 @@ fn costs_come_out_a_frame() {
     let taken = Taken {
         micros: [6_000, 1_500, 750, 27_000, 3_000],
         bytes: [0, 3 << 20, 1 << 20, 0, 6 << 20],
+        indirect: 6,
     };
     assert_eq!(taken.per_frame(Cost::Copies, 3), (0.5, 1.0));
     assert_eq!(taken.per_frame(Cost::Card, 0), (0.0, 0.0));
@@ -356,6 +357,7 @@ fn costs_come_out_a_frame() {
             card: 9.0,
             copying_back: (1.0, 2.0),
             draws: 40.0,
+            indirect: 2.0,
             ..Figures::default()
         }
     );

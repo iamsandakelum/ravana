@@ -18,7 +18,10 @@
 //! placed texture view the title writes notes where its texture lies, and
 //! the views of other textures it makes stale, as the footprints' rule
 //! says, are taken out of the backlog and handed back for the PC heap to
-//! make null.
+//! make null. Ahead of its due slots the texture pass takes the memory
+//! notices into the backlog, spec 05 3.19, and a placed texture whose
+//! memory is away keeps what it shows until its wait has passed, spec 05
+//! 3.21.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
@@ -31,9 +34,10 @@ use ravana_core::switches::{Flag, Rule};
 use super::backlog::{Backlog, Print, Shadow, Verdict, serve};
 use super::footprints::{Footprints, Rule as Staleness};
 use super::stamps::{Stamps, Switches};
+use super::{away, notices};
 use crate::descriptor::VIEWS;
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
-use crate::descriptor::pc::rebuild_slot;
+use crate::descriptor::pc::{null_slot, rebuild_slot};
 use crate::descriptor::view::TitleView;
 use crate::descriptor::write::view_at;
 use crate::host::Host;
@@ -74,6 +78,10 @@ const HOLD_BACK: u64 = 64;
 
 /// The due slots a pass takes at most while a bake runs.
 const MOST_DUE_BAKING: usize = 65_536;
+
+/// The frames a slot whose placed texture's memory is away waits before
+/// the pass looks at it again.
+const AWAY_LOOK: u64 = 4;
 
 /// A range of title memory and the copy holding it.
 type Range = (Arc<TitleCopy>, u64, u64);
@@ -243,6 +251,17 @@ fn texture_object(view: &TitleView) -> Option<usize> {
         TitleView::Resource { resource, .. } => Some(*resource),
         TitleView::Placed { resource, view, .. } => {
             placed_texture(u64::from(view[11]) << 32 | u64::from(view[10]), resource)
+        }
+        _ => None,
+    }
+}
+
+/// The title address a placed texture view `view` lies at; none for any
+/// other view.
+fn placed_at(view: &TitleView) -> Option<usize> {
+    match view {
+        TitleView::Placed { resource, view, .. } if resource[0] != 1 => {
+            usize::try_from(u64::from(view[11]) << 32 | u64::from(view[10])).ok()
         }
         _ => None,
     }
@@ -465,8 +484,12 @@ pub struct Served {
 /// 4,096, 65,536 for a bake, each made for a draw, its texture's upload
 /// asked of the list and decided at submission, while `budget`'s time and
 /// bytes last; looked at again at 4, 12, 40, 120 and 400 frames, then
-/// done; a slot showing no texture now is done at once. Nothing for no
-/// view heap or no PC heap.
+/// done; a slot showing no texture now is done at once. The memory
+/// notices are taken into the backlog first, spec 05 3.19. A slot of a
+/// placed texture whose memory is away is looked at again 4 frames on,
+/// its print kept, until spec 05 3.21's wait has passed, and is then made
+/// null and done, its footprint kept so memory mapped there again makes it
+/// due. Nothing for no view heap or no PC heap.
 ///
 /// # Safety
 ///
@@ -490,16 +513,14 @@ pub unsafe fn texture_pass(
         return Served::default();
     };
     let frame = crate::frames_begun();
-    let most = if budget.bake || BAKING.load(Ordering::Relaxed) {
-        MOST_DUE_BAKING
-    } else {
-        MOST_DUE
+    let baking = budget.bake || BAKING.load(Ordering::Relaxed);
+    let most = if baking { MOST_DUE_BAKING } else { MOST_DUE };
+    let noticed = notices::take(&state.footprints(), &state.stamps, frame, baking);
+    let scan = {
+        let mut backlog = state.backlog.lock().unwrap_or_else(PoisonError::into_inner);
+        notices::queue(&mut backlog, &noticed, frame);
+        backlog.scan(frame)
     };
-    let scan = state
-        .backlog
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .scan(frame);
     let due = serve(scan, most);
     let deadline = Instant::now() + Duration::from_millis(u64::from(budget.milliseconds));
     let mut served = Served {
@@ -524,6 +545,23 @@ pub unsafe fn texture_pass(
             told.push((slot.slot, slot.write, Verdict::Finished));
             continue;
         };
+        if let Some(address) = view.as_ref().and_then(placed_at) {
+            if !ravana_sys::vm::readable(address, 1) {
+                let verdict =
+                    if away::gone(heap, slot.slot, pc.built_key(slot.slot), Instant::now()) {
+                        null_slot(host, &pc, slot.slot);
+                        Verdict::Finished
+                    } else {
+                        Verdict::Fingerprinted {
+                            due: frame + AWAY_LOOK,
+                            print: slot.print.unwrap_or_default(),
+                        }
+                    };
+                told.push((slot.slot, slot.write, verdict));
+                continue;
+            }
+            away::back(heap, slot.slot);
+        }
         rebuild_slot(host, &pc, title, slot.slot, true);
         if unsafe { copies::ask_upload(list, resource) } {
             served.bytes += texture_bytes(resource);
