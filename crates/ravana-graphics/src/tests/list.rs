@@ -14,6 +14,7 @@ use crate::list::object::{
     QueryHeapDescription, create_allocator, create_query_heap, make_list, uploads,
 };
 use crate::list::upload::{self, ARENA, BLOCK, free_run};
+use crate::list::wait::{ValueWait, compares};
 use crate::object::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, S_FALSE, S_OK};
 
 /// The console's List6 id, the one the title asks for.
@@ -198,4 +199,39 @@ fn upload_blocks() {
     for blocks in [again, second, large] {
         upload::give_back(blocks);
     }
+}
+
+/// Spec 06 3.15's rules for a wait being met: address 0 and memory that
+/// cannot be read meet any wait; values compare with the reference as
+/// asked, a 32-bit wait by the low halves, an unknown comparison meeting
+/// it.
+#[test]
+fn value_waits_meet_as_asked() {
+    ravana_sys::probe::install();
+    let table = [
+        (1, false, false, false),
+        (2, true, false, false),
+        (3, false, true, false),
+    ];
+    for (compare, less, equal, greater) in table {
+        assert_eq!(compares(4, compare, 5), less);
+        assert_eq!(compares(5, compare, 5), equal);
+        assert_eq!(compares(6, compare, 5), greater);
+    }
+    assert!(compares(5, 4, 5) && compares(6, 5, 5) && compares(4, 6, 5) && compares(5, 7, 5));
+    assert!(compares(0, 9, 5));
+    let word = 0x0000_0001_0000_0009_u64;
+    let at = std::ptr::from_ref(&word).expose_provenance() as u64;
+    let wait = |address, compare, reference, wide| ValueWait {
+        address,
+        compare,
+        reference,
+        wide,
+    };
+    assert!(wait(0, 1, 0, true).met());
+    assert!(wait(0x10, 1, 0, true).met());
+    assert!(wait(at, 3, 0x0000_0001_0000_0009, true).met());
+    assert!(!wait(at, 3, 9, true).met());
+    assert!(wait(at, 3, 0x0000_0007_0000_0009, false).met());
+    assert!(!wait(at, 5, 9, false).met());
 }

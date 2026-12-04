@@ -9,7 +9,8 @@
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12CommandList, ID3D12DeviceChild, ID3D12GraphicsCommandList,
@@ -18,8 +19,11 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::{GUID, Interface};
 
+use super::host::{Deferred, HostList};
 use super::upload::{self, Blocks};
+use super::wait::ValueWait;
 use crate::object::{self, Answers, E_INVALIDARG, Kind, Object, S_OK};
+use crate::queue::values::{self, Written};
 
 /// The console's List5 id.
 const LIST_5: GUID = GUID::from_u128(0x5505_0859_4024_474c_98cf_645b_51dc_4874);
@@ -113,11 +117,27 @@ impl Answers for List {
     ];
 }
 
+/// A closed part of a list cut at a wait: the waits before it and the PC
+/// list it recorded into.
+#[derive(Debug)]
+pub struct Part {
+    /// The waits it stands behind.
+    pub waits: Vec<ValueWait>,
+    /// Its PC list, closed.
+    pub host: HostList,
+}
+
 /// Ravana's fields of a list.
 #[derive(Debug, Default)]
 pub struct ListState {
     /// The upload memory handed out since the last reset.
-    uploads: Vec<Blocks>,
+    pub uploads: Vec<Blocks>,
+    /// The PC list the calls record into; none without a host device.
+    pub host: Option<HostList>,
+    /// The closed parts before `host`, in order.
+    pub earlier: Vec<Part>,
+    /// The waits recorded before the first work of `host`.
+    pub gate: Vec<ValueWait>,
 }
 
 impl Drop for ListState {
@@ -130,13 +150,31 @@ impl Drop for ListState {
 }
 
 impl List {
-    /// A new list of `list_type`, its prefix zero.
+    /// A new list of `list_type`, its prefix zero, recording into a PC list
+    /// of the host device when there is one.
     pub fn new(list_type: u32) -> Self {
+        let host = crate::host::made().and_then(|host| match HostList::fresh(host) {
+            Ok(list) => Some(list),
+            Err(error) => {
+                tracing::warn!(target: "d3d12", %error, "a title list has no PC list: nothing it records will run");
+                None
+            }
+        });
         Self {
             kind: list_type,
             prefix: UnsafeCell::new([0; PREFIX]),
-            state: Mutex::new(ListState::default()),
+            state: Mutex::new(ListState {
+                uploads: Vec::new(),
+                host,
+                earlier: Vec::new(),
+                gate: Vec::new(),
+            }),
         }
+    }
+
+    /// Ravana's fields, locked.
+    pub fn lock(&self) -> MutexGuard<'_, ListState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -158,14 +196,32 @@ pub unsafe extern "system" fn get_type(this: *mut c_void) -> u32 {
     unsafe { state::<List>(this) }.kind
 }
 
-/// `Close`: `S_OK`; the host list, when there is one, is closed.
-pub extern "system" fn close(_this: *mut c_void) -> i32 {
+/// `Close`: the PC list, when there is one, is closed; a command recorded
+/// into it that the driver refuses is fatal to the run.
+///
+/// # Safety
+///
+/// `this` is a live list.
+pub unsafe extern "system" fn close(this: *mut c_void) -> i32 {
+    let list = unsafe { state::<List>(this) };
+    let mut fields = list.lock();
+    if let Some(host) = fields.host.as_mut() {
+        host.title_call();
+        if let Err(error) = host.close() {
+            crate::failure::fail(&format!(
+                "a list's commands were refused when it closed: {error}"
+            ));
+        }
+    }
     S_OK
 }
 
 /// `Reset(allocator, pipeline)` and `ResetX(allocator, pipeline, flags)`:
 /// no allocator is invalid; otherwise the list's upload memory is given
-/// back and it is open again.
+/// back, its parts and waits dropped and its PC list reset, a failure of
+/// which is fatal to the run. The reset is counted as a title call only
+/// once done, so a PC list left open at a submission and untouched since
+/// is not reset again.
 ///
 /// # Safety
 ///
@@ -179,9 +235,19 @@ pub unsafe extern "system" fn reset(
         return E_INVALIDARG;
     }
     let list = unsafe { state::<List>(this) };
-    let mut fields = list.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut fields = list.lock();
     for blocks in fields.uploads.drain(..) {
         upload::give_back(blocks);
+    }
+    for part in fields.earlier.drain(..) {
+        part.host.recycle();
+    }
+    fields.gate.clear();
+    if let Some(host) = fields.host.as_mut() {
+        if let Err(error) = host.reset() {
+            crate::failure::fail(&format!("a list could not be reset: {error}"));
+        }
+        host.title_call();
     }
     S_OK
 }
@@ -362,4 +428,173 @@ pub unsafe extern "system" fn create_list_x(
     }
     let description = unsafe { description.read_unaligned() };
     unsafe { give_list(description.list_type, iid, out) }
+}
+
+/// Waits logged so far, with whether they were met.
+static WAITS_LOGGED: AtomicU32 = AtomicU32::new(0);
+
+/// How many waits are logged.
+const WAITS_TOLD: u32 = 12;
+
+/// Cuts logged so far.
+static CUTS_LOGGED: AtomicU32 = AtomicU32::new(0);
+
+/// How many cuts are logged.
+const CUTS_TOLD: u32 = 4;
+
+/// Whether a cut without a fresh PC list was said.
+static NO_FRESH_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether a wait recorded with cuts off was said.
+static NO_CUTS_SAID: AtomicBool = AtomicBool::new(false);
+
+/// A write done once the list at `this` has run, or at once without a PC
+/// list.
+///
+/// # Safety
+///
+/// `this` is a live list; `address` is 0 or `bytes` writable bytes.
+unsafe fn write_after(this: *mut c_void, address: u64, bytes: usize, written: Written) {
+    let address = usize::try_from(address).unwrap_or(0);
+    let list = unsafe { state::<List>(this) };
+    let mut fields = list.lock();
+    match fields.host.as_mut() {
+        Some(host) => host.defer(Deferred {
+            address,
+            bytes,
+            written,
+        }),
+        None => unsafe { values::write(address, bytes, written) },
+    }
+}
+
+/// `Write32BitValueBottomOfPipeX(address, value, flush, flags)`: the value
+/// written once the list has run.
+///
+/// # Safety
+///
+/// `this` is a live list; `address` is 0 or 4 writable bytes.
+pub unsafe extern "system" fn write_32(
+    this: *mut c_void,
+    address: u64,
+    value: u32,
+    _flush: u32,
+    _flags: u32,
+) -> i32 {
+    unsafe { write_after(this, address, 4, Written::Plain(u64::from(value))) };
+    S_OK
+}
+
+/// `Write64BitValueBottomOfPipeX(address, value, flush, flags)`: flags 1
+/// write the GPU clock, 2 the performance counter, any other the value,
+/// once the list has run.
+///
+/// # Safety
+///
+/// `this` is a live list; `address` is 0 or 8 writable bytes.
+pub unsafe extern "system" fn write_64(
+    this: *mut c_void,
+    address: u64,
+    value: u64,
+    _flush: u32,
+    flags: u32,
+) -> i32 {
+    unsafe { write_after(this, address, 8, Written::from_flags(flags, value)) };
+    S_OK
+}
+
+/// A wait the list at `this` records, logged at first: with cuts, the
+/// list is cut at it when work was recorded since its current PC list
+/// opened and a fresh one can be had, else it joins the waits before the
+/// current one; a list without a PC list loses it.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn record_wait(this: *mut c_void, wait: ValueWait) {
+    if WAITS_LOGGED.fetch_add(1, Ordering::Relaxed) < WAITS_TOLD {
+        tracing::debug!(target: "d3d12", address = format_args!("{:#x}", wait.address), compare = wait.compare, reference = wait.reference, wide = wait.wide, met = wait.met(), "a list waits for a value");
+    }
+    if !crate::queue::fallback::cuts_at_waits() {
+        if !NO_CUTS_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", "waits kept without cuts are not written yet: the waits lists record are dropped");
+        }
+        return;
+    }
+    let list = unsafe { state::<List>(this) };
+    let mut fields = list.lock();
+    let Some(current) = fields.host.as_mut() else {
+        return;
+    };
+    current.title_call();
+    if !current.worked() {
+        fields.gate.push(wait);
+        return;
+    }
+    let fresh = crate::host::made().and_then(|host| HostList::fresh(host).ok());
+    let Some(fresh) = fresh else {
+        if !NO_FRESH_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", "no fresh PC list for a cut: the wait stands before the list's current part");
+        }
+        fields.gate.push(wait);
+        return;
+    };
+    let Some(mut closed) = fields.host.replace(fresh) else {
+        return;
+    };
+    if let Err(error) = closed.close() {
+        crate::failure::fail(&format!(
+            "a list's commands were refused when it was cut at a wait: {error}"
+        ));
+    }
+    let waits = std::mem::replace(&mut fields.gate, vec![wait]);
+    fields.earlier.push(Part {
+        waits,
+        host: closed,
+    });
+    if CUTS_LOGGED.fetch_add(1, Ordering::Relaxed) < CUTS_TOLD {
+        tracing::debug!(target: "d3d12", parts = fields.earlier.len() + 1, "a list is cut at a wait");
+    }
+}
+
+/// `Wait32BitValueX(address, compare, reference)`.
+///
+/// # Safety
+///
+/// `this` is a live list.
+pub unsafe extern "system" fn wait_32(
+    this: *mut c_void,
+    address: u64,
+    compare: u32,
+    reference: u64,
+) -> i32 {
+    let recorded = ValueWait {
+        address,
+        compare,
+        reference,
+        wide: false,
+    };
+    unsafe { record_wait(this, recorded) };
+    S_OK
+}
+
+/// `Wait64BitValueX(address, compare, reference)`.
+///
+/// # Safety
+///
+/// `this` is a live list.
+pub unsafe extern "system" fn wait_64(
+    this: *mut c_void,
+    address: u64,
+    compare: u32,
+    reference: u64,
+) -> i32 {
+    let recorded = ValueWait {
+        address,
+        compare,
+        reference,
+        wide: true,
+    };
+    unsafe { record_wait(this, recorded) };
+    S_OK
 }

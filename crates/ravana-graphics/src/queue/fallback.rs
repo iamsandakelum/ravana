@@ -15,10 +15,18 @@ use ravana_core::switches::{Flag, Rule};
 
 use super::Queue;
 use crate::fence;
+use crate::list::handoff::Run;
+use crate::list::wait::ValueWait;
 use crate::object::Object;
 
 /// Whether queues honour fence waits and memory waits at all.
 static QUEUE_WAIT: Flag = Flag::new("RAVANA_QUEUE_WAIT", Rule::OnUnlessZero);
+
+/// Whether a submission's lists are split at their waits.
+static SPLIT_WAITS: Flag = Flag::new("RAVANA_SPLIT_WAITS", Rule::OnUnlessZero);
+
+/// Whether lists are cut into parts at their waits.
+static CUT_WAITS: Flag = Flag::new("RAVANA_CUT_WAITS", Rule::OnUnlessZero);
 
 /// The queues holding anything, by address.
 static WAITING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -29,53 +37,81 @@ static RELEASER: Mutex<()> = Mutex::new(());
 /// Passes forced so far, for the one warning.
 static FORCED: AtomicU32 = AtomicU32::new(0);
 
+/// A reference to a fence, taken while an item holds it and given back
+/// when the item goes.
+#[derive(Debug)]
+pub struct FenceHold(usize);
+
+impl FenceHold {
+    /// Takes a reference to the fence at `fence`.
+    ///
+    /// # Safety
+    ///
+    /// `fence` is a live fence.
+    unsafe fn take(fence: *mut c_void) -> Self {
+        unsafe { fence::hold(fence) };
+        Self(fence.expose_provenance())
+    }
+
+    /// The fence.
+    fn at(&self) -> *mut c_void {
+        std::ptr::with_exposed_provenance_mut(self.0)
+    }
+}
+
+impl Drop for FenceHold {
+    /// Gives the reference back.
+    fn drop(&mut self) {
+        unsafe { fence::let_go(self.at()) };
+    }
+}
+
 /// One thing a queue holds, its fences referenced while held.
 #[derive(Debug)]
 pub enum Held {
-    /// A wait for the fence at an address to reach a value.
+    /// A wait for memory to hold a value that meets it.
+    Memory(ValueWait),
+    /// PC lists to run in order.
+    Run(Run),
+    /// A wait for a fence to reach a value.
     Wait {
         /// The fence.
-        fence: usize,
+        fence: FenceHold,
         /// The value.
         value: u64,
     },
-    /// A signal of the fence at an address to a value.
+    /// A signal of a fence to a value.
     Signal {
         /// The fence.
-        fence: usize,
+        fence: FenceHold,
         /// The value.
         value: u64,
     },
 }
 
 impl Held {
-    /// The fence the item refers to.
-    fn fence(&self) -> *mut c_void {
-        let (Self::Wait { fence, .. } | Self::Signal { fence, .. }) = self;
-        std::ptr::with_exposed_provenance_mut(*fence)
-    }
-
     /// Whether the item may be done now: a wait when its fence is reached
     /// or `forced`, anything else at once.
     fn ready(&self, forced: bool) -> bool {
-        match *self {
-            Self::Wait { value, .. } => forced || unsafe { fence::value(self.fence()) } >= value,
-            Self::Signal { .. } => true,
+        match self {
+            Self::Wait { fence, value } => forced || unsafe { fence::value(fence.at()) } >= *value,
+            Self::Memory(wait) => forced || wait.met(),
+            Self::Signal { .. } | Self::Run(_) => true,
         }
     }
 
-    /// Does the item: a wait nothing more, a signal sets its fence.
-    fn finish(&self) {
-        if let Self::Signal { value, .. } = *self {
-            unsafe { fence::set(self.fence(), value) };
+    /// Does the item: a wait nothing more, a signal sets its fence, a run
+    /// runs its lists at once and waits for them.
+    fn finish(self) {
+        match self {
+            Self::Signal { fence, value } => unsafe { fence::set(fence.at(), value) },
+            Self::Run(run) => {
+                if let Some(host) = crate::host::made() {
+                    run.run(host);
+                }
+            }
+            Self::Wait { .. } | Self::Memory(_) => {}
         }
-    }
-}
-
-impl Drop for Held {
-    /// Gives back the item's reference to its fence.
-    fn drop(&mut self) {
-        unsafe { fence::let_go(self.fence()) };
     }
 }
 
@@ -86,9 +122,8 @@ impl Drop for Held {
 ///
 /// `fence` is a live fence.
 pub unsafe fn wait(fence: *mut c_void, value: u64) -> Held {
-    unsafe { fence::hold(fence) };
     Held::Wait {
-        fence: fence.expose_provenance(),
+        fence: unsafe { FenceHold::take(fence) },
         value,
     }
 }
@@ -100,9 +135,8 @@ pub unsafe fn wait(fence: *mut c_void, value: u64) -> Held {
 ///
 /// `fence` is a live fence.
 pub unsafe fn signal(fence: *mut c_void, value: u64) -> Held {
-    unsafe { fence::hold(fence) };
     Held::Signal {
-        fence: fence.expose_provenance(),
+        fence: unsafe { FenceHold::take(fence) },
         value,
     }
 }
@@ -110,6 +144,12 @@ pub unsafe fn signal(fence: *mut c_void, value: u64) -> Held {
 /// Whether queues honour their waits: `RAVANA_QUEUE_WAIT` is not 0.
 pub fn waits_honoured() -> bool {
     QUEUE_WAIT.on()
+}
+
+/// Whether lists are cut into parts at their waits: waits honoured, split
+/// by list and cut, each on unless its switch is 0.
+pub fn cuts_at_waits() -> bool {
+    QUEUE_WAIT.on() && SPLIT_WAITS.on() && CUT_WAITS.on()
 }
 
 /// The waiting set, locked.
@@ -149,10 +189,8 @@ pub fn release(forced: bool) {
             let mut held = queue.held.lock().unwrap_or_else(PoisonError::into_inner);
             while held.first().is_some_and(|item| item.ready(forced)) {
                 let item = held.remove(0);
-                if forced
-                    && matches!(item, Held::Wait { .. })
-                    && FORCED.fetch_add(1, Ordering::Relaxed) == 0
-                {
+                let waited = matches!(item, Held::Wait { .. } | Held::Memory(_));
+                if forced && waited && FORCED.fetch_add(1, Ordering::Relaxed) == 0 {
                     tracing::warn!(target: "d3d12", "a queue still stood at a wait at a present and runs on");
                 }
                 item.finish();

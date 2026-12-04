@@ -1,0 +1,188 @@
+//! The PC's lists the title's lists record into: a direct allocator with
+//! a graphics list on it, made open, and what the list must do once it has
+//! run, its bottom-of-pipe writes. A title list takes a fresh one at every
+//! submission, left open and empty for the title's next reset, which then
+//! has nothing to undo; lists that have run are reset and kept for the
+//! next, at most 512, as making them cost tens of milliseconds a frame.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12CommandList,
+    ID3D12GraphicsCommandList,
+};
+use windows::core::Interface;
+
+use crate::error::{GraphicsError, check};
+use crate::host::Host;
+use crate::queue::values::{self, Written};
+
+/// The most lists the pool keeps.
+const MOST_KEPT: usize = 512;
+
+/// The epochs given out: renewed whenever something a draw's bring-up
+/// depends on changes.
+static EPOCHS: AtomicU64 = AtomicU64::new(1);
+
+/// Lists that have run and were reset, for the next title list.
+static IDLE: Mutex<Vec<HostList>> = Mutex::new(Vec::new());
+
+/// A write done once the list has run: its address, bytes and value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Deferred {
+    /// Where it writes.
+    pub address: usize,
+    /// How many bytes: 4 or 8.
+    pub bytes: usize,
+    /// What it writes.
+    pub written: Written,
+}
+
+/// A PC list.
+#[derive(Debug)]
+pub struct HostList {
+    /// Its allocator.
+    allocator: ID3D12CommandAllocator,
+    /// The list.
+    list: ID3D12GraphicsCommandList,
+    /// The writes done once it has run, in order.
+    deferred: Vec<Deferred>,
+    /// Whether anything that does work was recorded since it was opened.
+    worked: bool,
+    /// The epoch: renewed when something a draw's bring-up depends on
+    /// changes.
+    epoch: u64,
+    /// Calls of the title that may record into it.
+    title_calls: u64,
+    /// When left open for the title's next reset: (title calls + 1, epoch
+    /// + 1); zeros when not.
+    left_open: (u64, u64),
+}
+
+impl HostList {
+    /// A new list on `host`'s device, open.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphicsError::Call`] when the device refuses the allocator or the
+    /// list.
+    pub fn make(host: &Host) -> Result<Self, GraphicsError> {
+        let device = host.device();
+        let allocator: ID3D12CommandAllocator = check("CreateCommandAllocator", unsafe {
+            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        })?;
+        let list: ID3D12GraphicsCommandList = check("CreateCommandList", unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+        })?;
+        Ok(Self {
+            allocator,
+            list,
+            deferred: Vec::new(),
+            worked: false,
+            epoch: EPOCHS.fetch_add(1, Ordering::Relaxed),
+            title_calls: 0,
+            left_open: (0, 0),
+        })
+    }
+
+    /// A list from the pool, else a new one.
+    ///
+    /// # Errors
+    ///
+    /// As [`HostList::make`].
+    pub fn fresh(host: &Host) -> Result<Self, GraphicsError> {
+        let kept = IDLE.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        kept.map_or_else(|| Self::make(host), Ok)
+    }
+
+    /// Counts a call of the title that may record into the list.
+    pub fn title_call(&mut self) {
+        self.title_calls += 1;
+    }
+
+    /// Defers a write until the list has run: something that does work.
+    pub fn defer(&mut self, write: Deferred) {
+        self.title_call();
+        self.worked = true;
+        self.deferred.push(write);
+    }
+
+    /// Whether anything that does work was recorded since it was opened.
+    pub fn worked(&self) -> bool {
+        self.worked
+    }
+
+    /// Leaves the list open and empty for the title's next reset.
+    pub fn leave_open(&mut self) {
+        self.left_open = (self.title_calls + 1, self.epoch + 1);
+    }
+
+    /// Whether it is left open for the title's next reset.
+    pub fn is_left_open(&self) -> bool {
+        self.left_open != (0, 0)
+    }
+
+    /// Closes the list.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphicsError::Call`] when a command recorded into it was invalid.
+    pub fn close(&mut self) -> Result<(), GraphicsError> {
+        self.left_open = (0, 0);
+        check("Close", unsafe { self.list.Close() })
+    }
+
+    /// Resets the list once its last submission has finished: nothing is
+    /// done in the driver when it was left open and nothing was recorded
+    /// since, and it is closed first when something was.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphicsError::Call`] when the driver refuses.
+    pub fn reset(&mut self) -> Result<(), GraphicsError> {
+        let marks = std::mem::take(&mut self.left_open);
+        let untouched = marks != (0, 0) && marks == (self.title_calls + 1, self.epoch + 1);
+        self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed);
+        self.deferred.clear();
+        self.worked = false;
+        if untouched {
+            self.left_open = (0, 0);
+            return Ok(());
+        }
+        if marks != (0, 0) {
+            check("Close", unsafe { self.list.Close() })?;
+        }
+        check("Reset", unsafe { self.allocator.Reset() })?;
+        check("Reset", unsafe { self.list.Reset(&self.allocator, None) })
+    }
+
+    /// The list, to record into.
+    pub fn list(&self) -> &ID3D12GraphicsCommandList {
+        &self.list
+    }
+
+    /// The list as the queue takes it.
+    pub fn command_list(&self) -> Option<ID3D12CommandList> {
+        self.list.cast().ok()
+    }
+
+    /// Does the writes deferred until it had run, in order.
+    pub fn finish(&self) {
+        for write in &self.deferred {
+            unsafe { values::write(write.address, write.bytes, write.written) };
+        }
+    }
+
+    /// Gives the list back to the pool once it has run, reset; dropped
+    /// when the pool is full or the reset fails.
+    pub fn recycle(mut self) {
+        if self.reset().is_err() {
+            return;
+        }
+        let mut idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner);
+        if idle.len() < MOST_KEPT {
+            idle.push(self);
+        }
+    }
+}
