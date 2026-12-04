@@ -117,7 +117,8 @@ fn pipeline(
 }
 
 impl Composer {
-    /// The composer drawing into `format` on `device`.
+    /// The composer drawing into `format` on `device`, with the views of
+    /// slot 0, the waited present's, so its draws always record.
     ///
     /// # Errors
     ///
@@ -137,7 +138,7 @@ impl Composer {
             device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
         })
         .unwrap_or(0);
-        Ok(Self {
+        let mut made = Self {
             device: device.clone(),
             root,
             both,
@@ -145,7 +146,9 @@ impl Composer {
             slots: Vec::new(),
             step,
             format,
-        })
+        };
+        made.heap(0)?;
+        Ok(made)
     }
 
     /// The format it draws into.

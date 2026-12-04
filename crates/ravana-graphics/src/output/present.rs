@@ -87,8 +87,20 @@ pub struct Picture {
     pub format: u32,
     /// Its view format, when it can be drawn.
     pub view: Option<u32>,
+    /// The interface plane over it, when the title gives one.
+    pub overlay: Option<InterfacePlane>,
     /// The title's frame it shows, when known.
     pub frame: Option<u64>,
+}
+
+/// The interface plane a present is given over its base: its PC texture
+/// with the state it is in, and the format it is read in when drawn.
+#[derive(Debug, Clone)]
+pub struct InterfacePlane {
+    /// The texture.
+    pub shown: Shown,
+    /// Its view format, when it can be drawn.
+    pub view: Option<u32>,
 }
 
 /// The swap chain and what drawing into it takes.
@@ -335,8 +347,26 @@ impl Presenter {
         {
             return false;
         }
-        match (planned.path, picture.view, self.composer.as_mut()) {
-            (Path::Scaled, Some(format), Some(composer)) => draw::record_scaled(
+        let interface = picture
+            .overlay
+            .as_ref()
+            .and_then(|plane| Some((&plane.shown, plane.view?)));
+        match (
+            planned.path,
+            picture.view,
+            interface,
+            self.composer.as_mut(),
+        ) {
+            (Path::Composed, Some(format), Some(interface), Some(composer)) => {
+                draw::record_composed(
+                    &self.list,
+                    planned,
+                    [(&picture.shown, format), interface],
+                    target,
+                    composer,
+                );
+            }
+            (Path::Scaled, Some(format), _, Some(composer)) => draw::record_scaled(
                 &self.list,
                 planned,
                 (&picture.shown, format),
@@ -471,7 +501,7 @@ impl Presenter {
 
 /// Whether `presenter` has a composer drawing into `format`, made on
 /// `host` here when it has none; a composer that cannot be made is said
-/// once and the picture is shown at its own size.
+/// and the base is shown alone at its own size.
 fn has_composer(presenter: &mut Presenter, host: &Host, format: u32) -> bool {
     if presenter
         .composer
@@ -525,12 +555,15 @@ pub fn show(picture: &Picture) -> bool {
     if window == 0 {
         return false;
     }
+    let overlay = picture.overlay.as_ref().map_or(Overlay::Absent, |plane| {
+        plane.view.map_or(Overlay::Undrawable, Overlay::Drawable)
+    });
     let mut presenter = PRESENTER.lock().unwrap_or_else(PoisonError::into_inner);
     let mut given = Given {
         picture: picture.shown.size,
         format: picture.format,
         base_view: picture.view,
-        overlay: Overlay::Absent,
+        overlay,
         composer: plan::Composer::Missing,
         chain: presenter
             .as_ref()
@@ -556,10 +589,11 @@ pub fn show(picture: &Picture) -> bool {
     let Some(made) = presenter.as_mut() else {
         return false;
     };
+    let composing = matches!(overlay, Overlay::Drawable(_)) && picture.view.is_some();
     let scaling = planned.path == Path::AtOwnSize
         && (planned.place.width, planned.place.height) != picture.shown.size
         && picture.view.is_some();
-    let planned = if scaling && has_composer(made, host, planned.format) {
+    let planned = if (composing || scaling) && has_composer(made, host, planned.format) {
         given.composer = plan::Composer::Ready;
         plan(&given).unwrap_or(planned)
     } else {

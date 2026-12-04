@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use super::draw::Shown;
-use super::present::{self, Picture};
+use super::present::{self, InterfacePlane, Picture};
 use crate::host::Host;
 
 /// One presenter test at a time on the card.
@@ -103,6 +103,7 @@ fn picture(host: &Host, size: (u32, u32), format: u32) -> Picture {
         },
         format,
         view: Some(format),
+        overlay: None,
         frame: None,
     }
 }
@@ -110,8 +111,9 @@ fn picture(host: &Host, size: (u32, u32), format: u32) -> Picture {
 /// Spec 04 3.11.2 and 3.11.3 on the card: the first present makes the
 /// swap chain at the window's client size in the picture's family, and the
 /// logo's look finds a black picture is not the start screen; a larger
-/// window resizes it, and so does a picture of another family; a picture
-/// of a format no back buffer shows is not shown and changes nothing.
+/// window resizes it, and so does a picture of another family, and one
+/// with an interface plane, shown in bytes; a picture of a format no back
+/// buffer shows is not shown and changes nothing.
 #[test]
 fn presents_into_the_window() {
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -134,9 +136,19 @@ fn presents_into_the_window() {
     let ten_bits = picture(host, (64, 48), 24);
     assert!(present::show(&ten_bits));
     assert_eq!(present::chain(), Some((80, 60, 24)));
+    let interface = picture(host, (64, 48), 87);
+    let two_planes = Picture {
+        overlay: Some(InterfacePlane {
+            shown: interface.shown,
+            view: interface.view,
+        }),
+        ..ten_bits
+    };
+    assert!(present::show(&two_planes));
+    assert_eq!(present::chain(), Some((80, 60, 28)));
     let floats = picture(host, (64, 48), 2);
     assert!(!present::show(&floats));
-    assert_eq!(present::chain(), Some((80, 60, 24)));
+    assert_eq!(present::chain(), Some((80, 60, 28)));
     let handle = HWND(std::ptr::with_exposed_provenance_mut(shown));
     unsafe { DestroyWindow(handle) }.unwrap();
 }

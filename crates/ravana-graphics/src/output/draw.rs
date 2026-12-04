@@ -1,10 +1,12 @@
 //! A present's picture recorded into the back buffer (spec 04 3.11.3
-//! steps 13 and 14) for one plane: copied whole when it is the screen's
-//! size, else copied at its own size into its place on a black screen.
-//! The base is left in the state it came in; the back buffer goes from
-//! the present state to copy destination, and [`finish`] takes it back.
+//! steps 12 to 14): one plane copied whole when it is the screen's size,
+//! else drawn scaled or copied at its own size into its place on a black
+//! screen; two planes drawn together. The planes are left in the states
+//! they came in; the back buffer goes from the present state to copy
+//! destination, and [`finish`] takes it back.
 
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BOX, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
@@ -21,6 +23,9 @@ use super::plan::{Path, Plan};
 
 /// Opaque black, the screen around a picture.
 pub const OPAQUE_BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+/// Whether two planes drawn together were said.
+static COMPOSED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// A texture a present shows: its PC resource, the state it is in and is
 /// left in, and its width and height.
@@ -219,6 +224,72 @@ pub fn record_scaled(
     };
     if let Err(error) = composer.record(list, 0, (read, None), target.view, plan.place) {
         tracing::warn!(target: "host", %error, "the scaled picture was not recorded; this frame stays black");
+    }
+    unsafe { list.ResourceBarrier(&after) };
+}
+
+/// Records into `list` the base and the interface plane over it drawn
+/// together by `composer` at the plan's place (spec 04 3.11.3 step 12),
+/// each read in its format: both readable by pixel shaders, the back
+/// buffer drawn into, cleared to black first unless the picture fills it,
+/// then both planes back in their states and the back buffer left a copy
+/// destination. The first time is said.
+pub fn record_composed(
+    list: &ID3D12GraphicsCommandList,
+    plan: &Plan,
+    [(base, base_format), (interface, interface_format)]: [(&Shown, u32); 2],
+    target: Target<'_>,
+    composer: &mut Composer,
+) {
+    let mut before = vec![transition(
+        target.resource,
+        D3D12_RESOURCE_STATE_PRESENT,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+    )];
+    let mut after = vec![transition(
+        target.resource,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    )];
+    for plane in [base, interface] {
+        if plane.state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+            before.push(transition(
+                &plane.resource,
+                plane.state,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            ));
+            after.push(transition(
+                &plane.resource,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                plane.state,
+            ));
+        }
+    }
+    let place = plan.place;
+    let fills =
+        (place.left, place.top, place.width, place.height) == (0, 0, plan.screen.0, plan.screen.1);
+    unsafe { list.ResourceBarrier(&before) };
+    if !fills {
+        unsafe { list.ClearRenderTargetView(target.view, &OPAQUE_BLACK, None) };
+    }
+    let planes = (
+        Read {
+            texture: &base.resource,
+            format: base_format,
+        },
+        Some(Read {
+            texture: &interface.resource,
+            format: interface_format,
+        }),
+    );
+    match composer.record(list, 0, planes, target.view, place) {
+        Ok(()) if !COMPOSED_SAID.swap(true, Ordering::Relaxed) => {
+            tracing::info!(target: "host", "two planes are drawn together");
+        }
+        Ok(()) => {}
+        Err(error) => {
+            tracing::warn!(target: "host", %error, "the planes were not drawn together; this frame stays black");
+        }
     }
     unsafe { list.ResourceBarrier(&after) };
 }

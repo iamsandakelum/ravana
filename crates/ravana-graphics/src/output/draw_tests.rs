@@ -13,11 +13,10 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
     D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES,
-    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
-    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator, ID3D12DescriptorHeap,
-    ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    ID3D12CommandAllocator, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -25,7 +24,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
-use super::composer::{Composer, Read};
+use super::composer::Composer;
 use super::draw::{self, Shown, Target};
 use super::plan::{self, Given, Overlay, Path, plan};
 use crate::host::Host;
@@ -395,10 +394,11 @@ fn near(got: [u8; 4], wanted: [u8; 4]) -> bool {
         .all(|(&got, wanted)| got.abs_diff(wanted) <= 1)
 }
 
-/// Spec 04 3.11.4 and 3.11.3 step 13.3 on WARP and the card: a picture of
-/// one colour drawn scaled by the composer fills its place with that
-/// colour, opaque, the rest of the screen black; two planes drawn
-/// together give the interface's premultiplied colour over the scene's.
+/// Spec 04 3.11.4 and 3.11.3 steps 12 and 13.3 on WARP and the card: a
+/// picture of one colour drawn scaled by the composer fills its place with
+/// that colour, opaque, the rest of the screen black; two planes drawn
+/// together into the same place give the interface's premultiplied colour
+/// over the scene's there.
 #[test]
 fn composes_and_scales_pictures() {
     let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
@@ -412,7 +412,7 @@ fn composes_and_scales_pictures() {
         let scene = filled(&host, (4, 2), scene_pixel);
         let (target, heap) = render_target(&host, (8, 8));
         let view = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
-        let planned = plan(&Given {
+        let given = Given {
             picture: (4, 2),
             format: 28,
             base_view: Some(28),
@@ -420,8 +420,8 @@ fn composes_and_scales_pictures() {
             composer: plan::Composer::Ready,
             chain: Some((8, 8, 28)),
             client: Some((8, 8)),
-        })
-        .unwrap();
+        };
+        let planned = plan(&given).unwrap();
         assert_eq!(planned.path, Path::Scaled);
         let shown = Shown {
             resource: scene.clone(),
@@ -446,38 +446,38 @@ fn composes_and_scales_pictures() {
                 assert!(near(pixel, wanted), "scaled at {column}, {row}: {pixel:?}");
             }
         }
-        let interface = filled(&host, (4, 2), interface_pixel);
-        let (both, both_heap) = render_target(&host, (4, 2));
-        let both_view = unsafe { both_heap.GetCPUDescriptorHandleForHeapStart() };
+        let together = plan(&Given {
+            overlay: Overlay::Drawable(28),
+            ..given
+        })
+        .unwrap();
+        assert_eq!(together.path, Path::Composed);
+        let interface = Shown {
+            resource: filled(&host, (4, 2), interface_pixel),
+            state: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            size: (4, 2),
+        };
+        let (both, both_heap) = render_target(&host, (8, 8));
+        let into = Target {
+            resource: &both,
+            view: unsafe { both_heap.GetCPUDescriptorHandleForHeapStart() },
+        };
         let (_allocator, list) = open_list(&host);
-        let into_target = draw::transition(
-            &both,
-            D3D12_RESOURCE_STATE_PRESENT,
-            D3D12_RESOURCE_STATE_RENDER_TARGET,
-        );
-        let back_to_present = draw::transition(
-            &both,
-            D3D12_RESOURCE_STATE_RENDER_TARGET,
-            D3D12_RESOURCE_STATE_PRESENT,
-        );
-        let whole = super::fit::fit((4, 2), (4, 2));
-        let planes = (
-            Read {
-                texture: &scene,
-                format: 28,
-            },
-            Some(Read {
-                texture: &interface,
-                format: 28,
-            }),
-        );
-        unsafe { list.ResourceBarrier(&[into_target]) };
-        composer.record(&list, 1, planes, both_view, whole).unwrap();
-        unsafe { list.ResourceBarrier(&[back_to_present]) };
+        let planes = [(&shown, 28), (&interface, 28)];
+        draw::record_composed(&list, &together, planes, into, &mut composer);
+        draw::finish(&list, into);
         run(&host, &list);
-        for line in &pixels(&host, &both) {
-            for &pixel in line {
-                assert!(near(pixel, [115, 51, 51, 255]), "composed: {pixel:?}");
+        for (row, line) in (0_u32..).zip(&pixels(&host, &both)) {
+            for (column, &pixel) in (0_u32..).zip(line) {
+                let wanted = if (2..6).contains(&row) {
+                    [115, 51, 51, 255]
+                } else {
+                    BLACK_READ
+                };
+                assert!(
+                    near(pixel, wanted),
+                    "composed at {column}, {row}: {pixel:?}"
+                );
             }
         }
     }
