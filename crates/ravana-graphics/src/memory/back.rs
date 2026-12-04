@@ -73,11 +73,11 @@ const WC_NO_BACK_LEAST: u64 = 1 << 20;
 
 /// Bytes declared written in write-combined memory and left on the card
 /// since the last line.
-static LEFT: AtomicU64 = AtomicU64::new(0);
+static LEFT_ON_CARD: AtomicU64 = AtomicU64::new(0);
 
 /// Bytes declared written in write-combined memory and left on the card
 /// in all.
-static LEFT_TOTAL: AtomicU64 = AtomicU64::new(0);
+static LEFT_ON_CARD_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the lines are said each meter second.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -118,7 +118,7 @@ fn speak(_frames: u64, _long: bool) {
     if snapshotted + compared > 0 {
         tracing::info!(target: "d3d12", snapshotted_mb = format_args!("{:.1}", megabytes(snapshotted)), compared_mb = format_args!("{:.1}", megabytes(compared)), merged_mb = format_args!("{:.1}", megabytes(merged)), "shader writes looked for on the processor");
     }
-    let left = take(&LEFT);
+    let left = take(&LEFT_ON_CARD);
     if left > 0 {
         tracing::info!(target: "d3d12", left_mb = format_args!("{:.1}", megabytes(left)), "shader writes declared in write-combined memory left on the card");
     }
@@ -160,7 +160,7 @@ fn left_on_card(copy: &Copy) -> bool {
 /// The bytes declared written in write-combined memory and left on the
 /// card so far.
 pub fn left_total() -> u64 {
-    LEFT_TOTAL.load(Ordering::Relaxed)
+    LEFT_ON_CARD_TOTAL.load(Ordering::Relaxed)
 }
 
 /// `[address, address + length)` of `copy` declared written by shaders,
@@ -173,8 +173,8 @@ pub fn declared(copy: &Arc<Copy>, address: u64, length: u64) -> Option<Declared>
         let from = address.max(start);
         let to = address.saturating_add(length).min(start + size);
         let bytes = to.saturating_sub(from);
-        LEFT.fetch_add(bytes, Ordering::Relaxed);
-        LEFT_TOTAL.fetch_add(bytes, Ordering::Relaxed);
+        LEFT_ON_CARD.fetch_add(bytes, Ordering::Relaxed);
+        LEFT_ON_CARD_TOTAL.fetch_add(bytes, Ordering::Relaxed);
         return None;
     }
     copy.declare(address, length)
