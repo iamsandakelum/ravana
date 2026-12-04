@@ -31,6 +31,9 @@ use crate::pipeline::intern;
 use crate::pipeline::root::{RootView, StageRoots, ViewKind};
 use crate::pipeline::translation::Translation;
 
+/// Where the stand-ins' zeros lie on the card.
+const ZEROS: u64 = 0x2E20_0000;
+
 /// The title view heap the stand-ins bind: its first descriptor's handle.
 const HEAP: u64 = 0x10_0000;
 
@@ -121,6 +124,10 @@ impl Heaps for Slots {
 
     fn strides(&mut self, _sweep: bool) -> Option<u64> {
         self.strides
+    }
+
+    fn zeros(&mut self) -> Option<u64> {
+        Some(ZEROS)
     }
 
     fn memory(&mut self, inputs: &ReadyInputs<'_>) -> Option<Ready> {
@@ -335,13 +342,14 @@ const fn inputs(roots: &[Root]) -> Inputs<'_> {
     }
 }
 
-/// User data, then the constant buffer as a root view, the buffers to read
-/// and write as one-view tables in order; a stage reading title memory by
-/// address that cannot be readied drops the call.
+/// User data, then the constant buffers as root views, the one the title
+/// set none for reading zeros, the buffers to read and write as one-view
+/// tables in order; a stage reading title memory by address that cannot be
+/// readied drops the call.
 #[test]
 fn binds_a_stage() {
     let stage = stage(
-        vec![view(2, 1, false)],
+        vec![view(2, 1, false), view(5, 8, false)],
         vec![view(3, 2, true)],
         vec![view(4, 4, true)],
     );
@@ -369,14 +377,8 @@ fn binds_a_stage() {
                     words: vec![6, 0, 0, 0]
                 }
             ),
-            (
-                false,
-                Bind::View {
-                    parameter: 1,
-                    kind: ViewKind::Cbv,
-                    gpu: 0x7000_1000
-                }
-            ),
+            root_view(1, ViewKind::Cbv, 0x7000_1000),
+            root_view(8, ViewKind::Cbv, ZEROS),
             (
                 false,
                 Bind::Table {
@@ -405,9 +407,9 @@ fn binds_a_stage() {
     ));
 }
 
-/// Direct, root views bind as root views where a copy holds them and are
-/// left as they were where none does; without a free slot a table drops
-/// the call.
+/// Direct, root views bind as root views where a copy holds them and read
+/// zeros where none does; a root unordered view naming no memory drops the
+/// call, and so does a table without a free slot.
 #[test]
 fn binds_direct_views_and_drops_without_slots() {
     let stage = stage(
@@ -432,15 +434,33 @@ fn binds_direct_views_and_drops_without_slots() {
     ));
     assert_eq!(
         kept.0[1..],
-        [(
-            true,
-            Bind::View {
-                parameter: 2,
-                kind: ViewKind::Srv,
-                gpu: 0x7000_2010
-            }
-        )]
+        [
+            (
+                true,
+                Bind::View {
+                    parameter: 2,
+                    kind: ViewKind::Srv,
+                    gpu: 0x7000_2010
+                }
+            ),
+            (
+                true,
+                Bind::View {
+                    parameter: 3,
+                    kind: ViewKind::Srv,
+                    gpu: ZEROS
+                }
+            )
+        ]
     );
+    let writes_nowhere = self::stage(Vec::new(), Vec::new(), vec![view(9, 4, true)]);
+    assert!(!bind_stage(
+        &writes_nowhere,
+        &direct,
+        [None, None],
+        (&mut heaps, &Zero),
+        &mut Kept::default()
+    ));
     let tabled = Inputs {
         direct: false,
         ..direct

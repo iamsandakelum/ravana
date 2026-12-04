@@ -43,6 +43,10 @@ static NO_SLOTS_SAID: AtomicBool = AtomicBool::new(false);
 /// Whether a table too wide to make afresh was said.
 static TOO_WIDE_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Whether a call dropped for a root unordered view naming no memory was
+/// said.
+static NOWHERE_SAID: AtomicBool = AtomicBool::new(false);
+
 /// Ravana's own root view slots.
 const OWN_SLOTS: [u32; 4] = [
     STRIDES_SLOT,
@@ -202,6 +206,9 @@ pub trait Heaps: Copies {
     /// Readies title memory by address for a stage as `inputs` say: what
     /// to bind, none when it cannot be had.
     fn memory(&mut self, inputs: &ReadyInputs<'_>) -> Option<Ready>;
+    /// The card address of 64 KiB of zeros, for a root view that names no
+    /// memory; none without.
+    fn zeros(&mut self) -> Option<u64>;
 }
 
 /// What a bind binds from.
@@ -307,8 +314,11 @@ pub fn table_of(
 }
 
 /// Binds the root view `view` of `kind`: a table of one view when it is
-/// tabled, else a root descriptor where a copy holds its address; false
-/// when no slot is free for its table.
+/// tabled, else a root descriptor where a copy holds its address, and
+/// where none does, or the title set none, zeros for a constant or
+/// shader-resource view, so no program reads an unset root view. False
+/// when no slot is free for its table, there are no zeros, or a root
+/// unordered view names no memory, said once.
 fn bind_view(
     view: &RootView,
     kind: ViewKind,
@@ -332,18 +342,31 @@ fn bind_view(
         );
         return true;
     }
-    if let Some(gpu) = address
-        .and_then(|address| buffers::root_view(address, kind == ViewKind::Cbv, None, &mut *heaps))
-    {
-        recorder.bind(
-            inputs.compute,
-            Bind::View {
-                parameter: view.parameter,
-                kind,
-                gpu,
-            },
-        );
-    }
+    let found = address
+        .and_then(|address| buffers::root_view(address, kind == ViewKind::Cbv, None, &mut *heaps));
+    let gpu = match (found, kind) {
+        (Some(gpu), _) => gpu,
+        (None, ViewKind::Uav) => {
+            if !NOWHERE_SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(target: "d3d12", slot = view.slot, "a call whose root unordered view names no memory is dropped");
+            }
+            return false;
+        }
+        (None, _) => {
+            let Some(zeros) = heaps.zeros() else {
+                return false;
+            };
+            zeros
+        }
+    };
+    recorder.bind(
+        inputs.compute,
+        Bind::View {
+            parameter: view.parameter,
+            kind,
+            gpu,
+        },
+    );
     true
 }
 

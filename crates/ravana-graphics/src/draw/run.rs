@@ -34,11 +34,12 @@ use super::bake::{self, Ahead};
 use super::binder::{self, Bind, Call, DESCRIPTOR_BYTES, Fresh, Heaps, Inputs, Recorder};
 use super::buffers::Copies;
 use super::clamp::Records;
-use super::dispatch::{counts_threads, groups, mesh_groups};
+use super::dispatch::{counts_threads, cut_groups, groups, mesh_groups};
 use super::heap_pass;
 use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
 use super::plan::DESCRIPTOR_DWORDS;
 use super::primitive::{Element, Expansion};
+use super::stand_ins;
 use super::tables::{FreshKey, RECORD_BYTES, records_hash};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
@@ -77,6 +78,9 @@ static INDIRECT_MESH_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Whether rectangles not drawn were said.
 static RECTANGLES_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether a dispatch cut to what the card takes was said.
+static CUT_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Whether an indirect signature not run was said.
 static SIGNATURE_SAID: AtomicBool = AtomicBool::new(false);
@@ -285,11 +289,17 @@ impl Copies for CardHeaps<'_> {
 
 impl Heaps for CardHeaps<'_> {
     fn pc_heaps(&mut self, title: [usize; 2]) -> Vec<ID3D12DescriptorHeap> {
+        let stand_ins = stand_ins::heaps(self.host);
         title
             .into_iter()
-            .filter(|&heap| heap != 0)
-            .filter_map(|heap| unsafe { heap_of(heap) })
-            .map(|pc| pc.heap().clone())
+            .zip(0..)
+            .filter_map(|(heap, kind): (usize, usize)| {
+                let pc = (heap != 0)
+                    .then(|| unsafe { heap_of(heap) })
+                    .flatten()
+                    .map(|pc| pc.heap().clone());
+                pc.or_else(|| stand_ins.as_ref().map(|heaps| heaps[kind].clone()))
+            })
             .collect()
     }
 
@@ -446,6 +456,10 @@ impl Heaps for CardHeaps<'_> {
     fn memory(&mut self, inputs: &ReadyInputs<'_>) -> Option<Ready> {
         let (_, pc) = self.view_heap()?;
         address::ready(self.host, self.list, &pc, inputs)
+    }
+
+    fn zeros(&mut self) -> Option<u64> {
+        stand_ins::zeros(self.host)
     }
 }
 
@@ -762,7 +776,7 @@ pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u
     unsafe { crate::list::state::dispatch(this) };
     let threads = counts_threads(flags, !THREAD_DIMENSIONS.on());
     let record = |pc: &mut HostList, _: &DrawState, _: Option<u32>, made: &HostPipeline| {
-        let [x, y, z] = if threads {
+        let asked = if threads {
             let group = made
                 .stages
                 .first()
@@ -771,6 +785,10 @@ pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u
         } else {
             [x, y, z]
         };
+        let ([x, y, z], cut) = cut_groups(asked);
+        if cut && !CUT_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", ?asked, "a dispatch of more than 65,535 groups along an axis, which the card refuses, is cut there");
+        }
         unsafe { pc.list().Dispatch(x, y, z) };
         true
     };
