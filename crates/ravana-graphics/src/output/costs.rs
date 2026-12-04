@@ -3,8 +3,8 @@
 //! within it the copies of title memory brought up and sent to card sides
 //! and the textures staged for upload with their bytes, the time the card
 //! takes to run the lists, and the time and bytes of bringing back what
-//! shaders wrote. Each is counted where it happens and taken by the line
-//! once a second.
+//! shaders wrote, with the indirect executions recorded. Each is counted
+//! where it happens and taken by the line once a second.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -35,6 +35,9 @@ static MICROS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 /// Bytes counted of each kind since the last take.
 static BYTES: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 
+/// The indirect executions recorded as of the last take.
+static INDIRECT_TAKEN: AtomicU64 = AtomicU64::new(0);
+
 /// Counts `elapsed` and `bytes` of `cost`.
 pub fn add(cost: Cost, elapsed: Duration, bytes: u64) {
     let at = cost as usize;
@@ -48,17 +51,21 @@ pub fn add(cost: Cost, elapsed: Duration, bytes: u64) {
 }
 
 /// The microseconds and bytes of each kind counted between two takes, in
-/// the order of [`Cost`].
+/// the order of [`Cost`], and the indirect executions recorded between
+/// them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Taken {
     /// Microseconds of each kind.
     pub micros: [u64; KINDS],
     /// Bytes of each kind.
     pub bytes: [u64; KINDS],
+    /// Indirect executions.
+    pub indirect: u64,
 }
 
 /// What was counted since the last take, the counts starting again.
 pub fn take() -> Taken {
+    let indirect = crate::draw::run::indirect_executions();
     Taken {
         micros: MICROS
             .each_ref()
@@ -66,6 +73,7 @@ pub fn take() -> Taken {
         bytes: BYTES
             .each_ref()
             .map(|count| count.swap(0, Ordering::Relaxed)),
+        indirect: indirect.saturating_sub(INDIRECT_TAKEN.swap(indirect, Ordering::Relaxed)),
     }
 }
 
@@ -89,12 +97,22 @@ impl Taken {
     }
 
     /// Fills the cost figures of `figures` for `frames` frames: preparing,
-    /// copies, textures, the card and copying back, each a frame.
+    /// copies, textures, the card, copying back and the indirect
+    /// executions, each a frame.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a second's indirect executions are far below 2^52"
+    )]
     pub fn fill(&self, figures: &mut Figures, frames: u64) {
         figures.preparing = self.per_frame(Cost::Preparing, frames).0;
         figures.copies = self.per_frame(Cost::Copies, frames);
         figures.textures = self.per_frame(Cost::Textures, frames);
         figures.card = self.per_frame(Cost::Card, frames).0;
         figures.copying_back = self.per_frame(Cost::CopyBack, frames);
+        figures.indirect = if frames == 0 {
+            0.0
+        } else {
+            self.indirect as f64 / frames as f64
+        };
     }
 }
