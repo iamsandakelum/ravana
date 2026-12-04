@@ -161,6 +161,65 @@ fn the_last_release_forgets_private_data_first() {
     assert_eq!(STILL_KEPT.load(Ordering::SeqCst), 0);
 }
 
+/// Objects whose state counts its drops.
+#[derive(Debug)]
+struct Counted;
+
+impl Answers for Counted {
+    const KIND: Kind = Kind::Heap;
+    const IDS: &'static [GUID] = &[];
+}
+
+impl Drop for Counted {
+    /// Counts the drop.
+    fn drop(&mut self) {
+        DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The drops of [`Counted`] states.
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+/// The counted objects' table.
+static COUNTED_TABLE: Table = Table(object::table(
+    unwritten_slots!(Kind::Heap),
+    object::query::<Counted> as *const (),
+    object::release::<Counted> as *const (),
+));
+
+/// A last release that keeps the object leaves it whole, its state not
+/// dropped and its private data and table where they were, marked let go:
+/// a reference taken or given back after that leaves its count; one that
+/// does not keep it drops its state and forgets its private data. A
+/// release of an object holding no reference changes nothing either.
+#[test]
+fn a_kept_object_stays_whole() {
+    let made = Object::boxed(&COUNTED_TABLE, Counted);
+    let before = DROPS.load(Ordering::SeqCst);
+    assert_eq!(unsafe { object::release::<Counted>(made) }, 0);
+    assert_eq!(DROPS.load(Ordering::SeqCst), before);
+    let mut out = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { object::give::<Counted>(made, &UNKNOWN, &raw mut out) },
+        S_OK
+    );
+    assert_eq!(set(made, &P, Some(b"whole")), S_OK);
+    unsafe { object::let_go::<Counted>(made, true) };
+    assert_eq!(DROPS.load(Ordering::SeqCst), before);
+    assert_eq!(object::private_entries(made.addr()), 1);
+    let words = unsafe { made.cast::<[u32; 4]>().read() };
+    assert_eq!(words[2] & object::LET_GO, object::LET_GO);
+    assert_eq!(unsafe { object::add_ref(made) }, 0);
+    assert_eq!(unsafe { object::release::<Counted>(made) }, 0);
+    assert_eq!(unsafe { made.cast::<[u32; 4]>().read() }[3], 1);
+    assert_eq!(DROPS.load(Ordering::SeqCst), before);
+    let table = unsafe { made.cast::<*const ()>().read() };
+    assert_eq!(table, COUNTED_TABLE.0.as_ptr().cast());
+    unsafe { object::let_go::<Counted>(made, false) };
+    assert_eq!(DROPS.load(Ordering::SeqCst), before + 1);
+    assert_eq!(object::private_entries(made.addr()), 0);
+}
+
 /// Case 8.3: an id made from its fields lies in memory with the first
 /// three fields little-endian, and its text gives those fields back.
 #[test]
