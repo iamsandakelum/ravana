@@ -244,7 +244,8 @@ impl Drop for CardSide {
 /// A card side of `size` bytes for a copy, a window's when `window`, when
 /// the card has room for it: card copies on, the size at least the least
 /// and below 1 GiB, the card under its fill line with it (97 hundredths
-/// with room kept for copies, else 80; 80 for windows) and the copies'
+/// with room kept for copies, else 80; 80 for windows), the room's
+/// account of the card taking its bytes, and the copies'
 /// total within its maximum. A refusal for want of room is counted and
 /// told, the first 64 and then every 32nd.
 pub fn grant(host: &Host, size: u64, window: bool) -> Option<CardSide> {
@@ -270,7 +271,7 @@ pub fn grant(host: &Host, size: u64, window: bool) -> Option<CardSide> {
         } else {
             80
         };
-        if !under_line(memory.used, budget, size, line) {
+        if !under_line(memory.used, budget, size, line) || !crate::resource::room::take_card(size) {
             let refused = REFUSED.fetch_add(1, Ordering::Relaxed);
             REFUSED_BYTES.fetch_add(size, Ordering::Relaxed);
             if refused < 64 || refused.is_multiple_of(32) {

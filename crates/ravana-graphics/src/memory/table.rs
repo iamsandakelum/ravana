@@ -6,7 +6,9 @@
 //! copied in windows: from the ask's start rounded down to a 4 MiB line
 //! to its end rounded up to one; a window stood idle long enough, held by
 //! the table alone, goes at the sweep, and its memory is copied again at
-//! its next use. Every change of the buffer table moves a change counter.
+//! its next use. A copy is made only when the PC's memory has room for it
+//! as the room's account says; otherwise it waits and is made at a later
+//! ask. Every change of the buffer table moves a change counter.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,6 +51,40 @@ static CHANGES: AtomicU64 = AtomicU64::new(0);
 /// The buffer table's changes so far.
 pub fn changes() -> u64 {
     CHANGES.load(Ordering::SeqCst)
+}
+
+/// Copies that waited for room in the PC's memory so far.
+static WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the PC's memory has room for a copy of `size` bytes, the room's
+/// account taking them when it has; a copy that waits is counted and
+/// said, the first time and at powers of two.
+fn room_for(size: u64) -> bool {
+    if crate::resource::room::take_pc(size) {
+        return true;
+    }
+    let waited = WAITED.fetch_add(1, Ordering::Relaxed) + 1;
+    if waited.is_power_of_two() {
+        let [_, pc] = crate::resource::room::accounts();
+        tracing::info!(target: "d3d12", waited, kib = size >> 10, pc_mib = pc.0 >> 20, pc_line_mib = pc.1 >> 20, short = crate::resource::room::short(), "a copy of title memory waits for room in the PC's memory");
+    }
+    false
+}
+
+/// How many copies of buffer objects there are and their bytes, then the
+/// same for windows.
+pub fn totals() -> [(u64, u64); 2] {
+    let buffers = BUFFERS.read().unwrap_or_else(PoisonError::into_inner);
+    let copies = buffers.values().filter_map(|entry| entry.copy.as_ref());
+    let objects = copies.fold((0, 0), |(count, bytes), copy| {
+        (count + 1, bytes + copy.buffer().size)
+    });
+    drop(buffers);
+    let windows = WINDOWS.read().unwrap_or_else(PoisonError::into_inner);
+    let windows = windows.values().fold((0, 0), |(count, bytes), copy| {
+        (count + 1, bytes + copy.buffer().size)
+    });
+    [objects, windows]
 }
 
 /// Registers the buffer object `object` over `[start, start + width)`.
@@ -138,6 +174,9 @@ pub fn find(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
     }
     let length = entry.end - key.0;
     let size = length.div_ceil(super::copy::PAGE) * super::copy::PAGE;
+    if !room_for(size) {
+        return None;
+    }
     let buffer = factory::make(host, Kind::Shared, size)?;
     crate::removal::name(&buffer.resource, || {
         format!(
@@ -190,6 +229,9 @@ fn window_copy(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
     let mut windows = WINDOWS.write().unwrap_or_else(PoisonError::into_inner);
     if let Some(copy) = windows.get(&key) {
         return Some(Arc::clone(copy));
+    }
+    if !room_for(key.1) {
+        return None;
     }
     let buffer = factory::make(host, Kind::Shared, key.1)?;
     crate::removal::name(&buffer.resource, || {

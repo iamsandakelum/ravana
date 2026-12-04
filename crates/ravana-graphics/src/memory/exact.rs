@@ -48,8 +48,8 @@ pub const fn fits(address: u64, length: u64) -> bool {
 }
 
 /// The exact copy of `length` bytes from title `address`, made when there
-/// is none, its frame noted; none where no exact copy may hold them or no
-/// buffer can be made.
+/// is none, its frame noted; none where no exact copy may hold them, the
+/// PC's memory has no room for its buffer, or no buffer can be made.
 pub fn get_or_make(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
     if !fits(address, length) {
         return None;
@@ -64,7 +64,11 @@ pub fn get_or_make(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> 
         exact.frame.store(frame, Ordering::Relaxed);
         return Some(Arc::clone(&exact.copy));
     }
-    let buffer = factory::make(host, Kind::Shared, length.next_multiple_of(256))?;
+    let size = length.next_multiple_of(256);
+    if !crate::resource::room::take_pc(size) {
+        return None;
+    }
+    let buffer = factory::make(host, Kind::Shared, size)?;
     crate::removal::name(&buffer.resource, || {
         format!("exact copy of title memory at {address:#x}, {length} bytes")
     });
@@ -126,4 +130,15 @@ pub fn refresh_within(from: u64, to: u64) -> u64 {
 /// How many exact copies are kept.
 pub fn kept() -> usize {
     EXACT.read().unwrap_or_else(PoisonError::into_inner).len()
+}
+
+/// How many exact copies are kept and their buffers' bytes.
+pub fn totals() -> (u64, u64) {
+    EXACT
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .fold((0, 0), |(count, bytes), kept| {
+            (count + 1, bytes + kept.copy.buffer().size)
+        })
 }

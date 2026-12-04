@@ -1,13 +1,16 @@
-//! The card's memory for the copies of the title's textures, spec 07 3.13
-//! and 3.14 at their plainest: the line the card is kept under, and the
-//! sweep, at most once a second as a submission starts, that lets copies
-//! of game-filled textures go once they have stood idle long enough,
-//! sooner and more of them the nearer the card's use is to the line. A
+//! The room copies have in the card's memory and in the PC's memory the
+//! card reads, spec 07 3.13 and 3.14 at their plainest. Each memory has an
+//! account: the use its figures gave at the last sweep, the line copies
+//! are kept under, and the bytes copies took since, so that every copy
+//! asks before it is made whether it fits, between sweeps too. The PC's
+//! memory also has no room while the PC is short of memory. The sweep, at
+//! most once a second as a submission starts, reads the figures, lets
+//! copies of game-filled textures go once they have stood idle long
+//! enough, sooner and more of them the nearer the card's use is to the
+//! line, and every five seconds tells where the process's memory goes. A
 //! copy goes only when its texture alone holds it: no list, slot or
 //! upload names it, and nothing the card wrote is in it. A texture whose
-//! copy went makes it again at its next use and is uploaded again. Each
-//! sweep also notes whether the card has room for more copies, for the
-//! passes that make them ahead of draws.
+//! copy went makes it again at its next use and is uploaded again.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -16,6 +19,156 @@ use ravana_core::switches::Number;
 
 use super::copies;
 use crate::host::Host;
+
+/// One memory's room for copies: the bytes in use when its figures were
+/// last read, the line copies are kept under, 0 before any figures, and
+/// the bytes copies took since.
+#[derive(Debug, Default)]
+pub struct Account {
+    /// The bytes in use at the last reading.
+    used: AtomicU64,
+    /// The line; 0 for none known.
+    line: AtomicU64,
+    /// The bytes copies took since the last reading.
+    since: AtomicU64,
+}
+
+impl Account {
+    /// An account with no figures read.
+    pub const fn new() -> Self {
+        Self {
+            used: AtomicU64::new(0),
+            line: AtomicU64::new(0),
+            since: AtomicU64::new(0),
+        }
+    }
+
+    /// Takes in figures read: `used` bytes in use, copies kept under
+    /// `line`, 0 for none known; what copies took before is in them.
+    pub fn read(&self, used: u64, line: u64) {
+        self.used.store(used, Ordering::Relaxed);
+        self.line.store(line, Ordering::Relaxed);
+        self.since.store(0, Ordering::Relaxed);
+    }
+
+    /// The line; 0 for none known.
+    pub fn line(&self) -> u64 {
+        self.line.load(Ordering::Relaxed)
+    }
+
+    /// The bytes in use as far as it knows: those read and those copies
+    /// took since.
+    pub fn in_use(&self) -> u64 {
+        self.used
+            .load(Ordering::Relaxed)
+            .saturating_add(self.since.load(Ordering::Relaxed))
+    }
+
+    /// Whether anything more fits: under the line, or no line known.
+    pub fn has_room(&self) -> bool {
+        let line = self.line();
+        line == 0 || self.in_use() < line
+    }
+
+    /// Takes `bytes` for a copy when they fit under the line, or with no
+    /// line known: whether they were taken.
+    pub fn take(&self, bytes: u64) -> bool {
+        let line = self.line();
+        let used = self.used.load(Ordering::Relaxed);
+        self.since
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |since| {
+                let after = since.saturating_add(bytes);
+                (line == 0 || used.saturating_add(after) <= line).then_some(after)
+            })
+            .is_ok()
+    }
+
+    /// Counts `bytes` a copy took that is made whatever the room.
+    pub fn count(&self, bytes: u64) {
+        self.since.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// The card's room for copies.
+static CARD: Account = Account::new();
+
+/// The room for copies in the PC's memory the card reads.
+static PC: Account = Account::new();
+
+/// Whether the PC was short of memory at the last sweep.
+static SHORT: AtomicBool = AtomicBool::new(false);
+
+/// Takes in what a sweep read: the card's use and line, the use and line
+/// of the PC's memory the card reads (lines of 0 for none known), and
+/// whether the PC is short of memory.
+pub fn read(card: (u64, u64), pc: (u64, u64), short: bool) {
+    CARD.read(card.0, card.1);
+    PC.read(pc.0, pc.1);
+    SHORT.store(short, Ordering::Relaxed);
+}
+
+/// Whether the PC was short of memory at the last sweep.
+pub fn short() -> bool {
+    SHORT.load(Ordering::Relaxed)
+}
+
+/// Whether the PC is short of memory after a reading of `physical` bytes of
+/// free physical memory and `commit` bytes of commit left, when it `was`,
+/// spec 07 3.13: short at 3 GiB of physical memory or 4 GiB of commit and
+/// below, no longer short only at 5 GiB and 6 GiB and above, else as it
+/// was.
+pub const fn short_after(was: bool, physical: u64, commit: u64) -> bool {
+    if physical <= 3 << 30 || commit <= 4 << 30 {
+        true
+    } else if physical >= 5 << 30 && commit >= 6 << 30 {
+        false
+    } else {
+        was
+    }
+}
+
+/// `RAVANA_RESIDENCY_LIMITED`: 1 or 0 forces limited host RAM on or off.
+static LIMITED: ravana_core::switches::Text =
+    ravana_core::switches::Text::new("RAVANA_RESIDENCY_LIMITED");
+
+/// The most physical memory a PC with limited host RAM has: 32 GiB.
+const LIMITED_RAM: u64 = 32 << 30;
+
+/// Whether the PC has limited host RAM, spec 07 3.13: as
+/// `RAVANA_RESIDENCY_LIMITED` forces it, else 32 GiB of physical memory
+/// or less.
+pub fn limited_ram() -> bool {
+    match LIMITED.get() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => ravana_sys::memory::status().is_ok_and(|status| status.total_physical <= LIMITED_RAM),
+    }
+}
+
+/// Takes `bytes` of the card's memory for a copy that may wait: whether
+/// they fit under its line, or no line is known.
+pub fn take_card(bytes: u64) -> bool {
+    CARD.take(bytes)
+}
+
+/// Counts `bytes` of the card's memory a copy took that is made whatever
+/// the room.
+pub fn count_card(bytes: u64) {
+    CARD.count(bytes);
+}
+
+/// Takes `bytes` of the PC's memory the card reads for a copy: never while
+/// the PC is short of memory, else when they fit under that memory's line,
+/// or no line is known.
+pub fn take_pc(bytes: u64) -> bool {
+    !short() && PC.take(bytes)
+}
+
+/// The card's use as far as copies know and its line, then the same for
+/// the PC's memory the card reads.
+pub fn accounts() -> [(u64, u64); 2] {
+    [(CARD.in_use(), CARD.line()), (PC.in_use(), PC.line())]
+}
 
 /// The share of the budget the line stands at, when set: 50 to 97.
 static ROOM_PERCENT: Number = Number::new("RAVANA_TEXTURE_ROOM_PERCENT");
@@ -35,14 +188,11 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 /// Copies let go so far, and their bytes.
 static GONE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-/// Whether the card's use was under the line at the last sweep.
-static ROOM: AtomicBool = AtomicBool::new(true);
-
-/// Whether the card had room for more copies of the title's textures when
-/// a sweep last read its memory: its use under the line; yes until a
-/// sweep has read it.
+/// Whether the card has room for more copies of the title's textures: its
+/// use, with what copies took since the last sweep, under the line; yes
+/// until a sweep has read it.
 pub fn has_room() -> bool {
-    ROOM.load(Ordering::Relaxed)
+    CARD.has_room()
 }
 
 /// Whether a card using `used` bytes of `budget` has room for more
@@ -51,21 +201,24 @@ pub fn room_at(used: u64, budget: u64, percent: Option<i64>) -> bool {
     budget == 0 || used < line(budget, percent)
 }
 
-/// Whether the PC's memory the card reads had room for copies at the last
-/// sweep.
-static PC_ROOM: AtomicBool = AtomicBool::new(false);
-
-/// Whether the PC's memory the card reads had room for copies when a
-/// sweep last read its figures, spec 07 3.13's PC room; no until a sweep
-/// has read them.
+/// Whether the PC's memory the card reads has room for copies of the
+/// title's textures, spec 07 3.13's PC room: figures read, its use with
+/// what copies took since under its line, and the PC not short of memory;
+/// no until a sweep has read them.
 pub fn pc_has_room() -> bool {
-    PC_ROOM.load(Ordering::Relaxed)
+    PC.line() > 0 && PC.has_room() && !short()
 }
 
 /// Whether `used` bytes of a shared `budget` leave the PC's memory room
 /// for copies: a budget known and under three quarters of it used.
 pub fn pc_room_at(used: u64, budget: u64) -> bool {
-    budget > 0 && used < budget / 4 * 3
+    budget > 0 && used < pc_line(budget)
+}
+
+/// The line copies in the PC's memory the card reads are kept under for a
+/// shared `budget`: three quarters of it.
+pub const fn pc_line(budget: u64) -> u64 {
+    budget / 4 * 3
 }
 
 /// The most bytes of copies one sweep sends back to the card.
@@ -130,12 +283,80 @@ pub fn terms(used: u64, budget: u64, percent: Option<i64>) -> (u64, Option<u64>)
     }
 }
 
+/// Takes in the card's figures `memory` and the PC's `status`: the
+/// accounts read anew, and the PC short of memory or not, said when that
+/// changes; whether it is short.
+fn read_figures(
+    memory: Option<crate::video::VideoMemory>,
+    status: Option<ravana_sys::memory::MemoryStatus>,
+) -> bool {
+    let was = short();
+    let now_short = status.map_or(was, |status| {
+        short_after(was, status.available_physical, status.commit_available)
+    });
+    if now_short != was {
+        let (physical, commit) = status.map_or((0, 0), |status| {
+            (status.available_physical, status.commit_available)
+        });
+        if now_short {
+            tracing::warn!(target: "d3d12", physical_mib = physical >> 20, commit_mib = commit >> 20, "the PC is short of memory: copies in its memory wait for room");
+        } else {
+            tracing::info!(target: "d3d12", physical_mib = physical >> 20, commit_mib = commit >> 20, "the PC has memory for copies again");
+        }
+    }
+    let (card, pc) = memory.map_or(((0, 0), (0, 0)), |memory| {
+        let line = if memory.budget == 0 {
+            0
+        } else {
+            line(memory.budget, ROOM_PERCENT.get())
+        };
+        (
+            (memory.used, line),
+            (memory.shared_used, pc_line(memory.shared_budget)),
+        )
+    });
+    read(card, pc, now_short);
+    now_short
+}
+
+/// When where memory goes was last told, in milliseconds.
+static TOLD: AtomicU64 = AtomicU64::new(0);
+
+/// The time between tellings of where memory goes, in milliseconds.
+const TELL_EVERY_MS: u64 = 5_000;
+
+/// Tells, at time `now` and at most every five seconds, where the
+/// process's memory goes: its working set, the private part of it and the
+/// rest, which holds the title's views, its private bytes and its peak;
+/// the accounts and whether the PC is short; and the copies: textures on
+/// the card and in the PC's memory, those waiting for room, buffer copies,
+/// windows, card sides and exact copies.
+fn tell(now: u64, short: bool) {
+    let last = TOLD.load(Ordering::Relaxed);
+    if now < last + TELL_EVERY_MS
+        || TOLD
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let process = ravana_sys::memory::process();
+    let [card, pc] = accounts();
+    let textures = copies::totals();
+    let buffers = crate::memory::table::totals();
+    let exact = crate::memory::exact::totals();
+    let (sides, window_sides, _, _) = crate::memory::card::totals();
+    let mib = |bytes: u64| bytes >> 20;
+    tracing::info!(target: "d3d12", working_set_mib = mib(process.working_set), private_set_mib = mib(process.private_working_set), shared_set_mib = mib(process.working_set.saturating_sub(process.private_working_set)), private_mib = mib(process.private), peak_set_mib = mib(process.peak_working_set), card_mib = mib(card.0), card_line_mib = mib(card.1), pc_mib = mib(pc.0), pc_line_mib = mib(pc.1), short, card_textures = textures.card.0, card_textures_mib = mib(textures.card.1), pc_textures = textures.pc.0, pc_textures_mib = mib(textures.pc.1), waiting_textures = textures.waiting, buffer_copies = buffers[0].0, buffer_copies_mib = mib(buffers[0].1), windows = buffers[1].0, windows_mib = mib(buffers[1].1), card_sides_mib = mib(sides + window_sides), exact_copies = exact.0, exact_mib = mib(exact.1), "where memory goes");
+}
+
 /// Sweeps the copies as a submission starts, at most once a second: the
-/// card's figures give the idle time and the cap, and copies are let go
-/// as [`sweep_with`] says; with room under the line, idle copies in the
-/// PC's memory go too, to be made on the card at their next use, spec 07
-/// 3.14 step 7; and windows on title memory idle as long as the PC's free
-/// memory allows go, spec 01 3.18. A line told when any went.
+/// figures read into the accounts; the card's giving the idle time and
+/// the cap, copies are let go as [`sweep_with`] says; with room under the
+/// line, idle copies in the PC's memory go too, to be made on the card at
+/// their next use, spec 07 3.14 step 7; and windows on title memory idle
+/// as long as the PC's free memory allows go, spec 01 3.18. A line told
+/// when any went, and where memory goes every five seconds.
 pub fn sweep(host: &Host) {
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -147,12 +368,8 @@ pub fn sweep(host: &Host) {
         return;
     }
     let memory = host.adapter().and_then(crate::video::video_memory);
-    if let Some(memory) = memory {
-        let room = room_at(memory.used, memory.budget, ROOM_PERCENT.get());
-        ROOM.store(room, Ordering::Relaxed);
-        let pc_room = pc_room_at(memory.shared_used, memory.shared_budget);
-        PC_ROOM.store(pc_room, Ordering::Relaxed);
-    }
+    let status = ravana_sys::memory::status().ok();
+    let short = read_figures(memory, status);
     let frame = crate::queue::presents();
     let (idle, cap) = memory.map_or((5_000, None), |memory| {
         terms(memory.used, memory.budget, ROOM_PERCENT.get())
@@ -173,13 +390,14 @@ pub fn sweep(host: &Host) {
             tracing::info!(target: "d3d12", count, mib = bytes >> 20, "copies in the PC's memory let go to be made on the card again");
         }
     }
-    let available = ravana_sys::memory::status().map_or(0, |status| status.available_physical);
+    let available = status.map_or(0, |status| status.available_physical);
     let idle = crate::memory::table::idle_ms(available);
     let (count, bytes) = crate::memory::table::sweep_windows(now, frame, idle);
     if count > 0 {
         let windows = WINDOWS_GONE.fetch_add(count, Ordering::Relaxed) + count;
         tracing::info!(target: "d3d12", count, kib = bytes >> 10, idle_ms = idle, windows, "idle windows on title memory let go");
     }
+    tell(now, short);
 }
 
 /// Windows on title memory let go so far.
