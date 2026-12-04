@@ -174,10 +174,12 @@ impl Drop for DescriptorHeap {
 /// # Safety
 ///
 /// `out` is null or room for four words; `this` is a live heap.
-unsafe extern "system" fn description(out: *mut [u32; 4], this: *mut c_void) -> *mut [u32; 4] {
+unsafe extern "system" fn description(first: *mut c_void, second: *mut c_void) -> *mut c_void {
+    let (out, this) =
+        object::room_and_object(first, second, &[&TABLE], "ID3D12DescriptorHeap::GetDesc");
     let heap = unsafe { Object::<DescriptorHeap>::state(this) };
     if !out.is_null() {
-        unsafe { out.write_unaligned(heap.description) };
+        unsafe { out.cast::<[u32; 4]>().write_unaligned(heap.description) };
     }
     out
 }

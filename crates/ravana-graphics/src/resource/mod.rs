@@ -7,6 +7,7 @@
 
 use std::ffi::c_void;
 
+pub mod copies;
 pub mod formats;
 pub mod objects;
 pub mod sizes;

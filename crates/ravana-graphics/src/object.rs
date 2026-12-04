@@ -159,6 +159,10 @@ static CALLED: [[AtomicU64; WORDS]; KINDS] =
 /// The kinds and ids a query found nothing for, each warned of once.
 static UNANSWERED: Mutex<BTreeSet<(u8, [u8; 16])>> = Mutex::new(BTreeSet::new());
 
+/// Tables of objects the title asked for a structure with the object
+/// first, each told once.
+static OBJECT_FIRST: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
 /// Private data by the owner's address and the id's bytes.
 type Store = BTreeMap<(usize, [u8; 16]), Vec<u8>>;
 
@@ -698,6 +702,46 @@ fn tell_misuse(address: usize, call: &str) {
 fn tell_kept(address: usize) {
     let caller = title_caller().map_or_else(String::new, place);
     tracing::info!(target: "d3d12", object = format_args!("{address:#x}"), caller, "an object was kept whole past its last release");
+}
+
+/// Which of `first` and `second`, the first two arguments of the method
+/// `getter` that gives back a structure, is the room for it and which the
+/// object: the title's device calls pass the room first and the object
+/// second, so that is taken, unless `second` is no object of one of
+/// `tables` while `first` is one, when the call passed the object first;
+/// that is told once per table with the getter and where the title called
+/// from. Taken the other way, the structure was written over the object
+/// itself.
+pub fn room_and_object(
+    first: *mut c_void,
+    second: *mut c_void,
+    tables: &[&Table],
+    getter: &str,
+) -> (*mut c_void, *mut c_void) {
+    if has_table(second.addr(), tables) || !has_table(first.addr(), tables) {
+        return (first, second);
+    }
+    let key = tables.first().map_or(0, |table| table.0.as_ptr().addr());
+    let fresh = OBJECT_FIRST
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key);
+    if fresh {
+        let caller = title_caller().map_or_else(String::new, place);
+        tracing::warn!(target: "d3d12", getter, object = format_args!("{:#x}", first.addr()), caller, "the title asked an object for a structure with the object first; the room is taken second");
+    }
+    (second, first)
+}
+
+/// Whether the word at `address`, read without faulting, is the start of
+/// one of `tables`: the address holds an object of one of them.
+fn has_table(address: usize, tables: &[&Table]) -> bool {
+    let mut word = [0_u8; 8];
+    address != 0
+        && ravana_sys::safe::read(address, &mut word)
+        && tables.iter().any(|table| {
+            usize::try_from(u64::from_le_bytes(word)).ok() == Some(table.0.as_ptr().addr())
+        })
 }
 
 /// `address` as the module holding it and the offset into it, such as

@@ -213,7 +213,9 @@ fn committed_buffers() {
 }
 
 /// Case 8.1.4: a resource at an address lies there, leaves the memory as
-/// it was and lets go of nothing; address 0 is invalid.
+/// it was and lets go of nothing; address 0 is invalid. Its description
+/// comes back whether the room or the object is passed first, and the
+/// object is left whole either way.
 #[test]
 fn resources_at_an_address() {
     let mut memory = vec![0x2C_u8; 64 << 10];
@@ -247,6 +249,15 @@ fn resources_at_an_address() {
     assert_eq!(unsafe { get_desc(&raw mut given, out) }, &raw mut given);
     assert_eq!((given.dimension, given.width), (1, 64 << 10));
     assert_eq!(unsafe { out.cast::<usize>().read() }, table);
+    let object_first: unsafe extern "system" fn(
+        *mut c_void,
+        *mut ResourceDescription,
+    ) -> *mut ResourceDescription = unsafe { method(out, 0x50) };
+    let mut asked = ResourceDescription::default();
+    assert_eq!(unsafe { object_first(out, &raw mut asked) }, &raw mut asked);
+    assert_eq!((asked.dimension, asked.width), (1, 64 << 10));
+    assert_eq!(unsafe { out.cast::<usize>().read() }, table);
+    assert_eq!(address(out), at);
     assert_eq!(release(out), 0);
     assert!(memory.iter().all(|&byte| byte == 0x2C));
     let none = unsafe {

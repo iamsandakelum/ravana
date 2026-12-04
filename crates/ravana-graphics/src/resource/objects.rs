@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::{GUID, Interface};
 
 use super::HeapProperties;
+use super::copies::PcSide;
 use super::formats::{BUFFER, ResourceDescription, footprint};
 use crate::object::{self, Answers, E_INVALIDARG, Kind, Object, S_OK, Table, unwritten_slots};
 
@@ -212,6 +213,9 @@ pub struct Resource {
     creation_state: u32,
     /// Its clear value: format then four words.
     clear: [u32; 5],
+    /// A texture's PC side: its copy on the card, made at first use;
+    /// unused for a buffer.
+    pc: PcSide,
 }
 
 impl Answers for Resource {
@@ -236,6 +240,16 @@ impl Resource {
         self.clear
     }
 
+    /// Its description.
+    pub fn description(&self) -> &ResourceDescription {
+        &self.description
+    }
+
+    /// A texture's PC side; none for a buffer.
+    pub fn pc_side(&self) -> Option<&PcSide> {
+        (!self.is_buffer()).then_some(&self.pc)
+    }
+
     /// Whether it is a buffer.
     pub fn is_buffer(&self) -> bool {
         self.description.dimension == BUFFER
@@ -249,7 +263,7 @@ impl Resource {
     }
 
     /// The title address its memory starts at.
-    fn address(&self) -> u64 {
+    pub fn address(&self) -> u64 {
         match self.backing {
             Backing::Committed { address, .. } | Backing::At { address } => address as u64,
             Backing::Placed { heap, offset } => {
@@ -350,13 +364,12 @@ pub unsafe fn description_at(address: usize) -> Option<ResourceDescription> {
 /// # Safety
 ///
 /// `out` is null or room for a description; `this` is a live heap.
-unsafe extern "system" fn heap_description(
-    out: *mut HeapDescription,
-    this: *mut c_void,
-) -> *mut HeapDescription {
+unsafe extern "system" fn heap_description(first: *mut c_void, second: *mut c_void) -> *mut c_void {
+    let (out, this) = object::room_and_object(first, second, &[&HEAP_TABLE], "ID3D12Heap::GetDesc");
     if !out.is_null() {
         let heap = unsafe { Object::<Heap>::state(this) };
-        unsafe { out.write_unaligned(heap.description) };
+        let room = out.cast::<HeapDescription>();
+        unsafe { room.write_unaligned(heap.description) };
     }
     out
 }
@@ -478,6 +491,7 @@ unsafe fn committed(
         },
         creation_state: state,
         clear: unsafe { clear_value(clear) },
+        pc: PcSide::default(),
     };
     unsafe { make(resource, iid, out) }
 }
@@ -576,6 +590,7 @@ pub unsafe extern "system" fn create_placed(
         },
         creation_state: state,
         clear: unsafe { clear_value(clear) },
+        pc: PcSide::default(),
     };
     unsafe { make(resource, iid, out) }
 }
@@ -619,6 +634,7 @@ pub unsafe extern "system" fn create_at(
         backing: Backing::At { address },
         creation_state: COMMON,
         clear: unsafe { clear_value(clear) },
+        pc: PcSide::default(),
     };
     unsafe { make(resource, iid, out) }
 }
@@ -654,12 +670,15 @@ extern "system" fn unmap(_this: *mut c_void) {}
 ///
 /// `out` is null or room for a description; `this` is a live resource.
 unsafe extern "system" fn resource_description(
-    out: *mut ResourceDescription,
-    this: *mut c_void,
-) -> *mut ResourceDescription {
+    first: *mut c_void,
+    second: *mut c_void,
+) -> *mut c_void {
+    let (out, this) =
+        object::room_and_object(first, second, &[&RESOURCE_TABLE], "ID3D12Resource::GetDesc");
     if !out.is_null() {
         let resource = unsafe { Object::<Resource>::state(this) };
-        unsafe { out.write_unaligned(resource.description) };
+        let room = out.cast::<ResourceDescription>();
+        unsafe { room.write_unaligned(resource.description) };
     }
     out
 }

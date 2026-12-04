@@ -1,0 +1,322 @@
+//! Spec 07 3.3 and 3.4: PC copies of the title's textures, with values of
+//! their own.
+
+use std::ffi::c_void;
+use std::mem::ManuallyDrop;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
+
+use super::method;
+use crate::list::handoff::{Run, Side};
+use crate::memory::factory::{Kind, make};
+use crate::object::S_OK;
+use crate::resource::copies::{
+    Ask, DENY_SHADER, DEPTH_STENCIL, Footprint, RENDER_TARGET, UNORDERED, clear_of, copy_of,
+    detile_into, host_flags, host_format, initial_state, subresource, upload,
+};
+use crate::resource::formats::{self, ResourceDescription};
+use crate::resource::objects::create_at;
+
+/// The host formats of copies: stand-ins only where the host refuses and
+/// the copy renders or writes, typeless depth where shaders may read, the
+/// console's 16-bit depth through the 24-bit one, and an sRGB format
+/// written through unordered access as its typeless family.
+#[test]
+fn host_formats() {
+    let refuses = |_: u32| true;
+    let takes = |_: u32| false;
+    assert_eq!(host_format(86, RENDER_TARGET, refuses), 28);
+    assert_eq!(host_format(86, RENDER_TARGET, takes), 86);
+    assert_eq!(host_format(115, 0, refuses), 115);
+    assert_eq!(host_format(67, UNORDERED, refuses), 10);
+    assert_eq!(host_format(45, DEPTH_STENCIL, takes), 44);
+    assert_eq!(host_format(45, DEPTH_STENCIL | DENY_SHADER, takes), 45);
+    assert_eq!(host_format(118, DEPTH_STENCIL, takes), 44);
+    assert_eq!(host_format(119, DEPTH_STENCIL, takes), 46);
+    assert_eq!(host_format(55, DEPTH_STENCIL, takes), 53);
+    assert_eq!(host_format(29, UNORDERED, takes), 27);
+    assert_eq!(host_format(29, RENDER_TARGET, takes), 29);
+}
+
+/// The flags and states a copy starts with: the console's own flags go,
+/// depth with unordered access keeps depth alone, and states the flags
+/// forbid or buffers alone take are dropped.
+#[test]
+fn flags_and_states() {
+    assert_eq!(host_flags(0x30_0004), UNORDERED);
+    assert_eq!(host_flags(DEPTH_STENCIL | UNORDERED), DEPTH_STENCIL);
+    assert_eq!(
+        host_flags(RENDER_TARGET | DENY_SHADER),
+        RENDER_TARGET | DENY_SHADER
+    );
+    assert_eq!(initial_state(0x8, UNORDERED), 0x8);
+    assert_eq!(initial_state(0x8, 0), 0);
+    assert_eq!(initial_state(0x30, DEPTH_STENCIL), 0x30);
+    assert_eq!(initial_state(0x30, RENDER_TARGET), 0);
+    assert_eq!(initial_state(0xC0, DENY_SHADER), 0);
+    assert_eq!(initial_state(0x0200_0043, 0), 0x40);
+}
+
+/// Clear values: colour words as floats in the PC format or its
+/// stand-in, depth and stencil from the first two words of a depth copy.
+#[test]
+fn clear_values() {
+    let colour = clear_of(
+        [86, 0x3F80_0000, 0x3F00_0000, 0, 0x3E80_0000],
+        RENDER_TARGET,
+        |_| true,
+    );
+    assert_eq!(colour.Format.0, 28);
+    assert_eq!(unsafe { colour.Anonymous.Color }, [1.0, 0.5, 0.0, 0.25]);
+    let depth = clear_of([45, 0x3F40_0000, 0x7F, 0, 0], DEPTH_STENCIL, |_| false);
+    assert_eq!(depth.Format.0, 45);
+    let held = unsafe { depth.Anonymous.DepthStencil };
+    assert_eq!((held.Depth, held.Stencil), (0.75, 0x7F));
+}
+
+/// On the card: a texture's copy is made once and found again with the
+/// same serial, a peek at a texture with none finds none, and a buffer or
+/// an address that is no resource has none.
+#[test]
+fn copies_are_made_once() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    if crate::host::host().is_none() {
+        return;
+    }
+    let texture = |address: u64, width: u64| {
+        let description = ResourceDescription {
+            dimension: 3,
+            width,
+            height: 32,
+            depth_or_array: 1,
+            mips: 1,
+            format: 28,
+            samples: 1,
+            ..ResourceDescription::default()
+        };
+        let mut out = std::ptr::null_mut();
+        let made = unsafe {
+            create_at(
+                std::ptr::null_mut(),
+                address,
+                &raw const description,
+                0,
+                std::ptr::null(),
+                &ID3D12Resource::IID,
+                &raw mut out,
+            )
+        };
+        assert_eq!(made, S_OK);
+        out
+    };
+    let first = texture(0x7710_0000_0000, 64);
+    let second = texture(0x7710_0010_0000, 32);
+    let at = first.expose_provenance();
+    let made = unsafe { copy_of(at, Ask::Make) };
+    let Some((copy, twin)) = made else {
+        panic!("no copy of a 64 by 32 texture");
+    };
+    assert!(twin.is_none());
+    assert_eq!(copy.format(), 28);
+    let again = unsafe { copy_of(at, Ask::Peek) };
+    assert_eq!(again.map(|(found, _)| found.serial()), Some(copy.serial()));
+    assert!(unsafe { copy_of(second.expose_provenance(), Ask::Peek) }.is_none());
+    let stranger = 0x1234_u64;
+    assert!(unsafe { copy_of((&raw const stranger).expose_provenance(), Ask::Make) }.is_none());
+    for made in [first, second] {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(made, 0x10) };
+        assert_eq!(unsafe { release(made) }, 0);
+    }
+}
+
+/// Host subresources count levels first, then slices, then planes.
+#[test]
+fn subresources_in_the_hosts_order() {
+    assert_eq!(subresource(0, 3, 2), (0, 0, 0));
+    assert_eq!(subresource(4, 3, 2), (0, 1, 1));
+    assert_eq!(subresource(6, 3, 2), (1, 0, 0));
+    assert_eq!(subresource(11, 3, 2), (1, 2, 1));
+}
+
+/// Rows of a texture of two levels, `seed` making each level's bytes
+/// its own.
+fn pattern(width: usize, height: usize, seed: u8) -> Vec<u8> {
+    (0..width * 4 * height)
+        .map(|at| at.wrapping_mul(7).to_le_bytes()[0].wrapping_add(seed))
+        .collect()
+}
+
+/// Title bytes laid out in the console's 4 KiB standard swizzle come back
+/// as the rows they were tiled from, each level at its own footprint at
+/// the host's 256-byte pitch.
+#[test]
+fn title_bytes_detile_into_staging() {
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 16,
+        depth_or_array: 1,
+        mips: 2,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let texture = formats::layout(&description).unwrap();
+    let layer = &texture.planes[0];
+    let start = usize::try_from(layer.offset).unwrap();
+    let mut title = vec![0_u8; usize::try_from(texture.size).unwrap()];
+    let level0 = pattern(64, 16, 1);
+    let level1 = pattern(32, 8, 2);
+    layer
+        .layout
+        .tile(&mut title[start..], 0, 0, &level0, 256, 256 * 16)
+        .unwrap();
+    layer
+        .layout
+        .tile(&mut title[start..], 1, 0, &level1, 128, 128 * 8)
+        .unwrap();
+    let footprints = [
+        Footprint {
+            offset: 0,
+            row_pitch: 256,
+            rows: 16,
+            depth: 1,
+        },
+        Footprint {
+            offset: 4096,
+            row_pitch: 256,
+            rows: 8,
+            depth: 1,
+        },
+    ];
+    let mut staging = vec![0_u8; 4096 + 256 * 8];
+    detile_into(&texture, 1, &title, &footprints, &mut staging).unwrap();
+    for row in 0..16 {
+        assert_eq!(
+            staging[row * 256..row * 256 + 256],
+            level0[row * 256..row * 256 + 256]
+        );
+    }
+    for row in 0..8 {
+        let at = 4096 + row * 256;
+        assert_eq!(staging[at..at + 128], level1[row * 128..row * 128 + 128]);
+    }
+}
+
+/// On the card: a texture placed at an address in the console's 4 KiB
+/// standard swizzle is uploaded into its copy through a PC list, which
+/// takes the copy in copy-dest and leaves it in copy-source after reading
+/// it back; run with its lead-in list, the copy's first level read back
+/// holds the rows the title memory was tiled from, and the copy's tracked
+/// state is the one the list left.
+#[test]
+fn uploads_bring_title_bytes_to_the_card() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 16,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let texture = formats::layout(&description).unwrap();
+    let layer = &texture.planes[0];
+    let start = usize::try_from(layer.offset).unwrap();
+    let mut title = vec![0_u8; usize::try_from(texture.size).unwrap() + (64 << 10)];
+    let base = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10);
+    let skip = base - title.as_ptr().expose_provenance();
+    let rows = pattern(64, 16, 3);
+    layer
+        .layout
+        .tile(&mut title[skip + start..], 0, 0, &rows, 256, 256 * 16)
+        .unwrap();
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            base as u64,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let resource = out.expose_provenance();
+    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    assert!(unsafe { upload(host, &mut list, resource) });
+    let (copy, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    let back = make(host, Kind::ReadBack, 256 * 16).unwrap();
+    assert_eq!(list.noted().len(), 1);
+    list.want(&copy, 0x800);
+    let target = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(back.resource.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT(28),
+                    Width: 64,
+                    Height: 16,
+                    Depth: 1,
+                    RowPitch: 256,
+                },
+            },
+        },
+    };
+    let source = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: ManuallyDrop::new(Some(copy.texture().clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
+    };
+    unsafe {
+        list.list()
+            .CopyTextureRegion(&raw const target, 0, 0, 0, &raw const source, None);
+    }
+    drop(ManuallyDrop::into_inner(target.pResource));
+    drop(ManuallyDrop::into_inner(source.pResource));
+    assert!(list.close().is_ok());
+    let run = Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    };
+    run.run(host);
+    assert_eq!(copy.state(), 0x800);
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    let landed = unsafe { std::slice::from_raw_parts(read, 256 * 16) };
+    assert_eq!(landed, &rows[..]);
+    drop(copy);
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
+    assert_eq!(unsafe { release(out) }, 0);
+    drop(title);
+}
