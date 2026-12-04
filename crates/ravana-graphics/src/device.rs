@@ -84,6 +84,10 @@ static TABLE: Table = Table({
     slots[57] = refuse_graphics as *const ();
     slots[67] = refuse_compute as *const ();
     slots[69] = accept as *const ();
+    slots[78] = crate::pacing::set_interval as *const ();
+    slots[79] = crate::pacing::schedule as *const ();
+    slots[80] = crate::pacing::wait as *const ();
+    slots[81] = crate::pacing::statistics as *const ();
     slots
 });
 

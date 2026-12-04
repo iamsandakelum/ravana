@@ -2,16 +2,20 @@
 //! the float forms, the memory cap, the action log and the timeout policy
 //! (spec 03 cases 8.25 and 8.27, spec 12 3.27, spec 05 3.11.1), and on
 //! WARP and the card, the device made with its facts, memory made resident
-//! and its mapping waited for, and a fence's way back to its device (spec
-//! 08 case 8.8).
+//! and its mapping waited for, a fence's way back to its device (spec 08
+//! case 8.8), and a copy run at once on the device's queue.
 
+use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device5, ID3D12Fence, ID3D12Pageable, ID3D12Resource,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+    D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator, ID3D12Device5, ID3D12Fence,
+    ID3D12GraphicsCommandList, ID3D12Pageable, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::{
@@ -216,6 +220,37 @@ fn check_host(host: &Host) {
     let adapter = host.adapter().unwrap();
     let memory = video::video_memory(adapter).unwrap();
     assert!(host.software() || memory.budget > 0, "{memory:?}");
+    a_copy_runs_at_once(host);
+}
+
+/// Sixteen bytes copied from upload memory to read-back memory by a list
+/// run at once on the host's queue land, and the submission is finished.
+fn a_copy_runs_at_once(host: &Host) {
+    let device = host.device();
+    let read = D3D12_RESOURCE_STATE_GENERIC_READ;
+    let source = residency::buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256, read).unwrap();
+    let written = D3D12_RESOURCE_STATE_COPY_DEST;
+    let target = residency::buffer(device, D3D12_HEAP_TYPE_READBACK, 256, written).unwrap();
+    let bytes: [u8; 16] = std::array::from_fn(|index| u8::try_from(index * 13 + 5).unwrap());
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    unsafe { source.Map(0, None, Some(&raw mut mapped)) }.unwrap();
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len()) };
+    unsafe { source.Unmap(0, None) };
+    let allocator: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
+            .unwrap();
+    unsafe { list.CopyBufferRegion(&target, 0, &source, 0, 16) };
+    unsafe { list.Close() }.unwrap();
+    let before = host.finished();
+    host.run_now(&[Some(list.cast().unwrap())]).unwrap();
+    assert!(host.finished() > before);
+    let mut landed: *mut c_void = std::ptr::null_mut();
+    unsafe { target.Map(0, None, Some(&raw mut landed)) }.unwrap();
+    let copied = unsafe { std::slice::from_raw_parts(landed.cast::<u8>(), bytes.len()) }.to_vec();
+    unsafe { target.Unmap(0, None) };
+    assert_eq!(copied, bytes);
 }
 
 /// Spec 08 case 8.8 and spec 03 3.1 on WARP: the device is made, as

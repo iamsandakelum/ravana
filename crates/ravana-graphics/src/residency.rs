@@ -131,11 +131,28 @@ pub fn make_resident(device: &ID3D12Device, object: &ID3D12Pageable) -> Result<(
     Ok(())
 }
 
-/// An event handle, closed when dropped.
+/// An auto-reset event, closed when dropped; one thread at a time waits
+/// on it.
 #[derive(Debug)]
-struct Event(HANDLE);
+pub(crate) struct Event(pub(crate) HANDLE);
 
 unsafe impl Send for Event {}
+
+unsafe impl Sync for Event {}
+
+impl Event {
+    /// A new auto-reset event, not set.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphicsError::Call`] when Windows makes none.
+    pub(crate) fn new() -> Result<Self, GraphicsError> {
+        check("CreateEventW", unsafe {
+            CreateEventW(None, false, false, PCWSTR::null())
+        })
+        .map(Self)
+    }
+}
 
 impl Drop for Event {
     /// Closes the handle.
@@ -169,7 +186,7 @@ struct Kit {
 /// # Errors
 ///
 /// [`GraphicsError::Call`] when the device refuses.
-fn buffer(
+pub(crate) fn buffer(
     device: &ID3D12Device,
     heap: D3D12_HEAP_TYPE,
     bytes: u64,
@@ -246,9 +263,7 @@ impl Kit {
         let fence: ID3D12Fence = check("CreateFence", unsafe {
             device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
         })?;
-        let event = check("CreateEventW", unsafe {
-            CreateEventW(None, false, false, PCWSTR::null())
-        })?;
+        let event = Event::new()?;
         Ok(Self {
             queue,
             _allocator: allocator,
@@ -256,7 +271,7 @@ impl Kit {
             _buffers: [source, target],
             fence,
             last: 0,
-            event: Event(event),
+            event,
         })
     }
 

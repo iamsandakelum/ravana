@@ -4,8 +4,9 @@
 //! device made as `ID3D12Device11` take the newer layout, with two console
 //! methods right before `Signal` and every slot from the old `Signal` on
 //! two further; both tables have 160 slots. Every live queue is noted in
-//! the registry of kinds. Also here: the submission line, generic over
-//! its work.
+//! the registry of kinds. Also here: what queues hold while their waits
+//! stand, the page mappings, the values written when lists have run, and
+//! the submission line, generic over its work.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -22,7 +23,9 @@ use crate::object::{
 
 pub mod fallback;
 pub mod line;
+pub mod pages;
 pub mod registry;
+pub mod values;
 
 use fallback::Held;
 
@@ -153,6 +156,7 @@ const fn table(newer: bool) -> [*const (); SLOTS] {
     slots[in_layout(slot::SIGNAL, newer)] = signal as *const ();
     slots[in_layout(slot::WAIT, newer)] = wait as *const ();
     slots[in_layout(slot::GET_DESC, newer)] = description as *const ();
+    slots[in_layout(slot::COPY_PAGE_MAPPINGS, newer)] = pages::copy_page_mappings as *const ();
     slots[in_layout(slot::SIGNAL_2, newer)] = signal_2 as *const ();
     slots
 }

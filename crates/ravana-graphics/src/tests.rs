@@ -8,7 +8,10 @@ mod fence;
 mod host;
 mod line;
 mod object;
+mod pacing;
+mod pages;
 mod queue;
+mod values;
 
 use std::ffi::c_void;
 

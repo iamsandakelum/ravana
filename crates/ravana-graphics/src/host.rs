@@ -9,8 +9,8 @@
 //! what the translator is told of the card.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use ravana_core::switches::Text;
 use ravana_programs::emit::switches::{host_float, rdna_float};
@@ -20,23 +20,26 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1_1, D3D_SHADER_MODEL_6_6,
     D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK, D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_COMMAND_QUEUE_DESC, D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
-    D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL,
+    D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D12_FENCE_FLAG_NONE,
     D3D12_MEASUREMENTS_ACTION_KEEP_ALL, D3D12_ROOT_SIGNATURE_DESC1,
     D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
     D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0, D3D12CreateDevice, D3D12SerializeVersionedRootSignature,
-    ID3D12CommandQueue, ID3D12Device, ID3D12Device6, ID3D12RootSignature,
+    ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Device6, ID3D12Fence,
+    ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE,
     DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory4,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, INFINITE, TerminateProcess, WaitForSingleObject,
+};
 use windows::core::{IUnknown, Interface};
 
 use crate::adapter::{self, wide};
 use crate::error::{GraphicsError, check};
-use crate::residency::MappedWait;
+use crate::residency::{Event, MappedWait};
 use crate::views::{self, ViewLimit};
 use crate::{failure, video};
 
@@ -54,6 +57,9 @@ const NVIDIA: u32 = 0x10DE;
 
 /// The waves RDNA cards run: 32 lanes at the least, 64 at the most.
 const RDNA_WAVES: (u32, u32) = (32, 64);
+
+/// A host submission the card takes longer with is warned of.
+const SLOW_SUBMISSION: Duration = Duration::from_millis(250);
 
 /// How long the launcher's relay is given to take the last lines.
 const RELAY_DEADLINE: Duration = Duration::from_secs(1);
@@ -90,6 +96,13 @@ pub struct Host {
     views: ViewLimit,
     /// What waits for the card's mappings.
     mapped: MappedWait,
+    /// The fence the runtime's submissions signal.
+    submit_fence: ID3D12Fence,
+    /// The submission lock, holding the last value signalled on the fence.
+    submitted: Mutex<u64>,
+    /// Set when the fence reaches a value waited for; only the holder of
+    /// the submission lock waits on it.
+    submit_event: Event,
 }
 
 impl Host {
@@ -133,6 +146,49 @@ impl Host {
             raw_twins: self.views.twin_base(),
             widest_wave: self.waves.1,
         }
+    }
+
+    /// The last submission the card finished, by the submit fence's value.
+    pub fn finished(&self) -> u64 {
+        unsafe { self.submit_fence.GetCompletedValue() }
+    }
+
+    /// Runs `lists` on the queue and waits for the card to finish them,
+    /// under the submission lock: a submission with nothing in flight. One
+    /// the card took over 250 ms with is warned of, and a device lost
+    /// meanwhile ends the run.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphicsError::Call`] when the fence or its event refuses.
+    pub fn run_now(&self, lists: &[Option<ID3D12CommandList>]) -> Result<(), GraphicsError> {
+        let mut submitted = self
+            .submitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let started = Instant::now();
+        *submitted += 1;
+        let value = *submitted;
+        unsafe { self.queue.ExecuteCommandLists(lists) };
+        check("Signal", unsafe {
+            self.queue.Signal(&self.submit_fence, value)
+        })?;
+        if unsafe { self.submit_fence.GetCompletedValue() } < value {
+            check("SetEventOnCompletion", unsafe {
+                self.submit_fence
+                    .SetEventOnCompletion(value, self.submit_event.0)
+            })?;
+            let _ = unsafe { WaitForSingleObject(self.submit_event.0, INFINITE) };
+        }
+        drop(submitted);
+        let took = started.elapsed();
+        if took > SLOW_SUBMISSION {
+            tracing::warn!(target: "d3d12", lists = lists.len(), ms = took.as_millis(), "a host submission took the card long");
+        }
+        if self.removed().is_some() {
+            failure::fail(&format!("a host submission of {} lists", lists.len()));
+        }
+        Ok(())
     }
 
     /// The device's removal code, when it was removed.
@@ -186,6 +242,10 @@ impl Host {
         let queue = check("CreateCommandQueue", unsafe {
             device.CreateCommandQueue(&raw const direct)
         })?;
+        let submit_fence = check("CreateFence", unsafe {
+            device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
+        })?;
+        let submit_event = Event::new()?;
         if let Some(adapter) = &adapter {
             let _ = video::video_memory(adapter);
         }
@@ -199,6 +259,9 @@ impl Host {
             waves,
             views,
             mapped: MappedWait::default(),
+            submit_fence,
+            submitted: Mutex::new(0),
+            submit_event,
         })
     }
 }

@@ -20,6 +20,7 @@ pub mod features;
 pub mod fence;
 pub mod host;
 pub mod object;
+pub mod pacing;
 pub mod queue;
 pub mod residency;
 pub mod resource;
@@ -50,4 +51,9 @@ pub fn console() -> Console {
 /// The frames the title has begun so far.
 pub fn frames_begun() -> u64 {
     FRAMES_BEGUN.load(Ordering::Relaxed)
+}
+
+/// Counts a frame the title begins; the frames begun so far.
+pub(crate) fn frame_begun() -> u64 {
+    FRAMES_BEGUN.fetch_add(1, Ordering::Relaxed) + 1
 }

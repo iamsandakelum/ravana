@@ -485,6 +485,7 @@ name = "ravana-graphics"
 version = "1.0.0"
 dependencies = [
  "ravana-core",
+ "ravana-loader",
  "ravana-programs",
  "ravana-sys",
  "thiserror",
