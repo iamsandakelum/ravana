@@ -10,7 +10,9 @@
 //! symbols, each lane holding which lanes' values a reduction has
 //! combined, and each value leaving it is lowered by what it turned out to
 //! be: a constant, a value from before, a lane's own masked value, a
-//! reduction over the wave or a prefix sum, as the host wave's operations;
+//! reduction over the wave, the high dword of a 64-bit integer sum or a
+//! prefix sum, as the host wave's operations, and a sum of 16-bit floats
+//! as the console's balanced tree in lane order;
 //! the two host waves of a console wave of 64 exchange theirs, a mesh
 //! program's, which takes only minima and maxima, through two dwords of
 //! the memory its group shares where every thread of the group runs the
@@ -47,8 +49,12 @@ const PREFIX_OPERATION: &str = "a wave prefix of an operation other than a sum";
 /// every lane runs is refused.
 const WHERE_NOT_EVERY: &str = "a wave reduction where not every lane runs";
 
-/// Why a wave sum of 16-bit floats is refused.
+/// Why a wave sum of 16-bit floats on host waves of other than 32 lanes,
+/// or of a console wave of 64 a host wave holds whole, is refused.
 const HALF_SUM: &str = "a wave sum of 16-bit floats";
+
+/// The lanes of the host waves the 16-bit float tree sum is made for.
+const HALF_LANES: u32 = 32;
 
 /// The source code of the inline constant -1.
 const MINUS_ONE: u16 = 193;
@@ -125,7 +131,7 @@ impl Reduction {
         match self {
             Self::Add | Self::MaxU | Self::Or | Self::Xor => bits == 0,
             Self::AddFloat => bits == 0 || bits == 0x8000_0000,
-            Self::AddHalf => bits.trailing_zeros() >= 16,
+            Self::AddHalf => bits.trailing_zeros() >= 15,
             Self::MinU | Self::And => bits == u32::MAX,
             Self::MinI => bits == 0x7FFF_FFFF,
             Self::MaxI => bits == 0x8000_0000,
@@ -172,6 +178,17 @@ enum Held {
         /// The lanes combined, a bit each.
         lanes: u64,
     },
+    /// The high dword of the 64-bit sum over the lanes `lanes` of the
+    /// values whose low and high dwords the masked terms `low` and `high`
+    /// put in.
+    Wide {
+        /// The low dwords' term.
+        low: usize,
+        /// The high dwords' term.
+        high: usize,
+        /// The lanes summed, a bit each.
+        lanes: u64,
+    },
 }
 
 /// A masked term: each lane's value of `source` where the mask that the
@@ -203,6 +220,9 @@ enum Shape {
     /// The reduction of a term over each lane's lanes below it, and the
     /// lane itself where inclusive.
     Prefix(Reduction, usize, bool),
+    /// The high dword of the 64-bit sum over every lane of the wave of the
+    /// values whose dwords two terms put in, the low's then the high's.
+    WideSum(usize, usize),
 }
 
 /// What lowering the values leaving one section has made so far.
@@ -213,6 +233,21 @@ struct Made {
     /// Whether a mesh program's section has exchanged its halves' values
     /// through its shared dwords already.
     exchanged: bool,
+}
+
+/// The low dwords of a 64-bit add whose carry the high dwords' add may
+/// take next.
+#[derive(Debug, Clone)]
+struct Carried {
+    /// The carry the low add wrote.
+    carry: Value,
+    /// Each lane's first low operand as its DPP moves it, none where the
+    /// lane does not write.
+    first: Vec<Option<Held>>,
+    /// Each lane's second low operand.
+    second: Vec<Held>,
+    /// The low add's DPP shuffle.
+    dpp: Option<Dpp>,
 }
 
 /// What a value written in a section holds.
@@ -243,6 +278,8 @@ struct Run {
     terms: Vec<Term>,
     /// What each value written holds.
     written: FastMap<Value, Written>,
+    /// The low dwords of the 64-bit add the last step began.
+    carried: Option<Carried>,
 }
 
 impl Run {
@@ -262,6 +299,7 @@ impl Run {
             scalars: FastMap::default(),
             terms: Vec::new(),
             written: FastMap::default(),
+            carried: None,
         }
     }
 
@@ -485,6 +523,7 @@ impl Run {
                 ))
             }
             "v_cndmask_b32" => self.masked(op, site).map(Written::Vector),
+            "v_add_co_ci_u32" => self.wide_step(op),
             "v_bfrev_b32" => Some(Written::Vector(
                 self.source(op, 0)
                     .into_iter()
@@ -517,6 +556,18 @@ impl Run {
                 let reduction = Reduction::of(name)?;
                 let moved = self.moved(op)?;
                 let other = self.source(op, 1);
+                if name == "v_add_co_u32" {
+                    self.carried = op
+                        .writes
+                        .iter()
+                        .find(|&&(register, _)| !register.is_vector())
+                        .map(|&(_, carry)| Carried {
+                            carry,
+                            first: moved.iter().map(|&(read, _)| read).collect(),
+                            second: other.clone(),
+                            dpp: op.fields.modifiers.dpp,
+                        });
+                }
                 Some(Written::Vector(
                     moved
                         .into_iter()
@@ -528,6 +579,116 @@ impl Run {
                         .collect(),
                 ))
             }
+        }
+    }
+
+    /// What `v_add_co_ci_u32` `op` writes where it adds the high dwords of
+    /// the 64-bit add whose low dwords the step before added, taking that
+    /// add's carry with the same DPP shuffle: in each lane the high dword of
+    /// the 64-bit sum of two runs of one pair of terms over lanes apart, or
+    /// of one where the other is 0 in both dwords; nothing the run follows
+    /// otherwise.
+    fn wide_step(&mut self, op: &Op) -> Option<Written> {
+        let carried = self.carried.take()?;
+        let Some(Field::Scalar { code, .. }) = op.fields.carry else {
+            return None;
+        };
+        if op.read(Register::scalar(u16::from(code))) != Some(carried.carry)
+            || op.fields.modifiers.dpp != carried.dpp
+        {
+            return None;
+        }
+        let moved = self.moved(op)?;
+        let second = self.source(op, 1);
+        Some(Written::Vector(
+            moved
+                .into_iter()
+                .zip(second)
+                .enumerate()
+                .map(|(lane, ((read, old), high_b))| {
+                    let Some(high_a) = read else {
+                        return old;
+                    };
+                    let low_a = carried.first.get(lane).copied().flatten();
+                    let low_b = carried.second.get(lane).copied();
+                    match (low_a, low_b) {
+                        (Some(low_a), Some(low_b)) => {
+                            self.wide_sum((low_a, high_a), (low_b, high_b))
+                        }
+                        _ => Held::Unknown,
+                    }
+                })
+                .collect(),
+        ))
+    }
+
+    /// What the high dword of the 64-bit sum of a lane's two values, each
+    /// its low and high dwords, holds: one as it is where the other is 0 in
+    /// both; the sum over the lanes of both of one pair of terms where they
+    /// are apart; nothing the run follows otherwise.
+    fn wide_sum(&self, a: (Held, Held), b: (Held, Held)) -> Held {
+        let zero = (Held::Constant(0), Held::Constant(0));
+        if b == zero {
+            return a.1;
+        }
+        if a == zero {
+            return b.1;
+        }
+        match (self.wide_pair(a), self.wide_pair(b)) {
+            (Some((low, high, first)), Some((other_low, other_high, second)))
+                if low == other_low && high == other_high && first & second == 0 =>
+            {
+                Held::Wide {
+                    low,
+                    high,
+                    lanes: first | second,
+                }
+            }
+            _ => Held::Unknown,
+        }
+    }
+
+    /// The pair of terms, low then high, and the lanes a lane's low and
+    /// high dwords hold of a 64-bit sum: one lane's own two terms, put in
+    /// alike, or a sum's two dwords.
+    fn wide_pair(&self, (low, high): (Held, Held)) -> Option<(usize, usize, u64)> {
+        match (low, high) {
+            (
+                Held::Lanes {
+                    term: low,
+                    reduction: None,
+                    lanes,
+                },
+                Held::Lanes {
+                    term: high,
+                    reduction: None,
+                    lanes: other,
+                },
+            ) if lanes == other && self.paired(low, high) => Some((low, high, lanes)),
+            (
+                Held::Lanes {
+                    term: low,
+                    reduction: Some(Reduction::Add),
+                    lanes,
+                },
+                Held::Wide {
+                    low: other,
+                    high,
+                    lanes: wide,
+                },
+            ) if low == other && lanes == wide => Some((low, high, lanes)),
+            _ => None,
+        }
+    }
+
+    /// Whether the terms `low` and `high` put in the two dwords of one
+    /// value: both with identity 0, by one mask.
+    fn paired(&self, low: usize, high: usize) -> bool {
+        match (self.terms.get(low), self.terms.get(high)) {
+            (Some(low), Some(high)) => {
+                low.identity == 0 && high.identity == 0 && low.mask == high.mask
+            }
+            _ => false,
         }
     }
 
@@ -568,14 +729,28 @@ impl Run {
             .collect()
     }
 
+    /// The constant every lane holds of source `index` of `op`, a VGPR the
+    /// run set to it.
+    fn held_constant(&self, op: &Op, index: usize) -> Option<u32> {
+        let lanes = self.source(op, index);
+        let Held::Constant(bits) = *lanes.first()? else {
+            return None;
+        };
+        lanes
+            .iter()
+            .all(|&held| held == Held::Constant(bits))
+            .then_some(bits)
+    }
+
     /// The lanes of `v_cndmask_b32` `op` at `site` putting each lane's own
     /// value of source 1 where a mask within the saved one holds in it, else
-    /// the constant source 0: a masked term, one lane each.
+    /// source 0, a constant or a VGPR the run set to one: a masked term, one
+    /// lane each.
     fn masked(&mut self, op: &Op, site: Site) -> Option<Vec<Held>> {
         if op.fields.modifiers.dpp.is_some() {
             return None;
         }
-        let identity = Self::constant(op, 0)?;
+        let identity = Self::constant(op, 0).or_else(|| self.held_constant(op, 0))?;
         let mask @ Field::Scalar { code, .. } = op.fields.sources.get(2).copied().flatten()? else {
             return None;
         };
@@ -638,6 +813,9 @@ impl Run {
                 lanes,
             } if lanes == self.every() && self.identity_fits(term, reduction) => {
                 Some(Shape::Active(reduction, term))
+            }
+            Held::Wide { low, high, lanes } if lanes == self.every() && self.paired(low, high) => {
+                Some(Shape::WideSum(low, high))
             }
             _ => None,
         }
@@ -709,7 +887,7 @@ impl Run {
                         && count > 1
                         && *reduction.get_or_insert(made) == made
                 }
-                Held::Unknown | Held::Own(_) => false,
+                Held::Unknown | Held::Own(_) | Held::Wide { .. } => false,
             };
             if !fits {
                 return None;
@@ -756,7 +934,8 @@ fn combine(a: Held, b: Held, reduction: Reduction) -> Held {
         ) if term == other
             && first.is_none_or(|first| first == reduction)
             && second.is_none_or(|second| second == reduction)
-            && (reduction.idempotent() || low & high == 0) =>
+            && (reduction.idempotent() || low & high == 0)
+            && (reduction != Reduction::AddHalf || buddies(low, high)) =>
         {
             Held::Lanes {
                 term,
@@ -766,6 +945,27 @@ fn combine(a: Held, b: Held, reduction: Reduction) -> Held {
         }
         _ => Held::Unknown,
     }
+}
+
+/// Whether the lanes `a` and `b` are two runs the balanced tree in lane
+/// order joins: of one power-of-two size below 64, each aligned to it, the
+/// lower starting at a multiple of twice the size and the higher right
+/// after it.
+fn buddies(a: u64, b: u64) -> bool {
+    let (low, high) = if a.trailing_zeros() < b.trailing_zeros() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let size = low.count_ones();
+    let start = low.trailing_zeros();
+    let run = |from: u32| (u64::MAX >> (64 - size)) << from;
+    size == high.count_ones()
+        && size.is_power_of_two()
+        && size < 64
+        && start % (2 * size) == 0
+        && low == run(start)
+        && high == run(start + size)
 }
 
 /// What a lane holds of `ahead` less `behind`: two sums of one term, the
@@ -1116,7 +1316,9 @@ impl Attempt<'_> {
                     return Err(MESH_REDUCTION);
                 }
                 if reduction == Reduction::AddHalf {
-                    return Err(HALF_SUM);
+                    let x = term(self, index)?;
+                    let identity = terms.get(index).map_or(0, |term| term.identity);
+                    return self.half_summed(at.block, x, identity);
                 }
                 let x = term(self, index)?;
                 let reduced = self.wave_reduced(reduction, x);
@@ -1127,6 +1329,14 @@ impl Attempt<'_> {
                 } else {
                     self.halves_combined(at, reduction, reduced, made)?
                 }
+            }
+            Shape::WideSum(low, high) => {
+                if self.mesh.is_some() {
+                    return Err(MESH_REDUCTION);
+                }
+                let low = term(self, low)?;
+                let high = term(self, high)?;
+                self.wide_summed(at.block, low, high)?
             }
             Shape::Prefix(reduction, index, inclusive) => {
                 if self.mesh.is_some() {
@@ -1210,6 +1420,128 @@ impl Attempt<'_> {
         }
         let [lower, upper] = self.exchange(mine);
         Ok(self.combined(reduction, lower, upper))
+    }
+
+    /// The high dword of the 64-bit sum over the console wave of each
+    /// lane's value whose dwords are `low` and `high`: the host wave's sum,
+    /// and where a console wave of 64 runs as two host waves that
+    /// exchange, the halves' sums exchanged a dword at a time and added.
+    ///
+    /// # Errors
+    ///
+    /// Refuses where not every lane of the console wave runs `block`, its
+    /// block needed.
+    fn wide_summed(
+        &mut self,
+        block: usize,
+        low: dxil::Value,
+        high: dxil::Value,
+    ) -> Result<dxil::Value, &'static str> {
+        let value = self.join(low, high);
+        let long = self.out.module.int(64);
+        let byte = self.out.types.byte;
+        let function =
+            self.out
+                .module
+                .operation(Operation::WaveActiveOp, long, long, &[long, byte, byte]);
+        let kind = self.out.module.i8(0);
+        let unsigned = self.out.module.i8(1);
+        let sum = self.out.module.call_operation(
+            self.current,
+            function,
+            Operation::WaveActiveOp,
+            &[value, kind, unsigned],
+        );
+        let exchanging = !self.modes.local && self.halves.as_ref().is_some_and(Halves::exchanging);
+        if !exchanging {
+            return Ok(self.split(sum)[1]);
+        }
+        if !self.every_lane(block) {
+            return Err(self.need(block, WHERE_NOT_EVERY));
+        }
+        let [low, high] = self.split(sum);
+        let [lower_low, upper_low] = self.exchange(low);
+        let [lower_high, upper_high] = self.exchange(high);
+        let lower = self.join(lower_low, lower_high);
+        let upper = self.join(upper_low, upper_high);
+        let total = self.binary(Binary::Add, lower, upper);
+        Ok(self.split(total)[1])
+    }
+
+    /// The sum the console's balanced tree in lane order makes of the
+    /// 16-bit floats in the low halves of `x` over every lane of the console
+    /// wave, the lanes elsewhere giving `identity`'s low half, each addition
+    /// rounded to the nearest even: over the host wave's lanes, each of five
+    /// steps adds to each lane's part the part of the aligned group beside
+    /// its own, read from that group's lowest running lane; a console wave
+    /// of 64 run as two host waves adds the lower half's sum and the
+    /// upper's. The high half is the console wave's lane 0's, the
+    /// identity's where that lane is elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// Refuses the sum where the host's waves are not of 32 lanes, and
+    /// where a console wave of 64 runs as two host waves that exchange but
+    /// not every lane runs `block`, its block needed.
+    fn half_summed(
+        &mut self,
+        block: usize,
+        x: dxil::Value,
+        identity: u32,
+    ) -> Result<dxil::Value, &'static str> {
+        let exchanging = !self.modes.local && self.halves.as_ref().is_some_and(Halves::exchanging);
+        let halves = self.halves.is_some();
+        if (self.ir.wave64 && !halves) || self.host.widest_wave != HALF_LANES {
+            return Err(HALF_SUM);
+        }
+        if exchanging && !self.every_lane(block) {
+            return Err(self.need(block, WHERE_NOT_EVERY));
+        }
+        let every = self.out.module.bool(true);
+        let [running, _] = self.ballot_words(every);
+        let lane = self.lane_index();
+        let low_half = self.int(0xFFFF);
+        let whole = self.int(identity);
+        let identity = self.int(identity & 0xFFFF);
+        let zero = self.int(0);
+        let one = self.int(1);
+        let mut sum = self.binary(Binary::And, x, low_half);
+        for step in 0..5_u32 {
+            let shift = self.int(step);
+            let group = self.binary(Binary::LShr, lane, shift);
+            let partner = self.binary(Binary::Xor, group, one);
+            let start = self.binary(Binary::Shl, partner, shift);
+            let ones = self.int((1_u32 << (1_u32 << step)) - 1);
+            let span = self.binary(Binary::Shl, ones, start);
+            let present = self.binary(Binary::And, running, span);
+            let any = self.compare(Predicate::Ne, present, zero);
+            let lowest = self.unary(Operation::FirstbitLo, present);
+            let from = self.select(any, lowest, lane);
+            let read = self.read_at(sum, from);
+            let part = self.select(any, read, identity);
+            sum = self.half_added(sum, part);
+        }
+        let lane_zero = self.masked(running, 1);
+        let zero_runs = self.compare(Predicate::Ne, lane_zero, zero);
+        let first = self.read_at(x, zero);
+        let first = self.select(zero_runs, first, whole);
+        let high_half = self.int(0xFFFF_0000);
+        let mut top = self.binary(Binary::And, first, high_half);
+        if exchanging {
+            let [lower, upper] = self.exchange(sum);
+            sum = self.half_added(lower, upper);
+            top = self.exchange(top)[0];
+        }
+        Ok(self.binary(Binary::Or, top, sum))
+    }
+
+    /// The 16-bit float sum of the halves in the low bits of `a` and `b`,
+    /// added as floats and rounded to the nearest even half, in the low
+    /// bits.
+    fn half_added(&mut self, a: dxil::Value, b: dxil::Value) -> dxil::Value {
+        let [a, b] = [a, b].map(|half| self.widened(half));
+        let added = self.binary(Binary::FAdd, a, b);
+        self.nearest_half(added)
     }
 
     /// `a` and `b` combined by `reduction`.
