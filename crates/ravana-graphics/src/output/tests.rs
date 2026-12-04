@@ -105,13 +105,17 @@ fn record(window: usize, text: &str) -> bool {
 
 /// Spec 04 3.11.7: the caption is the window's own text, then the frame
 /// rate without decimals, the milliseconds a frame with one and the draws
-/// a frame; parked captions are set by the caption thread, the newest
-/// replacing one not yet set.
+/// a frame, 0 while nothing gives them; parked captions are set by the
+/// caption thread, the newest replacing one not yet set.
 #[test]
 fn sets_the_caption_from_its_thread() {
     assert_eq!(
         caption("Game", 24.4, 41.0, 1234.4),
         "Game | Ravana (24 fps, 41.0 ms/frame 1234 draws/frame)"
+    );
+    assert_eq!(
+        caption("Americas", 30.0, 33.3, 0.0),
+        "Americas | Ravana (30 fps, 33.3 ms/frame 0 draws/frame)"
     );
     let window = 0x5A0;
     caption::set_setter(record);
