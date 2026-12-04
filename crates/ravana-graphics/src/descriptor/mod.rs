@@ -13,6 +13,7 @@ pub mod sampler;
 pub mod signature;
 pub mod table;
 pub mod view;
+pub mod waits;
 pub mod write;
 
 /// A heap of shader views.

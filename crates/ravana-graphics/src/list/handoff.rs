@@ -85,6 +85,7 @@ impl Run {
             side.host.prepare();
         }
         crate::descriptor::round::round(host);
+        crate::descriptor::waits::release();
         let plan = crate::memory::back::before(host);
         for side in &self.sides {
             side.host.submitting();

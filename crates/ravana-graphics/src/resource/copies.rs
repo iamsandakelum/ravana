@@ -318,6 +318,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             .unwrap_or_else(PoisonError::into_inner)
             .push((resource, Arc::downgrade(&copy)));
         *slot = Some((copy, None));
+        crate::descriptor::waits::made(resource);
     }
     side.used.fetch_add(1, Ordering::Relaxed);
     if let Some((copy, _)) = slot.as_ref() {
