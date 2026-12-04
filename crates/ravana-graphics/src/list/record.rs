@@ -1,0 +1,297 @@
+//! What a list sets on its PC list as the title records: topology,
+//! viewports, scissors, blend factor, stencil reference and depth bounds
+//! are set on the PC list at once and kept, so a PC list that continues
+//! the title's list after a cut is given them again. Without a PC list
+//! nothing is set or kept.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use ravana_core::switches::Text;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+use super::host::HostList;
+use super::object::{List, ListState};
+use crate::object::Object;
+
+/// The most viewports or scissors a call sets.
+pub const MOST_RECTANGLES: usize = 16;
+
+/// The console's triangle fan.
+pub const TRIANGLE_FAN: u32 = 6;
+
+/// The console's rectangle list.
+pub const RECTANGLE_LIST: u32 = 17;
+
+/// The console's line loop.
+pub const LINE_LOOP: u32 = 18;
+
+/// The console's quads.
+pub const QUADS: u32 = 19;
+
+/// The console's quad strip.
+pub const QUAD_STRIP: u32 = 20;
+
+/// A triangle list.
+pub const TRIANGLE_LIST: u32 = 4;
+
+/// A scissor over everything a target can hold, for
+/// `RAVANA_SCISSOR_TEST=full`.
+pub const WHOLE: RECT = RECT {
+    left: 0,
+    top: 0,
+    right: 16_384,
+    bottom: 16_384,
+};
+
+/// The blend factor lists start with.
+pub const DEFAULT_BLEND: [f32; 4] = [1.0; 4];
+
+/// `RAVANA_SCISSOR_TEST`: `full` widens every scissor to the whole
+/// target, to tell geometry that is clipped from geometry never drawn.
+static SCISSOR_TEST: Text = Text::new("RAVANA_SCISSOR_TEST");
+
+/// The topologies drawn as triangle lists that were said, a bit each.
+static ODD_SAID: AtomicU32 = AtomicU32::new(0);
+
+/// A blend factor a list set.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Blend {
+    /// The default.
+    Default,
+    /// These four.
+    Factor([f32; 4]),
+}
+
+/// What a list set that a PC list continuing it is given again.
+#[derive(Debug, Clone, Default)]
+pub struct Recorded {
+    /// The title's topology, once set.
+    pub topology: Option<u32>,
+    /// The viewports.
+    pub viewports: Vec<D3D12_VIEWPORT>,
+    /// The scissors as the title gave them.
+    pub scissors: Vec<RECT>,
+    /// The blend factor, once set.
+    pub blend: Option<Blend>,
+    /// The stencil reference, once set.
+    pub stencil: Option<u32>,
+    /// The depth bounds, once set.
+    pub depth_bounds: Option<(f32, f32)>,
+}
+
+/// The PC topology the console's `topology` is drawn with, and whether it
+/// stands for one the PC has not: a rectangle list is a triangle list
+/// whose third corners a stage of the draw makes; fans, line loops, quads
+/// and quad strips are drawn as triangle lists; anything else is the same.
+pub const fn host_topology(topology: u32) -> (u32, bool) {
+    match topology {
+        RECTANGLE_LIST => (TRIANGLE_LIST, false),
+        TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => (TRIANGLE_LIST, true),
+        other => (other, false),
+    }
+}
+
+/// The first `count` items at `items`, at most 16; none for null.
+///
+/// # Safety
+///
+/// `items` is null or `count` readable items, aligned, that outlive `'a`.
+unsafe fn given<'a, T>(items: *const T, count: u32) -> &'a [T] {
+    if items.is_null() {
+        return &[];
+    }
+    let length = usize::try_from(count).unwrap_or(0).min(MOST_RECTANGLES);
+    unsafe { std::slice::from_raw_parts(items, length) }
+}
+
+/// Runs `set` with the PC list of the list at `this` and what the list
+/// set, as a title call; nothing without a PC list.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn with_host(this: *mut c_void, set: impl FnOnce(&HostList, &mut Recorded)) {
+    let list = unsafe { Object::<List>::state(this) };
+    let mut fields = list.lock();
+    let ListState { host, recorded, .. } = &mut *fields;
+    if let Some(host) = host.as_mut() {
+        host.title_call();
+        set(host, recorded);
+    }
+}
+
+/// Sets `topology` on `host` as the PC draws it, saying once for each
+/// topology the PC has not that it is drawn as a triangle list.
+fn apply_topology(host: &HostList, topology: u32) {
+    let (pc, odd) = host_topology(topology);
+    let bit = 1_u32 << (topology & 31);
+    if odd && ODD_SAID.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        tracing::warn!(target: "d3d12", topology, "a topology the PC has not is drawn as a triangle list");
+    }
+    let pc = D3D_PRIMITIVE_TOPOLOGY(i32::try_from(pc).unwrap_or_default());
+    unsafe { host.list().IASetPrimitiveTopology(pc) };
+}
+
+/// Sets `viewports` on `host`, when there are any.
+fn apply_viewports(host: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    if !viewports.is_empty() {
+        unsafe { host.list().RSSetViewports(viewports) };
+    }
+}
+
+/// Sets `scissors` on `host`, when there are any: as given, or with
+/// `RAVANA_SCISSOR_TEST=full` as many each over the whole target.
+fn apply_scissors(host: &HostList, scissors: &[RECT]) {
+    if scissors.is_empty() {
+        return;
+    }
+    if SCISSOR_TEST.get() == Some("full") {
+        let wide = [WHOLE; MOST_RECTANGLES];
+        let count = scissors.len().min(MOST_RECTANGLES);
+        unsafe { host.list().RSSetScissorRects(&wide[..count]) };
+    } else {
+        unsafe { host.list().RSSetScissorRects(scissors) };
+    }
+}
+
+/// Sets the blend factor on `host`, the default one given in full: the
+/// driver does not take a null factor.
+fn apply_blend(host: &HostList, blend: Blend) {
+    let factor = match blend {
+        Blend::Default => DEFAULT_BLEND,
+        Blend::Factor(factor) => factor,
+    };
+    unsafe { host.list().OMSetBlendFactor(Some(&factor)) };
+}
+
+/// Sets the stencil reference on `host`.
+fn apply_stencil(host: &HostList, reference: u32) {
+    unsafe { host.list().OMSetStencilRef(reference) };
+}
+
+/// Sets the depth bounds on `host` when the card tests them.
+fn apply_depth_bounds(host: &HostList, (least, most): (f32, f32)) {
+    if crate::host::made().is_some_and(crate::host::Host::depth_bounds)
+        && let Some(newest) = host.newest()
+    {
+        unsafe { newest.OMSetDepthBounds(least, most) };
+    }
+}
+
+/// Sets what a list set again on `host`, a PC list continuing it.
+pub fn replay(host: &HostList, recorded: &Recorded) {
+    if let Some(topology) = recorded.topology {
+        apply_topology(host, topology);
+    }
+    apply_viewports(host, &recorded.viewports);
+    apply_scissors(host, &recorded.scissors);
+    if let Some(blend) = recorded.blend {
+        apply_blend(host, blend);
+    }
+    if let Some(reference) = recorded.stencil {
+        apply_stencil(host, reference);
+    }
+    if let Some(bounds) = recorded.depth_bounds {
+        apply_depth_bounds(host, bounds);
+    }
+}
+
+/// `IASetPrimitiveTopology(topology)`.
+///
+/// # Safety
+///
+/// `this` is a live list.
+pub unsafe extern "system" fn set_topology(this: *mut c_void, topology: u32) {
+    unsafe {
+        with_host(this, |host, recorded| {
+            recorded.topology = Some(topology);
+            apply_topology(host, topology);
+        });
+    }
+}
+
+/// `RSSetViewports(count, viewports)`.
+///
+/// # Safety
+///
+/// `this` is a live list; `viewports` is null or `count` viewports.
+pub unsafe extern "system" fn set_viewports(
+    this: *mut c_void,
+    count: u32,
+    viewports: *const D3D12_VIEWPORT,
+) {
+    let viewports = unsafe { given(viewports, count) };
+    unsafe {
+        with_host(this, |host, recorded| {
+            recorded.viewports.clear();
+            recorded.viewports.extend_from_slice(viewports);
+            apply_viewports(host, viewports);
+        });
+    }
+}
+
+/// `RSSetScissorRects(count, rectangles)`.
+///
+/// # Safety
+///
+/// `this` is a live list; `rectangles` is null or `count` rectangles.
+pub unsafe extern "system" fn set_scissors(this: *mut c_void, count: u32, rectangles: *const RECT) {
+    let scissors = unsafe { given(rectangles, count) };
+    unsafe {
+        with_host(this, |host, recorded| {
+            recorded.scissors.clear();
+            recorded.scissors.extend_from_slice(scissors);
+            apply_scissors(host, scissors);
+        });
+    }
+}
+
+/// `OMSetBlendFactor(factor)`: null for the default.
+///
+/// # Safety
+///
+/// `this` is a live list; `factor` is null or four floats.
+pub unsafe extern "system" fn set_blend_factor(this: *mut c_void, factor: *const [f32; 4]) {
+    let blend = if factor.is_null() {
+        Blend::Default
+    } else {
+        Blend::Factor(unsafe { factor.read_unaligned() })
+    };
+    unsafe {
+        with_host(this, |host, recorded| {
+            recorded.blend = Some(blend);
+            apply_blend(host, blend);
+        });
+    }
+}
+
+/// `OMSetStencilRef(reference)`.
+///
+/// # Safety
+///
+/// `this` is a live list.
+pub unsafe extern "system" fn set_stencil_reference(this: *mut c_void, reference: u32) {
+    unsafe {
+        with_host(this, |host, recorded| {
+            recorded.stencil = Some(reference);
+            apply_stencil(host, reference);
+        });
+    }
+}
+
+/// `OMSetDepthBoundsX(least, most)`: set when the card tests depth bounds.
+///
+/// # Safety
+///
+/// `this` is a live list.
+pub unsafe extern "system" fn set_depth_bounds(this: *mut c_void, least: f32, most: f32) {
+    unsafe {
+        with_host(this, |host, recorded| {
+            recorded.depth_bounds = Some((least, most));
+            apply_depth_bounds(host, (least, most));
+        });
+    }
+}

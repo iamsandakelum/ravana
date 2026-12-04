@@ -58,16 +58,17 @@ pub fn together(descriptions: &[ResourceDescription]) -> AllocationInfo {
 }
 
 /// `GetResourceAllocationInfo(visible, count, descriptions)`, device slot
-/// 25, which returns a structure: written to `out`, and `out` back; no
-/// descriptions count as none.
+/// 25, which returns a structure: the room for it comes first and the
+/// device second; written to `out`, and `out` given back; no descriptions
+/// count as none.
 ///
 /// # Safety
 ///
 /// `descriptions` is null or `count` descriptions; `out` is null or room
 /// for the answer.
 pub unsafe extern "system" fn allocation_info(
-    _device: *mut c_void,
     out: *mut AllocationInfo,
+    _device: *mut c_void,
     _visible: u32,
     count: u32,
     descriptions: *const ResourceDescription,

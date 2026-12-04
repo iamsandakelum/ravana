@@ -68,7 +68,7 @@ pub struct Fields {
 }
 
 /// The device's table.
-static TABLE: Table = Table({
+pub(crate) static TABLE: Table = Table({
     let mut slots = object::table(
         unwritten_slots!(Kind::Device),
         query as *const (),
@@ -79,6 +79,17 @@ static TABLE: Table = Table({
     slots[9] = crate::list::object::create_allocator as *const ();
     slots[12] = crate::list::object::create_list as *const ();
     slots[13] = crate::features::check as *const ();
+    slots[14] = crate::descriptor::heap::create as *const ();
+    slots[15] = crate::descriptor::increment_size as *const ();
+    slots[16] = crate::descriptor::signature::create_root_signature as *const ();
+    slots[17] = crate::descriptor::write::constant as *const ();
+    slots[18] = crate::descriptor::write::shader_resource as *const ();
+    slots[19] = crate::descriptor::write::unordered as *const ();
+    slots[20] = crate::descriptor::write::render_target as *const ();
+    slots[21] = crate::descriptor::write::depth as *const ();
+    slots[22] = crate::descriptor::write::sampler as *const ();
+    slots[23] = crate::descriptor::copy::many as *const ();
+    slots[24] = crate::descriptor::copy::simple as *const ();
     slots[25] = crate::resource::sizes::allocation_info as *const ();
     slots[26] = crate::resource::custom_heap_properties as *const ();
     slots[27] = crate::resource::objects::create_committed as *const ();
@@ -88,10 +99,14 @@ static TABLE: Table = Table({
     slots[37] = removed_reason as *const ();
     slots[38] = crate::resource::sizes::copyable_footprints as *const ();
     slots[39] = crate::list::object::create_query_heap as *const ();
+    slots[41] = crate::descriptor::signature::create_command_signature as *const ();
     slots[48] = crate::queue::create_x as *const ();
     slots[57] = refuse_graphics as *const ();
+    slots[61] = crate::descriptor::write::console_sampler as *const ();
     slots[67] = refuse_compute as *const ();
     slots[69] = accept as *const ();
+    slots[70] = crate::descriptor::write::placed_resource as *const ();
+    slots[71] = crate::descriptor::write::placed_unordered as *const ();
     slots[73] = crate::list::object::create_list_x as *const ();
     slots[74] = crate::resource::objects::register_pool as *const ();
     slots[75] = crate::resource::objects::unregister_pool as *const ();

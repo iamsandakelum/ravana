@@ -29,6 +29,9 @@ pub const E_POINTER: i32 = 0x8000_4003_u32.cast_signed();
 /// `E_INVALIDARG`.
 pub const E_INVALIDARG: i32 = 0x8007_0057_u32.cast_signed();
 
+/// `E_OUTOFMEMORY`.
+pub const E_OUTOFMEMORY: i32 = 0x8007_000E_u32.cast_signed();
+
 /// `DXGI_ERROR_NOT_FOUND`: no such item, or no such private data.
 pub const NOT_FOUND: i32 = 0x887A_0002_u32.cast_signed();
 

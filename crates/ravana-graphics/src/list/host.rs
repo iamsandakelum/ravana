@@ -8,9 +8,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use ravana_core::switches::{Flag, Rule};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12CommandList,
-    ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList6,
 };
 use windows::core::Interface;
 
@@ -27,6 +28,14 @@ static EPOCHS: AtomicU64 = AtomicU64::new(1);
 
 /// Lists that have run and were reset, for the next title list.
 static IDLE: Mutex<Vec<HostList>> = Mutex::new(Vec::new());
+
+/// Whether lists that have run are kept for the next: `RAVANA_LIST_POOL`,
+/// on unless 0.
+static LIST_POOL: Flag = Flag::new("RAVANA_LIST_POOL", Rule::OnUnlessZero);
+
+/// Whether a submission leaves a title list's fresh PC list open for its
+/// next reset: `RAVANA_FRESH_OPEN`, on unless 0.
+static FRESH_OPEN: Flag = Flag::new("RAVANA_FRESH_OPEN", Rule::OnUnlessZero);
 
 /// A write done once the list has run: its address, bytes and value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +55,8 @@ pub struct HostList {
     allocator: ID3D12CommandAllocator,
     /// The list.
     list: ID3D12GraphicsCommandList,
+    /// The list's newest interface, when the driver has it.
+    newest: Option<ID3D12GraphicsCommandList6>,
     /// The writes done once it has run, in order.
     deferred: Vec<Deferred>,
     /// Whether anything that does work was recorded since it was opened.
@@ -75,9 +86,11 @@ impl HostList {
         let list: ID3D12GraphicsCommandList = check("CreateCommandList", unsafe {
             device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
         })?;
+        let newest = list.cast().ok();
         Ok(Self {
             allocator,
             list,
+            newest,
             deferred: Vec::new(),
             worked: false,
             epoch: EPOCHS.fetch_add(1, Ordering::Relaxed),
@@ -103,7 +116,6 @@ impl HostList {
 
     /// Defers a write until the list has run: something that does work.
     pub fn defer(&mut self, write: Deferred) {
-        self.title_call();
         self.worked = true;
         self.deferred.push(write);
     }
@@ -113,9 +125,18 @@ impl HostList {
         self.worked
     }
 
-    /// Leaves the list open and empty for the title's next reset.
-    pub fn leave_open(&mut self) {
-        self.left_open = (self.title_calls + 1, self.epoch + 1);
+    /// Leaves the list open and empty for the title's next reset, or with
+    /// `RAVANA_FRESH_OPEN=0` closes it at once for that reset to undo.
+    ///
+    /// # Errors
+    ///
+    /// As [`HostList::close`].
+    pub fn leave_open(&mut self) -> Result<(), GraphicsError> {
+        if FRESH_OPEN.on() {
+            self.left_open = (self.title_calls + 1, self.epoch + 1);
+            return Ok(());
+        }
+        self.close()
     }
 
     /// Whether it is left open for the title's next reset.
@@ -162,6 +183,11 @@ impl HostList {
         &self.list
     }
 
+    /// The list's newest interface, when the driver has it.
+    pub fn newest(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        self.newest.as_ref()
+    }
+
     /// The list as the queue takes it.
     pub fn command_list(&self) -> Option<ID3D12CommandList> {
         self.list.cast().ok()
@@ -175,9 +201,10 @@ impl HostList {
     }
 
     /// Gives the list back to the pool once it has run, reset; dropped
-    /// when the pool is full or the reset fails.
+    /// when the pool is full or off (`RAVANA_LIST_POOL=0`) or the reset
+    /// fails.
     pub fn recycle(mut self) {
-        if self.reset().is_err() {
+        if !LIST_POOL.on() || self.reset().is_err() {
             return;
         }
         let mut idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner);

@@ -271,3 +271,19 @@ fn stack_reports() {
     assert!(places.split(" < ").count() >= 3, "{line}");
     assert!(head.contains(" from ") && head.contains("+0x"), "{line}");
 }
+
+/// A stop at address 0 or at memory that is not there names the caller
+/// from the return address on top of the stack; a stop in code does not.
+#[test]
+fn lost_calls_name_their_caller() {
+    let pushed = [0x7FF6_1234_5678_u64, 0];
+    let mut context = CONTEXT {
+        Rsp: pushed.as_ptr().expose_provenance() as u64,
+        ..CONTEXT::default()
+    };
+    assert_eq!(crash::lost_call(&context), Some(0x7FF6_1234_5678));
+    context.Rip = 0x10;
+    assert_eq!(crash::lost_call(&context), Some(0x7FF6_1234_5678));
+    context.Rip = crash::lost_call as *const () as u64;
+    assert_eq!(crash::lost_call(&context), None);
+}

@@ -130,18 +130,20 @@ fn a_healthy_device_was_not_removed() {
 /// Spec 07 case 8.5: through device slot 26, a read-back heap on no
 /// nodes is custom, written back, in the one pool, on node 1; the card's
 /// own memory is not mapped for the processor; an unknown kind is left
-/// unknown.
+/// unknown. The answer's room comes first and the device second, as the
+/// title passes them, and the device is left as it was.
 #[test]
 fn custom_heap_properties() {
     let made = device::address();
     let call: unsafe extern "system" fn(
-        *mut c_void,
         *mut HeapProperties,
+        *mut c_void,
         u32,
         i32,
     ) -> *mut HeapProperties = unsafe { method(made, 0xD0) };
+    let table = unsafe { made.cast::<usize>().read() };
     let mut given = HeapProperties::default();
-    assert_eq!(unsafe { call(made, &raw mut given, 0, 3) }, &raw mut given);
+    assert_eq!(unsafe { call(&raw mut given, made, 0, 3) }, &raw mut given);
     let read_back = HeapProperties {
         kind: 4,
         cpu_page: 3,
@@ -150,11 +152,12 @@ fn custom_heap_properties() {
         visible_nodes: 1,
     };
     assert_eq!(given, read_back);
-    unsafe { call(made, &raw mut given, 2, 1) };
+    unsafe { call(&raw mut given, made, 2, 1) };
     assert_eq!(
         (given.cpu_page, given.pool, given.creation_nodes),
         (1, 1, 2)
     );
-    unsafe { call(made, &raw mut given, 1, 9) };
+    unsafe { call(&raw mut given, made, 1, 9) };
     assert_eq!((given.kind, given.cpu_page, given.pool), (4, 0, 0));
+    assert_eq!(unsafe { made.cast::<usize>().read() }, table);
 }

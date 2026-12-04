@@ -54,7 +54,7 @@ impl Answers for Fence {
 /// The fences' table: the object methods, `GetDevice`, the completed
 /// value, an event on completion, the title's signal, the creation flags
 /// and the GPU address.
-static TABLE: Table = Table({
+pub(crate) static TABLE: Table = Table({
     let mut slots: [*const (); SLOTS] = object::table(
         unwritten_slots!(Kind::Fence),
         object::query::<Fence> as *const (),

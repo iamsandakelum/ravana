@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::{GUID, Interface};
 
 use super::host::{Deferred, HostList};
+use super::record::{self, Recorded};
 use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::object::{self, Answers, E_INVALIDARG, Kind, Object, S_OK};
@@ -138,6 +139,8 @@ pub struct ListState {
     pub earlier: Vec<Part>,
     /// The waits recorded before the first work of `host`.
     pub gate: Vec<ValueWait>,
+    /// What the list set that a PC list continuing it is given again.
+    pub recorded: Recorded,
 }
 
 impl Drop for ListState {
@@ -168,6 +171,7 @@ impl List {
                 host,
                 earlier: Vec::new(),
                 gate: Vec::new(),
+                recorded: Recorded::default(),
             }),
         }
     }
@@ -218,8 +222,9 @@ pub unsafe extern "system" fn close(this: *mut c_void) -> i32 {
 
 /// `Reset(allocator, pipeline)` and `ResetX(allocator, pipeline, flags)`:
 /// no allocator is invalid; otherwise the list's upload memory is given
-/// back, its parts and waits dropped and its PC list reset, a failure of
-/// which is fatal to the run. The reset is counted as a title call only
+/// back, its parts, waits and the state it set dropped and its PC list
+/// reset, a failure of which is fatal to the run. The reset is counted as
+/// a title call only
 /// once done, so a PC list left open at a submission and untouched since
 /// is not reset again.
 ///
@@ -243,6 +248,7 @@ pub unsafe extern "system" fn reset(
         part.host.recycle();
     }
     fields.gate.clear();
+    fields.recorded = Recorded::default();
     if let Some(host) = fields.host.as_mut() {
         if let Err(error) = host.reset() {
             crate::failure::fail(&format!("a list could not be reset: {error}"));
@@ -459,11 +465,14 @@ unsafe fn write_after(this: *mut c_void, address: u64, bytes: usize, written: Wr
     let list = unsafe { state::<List>(this) };
     let mut fields = list.lock();
     match fields.host.as_mut() {
-        Some(host) => host.defer(Deferred {
-            address,
-            bytes,
-            written,
-        }),
+        Some(host) => {
+            host.title_call();
+            host.defer(Deferred {
+                address,
+                bytes,
+                written,
+            });
+        }
         None => unsafe { values::write(address, bytes, written) },
     }
 }
@@ -505,8 +514,9 @@ pub unsafe extern "system" fn write_64(
 
 /// A wait the list at `this` records, logged at first: with cuts, the
 /// list is cut at it when work was recorded since its current PC list
-/// opened and a fresh one can be had, else it joins the waits before the
-/// current one; a list without a PC list loses it.
+/// opened and a fresh one can be had, which is given the state the list
+/// set; else it joins the waits before the current one. A list without a
+/// PC list loses it.
 ///
 /// # Safety
 ///
@@ -546,6 +556,9 @@ unsafe fn record_wait(this: *mut c_void, wait: ValueWait) {
         crate::failure::fail(&format!(
             "a list's commands were refused when it was cut at a wait: {error}"
         ));
+    }
+    if let Some(current) = fields.host.as_ref() {
+        record::replay(current, &fields.recorded);
     }
     let waits = std::mem::replace(&mut fields.gate, vec![wait]);
     fields.earlier.push(Part {

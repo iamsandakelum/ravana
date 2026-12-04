@@ -1,0 +1,766 @@
+//! Spec 05 cases 8.1 to 8.7, 8.10 and 8.62 to 8.72: title heaps, slot
+//! records, the view table, copies, targets, root and command signatures
+//! and samplers, with values of their own.
+
+use std::ffi::c_void;
+
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_ROOT_SIGNATURE_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC, ID3D12CommandSignature,
+    ID3D12DescriptorHeap, ID3D12Object, ID3D12RootSignature, ID3D12RootSignatureDeserializer,
+};
+use windows::core::{GUID, Interface};
+
+use super::{ask, method};
+use crate::descriptor::copy::{many, poured};
+use crate::descriptor::heap::{DescriptorHeap, create, follow, follow_range};
+use crate::descriptor::record::{
+    self, DEPTH_TAG, Named, TARGET_TAG, VIEW_TAG, size_code, size_of_code,
+};
+use crate::descriptor::sampler::pc_sampler;
+use crate::descriptor::signature::{
+    CommandDescription, create_command_signature, create_deserializer, create_root_signature,
+    layout, serialize, serialize_versioned, without_console_flags,
+};
+use crate::descriptor::table::{decode, encode, released};
+use crate::descriptor::view::TitleView;
+use crate::descriptor::write::{
+    TargetRecord, constant, depth, placed_resource, render_target, shader_resource, target_record,
+    view_at,
+};
+use crate::descriptor::{increment, increment_size};
+use crate::object::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, Object, S_FALSE, S_OK};
+
+/// `GetCPUDescriptorHandleForHeapStart` and the GPU one: the start.
+type Start = unsafe extern "system" fn(*mut c_void) -> usize;
+
+/// A method taking only the object and giving a count.
+type Count = unsafe extern "system" fn(*mut c_void) -> u32;
+
+/// Releases the object at `this` once: the references left.
+fn release(this: *mut c_void) -> u32 {
+    let call: Count = unsafe { method(this, 0x10) };
+    unsafe { call(this) }
+}
+
+/// A heap of `kind` with `count` slots and `flags`, the placement address
+/// and size after the description, read through the probe: the result
+/// and the heap.
+fn heap(kind: u32, count: u32, flags: u32, placement: (u64, u64)) -> (i32, *mut c_void) {
+    ravana_sys::probe::install();
+    let description = [
+        u64::from(kind) | u64::from(count) << 32,
+        u64::from(flags),
+        placement.0,
+        placement.1,
+    ];
+    let mut out = std::ptr::null_mut();
+    let id = ID3D12DescriptorHeap::IID;
+    let made = unsafe {
+        create(
+            std::ptr::null_mut(),
+            description.as_ptr().cast(),
+            &raw const id,
+            &raw mut out,
+        )
+    };
+    (made, out)
+}
+
+/// The CPU and GPU starts of the heap at `this`.
+fn starts(this: *mut c_void) -> (usize, usize) {
+    let cpu: Start = unsafe { method(this, 0x48) };
+    let gpu: Start = unsafe { method(this, 0x50) };
+    let cpu = unsafe { cpu(this) };
+    let gpu = unsafe { gpu(this) };
+    (cpu, gpu)
+}
+
+/// Case 8.1: an unplaced heap of 700 views starts on 64 bytes, its starts
+/// alike, its last byte writable; kind 7 has no increment and no heap.
+#[test]
+fn heaps_of_their_own() {
+    let (made, this) = heap(0, 700, 0, (0, 0));
+    assert_eq!(made, S_OK);
+    let (cpu, gpu) = starts(this);
+    assert_eq!((cpu % 64, cpu), (0, gpu));
+    assert_eq!(increment_size(std::ptr::null_mut(), 0), 32);
+    let last = std::ptr::with_exposed_provenance_mut::<u8>(cpu + 699 * 32 + 31);
+    unsafe { last.write_volatile(0x6D) };
+    assert_eq!(unsafe { last.read_volatile() }, 0x6D);
+    assert_eq!(increment(7), 0);
+    assert_eq!(heap(7, 4, 0, (0, 0)).0, E_INVALIDARG);
+    assert_eq!(release(this), 0);
+    assert_eq!((increment(1), increment(2), increment(3)), (16, 128, 128));
+}
+
+/// Case 8.2: a placement of exactly 48 views' bytes puts the heap at the
+/// title's address; a placement of another size gets memory of its own.
+#[test]
+fn placed_heaps() {
+    let mut memory = vec![0_u64; 48 * 4];
+    let at = memory.as_mut_ptr().expose_provenance();
+    let (made, this) = heap(0, 48, 0, (at as u64, 48 * 32));
+    assert_eq!(made, S_OK);
+    assert_eq!(starts(this), (at, at));
+    let (made, other) = heap(0, 48, 0, (at as u64, 9));
+    assert_eq!(made, S_OK);
+    assert_ne!(starts(other).0, at);
+    assert_eq!(release(this), 0);
+    assert_eq!(release(other), 0);
+    assert_eq!(heap(0, 2, 0, (u64::MAX - 8, 64)).0, E_INVALIDARG);
+}
+
+/// Case 8.3: a constant view decodes to its address and size; a view of
+/// nothing decodes as such and leaves the same bytes twice; a copy of two
+/// one-slot ranges into a two-slot range carries both; a handle inside a
+/// slot names nothing.
+#[test]
+fn records_at_handles() {
+    let (_, this) = heap(0, 8, 0, (0, 0));
+    let (start, _) = starts(this);
+    let slot = |index: usize| start + index * 32;
+    let description = [0x2000_u32, 3, 512, 0];
+    unsafe { constant(std::ptr::null_mut(), &raw const description, slot(0)) };
+    let expected = TitleView::Constant {
+        address: 0x3_0000_2000,
+        size: 512,
+    };
+    assert_eq!(unsafe { view_at(slot(0)) }, Some(expected.clone()));
+    let nothing = std::ptr::null_mut();
+    unsafe { shader_resource(nothing, nothing, std::ptr::null(), slot(1)) };
+    unsafe { shader_resource(nothing, nothing, std::ptr::null(), slot(4)) };
+    let bytes = |index: usize| unsafe {
+        std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(slot(index)), 12)
+            .to_vec()
+    };
+    assert_eq!(bytes(1), bytes(4));
+    let empty = TitleView::Resource {
+        resource: 0,
+        description: None,
+    };
+    assert_eq!(unsafe { view_at(slot(1)) }, Some(empty.clone()));
+    let destination_starts = [slot(2)];
+    let destination_sizes = [2_u32];
+    let source_starts = [slot(0), slot(1)];
+    unsafe {
+        many(
+            nothing,
+            1,
+            destination_starts.as_ptr(),
+            destination_sizes.as_ptr(),
+            2,
+            source_starts.as_ptr(),
+            std::ptr::null(),
+            0,
+        );
+    }
+    assert_eq!(unsafe { view_at(slot(2)) }, Some(expected));
+    assert_eq!(unsafe { view_at(slot(3)) }, Some(empty));
+    assert_eq!(unsafe { view_at(slot(0) + 8) }, None);
+    assert_eq!(release(this), 0);
+}
+
+/// Case 8.4: constant views of these addresses and sizes fit a record
+/// and come back exactly; past 2^47, sizes that are no multiple of 256
+/// past 16 KiB, and 4 MiB do not fit; other sizes or addresses give other
+/// words.
+#[test]
+fn constant_records() {
+    let addresses = [
+        0,
+        0x200,
+        0x3104_0000,
+        0xe_5a70_0000,
+        0x6ffe_b23f_0000,
+        (1 << 47) - 1,
+    ];
+    let sizes = [
+        0,
+        1,
+        127,
+        512,
+        3_000,
+        16_383,
+        16_384,
+        131_072,
+        (4 << 20) - 512,
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for address in addresses {
+        for size in sizes {
+            let named = Named::Constant { address, size };
+            let (i, g) = record::words(named).unwrap_or_default();
+            assert_eq!(record::named(i, g), named, "{address:#x} {size}");
+            assert!(seen.insert((i, g)));
+        }
+    }
+    let too_far = Named::Constant {
+        address: 1 << 47,
+        size: 64,
+    };
+    assert_eq!(record::words(too_far), None);
+    for size in [16_385, 4 << 20] {
+        let named = Named::Constant {
+            address: 0x400,
+            size,
+        };
+        assert_eq!(record::words(named), None);
+    }
+    assert_eq!(size_code(20_480).map(size_of_code), Some(20_480));
+}
+
+/// The words of a placed raw view of a buffer whose bytes nothing reads
+/// hold `noise`, its first element `first`, 13 elements, at `address`;
+/// words 12 to 15 hold `mark`.
+fn raw_view(noise: u32, first: u32, address: u64, mark: u32) -> ([u32; 14], [u32; 16]) {
+    let mut resource = [0_u32; 14];
+    resource[0] = 1;
+    resource[1] = noise;
+    resource[4] = 4_096;
+    resource[13] = noise.rotate_left(7);
+    let mut view = [0_u32; 16];
+    view[0] = 39;
+    view[1] = 1;
+    view[2] = 0x1688;
+    view[3] = noise.rotate_left(3);
+    view[4] = first;
+    view[6] = 13;
+    view[8] = 1;
+    view[9] = noise.rotate_left(11);
+    view[10] = u32::try_from(address & 0xFFFF_FFFF).unwrap_or(0);
+    view[11] = u32::try_from(address >> 32).unwrap_or(0);
+    view[12..16].copy_from_slice(&[mark, !mark, mark ^ 0x55, 3]);
+    (resource, view)
+}
+
+/// Case 8.5: 300 placed raw views of one buffer, their unread bytes
+/// varied and their first elements 0 to 5, all decode at the address of
+/// their first element, from element 0, 13 elements over 52 bytes, with
+/// clean padding, and share one pattern.
+#[test]
+fn placed_views_made_alike() {
+    let base = 0x71_4000_0000_u64;
+    let mut noise = 0x9E37_79B9_u32;
+    let mut patterns = std::collections::HashSet::new();
+    for index in 0..300_u32 {
+        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let first = index % 6;
+        let (resource, view) = raw_view(noise, first, base, 0x5EED_0001);
+        let (i, g) = encode(TitleView::Placed {
+            unordered: false,
+            resource,
+            view,
+        });
+        let Named::Placed { address, pattern } = record::named(i, g) else {
+            panic!("a placed view was not named whole");
+        };
+        assert_eq!(address, base + u64::from(first) * 4);
+        patterns.insert(pattern);
+        let Some(TitleView::Placed { resource, view, .. }) = decode(i, g) else {
+            panic!("a placed view did not decode");
+        };
+        assert_eq!(
+            (view[4], view[5], view[6], view[3], view[9]),
+            (0, 0, 13, 0, 0)
+        );
+        assert_eq!(
+            (resource[4], resource[5], resource[1], resource[13]),
+            (52, 0, 0, 0)
+        );
+    }
+    assert_eq!(patterns.len(), 1);
+}
+
+/// Case 8.6: constant views and placed views at new addresses are named
+/// whole, the placed ones by one pattern; the unordered view of the same
+/// is another pattern; a placed view at 2^40 is an entry; equal constant
+/// views give equal words, other addresses other words.
+#[test]
+fn views_named_whole() {
+    let mut placed = std::collections::HashSet::new();
+    for index in 0..2_000_u64 {
+        let words = encode(TitleView::Constant {
+            address: 0x40_0000 + index * 256,
+            size: 256,
+        });
+        assert!(matches!(
+            record::named(words.0, words.1),
+            Named::Constant { .. }
+        ));
+        let (resource, view) = raw_view(5, 0, 0x2_0000_0000 + index * 64, 0x5EED_0002);
+        let (i, g) = encode(TitleView::Placed {
+            unordered: false,
+            resource,
+            view,
+        });
+        let Named::Placed { pattern, .. } = record::named(i, g) else {
+            panic!("a placed view was not named whole");
+        };
+        placed.insert(pattern);
+    }
+    assert_eq!(placed.len(), 1);
+    let (resource, view) = raw_view(5, 0, 0x2_0000_0000, 0x5EED_0002);
+    let unordered = encode(TitleView::Placed {
+        unordered: true,
+        resource,
+        view,
+    });
+    let Named::Placed { pattern, .. } = record::named(unordered.0, unordered.1) else {
+        panic!("a placed view was not named whole");
+    };
+    assert!(!placed.contains(&pattern));
+    let (resource, view) = raw_view(5, 0, 1 << 40, 0x5EED_0002);
+    let far = encode(TitleView::Placed {
+        unordered: false,
+        resource,
+        view,
+    });
+    assert!(matches!(record::named(far.0, far.1), Named::Entry { .. }));
+    let view = |address| TitleView::Constant { address, size: 64 };
+    assert_eq!(encode(view(0x9000)), encode(view(0x9000)));
+    assert_ne!(encode(view(0x9000)), encode(view(0x9100)));
+}
+
+/// Case 8.7: a view of a resource decodes until the resource goes, then
+/// names nothing; a new view of the resource at the same address decodes,
+/// in other words.
+#[test]
+fn views_of_resources_that_go() {
+    let resource = 0x7E57_0000_0040_usize;
+    let view = || TitleView::Resource {
+        resource,
+        description: Some([28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0]),
+    };
+    let old = encode(view());
+    assert_eq!(decode(old.0, old.1), Some(view()));
+    released(resource);
+    assert_eq!(decode(old.0, old.1), None);
+    let new = encode(view());
+    assert_eq!(decode(new.0, new.1), Some(view()));
+    assert_ne!(old, new);
+}
+
+/// Case 8.10: with two shader-visible heaps over the same memory, one of
+/// three slots at its start and one of a slot 32 bytes in, a write of
+/// three slots leaves the same pending slots as three writes of one.
+#[test]
+fn writes_wait_in_the_first_heap_holding_them() {
+    let pending = |this: *mut c_void| unsafe { Object::<DescriptorHeap>::state(this) }.pending();
+    let run = |whole: bool| {
+        let mut memory = vec![0_u64; 16];
+        let at = memory.as_mut_ptr().expose_provenance();
+        let (_, wide) = heap(0, 3, 1, (at as u64, 96));
+        let (_, narrow) = heap(0, 1, 1, (at as u64 + 32, 32));
+        if whole {
+            follow_range(at, 3, 32);
+        } else {
+            for slot in 0..3 {
+                follow(at + slot * 32);
+            }
+        }
+        let found = (pending(wide), pending(narrow));
+        assert_eq!((release(wide), release(narrow)), (0, 0));
+        found
+    };
+    assert_eq!(run(true), run(false));
+    assert_eq!(run(true), (vec![0, 1, 2], Vec::new()));
+}
+
+/// Target records keep the resource and the description, flagged as
+/// given, under the render-target or the depth tag.
+#[test]
+fn target_records() {
+    let mut memory = [0_u64; 10];
+    let at = memory.as_mut_ptr().expose_provenance();
+    let resource = std::ptr::with_exposed_provenance_mut::<c_void>(0x5151_0000);
+    let description = [10_u32, 4, 0, 0, 0, 0];
+    unsafe { render_target(std::ptr::null_mut(), resource, &raw const description, at) };
+    let expected = TargetRecord {
+        tag: TARGET_TAG,
+        described: 1,
+        resource: 0x5151_0000,
+        words: description,
+    };
+    assert_eq!(unsafe { target_record(at, TARGET_TAG) }, Some(expected));
+    unsafe { depth(std::ptr::null_mut(), resource, std::ptr::null(), at) };
+    assert_eq!(unsafe { target_record(at, TARGET_TAG) }, None);
+    let record = unsafe { target_record(at, DEPTH_TAG) };
+    assert_eq!(
+        record.map(|record| (record.described, record.words)),
+        Some((0, [0; 6]))
+    );
+    assert_eq!(unsafe { record::read(at, VIEW_TAG) }, None);
+    let (resource, view) = raw_view(1, 0, 0x8000, 0x5EED_0003);
+    let null = std::ptr::null_mut();
+    unsafe { placed_resource(null, &raw const resource, &raw const view, at) };
+    assert!(matches!(
+        unsafe { view_at(at) },
+        Some(TitleView::Placed { .. })
+    ));
+}
+
+/// Cases 8.62 and 8.63: the descriptions' layouts, and the console's
+/// flags cleared with everything else kept.
+#[test]
+fn root_signature_descriptions() {
+    assert_eq!(size_of::<D3D12_ROOT_SIGNATURE_DESC>(), 40);
+    assert_eq!(std::mem::offset_of!(D3D12_ROOT_SIGNATURE_DESC, Flags), 32);
+    assert_eq!(size_of::<D3D12_VERSIONED_ROOT_SIGNATURE_DESC>(), 48);
+    assert_eq!(
+        std::mem::offset_of!(D3D12_VERSIONED_ROOT_SIGNATURE_DESC, Anonymous),
+        8
+    );
+    let mut bytes = [0x3C_u8; 40];
+    for (flags, kept) in [
+        (0xAB00_0013_u32, 0x13_u32),
+        (0x7, 0x7),
+        (0, 0),
+        (u32::MAX, 0x00FF_FFFF),
+    ] {
+        bytes[32..36].copy_from_slice(&flags.to_le_bytes());
+        let cleared = without_console_flags(bytes, 32);
+        assert_eq!(cleared[32..36], kept.to_le_bytes());
+        assert_eq!(cleared[..32], bytes[..32]);
+    }
+}
+
+/// Cases 8.64 and 8.65: no description, blob, size, id or out pointer is
+/// invalid, and blob and errors are left alone.
+#[test]
+fn root_signature_functions_refuse() {
+    let mut blob = std::ptr::dangling_mut::<c_void>();
+    let mut errors = std::ptr::dangling_mut::<c_void>();
+    let refused = unsafe { serialize(std::ptr::null(), 1, &raw mut blob, &raw mut errors) };
+    assert_eq!(refused, E_INVALIDARG);
+    let refused = unsafe { serialize_versioned(std::ptr::null(), &raw mut blob, &raw mut errors) };
+    assert_eq!(refused, E_INVALIDARG);
+    assert_eq!(
+        (blob, errors),
+        (std::ptr::dangling_mut(), std::ptr::dangling_mut())
+    );
+    let data = [1_u8; 16];
+    let id = ID3D12RootSignatureDeserializer::IID;
+    let mut out = std::ptr::null_mut();
+    let calls = [
+        unsafe { create_deserializer(std::ptr::null(), 16, &raw const id, &raw mut out) },
+        unsafe { create_deserializer(data.as_ptr().cast(), 0, &raw const id, &raw mut out) },
+        unsafe { create_deserializer(data.as_ptr().cast(), 16, std::ptr::null(), &raw mut out) },
+        unsafe {
+            create_deserializer(
+                data.as_ptr().cast(),
+                16,
+                &raw const id,
+                std::ptr::null_mut(),
+            )
+        },
+    ];
+    assert_eq!(calls, [E_INVALIDARG; 4]);
+}
+
+/// The bytes the PC serializes for one root constant of three values at
+/// `b0`, flags `0x0300_0002` given: the console's two bits cleared first.
+fn serialized_constant() -> Vec<u8> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_ROOT_CONSTANTS, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
+        D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_SIGNATURE_FLAGS,
+        D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let constant = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: 0,
+                Num32BitValues: 3,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let description = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: 1,
+        pParameters: &raw const constant,
+        NumStaticSamplers: 0,
+        pStaticSamplers: std::ptr::null(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAGS(0x0300_0002),
+    };
+    let mut blob = std::ptr::null_mut();
+    let mut errors = std::ptr::null_mut();
+    let made = unsafe {
+        serialize(
+            (&raw const description).cast(),
+            1,
+            &raw mut blob,
+            &raw mut errors,
+        )
+    };
+    assert_eq!(made, S_OK);
+    assert!(!blob.is_null());
+    let blob = unsafe { ID3DBlob::from_raw(blob) };
+    let pointer = unsafe { blob.GetBufferPointer() };
+    let size = unsafe { blob.GetBufferSize() };
+    unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size) }.to_vec()
+}
+
+/// Case 8.67: the root signature at `signature` answers its interfaces
+/// and refuses others, names itself, leaves slot 0x28 unwritten, refuses
+/// `GetDevice` without an id and a query without an out pointer, and
+/// goes with its last reference.
+fn root_signature_object(signature: *mut c_void) {
+    assert_eq!(ask(signature, 0, &ID3D12Object::IID), (S_OK, signature));
+    assert_eq!(
+        ask(signature, 0, &ID3D12DescriptorHeap::IID).0,
+        E_NOINTERFACE
+    );
+    let set_name: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 =
+        unsafe { method(signature, 0x30) };
+    let name = [0x52_u16, 0x53, 0];
+    assert_eq!(unsafe { set_name(signature, name.as_ptr()) }, S_OK);
+    let unwritten: super::Bare = unsafe { method(signature, 0x28) };
+    assert_eq!(unsafe { unwritten() }, E_NOTIMPL);
+    let device: super::Query = unsafe { method(signature, 0x38) };
+    let mut out = std::ptr::dangling_mut();
+    let asked = unsafe { device(signature, std::ptr::null(), &raw mut out) };
+    assert_eq!(asked, E_NOINTERFACE);
+    let query: super::Query = unsafe { method(signature, 0) };
+    let id = ID3D12RootSignature::IID;
+    let asked = unsafe { query(signature, &raw const id, std::ptr::null_mut()) };
+    assert_eq!(asked, E_POINTER);
+    assert_eq!(release(signature), 1);
+    assert_eq!(release(signature), 0);
+}
+
+/// Cases 8.66 to 8.68: a root signature from the PC's serialization of
+/// one root constant, its console flags cleared; refusals; the object;
+/// the PC's deserializer reading our blob back and refusing a cut or
+/// garbled one.
+#[test]
+fn root_signatures() {
+    let bytes = serialized_constant();
+    let id = ID3D12RootSignature::IID;
+    let null = std::ptr::null_mut();
+    let (pointer, length) = (bytes.as_ptr(), bytes.len());
+    let mut signature = null;
+    let made = unsafe {
+        create_root_signature(null, 0, pointer, length, &raw const id, &raw mut signature)
+    };
+    assert_eq!(made, S_OK);
+    root_signature_object(signature);
+    let refusals = [
+        unsafe {
+            create_root_signature(
+                null,
+                0,
+                std::ptr::null(),
+                8,
+                &raw const id,
+                &raw mut signature,
+            )
+        },
+        unsafe { create_root_signature(null, 0, pointer, 0, &raw const id, &raw mut signature) },
+    ];
+    assert_eq!(refusals, [E_INVALIDARG; 2]);
+    let unknown = GUID::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+    let mut out = std::ptr::dangling_mut();
+    let made = unsafe {
+        create_root_signature(null, 0, pointer, length, &raw const unknown, &raw mut out)
+    };
+    assert_eq!((made, out), (E_NOINTERFACE, null));
+    let made =
+        unsafe { create_root_signature(null, 0, pointer, length, &raw const id, null.cast()) };
+    assert_eq!(made, S_FALSE);
+    let reader = ID3D12RootSignatureDeserializer::IID;
+    let mut deserializer = null;
+    let read = unsafe {
+        create_deserializer(
+            pointer.cast(),
+            length,
+            &raw const reader,
+            &raw mut deserializer,
+        )
+    };
+    assert_eq!(read, S_OK);
+    let deserializer = unsafe { ID3D12RootSignatureDeserializer::from_raw(deserializer) };
+    let found = unsafe { deserializer.GetRootSignatureDesc() };
+    let read_back = unsafe { &*found };
+    assert_eq!((read_back.NumParameters, read_back.Flags.0), (1, 2));
+    for garbled in [bytes[..length - 3].to_vec(), vec![0xEE_u8; 48]] {
+        let mut out = null;
+        let read = unsafe {
+            create_deserializer(
+                garbled.as_ptr().cast(),
+                garbled.len(),
+                &raw const reader,
+                &raw mut out,
+            )
+        };
+        assert!(read < 0, "{read:#x}");
+    }
+}
+
+/// Case 8.69: a command signature needs a description and, with
+/// arguments counted, the arguments; none counted gives an empty layout;
+/// the arguments are copied when made; it counts its references as COM
+/// does; no out pointer, no id.
+#[test]
+fn command_signatures() {
+    let id = ID3D12CommandSignature::IID;
+    let null = std::ptr::null_mut();
+    let mut out = null;
+    let none = unsafe {
+        create_command_signature(null, std::ptr::null(), null, &raw const id, &raw mut out)
+    };
+    assert_eq!(none, E_INVALIDARG);
+    let mut arguments = [[2_u32, 0, 0, 0], [6, 1, 4, 0]];
+    let counted = CommandDescription {
+        stride: 36,
+        count: 2,
+        arguments: std::ptr::null(),
+        node_mask: 0,
+    };
+    let refused = unsafe {
+        create_command_signature(null, &raw const counted, null, &raw const id, &raw mut out)
+    };
+    assert_eq!(refused, E_INVALIDARG);
+    let empty = CommandDescription {
+        count: 0,
+        ..counted
+    };
+    assert_eq!(
+        unsafe {
+            create_command_signature(null, &raw const empty, null, &raw const id, &raw mut out)
+        },
+        S_OK
+    );
+    assert_eq!(
+        unsafe { layout(out) }.map(|(stride, arguments)| (stride, arguments.len())),
+        Some((36, 0))
+    );
+    assert_eq!(release(out), 0);
+    let given = CommandDescription {
+        arguments: arguments.as_ptr(),
+        ..counted
+    };
+    assert_eq!(
+        unsafe {
+            create_command_signature(null, &raw const given, null, &raw const id, &raw mut out)
+        },
+        S_OK
+    );
+    arguments[1][2] = 9;
+    assert_ne!(arguments[1], [6, 1, 4, 0]);
+    assert_eq!(
+        unsafe { layout(out) }.map(|(_, arguments)| arguments[1]),
+        Some([6, 1, 4, 0])
+    );
+    assert_eq!(ask(out, 0, &id), (S_OK, out));
+    assert_eq!((release(out), release(out)), (1, 0));
+    assert_eq!(
+        unsafe {
+            create_command_signature(
+                null,
+                &raw const given,
+                null,
+                &raw const id,
+                std::ptr::null_mut(),
+            )
+        },
+        S_FALSE
+    );
+    let mut nothing = std::ptr::dangling_mut();
+    let unasked = unsafe {
+        create_command_signature(
+            null,
+            &raw const given,
+            null,
+            std::ptr::null(),
+            &raw mut nothing,
+        )
+    };
+    assert_eq!((unasked, nothing), (E_NOINTERFACE, null));
+    assert_eq!(unsafe { layout(std::ptr::null()) }, None);
+}
+
+/// A console sampler description with the filters, mip filter, reduction,
+/// address mode, levels and comparison given; the rest zero.
+fn console(
+    filters: (u32, u32, u32),
+    reduction: u32,
+    address: u32,
+    levels: (f32, f32),
+    comparison: u32,
+) -> [u32; 27] {
+    let mut words = [0_u32; 27];
+    (words[1], words[2], words[3]) = filters;
+    words[5] = reduction;
+    words[6..9].copy_from_slice(&[address; 3]);
+    words[9] = levels.0.to_bits();
+    words[10] = levels.1.to_bits();
+    words[13] = 9;
+    words[16] = comparison;
+    words
+}
+
+/// Cases 8.70 to 8.72 with values of their own: filters, comparisons,
+/// levels of detail, address modes and bias.
+#[test]
+fn samplers() {
+    let plain = pc_sampler(&console((1, 0, 2), 0, 3, (0.0, 640.0), 0));
+    assert_eq!(
+        (plain[0], plain[1], plain[6], f32::from_bits(plain[12])),
+        (0x05, 3, 1, 640.0)
+    );
+    let compared = pc_sampler(&console((1, 0, 2), 0, 3, (0.0, 640.0), 6));
+    assert_eq!((compared[0], compared[6]), (0x85, 6));
+    let anisotropic = pc_sampler(&console((3, 2, 1), 0, 3, (0.0, 8.0), 0));
+    assert_eq!((anisotropic[0], anisotropic[5]), (0x55, 9));
+    let minimum = pc_sampler(&console((0, 0, 1), 1, 3, (0.0, 8.0), 4));
+    assert_eq!((minimum[0] >> 7, minimum[6]), (2, 1));
+    let levels = |mip: u32, least: f32, most: f32| {
+        let words = pc_sampler(&console((0, 0, mip), 0, 3, (least, most), 0));
+        (f32::from_bits(words[11]), f32::from_bits(words[12]))
+    };
+    assert_eq!(levels(0, 2.0, 7.0), (2.0, 2.0));
+    assert_eq!(levels(1, f32::NAN, 6.0), (0.0, 6.0));
+    assert_eq!(levels(1, f32::INFINITY, 6.0), (f32::MAX, f32::MAX));
+    assert_eq!(levels(2, 6.0, 3.0), (6.0, 6.0));
+    assert_eq!(levels(2, 1.5, f32::NAN), (1.5, 1.5));
+    assert_eq!(
+        levels(2, f32::NEG_INFINITY, f32::INFINITY),
+        (f32::MIN, f32::MAX)
+    );
+    for (given, taken) in [(0, 3), (7, 3), (2, 2), (4, 4), (5, 5)] {
+        assert_eq!(
+            pc_sampler(&console((0, 0, 1), 0, given, (0.0, 1.0), 0))[1],
+            taken
+        );
+    }
+    let bias = |value: f32| {
+        let mut words = console((0, 0, 1), 0, 1, (0.0, 1.0), 0);
+        words[11] = value.to_bits();
+        f32::from_bits(pc_sampler(&words)[4])
+    };
+    assert_eq!(
+        (bias(30.0), bias(-30.0), bias(f32::NAN), bias(2.5)),
+        (15.99, -16.0, 0.0, 2.5)
+    );
+    assert_eq!(pc_sampler(&console((0, 0, 1), 0, 1, (0.0, 1.0), 42))[6], 1);
+}
+
+/// Pouring ranges: a source range split over two destination ranges, a
+/// null range on each side passed over, and the copy ending when the
+/// destinations run out.
+#[test]
+fn ranges_poured() {
+    let destinations = [(0x1000, 2), (0, 5), (0x2000, 3)];
+    let sources = [(0x3000, 4), (0, 2), (0x4000, 3)];
+    let copies = poured(&destinations, &sources, 16);
+    assert_eq!(
+        copies,
+        [
+            (0x1000, 0x3000, 2),
+            (0x2000, 0x3020, 2),
+            (0x2020, 0x4000, 1)
+        ]
+    );
+}

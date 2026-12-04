@@ -1,0 +1,42 @@
+//! Descriptors: the title's descriptor heaps, the records Ravana writes in
+//! their slots, the table of views those records name, render-target and
+//! depth records, descriptor copies, root and command signatures, and
+//! samplers. The card's side of the heaps is made at first use and is
+//! not written yet: slots written into shader-visible heaps wait for it.
+
+pub mod copy;
+pub mod heap;
+pub mod record;
+pub mod sampler;
+pub mod signature;
+pub mod table;
+pub mod view;
+pub mod write;
+
+/// A heap of shader views.
+pub const VIEWS: u32 = 0;
+
+/// A heap of samplers.
+pub const SAMPLERS: u32 = 1;
+
+/// A heap of render-target views.
+pub const TARGETS: u32 = 2;
+
+/// A heap of depth views.
+pub const DEPTHS: u32 = 3;
+
+/// The bytes between slots of a heap of `kind`: 0 for a kind there is no
+/// heap of.
+pub const fn increment(kind: u32) -> u32 {
+    match kind {
+        VIEWS => 32,
+        SAMPLERS => 16,
+        TARGETS | DEPTHS => 128,
+        _ => 0,
+    }
+}
+
+/// `GetDescriptorHandleIncrementSize(kind)`, device slot 0x78.
+pub extern "system" fn increment_size(_device: *mut std::ffi::c_void, kind: u32) -> u32 {
+    increment(kind)
+}

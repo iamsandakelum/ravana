@@ -153,11 +153,11 @@ fn heaps_and_placed_resources() {
     let (made, held) = heap(512 << 10, 0);
     assert_eq!(made, S_OK);
     let get_desc: unsafe extern "system" fn(
-        *mut c_void,
         *mut HeapDescription,
+        *mut c_void,
     ) -> *mut HeapDescription = unsafe { method(held, 0x40) };
     let mut given = HeapDescription::default();
-    unsafe { get_desc(held, &raw mut given) };
+    unsafe { get_desc(&raw mut given, held) };
     assert_eq!(given.size, 512 << 10);
     let (made, inside) = placed(held, 128 << 10, &buffer(64 << 10));
     assert_eq!(made, S_OK);
@@ -236,6 +236,15 @@ fn resources_at_an_address() {
     };
     assert_eq!(made, S_OK);
     assert_eq!(address(out), at);
+    let table = unsafe { out.cast::<usize>().read() };
+    let get_desc: unsafe extern "system" fn(
+        *mut ResourceDescription,
+        *mut c_void,
+    ) -> *mut ResourceDescription = unsafe { method(out, 0x50) };
+    let mut given = ResourceDescription::default();
+    assert_eq!(unsafe { get_desc(&raw mut given, out) }, &raw mut given);
+    assert_eq!((given.dimension, given.width), (1, 64 << 10));
+    assert_eq!(unsafe { out.cast::<usize>().read() }, table);
     assert_eq!(release(out), 0);
     assert!(memory.iter().all(|&byte| byte == 0x2C));
     let none = unsafe {
