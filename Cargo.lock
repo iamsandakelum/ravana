@@ -484,6 +484,7 @@ dependencies = [
 name = "ravana-graphics"
 version = "1.0.0"
 dependencies = [
+ "blake3",
  "ravana-core",
  "ravana-formats",
  "ravana-loader",

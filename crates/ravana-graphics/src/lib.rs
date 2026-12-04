@@ -24,6 +24,7 @@ pub mod list;
 pub mod memory;
 pub mod object;
 pub mod pacing;
+pub mod pipeline;
 pub mod queue;
 pub mod residency;
 pub mod resource;

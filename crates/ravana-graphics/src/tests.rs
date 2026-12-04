@@ -13,6 +13,7 @@ mod memory;
 mod object;
 mod pacing;
 mod pages;
+mod pipeline;
 mod queue;
 mod resource;
 mod values;
