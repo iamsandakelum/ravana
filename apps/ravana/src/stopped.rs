@@ -128,13 +128,14 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use ravana_core::panel::{
-        COLOURED, Glyphs, Mark, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
+        COLOURED, Glyphs, Mark, NARROWEST, PLAIN, square_glyph, stray_glyphs, visible_width,
     };
     use ravana_core::sheet::Sheet;
 
     use super::{KEY, Shown, argument, sheet};
     use crate::cli::Mistyped;
     use crate::controls::Mistakes;
+    use crate::guard::WIDEST;
     use crate::words::FIX;
 
     /// The census stopped for want of a game, as the reference PC's

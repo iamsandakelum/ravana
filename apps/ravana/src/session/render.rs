@@ -1,15 +1,13 @@
 //! The run's panel drawn from its model: a header, the status rows, the
-//! feed and a footer in a frame as wide as the console allows and no
-//! taller than it, or a few plain lines on a console too small for it or
-//! under the log view's lines; and those lines, drawn by the kit to the
-//! console's width.
+//! feed and a footer in a frame as wide and as tall as the console allows,
+//! the feed taking the rows the rest leaves, or a few plain lines on a
+//! console too small for it or under the log view's lines; and those
+//! lines, drawn by the kit to the console's width.
 
 use std::time::Duration;
 
 use ravana_core::logging;
-use ravana_core::panel::{
-    self, BRAND, LOWEST, NAME, Palette, Piece, ROW_FIXED, Tone, continued, status_row,
-};
+use ravana_core::panel::{self, BRAND, LOWEST, NAME, Palette, Piece, Tone, continued, status_row};
 
 use super::ending::Ending;
 use super::frames::{Pace, real};
@@ -18,10 +16,11 @@ use super::model::{
     memory_strain,
 };
 
-/// Rows of the feed when there is room.
+/// Rows of the feed at the least when there is room; it takes every row
+/// the rest of the panel leaves.
 const FEED: usize = 8;
 
-/// Rows of the feed when room is short.
+/// Rows of the feed at the least when room is short.
 const FEED_SHORT: usize = 3;
 
 /// The rows of the panel besides its header, status and feed rows and the
@@ -60,7 +59,9 @@ pub(crate) struct View<'a> {
     pub(crate) palette: &'a Palette,
 }
 
-/// The panel's lines: the framed panel; the compact view on a console too
+/// The panel's lines: the framed panel, a row lower than the console, its
+/// feed taking every row the rest leaves, though a run stopped before the
+/// game started keeps its own height; the compact view on a console too
 /// narrow for a frame or lower than [`LOWEST`] rows; or, while the game
 /// runs in the log view, its title, frames and footer alone, so that the
 /// log has the console's height. Before the game starts, and once the run
@@ -79,20 +80,24 @@ pub(crate) fn render(view: &View<'_>) -> Vec<String> {
     let mut feed_rows = feed(view, inner, FEED);
     let mut header_rows = 3;
     let mut status_rows = status(view, inner, STATUS);
-    let tall = |ending: &[String], header: usize, status: &[String], feed: &[String]| {
-        FRAME_ROWS + ending.len() + header + status.len() + feed.len() > room
+    let height = |ending: &[String], header: usize, status: &[String], feed: &[String]| {
+        FRAME_ROWS + ending.len() + header + status.len() + feed.len()
     };
-    if tall(&ending, header_rows, &status_rows, &feed_rows) {
+    if height(&ending, header_rows, &status_rows, &feed_rows) > room {
         ending = vec![panel::base(width, palette)];
     }
-    if tall(&ending, header_rows, &status_rows, &feed_rows) {
+    if height(&ending, header_rows, &status_rows, &feed_rows) > room {
         feed_rows = feed(view, inner, FEED_SHORT);
     }
-    if tall(&ending, header_rows, &status_rows, &feed_rows) {
+    if height(&ending, header_rows, &status_rows, &feed_rows) > room {
         header_rows = 1;
     }
-    if tall(&ending, header_rows, &status_rows, &feed_rows) {
+    if height(&ending, header_rows, &status_rows, &feed_rows) > room {
         status_rows = status(view, inner, STATUS_SHORT);
+    }
+    let used = height(&ending, header_rows, &status_rows, &feed_rows);
+    if used < room {
+        feed_rows = feed(view, inner, feed_rows.len() + room - used);
     }
     let mut lines = vec![panel::top(width, palette)];
     lines.push(panel::edge(&title(view, inner), palette));
@@ -184,7 +189,7 @@ fn header(view: &View<'_>, inner: usize) -> [String; 3] {
 fn status(view: &View<'_>, inner: usize, rows: usize) -> Vec<String> {
     let model = view.model;
     let palette = view.palette;
-    let cells = inner - ROW_FIXED;
+    let cells = panel::graphic_cells(inner);
     let mut ranked: Vec<(u8, String)> = if model.stopped_early() {
         Vec::new()
     } else {
