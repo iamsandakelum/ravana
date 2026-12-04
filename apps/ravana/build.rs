@@ -227,16 +227,16 @@ fn version_info() -> Vec<u8> {
     .collect();
     let version = env!("CARGO_PKG_VERSION");
     let strings: Vec<Vec<u8>> = [
-        ("CompanyName", "Ravana GTA VI PC Porting Project"),
+        ("CompanyName", "Ravana PC Porting Project"),
         ("FileDescription", "Ravana Launcher"),
         ("FileVersion", version),
         ("InternalName", "ravana"),
         (
             "LegalCopyright",
-            "Copyright (C) 2026 Sandakelum Senevirathna. GPL-3.0-or-later.",
+            "Copyright (C) 2026 Sandakelum. GPL-3.0-or-later.",
         ),
         ("OriginalFilename", "ravana.exe"),
-        ("ProductName", "Ravana GTA VI PC Porting Project"),
+        ("ProductName", "Ravana PC Porting Project"),
         ("ProductVersion", version),
         (
             "Comments",
