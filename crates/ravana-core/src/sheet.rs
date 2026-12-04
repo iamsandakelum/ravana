@@ -6,8 +6,7 @@
 //! column instead.
 
 use crate::panel::{
-    self, BRAND, FIELD, Glyphs, LABEL, Mark, NAME, NAME_TEXT, Palette, Piece, ROW_FIXED, Surface,
-    Tone,
+    self, BRAND, FIELD, Glyphs, LABEL, Mark, NAME, NAME_TEXT, Palette, Piece, Surface, Tone,
 };
 
 /// The fewest columns a row's text is wrapped to beside its head; on a
@@ -561,7 +560,7 @@ fn status_lines(
         );
         return stacked(head, text, "", more, inner, palette);
     }
-    let cells = inner.saturating_sub(ROW_FIXED);
+    let cells = panel::graphic_cells(inner);
     let graphic = bar
         .filter(|_| cells >= BAR_LEAST)
         .map(|(fraction, tone)| panel::bar(fraction, cells, tone, palette));
@@ -763,8 +762,8 @@ fn with_detail(mut line: String, detail: &str) -> String {
 mod tests {
     use super::{Row, Sheet, Under};
     use crate::panel::{
-        BRAND, COLOURED, Glyphs, Mark, NAME, PLAIN, Palette, Piece, Surface, Tone, bottom,
-        frame_width, square_glyph, stray_glyphs, visible_width,
+        BRAND, COLOURED, Glyphs, Mark, NAME, NARROWEST, PLAIN, Palette, Piece, Surface, Tone,
+        WIDEST, bottom, frame_width, square_glyph, stray_glyphs, visible_width,
     };
 
     /// `text` in `tone`.
@@ -942,7 +941,7 @@ mod tests {
     /// every width a frame takes, coloured or not.
     #[test]
     fn lines_align() {
-        for width in 64..=104 {
+        for width in NARROWEST..=WIDEST {
             for palette in [&COLOURED, &PLAIN] {
                 let lines = sample().framed(width + 1, palette);
                 assert!(lines.len() > 20);
@@ -1003,7 +1002,7 @@ mod tests {
                 add(&[(Tone::Quiet, line.detail.clone())]);
             }
         }
-        for columns in 40..=300 {
+        for columns in 40..=WIDEST {
             let inner = frame_width(columns).map_or(columns - 1, |width| width - 4);
             let room = inner - NAME;
             let shown: String = drawn(columns, &PLAIN)
@@ -1064,7 +1063,7 @@ mod tests {
     /// column.
     #[test]
     fn draws_at_any_size() {
-        for columns in 1..=300 {
+        for columns in 1..=WIDEST {
             for line in drawn(columns, &COLOURED) {
                 assert!(visible_width(&line) < columns.max(2), "{columns}: {line}");
             }
@@ -1189,7 +1188,7 @@ mod tests {
             sheet.framed(81, &PLAIN)[3],
             "│ » frame rate        < 30 a second >                           as the console │"
         );
-        for width in 64..=104 {
+        for width in NARROWEST..=WIDEST {
             for palette in [&COLOURED, &PLAIN] {
                 for line in sheet.framed(width + 1, palette) {
                     assert_eq!(visible_width(&line), width, "{width}: {line}");
@@ -1359,7 +1358,7 @@ mod tests {
     #[test]
     fn draws_only_safe_glyphs() {
         assert_eq!(stray_glyphs(include_str!("sheet.rs")), Vec::<char>::new());
-        for columns in [40, 81, 105] {
+        for columns in [40, 81, 105, WIDEST] {
             for line in drawn(columns, &PLAIN) {
                 assert_eq!(stray_glyphs(&line), Vec::<char>::new(), "{line}");
                 let square = Glyphs::Square.draw(&line);

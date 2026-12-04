@@ -335,12 +335,13 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use ravana_core::panel::{
-        COLOURED, Glyphs, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
+        COLOURED, Glyphs, NARROWEST, PLAIN, square_glyph, stray_glyphs, visible_width,
     };
     use ravana_core::sheet::Sheet;
     use ravana_core::{Config, Console, Output};
 
     use super::{Mistakes, sheet, table};
+    use crate::guard::WIDEST;
 
     /// The defaults' sheet from its top to the end of the on-foot block,
     /// as the mockup draws it: 80 columns wide, without colour, in the

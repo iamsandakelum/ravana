@@ -3,9 +3,11 @@
 //! card, the display, the game and its saves, then the settings, the saves
 //! page or the log page, what the row chosen does, and the keys, each a
 //! section of the frame. Text wraps rather than being cut and every line is
-//! as wide as the frame; a console too narrow for the frame gets the
-//! compact form, and a low one loses the frame's credits, then the header,
-//! then what the row does, before the rest.
+//! as wide as the frame, which is as wide as the console allows; a console
+//! too narrow for the frame gets the compact form, and a low one loses the
+//! frame's credits, then the header, then what the row does, before the
+//! rest. The frame takes the console's height too: the page's list grows
+//! by empty rows, so that the keys and the credits sit on its last rows.
 
 use std::time::SystemTime;
 
@@ -59,7 +61,9 @@ fn dot() -> Piece {
 /// The screen's lines for a console `columns` wide and `rows` high:
 /// framed, or in the compact form on a console of [`panel::NARROWEST`]
 /// columns or fewer; the most of the screen that leaves the console's last
-/// row free, cut only on a console too low for its least.
+/// row free, cut only on a console too low for its least. A frame fills
+/// every row above that last one, the page's list growing by the rows the
+/// rest leaves.
 pub(crate) fn render(
     screen: &Screen,
     columns: usize,
@@ -69,8 +73,8 @@ pub(crate) fn render(
     let room = rows.saturating_sub(1).max(1);
     let width = panel::frame_width(columns);
     let inner = width.map_or_else(|| columns.saturating_sub(1).max(1), |width| width - 4);
-    let draw = |parts: Parts, credits: bool| {
-        let sheet = sheet(screen, parts, inner).credits(credits);
+    let draw = |parts: Parts, credits: bool, spare: usize| {
+        let sheet = sheet(screen, parts, inner, spare).credits(credits);
         if width.is_some() {
             sheet.framed(columns, palette)
         } else {
@@ -85,18 +89,22 @@ pub(crate) fn render(
         (Parts::Bare, false),
         (Parts::Least, false),
     ] {
-        lines = draw(parts, credits);
+        lines = draw(parts, credits, 0);
         if lines.len() <= room {
-            return lines;
+            return match width {
+                Some(_) if lines.len() < room => draw(parts, credits, room - lines.len()),
+                _ => lines,
+            };
         }
     }
     lines.truncate(room);
     lines
 }
 
-/// The screen as a sheet of `parts`, its text `inner` columns wide.
-fn sheet(screen: &Screen, parts: Parts, inner: usize) -> Sheet {
-    let (words, header, blocks) = match screen.page {
+/// The screen as a sheet of `parts`, its text `inner` columns wide, the
+/// page's list, its last block, grown by `spare` empty rows.
+fn sheet(screen: &Screen, parts: Parts, inner: usize, spare: usize) -> Sheet {
+    let (words, header, mut blocks) = match screen.page {
         Page::Settings => (
             "ready to play",
             settings_header(screen),
@@ -124,6 +132,9 @@ fn sheet(screen: &Screen, parts: Parts, inner: usize) -> Sheet {
             },
         ),
     };
+    if let Some(list) = blocks.last_mut() {
+        list.extend(std::iter::repeat_n(Row::text(Vec::new()), spare));
+    }
     let mut sheet = Sheet::new(words).context(&context(screen));
     if parts == Parts::All {
         for (label, value) in header {
@@ -606,11 +617,12 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use ravana_core::panel::{
-        COLOURED, Glyphs, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
+        COLOURED, Glyphs, NARROWEST, PLAIN, square_glyph, stray_glyphs, visible_width,
     };
     use ravana_sys::clock::Local;
 
-    use super::{abouts, day_words, log_words, render};
+    use super::{Parts, abouts, day_words, log_words, render};
+    use crate::guard::widths;
     use crate::launch::logs::{Count, Log, Logs};
     use crate::launch::tests::screen;
     use crate::launch::{Build, Page, Screen};
@@ -685,14 +697,14 @@ mod tests {
     }
 
     /// Every word of `texts` is on `screen` at every width from 40 columns
-    /// to 110, framed or compact.
+    /// to 128 and at each wider one [`widths`] gives, framed or compact.
     fn drawn_whole(screen: &Screen, texts: &[String]) {
         let words: Vec<&str> = texts
             .iter()
             .flat_map(|text| text.split(' '))
             .filter(|word| !word.is_empty())
             .collect();
-        for columns in 40..=110 {
+        for columns in (40..NARROWEST).chain(widths()) {
             let drawn: String = render(screen, columns, 80, &PLAIN)
                 .iter()
                 .map(|line| visible(line))
@@ -704,8 +716,8 @@ mod tests {
         }
     }
 
-    /// The settings page of the laptop this was tested on, 80 columns wide
-    /// and without colour.
+    /// The settings page of the laptop this was tested on, 80 columns wide,
+    /// at its own height and without colour.
     const DRAWN: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 1.0.0 · ready to play                         1.0.2.1 · Xbox Series X │
@@ -735,20 +747,58 @@ mod tests {
 │ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
 ╰──────────────────────────────────────────────────────────────────────────────╯";
 
-    /// The settings page is drawn whole: the header, every setting with
-    /// what it comes to, what this build lacks quiet, the one chosen
-    /// marked, what it does, the keys and the credits.
+    /// The settings page is drawn whole on a console just tall enough for
+    /// it: the header, every setting with what it comes to, what this build
+    /// lacks quiet, the one chosen marked, what it does, the keys and the
+    /// credits. On a taller console empty rows follow the settings, as many
+    /// as it has rows more, and the rest is as it was.
     #[test]
     fn draws_the_settings_page() {
-        let lines = render(&screen(), 81, 40, &PLAIN);
+        let lines = render(&screen(), 81, 28, &PLAIN);
         assert_eq!(lines.join("\n"), DRAWN);
+        let drawn: Vec<&str> = DRAWN.lines().collect();
+        let tall = render(&screen(), 81, 40, &PLAIN);
+        assert_eq!(tall.len(), 39);
+        assert_eq!(tall[..19], drawn[..19]);
+        let empty = format!("│{}│", " ".repeat(78));
+        assert!(tall[19..31].iter().all(|line| *line == empty), "{tall:#?}");
+        assert_eq!(tall[31..], drawn[19..]);
     }
 
-    /// Every line of `screen` is the frame's width at every width a frame
-    /// takes, coloured or not, and keeps to the glyphs every console font
+    /// On a console 160 columns wide and 50 rows high the settings page is
+    /// as wide and as tall as the console allows: every line 159 columns,
+    /// 49 of them, what each setting comes to and the keys' hint on the
+    /// frame's right edge, the settings followed by empty rows, and the
+    /// keys and the credits on the console's last rows.
+    #[test]
+    fn fills_a_wide_tall_console() {
+        let lines = render(&screen(), 160, 50, &PLAIN);
+        assert_eq!(lines.len(), 49);
+        for line in &lines {
+            assert_eq!(visible_width(line), 159, "{line}");
+        }
+        let starts = |at: usize, text: &str| assert!(lines[at].starts_with(text), "{}", lines[at]);
+        let ends = |at: usize, text: &str| assert!(lines[at].ends_with(text), "{}", lines[at]);
+        ends(1, " 1.0.2.1 · Xbox Series X │");
+        ends(13, " 2560x1440 for this display │");
+        starts(18, "│   pipelines ");
+        let empty = format!("│{}│", " ".repeat(157));
+        assert!(
+            lines[19..42].iter().all(|line| *line == empty),
+            "{lines:#?}"
+        );
+        starts(43, "│ Fullscreen sends frames");
+        starts(45, "│ Enter play · Esc quit");
+        ends(45, " arrows choose and change │");
+        ends(47, " Made with ♥ in Sri Lanka │");
+        starts(48, "╰");
+    }
+
+    /// Every line of `screen` is the frame's width at each width [`widths`]
+    /// gives, coloured or not, and keeps to the glyphs every console font
     /// has once drawn in the square set.
     fn aligned(screen: &Screen) {
-        for width in NARROWEST..=WIDEST {
+        for width in widths() {
             for palette in [&COLOURED, &PLAIN] {
                 for line in &render(screen, width + 1, 60, palette) {
                     assert_eq!(visible_width(line), width, "{width}: {line}");
@@ -797,9 +847,10 @@ mod tests {
     }
 
     /// Every word of every setting, its value and what it comes to, and of
-    /// what the row chosen does, is on the screen at every width, framed or
-    /// compact, as is every word of each log's row and of what opening the
-    /// one chosen does: text wraps and is never cut.
+    /// what the row chosen does, is on the screen at each width
+    /// [`drawn_whole`] draws, framed or compact, as is every word of each
+    /// log's row and of what opening the one chosen does: text wraps and is
+    /// never cut.
     #[test]
     fn never_cuts() {
         let mut screen = screen();
@@ -823,65 +874,103 @@ mod tests {
         }
     }
 
+    /// The lines `screen`'s sheet of `parts` takes at its own height in a
+    /// frame 80 columns wide, its credits shown when `credits`.
+    fn own_height(screen: &Screen, parts: Parts, credits: bool) -> usize {
+        super::sheet(screen, parts, 76, 0)
+            .credits(credits)
+            .framed(81, &PLAIN)
+            .len()
+    }
+
     /// A console too narrow for a frame gets the compact form, unframed and
-    /// clear of its last column, on every page; a low one loses the frame's
-    /// credits first, keeping its plain bottom edge, then the header, then
-    /// what the row does, and keeps the settings or the logs, and the keys.
+    /// clear of its last column, on every page. A framed screen fills every
+    /// row of the console but its last, at every height, on the settings,
+    /// the saves and the log page: a console too low for the whole frame
+    /// loses its credits first, keeping its plain bottom edge, then the
+    /// header, then what the row does, and keeps the settings, the saves
+    /// page's actions or the logs, and the keys, then only the row chosen
+    /// and the keys, cut below the least of them; a taller console grows
+    /// the page's list by empty rows, so that the keys and the frame's end
+    /// sit on its last rows.
     #[test]
     fn fits_the_console() {
         let logged = logged(screen());
+        let mut saves = screen();
+        saves.page = Page::Saves;
         let screen = screen();
         for columns in 30..=64 {
-            for line in render(&screen, columns, 60, &COLOURED)
+            for line in [&screen, &saves, &logged]
                 .into_iter()
-                .chain(render(&logged, columns, 60, &COLOURED))
+                .flat_map(|page| render(page, columns, 60, &COLOURED))
             {
                 assert!(visible_width(&line) < columns, "{columns}: {line}");
                 assert!(!line.contains('│') && !line.contains('╭'), "{line}");
             }
         }
-        let credited = |lines: &[String]| lines.iter().any(|line| line.contains("Released under"));
-        let full = render(&screen, 81, 40, &PLAIN);
-        assert_eq!(full.len(), 27);
-        assert!(credited(&full));
-        let whole = render(&screen, 81, 27, &PLAIN);
-        assert_eq!(whole.len(), 25);
-        assert!(!credited(&whole));
-        assert_eq!(whole[..24], full[..24]);
-        assert_eq!(whole.last(), full.last());
-        let lower = render(&screen, 81, 25, &PLAIN);
-        assert_eq!(lower.len(), 20);
-        assert!(!lower.iter().any(|line| line.contains("graphics  ")));
-        assert!(lower.iter().any(|line| line.contains("laptop's panel")));
-        assert!(!credited(&lower));
-        let bare = render(&screen, 81, 20, &PLAIN);
-        assert_eq!(bare.len(), 17);
-        assert!(bare.iter().any(|line| line.contains("pipelines")));
-        assert!(bare.iter().any(|line| line.contains("Enter play")));
-        let least = render(&screen, 81, 9, &PLAIN);
-        assert_eq!(least.len(), 7);
-        assert!(least.iter().any(|line| line.contains("< fullscreen >")));
-        let full = render(&logged, 81, 40, &PLAIN);
-        assert!(full.iter().any(|line| line.contains(r"Ravana\logs")));
-        let whole = render(&logged, 81, full.len(), &PLAIN);
-        assert_eq!(whole.len(), full.len() - 2);
-        assert!(whole.iter().any(|line| line.contains(r"Ravana\logs")));
-        assert!(!credited(&whole));
-        let lower = render(&logged, 81, whole.len(), &PLAIN);
-        assert_eq!(lower.len(), whole.len() - 2);
-        assert!(!lower.iter().any(|line| line.contains(r"Ravana\logs")));
-        assert!(lower.iter().any(|line| line.contains("in Notepad")));
-        let bare = render(&logged, 81, lower.len(), &PLAIN);
-        assert!(!bare.iter().any(|line| line.contains("in Notepad")));
-        assert!(
-            bare.iter()
-                .any(|line| line.contains("open the logs folder"))
-        );
-        assert!(bare.iter().any(|line| line.contains("Enter open")));
-        let least = render(&logged, 81, bare.len(), &PLAIN);
-        assert_eq!(least.len(), 7);
-        assert!(least.iter().any(|line| line.contains("» open today")));
-        assert!(!least.iter().any(|line| line.contains("logs folder")));
+        let pages = [
+            (
+                &screen,
+                [
+                    "graphics  ",
+                    "laptop's panel",
+                    "pipelines",
+                    "< fullscreen >",
+                ],
+                "Enter play",
+            ),
+            (
+                &saves,
+                [
+                    "backups   ",
+                    "Copies the game's saves",
+                    "open the saves folder",
+                    "» back up the saves now",
+                ],
+                "Enter do",
+            ),
+            (
+                &logged,
+                [
+                    r"Ravana\logs",
+                    "in Notepad",
+                    "open the logs folder",
+                    "» open today",
+                ],
+                "Enter open",
+            ),
+        ];
+        for (page, [header, about, list, chosen], keys) in pages {
+            let forms = [
+                own_height(page, Parts::All, true),
+                own_height(page, Parts::All, false),
+                own_height(page, Parts::Lower, false),
+                own_height(page, Parts::Bare, false),
+                own_height(page, Parts::Least, false),
+            ];
+            assert_eq!(forms[4], 7);
+            let least = render(page, 81, forms[4] + 1, &PLAIN);
+            for rows in 2..=60 {
+                let lines = render(page, 81, rows, &PLAIN);
+                assert_eq!(lines.len(), rows - 1, "{rows}: {lines:#?}");
+                let shows = |text: &str| lines.iter().any(|line| line.contains(text));
+                let Some(form) = forms.iter().position(|&height| height < rows) else {
+                    assert_eq!(lines, least[..rows - 1], "{rows}");
+                    continue;
+                };
+                assert_eq!(shows("Released under"), form == 0, "{rows}");
+                assert_eq!(shows(header), form < 2, "{rows}: {header}");
+                assert_eq!(shows(about), form < 3, "{rows}: {about}");
+                assert_eq!(shows(list), form < 4, "{rows}: {list}");
+                assert!(shows(chosen) && shows(keys), "{rows}: {lines:#?}");
+                let ending = if form == 0 { 4 } else { 2 };
+                assert!(
+                    lines[rows - 1 - ending].contains(keys),
+                    "{rows}: {lines:#?}"
+                );
+                assert!(lines[rows - 2].starts_with('╰'), "{rows}: {lines:#?}");
+            }
+        }
     }
 
     /// The log page lists the newest logs by when they were written, with

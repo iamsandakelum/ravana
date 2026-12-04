@@ -19,8 +19,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::panel::{
-    self, BRAND, FIELD, Glyphs, LABEL, LOWEST, Mark, NAME_TEXT, Palette, Piece, ROW_FIXED, Redraw,
-    Surface,
+    self, BRAND, FIELD, Glyphs, LABEL, LOWEST, Mark, NAME_TEXT, Palette, Piece, Redraw, Surface,
 };
 pub use crate::panel::{EMPTY, FILLED, Tone, bytes, duration, grouped};
 use crate::sheet::{Row, Sheet};
@@ -1101,7 +1100,7 @@ fn stage_row(
     now: Instant,
 ) -> String {
     let (mark, graphic, text) = stage.words(rate, now);
-    let cells = inner.saturating_sub(ROW_FIXED);
+    let cells = panel::graphic_cells(inner);
     let drawn = match graphic {
         Graphic::Bar(fraction) => panel::bar(fraction, cells, mark.tone(), view.palette),
         Graphic::Sweep => sweep(cells, view.tick, mark.tone(), view.palette),
@@ -1132,7 +1131,7 @@ fn live(row: &Row, inner: usize, palette: &Palette) -> Vec<String> {
             text,
             more,
         } => {
-            let cells = inner.saturating_sub(ROW_FIXED);
+            let cells = panel::graphic_cells(inner);
             let graphic = bar.map(|(fraction, tone)| panel::bar(fraction, cells, tone, palette));
             let mut lines = vec![panel::status_row(
                 *mark,
@@ -1680,7 +1679,7 @@ mod tests {
             })
             .collect();
         for rows in 1..=40 {
-            for columns in [1, 30, 64, 65, 81, 120] {
+            for columns in [1, 30, 64, 65, 81, 120, WIDEST] {
                 let lines = drawn(&shared, columns, rows, &COLOURED);
                 assert!(lines.len() < rows.max(2), "{columns}x{rows}: {lines:#?}");
                 for line in &lines {
