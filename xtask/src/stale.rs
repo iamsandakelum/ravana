@@ -8,7 +8,7 @@
 
 mod dead;
 mod deps;
-mod orphans;
+pub(crate) mod orphans;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
