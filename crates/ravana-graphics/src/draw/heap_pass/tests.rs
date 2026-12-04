@@ -1,14 +1,14 @@
 //! Spec 05 3.13 step 2, 3.16 and 3.17.1 through a title view heap: slots
 //! made showing textures queued, others taken out, tables' reads taking
 //! them out and the title's writes soon after waiting 8 frames; sampler
-//! heaps keep nothing.
+//! heaps keep nothing; and spec 06 3.20's slots held back without room.
 
 use std::ffi::c_void;
 
 use windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap;
 use windows::core::Interface;
 
-use super::{forget_heap, nulled, slot_made, state_of, table_slot};
+use super::{forget_heap, hold_back, nulled, refused, slot_made, state_of, table_slot};
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::view::TitleView;
 use crate::object::{Object, S_OK, release};
@@ -127,4 +127,21 @@ fn queues_texture_slots() {
     forget_heap(heap);
     assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
     assert_eq!(unsafe { release::<DescriptorHeap>(samplers) }, 0);
+}
+
+/// Spec 06 3.20 with no room: slots are held back 4,000 frames over the
+/// milliseconds since the last pass, from 16 to 256; with room nothing is
+/// refused, and without it only a slot whose texture has its copy is
+/// refreshed, while copies are refreshed when full.
+#[test]
+fn holds_slots_back_without_room() {
+    assert_eq!(hold_back(0), 256);
+    assert_eq!(hold_back(16), 250);
+    assert_eq!(hold_back(100), 40);
+    assert_eq!(hold_back(1_000), 16);
+    assert!(!refused(true, false, true));
+    assert!(!refused(true, true, false));
+    assert!(!refused(false, true, true));
+    assert!(refused(false, true, false));
+    assert!(refused(false, false, true));
 }
