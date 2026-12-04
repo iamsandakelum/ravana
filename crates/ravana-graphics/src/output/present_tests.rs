@@ -1,7 +1,9 @@
 //! The presenter on the card: a swap chain made in a window at its client
-//! size, resized when the window or the picture's format changes, and a
-//! picture of no format the flip model shows left unshown.
+//! size, resized when the window or the picture's format changes, a
+//! picture of no format the flip model shows left unshown, and the title's
+//! presents shown through their PC copies.
 
+use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -15,12 +17,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
     WINDOW_EX_STYLE, WS_POPUP,
 };
-use windows::core::w;
+use windows::core::{Interface, w};
 
 use super::draw::Shown;
 use super::present::{self, InterfacePlane, Picture};
 use crate::host::Host;
 use crate::queue::Present;
+use crate::resource::copies::{Ask, copy_of};
+use crate::resource::formats::ResourceDescription;
+use crate::resource::objects::create_at;
 
 /// One presenter test at a time on the card.
 static TURN: Mutex<()> = Mutex::new(());
@@ -115,7 +120,8 @@ fn picture(host: &Host, size: (u32, u32), format: u32) -> Picture {
 /// window resizes it, and so does a picture of another family, and one
 /// with an interface plane, shown in bytes; a picture of a format no back
 /// buffer shows is not shown and changes nothing, nor is any picture while
-/// the window has no client area, as when minimised, until it has one.
+/// the window has no client area, as when minimised, until it has one; and
+/// the title's presents show through their PC copies.
 #[test]
 fn presents_into_the_window() {
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -157,8 +163,80 @@ fn presents_into_the_window() {
     resize(shown, (80, 60));
     assert!(present::show(&bytes));
     assert_eq!(present::chain(), Some((80, 60, 28)));
+    shows_presents_through_copies();
     let handle = HWND(std::ptr::with_exposed_provenance_mut(shown));
     unsafe { DestroyWindow(handle) }.unwrap();
+}
+
+/// A title texture of `size` in `format` made at title address `address`,
+/// with no PC copy yet: the object, as an address.
+fn title_texture(address: u64, size: (u64, u32), format: u32) -> usize {
+    let description = ResourceDescription {
+        dimension: 3,
+        width: size.0,
+        height: size.1,
+        depth_or_array: 1,
+        mips: 1,
+        format,
+        samples: 1,
+        ..ResourceDescription::default()
+    };
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            address,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, 0);
+    out.expose_provenance()
+}
+
+/// Releases the title object at `object` through its own table; the
+/// count left.
+fn release(object: usize) -> u32 {
+    let this = std::ptr::with_exposed_provenance_mut::<c_void>(object);
+    let table = unsafe { this.cast::<*const usize>().read() };
+    let slot = unsafe { table.wrapping_add(2).read() };
+    let release = unsafe {
+        std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void) -> u32>(slot)
+    };
+    unsafe { release(this) }
+}
+
+/// Spec 04 3.11.1 through the hook, in the presenter test's window: a
+/// present whose base has no PC copy shows nothing; once the copy is made
+/// the present shows it, the swap chain taking the copy's family, and an
+/// interface plane with a copy of its own is drawn over it in bytes.
+fn shows_presents_through_copies() {
+    ravana_sys::probe::install();
+    let base = title_texture(0x7730_0000_0000, (40, 30), 87);
+    let interface = title_texture(0x7730_0010_0000, (40, 30), 28);
+    let alone = Present {
+        frame: 9,
+        base: Some(base),
+        overlay: None,
+        parameters: 0,
+    };
+    assert!(!present::show_present(&alone));
+    assert!(unsafe { copy_of(base, Ask::Make) }.is_some());
+    assert!(present::show_present(&alone));
+    assert_eq!(present::chain(), Some((80, 60, 87)));
+    assert!(unsafe { copy_of(interface, Ask::Make) }.is_some());
+    let both = Present {
+        frame: 10,
+        overlay: Some(interface),
+        ..alone
+    };
+    assert!(present::show_present(&both));
+    assert_eq!(present::chain(), Some((80, 60, 28)));
+    assert_eq!(release(base), 0);
+    assert_eq!(release(interface), 0);
 }
 
 /// Spec 04 3.11.1: until the title's resources have PC copies a present

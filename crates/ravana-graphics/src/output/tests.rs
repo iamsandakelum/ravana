@@ -103,18 +103,23 @@ fn record(window: usize, text: &str) -> bool {
     true
 }
 
-/// Spec 04 3.11.7: the caption is the window's own text, then the frame
-/// rate without decimals, the milliseconds a frame with one and the draws
-/// a frame, 0 while nothing gives them; parked captions are set by the
-/// caption thread, the newest replacing one not yet set.
+/// Spec 04 3.11.7 in the old runtime's form: the caption is the title's
+/// name and Ravana's, then the frame rate without decimals, the
+/// milliseconds a frame with one and the draws a frame, 0 while nothing
+/// gives them; parked captions are set by the caption thread, the newest
+/// replacing one not yet set.
 #[test]
 fn sets_the_caption_from_its_thread() {
     assert_eq!(
-        caption("Game", 24.4, 41.0, 1234.4),
-        "Game | Ravana (24 fps, 41.0 ms/frame 1234 draws/frame)"
+        caption(30.0, 33.3, 3408.0),
+        "Americas | Ravana (30 fps, 33.3 ms/frame 3408 draws/frame)"
     );
     assert_eq!(
-        caption("Americas", 30.0, 33.3, 0.0),
+        caption(24.4, 41.0, 1234.4),
+        "Americas | Ravana (24 fps, 41.0 ms/frame 1234 draws/frame)"
+    );
+    assert_eq!(
+        caption(30.0, 33.3, 0.0),
         "Americas | Ravana (30 fps, 33.3 ms/frame 0 draws/frame)"
     );
     let window = 0x5A0;
@@ -128,10 +133,9 @@ fn sets_the_caption_from_its_thread() {
     let set = SET.lock().unwrap().clone();
     assert_eq!(set.len(), 1);
     assert_eq!(set[0].0, window);
-    assert!(
-        set[0]
-            .1
-            .ends_with(" | Ravana (25 fps, 40.0 ms/frame 20 draws/frame)")
+    assert_eq!(
+        set[0].1,
+        "Americas | Ravana (25 fps, 40.0 ms/frame 20 draws/frame)"
     );
 }
 

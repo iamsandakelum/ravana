@@ -4,7 +4,9 @@
 //! a frame cost, then the line each other part of the runtime gives for
 //! the second, with its longer line every five seconds; and the window's
 //! caption follows the frame rate. The lines are written as the old
-//! runtime's heartbeat is, a message and named figures.
+//! runtime's heartbeat is, a message and named figures. Every present the
+//! title makes is counted, whether a picture shows or not, so the frame
+//! rate is the title's own.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -61,6 +63,60 @@ static FIGURES: Mutex<Option<FigureSource>> = Mutex::new(None);
 
 /// The parts that speak after the frame rate, in the order they asked.
 static SPEAKERS: Mutex<Vec<Speaker>> = Mutex::new(Vec::new());
+
+/// The frame rate taken before the meter has measured one.
+pub const FIRST_RATE: f64 = 30.0;
+
+/// The title's presents as they are counted: the meter, the last present,
+/// for the gaps the launcher's live panel is given, and the frame rate the
+/// meter last measured.
+#[derive(Debug)]
+struct Counted {
+    /// The meter.
+    meter: Meter,
+    /// The last present.
+    last: Option<Instant>,
+    /// The frame rate last measured.
+    rate: f64,
+}
+
+/// The title's presents counted so far.
+static COUNTED: Mutex<Option<Counted>> = Mutex::new(None);
+
+/// Counts a present the title made at `now` in the meter and the
+/// launcher's live panel's vitals; once a second has passed the meter
+/// speaks, the caption of `window` (an address; 0 for none) following it.
+pub fn count(now: Instant, window: usize) {
+    let spoken = {
+        let mut counted = COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
+        let counted = counted.get_or_insert_with(|| Counted {
+            meter: Meter::new(now),
+            last: None,
+            rate: FIRST_RATE,
+        });
+        let gap = counted.last.replace(now).map(|last| {
+            u32::try_from(now.saturating_duration_since(last).as_micros()).unwrap_or(u32::MAX)
+        });
+        ravana_core::vitals::presented(gap);
+        let spoken = counted.meter.present(now);
+        if let Some(second) = &spoken {
+            counted.rate = second.fps();
+        }
+        spoken
+    };
+    if let Some(second) = spoken {
+        speak(&second, window);
+    }
+}
+
+/// The frame rate the meter last measured, [`FIRST_RATE`] before it has.
+pub fn rate() -> f64 {
+    COUNTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map_or(FIRST_RATE, |counted| counted.rate)
+}
 
 /// Sets what gives the frame-rate line's figures.
 pub fn set_figures(source: FigureSource) {

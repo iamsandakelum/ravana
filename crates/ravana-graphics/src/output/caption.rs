@@ -1,8 +1,10 @@
-//! The window's caption while frames are counted (spec 04 3.11.7): the
-//! window's own text, read once without a message to its thread, then the
-//! frame rate, the milliseconds a frame takes and the draws a frame. The
-//! newest caption waits in one slot; a thread started once looks every
-//! 100 ms and sets it, so a present never waits on the window's thread.
+//! The window's caption (spec 04 3.11.7): the title's name and Ravana's,
+//! `Americas | Ravana`, as the window is given, then once frames are
+//! counted the frame rate, the milliseconds a frame takes and the draws a
+//! frame after them, as the old runtime shows them; the name is fixed, not
+//! read from the window, whose own text is the title's. The newest caption
+//! waits in one slot; a thread started once looks every 100 ms and sets
+//! it, so a present never waits on the window's thread.
 
 use std::sync::{Mutex, Once, PoisonError};
 use std::time::Duration;
@@ -19,19 +21,26 @@ const POLL: Duration = Duration::from_millis(100);
 /// was set.
 pub type Setter = fn(usize, &str) -> bool;
 
+/// The caption's name: the title's and Ravana's.
+const NAME: &str = "Americas | Ravana";
+
 /// The newest caption not yet set, with its window.
 static PENDING: Mutex<Option<(usize, String)>> = Mutex::new(None);
-
-/// The newest window's own text, read once.
-static OWN: Mutex<Option<(usize, String)>> = Mutex::new(None);
 
 /// What sets the captions in place of `SetWindowTextW`, once one is given.
 static SETTER: Mutex<Option<Setter>> = Mutex::new(None);
 
-/// The caption of a window whose own text is `own`, at `fps` frames a
-/// second, `milliseconds` a frame and `draws` draws a frame.
-pub fn caption(own: &str, fps: f64, milliseconds: f64, draws: f64) -> String {
-    format!("{own} | Ravana ({fps:.0} fps, {milliseconds:.1} ms/frame {draws:.0} draws/frame)")
+/// The caption at `fps` frames a second, `milliseconds` a frame and
+/// `draws` draws a frame.
+pub fn caption(fps: f64, milliseconds: f64, draws: f64) -> String {
+    format!("{NAME} ({fps:.0} fps, {milliseconds:.1} ms/frame {draws:.0} draws/frame)")
+}
+
+/// Parks the caption's name alone for `window`, an address, as it is
+/// given, before any frame is counted.
+pub fn name(window: usize) {
+    *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some((window, NAME.to_owned()));
+    start();
 }
 
 /// Gives what sets the captions from the caption thread in place of
@@ -43,23 +52,9 @@ pub fn set_setter(setter: Setter) {
 /// Parks the caption of `window`, an address, for the figures, in place of
 /// any caption not yet set; the caption thread sets it.
 pub fn park(window: usize, fps: f64, milliseconds: f64, draws: f64) {
-    let text = caption(&own_text(window), fps, milliseconds, draws);
+    let text = caption(fps, milliseconds, draws);
     *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some((window, text));
     start();
-}
-
-/// The own text of `window`, read the first time it is asked for, before
-/// any caption of ours replaces it.
-fn own_text(window: usize) -> String {
-    let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
-    match &*own {
-        Some((known, text)) if *known == window => text.clone(),
-        _ => {
-            let text = ravana_sys::window::text(window);
-            *own = Some((window, text.clone()));
-            text
-        }
-    }
 }
 
 /// Starts the caption thread, once.
