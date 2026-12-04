@@ -24,7 +24,7 @@ use super::factory::{self, Buffer, Kind};
 use super::pieces;
 use crate::host::Host;
 use crate::list::host::HostList;
-use crate::output::costs::{self, Cost};
+use crate::output::costs::{self, Cost, Part};
 
 /// The bytes of the results area: one word per piece compared.
 const RESULTS: u64 = 1 << 20;
@@ -109,8 +109,11 @@ fn pass(copy: &Copy, mode: u32, (first, count): (u64, u64), result: u64) -> Pass
 /// Before a submission's lists: the touched copies' changes sent, their
 /// pieces hashed anew, and the copies first declared written given
 /// hashes and hashed whole; the plan of what to compare after the lists.
+/// The send, the hashing and the snapshots are each counted as their
+/// part of preparing.
 pub fn before(host: &Host) -> Plan {
     let declared = std::mem::take(&mut *DECLARED.lock().unwrap_or_else(PoisonError::into_inner));
+    let hashing = Instant::now();
     let mut whole = Vec::new();
     for (copy, _, _) in declared.iter().filter(|(copy, _, _)| copy.card().is_some()) {
         if let Some((_, true)) = copy.hash_buffer(host)
@@ -121,9 +124,12 @@ pub fn before(host: &Host) -> Plan {
             whole.push(Arc::clone(copy));
         }
     }
+    costs::add_part(Part::Rehash, hashing.elapsed());
     let sending = Instant::now();
     let sent = super::card::send(host);
     costs::add(Cost::Copies, sending.elapsed(), 0);
+    costs::add_part(Part::Send, sending.elapsed());
+    let rehashing = Instant::now();
     let mut rehash: Vec<Ranges> = Vec::new();
     for (copy, runs) in sent {
         if copy.hash_buffer_made().is_some() && !whole.iter().any(|known| Arc::ptr_eq(known, &copy))
@@ -151,14 +157,17 @@ pub fn before(host: &Host) -> Plan {
             }
         });
     }
+    costs::add_part(Part::Rehash, rehashing.elapsed());
     let mut plan = Plan::default();
     let (sided, alone): (Vec<_>, Vec<_>) = declared
         .into_iter()
         .partition(|(copy, _, _)| copy.card().is_some());
+    let snapping = Instant::now();
     for (copy, from, to) in alone {
         let held = copy.held(from, to);
         plan.snapshots.push((copy, from, held));
     }
+    costs::add_part(Part::Snapshots, snapping.elapsed());
     for (copy, from, to) in sided {
         match plan
             .declared

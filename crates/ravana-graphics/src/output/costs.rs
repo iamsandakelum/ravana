@@ -7,10 +7,11 @@
 //! frame: the staging of uploads a submission waited for, the work queues
 //! held for signals, and the draws and dispatches held for their
 //! pipelines. Each is counted where it happens and taken by the line once
-//! a second.
+//! a second. The preparing is told again in its parts, on a line of its
+//! own, so a slow frame names what the submitting thread spent it on.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::meter::Figures;
 
@@ -37,29 +38,87 @@ pub enum Cost {
 /// The kinds counted.
 const KINDS: usize = 7;
 
+/// A part of a submission's preparing, on the submitting thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// The sweep of the card's room.
+    Sweep,
+    /// The write log asked about what the lists bring up to date, and its
+    /// standing answer ended.
+    WatchAsk,
+    /// Copies brought up to date from title memory.
+    Refresh,
+    /// The title's own copies of its memory.
+    TitleCopies,
+    /// Fills and expansions the lists asked for.
+    Fills,
+    /// The descriptor records' rounds, waited for, or run here when they
+    /// are not aside.
+    RoundWait,
+    /// What changed on PC sides sent to card sides.
+    Send,
+    /// Pieces hashed anew after the send, and copies first declared
+    /// written hashed whole.
+    Rehash,
+    /// The declared ranges of copies without card sides kept as they were.
+    Snapshots,
+    /// The lead-in lists, with their uploads staged.
+    LeadIns,
+    /// Slots made again for textures that came in or stood in.
+    Remakes,
+}
+
+/// The parts counted.
+pub const PARTS: usize = 11;
+
 /// Microseconds counted of each kind since the last take.
 static MICROS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 
 /// Bytes counted of each kind since the last take.
 static BYTES: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 
+/// Microseconds counted of each part of preparing since the last take.
+static PART_MICROS: [AtomicU64; PARTS] = [const { AtomicU64::new(0) }; PARTS];
+
 /// The indirect executions recorded as of the last take.
 static INDIRECT_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// `elapsed` in whole microseconds.
+fn micros(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+}
 
 /// Counts `elapsed` and `bytes` of `cost`.
 pub fn add(cost: Cost, elapsed: Duration, bytes: u64) {
     let at = cost as usize;
-    let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-    if micros != 0 {
-        MICROS[at].fetch_add(micros, Ordering::Relaxed);
+    let spent = micros(elapsed);
+    if spent != 0 {
+        MICROS[at].fetch_add(spent, Ordering::Relaxed);
     }
     if bytes != 0 {
         BYTES[at].fetch_add(bytes, Ordering::Relaxed);
     }
 }
 
+/// Counts `elapsed` of preparing's `part`.
+pub fn add_part(part: Part, elapsed: Duration) {
+    let spent = micros(elapsed);
+    if spent != 0 {
+        PART_MICROS[part as usize].fetch_add(spent, Ordering::Relaxed);
+    }
+}
+
+/// Runs `work`, counting its time as preparing's `part`; its result.
+pub fn timed<T>(part: Part, work: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = work();
+    add_part(part, started.elapsed());
+    result
+}
+
 /// The microseconds and bytes of each kind counted between two takes, in
-/// the order of [`Cost`], and the indirect executions recorded between
+/// the order of [`Cost`], the microseconds of each part of preparing, in
+/// the order of [`Part`], and the indirect executions recorded between
 /// them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Taken {
@@ -67,6 +126,8 @@ pub struct Taken {
     pub micros: [u64; KINDS],
     /// Bytes of each kind.
     pub bytes: [u64; KINDS],
+    /// Microseconds of each part of preparing.
+    pub parts: [u64; PARTS],
     /// Indirect executions.
     pub indirect: u64,
 }
@@ -74,13 +135,11 @@ pub struct Taken {
 /// What was counted since the last take, the counts starting again.
 pub fn take() -> Taken {
     let indirect = crate::draw::run::indirect_executions();
+    let swap = |count: &AtomicU64| count.swap(0, Ordering::Relaxed);
     Taken {
-        micros: MICROS
-            .each_ref()
-            .map(|count| count.swap(0, Ordering::Relaxed)),
-        bytes: BYTES
-            .each_ref()
-            .map(|count| count.swap(0, Ordering::Relaxed)),
+        micros: MICROS.each_ref().map(swap),
+        bytes: BYTES.each_ref().map(swap),
+        parts: PART_MICROS.each_ref().map(swap),
         indirect: indirect.saturating_sub(INDIRECT_TAKEN.swap(indirect, Ordering::Relaxed)),
     }
 }
@@ -104,13 +163,13 @@ impl Taken {
         )
     }
 
-    /// Fills the cost figures of `figures` for `frames` frames: preparing,
-    /// copies, textures, the card, copying back, the indirect executions
-    /// and what held a frame, uploads by their staging, signals and
-    /// pipelines, each a frame.
+    /// Fills the cost figures of `figures` for `frames` frames: preparing
+    /// and its parts, copies, textures, the card, copying back, the
+    /// indirect executions and what held a frame, uploads by their
+    /// staging, signals and pipelines, each a frame.
     #[expect(
         clippy::cast_precision_loss,
-        reason = "a second's indirect executions are far below 2^52"
+        reason = "a second's microseconds and indirect executions are far below 2^52"
     )]
     pub fn fill(&self, figures: &mut Figures, frames: u64) {
         figures.preparing = self.per_frame(Cost::Preparing, frames).0;
@@ -123,10 +182,13 @@ impl Taken {
             self.per_frame(Cost::SignalHold, frames).0,
             self.per_frame(Cost::PipelineHold, frames).0,
         );
-        figures.indirect = if frames == 0 {
-            0.0
-        } else {
-            self.indirect as f64 / frames as f64
-        };
+        if frames == 0 {
+            figures.parts = [0.0; PARTS];
+            figures.indirect = 0.0;
+            return;
+        }
+        let frames = frames as f64;
+        figures.parts = self.parts.map(|micros| micros as f64 / 1_000.0 / frames);
+        figures.indirect = self.indirect as f64 / frames;
     }
 }
