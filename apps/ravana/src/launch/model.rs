@@ -130,13 +130,14 @@ impl Row {
     /// Whether a start on `runtime` honours the setting: no runtime has
     /// DLSS yet, so neither its settings nor the presets built on them
     /// count; only the fresh runtime takes the frame rate, and only the
-    /// other one textures and the dark areas' light.
+    /// other one textures, the dark areas' light and pipelines built before
+    /// play, as the fresh one builds none ahead.
     pub(crate) const fn honoured(self, runtime: Runtime) -> bool {
         match self {
             Self::Preset | Self::Upscaling | Self::FrameGeneration => false,
             Self::FrameRate => matches!(runtime, Runtime::Fresh),
-            Self::Textures | Self::DarkAreas => matches!(runtime, Runtime::Old),
-            Self::Display | Self::Output | Self::CardMemory | Self::Console | Self::Warm => true,
+            Self::Textures | Self::DarkAreas | Self::Warm => matches!(runtime, Runtime::Old),
+            Self::Display | Self::Output | Self::CardMemory | Self::Console => true,
         }
     }
 }
@@ -658,9 +659,10 @@ pub(crate) mod tests {
     }
 
     /// What no runtime takes yet reads so and never changes; the frame
-    /// rate is honoured only on the fresh runtime, textures and dark areas
-    /// only on the other, and a borderless window, which this build's
-    /// fullscreen already is, is shown as stored but not offered.
+    /// rate is honoured only on the fresh runtime, textures, dark areas and
+    /// pipelines built before play only on the other, and a borderless
+    /// window, which this build's fullscreen already is, is shown as stored
+    /// but not offered.
     #[test]
     fn honours_what_the_runtime_takes() {
         let pc = laptop();
@@ -683,11 +685,21 @@ pub(crate) mod tests {
         assert_eq!(shown(Row::Textures, &config, fresh).note, NOT_YET);
         assert_eq!(shown(Row::DarkAreas, &config, fresh).note, NOT_YET);
         assert_eq!(shown(Row::Display, &config, old).note, NOT_YET);
+        assert!(Row::Warm.honoured(Runtime::Old));
+        assert!(!Row::Warm.honoured(Runtime::Fresh));
+        assert_eq!(shown(Row::Warm, &config, old).note, "");
+        let warm = shown(Row::Warm, &config, fresh);
+        assert_eq!(
+            (warm.value.as_str(), warm.note.as_str()),
+            ("built before play", NOT_YET)
+        );
         let before = config.clone();
         for row in [Row::Upscaling, Row::FrameGeneration, Row::FrameRate] {
             assert_eq!(step(row, &mut config, old, false), NONE, "{row:?}");
         }
         assert_eq!(step(Row::Textures, &mut config, fresh, false), NONE);
+        assert_eq!(step(Row::Warm, &mut config, fresh, false), NONE);
+        assert_eq!(step(Row::Warm, &mut config, fresh, true), NONE);
         assert_eq!(config, before);
         let changes = step(Row::Display, &mut config, old, false);
         assert_eq!(config.display, DisplayMode::Fullscreen);
@@ -731,7 +743,8 @@ pub(crate) mod tests {
     }
 
     /// Reset puts back what this build honours and keeps the rest as the
-    /// file holds it.
+    /// file holds it: on the fresh runtime, pipelines built before play
+    /// among them.
     #[test]
     fn reset_keeps_what_this_build_lacks() {
         let mut config = config(PathBuf::from("home"));
@@ -751,8 +764,14 @@ pub(crate) mod tests {
         assert_eq!(config.graphics.texture_detail, TextureDetail::Auto);
         assert_eq!(config.console, Console::SeriesX);
         assert!(config.warm);
-        reset(&mut config, Runtime::Fresh);
+        config.warm = false;
+        config.graphics.texture_detail = TextureDetail::All;
+        let fresh = reset(&mut config, Runtime::Fresh);
         assert_eq!(config.frame_rate, FrameRate::Thirty);
+        assert!(!config.warm);
+        assert_eq!(config.graphics.texture_detail, TextureDetail::All);
+        assert_eq!(fresh.len(), 5);
+        assert!(fresh.iter().all(|change| change.key != "warm"));
     }
 
     /// Every change the screen makes, written to `ravana.toml` and read
