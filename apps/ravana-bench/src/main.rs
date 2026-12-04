@@ -6,7 +6,8 @@
 //! reference's cache in `[reference cache]`; `ravana-bench fuzz <game
 //! folder>`, damaged copies of them; and `ravana-bench probe <folder>`,
 //! every DXIL program there run on the card for what it stores or how long
-//! it takes.
+//! it takes; and `ravana-bench shots`, the pictures of a run judged against
+//! a baseline run's by the rules of plan 3.3.
 
 #![allow(
     clippy::print_stdout,
@@ -19,8 +20,10 @@ mod fuzz;
 mod guards;
 mod lowering;
 mod memory;
+mod picture;
 mod probe;
 mod rate;
+mod shots;
 mod tracking;
 
 use std::process::ExitCode;
@@ -38,9 +41,10 @@ fn main() -> ExitCode {
         ),
         Some("fuzz") if args.len() == 2 => fuzz::run(std::path::Path::new(&args[1])),
         Some("probe") if args.len() == 2 => probe::run(std::path::Path::new(&args[1])),
+        Some("shots") => shots::run(&args[1..]),
         _ => {
             eprintln!(
-                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench corpus <game folder> [reference cache] | ravana-bench fuzz <game folder> | ravana-bench probe <folder>"
+                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench corpus <game folder> [reference cache] | ravana-bench fuzz <game folder> | ravana-bench probe <folder> | ravana-bench shots <kind> <baseline folder> <candidate folder> [options]"
             );
             return ExitCode::FAILURE;
         }
