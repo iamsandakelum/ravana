@@ -118,6 +118,15 @@ pub fn range(flags: u64) -> (usize, usize) {
     (FOUR_GIB, top - 1)
 }
 
+/// What a 32-bit request no run below 4 GiB holds is refused with:
+/// `ERROR_NOT_ENOUGH_MEMORY`, as Windows' own placement would answer.
+fn no_room_below_4_gib() -> ravana_sys::SysError {
+    ravana_sys::SysError {
+        call: "VirtualAlloc2",
+        source: windows::core::Error::from(windows::core::HRESULT::from_win32(8)),
+    }
+}
+
 /// The 32-bit reservation holding `[base, base + len)`, if any.
 pub fn reservation_32(base: usize, len: usize) -> Option<(usize, usize)> {
     let end = base.checked_add(len)?;
@@ -209,9 +218,9 @@ pub unsafe extern "system" fn virtual_alloc(
         Placement::ANYWHERE
     };
     let given = (!constrained).then_some(base);
-    let windows = || vm::allocate(given, size, host_kind, host_protect, placement);
-    let placed = if constrained && flags & ADDRESS_32 != 0 {
-        low::place(size, alignment, windows, |start| {
+    let below_4_gib = constrained && flags & ADDRESS_32 != 0;
+    let placed = if below_4_gib {
+        let at = |start| {
             vm::allocate(
                 Some(start),
                 size,
@@ -219,9 +228,10 @@ pub unsafe extern "system" fn virtual_alloc(
                 host_protect,
                 Placement::ANYWHERE,
             )
-        })
+        };
+        low::place(size, alignment, at, no_room_below_4_gib)
     } else {
-        windows()
+        vm::allocate(given, size, host_kind, host_protect, placement)
     };
     let address = match placed {
         Ok(address) => address,
@@ -230,6 +240,10 @@ pub unsafe extern "system" fn virtual_alloc(
                 refused::report(size, Commit::VirtualMemory, refused::code(&error.source));
             } else {
                 tracing::warn!(target: "xmem", size, kind = format_args!("{kind:#x}"), flags = format_args!("{flags:#x}"), %error, "Windows refused game memory");
+            }
+            if below_4_gib {
+                let holders = vm::holders(0, FOUR_GIB - 1);
+                tracing::warn!(target: "xmem", size, holders = ?holders.iter().take(8).collect::<Vec<_>>(), "no room below 4 GiB for a 32-bit request; what holds that range");
             }
             return std::ptr::null_mut();
         }
