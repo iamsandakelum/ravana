@@ -175,6 +175,27 @@ pub struct Copy {
     hashes: Mutex<Option<Buffer>>,
 }
 
+/// Puts the runs where `merged` differs from `title`, both of title
+/// memory at `at`, into title memory, told to the watch; a run that cannot
+/// be put is warned of.
+fn put_runs(at: usize, merged: &[u8], title: &[u8]) {
+    let mut index = 0;
+    while index < merged.len() {
+        if merged[index] == title[index] {
+            index += 1;
+            continue;
+        }
+        let end = (index..merged.len())
+            .find(|&place| merged[place] == title[place])
+            .unwrap_or(merged.len());
+        if !ravana_sys::safe::write(at + index, &merged[index..end]) {
+            tracing::warn!(target: "d3d12", address = format_args!("{:#x}", at + index), "what shaders wrote could not be put into title memory");
+        }
+        ravana_watch::ask::our_writes(at + index, end - index);
+        index = end;
+    }
+}
+
 /// Reads title memory at `source` into `out`, never faulting: whole when
 /// it can be, else 64 KiB at a time, else 4 KiB at a time, with zeros for
 /// what cannot be read.
@@ -291,6 +312,61 @@ impl Copy {
             .map(|buffer| buffer.gpu)
     }
 
+    /// The PC side's bytes from offset `from` to `to`; none without a PC
+    /// mapping.
+    pub fn held(&self, from: u64, to: u64) -> Vec<u8> {
+        let (Ok(offset), Ok(bytes)) = (
+            usize::try_from(from),
+            usize::try_from(to.saturating_sub(from)),
+        ) else {
+            return Vec::new();
+        };
+        if self.buffer.cpu == 0 {
+            return Vec::new();
+        }
+        let at = std::ptr::with_exposed_provenance::<u8>(self.buffer.cpu + offset);
+        unsafe { std::slice::from_raw_parts(at, bytes) }.to_vec()
+    }
+
+    /// Merges what shaders wrote into the bytes from offset `from`, whose
+    /// snapshot before the lists was `before`, with title memory: within
+    /// the first and last byte the copy changed, a byte the copy changed
+    /// while title memory still holds the snapshot's is the copy's, every
+    /// other the title's; the copy takes them and the runs differing from
+    /// title memory are put there. Title memory that cannot be read is
+    /// left as it is.
+    pub fn merge_snapshot(&self, from: u64, before: &[u8]) {
+        let (Ok(offset), true) = (usize::try_from(from), self.buffer.cpu != 0) else {
+            return;
+        };
+        let at = std::ptr::with_exposed_provenance_mut::<u8>(self.buffer.cpu + offset);
+        let held = unsafe { std::slice::from_raw_parts_mut(at, before.len()) };
+        let changed = |index: &usize| held[*index] != before[*index];
+        let Some(first) = (0..before.len()).find(changed) else {
+            return;
+        };
+        let last = (0..before.len()).rev().find(changed).unwrap_or(first);
+        let stretch = first..last + 1;
+        let title_at = usize::try_from(self.start + from).unwrap_or(0) + first;
+        let mut title = vec![0_u8; stretch.len()];
+        if !ravana_sys::safe::read(title_at, &mut title) {
+            return;
+        }
+        let merged: Vec<u8> = stretch
+            .clone()
+            .zip(&title)
+            .map(|(index, &now)| {
+                if held[index] != before[index] && now == before[index] {
+                    held[index]
+                } else {
+                    now
+                }
+            })
+            .collect();
+        put_runs(title_at, &merged, &title);
+        held[stretch].copy_from_slice(&merged);
+    }
+
     /// Merges `fetched`, the card side's bytes from offset `from`, into the
     /// copy and title memory: within the first and last byte the card
     /// changed, a byte the card changed is the card's and every other the
@@ -324,21 +400,7 @@ impl Copy {
                     }
                 })
                 .collect();
-            let mut index = 0;
-            while index < merged.len() {
-                if merged[index] == title[index] {
-                    index += 1;
-                    continue;
-                }
-                let end = (index..merged.len())
-                    .find(|&place| merged[place] == title[place])
-                    .unwrap_or(merged.len());
-                if !ravana_sys::safe::write(title_at + index, &merged[index..end]) {
-                    tracing::warn!(target: "d3d12", address = format_args!("{:#x}", title_at + index), "what shaders wrote could not be put into title memory");
-                }
-                ravana_watch::ask::our_writes(title_at + index, end - index);
-                index = end;
-            }
+            put_runs(title_at, &merged, &title);
             held[stretch.clone()].copy_from_slice(&merged);
         } else {
             held[stretch.clone()].copy_from_slice(&fetched[stretch.clone()]);

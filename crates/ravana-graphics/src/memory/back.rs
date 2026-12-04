@@ -1,5 +1,10 @@
-//! Writing back what shaders wrote, at stage 0, for copies with card
-//! sides: before a submission's lists, what changed on the PC sides goes
+//! Writing back what shaders wrote, at stage 0. A copy without a card
+//! side keeps, before the lists, a snapshot of the bytes of its declared
+//! ranges; after them, each 64 KiB piece where the copy differs from its
+//! snapshot is merged: a byte the shader changed while title memory still
+//! holds what the snapshot does is the shader's, every other the title's,
+//! and the runs that differ from title memory are put there. For copies
+//! with card sides: before a submission's lists, what changed on the PC sides goes
 //! across and the pieces sent are hashed anew, so the stored hashes tell
 //! what the lists start from; a copy declared written for the first time
 //! gets its hashes and is hashed whole. After the lists, the declared
@@ -42,12 +47,8 @@ struct Area {
 static AREA: LazyLock<Mutex<Area>> = LazyLock::new(|| Mutex::new(Area::default()));
 
 /// Declares `[address, address + length)` of `copy` written by shaders of
-/// the next submission; nothing for a copy without a card side or a range
-/// outside it.
+/// the next submission; nothing for a range outside it.
 pub fn declare(copy: &Arc<Copy>, address: u64, length: u64) {
-    if copy.card().is_none() {
-        return;
-    }
     if let Some((from, to)) = copy.declare(address, length) {
         DECLARED
             .lock()
@@ -60,8 +61,11 @@ pub fn declare(copy: &Arc<Copy>, address: u64, length: u64) {
 /// ranges, each copy's joined.
 #[derive(Debug, Default)]
 pub struct Plan {
-    /// Each declared copy and its ranges, as offsets.
+    /// Each declared copy with a card side and its ranges, as offsets.
     declared: Vec<Ranges>,
+    /// Each declared range of a copy without one, from its offset, with
+    /// the bytes it held before the lists.
+    snapshots: Vec<(Arc<Copy>, u64, Vec<u8>)>,
 }
 
 /// Runs `record` on a fresh PC list on the card and waits for it; false
@@ -106,7 +110,7 @@ fn pass(copy: &Copy, mode: u32, (first, count): (u64, u64), result: u64) -> Pass
 pub fn before(host: &Host) -> Plan {
     let declared = std::mem::take(&mut *DECLARED.lock().unwrap_or_else(PoisonError::into_inner));
     let mut whole = Vec::new();
-    for (copy, _, _) in &declared {
+    for (copy, _, _) in declared.iter().filter(|(copy, _, _)| copy.card().is_some()) {
         if let Some((_, true)) = copy.hash_buffer(host)
             && !whole
                 .iter()
@@ -144,7 +148,14 @@ pub fn before(host: &Host) -> Plan {
         });
     }
     let mut plan = Plan::default();
-    for (copy, from, to) in declared {
+    let (sided, alone): (Vec<_>, Vec<_>) = declared
+        .into_iter()
+        .partition(|(copy, _, _)| copy.card().is_some());
+    for (copy, from, to) in alone {
+        let held = copy.held(from, to);
+        plan.snapshots.push((copy, from, held));
+    }
+    for (copy, from, to) in sided {
         match plan
             .declared
             .iter_mut()
@@ -184,6 +195,22 @@ fn area(host: &Host, fetch: u64) -> Option<(Buffer, Buffer, Buffer)> {
 /// whose hashes changed fetched and merged, and the copies done with
 /// their ranges.
 pub fn after(host: &Host, plan: &Plan) {
+    for (copy, from, before) in &plan.snapshots {
+        let (start, length) = copy.range();
+        let to = from + before.len() as u64;
+        if *from >= to {
+            continue;
+        }
+        let (first, last) = pieces::holding(start, *from, to);
+        for piece in first..=last {
+            let (low, high) = pieces::span(start, length, piece);
+            let (low, high) = (low.max(*from), high.min(to));
+            let range =
+                usize::try_from(low - from).unwrap_or(0)..usize::try_from(high - from).unwrap_or(0);
+            copy.merge_snapshot(low, &before[range]);
+        }
+        copy.done(&[(*from, to)]);
+    }
     if plan.declared.is_empty() {
         return;
     }
