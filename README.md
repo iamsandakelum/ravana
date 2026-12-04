@@ -317,16 +317,18 @@ game starts, so the game never waits for them while you play. A live panel shows
 
 ```text
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ RAVANA · warming pipelines                NVIDIA GeForce RTX 5070 Laptop GPU │
+│ RAVANA 1.0.0 · warming pipelines                     1.0.2.1 · Xbox Series X │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ √ shaders     ━━━━━━━━━━━━━━━━━━━━━━ 100%                 26,503        52 s │
-│ √ pack        ━━━━━━━━━━━━━━━━━━━━━━ 100%              262.8 MiB       2.1 s │
-│ ● pipelines   ━━━━━━━━━━╸───────────  46%          1,186 / 2,526         6/s │
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ shaders     ━━━━━━━━━━━━━━━━━━━━━━ 26,503 translated in 1:05               │
+│ √ pack        ━━━━━━━━━━━━━━━━━━━━━━ 392.6 MiB read in 1.4 s                 │
+│ ● pipelines   ━━━━━━━━━━╸─────────── 1,186 of 2,526 built · 6/s · 46%        │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ built 1,186 · queued 1,324 · refused 0 · set aside 0                         │
-│ workers ■■■■■■■■■■■■■■■■  16 of 16 building · free memory 13.9 GiB           │
+│ workers ■■■■■■■■■■■■■■■■  16 of 16 building · 13.9 GiB of commit left        │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ 4:18 elapsed · about 3:51 left                                       #41,207 │
+│ 4:18 elapsed · about 3:51 left      Ctrl+C here stops; the next warm goes on │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
