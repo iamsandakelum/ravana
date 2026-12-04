@@ -188,6 +188,7 @@ fn run(cli: &Cli, alone: bool) -> anyhow::Result<ExitCode> {
                 early: false,
             },
             cli.plain,
+            alone,
         ),
         Command::Census { list } => {
             print!("{}", census::render(&config, *list)?);

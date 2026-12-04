@@ -459,7 +459,7 @@ pub(crate) fn census(config: &Config, check: bool, plain: bool) -> Result<String
 }
 
 /// The file among the kept programs saying every program of the archive
-/// is kept, and how many.
+/// is kept, and how many records hold them.
 const ALL_KEPT: &str = "all-kept.txt";
 
 /// What translating the archive's programs ahead of play did.
@@ -476,7 +476,8 @@ pub(crate) struct Ahead {
 /// Translates every program of the archive at `archive` that is not kept
 /// under `cache` yet, on every core, and keeps it where the runtime reads
 /// it, counting its containers on `stage`. Once every program is kept, a
-/// mark says so and later calls only read it.
+/// mark says so with the count of containers, and later calls only read
+/// it and show that count kept.
 ///
 /// # Errors
 ///
@@ -484,8 +485,11 @@ pub(crate) struct Ahead {
 pub(crate) fn keep_all(archive: &Path, cache: &Path, stage: &progress::Stage) -> Result<Ahead> {
     let mark = cache.join(kept::SHADERS).join(ALL_KEPT);
     if mark.is_file() {
-        stage.begin(1);
-        stage.finish();
+        let count = std::fs::read_to_string(&mark)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0);
+        stage.kept(count);
         return Ok(Ahead::default());
     }
     let data = std::fs::read(archive).with_context(|| format!("reading {}", archive.display()))?;
@@ -513,16 +517,7 @@ pub(crate) fn keep_all(archive: &Path, cache: &Path, stage: &progress::Stage) ->
     });
     stage.finish();
     std::fs::create_dir_all(cache.join(kept::SHADERS))
-        .and_then(|()| {
-            std::fs::write(
-                &mark,
-                format!(
-                    "{}
-",
-                    ahead.made + ahead.kept
-                ),
-            )
-        })
+        .and_then(|()| std::fs::write(&mark, format!("{}\n", records.len())))
         .with_context(|| format!("writing {}", mark.display()))?;
     Ok(ahead)
 }
