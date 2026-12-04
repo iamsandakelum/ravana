@@ -95,7 +95,7 @@ fn host_facts(gpu: &Gpu) -> HostFacts {
     };
     let twins = switch("RAVANA_RAW_VIEWS").as_deref() != Some("0");
     let (null_slot, raw_twins) = if twins && DescriptorHeap::new(gpu, TWINNED_VIEWS).is_ok() {
-        (TWINNED_VIEWS - 1, TWIN_BASE)
+        (WHOLE_VIEWS - 1, TWIN_BASE)
     } else if DescriptorHeap::new(gpu, WHOLE_VIEWS).is_ok() {
         (WHOLE_VIEWS - 1, 0)
     } else {
