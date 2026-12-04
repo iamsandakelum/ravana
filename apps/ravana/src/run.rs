@@ -7,7 +7,7 @@ use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use ravana_core::panel::Surface;
+use ravana_core::panel::{Mark, Surface};
 use ravana_core::{Config, Console, Output, logging, relay};
 use ravana_loader::{Runtime, prepare_executable, prepare_library};
 use ravana_sys::console::Stream;
@@ -29,6 +29,38 @@ pub(crate) struct Prepared {
     pub(crate) known: bool,
     /// The game's own libraries prepared beside it.
     pub(crate) libraries: Vec<String>,
+    /// What renewing the cache for this build's translator came to.
+    pub(crate) renewed: Renewed,
+}
+
+/// What renewing the cache came to: what another translator made cleared,
+/// so shaders are translated again, a cache that could not be cleared, or
+/// nothing to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Renewed {
+    /// What another translator made was cleared, to be made again.
+    Cleared,
+    /// It could not be cleared, for this reason.
+    Failed(String),
+    /// Nothing needed clearing.
+    Nothing,
+}
+
+impl Renewed {
+    /// The row that tells of it, its mark and words, when it has news.
+    pub(crate) fn row(&self) -> Option<(Mark, String)> {
+        match self {
+            Self::Cleared => Some((
+                Mark::Info,
+                String::from("shaders are translated again for this build"),
+            )),
+            Self::Failed(why) => Some((
+                Mark::Warning,
+                format!("the old shader cache was not cleared: {why}"),
+            )),
+            Self::Nothing => None,
+        }
+    }
 }
 
 /// What the translator made: cleared, with the translated programs, when a
@@ -49,8 +81,9 @@ const HISTORY_LISTS: [&str; 2] = ["early-pipelines.txt", "used.txt"];
 
 /// Clears from Ravana's cache what another translator made, keeping the
 /// game's book of pipelines, names the list of pipelines play waited for
-/// as the cache now names it, and moves the play history to its own folder.
-fn renew_cache(config: &Config) {
+/// as the cache now names it, and moves the play history to its own
+/// folder; what the clearing came to, for the caller to tell.
+fn renew_cache(config: &Config) -> Renewed {
     let cache = config.cache_dir();
     let pipelines = cache.join("pipelines");
     let early = pipelines.join("early-pipelines.txt");
@@ -60,11 +93,9 @@ fn renew_cache(config: &Config) {
     }
     move_history(config, &pipelines);
     match ravana_shader::kept::renew(&cache, &BUILT_FOR_TRANSLATOR) {
-        Ok(true) => eprintln!(
-            "This build translates shaders differently: the old translations are cleared and made again."
-        ),
-        Ok(false) => {}
-        Err(error) => eprintln!("The old shader cache was not cleared: {error}."),
+        Ok(true) => Renewed::Cleared,
+        Ok(false) => Renewed::Nothing,
+        Err(error) => Renewed::Failed(error.to_string()),
     }
 }
 
@@ -98,7 +129,7 @@ fn move_history(config: &Config, pipelines: &Path) {
 /// Returns an error when no folder holding the game was named or found, the
 /// image cannot be prepared or the runtime library is missing.
 pub(crate) fn prepare_game(config: &Config) -> Result<Prepared> {
-    renew_cache(config);
+    let renewed = renew_cache(config);
     let game_dir = crate::locate::game_dir(config)?;
     let found = manifest::read(game_dir)?;
     let executable = game_dir.join(&found.executable);
@@ -131,6 +162,7 @@ pub(crate) fn prepare_game(config: &Config) -> Result<Prepared> {
         hash,
         known: known.is_some(),
         libraries,
+        renewed,
     })
 }
 
@@ -147,14 +179,17 @@ pub(crate) struct Options {
 }
 
 /// Prepares and starts the game as `options` ask, with the live panel on a
-/// console that takes one, waits for it, and reports how it ended.
+/// console that takes one, waits for it, and reports how it ended; the
+/// panel stopped by an error is left to be read until a key is pressed when
+/// Ravana has its console to itself, `alone`.
 ///
 /// # Errors
 ///
-/// Returns an error when `[controls]` has mistakes, the game folder is not
-/// configured, the image cannot be prepared, the runtime library is
-/// missing, or the process cannot be started.
-pub(crate) fn run(config: &Config, options: Options) -> Result<ExitCode> {
+/// Returns [`crate::controls::Mistakes`] when `[controls]` has mistakes;
+/// an error when the game folder is not configured, the image cannot be
+/// prepared, the runtime library is missing, or the process cannot be
+/// started, which is [`crate::stopped::Shown`] when the panel showed it.
+pub(crate) fn run(config: &Config, options: Options, alone: bool) -> Result<ExitCode> {
     let controls = crate::controls::summary(&crate::controls::table(config, false)?);
     match crate::terminal::surface(Stream::Error, options.plain) {
         surface @ Surface::Console { .. } => {
@@ -165,6 +200,7 @@ pub(crate) fn run(config: &Config, options: Options) -> Result<ExitCode> {
                 crate::session::Options {
                     warm: options.warm,
                     verbose: options.verbose,
+                    alone,
                 },
             )
         }
@@ -221,6 +257,9 @@ pub(crate) fn game_command(
 /// cannot be started.
 fn plain(config: &Config, warm: bool, controls: &str) -> Result<ExitCode> {
     let game = prepare_game(config)?;
+    if let Some((mark, text)) = game.renewed.row() {
+        crate::terminal::note(mark, &text, true);
+    }
     if warm {
         let _ = crate::warm::before_play(config, &game, false);
     }
@@ -449,8 +488,8 @@ fn install_runtime(images: &Path, runtime: Runtime) -> Result<()> {
     let library = folder.join(name);
     if !library.is_file() {
         bail!(
-            "{name} is missing beside ravana.exe; build the whole workspace with \
-             `cargo build --release`"
+            "{name} is missing beside ravana.exe: build the whole workspace with cargo build \
+             --release"
         );
     }
     std::fs::copy(&library, images.join(name))

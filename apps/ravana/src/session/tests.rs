@@ -13,8 +13,10 @@ use ravana_core::vitals::bucket;
 
 use super::catalogue::{self, KEYS, Meaning};
 use super::ending::Ending;
-use super::model::{Header, Lines, Mark, Model, Phase, Sample, Step};
+use super::model::{Header, Lines, Mark, Model, Phase, Sample, Step, Window};
 use super::render::{View, render};
+use crate::run::Renewed;
+use crate::words::FIX;
 
 /// Bytes in a gibibyte.
 const GIB: f64 = 1_073_741_824.0;
@@ -509,6 +511,123 @@ fn readme_shows_the_panel() {
     assert!(
         readme.contains(&block),
         "README.md should show the run's panel as drawn:\n{block}"
+    );
+}
+
+/// The frame a run stopped before the game started leaves on a console of
+/// Ravana's own, 80 columns wide and without colour.
+const STOPPED: &str = "\
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · stopped                                         Xbox Series X │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
+│ display   known once the game opens its window                               │
+│ log       none: the game did not start                                       │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ × stopped     no game found: C:\\Users\\you\\Downloads, the folder ravana.exe   │
+│               is in, has no MicrosoftGame.Config · put ravana.exe in the     │
+│               game's folder, the one with MicrosoftGame.Config, or name the  │
+│               folder with --game-dir or in ravana.toml                       │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ × 00:00  stopped before the game started                                     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 0:00 elapsed                                 any key here closes this window │
+╰──────────────────────────────────────────────────────────────────────────────╯";
+
+/// A run stopped before the game started keeps its last frame: the phase
+/// stopped, the ending alone in the status block and whole at every width,
+/// the feed not padded, the log row saying there is none, the key that
+/// closes the window on a console of Ravana's own and no hint on another,
+/// every line exactly as wide as the frame; it draws at any size.
+#[test]
+fn stops_before_the_game_starts() {
+    let mut model = Model::new(
+        Header {
+            build: String::new(),
+            output: String::new(),
+            ..header()
+        },
+        None,
+    );
+    model.window = Window::Own;
+    let error = format!(
+        "no game found: C:\\Users\\you\\Downloads, the folder ravana.exe is in, has no \
+         MicrosoftGame.Config · {FIX}"
+    );
+    model.end(Ending::Stopped(error.clone()), at(0.0));
+    assert_eq!(model.phase, Phase::Stopped);
+    assert_eq!(draw(&model, at(0.0), 81, 40, &PLAIN).join("\n"), STOPPED);
+    for width in NARROWEST..=WIDEST {
+        for palette in [&COLOURED, &PLAIN] {
+            for line in draw(&model, at(0.0), width + 1, 40, palette) {
+                assert_eq!(visible_width(&line), width, "{width}: {line}");
+            }
+        }
+        let shown = draw(&model, at(0.0), width + 1, 40, &PLAIN).join(" ");
+        for word in error.split(' ') {
+            assert!(shown.contains(word), "{width}: {word}");
+        }
+    }
+    for columns in 1..=120 {
+        for rows in [1, 10, LOWEST - 1, 40] {
+            for line in draw(&model, at(0.0), columns, rows, &COLOURED) {
+                assert!(
+                    visible_width(&line) < columns.max(2),
+                    "{columns}x{rows}: {line}"
+                );
+            }
+        }
+    }
+    model.window = Window::Shared;
+    let lines = draw(&model, at(0.0), 81, 40, &PLAIN);
+    assert_eq!(
+        lines[lines.len() - 2],
+        format!("│ {:<76} │", "0:00 elapsed")
+    );
+    let compact: Vec<String> = draw(&model, at(0.0), 60, 40, &PLAIN)
+        .iter()
+        .map(|line| line.trim_end().to_owned())
+        .collect();
+    assert_eq!(compact.len(), 3, "{compact:#?}");
+    assert_eq!(compact[0], "RAVANA 1.0.0 · stopped · 0:00");
+    assert!(compact[1].starts_with("× no game found: "), "{compact:#?}");
+    assert_eq!(compact[2], "log none: the game did not start");
+}
+
+/// News of the cache renewed for this build's translator is a row of the
+/// feed under the program prepared, never a line printed under the panel:
+/// cleared is news, not cleared a warning, and nothing to clear no row.
+#[test]
+fn cache_notice_is_a_feed_row() {
+    let mut model = Model::new(header(), None);
+    model.happened(Step::Prepared(at(0.3)), at(0.3));
+    model.happened(Step::Renewed(Renewed::Cleared), at(0.3));
+    let row = model.feed.rows().next_back().unwrap();
+    assert_eq!(
+        (row.mark, row.text.as_str()),
+        (Mark::Info, "shaders are translated again for this build")
+    );
+    let lines = draw(&model, at(1.0), 81, 40, &PLAIN);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("│ » 00:00  shaders are translated again for this build ")),
+        "{lines:#?}"
+    );
+    let rows = model.feed.rows().len();
+    model.happened(Step::Renewed(Renewed::Nothing), at(0.4));
+    assert_eq!(model.feed.rows().len(), rows);
+    model.happened(
+        Step::Renewed(Renewed::Failed(String::from(
+            "Access is denied. (os error 5)",
+        ))),
+        at(0.4),
+    );
+    let row = model.feed.rows().next_back().unwrap();
+    assert_eq!(row.mark, Mark::Warning);
+    assert_eq!(
+        row.text,
+        "the old shader cache was not cleared: Access is denied. (os error 5)"
     );
 }
 

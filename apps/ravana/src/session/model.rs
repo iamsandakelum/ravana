@@ -12,6 +12,7 @@ use ravana_core::relay::{Event, Level, Record, Tick};
 use super::catalogue::{self, Meaning};
 use super::ending::{Ending, Report};
 use super::frames::{Frames, real};
+use crate::run::Renewed;
 
 /// Rows the feed keeps.
 const FEED_ROWS: usize = 64;
@@ -383,6 +384,18 @@ pub(crate) enum Sound {
     Missing,
 }
 
+/// The console window a panel is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Window {
+    /// One shared with a shell, a script or another program.
+    #[default]
+    Shared,
+    /// One of Ravana's own, as a double click gives it, which closes when
+    /// Ravana ends: a run stopped by an error is left on it until a key is
+    /// pressed.
+    Own,
+}
+
 /// What the run's panel shows.
 #[derive(Debug, Default)]
 pub(crate) struct Model {
@@ -448,6 +461,8 @@ pub(crate) struct Model {
     /// Lines the view above the panel could not keep up with, only in the
     /// log.
     pub(crate) raw_dropped: u64,
+    /// The console window the panel is drawn in.
+    pub(crate) window: Window,
     /// Things already told.
     told: Told,
 }
@@ -466,6 +481,8 @@ pub(crate) struct Lines {
 pub(crate) enum Step {
     /// The game's program was prepared in this long.
     Prepared(Duration),
+    /// The cache was renewed for this build's translator, as this says.
+    Renewed(Renewed),
     /// Pipelines were built ahead: so many of so many are ready.
     Warmed(u64, u64),
     /// Pipelines could not be built ahead.
@@ -513,6 +530,11 @@ impl Model {
                 };
                 self.feed
                     .push(Mark::Done, now, "the game's program is prepared", detail);
+            }
+            Step::Renewed(renewed) => {
+                if let Some((mark, text)) = renewed.row() {
+                    self.feed.push(mark, now, text, String::new());
+                }
             }
             Step::Warmed(ready, total) => self.feed.push(
                 Mark::Done,
@@ -984,9 +1006,19 @@ impl Model {
         self.phase = match &ending {
             Ending::Closed | Ending::Interrupted => Phase::Closed,
             Ending::Crashed { .. } => Phase::Crashed,
-            Ending::RuntimeFailed | Ending::NotStarted | Ending::Exited(_) => Phase::Stopped,
+            Ending::RuntimeFailed | Ending::NotStarted | Ending::Exited(_) | Ending::Stopped(_) => {
+                Phase::Stopped
+            }
         };
         match &ending {
+            Ending::Stopped(_) => {
+                let text = if self.started.is_some() {
+                    "Ravana stopped while the game ran"
+                } else {
+                    "stopped before the game started"
+                };
+                self.feed.push(Mark::Failed, now, text, String::new());
+            }
             Ending::Closed if !self.ended => {
                 self.feed
                     .push(Mark::Done, now, "the game closed", String::new());
@@ -1093,7 +1125,14 @@ impl Model {
                 "stopped",
                 format!("the game exited with code {code}{after} · the log has the details"),
             ),
+            Ending::Stopped(text) => (Mark::Failed, "stopped", text.clone()),
         })
+    }
+
+    /// Whether the run ended before the game started, so the panel has no
+    /// figures of it and no log to show.
+    pub(crate) const fn stopped_early(&self) -> bool {
+        self.started.is_none() && self.ending.is_some()
     }
 
     /// Takes the lines waiting for the verbose view, at most `most`.

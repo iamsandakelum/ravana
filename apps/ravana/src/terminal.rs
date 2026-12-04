@@ -4,7 +4,7 @@
 
 use std::io::{IsTerminal as _, Write as _};
 
-use ravana_core::panel::{Glyphs, Surface};
+use ravana_core::panel::{Glyphs, Mark, Surface};
 use ravana_core::progress;
 use ravana_core::sheet::Sheet;
 use ravana_sys::console::{self, Stream};
@@ -56,6 +56,18 @@ pub(crate) fn print(sheet: &Sheet, stream: Stream, plain: bool) -> std::io::Resu
         Stream::Output => std::io::stdout().lock().write_all(text.as_bytes()),
         Stream::Error => std::io::stderr().lock().write_all(text.as_bytes()),
     }
+}
+
+/// Prints one row on standard error, `mark` and `text`, as lines show a
+/// row: unframed, in the glyphs of the surface standard error gives, and
+/// the mark in its tone on a console in colour; for news before a live
+/// panel draws, or in place of one when `plain`.
+pub(crate) fn note(mark: Mark, text: &str, plain: bool) {
+    let surface = surface(Stream::Error, plain);
+    let glyph = surface
+        .palette()
+        .paint(mark.tone(), &mark.glyph().to_string());
+    eprintln!("{}", surface.glyphs().draw(&format!("{glyph} {text}")));
 }
 
 /// A live progress panel's surface on standard error, when it takes

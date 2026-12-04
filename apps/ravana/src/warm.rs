@@ -175,7 +175,8 @@ impl Outcome {
 }
 
 /// `ravana warm`: builds the pipelines not yet built for the game on this
-/// PC, with a live panel unless `plain` asks for lines.
+/// PC, with a live panel unless `plain` asks for lines; news of the cache
+/// is a row before it.
 ///
 /// # Errors
 ///
@@ -183,6 +184,9 @@ impl Outcome {
 /// read, or its image cannot build pipelines.
 pub(crate) fn command(config: &Config, options: Options, plain: bool) -> Result<ExitCode> {
     let game = crate::run::prepare_game(config)?;
+    if let Some((mark, text)) = game.renewed.row() {
+        crate::terminal::note(mark, &text, plain);
+    }
     let outcome = warm(config, &game, options, plain)?;
     println!("{}", outcome.summary());
     Ok(ExitCode::SUCCESS)
