@@ -209,6 +209,21 @@ impl<T> Object<T> {
     pub fn address(&self) -> *mut c_void {
         std::ptr::from_ref(self).cast_mut().cast()
     }
+
+    /// The address of the object whose state is `inner`, as the title
+    /// sees it: what a state's drop needs to name its object.
+    pub fn address_of(inner: &T) -> usize {
+        std::ptr::from_ref(inner).addr() - std::mem::offset_of!(Self, inner)
+    }
+
+    /// The state of the object at `this`.
+    ///
+    /// # Safety
+    ///
+    /// `this` is a live object with state `T` that outlives `'a`.
+    pub unsafe fn state<'a>(this: *const c_void) -> &'a T {
+        unsafe { &(*this.cast::<Self>()).inner }
+    }
 }
 
 /// What objects whose state is the implementing type answer to.

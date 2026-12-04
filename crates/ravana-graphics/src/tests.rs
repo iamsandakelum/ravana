@@ -7,6 +7,7 @@ mod features;
 mod host;
 mod line;
 mod object;
+mod queue;
 
 use std::ffi::c_void;
 
