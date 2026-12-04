@@ -2,20 +2,24 @@
 //! only the levels the title views, with values of their own.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
+use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, ID3D12Resource,
+};
 use windows::core::Interface;
 
 use super::method;
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
-use crate::descriptor::pc::{rebuild_slot, shifted};
+use crate::descriptor::pc::{PcHeap, rebuild_slot, remake_holding, shifted};
 use crate::descriptor::write::shader_resource;
 use crate::list::handoff::{Run, Side};
 use crate::list::host::HostList;
 use crate::object::{Object, S_OK};
 use crate::resource::copies::{
-    Ask, DEPTH_STENCIL, Footprint, RENDER_TARGET, ask_upload, copy_of, detile_into,
+    Ask, DEPTH_STENCIL, Footprint, PcTexture, RENDER_TARGET, ask_upload, copy_of, detile_into,
 };
 use crate::resource::formats::{ResourceDescription, layout};
 use crate::resource::levels::{base_level, cut, read_from, shape_fits};
@@ -208,6 +212,31 @@ fn release(object: *mut c_void) {
     assert_eq!(unsafe { call(object) }, 0);
 }
 
+/// A texture of `description` placed in title memory of its own: that
+/// memory, which outlives the texture, and the texture's object.
+fn placed(description: &ResourceDescription) -> (Vec<u8>, *mut c_void) {
+    let size = usize::try_from(layout(description).unwrap().size).unwrap();
+    let title = vec![0_u8; size + (64 << 10)];
+    let base = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10);
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            base as u64,
+            &raw const *description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    (title, out)
+}
+
 /// On the card, spec 07 3.5: a texture placed in title memory and viewed
 /// from its third level gets a copy holding the levels from there, 64 by
 /// 64 with seven levels. A view from its first level grows it: both slots
@@ -228,26 +257,7 @@ fn held_levels_grow() {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let description = texture(256, 256, 9, 28, 9, 0);
-    let size = usize::try_from(layout(&description).unwrap().size).unwrap();
-    let title = vec![0_u8; size + (64 << 10)];
-    let base = title
-        .as_ptr()
-        .expose_provenance()
-        .next_multiple_of(64 << 10);
-    let mut out = std::ptr::null_mut();
-    let made = unsafe {
-        create_at(
-            std::ptr::null_mut(),
-            base as u64,
-            &raw const description,
-            0,
-            std::ptr::null(),
-            &ID3D12Resource::IID,
-            &raw mut out,
-        )
-    };
-    assert_eq!(made, S_OK);
+    let (title, out) = placed(&texture(256, 256, 9, 28, 9, 0));
     let resource = out.expose_provenance();
     let state = unsafe { Object::<DescriptorHeap>::state(views) };
     let heap: &DescriptorHeap = state;
@@ -286,6 +296,148 @@ fn held_levels_grow() {
     showing.sort_unstable();
     assert_eq!(showing, [0, 1]);
     assert!(card.built_key(0) != 0 && card.built_key(1) != 0);
+    drop((held, grown, card));
+    release(out);
+    release(views);
+    drop(title);
+}
+
+/// The bytes of PC slot `slot` of `card`, `size` of them; none where the
+/// card's heap cannot be read.
+fn slot_bytes(card: &PcHeap, slot: u32, size: usize) -> Option<Vec<u8>> {
+    let mut bytes = vec![0_u8; size];
+    ravana_sys::safe::read(card.cpu(slot).ptr, &mut bytes).then_some(bytes)
+}
+
+/// What slot 1 of `card` shows and whether it holds `held` and `grown`,
+/// looked at under its gate.
+type Seen = (Vec<u8>, bool, bool);
+
+/// Two threads making again every slot of `card` that holds `held` or
+/// `grown`, looking at slot 1 after each turn, while a submission uploads
+/// the title texture at `resource`, `grown` its copy; what they saw.
+fn race(
+    host: &crate::host::Host,
+    card: &PcHeap,
+    (held, grown): (&Arc<PcTexture>, &Arc<PcTexture>),
+    resource: usize,
+    size: usize,
+) -> Vec<Seen> {
+    let ours = |copy: &Arc<PcTexture>| Arc::ptr_eq(copy, held) || Arc::ptr_eq(copy, grown);
+    let look = || {
+        let _gate = card.gate(1);
+        let holds =
+            |copy: &Arc<PcTexture>| card.holding(|kept| Arc::ptr_eq(kept, copy)).contains(&1);
+        (
+            slot_bytes(card, 1, size).unwrap_or_default(),
+            holds(held),
+            holds(grown),
+        )
+    };
+    let turns = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let until = |count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while turns.load(Ordering::Acquire) < count && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+    };
+    std::thread::scope(|scope| {
+        let racers: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut seen = Vec::new();
+                    while !stop.load(Ordering::Acquire) {
+                        remake_holding(host, ours);
+                        seen.push(look());
+                        turns.fetch_add(1, Ordering::AcqRel);
+                    }
+                    seen
+                })
+            })
+            .collect();
+        until(40);
+        let mut list = HostList::fresh(host).unwrap();
+        assert!(unsafe { ask_upload(&mut list, resource) });
+        assert!(list.close().is_ok());
+        let uploading = Side {
+            host: list,
+            uploads: Vec::new(),
+        };
+        Run {
+            sides: vec![uploading],
+            order: vec![0],
+        }
+        .run(host);
+        until(turns.load(Ordering::Acquire) + 40);
+        stop.store(true, Ordering::Release);
+        racers
+            .into_iter()
+            .flat_map(|racer| racer.join().unwrap())
+            .collect()
+    })
+}
+
+/// On the card, spec 07 3.5 and spec 05 3.12 step 7.6: two threads make
+/// one slot again and again over a texture whose grown copy waits to be
+/// filled, while a submission fills it and its settle gives the replaced
+/// copy up. Looked at under the slot's gate after each turn, the slot
+/// always holds the copy its view shows: the replaced one while its
+/// descriptor matches a slot made over that copy from the same record, the
+/// grown one while it matches a slot made over the grown copy afterwards.
+/// Both are seen, and the grown one is what the slot holds and shows last.
+#[test]
+fn slots_hold_what_they_show() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    ravana_sys::safe::install();
+    let views = view_heap(4);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        release(views);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = unsafe {
+        host.device()
+            .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+    };
+    let size = usize::try_from(size).unwrap();
+    let (title, out) = placed(&texture(256, 256, 9, 28, 9, 0));
+    let resource = out.expose_provenance();
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let heap: &DescriptorHeap = state;
+    let from_third: [u32; 10] = [28, 4, 0x1688, 0, 2, u32::MAX, 0, 0, 0, 0];
+    let from_first: [u32; 10] = [28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
+    let made = |slot: u32, words: &[u32; 10]| {
+        let at = state.handle(slot).unwrap();
+        unsafe { shader_resource(std::ptr::null_mut(), out, &raw const *words, at) };
+        rebuild_slot(host, &card, heap, slot, true);
+        slot_bytes(&card, slot, size)
+    };
+    made(0, &from_third);
+    let (held, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    made(1, &from_first);
+    let (grown, _) = unsafe { copy_of(resource, Ask::Peek) }.unwrap();
+    assert!(grown.is_grown());
+    let replaced_view = made(2, &from_first).unwrap();
+    let seen = race(host, &card, (&held, &grown), resource, size);
+    assert!(!grown.is_grown());
+    let grown_view = made(3, &from_first).unwrap();
+    assert_ne!(replaced_view, grown_view);
+    for (shown, holds_held, holds_grown) in &seen {
+        let replaced = *shown == replaced_view && *holds_held && !*holds_grown;
+        let filled = *shown == grown_view && *holds_grown && !*holds_held;
+        assert!(replaced || filled);
+    }
+    assert!(seen.iter().any(|(shown, _, _)| *shown == replaced_view));
+    assert!(seen.iter().any(|(shown, _, _)| *shown == grown_view));
+    let holds = |copy: &Arc<PcTexture>| card.holding(|kept| Arc::ptr_eq(kept, copy));
+    assert_eq!(slot_bytes(&card, 1, size), Some(grown_view));
+    assert!(holds(&grown).contains(&1) && !holds(&held).contains(&1));
     drop((held, grown, card));
     release(out);
     release(views);
