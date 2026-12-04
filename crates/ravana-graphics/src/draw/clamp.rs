@@ -12,8 +12,8 @@
 //! budget's words go to memory the processor reads at the next submission.
 
 use std::mem::ManuallyDrop;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use ravana_core::switches::Text;
 use windows::Win32::Graphics::Direct3D12::{
@@ -32,6 +32,7 @@ use windows::core::Interface;
 use super::indirect;
 use crate::host::Host;
 use crate::memory::factory::{self, Buffer, Kind};
+use crate::pipeline::host_build::HostPipeline;
 
 /// The clamp's program.
 const SOURCE: &str = include_str!("clamp.hlsl");
@@ -273,6 +274,10 @@ pub struct ListIndirect {
     replaced: Vec<Buffer>,
     /// Whether the scratch is readable as arguments now; else common.
     readable: bool,
+    /// The host pipelines the list's draws bound, kept until it has run.
+    pipelines: Vec<Arc<HostPipeline>>,
+    /// Whether the list closed since it last kept a pipeline.
+    closed: bool,
 }
 
 impl ListIndirect {
@@ -412,6 +417,23 @@ impl ListIndirect {
         Some(scratch.gpu)
     }
 
+    /// Keeps `pipeline`, which a draw recorded on the list binds, until
+    /// the list has run: those of a recording go when the list records
+    /// again, as it does only once reset after its run.
+    pub fn keep(&mut self, pipeline: Arc<HostPipeline>) {
+        if self.closed {
+            self.pipelines.clear();
+            self.closed = false;
+        }
+        if !self
+            .pipelines
+            .iter()
+            .any(|kept| Arc::ptr_eq(kept, &pipeline))
+        {
+            self.pipelines.push(pipeline);
+        }
+    }
+
     /// At the list's close: the scratch back to common, and the budget's
     /// words copied to where the processor reads them, the budget back to
     /// common; nothing when this recording clamped nothing.
@@ -446,6 +468,7 @@ impl ListIndirect {
             }
         }
         self.zeroed = false;
+        self.closed = true;
     }
 
     /// At the list's submission: the budget's words its last run left,

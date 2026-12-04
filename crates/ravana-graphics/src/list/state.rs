@@ -6,7 +6,7 @@
 //! are not run on the card yet, which the first says once.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::object::{List, ListState};
 use crate::object::Object;
@@ -24,12 +24,6 @@ static DRAWS: AtomicU64 = AtomicU64::new(0);
 
 /// Dispatches called.
 static DISPATCHES: AtomicU64 = AtomicU64::new(0);
-
-/// Whether a draw or dispatch not run was said.
-static NOT_RUN_SAID: AtomicBool = AtomicBool::new(false);
-
-/// Whether targets not bound on the card were said.
-static TARGETS_SAID: AtomicBool = AtomicBool::new(false);
 
 /// A root parameter as bound.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -197,9 +191,6 @@ unsafe fn not_run(this: *mut c_void, draw: bool) {
     }
     let counter = if draw { &DRAWS } else { &DISPATCHES };
     counter.fetch_add(1, Ordering::Relaxed);
-    if !NOT_RUN_SAID.swap(true, Ordering::Relaxed) {
-        tracing::warn!(target: "d3d12", "the title's draws and dispatches are not run on the card yet: their pipelines are made, but nothing binds them");
-    }
 }
 
 /// `SetPipelineState(pipeline)`: the pipeline bound, its first bind in the
@@ -421,9 +412,9 @@ pub unsafe extern "system" fn set_vertex_buffers(
 }
 
 /// `OMSetRenderTargets(count, handles, one range, depth)`: the handles
-/// kept for replay, the 128-byte slots of one range when it is one; the
-/// targets are not bound on the card yet, as their PC copies are not
-/// written, said once. A title call.
+/// kept for replay, the 128-byte slots of one range when it is one, and
+/// the targets bound on the PC list over their textures' copies. A title
+/// call.
 ///
 /// # Safety
 ///
@@ -459,9 +450,11 @@ pub unsafe extern "system" fn set_render_targets(
         host.title_call();
         state.targets = targets;
         state.depth = depth;
-    }
-    if !TARGETS_SAID.swap(true, Ordering::Relaxed) {
-        tracing::warn!(target: "d3d12", "render targets are not bound on the card yet: their PC copies are not written");
+        if let Some(device) = crate::host::made() {
+            unsafe {
+                crate::draw::targets::bind_targets(device, host, &state.targets, state.depth);
+            }
+        }
     }
 }
 

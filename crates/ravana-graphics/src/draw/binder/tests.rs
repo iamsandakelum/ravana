@@ -44,6 +44,8 @@ impl Heaps for Slots {
         None
     }
 
+    fn ready(&mut self, _handle: u64, _dword: u32) {}
+
     fn one_view(&mut self, address: Option<u64>, writes: bool) -> Option<u64> {
         self.free = self.free.checked_sub(1)?;
         self.given.push((address, writes));

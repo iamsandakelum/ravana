@@ -5,7 +5,8 @@
 //! table of one view but for Ravana's own slots and with
 //! `RAVANA_ROOT_SRV_DIRECT` set. What the binder asks of descriptor heaps
 //! and what it records go through traits, so the decisions stand on their
-//! own; the heaps' card side and the views' makers come from D5.
+//! own; before its user data each stage's declared table entries are
+//! readied in the PC heaps, so a texture they name has its copy.
 
 use ravana_programs::emit::binding::{
     DIRECTORY_SLOT, FAULTS_SLOT, STRIDES_SLOT, TABLE_STRIDES_SLOT,
@@ -16,6 +17,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 use super::buffers::{self, Copies};
+use super::plan::TablePlan;
 use super::words::{self, Bound, BoundHeap, HostWords};
 use crate::list::state::{DrawState, Root};
 use crate::pipeline::host_build::{HostPipeline, StageBinding};
@@ -131,6 +133,9 @@ pub trait Heaps {
     /// it is not on 16 bytes: the handle of its slot; none when no slot is
     /// free.
     fn one_view(&mut self, address: Option<u64>, writes: bool) -> Option<u64>;
+    /// Readies the PC slot of the descriptor at dword `dword` of the table
+    /// starting at title handle `handle`, for a draw to read.
+    fn ready(&mut self, handle: u64, dword: u32);
 }
 
 /// What a bind binds from.
@@ -234,6 +239,17 @@ pub fn bind_stage(
     recorder: &mut dyn Recorder,
 ) -> bool {
     let (heaps, copies, host) = sources;
+    let plan = TablePlan::of(
+        &stage.translation.resources,
+        &stage.translation.program.views,
+    );
+    for slot in &plan.slots {
+        if let Root::Table(handle) = root(inputs.roots, u32::from(slot.slot)) {
+            for entry in &slot.entries {
+                heaps.ready(*handle, entry.offset);
+            }
+        }
+    }
     if let Some((parameter, dwords)) = stage.roots.user {
         let data = words::user_data(
             &stage.translation.program.user_words,
