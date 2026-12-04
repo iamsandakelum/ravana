@@ -411,9 +411,10 @@ slowest frame in a hundred) and the time a frame takes. Under it are the memory
 the game holds against the PC's, the graphics card's memory against the budget
 Windows grants it and the PC's commit against its limit, each marked `!` when it
 runs short; then pipelines, streaming, and where frames and sound go. The feed
-tells in plain words what happened and when. Warnings and errors show above the
-panel as they come; every line goes to the log named at the top, and
-`--verbose` shows all of them above the panel.
+tells in plain words what happened and when. Nothing is printed above the
+panel: warnings and errors are counted in its footer and every line goes to the
+log named at the top. <kbd>L</kbd> switches to the log view, every line above a
+compact panel, and back to the panel alone; `--verbose` starts in the log view.
 
 When the game ends, the panel stays in a terminal as the run's summary: average
 frame rate and 1% low, the peak of each memory row, and how it ended, in plain
@@ -435,7 +436,7 @@ move on.
 
 | Command | What it does |
 |---|---|
-| `ravana run [--no-warm] [--verbose] [--plain]` | Starts the game with Ravana underneath, as `ravana` with no command does, with its live panel in the window and the full log saved to a file. First it translates the game's shaders and builds the pipelines earlier play waited for; `--no-warm` starts at once and leaves them to be built while the game plays. Warnings and errors show above the panel, `--verbose` shows every line of the log there, `--plain` shows them instead of it |
+| `ravana run [--no-warm] [--verbose] [--plain]` | Starts the game with Ravana underneath, as `ravana` with no command does, with its live panel in the window and the full log saved to a file. First it translates the game's shaders and builds the pipelines earlier play waited for; `--no-warm` starts at once and leaves them to be built while the game plays. Nothing is printed above the panel: <kbd>L</kbd> switches to the log view and back, `--verbose` starts in it, `--plain` prints the log's lines instead of the panel |
 | `ravana warm [--all] [--jobs <n>] [--for <seconds>] [--most <n>] [--again]` | Translates every shader the game ships and builds ahead of play the pipelines earlier play drew with or waited for, with a live panel, and picks up where an earlier one stopped. `--all` builds every pipeline the game has instead, which takes hours. `--jobs` sets how many build at once. `--for` and `--most` stop it after a time or a number of pipelines, to warm a little at a time; `--again` builds every one again |
 | `ravana doctor` | Checks your PC and your dump. Changes nothing |
 | `ravana paths` | Shows where Ravana reads the game, where it keeps its own files, and which settings file it read |
@@ -934,7 +935,7 @@ no stutter. `ravana run` does not use it by default yet.
 - [x] Optional downloads with signature and hash checks (`ravana get`)
 - [ ] Every screen of `ravana.exe` in the live panel's look
   - [x] `ravana doctor`, `ravana paths`, `ravana controls`, `ravana get`, `ravana census`, `ravana shaders` and the error screens
-  - [x] The warm-up panel, and the run's log view: <kbd>L</kbd> switches between warnings only and every line, and a warning that repeats shows once with its count
+  - [x] The warm-up panel, and the run's log view: nothing above the panel, <kbd>L</kbd> switches to every line above a compact panel and back, and a line that repeats shows once with its count
   - [ ] The help (in progress)
 - [x] A launch screen when you double-click `ravana.exe` or type `ravana`: Ravana's settings, your saves and your logs
 
