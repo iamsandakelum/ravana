@@ -3,15 +3,21 @@
 //! pipelines of the book of created pipelines on the host device, one
 //! after another and without the title, and tells the launcher of each on
 //! standard output, so the driver keeps what it builds under the game's own
-//! program. The pipeline library is left alone: what is made is kept by the
-//! driver's own cache. The request is `keys`, `<first>+<count>`, or numbers
-//! of the book's pipelines listed with commas.
+//! program. The pipeline library is left alone, what is made kept by the
+//! driver's own cache, unless `RAVANA_WARM_LIBRARY=1` asks the process to
+//! keep what it makes in the library and save it at the end, which one
+//! process at a time does. The request is `keys`, `hosts:` and the numbers
+//! to tell the host pipelines' own hashes of without making them,
+//! `<first>+<count>`, or numbers of the book's pipelines listed with
+//! commas.
 //!
 //! ```text
 //! warm <pipelines>                   the book's pipelines, first of all
 //! key <n> <key>                      each one's key, when asked
+//! host <n> <hash>                    a host pipeline's own hash, when asked
+//! host <n> refused <why>             the PC has no pipeline for it
 //! at <n>                             building it now
-//! made <n> <ms> <mib> built <key>    built; the first 8 bytes of its key
+//! made <n> <ms> <mib> built <hash>   built; the host pipeline's own hash
 //! made <n> <ms> <mib> refused <why>  the PC has no pipeline for it
 //! busy <n>                           still building it, every 30 s
 //! ```
@@ -29,8 +35,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use ravana_core::switches::{Flag, Rule};
+
 use super::book::{self, Entry, ShaderIndex};
 use super::{host_build, library};
+
+/// Keeps what the process makes in the pipeline library and saves it at
+/// the end: `RAVANA_WARM_LIBRARY=1`.
+static WARM_LIBRARY: Flag = Flag::new("RAVANA_WARM_LIBRARY", Rule::OnlyIfOne);
 
 /// How often the process's memory is looked at while it builds.
 const LOOK_EVERY: Duration = Duration::from_millis(10);
@@ -54,25 +66,34 @@ const UNREAD_BOOK: u32 = 3;
 enum Request {
     /// Tell every pipeline's key.
     Keys,
+    /// Tell these pipelines' host hashes, in this order.
+    Hosts(Vec<usize>),
     /// Build these pipelines, in this order.
     Build(Vec<usize>),
 }
 
-/// The request `spec` names: `keys`, `<first>+<count>`, or numbers listed
-/// with commas.
+/// The request `spec` names: `keys`, `hosts:` and the numbers, or the
+/// numbers to build.
 fn parse(spec: &str) -> Option<Request> {
     let spec = spec.trim();
     if spec == "keys" {
         return Some(Request::Keys);
     }
-    if let Some((first, count)) = spec.split_once('+') {
-        let (first, count): (usize, usize) = (first.parse().ok()?, count.parse().ok()?);
-        return Some(Request::Build((first..first.checked_add(count)?).collect()));
+    if let Some(numbers) = spec.strip_prefix("hosts:") {
+        return numbers_of(numbers).map(Request::Hosts);
     }
-    spec.split(',')
+    numbers_of(spec).map(Request::Build)
+}
+
+/// The numbers `text` names: `<first>+<count>`, or listed with commas.
+fn numbers_of(text: &str) -> Option<Vec<usize>> {
+    if let Some((first, count)) = text.split_once('+') {
+        let (first, count): (usize, usize) = (first.parse().ok()?, count.parse().ok()?);
+        return Some((first..first.checked_add(count)?).collect());
+    }
+    text.split(',')
         .map(|number| number.trim().parse().ok())
-        .collect::<Option<Vec<usize>>>()
-        .map(Request::Build)
+        .collect()
 }
 
 /// `bytes` in lowercase hex.
@@ -151,16 +172,52 @@ fn busy_beat() -> Arc<AtomicU64> {
     building
 }
 
-/// Makes the host pipeline of `entry`, read from the book in `folder` with
-/// its `shaders`, on this thread and lets it go: its key, or why there is
-/// none.
-fn build(folder: &Path, entry: Option<&Entry>, shaders: &ShaderIndex) -> Result<[u8; 16], String> {
+/// The record of `entry`, read from the book in `folder` with its
+/// `shaders`; why there is none.
+fn record_of(
+    folder: &Path,
+    entry: Option<&Entry>,
+    shaders: &ShaderIndex,
+) -> Result<super::record::Record, String> {
     let entry = entry.ok_or_else(|| String::from("no such pipeline in the book"))?;
-    let record = book::record_of(folder, entry, shaders)
-        .ok_or_else(|| String::from("its entry in the book does not read"))?;
+    book::record_of(folder, entry, shaders)
+        .ok_or_else(|| String::from("its entry in the book does not read"))
+}
+
+/// Makes the host pipeline of `entry`, read from the book in `folder` with
+/// its `shaders`, on this thread and lets it go: its own hash, or why there
+/// is none.
+fn build(folder: &Path, entry: Option<&Entry>, shaders: &ShaderIndex) -> Result<String, String> {
+    let record = record_of(folder, entry, shaders)?;
     host_build::make(&record)
-        .map(|_| record.key())
+        .map(|made| made.key.clone())
         .map_err(|why| why.to_string())
+}
+
+/// Tells `out` the host hash of each of the book's pipelines `numbers`
+/// names, read from `folder` with its `shaders`, made of their kept
+/// translations without making a pipeline; false when whoever listens went
+/// away.
+fn tell_hosts(
+    (folder, entries, shaders): (&Path, &[Entry], &ShaderIndex),
+    numbers: &[usize],
+    out: &mut impl Write,
+) -> bool {
+    for &number in numbers {
+        let host = record_of(folder, entries.get(number), shaders)
+            .and_then(|record| host_build::host_key(&record).map_err(|why| why.to_string()));
+        let told = match host {
+            Ok(hash) => say(out, format_args!("host {number} {hash}")),
+            Err(why) => say(
+                out,
+                format_args!("host {number} refused {}", one_line(&why)),
+            ),
+        };
+        if !told {
+            return false;
+        }
+    }
+    true
 }
 
 /// Builds the pipelines of the book `spec` names, telling standard output
@@ -180,9 +237,16 @@ pub fn run(spec: &str) -> u32 {
     }
     let numbers = match request {
         Request::Keys => return u32::from(!tell_keys(&entries, &mut stdout.lock())),
+        Request::Hosts(numbers) => {
+            let book = (folder.as_path(), entries.as_slice(), &shaders);
+            return u32::from(!tell_hosts(book, &numbers, &mut stdout.lock()));
+        }
         Request::Build(numbers) => numbers,
     };
-    library::turn_off();
+    let into_library = WARM_LIBRARY.on();
+    if !into_library {
+        library::turn_off();
+    }
     let peak = peak_watch();
     let building = busy_beat();
     for number in numbers {
@@ -205,9 +269,9 @@ pub fn run(spec: &str) -> u32 {
             .saturating_sub(before)
             >> 20;
         let told = match made {
-            Ok(key) => say(
+            Ok(hash) => say(
                 &mut stdout.lock(),
-                format_args!("made {number} {ms:.1} {mib} built {}", hex(&key[..8])),
+                format_args!("made {number} {ms:.1} {mib} built {hash}"),
             ),
             Err(why) => say(
                 &mut stdout.lock(),
@@ -217,6 +281,9 @@ pub fn run(spec: &str) -> u32 {
         if !told {
             return UNHEARD;
         }
+    }
+    if into_library {
+        host_build::save(true);
     }
     0
 }
