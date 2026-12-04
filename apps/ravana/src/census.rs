@@ -271,7 +271,7 @@ mod tests {
 │ »     1  xcrdapi.dll                                                  system │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 93 DLLs · 962 functions · 17 images               --list adds every function │
-└──────────────────────────────────────────────────────────────────────────────┘";
+└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘";
 
     /// The row of msvcp140.dll with `--list`, down to its second function,
     /// as the mockup draws it.
@@ -399,7 +399,7 @@ mod tests {
         assert!(listed.contains(LISTED), "{listed}");
         assert!(listed.ends_with(
             "│ 93 DLLs · 962 functions · 17 images                                          │\n\
-             └──────────────────────────────────────────────────────────────────────────────┘"
+             └─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘"
         ));
         for list in [false, true] {
             let sheet = layout(&census, list);

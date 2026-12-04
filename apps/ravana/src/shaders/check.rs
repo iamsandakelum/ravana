@@ -430,7 +430,7 @@ mod tests {
 │          MSNC_VS_PedTransformSkinFire_6c7ff3fe_Wrapped                       │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 25,571 built · 71 failed validation     --show NAME --check builds one again │
-└──────────────────────────────────────────────────────────────────────────────┘";
+└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘";
 
     /// What the validator says of a program whose outputs are too large.
     const TOO_LARGE: &str = "Function: main: error: For shader 'main', vertex plus primitive \

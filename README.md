@@ -678,7 +678,7 @@ the one it knows. `ravana doctor` tells you whether the tables are in place.
 │ √ bcpack-tables.bin                                 76.2 KiB · known SHA-256 │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 1 file imported                         the game's streamed textures need it │
-╰──────────────────────────────────────────────────────────────────────────────╯
+╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯
 ```
 
 ```text

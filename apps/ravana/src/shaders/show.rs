@@ -1001,7 +1001,7 @@ mod tests {
 │ √ built       on the card in 0.4 s, 52 ms of it creating the pipeline        │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 1 of 1 shown                                   --check builds it on the card │
-└──────────────────────────────────────────────────────────────────────────────┘";
+└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘";
 
     /// `words` as the little-endian bytes of machine code.
     fn code(words: &[u32]) -> Vec<u8> {

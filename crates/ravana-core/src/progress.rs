@@ -1048,6 +1048,12 @@ fn live(row: &Row, inner: usize, palette: &Palette) -> Vec<String> {
             vec![panel::item_row(*mark, text, detail, inner, palette)]
         }
         Row::Text(pieces) => vec![panel::fit(pieces, inner, palette)],
+        Row::Line(line) => vec![panel::spread(
+            &line.text,
+            &[quiet(line.detail.clone())],
+            inner,
+            palette,
+        )],
     }
 }
 
@@ -1170,6 +1176,13 @@ fn flat(row: &Row) -> Vec<Piece> {
         } => marked(mark, format!(" {field:>FIELD$}  {text}"), detail),
         Row::Item { mark, text, detail } => marked(mark, format!(" {text}"), detail),
         Row::Text(pieces) => pieces.clone(),
+        Row::Line(line) => {
+            let mut pieces = line.text.clone();
+            if !line.detail.is_empty() {
+                pieces.push(quiet(format!("  {}", line.detail)));
+            }
+            pieces
+        }
     }
 }
 

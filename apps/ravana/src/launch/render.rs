@@ -510,7 +510,7 @@ mod tests {
 │ switch to the graphics card. A window keeps the desktop around the game.     │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Enter play · Esc quit · S saves · R reset       arrow keys choose and change │
-╰──────────────────────────────────────────────────────────────────────────────╯";
+╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯";
 
     /// The settings page is drawn whole: the header, every setting with
     /// what it comes to, what this build lacks quiet, the one chosen

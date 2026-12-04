@@ -1129,7 +1129,7 @@ mod tests {
 │ »    68  more reasons, fewer containers each                                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 2:13 on 32 threads · 318 refused              --show NAME prints one program │
-└──────────────────────────────────────────────────────────────────────────────┘";
+└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘";
 
     /// The reference census: the game's 26,503 records in 392.6 MiB, read
     /// in 2:13 on 32 threads, 318 containers refused for 92 reasons.
