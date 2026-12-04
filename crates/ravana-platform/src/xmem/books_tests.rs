@@ -245,6 +245,44 @@ fn views_kept_by_the_games_mapping_calls() {
     free(&numbers);
 }
 
+/// Spec 01 3.28: the graphics side's reads of title memory take book
+/// views' bytes from their pages and leave the views in the books, a
+/// read across a real view and a book view among them, and a title copy
+/// from a book view lands whole with its source still in the books.
+#[test]
+fn graphics_reads_leave_book_views_in_the_books() {
+    let _serial = serial();
+    books::install();
+    let numbers = allocate(3);
+    let (real, kept, target) = (placeholder(3), placeholder(3), placeholder(3));
+    assert!(map_at(real, &numbers));
+    for page in 0..3 {
+        poke(real + page * PAGE, byte(60 + page));
+        poke(real + page * PAGE + 1, byte(90 + page));
+    }
+    assert!(map_in_books(kept, &numbers));
+    assert!(in_books(kept));
+    let mut out = vec![0_u8; 3 * PAGE];
+    ravana_graphics::memory::copy::read_title(kept, &mut out);
+    assert_eq!(
+        (out[0], out[1], out[PAGE], out[2 * PAGE + 1]),
+        (60, 90, 61, 92)
+    );
+    assert!(in_books(kept));
+    let mut across = vec![0_u8; 2];
+    ravana_graphics::memory::copy::read_title(kept + PAGE, &mut across);
+    assert_eq!(across, [61, 91]);
+    assert!(map_at(target, &numbers));
+    let (to, from) = (target as u64 + 16, kept as u64 + 2 * PAGE as u64);
+    assert!(ravana_graphics::memory::copy::copy_title(to, from, 2));
+    assert_eq!((peek(target + 16), peek(target + 17)), (62, 92));
+    assert!(in_books(kept));
+    for at in [real, kept, target] {
+        release(at, 3);
+    }
+    free(&numbers);
+}
+
 /// Case 8.6.2: views kept in the books by page-mapping copies: no view on
 /// the host, runs of them, GPU reads served from the pages and none made
 /// real by them, copies over them and from 0, a fault of other code

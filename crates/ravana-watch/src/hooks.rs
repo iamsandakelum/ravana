@@ -97,6 +97,22 @@ pub(crate) fn take_fault(address: usize, instruction: usize) -> bool {
     LAZY.get().is_some_and(|lazy| lazy(address, 1))
 }
 
+/// Reads into `out` the bytes at `at` of the book view showing them, from
+/// its pages, as far as that view goes, making no view real: the bytes
+/// read, none where no book view shows `at`, no hooks are installed, or
+/// the view's pages cannot be read.
+pub fn read_books(at: usize, out: &mut [u8]) -> usize {
+    BOOKS.get().map_or(0, |books| (books.read)(at, out))
+}
+
+/// Appends the parts of `[at, at + len)` that book views show, in address
+/// order, as `(start, end)`; none without hooks.
+pub fn book_runs(at: usize, len: usize, out: &mut Vec<(usize, usize)>) {
+    if let Some(books) = BOOKS.get() {
+        (books.runs)(at, len, out);
+    }
+}
+
 /// Whether a book view shows any of `[at, at + len)`.
 pub(crate) fn book_view_in(at: usize, len: usize) -> bool {
     BOOKS.get().is_some_and(|books| {

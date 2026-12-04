@@ -200,13 +200,54 @@ fn put_runs(at: usize, merged: &[u8], title: &[u8]) {
     }
 }
 
-/// Reads title memory at `source` into `out`, never faulting: whole when
-/// it can be, else 64 KiB at a time, else 4 KiB at a time, with zeros for
+/// Reads title memory at `source` into `out`, never faulting and never
+/// making a view kept only in the platform's books real, spec 01 3.28:
+/// what book views show is read from their pages, the rest whole when it
+/// can be, else 64 KiB at a time, else 4 KiB at a time, with zeros for
 /// what cannot be read.
 pub fn read_title(source: usize, out: &mut [u8]) {
-    if ravana_sys::safe::read(source, out) {
-        return;
+    read_whole(source, out);
+}
+
+/// Reads title memory at `source` into `out` as [`read_title`] does;
+/// whether every byte was read.
+fn read_whole(source: usize, out: &mut [u8]) -> bool {
+    let mut runs = Vec::new();
+    ravana_watch::hooks::book_runs(source, out.len(), &mut runs);
+    let mut whole = true;
+    let mut done = 0;
+    for (start, end) in runs {
+        let (from, to) = (start - source, end - source);
+        whole &= read_plain(source + done, &mut out[done..from]);
+        whole &= read_pages(start, &mut out[from..to]);
+        done = to;
     }
+    whole & read_plain(source + done, &mut out[done..])
+}
+
+/// Reads into `out` the bytes at `at` that book views show, from their
+/// pages, view after view; what no view serves is read as [`read_plain`]
+/// reads it. Whether every byte was read.
+fn read_pages(at: usize, out: &mut [u8]) -> bool {
+    let mut done = 0;
+    while done < out.len() {
+        let read = ravana_watch::hooks::read_books(at + done, &mut out[done..]);
+        if read == 0 {
+            break;
+        }
+        done += read;
+    }
+    read_plain(at + done, &mut out[done..])
+}
+
+/// Reads title memory at `source` into `out`, never faulting: whole when
+/// it can be, else 64 KiB at a time, else 4 KiB at a time, with zeros for
+/// what cannot be read; whether every byte was read.
+fn read_plain(source: usize, out: &mut [u8]) -> bool {
+    if out.is_empty() || ravana_sys::safe::read(source, out) {
+        return true;
+    }
+    let mut whole = true;
     for (index, piece) in out.chunks_mut(64 << 10).enumerate() {
         let at = source.wrapping_add(index << 16);
         if ravana_sys::safe::read(at, piece) {
@@ -215,19 +256,22 @@ pub fn read_title(source: usize, out: &mut [u8]) {
         for (part, bytes) in piece.chunks_mut(4 << 10).enumerate() {
             if !ravana_sys::safe::read(at.wrapping_add(part << 12), bytes) {
                 bytes.fill(0);
+                whole = false;
             }
         }
     }
+    whole
 }
 
 /// Title copies left out or cut short, for the warnings.
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// Copies `length` bytes of title memory from `from` to `to` as the
-/// processor does a title copy at submission, spec 03 3.13: read and
-/// written through the safe path, which makes memory kept only in the
-/// books of views real as any touch does, overlapping ranges as if through
-/// a buffer between. A source that cannot be read whole leaves the copy
+/// processor does a title copy at submission, spec 03 3.13: read as
+/// [`read_title`] reads, a book view's bytes from its pages, and written
+/// through the safe path, which makes memory kept only in the books of
+/// views real as any touch does, overlapping ranges as if through a
+/// buffer between. A source that cannot be read whole leaves the copy
 /// out, and a destination that cannot be written whole cuts it short, each
 /// warned the first 16 times; what was written is told to the write log so
 /// later refreshes take it. Whether it was done whole.
@@ -240,7 +284,7 @@ pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
         return false;
     };
     let mut held = vec![0_u8; bytes];
-    if !ravana_sys::safe::read(from, &mut held) {
+    if !read_whole(from, &mut held) {
         left_out(
             to,
             from,
