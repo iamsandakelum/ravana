@@ -161,9 +161,9 @@ pub fn shader_record(number: u8, hash: [u8; 32], bytes: &[u8]) -> Vec<u8> {
     record
 }
 
-/// Walks the shaders file `file` for its records: each hash with its stage
-/// and where its container lies, and where the last whole record ends.
-fn walk_shaders(file: &mut File) -> std::io::Result<(ShaderIndex, u64)> {
+/// The index of the shaders file `file`: each hash with its stage and
+/// where its container lies; and where its last whole record ends.
+fn shader_index(file: &mut File) -> std::io::Result<(ShaderIndex, u64)> {
     let length = file.metadata()?.len();
     let mut found = HashMap::new();
     let mut at = 0_u64;
@@ -184,9 +184,9 @@ fn walk_shaders(file: &mut File) -> std::io::Result<(ShaderIndex, u64)> {
     Ok((found, at))
 }
 
-/// Walks the pipelines file `file` for its entries, in order, and where
-/// the last whole record ends.
-fn walk_pipelines(file: &mut File) -> std::io::Result<(Vec<Entry>, u64)> {
+/// The entries of the pipelines file `file`, in order, and where its last
+/// whole record ends.
+fn pipeline_entries(file: &mut File) -> std::io::Result<(Vec<Entry>, u64)> {
     let mut bytes = Vec::new();
     file.seek(SeekFrom::Start(0))?;
     file.read_to_end(&mut bytes)?;
@@ -217,12 +217,12 @@ fn open_in(folder: &Path) -> std::io::Result<Open> {
         options
     };
     let mut shaders = options().open(folder.join(SHADERS))?;
-    let (found, end) = walk_shaders(&mut shaders)?;
+    let (found, end) = shader_index(&mut shaders)?;
     if end < shaders.metadata()?.len() {
         shaders.set_len(end)?;
     }
     let mut pipelines = options().open(folder.join(PIPELINES))?;
-    let (entries, end) = walk_pipelines(&mut pipelines)?;
+    let (entries, end) = pipeline_entries(&mut pipelines)?;
     if end < pipelines.metadata()?.len() {
         pipelines.set_len(end)?;
     }
@@ -337,9 +337,9 @@ fn writer() {
 /// When a file cannot be opened or read.
 pub fn read_book(folder: &Path) -> std::io::Result<(Vec<Entry>, ShaderIndex)> {
     let mut pipelines = File::open(folder.join(PIPELINES))?;
-    let (entries, _) = walk_pipelines(&mut pipelines)?;
+    let (entries, _) = pipeline_entries(&mut pipelines)?;
     let mut shaders = File::open(folder.join(SHADERS))?;
-    let (found, _) = walk_shaders(&mut shaders)?;
+    let (found, _) = shader_index(&mut shaders)?;
     Ok((entries, found))
 }
 
