@@ -205,7 +205,7 @@ fn run(cli: &Cli, alone: bool) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Get { what, file } => {
-            get::run(&config, *what, file.as_deref())?;
+            get::run(&config, *what, file.as_deref(), cli.plain, alone)?;
             Ok(ExitCode::SUCCESS)
         }
     }
