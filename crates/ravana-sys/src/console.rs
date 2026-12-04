@@ -59,14 +59,6 @@ unsafe extern "system" fn hold(event: u32) -> BOOL {
     ))
 }
 
-/// Lets the console interpret colour codes on standard output and standard
-/// error; whether standard error takes them. Handles that are not consoles
-/// are left alone.
-pub fn enable_colour() -> bool {
-    enable_on(STD_OUTPUT_HANDLE);
-    enable_on(STD_ERROR_HANDLE)
-}
-
 /// Lets the console interpret colour codes on `stream`; whether it takes
 /// them, which a stream that is not a console never does.
 pub fn takes_colour(stream: Stream) -> bool {
