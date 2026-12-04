@@ -7,6 +7,7 @@
 //! the run does not follow, in a block every lane runs, lowered as it is;
 //! and a reduction where not every lane runs refused with its block needed.
 
+use super::checks::{half_nearest, widened};
 use super::halves_tests::{
     EXEC_LOW, LANE, MINUS_ONE, RESULTS, THREADS, VALUE, WAVE, below_sixteen, first_of, host,
     program, stored, words,
@@ -14,7 +15,7 @@ use super::halves_tests::{
 use super::options::{LowerModes, LowerSwitches};
 use super::{LowerInput, lower};
 use crate::emit::console_signature::ConsoleSignatures;
-use crate::encode::{LITERAL, int, sop1, vgpr, vop1, vop2, vop3, vop3_three};
+use crate::encode::{LITERAL, int, sop1, vgpr, vop1, vop2, vop3, vop3_carry, vop3_three};
 use crate::prepare::prepare;
 
 /// The SGPR pair a section saves `EXEC` in.
@@ -261,4 +262,221 @@ fn refuses_reductions_where_not_every_lane_runs() {
     let refusal = lowered.outcome.unwrap_err();
     assert_eq!(refusal.reason, "a wave reduction where not every lane runs");
     assert!(!lowered.needs.is_empty());
+}
+
+/// The VGPR the high dwords of a 64-bit sum are made in.
+const WORK_HIGH: u32 = 18;
+
+/// The VGPRs DPP and permlane reads of a 64-bit sum's dwords go to.
+const MOVED: [u32; 2] = [19, 20];
+
+/// The SGPR code of VCC's low dword.
+const VCC_LOW: u32 = 106;
+
+/// The words adding the 64-bit values whose dwords `low` and `high` hold
+/// into those of [`WORK`] and [`WORK_HIGH`], low dwords first, the high
+/// ones taking their carry.
+fn wide_add(low: u32, high: u32) -> Vec<u32> {
+    [
+        vop3_carry("v_add_co_u32", WORK, VCC_LOW, [low, vgpr(WORK), 0]).to_vec(),
+        vec![vop2("v_add_co_ci_u32", WORK_HIGH, high, WORK_HIGH)],
+    ]
+    .concat()
+}
+
+/// The words of a section summing the 64-bit values whose dwords the
+/// VGPRs `low` and `high` hold over every lane of the console wave, the
+/// lanes `EXEC` left out taking 0, into the SGPRs from `read`, as the
+/// console's compiler expands a 64-bit wave sum: DPP moves of both dwords,
+/// then the two adds, the low one's carry into the high.
+fn wide_reduction(low: u32, high: u32, read: u32) -> Vec<u32> {
+    let mut words = vec![sop1("s_or_saveexec_b64", SAVED, MINUS_ONE)];
+    words.extend(vop3_three("v_cndmask_b32", WORK, int(0), vgpr(low), SAVED));
+    words.extend(vop3_three(
+        "v_cndmask_b32",
+        WORK_HIGH,
+        int(0),
+        vgpr(high),
+        SAVED,
+    ));
+    let moves = [
+        (
+            DPP8,
+            eights(WORK, [1, 0, 3, 2, 5, 4, 7, 6]),
+            eights(WORK_HIGH, [1, 0, 3, 2, 5, 4, 7, 6]),
+        ),
+        (
+            DPP8,
+            eights(WORK, [2, 2, 0, 0, 6, 6, 4, 4]),
+            eights(WORK_HIGH, [2, 2, 0, 0, 6, 6, 4, 4]),
+        ),
+        (
+            DPP8,
+            eights(WORK, [4, 4, 4, 4, 0, 0, 0, 0]),
+            eights(WORK_HIGH, [4, 4, 4, 4, 0, 0, 0, 0]),
+        ),
+        (
+            DPP,
+            rows(WORK, ROW_MIRROR, true),
+            rows(WORK_HIGH, ROW_MIRROR, true),
+        ),
+    ];
+    for (code, first, second) in moves {
+        words.extend([
+            vop1("v_mov_b32", MOVED[0], code),
+            first,
+            vop1("v_mov_b32", MOVED[1], code),
+            second,
+        ]);
+        words.extend(wide_add(vgpr(MOVED[0]), vgpr(MOVED[1])));
+    }
+    words.extend(vop3_three(
+        "v_permlanex16_b32",
+        MOVED[0],
+        vgpr(WORK),
+        int(0),
+        int(0),
+    ));
+    words.extend(vop3_three(
+        "v_permlanex16_b32",
+        MOVED[1],
+        vgpr(WORK_HIGH),
+        int(0),
+        int(0),
+    ));
+    words.extend(wide_add(vgpr(MOVED[0]), vgpr(MOVED[1])));
+    words.extend(vop3("v_readlane_b32", UPPER, vgpr(WORK), int(32)));
+    words.extend(vop3("v_readlane_b32", UPPER + 1, vgpr(WORK_HIGH), int(32)));
+    words.extend(vop3_carry(
+        "v_add_co_u32",
+        WORK,
+        VCC_LOW,
+        [UPPER, vgpr(WORK), 0],
+    ));
+    words.push(vop2("v_add_co_ci_u32", WORK_HIGH, UPPER + 1, WORK_HIGH));
+    words.extend(vop3("v_readlane_b32", read, vgpr(WORK), int(0)));
+    words.extend(vop3("v_readlane_b32", read + 1, vgpr(WORK_HIGH), int(0)));
+    words.push(sop1("s_mov_b64", EXEC_LOW, SAVED));
+    words
+}
+
+/// Spec 12 3.19 and spec 11 3.13.2, the 64-bit integer sum (addendum of
+/// 2026-12-04): each thread's 64-bit value, its id in the high dword and
+/// 0xFFFFFF00 plus its id in the low, summed over the console wave of 64
+/// lanes as its compiler expands it, gives every lane of both console
+/// waves of the group its console wave's sum in both dwords, the halves'
+/// high dwords combined with the carries of their low ones.
+#[test]
+fn halves_sum_64_bit_values() {
+    let body = [
+        vec![
+            vop1("v_mov_b32", 14, vgpr(0)),
+            vop2("v_add_nc_u32", 15, LITERAL, 0),
+            0xFFFF_FF00,
+        ],
+        wide_reduction(15, 14, 40),
+        vec![
+            vop1("v_mov_b32", RESULTS, 40),
+            vop1("v_mov_b32", RESULTS + 1, 41),
+            vop1("v_mov_b32", RESULTS + 2, int(0)),
+            vop1("v_mov_b32", RESULTS + 3, int(0)),
+        ],
+    ]
+    .concat();
+    let native = program(&words(&body), THREADS, 0);
+    for found in stored(&native, [0; 4]) {
+        for (thread, got) in (0..THREADS).zip(found) {
+            let first = first_of(thread);
+            let sum = (first..first + WAVE).fold(0_u64, |sum, other| {
+                sum.wrapping_add(
+                    (u64::from(other) << 32) | u64::from(0xFFFF_FF00_u32.wrapping_add(other)),
+                )
+            });
+            let expected = [
+                u32::try_from(sum & 0xFFFF_FFFF).unwrap(),
+                u32::try_from(sum >> 32).unwrap(),
+                0,
+                0,
+            ];
+            assert_eq!(got, expected, "thread {thread}");
+        }
+    }
+}
+
+/// The words of a section summing the 16-bit floats in the low halves of
+/// `value`'s VGPR over every lane of the console wave into the SGPR
+/// `read`, as the console's compiler expands a 16-bit wave sum: quad
+/// swaps of pairs and of pairs of pairs, a half-row and a row mirror, a
+/// permlane across rows and a lane read across halves, each `v_add_f16`
+/// rounding.
+fn half_reduction(value: u32, read: u32) -> Vec<u32> {
+    let mut words = vec![sop1("s_or_saveexec_b64", SAVED, MINUS_ONE)];
+    words.extend(vop3_three(
+        "v_cndmask_b32",
+        WORK,
+        int(0),
+        vgpr(value),
+        SAVED,
+    ));
+    for ctrl in [0xB1, 0x4E, 0x141, ROW_MIRROR] {
+        words.extend([vop2("v_add_f16", WORK, DPP, WORK), rows(WORK, ctrl, false)]);
+    }
+    words.extend(vop3_three(
+        "v_permlanex16_b32",
+        ACROSS,
+        vgpr(WORK),
+        int(0),
+        int(0),
+    ));
+    words.push(vop2("v_add_f16", WORK, vgpr(ACROSS), WORK));
+    words.extend(vop3("v_readlane_b32", UPPER, vgpr(WORK), int(32)));
+    words.push(vop2("v_add_f16", WORK, UPPER, WORK));
+    words.extend(vop3("v_readlane_b32", read, vgpr(WORK), int(0)));
+    words.push(sop1("s_mov_b64", EXEC_LOW, SAVED));
+    words
+}
+
+/// The 16-bit float sum of `a` and `b`, as halves' bits, rounded to the
+/// nearest even.
+fn half_added(a: u32, b: u32) -> u32 {
+    half_nearest(widened(a) + widened(b))
+}
+
+/// Spec 12 8.10.1: a 16-bit wave sum of 64 terms 0x3C00 + 37t, as its
+/// compiler expands it, gives every lane of each console wave of the group
+/// the console's balanced tree in lane order, each step rounded, which is
+/// not the sum taken in lane order.
+#[test]
+fn halves_sum_16_bit_floats_as_a_tree() {
+    let body = [
+        vec![
+            vop2("v_mul_u32_u24", 14, int(37), LANE),
+            vop2("v_add_nc_u32", 14, LITERAL, 14),
+            0x3C00,
+        ],
+        half_reduction(14, 40),
+        vec![
+            vop1("v_mov_b32", RESULTS, 40),
+            vop1("v_mov_b32", RESULTS + 1, int(0)),
+            vop1("v_mov_b32", RESULTS + 2, int(0)),
+            vop1("v_mov_b32", RESULTS + 3, int(0)),
+        ],
+    ]
+    .concat();
+    let mut level: Vec<u32> = (0..WAVE).map(|lane| 0x3C00 + 37 * lane).collect();
+    let in_order = level.iter().fold(0, |sum, &term| half_added(sum, term));
+    while level.len() > 1 {
+        level = level
+            .chunks(2)
+            .map(|pair| half_added(pair[0], pair[1]))
+            .collect();
+    }
+    let tree = level[0];
+    assert_ne!(tree, in_order);
+    let native = program(&words(&body), THREADS, 0);
+    for found in stored(&native, [0; 4]) {
+        for (thread, got) in (0..THREADS).zip(found) {
+            assert_eq!(got, [tree, 0, 0, 0], "thread {thread}");
+        }
+    }
 }

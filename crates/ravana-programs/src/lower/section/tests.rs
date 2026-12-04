@@ -1,11 +1,11 @@
 //! The run of a whole-wave section over the console's lanes, the cases of
 //! spec 12 8.8: the lanes a DPP read takes, the lanes a move into `EXEC`
 //! sets, prefixes over 32 and 64 lanes and what is not one, a DPP move
-//! with `EXEC` not full, and a constant moved through DPP after `EXEC` is
-//! set whole.
+//! with `EXEC` not full, a constant moved through DPP after `EXEC` is set
+//! whole, and a masked term whose identity a VGPR holds.
 
 use super::{Held, Reduction, Run, Shape, Term, Written, dpp_source, moved_mask};
-use crate::encode::{built, int, sop1, sopp, vgpr, vop1};
+use crate::encode::{LITERAL, built, int, sop1, sopp, vgpr, vop1, vop2, vop3_carry, vop3_three};
 use crate::front::ir::{Program, Site, Value};
 use crate::isa::effects::Register;
 use crate::isa::fields::{Dpp, Field};
@@ -27,6 +27,12 @@ const MINUS_TWO: u32 = 194;
 
 /// The source code that says a DPP dword follows.
 const DPP: u32 = 250;
+
+/// The source code that says a DPP8 dword follows.
+const DPP8: u32 = 0xE9;
+
+/// The SGPR code of VCC's low dword.
+const VCC_LOW: u32 = 106;
 
 /// The rows of a DPP read by `ctrl` of VGPR `source`, every row and bank
 /// writing.
@@ -295,6 +301,104 @@ fn a_constant_moved_through_dpp_stays_constant() {
         assert!(
             lanes.iter().all(|&held| held == Held::Constant(7)),
             "{lanes:?}"
+        );
+    }
+}
+
+/// Spec 12 3.19 simulation step 5: a `v_cndmask_b32` whose identity is a
+/// VGPR the section set to +infinity, of a value from before and the saved
+/// mask, makes each lane its own one-lane term with that identity, as the
+/// compiler's float minimum starts.
+#[test]
+fn identities_held_in_vgprs_make_terms() {
+    let infinity = 0x7F80_0000;
+    let mut words = vec![
+        sop1("s_or_saveexec_b32", SAVED, MINUS_ONE),
+        vop1("v_mov_b32", 2, LITERAL),
+        infinity,
+    ];
+    words.extend(vop3_three("v_cndmask_b32", 1, vgpr(2), vgpr(3), SAVED));
+    words.extend([sop1("s_mov_b32", EXEC_LOW, SAVED), sopp("s_endpgm", 0)]);
+    let (program, run) = ran(&words, false);
+    let Some(Written::Vector(lanes)) = left_in_one(&program, &run) else {
+        panic!("v1 was written");
+    };
+    assert!((0..).zip(&lanes).all(|(lane, &held)| held
+        == Held::Lanes {
+            term: 0,
+            reduction: None,
+            lanes: 1 << lane,
+        }));
+    assert_eq!(run.terms[0].identity, infinity);
+}
+
+/// What the section of `words` left in VGPR `register`, as the last value
+/// written to it.
+fn left_in(program: &Program, run: &Run, register: u16) -> Option<Written> {
+    let register = Register::vector(register);
+    program.blocks[0]
+        .ops
+        .iter()
+        .flat_map(|op| &op.writes)
+        .rfind(|&&(written, _)| written == register)
+        .and_then(|&(_, value)| run.written.get(&value).cloned())
+}
+
+/// Spec 12 3.19 simulation step 5, the 64-bit integer add (addendum of
+/// 2026-12-04): each lane's two dwords put in by `v_cndmask_b32` with
+/// identity 0 under the saved mask, each pair of lanes brought together by
+/// DPP8 moves and added by `v_add_co_u32` and the `v_add_co_ci_u32` that
+/// takes its carry, leaves each lane the low dwords' sum and the high dword
+/// of the 64-bit sum over its pair.
+#[test]
+fn wide_adds_make_sums_of_pairs() {
+    let swap = (0..8_u32).fold(0, |word, place| word | ((place ^ 1) << (8 + 3 * place)));
+    let mut words = vec![sop1("s_or_saveexec_b32", SAVED, MINUS_ONE)];
+    words.extend(vop3_three("v_cndmask_b32", 1, int(0), vgpr(3), SAVED));
+    words.extend(vop3_three("v_cndmask_b32", 2, int(0), vgpr(4), SAVED));
+    words.extend([
+        vop1("v_mov_b32", 5, DPP8),
+        swap | 1,
+        vop1("v_mov_b32", 6, DPP8),
+        swap | 2,
+    ]);
+    words.extend(vop3_carry(
+        "v_add_co_u32",
+        1,
+        VCC_LOW,
+        [vgpr(1), vgpr(5), 0],
+    ));
+    words.extend([
+        vop2("v_add_co_ci_u32", 7, vgpr(2), 6),
+        sop1("s_mov_b32", EXEC_LOW, SAVED),
+        sopp("s_endpgm", 0),
+    ]);
+    let (program, run) = ran(&words, false);
+    let Some(Written::Vector(low)) = left_in(&program, &run, 1) else {
+        panic!("v1 was written");
+    };
+    let Some(Written::Vector(high)) = left_in(&program, &run, 7) else {
+        panic!("v7 was written");
+    };
+    for lane in 0..32_u32 {
+        let pair = 0b11 << (lane & !1);
+        assert_eq!(
+            low[lane as usize],
+            Held::Lanes {
+                term: 0,
+                reduction: Some(Reduction::Add),
+                lanes: pair,
+            },
+            "lane {lane}"
+        );
+        assert_eq!(
+            high[lane as usize],
+            Held::Wide {
+                low: 0,
+                high: 1,
+                lanes: pair,
+            },
+            "lane {lane}"
         );
     }
 }
