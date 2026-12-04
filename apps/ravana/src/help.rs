@@ -231,12 +231,13 @@ fn join(pieces: &mut Vec<Piece>, tone: Tone, text: &str) {
 pub(crate) mod tests {
     use clap::CommandFactory as _;
     use ravana_core::panel::{
-        COLOURED, Glyphs, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
+        COLOURED, Glyphs, NARROWEST, PLAIN, square_glyph, stray_glyphs, visible_width,
     };
     use ravana_core::sheet::Sheet;
 
     use super::sheet;
     use crate::cli::Cli;
+    use crate::guard::WIDEST;
 
     /// The help of the whole line, as the mockup draws it: 80 columns wide,
     /// without colour, in the square set.

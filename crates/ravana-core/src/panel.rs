@@ -11,15 +11,22 @@ use std::time::Duration;
 /// The narrowest frame drawn; narrower consoles get the compact form.
 pub const NARROWEST: usize = 64;
 
-/// The widest frame drawn.
-pub const WIDEST: usize = 104;
+/// The widest console the tests draw views for.
+#[cfg(test)]
+pub(crate) const WIDEST: usize = 300;
 
 /// The rows a live panel needs at the least, its frame without the credits
 /// and the row under it included; lower consoles get the compact form.
 pub const LOWEST: usize = 18;
 
-/// The columns of a status row besides its graphic.
-pub const ROW_FIXED: usize = 54;
+/// The columns of a status row besides its graphic, while the graphic is
+/// narrower than [`GRAPHIC_MOST`]: its mark and name, a space and 39
+/// columns of text.
+const ROW_FIXED: usize = 54;
+
+/// The most cells a status row's graphic takes: a wider row gives its text
+/// the rest, so that a bar or a trace never stretches across a wide frame.
+const GRAPHIC_MOST: usize = 46;
 
 /// The columns of a status row's mark and name.
 pub const NAME: usize = 14;
@@ -647,11 +654,18 @@ pub fn edge(text: &str, palette: &Palette) -> String {
 }
 
 /// The width of a frame on a console `columns` wide: a column less than
-/// the console, so that the console never wraps at its last column, and
-/// at most [`WIDEST`]; `None` at [`NARROWEST`] columns and fewer, where the
-/// compact form takes its place.
+/// the console, however wide, so that the console never wraps at its last
+/// column; `None` at [`NARROWEST`] columns and fewer, where the compact
+/// form takes its place.
 pub fn frame_width(columns: usize) -> Option<usize> {
-    (columns > NARROWEST).then(|| (columns - 1).min(WIDEST))
+    (columns > NARROWEST).then(|| columns - 1)
+}
+
+/// The cells of the graphic of a status row `inner` columns wide, such as
+/// a bar or a trace: the columns left beside its mark, its name and 39
+/// columns of text, at most 46, its width in a frame of 104 columns.
+pub fn graphic_cells(inner: usize) -> usize {
+    inner.saturating_sub(ROW_FIXED).min(GRAPHIC_MOST)
 }
 
 /// The title row, `inner` columns wide: Ravana and its version, then
@@ -675,8 +689,8 @@ pub fn label_row(label: &str, value: &[Piece], inner: usize, palette: &Palette) 
 }
 
 /// A status row, `inner` columns wide: its mark, its name in bold, a
-/// graphic when it has one, [`ROW_FIXED`] columns narrower than the row by
-/// custom, and its text, cut or padded to the rest.
+/// graphic when it has one, of [`graphic_cells`] cells by custom, and its
+/// text, cut or padded to the rest.
 pub fn status_row(
     mark: Mark,
     name: &str,
@@ -1118,10 +1132,10 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        COLOURED, Glyphs, Mark, NAME, PLAIN, ROW_FIXED, Redraw, SQUARE, Tone, bar, base, bottom,
-        bytes, clean, clip, clip_middle, clock, counted, duration, fit, frame_width, gib, grouped,
-        item_row, rounded_glyph, spread, square_glyph, status_row, stray_glyphs, timed_row,
-        visible_width, wrap_pieces,
+        COLOURED, GRAPHIC_MOST, Glyphs, Mark, NAME, NARROWEST, PLAIN, Redraw, SQUARE, Tone, WIDEST,
+        bar, base, bottom, bytes, clean, clip, clip_middle, clock, counted, duration, fit,
+        frame_width, gib, graphic_cells, grouped, item_row, rounded_glyph, spread, square_glyph,
+        status_row, stray_glyphs, timed_row, visible_width, wrap_pieces,
     };
 
     /// `line` without its colour codes.
@@ -1142,7 +1156,9 @@ mod tests {
     /// Status rows keep the grid at every width a frame takes, coloured
     /// or not: exactly as wide as the frame's inside, the text at column
     /// 14 without a graphic and 39 columns from the end after one, 37 at
-    /// 80 columns.
+    /// 80 columns, until the graphic is at its widest in a frame of 104
+    /// columns; past that the text starts at column 61 and takes the rest.
+    /// A frame is a column narrower than its console, however wide.
     #[test]
     fn status_rows_keep_the_grid() {
         let text = [
@@ -1150,7 +1166,7 @@ mod tests {
             (Tone::Quiet, String::from(" · ")),
             (Tone::Plain, String::from("14.3 GiB free")),
         ];
-        for width in 64..=104 {
+        for width in NARROWEST..=WIDEST {
             let inner = width - 4;
             assert_eq!(frame_width(width + 1), Some(width));
             for palette in [&COLOURED, &PLAIN] {
@@ -1161,19 +1177,21 @@ mod tests {
                     bare.find("17.3").map(|at| bare[..at].chars().count()),
                     Some(NAME)
                 );
-                let graphic = bar(0.5, inner - ROW_FIXED, Tone::Done, palette);
+                let cells = graphic_cells(inner);
+                let graphic = bar(0.5, cells, Tone::Done, palette);
                 let row = status_row(Mark::Done, "memory", Some(&graphic), &text, inner, palette);
                 assert_eq!(visible_width(&row), inner);
                 let row = visible(&row);
                 let column = row.find("17.3").map(|at| row[..at].chars().count());
-                assert_eq!(column, Some(inner - 39));
+                assert_eq!(column, Some((inner - 39).min(61)), "{width}");
+                assert_eq!(cells == GRAPHIC_MOST, width >= 104, "{width}");
                 if width == 80 {
                     assert_eq!(column, Some(37));
                 }
             }
         }
         assert_eq!(frame_width(64), None);
-        assert_eq!(frame_width(400), Some(104));
+        assert_eq!(frame_width(400), Some(399));
     }
 
     /// Timed and item rows keep their width, with the detail on the right
@@ -1364,7 +1382,7 @@ mod tests {
         }
     }
 
-    /// The lines that end a frame, at every width from 20 to 200, in every
+    /// The lines that end a frame, at every width from 20 to 300, in every
     /// set and palette, are exactly as wide as the frame: a rule and the
     /// credits' row, the licence on its left and the origin on its right
     /// while both fit with a space between them, then the licence alone;
@@ -1395,7 +1413,7 @@ mod tests {
                 format!("{from}{}{to}", fill.to_string().repeat(width - 2))
             };
             let origin_width = origin.chars().count();
-            for width in 20..=200 {
+            for width in 20..=WIDEST {
                 let inner = width - 4;
                 let mut expected = Vec::new();
                 if inner > 30 + origin_width {

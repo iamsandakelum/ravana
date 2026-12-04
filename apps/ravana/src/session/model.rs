@@ -14,8 +14,9 @@ use super::catalogue::{self, Meaning};
 use super::ending::{Ending, Report};
 use super::frames::{Frames, real};
 
-/// Rows the feed keeps.
-const FEED_ROWS: usize = 64;
+/// Rows the feed keeps, more than the feed of a tall console's panel
+/// shows.
+const FEED_ROWS: usize = 256;
 
 /// How long a row that comes again stays where it is before it moves to
 /// the bottom.

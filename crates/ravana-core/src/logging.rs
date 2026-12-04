@@ -844,7 +844,7 @@ mod tests {
         for columns in NARROWEST + 1..=WIDEST + 1 {
             for palette in [&COLOURED, &PLAIN] {
                 let lines = rows(&logged, columns, palette);
-                assert!(lines.len() > 2, "{columns}");
+                assert!(lines.len() > 1, "{columns}");
                 for (index, line) in lines.iter().enumerate() {
                     assert!(visible_width(line) < columns, "{columns}: {line}");
                     if index > 0 {
@@ -877,7 +877,7 @@ mod tests {
             }
             assert_eq!(packed(&lines.concat()), every(""), "{columns}");
         }
-        for columns in 1..=300 {
+        for columns in 1..=WIDEST {
             for line in rows(&logged, columns, &COLOURED) {
                 assert!(visible_width(&line) < columns.max(2), "{columns}: {line}");
             }

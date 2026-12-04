@@ -1047,14 +1047,15 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use ravana_core::panel::{
-        self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, Palette, WIDEST, square_glyph,
-        stray_glyphs, visible_width,
+        self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, Palette, square_glyph, stray_glyphs,
+        visible_width,
     };
     use ravana_core::sheet::Sheet;
     use ravana_programs::isa::Encoding;
     use ravana_programs::native::Stage;
 
     use super::{Counted, Tally, time, time_up};
+    use crate::guard::WIDEST;
 
     /// The census's top, down to the commonest reason a container was
     /// refused, as the mockup draws it: 80 columns wide, without colour,
