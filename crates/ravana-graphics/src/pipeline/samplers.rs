@@ -156,7 +156,7 @@ pub(crate) fn keeper(device: &ID3D12Device, words: &Words) -> Option<ID3D12RootS
 /// The list in `folder`, opened for this process alone, made when missing;
 /// tried again every 5 ms for 10 s while another process holds it. None
 /// when it cannot be opened, said.
-fn open_alone(folder: &Path) -> Option<File> {
+fn lock_list(folder: &Path) -> Option<File> {
     let started = Instant::now();
     loop {
         let opened = std::fs::create_dir_all(folder).and_then(|()| {
@@ -218,7 +218,7 @@ fn queue(text: &str, mine: &[Words], made: &HashSet<Words>) -> (Vec<Words>, Stri
 pub(crate) fn sync(device: &ID3D12Device, folder: Option<&Path>, mine: &[Words]) -> usize {
     let mut made = MADE.lock().unwrap_or_else(PoisonError::into_inner);
     let made = made.get_or_insert_with(Made::default);
-    let mut file = folder.and_then(open_alone);
+    let mut file = folder.and_then(lock_list);
     let mut text = String::new();
     if let Some(file) = file.as_mut()
         && let Err(error) = file.read_to_string(&mut text)
