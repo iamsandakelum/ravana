@@ -593,10 +593,11 @@ pub(crate) fn unix_seconds() -> u64 {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Tone, WIDEST, bottom, visible_width};
+    use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Tone, bottom, visible_width};
     use ravana_core::sheet::Sheet;
 
     use super::{Start, sound};
+    use crate::guard::WIDEST;
 
     /// The sheet `ravana run --plain` prints before the game's lines on the
     /// reference PC, 80 columns wide and without colour, the lines that end

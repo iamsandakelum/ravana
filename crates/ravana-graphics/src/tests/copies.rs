@@ -566,3 +566,159 @@ fn copies_in_pc_memory_go_back_to_the_card() {
     assert_eq!(unsafe { release(out) }, 0);
     drop(title);
 }
+
+/// A 64 by 16 texture with one level in format 28 and `flags`, placed in
+/// title memory of its own: that memory, which outlives it, and its object.
+fn placed_square(flags: u32) -> (Vec<u8>, *mut c_void) {
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 16,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        flags,
+        ..ResourceDescription::default()
+    };
+    let bytes = formats::layout(&description).unwrap().size;
+    let title = vec![0_u8; usize::try_from(bytes).unwrap() + (64 << 10)];
+    let base = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10);
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            base as u64,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    (title, out)
+}
+
+/// On the card, spec 07 3.13: while the room's accounts leave no room on
+/// the card or in the PC's memory, a game-filled texture's copy waits,
+/// counted, and is not refused; a render target's copy is made on the
+/// card whatever the room; a buffer object's copy waits too. Once the
+/// figures leave room again, the texture's copy and the buffer object's
+/// are made at their next asking.
+#[test]
+fn copies_wait_for_room() {
+    use crate::memory::table::{find, register, unregister};
+    use crate::resource::copies::totals;
+    use crate::resource::room::{has_room, pc_has_room, read};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (filled_memory, filled) = placed_square(0);
+    let (target_memory, target) = placed_square(RENDER_TARGET);
+    let memory = vec![0_u8; 64 << 10];
+    let start = u64::try_from(memory.as_ptr().expose_provenance()).unwrap();
+    let object = 0x5150_0070_usize;
+    register(start, 64 << 10, object);
+    let full = (100_u64 << 30, 1_u64 << 30);
+    read(full, full, false);
+    assert!(!has_room() && !pc_has_room());
+    let waited = totals().waiting;
+    assert!(unsafe { copy_of(filled.expose_provenance(), Ask::Make) }.is_none());
+    assert_eq!(totals().waiting, waited + 1);
+    let (target_copy, _) = unsafe { copy_of(target.expose_provenance(), Ask::Make) }.unwrap();
+    assert!(!target_copy.in_pc());
+    assert!(find(host, start, 64).is_none());
+    read((0, 0), (0, 0), false);
+    assert!(has_room());
+    let (copy, _) = unsafe { copy_of(filled.expose_provenance(), Ask::Make) }.unwrap();
+    assert!(find(host, start, 64).is_some());
+    drop((copy, target_copy));
+    unregister(start, object);
+    for made in [filled, target] {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(made, 0x10) };
+        assert_eq!(unsafe { release(made) }, 0);
+    }
+    drop((filled_memory, target_memory, memory));
+}
+
+/// Spec 07 3.13's staging budget with values of our own: by the card's
+/// line, 96 MiB up to 6 GiB, 192 MiB to 12 GiB and when unknown, 256 MiB
+/// over 12 GiB and 384 MiB from 20 GiB, at most 128 MiB with limited host
+/// RAM. A window lets the first upload through whatever it costs, then
+/// others while both its bytes and its time stay under the budget; a new
+/// frame, or 33 ms on, begins a new window.
+#[test]
+fn staging_budget() {
+    use crate::resource::copies::{Spent, stage_bytes};
+    let gib = 1_u64 << 30;
+    let mib = 1_u64 << 20;
+    assert_eq!(stage_bytes(0, false), 192 * mib);
+    assert_eq!(stage_bytes(6 * gib, false), 96 * mib);
+    assert_eq!(stage_bytes(8 * gib, false), 192 * mib);
+    assert_eq!(stage_bytes(13 * gib, false), 256 * mib);
+    assert_eq!(stage_bytes(20 * gib, false), 384 * mib);
+    assert_eq!(stage_bytes(8 * gib, true), 128 * mib);
+    assert_eq!(stage_bytes(4 * gib, true), 96 * mib);
+    let budget = (100, 1_000);
+    let mut spent = Spent::new();
+    assert!(spent.allows(1, 0, budget));
+    spent.spend(1, 0, (150, 10));
+    assert!(!spent.allows(1, 5, budget));
+    assert!(spent.allows(2, 5, budget));
+    assert!(spent.allows(1, 33, budget));
+    spent.spend(1, 40, (10, 10));
+    assert!(spent.allows(1, 41, budget));
+    spent.spend(1, 41, (10, 2_000));
+    assert!(!spent.allows(1, 42, budget));
+}
+
+/// On the card: an upload carried over from a submission whose staging
+/// budget ran out is staged by the next submission's first lead-in, with
+/// no list of that submission asking for it; its copy, not shown before,
+/// is filled and shown once that submission has run, which it names as
+/// the one that ran its first upload.
+#[test]
+fn carried_uploads_run_next() {
+    use crate::resource::copies::{carried, carry, shown_yet};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (memory, texture) = placed_square(0);
+    let mut asking = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut asking, texture.expose_provenance()) });
+    let upload = asking.uploads()[0].clone();
+    let copy = Arc::clone(&upload.copy);
+    drop(carried());
+    carry(&upload);
+    drop(asking);
+    assert!(!copy.filled() && !shown_yet(&copy) && copy.uploaded_in() == 0);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    assert!(carried().is_empty());
+    assert!(copy.filled() && copy.uploaded_in() != 0 && shown_yet(&copy));
+    drop((copy, upload));
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(texture, 0x10) };
+    assert_eq!(unsafe { release(texture) }, 0);
+    drop(memory);
+}

@@ -402,13 +402,13 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use ravana_core::panel::{
-        self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs,
-        visible_width,
+        self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, square_glyph, stray_glyphs, visible_width,
     };
     use ravana_core::sheet::Sheet;
     use ravana_programs::dxil::container::Kind;
 
     use super::{Checked, Run, sheet, validator_reason};
+    use crate::guard::WIDEST;
 
     /// The check's top, down to the vertex programs' times, as the mockup
     /// draws it: 80 columns wide, without colour, in the square set.

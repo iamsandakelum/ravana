@@ -27,15 +27,17 @@ pub const REQUESTED: u8 = 2;
 pub const MAKING: u8 = 3;
 
 /// The short hashes of the shaders that make the first scene's inputs:
-/// six producers of the first scene and seven pixel shaders that bake
-/// decorations.
-pub const SCENE_INPUTS: [&str; 13] = [
+/// six producers of the first scene; the map of the heads' blend shapes,
+/// a pass run once whose loss leaves faces without skin, eyes or teeth;
+/// and seven pixel shaders that bake decorations.
+pub const SCENE_INPUTS: [&str; 14] = [
     "970c4fbb3b017c0e",
     "068c90badc86f1fd",
     "e4a7e088c7780ce8",
     "ebe4e53f031f5249",
     "2cc4c197ee29e291",
     "369cbe906ea72764",
+    "61e54e90adccaf6a",
     "c0a7fe77b1862e10",
     "0d1575a396dfe513",
     "b7cfd8dda91ebb6b",
@@ -306,6 +308,6 @@ mod tests {
         let mesh = intern("mesh", &[0xA3; 40]);
         let meshed = Record::new(vec![mesh, Arc::clone(&pixel)], Some(screen));
         assert!(!meshed.screen());
-        assert_eq!(SCENE_INPUTS.len(), 13);
+        assert_eq!(SCENE_INPUTS.len(), 14);
     }
 }

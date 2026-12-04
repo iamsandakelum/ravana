@@ -409,18 +409,19 @@ and the window becomes its panel:
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
-The panel is drawn again a few times a second. The frames row traces the last
-22 to 46 seconds, one mark a second, as many as the window's width allows, as a
-line that stays flat while frames come on time and rises where they came late
-(`┴`, `┸`) or stopped (`╂`), beside the frame rate, the 1% low (the rate of the
-slowest frame in a hundred) and the time a frame takes. Under it are the memory
-the game holds against the PC's, the graphics card's memory against the budget
-Windows grants it and the PC's commit against its limit, each marked `!` when it
-runs short; then pipelines, streaming, and where frames and sound go. The feed
-tells in plain words what happened and when. Nothing is printed above the
-panel: warnings and errors are counted in its footer and every line goes to the
-log named at the top. <kbd>L</kbd> switches to the log view, every line above a
-compact panel, and back to the panel alone; `--verbose` starts in the log view.
+The panel fills its window, as the launch screen does, and is drawn again a few
+times a second. The frames row traces the last 22 to 46 seconds, one mark a
+second, as many as the window's width allows, as a line that stays flat while
+frames come on time and rises where they came late (`┴`, `┸`) or stopped (`╂`),
+beside the frame rate, the 1% low (the rate of the slowest frame in a hundred)
+and the time a frame takes. Under it are the memory the game holds against the
+PC's, the graphics card's memory against the budget Windows grants it and the
+PC's commit against its limit, each marked `!` when it runs short; then
+pipelines, streaming, and where frames and sound go. The feed tells in plain
+words what happened and when. Nothing is printed above the panel: warnings and
+errors are counted in its footer and every line goes to the log named at the
+top. <kbd>L</kbd> switches to the log view, every line above a compact panel,
+and back to the panel alone; `--verbose` starts in the log view.
 
 When the game ends, the panel stays in a terminal as the run's summary: average
 frame rate and 1% low, the peak of each memory row, and how it ended, in plain
@@ -564,6 +565,7 @@ setting in `ravana.toml` that does the same thing.
 |---|---|---|---|
 | `RAVANA_PIPELINE_WORKERS` | 1 to 64 | first runtime: half the efficiency cores, 2 to 4; new runtime: two thirds of the logical processors, 2 to 16, or three quarters, 2 to 8, with 32 GiB of memory or less | How many background threads build pipelines, besides one for urgent builds on the first runtime and two for passes over the whole screen on the new one. Lower it if building makes the game stutter |
 | `RAVANA_SCREEN_WAIT_MS` | milliseconds | 10000 | How long a frame waits in all for passes over the whole screen whose pipelines are still building, as the game may draw such a pass only once. On the first runtime it counts only with `RAVANA_PIPELINE_WAIT_ALL=0`; on the new one `0` makes such passes ordinary draws |
+| `RAVANA_COMPUTE_WAIT_MS` | milliseconds | 3000 | How long a frame's dispatches wait in all for pipelines still building, as the game may run a compute pass only once; `0` never waits. On the first runtime it counts only with `RAVANA_PIPELINE_WAIT_ALL=0` |
 | `RAVANA_LIBRARY_KEEP_MS` | milliseconds | 100 | Pipelines that took at least this long to build are kept in Ravana's pipeline library, so later runs load them at once; quicker ones come from the driver's own cache |
 | `RAVANA_LIBRARY_MIB` | MiB | 512 | The most the pipeline library may grow to |
 
@@ -630,7 +632,6 @@ setting in `ravana.toml` that does the same thing.
 |---|---|---|---|
 | `RAVANA_PIPELINES` | `all`, `wanted` | those earlier runs drew with or waited for | Which pipelines the game's process builds before a draw asks: `all` every one the game creates, `wanted` none |
 | `RAVANA_PIPELINE_WAIT_ALL` | `0` | on | Every draw and dispatch waits until its pipeline is built or refused, as some passes the game makes only once are otherwise lost. `0` keeps frames moving within the screen and compute waits, dropping draws whose pipelines are not ready |
-| `RAVANA_COMPUTE_WAIT_MS` | milliseconds | 3000 | With `RAVANA_PIPELINE_WAIT_ALL=0`, how long a frame's dispatches may wait in all for pipelines still building |
 | `RAVANA_PIPELINE_COMMIT_MIB` | MiB | 2048 | The free commit that background builds leave; a build that would leave less waits. Raise it if commit runs out while pipelines build |
 | `RAVANA_PIPELINE_FREE_MIB` | MiB | 1024 | The free memory that background builds leave the game; below it they wait, so Windows does not page the game out. Raise it on a PC short of memory |
 | `RAVANA_HUGE_PIPELINES` | `1` | off | Builds pipelines of 4 MiB or more of PC programs, one at a time. They are refused otherwise, as the driver takes minutes and up to 10 GB for the largest |
@@ -705,11 +706,11 @@ setting in `ravana.toml` that does the same thing.
 | Switch | Values | Default | What it does |
 |---|---|---|---|
 | `RAVANA_PIPELINE_BOOK` | `0` | on for every game the launcher starts | Records every pipeline the game creates in `known-shaders.bin` and `known-pipelines.bin` beside the pipeline library, for `ravana warm` to build ahead. `0` stops the recording |
-| `RAVANA_PIPELINE_WAIT_MS` | milliseconds | 4 | How long a frame waits in all for other pipelines still building; a draw whose pipeline is not ready by then is left out of that frame. Raise it for fewer missing draws, at the cost of stutter |
+| `RAVANA_PIPELINE_WAIT_MS` | milliseconds | 500 | How long a frame waits in all for graphics pipelines still building, passes over the whole screen aside; a draw whose pipeline is not ready by then is left out of that frame. Lower it for less stutter, at the cost of missing draws |
 | `RAVANA_PIPELINE_WAIT_SHARED` | `0` | on | One pipeline wait takes all that is left of the frame's wait, so other threads of the frame do not wait too. `0` counts only the time each wait took |
 | `RAVANA_PIPELINE_LOWEST` | `0` | on | Pipeline workers run at the lowest priority. `0` runs them below normal, building faster at the game's cost |
 | `RAVANA_PIPELINE_SLOW` | `0` | on | Pipelines an earlier run took a second or more to build are built by at most a quarter of the workers at once. `0` lifts the limit |
-| `RAVANA_RESIDENCY_LIMITED` | `1`, `0` | on with 32 GiB of memory or less | Forces the rules of a PC with little memory on or off; here they set how many pipeline workers run |
+| `RAVANA_RESIDENCY_LIMITED` | `1`, `0` | on with 32 GiB of memory or less | Forces the rules of a PC with little memory on or off: how many pipeline workers run, and texture uploads held to 128 MiB a window (`RAVANA_UPLOAD_STAGE_MB`) |
 | `RAVANA_EARLY_ALL` | `1` | off | Starts building every pipeline as the game creates it, not only those earlier runs drew with |
 | `RAVANA_LIBRARY_STATIC_SAMPLERS` | `1` | off | Lets pipelines whose root signatures hold static samplers into the pipeline library. They are left out as the driver numbers such samplers in the order each process makes them |
 | `RAVANA_SAMPLER_ORDER` | `0` | on | Every process makes static samplers in the order kept in `static-samplers.txt`, so the driver's cache finds the pipelines `ravana warm` built. `0` turns this off; `ravana warm` reads it too |
@@ -803,6 +804,10 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_DEPTH_TWINS` | `0` | on | Depth textures that shaders also write get a colour twin for those writes. `0` makes none |
 | `RAVANA_TEXTURES_IN_PC` | `0` | on | While the card is full, copies of textures that are only read may be made in system memory and brought to the card later. `0` keeps every copy on the card |
 | `RAVANA_TEXTURE_ROOM_PERCENT` | percent, 50 to 97 | the budget less 768 MiB or a twentieth of it, whichever is more, never under 90% | The share of the card's budget that texture copies are kept under; idle copies are let go as use nears it |
+| `RAVANA_REUPLOAD_WHEN_FULL` | `0` | on | While neither the card's memory nor system memory has room for more texture copies, textures that have their copies are still refreshed. `0` turns them away with the rest |
+| `RAVANA_FULL_CARD_PASS` | `0` | on | While there is no room for more texture copies, the texture pass holds back the textures it turns away, until there is room or for 16 to 256 frames, fewer the longer since its last run, and stops after 1,024 of them. `0` leaves them due and stops after 256 |
+| `RAVANA_UPLOAD_STAGE_MB` | MiB, 1 or more | by the card memory texture copies are kept under: 96 up to 6 GiB, 192 up to 12 GiB or when unknown, 256 under 20 GiB, 384 from 20 GiB; 128 at most with 32 GiB of memory or less | How much texture data one window, a frame or 33 ms at most, stages for upload. Its first upload always goes; the rest wait for the next submission |
+| `RAVANA_UPLOAD_STAGE_MS` | milliseconds, 1 or more | 8 | How long staging texture uploads may take in one window |
 
 **Draws, lists and queues**
 

@@ -246,12 +246,13 @@ pub(crate) mod tests {
     use std::path::PathBuf;
 
     use ravana_core::panel::{
-        self, COLOURED, Glyphs, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
+        self, COLOURED, Glyphs, PLAIN, square_glyph, stray_glyphs, visible_width,
     };
     use ravana_core::sheet::Sheet;
     use ravana_pe::Symbol;
 
     use super::{Census, Imported, layout};
+    use crate::guard::widths;
 
     /// The census's top, down to the row of xmem.dll, as the mockup draws
     /// it: 80 columns wide, without colour, in the square set.
@@ -379,9 +380,9 @@ pub(crate) mod tests {
     /// with where it is on the right, and a footer counting the DLLs, the
     /// functions and the images; with --list each row has its importers
     /// and functions under it, the importers' own spelling kept; every line
-    /// is the frame's width at every width a frame takes, coloured or not,
-    /// nothing is cut, framed or compact, and the lines for scripts keep a
-    /// row a line.
+    /// is the frame's width at each width [`widths`] gives, coloured or
+    /// not, nothing is cut, framed or compact, and the lines for scripts
+    /// keep a row a line.
     #[test]
     fn census_sheet() {
         let census = reference();
@@ -413,7 +414,7 @@ pub(crate) mod tests {
         );
         for list in [false, true] {
             let sheet = layout(&census, list);
-            for width in NARROWEST..=WIDEST {
+            for width in widths() {
                 for palette in [&COLOURED, &PLAIN] {
                     for line in sheet.framed(width + 1, palette) {
                         assert_eq!(visible_width(&line), width, "{width}: {line}");
