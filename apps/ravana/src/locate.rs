@@ -144,12 +144,12 @@ pub(crate) fn origin(config: &Config) -> String {
         .map_or_else(|| String::from("named nowhere"), ToString::to_string)
 }
 
-/// The game folder of `config` and where it came from, as the run's banner
-/// shows it.
+/// The game folder of `config` and where it came from, two facts as the
+/// sheet before a run's lines shows them.
 pub(crate) fn shown(config: &Config) -> String {
     config.game_dir.as_deref().map_or_else(
         || String::from("none found"),
-        |folder| format!("{} ({})", folder.display(), origin(config)),
+        |folder| format!("{} · {}", folder.display(), origin(config)),
     )
 }
 
@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(found.game_dir.as_deref(), Some(game.path()));
         assert_eq!(found.game_from, Some(GameFrom::Program));
         assert_eq!(game_dir(&found).unwrap(), game.path());
-        assert!(shown(&found).ends_with("(the folder ravana.exe is in)"));
+        assert!(shown(&found).ends_with(" · the folder ravana.exe is in"));
     }
 
     /// The current folder counts after ravana.exe's, and only when it
@@ -276,7 +276,7 @@ mod tests {
         settle(&mut kept, &places(tools.path(), tools.path()));
         assert_eq!(kept.game_dir.as_deref(), Some(listed.path()));
         assert_eq!(kept.game_from, Some(file));
-        assert!(shown(&kept).ends_with("(named in ravana.toml)"));
+        assert!(shown(&kept).ends_with(" · named in ravana.toml"));
     }
 
     /// With no game anywhere, the error names each place looked in and says

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use ravana_core::logging::Logged;
 use ravana_core::panel::{self, Tone};
+use ravana_core::progress::{self, Glance};
 use ravana_core::relay::{Event, Level, Record, Tick};
 
 use super::catalogue::{self, Meaning};
@@ -30,6 +31,10 @@ const RAW_LINES: usize = 1000;
 /// How long a line folded with the one before may stay away before the row
 /// saying how many more times it came is drawn.
 const FOLD_AFTER: Duration = Duration::from_secs(1);
+
+/// The feed row of the warm before play, which says what it does and then
+/// how it ended.
+const WARM: &str = "warm";
 
 /// How long without a new frame, or without word from the game, before the
 /// panel says so.
@@ -237,6 +242,36 @@ impl Feed {
             self.rows.push_back(row);
         } else {
             self.rows.insert(index, row);
+        }
+    }
+
+    /// Sets the row known by `key` to `mark`, `text` and `detail` where it
+    /// stands, keeping its time; the first time, adds it at `at`.
+    fn set(
+        &mut self,
+        key: &str,
+        mark: Mark,
+        at: Duration,
+        text: impl Into<String>,
+        detail: String,
+    ) {
+        let text = text.into();
+        let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|row| row.key.as_deref() == Some(key))
+        else {
+            self.push(mark, at, text, detail);
+            if let Some(row) = self.rows.back_mut() {
+                row.key = Some(key.to_owned());
+            }
+            return;
+        };
+        if row.mark != mark || row.text != text || row.detail != detail {
+            row.mark = mark;
+            row.text = text;
+            row.detail = detail;
+            self.changes += 1;
         }
     }
 
@@ -467,6 +502,9 @@ pub(crate) struct Model {
     pub(crate) above_dropped: u64,
     /// The run of one line coming again and again, drawn once.
     run: Option<Run>,
+    /// The warm before play and the pipelines it builds, which the
+    /// pipelines row shows until the game starts.
+    pub(crate) warm: Warm,
     /// The console window the panel is drawn in.
     pub(crate) window: Window,
     /// Things already told.
@@ -507,6 +545,49 @@ struct Run {
     last: Duration,
 }
 
+/// The warm before play as the run's panel knows it, with the pipelines it
+/// builds, which the pipelines row shows until the game starts.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) enum Warm {
+    /// Nothing known of it yet.
+    #[default]
+    Unknown,
+    /// Under way, its pipelines next: the shaders and the pack come first.
+    Next,
+    /// Under way, its pipelines being built: so many of so many, at a rate
+    /// once measured.
+    Building {
+        /// Those built.
+        done: u64,
+        /// Those to build in all.
+        total: u64,
+        /// How many a second.
+        rate: Option<f64>,
+    },
+    /// Over, so many ready of so many.
+    Ready {
+        /// Those ready.
+        ready: u64,
+        /// Those the warm took in.
+        total: u64,
+    },
+    /// Over with no pipelines to show: it failed, earlier play named none,
+    /// or it was not asked for.
+    Over,
+}
+
+impl Warm {
+    /// Whether it is under way.
+    pub(crate) const fn under_way(self) -> bool {
+        matches!(self, Self::Next | Self::Building { .. })
+    }
+
+    /// Whether it is over.
+    const fn over(self) -> bool {
+        matches!(self, Self::Ready { .. } | Self::Over)
+    }
+}
+
 /// A step the launcher takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -516,8 +597,8 @@ pub(crate) enum Step {
     Renewed(Renewed),
     /// Pipelines were built ahead: so many of so many are ready.
     Warmed(u64, u64),
-    /// Pipelines could not be built ahead.
-    WarmFailed,
+    /// Pipelines could not be built ahead, for this reason.
+    WarmFailed(String),
     /// Pipelines are left to be built while the game plays.
     NoWarm,
     /// Windows plays sound through this device, or through none.
@@ -567,24 +648,49 @@ impl Model {
                     self.feed.push(mark, now, text, String::new());
                 }
             }
-            Step::Warmed(ready, total) => self.feed.push(
-                Mark::Done,
-                now,
-                "pipelines built ahead of play",
-                format!("{} of {}", panel::grouped(ready), panel::grouped(total)),
-            ),
-            Step::WarmFailed => self.feed.push(
-                Mark::Warning,
-                now,
-                "pipelines were not built ahead: they are built as the game asks",
-                String::new(),
-            ),
-            Step::NoWarm => self.feed.push(
-                Mark::Info,
-                now,
-                "pipelines are built while the game plays",
-                String::new(),
-            ),
+            Step::Warmed(ready, total) => {
+                if total == 0 {
+                    self.warm = Warm::Over;
+                    self.feed.set(
+                        WARM,
+                        Mark::Info,
+                        now,
+                        "pipelines are built as the game asks: earlier play names none yet",
+                        String::new(),
+                    );
+                } else {
+                    self.warm = Warm::Ready { ready, total };
+                    self.feed.set(
+                        WARM,
+                        Mark::Done,
+                        now,
+                        "pipelines built ahead of play",
+                        progress::part(progress::Unit::Items, ready, total),
+                    );
+                }
+            }
+            Step::WarmFailed(reason) => {
+                self.warm = Warm::Over;
+                self.feed.set(
+                    WARM,
+                    Mark::Warning,
+                    now,
+                    format!(
+                        "pipelines were not built ahead: {} · they are built as the game asks",
+                        panel::clean(&reason.replace(['\r', '\n', '\t'], " "))
+                    ),
+                    String::new(),
+                );
+            }
+            Step::NoWarm => {
+                self.warm = Warm::Over;
+                self.feed.push(
+                    Mark::Info,
+                    now,
+                    "pipelines are built while the game plays",
+                    String::new(),
+                );
+            }
             Step::Sound(Some(device)) => {
                 self.sound = Some(Sound::Device(panel::clean(&device)));
             }
@@ -1235,6 +1341,50 @@ impl Model {
         {
             lines.every = !lines.every;
         }
+    }
+
+    /// Takes what the stages of the warm before play do at `now`,
+    /// `glances`: the pipelines row follows its pipelines until the game
+    /// starts, and a busy row of the feed says what it does and how far it
+    /// got; a look after the warm ended changes nothing.
+    pub(crate) fn warming(&mut self, glances: &[Glance], now: Duration) {
+        if self.warm.over() {
+            return;
+        }
+        if let Some(pipelines) = glances
+            .iter()
+            .find(|glance| glance.name == crate::warm::PIPELINES)
+        {
+            match pipelines.mark {
+                Mark::Waiting => self.warm = Warm::Next,
+                Mark::Busy => {
+                    self.warm = Warm::Building {
+                        done: pipelines.done,
+                        total: pipelines.total,
+                        rate: pipelines.rate,
+                    };
+                }
+                _ => {}
+            }
+        }
+        if let Some(busy) = glances.iter().find(|glance| glance.mark == Mark::Busy) {
+            let text = match busy.name {
+                crate::warm::SHADERS => "translating shaders ahead of play",
+                crate::warm::PACK => "reading the pipeline pack",
+                _ => "building pipelines ahead of play",
+            };
+            let detail = if busy.total == 0 {
+                String::new()
+            } else {
+                progress::part(busy.unit, busy.done, busy.total)
+            };
+            self.feed.set(WARM, Mark::Busy, now, text, detail);
+        }
+    }
+
+    /// Whether the warm before play is under way.
+    pub(crate) const fn warming_now(&self) -> bool {
+        self.warm.under_way()
     }
 }
 

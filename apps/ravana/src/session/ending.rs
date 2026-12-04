@@ -161,28 +161,6 @@ fn crash_meaning(status: u32, report: Option<&Report>) -> String {
     text.to_owned()
 }
 
-/// How the game's process ended, in words, for the plain lines.
-pub(crate) fn describe_exit(code: i32) -> String {
-    let raw = code.cast_unsigned();
-    match raw {
-        0 => String::from("the game exited normally"),
-        0x8000_0003 => String::from(
-            "the game stopped at a breakpoint, usually a failed assertion (0x80000003)",
-        ),
-        0xC000_0005 => String::from("the game crashed: access violation (0xC0000005)"),
-        0xC000_001D => String::from("the game crashed: illegal instruction (0xC000001D)"),
-        0xC000_0409 => String::from("the game stopped: fail-fast (0xC0000409)"),
-        0xC000_00FD => String::from("the game crashed: stack overflow (0xC00000FD)"),
-        0xC000_0017 => String::from("the PC ran out of memory (0xC0000017)"),
-        0xC000_012D => String::from("the PC reached its commit limit (0xC000012D)"),
-        CONTROL_C => String::from("the game was closed with Ctrl+C (0xC000013A)"),
-        0xC000_0135 => String::from("a library the game needs was not found (0xC0000135)"),
-        0xC000_007B => String::from("a library the game loaded is invalid (0xC000007B)"),
-        _ if raw >= 0xC000_0000 => format!("the game crashed: status {raw:#010X}"),
-        _ => format!("the game exited with code {code}"),
-    }
-}
-
 /// What the end of the log says.
 #[derive(Debug, Default)]
 pub(crate) struct Tail {
@@ -279,7 +257,7 @@ fn parse_line(line: &str) -> Option<Event> {
 mod tests {
     use ravana_core::relay::Level;
 
-    use super::{Ending, Report, describe_exit, tail_of};
+    use super::{Ending, Report, tail_of};
 
     /// The end of a run's log that crashed: a handled report first, then
     /// the one that ended it.
@@ -354,24 +332,5 @@ mod tests {
         assert_eq!(Ending::of(0, &[], false, false), Ending::Closed);
         assert_eq!(Ending::of(1, &[], false, true), Ending::NotStarted);
         assert_eq!(Ending::of(3, &[], false, false), Ending::Exited(3));
-    }
-
-    /// Exit codes read in plain words, Ctrl+C's included.
-    #[test]
-    fn describes_exits() {
-        assert_eq!(describe_exit(0), "the game exited normally");
-        assert_eq!(
-            describe_exit(0xC000_013A_u32.cast_signed()),
-            "the game was closed with Ctrl+C (0xC000013A)"
-        );
-        assert_eq!(
-            describe_exit(0xC000_0005_u32.cast_signed()),
-            "the game crashed: access violation (0xC0000005)"
-        );
-        assert_eq!(describe_exit(3), "the game exited with code 3");
-        assert_eq!(
-            describe_exit(0xC000_0999_u32.cast_signed()),
-            "the game crashed: status 0xC0000999"
-        );
     }
 }

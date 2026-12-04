@@ -1,14 +1,16 @@
 //! The run's panel drawn from models of each phase: every line its width,
 //! no taller than the console, only glyphs the console's font has, and the
-//! README's sample exactly as drawn; the game's lines above it, folded and
-//! switched with L.
+//! README's sample exactly as drawn; the warm before play inside it, the
+//! game's lines above it, folded and switched with L, and the ending a run
+//! without the panel prints in its words.
 
 use std::time::Duration;
 
 use ravana_core::panel::{
-    COLOURED, Glyphs, LOWEST, NARROWEST, PLAIN, Palette, WIDEST, square_glyph, stray_glyphs,
-    visible_width,
+    COLOURED, Glyphs, LOWEST, NARROWEST, PLAIN, Palette, WIDEST, bottom, square_glyph,
+    stray_glyphs, visible_width,
 };
+use ravana_core::progress::{Glance, Unit};
 use ravana_core::relay::{Event, Level, Record, Tick};
 use ravana_core::vitals::bucket;
 
@@ -904,6 +906,150 @@ fn shows_warnings_and_errors_above_the_panel() {
     assert_eq!(every.take_above(10, at(1.0)).len(), 3);
 }
 
+/// The run's panel while the warm before play builds the pipelines not yet
+/// built, as its mockup has it: no panel of its own, the pipelines row and
+/// a busy row of the feed following its watch, the footer saying Ctrl+C
+/// stops it; 80 columns wide and without colour, its bottom edge left to
+/// [`bottom`].
+const WARMING: &str = "\
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · preparing                             1.0.2.1 · Xbox Series X │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
+│ display   known once the game opens its window · 1440p output                │
+│ log       %LOCALAPPDATA%\\Ravana\\logs\\game-1796057086.log                     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ · frames      ······················ waiting for the first frame             │
+│ · memory      ────────────────────── read once the game starts               │
+│ · card        ────────────────────── known once the graphics device is ready │
+│ √ commit      ━━━━━━━━━━━━━───────── 39.8 of 67.6 GiB · 27.8 GiB left        │
+│ ● pipelines   ━━━━━━━━━━╸─────────── 1,186 built · 1,340 waiting · 6/s       │
+│ · streaming   nothing read yet                                               │
+│ · output      frames known once shown                                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ 00:00  the game's program is prepared                                      │
+│ » 00:00  shaders are translated again for this build                         │
+│ ● 00:01  building pipelines ahead of play                     1,186 of 2,526 │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 4:18 elapsed                       Ctrl+C here stops; the next start goes on │";
+
+/// A stage of the warm before play as its watch sees it.
+fn glance(name: &'static str, mark: Mark, done: u64, total: u64, rate: Option<f64>) -> Glance {
+    Glance {
+        name,
+        unit: if name == "pack" {
+            Unit::Bytes
+        } else {
+            Unit::Items
+        },
+        mark,
+        done,
+        total,
+        rate,
+    }
+}
+
+/// The warm before play draws in the run's panel: while the shaders are
+/// translated a busy row of the feed says so and the pipelines come next;
+/// while the pipelines are built their row counts them and the same feed
+/// row says so, as the mockup has it, and nothing mentions L before the
+/// game starts. Warmed turns that row done where it stands, and a look
+/// after it changes nothing; a warm that failed keeps its reason.
+#[test]
+fn warm_feeds_the_panel() {
+    let mut model = Model::new(header(), Some(PANEL_VIEW));
+    model.happened(Step::Prepared(at(0.3)), at(0.3));
+    model.happened(Step::Renewed(Renewed::Cleared), at(0.3));
+    model.sample(
+        Sample {
+            total_ram: gib(31.6),
+            free_ram: gib(14.3),
+            commit_limit: gib(67.6),
+            commit_free: gib(27.8),
+            ..Sample::default()
+        },
+        at(0.5),
+    );
+    let translating = [
+        glance("shaders", Mark::Busy, 12_000, 26_503, Some(400.0)),
+        glance("pack", Mark::Waiting, 0, 0, None),
+        glance("pipelines", Mark::Waiting, 0, 0, None),
+    ];
+    model.warming(&translating, at(1.0));
+    let early = draw(&model, at(30.0), 81, 40, &PLAIN);
+    let has = |lines: &[String], start: &str, end: &str| {
+        lines
+            .iter()
+            .any(|line| line.starts_with(start) && line.trim_end_matches([' ', '│']).ends_with(end))
+    };
+    assert!(
+        has(
+            &early,
+            "│ ● 00:01  translating shaders ahead of play ",
+            " 12,000 of 26,503"
+        ),
+        "{early:#?}"
+    );
+    assert!(
+        has(&early, "│ · pipelines   ─", "─ built ahead of play next"),
+        "{early:#?}"
+    );
+    let building = [
+        glance("shaders", Mark::Done, 26_503, 26_503, None),
+        glance("pack", Mark::Done, 411_670_118, 411_670_118, None),
+        glance("pipelines", Mark::Busy, 1_186, 2_526, Some(5.8)),
+    ];
+    model.warming(&building, at(1.5));
+    assert_eq!(
+        draw(&model, at(258.0), 81, 40, &PLAIN).join("\n"),
+        format!("{WARMING}\n{}", bottom(80, &PLAIN))
+    );
+    model.happened(Step::Warmed(2_526, 2_526), at(259.0));
+    model.warming(&building, at(259.5));
+    let row = model.feed.rows().next_back().unwrap();
+    assert_eq!(
+        (row.mark, row.at, row.text.as_str(), row.detail.as_str()),
+        (
+            Mark::Done,
+            at(1.0),
+            "pipelines built ahead of play",
+            "2,526 of 2,526"
+        )
+    );
+    let done = draw(&model, at(260.0), 81, 40, &PLAIN);
+    assert!(
+        has(
+            &done,
+            "│ √ pipelines   ━━━━━━━━━━━━━━━━━━━━━━ 2,526 built",
+            "2,526 built · none waiting"
+        ),
+        "{done:#?}"
+    );
+    assert!(done[24].starts_with("│ 4:20 elapsed  "), "{done:#?}");
+    let mut failed = Model::new(header(), None);
+    failed.warming(&translating, at(1.0));
+    failed.happened(
+        Step::WarmFailed(String::from(
+            "the game's image did not answer as a pipeline builder",
+        )),
+        at(2.0),
+    );
+    let row = failed.feed.rows().next_back().unwrap();
+    assert_eq!(
+        (row.mark, row.text.as_str()),
+        (
+            Mark::Warning,
+            "pipelines were not built ahead: the game's image did not answer as a pipeline \
+             builder · they are built as the game asks"
+        )
+    );
+}
+
 /// Above the panel a run of the same warning is drawn once, then a quiet
 /// row under it says how many more times it came, once a second passes
 /// without it or another line comes; a line with another field is not the
@@ -1041,4 +1187,49 @@ fn verbose_starts_full() {
             }
         }
     }
+}
+
+/// A run without the panel ends in the panel's own words, with the status
+/// in hex after them: a crash the log reports reads as the panel's ending
+/// row; a game that closed by itself has no status after its words.
+#[test]
+fn plain_ending_matches_the_panel() {
+    let log = std::env::temp_dir().join(format!("ravana-ending-{}.log", std::process::id()));
+    std::fs::write(
+        &log,
+        "   41.207  ERROR  crash      access violation at game+0x1a2b3c\n  while reading 0x0\n",
+    )
+    .unwrap();
+    let (mark, name, text) =
+        super::plain_ending(&log, 0xC000_0005_u32.cast_signed(), Duration::from_secs(41));
+    let _ = std::fs::remove_file(&log);
+    let mut model = Model::new(header(), None);
+    model.happened(Step::Started, at(0.0));
+    model.end(
+        Ending::Crashed {
+            meaning: String::from("the game read memory that was not there"),
+            whereabouts: Some(String::from("in its own code")),
+        },
+        at(41.0),
+    );
+    let (panel_mark, panel_name, panel_text) = model.ending_text().unwrap();
+    assert_eq!((mark, name), (panel_mark, panel_name));
+    assert_eq!(text, format!("{panel_text} (0xC0000005)"));
+    assert_eq!(
+        text,
+        "the game read memory that was not there, in its own code · the log has the details \
+         (0xC0000005)"
+    );
+    let empty = std::env::temp_dir().join(format!("ravana-closed-{}.log", std::process::id()));
+    std::fs::write(&empty, "").unwrap();
+    let ending = super::plain_ending(&empty, 0, Duration::from_secs(40));
+    let _ = std::fs::remove_file(&empty);
+    assert_eq!(
+        ending,
+        (
+            Mark::Done,
+            "closed",
+            String::from("the game closed normally after 0:40")
+        )
+    );
 }

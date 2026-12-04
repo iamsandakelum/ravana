@@ -14,7 +14,7 @@ use ravana_core::panel::{
 use super::ending::Ending;
 use super::frames::{Pace, real};
 use super::model::{
-    Above, Gauge, Mark, Model, Phase, Row, Sound, Strain, Window, card_strain, commit_strain,
+    Above, Gauge, Mark, Model, Phase, Row, Sound, Strain, Warm, Window, card_strain, commit_strain,
     memory_strain,
 };
 
@@ -473,10 +473,16 @@ fn commit_row(view: &View<'_>, inner: usize, cells: usize) -> String {
     )
 }
 
-/// The pipelines row: those built against those asked for.
+/// The pipelines row: those built against those asked for; before the
+/// game starts, those the warm before play builds.
 fn pipelines_row(model: &Model, inner: usize, cells: usize, palette: &Palette) -> String {
     let (built, queued) = model.pipelines;
     let grouped = panel::grouped;
+    if model.started.is_none()
+        && let Some(row) = warming_row(model.warm, inner, cells, palette)
+    {
+        return row;
+    }
     if built + queued == 0 {
         let bar = panel::bar(0.0, cells, Tone::Quiet, palette);
         return status_row(
@@ -505,6 +511,82 @@ fn pipelines_row(model: &Model, inner: usize, cells: usize, palette: &Palette) -
         piece(Tone::Plain, waiting),
     ];
     status_row(mark, "pipelines", Some(&bar), &text, inner, palette)
+}
+
+/// The pipelines row of the warm before play: next, after the shaders and
+/// the pack; being built, with those waiting and the rate; or built. None
+/// while nothing is known of the warm, or it is over with none to show.
+fn warming_row(warm: Warm, inner: usize, cells: usize, palette: &Palette) -> Option<String> {
+    let grouped = panel::grouped;
+    let (mark, fraction, text) = match warm {
+        Warm::Unknown | Warm::Over => return None,
+        Warm::Next => (
+            Mark::Waiting,
+            0.0,
+            vec![piece(Tone::Quiet, "built ahead of play next")],
+        ),
+        Warm::Building { done, total, rate } => {
+            let mut text = vec![
+                piece(Tone::Plain, format!("{} built", grouped(done))),
+                piece(Tone::Quiet, " · "),
+                piece(
+                    Tone::Plain,
+                    format!("{} waiting", grouped(total.saturating_sub(done))),
+                ),
+            ];
+            if let Some(rate) = rate {
+                text.push(piece(Tone::Quiet, " · "));
+                text.push(piece(Tone::Plain, format!("{}/s", grouped(whole(rate)))));
+            }
+            (Mark::Busy, share(done, total), text)
+        }
+        Warm::Ready { ready, total } => {
+            let text = if ready >= total {
+                vec![
+                    piece(Tone::Plain, format!("{} built", grouped(ready))),
+                    piece(Tone::Quiet, " · "),
+                    piece(Tone::Plain, "none waiting"),
+                ]
+            } else {
+                vec![
+                    piece(
+                        Tone::Plain,
+                        format!("{} of {}", grouped(ready), grouped(total)),
+                    ),
+                    piece(Tone::Quiet, " built"),
+                ]
+            };
+            (Mark::Done, share(ready, total), text)
+        }
+    };
+    let bar = panel::bar(fraction, cells, mark.tone(), palette);
+    Some(status_row(
+        mark,
+        "pipelines",
+        Some(&bar),
+        &text,
+        inner,
+        palette,
+    ))
+}
+
+/// `part` over `whole`, nothing when the whole is.
+fn share(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        real(part) / real(whole)
+    }
+}
+
+/// `rate` to the nearest whole, at least nothing.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a rate a second, positive and shown rounded"
+)]
+fn whole(rate: f64) -> u64 {
+    rate.max(0.0).round() as u64
 }
 
 /// The streaming row: what the game reads from disk and sends to the
@@ -617,9 +699,9 @@ fn footer(view: &View<'_>, inner: usize) -> String {
 /// The footer's left and its hint. The left holds the time elapsed or
 /// played, the warnings, the errors and the events only in the log, then,
 /// while the game runs and L switches the view above the panel, the view
-/// and what L shows. The hint says how to close the game, where every line
-/// is, or, for a run stopped on a console of Ravana's own, that a key
-/// closes the window.
+/// and what L shows. The hint says how to close the game, how to stop the
+/// warm before play, where every line is, or, for a run stopped on a
+/// console of Ravana's own, that a key closes the window.
 fn footer_parts(view: &View<'_>) -> (Vec<Piece>, &'static str) {
     let model = view.model;
     let mut left = match (&model.ending, model.started) {
@@ -669,6 +751,7 @@ fn footer_parts(view: &View<'_>) -> (Vec<Piece>, &'static str) {
         Some((Ending::Stopped(_), _)) if model.window == Window::Own => crate::stopped::KEY,
         Some(_) if !model.stopped_early() => "every line is in the log",
         None if running => "Ctrl+C here closes the game and saves",
+        None if model.warming_now() => "Ctrl+C here stops; the next start goes on",
         _ => "",
     };
     (left, hint)

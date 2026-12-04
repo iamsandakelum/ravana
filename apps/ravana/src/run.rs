@@ -1,20 +1,26 @@
 //! `ravana run`: prepares the game's executable and starts it with Ravana's
 //! runtime underneath, in this console: with a live panel on a console
-//! that takes one, else with the game's log lines as they come.
+//! that takes one, else after a sheet of what it starts with, with the
+//! game's log lines as they come and its ending in the panel's words.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use ravana_core::panel::{Mark, Surface};
+use ravana_core::panel::{self, Mark, Piece, Surface, Tone};
+use ravana_core::sheet::{Row, Sheet};
 use ravana_core::{Config, Console, Output, logging, relay};
 use ravana_loader::{Runtime, prepare_executable, prepare_library};
 use ravana_sys::console::Stream;
 use ravana_title::{identity, manifest};
 
+/// What the sheet before the game's lines says on its right: the game's
+/// lines come next, and how to close the game.
+const CLOSES: &str = "Ctrl+C here closes the game and saves";
+
 /// The game made ready to start: its folder, its prepared image with the
-/// runtime beside it, and what the banner tells of them.
+/// runtime beside it, and what the run tells of them.
 #[derive(Debug, Clone)]
 pub(crate) struct Prepared {
     /// The game's folder.
@@ -249,22 +255,31 @@ pub(crate) fn game_command(
 }
 
 /// Prepares and starts the game, after building the pipelines not yet
-/// built for it unless `warm` is false, with its log lines as they come,
-/// coloured as the console takes, under a banner that names the `controls`
-/// in use; waits for it, and says how it ended.
+/// built for it, told in lines, unless `warm` is false; prints the sheet of
+/// what it starts with on standard error, framed on a console, the
+/// `controls` in use among it; then the game's log lines come as the game
+/// writes them, coloured as that console takes; waits for the game, and
+/// says how it ended in the panel's words with where every line is.
 ///
 /// # Errors
 ///
 /// Returns an error when the game folder is not configured, the image
-/// cannot be prepared, the runtime library is missing, or the process
-/// cannot be started.
+/// cannot be prepared, the runtime library is missing, the log cannot be
+/// written or the process cannot be started.
 fn plain(config: &Config, warm: bool, controls: &str) -> Result<ExitCode> {
     let game = prepare_game(config)?;
     if let Some((mark, text)) = game.renewed.row() {
-        crate::terminal::note(mark, &text, true);
+        crate::terminal::note(mark, &text, false);
     }
-    if warm {
-        let _ = crate::warm::before_play(config, &game, false);
+    if warm
+        && let Some(crate::warm::Ahead::Failed(reason)) =
+            crate::warm::before_play_in_lines(config, &game)
+    {
+        crate::terminal::note(
+            Mark::Warning,
+            &format!("pipelines were not built ahead: {reason} · they are built as the game asks"),
+            false,
+        );
     }
     let (output, _, shown) = output(config, game.known);
     config.create_dir(&config.logs_dir())?;
@@ -272,47 +287,47 @@ fn plain(config: &Config, warm: bool, controls: &str) -> Result<ExitCode> {
     let log = config
         .logs_dir()
         .join(format!("game-{}.log", unix_seconds()));
-    let colour = matches!(
-        crate::terminal::surface(Stream::Error, false),
-        Surface::Console { colour: true, .. }
-    );
+    let playback = ravana_sys::audio::default_playback();
+    let heard = match &playback {
+        Ok(Some(device)) => device.clone(),
+        Ok(None) => String::from("none"),
+        Err(error) => format!("not known ({error})"),
+    };
+    crate::session::write_session(&log, &game, config, [shown.clone(), heard])?;
+    let start = Start {
+        context: format!(
+            "{} · {}",
+            crate::words::build(&game.build),
+            config.console.name()
+        ),
+        graphics: ravana_d3d::probe::preferred_adapter()
+            .ok()
+            .map(|(name, driver)| crate::words::card(&name, driver)),
+        output: shown,
+        sound: sound(&playback),
+        controls: controls.to_owned(),
+        game: crate::locate::shown(config),
+        log: crate::words::shown_path(&log),
+    };
+    let surface = crate::terminal::surface(Stream::Error, false);
+    crate::terminal::print(&start.sheet(), Stream::Error, false)?;
+    let colour = matches!(surface, Surface::Console { colour: true, .. });
     let mut command = game_command(config, &game, output, &log, colour);
-    let Prepared {
-        image: prepared,
-        build,
-        libraries,
-        ..
-    } = game;
-    let _ = ravana_sys::console::enable_colour();
-    eprint!(
-        "{}",
-        logging::banner(
-            &format!("RAVANA {}", env!("CARGO_PKG_VERSION")),
-            &[
-                ("build", build),
-                ("console", config.console.name().to_owned()),
-                ("controls", controls.to_owned()),
-                ("game", crate::locate::shown(config)),
-                ("image", prepared.display().to_string()),
-                ("libraries", libraries.join(", ")),
-                ("log", log.display().to_string()),
-                ("output", shown),
-                ("sound", sound()),
-            ],
-        )
-    );
-    let mut game = command
+    let mut child = command
         .env_remove(relay::ENV)
         .spawn()
-        .with_context(|| format!("starting {}", prepared.display()))?;
+        .with_context(|| format!("starting {}", game.image.display()))?;
     ravana_sys::console::hold_interrupts();
-    let status = game
+    let began = Instant::now();
+    let status = child
         .wait()
-        .with_context(|| format!("waiting for {}", prepared.display()));
+        .with_context(|| format!("waiting for {}", game.image.display()));
     ravana_sys::accessibility::restore(&ravana_input::accessibility_record(&config.home));
-    let status = status?;
-    let code = status.code().unwrap_or(-1);
-    eprintln!("\n{}", crate::session::describe_exit(code));
+    let code = status?.code().unwrap_or(-1);
+    let (mark, name, text) = crate::session::plain_ending(&log, code, began.elapsed());
+    eprintln!();
+    crate::terminal::row(&Row::status(mark, name, vec![(Tone::Plain, text)]), false);
+    eprintln!("Every line of the run is in {}", log.display());
     Ok(if code == 0 {
         ExitCode::SUCCESS
     } else {
@@ -320,8 +335,53 @@ fn plain(config: &Config, warm: bool, controls: &str) -> Result<ExitCode> {
     })
 }
 
+/// What `ravana run` without its panel starts the game with, as the sheet
+/// before the game's lines shows it.
+#[derive(Debug, Clone, PartialEq)]
+struct Start {
+    /// The game's build and the console imitated.
+    context: String,
+    /// The graphics card and its driver, when known.
+    graphics: Option<String>,
+    /// The output the game makes, and why.
+    output: String,
+    /// Where its sound goes.
+    sound: Vec<Piece>,
+    /// The controls in use.
+    controls: String,
+    /// The game's folder and where it was found.
+    game: String,
+    /// The log, as shown.
+    log: String,
+}
+
+impl Start {
+    /// The sheet: `starting` with the build and the console on the right,
+    /// the card, the output, the sound, the controls, the game and the log,
+    /// and a footer saying that the game's lines follow and how to close
+    /// the game.
+    fn sheet(&self) -> Sheet {
+        let graphics = self.graphics.as_deref().map_or_else(
+            || vec![(Tone::Quiet, String::from("not known"))],
+            crate::words::facts,
+        );
+        Sheet::new("starting")
+            .context(&self.context)
+            .label("graphics", graphics)
+            .label("output", vec![(Tone::Plain, self.output.clone())])
+            .label("sound", self.sound.clone())
+            .label("controls", vec![(Tone::Plain, self.controls.clone())])
+            .label("game", crate::words::facts(&self.game))
+            .label("log", vec![(Tone::Plain, self.log.clone())])
+            .footer(
+                vec![(Tone::Plain, String::from("the game's lines follow"))],
+                CLOSES,
+            )
+    }
+}
+
 /// The output the game is to make, the size it makes its picture at, and
-/// what the banner says of it: the setting made definite by the main
+/// what the run says of it: the setting made definite by the main
 /// display. A Series S and a build Ravana does not know make their own.
 pub(crate) fn output(config: &Config, known: bool) -> (Option<Output>, Output, String) {
     if config.console != Console::SeriesX {
@@ -351,16 +411,19 @@ pub(crate) fn output(config: &Config, known: bool) -> (Option<Output>, Output, S
     (Some(output), output, format!("{width}x{height} {why}"))
 }
 
-/// Where the game's sound will play, for the banner: the game waits for
-/// ever at its story load when Windows has no playback device.
-fn sound() -> String {
-    match ravana_sys::audio::default_playback() {
-        Ok(Some(name)) if !name.is_empty() => name,
-        Ok(Some(_)) => String::from("a playback device"),
-        Ok(None) => String::from(
-            "NONE: the game stops at its story load; turn a playback device on in Windows",
-        ),
-        Err(error) => format!("not known ({error})"),
+/// Where the game's sound will play, from Windows' default `playback`
+/// device, for the sheet before the game's lines: the device, or in the
+/// warning tone that there is none, as the game waits for ever at its
+/// story load then.
+fn sound(playback: &ravana_sys::SysResult<Option<String>>) -> Vec<Piece> {
+    match playback {
+        Ok(Some(name)) if !name.is_empty() => vec![(Tone::Plain, panel::clean(name))],
+        Ok(Some(_)) => vec![(Tone::Plain, String::from("a playback device"))],
+        Ok(None) => vec![(
+            Tone::Warning,
+            String::from("no sound device: the game stops at its story load"),
+        )],
+        Err(error) => vec![(Tone::Quiet, format!("not known: {error}"))],
     }
 }
 
@@ -514,4 +577,72 @@ pub(crate) fn unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Tone, WIDEST, bottom, visible_width};
+
+    use super::{Start, sound};
+
+    /// The sheet `ravana run --plain` prints before the game's lines on the
+    /// reference PC, 80 columns wide and without colour, its bottom edge
+    /// left to [`bottom`].
+    const START: &str = "\
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · starting                              1.0.2.1 · Xbox Series X │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
+│ output    2560x1440 for the 2560x1600 display                                │
+│ sound     Speakers (Realtek(R) Audio)                                        │
+│ controls  defaults                                                           │
+│ game      D:\\Games\\MyDump · the folder ravana.exe is in                      │
+│ log       %LOCALAPPDATA%\\Ravana\\logs\\game-1796057086.log                     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ the game's lines follow                Ctrl+C here closes the game and saves │";
+
+    /// The sheet before the game's lines is the mockup's on the reference
+    /// PC, every line as wide as the frame at every width; as lines it
+    /// opens with the title and the card; no sound device is a warning.
+    #[test]
+    fn start_sheet() {
+        let start = Start {
+            context: String::from("1.0.2.1 · Xbox Series X"),
+            graphics: Some(String::from(
+                "NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44",
+            )),
+            output: String::from("2560x1440 for the 2560x1600 display"),
+            sound: sound(&Ok(Some(String::from("Speakers (Realtek(R) Audio)")))),
+            controls: String::from("defaults"),
+            game: String::from(r"D:\Games\MyDump · the folder ravana.exe is in"),
+            log: String::from(r"%LOCALAPPDATA%\Ravana\logs\game-1796057086.log"),
+        };
+        assert_eq!(
+            start.sheet().framed(81, &PLAIN).join("\n"),
+            format!("{START}\n{}", bottom(80, &PLAIN))
+        );
+        for width in NARROWEST..=WIDEST {
+            for palette in [&COLOURED, &PLAIN] {
+                for line in start.sheet().framed(width + 1, palette) {
+                    assert_eq!(visible_width(&line), width, "{width}: {line}");
+                }
+            }
+        }
+        let lines = start.sheet().lines();
+        assert_eq!(
+            lines[0],
+            "RAVANA 1.0.0 · starting · 1.0.2.1 · Xbox Series X"
+        );
+        assert_eq!(
+            lines[2],
+            "graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44"
+        );
+        assert_eq!(
+            sound(&Ok(None)),
+            [(
+                Tone::Warning,
+                String::from("no sound device: the game stops at its story load")
+            )]
+        );
+    }
 }

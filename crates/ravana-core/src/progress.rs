@@ -7,7 +7,9 @@
 //! ending rows in place of the lines, or erases it for a sheet to take its
 //! place. Without a console the work is told in lines through a writer:
 //! the title, the header, and each stage as it ends and, when asked, at
-//! each tenth of the way.
+//! each tenth of the way. Work started silent is drawn nowhere: another
+//! view watches its stages, as the run's panel watches the warm before
+//! play.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -296,6 +298,18 @@ impl Stage {
         State::from_raw(self.state.load(Ordering::Acquire))
     }
 
+    /// Its mark: waiting, busy, done or kept, short of its work, or
+    /// failed.
+    fn mark(&self) -> Mark {
+        match self.state() {
+            State::Waiting => Mark::Waiting,
+            State::Running => Mark::Busy,
+            State::Done | State::Kept => Mark::Done,
+            State::Short => Mark::Warning,
+            State::Failed => Mark::Failed,
+        }
+    }
+
     /// How long it has run, or ran, at `now`.
     fn taken(&self, now: Instant) -> Duration {
         let times = *lock(&self.times);
@@ -484,6 +498,34 @@ struct Shared {
 }
 
 impl Shared {
+    /// What the work `words` on `context` shares, with `header` rows, a
+    /// stage for each of `stages`, each told through `told` when there is
+    /// no console, and `lines` lines with nothing on them yet.
+    fn new(
+        words: &str,
+        context: &str,
+        header: Vec<(&'static str, Vec<Piece>)>,
+        stages: &[Spec],
+        lines: usize,
+        told: Option<&Arc<Lines>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            words: words.to_owned(),
+            context: context.to_owned(),
+            header,
+            stages: stages
+                .iter()
+                .map(|spec| Arc::new(Stage::new(*spec, told.cloned())))
+                .collect(),
+            lines: (0..lines).map(|_| Arc::new(Line::default())).collect(),
+            warnings: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            hint: Mutex::new(String::new()),
+            began: Instant::now(),
+            last: Mutex::new(None),
+        })
+    }
+
     /// The tone of the title's words: failed once a stage failed.
     fn tone(&self) -> Tone {
         if self
@@ -610,21 +652,7 @@ impl Progress {
             })),
             Surface::Console { .. } => None,
         };
-        let shared = Arc::new(Shared {
-            words: words.to_owned(),
-            context: context.to_owned(),
-            header,
-            stages: stages
-                .iter()
-                .map(|spec| Arc::new(Stage::new(*spec, told.clone())))
-                .collect(),
-            lines: (0..lines).map(|_| Arc::new(Line::default())).collect(),
-            warnings: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
-            hint: Mutex::new(String::new()),
-            began: Instant::now(),
-            last: Mutex::new(None),
-        });
+        let shared = Shared::new(words, context, header, stages, lines, told.as_ref());
         if let Some(told) = &told {
             told.write(&title_line(words, context));
             for (label, value) in &shared.header {
@@ -640,6 +668,29 @@ impl Progress {
             painter,
             ended: false,
         }
+    }
+
+    /// Starts the work as [`Progress::start`] does, drawn nowhere and told
+    /// in no lines: another view shows its stages through the [`Watch`]
+    /// that comes with it, as the run's panel shows the warm before play.
+    pub fn silent(
+        words: &str,
+        context: &str,
+        header: Vec<(&'static str, Vec<Piece>)>,
+        stages: &[Spec],
+        lines: usize,
+    ) -> (Self, Watch) {
+        let shared = Shared::new(words, context, header, stages, lines, None);
+        let watch = Watch {
+            meters: Mutex::new(shared.stages.iter().map(|_| Meter::default()).collect()),
+            shared: Arc::clone(&shared),
+        };
+        let progress = Self {
+            shared,
+            painter: None,
+            ended: false,
+        };
+        (progress, watch)
     }
 
     /// The line at `index`, to keep up to date from any thread.
@@ -751,6 +802,60 @@ impl Drop for Progress {
         }
         self.fail_running();
         self.keep();
+    }
+}
+
+/// A stage as a [`Watch`] sees it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glance {
+    /// Its name.
+    pub name: &'static str,
+    /// What its counts measure.
+    pub unit: Unit,
+    /// Its mark: waiting, busy, done or kept, short of its work, or failed.
+    pub mark: Mark,
+    /// How much is done.
+    pub done: u64,
+    /// How much there is to do; zero while unknown.
+    pub total: u64,
+    /// How much it does a second, while it runs and once measurable.
+    pub rate: Option<f64>,
+}
+
+/// What the stages of a [`Progress`] drawn nowhere are doing, for another
+/// view to show; it measures their rates from one look to the next.
+#[derive(Debug)]
+pub struct Watch {
+    /// What the stages share.
+    shared: Arc<Shared>,
+    /// One meter per stage.
+    meters: Mutex<Vec<Meter>>,
+}
+
+impl Watch {
+    /// Each stage now, top to bottom, its rate measured over the last few
+    /// seconds of looks.
+    pub fn snapshot(&self) -> Vec<Glance> {
+        let now = Instant::now();
+        let mut meters = lock(&self.meters);
+        self.shared
+            .stages
+            .iter()
+            .zip(meters.iter_mut())
+            .map(|(stage, meter)| {
+                let done = stage.done.load(Ordering::Relaxed);
+                let rate = meter.sample(now, done);
+                let mark = stage.mark();
+                Glance {
+                    name: stage.spec.name,
+                    unit: stage.spec.unit,
+                    mark,
+                    done,
+                    total: stage.total.load(Ordering::Relaxed),
+                    rate: rate.filter(|_| mark == Mark::Busy),
+                }
+            })
+            .collect()
     }
 }
 
@@ -1320,7 +1425,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        Ending, FILLED, Line, Progress, Shared, Spec, Stage, Times, Tone, Unit, View, render,
+        Ending, FILLED, Glance, Line, Progress, Shared, Spec, Stage, Times, Tone, Unit, View,
+        Watch, render,
     };
     use crate::panel::{
         BRAND, COLOURED, Glyphs, LOWEST, Mark, NARROWEST, PLAIN, Palette, Piece, Surface, WIDEST,
@@ -1806,6 +1912,52 @@ mod tests {
         progress.stage(0).kept(1);
         drop(progress);
         assert!(ascii.lines().iter().all(|line| line.is_ascii()));
+    }
+
+    /// Work started silent is drawn nowhere and told in no lines; its
+    /// watch sees each stage: waiting, kept, under way with how far it got,
+    /// and done.
+    #[test]
+    fn watch_sees_the_stages() {
+        let (progress, watch) = Progress::silent(
+            "warming pipelines",
+            "",
+            Vec::new(),
+            &[SHADERS, PIPELINES],
+            2,
+        );
+        let marks = |watch: &Watch| -> Vec<Mark> {
+            watch.snapshot().iter().map(|glance| glance.mark).collect()
+        };
+        assert_eq!(marks(&watch), [Mark::Waiting, Mark::Waiting]);
+        progress.stage(0).kept(26_503);
+        let pipelines = progress.stage(1);
+        pipelines.begin(2_526);
+        pipelines.reach(1_186);
+        let glances = watch.snapshot();
+        assert_eq!(
+            glances[0],
+            Glance {
+                name: "shaders",
+                unit: Unit::Items,
+                mark: Mark::Done,
+                done: 26_503,
+                total: 26_503,
+                rate: None,
+            }
+        );
+        assert_eq!(
+            (
+                glances[1].name,
+                glances[1].mark,
+                glances[1].done,
+                glances[1].total
+            ),
+            ("pipelines", Mark::Busy, 1_186, 2_526)
+        );
+        pipelines.finish();
+        assert_eq!(marks(&watch), [Mark::Done, Mark::Done]);
+        assert_eq!(progress.end(Ending::new(Vec::new())), ["0:00 taken"]);
     }
 
     /// The panel draws only glyphs of the rounded set, and of the square
