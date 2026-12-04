@@ -2,13 +2,15 @@
 //! end takes is translated for this machine's card, every PC program made
 //! goes through the validator, and its size is counted by stage; the
 //! programs the ladder gives on a rung past the plain emission are counted
-//! by rung. The reference's shader cache, when its folder is named, gives
-//! the sizes of the programs it holds, by stage.
+//! by rung, and noted for the exact forms work when it is asked for. The
+//! reference's shader cache, when its folder is named, gives the sizes of
+//! the programs it holds, by stage.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
+use crate::exact::{Found, Wanted};
 use ravana_d3d::sign_dxil;
 use ravana_programs::container::Container as ProgramContainer;
 use ravana_programs::emit::console_signature::ConsoleSignatures;
@@ -74,6 +76,8 @@ pub(crate) struct Lowered {
     /// Named programs given the light-writer patch, the tile-append and
     /// the local-to-plain rewrites, and of them those that lower patched.
     water: [u64; 4],
+    /// What the exact forms work follows, when asked for.
+    pub(crate) exact: Found,
 }
 
 impl Lowered {
@@ -104,12 +108,20 @@ impl Lowered {
         }
         self.messages.extend(other.messages);
         self.messages.truncate(KEPT);
+        self.exact.merge(other.exact);
     }
 
     /// Translates the container `data` named `name`, whose program is
     /// `program`, for this machine's card, validates what it makes and
-    /// counts its size.
-    pub(crate) fn lower(&mut self, data: &[u8], program: &native::Program, name: &str) {
+    /// counts its size; where `wanted` gives the pack's pairs, notes what
+    /// the exact forms work follows.
+    pub(crate) fn lower(
+        &mut self,
+        data: &[u8],
+        program: &native::Program,
+        name: &str,
+        wanted: Option<&Wanted>,
+    ) {
         let options = card_options();
         count_water(self, data, program, &options);
         let outcome = std::panic::catch_unwind(|| translate_ranked(data, &options));
@@ -134,13 +146,15 @@ impl Lowered {
         if let Some(rung) = rung.filter(|&rung| rung != Rung::Plain) {
             *self.rungs.entry(rung.name()).or_default() += 1;
         }
-        let container = translated.finished.container;
-        match sign_dxil(&container) {
+        let container = &translated.finished.container;
+        let mut capped = false;
+        match sign_dxil(container) {
             Some(Ok(_)) => self.valid += 1,
             Some(Err(messages))
                 if messages.matches("error:").count() == 1 && messages.contains(PAST_CAP) =>
             {
                 self.capped += 1;
+                capped = true;
             }
             Some(Err(messages)) => {
                 self.invalid += 1;
@@ -154,6 +168,10 @@ impl Lowered {
             .entry(program.stage.name())
             .or_default()
             .push(container.len() as u64);
+        if let Some(wanted) = wanted {
+            self.exact
+                .note((data, name), program, (&translated, rung), capped, wanted);
+        }
     }
 }
 
