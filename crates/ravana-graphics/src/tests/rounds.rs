@@ -37,7 +37,7 @@ pub(super) fn heap(kind: u32, count: u32, flags: u32, placement: (u64, u64)) -> 
 }
 
 /// Releases the object at `this` once: the references left.
-fn release(this: *mut c_void) -> u32 {
+pub(super) fn release(this: *mut c_void) -> u32 {
     let call: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(this, 0x10) };
     unsafe { call(this) }
 }
@@ -77,7 +77,7 @@ fn finds_records_in_slots() {
 }
 
 /// A point sampler clamping every way, in the PC's thirteen words.
-fn point_sampler() -> [u32; 13] {
+pub(super) fn point_sampler() -> [u32; 13] {
     [0, 3, 3, 3, 0, 1, 1, 0, 0, 0, 0, 0, f32::MAX.to_bits()]
 }
 

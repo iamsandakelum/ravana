@@ -65,11 +65,13 @@ impl Run {
     /// write log is asked once about everything they bring up to date,
     /// spec 01 3.22's submission query, which stands while they do; each
     /// first does what it asked of title memory, the title's own writes
-    /// into its placed descriptor heaps are followed, the copies' changes
-    /// are sent, each list runs behind its lead-in, and what shaders wrote is
-    /// brought back after them; then each does the writes it deferred,
-    /// gives its upload memory back and goes to the pool, and the slots of
-    /// copies grown copies replaced are made again once those are filled.
+    /// into its placed descriptor heaps are followed by a round run aside
+    /// while the copies' changes are sent and the lead-ins staged, and
+    /// waited for before the lists run, each behind its lead-in; what
+    /// shaders wrote is brought back after them; then each does the writes
+    /// it deferred, gives its upload memory back and goes to the pool, and
+    /// the slots of copies grown copies replaced are made again once those
+    /// are filled, rounds kept off meanwhile.
     /// A signal or event the card refuses is logged and the submission goes
     /// on, as nothing waits for it then.
     pub fn run(self, host: &Host) {
@@ -85,6 +87,7 @@ impl Run {
 
     /// Runs the lists as [`Run::run`] says, the turn of submissions held.
     fn run_in_turn(self, host: &Host) {
+        let calm = crate::descriptor::aside::hold_off();
         let started = Instant::now();
         crate::resource::room::sweep(host);
         let refreshing = Instant::now();
@@ -100,8 +103,8 @@ impl Run {
         }
         ravana_watch::ask::end_standing();
         costs::add(Cost::Copies, refreshing.elapsed(), brought);
-        crate::descriptor::round::round(host);
-        crate::descriptor::waits::release();
+        drop(calm);
+        let round = crate::descriptor::aside::ask(host);
         let plan = crate::memory::back::before(host);
         for side in &self.sides {
             side.host.submitting();
@@ -121,6 +124,8 @@ impl Run {
         for upload in &carried {
             copies::carry(upload);
         }
+        round.wait();
+        crate::descriptor::waits::release();
         costs::add(Cost::Preparing, started.elapsed(), 0);
         let running = Instant::now();
         if let Err(error) = host.run_now(&lists) {
@@ -148,7 +153,9 @@ impl Run {
             }
             side.host.recycle();
         }
+        let calm = crate::descriptor::aside::hold_off();
         crate::resource::levels::settle(host);
+        drop(calm);
     }
 }
 

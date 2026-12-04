@@ -736,6 +736,8 @@ setting in `ravana.toml` that does the same thing.
 | `RAVANA_SAME_RECORDS` | `0` | on | Descriptor copies write only the slots that differ. `0` copies every slot whole |
 | `RAVANA_VIEW_INLINE` | `0` | on | Constant views and views of placed memory are written whole into their slots instead of the shared view table. `0` puts every view in the table |
 | `RAVANA_PLACED_NORMAL` | `0` | on | Views of placed memory are cleared of stray bytes, so views of one buffer ring at many offsets count as one. `0` keeps them as given, and the view table grows without end |
+| `RAVANA_HEAP_SYNC_ASIDE` | `0` | on | The views the game copies into its placed descriptor heaps are made on a thread of their own while a submission is prepared. `0` makes them on the submitting thread |
+| `RAVANA_HEAP_SYNC_EARLY` | milliseconds; `0` turns it off | 4 | While submissions come, that thread also makes what the game copied in after this long idle, so a submission's own turn finds less |
 
 **Textures**
 

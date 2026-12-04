@@ -333,12 +333,13 @@ fn holds_frames_on_a_first_start() {
 /// What submissions cost comes out a frame: microseconds as milliseconds
 /// and bytes as megabytes over the second's frames, nothing over none,
 /// filling the frame line's preparing, copies, textures, card and copying
-/// back; what is counted is taken once.
+/// back, and what held its frames: uploads by their staging, signals and
+/// pipelines; what is counted is taken once.
 #[test]
 fn costs_come_out_a_frame() {
     let taken = Taken {
-        micros: [6_000, 1_500, 750, 27_000, 3_000],
-        bytes: [0, 3 << 20, 1 << 20, 0, 6 << 20],
+        micros: [6_000, 1_500, 750, 27_000, 3_000, 12_000, 1_500],
+        bytes: [0, 3 << 20, 1 << 20, 0, 6 << 20, 0, 0],
         indirect: 6,
     };
     assert_eq!(taken.per_frame(Cost::Copies, 3), (0.5, 1.0));
@@ -358,6 +359,7 @@ fn costs_come_out_a_frame() {
             copying_back: (1.0, 2.0),
             draws: 40.0,
             indirect: 2.0,
+            held: (0.25, 4.0, 0.5),
             ..Figures::default()
         }
     );
