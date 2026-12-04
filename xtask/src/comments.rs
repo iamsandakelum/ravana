@@ -85,7 +85,7 @@ impl Scan {
                 self.signature = Some(0);
             }
             Token::Punct(character) => self.punct(character),
-            Token::Comment { .. } | Token::Ident(_) => {}
+            Token::Comment { .. } | Token::Ident(_) | Token::Text(_) => {}
         }
     }
 

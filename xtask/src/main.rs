@@ -1,5 +1,5 @@
-//! Repository tasks: `policy`, `comments`, `stale`, `ci`, `dist` and
-//! `install-hooks`.
+//! Repository tasks: `policy`, `comments`, `stale`, `switches`, `ci`, `dist`
+//! and `install-hooks`.
 
 #![allow(
     clippy::print_stdout,
@@ -13,6 +13,7 @@ mod dist;
 mod lexer;
 mod policy;
 mod stale;
+mod switches;
 mod workspace;
 
 use std::process::ExitCode;
@@ -35,6 +36,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some("stale") => stale::run(&root),
+        Some("switches") => switches::run(&root),
         Some("ci") => ci::run(&root),
         Some("dist") => dist::run(&root),
         Some("install-hooks") => workspace::install_hooks(&root),
@@ -52,6 +54,6 @@ fn main() -> ExitCode {
 /// The usage text shown for an unknown or missing command.
 fn usage() -> String {
     String::from(
-        "usage: cargo xtask <policy [--staged] | comments | stale [--list] | ci | dist | install-hooks>",
+        "usage: cargo xtask <policy [--staged] | comments | stale [--list] | switches | ci | dist | install-hooks>",
     )
 }

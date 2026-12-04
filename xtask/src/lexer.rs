@@ -1,4 +1,4 @@
-//! Minimal Rust lexer for the comment check.
+//! Minimal Rust lexer for the policy checks.
 
 /// One lexical element the policy checks look at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +12,9 @@ pub(crate) enum Token<'a> {
         /// Whether the comment is a documentation comment.
         doc: bool,
     },
+    /// What a string literal holds between its quotes, plain, raw, byte
+    /// or C, escapes left as written; only [`lex_all`] gives these.
+    Text(&'a str),
 }
 
 /// A token and the 1-based line it starts on.
@@ -23,8 +26,17 @@ pub(crate) struct Lexeme<'a> {
     pub(crate) line: usize,
 }
 
-/// Splits `source` into the lexemes the policy checks need.
+/// Splits `source` into the lexemes the code checks need, string literals
+/// left out.
 pub(crate) fn lex(source: &str) -> Vec<Lexeme<'_>> {
+    lex_all(source)
+        .into_iter()
+        .filter(|lexeme| !matches!(lexeme.token, Token::Text(_)))
+        .collect()
+}
+
+/// Splits `source` into lexemes, what its string literals hold among them.
+pub(crate) fn lex_all(source: &str) -> Vec<Lexeme<'_>> {
     let mut cursor = Cursor::new(source);
     std::iter::from_fn(|| cursor.next_lexeme()).collect()
 }
@@ -72,8 +84,8 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// Produces the next lexeme, skipping whitespace, literals and anything
-    /// the checks do not need.
+    /// Produces the next lexeme, skipping whitespace, character literals and
+    /// anything else the checks do not need.
     fn next_lexeme(&mut self) -> Option<Lexeme<'a>> {
         loop {
             let byte = self.peek(0)?;
@@ -81,10 +93,15 @@ impl<'a> Cursor<'a> {
             match byte {
                 b'/' if self.peek(1) == Some(b'/') => return Some(self.line_comment(line)),
                 b'/' if self.peek(1) == Some(b'*') => return Some(self.block_comment(line)),
-                b'"' => self.skip_quoted(b'"'),
+                b'"' => {
+                    let (start, end) = self.skip_quoted(b'"');
+                    return Some(self.text_lexeme(start, end, line));
+                }
                 b'\'' => self.skip_char_or_lifetime(),
                 b'r' | b'b' | b'c' if self.literal_prefix_len().is_some() => {
-                    self.skip_prefixed_literal();
+                    if let Some((start, end)) = self.skip_prefixed_literal() {
+                        return Some(self.text_lexeme(start, end, line));
+                    }
                 }
                 b'{' | b'}' | b'(' | b')' | b'[' | b']' | b';' | b'$' => {
                     self.bump();
@@ -156,20 +173,32 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// A text lexeme of the bytes from `start` to `end`, on `line`.
+    fn text_lexeme(&self, start: usize, end: usize, line: usize) -> Lexeme<'a> {
+        Lexeme {
+            token: Token::Text(self.text.get(start..end).unwrap_or_default()),
+            line,
+        }
+    }
+
     /// Skips a quoted literal whose closing quote is `quote`, honouring
-    /// backslash escapes. The read position is on the opening quote.
-    fn skip_quoted(&mut self, quote: u8) {
+    /// backslash escapes, and gives the byte range between its quotes. The
+    /// read position is on the opening quote.
+    fn skip_quoted(&mut self, quote: u8) -> (usize, usize) {
         self.bump();
+        let start = self.pos;
         while let Some(byte) = self.peek(0) {
             match byte {
                 b'\\' => self.bump_n(2),
                 _ if byte == quote => {
+                    let end = self.pos;
                     self.bump();
-                    return;
+                    return (start, end);
                 }
                 _ => self.bump(),
             }
         }
+        (start, self.pos)
     }
 
     /// Skips a character literal, or only the quote of a lifetime or label
@@ -215,18 +244,19 @@ impl<'a> Cursor<'a> {
     }
 
     /// Skips a prefixed literal: raw strings with any number of `#`, byte
-    /// strings, C strings and byte characters.
-    fn skip_prefixed_literal(&mut self) {
+    /// strings, C strings and byte characters. Gives the byte range between
+    /// a string's quotes, and none for a byte character.
+    fn skip_prefixed_literal(&mut self) -> Option<(usize, usize)> {
         let Some(prefix) = self.literal_prefix_len() else {
             self.bump();
-            return;
+            return None;
         };
         let raw = self.peek(prefix - 1) == Some(b'r');
         self.bump_n(prefix);
         if !raw {
             let quote = self.peek(0).unwrap_or(b'"');
-            self.skip_quoted(quote);
-            return;
+            let range = self.skip_quoted(quote);
+            return (quote == b'"').then_some(range);
         }
         let mut hashes = 0_usize;
         while self.peek(0) == Some(b'#') {
@@ -234,19 +264,22 @@ impl<'a> Cursor<'a> {
             self.bump();
         }
         self.bump();
+        let start = self.pos;
         while self.peek(0).is_some() {
             if self.peek(0) == Some(b'"') && (1..=hashes).all(|i| self.peek(i) == Some(b'#')) {
+                let end = self.pos;
                 self.bump_n(1 + hashes);
-                return;
+                return Some((start, end));
             }
             self.bump();
         }
+        Some((start, self.pos))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Token, lex};
+    use super::{Token, lex, lex_all};
 
     /// Collects only the comment lexemes of `source`, as `(line, doc)` pairs.
     fn comments(source: &str) -> Vec<(usize, bool)> {
@@ -314,6 +347,37 @@ mod tests {
             lexemes
                 .iter()
                 .any(|lexeme| lexeme.token == Token::Comment { doc: false })
+        );
+    }
+
+    /// Every kind of string gives what it holds, with the line it starts
+    /// on, escapes as written; byte characters give nothing, and `lex`
+    /// leaves strings out.
+    #[test]
+    fn strings_give_their_text() {
+        let source = "let a = \"one \\\" two\";\nlet b = r##\"raw \"# still\"##; let c = b\"bytes\";\nlet d = c\"c\"; let e = br\"\"; let f = b'x'; let g = \"open\nline\";";
+        let texts: Vec<(&str, usize)> = lex_all(source)
+            .into_iter()
+            .filter_map(|lexeme| match lexeme.token {
+                Token::Text(text) => Some((text, lexeme.line)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                ("one \\\" two", 1),
+                ("raw \"# still", 2),
+                ("bytes", 2),
+                ("c", 3),
+                ("", 3),
+                ("open\nline", 3)
+            ]
+        );
+        assert!(
+            lex(source)
+                .iter()
+                .all(|lexeme| !matches!(lexeme.token, Token::Text(_)))
         );
     }
 }
