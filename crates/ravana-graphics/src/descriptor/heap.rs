@@ -89,6 +89,11 @@ impl Answers for DescriptorHeap {
 }
 
 impl DescriptorHeap {
+    /// Its kind: views, samplers, render targets or depth.
+    pub const fn kind(&self) -> u32 {
+        self.description[0]
+    }
+
     /// The bytes between its slots.
     pub const fn increment(&self) -> u32 {
         increment(self.description[0])
