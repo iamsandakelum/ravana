@@ -78,6 +78,9 @@ pub enum Step {
         /// How many bytes.
         length: u64,
     },
+    /// Rectangles of title vertices expanded by the processor into upload
+    /// memory the list holds, spec 06 3.7.1.
+    Expand(crate::draw::primitive::Expansion),
 }
 
 /// A PC list.
@@ -269,6 +272,13 @@ impl HostList {
         Some((gpu, rest))
     }
 
+    /// Asks for rectangles of title vertices to be expanded at submission,
+    /// after the steps asked before it.
+    pub fn defer_expand(&mut self, expansion: crate::draw::primitive::Expansion) {
+        self.worked = true;
+        self.steps.push(Step::Expand(expansion));
+    }
+
     /// Asks for `length` bytes of title memory to be copied from `from` to
     /// `to` at submission, before the list runs, spec 03 3.6: done by the
     /// processor where the console's card would copy them, after the
@@ -319,6 +329,7 @@ impl HostList {
                         done.1 += length;
                     }
                 }
+                Step::Expand(expansion) => expansion.run(),
             }
         }
         done

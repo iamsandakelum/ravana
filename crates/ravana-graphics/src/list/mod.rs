@@ -1,10 +1,11 @@
 //! The title's command allocators, lists and query heaps, their tables in
 //! both layouts, the upload memory lists hand out, the PC lists they record
 //! into, the state they set, their barriers, queries, value writes and
-//! waits, and how they are handed to a queue. The recording methods not
-//! written yet warn when called.
+//! waits, their copies, and how they are handed to a queue. The recording
+//! methods not written yet warn when called.
 
 pub mod barrier;
+pub mod copy;
 pub mod handoff;
 pub mod host;
 pub mod methods;

@@ -8,6 +8,48 @@
 //! the fourth corner is the top right; the shortcut is exact for vertex
 //! programs linear in their inputs, as blits and 2D quads are.
 
+/// Rectangles of title vertices to expand at submission into upload
+/// memory: where they are, where they go and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expansion {
+    /// The title address of the first rectangle's first vertex.
+    pub from: u64,
+    /// The processor address of the upload memory the six vertices of
+    /// each rectangle go to.
+    pub into: usize,
+    /// The bytes of a vertex.
+    pub stride: usize,
+    /// How many rectangles.
+    pub rectangles: usize,
+    /// The elements whose fourth corner is worked out.
+    pub elements: Vec<Element>,
+}
+
+impl Expansion {
+    /// Reads the rectangles' vertices from title memory, never faulting,
+    /// and writes their expansion into the upload memory.
+    pub fn run(&self) {
+        let (Some(read), Some(written)) = (
+            self.rectangles
+                .checked_mul(3)
+                .and_then(|vertices| vertices.checked_mul(self.stride)),
+            self.rectangles
+                .checked_mul(6)
+                .and_then(|vertices| vertices.checked_mul(self.stride)),
+        ) else {
+            return;
+        };
+        let (Ok(source), true) = (usize::try_from(self.from), self.into != 0) else {
+            return;
+        };
+        let mut vertices = vec![0; read];
+        crate::memory::copy::read_title(source, &mut vertices);
+        let out = std::ptr::with_exposed_provenance_mut::<u8>(self.into);
+        let out = unsafe { std::slice::from_raw_parts_mut(out, written) };
+        expand(&vertices, self.stride, &self.elements, out);
+    }
+}
+
 /// A vertex element: where it starts in the vertex, and its DXGI format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Element {
@@ -213,7 +255,7 @@ pub fn expand(source: &[u8], stride: usize, elements: &[Element], out: &mut [u8]
 
 #[cfg(test)]
 mod tests {
-    use super::{Element, expand, half_bits, half_value};
+    use super::{Element, Expansion, expand, half_bits, half_value};
 
     /// Little-endian bytes of the floats `values`.
     fn floats(values: &[f32]) -> Vec<u8> {
@@ -371,6 +413,39 @@ mod tests {
             fourth(99, 4, [&[1, 2, 3, 4], &[5, 6, 7, 8], &[9, 10, 11, 12]]),
             [1, 2, 3, 4]
         );
+    }
+
+    /// An expansion asked for at submission reads the rectangles where
+    /// they lie and writes what the expansion of the same bytes gives.
+    #[test]
+    fn expands_at_submission() {
+        let mut source = Vec::new();
+        for (x, y) in [
+            (0.0, 0.0),
+            (0.0, 1.0),
+            (1.0, 1.0),
+            (5.0, 5.0),
+            (5.0, 6.0),
+            (6.0, 6.0),
+        ] {
+            source.extend(floats(&[x, y]));
+        }
+        let elements = vec![Element {
+            offset: 0,
+            format: 16,
+        }];
+        let mut out = vec![0_u8; 2 * 6 * 8];
+        let expansion = Expansion {
+            from: source.as_ptr().addr() as u64,
+            into: out.as_mut_ptr().addr(),
+            stride: 8,
+            rectangles: 2,
+            elements: elements.clone(),
+        };
+        expansion.run();
+        let mut expected = vec![0_u8; 2 * 6 * 8];
+        assert!(expand(&source, 8, &elements, &mut expected));
+        assert_eq!(out, expected);
     }
 
     /// Spec 06 case 54: a zero or overflowing stride leaves the

@@ -20,6 +20,7 @@ fn shape(list: &HostList) -> Vec<(u64, u64, u64)> {
         .map(|step| match *step {
             Step::Refresh { from, to, .. } => (0, from, to),
             Step::Copy { to, from, length } => (to, from, length),
+            Step::Expand(ref expansion) => (u64::MAX, expansion.from, 0),
         })
         .collect()
 }
