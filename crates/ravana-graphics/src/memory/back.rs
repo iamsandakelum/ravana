@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use ravana_core::switches::{Flag, Number, Rule};
+
 use super::card::Ranges;
 use super::compare::{self, Pass};
 use super::copy::Copy;
@@ -58,6 +60,25 @@ static FETCHED: AtomicU64 = AtomicU64::new(0);
 /// Bytes fetched from the card since the last line.
 static FETCHED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Whether what shaders write into write-combined memory stays on the
+/// card, spec 01 3.11: `RAVANA_WC_NO_BACK`, on unless 0.
+static WC_NO_BACK: Flag = Flag::new("RAVANA_WC_NO_BACK", Rule::OnUnlessZero);
+
+/// The least size, in KiB, of a copy whose shaders' writes stay on the
+/// card: `RAVANA_WC_NO_BACK_MIN_KB`, else 1,024.
+static WC_NO_BACK_MIN_KB: Number = Number::new("RAVANA_WC_NO_BACK_MIN_KB");
+
+/// The least size of such a copy when the switch is unset.
+const WC_NO_BACK_LEAST: u64 = 1 << 20;
+
+/// Bytes declared written in write-combined memory and left on the card
+/// since the last line.
+static LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes declared written in write-combined memory and left on the card
+/// in all.
+static LEFT_TOTAL: AtomicU64 = AtomicU64::new(0);
+
 /// Whether the lines are said each meter second.
 static SPEAKING: AtomicBool = AtomicBool::new(false);
 
@@ -97,6 +118,10 @@ fn speak(_frames: u64, _long: bool) {
     if snapshotted + compared > 0 {
         tracing::info!(target: "d3d12", snapshotted_mb = format_args!("{:.1}", megabytes(snapshotted)), compared_mb = format_args!("{:.1}", megabytes(compared)), merged_mb = format_args!("{:.1}", megabytes(merged)), "shader writes looked for on the processor");
     }
+    let left = take(&LEFT);
+    if left > 0 {
+        tracing::info!(target: "d3d12", left_mb = format_args!("{:.1}", megabytes(left)), "shader writes declared in write-combined memory left on the card");
+    }
     let (pieces, fetched, bytes) = (take(&CARD_PIECES), take(&FETCHED), take(&FETCHED_BYTES));
     if pieces > 0 {
         tracing::info!(target: "d3d12", pieces, fetched, fetched_mb = format_args!("{:.1}", megabytes(bytes)), "pieces compared on the card");
@@ -119,10 +144,39 @@ struct Area {
 /// The process's area.
 static AREA: LazyLock<Mutex<Area>> = LazyLock::new(|| Mutex::new(Area::default()));
 
+/// Whether what shaders write into `copy` stays on the card, spec 01
+/// 3.11: a copy with a card side of 1 MiB or more, or the switch's size,
+/// that write-combined memory holds all of, which the game's processor
+/// writes and its card reads and never the other way; unless
+/// `RAVANA_WC_NO_BACK` is 0.
+fn left_on_card(copy: &Copy) -> bool {
+    let least = WC_NO_BACK_MIN_KB
+        .get()
+        .and_then(|kib| u64::try_from(kib).ok())
+        .map_or(WC_NO_BACK_LEAST, |kib| kib << 10);
+    WC_NO_BACK.on() && copy.combined() && copy.card().is_some() && copy.range().1 >= least
+}
+
+/// The bytes declared written in write-combined memory and left on the
+/// card so far.
+pub fn left_total() -> u64 {
+    LEFT_TOTAL.load(Ordering::Relaxed)
+}
+
 /// `[address, address + length)` of `copy` declared written by shaders,
 /// kept pending in the copy until the submission that runs them is done
-/// with it; none for a range outside the copy.
+/// with it; none for a range outside the copy, and none for a copy whose
+/// shaders' writes stay on the card, its bytes counted as left there.
 pub fn declared(copy: &Arc<Copy>, address: u64, length: u64) -> Option<Declared> {
+    if left_on_card(copy) {
+        let (start, size) = copy.range();
+        let from = address.max(start);
+        let to = address.saturating_add(length).min(start + size);
+        let bytes = to.saturating_sub(from);
+        LEFT.fetch_add(bytes, Ordering::Relaxed);
+        LEFT_TOTAL.fetch_add(bytes, Ordering::Relaxed);
+        return None;
+    }
     copy.declare(address, length)
         .map(|(from, to)| (Arc::clone(copy), from, to))
 }

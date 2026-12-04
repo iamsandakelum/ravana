@@ -161,6 +161,9 @@ pub struct Copy {
     unwatched: AtomicBool,
     /// Whether it is a window: memory outside buffer objects.
     window: bool,
+    /// Whether write-combined memory holds all of it: memory the game's
+    /// processor writes and the card reads, never the other way.
+    combined: bool,
     /// Whether it is on the touched list since its card side last sent.
     touched: AtomicBool,
     /// Whether its card side was ever sent to.
@@ -350,6 +353,10 @@ impl Copy {
             notes: Mutex::new(notes),
             unwatched: AtomicBool::new(false),
             window,
+            combined: ravana_watch::combined::contains(
+                usize::try_from(start).unwrap_or(usize::MAX),
+                usize::try_from(length).unwrap_or(usize::MAX),
+            ),
             touched: AtomicBool::new(false),
             sent: AtomicBool::new(false),
             myself,
@@ -623,6 +630,12 @@ impl Copy {
     /// Whether it is a window.
     pub const fn is_window(&self) -> bool {
         self.window
+    }
+
+    /// Whether write-combined memory holds all of it, as decided when it
+    /// was made.
+    pub const fn combined(&self) -> bool {
+        self.combined
     }
 
     /// Takes title memory `[from, to)` into the copy.
