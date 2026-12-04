@@ -1,0 +1,297 @@
+//! A title pipeline's record, spec 09 3.4: its key, whether it is a pass
+//! over the screen or feeds the first scene, where it stands in the build
+//! queue, and its host pipeline once made or refused. A record waits on a
+//! condition of its own, so a pipeline made wakes only its own waiters,
+//! and the result is published under that condition's lock, so a waiter
+//! that found none never sleeps past it.
+
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::Shader;
+use super::host_build::HostPipeline;
+use super::state::GraphicsState;
+
+/// A record not in the build queue.
+pub const NOT_QUEUED: u8 = 0;
+
+/// A record queued to be made early, before a draw asks for it.
+pub const EARLY: u8 = 1;
+
+/// A record a draw or dispatch asked for.
+pub const REQUESTED: u8 = 2;
+
+/// A record a worker is making.
+pub const MAKING: u8 = 3;
+
+/// The short hashes of the shaders that make the first scene's inputs:
+/// six producers of the first scene and seven pixel shaders that bake
+/// decorations.
+pub const SCENE_INPUTS: [&str; 13] = [
+    "970c4fbb3b017c0e",
+    "068c90badc86f1fd",
+    "e4a7e088c7780ce8",
+    "ebe4e53f031f5249",
+    "2cc4c197ee29e291",
+    "369cbe906ea72764",
+    "c0a7fe77b1862e10",
+    "0d1575a396dfe513",
+    "b7cfd8dda91ebb6b",
+    "280967ad158cee0b",
+    "fa455c8a3c32577b",
+    "d126bcae5d5d8d26",
+    "fcee612943c008e0",
+];
+
+/// A host pipeline made, or why a pipeline has none.
+pub type Made = Result<Arc<HostPipeline>, Arc<str>>;
+
+/// A title pipeline's record.
+#[derive(Debug)]
+pub struct Record {
+    /// The first 16 bytes of the hash of its stages and state.
+    key: [u8; 16],
+    /// Its stages' shaders, in order.
+    stages: Vec<Arc<Shader>>,
+    /// Its graphics state; none for compute and plain graphics forms.
+    state: Option<GraphicsState>,
+    /// Whether it is a pass over the screen or makes the first scene's
+    /// inputs.
+    screen: bool,
+    /// Whether a stage makes the first scene's inputs.
+    scene_input: bool,
+    /// Where it stands in the build queue.
+    queued: AtomicU8,
+    /// Whether a worker took it from the list of slow pipelines.
+    from_slow: AtomicBool,
+    /// Its host pipeline, or why it has none, once made.
+    result: OnceLock<Made>,
+    /// Held to check for the result and to publish it.
+    done: Mutex<()>,
+    /// Woken when the result is published.
+    ready: Condvar,
+}
+
+/// The key of `stages` with `state`: each stage's name and short hash in
+/// order, then the state's canonical bytes, hashed.
+fn key_of(stages: &[Arc<Shader>], state: Option<&GraphicsState>) -> [u8; 16] {
+    let mut bytes = Vec::new();
+    for shader in stages {
+        bytes.extend(shader.stage.as_bytes());
+        bytes.extend(shader.short.as_bytes());
+    }
+    if let Some(state) = state {
+        state.canonical(&mut bytes);
+    }
+    let hash = blake3::hash(&bytes);
+    let mut key = [0; 16];
+    key.copy_from_slice(&hash.as_bytes()[..16]);
+    key
+}
+
+impl Record {
+    /// The record of a pipeline of `stages` with `state`, not queued.
+    pub fn new(stages: Vec<Arc<Shader>>, state: Option<GraphicsState>) -> Self {
+        let key = key_of(&stages, state.as_ref());
+        let scene_input = stages
+            .iter()
+            .any(|shader| SCENE_INPUTS.contains(&shader.short.as_str()));
+        let mesh = stages.iter().any(|shader| shader.stage == "mesh");
+        let screen_pass = state.as_ref().is_some_and(GraphicsState::screen_pass);
+        Self {
+            key,
+            stages,
+            state,
+            screen: (screen_pass && !mesh) || scene_input,
+            scene_input,
+            queued: AtomicU8::new(NOT_QUEUED),
+            from_slow: AtomicBool::new(false),
+            result: OnceLock::new(),
+            done: Mutex::new(()),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// Its key.
+    pub const fn key(&self) -> [u8; 16] {
+        self.key
+    }
+
+    /// Its key as 32 hex digits.
+    pub fn key_hex(&self) -> String {
+        self.key.iter().fold(String::new(), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
+    }
+
+    /// Its stages' shaders.
+    pub fn stages(&self) -> &[Arc<Shader>] {
+        &self.stages
+    }
+
+    /// Its graphics state, if kept.
+    pub const fn state(&self) -> Option<&GraphicsState> {
+        self.state.as_ref()
+    }
+
+    /// Whether it is a pass over the screen or makes the first scene's
+    /// inputs.
+    pub const fn screen(&self) -> bool {
+        self.screen
+    }
+
+    /// Whether a stage makes the first scene's inputs.
+    pub const fn scene_input(&self) -> bool {
+        self.scene_input
+    }
+
+    /// Where it stands in the build queue.
+    pub fn priority(&self) -> u8 {
+        self.queued.load(Ordering::Acquire)
+    }
+
+    /// Sets where it stands in the build queue.
+    pub fn set_priority(&self, priority: u8) {
+        self.queued.store(priority, Ordering::Release);
+    }
+
+    /// Whether a worker took it from the list of slow pipelines.
+    pub fn slow_taken(&self) -> bool {
+        self.from_slow.load(Ordering::Acquire)
+    }
+
+    /// Marks it as taken from the list of slow pipelines.
+    pub fn mark_slow(&self) {
+        self.from_slow.store(true, Ordering::Release);
+    }
+
+    /// Its host pipeline, or why it has none, once made.
+    pub fn result(&self) -> Option<&Made> {
+        self.result.get()
+    }
+
+    /// Publishes `made` as its result and wakes its waiters; a second
+    /// result is dropped.
+    pub fn publish(&self, made: Made) {
+        let _held = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self.result.set(made);
+        self.ready.notify_all();
+    }
+
+    /// Waits for its result for at most `budget`, for ever without one;
+    /// the result, none when the budget passed first.
+    pub fn wait(&self, budget: Option<Duration>) -> Option<&Made> {
+        let deadline = budget.map(|budget| Instant::now() + budget);
+        let mut held = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(made) = self.result.get() {
+                return Some(made);
+            }
+            match deadline {
+                None => {
+                    held = self
+                        .ready
+                        .wait(held)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return None;
+                    }
+                    held = self
+                        .ready
+                        .wait_timeout(held, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::{Record, SCENE_INPUTS};
+    use crate::pipeline::intern;
+    use crate::pipeline::state::GraphicsState;
+
+    /// Spec 09 case 4: publishing another record wakes no waiter of this
+    /// one; publishing this one wakes it.
+    #[test]
+    fn waiters_wake_for_their_own_record() {
+        let mine = Arc::new(Record::new(Vec::new(), None));
+        let other = Record::new(vec![intern("compute", &[1, 2, 3])], None);
+        let woken = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let mine = Arc::clone(&mine);
+            let woken = Arc::clone(&woken);
+            std::thread::spawn(move || {
+                let made = mine.wait(None).is_some();
+                woken.store(true, Ordering::SeqCst);
+                made
+            })
+        };
+        other.publish(Err(Arc::from("other")));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!woken.load(Ordering::SeqCst));
+        mine.publish(Err(Arc::from("mine")));
+        assert!(waiter.join().unwrap());
+        assert!(woken.load(Ordering::SeqCst));
+    }
+
+    /// Spec 09 case 5: a wait with no result and a budget of 10 ms gives
+    /// none after 10 ms at least; with a result it returns at once.
+    #[test]
+    fn budgeted_waits() {
+        let record = Record::new(Vec::new(), None);
+        let started = Instant::now();
+        assert!(record.wait(Some(Duration::from_millis(10))).is_none());
+        assert!(started.elapsed() >= Duration::from_millis(10));
+        record.publish(Err(Arc::from("refused")));
+        let started = Instant::now();
+        assert!(record.wait(Some(Duration::from_secs(5))).is_some());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// Keys follow the stages and the state; a screen pass is a screen
+    /// record unless a stage is a mesh shader; a scene input always is.
+    #[test]
+    fn keys_and_screens() {
+        let vertex = intern("vertex", &[0xA1; 40]);
+        let pixel = intern("pixel", &[0xA2; 40]);
+        let screen = GraphicsState {
+            target_count: 1,
+            topology: 3,
+            ..GraphicsState::default()
+        };
+        let pass = Record::new(
+            vec![Arc::clone(&vertex), Arc::clone(&pixel)],
+            Some(screen.clone()),
+        );
+        assert!(pass.screen() && !pass.scene_input());
+        let same = Record::new(
+            vec![Arc::clone(&vertex), Arc::clone(&pixel)],
+            Some(screen.clone()),
+        );
+        assert_eq!(pass.key(), same.key());
+        assert_eq!(pass.key_hex().len(), 32);
+        let world = Record::new(
+            vec![Arc::clone(&vertex), Arc::clone(&pixel)],
+            Some(GraphicsState::default()),
+        );
+        assert!(!world.screen());
+        assert_ne!(pass.key(), world.key());
+        let mesh = intern("mesh", &[0xA3; 40]);
+        let meshed = Record::new(vec![mesh, Arc::clone(&pixel)], Some(screen));
+        assert!(!meshed.screen());
+        assert_eq!(SCENE_INPUTS.len(), 13);
+    }
+}

@@ -1,0 +1,313 @@
+//! A container's translation, spec 09 3.12 and 3.13: made once per
+//! container by whichever thread first needs it, normally a build worker,
+//! others waiting for it. Translations are kept on disk under the cache's
+//! `host-programs` folder, refusals too, under the fingerprint of the
+//! translator's build, its switches and the host it is made for, so each
+//! container is translated once until one of them changes. A translation
+//! that cannot be kept is still used. Beside the program it gives what
+//! draws ask of the container: whether its code can store to buffers and
+//! by address, its compute thread-group size and the descriptors its
+//! program reads. `RAVANA_SHADER_SAVE` names a folder to write each
+//! container and its translation to.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use ravana_core::config::{Config, ConfigOverrides};
+use ravana_core::switches::Text;
+use ravana_programs::cache::Cache;
+use ravana_programs::container::{Container, Tag};
+use ravana_programs::emit::switches::{ladder_switches, lower_switches};
+use ravana_programs::emit::translate::{HostProgram, Options, translate};
+use ravana_programs::fingerprint::fingerprint;
+use ravana_programs::lower::options::HostFacts;
+use ravana_programs::native::{self, Binding, Stage, StageIo};
+use ravana_programs::picked::{Stores, container_stores};
+
+use super::Shader;
+
+/// The folder each container and its translation is written to.
+static SAVE: Text = Text::new("RAVANA_SHADER_SAVE");
+
+/// Why a shader is not translated when there is no host device.
+const NO_HOST: &str = "no host graphics device";
+
+/// Containers translated this run, kept ones among them.
+static TRANSLATED: AtomicU64 = AtomicU64::new(0);
+
+/// Containers refused this run.
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of the PC programs translated this run.
+static PROGRAM_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// A container's translation and what draws ask of it.
+#[derive(Debug)]
+pub struct Translation {
+    /// The PC program and what the host binds for it.
+    pub program: HostProgram,
+    /// What its code, as the console ships it, can store to.
+    pub stores: Stores,
+    /// The console's thread-group size of its compute program; zeros when
+    /// it has none.
+    pub group: [u32; 3],
+    /// The descriptors its program reads: those of its first vertex,
+    /// pixel, mesh or compute program.
+    pub resources: Vec<Binding>,
+}
+
+/// A translation, or why the container has none.
+pub type Translated = Result<Arc<Translation>, Arc<str>>;
+
+/// A shader's translation, made the first time a thread needs it; other
+/// threads wait for that one.
+#[derive(Debug, Default)]
+pub struct Slot(OnceLock<Translated>);
+
+/// What every translation of a run is made with.
+#[derive(Debug)]
+pub struct Translator {
+    /// What each translation is told.
+    options: Options,
+    /// The fingerprint of translations made with those options.
+    fingerprint: String,
+    /// The translations kept on disk, when there is a cache.
+    cache: Option<Cache>,
+    /// The folder containers and translations are written to.
+    save: Option<PathBuf>,
+}
+
+/// What this run's translations count: containers translated, refused,
+/// and the bytes of the PC programs made.
+pub fn counts() -> (u64, u64, u64) {
+    (
+        TRANSLATED.load(Ordering::Relaxed),
+        REFUSED.load(Ordering::Relaxed),
+        PROGRAM_BYTES.load(Ordering::Relaxed),
+    )
+}
+
+/// The translation of `shader`, made the first time on this thread, or
+/// waited for while another thread makes it.
+pub fn of(shader: &Shader) -> &Translated {
+    shader.translation.0.get_or_init(|| match translator() {
+        Some(translator) => translator.translate(shader.stage, &shader.short, &shader.bytes),
+        None => Err(Arc::from(NO_HOST)),
+    })
+}
+
+/// The run's translator, made the first time: for the host device's card,
+/// with the translations kept under Ravana's cache; none without a device.
+pub fn translator() -> Option<&'static Translator> {
+    static TRANSLATOR: OnceLock<Option<Translator>> = OnceLock::new();
+    TRANSLATOR
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            Some(Translator::new(
+                host.facts(),
+                cache_root().as_deref(),
+                SAVE.get().map(PathBuf::from),
+            ))
+        })
+        .as_ref()
+}
+
+/// Ravana's cache folder, made when missing, found once; none when the
+/// settings do not read or the folder is refused, said once.
+pub fn cache_root() -> Option<PathBuf> {
+    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    ROOT.get_or_init(find_cache_root).clone()
+}
+
+/// Ravana's cache folder, made when missing; none when the settings do
+/// not read or the folder is refused, said.
+fn find_cache_root() -> Option<PathBuf> {
+    let made = Config::load(&ConfigOverrides::default())
+        .map_err(|error| error.to_string())
+        .and_then(|config| {
+            let root = config.cache_dir();
+            config
+                .create_dir(&root)
+                .map(|()| root)
+                .map_err(|error| error.to_string())
+        });
+    made.inspect_err(|error| {
+        tracing::warn!(target: "pipelines", %error, "no cache for translations: every shader is translated again each run");
+    })
+    .ok()
+}
+
+/// The options a translation for a host of `facts` is made with, the
+/// switches read from the environment.
+pub fn options_for(facts: HostFacts) -> Options {
+    let read = |name: &str| std::env::var(name).ok();
+    Options {
+        host: facts,
+        switches: lower_switches(read),
+        ladder: ladder_switches(read),
+    }
+}
+
+impl Translator {
+    /// The translator for a host of `facts`, keeping translations under
+    /// `cache_root` when given, writing containers and translations to
+    /// `save` when given.
+    pub fn new(facts: HostFacts, cache_root: Option<&Path>, save: Option<PathBuf>) -> Self {
+        let options = options_for(facts);
+        let fingerprint = fingerprint(&options);
+        let cache = cache_root.and_then(|root| {
+            Cache::open(root, &fingerprint)
+                .inspect_err(|error| {
+                    tracing::warn!(target: "pipelines", %error, "the translations kept cannot be opened: every shader is translated again each run");
+                })
+                .ok()
+        });
+        Self {
+            options,
+            fingerprint,
+            cache,
+            save,
+        }
+    }
+
+    /// What each translation is told.
+    pub const fn options(&self) -> &Options {
+        &self.options
+    }
+
+    /// The fingerprint of its translations.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// The translation of the container `data` of a shader of `stage`
+    /// whose short hash is `short`: the kept one or one made now, with what
+    /// draws ask of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the container is refused, kept or found now.
+    pub fn translate(&self, stage: &str, short: &str, data: &[u8]) -> Translated {
+        let (made, kept) = match &self.cache {
+            Some(cache) => cache.translate(data, &self.options),
+            None => (
+                translate(data, &self.options).map_err(|error| error.to_string()),
+                false,
+            ),
+        };
+        if let Some(folder) = &self.save {
+            save(folder, stage, short, data, made.as_ref().ok());
+        }
+        match made {
+            Ok(program) => {
+                TRANSLATED.fetch_add(1, Ordering::Relaxed);
+                let bytes = program.finished.container.len() as u64;
+                PROGRAM_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                tracing::info!(target: "pipelines", stage, hash = short, kept, user = program.finished.user_dwords, samplers = program.finished.samplers, "a shader is translated");
+                let (group, resources) = native_facts(data);
+                Ok(Arc::new(Translation {
+                    stores: container_stores(data),
+                    group,
+                    resources,
+                    program,
+                }))
+            }
+            Err(reason) => {
+                REFUSED.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(target: "pipelines", stage, hash = short, kept, %reason, "a shader does not translate: its pipelines' draws are dropped");
+                Err(Arc::from(reason))
+            }
+        }
+    }
+}
+
+/// The compute thread-group size of the first compute program of the
+/// container `data` whose sides are all set, and the descriptors its first
+/// vertex, pixel, mesh or compute program reads; zeros and none where it
+/// has no such program or does not read.
+fn native_facts(data: &[u8]) -> ([u32; 3], Vec<Binding>) {
+    let programs = Container::parse(data)
+        .ok()
+        .and_then(|container| {
+            container
+                .part(Tag::DXIL)
+                .or_else(|| container.part(Tag::ACCC))
+        })
+        .and_then(|part| native::programs(part).ok())
+        .unwrap_or_default();
+    let group = programs
+        .iter()
+        .find_map(|program| match &program.io {
+            StageIo::Compute(dispatch) if dispatch.threads.iter().all(|&side| side != 0) => {
+                Some(dispatch.threads)
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    let resources = programs
+        .iter()
+        .find(|program| matches!(program.stage, Stage::Vs | Stage::Ps | Stage::Ms | Stage::Cs))
+        .map_or_else(Vec::new, |program| program.bindings.clone());
+    (group, resources)
+}
+
+/// Writes the container `data` of a shader of `stage` whose short hash is
+/// `short` to `folder` as `<short>.<stage>.cdxil`, and its PC program when
+/// it has one as `<short>.<stage>.dxil`; a write that fails is said.
+fn save(folder: &Path, stage: &str, short: &str, data: &[u8], program: Option<&HostProgram>) {
+    let written = std::fs::create_dir_all(folder)
+        .and_then(|()| std::fs::write(folder.join(format!("{short}.{stage}.cdxil")), data))
+        .and_then(|()| match program {
+            Some(program) => std::fs::write(
+                folder.join(format!("{short}.{stage}.dxil")),
+                &program.finished.container,
+            ),
+            None => Ok(()),
+        });
+    if let Err(error) = written {
+        tracing::warn!(target: "pipelines", hash = short, %error, "a shader is not saved");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use ravana_programs::lower::options::HostFacts;
+
+    use super::Translator;
+
+    /// A folder of this test's own under the system's temporary folder.
+    fn folder(name: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ravana-translation-{name}-{}-{number}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    /// Spec 09 case 26: a refused container's reason comes back the same
+    /// from the kept refusal, and the save folder holds the container but
+    /// no PC program.
+    #[test]
+    fn refusals_are_kept_and_saved() {
+        let root = folder("kept");
+        let save = folder("save");
+        let translator = Translator::new(HostFacts::default(), Some(&root), Some(save.clone()));
+        let junk = [0x42_u8; 64];
+        let first = translator.translate("pixel", "0011223344556677", &junk);
+        let reason = first.err().map(|reason| reason.to_string());
+        assert!(reason.is_some());
+        let again = Translator::new(HostFacts::default(), Some(&root), None);
+        let second = again.translate("pixel", "0011223344556677", &junk);
+        assert_eq!(second.err().map(|reason| reason.to_string()), reason);
+        assert!(save.join("0011223344556677.pixel.cdxil").is_file());
+        assert!(!save.join("0011223344556677.pixel.dxil").exists());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&save);
+    }
+}
