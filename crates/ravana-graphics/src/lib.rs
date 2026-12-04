@@ -21,6 +21,7 @@ pub mod features;
 pub mod fence;
 pub mod host;
 pub mod list;
+pub mod made;
 pub mod memory;
 pub mod object;
 pub mod pacing;
