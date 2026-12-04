@@ -3,8 +3,9 @@
 //! the second time, and from the file a save writes in a library opened
 //! after it; a library file the driver refuses starts an empty library; a
 //! pipeline whose root signature holds static samplers goes around the
-//! library. The programs come from the PC's shader compiler; without one
-//! the tests check nothing.
+//! library. A host pipeline's own hash worked out without making it is the
+//! one it is made under. The programs come from the PC's shader compiler;
+//! without one the tests check nothing.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -22,7 +23,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::BOOL;
 
-use super::{Assembly, HostPipeline, Shape, assemble, meshes};
+use super::{Assembly, HostPipeline, Shape, assemble, assembly_key, meshes};
 use crate::host::Host;
 use crate::pipeline::intern;
 use crate::pipeline::library::{Counts, Library, MARK};
@@ -200,6 +201,10 @@ fn mesh_pipelines_come_from_the_library() {
         let first = library(host, &place);
         let made_first = made(&assembly, host, &first);
         assert!(made_first.mesh && !made_first.compute);
+        assert_eq!(
+            assembly_key(&assembly, host.device(), host.depth_bounds()),
+            Ok(made_first.key.clone())
+        );
         assert_eq!(counted(&first), (0, 1, 1));
         let _ = made(&assembly, host, &first);
         assert_eq!(counted(&first), (1, 1, 1));
@@ -252,6 +257,10 @@ fn depth_bounds_pipelines_come_from_the_library() {
         let kept = library(&host, &place);
         let first = made(&assembly, &host, &kept);
         assert!(!first.mesh && !first.compute && first.inputs.is_empty());
+        assert_eq!(
+            assembly_key(&assembly, host.device(), host.depth_bounds()),
+            Ok(first.key.clone())
+        );
         let _ = made(&assembly, &host, &kept);
         assert_eq!(counted(&kept), (1, 1, 1));
         drop(kept);
