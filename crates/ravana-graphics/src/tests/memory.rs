@@ -4,6 +4,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::memory::card::{Limits, join_last, limits_for, under_line};
 use crate::memory::copy::{Notes, PAGE as PAGE_BYTES, Run};
 use crate::memory::meter::{Meter, Reading};
 use crate::memory::pieces::{
@@ -315,4 +316,47 @@ fn buffer_objects_and_windows() {
         window_of(0x123F_FFF0, 0x1240_0010),
         (0x1200_0000, 2 * WINDOW)
     );
+}
+
+/// Spec 01 3.16's limits with budgets of their own: an unknown card, cards
+/// of 6, 8, 11 and 12 GiB, 14 and 18 GiB, and 24 and 48 GiB.
+#[test]
+fn card_side_limits() {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    let limits = |budget: Option<u64>| {
+        let found = limits_for(budget);
+        (found.least / MIB, found.most / MIB, found.windows / MIB)
+    };
+    assert_eq!(limits(None), (16, 512, 0));
+    assert_eq!(limits(Some(6 * GIB)), (16, 1105, 0));
+    assert_eq!(limits(Some(8 * GIB)), (16, 1474, 737));
+    assert_eq!(limits(Some(11 * GIB)), (16, 2027, 1013));
+    assert_eq!(limits(Some(12 * GIB)), (16, 2048, 1024));
+    assert_eq!(limits(Some(14 * GIB)), (4, 2048, 1024));
+    assert_eq!(limits(Some(18 * GIB)), (4, 2048, 1024));
+    assert_eq!(limits(Some(24 * GIB)), (1, 6144, 1024));
+    assert_eq!(limits(Some(48 * GIB)), (1, 8192, 1024));
+    assert_eq!(
+        limits_for(Some(2 * GIB)),
+        Limits {
+            least: 16 * MIB,
+            most: 512 * MIB,
+            windows: 0
+        }
+    );
+    assert!(under_line(9_000, 10_000, 700, 97));
+    assert!(!under_line(9_000, 10_000, 800, 97));
+    assert!(!under_line(7_500, 10_000, 600, 80));
+}
+
+/// Changed runs join the last run when they overlap or touch, and follow
+/// it otherwise.
+#[test]
+fn changed_runs_join_the_last() {
+    let mut runs = Vec::new();
+    for (from, to) in [(100, 200), (200, 260), (150, 180), (300, 310), (90, 95)] {
+        join_last(&mut runs, from, to);
+    }
+    assert_eq!(runs, [(100, 260), (300, 310), (90, 95)]);
 }

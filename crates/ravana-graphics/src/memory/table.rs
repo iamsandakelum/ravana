@@ -137,7 +137,7 @@ pub fn find(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
     let length = entry.end - key.0;
     let size = length.div_ceil(super::copy::PAGE) * super::copy::PAGE;
     let buffer = factory::make(host, Kind::Shared, size)?;
-    let copy = Arc::new(Copy::new(key.0, length, buffer, false));
+    let copy = made(host, key.0, length, buffer, false);
     if size >= 16 << 20 {
         tracing::info!(target: "d3d12", start = format_args!("{:#x}", key.0), length, "a copy of a buffer object");
     } else {
@@ -145,6 +145,20 @@ pub fn find(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
     }
     entry.copy = Some(Arc::clone(&copy));
     Some(copy)
+}
+
+/// A copy of `length` bytes from `start` in `buffer`, a window when
+/// `window`, given a card side when the card has room; with card copies
+/// on, it waits for the card in the first-show meter until its side is
+/// first sent to.
+fn made(host: &Host, start: u64, length: u64, buffer: factory::Buffer, window: bool) -> Arc<Copy> {
+    let card = super::card::grant(host, buffer.size, window);
+    let copy =
+        Arc::new_cyclic(|myself| Copy::new(start, length, (buffer, card), window, myself.clone()));
+    if super::card::on() {
+        super::meter::requested(copy.serial());
+    }
+    copy
 }
 
 /// The window holding `[address, end)`, made when there is none.
@@ -162,7 +176,7 @@ fn window(host: &Host, address: u64, end: u64) -> Option<Arc<Copy>> {
         return Some(Arc::clone(copy));
     }
     let buffer = factory::make(host, Kind::Shared, key.1)?;
-    let copy = Arc::new(Copy::new(key.0, key.1, buffer, true));
+    let copy = made(host, key.0, key.1, buffer, true);
     windows.insert(key, Arc::clone(&copy));
     Some(copy)
 }

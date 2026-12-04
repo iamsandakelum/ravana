@@ -569,3 +569,54 @@ fn the_host_device_makes_and_refreshes_copies() {
     let offset = usize::try_from(address - window_start).unwrap_or(0);
     assert_eq!(held(&window, offset, 64), outside[..64]);
 }
+
+/// Spec 01 3.16 on the card: a copy of 16 MiB gets a card side, which
+/// shaders then bind; a refresh marks what it took changed, the send
+/// before the next submission carries it across, and the card side read
+/// back holds the title's bytes.
+#[test]
+fn the_host_device_sends_copies_to_their_card_sides() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 16_usize << 20;
+    let title: Vec<u8> = (0..length)
+        .map(|index| u8::try_from(index % 241).unwrap_or(0))
+        .collect();
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_0002_usize;
+    crate::memory::table::register(start, length as u64, object);
+    let Some(copy) = crate::memory::table::find(host, start, 64) else {
+        panic!("no copy of a buffer object");
+    };
+    let Some(card) = copy.card() else {
+        crate::memory::table::unregister(start, object);
+        return;
+    };
+    assert_eq!(copy.shader_buffer().gpu, card.card.gpu);
+    assert_eq!(copy.refresh(start, length as u64), length as u64);
+    crate::memory::card::send(host);
+    assert!(!copy.first_send());
+    let probe = 4096_u64;
+    let offset = 9 << 20;
+    let Some(back) =
+        crate::memory::factory::make(host, crate::memory::factory::Kind::ReadBack, probe)
+    else {
+        panic!("no read-back buffer");
+    };
+    let Ok(mut list) = crate::list::host::HostList::fresh(host) else {
+        panic!("no PC list");
+    };
+    let commands = list.list();
+    unsafe { commands.CopyBufferRegion(&back.resource, 0, &card.card.resource, offset, probe) };
+    assert!(list.close().is_ok());
+    assert!(host.run_now(&[list.command_list()]).is_ok());
+    list.recycle();
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    let bytes = unsafe { std::slice::from_raw_parts(read, 4096) };
+    let at = usize::try_from(offset).unwrap_or(0);
+    assert_eq!(bytes, &title[at..at + 4096]);
+    crate::memory::table::unregister(start, object);
+}
