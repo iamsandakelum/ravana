@@ -513,6 +513,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "windows",
+ "zlib-rs",
 ]
 
 [[package]]
