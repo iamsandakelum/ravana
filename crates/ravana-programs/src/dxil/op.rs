@@ -136,6 +136,10 @@ pub enum Operation {
     WaveReadLaneAt = 117,
     /// A value from the first active lane.
     WaveReadLaneFirst = 118,
+    /// A double made of its low and high dwords.
+    MakeDouble = 101,
+    /// A double's low and high dwords.
+    SplitDouble = 102,
     /// A sum, product, minimum or maximum over the active lanes.
     WaveActiveOp = 119,
     /// A bitwise and, or or exclusive or over the active lanes.
@@ -200,6 +204,8 @@ impl Operation {
             | Self::RoundZ
             | Self::Bfrev => "unary",
             Self::IsNaN | Self::IsInf => "isSpecialFloat",
+            Self::MakeDouble => "makeDouble",
+            Self::SplitDouble => "splitDouble",
             Self::LoadInput => "loadInput",
             Self::StoreOutput => "storeOutput",
             Self::Discard => "discard",

@@ -26,7 +26,9 @@ use crate::emit::console_signature::ConsoleSignatures;
 use crate::emit::ladder::{Ladder, Rung};
 use crate::emit::switches::{LadderSwitches, WaveLocal, WaveWide};
 use crate::emit::translate::{HostProgram, Options};
-use crate::encode::{LITERAL, ds, int, sop1, sop2, sopc, sopk, sopp, vgpr, vop1, vop2, vopc};
+use crate::encode::{
+    LITERAL, ds, int, sop1, sop2, sopc, sopk, sopp, vgpr, vop1, vop2, vop3_three, vopc,
+};
 use crate::lanes::regions::{Regions, Variant};
 use crate::lower::Refusal;
 use crate::native;
@@ -71,6 +73,13 @@ const COUNTDOWN: u32 = 20;
 
 /// The rounds of the loop exchanging LDS.
 const ROUNDS_LEFT: u16 = 4;
+
+/// The first of the two SGPRs holding a permlane's selectors.
+const SELECTOR: u32 = 30;
+
+/// The `op_sel` bits of a permlane fetching inactive lanes, the
+/// destination's half select set too, as the console's code sets it.
+const FETCH_INACTIVE: u32 = 0b1001 << 11;
 
 /// The words of a DS instruction `name` of data `data` at the address in
 /// `address`, its result in `destination`.
@@ -618,4 +627,114 @@ fn loops_each_console_wave_goes_round_its_own_times() {
             }
         }
     }
+}
+
+/// The words of a branch the lanes below 16 of each console wave take, in
+/// waves of 64 lanes where `wave64`, else of 32, skipped by
+/// `s_cbranch_execz` or, where `on_scc`, by `s_cbranch_scc0` on the SCC of
+/// its saveexec, inside which a permlane across rows fetching inactive
+/// lanes reads into the first result the value of the lane the reversed
+/// selectors pick in the other row.
+fn fetched_below_sixteen(wave64: bool, on_scc: bool) -> Vec<u32> {
+    let [head, tail] = vop3_three(
+        "v_permlanex16_b32",
+        RESULTS,
+        vgpr(VALUE),
+        SELECTOR,
+        SELECTOR + 1,
+    );
+    let (saved, joined) = if wave64 {
+        ("s_and_saveexec_b64", "s_or_b64")
+    } else {
+        ("s_and_saveexec_b32", "s_or_b32")
+    };
+    let skip = if on_scc {
+        "s_cbranch_scc0"
+    } else {
+        "s_cbranch_execz"
+    };
+    vec![
+        sop1("s_mov_b32", SELECTOR, LITERAL),
+        0x89AB_CDEF,
+        sop1("s_mov_b32", SELECTOR + 1, LITERAL),
+        0x0123_4567,
+        vop1("v_mov_b32", RESULTS, int(0)),
+        vop1("v_mov_b32", RESULTS + 1, int(0)),
+        vop1("v_mov_b32", RESULTS + 2, int(0)),
+        vop1("v_mov_b32", RESULTS + 3, int(0)),
+        vopc("v_cmp_gt_u32", int(16), LANE),
+        sop1(saved, BRANCH_SAVED, VCC_LOW),
+        sopp(skip, 2),
+        head | FETCH_INACTIVE,
+        tail,
+        sop2(joined, EXEC_LOW, EXEC_LOW, BRANCH_SAVED),
+    ]
+}
+
+/// What thread `thread` stores running [`fetched_below_sixteen`] in console
+/// waves of `wave` lanes: below lane 16, the value of the lane of its wave
+/// 31 less its own, which runs outside the branch; else nothing.
+fn fetched(thread: u32, wave: u32) -> [u32; 4] {
+    let lane = thread % wave;
+    if lane >= 16 {
+        return [0; 4];
+    }
+    [3 * (thread - lane + 31 - lane) + 1, 0, 0, 0]
+}
+
+/// A permlane across rows fetching inactive lanes inside a branch the
+/// lanes below 16 take is refused as lowered, its block needed; the
+/// ladder takes it, in console waves of 64 by dropping the execz skip or
+/// widening the branch skipped on SCC, in console waves of 32 by widening
+/// it for the fetch; every lane below 16 then stores the value of the lane
+/// the selectors pick in the other row, where no lane runs the branch.
+#[test]
+fn fetches_inactive_lanes_in_a_branch_taken_whole() {
+    for (wave64, on_scc, rung) in [
+        (true, false, Rung::Skips),
+        (true, true, Rung::Widened),
+        (false, false, Rung::FetchWidened),
+        (false, true, Rung::FetchWidened),
+    ] {
+        let wave = if wave64 { WAVE } else { WAVE / 2 };
+        let case = format!("wave64 {wave64}, on SCC {on_scc}");
+        let mut native = program(&words(&fetched_below_sixteen(wave64, on_scc)), wave, 0);
+        native.wave64 = wave64;
+        let prepared = prepare(&native).unwrap();
+        let lowered = lower(&LowerInput {
+            native: &native,
+            prepared: &prepared,
+            signatures: &ConsoleSignatures::default(),
+            host: host(),
+            switches: LowerSwitches::default(),
+            modes: LowerModes::default(),
+        });
+        let refusal = lowered.outcome.unwrap_err();
+        assert!(refusal.outside_branch(), "{case}: {}", refusal.reason);
+        assert!(!lowered.needs.is_empty(), "{case}");
+        let (made, got) = laddered(&native, LadderSwitches::default());
+        assert_eq!(got, rung, "{case}");
+        let made = made.unwrap();
+        assert_eq!(made.finished.wave_size, Some(32), "{case}");
+        for found in stored_by(&made, wave, 0) {
+            for (thread, got) in (0..wave).zip(found) {
+                assert_eq!(got, fetched(thread, wave), "thread {thread}, {case}");
+            }
+        }
+    }
+}
+
+/// Where only programs reading a lane mask as data are widened, a fetch of
+/// inactive lanes in a branch of console waves of 32 stays refused.
+#[test]
+fn widens_fetches_only_where_every_stuck_program_is() {
+    let mut native = program(&words(&fetched_below_sixteen(false, false)), WAVE / 2, 0);
+    native.wave64 = false;
+    let ladder = LadderSwitches {
+        wide: WaveWide::MaskOnly,
+        ..LadderSwitches::default()
+    };
+    let (made, rung) = laddered(&native, ladder);
+    assert!(made.unwrap_err().outside_branch());
+    assert_eq!(rung, Rung::Plain);
 }

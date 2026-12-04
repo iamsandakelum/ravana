@@ -77,6 +77,7 @@ mod lanes;
 mod lds;
 #[cfg(test)]
 mod lds_tests;
+pub(crate) mod local;
 mod mesh;
 mod operand;
 pub mod options;
@@ -199,7 +200,13 @@ impl Refusal {
     /// Whether code needed every lane of a console wave where they do not
     /// all run: a block taken by the whole wave might give them.
     pub fn needs_every_lane(&self) -> bool {
-        self.reason.ends_with(NOT_EVERY_LANE) || self.exact_only()
+        self.reason.ends_with(NOT_EVERY_LANE) || self.exact_only() || self.outside_branch()
+    }
+
+    /// Whether inactive lanes were fetched where not every lane of the wave
+    /// runs, which a block taken by the whole wave gives.
+    pub fn outside_branch(&self) -> bool {
+        self.reason == shuffle::OUTSIDE_BRANCH
     }
 
     /// Whether a mask holding lanes that run elsewhere was read as a

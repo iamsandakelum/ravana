@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 
 use super::bdd::{Atom, Meet, MeetCache, Node, Store};
 use super::form::{Decision, LaneExit, LaneForm};
-use crate::encode::{Random, built, int, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3, vopc};
+use crate::encode::{
+    LITERAL, Random, built, int, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3, vopc,
+};
 use crate::front::FrontError;
 use crate::front::ir::{Block, Exit, Op, Program, Value};
 use crate::isa::effects::Register;
@@ -127,6 +129,12 @@ const VCC_LOW: u32 = 106;
 
 /// VCC's high dword.
 const VCC_HIGH: u32 = 107;
+
+/// EXEC's high dword.
+const EXEC_HIGH: u32 = 127;
+
+/// The inline constant -1.
+const MINUS_ONE: u32 = 193;
 
 /// EXEC's low dword.
 const EXEC_LOW: u32 = 126;
@@ -463,4 +471,42 @@ fn empty_block(offset: u32, successors: &[usize]) -> Block {
             [taken, not_taken, ..] => Exit::Branch { taken, not_taken },
         },
     }
+}
+
+/// Spec 10 3.15.1 (amended 2026-12-04): in a wave of 64 lanes, EXEC moved
+/// in a dword at a time from constants, as a whole-wave section narrows it,
+/// is the constant set of lanes its dwords spell, so the vector
+/// instructions under it are guarded by those sets and not by a mask the
+/// lane form cannot follow.
+#[test]
+fn takes_exec_moved_a_dword_at_a_time_for_its_lanes() {
+    let words = [
+        sop1("s_or_saveexec_b64", 2, MINUS_ONE),
+        sop1("s_mov_b32", EXEC_LOW, LITERAL),
+        0xFFFF_0000,
+        sop1("s_mov_b32", EXEC_HIGH, LITERAL),
+        0xFFFF_0000,
+        vop1("v_mov_b32", 1, int(0)),
+        sop1("s_mov_b32", EXEC_LOW, int(0)),
+        sop1("s_mov_b32", EXEC_HIGH, MINUS_ONE),
+        vop1("v_mov_b32", 1, int(1)),
+        sop1("s_mov_b64", EXEC_LOW, 2),
+        sopp("s_endpgm", 0),
+    ];
+    let (program, mut form) = lane_form(&words, true);
+    let ops = &program.blocks[0].ops;
+    let moved = |name: &str, after: usize| {
+        ops.iter()
+            .enumerate()
+            .skip(after)
+            .find(|(_, op)| op.machine.name() == name)
+            .map(|(at, _)| at)
+            .unwrap()
+    };
+    let first = moved("v_mov_b32", 0);
+    let second = moved("v_mov_b32", first + 1);
+    let alternate = form.store.atom(Atom::Constant(0xFFFF_0000_FFFF_0000), 0);
+    let upper = form.store.atom(Atom::Constant(0xFFFF_FFFF_0000_0000), 0);
+    assert_eq!(form.guards[0][first], Some(alternate));
+    assert_eq!(form.guards[0][second], Some(upper));
 }
