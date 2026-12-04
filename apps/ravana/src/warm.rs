@@ -29,6 +29,7 @@ use ravana_core::panel::{Mark, Piece, Surface};
 use ravana_core::progress::{self, Ending, Line, Progress, Spec, Stage, Tone, Unit, Watch};
 use ravana_core::sheet::{Row, Sheet};
 use ravana_d3d::probe::DriverVersion;
+use ravana_loader::Runtime;
 use ravana_sys::console::Stream;
 
 use crate::run::Prepared;
@@ -418,13 +419,19 @@ fn nothing_sheet(outcome: &Outcome, face: &Face) -> Sheet {
 ///
 /// Returns an error when the game cannot be prepared, its pack cannot be
 /// read, or its image cannot build pipelines; one the panel showed as
-/// [`Shown`].
+/// [`Shown`]; and when the new runtime is chosen, which has no warm of
+/// its own yet.
 pub(crate) fn command(
     config: &Config,
     options: Options,
     plain: bool,
     alone: bool,
 ) -> Result<ExitCode> {
+    if crate::run::runtime() == Runtime::Fresh {
+        bail!(
+            "the new runtime has no warm of its own yet: it builds its pipelines as the game asks for them; without RAVANA_RUNTIME=fresh, ravana warm builds them for the runtime the game plays on"
+        );
+    }
     let game = crate::run::prepare_game(config)?;
     if let Some((mark, text)) = game.renewed.row() {
         crate::terminal::note(mark, &text, plain);
@@ -483,12 +490,19 @@ enum Shows<'a> {
 /// Before `ravana run` starts the game on its live panel: builds the
 /// pipelines not yet built for it, drawing nothing itself; what its stages
 /// do goes to `watch` as a [`Watch`], for the panel to show. What the warm
-/// did; the game starts whatever it did.
+/// did; the game starts whatever it did. The new runtime has no warm of its
+/// own yet, so before it plays nothing is warmed: its image, started to
+/// warm, would play the game instead.
 pub(crate) fn before_play<'a>(
     config: &Config,
     game: &Prepared,
     watch: impl FnOnce(Watch) + 'a,
 ) -> Ahead {
+    if crate::run::runtime() == Runtime::Fresh {
+        return Ahead::Failed(String::from(
+            "the new runtime has no warm of its own yet",
+        ));
+    }
     let early = Options {
         early: true,
         ..Options::default()
@@ -502,9 +516,10 @@ pub(crate) fn before_play<'a>(
 /// Before `ravana run` without its panel starts the game: builds the
 /// pipelines not yet built for it, on a console only, told in lines on
 /// standard error that end with the rows of what it did. What the warm
-/// did, when it ran; the game starts whatever it did.
+/// did, when it ran; the game starts whatever it did. Nothing is warmed
+/// before the new runtime, which has no warm of its own yet.
 pub(crate) fn before_play_in_lines(config: &Config, game: &Prepared) -> Option<Ahead> {
-    if !std::io::stderr().is_terminal() {
+    if !std::io::stderr().is_terminal() || crate::run::runtime() == Runtime::Fresh {
         return None;
     }
     let early = Options {
