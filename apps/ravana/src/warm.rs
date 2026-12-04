@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use ravana_core::Config;
 use ravana_core::panel::{Mark, Piece, Surface};
-use ravana_core::progress::{self, Ending, Line, Progress, Spec, Stage, Tone, Unit};
+use ravana_core::progress::{self, Ending, Line, Progress, Spec, Stage, Tone, Unit, Watch};
 use ravana_core::sheet::{Row, Sheet};
 use ravana_d3d::probe::DriverVersion;
 use ravana_sys::console::Stream;
@@ -46,23 +46,32 @@ const NEXT: &str = "the next warm builds only what is new";
 /// What a warm with nothing to build says of building again.
 const AGAIN: &str = "ravana warm --again builds them all again";
 
+/// The name of the warm's stage that translates the shaders.
+pub(crate) const SHADERS: &str = "shaders";
+
+/// The name of the warm's stage that reads the pipeline pack.
+pub(crate) const PACK: &str = "pack";
+
+/// The name of the warm's stage that builds the pipelines.
+pub(crate) const PIPELINES: &str = "pipelines";
+
 /// The warm's stages, as its live panel shows them: the shaders
 /// translated, the pack read and the pipelines built.
 const STAGES: [Spec; 3] = [
     Spec {
-        name: "shaders",
+        name: SHADERS,
         unit: Unit::Items,
         did: "translated",
         waits: "waiting",
     },
     Spec {
-        name: "pack",
+        name: PACK,
         unit: Unit::Bytes,
         did: "read",
         waits: "after the shaders",
     },
     Spec {
-        name: "pipelines",
+        name: PIPELINES,
         unit: Unit::Items,
         did: "built",
         waits: "after the pack",
@@ -421,7 +430,7 @@ pub(crate) fn command(
         crate::terminal::note(mark, &text, plain);
     }
     let surface = crate::terminal::live(plain);
-    match warm(config, &game, options, surface, alone)? {
+    match warm(config, &game, options, Shows::Panel { surface, alone })? {
         Warmed::Nothing(outcome, face) => {
             crate::terminal::print(&nothing_sheet(&outcome, &face), Stream::Output, plain)?;
         }
@@ -430,26 +439,71 @@ pub(crate) fn command(
     Ok(ExitCode::SUCCESS)
 }
 
-/// What a warm before play did, for the run's panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a warm before play did, for the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ahead {
-    /// So many of the pack's pipelines are ready.
+    /// So many of the pipelines it took in are ready.
     Ready {
         /// Those ready.
         ready: u64,
-        /// The pack's pipelines.
+        /// Those it took in.
         total: u64,
     },
-    /// The warm could not go on.
-    Failed,
+    /// The warm could not go on, for this reason.
+    Failed(String),
 }
 
-/// Before `ravana run` starts the game: builds the pipelines not yet built
-/// for it, on a console only, where the panel shows it. Unless `quiet`, a
-/// warm told in lines ends with its rows, and one that cannot go on and
-/// whose panel did not show why is told of; the game starts all the same.
-/// What the warm did, when it ran.
-pub(crate) fn before_play(config: &Config, game: &Prepared, quiet: bool) -> Option<Ahead> {
+impl Ahead {
+    /// What a warm that came to `warmed` did.
+    const fn of(warmed: &Warmed) -> Self {
+        let outcome = warmed.outcome();
+        Self::Ready {
+            ready: outcome.ready(),
+            total: outcome.total,
+        }
+    }
+}
+
+/// Where a warm shows its work.
+enum Shows<'a> {
+    /// On a live panel on `surface`, or told in lines when it is not a
+    /// console; a failure's hint says that a key closes the window when
+    /// `alone`.
+    Panel {
+        /// The panel's surface.
+        surface: Surface,
+        /// Whether Ravana has its console to itself.
+        alone: bool,
+    },
+    /// On no view of its own: what its stages do is handed to the
+    /// function as a [`Watch`], for the run's panel to show.
+    Watched(Box<dyn FnOnce(Watch) + 'a>),
+}
+
+/// Before `ravana run` starts the game on its live panel: builds the
+/// pipelines not yet built for it, drawing nothing itself; what its stages
+/// do goes to `watch` as a [`Watch`], for the panel to show. What the warm
+/// did; the game starts whatever it did.
+pub(crate) fn before_play<'a>(
+    config: &Config,
+    game: &Prepared,
+    watch: impl FnOnce(Watch) + 'a,
+) -> Ahead {
+    let early = Options {
+        early: true,
+        ..Options::default()
+    };
+    match warm(config, game, early, Shows::Watched(Box::new(watch))) {
+        Ok(warmed) => Ahead::of(&warmed),
+        Err(error) => Ahead::Failed(format!("{error:#}")),
+    }
+}
+
+/// Before `ravana run` without its panel starts the game: builds the
+/// pipelines not yet built for it, on a console only, told in lines on
+/// standard error that end with the rows of what it did. What the warm
+/// did, when it ran; the game starts whatever it did.
+pub(crate) fn before_play_in_lines(config: &Config, game: &Prepared) -> Option<Ahead> {
     if !std::io::stderr().is_terminal() {
         return None;
     }
@@ -457,35 +511,21 @@ pub(crate) fn before_play(config: &Config, game: &Prepared, quiet: bool) -> Opti
         early: true,
         ..Options::default()
     };
-    let surface = crate::terminal::live(false);
-    match warm(config, game, early, surface, false) {
-        Ok(warmed) => {
-            if let (false, Warmed::Done(_, lines), Surface::Lines { glyphs }) =
-                (quiet, &warmed, surface)
-            {
-                for line in lines {
-                    eprintln!("{}", glyphs.draw(line));
+    let surface = crate::terminal::live(true);
+    let alone = false;
+    Some(
+        match warm(config, game, early, Shows::Panel { surface, alone }) {
+            Ok(warmed) => {
+                if let Warmed::Done(_, lines) = &warmed {
+                    for line in lines {
+                        eprintln!("{}", surface.glyphs().draw(line));
+                    }
                 }
+                Ahead::of(&warmed)
             }
-            let outcome = warmed.outcome();
-            Some(Ahead::Ready {
-                ready: outcome.ready(),
-                total: outcome.total,
-            })
-        }
-        Err(error) => {
-            if !quiet && error.downcast_ref::<Shown>().is_none() {
-                crate::terminal::note(
-                    Mark::Warning,
-                    &format!(
-                        "pipelines were not built ahead: {error:#} · they are built as the game asks"
-                    ),
-                    false,
-                );
-            }
-            Some(Ahead::Failed)
-        }
-    }
+            Err(error) => Ahead::Failed(format!("{error:#}")),
+        },
+    )
 }
 
 /// What one worker is doing, for the workers line.
@@ -705,23 +745,18 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Builds the pipelines not yet built for `game` on this PC, on a live
-/// panel on `surface` when it is a console, else told in lines; the panel
-/// is left with the rows of what the warm did, or with the error that
-/// stopped it, whose hint says that a key closes the window when `alone`.
-/// A warm with nothing to build starts no panel.
+/// Builds the pipelines not yet built for `game` on this PC, where `shows`
+/// says: on a live panel when its surface is a console, else told in lines,
+/// or watched by the run's panel. A panel is left with the rows of what the
+/// warm did, or with the error that stopped it, whose hint says that a key
+/// closes the window when Ravana has its console to itself. A warm with
+/// nothing to build starts no panel.
 ///
 /// # Errors
 ///
 /// Returns an error when the pack cannot be read or written, or the image
 /// cannot build pipelines; one a panel on a console showed as [`Shown`].
-fn warm(
-    config: &Config,
-    game: &Prepared,
-    options: Options,
-    surface: Surface,
-    alone: bool,
-) -> Result<Warmed> {
+fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) -> Result<Warmed> {
     let archive = game.game_dir.join(ARCHIVE);
     let pack = pack_path(config, &archive)?;
     let derived = derived_path(config, &pack);
@@ -750,7 +785,21 @@ fn warm(
             return Ok(Warmed::Nothing(outcome, face));
         }
     }
-    let progress = Progress::start(WORDS, &face.context, face.header(), &STAGES, 2, surface);
+    let (console, alone) = match &shows {
+        Shows::Panel { surface, alone } => (matches!(surface, Surface::Console { .. }), *alone),
+        Shows::Watched(_) => (false, false),
+    };
+    let progress = match shows {
+        Shows::Panel { surface, .. } => {
+            Progress::start(WORDS, &face.context, face.header(), &STAGES, 2, surface)
+        }
+        Shows::Watched(hand) => {
+            let (progress, watch) =
+                Progress::silent(WORDS, &face.context, face.header(), &STAGES, 2);
+            hand(watch);
+            progress
+        }
+    };
     progress.hint(STOPPING);
     let jobs = jobs(options.jobs);
     let lines = [progress.line(0), progress.line(1)];
@@ -782,7 +831,7 @@ fn warm(
                 .block(vec![crate::stopped::row(&format!("{error:#}"))])
                 .hint(if alone { KEY } else { "" });
             let _ = progress.end(stopped);
-            Err(if matches!(surface, Surface::Console { .. }) {
+            Err(if console {
                 anyhow::Error::new(Shown(error))
             } else {
                 error

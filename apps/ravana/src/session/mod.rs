@@ -1,8 +1,10 @@
 //! `ravana run` on a console: a live panel the launcher draws while the
 //! game runs, from what the game relays on a pipe of its own, the PC's
-//! figures and the launcher's own steps. The launcher is its one writer,
-//! and it outlives the game, so the panel stays as the run's summary
-//! however the game ended.
+//! figures and the launcher's own steps, with the warm before play inside
+//! it and the game's log lines above it, which L in the console switches
+//! between warnings and errors and every line. The launcher is its one
+//! writer, and it outlives the game, so the panel stays as the run's
+//! summary however the game ended.
 
 mod catalogue;
 mod ending;
@@ -13,11 +15,11 @@ mod render;
 mod tests;
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead as _, BufReader, PipeReader, Write as _};
+use std::io::{BufRead as _, BufReader, IsTerminal as _, PipeReader, Write as _};
 use std::os::windows::io::{AsHandle as _, AsRawHandle as _, OwnedHandle};
 use std::path::Path;
 use std::process::{Child, ExitCode};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{JoinHandle, Thread};
@@ -25,12 +27,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ravana_core::logging;
-use ravana_core::panel::{PLAIN, Redraw, Surface, clean};
+use ravana_core::panel::{Mark, PLAIN, Redraw, Surface, clean};
+use ravana_core::progress::{Glance, Watch};
 use ravana_core::relay::{self, Level, Record};
 use ravana_core::{Config, Output};
 
 use ending::Ending;
-pub(crate) use ending::describe_exit;
 use model::{Header, Lines, Model, Sample, Step, Window};
 use render::View;
 
@@ -66,29 +68,25 @@ const ERASE: u8 = 2;
 /// that the frame it leaves names it.
 const NAMING: Duration = Duration::from_secs(2);
 
+/// How long the reader of keys waits for one before it looks again whether
+/// the run is over.
+const KEY_WAIT: Duration = Duration::from_millis(100);
+
+/// The least of the statuses Windows ends a process with, which an ending
+/// without the panel gives in hex.
+const STATUSES: u32 = 0x8000_0000;
+
 /// What a run on a console is asked to do.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Options {
     /// Builds the pipelines not yet built before the game starts.
     pub(crate) warm: bool,
-    /// Prints every one of the game's log lines above the panel, not
+    /// Starts with every one of the game's log lines above the panel, not
     /// only its warnings and errors.
     pub(crate) verbose: bool,
     /// Ravana has its console to itself, so a run stopped by an error is
     /// left on screen until a key is pressed.
     pub(crate) alone: bool,
-}
-
-/// What the painter draws on, for the painter started again after the
-/// warm before play.
-#[derive(Debug, Clone, Copy)]
-struct Canvas<'a> {
-    /// The console.
-    surface: Surface,
-    /// Whether lines show above the panel.
-    verbose: bool,
-    /// The file each frame is copied to, when asked.
-    copy: Option<&'a File>,
 }
 
 /// What the run's threads share.
@@ -102,6 +100,8 @@ struct Shared {
     game: Mutex<Option<OwnedHandle>>,
     /// The painter's thread, to wake it.
     painter: Mutex<Option<Thread>>,
+    /// What the warm before play's stages do, while it runs.
+    watch: Mutex<Option<Watch>>,
 }
 
 impl Shared {
@@ -126,6 +126,21 @@ impl Shared {
             painter.unpark();
         }
     }
+
+    /// Hands the painter what the warm before play's stages do, or takes
+    /// it back once the warm is over.
+    fn watch(&self, watch: Option<Watch>) {
+        *self.watch.lock().unwrap_or_else(PoisonError::into_inner) = watch;
+    }
+
+    /// What the warm before play's stages do now, while it runs.
+    fn glances(&self) -> Option<Vec<Glance>> {
+        self.watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Watch::snapshot)
+    }
 }
 
 /// The thread drawing the panel. Dropped before it finished, it erases its
@@ -139,9 +154,9 @@ struct Painter {
 }
 
 impl Painter {
-    /// Starts drawing `shared` on `surface`, with room for lines above it
-    /// when `verbose`, writing each frame to `copy` too when given.
-    fn start(shared: &Arc<Shared>, surface: Surface, verbose: bool, copy: Option<&File>) -> Self {
+    /// Starts drawing `shared` on `surface`, writing each frame to `copy`
+    /// too when given.
+    fn start(shared: &Arc<Shared>, surface: Surface, copy: Option<&File>) -> Self {
         let state = Arc::new(AtomicU8::new(DRAWING));
         let copy = copy.and_then(|file| file.try_clone().ok());
         let thread = {
@@ -149,7 +164,7 @@ impl Painter {
             let state = Arc::clone(&state);
             std::thread::Builder::new()
                 .name(String::from("ravana panel"))
-                .spawn(move || paint(&shared, surface, &state, copy, verbose))
+                .spawn(move || paint(&shared, surface, &state, copy))
                 .ok()
         };
         *shared
@@ -207,14 +222,17 @@ fn sample(game: Option<&OwnedHandle>) -> Sample {
     sample
 }
 
-/// The painter's thread: samples the PC, draws the panel over its last
-/// frame when it changed, with the lines waiting above it, and copies it
-/// when asked; until told to stop.
-fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>, verbose: bool) {
+/// The painter's thread: samples the PC and the warm before play, draws
+/// the panel over its last frame when it changed, with the lines waiting
+/// above it drawn by the kit to the console's width, and copies it when
+/// asked; until told to stop.
+fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>) {
     let mut copy = copy;
     let mut redraw = Redraw::default();
     let mut last: Vec<String> = Vec::new();
     let mut console = std::io::stderr();
+    let palette = surface.palette();
+    let glyphs = surface.glyphs();
     let _ = console.write_all(b"\x1b[?25l");
     loop {
         let asked = state.load(Ordering::Acquire);
@@ -229,18 +247,21 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
             let game = shared.game.lock().unwrap_or_else(PoisonError::into_inner);
             sample(game.as_ref())
         };
+        let glances = shared.glances();
         let now = shared.now();
         let (lines, above, plain) = {
             let mut model = shared.model();
             model.sample(figures, now);
-            let above = model.take_raw(LINES_A_FRAME);
+            if let Some(glances) = &glances {
+                model.warming(glances, now);
+            }
+            let above = model.take_above(LINES_A_FRAME, now);
             let mut view = View {
                 model: &model,
                 now,
                 columns,
                 rows,
-                palette: surface.palette(),
-                lines_above: verbose,
+                palette,
             };
             let lines = render::render(&view);
             let plain = copy.as_ref().map(|_| {
@@ -249,8 +270,12 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
             });
             (lines, above, plain)
         };
-        let glyphs = surface.glyphs();
         let lines: Vec<String> = lines.iter().map(|line| glyphs.draw(line)).collect();
+        let above: Vec<String> = above
+            .iter()
+            .flat_map(|entry| render::above(entry, columns, palette))
+            .map(|line| glyphs.draw(&line))
+            .collect();
         if lines != last || !above.is_empty() {
             let text = redraw.frame(&above, &lines, columns);
             let _ = console.write_all(text.as_bytes());
@@ -298,6 +323,29 @@ fn read_relay(shared: &Shared, pipe: PipeReader, done: &std::sync::mpsc::Sender<
     let _ = done.send(());
 }
 
+/// Reads the console's keys until `over`: each L or l switches the view
+/// above the panel, and the painter draws at once. Standard input that is
+/// not a console ends it.
+fn read_keys(shared: &Shared, over: &AtomicBool) {
+    while !over.load(Ordering::Acquire) {
+        let Some(typed) = ravana_sys::console::typed(KEY_WAIT) else {
+            return;
+        };
+        let presses = typed
+            .iter()
+            .filter(|key| key.eq_ignore_ascii_case(&'l'))
+            .count();
+        if presses > 0 {
+            let mut model = shared.model();
+            for _ in 0..presses {
+                model.switch();
+            }
+            drop(model);
+            shared.wake();
+        }
+    }
+}
+
 /// The graphics card the game will run on and its driver, in words.
 fn graphics() -> Option<String> {
     let (name, driver) = ravana_d3d::probe::preferred_adapter().ok()?;
@@ -306,8 +354,12 @@ fn graphics() -> Option<String> {
 
 /// Writes what the run starts with at the top of the log at `log`: the
 /// game's build, the console, the game's folder, the prepared image and
-/// its libraries, and the `output` and `sound` the banner would name.
-fn write_session(
+/// its libraries, and the `output` and `sound` the run gives it.
+///
+/// # Errors
+///
+/// Returns an error when the log cannot be opened or written.
+pub(crate) fn write_session(
     log: &Path,
     game: &Prepared,
     config: &Config,
@@ -351,9 +403,11 @@ fn restore_on_panic() {
 }
 
 /// Prepares and starts the game with the live panel on `surface`, after
-/// building the pipelines not yet built unless asked not to; waits for it,
-/// and leaves the panel as the run's summary. An error stops the run in the
-/// panel, whose last frame is left with the error as its ending.
+/// building the pipelines not yet built unless asked not to, the warm shown
+/// inside the panel; waits for it, and leaves the panel as the run's
+/// summary. While it runs, L in the console switches the view above the
+/// panel. An error stops the run in the panel, whose last frame is left
+/// with the error as its ending.
 ///
 /// # Errors
 ///
@@ -372,8 +426,8 @@ pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result
         ..Header::default()
     };
     let lines = Lines {
-        colour: matches!(surface, Surface::Console { colour: true, .. }),
         every: options.verbose,
+        key: std::io::stdin().is_terminal(),
     };
     let mut model = Model::new(header, Some(lines));
     model.window = if options.alone {
@@ -386,6 +440,7 @@ pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result
         began: Instant::now(),
         game: Mutex::new(None),
         painter: Mutex::new(None),
+        watch: Mutex::new(None),
     });
     let (named, naming) = std::sync::mpsc::channel();
     {
@@ -399,14 +454,25 @@ pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result
                 let _ = named.send(());
             });
     }
-    let copy = std::env::var_os(COPY).and_then(|path| File::create(path).ok());
-    let canvas = Canvas {
-        surface,
-        verbose: options.verbose,
-        copy: copy.as_ref(),
+    let over = Arc::new(AtomicBool::new(false));
+    let keys = if lines.key {
+        let shared = Arc::clone(&shared);
+        let over = Arc::clone(&over);
+        std::thread::Builder::new()
+            .name(String::from("ravana keys"))
+            .spawn(move || read_keys(&shared, &over))
+            .ok()
+    } else {
+        None
     };
-    let mut painter = Painter::start(&shared, canvas.surface, canvas.verbose, canvas.copy);
-    match play(config, &shared, &mut painter, canvas, options.warm, &log) {
+    let copy = std::env::var_os(COPY).and_then(|path| File::create(path).ok());
+    let painter = Painter::start(&shared, surface, copy.as_ref());
+    let played = play(config, &shared, options.warm, &log);
+    over.store(true, Ordering::Release);
+    if let Some(keys) = keys {
+        let _ = keys.join();
+    }
+    match played {
         Ok(code) => {
             painter.finish();
             eprintln!("Every line of the run is in {}", log.display());
@@ -424,23 +490,17 @@ pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result
     }
 }
 
-/// The run on the panel `painter` draws on `canvas`: prepares the game,
-/// builds the pipelines not yet built when `warm`, starts the game with its
-/// log at `log`, waits for it and tells the model how it ended; the exit
+/// The run on the panel: prepares the game, builds the pipelines not yet
+/// built when `warm`, its stages shown in the panel through a watch the
+/// painter reads, starts the game with its log at `log`, waits for it, puts
+/// the Sticky Keys shortcut back and tells the model how it ended; the exit
 /// code its end gives.
 ///
 /// # Errors
 ///
 /// Returns an error when the game cannot be prepared or started, or its
 /// log cannot be written.
-fn play(
-    config: &Config,
-    shared: &Arc<Shared>,
-    painter: &mut Painter,
-    canvas: Canvas<'_>,
-    warm: bool,
-    log: &Path,
-) -> Result<ExitCode> {
+fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result<ExitCode> {
     config.create_dir(&config.logs_dir())?;
     logging::prune(&config.logs_dir());
     let game = crate::run::prepare_game(config)?;
@@ -453,21 +513,19 @@ fn play(
         model.happened(Step::Prepared(now), now);
         model.happened(Step::Renewed(game.renewed.clone()), now);
     }
-    if warm {
-        painter.stop(false);
-        let ahead = crate::warm::before_play(config, &game, true);
-        *painter = Painter::start(shared, canvas.surface, canvas.verbose, canvas.copy);
-        let step = match ahead {
-            Some(crate::warm::Ahead::Ready { ready, total }) => Step::Warmed(ready, total),
-            Some(crate::warm::Ahead::Failed) => Step::WarmFailed,
-            None => Step::NoWarm,
-        };
-        let now = shared.now();
-        shared.model().happened(step, now);
+    let step = if warm {
+        let ahead = crate::warm::before_play(config, &game, |watch| shared.watch(Some(watch)));
+        shared.watch(None);
+        match ahead {
+            crate::warm::Ahead::Ready { ready, total } => Step::Warmed(ready, total),
+            crate::warm::Ahead::Failed(reason) => Step::WarmFailed(reason),
+        }
     } else {
-        let now = shared.now();
-        shared.model().happened(Step::NoWarm, now);
-    }
+        Step::NoWarm
+    };
+    let now = shared.now();
+    shared.model().happened(step, now);
+    shared.wake();
     let sound = match ravana_sys::audio::default_playback() {
         Ok(device) => {
             let now = shared.now();
@@ -492,8 +550,9 @@ fn play(
     }
     let status = child
         .wait()
-        .with_context(|| format!("waiting for {}", game.image.display()))?;
-    let code = status.code().unwrap_or(-1);
+        .with_context(|| format!("waiting for {}", game.image.display()));
+    ravana_sys::accessibility::restore(&ravana_input::accessibility_record(&config.home));
+    let code = status?.code().unwrap_or(-1);
     close(shared, &finished, log, code);
     Ok(if code == 0 {
         ExitCode::SUCCESS
@@ -525,7 +584,7 @@ fn start_game(
         .append(true)
         .open(log)
         .with_context(|| format!("opening {}", log.display()))?;
-    let mut command = crate::run::game_command(config, game, output, log);
+    let mut command = crate::run::game_command(config, game, output, log, false);
     command
         .env(relay::ENV, relay_end.as_raw_handle().addr().to_string())
         .stdout(written.try_clone()?)
@@ -558,4 +617,32 @@ fn close(shared: &Shared, finished: &Receiver<()>, log: &Path, code: i32) {
     }
     let ending = Ending::of(code, &reports, tail.panicked, model.not_started);
     model.end(ending, now);
+}
+
+/// How a run without the panel ended, in the panel's words: from the game's
+/// exit `code`, what the end of the log at `log` says and how long the game
+/// `played`, the ending row's mark, name and text, with the status in hex
+/// after it when Windows ended the game with one.
+pub(crate) fn plain_ending(
+    log: &Path,
+    code: i32,
+    played: Duration,
+) -> (Mark, &'static str, String) {
+    let tail = ending::read_tail(log, None);
+    let mut model = Model::default();
+    model.happened(Step::Started, Duration::ZERO);
+    for event in &tail.events {
+        model.event(event, played);
+    }
+    let ending = Ending::of(code, &tail.reports, tail.panicked, model.not_started);
+    model.end(ending, played);
+    let (mark, name, text) = model
+        .ending_text()
+        .unwrap_or((Mark::Info, "closed", String::new()));
+    let hex = format!("{:#010X}", code.cast_unsigned());
+    if code.cast_unsigned() >= STATUSES && !text.contains(&hex) {
+        (mark, name, format!("{text} ({hex})"))
+    } else {
+        (mark, name, text)
+    }
 }

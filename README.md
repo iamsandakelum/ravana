@@ -397,7 +397,7 @@ and the window becomes its panel:
 │ √ 00:07  signed in, offline                                                  │
 │ √ 00:07  saves ready                                                         │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ 0:24 elapsed                           Ctrl+C here closes the game and saves │
+│ 0:24 elapsed · warnings and errors · L shows every line                      │
 ╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯
 ```
 
