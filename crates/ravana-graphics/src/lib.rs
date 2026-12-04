@@ -14,6 +14,7 @@ use ravana_core::Console;
 pub mod adapter;
 pub mod descriptor;
 pub mod device;
+pub mod draw;
 pub mod dxgi;
 pub mod error;
 pub mod failure;

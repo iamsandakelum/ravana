@@ -77,6 +77,9 @@ pub struct HostList {
     /// The title textures' copies it moves, each with the state it takes
     /// the copy in and the one it leaves it in.
     states: Vec<Noted>,
+    /// What its indirect executions' clamps keep: budget and scratch
+    /// (spec 06 2.6).
+    pub indirect: crate::draw::clamp::ListIndirect,
 }
 
 /// A copy a PC list moves.
@@ -118,6 +121,7 @@ impl HostList {
             open: true,
             held: Vec::new(),
             states: Vec::new(),
+            indirect: crate::draw::clamp::ListIndirect::default(),
         })
     }
 
@@ -209,6 +213,7 @@ impl HostList {
     /// [`GraphicsError::Call`] when a command recorded into it was invalid.
     pub fn close(&mut self) -> Result<(), GraphicsError> {
         self.left_open = (0, 0);
+        self.indirect.close(&self.list);
         self.open = false;
         check("Close", unsafe { self.list.Close() })
     }
@@ -254,6 +259,12 @@ impl HostList {
     /// The list's newest interface, when the driver has it.
     pub fn newest(&self) -> Option<&ID3D12GraphicsCommandList6> {
         self.newest.as_ref()
+    }
+
+    /// Takes the indirect budget's words its last run left, as it is
+    /// submitted again.
+    pub fn submitting(&self) -> [u32; 5] {
+        self.indirect.submitting()
     }
 
     /// The list as the queue takes it.
