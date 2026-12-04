@@ -13,7 +13,6 @@ use ravana_core::relay::{Event, Level, Record, Tick};
 use super::catalogue::{self, Meaning};
 use super::ending::{Ending, Report};
 use super::frames::{Frames, real};
-use crate::run::Renewed;
 
 /// Rows the feed keeps, more than the feed of a tall console's panel
 /// shows.
@@ -622,7 +621,7 @@ pub(crate) enum Warm {
     /// Nothing known of it yet.
     #[default]
     Unknown,
-    /// Under way, its pipelines next: the shaders and the pack come first.
+    /// Under way, its pipelines next: the shaders and the book come first.
     Next,
     /// Under way, its pipelines being built: so many of so many, at a rate
     /// once measured.
@@ -663,8 +662,6 @@ impl Warm {
 pub(crate) enum Step {
     /// The game's program was prepared in this long.
     Prepared(Duration),
-    /// The cache was renewed for this build's translator, as this says.
-    Renewed(Renewed),
     /// Pipelines were built ahead: so many of so many are ready.
     Warmed(u64, u64),
     /// Pipelines could not be built ahead, for this reason.
@@ -712,11 +709,6 @@ impl Model {
                 };
                 self.feed
                     .push(Mark::Done, now, "the game's program is prepared", detail);
-            }
-            Step::Renewed(renewed) => {
-                if let Some((mark, text)) = renewed.row() {
-                    self.feed.push(mark, now, text, String::new());
-                }
             }
             Step::Warmed(ready, total) => {
                 if total == 0 {
@@ -919,7 +911,7 @@ impl Model {
             Meaning::Bound => self.bound(event, at),
             Meaning::BootstrapFailed => self.not_started = true,
             Meaning::Adapter => {
-                if let Some(adapter) = event.field("adapter") {
+                if let Some(adapter) = event.field("card") {
                     let adapter = panel::clean(adapter);
                     let known = self
                         .header
@@ -932,16 +924,12 @@ impl Model {
                 }
             }
             Meaning::DeviceReady => {
-                let ms = event
+                let taken = event
                     .field("ms")
                     .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(0);
-                self.feed.push(
-                    Mark::Done,
-                    at,
-                    "graphics device ready",
-                    panel::duration(Duration::from_millis(ms)),
-                );
+                    .map_or_else(String::new, |ms| panel::duration(Duration::from_millis(ms)));
+                self.feed
+                    .push(Mark::Done, at, "graphics device ready", taken);
             }
             Meaning::Route => self.route(event, at),
             Meaning::FrameInterval => {
@@ -965,31 +953,16 @@ impl Model {
                 );
             }
             Meaning::Visible => self.frames.hide(false, at),
-            Meaning::Saved => {
-                if self.phase == Phase::Closing {
-                    self.saved.get_or_insert(true);
-                }
-                self.feed
-                    .count("saved", Mark::Done, at, "the game saved", times);
-            }
             Meaning::BcpackLoaded | Meaning::BcpackMissing => self.reach(Phase::Story),
-            Meaning::Titled => {
-                let mode = event.field("mode").map(panel::clean);
-                let display = event.field("display").map(panel::clean);
-                if let (Some(mode), Some(display)) = (mode, display) {
-                    self.header.display = Some(format!("{mode} · {display}"));
-                    self.header.titled = true;
-                }
-            }
             Meaning::Suspending => self.reach(Phase::Closing),
-            Meaning::Ended => self.ended = true,
-            Meaning::SaveCutShort => self.saved = Some(false),
+            Meaning::SuspendLate | Meaning::Ended => self.ended = true,
             _ => {}
         }
     }
 
     /// Takes the game's imports bound, from `event` at `at`: every call it
-    /// makes answered, or how many are not.
+    /// makes answered, by Ravana, the PC or the game's own libraries, or
+    /// how many are not.
     fn bound(&mut self, event: &Event, at: Duration) {
         let number = |name: &str| {
             event
@@ -997,19 +970,19 @@ impl Model {
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(0)
         };
-        let stubbed = number("stubbed");
-        if stubbed > 0 {
+        let missing = number("missing");
+        if missing > 0 {
             self.feed.push(
                 Mark::Warning,
                 at,
                 format!(
                     "{} calls the game makes have no answer yet",
-                    panel::grouped(stubbed)
+                    panel::grouped(missing)
                 ),
                 String::new(),
             );
         } else {
-            let answered = number("ravana") + number("libraries") + number("host");
+            let answered = number("ravana") + number("pc") + number("game");
             self.feed.push(
                 Mark::Done,
                 at,
@@ -1441,7 +1414,7 @@ impl Model {
         if let Some(busy) = glances.iter().find(|glance| glance.mark == Mark::Busy) {
             let text = match busy.name {
                 crate::warm::SHADERS => "translating shaders ahead of play",
-                crate::warm::PACK => "reading the pipeline pack",
+                crate::warm::BOOK => "reading the book of pipelines",
                 _ => "building pipelines ahead of play",
             };
             let detail = if busy.total == 0 {

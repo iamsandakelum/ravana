@@ -237,7 +237,7 @@ fn setting_rows(screen: &Screen, parts: Parts) -> Vec<Row> {
         .filter(|&(index, _)| parts != Parts::Least || index == screen.row)
         .map(|(index, &row)| {
             let chosen = index == screen.row;
-            let honoured = row.honoured(screen.runtime);
+            let honoured = row.honoured();
             let shown = model::shown(row, &screen.config, here);
             let name = format!("{:<NAME$}", row.label());
             let mut text = vec![if chosen {
@@ -730,17 +730,17 @@ mod tests {
 │   preset              recommended                      not in this build yet │
 │   upscaling           auto                             not in this build yet │
 │   frame generation    off                              not in this build yet │
-│   frame rate          30 a second                      not in this build yet │
-│ » display           < fullscreen >                                           │
+│ » frame rate        < 30 a second >                           as the console │
+│   display             fullscreen                                             │
 │   output              auto                        2560x1440 for this display │
-│   textures            auto                       on demand on this 8 GB card │
+│   textures            auto                             not in this build yet │
 │   card memory         auto                                 8 GB on this card │
-│   dark areas          0.8                                   Ravana's default │
+│   dark areas          0.8                              not in this build yet │
 │   console             Xbox Series X                                          │
 │   pipelines           built before play                                      │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ Fullscreen sends frames straight to the display, so a laptop's panel can     │
-│ switch to the graphics card. A window keeps the desktop around the game.     │
+│ How often the game makes a frame. It was made for 30; faster rates are       │
+│ untested and can change how it plays.                                        │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Enter play · Esc quit · S saves · L log · R reset   arrows choose and change │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -787,7 +787,7 @@ mod tests {
             lines[19..42].iter().all(|line| *line == empty),
             "{lines:#?}"
         );
-        starts(43, "│ Fullscreen sends frames");
+        starts(43, "│ How often the game makes a frame");
         starts(45, "│ Enter play · Esc quit");
         ends(45, " arrows choose and change │");
         ends(47, " Made with ♥ in Sri Lanka │");
@@ -911,12 +911,7 @@ mod tests {
         let pages = [
             (
                 &screen,
-                [
-                    "graphics  ",
-                    "laptop's panel",
-                    "pipelines",
-                    "< fullscreen >",
-                ],
+                ["graphics  ", "faster rates", "pipelines", "< 30 a second >"],
                 "Enter play",
             ),
             (

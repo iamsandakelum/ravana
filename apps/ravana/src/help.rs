@@ -280,8 +280,8 @@ pub(crate) mod tests {
 │               driver has them when the game asks; a warm stopped before goes │
 │               on where it stopped                                            │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ » --all       builds every pipeline the game has, not only those earlier     │
-│               play drew with or waited for                                   │
+│ » --all       builds every pipeline the book holds, not only those earlier   │
+│               play asked for                                                 │
 │ » --jobs      COUNT: builds at once; two thirds of the processor's threads   │
 │               unless set                                                     │
 │ » --for       SECONDS: stops giving out pipelines after this long, and says  │

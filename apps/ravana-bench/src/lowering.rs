@@ -1,10 +1,9 @@
-//! The fresh translation over the corpus. Each container whose program the
-//! front end takes is translated for this machine's card, every PC program
-//! made goes through the validator, and its size is set beside the old
-//! translator's for the same container; the programs the ladder gives on
-//! a rung past the plain emission are counted by rung. The reference's
-//! shader cache, when its folder is named, gives the sizes of the programs
-//! it holds, by stage.
+//! The translation over the corpus. Each container whose program the front
+//! end takes is translated for this machine's card, every PC program made
+//! goes through the validator, and its size is counted by stage; the
+//! programs the ladder gives on a rung past the plain emission are counted
+//! by rung. The reference's shader cache, when its folder is named, gives
+//! the sizes of the programs it holds, by stage.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -22,8 +21,6 @@ use ravana_programs::lower::options::{HostFacts, LowerModes, LowerSwitches};
 use ravana_programs::lower::{LowerInput, lower_program};
 use ravana_programs::native;
 use ravana_programs::prepare::prepare;
-use ravana_shader::container::{Container, Tag};
-use ravana_shader::signature::{Signature, Signatures};
 
 /// The float forms an NVIDIA card's operations stand for.
 const NVIDIA: u32 = MAX_MIN | LEGACY | MED3 | ZERO_SIGN;
@@ -49,9 +46,8 @@ const CACHED_STAGES: [&str; 8] = ["ls", "hs", "es", "gs", "vs", "ps", "ms", "cs"
 /// What lowering the corpus came to, per worker and then in all.
 #[derive(Debug, Default)]
 pub(crate) struct Lowered {
-    /// Programs lowered, by stage: each one's size, and the old
-    /// translator's for the same container where it translates it.
-    sizes: BTreeMap<&'static str, Vec<(u64, Option<u64>)>>,
+    /// Programs lowered, by stage: each one's size.
+    sizes: BTreeMap<&'static str, Vec<u64>>,
     /// Programs the lowering refused, by reason.
     refused: BTreeMap<&'static str, u64>,
     /// Programs lowered with a form some lane may see differ from the
@@ -111,16 +107,9 @@ impl Lowered {
     }
 
     /// Translates the container `data` named `name`, whose program is
-    /// `program`, the native program at `index`, for this machine's card,
-    /// validates what it makes, and translates the same program with the
-    /// old translator for its size.
-    pub(crate) fn lower(
-        &mut self,
-        data: &[u8],
-        index: usize,
-        program: &native::Program,
-        name: &str,
-    ) {
+    /// `program`, for this machine's card, validates what it makes and
+    /// counts its size.
+    pub(crate) fn lower(&mut self, data: &[u8], program: &native::Program, name: &str) {
         let options = card_options();
         count_water(self, data, program, &options);
         let outcome = std::panic::catch_unwind(|| translate_ranked(data, &options));
@@ -164,7 +153,7 @@ impl Lowered {
         self.sizes
             .entry(program.stage.name())
             .or_default()
-            .push((container.len() as u64, old_size(data, index)));
+            .push(container.len() as u64);
     }
 }
 
@@ -217,25 +206,6 @@ pub(crate) fn card_options() -> Options {
         switches: LowerSwitches::default(),
         ladder: LadderSwitches::default(),
     }
-}
-
-/// The size of the PC program the old translator makes of the native
-/// program at `index` of the container `data`; none where it does not.
-pub(crate) fn old_size(data: &[u8], index: usize) -> Option<u64> {
-    let container = Container::parse(data).ok()?;
-    let read = |tag: Tag| container.part(tag).map(Signature::parse).transpose();
-    let signatures = Signatures {
-        input: read(Tag::ISG1).ok()?.unwrap_or_default(),
-        output: read(Tag::OSG1).ok()?.unwrap_or_default(),
-        primitive: read(Tag::PSG1).ok()?.unwrap_or_default(),
-    };
-    let part = [Tag::DXIL, Tag::STAT, Tag::ACCC]
-        .into_iter()
-        .find_map(|tag| container.part(tag))?;
-    let programs = ravana_shader::native::programs(part).ok()?;
-    let program = programs.get(index)?;
-    let translation = ravana_shader::translate::translate(program, &signatures).ok()?;
-    Some(translation.container.len() as u64)
 }
 
 /// `bytes` in KiB.
@@ -341,32 +311,12 @@ pub(crate) fn report(out: &mut String, lowered: &Lowered, reference: Option<&Pat
     for message in &lowered.messages {
         let _ = writeln!(out, "  invalid: {message}");
     }
-    for (stage, pairs) in &lowered.sizes {
-        let mut fresh: Vec<u64> = pairs.iter().map(|&(size, _)| size).collect();
-        fresh.sort_unstable();
-        let mut old: Vec<u64> = pairs.iter().filter_map(|&(_, size)| size).collect();
-        old.sort_unstable();
-        let both: Vec<(u64, u64)> = pairs
-            .iter()
-            .filter_map(|&(size, old)| old.map(|old| (size, old)))
-            .collect();
-        let ratio = kib(both.iter().map(|&(size, _)| size).sum())
-            / kib(both.iter().map(|&(_, old)| old).sum::<u64>().max(1));
-        let _ = writeln!(
-            out,
-            "  {stage} lowered {}: {}; the old translator, {} of them: {}; together {ratio:.2} of its size",
-            fresh.len(),
-            spread(&fresh),
-            old.len(),
-            spread(&old)
-        );
+    for (stage, sizes) in &lowered.sizes {
+        let mut sizes = sizes.clone();
+        sizes.sort_unstable();
+        let _ = writeln!(out, "  {stage} lowered {}: {}", sizes.len(), spread(&sizes));
     }
-    let mut all: Vec<u64> = lowered
-        .sizes
-        .values()
-        .flatten()
-        .map(|&(size, _)| size)
-        .collect();
+    let mut all: Vec<u64> = lowered.sizes.values().flatten().copied().collect();
     all.sort_unstable();
     let _ = writeln!(out, "  every stage lowered {}: {}", all.len(), spread(&all));
     if let Some(folder) = reference {

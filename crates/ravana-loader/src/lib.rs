@@ -12,4 +12,6 @@ mod prepare;
 pub use boot::{BOOT_MAGIC, BootRecord};
 pub use error::{LoaderError, LoaderResult};
 pub use icon::ICON_GROUP;
-pub use prepare::{RUNTIME_ENTRY, Runtime, prepare_executable, prepare_library};
+pub use prepare::{
+    IMAGE_FORMAT, RUNTIME_ENTRY, RUNTIME_LIBRARY, prepare_executable, prepare_library,
+};

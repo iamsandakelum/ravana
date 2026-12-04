@@ -21,10 +21,10 @@ pub const X: u32 = 0x10;
 pub const Y: u32 = 0x20;
 
 /// The d-pad's up.
-pub const UP: u32 = 0x40;
+pub(crate) const UP: u32 = 0x40;
 
 /// The d-pad's down.
-pub const DOWN: u32 = 0x80;
+pub(crate) const DOWN: u32 = 0x80;
 
 /// The d-pad's left.
 pub const LEFT: u32 = 0x100;

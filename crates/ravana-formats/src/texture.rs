@@ -11,21 +11,21 @@ use crate::swizzle::{Dimension, Pipes, Swizzle};
 pub const ALLOW_RENDER_TARGET: u32 = 0x1;
 
 /// `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL`.
-pub const ALLOW_DEPTH_STENCIL: u32 = 0x2;
+pub(crate) const ALLOW_DEPTH_STENCIL: u32 = 0x2;
 
 /// The layout field's row-major value.
-pub const LAYOUT_ROW_MAJOR: u32 = 1;
+pub(crate) const LAYOUT_ROW_MAJOR: u32 = 1;
 
 /// The layout field's 64 KiB tiles in a swizzle of the driver's choosing,
 /// as reserved resources are described.
-pub const LAYOUT_64KB_UNDEFINED: u32 = 2;
+pub(crate) const LAYOUT_64KB_UNDEFINED: u32 = 2;
 
 /// The layout field's 64 KiB tiles in the standard swizzle.
-pub const LAYOUT_64KB_STANDARD: u32 = 3;
+pub(crate) const LAYOUT_64KB_STANDARD: u32 = 3;
 
 /// The layout field's flag for a value naming a swizzle mode in its low
 /// byte.
-pub const LAYOUT_SWIZZLE: u32 = 0x100;
+pub(crate) const LAYOUT_SWIZZLE: u32 = 0x100;
 
 /// A texture as the console describes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

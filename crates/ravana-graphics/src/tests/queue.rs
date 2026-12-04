@@ -348,3 +348,17 @@ fn presents_give_the_output_their_planes() {
         assert_eq!(release(std::ptr::with_exposed_provenance_mut(resource)), 0);
     }
 }
+
+/// The title presents frames, as staging's budget asks, only with two
+/// presents or more so far and the last within the last 100 ms: not
+/// before any present or after one alone, nor once 100 ms have passed
+/// since the last.
+#[test]
+fn presenting_frames() {
+    use crate::queue::presenting_at;
+    assert!(!presenting_at(0, 0, 0));
+    assert!(!presenting_at(1, 500, 520));
+    assert!(presenting_at(2, 500, 520));
+    assert!(presenting_at(90, 500, 600));
+    assert!(!presenting_at(90, 500, 601));
+}

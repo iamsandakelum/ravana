@@ -48,14 +48,6 @@ impl<'list> Commands<'list> {
         unsafe { self.list.SetGraphicsRootDescriptorTable(index, start) };
     }
 
-    /// Binds `buffer` as the graphics root constant buffer view at `index`.
-    pub fn graphics_root_cbv(&mut self, index: u32, buffer: &Buffer) {
-        unsafe {
-            self.list
-                .SetGraphicsRootConstantBufferView(index, buffer.gpu_address());
-        }
-    }
-
     /// Sets 32-bit graphics root constants at root parameter `index`.
     pub fn graphics_root_constants(&mut self, index: u32, values: &[u32]) {
         let count = u32::try_from(values.len()).unwrap_or(0);

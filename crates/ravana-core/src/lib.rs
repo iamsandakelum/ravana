@@ -7,7 +7,6 @@ mod error;
 pub mod graphics;
 pub mod guard;
 pub mod logging;
-pub mod memory;
 pub mod output;
 pub mod panel;
 pub mod progress;

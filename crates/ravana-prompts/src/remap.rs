@@ -68,7 +68,7 @@ fn rebuild(generation: u64) {
 
 /// The icon number to draw for the game's icon `number`.
 #[must_use]
-pub fn remap(number: i32) -> i32 {
+pub(crate) fn remap(number: i32) -> i32 {
     if !SERVED.load(Ordering::Acquire) || device::current() != Device::Keyboard {
         return number;
     }

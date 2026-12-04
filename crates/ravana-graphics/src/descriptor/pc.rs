@@ -1005,12 +1005,12 @@ pub const UNORDERED_ACCESS: u32 = 0x8;
 /// Makes the view in slot `slot` of the title heap `heap` readable by the
 /// commands of `list`, spec 06 3.6.5 at its plainest: a constant view's
 /// range, and the whole buffer behind a buffer view, asked to be brought
-/// up to date at submission, and a buffer written through an unordered
-/// view declared written by shaders when `stores`; a shader-resource view
-/// of a texture asks for the texture's upload and wants its copy in the
-/// shader-read states; an unordered view of a texture marks its copy
-/// written by the card and wants it in unordered access. Nothing for a
-/// slot with no view, or a view of nothing.
+/// up to date at submission, and the copy a buffer view writes through an
+/// unordered view declared written by shaders when `stores`; a
+/// shader-resource view of a texture asks for the texture's upload and
+/// wants its copy in the shader-read states; an unordered view of a
+/// texture marks its copy written by the card and wants it in unordered
+/// access. Nothing for a slot with no view, or a view of nothing.
 pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u32, stores: bool) {
     let Some(handle) = heap.handle(slot) else {
         return;
@@ -1020,10 +1020,14 @@ pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u
             list.find(host, address, u64::from(size));
         }
         Some(TitleView::Resource { resource, .. }) => unsafe {
-            read_resource(host, list, resource, None);
+            read_resource(host, list, resource, None, None);
         },
-        Some(TitleView::Unordered { resource, .. }) => unsafe {
-            read_resource(host, list, resource, Some(stores));
+        Some(TitleView::Unordered {
+            resource,
+            description,
+            ..
+        }) => unsafe {
+            read_resource(host, list, resource, description, Some(stores));
         },
         Some(TitleView::Placed {
             unordered,
@@ -1036,8 +1040,9 @@ pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u
 
 /// Makes the placed view of `resource` words over `view` readable by the
 /// commands of `list`, as [`readable`] says: placed buffer memory asked
-/// of its copy over the width its resource words give, a texture through
-/// the resource object standing for it.
+/// of its copy over the width its resource words give, the view's first
+/// ten words saying which copy an unordered one writes, and a texture
+/// through the resource object standing for it.
 fn read_placed(
     host: &Host,
     list: &mut HostList,
@@ -1048,13 +1053,9 @@ fn read_placed(
     let address = placed_address(view);
     if resource[0] == 1 {
         let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
-        let Some(copy) = crate::memory::table::find(host, address, width) else {
-            return;
-        };
-        list.refresh(&copy, address, width);
-        if unordered == Some(true) {
-            crate::memory::back::declare(&copy, address, width);
-        }
+        let mut words = [0_u32; 10];
+        words.copy_from_slice(&view[..10]);
+        read_buffer(host, list, (address, width), Some(words), unordered);
         return;
     }
     let Some(object) = placed_texture(address, resource) else {
@@ -1066,12 +1067,13 @@ fn read_placed(
         }
         return;
     }
-    unsafe { read_resource(host, list, object, unordered) };
+    unsafe { read_resource(host, list, object, None, unordered) };
 }
 
 /// Makes the resource object at `resource` readable by the commands of
 /// `list` through a shader-resource view, or through an unordered view
-/// that stores or not when `unordered` is given, as [`readable`] says.
+/// described by `description` that stores or not when `unordered` is
+/// given, as [`readable`] says.
 ///
 /// # Safety
 ///
@@ -1081,16 +1083,11 @@ unsafe fn read_resource(
     host: &Host,
     list: &mut HostList,
     resource: usize,
+    description: Option<[u32; 10]>,
     unordered: Option<bool>,
 ) {
-    if let Some((address, width)) = unsafe { buffer_memory_at(resource) } {
-        let Some(copy) = crate::memory::table::find(host, address, width) else {
-            return;
-        };
-        list.refresh(&copy, address, width);
-        if unordered == Some(true) {
-            crate::memory::back::declare(&copy, address, width);
-        }
+    if let Some(memory) = unsafe { buffer_memory_at(resource) } {
+        read_buffer(host, list, memory, description, unordered);
         return;
     }
     if unordered.is_some() {
@@ -1104,6 +1101,40 @@ unsafe fn read_resource(
     unsafe { copies::ask_upload(list, resource) };
     if let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Make) } {
         list.want(&copy, SHADER_READ);
+    }
+}
+
+/// Makes the `width` bytes of title memory at `address` behind a buffer
+/// view readable by the commands of `list`, as [`readable`] says: asked
+/// of the copy holding them; and for an unordered view that stores,
+/// declared written in the copy it writes, spec 01 3.5: an exact copy of
+/// its own bytes where the view `description` gives starts on no element
+/// of that copy, which the copy's refresh brings up to date with it.
+fn read_buffer(
+    host: &Host,
+    list: &mut HostList,
+    (address, width): (u64, u64),
+    description: Option<[u32; 10]>,
+    unordered: Option<bool>,
+) {
+    let Some(copy) = crate::memory::table::find(host, address, width) else {
+        return;
+    };
+    list.refresh(&copy, address, width);
+    if unordered != Some(true) {
+        return;
+    }
+    let exact = description
+        .filter(|words| words[1] == 1)
+        .and_then(|words| buffer_source(host, address, width, &words, true))
+        .map(|(written, _)| written)
+        .filter(|written| !Arc::ptr_eq(written, &copy));
+    match exact {
+        Some(exact) => {
+            let (start, length) = exact.range();
+            crate::memory::back::declare(&exact, start, length);
+        }
+        None => crate::memory::back::declare(&copy, address, width),
     }
 }
 
@@ -1479,10 +1510,12 @@ fn buffer_view_at(
 }
 
 /// The copy a buffer view of the `width` bytes of title memory at
-/// `address`, described by `words`, reads, and the view over it, spec 05
-/// 3.14.5 and spec 01 3.5: the copy holding the buffer when the view fits
-/// it there; else, for a shader-resource view, an exact copy of the view's
-/// own bytes, the view counted from its first; none where neither fits.
+/// `address`, described by `words`, reads or, `unordered`, writes, and the
+/// view over it, spec 05 3.14.5 and spec 01 3.5: the copy holding the
+/// buffer when the view fits it there; else an exact copy of the view's
+/// own bytes, the view counted from its first, which an unordered view's
+/// writes reach title memory from as any copy's do; none where neither
+/// fits.
 pub fn buffer_source(
     host: &Host,
     address: u64,
@@ -1496,9 +1529,6 @@ pub fn buffer_source(
     let view = BufferView::of(words, unordered);
     if let Some(placed) = placed_in_copy(view, offset, length) {
         return Some((copy, placed));
-    }
-    if unordered {
-        return None;
     }
     let element = view.element();
     let begin = address.checked_add(view.first.checked_mul(element)?)?;

@@ -18,9 +18,6 @@ pub(super) fn check(root: &Path, members: &[Member]) -> Vec<String> {
         let manifest = std::fs::read_to_string(folder.join("Cargo.toml")).unwrap_or_default();
         let dependencies = dependencies(&manifest);
         named.extend(dependencies.iter().cloned());
-        if member.frozen {
-            continue;
-        }
         let used = identifiers(&folder);
         for dependency in dependencies {
             if !used.contains(&dependency.replace('-', "_")) {

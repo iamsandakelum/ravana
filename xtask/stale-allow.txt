@@ -1,6 +1,5 @@
 # Stale code tolerated for now. Each line is a finding of `cargo xtask stale`; a step that
-# touches a crate clears its lines, a line whose finding is gone fails ci until it is taken out,
-# and the file is empty before the old runtime's crates are deleted.
+# touches a crate clears its lines, and a line whose finding is gone fails ci until it is taken out.
 
 dead crates/ravana-core ALL_DETAIL_FROM
 dead crates/ravana-core ROOT_MARKER

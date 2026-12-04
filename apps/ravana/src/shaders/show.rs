@@ -7,7 +7,7 @@
 //! `--check`.
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,16 +17,16 @@ use ravana_core::panel::{self, Mark, Piece};
 use ravana_core::progress::{self, Progress, Spec, Unit, bytes, duration, grouped};
 use ravana_core::sheet::{Row, Sheet};
 use ravana_d3d::Gpu;
+use ravana_programs::ShaderError;
+use ravana_programs::archive::{self, Record};
+use ravana_programs::container::{Container, Tag};
 use ravana_programs::emit::translate::HostProgram;
-use ravana_shader::ShaderError;
-use ravana_shader::archive::{self, Record};
-use ravana_shader::container::{Container, Tag};
-use ravana_shader::isa::{self, IsaError};
-use ravana_shader::native::{
+use ravana_programs::isa::{self, IsaError};
+use ravana_programs::native::{
     self, PixelInput, Program, RootKind, RootParameter, StageIo, Usage, VertexInput,
 };
-use ravana_shader::pack::{self, Pack};
-use ravana_shader::signature::{Signature, Signatures};
+use ravana_programs::pack::{self, Pack};
+use ravana_programs::signature::{Signature, Signatures};
 use ravana_sys::console::Stream;
 
 use super::{
@@ -43,9 +43,6 @@ const HINT: &str = "--check builds it on the card";
 
 /// How many shaders it shows at most.
 const SHOWN: usize = 4;
-
-/// How a kept program holding a compute stage's parts alone begins.
-const PARTS: &[u8] = b"FSPX";
 
 /// The stages of its live panel: reading the archive, finding the
 /// shaders, translating them and, with `--check`, building them.
@@ -66,9 +63,8 @@ const STAGES: [Spec; 4] = [
     },
 ];
 
-/// Prints the code of the shaders whose name contains `wanted`, or whose
-/// digest starts with it, a sheet each, at most [`SHOWN`]: the archive's,
-/// else the programs kept by runs with `RAVANA_KEEP_PROGRAMS=1`. Each is
+/// Prints the code of the archive's shaders whose name contains `wanted`,
+/// or whose digest starts with it, a sheet each, at most [`SHOWN`]. Each is
 /// translated, and with `check` built on the card. A live panel shows the
 /// work unless `plain` asks for lines.
 ///
@@ -101,15 +97,15 @@ pub(crate) fn show(config: &Config, wanted: &str, check: bool, plain: bool) -> R
     }
 }
 
-/// The sheets of the shaders `wanted` names in the archive at `path`, or
-/// among the kept programs of `config`, the work counted on `progress`'s
-/// stages; each built on the card with `check`.
+/// The sheets of the shaders `wanted` names in the archive at `path`, the
+/// work counted on `progress`'s stages; each built on the card with
+/// `check`.
 ///
 /// # Errors
 ///
-/// Returns an error when the archive cannot be read, nothing matches, a
-/// kept program cannot be read, no Direct3D 12 device can be made for
-/// `check`, or a match does not unpack or decode.
+/// Returns an error when the archive cannot be read, nothing matches, no
+/// Direct3D 12 device can be made for `check`, or a match does not unpack
+/// or decode.
 fn sheets(
     config: &Config,
     path: &Path,
@@ -121,23 +117,10 @@ fn sheets(
     let data = failing(&reading, read(path, &reading))?;
     let wanted = wanted.to_ascii_lowercase();
     let records = find(&data, &wanted, &progress.stage(1));
-    let kept = if records.is_empty() && digest_like(&wanted) {
-        kept_paths(config, &wanted)
-    } else {
-        Vec::new()
-    };
-    let matches = (records.len() + kept.len()) as u64;
+    let matches = records.len() as u64;
     if matches == 0 {
-        bail!(
-            "no shader in {ARCHIVE} or among the kept programs has {wanted} in its name or \
-             starting its digest"
-        );
+        bail!("no shader in {ARCHIVE} has {wanted} in its name or starting its digest");
     }
-    let kept = kept
-        .iter()
-        .take(SHOWN.saturating_sub(records.len()))
-        .map(|path| read_kept(path))
-        .collect::<Result<Vec<Kept>>>()?;
     let pack_bytes = pack::find(&data).ok();
     let pack = pack_bytes
         .as_deref()
@@ -156,7 +139,7 @@ fn sheets(
         translator: &translator,
     };
     let records = &records[..records.len().min(SHOWN)];
-    let containers = records.len() + kept.iter().filter(|kept| !kept.parts()).count();
+    let containers = records.len();
     let mut counts = Counts {
         translating: progress.stage(2),
         building: check.then(|| progress.stage(3)),
@@ -164,7 +147,7 @@ fn sheets(
         unbuilt: 0,
     };
     counts.begin(containers as u64);
-    let made = showing.each(records, &kept, &mut counts);
+    let made = showing.each(records, &mut counts);
     counts.end(made.is_ok());
     let context = panel::counted(matches, "match", "matches");
     let hint = if check { "" } else { HINT };
@@ -203,10 +186,10 @@ fn find<'a>(data: &'a [u8], wanted: &str, stage: &progress::Stage) -> Vec<Record
     if matching.is_empty() && digest_like(wanted) {
         for record in &records {
             stage.show(&label(record));
-            if record
-                .unpack()
-                .is_ok_and(|container| digest_text(&container).starts_with(wanted))
-            {
+            if record.unpack().is_ok_and(|container| {
+                digest_text(&container).starts_with(wanted)
+                    || hex(blake3::hash(&container).as_bytes()).starts_with(wanted)
+            }) {
                 matching.push(*record);
             }
             stage.advance(1);
@@ -221,70 +204,6 @@ fn find<'a>(data: &'a [u8], wanted: &str, stage: &progress::Stage) -> Vec<Record
 /// digits or more.
 fn digest_like(wanted: &str) -> bool {
     wanted.len() >= 8 && wanted.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// A program a run with `RAVANA_KEEP_PROGRAMS=1` kept.
-#[derive(Debug)]
-struct Kept {
-    /// Its name on its sheet.
-    name: String,
-    /// The digest of its container.
-    digest: [u8; 16],
-    /// A container, or a compute stage's parts as an `FSPX` part.
-    bytes: Vec<u8>,
-}
-
-impl Kept {
-    /// Whether it holds a compute stage's parts rather than a container.
-    fn parts(&self) -> bool {
-        self.bytes.starts_with(PARTS)
-    }
-}
-
-/// The files of the programs runs with `RAVANA_KEEP_PROGRAMS=1` kept in
-/// the cache of `config` whose digest starts with `wanted`, sorted.
-fn kept_paths(config: &Config, wanted: &str) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(config.cache_dir().join("programs")) else {
-        return Vec::new();
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension().is_some_and(|extension| extension == "bin")
-                && path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .is_some_and(|stem| stem.starts_with(wanted))
-        })
-        .collect();
-    paths.sort();
-    paths
-}
-
-/// The kept program in the file at `path`, its digest read from the file's
-/// name.
-///
-/// # Errors
-///
-/// Returns an error when the file cannot be read.
-fn read_kept(path: &Path) -> Result<Kept> {
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let stem = path
-        .file_stem()
-        .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
-    let mut digest = [0_u8; 16];
-    for (at, byte) in digest.iter_mut().enumerate() {
-        *byte = stem
-            .get(2 * at..2 * at + 2)
-            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
-            .unwrap_or(0);
-    }
-    Ok(Kept {
-        name: format!("kept {stem}"),
-        digest,
-        bytes,
-    })
 }
 
 /// The stages counting the containers translated and the pipelines built,
@@ -361,24 +280,19 @@ struct Showing<'a> {
     pack: Option<&'a Pack<'a>>,
     /// The graphics card each translation is built on, when asked.
     card: Option<&'a Gpu>,
-    /// The fresh translator each container is translated with.
+    /// The translator each container is translated with.
     translator: &'a Translator,
 }
 
 impl Showing<'_> {
-    /// The sheet of each of `records` and `kept`, what became of each
-    /// counted in `counts`.
+    /// The sheet of each of `records`, what became of each counted in
+    /// `counts`.
     ///
     /// # Errors
     ///
     /// Returns an error when one of them does not unpack, read or decode,
     /// or a PC program cannot be written.
-    fn each(
-        &self,
-        records: &[Record<'_>],
-        kept: &[Kept],
-        counts: &mut Counts,
-    ) -> Result<Vec<Sheet>> {
+    fn each(&self, records: &[Record<'_>], counts: &mut Counts) -> Result<Vec<Sheet>> {
         let mut sheets = Vec::new();
         for record in records {
             let name = label(record);
@@ -389,18 +303,6 @@ impl Showing<'_> {
             let (sheet, made) = self.container(&name, &container)?;
             counts.count(made);
             sheets.push(sheet);
-        }
-        for kept in kept {
-            if kept.parts() {
-                let programs = native::programs(&kept.bytes)
-                    .with_context(|| format!("reading the programs of {}", kept.name))?;
-                sheets.push(parts(&kept.name, &kept.digest, &programs, self.pack)?.sheet());
-            } else {
-                counts.translating.show(&kept.name);
-                let (sheet, made) = self.container(&kept.name, &kept.bytes)?;
-                counts.count(made);
-                sheets.push(sheet);
-            }
         }
         Ok(sheets)
     }
@@ -968,12 +870,12 @@ fn signatures_of(container: &Container<'_>) -> Result<Signatures, ShaderError> {
     })
 }
 
-/// The digest the GPU's logs name the container `bytes` by: its `HASH`
+/// The digest the pipeline pack names the container `bytes` by: its `HASH`
 /// part's, or for a container without one the first 16 bytes of its BLAKE3
-/// hash.
+/// hash, which the runtime's logs name every container by.
 fn digest_of(bytes: &[u8]) -> [u8; 16] {
     let mut digest = [0_u8; 16];
-    if let Some(Ok(found)) = ravana_shader::container::hash_in_prefix(bytes) {
+    if let Some(Ok(found)) = ravana_programs::container::hash_in_prefix(bytes) {
         digest = found;
     } else {
         digest.copy_from_slice(&blake3::hash(bytes).as_bytes()[..16]);
@@ -983,12 +885,15 @@ fn digest_of(bytes: &[u8]) -> [u8; 16] {
 
 /// [`digest_of`] `bytes`, in hexadecimal.
 fn digest_text(bytes: &[u8]) -> String {
-    digest_of(bytes)
-        .iter()
-        .fold(String::new(), |mut text, byte| {
-            let _ = write!(text, "{byte:02x}");
-            text
-        })
+    hex(&digest_of(bytes))
+}
+
+/// `bytes` in lowercase hexadecimal.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
 }
 
 #[cfg(test)]
@@ -1000,10 +905,10 @@ pub(crate) mod tests {
         self, COLOURED, Glyphs, Mark, PLAIN, frame_width, square_glyph, stray_glyphs, visible_width,
     };
     use ravana_core::sheet::Sheet;
-    use ravana_shader::native::{
+    use ravana_programs::native::{
         PixelInput, Program, RootKind, RootParameter, Stage, StageIo, Usage, Vertex, VertexInput,
     };
-    use ravana_shader::signature::{Signature, SignatureElement, Signatures};
+    use ravana_programs::signature::{Signature, SignatureElement, Signatures};
 
     use super::{
         HINT, Parts, WORDS, arrivals, built_row, created, listing, pack_words, parts, refused_row,

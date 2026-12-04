@@ -29,11 +29,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-    DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, DXGI_USAGE_SHADER_INPUT, IDXGIFactory1, IDXGIFactory2,
-    IDXGIFactory5, IDXGISwapChain3,
+    IDXGISwapChain3,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::Interface;
@@ -166,23 +166,6 @@ fn client_size(window: usize) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
-/// Whether `factory`'s swap chains may show frames between refreshes.
-fn allows_tearing(factory: &IDXGIFactory2) -> bool {
-    let Ok(factory) = factory.cast::<IDXGIFactory5>() else {
-        return false;
-    };
-    let mut allowed = windows::core::BOOL::default();
-    let size = u32::try_from(size_of::<windows::core::BOOL>()).unwrap_or(0);
-    let answered = unsafe {
-        factory.CheckFeatureSupport(
-            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-            (&raw mut allowed).cast(),
-            size,
-        )
-    };
-    answered.is_ok() && allowed.as_bool()
-}
-
 /// The swap chain's flags when `tearing`.
 const fn chain_flags(tearing: Tearing) -> DXGI_SWAP_CHAIN_FLAG {
     match tearing {
@@ -207,7 +190,7 @@ impl Presenter {
         let factory: IDXGIFactory2 = check("CreateDXGIFactory2", unsafe {
             CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
         })?;
-        let tearing = if TEARING.on() && allows_tearing(&factory) {
+        let tearing = if TEARING.on() && ravana_sys::display::tearing() {
             Tearing::Allowed
         } else {
             Tearing::Never

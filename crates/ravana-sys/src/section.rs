@@ -8,13 +8,11 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-    MapViewOfFile3, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, SEC_COMMIT, SEC_RESERVE,
-    UnmapViewOfFile, VIRTUAL_ALLOCATION_TYPE,
+    PAGE_PROTECTION_FLAGS, PAGE_READWRITE, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::PCWSTR;
 
-use crate::vm::{self, Placement};
 use crate::{SysError, SysResult};
 
 /// A committed section backed by the page file.
@@ -135,35 +133,6 @@ impl Section {
         let base = NonNull::new(address.Value.cast::<u8>())
             .ok_or_else(|| SysError::new("MapViewOfFile", windows::core::Error::from_thread()))?;
         Ok(View { base, size })
-    }
-
-    /// Maps the whole section read-write somewhere within `placement`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when Windows cannot map the view there.
-    pub fn map_within(&self, placement: Placement) -> SysResult<View> {
-        let mut requirements = vm::requirements(placement);
-        let mut parameters = [vm::address_parameter(&mut requirements)];
-        let process = unsafe { GetCurrentProcess() };
-        let address = unsafe {
-            MapViewOfFile3(
-                self.handle,
-                Some(process),
-                None,
-                0,
-                self.size,
-                VIRTUAL_ALLOCATION_TYPE(0),
-                PAGE_READWRITE.0,
-                Some(&mut parameters),
-            )
-        };
-        let base = NonNull::new(address.Value.cast::<u8>())
-            .ok_or_else(|| SysError::new("MapViewOfFile3", windows::core::Error::from_thread()))?;
-        Ok(View {
-            base,
-            size: self.size,
-        })
     }
 }
 
