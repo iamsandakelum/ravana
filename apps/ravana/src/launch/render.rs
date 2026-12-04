@@ -4,8 +4,8 @@
 //! page or the log page, what the row chosen does, and the keys, each a
 //! section of the frame. Text wraps rather than being cut and every line is
 //! as wide as the frame; a console too narrow for the frame gets the
-//! compact form, and a low one loses the header, then what the row does,
-//! before the rest.
+//! compact form, and a low one loses the frame's credits, then the header,
+//! then what the row does, before the rest.
 
 use std::time::SystemTime;
 
@@ -69,8 +69,8 @@ pub(crate) fn render(
     let room = rows.saturating_sub(1).max(1);
     let width = panel::frame_width(columns);
     let inner = width.map_or_else(|| columns.saturating_sub(1).max(1), |width| width - 4);
-    let draw = |parts: Parts| {
-        let sheet = sheet(screen, parts, inner);
+    let draw = |parts: Parts, credits: bool| {
+        let sheet = sheet(screen, parts, inner).credits(credits);
         if width.is_some() {
             sheet.framed(columns, palette)
         } else {
@@ -78,8 +78,14 @@ pub(crate) fn render(
         }
     };
     let mut lines = Vec::new();
-    for parts in [Parts::All, Parts::Lower, Parts::Bare, Parts::Least] {
-        lines = draw(parts);
+    for (parts, credits) in [
+        (Parts::All, true),
+        (Parts::All, false),
+        (Parts::Lower, false),
+        (Parts::Bare, false),
+        (Parts::Least, false),
+    ] {
+        lines = draw(parts, credits);
         if lines.len() <= room {
             return lines;
         }
@@ -725,11 +731,13 @@ mod tests {
 │ switch to the graphics card. A window keeps the desktop around the game.     │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Enter play · Esc quit · S saves · L log · R reset   arrows choose and change │
-╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯";
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+╰──────────────────────────────────────────────────────────────────────────────╯";
 
     /// The settings page is drawn whole: the header, every setting with
     /// what it comes to, what this build lacks quiet, the one chosen
-    /// marked, what it does and the keys.
+    /// marked, what it does, the keys and the credits.
     #[test]
     fn draws_the_settings_page() {
         let lines = render(&screen(), 81, 40, &PLAIN);
@@ -816,9 +824,9 @@ mod tests {
     }
 
     /// A console too narrow for a frame gets the compact form, unframed and
-    /// clear of its last column, on every page; a low one loses the header
-    /// first, then what the row does, and keeps the settings or the logs,
-    /// and the keys.
+    /// clear of its last column, on every page; a low one loses the frame's
+    /// credits first, keeping its plain bottom edge, then the header, then
+    /// what the row does, and keeps the settings or the logs, and the keys.
     #[test]
     fn fits_the_console() {
         let logged = logged(screen());
@@ -832,12 +840,20 @@ mod tests {
                 assert!(!line.contains('│') && !line.contains('╭'), "{line}");
             }
         }
+        let credited = |lines: &[String]| lines.iter().any(|line| line.contains("Released under"));
         let full = render(&screen, 81, 40, &PLAIN);
-        assert_eq!(full.len(), 25);
+        assert_eq!(full.len(), 27);
+        assert!(credited(&full));
+        let whole = render(&screen, 81, 27, &PLAIN);
+        assert_eq!(whole.len(), 25);
+        assert!(!credited(&whole));
+        assert_eq!(whole[..24], full[..24]);
+        assert_eq!(whole.last(), full.last());
         let lower = render(&screen, 81, 25, &PLAIN);
         assert_eq!(lower.len(), 20);
         assert!(!lower.iter().any(|line| line.contains("graphics  ")));
         assert!(lower.iter().any(|line| line.contains("laptop's panel")));
+        assert!(!credited(&lower));
         let bare = render(&screen, 81, 20, &PLAIN);
         assert_eq!(bare.len(), 17);
         assert!(bare.iter().any(|line| line.contains("pipelines")));
@@ -847,8 +863,12 @@ mod tests {
         assert!(least.iter().any(|line| line.contains("< fullscreen >")));
         let full = render(&logged, 81, 40, &PLAIN);
         assert!(full.iter().any(|line| line.contains(r"Ravana\logs")));
-        let lower = render(&logged, 81, full.len(), &PLAIN);
-        assert_eq!(lower.len(), full.len() - 2);
+        let whole = render(&logged, 81, full.len(), &PLAIN);
+        assert_eq!(whole.len(), full.len() - 2);
+        assert!(whole.iter().any(|line| line.contains(r"Ravana\logs")));
+        assert!(!credited(&whole));
+        let lower = render(&logged, 81, whole.len(), &PLAIN);
+        assert_eq!(lower.len(), whole.len() - 2);
         assert!(!lower.iter().any(|line| line.contains(r"Ravana\logs")));
         assert!(lower.iter().any(|line| line.contains("in Notepad")));
         let bare = render(&logged, 81, lower.len(), &PLAIN);

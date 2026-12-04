@@ -2036,7 +2036,9 @@ mod tests {
 │ √ pipelines   ━━━━━━━━━━━━━━━━━━━━━━ 2,526 of 2,526 ready · none to build    │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ nothing to build                   ravana warm --again builds them all again │
-╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯";
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+╰──────────────────────────────────────────────────────────────────────────────╯";
 
     /// The workers' lines read from the start, before any process builds:
     /// nothing counted, every worker idle and the commit left; then each

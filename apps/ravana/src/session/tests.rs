@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use ravana_core::panel::{
-    COLOURED, Glyphs, LOWEST, NARROWEST, PLAIN, Palette, WIDEST, bottom, square_glyph,
+    COLOURED, Glyphs, LOWEST, NARROWEST, PLAIN, Palette, WIDEST, base, bottom, square_glyph,
     stray_glyphs, visible_width,
 };
 use ravana_core::progress::{Glance, Unit};
@@ -397,7 +397,7 @@ fn lines_align() {
         for width in NARROWEST..=WIDEST {
             for palette in [&COLOURED, &PLAIN] {
                 let lines = draw(&model, now, width + 1, 40, palette);
-                assert_eq!(lines.len(), 26, "{name} at {width}");
+                assert_eq!(lines.len(), 28, "{name} at {width}");
                 for line in &lines {
                     assert_eq!(visible_width(line), width, "{name} at {width}: {line}");
                 }
@@ -406,9 +406,10 @@ fn lines_align() {
     }
 }
 
-/// The panel is never taller than the console leaves room for, shrinking
-/// its feed, then its header, then its status rows; below that the compact
-/// view takes its place.
+/// The panel is never taller than the console leaves room for, leaving out
+/// its credits first and keeping the plain bottom edge, then shrinking its
+/// feed, its header and its status rows; below that the compact view takes
+/// its place.
 #[test]
 fn fits_height() {
     let model = readme_sample();
@@ -419,6 +420,12 @@ fn fits_height() {
     for (rows, height) in (LOWEST..=30).zip(&heights) {
         assert!(*height < rows, "{height} rows on a console {rows} high");
     }
+    let credited = draw(&model, now, 81, 29, &PLAIN);
+    assert_eq!(credited.len(), 28);
+    assert_eq!(credited[25..], bottom(80, &PLAIN));
+    let uncredited = draw(&model, now, 81, 28, &PLAIN);
+    assert_eq!(uncredited[..25], credited[..25]);
+    assert_eq!(uncredited[25..], [base(80, &PLAIN)]);
     assert_eq!(draw(&model, now, 81, 27, &PLAIN).len(), 26);
     assert_eq!(draw(&model, now, 81, 26, &PLAIN).len(), 21);
     assert_eq!(draw(&model, now, 81, 21, &PLAIN).len(), 19);
@@ -541,7 +548,9 @@ const STOPPED: &str = "\
 │ × 00:00  stopped before the game started                                     │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 0:00 elapsed                                 any key here closes this window │
-╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯";
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+╰──────────────────────────────────────────────────────────────────────────────╯";
 
 /// A run stopped before the game started keeps its last frame: the phase
 /// stopped, the ending alone in the status block and whole at every width,
@@ -590,7 +599,7 @@ fn stops_before_the_game_starts() {
     model.window = Window::Shared;
     let lines = draw(&model, at(0.0), 81, 40, &PLAIN);
     assert_eq!(
-        lines[lines.len() - 2],
+        lines[lines.len() - 4],
         format!("│ {:<76} │", "0:00 elapsed")
     );
     let compact: Vec<String> = draw(&model, at(0.0), 60, 40, &PLAIN)
@@ -905,8 +914,8 @@ fn the_panel_view_keeps_no_line_above_it() {
 /// The run's panel while the warm before play builds the pipelines not yet
 /// built, as its mockup has it: no panel of its own, the pipelines row and
 /// a busy row of the feed following its watch, the footer saying Ctrl+C
-/// stops it; 80 columns wide and without colour, its bottom edge left to
-/// [`bottom`].
+/// stops it; 80 columns wide and without colour, the lines that end it left
+/// to [`bottom`].
 const WARMING: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 1.0.0 · preparing                             1.0.2.1 · Xbox Series X │
@@ -1003,7 +1012,7 @@ fn warm_feeds_the_panel() {
     model.warming(&building, at(1.5));
     assert_eq!(
         draw(&model, at(258.0), 81, 40, &PLAIN).join("\n"),
-        format!("{WARMING}\n{}", bottom(80, &PLAIN))
+        format!("{WARMING}\n{}", bottom(80, &PLAIN).join("\n"))
     );
     model.happened(Step::Warmed(2_526, 2_526), at(259.0));
     model.warming(&building, at(259.5));
@@ -1106,7 +1115,7 @@ fn repeats_fold() {
 fn the_key_switches_the_view() {
     let mut model = readme_sample();
     let wide = draw(&model, at(24.0), 105, 40, &PLAIN);
-    assert_eq!(wide.len(), 26);
+    assert_eq!(wide.len(), 28);
     assert!(
         wide[24].starts_with("│ 0:24 elapsed · L shows the log ")
             && wide[24].ends_with(" Ctrl+C here closes the game and saves │"),
@@ -1154,7 +1163,7 @@ fn the_key_switches_the_view() {
         key: true,
     });
     let summary = draw(&ended, at(41.0), 81, 40, &PLAIN);
-    assert_eq!(summary.len(), 26);
+    assert_eq!(summary.len(), 28);
     assert!(summary.iter().all(|line| !line.contains("L shows")));
 }
 
@@ -1173,7 +1182,7 @@ fn verbose_starts_full() {
     );
     model.happened(Step::Prepared(at(0.3)), at(0.3));
     let before = draw(&model, at(0.5), 81, 40, &PLAIN);
-    assert_eq!(before.len(), 26, "{before:#?}");
+    assert_eq!(before.len(), 28, "{before:#?}");
     assert!(before.iter().all(|line| !line.contains("L shows")));
     model.happened(Step::Started, at(0.6));
     model.event(&event(10, Level::INFO, "storage", "a line", &[]), at(0.7));

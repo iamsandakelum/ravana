@@ -405,7 +405,9 @@ mod tests {
     const FOOT: &str = "\
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 14 situations · defaults      [controls] in ravana.toml changes them in play │
-└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘";
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+└──────────────────────────────────────────────────────────────────────────────┘";
 
     /// The defaults give one block for each of the fourteen situations
     /// with keys, drawn as the mockup has them and exactly as wide as the

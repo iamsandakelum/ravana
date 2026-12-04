@@ -24,8 +24,9 @@ const FEED: usize = 8;
 /// Rows of the feed when room is short.
 const FEED_SHORT: usize = 3;
 
-/// The rows of the panel besides its header, status and feed rows.
-const FRAME_ROWS: usize = 8;
+/// The rows of the panel besides its header, status and feed rows and the
+/// lines that end it.
+const FRAME_ROWS: usize = 7;
 
 /// Status rows when there is room.
 const STATUS: usize = 7;
@@ -73,19 +74,26 @@ pub(crate) fn render(view: &View<'_>) -> Vec<String> {
     };
     let inner = width - 4;
     let room = view.rows - 1;
+    let palette = view.palette;
+    let mut ending = panel::bottom(width, palette);
     let mut feed_rows = FEED;
     let mut header_rows = 3;
     let mut status_rows = STATUS;
-    if FRAME_ROWS + header_rows + status_rows + feed_rows > room {
+    let tall = |ending: &[String], header: usize, status: usize, feed: usize| {
+        FRAME_ROWS + ending.len() + header + status + feed > room
+    };
+    if tall(&ending, header_rows, status_rows, feed_rows) {
+        ending = vec![panel::base(width, palette)];
+    }
+    if tall(&ending, header_rows, status_rows, feed_rows) {
         feed_rows = FEED_SHORT;
     }
-    if FRAME_ROWS + header_rows + status_rows + feed_rows > room {
+    if tall(&ending, header_rows, status_rows, feed_rows) {
         header_rows = 1;
     }
-    if FRAME_ROWS + header_rows + status_rows + feed_rows > room {
+    if tall(&ending, header_rows, status_rows, feed_rows) {
         status_rows = STATUS_SHORT;
     }
-    let palette = view.palette;
     let mut lines = vec![panel::top(width, palette)];
     lines.push(panel::edge(&title(view, inner), palette));
     lines.push(panel::rule(width, palette));
@@ -102,7 +110,7 @@ pub(crate) fn render(view: &View<'_>) -> Vec<String> {
     }
     lines.push(panel::rule(width, palette));
     lines.push(panel::edge(&footer(view, inner), palette));
-    lines.push(panel::bottom(width, palette));
+    lines.extend(ending);
     lines
 }
 

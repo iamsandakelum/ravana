@@ -596,8 +596,8 @@ mod tests {
     use super::{Start, sound};
 
     /// The sheet `ravana run --plain` prints before the game's lines on the
-    /// reference PC, 80 columns wide and without colour, its bottom edge
-    /// left to [`bottom`].
+    /// reference PC, 80 columns wide and without colour, the lines that end
+    /// it left to [`bottom`].
     const START: &str = "\
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ RAVANA 1.0.0 · starting                              1.0.2.1 · Xbox Series X │
@@ -629,7 +629,7 @@ mod tests {
         };
         assert_eq!(
             start.sheet().framed(81, &PLAIN).join("\n"),
-            format!("{START}\n{}", bottom(80, &PLAIN))
+            format!("{START}\n{}", bottom(80, &PLAIN).join("\n"))
         );
         for width in NARROWEST..=WIDEST {
             for palette in [&COLOURED, &PLAIN] {

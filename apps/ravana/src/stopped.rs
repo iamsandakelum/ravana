@@ -148,7 +148,9 @@ mod tests {
 │               folder with --game-dir or in ravana.toml                       │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 0:00 elapsed                                                                 │
-╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯";
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+╰──────────────────────────────────────────────────────────────────────────────╯";
 
     /// A command line with an option doctor does not have, as the same
     /// console shows it.
@@ -159,7 +161,9 @@ mod tests {
 │ × stopped     --bogus is not an option of doctor                             │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 0:00 elapsed                                 ravana doctor --help lists them │
-╰─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─╯";
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+╰──────────────────────────────────────────────────────────────────────────────╯";
 
     /// The error of a double click outside the game's folder.
     fn no_game() -> anyhow::Error {
