@@ -14,7 +14,11 @@
 //! asks for once a frame: it looks at a sixteenth of them in turn, and at
 //! those made since, for the copy of title memory each reads, and asks
 //! the list for every range it knows, joined by copy, to be brought up to
-//! date; `RAVANA_HEAP_SPREAD=0` looks at all of them every time.
+//! date; `RAVANA_HEAP_SPREAD=0` looks at all of them every time. A
+//! placed texture view the title writes notes where its texture lies, and
+//! the views of other textures it makes stale, as the footprints' rule
+//! says, are taken out of the backlog and handed back for the PC heap to
+//! make null.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
@@ -25,6 +29,7 @@ use std::time::{Duration, Instant};
 use ravana_core::switches::{Flag, Rule};
 
 use super::backlog::{Backlog, Print, Shadow, Verdict, serve};
+use super::footprints::{Footprints, Rule as Staleness};
 use super::stamps::{Stamps, Switches};
 use crate::descriptor::VIEWS;
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
@@ -95,6 +100,8 @@ pub struct HeapState {
     pub stamps: Stamps,
     /// Its buffer slots.
     buffers: Mutex<BufferSlots>,
+    /// Where its placed texture views lie.
+    footprints: Mutex<Footprints>,
 }
 
 impl HeapState {
@@ -106,6 +113,7 @@ impl HeapState {
             shadow,
             stamps: Stamps::new(slots),
             buffers: Mutex::new(BufferSlots::default()),
+            footprints: Mutex::new(Footprints::new(Staleness::chosen())),
         }
     }
 
@@ -197,6 +205,26 @@ fn buffer_memory(view: &TitleView) -> Option<(u64, u64)> {
     }
 }
 
+/// Where the placed texture `view` shows lies at full size, spec 05 3.13
+/// step 3: from its address over the bytes its description takes; none
+/// for any other view or a size not known.
+fn placed_span(view: &TitleView) -> Option<(u64, u64)> {
+    let TitleView::Placed {
+        unordered: false,
+        resource,
+        view,
+    } = view
+    else {
+        return None;
+    };
+    if resource[0] == 1 {
+        return None;
+    }
+    let start = u64::from(view[11]) << 32 | u64::from(view[10]);
+    let (bytes, _) = footprint(&description_of(resource))?;
+    Some((start, start.checked_add(bytes)?))
+}
+
 /// The texture object `view` shows: its resource, or the one standing for
 /// the placed texture it views.
 fn texture_object(view: &TitleView) -> Option<usize> {
@@ -219,22 +247,50 @@ fn texture_bytes(resource: usize) -> u64 {
 
 /// Slot `slot` of the title heap `heap` was made showing `view`, as the
 /// title wrote it or, when `seen`, by a draw or pass, spec 05 3.13 step
-/// 2: for a view heap the pick backlog changes as 3.17.1 says. The slots
-/// it made stale, for the caller to make null once it let go of the slot;
-/// none for now, as footprints are not noted yet.
+/// 2: for a view heap the pick backlog changes as 3.17.1 says, and steps 3
+/// to 5: a placed texture view not a table's lately notes its span, newer
+/// when the title wrote it, and any other view forgets the slot's. The
+/// slots it made stale, out of the backlog, for the caller to make null
+/// once it let go of the slot.
 pub fn slot_made(
     heap: &DescriptorHeap,
     slot: u32,
     view: Option<&TitleView>,
     seen: bool,
 ) -> Vec<u32> {
-    if let Some(state) = state_of(heap) {
-        state.stamps.change(
-            (slot, shows_texture(view), seen),
-            crate::frames_begun(),
-            state.queue(),
-            (None, Switches::chosen()),
-        );
+    let Some(state) = state_of(heap) else {
+        return Vec::new();
+    };
+    let frame = crate::frames_begun();
+    let switches = Switches::chosen();
+    state.stamps.change(
+        (slot, shows_texture(view), seen),
+        frame,
+        state.queue(),
+        (None, switches),
+    );
+    let span = view
+        .and_then(placed_span)
+        .filter(|_| !state.stamps.lately(slot, frame, switches));
+    let stale = {
+        let mut footprints = state
+            .footprints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((start, end)) = span {
+            footprints.note(slot, start, end, !seen)
+        } else {
+            footprints.forget(slot);
+            Vec::new()
+        }
+    };
+    if stale.iter().any(|&old| state.shadow.write(old) != Some(0)) {
+        let mut backlog = state.backlog.lock().unwrap_or_else(PoisonError::into_inner);
+        for &old in &stale {
+            backlog.remove(old);
+        }
+    }
+    {
         let buffer = view.and_then(buffer_memory).is_some();
         let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
         if buffer {
@@ -244,7 +300,7 @@ pub fn slot_made(
             buffers.changed.insert(slot);
         }
     }
-    Vec::new()
+    stale
 }
 
 /// The heap buffer pass over the title view heap `heap` on `list`, spec

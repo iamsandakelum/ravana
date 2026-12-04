@@ -32,16 +32,15 @@ fn title_heap(kind: u32, count: u32) -> *mut c_void {
 }
 
 /// A shader-resource view of a placed 2D texture of 64 by 32 texels at
-/// `address`.
+/// `address`, one level of eight-bit RGBA.
 fn placed(address: u64) -> TitleView {
     let mut resource = [0; 14];
     resource[0] = 3;
-    resource[2] = 64;
-    resource[4] = 32;
-    resource[5] = 1;
-    resource[6] = 1;
-    resource[7] = 28;
-    resource[8] = 1;
+    resource[4] = 64;
+    resource[6] = 32;
+    resource[7] = 1 | 1 << 16;
+    resource[8] = 28;
+    resource[9] = 1;
     let mut view = [0; 16];
     view[10] = u32::try_from(address & 0xFFFF_FFFF).unwrap();
     view[11] = u32::try_from(address >> 32).unwrap();
@@ -55,6 +54,29 @@ fn placed(address: u64) -> TitleView {
 /// Whether `slot` of `heap` is queued in its backlog.
 fn queued(heap: &DescriptorHeap, slot: u32) -> bool {
     state_of(heap).unwrap().backlog.lock().unwrap().queued(slot)
+}
+
+/// A placed texture written over the start of another with another size
+/// makes the older view stale, out of the backlog and handed back; a view
+/// a draw made there is left out and makes nothing stale.
+#[test]
+fn stales_older_textures() {
+    let views = title_heap(0, 16);
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let older = placed(0x4_0000_0000);
+    assert_eq!(slot_made(heap, 6, Some(&older), false).len(), 0);
+    assert!(queued(heap, 6));
+    let mut wider = placed(0x4_0000_0000);
+    if let TitleView::Placed { resource, .. } = &mut wider {
+        resource[4] = 1024;
+        resource[6] = 1024;
+    }
+    assert_eq!(slot_made(heap, 7, Some(&wider), true), Vec::<u32>::new());
+    assert_eq!(slot_made(heap, 7, Some(&wider), false), [6]);
+    assert!(!queued(heap, 6));
+    assert!(queued(heap, 7));
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
 }
 
 /// A slot the title makes showing a placed texture is queued and one
