@@ -47,6 +47,14 @@ const NEXT: &str = "the next warm builds only what is new";
 /// What a warm with nothing to build says of building again.
 const AGAIN: &str = "ravana warm --again builds them all again";
 
+/// What a warm says of an empty book: no pipeline is known until the
+/// game has made some in play.
+const EMPTY_BOOK: &str =
+    "none known yet: the game notes each one it makes as it plays, for the next warm";
+
+/// What a warm with an empty book says to do.
+const PLAY_FIRST: &str = "start the game once, then warm again";
+
 /// The name of the warm's stage that translates the shaders.
 pub(crate) const SHADERS: &str = "shaders";
 
@@ -262,7 +270,8 @@ impl Outcome {
     }
 
     /// The gauge of a warm that found nothing to build: how many of the
-    /// book's records are ready.
+    /// book's records are ready, or, with an empty book, that the game has
+    /// not yet made a pipeline Ravana could note.
     fn nothing_row(&self) -> Row {
         let mark = if self.ready() >= self.total {
             Mark::Done
@@ -274,12 +283,12 @@ impl Outcome {
         } else {
             share(self.ready(), self.total)
         };
-        Row::gauge(
-            mark,
-            "pipelines",
-            fraction,
-            vec![plain(self.part()), quiet(" ready · none to build")],
-        )
+        let words = if self.total == 0 {
+            vec![quiet(EMPTY_BOOK)]
+        } else {
+            vec![plain(self.part()), quiet(" ready · none to build")]
+        };
+        Row::gauge(mark, "pipelines", fraction, words)
     }
 
     /// The ready records of all it took in: 2,526 of 2,526.
@@ -424,7 +433,14 @@ fn nothing_sheet(outcome: &Outcome, face: &Face) -> Sheet {
             |sheet, (label, value)| sheet.label(label, value),
         )
         .block(outcome.rows())
-        .footer(vec![plain("nothing to build")], AGAIN)
+        .footer(
+            vec![plain("nothing to build")],
+            if outcome.total == 0 {
+                PLAY_FIRST
+            } else {
+                AGAIN
+            },
+        )
 }
 
 /// `ravana warm`: builds the pipelines not yet built for the game on this
@@ -791,7 +807,8 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     config.create_dir(&folder)?;
     let (marks, (done, bad)) = marks_of(&folder, &fingerprint, options.again);
     let total = book_records(&folder.join(BOOK_PIPELINES)).unwrap_or(0);
-    if (0..total).all(|record| done.contains(&record) || bad.contains(&record)) {
+    let built = (0..total).all(|record| done.contains(&record) || bad.contains(&record));
+    if built && crate::shaders::all_kept(&config.cache_dir(), gpu.as_ref()) {
         let outcome = Outcome {
             total: total as u64,
             before: (0..total).filter(|record| done.contains(record)).count() as u64,
