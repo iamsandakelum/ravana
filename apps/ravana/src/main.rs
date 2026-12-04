@@ -190,18 +190,18 @@ fn run(cli: &Cli, alone: bool) -> anyhow::Result<ExitCode> {
             cli.plain,
         ),
         Command::Census { list } => {
-            print!("{}", census::render(&config, *list)?);
+            terminal::print(&census::sheet(&config, *list)?, Stream::Output, cli.plain)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Shaders { show: None, check } => {
-            print!("{}", shaders::census(&config, *check, cli.plain)?);
+            shaders::census(&config, *check, cli.plain)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Shaders {
             show: Some(name),
             check,
         } => {
-            print!("{}", shaders::show(&config, name, *check)?);
+            shaders::show(&config, name, *check, cli.plain)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Get { what, file } => {
