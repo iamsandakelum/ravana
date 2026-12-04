@@ -17,6 +17,8 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::{GUID, Interface};
 
+use crate::list::handoff;
+use crate::list::object::List;
 use crate::object::{
     self, Answers, E_INVALIDARG, Kind, Object, S_OK, SLOTS, Table, unwritten_slots,
 };
@@ -153,6 +155,8 @@ const fn table(newer: bool) -> [*const (); SLOTS] {
     slots[slot::BEGIN_EVENT] = nothing as *const ();
     slots[slot::END_EVENT] = nothing as *const ();
     slots[in_layout(slot::TIMESTAMP_FREQUENCY, newer)] = timestamp_frequency as *const ();
+    slots[slot::EXECUTE] = execute as *const ();
+    slots[in_layout(slot::EXECUTE_X, newer)] = execute_x as *const ();
     slots[in_layout(slot::SIGNAL, newer)] = signal as *const ();
     slots[in_layout(slot::WAIT, newer)] = wait as *const ();
     slots[in_layout(slot::GET_DESC, newer)] = description as *const ();
@@ -363,4 +367,96 @@ unsafe extern "system" fn wait(this: *mut c_void, fence: *mut c_void, value: u64
         fallback::release(false);
     }
     S_OK
+}
+
+/// Whether lists submitted with no host device were said.
+static NO_HOST_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Submissions cut at waits that were logged so far.
+static CUT_SUBMISSIONS_LOGGED: AtomicU32 = AtomicU32::new(0);
+
+/// How many submissions cut at waits are logged.
+const CUT_SUBMISSIONS_TOLD: u32 = 8;
+
+/// `ExecuteCommandLists(count, lists)`, with the line off and lists cut at
+/// their waits: when the queue holds nothing, the lists before the first
+/// one cut at a wait run at once and are waited for; the rest go behind
+/// what the queue holds, part by part, each part behind its waits, and the
+/// queues release what they hold. Without a host device nothing runs, said
+/// once.
+///
+/// # Safety
+///
+/// `this` is a live queue; `lists` is null or `count` pointers, each null
+/// or a live list.
+unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *mut c_void) {
+    if lists.is_null() {
+        return;
+    }
+    let Some(host) = crate::host::made() else {
+        if !NO_HOST_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", "the title submits lists with no host device to run them");
+        }
+        return;
+    };
+    let length = usize::try_from(count).unwrap_or(0);
+    let pointers = unsafe { std::slice::from_raw_parts(lists, length) };
+    let titles: Vec<&List> = pointers
+        .iter()
+        .filter(|pointer| !pointer.is_null())
+        .map(|&pointer| unsafe { Object::<List>::state(pointer) })
+        .collect();
+    let queue = unsafe { Object::<Queue>::state(this) };
+    let holds = !queue
+        .held
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_empty();
+    let first = if holds {
+        0
+    } else {
+        titles
+            .iter()
+            .position(|list| handoff::is_cut(list))
+            .unwrap_or(titles.len())
+    };
+    if first > 0 {
+        let run = handoff::whole(&titles[..first], host);
+        if !run.is_empty() {
+            run.run(host);
+        }
+    }
+    if first < titles.len() {
+        let entries = handoff::in_parts(&titles[first..], host);
+        if CUT_SUBMISSIONS_LOGGED.fetch_add(1, Ordering::Relaxed) < CUT_SUBMISSIONS_TOLD {
+            let waits: usize = entries.iter().map(|(waits, _)| waits.len()).sum();
+            tracing::debug!(target: "d3d12", lists = titles.len() - first, parts = entries.len(), waits, "a submission goes behind its waits");
+        }
+        let mut held = queue.held.lock().unwrap_or_else(PoisonError::into_inner);
+        for (waits, run) in entries {
+            held.extend(waits.into_iter().map(Held::Memory));
+            if !run.is_empty() {
+                held.push(Held::Run(run));
+            }
+        }
+        drop(held);
+        fallback::add(this.addr());
+    }
+    fallback::release(false);
+}
+
+/// `ExecuteCommandListsX(count, lists, frame token, flags)`: as
+/// `ExecuteCommandLists`; frames are paced elsewhere.
+///
+/// # Safety
+///
+/// As [`execute`].
+unsafe extern "system" fn execute_x(
+    this: *mut c_void,
+    count: u32,
+    lists: *const *mut c_void,
+    _token: u64,
+    _flags: u32,
+) {
+    unsafe { execute(this, count, lists) };
 }

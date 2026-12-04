@@ -276,3 +276,70 @@ fn the_host_device_on_the_card() {
     assert!(!host.software(), "{}", card.name);
     check_host(&host);
 }
+
+/// A title list's method at older slot `old`, in the newer layout.
+fn list_method<F: Copy>(list: *mut c_void, old: usize) -> F {
+    unsafe { super::method(list, crate::list::methods::in_layout(old, true) * 8) }
+}
+
+/// Spec 08 3.5 at stage 0 and spec 06 3.15 on the card: a title list
+/// writes a value, waits for another, and writes a third; submitted on a
+/// queue, its part before the wait runs at once and its writes land, the
+/// part behind the wait stays held until the processor writes the value
+/// waited for and a fence's signal lets the queues release what they
+/// hold, and then its write lands.
+#[test]
+fn the_host_device_runs_title_lists_in_parts() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    if crate::host::host().is_none() {
+        return;
+    }
+    let mut words = [0_u64; 3];
+    let at = words.as_mut_ptr();
+    let base = at.expose_provenance() as u64;
+    let null = std::ptr::null_mut::<c_void>();
+    let mut queue = null;
+    let description = crate::queue::Description::default();
+    let queue_id = windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue::IID;
+    let made =
+        unsafe { crate::queue::make(description, true, &raw const queue_id, &raw mut queue) };
+    assert_eq!(made, 0);
+    let mut list = null;
+    let list_id = ID3D12GraphicsCommandList::IID;
+    let made =
+        unsafe { crate::list::object::make_list(0, true, &raw const list_id, &raw mut list) };
+    assert_eq!(made, 0);
+    let write: unsafe extern "system" fn(*mut c_void, u64, u64, u32, u32) -> i32 =
+        list_method(list, crate::list::methods::slot::WRITE_64);
+    let wait: unsafe extern "system" fn(*mut c_void, u64, u32, u64) -> i32 =
+        list_method(list, crate::list::methods::slot::WAIT_64);
+    let close: unsafe extern "system" fn(*mut c_void) -> i32 =
+        list_method(list, crate::list::methods::slot::CLOSE);
+    assert_eq!(unsafe { write(list, base, 11, 0, 0) }, 0);
+    assert_eq!(unsafe { wait(list, base + 8, 7, 5) }, 0);
+    assert_eq!(unsafe { write(list, base + 16, 13, 0, 0) }, 0);
+    assert_eq!(unsafe { close(list) }, 0);
+    let execute: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) =
+        unsafe { super::method(queue, 0x50) };
+    unsafe { execute(queue, 1, &raw const list) };
+    let read = |index: usize| unsafe { at.wrapping_add(index).read_volatile() };
+    assert_eq!((read(0), read(2)), (11, 0));
+    unsafe { at.wrapping_add(1).write_volatile(5) };
+    let mut fence = null;
+    let fence_id = ID3D12Fence::IID;
+    let made = unsafe { crate::fence::create(null, 0, 0, &raw const fence_id, &raw mut fence) };
+    assert_eq!(made, 0);
+    let signal: unsafe extern "system" fn(*mut c_void, u64) -> i32 =
+        unsafe { super::method(fence, 0x50) };
+    unsafe { signal(fence, 1) };
+    assert_eq!(read(2), 13);
+    let release = |object: *mut c_void| {
+        let call: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { super::method(object, 0x10) };
+        unsafe { call(object) }
+    };
+    assert_eq!(release(list), 0);
+    assert_eq!(release(queue), 0);
+    assert_eq!(release(fence), 0);
+}

@@ -5,7 +5,8 @@
 //! with the host lists they record into; until then they stay unwritten.
 
 use super::object::{
-    Allocator, List, QueryHeap, allocate, close, driver_hint, get_type, nothing, reset,
+    Allocator, List, QueryHeap, allocate, close, driver_hint, get_type, nothing, reset, wait_32,
+    wait_64, write_32, write_64,
 };
 use crate::object::{self, Kind, S_OK, SLOTS, Table, unwritten_slots};
 
@@ -43,6 +44,14 @@ pub mod slot {
     pub const SHADING_RATE: usize = 124;
     /// `ResetX`.
     pub const RESET_X: usize = 137;
+    /// `Write32BitValueBottomOfPipeX`.
+    pub const WRITE_32: usize = 69;
+    /// `Write64BitValueBottomOfPipeX`.
+    pub const WRITE_64: usize = 70;
+    /// `Wait32BitValueX`.
+    pub const WAIT_32: usize = 71;
+    /// `Wait64BitValueX`.
+    pub const WAIT_64: usize = 72;
 }
 
 /// The methods only the newer layout has, at their slots there.
@@ -112,6 +121,10 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[in_layout(slot::DRIVER_HINT, newer)] = driver_hint as *const ();
     slots[in_layout(slot::SHADING_RATE, newer)] = nothing as *const ();
     slots[in_layout(slot::RESET_X, newer)] = reset as *const ();
+    slots[in_layout(slot::WRITE_32, newer)] = write_32 as *const ();
+    slots[in_layout(slot::WRITE_64, newer)] = write_64 as *const ();
+    slots[in_layout(slot::WAIT_32, newer)] = wait_32 as *const ();
+    slots[in_layout(slot::WAIT_64, newer)] = wait_64 as *const ();
     if newer {
         slots[newer_only::STATE_FLUSH_HELPER] = nothing as *const ();
         slots[newer_only::ALLOCATE] = allocate as *const ();
