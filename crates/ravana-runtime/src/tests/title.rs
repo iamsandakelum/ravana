@@ -240,6 +240,7 @@ fn a_stand_in_title_is_bound_attached_and_told_of_threads() {
     );
     assert_eq!(slot, console);
     calls_reach_their_functions(base);
+    assert_eq!(notices::quiet(helpers[0].base), Ok(true));
     for helper in &helpers {
         assert!(notices::process_attach(helper));
         notices::attached(helper.clone());
@@ -255,6 +256,7 @@ fn a_stand_in_title_is_bound_attached_and_told_of_threads() {
     let detached = notices::forget(base).unwrap();
     notices::process_detach(&detached, 0);
     assert_eq!((both(base).0[0], both(base).1[0]), (1, 1));
+    assert!(notices::forget(helpers[0].base).unwrap().quiet);
 }
 
 /// Case 8.2.8: a late load names the file in any case and maps it with the

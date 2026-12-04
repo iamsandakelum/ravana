@@ -15,9 +15,12 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use ravana_platform::process::record;
 use windows::Wdk::System::Threading::{NtQueryInformationThread, ThreadQuerySetWin32StartAddress};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::GetCurrentThread;
+
+use crate::image::LoadedImage;
 
 /// `DLL_PROCESS_DETACH`.
 pub(crate) const PROCESS_DETACH: u32 = 0;
@@ -61,6 +64,10 @@ static ATTACHED: Mutex<Vec<Attached>> = Mutex::new(Vec::new());
 /// Whether the process is ending: no more thread notices.
 static EXITING: AtomicBool = AtomicBool::new(false);
 
+/// Title images that turned their thread notices off while they started,
+/// before they were attached.
+static QUIET_AT_START: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
 /// Calls `address`, an entry point or TLS callback of the image at `base`,
 /// with `reason` and `reserved`; whether it answered other than 0.
 ///
@@ -95,8 +102,17 @@ pub(crate) fn process_attach(image: &Attached) -> bool {
     tell(image, PROCESS_ATTACH, 0)
 }
 
-/// Adds `image` at the end of the attached list.
-pub(crate) fn attached(image: Attached) {
+/// Adds `image` at the end of the attached list, quiet if it asked to be
+/// while it started.
+pub(crate) fn attached(mut image: Attached) {
+    let mut asked = QUIET_AT_START
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(at) = asked.iter().position(|&base| base == image.base) {
+        asked.remove(at);
+        image.quiet = true;
+    }
+    drop(asked);
     ATTACHED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -127,21 +143,32 @@ pub(crate) fn take_all_for_exit() -> Vec<Attached> {
 
 /// `DisableThreadLibraryCalls` for the title image at `base`: refused for
 /// an image with static TLS, as Windows refuses it, else its entry point
-/// hears of no more threads.
+/// hears of no more threads, from now on or, while it is still starting,
+/// from when it is attached.
 ///
 /// # Errors
 ///
-/// A message when no attached title image is mapped at `base`.
+/// A message when no title image is mapped at `base`.
 pub(crate) fn quiet(base: usize) -> Result<bool, &'static str> {
     let mut list = ATTACHED.lock().unwrap_or_else(PoisonError::into_inner);
-    let image = list
-        .iter_mut()
-        .find(|image| image.base == base)
-        .ok_or("no title image is mapped there")?;
-    if image.static_tls {
+    if let Some(image) = list.iter_mut().find(|image| image.base == base) {
+        if image.static_tls {
+            return Ok(false);
+        }
+        image.quiet = true;
+        return Ok(true);
+    }
+    drop(list);
+    if !record::is_image(base) {
+        return Err("no title image is mapped there");
+    }
+    if LoadedImage::new(base).has_static_tls() {
         return Ok(false);
     }
-    image.quiet = true;
+    QUIET_AT_START
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(base);
     Ok(true)
 }
 
