@@ -2,9 +2,11 @@
 //! fresh one, left open for the title's next reset, put in its place. A
 //! list cut at its waits gives its parts in order, the waits before each;
 //! submitted lists become runs of PC lists done in order, each part
-//! behind the waits gathered before it. A run done gives its lists' writes
-//! when they have run, its upload memory back, and its PC lists to the
-//! pool.
+//! behind the waits gathered before it. At submission each list does what
+//! it asked of title memory and gets a lead-in list with the uploads that
+//! are due and the moves of the copies it names. A run done gives its
+//! lists' writes when they have run, its upload memory back, and its PC
+//! lists to the pool.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,7 +15,7 @@ use super::object::List;
 use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::host::Host;
-use crate::resource::copies::transition;
+use crate::resource::copies::{self, Staged, transition};
 
 /// Whether a list named twice whose second naming was dropped was said.
 static DROPPED_SAID: AtomicBool = AtomicBool::new(false);
@@ -46,13 +48,17 @@ impl Run {
         self.order.is_empty()
     }
 
-    /// Runs the lists in order on `host`'s queue and waits for them, the
-    /// copies' changes sent before them and what shaders wrote brought
-    /// back after them; then each does the writes it deferred, gives its
-    /// upload memory back and goes to the pool. A signal or event the card
-    /// refuses is logged and the submission goes on, as nothing waits for
-    /// it then.
+    /// Runs the lists in order on `host`'s queue and waits for them: each
+    /// first does what it asked of title memory, the copies' changes are
+    /// sent, each list runs behind its lead-in, and what shaders wrote is
+    /// brought back after them; then each does the writes it deferred,
+    /// gives its upload memory back and goes to the pool. A signal or event
+    /// the card refuses is logged and the submission goes on, as nothing
+    /// waits for it then.
     pub fn run(self, host: &Host) {
+        for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
+            side.host.prepare();
+        }
         let plan = crate::memory::back::before(host);
         for side in &self.sides {
             side.host.submitting();
@@ -60,7 +66,7 @@ impl Run {
         let mut leads = Vec::new();
         let mut lists = Vec::new();
         for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
-            if let Some(lead) = lead_in(host, side.host.noted()) {
+            if let Some(lead) = lead_in(host, &side.host) {
                 lists.push(lead.command_list());
                 leads.push(lead);
             }
@@ -87,24 +93,29 @@ impl Run {
     }
 }
 
-/// The lead-in list of a PC list that moves the `noted` copies, spec 03:
-/// a fresh PC list, closed, moving each copy from the state the lists
-/// submitted before it leave it in to the state this list takes it in;
-/// none when no copy moves, or, said once, when no list could be made.
-/// Each copy's tracked state is then the state this list leaves it in.
-fn lead_in(host: &Host, noted: &[Noted]) -> Option<HostList> {
-    let moves: Vec<_> = noted
+/// The lead-in list of the PC list `side`, spec 03 and spec 07 3.8: a
+/// fresh PC list, closed, recording first the uploads of the title
+/// textures `side` reads that are due, each copy moved to copy-dest for
+/// it, then moving each copy `side` names from the state the lists
+/// submitted before it leave it in to the state `side` takes it in; none
+/// when nothing is uploaded or moved, or, said once, when no list could
+/// be made. Each named copy's tracked state is then the state `side`
+/// leaves it in.
+fn lead_in(host: &Host, side: &HostList) -> Option<HostList> {
+    let staged: Vec<(&copies::Upload, Staged)> = side
+        .uploads()
         .iter()
-        .map(|noted| (noted, noted.copy.state()))
-        .filter(|&(noted, real)| real != noted.start)
+        .filter_map(|upload| copies::staged(host, upload).map(|staged| (upload, staged)))
         .collect();
-    let lead = if moves.is_empty() {
+    let noted = side.noted();
+    let lead = if staged.is_empty() && noted.iter().all(|noted| noted.copy.state() == noted.start) {
         None
     } else {
         let made = HostList::fresh(host).ok().and_then(|mut lead| {
-            for &(noted, real) in &moves {
-                transition(lead.list(), noted.copy.texture(), real, noted.start);
+            for (upload, staged) in staged {
+                copies::record_staged(&mut lead, &upload.copy, staged);
             }
+            moves(&lead, noted);
             lead.close().ok().map(|()| lead)
         });
         if made.is_none() && !LEAD_REFUSED_SAID.swap(true, Ordering::Relaxed) {
@@ -116,6 +127,17 @@ fn lead_in(host: &Host, noted: &[Noted]) -> Option<HostList> {
         noted.copy.swap_state(noted.end);
     }
     lead
+}
+
+/// Records into `lead` the move of each `noted` copy from its tracked
+/// state to the state its list takes it in, where they differ.
+fn moves(lead: &HostList, noted: &[Noted]) {
+    for noted in noted {
+        let real = noted.copy.state();
+        if real != noted.start {
+            transition(lead.list(), noted.copy.texture(), real, noted.start);
+        }
+    }
 }
 
 /// Swaps a fresh PC list, left open, for the list's current one, closing

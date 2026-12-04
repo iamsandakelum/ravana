@@ -7,14 +7,17 @@ use std::ffi::c_void;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_ROOT_SIGNATURE_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC, ID3D12CommandSignature,
-    ID3D12DescriptorHeap, ID3D12Object, ID3D12RootSignature, ID3D12RootSignatureDeserializer,
+    ID3D12DescriptorHeap, ID3D12Object, ID3D12Resource, ID3D12RootSignature,
+    ID3D12RootSignatureDeserializer,
 };
 use windows::core::{GUID, Interface};
 
 use super::{ask, method};
 use crate::descriptor::copy::{many, poured};
 use crate::descriptor::heap::{DescriptorHeap, create, follow, follow_range, gpu_table, heap_of};
-use crate::descriptor::pc::{Ring, view_format, view_sizing};
+use crate::descriptor::pc::{
+    Ring, SHADER_READ, UNORDERED_ACCESS, readable, view_format, view_sizing,
+};
 use crate::descriptor::record::{
     self, DEPTH_TAG, Named, TARGET_TAG, VIEW_TAG, size_code, size_of_code,
 };
@@ -27,10 +30,14 @@ use crate::descriptor::table::{decode, encode, released};
 use crate::descriptor::view::TitleView;
 use crate::descriptor::write::{
     TargetRecord, console_sampler, constant, depth, placed_resource, render_target, sampler,
-    shader_resource, target_record, view_at,
+    shader_resource, target_record, unordered, view_at,
 };
 use crate::descriptor::{increment, increment_size};
+use crate::list::host::{HostList, Step};
 use crate::object::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, Object, S_FALSE, S_OK};
+use crate::resource::copies::UNORDERED;
+use crate::resource::formats::ResourceDescription;
+use crate::resource::objects::create_at;
 
 /// `GetCPUDescriptorHandleForHeapStart` and the GPU one: the start.
 type Start = unsafe extern "system" fn(*mut c_void) -> usize;
@@ -875,7 +882,7 @@ fn card_sides_of_heaps() {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let mut list = crate::list::host::HostList::fresh(host).unwrap();
+    let mut list = HostList::fresh(host).unwrap();
     let first = list.take_slots(&view_card, 3).unwrap();
     assert!(first >= 1_000);
     let next = list.take_slots(&view_card, 2).unwrap();
@@ -885,4 +892,98 @@ fn card_sides_of_heaps() {
     assert_eq!(view_card.take(5), Some(first + 5));
     view_card.give_back(first + 5, 5);
     assert_eq!((release(samplers), release(views)), (0, 0));
+}
+
+/// A title resource at `address`: a buffer of `width` bytes for dimension
+/// 1, else a 2D texture of 64 by 32 texels with `flags`.
+fn resource_at(address: u64, dimension: u32, width: u64, flags: u32) -> *mut c_void {
+    let buffer = dimension == 1;
+    let description = ResourceDescription {
+        dimension,
+        width: if buffer { width } else { 64 },
+        height: if buffer { 1 } else { 32 },
+        depth_or_array: 1,
+        mips: 1,
+        format: if buffer { 0 } else { 28 },
+        samples: 1,
+        layout: u32::from(buffer),
+        flags,
+        ..ResourceDescription::default()
+    };
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            address,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// On the card, spec 06 3.6.5 at its plainest: a constant view's range
+/// and a buffer view's whole buffer are asked of one copy, joined; a
+/// shader-resource view of a texture asks for its upload and wants its
+/// copy in the shader-read states; an unordered view of another marks
+/// its copy written and wants it in unordered access; an empty slot asks
+/// nothing.
+#[test]
+fn views_made_readable() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (made, views) = heap(0, 8, 0, (0, 0));
+    assert_eq!(made, S_OK);
+    let Some(host) = crate::host::host() else {
+        assert_eq!(release(views), 0);
+        return;
+    };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let title = vec![0_u8; 8192];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let buffer = resource_at(start, 1, 8192, 0);
+    let read = resource_at(0x7740_0000_0000, 3, 0, 0);
+    let written = resource_at(0x7740_0010_0000, 3, 0, UNORDERED);
+    let handle = |slot: u32| state.handle(slot).unwrap();
+    let null = std::ptr::null_mut();
+    let words = [
+        u32::try_from(start & 0xFFFF_FFFF).unwrap(),
+        u32::try_from(start >> 32).unwrap(),
+        256,
+        0,
+    ];
+    unsafe { constant(null, &raw const words, handle(0)) };
+    unsafe { shader_resource(null, read, std::ptr::null(), handle(1)) };
+    unsafe { unordered(null, written, null, std::ptr::null(), handle(2)) };
+    unsafe { shader_resource(null, buffer, std::ptr::null(), handle(3)) };
+    let mut list = HostList::fresh(host).unwrap();
+    for slot in 0..5 {
+        readable(host, &mut list, state, slot, true);
+    }
+    let asked: Vec<(u64, u64)> = list
+        .steps()
+        .iter()
+        .filter_map(|step| match *step {
+            Step::Refresh { from, to, .. } => Some((from, to)),
+            Step::Copy { .. } => None,
+        })
+        .collect();
+    assert_eq!(asked, [(start, start + 8192)]);
+    assert_eq!(list.uploads().len(), 1);
+    let states: Vec<(u32, bool)> = list
+        .noted()
+        .iter()
+        .map(|noted| (noted.start, noted.copy.is_written()))
+        .collect();
+    assert_eq!(states, [(SHADER_READ, false), (UNORDERED_ACCESS, true)]);
+    drop(list);
+    for object in [buffer, read, written, views] {
+        assert_eq!(release(object), 0);
+    }
+    drop(title);
 }
