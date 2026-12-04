@@ -1,7 +1,7 @@
 //! A container's translation, spec 09 3.12 and 3.13: made once per
 //! container by whichever thread first needs it, normally a build worker,
 //! others waiting for it. Translations are kept on disk under the cache's
-//! `host-programs` folder, refusals too, under the fingerprint of the
+//! `shaders` folder, refusals too, under the fingerprint of the
 //! translator's build, its switches and the host it is made for, so each
 //! container is translated once until one of them changes. A translation
 //! that cannot be kept is still used. Beside the program it gives what
