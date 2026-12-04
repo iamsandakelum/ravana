@@ -247,9 +247,10 @@ fn setting_rows(screen: &Screen, parts: Parts) -> Vec<Row> {
         .collect()
 }
 
-/// What the row chosen does, or the news when there is any, as many lines
-/// as the longest of what the page's rows do takes `inner` columns wide, so
-/// the frame keeps its height as the choice moves.
+/// What the row chosen does, or the news when there is any, each line of
+/// it a row of its own so that it runs flush, as many lines as the longest
+/// of what the page's rows do takes `inner` columns wide, so the frame
+/// keeps its height as the choice moves.
 fn about_rows(screen: &Screen, inner: usize) -> Vec<Row> {
     let (chosen, texts) = abouts(screen);
     let (tone, text) = match &screen.news {
@@ -262,8 +263,15 @@ fn about_rows(screen: &Screen, inner: usize) -> Vec<Row> {
         .map(|text| panel::wrap(text, inner).len())
         .max()
         .unwrap_or(1);
-    let mut rows = vec![Row::text(vec![piece(tone, text)])];
-    let taken = panel::wrap(text, inner).len();
+    let lines = panel::wrap(text, inner);
+    let taken = lines.len();
+    let mut rows: Vec<Row> = lines
+        .into_iter()
+        .map(|line| Row::text(vec![piece(tone, line)]))
+        .collect();
+    if rows.is_empty() {
+        rows.push(Row::text(vec![piece(tone, text)]));
+    }
     rows.extend((taken..tallest).map(|_| Row::text(Vec::new())));
     rows
 }
