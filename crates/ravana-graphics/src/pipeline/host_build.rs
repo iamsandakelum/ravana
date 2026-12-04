@@ -126,6 +126,9 @@ pub struct HostPipeline {
     pub rectangles: bool,
     /// Its shaders, by stage and short hash.
     pub name: String,
+    /// The host pipeline's own hash, as the library names it: its kind,
+    /// root signature, programs and state.
+    pub key: String,
     /// Its depth, stencil, cull and blend state in one line.
     pub summary: String,
 }
@@ -303,15 +306,8 @@ fn root_signature(
     Ok((root, bytes))
 }
 
-/// The host pipeline `assembly` makes on `device`, a card that tests depth
-/// bounds when `depth_bounds`, through `library` when given; the error and
-/// why, when the device refuses it.
-fn assemble(
-    assembly: &Assembly<'_>,
-    device: &ID3D12Device,
-    depth_bounds: bool,
-    library: Option<&Library>,
-) -> Result<HostPipeline, (String, &'static str)> {
+/// The root signature's layout of `assembly` on `device`.
+fn layout_of(assembly: &Assembly<'_>, device: &ID3D12Device) -> Layout {
     let shape = assembly.shape;
     let visibilities = [
         match shape {
@@ -326,12 +322,98 @@ fn assemble(
         .zip(&assembly.stages)
         .map(|(&visibility, (_, translation))| (visibility, &translation.program))
         .collect();
-    let layout = root::layout(
+    root::layout(
         &programs,
         shape != Shape::Compute,
         root::direct(),
         anisotropic_point_mip(device),
-    );
+    )
+}
+
+/// The host pipeline's own hash for `assembly`, as [`assemble`] names it on
+/// `device`, a card that tests depth bounds when `depth_bounds`, with no
+/// pipeline made: the kind, root signature, programs and state; why there
+/// is none when the root signature does not serialize. A pipeline whose
+/// stage completing rectangles the device refuses is named without it
+/// when made, so its hash then differs.
+fn assembly_key(
+    assembly: &Assembly<'_>,
+    device: &ID3D12Device,
+    depth_bounds: bool,
+) -> Result<String, &'static str> {
+    let root = layout_of(assembly, device)
+        .serialize()
+        .map_err(|_| "a root signature the serializer refuses")?;
+    let first = assembly.stages[0].1.program.finished.container.as_slice();
+    let pixel = assembly
+        .stages
+        .get(1)
+        .map(|(_, translation)| translation.program.finished.container.as_slice());
+    let Some(state) = assembly.state else {
+        return Ok(library::name("compute", &root, &[first], &[]));
+    };
+    let state = streamed(state, depth_bounds);
+    let mut bytes = Vec::new();
+    state.canonical(&mut bytes);
+    let code: Vec<&[u8]> = [Some(first), pixel].into_iter().flatten().collect();
+    if assembly.shape == Shape::Mesh {
+        return Ok(library::name("mesh triangles", &root, &code, &bytes));
+    }
+    if state.topology == RECTANGLES
+        && let Some(geometry) = geometry_stage(first, pixel)
+    {
+        let code: Vec<&[u8]> = [Some(first), pixel, Some(geometry.as_slice())]
+            .into_iter()
+            .flatten()
+            .collect();
+        return Ok(library::name("graphics rectangles", &root, &code, &bytes));
+    }
+    Ok(library::name("graphics", &root, &code, &bytes))
+}
+
+/// The host pipeline's own hash for `record`, as making it names it, with
+/// no pipeline made, for marks a change to other programs leaves standing:
+/// its translations come from the cache or are made now.
+///
+/// # Errors
+///
+/// Returns why it has none, as [`make`] would.
+pub fn host_key(record: &Record) -> Result<String, Arc<str>> {
+    if let Some(why) = record.left_out() {
+        return Err(Arc::from(format!("never built, by choice: {why}")));
+    }
+    let (shape, first, pixel) = shape(record.stages()).map_err(Arc::from)?;
+    let Some(host) = crate::host::host() else {
+        return Err(Arc::from("no host graphics device"));
+    };
+    let state = match (shape, record.state()) {
+        (Shape::Compute, _) => None,
+        (_, Some(state)) => Some(state),
+        (_, None) => return Err(Arc::from("a graphics pipeline made without its state")),
+    };
+    let mut stages = Vec::new();
+    for shader in std::iter::once(first).chain(pixel) {
+        stages.push((Arc::clone(shader), translation::of(shader).clone()?));
+    }
+    let assembly = Assembly {
+        shape,
+        stages,
+        state,
+    };
+    assembly_key(&assembly, host.device(), host.depth_bounds()).map_err(Arc::from)
+}
+
+/// The host pipeline `assembly` makes on `device`, a card that tests depth
+/// bounds when `depth_bounds`, through `library` when given; the error and
+/// why, when the device refuses it.
+fn assemble(
+    assembly: &Assembly<'_>,
+    device: &ID3D12Device,
+    depth_bounds: bool,
+    library: Option<&Library>,
+) -> Result<HostPipeline, (String, &'static str)> {
+    let shape = assembly.shape;
+    let layout = layout_of(assembly, device);
     let (root, root_bytes) = root_signature(&layout, device)?;
     let device: ID3D12Device2 = device
         .cast()
@@ -348,13 +430,15 @@ fn assemble(
         .stages
         .get(1)
         .map(|(_, translation)| translation.as_ref());
-    let (pipeline, rectangles, state) = library::marked(samplers, || match assembly.state {
-        None => parts.compute(first).map(|pipeline| (pipeline, false, None)),
+    let (pipeline, rectangles, state, key) = library::marked(samplers, || match assembly.state {
+        None => parts
+            .compute(first)
+            .map(|(pipeline, key)| (pipeline, false, None, key)),
         Some(state) => {
             let state = streamed(state, depth_bounds);
             parts
                 .graphics(shape == Shape::Mesh, first, pixel, &state)
-                .map(|(pipeline, rectangles)| (pipeline, rectangles, Some(state)))
+                .map(|(pipeline, rectangles, key)| (pipeline, rectangles, Some(state), key))
         }
     })
     .map_err(|error| (error.message(), "a pipeline the device refuses"))?;
@@ -388,6 +472,7 @@ fn assemble(
         inputs,
         rectangles,
         name,
+        key,
         summary: state.as_ref().map_or_else(String::new, summary),
     })
 }
@@ -579,8 +664,11 @@ impl Parts<'_> {
         }
     }
 
-    /// The compute pipeline of `program`.
-    fn compute(&self, program: &Translation) -> windows::core::Result<ID3D12PipelineState> {
+    /// The compute pipeline of `program`, with the name it is kept under.
+    fn compute(
+        &self,
+        program: &Translation,
+    ) -> windows::core::Result<(ID3D12PipelineState, String)> {
         let code = &program.program.finished.container;
         let mut stream = Stream::default();
         stream.push(
@@ -590,18 +678,19 @@ impl Parts<'_> {
         stream.push(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, bytecode(code));
         let name = library::name("compute", self.root_bytes, &[code], &[]);
         self.load_or_make(&name, &mut stream)
+            .map(|made| (made, name))
     }
 
     /// The graphics pipeline of `first`, a mesh program when `mesh`, and
     /// `pixel`, with `state`; whether a geometry stage completes its
-    /// rectangles.
+    /// rectangles; and the name it is kept under.
     fn graphics(
         &self,
         mesh: bool,
         first: &Translation,
         pixel: Option<&Translation>,
         state: &GraphicsState,
-    ) -> windows::core::Result<(ID3D12PipelineState, bool)> {
+    ) -> windows::core::Result<(ID3D12PipelineState, bool, String)> {
         let first = first.program.finished.container.as_slice();
         let pixel = pixel.map(|pixel| pixel.program.finished.container.as_slice());
         let mut state_bytes = Vec::new();
@@ -612,7 +701,7 @@ impl Parts<'_> {
             let name = library::name("mesh triangles", self.root_bytes, &code, &state_bytes);
             return self
                 .load_or_make(&name, &mut stream)
-                .map(|made| (made, false));
+                .map(|made| (made, false, name));
         }
         let geometry = (state.topology == RECTANGLES)
             .then(|| geometry_stage(first, pixel))
@@ -625,7 +714,7 @@ impl Parts<'_> {
                 .collect();
             let name = library::name("graphics rectangles", self.root_bytes, &code, &state_bytes);
             match self.load_or_make(&name, &mut stream) {
-                Ok(made) => return Ok((made, true)),
+                Ok(made) => return Ok((made, true, name)),
                 Err(error) => {
                     tracing::warn!(target: "pipelines", %error, "a pipeline with the stage completing rectangles is refused: it is made without it");
                 }
@@ -635,7 +724,7 @@ impl Parts<'_> {
         let code: Vec<&[u8]> = [Some(first), pixel].into_iter().flatten().collect();
         let name = library::name("graphics", self.root_bytes, &code, &state_bytes);
         self.load_or_make(&name, &mut stream)
-            .map(|made| (made, false))
+            .map(|made| (made, false, name))
     }
 
     /// The stream of a graphics pipeline of the programs `first`,
