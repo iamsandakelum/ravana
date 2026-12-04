@@ -1,35 +1,26 @@
 //! The PC's displays and what each can show: every output of every adapter,
-//! the adapter it hangs off, its size and refresh rate now, and the refresh
-//! range its EDID gives, which is what variable refresh works within. On a
-//! laptop with a display switch the built-in panel moves between the two
-//! adapters, so the list shows which one scans the panel out.
+//! the adapter it hangs off, its size and refresh rate now, how it is
+//! wired, and the variable refresh range that counts for it, spec 15
+//! 3.8.1: the ranges its EDID gives, judged by its connector and the maker
+//! of the adapter it hangs off, as `ravana_sys::display` reads and judges
+//! them for the doctor too. On a laptop with a display switch the built-in
+//! panel moves between the two adapters, so the list shows which one scans
+//! the panel out.
 
+use ravana_sys::display::edid::{Connector, Found, Verdict};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ADAPTER_DESC1, DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput,
 };
-use windows::Win32::Graphics::Gdi::{
-    DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsW,
-};
-use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY, RegGetValueW};
+use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
 use windows::core::HSTRING;
 
-/// `EnumDisplayDevicesW`'s flag for the device interface name.
-const INTERFACE_NAME: u32 = 1;
-
-/// Bytes of a base EDID block.
-const EDID_BLOCK: usize = 128;
-
-/// The tag of an EDID display descriptor giving the range limits.
-const RANGE_LIMITS: u8 = 0xFD;
-
-/// The tag of an EDID display descriptor giving the display's name.
-const NAME: u8 = 0xFC;
-
 /// One output of an adapter, as the PC shows it now.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Display {
     /// The adapter it hangs off.
     pub adapter: String,
+    /// The PCI vendor id of that adapter.
+    pub vendor: u32,
     /// Windows' name for it, such as `\\.\DISPLAY1`.
     pub device: String,
     /// The display's own name, from its EDID.
@@ -38,8 +29,33 @@ pub struct Display {
     pub size: (u32, u32),
     /// The refresh rate now, in hertz.
     pub refresh: u32,
-    /// The lowest and highest refresh rates its EDID gives, in hertz.
+    /// How it is wired.
+    pub connector: Connector,
+    /// Every refresh range its EDID gives, strongest evidence first.
+    pub evidence: Vec<Found>,
+    /// What variable refresh it has over its connector on its adapter.
+    pub verdict: Verdict,
+    /// The lowest and highest refresh rates of the variable refresh that
+    /// counts for it, in hertz; none when none does.
     pub range: Option<(u32, u32)>,
+}
+
+impl Default for Display {
+    /// A display nothing is known of.
+    fn default() -> Self {
+        Self {
+            adapter: String::new(),
+            vendor: 0,
+            device: String::new(),
+            name: String::new(),
+            size: (0, 0),
+            refresh: 0,
+            connector: Connector::Other,
+            evidence: Vec::new(),
+            verdict: Verdict::of(&[], Connector::Other, 0),
+            range: None,
+        }
+    }
 }
 
 /// The text of a NUL-terminated UTF-16 buffer.
@@ -66,84 +82,32 @@ pub fn refresh(device: &str) -> u32 {
     }
 }
 
-/// The EDID of the monitor on display device `device`, from the registry.
-fn edid(device: &str) -> Option<Vec<u8>> {
-    let mut monitor = DISPLAY_DEVICEW {
-        cb: u32::try_from(size_of::<DISPLAY_DEVICEW>()).unwrap_or(0),
-        ..Default::default()
-    };
-    let name = HSTRING::from(device);
-    let found = unsafe { EnumDisplayDevicesW(&name, 0, &raw mut monitor, INTERFACE_NAME) };
-    if !found.as_bool() {
-        return None;
-    }
-    let interface = text(&monitor.DeviceID);
-    let mut parts = interface.split('#');
-    let (_, model, instance) = (parts.next()?, parts.next()?, parts.next()?);
-    let key = HSTRING::from(format!(
-        "SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\{model}\\{instance}\\Device Parameters"
-    ));
-    let value = HSTRING::from("EDID");
-    let mut bytes = vec![0_u8; 1024];
-    let mut size = u32::try_from(bytes.len()).unwrap_or(0);
-    let read = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            &key,
-            &value,
-            RRF_RT_REG_BINARY,
-            None,
-            Some(bytes.as_mut_ptr().cast()),
-            Some(&raw mut size),
-        )
-    };
-    if read.is_err() {
-        return None;
-    }
-    bytes.truncate(usize::try_from(size).unwrap_or(0));
-    Some(bytes)
-}
-
-/// The display's name and refresh range in base EDID block `edid`.
-fn read_edid(edid: &[u8]) -> (String, Option<(u32, u32)>) {
-    let mut name = String::new();
-    let mut range = None;
-    let Some(block) = edid.get(..EDID_BLOCK) else {
-        return (name, range);
-    };
-    for descriptor in block[54..126].as_chunks::<18>().0 {
-        if descriptor[..3] != [0, 0, 0] {
-            continue;
-        }
-        match descriptor[3] {
-            NAME => {
-                let raw: String = descriptor[5..]
-                    .iter()
-                    .take_while(|&&byte| byte != b'\n')
-                    .map(|&byte| char::from(byte))
-                    .collect();
-                raw.trim().clone_into(&mut name);
-            }
-            RANGE_LIMITS => {
-                let flags = descriptor[4];
-                let lowest = u32::from(descriptor[5]) + if flags & 3 == 3 { 255 } else { 0 };
-                let highest = u32::from(descriptor[6]) + if flags & 2 == 2 { 255 } else { 0 };
-                range = Some((lowest, highest));
-            }
-            _ => {}
-        }
-    }
-    (name, range)
-}
-
-/// The display on output `output` of adapter `adapter`.
+/// The display on output `output` of adapter `adapter`: what Windows'
+/// display configuration and the display's EDID tell of it, judged for
+/// that adapter's maker.
 fn display(adapter: &DXGI_ADAPTER_DESC1, output: &IDXGIOutput) -> Option<Display> {
     let desc: DXGI_OUTPUT_DESC = unsafe { output.GetDesc() }.ok()?;
     let device = text(&desc.DeviceName);
     let area = desc.DesktopCoordinates;
-    let (name, range) = edid(&device).map_or((String::new(), None), |bytes| read_edid(&bytes));
+    let target = ravana_sys::display::target(&device, "");
+    let vendor = adapter.VendorId;
+    let evidence = target
+        .as_ref()
+        .map_or_else(Vec::new, ravana_sys::display::Target::evidence);
+    let connector = target
+        .as_ref()
+        .map_or(Connector::Other, ravana_sys::display::Target::connector);
+    let verdict = Verdict::of(&evidence, connector, vendor);
+    let name = target.map_or_else(String::new, |target| {
+        target
+            .edid
+            .map(|edid| edid.name)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(target.name)
+    });
     Some(Display {
         adapter: text(&adapter.Description),
+        vendor,
         refresh: refresh(&device),
         device,
         name,
@@ -151,7 +115,10 @@ fn display(adapter: &DXGI_ADAPTER_DESC1, output: &IDXGIOutput) -> Option<Display
             u32::try_from(area.right - area.left).unwrap_or(0),
             u32::try_from(area.bottom - area.top).unwrap_or(0),
         ),
-        range,
+        connector,
+        range: verdict.variable.map(|found| found.range),
+        evidence,
+        verdict,
     })
 }
 
@@ -181,18 +148,34 @@ fn outputs(adapter: &IDXGIAdapter1) -> Vec<IDXGIOutput> {
         .collect()
 }
 
-/// Logs every display `factory` sees.
+/// The words of a range and its evidence, such as `48-240 Adaptive-Sync`.
+pub fn said(found: &Found) -> String {
+    format!(
+        "{}-{} {}",
+        found.range.0,
+        found.range.1,
+        found.evidence.words()
+    )
+}
+
+/// Logs every display `factory` sees, with what its EDID gives and what
+/// counts over its connector on its adapter.
 pub fn log(factory: &IDXGIFactory1) {
     for screen in displays(factory) {
+        let evidence: Vec<String> = screen.evidence.iter().map(said).collect();
         tracing::info!(
             target: "d3d12",
             adapter = screen.adapter,
+            vendor = format_args!("{:#06x}", screen.vendor),
             device = screen.device,
             name = screen.name,
             width = screen.size.0,
             height = screen.size.1,
             refresh_hz = screen.refresh,
-            variable_hz = ?screen.range.map(|(lowest, highest)| format!("{lowest}-{highest}")),
+            connector = screen.connector.words(),
+            edid = evidence.join(", "),
+            variable = ?screen.verdict.variable.as_ref().map(said),
+            advice = screen.verdict.words().unwrap_or_default(),
             "a display"
         );
     }
@@ -207,22 +190,17 @@ pub fn named(factory: &IDXGIFactory1, device: &str) -> Option<Display> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_edid;
+    use ravana_sys::display::edid::{Evidence, Found};
 
-    /// A panel's name and its refresh range come out of its EDID, the range
-    /// past 255 Hz too.
+    use super::said;
+
+    /// A range is said with its evidence.
     #[test]
-    fn reads_edids() {
-        let mut edid = vec![0_u8; 128];
-        edid[72..90].copy_from_slice(&[
-            0, 0, 0, 0xFD, 0x0C, 0x30, 0xF0, 0xB1, 0xB1, 0x76, 1, 10, 32, 32, 32, 32, 32, 32,
-        ]);
-        edid[90..108].copy_from_slice(&[
-            0, 0, 0, 0xFC, 0, b'N', b'E', b'1', b'6', b'0', b'\n', 32, 32, 32, 32, 32, 32, 32,
-        ]);
-        assert_eq!(read_edid(&edid), (String::from("NE160"), Some((48, 240))));
-        edid[72 + 4] = 2;
-        edid[72 + 6] = 0x2D;
-        assert_eq!(read_edid(&edid).1, Some((48, 300)));
+    fn says_ranges() {
+        let found = Found {
+            evidence: Evidence::AdaptiveSync,
+            range: (48, 240),
+        };
+        assert_eq!(said(&found), "48-240 Adaptive-Sync");
     }
 }

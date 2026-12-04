@@ -3,7 +3,8 @@
 use std::ffi::c_void;
 
 use windows::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegGetValueW,
+    HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ,
+    RegGetValueW,
 };
 use windows::core::PCWSTR;
 
@@ -114,6 +115,46 @@ pub fn read_strings(subkey: &str, name: &str) -> Option<Vec<String>> {
             .map(String::from_utf16_lossy)
             .collect(),
     )
+}
+
+/// The bytes of binary value `name` under `HKEY_LOCAL_MACHINE\<subkey>`, or
+/// `None` when the key or value is missing or of another type.
+pub(crate) fn read_binary(subkey: &str, name: &str) -> Option<Vec<u8>> {
+    let subkey = to_wide(subkey);
+    let name = to_wide(name);
+    let mut size = 0_u32;
+    let probe = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_BINARY,
+            None,
+            None,
+            Some(&raw mut size),
+        )
+    };
+    if probe.is_err() {
+        return None;
+    }
+    let mut buffer = vec![0_u8; usize::try_from(size).ok()?];
+    let data = buffer.as_mut_ptr().cast::<c_void>();
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(data),
+            Some(&raw mut size),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    buffer.truncate(usize::try_from(size).ok()?);
+    Some(buffer)
 }
 
 #[cfg(test)]
