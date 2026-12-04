@@ -9,6 +9,7 @@ publish.workspace = true
 authors.workspace = true
 
 [dependencies]
+ravana-audio.workspace = true
 ravana-core.workspace = true
 ravana-formats.workspace = true
 ravana-sys.workspace = true

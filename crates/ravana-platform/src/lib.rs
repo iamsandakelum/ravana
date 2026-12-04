@@ -5,10 +5,12 @@
 //! persistent local storage, the console's memory manager, DirectStorage,
 //! the game runtime's areas, the title's life cycle and window, the
 //! network guard, the GUID calls, the media source resolver's guard, the
-//! graphics entry points and the registry's console model.
+//! graphics entry points, the registry's console model, and the audio
+//! modules main's audio crate serves.
 //!
 //! Part of the fresh runtime, which is being written.
 
+pub mod audio;
 pub mod com;
 pub mod d3d12x;
 pub mod diag;

@@ -1,23 +1,290 @@
-//! The fresh runtime library, while it is written. The prepared game
-//! executable imports [`rv_bootstrap`] and enters through it, as it does
-//! the runtime the game has run on so far; until the fresh runtime can run
-//! the game, it says so and ends the process. The launcher picks it with
-//! `RAVANA_RUNTIME=fresh`.
+//! The fresh runtime library. The prepared game executable imports
+//! [`rv_bootstrap`] and enters through it, as the launcher picks with
+//! `RAVANA_RUNTIME=fresh`. The runtime first keeps address space below
+//! 4 GiB for the title's 32-bit requests, before the graphics driver and
+//! its libraries can take it; then it finds the title's record and drives,
+//! puts its fault handlers and hooks in place, maps and binds the title's
+//! own libraries and its executable through the platform's table, writes
+//! the changes the run asks for over the executable, attaches the
+//! libraries and runs the executable's TLS callbacks, then calls its entry
+//! point. Threads are told to the title's images as they start, by main's
+//! rule, and as they end; the title's own exit detaches them.
 
-use std::io::Write as _;
+mod bind;
+mod changes;
+mod cpu;
+mod crash;
+mod exit;
+mod image;
+mod libraries;
+mod lock;
+mod notices;
+mod output;
+mod stacks;
+mod stubs;
+mod watchdog;
 
-/// What the fresh runtime says while it cannot run the game.
-const NOT_READY: &str = "the fresh runtime cannot run the game yet";
+#[cfg(test)]
+mod tests;
 
-/// The exit code the process ends with while the fresh runtime cannot run
-/// the game.
-const NOT_READY_CODE: i32 = 2;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-/// Entry of the prepared game executable: says the fresh runtime cannot
-/// run the game yet, on standard error, which the launcher keeps in the
-/// run's log, and ends the process.
+use ravana_core::Console;
+use ravana_core::logging::{Lines, LogOptions};
+use ravana_core::relay;
+use ravana_core::switches::Text;
+use ravana_platform::files::drives::{self, Access};
+use ravana_platform::process::{manifest, record};
+use ravana_platform::{lifecycle, loader, window};
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::ExitProcess;
+
+use crate::image::LoadedImage;
+use crate::libraries::Places;
+use crate::notices::Attached;
+use crate::stubs::Policy;
+
+/// How long the launcher's relay is given to take the last lines before
+/// the process ends.
+const RELAY_DEADLINE: Duration = Duration::from_millis(500);
+
+/// The exit code of a start that failed.
+const FAILED: u32 = 1;
+
+/// The console to imitate, by its key.
+static CONSOLE: Text = Text::new("RAVANA_CONSOLE");
+
+/// The game's build, the hash of its executable, as the launcher found it.
+static BUILD: Text = Text::new("RAVANA_BUILD");
+
+/// Entry of the prepared game executable: runs the title and ends the
+/// process with its exit code.
 #[unsafe(no_mangle)]
 pub extern "system" fn rv_bootstrap() -> u32 {
-    let _ = writeln!(std::io::stderr(), "{NOT_READY}");
-    std::process::exit(NOT_READY_CODE)
+    let code = bootstrap().unwrap_or_else(|message| {
+        tracing::error!(target: "host", "the title cannot start: {message}");
+        FAILED
+    });
+    relay::flush(RELAY_DEADLINE);
+    unsafe { ExitProcess(code) }
+}
+
+/// The runtime library's own notices from Windows: a thread's start or
+/// end is told to the title's images.
+#[unsafe(no_mangle)]
+pub extern "system" fn DllMain(_module: HMODULE, reason: u32, _reserved: *mut c_void) -> i32 {
+    notices::thread(reason);
+    1
+}
+
+/// Starts logging to the file the launcher named, if any, and to the
+/// launcher's live panel through the pipe it handed down, else to the
+/// console.
+fn init_logging() {
+    let start = Instant::now();
+    let file = std::env::var_os("RAVANA_LOG_FILE").map(PathBuf::from);
+    let lines = match std::env::var(relay::ENV) {
+        Ok(value) => value
+            .parse()
+            .ok()
+            .and_then(ravana_sys::process::inherited_pipe)
+            .and_then(|pipe| relay::start(pipe, start))
+            .map_or(Lines::Nowhere, Lines::Relay),
+        Err(_) => Lines::Console,
+    };
+    let _ = ravana_core::logging::init(&LogOptions {
+        default_filter: "info",
+        file: file.as_deref(),
+        lines,
+        start,
+    });
+}
+
+/// The game folder and Ravana's home, as the launcher named them.
+///
+/// # Errors
+///
+/// A message when the launcher named either not.
+fn folders() -> Result<(PathBuf, PathBuf), String> {
+    let game = std::env::var_os("RAVANA_GAME_DIR")
+        .map(PathBuf::from)
+        .ok_or("RAVANA_GAME_DIR does not say where the game is")?;
+    let home = std::env::var_os("RAVANA_HOME")
+        .map(PathBuf::from)
+        .ok_or("RAVANA_HOME does not say where Ravana's home is")?;
+    Ok((game, home))
+}
+
+/// The console the launcher asked to imitate; a Series X unless it named
+/// another.
+fn console() -> Console {
+    CONSOLE
+        .get()
+        .and_then(|key| key.parse::<Console>().ok())
+        .unwrap_or_default()
+}
+
+/// The title's record from `MicrosoftGame.config` in `game`, its storage
+/// folder made under `RAVANA_SAVES`, or else under the home's data folder.
+///
+/// # Errors
+///
+/// A message when the storage folder cannot be made.
+fn title_record(game: &Path, home: &Path) -> Result<record::Record, String> {
+    let text = libraries::find(game, "MicrosoftGame.config")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    let read = manifest::read(&text);
+    let root = record::data_root(std::env::var_os("RAVANA_SAVES"), &home.join("data"));
+    let storage = record::storage_folder(&root, read.title_id);
+    std::fs::create_dir_all(&storage)
+        .map_err(|error| format!("{} cannot be made: {error}", storage.display()))?;
+    tracing::info!(target: "host", title = format_args!("{:08X}", read.title_id), storage = %storage.display(), "the title's record is read");
+    Ok(record::Record {
+        title_id: read.title_id,
+        store_id: read.store_id,
+        storage,
+        quota: read.quota,
+    })
+}
+
+/// Mounts the game folder as `G:`, read only, and a scratch folder of the
+/// home's cache as `T:`.
+///
+/// # Errors
+///
+/// A message when the scratch folder cannot be made.
+fn mount(game: &Path, home: &Path) -> Result<(), String> {
+    drives::mount_at('G', game, Access::ReadOnly);
+    let temp = home.join("cache").join("temp");
+    ravana_core::guard::create_dir_guarded(&temp, Some(game))
+        .map_err(|error| format!("{} cannot be made: {error}", temp.display()))?;
+    drives::mount_at('T', &temp, Access::Writable);
+    Ok(())
+}
+
+/// Puts the fault handlers in the order the plan gives (the write
+/// tracking first, the instruction emulation next, the crash reporter
+/// last) and the platform's hooks into the runtime.
+fn install_handlers(home: &Path) {
+    crash::install(home.join("logs").join("crashes.log"));
+    cpu::install();
+    ravana_watch::fault::install();
+    ravana_sys::probe::install();
+    loader::install(loader::Hooks {
+        stop_thread_notices: |base| notices::quiet(base).unwrap_or(false),
+        title_output: crash::title_output,
+        crash_note: crash::note,
+        crash: crash::unhandled,
+    });
+}
+
+/// The folder the prepared executable was started from, where the
+/// launcher prepares the title's libraries too.
+///
+/// # Errors
+///
+/// A message when Windows does not say.
+fn images_folder() -> Result<PathBuf, String> {
+    let own = std::env::current_exe().map_err(|error| error.to_string())?;
+    own.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| String::from("the prepared executable has no folder"))
+}
+
+/// The notice record of the executable `image`.
+///
+/// # Errors
+///
+/// A message when its TLS callbacks cannot be read.
+fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<Attached, String> {
+    Ok(Attached {
+        name: String::from("the executable"),
+        base: image.base_address(),
+        span: image.span(),
+        dll: false,
+        entry: None,
+        callbacks: image.tls_callbacks(boot)?,
+        static_tls: image.has_static_tls(),
+        quiet: false,
+    })
+}
+
+/// Runs the title; its exit code.
+///
+/// # Errors
+///
+/// A message when the title's images cannot be read, mapped, bound or
+/// started.
+fn bootstrap() -> Result<u32, String> {
+    init_logging();
+    ravana_platform::xmem::low::keep();
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        return Err(String::from(
+            "the game's code needs AVX2, which this processor does not have",
+        ));
+    }
+    lifecycle::wait_for_the_one_replaced();
+    let (game, home) = folders()?;
+    let console = console();
+    ravana_platform::xmem::budget::set_console(console);
+    let module = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
+    let image = LoadedImage::new(module.0.addr());
+    let boot = image.boot_record()?;
+    if boot.entry == 0 {
+        return Err(String::from("the title's executable has no entry point"));
+    }
+    let own = std::env::current_exe().map_err(|error| error.to_string())?;
+    let original = game.join(own.file_name().unwrap_or_default());
+    record::note_main_image(image.base_address(), &original);
+    record::set_record(title_record(&game, &home)?);
+    mount(&game, &home)?;
+    install_handlers(&home);
+    lifecycle::watch_console();
+    window::on_window(ravana_input::use_window);
+    window::on_window_message(ravana_input::window_message);
+    let places = Places {
+        game: game.clone(),
+        images: images_folder()?,
+        policy: Policy::Trap,
+    };
+    tracing::info!(target: "host", base = format_args!("{:#x}", image.base_address()), "the title's executable is mapped; its libraries are next");
+    let libraries = libraries::load(&places, image)?;
+    let absent = libraries::missing(image)?;
+    if !absent.is_empty() {
+        return Err(format!(
+            "{} lacks {}, which the title's executable needs; every file of the game's package belongs there",
+            game.display(),
+            absent.join(", ")
+        ));
+    }
+    let report = bind::bind(image, boot.imports, &libraries::mapped(), places.policy)?;
+    tracing::info!(target: "imports", ravana = report.ravana, pc = report.host, game = report.game, missing = report.missing, "the executable's imports are bound");
+    ravana_input::install(image.base_address(), BUILD.get());
+    ravana_prompts::install(image.base_address(), BUILD.get());
+    output::apply(image, console);
+    changes::write_sites(image);
+    changes::frame_rate(image);
+    watchdog::quiet(image);
+    let paced = ravana_platform::process::pace::pace();
+    tracing::info!(target: "host", ?paced, "the process's pace");
+    libraries::hook_late_loads(places);
+    stacks::schedule();
+    exit::register();
+    for library in libraries {
+        if !notices::process_attach(&library) {
+            return Err(format!("{} refused to start", library.name));
+        }
+        notices::attached(library);
+    }
+    let main = executable(image, &boot)?;
+    notices::process_attach(&main);
+    notices::attached(main);
+    tracing::info!(target: "host", "the title starts");
+    let entry = image.address(boot.entry);
+    let start = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn() -> u32>(entry) };
+    Ok(unsafe { start() })
 }
