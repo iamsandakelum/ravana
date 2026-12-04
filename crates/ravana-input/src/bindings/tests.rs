@@ -366,6 +366,34 @@ fn changes_are_counted() {
     assert_eq!(built("").changes(), 0);
 }
 
+/// The table keeps which actions `[controls]` changed: the action the
+/// file names, in the layer it names, and not the layers inheriting it.
+#[test]
+fn changes_are_kept() {
+    let table = built("[controls.on_foot]\njump = [\"Space\", \"Mouse4\"]\n");
+    let number = |layer: Layer, name: &str| {
+        table
+            .actions(layer)
+            .iter()
+            .position(|action| action.name == name)
+            .unwrap()
+    };
+    let jump = number(Layer::OnFoot, "jump");
+    assert!(table.changed(Layer::OnFoot, jump));
+    assert!(!table.changed(Layer::OnFoot, number(Layer::OnFoot, "sprint")));
+    assert!(!table.changed(Layer::Passenger, number(Layer::Passenger, "jump")));
+    assert_eq!(
+        table.bound(Layer::Passenger, number(Layer::Passenger, "jump")),
+        [key("Space"), key("Mouse4")]
+    );
+    assert!(!table.changed(Layer::OnFoot, 1_000));
+    let defaults = built("");
+    assert!(
+        (0..defaults.actions(Layer::OnFoot).len())
+            .all(|action| !defaults.changed(Layer::OnFoot, action))
+    );
+}
+
 /// I1 holds for tables built from random changes, whenever they build.
 #[test]
 fn random_changes_stay_sound() {

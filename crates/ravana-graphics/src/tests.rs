@@ -17,6 +17,7 @@ mod pages;
 mod pipeline;
 mod queue;
 mod resource;
+mod steps;
 mod targets;
 mod values;
 mod xg;

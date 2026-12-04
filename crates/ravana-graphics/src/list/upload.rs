@@ -1,13 +1,15 @@
 //! Upload memory for `AllocateFromCommandAllocatorX`: blocks of 64 KiB
 //! from arenas of 4 MiB reserved between 4 GiB and 2^37, committed,
 //! write-watched and zeroed, kept for the process; a request of more than
-//! an arena gets one of its own. Freed blocks are taken again, zeroed on
-//! the way. The console's GPU addresses have 40 bits and translated
-//! programs that read by address have no more: memory above 2^40 was read
-//! at another address, as zeros. `RAVANA_UPLOAD_LOW=0` takes the process
-//! heap's memory instead.
+//! an arena gets one of its own, taken again by a later request it holds
+//! once given back. Freed blocks are taken again, zeroed on the way. Every
+//! arena is registered with the copies of title memory as a buffer covering
+//! all of it, so the card sees what the title writes there through its
+//! copy, the same copy for an address for good. The console's GPU
+//! addresses have 40 bits and translated programs that read by address
+//! have no more: memory above 2^40 was read at another address, as zeros.
+//! `RAVANA_UPLOAD_LOW=0` takes the process heap's memory instead.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use ravana_core::switches::{Flag, Rule};
@@ -37,9 +39,6 @@ static UPLOAD_LOW: Flag = Flag::new("RAVANA_UPLOAD_LOW", Rule::OnUnlessZero);
 /// The arenas, each its first byte, its bytes and its blocks taken, one
 /// bit each.
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
-
-/// Whether the missing card side of upload memory was said.
-static CARD_SIDE_SAID: AtomicBool = AtomicBool::new(false);
 
 /// An arena of upload memory.
 #[derive(Debug, Clone, Copy)]
@@ -77,7 +76,8 @@ pub fn free_run(taken: u64, count: u32) -> Option<u32> {
 }
 
 /// A new arena of `bytes` (a multiple of 64 KiB) where upload memory may
-/// lie; the first says the card does not see it yet.
+/// lie, registered with the copies of title memory as a buffer covering
+/// all of it, keyed by its first byte.
 fn reserve(bytes: usize) -> Option<usize> {
     let placement = if UPLOAD_LOW.on() {
         Placement {
@@ -90,9 +90,7 @@ fn reserve(bytes: usize) -> Option<usize> {
         Placement::ANYWHERE
     };
     let start = vm::allocate(None, bytes, RESERVE_COMMIT_WATCHED, READ_WRITE, placement).ok()?;
-    if !CARD_SIDE_SAID.swap(true, Ordering::Relaxed) {
-        tracing::warn!(target: "d3d12", "the card's side of title memory is not written yet: the card does not see lists' upload memory");
-    }
+    crate::memory::table::register(start as u64, bytes as u64, start);
     Some(start)
 }
 
@@ -102,6 +100,18 @@ pub fn take(bytes: usize) -> Option<Blocks> {
     let length = bytes.max(1).checked_next_multiple_of(BLOCK)?;
     let mut arenas = ARENAS.lock().unwrap_or_else(PoisonError::into_inner);
     if length > ARENA {
+        if let Some(arena) = arenas
+            .iter_mut()
+            .find(|arena| arena.bytes != ARENA && arena.bytes >= length && arena.taken == 0)
+        {
+            arena.taken = u64::MAX;
+            let bytes = std::ptr::with_exposed_provenance_mut::<u8>(arena.start);
+            unsafe { std::ptr::write_bytes(bytes, 0, length) };
+            return Some(Blocks {
+                start: arena.start,
+                bytes: length,
+            });
+        }
         let start = reserve(length)?;
         arenas.push(Arena {
             start,
