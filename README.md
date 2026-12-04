@@ -82,13 +82,11 @@ game's own code on your PC.
 > it was made for the PC.
 >
 > If Ravana matters to you and you recognise the work behind it, please
-> **[sponsor it on GitHub](https://github.com/sponsors/iamsandakelum)** and
-> **[give it a star](https://github.com/iamsandakelum/ravana)**. Every sponsor and
-> every star keeps one person's project going.
+> **[give it a star](https://github.com/iamsandakelum/ravana)**. Every star keeps
+> one person's project going.
 
 <div align="center">
 
-<a href="https://github.com/sponsors/iamsandakelum"><img alt="Sponsor Ravana on GitHub" src="https://img.shields.io/badge/sponsor-Ravana-DB61A2?style=for-the-badge&logo=githubsponsors&logoColor=white"></a>
 <a href="https://github.com/iamsandakelum/ravana"><img alt="Star Ravana on GitHub" src="https://img.shields.io/github/stars/iamsandakelum/ravana?style=for-the-badge&logo=github&label=star%20ravana&color=E3B341"></a>
 
 </div>
@@ -103,10 +101,9 @@ game's own code on your PC.
 >
 > A new runtime is being built to play the story at a steady 30 frames per second,
 > with less memory and no stutter. It already runs the game through a five-minute
-> test at the game's own 30 frames per second without a crash, but it shows
-> nothing on screen yet: the window stays black until the last parts of the
-> game's drawing on the graphics card are written, which is the work in progress
-> now. [Status](#status) lists exactly what works.
+> test at the game's own 30 frames per second without a crash, and it now draws
+> the game's menus and plays the intro video. Loading into the story on it is
+> what is being fixed now. [Status](#status) lists exactly what works.
 
 > [!NOTE]
 > Ravana contains no game files and never will. You need your own legally
@@ -326,12 +323,17 @@ whether the tables are in place.
 
 ### 4. Run the game
 
-Double-click `ravana.exe` in your dump's folder. In a terminal, `ravana` with no
-command does the same as `ravana run`:
+Double-click `ravana.exe` in your dump's folder, or type `ravana` in a terminal
+there. The launch screen shows your graphics card, display, game and saves, then
+every setting with what it comes to on your PC. Enter starts the game with the
+settings shown, your last start's or the ones chosen for your PC the first time;
+Esc closes, S opens the saves page and L the log page. Each change is saved to
+`ravana.toml` as you make it. `ravana run` starts the game at once:
 
 ```powershell
-.\ravana.exe                                       # in the dump's folder
-.\ravana.exe --game-dir "D:\Games\MyDump" run      # anywhere else
+.\ravana.exe                                       # the launch screen
+.\ravana.exe run                                   # straight into the game
+.\ravana.exe --game-dir "D:\Games\MyDump" run      # from anywhere else
 ```
 
 Started by a double-click, its window stays open after an error or a crash,
@@ -913,7 +915,7 @@ no stutter. `ravana run` does not use it by default yet.
   - [x] 25,682 of the 25,694 programs it takes are translated
   - [x] Every translated program passes Microsoft's validator, except 71 mesh programs whose output is larger than the validator's 32 KiB limit for mesh programs
   - [ ] The last 12 programs (in progress)
-- [ ] **Graphics** ← being built; nothing is drawn on screen yet
+- [ ] **Graphics** ← being built; it draws the game's menus and the intro video, and the story's load is next
   - [x] Device, queues, fences and command lists
   - [x] The game's memory copied for the card, refreshed with only what the game wrote since
   - [x] Descriptor heaps on the card, with render-target, depth and buffer views
@@ -931,9 +933,10 @@ no stutter. `ravana run` does not use it by default yet.
 - [x] Single-file build (`cargo xtask dist`)
 - [x] Optional downloads with signature and hash checks (`ravana get`)
 - [ ] Every screen of `ravana.exe` in the live panel's look
-  - [x] `ravana doctor`, `ravana paths`, `ravana controls`, `ravana get` and the error screens
-  - [ ] The warm-up panel, the run's log view (<kbd>L</kbd> switches between warnings only and every line), `ravana census`, `ravana shaders` and the help (in progress)
-- [ ] A launch screen when you double-click `ravana.exe`, with Ravana's settings and your saves (in progress)
+  - [x] `ravana doctor`, `ravana paths`, `ravana controls`, `ravana get`, `ravana census`, `ravana shaders` and the error screens
+  - [x] The warm-up panel, and the run's log view: <kbd>L</kbd> switches between warnings only and every line, and a warning that repeats shows once with its count
+  - [ ] The help (in progress)
+- [x] A launch screen when you double-click `ravana.exe` or type `ravana`: Ravana's settings, your saves and your logs
 
 **What comes after**
 - [ ] The first picture on the new runtime: the start screen
@@ -1114,7 +1117,7 @@ Finally it runs the game's start-up code as normal.
 | `crates/ravana-shader` | The console GPU's shaders: archives, containers, native programs, machine code decoder and disassembler; the first runtime's translator, writing PC programs as DXIL | Translates every program |
 | `crates/ravana-runtime` | The new runtime's library inside the game's process: binds the game's imports, loads its libraries and starts it | Runs the game; not used by `ravana run` by default yet |
 | `crates/ravana-platform` | The new runtime's console services: memory manager, drives and files, DirectStorage, sound, the game runtime's services, window, network guard | Runs the game through a five-minute test at 30 frames per second |
-| `crates/ravana-graphics` | The new runtime's console Direct3D 12 on the PC's: copies of the game's memory, descriptors, lists and draws, textures, pipelines, the picture | Being built; nothing on screen yet |
+| `crates/ravana-graphics` | The new runtime's console Direct3D 12 on the PC's: copies of the game's memory, descriptors, lists and draws, textures, pipelines, the picture | Being built; draws the menus and the intro |
 | `crates/ravana-programs` | The new shader translator: console GPU programs lowered from 64-lane to 32-lane waves and written as DXIL | 25,682 of 25,694 programs |
 | `crates/ravana-watch` | What the game writes to its memory, and when, so the card's copies stay current | Working |
 | `crates/ravana-input` | The console's input system: controllers through XInput, and the keyboard and mouse placed on the game's own actions, situation by situation | Working; one-to-one aim next |
