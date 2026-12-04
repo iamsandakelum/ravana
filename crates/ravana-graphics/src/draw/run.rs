@@ -435,8 +435,12 @@ impl Heaps for CardHeaps<'_> {
         first.checked_mul(DESCRIPTOR_BYTES)
     }
 
-    fn strides(&mut self) -> Option<u64> {
-        self.view_heap()?.1.strides()
+    fn strides(&mut self, sweep: bool) -> Option<u64> {
+        let (heap, pc) = self.view_heap()?;
+        if sweep {
+            heap_pass::buffer_pass(self.host, self.list, heap);
+        }
+        pc.strides()
     }
 
     fn memory(&mut self, inputs: &ReadyInputs<'_>) -> Option<Ready> {

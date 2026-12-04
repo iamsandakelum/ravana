@@ -9,9 +9,14 @@
 //! decided at submission, within its time and bytes; it looks again at
 //! 4, 12, 40, 120 and 400 frames for memory the title fills later, and is
 //! done after the last look. `RAVANA_QUEUE_HOST_TEXTURES=0` queues only
-//! textures the title fills itself.
+//! textures the title fills itself. The slots showing buffer views are
+//! kept too, for the heap buffer pass a shader picking buffers by index
+//! asks for once a frame: it looks at a sixteenth of them in turn, and at
+//! those made since, for the copy of title memory each reads, and asks
+//! the list for every range it knows, joined by copy, to be brought up to
+//! date; `RAVANA_HEAP_SPREAD=0` looks at all of them every time.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -28,13 +33,14 @@ use crate::descriptor::view::TitleView;
 use crate::descriptor::write::view_at;
 use crate::host::Host;
 use crate::list::host::HostList;
+use crate::memory::copy::Copy as TitleCopy;
 use crate::object::Object;
 use crate::resource::copies::{
     self, DEPTH_STENCIL, PcTexture, RENDER_TARGET, UNORDERED, host_flags,
 };
 use crate::resource::formats::footprint;
 use crate::resource::objects::{buffer_memory_at, description_at};
-use crate::resource::placed::placed_texture;
+use crate::resource::placed::{description_of, placed_texture};
 
 /// Queues textures the card writes too: `RAVANA_QUEUE_HOST_TEXTURES`, on
 /// unless 0.
@@ -42,6 +48,13 @@ static QUEUE_HOST_TEXTURES: Flag = Flag::new("RAVANA_QUEUE_HOST_TEXTURES", Rule:
 
 /// Whether a bake is running, which takes more due slots.
 static BAKING: AtomicBool = AtomicBool::new(false);
+
+/// Spreads the buffer pass's looks over passes: `RAVANA_HEAP_SPREAD`, on
+/// unless 0.
+static HEAP_SPREAD: Flag = Flag::new("RAVANA_HEAP_SPREAD", Rule::OnUnlessZero);
+
+/// The parts the buffer slots are looked at in, one a pass.
+const SPREAD_PARTS: u32 = 16;
 
 /// The frames after a look the next is due, in turn; the last look ends
 /// the slot's watch.
@@ -53,6 +66,24 @@ const MOST_DUE: usize = 4096;
 /// The due slots a pass takes at most while a bake runs.
 const MOST_DUE_BAKING: usize = 65_536;
 
+/// A range of title memory and the copy holding it.
+type Range = (Arc<TitleCopy>, u64, u64);
+
+/// The buffer slots of a view heap and what the buffer pass learnt.
+#[derive(Debug, Default)]
+struct BufferSlots {
+    /// The slots showing buffer views.
+    all: BTreeSet<u32>,
+    /// The slots made since the last pass that show buffer views or did.
+    changed: BTreeSet<u32>,
+    /// The copy and range of title memory each slot looked at reads.
+    ranges: HashMap<u32, Range>,
+    /// The passes run.
+    passes: u32,
+    /// The frame of the last pass.
+    frame: Option<u64>,
+}
+
 /// What the passes keep for one title view heap.
 #[derive(Debug)]
 pub struct HeapState {
@@ -62,6 +93,8 @@ pub struct HeapState {
     pub shadow: Arc<Shadow>,
     /// Its table stamps.
     pub stamps: Stamps,
+    /// Its buffer slots.
+    buffers: Mutex<BufferSlots>,
 }
 
 impl HeapState {
@@ -72,6 +105,7 @@ impl HeapState {
             backlog: Mutex::new(Backlog::new(Arc::clone(&shadow))),
             shadow,
             stamps: Stamps::new(slots),
+            buffers: Mutex::new(BufferSlots::default()),
         }
     }
 
@@ -147,6 +181,22 @@ fn shows_texture(view: Option<&TitleView>) -> bool {
     }
 }
 
+/// The title memory the buffer view `view` reads, as the binder readies
+/// it: the whole buffer object, or the placed buffer's address and width;
+/// none for any other view.
+fn buffer_memory(view: &TitleView) -> Option<(u64, u64)> {
+    match view {
+        TitleView::Resource { resource, .. } | TitleView::Unordered { resource, .. } => unsafe {
+            buffer_memory_at(*resource)
+        },
+        TitleView::Placed { resource, view, .. } if resource[0] == 1 => Some((
+            u64::from(view[11]) << 32 | u64::from(view[10]),
+            description_of(resource).width,
+        )),
+        _ => None,
+    }
+}
+
 /// The texture object `view` shows: its resource, or the one standing for
 /// the placed texture it views.
 fn texture_object(view: &TitleView) -> Option<usize> {
@@ -185,8 +235,92 @@ pub fn slot_made(
             state.queue(),
             (None, Switches::chosen()),
         );
+        let buffer = view.and_then(buffer_memory).is_some();
+        let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        if buffer {
+            buffers.all.insert(slot);
+            buffers.changed.insert(slot);
+        } else if buffers.all.remove(&slot) {
+            buffers.changed.insert(slot);
+        }
     }
     Vec::new()
+}
+
+/// The heap buffer pass over the title view heap `heap` on `list`, spec
+/// 06 3.20 and spec 05 3.27 at their plainest, once a frame: the buffer
+/// slots looked at, all of them at the first pass and after it a
+/// sixteenth in turn and those made since, each slot's buffer found in its
+/// copy of title memory; then every range known, joined by copy and cut to
+/// the copy's end, asked of the list to be brought up to date at
+/// submission.
+pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) {
+    let Some(state) = state_of(heap) else {
+        return;
+    };
+    let frame = crate::frames_begun();
+    let look: Vec<u32> = {
+        let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        if buffers.frame == Some(frame) {
+            return;
+        }
+        buffers.frame = Some(frame);
+        let whole = buffers.passes == 0 || !HEAP_SPREAD.on();
+        let part = buffers.passes % SPREAD_PARTS;
+        buffers.passes = buffers.passes.wrapping_add(1);
+        let mut look: BTreeSet<u32> = std::mem::take(&mut buffers.changed);
+        look.extend(
+            buffers
+                .all
+                .iter()
+                .copied()
+                .filter(|slot| whole || slot % SPREAD_PARTS == part),
+        );
+        look.into_iter().collect()
+    };
+    let found: Vec<(u32, Option<Range>)> = look
+        .into_iter()
+        .map(|slot| {
+            let view = heap
+                .handle(slot)
+                .and_then(|handle| unsafe { view_at(handle) });
+            let range = view
+                .as_ref()
+                .and_then(buffer_memory)
+                .and_then(|(address, bytes)| {
+                    crate::memory::table::find(host, address, bytes)
+                        .map(|copy| (copy, address, bytes))
+                });
+            (slot, range)
+        })
+        .collect();
+    let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+    for (slot, range) in found {
+        match range {
+            Some(range) if buffers.all.contains(&slot) => {
+                buffers.ranges.insert(slot, range);
+            }
+            _ => {
+                buffers.ranges.remove(&slot);
+            }
+        }
+    }
+    let mut spans: HashMap<u64, Range> = HashMap::new();
+    for (copy, address, bytes) in buffers.ranges.values() {
+        let (start, length) = copy.range();
+        let end = address.saturating_add(*bytes).min(start + length);
+        let span = spans
+            .entry(copy.serial())
+            .or_insert_with(|| (Arc::clone(copy), *address, end));
+        span.1 = span.1.min(*address);
+        span.2 = span.2.max(end);
+    }
+    drop(buffers);
+    for (copy, from, to) in spans.into_values() {
+        if to > from {
+            list.refresh(&copy, from, to - from);
+        }
+    }
 }
 
 /// A draw made slot `slot` of the title view heap `heap` through a table,

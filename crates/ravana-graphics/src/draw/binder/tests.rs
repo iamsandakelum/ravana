@@ -119,7 +119,7 @@ impl Heaps for Slots {
         Some(0x80_0000 + 0x1000 * (u32::try_from(self.made.len()).unwrap_or(0) - 1))
     }
 
-    fn strides(&mut self) -> Option<u64> {
+    fn strides(&mut self, _sweep: bool) -> Option<u64> {
         self.strides
     }
 

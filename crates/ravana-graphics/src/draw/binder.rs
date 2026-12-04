@@ -195,9 +195,10 @@ pub trait Heaps: Copies {
     /// from the heap's start, in the title's descriptor size; none when no
     /// slots are free.
     fn fresh(&mut self, table: &Fresh<'_>) -> Option<u32>;
-    /// The card address of the stride table of the view heap bound; none
-    /// without one.
-    fn strides(&mut self) -> Option<u64>;
+    /// The card address of the stride table of the view heap bound, after
+    /// the heap buffer pass when `sweep`, as the strides slot 255 asks;
+    /// none without one.
+    fn strides(&mut self, sweep: bool) -> Option<u64>;
     /// Readies title memory by address for a stage as `inputs` say: what
     /// to bind, none when it cannot be had.
     fn memory(&mut self, inputs: &ReadyInputs<'_>) -> Option<Ready>;
@@ -361,7 +362,7 @@ fn bind_own(
     let gpu = match view.slot {
         DIRECTORY_SLOT => memory.map(|ready| ready.directory),
         FAULTS_SLOT => memory.map(|ready| ready.faults),
-        _ => heaps.strides(),
+        _ => heaps.strides(view.slot == STRIDES_SLOT),
     };
     let Some(gpu) = gpu else {
         if !UNBOUND_SAID.swap(true, Ordering::Relaxed) {
