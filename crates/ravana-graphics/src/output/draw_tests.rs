@@ -398,7 +398,8 @@ fn near(got: [u8; 4], wanted: [u8; 4]) -> bool {
 /// Spec 04 3.11.4 and 3.11.3 steps 12 and 13.3 on WARP and the card: a
 /// picture of one colour drawn scaled by the composer fills its place with
 /// that colour, opaque, the rest of the screen black; two planes drawn
-/// together into the same place give the interface's premultiplied colour
+/// together into the same place, the interface larger than the scene as
+/// the title presents them, give the interface's premultiplied colour
 /// over the scene's there.
 #[test]
 fn composes_and_scales_pictures() {
@@ -454,9 +455,9 @@ fn composes_and_scales_pictures() {
         .unwrap();
         assert_eq!(together.path, Path::Composed);
         let interface = Shown {
-            resource: filled(&host, (4, 2), interface_pixel),
+            resource: filled(&host, (6, 3), interface_pixel),
             state: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            size: (4, 2),
+            size: (6, 3),
         };
         let (both, both_heap) = render_target(&host, (8, 8));
         let into = Target {
