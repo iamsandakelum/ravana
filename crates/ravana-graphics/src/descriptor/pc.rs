@@ -498,8 +498,9 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
 }
 
 /// What the view `view` of a slot names, which the slot keeps alive while
-/// it shows the view: a texture's copy, or the copy of title memory a
-/// constant or buffer view reads, found as the view's maker found it.
+/// it shows the view: a texture's copy, the one a view shows while a grown
+/// copy waits to be filled, or the copy of title memory a constant or
+/// buffer view reads, found as the view's maker found it.
 fn held_by(host: &Host, view: &TitleView) -> Option<Held> {
     let memory = |address: u64, length: u64| {
         crate::memory::table::find(host, address, length).map(Held::Memory)
@@ -509,8 +510,7 @@ fn held_by(host: &Host, view: &TitleView) -> Option<Held> {
         TitleView::Resource { resource, .. } | TitleView::Unordered { resource, .. } => {
             match unsafe { buffer_memory_at(resource) } {
                 Some((address, width)) => memory(address, width),
-                None => unsafe { copies::copy_of(resource, Ask::Peek) }
-                    .map(|(copy, _)| Held::Texture(copy)),
+                None => shown_copy(resource).map(Held::Texture),
             }
         }
         TitleView::Placed { resource, view, .. } => {
@@ -521,12 +521,21 @@ fn held_by(host: &Host, view: &TitleView) -> Option<Held> {
                     u64::from(resource[5]) << 32 | u64::from(resource[4]),
                 )
             } else {
-                let object = placed_texture(address, &resource)?;
-                unsafe { copies::copy_of(object, Ask::Peek) }.map(|(copy, _)| Held::Texture(copy))
+                shown_copy(placed_texture(address, &resource)?).map(Held::Texture)
             }
         }
         TitleView::PcSampler(_) | TitleView::ConsoleSampler(_) => None,
     }
+}
+
+/// The copy views of the title texture at `resource` show now: its copy,
+/// or the one it replaced while that is a grown copy not yet filled, or,
+/// with no copy, the one taken out of its slot last while it is kept.
+fn shown_copy(resource: usize) -> Option<Arc<copies::PcTexture>> {
+    unsafe { copies::copy_of(resource, Ask::Peek) }
+        .map(|(copy, _)| copy)
+        .or_else(|| levels::latest(resource))
+        .map(|copy| levels::shown(resource, &copy))
 }
 
 /// The integer formats of buffer views shaders read with their bits as

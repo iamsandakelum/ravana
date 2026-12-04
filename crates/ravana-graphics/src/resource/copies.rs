@@ -568,7 +568,7 @@ fn twin_of(host: &Host, description: &ResourceDescription) -> Option<Arc<PcTextu
             &raw const properties,
             residency::heap_flags(D3D12_HEAP_FLAG_NONE),
             &raw const shape,
-            D3D12_RESOURCE_STATES(UNORDERED.cast_signed()),
+            D3D12_RESOURCE_STATES(UNORDERED_ACCESS.cast_signed()),
             None,
             &raw mut made,
         )
@@ -603,7 +603,7 @@ fn twin_of(host: &Host, description: &ResourceDescription) -> Option<Arc<PcTextu
     }
     Some(Arc::new(PcTexture {
         texture,
-        state: AtomicU32::new(UNORDERED),
+        state: AtomicU32::new(UNORDERED_ACCESS),
         base: 0,
         serial: SERIALS.fetch_add(1, Ordering::Relaxed),
         format,
@@ -921,6 +921,10 @@ pub fn detile_into(
 
 /// The host state of a texture its copies write.
 const COPY_DEST: u32 = 0x400;
+
+/// The host state of a texture shaders write through unordered views, the
+/// state a depth texture's colour twin is made and kept in.
+const UNORDERED_ACCESS: u32 = 0x8;
 
 /// Every subresource, for a transition.
 const ALL_SUBRESOURCES: u32 = u32::MAX;

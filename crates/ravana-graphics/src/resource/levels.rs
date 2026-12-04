@@ -29,10 +29,10 @@ static HELD: Flag = Flag::new("RAVANA_HELD_LEVELS", Rule::OnUnlessZero);
 pub const MOST_FIRST: u32 = 15;
 
 /// How long a copy taken out is kept, in milliseconds.
-const KEPT_MS: u64 = 1_000;
+const HELD_COPY_MS: u64 = 1_000;
 
 /// The frames a copy taken out is kept at least.
-const KEPT_FRAMES: u64 = 4;
+const HELD_COPY_FRAMES: u64 = 4;
 
 /// A copy taken out of its texture's slot for a copy with more levels.
 #[derive(Debug)]
@@ -258,8 +258,8 @@ pub fn settle(host: &Host) {
             .collect();
         replaced.retain(|taken| {
             waiting.contains(&taken.resource)
-                || now < taken.at.saturating_add(KEPT_MS)
-                || frame < taken.frame.saturating_add(KEPT_FRAMES)
+                || now < taken.at.saturating_add(HELD_COPY_MS)
+                || frame < taken.frame.saturating_add(HELD_COPY_FRAMES)
         });
         old
     };
