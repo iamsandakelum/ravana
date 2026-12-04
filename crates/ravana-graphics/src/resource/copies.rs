@@ -13,7 +13,7 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use ravana_formats::{Error as LayoutError, Texture};
@@ -111,6 +111,9 @@ pub struct PcTexture {
     /// A depth copy's sides behind the other: [`DEPTH_BEHIND`] and
     /// [`TWIN_BEHIND`].
     behind: AtomicU32,
+    /// Made in place of a copy with fewer levels, whose slots are made
+    /// again once this one is filled.
+    grown: AtomicBool,
 }
 
 /// The depth side is behind its twin.
@@ -228,13 +231,30 @@ impl PcTexture {
     pub fn uploads(&self) -> u32 {
         self.uploads.load(Ordering::Relaxed)
     }
+
+    /// Whether it was made in place of a copy with fewer levels and its
+    /// slots wait to be made again.
+    pub fn is_grown(&self) -> bool {
+        self.grown.load(Ordering::Acquire)
+    }
+
+    /// Notes the slots of the copy it replaced made again.
+    pub fn settle(&self) {
+        self.grown.store(false, Ordering::Release);
+    }
+
+    /// Whether an upload of the title's bytes into it was sent, so lists
+    /// sent after read them.
+    pub fn filled(&self) -> bool {
+        self.taken.load(Ordering::Acquire) != 0
+    }
 }
 
 /// A copy and its twin, shared with the lists that use them.
 pub type Copies = (Arc<PcTexture>, Option<Arc<PcTexture>>);
 
 /// A title texture's PC side.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PcSide {
     /// The copy and its twin once made; the outermost lock when making one.
     slot: Mutex<Option<Copies>>,
@@ -242,6 +262,44 @@ pub struct PcSide {
     used: AtomicU64,
     /// The host refused to make the copy: it is never tried again.
     refused: AtomicBool,
+    /// The lowest first level a view asked for while there was no copy,
+    /// or since a copy was taken out to grow; `u32::MAX` for none.
+    wanted: AtomicU32,
+    /// The next copy replaces one with fewer levels.
+    grown: AtomicBool,
+    /// Whether its copies may hold only some levels, once asked: 0 not
+    /// asked yet, 1 no, 2 yes.
+    fits: AtomicU8,
+}
+
+impl Default for PcSide {
+    /// No copy, nothing refused, no level asked for.
+    fn default() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            used: AtomicU64::new(0),
+            refused: AtomicBool::new(false),
+            wanted: AtomicU32::new(u32::MAX),
+            grown: AtomicBool::new(false),
+            fits: AtomicU8::new(0),
+        }
+    }
+}
+
+impl PcSide {
+    /// Whether copies of the texture of `description` may hold only some
+    /// of its levels, asked once.
+    fn fits(&self, description: &ResourceDescription) -> bool {
+        match self.fits.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let fits = super::levels::shape_fits(description);
+                self.fits.store(if fits { 2 } else { 1 }, Ordering::Relaxed);
+                fits
+            }
+        }
+    }
 }
 
 /// Serials of copies made, in order.
@@ -324,9 +382,10 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             return None;
         }
         let host = crate::host::host()?;
+        let base = held_base(state, side);
         let Some((texture, format, initial, bytes)) = make_texture(
             host,
-            state.description(),
+            &super::levels::cut(state.description(), base),
             state.creation_state(),
             state.clear_value(),
         ) else {
@@ -336,7 +395,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         crate::removal::name(&texture, || {
             let shape = state.description();
             format!(
-                "copy of the title texture at {:#x}, {}x{}x{} in format {}",
+                "copy of the title texture at {:#x}, {}x{}x{} in format {} from level {base}",
                 state.address(),
                 shape.width,
                 shape.height,
@@ -344,10 +403,12 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
                 shape.format
             )
         });
+        let whole = layout(state.description()).map_or(bytes, |texture| texture.size);
+        super::levels::count(base, bytes, whole);
         let copy = PcTexture {
             texture,
             state: AtomicU32::new(initial),
-            base: 0,
+            base,
             serial: SERIALS.fetch_add(1, Ordering::Relaxed),
             format,
             taken: AtomicU64::new(0),
@@ -361,6 +422,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             twin: twin_of(host, state.description()),
             of: OnceLock::new(),
             behind: AtomicU32::new(0),
+            grown: AtomicBool::new(side.grown.swap(false, Ordering::AcqRel)),
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         if made.is_power_of_two() {
@@ -370,6 +432,9 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         let copy = Arc::new(copy);
         if let Some(twin) = &copy.twin {
             let _ = twin.of.set(Arc::downgrade(&copy));
+        }
+        if copy.is_grown() {
+            super::levels::grown(resource, &copy);
         }
         LIVE.lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -381,6 +446,61 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
         copy.touch(super::room::now_ms(), crate::queue::presents());
     }
     slot.clone()
+}
+
+/// The level a new copy of the texture `state` describes starts at, spec
+/// 07 3.4 step 4: with held levels on, for a placed texture that is no
+/// alias of a texture the card writes, the base level for the lowest first
+/// level its views asked for; else 0.
+fn held_base(state: &Resource, side: &PcSide) -> u32 {
+    let wanted = side.wanted.load(Ordering::Acquire);
+    if wanted == u32::MAX
+        || !super::levels::on()
+        || !state.placed()
+        || super::alias::has_writer(state.address())
+    {
+        return 0;
+    }
+    super::levels::base_level(state.description(), wanted)
+}
+
+/// Asks the title texture at `resource` for views from level `first`, spec
+/// 07 3.5's wanting a level, with held levels on and for a placed texture
+/// whose copies may hold only some levels: with no copy yet the lowest
+/// first level asked is kept for its making; a copy starting above the
+/// level views from `first` need is taken out of the texture's slot, so
+/// the next use makes one with the levels asked, and kept a while for the
+/// slots that show it. The copy taken out; none otherwise.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+pub unsafe fn want_level(resource: usize, first: u32) -> Option<Arc<PcTexture>> {
+    if !super::levels::on() || !is_resource(resource) {
+        return None;
+    }
+    let object = std::ptr::with_exposed_provenance::<c_void>(resource);
+    let state = unsafe { Object::<Resource>::state(object) };
+    let side = state.pc_side()?;
+    if !state.placed() || !side.fits(state.description()) {
+        return None;
+    }
+    let first = first.min(super::levels::MOST_FIRST);
+    let mut slot = side.slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some((copy, _)) = slot.as_ref() else {
+        side.wanted.fetch_min(first, Ordering::AcqRel);
+        return None;
+    };
+    if copy.base == 0 || copy.base <= super::levels::base_level(state.description(), first) {
+        return None;
+    }
+    let (old, _) = slot.take()?;
+    side.wanted.store(first, Ordering::Release);
+    side.grown.store(true, Ordering::Release);
+    drop(slot);
+    super::levels::replaced(resource, Arc::clone(&old));
+    Some(old)
 }
 
 /// The format of the colour twin a depth texture of `description` takes,
@@ -479,6 +599,7 @@ fn twin_of(host: &Host, description: &ResourceDescription) -> Option<Arc<PcTextu
         twin: None,
         of: OnceLock::new(),
         behind: AtomicU32::new(0),
+        grown: AtomicBool::new(false),
     }))
 }
 
@@ -734,10 +855,11 @@ pub const fn subresource(index: u32, mips: u32, slices: u32) -> (u32, u32, u32) 
 }
 
 /// Fills `staging` with `texture`'s subresources from `title`, the bytes
-/// of its memory as read: each detiled from its plane into the host's
-/// `footprints`, in subresource order, `slices` slices to a level. The
-/// host's total for a staging buffer ends at the last row's bytes, not
-/// its pitch, so the last subresource may hold less than whole pitches.
+/// of its memory as read, for a copy whose level 0 is the texture's level
+/// `base`: each detiled from its plane into the host's `footprints`, in
+/// the copy's subresource order, `slices` slices to a level. The host's
+/// total for a staging buffer ends at the last row's bytes, not its pitch,
+/// so the last subresource may hold less than whole pitches.
 ///
 /// # Errors
 ///
@@ -749,10 +871,13 @@ pub fn detile_into(
     title: &[u8],
     footprints: &[Footprint],
     staging: &mut [u8],
+    base: u32,
 ) -> Result<(), LayoutError> {
+    let held = texture.mips.saturating_sub(base).max(1);
     for (index, footprint) in footprints.iter().enumerate() {
         let index = u32::try_from(index).map_err(|_| LayoutError::Invalid)?;
-        let (plane, mip, slice) = subresource(index, texture.mips, slices);
+        let (plane, level, slice) = subresource(index, held, slices);
+        let mip = level + base;
         let layer = usize::try_from(plane)
             .ok()
             .and_then(|plane| texture.planes.get(plane))
@@ -844,13 +969,15 @@ pub unsafe fn ask_upload(list: &mut HostList, resource: usize) -> bool {
     true
 }
 
-/// The upload `upload` when it is due, its title memory read whole
-/// without faulting and every subresource detiled into a staging buffer
-/// at the host's footprints: due the first time, then when the write log
-/// says pages of the texture were written since the last upload, or,
-/// where the log cannot answer, when the bytes' digest differs from the
-/// last upload's. None as well for a texture without a console layout
-/// (said once) or when the host gives no staging memory.
+/// The upload `upload` when it is due, its title memory read without
+/// faulting and every subresource of the copy detiled into a staging
+/// buffer at the host's footprints: due the first time, then when the
+/// write log says pages of the texture were written since the last
+/// upload, or, where the log cannot answer, when the bytes' digest differs
+/// from the last upload's. A copy holding the levels from its base on
+/// reads and watches only the bytes those levels lie in, spec 07 3.5, as
+/// the rest is other textures' memory. None as well for a texture without
+/// a console layout (said once) or when the host gives no staging memory.
 pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     let copy = &upload.copy;
     let description = &upload.description;
@@ -860,7 +987,12 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         }
         return None;
     };
-    let size = usize::try_from(texture.size).ok()?;
+    let base = copy.base();
+    let held = match texture.planes.first() {
+        Some(plane) if base > 0 => plane.offset + plane.layout.bytes_from(base),
+        _ => texture.size,
+    };
+    let size = usize::try_from(held.min(texture.size)).ok()?;
     let from = usize::try_from(upload.address).ok()?;
     let (stamp, watched) = due(copy, from, from.checked_add(size)?)?;
     let mut title = vec![0_u8; size];
@@ -881,14 +1013,14 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
         u32::from(description.depth_or_array.max(1))
     };
     let planes = u32::try_from(texture.planes.len()).ok()?;
-    let count = planes * texture.mips * slices;
+    let count = planes * texture.mips.saturating_sub(base).max(1) * slices;
     let (footprints, placed, total) = footprints_of(host, copy.texture(), count)?;
     let buffer = factory::upload(host, total)?;
     let length = usize::try_from(total).ok()?;
     let bytes = unsafe {
         std::slice::from_raw_parts_mut(std::ptr::with_exposed_provenance_mut(buffer.cpu), length)
     };
-    if let Err(error) = detile_into(&texture, slices, &title, &footprints, bytes) {
+    if let Err(error) = detile_into(&texture, slices, &title, &footprints, bytes, base) {
         tracing::warn!(target: "d3d12", ?error, width = description.width, height = description.height, format = description.format, "a texture could not be detiled for its upload");
         return None;
     }

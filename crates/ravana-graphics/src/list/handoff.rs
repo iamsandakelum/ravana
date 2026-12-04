@@ -64,9 +64,10 @@ impl Run {
     /// its placed descriptor heaps are followed, the copies' changes are
     /// sent, each list runs behind its lead-in, and what shaders wrote is
     /// brought back after them; then each does the writes it deferred,
-    /// gives its upload memory back and goes to the pool. A signal or event
-    /// the card refuses is logged and the submission goes on, as nothing
-    /// waits for it then.
+    /// gives its upload memory back and goes to the pool, and the slots of
+    /// copies grown copies replaced are made again once those are filled.
+    /// A signal or event the card refuses is logged and the submission goes
+    /// on, as nothing waits for it then.
     pub fn run(self, host: &Host) {
         if INSIDE.with(Cell::get) {
             self.run_in_turn(host);
@@ -116,6 +117,7 @@ impl Run {
             }
             side.host.recycle();
         }
+        crate::resource::levels::settle(host);
     }
 }
 

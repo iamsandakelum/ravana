@@ -41,6 +41,7 @@ use crate::resource::copies::{self, Ask};
 use crate::resource::formats::{
     ResourceDescription, element, family, linear, pc_format, read_format, typeless,
 };
+use crate::resource::levels;
 use crate::resource::objects::buffer_memory_at;
 use crate::resource::objects::description_at;
 use crate::resource::placed::placed_texture;
@@ -384,6 +385,27 @@ impl PcHeap {
         })
     }
 
+    /// The record mirrored slot `slot` was last made from; 0 when none was,
+    /// or past the mirrored slots.
+    pub fn built_key(&self, slot: u32) -> u64 {
+        self.built
+            .get(usize::try_from(slot).unwrap_or(usize::MAX))
+            .map_or(0, |built| built.load(Ordering::Acquire))
+    }
+
+    /// The slots whose views hold a texture's copy `picked` picks.
+    pub fn holding(&self, picked: impl Fn(&Arc<copies::PcTexture>) -> bool) -> Vec<u32> {
+        let mut slots = Vec::new();
+        for map in &self.held {
+            let map = map.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.extend(map.iter().filter_map(|(&slot, held)| match held {
+                Held::Texture(copy) if picked(copy) => Some(slot),
+                _ => None,
+            }));
+        }
+        slots
+    }
+
     /// Gives back `count` scratch slots from heap slot `first`, as a list
     /// that took them does once it has run, letting go of what they held;
     /// slots before the scratch are left alone.
@@ -718,7 +740,8 @@ fn staging_slot(
 /// texture's copy only `for_draw`; otherwise a texture with no copy yet
 /// shows the null until a draw asks for the slot. A slot past the mirrored
 /// ones is left, and one already made from the same record is left as it
-/// is.
+/// is, unless it showed a copy taken out for a grown one, which is made
+/// again at its next asking.
 pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, for_draw: bool) {
     let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) else {
         return;
@@ -731,18 +754,38 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
     if key != 0 && built.load(Ordering::Acquire) == key {
         return;
     }
+    levels::take_interim();
     let made = make_slot_at(host, pc, heap, slot, slot, for_draw);
-    built.store(if made { key } else { 0 }, Ordering::Release);
+    let interim = levels::take_interim();
+    built.store(if made && !interim { key } else { 0 }, Ordering::Release);
     let view = unsafe { view_at(handle) };
     for stale in crate::draw::heap_pass::slot_made(heap, slot, view.as_ref(), for_draw) {
         null_slot(host, pc, stale);
     }
 }
 
+/// Makes again from their records, for draws, the PC slots of every
+/// visible title heap whose views hold a texture's copy `picked` picks,
+/// spec 07 3.5: as the copies held levels replaced give way to filled ones
+/// with more levels, each such slot's record is taken as never built.
+pub fn remake_holding(host: &Host, picked: impl Fn(&Arc<copies::PcTexture>) -> bool) {
+    super::heap::each_visible(|title| {
+        let Some(pc) = title.card_side() else {
+            return;
+        };
+        for slot in pc.holding(&picked) {
+            if let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) {
+                built.store(0, Ordering::Release);
+            }
+            rebuild_slot(host, &pc, title, slot, true);
+        }
+    });
+}
+
 /// Makes slot `slot` of `pc` the null of a texture view, its record and
 /// what it held let go, as a slot the heap pass found stale is made,
 /// spec 05 3.18.
-fn null_slot(host: &Host, pc: &PcHeap, slot: u32) {
+pub fn null_slot(host: &Host, pc: &PcHeap, slot: u32) {
     let device = host.device();
     let Some(staging) = staging_slot(device, pc.kind) else {
         return;
@@ -1474,15 +1517,27 @@ fn texture_view(
     unordered: bool,
 ) -> bool {
     let ask = if for_draw { Ask::Make } else { Ask::Peek };
-    let Some((copy, _)) = (unsafe { copies::copy_of(resource, ask) }) else {
+    let taken = if unordered {
+        None
+    } else {
+        unsafe { copies::want_level(resource, first_level(description)) }
+    };
+    let current = unsafe { copies::copy_of(resource, ask) }.map(|(copy, _)| copy);
+    let found = current
+        .clone()
+        .or(taken)
+        .or_else(|| levels::latest(resource));
+    let Some(copy) = found else {
         return false;
     };
-    let twin = if unordered {
-        copy.twin().map(Arc::clone)
+    let copy = if unordered {
+        copy.twin().map_or_else(|| Arc::clone(&copy), Arc::clone)
     } else {
-        None
+        let shown = levels::shown(resource, &copy);
+        let interim = current.is_none_or(|current| !Arc::ptr_eq(&current, &shown));
+        levels::note_interim(interim);
+        shown
     };
-    let copy = twin.unwrap_or(copy);
     let allowed = if unordered {
         copy.flags() & copies::UNORDERED != 0
     } else {
@@ -1528,6 +1583,7 @@ fn texture_view(
         return true;
     };
     let shape = Shape::of(copy.texture());
+    let words = shifted(words, copy.base(), unordered);
     let Some(words) = super::fit::fit(words, shape, unordered) else {
         return misshapen(words[1], shape, unordered);
     };
@@ -1540,6 +1596,38 @@ fn texture_view(
         unsafe { device.CreateShaderResourceView(copy.texture(), Some(&raw const view), at) };
     }
     true
+}
+
+/// The first level a shader view of `description` shows, spec 07 3.5: a
+/// 2D view's most detailed level, at most the 15th; 0 for other views and
+/// views the title gave no description of, which show the whole texture.
+fn first_level(description: Option<[u32; 10]>) -> u32 {
+    description
+        .filter(|words| words[1] == 4)
+        .map_or(0, |words| words[4].min(levels::MOST_FIRST))
+}
+
+/// `words`, a shader view of a title texture, for a copy whose level 0 is
+/// the texture's level `base`: a 2D view's or 2D array view's first level
+/// moved down by `base`, the levels it asks above the copy's first taken
+/// from its count, and its clamp on the level of detail moved down with
+/// it; unordered views and views of whole copies as they are.
+pub fn shifted(mut words: [u32; 10], base: u32, unordered: bool) -> [u32; 10] {
+    if base == 0 || unordered || !matches!(words[1], 4 | 5) {
+        return words;
+    }
+    let lost = base.saturating_sub(words[4]);
+    words[4] = words[4].saturating_sub(base);
+    if words[5] != u32::MAX && lost > 0 {
+        words[5] = words[5].saturating_sub(lost).max(1);
+    }
+    let clamp = if words[1] == 4 { 7 } else { 9 };
+    let least = f32::from_bits(words[clamp]);
+    if least > 0.0 {
+        let down = f32::from(u16::try_from(base).unwrap_or(u16::MAX));
+        words[clamp] = (least - down).max(0.0).to_bits();
+    }
+    words
 }
 
 /// Says once that a view of `dimension` that does not fit a copy of

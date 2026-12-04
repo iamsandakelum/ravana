@@ -234,7 +234,7 @@ fn title_bytes_detile_into_staging() {
         },
     ];
     let mut staging = vec![0_u8; 4096 + 256 * 8];
-    detile_into(&texture, 1, &title, &footprints, &mut staging).unwrap();
+    detile_into(&texture, 1, &title, &footprints, &mut staging, 0).unwrap();
     for row in 0..16 {
         assert_eq!(
             staging[row * 256..row * 256 + 256],
@@ -278,10 +278,10 @@ fn staging_ends_at_the_last_rows_bytes() {
         depth: 1,
     };
     let mut staging = [0_u8; 4];
-    detile_into(&texture, 1, &title, &[footprint], &mut staging).unwrap();
+    detile_into(&texture, 1, &title, &[footprint], &mut staging, 0).unwrap();
     assert_eq!(staging, [9, 8, 7, 6]);
     let mut short = [0_u8; 3];
-    assert!(detile_into(&texture, 1, &title, &[footprint], &mut short).is_err());
+    assert!(detile_into(&texture, 1, &title, &[footprint], &mut short, 0).is_err());
 }
 
 /// On the card, a texture whose rows are narrower than the host's
