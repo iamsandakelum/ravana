@@ -194,6 +194,9 @@ pub struct Sheet {
     blocks: Vec<Vec<Row>>,
     /// The footer: what the view holds or how long it took, then a hint.
     footer: Option<(Vec<Piece>, String)>,
+    /// Whether its frame leaves out the credits, as on a console too low
+    /// for them.
+    no_credits: bool,
 }
 
 impl Sheet {
@@ -235,6 +238,14 @@ impl Sheet {
         self
     }
 
+    /// The sheet with its frame's credits `shown`, as they are unless a
+    /// console is too low for them.
+    #[must_use]
+    pub fn credits(mut self, shown: bool) -> Self {
+        self.no_credits = !shown;
+        self
+    }
+
     /// The worst mark of its rows; the waiting mark when none has one.
     pub fn worst(&self) -> Mark {
         self.blocks
@@ -256,7 +267,8 @@ impl Sheet {
     }
 
     /// The sheet in a frame for a console `columns` wide, in the rounded
-    /// set; every line exactly as wide as the frame. A console of
+    /// set, its credits under the footer unless they are left out; every
+    /// line exactly as wide as the frame. A console of
     /// [`panel::NARROWEST`] columns or fewer gets the narrowest frame.
     pub fn framed(&self, columns: usize, palette: &Palette) -> Vec<String> {
         let width = panel::frame_width(columns).unwrap_or(panel::NARROWEST);
@@ -283,7 +295,11 @@ impl Sheet {
             }
             lines.extend(section.iter().map(|line| panel::edge(line, palette)));
         }
-        lines.push(panel::bottom(width, palette));
+        if self.no_credits {
+            lines.push(panel::base(width, palette));
+        } else {
+            lines.extend(panel::bottom(width, palette));
+        }
         lines
     }
 
@@ -747,8 +763,8 @@ fn with_detail(mut line: String, detail: &str) -> String {
 mod tests {
     use super::{Row, Sheet, Under};
     use crate::panel::{
-        BRAND, COLOURED, Glyphs, Mark, NAME, PLAIN, Palette, Piece, Surface, Tone, frame_width,
-        square_glyph, stray_glyphs, visible_width,
+        BRAND, COLOURED, Glyphs, Mark, NAME, PLAIN, Palette, Piece, Surface, Tone, bottom,
+        frame_width, square_glyph, stray_glyphs, visible_width,
     };
 
     /// `text` in `tone`.
@@ -1185,7 +1201,7 @@ mod tests {
             "a detail too long to sit beside the text",
         )]);
         let shown: Vec<String> = narrow.framed(65, &PLAIN);
-        assert_eq!(shown.len(), 6, "{shown:#?}");
+        assert_eq!(shown.len(), 8, "{shown:#?}");
         assert!(shown[4].ends_with("a detail too long to sit beside the text │"));
         assert!(narrow.framed(81, &COLOURED)[3].contains("\x1b[36m< 30 a second >\x1b[0m"));
         assert_eq!(
@@ -1196,14 +1212,15 @@ mod tests {
     }
 
     /// The text of each line of `sheet` drawn without colour for a console
-    /// `columns` wide: inside the frame's edges, its rules left out, or
-    /// compact on a console too narrow for a frame.
+    /// `columns` wide: inside the frame's edges, its rules and the lines
+    /// that end it left out, or compact on a console too narrow for a
+    /// frame.
     fn inside(sheet: &Sheet, columns: usize) -> Vec<String> {
-        if frame_width(columns).is_none() {
+        let Some(width) = frame_width(columns) else {
             return sheet.compact(columns, &PLAIN);
-        }
-        sheet
-            .framed(columns, &PLAIN)
+        };
+        let framed = sheet.framed(columns, &PLAIN);
+        framed[..framed.len() - bottom(width, &PLAIN).len()]
             .iter()
             .filter(|line| line.starts_with('│'))
             .map(|line| {
@@ -1284,6 +1301,57 @@ mod tests {
         assert_eq!(fine.worst(), Mark::Done);
         assert!(!fine.framed(81, &COLOURED)[1].contains("\x1b[31m"));
         assert_eq!(Sheet::new("help").worst(), Mark::Waiting);
+    }
+
+    /// A framed sheet ends with its credits in a section of their own
+    /// under the footer, then the plain bottom edge, in every set, the
+    /// ASCII set saying love for the heart; drawn without them, as for a
+    /// console too low for them, it ends in the edge alone.
+    #[test]
+    fn ends_with_the_credits() {
+        let sheet = Sheet::new("paths")
+            .block(vec![Row::status(
+                Mark::Done,
+                "game",
+                vec![piece(Tone::Plain, r"D:\Games\MyDump")],
+            )])
+            .footer(
+                vec![piece(Tone::Plain, "Ravana writes only under its home")],
+                "--home or RAVANA_HOME moves it",
+            );
+        let ending = |glyphs: Glyphs| -> Vec<String> {
+            let surface = Surface::Console {
+                colour: false,
+                glyphs,
+                size: || Some((81, 40)),
+            };
+            let lines = sheet.draw(&surface);
+            lines[lines.len() - 4..].to_vec()
+        };
+        assert_eq!(
+            ending(Glyphs::Rounded),
+            [
+                "│ Ravana writes only under its home             --home or RAVANA_HOME moves it │",
+                "├──────────────────────────────────────────────────────────────────────────────┤",
+                "│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │",
+                "╰──────────────────────────────────────────────────────────────────────────────╯",
+            ]
+        );
+        assert_eq!(
+            ending(Glyphs::Ascii),
+            [
+                "| Ravana writes only under its home             --home or RAVANA_HOME moves it |",
+                "+------------------------------------------------------------------------------+",
+                "| Released under GPL-3.0 license                   Made with love in Sri Lanka |",
+                "+------------------------------------------------------------------------------+",
+            ]
+        );
+        let full = sheet.framed(81, &PLAIN);
+        let uncredited = sheet.clone().credits(false).framed(81, &PLAIN);
+        assert_eq!(uncredited.len(), full.len() - 2);
+        assert_eq!(uncredited[..uncredited.len() - 1], full[..full.len() - 3]);
+        assert_eq!(uncredited.last(), full.last());
+        assert_eq!(sheet.clone().credits(false).credits(true), sheet);
     }
 
     /// The sheet draws only glyphs of the rounded set, and of the square

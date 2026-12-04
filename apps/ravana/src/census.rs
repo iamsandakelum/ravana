@@ -393,11 +393,15 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let bottom = Glyphs::Square.draw(&panel::bottom(80, &PLAIN));
+        let bottom = panel::bottom(80, &PLAIN)
+            .iter()
+            .map(|line| Glyphs::Square.draw(line))
+            .collect::<Vec<_>>()
+            .join("\n");
         let short = square(false);
         assert!(short.starts_with(HEAD), "{short}");
         assert!(short.ends_with(&format!("{FOOT}\n{bottom}")), "{short}");
-        assert_eq!(short.lines().count(), 6 + 93 + 3);
+        assert_eq!(short.lines().count(), 6 + 93 + 5);
         let listed = square(true);
         assert!(listed.contains(LISTED), "{listed}");
         assert!(

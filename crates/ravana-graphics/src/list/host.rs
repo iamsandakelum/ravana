@@ -449,7 +449,10 @@ impl HostList {
         let mut done = (0, 0);
         for step in &self.steps {
             match step {
-                Step::Refresh { copy, from, to } => done.0 += copy.refresh(*from, to - from),
+                Step::Refresh { copy, from, to } => {
+                    done.0 +=
+                        copy.refresh(*from, to - from) + memory::exact::refresh_within(*from, *to);
+                }
                 Step::Copy { to, from, length } => {
                     if memory::copy::copy_title(*to, *from, *length) {
                         done.1 += length;

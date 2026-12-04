@@ -958,7 +958,9 @@ pub(crate) mod tests {
 │ √ nvngx_dlssg.dll                                 2.2 MiB · signed by NVIDIA │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 8 files kept · 1:12                  NVIDIA's licences are saved beside them │
-└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘";
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+└──────────────────────────────────────────────────────────────────────────────┘";
 
     /// The frame `ravana get fsr` leaves, as the mockup draws it.
     const FSR: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
@@ -975,7 +977,9 @@ pub(crate) mod tests {
 │ » amd_fidelityfx_upscaler_dx12.dll                       not in this release │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 2 files kept · 1 not in this release      AMD's licence is saved beside them │
-└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘";
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+└──────────────────────────────────────────────────────────────────────────────┘";
 
     /// The frame `ravana get d3d12` leaves, as the mockup draws it.
     const D3D12: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
@@ -993,7 +997,9 @@ pub(crate) mod tests {
 │ √ D3D12Core.dll                                4.9 MiB · signed by Microsoft │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ 1 file kept · 1.2 s                   Microsoft's licence is saved beside it │
-└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘";
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+└──────────────────────────────────────────────────────────────────────────────┘";
 
     /// The sheet of a file that is not the BCPack tables, as the mockup
     /// draws it.
@@ -1006,7 +1012,9 @@ pub(crate) mod tests {
 │ × x.bin                                4.0 KiB · not the tables Ravana knows │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ nothing imported                              the tables are a 76.2 KiB file │
-└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘";
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+└──────────────────────────────────────────────────────────────────────────────┘";
 
     /// `tenths` tenths of a kibibyte, in bytes.
     fn kib(tenths: u64) -> u64 {

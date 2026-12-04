@@ -986,8 +986,8 @@ impl Painter {
 
 /// The panel's lines for `view` at `now`, each stage at its rate in
 /// `rates`: framed and no taller than the console leaves room for, the
-/// header's rows going first and then the oldest lines; the compact form
-/// on a console too narrow or too low for the frame.
+/// credits going first, then the header's rows and then the oldest lines;
+/// the compact form on a console too narrow or too low for the frame.
 fn render(shared: &Shared, view: &View<'_>, rates: &[Option<f64>], now: Instant) -> Vec<String> {
     let Some(width) = panel::frame_width(view.columns).filter(|_| view.rows >= LOWEST) else {
         return compact(shared, view, rates, now);
@@ -1019,23 +1019,30 @@ fn render(shared: &Shared, view: &View<'_>, rates: &[Option<f64>], now: Instant)
         .flat_map(|line| live(&line.row(), inner, palette))
         .collect();
     let footer = vec![footer_row(shared, rates, inner, palette, now)];
+    let mut ending = panel::bottom(width, palette);
     let room = view.rows - 1;
-    let tall = |header: &[String], lines: &[String]| {
-        height(&[
-            title.as_slice(),
-            header,
-            stages.as_slice(),
-            lines,
-            footer.as_slice(),
-        ]) > room
+    let tall = |header: &[String], lines: &[String], ending: &[String]| {
+        height(
+            &[
+                title.as_slice(),
+                header,
+                stages.as_slice(),
+                lines,
+                footer.as_slice(),
+            ],
+            ending,
+        ) > room
     };
-    while tall(&header, &lines) && !header.is_empty() {
+    if tall(&header, &lines, &ending) {
+        ending = vec![panel::base(width, palette)];
+    }
+    while tall(&header, &lines, &ending) && !header.is_empty() {
         header.pop();
     }
-    while tall(&header, &lines) && !lines.is_empty() {
+    while tall(&header, &lines, &ending) && !lines.is_empty() {
         lines.remove(0);
     }
-    if tall(&header, &lines) {
+    if tall(&header, &lines, &ending) {
         return compact(shared, view, rates, now);
     }
     let mut out = vec![panel::top(width, palette)];
@@ -1050,19 +1057,19 @@ fn render(shared: &Shared, view: &View<'_>, rates: &[Option<f64>], now: Instant)
         }
         out.extend(section.iter().map(|line| panel::edge(line, palette)));
     }
-    out.push(panel::bottom(width, palette));
+    out.extend(ending);
     out
 }
 
-/// The lines `sections` take in a frame, a rule between each two that
-/// hold any.
-fn height(sections: &[&[String]]) -> usize {
+/// The lines `sections` take in a frame that `ending` ends, a rule
+/// between each two that hold any.
+fn height(sections: &[&[String]], ending: &[String]) -> usize {
     let filled: Vec<usize> = sections
         .iter()
         .map(|section| section.len())
         .filter(|&lines| lines > 0)
         .collect();
-    2 + filled.iter().sum::<usize>() + filled.len().saturating_sub(1)
+    1 + filled.iter().sum::<usize>() + filled.len().saturating_sub(1) + ending.len()
 }
 
 /// `value` with its first path cut in the middle, keeping its file name,
@@ -1443,7 +1450,7 @@ mod tests {
     };
     use crate::panel::{
         BRAND, COLOURED, Glyphs, LOWEST, Mark, NARROWEST, PLAIN, Palette, Piece, Surface, WIDEST,
-        square_glyph, stray_glyphs, visible_width,
+        base, square_glyph, stray_glyphs, visible_width,
     };
     use crate::sheet::Row;
 
@@ -1640,7 +1647,7 @@ mod tests {
         for width in NARROWEST..=WIDEST {
             for palette in [&COLOURED, &PLAIN] {
                 let lines = drawn(&shared, width + 1, 40, palette);
-                assert_eq!(lines.len(), 14);
+                assert_eq!(lines.len(), 16);
                 for line in &lines {
                     assert_eq!(visible_width(line), width, "{width}: {line}");
                 }
@@ -1655,8 +1662,9 @@ mod tests {
     }
 
     /// The live panel is never taller than the console leaves room for:
-    /// the header goes first, then the oldest lines, then the frame for the
-    /// compact form; no line reaches the console's last column.
+    /// the credits go first, then the header, then the oldest lines, then
+    /// the frame for the compact form, the plain bottom edge kept while
+    /// the frame is; no line reaches the console's last column.
     #[test]
     fn fits_height() {
         let mut shared = warm_sample(Instant::now());
@@ -1684,9 +1692,14 @@ mod tests {
             }
         }
         let has = |lines: &[String], text: &str| lines.iter().any(|line| line.contains(text));
-        let whole = drawn(&shared, 81, 21, &PLAIN);
+        let credited = drawn(&shared, 81, 23, &PLAIN);
+        assert_eq!(credited.len(), 22);
+        assert!(has(&credited, "Made with"));
+        let whole = drawn(&shared, 81, 22, &PLAIN);
         assert_eq!(whole.len(), 20);
-        assert!(has(&whole, "graphics"));
+        assert!(has(&whole, "graphics") && !has(&whole, "Released under"));
+        assert_eq!(whole.last(), Some(&base(80, &PLAIN)));
+        assert_eq!(drawn(&shared, 81, 21, &PLAIN).len(), 20);
         let headless = drawn(&shared, 81, 20, &PLAIN);
         assert_eq!(headless.len(), 18);
         assert!(!has(&headless, "graphics") && has(&headless, "file1.dll"));
@@ -1821,7 +1834,7 @@ mod tests {
         )));
         assert!(!lines.iter().any(|line| line.contains("workers")));
         assert_eq!(
-            lines[lines.len() - 2],
+            lines[lines.len() - 4],
             "│ 5:10 taken                             the next warm builds only what is new │"
         );
         let (progress, _) = told(&[PIPELINES], Glyphs::Rounded);
