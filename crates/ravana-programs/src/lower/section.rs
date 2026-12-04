@@ -1627,8 +1627,9 @@ impl Attempt<'_> {
     /// # Errors
     ///
     /// Refuses where not every lane of the console wave runs the section's
-    /// block, a compute program's block needed; a mesh program's whose
-    /// halves have no shared dwords to meet in.
+    /// block, a compute program's block needed; a mesh program's where not
+    /// every thread of the group runs it alike, or whose halves have no
+    /// shared dwords to meet in.
     fn halves_combined(
         &mut self,
         at: Site,
@@ -1639,7 +1640,7 @@ impl Attempt<'_> {
             if !self.ir.wave64 {
                 return Ok(mine);
             }
-            if !self.every_lane(at.block) {
+            if !self.group_runs_alike(at.block) {
                 return Err(WHERE_NOT_EVERY);
             }
             let [lower, upper] = self.mesh_halves(mine).ok_or(WHERE_NOT_EVERY)?;

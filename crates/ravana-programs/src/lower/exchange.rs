@@ -7,7 +7,7 @@
 //! wave runs, is read so: the lane read stores its value in the read's
 //! dword of its console wave, the group waits, and every lane loads it. A
 //! mesh program's whole-wave section, or another first-lane read, in a
-//! block every lane of its console wave runs exchanges its halves' values
+//! block every thread of the group runs alike exchanges its halves' values
 //! at a meeting of the two on their own, on a counter of their console
 //! wave, its threads numbered by flat id.
 
@@ -290,15 +290,15 @@ impl Attempt<'_> {
         numbers
     }
 
-    /// Lowers a mesh program's `v_readfirstlane_b32` `op` where every lane
-    /// of its console wave of 64 runs the block and the halves have dwords
+    /// Lowers a mesh program's `v_readfirstlane_b32` `op` where every
+    /// thread of the group runs the block alike and the halves have dwords
     /// to meet in: each half's first lane under the guard, and whether it
     /// has one, exchanged at one meeting of the two on their own, the lower
     /// half's value where it has a lane and the upper's where not; none
     /// elsewhere.
     pub(super) fn mesh_first_lane(&mut self, op: &Op) -> Option<Result<(), &'static str>> {
         let pairs = self.mesh_pairs?;
-        if !self.every_lane(self.site.block) {
+        if !self.group_runs_alike(self.site.block) {
             return None;
         }
         Some(self.paired_first_lane(op, pairs))

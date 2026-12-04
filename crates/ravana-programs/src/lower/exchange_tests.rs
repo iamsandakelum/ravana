@@ -674,3 +674,48 @@ fn mesh_waves_read_their_first_lane_round_a_loop() {
         }
     }
 }
+
+/// The words of a branch every lane takes, on a scalar the first-lane read
+/// of each thread's index among all groups gives, running `inside`.
+fn on_a_first_lane(inside: &[u32]) -> Vec<u32> {
+    [
+        vec![
+            vop1("v_readfirstlane_b32", READ, vgpr(THREAD)),
+            sopc("s_cmp_lg_u32", READ, int(1)),
+            sopp("s_cbranch_scc0", i16::try_from(inside.len()).unwrap()),
+        ],
+        inside.to_vec(),
+    ]
+    .concat()
+}
+
+/// Spec 11 3.14.11 for mesh programs: a minimum over the console wave
+/// inside a branch on a scalar a first-lane read gives is refused, "a wave
+/// reduction where not every lane runs": the branch may go each console
+/// wave's own way, and a mesh workgroup's warps run such a branch's region
+/// one after another, so the halves could not meet inside it.
+#[test]
+fn refuses_mesh_reductions_in_a_branch_on_a_first_lane() {
+    let words = framed(&on_a_first_lane(&reducing("v_min_u32", false, u32::MAX)));
+    let refusal = lowered_stage(&mesh_program(&words), &mesh_signatures()).unwrap_err();
+    assert_eq!(refusal.reason, "a wave reduction where not every lane runs");
+}
+
+/// Spec 11 3.14.11 for mesh programs: a first-lane read inside a branch on
+/// a scalar a first-lane read gives takes the host wave's own first lane,
+/// named inexact, as the halves meet only where every thread of the group
+/// runs alike.
+#[test]
+fn takes_first_lanes_in_a_branch_on_a_first_lane_from_the_host_wave() {
+    let inside = [
+        vec![
+            vop1("v_readfirstlane_b32", REDUCED, vgpr(THREAD)),
+            vop1("v_mov_b32", STORED, REDUCED),
+        ],
+        mubuf("buffer_store_dword", STORED, PLACE, DESCRIPTOR, int(0), 0).to_vec(),
+    ]
+    .concat();
+    let words = framed(&on_a_first_lane(&inside));
+    let output = validated_stage(&mesh_program(&words), &mesh_signatures());
+    assert_eq!(output.finished.inexact, [MESH_FIRST_LANE]);
+}
