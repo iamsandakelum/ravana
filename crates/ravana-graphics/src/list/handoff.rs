@@ -10,7 +10,7 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use super::host::{HostList, Noted};
@@ -19,7 +19,7 @@ use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::host::Host;
 use crate::output::costs::{self, Cost};
-use crate::resource::copies::{self, Staged, transition};
+use crate::resource::copies::{self, PcTexture, Staged, transition};
 
 /// The turn of submissions: one runs at a time, from its lists' steps to
 /// the write-back after them, spec 03 3.7.
@@ -111,12 +111,18 @@ impl Run {
         }
         let mut leads = Vec::new();
         let mut lists = Vec::new();
+        let mut carried = copies::carried();
+        let mut firsts = Vec::new();
         for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
-            if let Some(lead) = lead_in(host, &side.host) {
+            if let Some(lead) = lead_in(host, &side.host, &carried, &mut firsts) {
                 lists.push(lead.command_list());
                 leads.push(lead);
             }
+            carried.clear();
             lists.push(side.host.command_list());
+        }
+        for upload in &carried {
+            copies::carry(upload);
         }
         round.wait();
         crate::descriptor::waits::release();
@@ -126,6 +132,10 @@ impl Run {
             tracing::warn!(target: "d3d12", %error, lists = lists.len(), "a submission was not waited for");
         }
         costs::add(Cost::Card, running.elapsed(), 0);
+        let finished = host.finished();
+        for copy in firsts {
+            copy.note_uploaded(finished);
+        }
         for lead in leads {
             lead.recycle();
         }
@@ -150,20 +160,34 @@ impl Run {
 }
 
 /// The lead-in list of the PC list `side`, spec 03 and spec 07 3.8: a
-/// fresh PC list, closed, recording first the uploads of the title
-/// textures `side` reads that are due, each copy moved to copy-dest for
-/// it, then moving each copy `side` names from the state the lists
-/// submitted before it leave it in to the state `side` takes it in; none
-/// when nothing is uploaded or moved, or, said once, when no list could
-/// be made. Each named copy's tracked state is then the state `side`
-/// leaves it in.
-fn lead_in(host: &Host, side: &HostList) -> Option<HostList> {
+/// fresh PC list, closed, recording first the uploads that are due, those
+/// `carried` from submissions before and then those of the title textures
+/// `side` reads, each staged while the staging budget allows and the rest
+/// carried to the next submission, each copy moved to copy-dest for it;
+/// then moving each copy `side` names from the state the lists submitted
+/// before it leave it in to the state `side` takes it in. None when
+/// nothing is uploaded or moved, or, said once, when no list could be
+/// made. Each named copy's tracked state is then the state `side` leaves
+/// it in, and the copies whose first upload it records join `firsts`.
+fn lead_in(
+    host: &Host,
+    side: &HostList,
+    carried: &[copies::Upload],
+    firsts: &mut Vec<Arc<PcTexture>>,
+) -> Option<HostList> {
     let staging = Instant::now();
-    let staged: Vec<(&copies::Upload, Staged)> = side
-        .uploads()
-        .iter()
-        .filter_map(|upload| copies::staged(host, upload).map(|staged| (upload, staged)))
-        .collect();
+    let mut staged: Vec<(&copies::Upload, Staged)> = Vec::new();
+    for upload in carried.iter().chain(side.uploads()) {
+        if !copies::may_stage() {
+            copies::carry(upload);
+            continue;
+        }
+        let began = Instant::now();
+        if let Some(found) = copies::staged(host, upload) {
+            copies::spend(found.buffer.size, began.elapsed());
+            staged.push((upload, found));
+        }
+    }
     let bytes = staged.iter().map(|(_, staged)| staged.buffer.size).sum();
     costs::add(Cost::Textures, staging.elapsed(), bytes);
     let noted = side.noted();
@@ -172,6 +196,9 @@ fn lead_in(host: &Host, side: &HostList) -> Option<HostList> {
     } else {
         let made = HostList::fresh(host).ok().and_then(|mut lead| {
             for (upload, staged) in staged {
+                if !upload.copy.filled() {
+                    firsts.push(Arc::clone(&upload.copy));
+                }
                 copies::record_staged(&mut lead, &upload.copy, staged);
             }
             moves(&lead, noted);
