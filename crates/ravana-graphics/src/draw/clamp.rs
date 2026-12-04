@@ -417,6 +417,11 @@ impl ListIndirect {
         Some(scratch.gpu)
     }
 
+    /// The scratch the last clamp wrote, readable as arguments.
+    pub fn scratch(&self) -> Option<&ID3D12Resource> {
+        self.scratch.as_ref().map(|scratch| &scratch.resource)
+    }
+
     /// Keeps `pipeline`, which a draw recorded on the list binds, until
     /// the list has run: those of a recording go when the list records
     /// again, as it does only once reset after its run.

@@ -1,12 +1,15 @@
-//! Binding a draw or dispatch, spec 06 3.6, not yet called by draws: the
-//! PC heaps of the title heaps bound, the host pipeline's root signature
-//! and state, then for each stage its user data, its root constant buffer
-//! views, and its root shader-resource and unordered-access views, each a
-//! table of one view but for Ravana's own slots and with
-//! `RAVANA_ROOT_SRV_DIRECT` set. What the binder asks of descriptor heaps
-//! and what it records go through traits, so the decisions stand on their
-//! own; before its user data each stage's declared table entries are
-//! readied in the PC heaps, so a texture they name has its copy.
+//! Binding a draw or dispatch, spec 06 3.6: the PC heaps of the title
+//! heaps bound, the host pipeline's root signature and state, then for
+//! each stage its declared table entries readied in the PC heaps, so a
+//! texture they name has its copy, its user data, its root constant
+//! buffer views, and its root shader-resource and unordered-access views,
+//! each a table of one view, or a root view with `RAVANA_ROOT_SRV_DIRECT`
+//! set. A call whose programs read Ravana's own slots, title memory by
+//! address or the strides tables, is dropped until the memory-by-address
+//! work binds them. What the binder asks of descriptor heaps and what it
+//! records go through traits, so its decisions stand on their own.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ravana_programs::emit::binding::{
     DIRECTORY_SLOT, FAULTS_SLOT, STRIDES_SLOT, TABLE_STRIDES_SLOT,
@@ -22,6 +25,9 @@ use super::words::{self, Bound, BoundHeap, HostWords};
 use crate::list::state::{DrawState, Root};
 use crate::pipeline::host_build::{HostPipeline, StageBinding};
 use crate::pipeline::root::{RootView, ViewKind};
+
+/// Whether a call dropped for Ravana's own slots was said.
+static UNBOUND_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Ravana's own root view slots, bound by the memory-by-address work.
 const OWN_SLOTS: [u32; 4] = [
@@ -278,7 +284,10 @@ pub fn bind_stage(
         .chain(stage.roots.uavs.iter().map(|view| (view, ViewKind::Uav)));
     for (view, kind) in views {
         if OWN_SLOTS.contains(&view.slot) && kind != ViewKind::Cbv {
-            continue;
+            if !UNBOUND_SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(target: "d3d12", slot = view.slot, "calls whose programs read title memory by address or the strides tables are dropped until those are bound");
+            }
+            return false;
         }
         if !bind_view(view, kind, inputs, (&mut *heaps, copies, &mut *recorder)) {
             return false;

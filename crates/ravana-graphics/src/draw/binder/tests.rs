@@ -2,8 +2,8 @@
 //! copies, the host words and the PC list: user data first, then root
 //! constant buffer views as root views, root shader-resource and
 //! unordered-access views as tables of one view or, direct, as root
-//! views; Ravana's own slots left to the memory-by-address work; a table
-//! with no free slot drops the call.
+//! views; a stage reading Ravana's own slots, or a table with no free
+//! slot, drops the call.
 
 use std::sync::Arc;
 
@@ -176,13 +176,14 @@ fn roots() -> Vec<Root> {
 }
 
 /// User data, then the constant buffer as a root view, the buffers to read
-/// and write as one-view tables in order, the faults slot left alone.
+/// and write as one-view tables in order; a stage reading title memory by
+/// address drops the call until that is bound.
 #[test]
 fn binds_a_stage() {
     let stage = stage(
         vec![view(2, 1, false)],
         vec![view(3, 2, true)],
-        vec![view(253, 3, false), view(4, 4, true)],
+        vec![view(4, 4, true)],
     );
     let roots = roots();
     let inputs = Inputs {
@@ -238,6 +239,15 @@ fn binds_a_stage() {
         ]
     );
     assert_eq!(heaps.given, [(Some(0x3010), false), (Some(0xA000), true)]);
+    let reads_memory = self::stage(Vec::new(), vec![view(254, 2, false)], Vec::new());
+    let mut kept = Kept::default();
+    assert!(!bind_stage(
+        &reads_memory,
+        &inputs,
+        [None, None],
+        (&mut heaps, &One, &Zero),
+        &mut kept
+    ));
 }
 
 /// Direct, root views bind as root views where a copy holds them and are

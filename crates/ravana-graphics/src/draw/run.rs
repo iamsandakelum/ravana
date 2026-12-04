@@ -8,7 +8,9 @@
 //! dispatch counted in threads, by the console's flag, runs the groups
 //! covering its threads and tells the program how many threads along X
 //! run; mesh dispatches are one-dimensional, cut at 65,535 groups.
-//! Indirect executions are not run here yet.
+//! Indirect executions run through the clamp: the records are copied and
+//! bounded into the list's scratch first, then executed from there with
+//! the PC copy of the count, by a command signature of one argument.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -28,14 +30,18 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 
 use super::binder::{self, Bind, Call, Heaps, Inputs, Recorder};
+use super::buffers::Copies;
 use super::card::{CardCopies, rest_of};
+use super::clamp::Records;
 use super::dispatch::{counts_threads, groups, mesh_groups};
+use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
 use crate::descriptor::pc::rebuild_slot;
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::list::object::{List, ListState};
+use crate::list::state::DrawState;
 use crate::memory::table;
 use crate::object::Object;
 use crate::pipeline::Pipeline;
@@ -57,6 +63,13 @@ static MISFIT_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Whether an indirect mesh dispatch was said.
 static INDIRECT_MESH_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether an indirect signature not run was said.
+static SIGNATURE_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The console's argument type of a dispatch in one pass, run as a
+/// dispatch.
+const ONE_PASS_DISPATCH: u32 = 105;
 
 /// Whether a root unordered-access view over a copy shaders cannot write
 /// was said.
@@ -322,6 +335,46 @@ fn dropped() {
     DROPPED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Binds `made` for `call` on `pc`, of `host`'s device, from the list's
+/// draw `state` and title `heaps`: the binder's root arguments and, for a
+/// draw, its buffers, `indexed` or not, the dispatch threads word holding
+/// `threads`; false when the binder refuses the call.
+fn bind_call(
+    host: &Host,
+    pc: &mut HostList,
+    (state, heaps): (&DrawState, [usize; 2]),
+    made: &HostPipeline,
+    (call, indexed, threads): (Call, bool, u32),
+) -> bool {
+    let compute = call == Call::Dispatch;
+    let inputs = Inputs {
+        roots: if compute {
+            &state.compute
+        } else {
+            &state.graphics
+        },
+        title_heaps: heaps,
+        compute,
+        direct: root::direct(),
+    };
+    let mut recorder = CardRecorder {
+        list: pc.list().clone(),
+    };
+    let copies = CardCopies { host };
+    let words = DrawWords { threads };
+    let bound = {
+        let mut card = CardHeaps {
+            host,
+            list: pc,
+            title: heaps,
+        };
+        binder::bind(made, &inputs, (&mut card, &copies, &words), &mut recorder)
+    };
+    bound
+        && (call != Call::Draw
+            || binder::prepare_draw(made.vertex_slots, state, indexed, &copies, &mut recorder))
+}
+
 /// Runs `call` on the list at `this`: the bound pipeline's host pipeline
 /// asked for, bound with the list's state, a draw's buffers bound for an
 /// `indexed` one or not, the call recorded by `record`, the dispatch
@@ -369,34 +422,7 @@ unsafe fn run(
         dropped();
         return;
     }
-    let compute = call == Call::Dispatch;
-    let inputs = Inputs {
-        roots: if compute {
-            &state.compute
-        } else {
-            &state.graphics
-        },
-        title_heaps: *heaps,
-        compute,
-        direct: root::direct(),
-    };
-    let mut recorder = CardRecorder {
-        list: pc.list().clone(),
-    };
-    let copies = CardCopies { host };
-    let words = DrawWords { threads };
-    let bound = {
-        let mut card = CardHeaps {
-            host,
-            list: pc,
-            title: *heaps,
-        };
-        binder::bind(&made, &inputs, (&mut card, &copies, &words), &mut recorder)
-    };
-    if !bound
-        || (call == Call::Draw
-            && !binder::prepare_draw(made.vertex_slots, state, indexed, &copies, &mut recorder))
-    {
+    if !bind_call(host, pc, (state, *heaps), &made, (call, indexed, threads)) {
         dropped();
         return;
     }
@@ -536,4 +562,165 @@ pub unsafe extern "system" fn dispatch_mesh_x(
         return;
     }
     unsafe { mesh(this, x) };
+}
+
+/// The resource and byte offset of the PC copy holding title `address`.
+fn copy_at(host: &Host, address: u64) -> Option<(ID3D12Resource, u64)> {
+    let copy = table::find(host, address, 1)?;
+    let buffer = copy.shader_buffer();
+    let offset = copy.gpu_at(address)?.checked_sub(buffer.gpu)?;
+    Some((buffer.resource.clone(), offset))
+}
+
+/// The title address of the buffer `resource` at byte `offset`, none for
+/// no resource.
+///
+/// # Safety
+///
+/// `resource` is null or a live title resource.
+unsafe fn title_address(resource: *mut c_void, offset: u64) -> Option<u64> {
+    if resource.is_null() {
+        return None;
+    }
+    let object = unsafe { Object::<crate::resource::objects::Resource>::state(resource) };
+    object.address().checked_add(offset)
+}
+
+/// Runs the indirect execution of up to `most` records of argument
+/// `kind` at `stride` from title `arguments`, bounded by the count at
+/// title `count` when given, on the list at `this`: clamped into the
+/// list's scratch, bound as a draw, mesh dispatch or dispatch, and
+/// executed from the scratch with the count's PC copy.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn run_indirect(
+    this: *mut c_void,
+    (kind, stride, most): (u32, u32, u32),
+    arguments: u64,
+    count: Option<u64>,
+) {
+    let Some(host) = crate::host::made() else {
+        return;
+    };
+    let call = match kind {
+        DISPATCH => Call::Dispatch,
+        MESH => Call::Mesh,
+        _ => Call::Draw,
+    };
+    let list = unsafe { Object::<List>::state(this) };
+    let mut fields = list.lock();
+    let ListState {
+        host: pc,
+        state,
+        heaps,
+        ..
+    } = &mut *fields;
+    let Some(pc) = pc.as_mut() else {
+        return;
+    };
+    if state.pipeline == 0 {
+        dropped();
+        return;
+    }
+    let pipeline = unsafe {
+        Object::<Pipeline>::state(std::ptr::with_exposed_provenance::<c_void>(state.pipeline))
+    };
+    let Some(made) = build_queue::ask(pipeline.record()) else {
+        dropped();
+        return;
+    };
+    let copies = CardCopies { host };
+    let bytes = u64::from(stride) * u64::from(most.max(1));
+    let source = copies.find(arguments, bytes).map(|(gpu, _)| gpu);
+    let counted = count.map(|count| copies.find(count, 4).map(|(gpu, _)| gpu));
+    let made_signature = signature(host.device(), kind, stride);
+    let (Some(source), Some(made_signature)) = (source, made_signature) else {
+        dropped();
+        return;
+    };
+    if !binder::fits(&made, call) || counted == Some(None) {
+        dropped();
+        return;
+    }
+    let records = Records {
+        kind,
+        stride,
+        most,
+        source,
+        offset: 0,
+        count: counted.flatten().map(|gpu| (gpu, 0)),
+        ahead: false,
+    };
+    let recording = pc.list().clone();
+    if pc.indirect.clamp(host, &recording, &records).is_none() {
+        dropped();
+        return;
+    }
+    if !bind_call(host, pc, (state, *heaps), &made, (call, kind == INDEXED, 0)) {
+        dropped();
+        return;
+    }
+    let Some(scratch) = pc.indirect.scratch().cloned() else {
+        dropped();
+        return;
+    };
+    let count_copy = count.and_then(|count| copy_at(host, count));
+    let (count_resource, count_offset) =
+        count_copy.map_or((None, 0), |(resource, offset)| (Some(resource), offset));
+    unsafe {
+        pc.list().ExecuteIndirect(
+            made_signature,
+            most,
+            &scratch,
+            0,
+            count_resource.as_ref(),
+            count_offset,
+        );
+    }
+    pc.indirect.keep(Arc::clone(&made));
+    RAN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `ExecuteIndirect(signature, most, arguments, offset, count, count
+/// offset)`, spec 06 3.9: a signature of one argument, a draw, indexed
+/// draw, dispatch (the console's dispatch in one pass among them) or mesh
+/// dispatch, runs through the clamp; others are dropped, said once.
+///
+/// # Safety
+///
+/// `this` is a live list; `signature` is null or a live command
+/// signature; `arguments` and `count` are null or live title resources.
+pub unsafe extern "system" fn execute_indirect(
+    this: *mut c_void,
+    command: *mut c_void,
+    most: u32,
+    arguments: *mut c_void,
+    offset: u64,
+    count: *mut c_void,
+    count_offset: u64,
+) {
+    unsafe { crate::list::state::draw(this) };
+    let Some((stride, kinds)) = (unsafe { crate::descriptor::signature::layout(command) }) else {
+        return;
+    };
+    let kind = match kinds {
+        [argument] => match argument[0] {
+            kind @ (DRAW | INDEXED | DISPATCH | MESH) => Some(kind),
+            ONE_PASS_DISPATCH => Some(DISPATCH),
+            _ => None,
+        },
+        _ => None,
+    };
+    let at = unsafe { title_address(arguments, offset) };
+    let (Some(kind), Some(at)) = (kind, at) else {
+        if !SIGNATURE_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", stride, arguments = kinds.len(), "an indirect execution of a signature Ravana does not run is dropped");
+        }
+        dropped();
+        return;
+    };
+    let counted = unsafe { title_address(count, count_offset) };
+    unsafe { run_indirect(this, (kind, stride, most), at, counted) };
 }
