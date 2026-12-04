@@ -1,13 +1,21 @@
 //! Spec 06 cases 28, 30, 31, 33 and 34 on WARP and the card: records
 //! clamped by kind with a count and a garbage tail, a saturated budget,
 //! the lane order a group charges in, a budget that starts empty at every
-//! recording, and a scratch kept, grown and moved back to common.
+//! recording, and a scratch kept, grown and moved back to common; and an
+//! execution that reads the scratch alone, the count the clamp wrote there
+//! bounded by the most records.
 
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
 };
 
-use super::{Clamp, ListIndirect, Records, record, widest};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_SIGNATURE_DESC, D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_INDIRECT_ARGUMENT_DESC,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_SHADER_BYTECODE, ID3D12CommandSignature,
+    ID3D12PipelineState, ID3D12RootSignature,
+};
+
+use super::{Clamp, ListIndirect, Records, count_place, record, widest};
 use crate::draw::indirect::{DISPATCH, DRAW, INDEXED};
 use crate::host::Host;
 use crate::list::host::HostList;
@@ -63,7 +71,8 @@ fn ran(host: &Host, list: &mut HostList) {
 /// Spec 06 case 28: dispatch records of stride 24 at offset 64 with a
 /// count of 3, then of 2: the valid groups run, x cut to 65,535, the budget
 /// charged exactly those groups times 64, every word of an active record
-/// copied, nothing past the count written.
+/// copied, the records past the count written empty over what the scratch
+/// held, and the count written after the last record there may be.
 #[test]
 fn clamps_dispatches_by_their_count() {
     let records: Vec<[u32; 6]> = vec![
@@ -77,8 +86,9 @@ fn clamps_dispatches_by_their_count() {
         let source = buffer(&host, Kind::Upload, 64 + 4096 * 24, 64, &flat);
         let three = buffer(&host, Kind::Upload, 16, 0, &[3]);
         let two = buffer(&host, Kind::Upload, 16, 0, &[2]);
-        let first = buffer(&host, Kind::Shared, 4096 * 24, 0, &[]);
-        let second = buffer(&host, Kind::Shared, 4096 * 24, 0, &[]);
+        let stale = vec![u32::MAX; 4096 * 6];
+        let first = buffer(&host, Kind::Shared, 4096 * 24 + 16, 0, &stale);
+        let second = buffer(&host, Kind::Shared, 4096 * 24 + 16, 0, &stale);
         let budget = buffer(&host, Kind::Shared, 256, 0, &[0; 5]);
         let mut list = HostList::make(&host).unwrap();
         for (count, scratch) in [(&three, &first), (&two, &second)] {
@@ -100,6 +110,20 @@ fn clamps_dispatches_by_their_count() {
         assert_eq!(made[12..18], [65_535, 1, 1, 13, 14, 15]);
         assert_eq!(made[18..24], [0; 6]);
         assert_eq!(words(&second, 18)[12..], [0; 6]);
+        assert!(words(&first, 4096 * 6)[24..].iter().all(|&word| word == 0));
+        let place = usize::try_from(count_place(&Records {
+            kind: DISPATCH,
+            stride: 24,
+            most: 4096,
+            source: 0,
+            offset: 0,
+            count: None,
+            ahead: false,
+        }))
+        .unwrap()
+            / 4;
+        assert_eq!(words(&first, place + 1)[place], 3);
+        assert_eq!(words(&second, place + 1)[place], 2);
         assert_eq!(words(&budget, 1)[0], (6 + 5 + 65_535 + 6 + 5) * 64);
     }
 }
@@ -117,7 +141,7 @@ fn saturates_the_budget() {
     }
     for (host, clamp) in hosts() {
         let source = buffer(&host, Kind::Upload, 128 * 20, 0, &flat);
-        let scratch = buffer(&host, Kind::Shared, 128 * 20, 0, &[]);
+        let scratch = buffer(&host, Kind::Shared, 128 * 20 + 16, 0, &[]);
         let budget = buffer(&host, Kind::Shared, 256, 0, &[0; 5]);
         let mut list = HostList::make(&host).unwrap();
         let asked = Records {
@@ -163,7 +187,7 @@ fn charges_in_lane_order() {
         .collect();
     for (host, clamp) in hosts() {
         let source = buffer(&host, Kind::Upload, 64, 0, &flat);
-        let scratch = buffer(&host, Kind::Shared, 64, 0, &[]);
+        let scratch = buffer(&host, Kind::Shared, 64 + 16, 0, &[]);
         let budget = buffer(&host, Kind::Shared, 256, 0, &[BUDGET - 300, 0, 0, 0, 0]);
         let mut list = HostList::make(&host).unwrap();
         let asked = Records {
@@ -244,5 +268,111 @@ fn keeps_budget_and_scratch_per_recording() {
         indirect.close(list.list());
         ran(&host, &mut list);
         assert_eq!(indirect.submitting()[..4], [3, 0, 0, 0]);
+    }
+}
+
+/// A program counting its groups into the buffer bound as `u0`.
+const COUNTER: &str = r#"
+RWByteAddressBuffer counted : register(u0);
+[RootSignature("UAV(u0)")]
+[numthreads(1, 1, 1)]
+void main() { uint before; counted.InterlockedAdd(0, 1, before); }
+"#;
+
+/// The counting program on `host`, with its root signature.
+fn counter(host: &Host) -> (ID3D12RootSignature, ID3D12PipelineState) {
+    let code = ravana_d3d::compile_hlsl(COUNTER, "main", "cs_5_1").unwrap();
+    let root: ID3D12RootSignature = unsafe { host.device().CreateRootSignature(0, &code) }.unwrap();
+    let description = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: code.as_ptr().cast(),
+            BytecodeLength: code.len(),
+        },
+        ..Default::default()
+    };
+    let pipeline = unsafe {
+        host.device()
+            .CreateComputePipelineState(&raw const description)
+    }
+    .unwrap();
+    (root, pipeline)
+}
+
+/// A signature of one dispatch of `stride` bytes on `host`.
+fn dispatches(host: &Host, stride: u32) -> ID3D12CommandSignature {
+    let argument = D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+        ..Default::default()
+    };
+    let description = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: stride,
+        NumArgumentDescs: 1,
+        pArgumentDescs: &raw const argument,
+        NodeMask: 0,
+    };
+    let mut made: Option<ID3D12CommandSignature> = None;
+    unsafe {
+        host.device().CreateCommandSignature(
+            &raw const description,
+            None::<&ID3D12RootSignature>,
+            &raw mut made,
+        )
+    }
+    .unwrap();
+    made.unwrap()
+}
+
+/// An execution reads the scratch alone, its count the clamp's: dispatches
+/// of 1, 2 and 3 groups counted 3 among 8 run 6 groups, the huge records
+/// past the count never run; counted 100 among 2 they run 3, the count
+/// bounded by the most.
+#[test]
+fn executes_from_the_scratch_alone() {
+    let flat: Vec<u32> = [[1, 1, 1], [2, 1, 1], [3, 1, 1]]
+        .into_iter()
+        .chain(std::iter::repeat_n([60_000, 60_000, 60_000], 5))
+        .flatten()
+        .collect();
+    for (host, clamp) in hosts() {
+        let (root, pipeline) = counter(&host);
+        let signature = dispatches(&host, 12);
+        for (most, count, groups) in [(8_u32, 3_u32, 6_u32), (2, 100, 3)] {
+            let source = buffer(&host, Kind::Upload, 8 * 12, 0, &flat);
+            let counted = buffer(&host, Kind::Upload, 16, 0, &[count]);
+            let tally = buffer(&host, Kind::Shared, 256, 0, &[0]);
+            let mut list = HostList::make(&host).unwrap();
+            let mut indirect = ListIndirect::default();
+            let asked = Records {
+                kind: DISPATCH,
+                stride: 12,
+                most,
+                source: source.gpu,
+                offset: 0,
+                count: Some((counted.gpu, 0)),
+                ahead: false,
+            };
+            indirect
+                .clamp_with(&host, list.list(), &clamp, &asked)
+                .unwrap();
+            let scratch = indirect.scratch().unwrap().clone();
+            unsafe { list.list().SetComputeRootSignature(&root) };
+            unsafe { list.list().SetPipelineState(&pipeline) };
+            unsafe { list.list().SetComputeRootUnorderedAccessView(0, tally.gpu) };
+            unsafe {
+                list.list().ExecuteIndirect(
+                    &signature,
+                    most,
+                    &scratch,
+                    0,
+                    &scratch,
+                    count_place(&asked),
+                );
+            }
+            indirect.close(list.list());
+            list.close().unwrap();
+            host.run_now(&[list.command_list()]).unwrap();
+            assert_eq!(words(&tally, 1)[0], groups, "{most} {count}");
+        }
     }
 }

@@ -1138,9 +1138,9 @@ fn read_buffer(
     match exact {
         Some(exact) => {
             let (start, length) = exact.range();
-            crate::memory::back::declare(&exact, start, length);
+            list.declare_written(&exact, start, length);
         }
-        None => crate::memory::back::declare(&copy, address, width),
+        None => list.declare_written(&copy, address, width),
     }
 }
 

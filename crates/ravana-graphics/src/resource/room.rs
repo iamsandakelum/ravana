@@ -157,11 +157,12 @@ pub fn count_card(bytes: u64) {
     CARD.count(bytes);
 }
 
-/// Takes `bytes` of the PC's memory the card reads for a copy: never while
-/// the PC is short of memory, else when they fit under that memory's line,
-/// or no line is known.
+/// Takes `bytes` of the PC's memory the card reads for a copy: when they
+/// fit under that memory's line, or no line is known. The PC being short
+/// of memory refuses no copy, as a refusal frees nothing and leaves the
+/// title's views null; the sweep trims instead.
 pub fn take_pc(bytes: u64) -> bool {
-    !short() && PC.take(bytes)
+    PC.take(bytes)
 }
 
 /// The card's use as far as copies know and its line, then the same for
@@ -181,6 +182,10 @@ const EVERY_MS: u64 = 1_000;
 
 /// The frames a copy must also have stood idle.
 const IDLE_FRAMES: u64 = 4;
+
+/// How long copies of the title's textures stand idle before they go
+/// while the PC is short of memory, at most: five seconds.
+const SHORT_IDLE_MS: u64 = 5_000;
 
 /// When the last sweep ran, in milliseconds since the first.
 static LAST: AtomicU64 = AtomicU64::new(0);
@@ -202,11 +207,11 @@ pub fn room_at(used: u64, budget: u64, percent: Option<i64>) -> bool {
 }
 
 /// Whether the PC's memory the card reads has room for copies of the
-/// title's textures, spec 07 3.13's PC room: figures read, its use with
-/// what copies took since under its line, and the PC not short of memory;
-/// no until a sweep has read them.
+/// title's textures, spec 07 3.13's PC room: figures read, and its use
+/// with what copies took since under its line, the PC short of memory or
+/// not; no until a sweep has read them.
 pub fn pc_has_room() -> bool {
-    PC.line() > 0 && PC.has_room() && !short()
+    PC.line() > 0 && PC.has_room()
 }
 
 /// Whether `used` bytes of a shared `budget` leave the PC's memory room
@@ -299,7 +304,7 @@ fn read_figures(
             (status.available_physical, status.commit_available)
         });
         if now_short {
-            tracing::warn!(target: "d3d12", physical_mib = physical >> 20, commit_mib = commit >> 20, "the PC is short of memory: copies in its memory wait for room");
+            tracing::warn!(target: "d3d12", physical_mib = physical >> 20, commit_mib = commit >> 20, "the PC is short of memory: pools and idle copies are trimmed");
         } else {
             tracing::info!(target: "d3d12", physical_mib = physical >> 20, commit_mib = commit >> 20, "the PC has memory for copies again");
         }
@@ -353,12 +358,14 @@ fn tell(now: u64, short: bool) {
 
 /// Sweeps the copies as a submission starts, at most once a second: the
 /// figures read into the accounts; the card's giving the idle time and
-/// the cap, copies are let go as [`sweep_with`] says; with room under the
-/// line, idle copies in the PC's memory go too, to be made on the card at
-/// their next use, spec 07 3.14 step 7; and windows on title memory idle
-/// as long as the PC's free memory allows go, spec 01 3.18, and the exact
-/// copies' pool is trimmed, step 1. A line told
-/// when any went, and where memory goes every five seconds.
+/// the cap, copies are let go as [`sweep_with`] says, idle five seconds at
+/// most while the PC is short of memory; with room under the line, idle
+/// copies in the PC's memory go too, to be made on the card at their next
+/// use, spec 07 3.14 step 7; and windows on title memory idle as long as
+/// the PC's free memory allows go, spec 01 3.18, and the exact copies'
+/// pool is trimmed, step 1, drained while the PC is short, as is the pool
+/// of upload buffers. A line told when any went, and where memory goes
+/// every five seconds.
 pub fn sweep(host: &Host) {
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -376,6 +383,7 @@ pub fn sweep(host: &Host) {
     let (idle, cap) = memory.map_or((5_000, None), |memory| {
         terms(memory.used, memory.budget, ROOM_PERCENT.get())
     });
+    let idle = if short { idle.min(SHORT_IDLE_MS) } else { idle };
     let (count, bytes) = sweep_with(now, frame, idle, cap);
     if count > 0 {
         let total = GONE[0].fetch_add(count, Ordering::Relaxed) + count;
@@ -400,6 +408,12 @@ pub fn sweep(host: &Host) {
         tracing::info!(target: "d3d12", count, kib = bytes >> 10, idle_ms = idle, windows, "idle windows on title memory let go");
     }
     crate::memory::exact::trim(host, short);
+    if short {
+        let freed = crate::memory::factory::trim_uploads();
+        if freed > 0 {
+            tracing::info!(target: "d3d12", mib = freed >> 20, "the pool of upload buffers let go while the PC is short of memory");
+        }
+    }
     tell(now, short);
 }
 

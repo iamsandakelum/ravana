@@ -108,7 +108,12 @@ impl Run {
         costs::add(Cost::Copies, refreshing.elapsed(), brought);
         drop(calm);
         let round = costs::timed(Part::RoundWait, || crate::descriptor::aside::ask(host));
-        let plan = crate::memory::back::before(host);
+        let declared = self
+            .sides
+            .iter()
+            .flat_map(|side| side.host.declared().iter().cloned())
+            .collect();
+        let plan = crate::memory::back::before(host, declared);
         for side in &self.sides {
             side.host.submitting();
         }
@@ -148,7 +153,7 @@ impl Run {
             lead.recycle();
         }
         let bringing_back = Instant::now();
-        crate::memory::back::after(host, &plan);
+        crate::memory::back::after(host, plan);
         costs::add(Cost::CopyBack, bringing_back.elapsed(), 0);
         for &index in &self.order {
             if let Some(side) = self.sides.get(index) {

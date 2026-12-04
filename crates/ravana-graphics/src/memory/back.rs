@@ -14,6 +14,7 @@
 //! title memory are put there, and the stretch goes up again with the
 //! next send.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,9 +33,79 @@ const RESULTS: u64 = 1 << 20;
 /// The step the fetch buffer grows by.
 const FETCH_STEP: u64 = 16 << 20;
 
-/// The ranges declared written for the next submission: copy, from, to,
-/// as offsets of the copy.
-static DECLARED: Mutex<Vec<(Arc<Copy>, u64, u64)>> = Mutex::new(Vec::new());
+/// The most bytes the snapshot buffers kept for the next submissions
+/// hold, spec 01 3.18.
+const SNAPSHOTS_KEPT: usize = 512 << 20;
+
+/// Snapshot buffers given back, for the next snapshots.
+static SNAPSHOTS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// Bytes snapshotted on the processor since the last line.
+static SNAPSHOTTED: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of snapshots compared on the processor since the last line.
+static COMPARED: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of snapshots that differed and were merged since the last line.
+static MERGED: AtomicU64 = AtomicU64::new(0);
+
+/// Pieces compared on the card since the last line.
+static CARD_PIECES: AtomicU64 = AtomicU64::new(0);
+
+/// Pieces fetched from the card since the last line.
+static FETCHED: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes fetched from the card since the last line.
+static FETCHED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the lines are said each meter second.
+static SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// A buffer for a snapshot of `len` bytes: a kept one large enough when
+/// there is one, else a new one.
+fn snapshot_buffer(len: usize) -> Vec<u8> {
+    let mut kept = SNAPSHOTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let found = kept.iter().position(|buffer| buffer.capacity() >= len);
+    found.map_or_else(|| Vec::with_capacity(len), |at| kept.swap_remove(at))
+}
+
+/// Keeps `buffer` for the next snapshots while the kept ones stay within
+/// 512 MiB; else it goes.
+fn give_back_snapshot(buffer: Vec<u8>) {
+    let mut kept = SNAPSHOTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let holding: usize = kept.iter().map(Vec::capacity).sum();
+    if holding + buffer.capacity() <= SNAPSHOTS_KEPT {
+        kept.push(buffer);
+    }
+}
+
+/// `bytes` in megabytes.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a second's bytes are far below 2^52"
+)]
+fn megabytes(bytes: u64) -> f64 {
+    bytes as f64 / f64::from(1_u32 << 20)
+}
+
+/// Says once a meter second what looking for shaders' writes took, when
+/// it took anything: on the processor, the bytes snapshotted, compared
+/// and merged; on the card, the pieces compared and those fetched.
+fn speak(_frames: u64, _long: bool) {
+    let take = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed);
+    let (snapshotted, compared, merged) = (take(&SNAPSHOTTED), take(&COMPARED), take(&MERGED));
+    if snapshotted + compared > 0 {
+        tracing::info!(target: "d3d12", snapshotted_mb = format_args!("{:.1}", megabytes(snapshotted)), compared_mb = format_args!("{:.1}", megabytes(compared)), merged_mb = format_args!("{:.1}", megabytes(merged)), "shader writes looked for on the processor");
+    }
+    let (pieces, fetched, bytes) = (take(&CARD_PIECES), take(&FETCHED), take(&FETCHED_BYTES));
+    if pieces > 0 {
+        tracing::info!(target: "d3d12", pieces, fetched, fetched_mb = format_args!("{:.1}", megabytes(bytes)), "pieces compared on the card");
+    }
+}
+
+/// A range of a copy that shaders of a list write: the copy, and the
+/// range as offsets of it.
+pub type Declared = (Arc<Copy>, u64, u64);
 
 /// The buffers the compare and the fetch use.
 #[derive(Debug, Default)]
@@ -48,15 +119,12 @@ struct Area {
 /// The process's area.
 static AREA: LazyLock<Mutex<Area>> = LazyLock::new(|| Mutex::new(Area::default()));
 
-/// Declares `[address, address + length)` of `copy` written by shaders of
-/// the next submission; nothing for a range outside it.
-pub fn declare(copy: &Arc<Copy>, address: u64, length: u64) {
-    if let Some((from, to)) = copy.declare(address, length) {
-        DECLARED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((Arc::clone(copy), from, to));
-    }
+/// `[address, address + length)` of `copy` declared written by shaders,
+/// kept pending in the copy until the submission that runs them is done
+/// with it; none for a range outside the copy.
+pub fn declared(copy: &Arc<Copy>, address: u64, length: u64) -> Option<Declared> {
+    copy.declare(address, length)
+        .map(|(from, to)| (Arc::clone(copy), from, to))
 }
 
 /// What a submission's lists must have compared after them: the declared
@@ -65,9 +133,17 @@ pub fn declare(copy: &Arc<Copy>, address: u64, length: u64) {
 pub struct Plan {
     /// Each declared copy with a card side and its ranges, as offsets.
     declared: Vec<Ranges>,
-    /// Each declared range of a copy without one, from its offset, with
-    /// the bytes it held before the lists.
+    /// Each joined range declared of a copy without one, from its offset,
+    /// with the bytes it held before the lists.
     snapshots: Vec<(Arc<Copy>, u64, Vec<u8>)>,
+}
+
+impl Plan {
+    /// The snapshots taken: one for each joined range of a copy without a
+    /// card side.
+    pub fn snapshots(&self) -> usize {
+        self.snapshots.len()
+    }
 }
 
 /// Runs `record` on a fresh PC list on the card and waits for it; false
@@ -106,13 +182,16 @@ fn pass(copy: &Copy, mode: u32, (first, count): (u64, u64), result: u64) -> Pass
     }
 }
 
-/// Before a submission's lists: the touched copies' changes sent, their
+/// Before a submission's lists, with the ranges `declared` written by
+/// those lists and no others: the touched copies' changes sent, their
 /// pieces hashed anew, and the copies first declared written given
 /// hashes and hashed whole; the plan of what to compare after the lists.
 /// The send, the hashing and the snapshots are each counted as their
 /// part of preparing.
-pub fn before(host: &Host) -> Plan {
-    let declared = std::mem::take(&mut *DECLARED.lock().unwrap_or_else(PoisonError::into_inner));
+pub fn before(host: &Host, declared: Vec<Declared>) -> Plan {
+    if !SPEAKING.swap(true, Ordering::Relaxed) {
+        crate::output::meter::add_speaker(speak);
+    }
     let hashing = Instant::now();
     let mut whole = Vec::new();
     for (copy, _, _) in declared.iter().filter(|(copy, _, _)| copy.card().is_some()) {
@@ -163,9 +242,20 @@ pub fn before(host: &Host) -> Plan {
         .into_iter()
         .partition(|(copy, _, _)| copy.card().is_some());
     let snapping = Instant::now();
+    let mut lone: Vec<Ranges> = Vec::new();
     for (copy, from, to) in alone {
-        let held = copy.held(from, to);
-        plan.snapshots.push((copy, from, held));
+        match lone.iter_mut().find(|(known, _)| Arc::ptr_eq(known, &copy)) {
+            Some((_, ranges)) => ranges.push((from, to)),
+            None => lone.push((copy, vec![(from, to)])),
+        }
+    }
+    for (copy, ranges) in lone {
+        for (from, to) in pieces::join_ranges(&ranges) {
+            let mut held = snapshot_buffer(usize::try_from(to - from).unwrap_or(0));
+            copy.hold_into(from, to, &mut held);
+            SNAPSHOTTED.fetch_add(to - from, Ordering::Relaxed);
+            plan.snapshots.push((Arc::clone(&copy), from, held));
+        }
     }
     costs::add_part(Part::Snapshots, snapping.elapsed());
     for (copy, from, to) in sided {
@@ -204,28 +294,21 @@ fn area(host: &Host, fetch: u64) -> Option<(Buffer, Buffer, Buffer)> {
     Some((card, back, area.fetch.clone()?))
 }
 
-/// After a submission's lists: the declared ranges compared, the pieces
-/// whose hashes changed fetched and merged, and the copies done with
-/// their ranges.
-pub fn after(host: &Host, plan: &Plan) {
-    for (copy, from, before) in &plan.snapshots {
-        let (start, length) = copy.range();
-        let to = from + before.len() as u64;
-        if *from >= to {
-            continue;
-        }
-        let (first, last) = pieces::holding(start, *from, to);
-        for piece in first..=last {
-            let (low, high) = pieces::span(start, length, piece);
-            let (low, high) = (low.max(*from), high.min(to));
-            let range =
-                usize::try_from(low - from).unwrap_or(0)..usize::try_from(high - from).unwrap_or(0);
-            costs::add(Cost::CopyBack, Duration::ZERO, high.saturating_sub(low));
-            copy.merge_snapshot(low, &before[range]);
-        }
-        copy.done(&[(*from, to)]);
+/// After a submission's lists: each snapshot compared piece by piece with
+/// what its copy holds now, only the pieces that differ merged and
+/// counted as copied back, the snapshot kept for the next; the declared
+/// ranges with card sides compared on the card, the pieces whose hashes
+/// changed fetched and merged; and the copies done with their ranges.
+pub fn after(host: &Host, plan: Plan) {
+    let Plan {
+        declared,
+        snapshots,
+    } = plan;
+    for (copy, from, before) in snapshots {
+        merge_snapshot(&copy, from, &before);
+        give_back_snapshot(before);
     }
-    if plan.declared.is_empty() {
+    if declared.is_empty() {
         return;
     }
     let Some(kit) = compare::kit(host) else {
@@ -233,7 +316,7 @@ pub fn after(host: &Host, plan: &Plan) {
     };
     let mut jobs: Vec<(Arc<Copy>, (u64, u64), u64)> = Vec::new();
     let mut words = 0_u64;
-    for (copy, ranges) in &plan.declared {
+    for (copy, ranges) in &declared {
         let (start, length) = copy.range();
         for run in pieces::piece_runs(start, length, ranges) {
             if (words + run.1) * 4 > RESULTS {
@@ -270,10 +353,45 @@ pub fn after(host: &Host, plan: &Plan) {
             }
         }
     }
+    CARD_PIECES.fetch_add(words, Ordering::Relaxed);
+    FETCHED.fetch_add(flagged.len() as u64, Ordering::Relaxed);
     fetch_and_merge(host, &flagged);
-    for (copy, ranges) in &plan.declared {
+    for (copy, ranges) in &declared {
         copy.done(ranges);
     }
+}
+
+/// Merges into title memory what shaders changed in the range of `copy`
+/// from offset `from` that `before` held before the lists: each piece of
+/// it compared whole with what the copy holds now and merged only where
+/// it differs, counted as copied back by those pieces' bytes; then the
+/// copy is done with the range.
+fn merge_snapshot(copy: &Copy, from: u64, before: &[u8]) {
+    let (start, length) = copy.range();
+    let to = from + before.len() as u64;
+    if from >= to {
+        return;
+    }
+    let (first, last) = pieces::holding(start, from, to);
+    let mut merged = 0;
+    for piece in first..=last {
+        let (low, high) = pieces::span(start, length, piece);
+        let (low, high) = (low.max(from), high.min(to));
+        if low >= high {
+            continue;
+        }
+        let range =
+            usize::try_from(low - from).unwrap_or(0)..usize::try_from(high - from).unwrap_or(0);
+        COMPARED.fetch_add(high - low, Ordering::Relaxed);
+        if copy.unchanged(low, &before[range.clone()]) {
+            continue;
+        }
+        merged += high - low;
+        copy.merge_snapshot(low, &before[range]);
+    }
+    MERGED.fetch_add(merged, Ordering::Relaxed);
+    costs::add(Cost::CopyBack, Duration::ZERO, merged);
+    copy.done(&[(from, to)]);
 }
 
 /// Brings the `flagged` pieces down from their card sides and merges each
@@ -291,6 +409,7 @@ fn fetch_and_merge(host: &Host, flagged: &[(Arc<Copy>, u64)]) {
         .collect();
     let bytes: u64 = spans.iter().map(|(from, to)| to - from).sum();
     costs::add(Cost::CopyBack, Duration::ZERO, bytes);
+    FETCHED_BYTES.fetch_add(bytes, Ordering::Relaxed);
     let Some((_, _, fetch)) = area(host, bytes) else {
         return;
     };
