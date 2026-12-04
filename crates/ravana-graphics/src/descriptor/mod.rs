@@ -1,8 +1,8 @@
 //! Descriptors: the title's descriptor heaps, the records Ravana writes in
 //! their slots, the table of views those records name, render-target and
 //! depth records, descriptor copies, root and command signatures, and
-//! samplers. The card's side of the heaps is made at first use and is
-//! not written yet: slots written into shader-visible heaps wait for it.
+//! samplers. The card's side of a shader-visible heap is made the first
+//! time something asks for it, and the slots written follow it.
 
 pub mod copy;
 pub mod heap;

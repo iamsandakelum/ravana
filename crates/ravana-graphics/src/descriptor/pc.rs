@@ -34,8 +34,10 @@ use super::sampler::pc_sampler;
 use super::view::TitleView;
 use super::write::view_at;
 use crate::host::Host;
+use crate::list::host::HostList;
 use crate::resource::copies::{self, Ask};
 use crate::resource::formats::{family, pc_format};
+use crate::resource::objects::buffer_memory_at;
 
 /// The view limit at or above which a card is not capped.
 const UNCAPPED: u32 = 1_000_000;
@@ -564,6 +566,77 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
     }
     unsafe { device.CopyDescriptorsSimple(1, pc.cpu(slot), staging, pc.kind) };
     built.store(if made { key } else { 0 }, Ordering::Release);
+}
+
+/// The states shaders read a texture's copy in: pixel and non-pixel
+/// shader resource.
+pub const SHADER_READ: u32 = 0x40 | 0x80;
+
+/// The unordered-access state.
+pub const UNORDERED_ACCESS: u32 = 0x8;
+
+/// Makes the view in slot `slot` of the title heap `heap` readable by the
+/// commands of `list`, spec 06 3.6.5 at its plainest: a constant view's
+/// range, and the whole buffer behind a buffer view, asked to be brought
+/// up to date at submission, and a buffer written through an unordered
+/// view declared written by shaders when `stores`; a shader-resource view
+/// of a texture asks for the texture's upload and wants its copy in the
+/// shader-read states; an unordered view of a texture marks its copy
+/// written by the card and wants it in unordered access. Nothing for a
+/// slot with no view, or a view of nothing.
+pub fn readable(host: &Host, list: &mut HostList, heap: &DescriptorHeap, slot: u32, stores: bool) {
+    let Some(handle) = heap.handle(slot) else {
+        return;
+    };
+    match unsafe { view_at(handle) } {
+        Some(TitleView::Constant { address, size }) => {
+            list.find(host, address, u64::from(size));
+        }
+        Some(TitleView::Resource { resource, .. }) => unsafe {
+            read_resource(host, list, resource, None);
+        },
+        Some(TitleView::Unordered { resource, .. }) => unsafe {
+            read_resource(host, list, resource, Some(stores));
+        },
+        _ => {}
+    }
+}
+
+/// Makes the resource object at `resource` readable by the commands of
+/// `list` through a shader-resource view, or through an unordered view
+/// that stores or not when `unordered` is given, as [`readable`] says.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+unsafe fn read_resource(
+    host: &Host,
+    list: &mut HostList,
+    resource: usize,
+    unordered: Option<bool>,
+) {
+    if let Some((address, width)) = unsafe { buffer_memory_at(resource) } {
+        let Some(copy) = crate::memory::table::find(host, address, width) else {
+            return;
+        };
+        list.refresh(&copy, address, width);
+        if unordered == Some(true) {
+            crate::memory::back::declare(&copy, address, width);
+        }
+        return;
+    }
+    if unordered.is_some() {
+        if let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Make) } {
+            copy.mark_written();
+            list.want(&copy, UNORDERED_ACCESS);
+        }
+        return;
+    }
+    unsafe { copies::ask_upload(list, resource) };
+    if let Some((copy, _)) = unsafe { copies::copy_of(resource, Ask::Make) } {
+        list.want(&copy, SHADER_READ);
+    }
 }
 
 /// Makes the PC descriptor of `view` at `at`: whether it was made.

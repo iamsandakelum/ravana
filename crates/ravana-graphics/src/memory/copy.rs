@@ -216,6 +216,38 @@ pub fn read_title(source: usize, out: &mut [u8]) {
     }
 }
 
+/// Title copies left out because a range was not committed, for the
+/// warnings.
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// Copies `length` bytes of title memory from `from` to `to` as the
+/// processor does a title copy at submission, spec 03 3.13: both ranges
+/// must be committed and readable, else the copy is left out, warned the
+/// first 16 times; the bytes are read and written through the safe path,
+/// overlapping ranges as if through a buffer between, and the write is
+/// told to the write log so later refreshes take it. Whether it was done.
+pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
+    let (Ok(to), Ok(from), Ok(bytes)) = (
+        usize::try_from(to),
+        usize::try_from(from),
+        usize::try_from(length),
+    ) else {
+        return false;
+    };
+    if !ravana_sys::vm::readable(from, bytes) || !ravana_sys::vm::readable(to, bytes) {
+        let count = LEFT_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 16 {
+            tracing::warn!(target: "d3d12", to = format_args!("{to:#x}"), from = format_args!("{from:#x}"), bytes, count, "a title copy over memory that is not committed is left out");
+        }
+        return false;
+    }
+    let mut held = vec![0_u8; bytes];
+    read_title(from, &mut held);
+    let written = ravana_sys::safe::write(to, &held);
+    ravana_watch::ask::our_writes(to, bytes);
+    written
+}
+
 impl Copy {
     /// A copy of `length` bytes from `start` in `buffer`, with `card` as its
     /// card side when the card had room, a window when `window`; `myself`
