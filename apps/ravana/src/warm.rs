@@ -29,6 +29,7 @@ use ravana_core::panel::{Mark, Piece, Surface};
 use ravana_core::progress::{self, Ending, Line, Progress, Spec, Stage, Tone, Unit};
 use ravana_core::sheet::{Row, Sheet};
 use ravana_d3d::probe::DriverVersion;
+use ravana_loader::Runtime;
 use ravana_sys::console::Stream;
 
 use crate::run::Prepared;
@@ -409,13 +410,19 @@ fn nothing_sheet(outcome: &Outcome, face: &Face) -> Sheet {
 ///
 /// Returns an error when the game cannot be prepared, its pack cannot be
 /// read, or its image cannot build pipelines; one the panel showed as
-/// [`Shown`].
+/// [`Shown`]; and when the new runtime is chosen, which has no warm of
+/// its own yet.
 pub(crate) fn command(
     config: &Config,
     options: Options,
     plain: bool,
     alone: bool,
 ) -> Result<ExitCode> {
+    if crate::run::runtime() == Runtime::Fresh {
+        bail!(
+            "the new runtime has no warm of its own yet: it builds its pipelines as the game asks for them; without RAVANA_RUNTIME=fresh, ravana warm builds them for the runtime the game plays on"
+        );
+    }
     let game = crate::run::prepare_game(config)?;
     if let Some((mark, text)) = game.renewed.row() {
         crate::terminal::note(mark, &text, plain);
@@ -448,9 +455,11 @@ pub(crate) enum Ahead {
 /// for it, on a console only, where the panel shows it. Unless `quiet`, a
 /// warm told in lines ends with its rows, and one that cannot go on and
 /// whose panel did not show why is told of; the game starts all the same.
-/// What the warm did, when it ran.
+/// What the warm did, when it ran. The new runtime has no warm of its own
+/// yet, so before it plays nothing is warmed: its image, started to warm,
+/// would play the game instead.
 pub(crate) fn before_play(config: &Config, game: &Prepared, quiet: bool) -> Option<Ahead> {
-    if !std::io::stderr().is_terminal() {
+    if !std::io::stderr().is_terminal() || crate::run::runtime() == Runtime::Fresh {
         return None;
     }
     let early = Options {
