@@ -126,6 +126,7 @@ impl Run {
         }
         round.wait();
         crate::descriptor::waits::release();
+        crate::descriptor::standin::swap(host);
         costs::add(Cost::Preparing, started.elapsed(), 0);
         let running = Instant::now();
         if let Err(error) = host.run_now(&lists) {
