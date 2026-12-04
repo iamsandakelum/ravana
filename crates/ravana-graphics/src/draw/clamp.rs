@@ -6,7 +6,11 @@
 //! just before an execution reads them, the title's arguments and counts
 //! untouched. Each list has a budget of 2^27 vertex instances or threads,
 //! zeroed in the list before its first clamp, past which records run
-//! empty. The scratch stays readable as arguments between clamps, so draws
+//! empty. The records past a count are written empty, and the count the
+//! execution reads is the clamp's own, the records' number bounded by the
+//! most there may be, kept in the scratch after the last record, so an
+//! execution reads nothing of the title's memory and never a record the
+//! clamp did not write. The scratch stays readable as arguments between clamps, so draws
 //! reading records clamped together follow one another with nothing
 //! between, and goes back to common once, at the list's close, when the
 //! budget's words go to memory the processor reads at the next submission.
@@ -169,10 +173,17 @@ fn based(base: u64, offset: u64, bytes: u64) -> (u64, u32) {
     }
 }
 
+/// The byte in the scratch where the clamp of `records` writes the count
+/// the execution reads: after the last record there may be.
+pub fn count_place(records: &Records) -> u64 {
+    u64::from(records.stride) * u64::from(records.most)
+}
+
 /// Records on `list` the clamp of `records` by `clamp` into the scratch at
-/// card address `scratch`, charging the budget at card address `budget`;
-/// false, recording nothing, when an address is not on a whole dword or
-/// the records' layout is refused.
+/// card address `scratch`, which holds the records and their count after
+/// them, charging the budget at card address `budget`; false, recording
+/// nothing, when an address is not on a whole dword or the records' layout
+/// is refused.
 pub fn record(
     list: &ID3D12GraphicsCommandList,
     clamp: &Clamp,
@@ -311,7 +322,7 @@ impl ListIndirect {
             records.count.map(|(_, offset)| offset),
         )?;
         let budget = self.budget(host, list)?;
-        let scratch = self.scratch_for(host, list, u64::from(bytes))?;
+        let scratch = self.scratch_for(host, list, u64::from(bytes) + 4)?;
         let recorded = record(list, clamp, records, scratch, budget);
         unsafe {
             list.ResourceBarrier(&[

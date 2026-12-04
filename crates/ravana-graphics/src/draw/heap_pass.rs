@@ -619,7 +619,9 @@ fn looked(print: Option<Print>, frame: u64) -> Verdict {
 /// the others are held back, 4,000 frames over the milliseconds since the
 /// last pass, from 16 to 256, the pass stopping after 1,024 of them; slots
 /// held back are due at once when room comes back, and the room is looked
-/// at again every 32 MiB asked for. Nothing for no view heap or no PC heap.
+/// at again every 32 MiB asked for. A bake's uploads go in the list's own
+/// submission whatever the staging window has spent, so the bake reads the
+/// textures it draws from. Nothing for no view heap or no PC heap.
 ///
 /// # Safety
 ///
@@ -702,7 +704,12 @@ pub unsafe fn texture_pass(
             continue;
         }
         rebuild_slot(host, &pc, title, slot.slot, true);
-        if unsafe { copies::ask_upload(list, resource) } {
+        let ask = if baking {
+            copies::ask_upload_now
+        } else {
+            copies::ask_upload
+        };
+        if unsafe { ask(list, resource) } {
             served.bytes += texture_bytes(resource);
         }
         told.push((slot.slot, slot.write, looked(slot.print, frame)));

@@ -1,7 +1,10 @@
 // The indirect argument clamp: one thread a record, 64 a group. Each
 // active record is read from the title's arguments, bounded, charged to
 // the list's budget a group at a time and written to the scratch buffer,
-// where the execution reads it. WIDEST comes as a define.
+// where the execution reads it; the records past the count are written
+// empty, and the count the execution reads, the records' number bounded
+// by the most there may be, goes after the last record, so the execution
+// reads the scratch alone. WIDEST comes as a define.
 
 #ifndef WIDEST
 #define WIDEST 65535
@@ -52,6 +55,10 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
     uint index = block.x * 64 + lane;
     bool active = index < effective;
     uint at = offset + index * stride;
+    if (index == 0)
+    {
+        destination.Store(records * stride, effective);
+    }
     uint first = 0;
     uint second = 0;
     uint third = 0;
@@ -206,6 +213,13 @@ void main(uint3 block : SV_GroupID, uint lane : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     if (!active)
     {
+        if (index < records)
+        {
+            for (uint empty = 0; empty < stride; empty += 4)
+            {
+                destination.Store(index * stride + empty, 0);
+            }
+        }
         return;
     }
     if (fits[lane] == 0)
