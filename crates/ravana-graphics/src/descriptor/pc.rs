@@ -732,6 +732,27 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
     }
     let made = make_slot_at(host, pc, heap, slot, slot, for_draw);
     built.store(if made { key } else { 0 }, Ordering::Release);
+    let view = unsafe { view_at(handle) };
+    for stale in crate::draw::heap_pass::slot_made(heap, slot, view.as_ref(), for_draw) {
+        null_slot(host, pc, stale);
+    }
+}
+
+/// Makes slot `slot` of `pc` the null of a texture view, its record and
+/// what it held let go, as a slot the heap pass found stale is made,
+/// spec 05 3.18.
+fn null_slot(host: &Host, pc: &PcHeap, slot: u32) {
+    let device = host.device();
+    let Some(staging) = staging_slot(device, pc.kind) else {
+        return;
+    };
+    null_texture_view(device, staging);
+    unsafe { device.CopyDescriptorsSimple(1, pc.cpu(slot), staging, pc.kind) };
+    if let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) {
+        built.store(0, Ordering::Release);
+    }
+    pc.set_stride(slot, 0);
+    pc.hold(slot, None);
 }
 
 /// Makes the view in title slot `title_slot` of `heap` into PC slot
