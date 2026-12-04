@@ -26,6 +26,8 @@ ravana-shader = { path = "crates/ravana-shader" }
 ravana-audio = { path = "crates/ravana-audio" }
 ravana-programs = { path = "crates/ravana-programs" }
 ravana-watch = { path = "crates/ravana-watch" }
+ravana-platform = { path = "crates/ravana-platform" }
+ravana-graphics = { path = "crates/ravana-graphics" }
 
 anyhow = "1.0.104"
 blake3 = "1.8.8"

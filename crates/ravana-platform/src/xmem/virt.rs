@@ -6,7 +6,10 @@
 //! width the flags name. Such memory is write-watched so the GPU side can
 //! ask Windows which pages were written. The console's page-size and
 //! protection bits are taken off before Windows sees them, and a request
-//! for 64 KiB pages without a commit is a placeholder for physical pages.
+//! for 64 KiB pages without a commit is a placeholder for physical pages,
+//! never write-watched, as no placeholder is. A 32-bit request Windows'
+//! own placement refuses is made once more in the address space the
+//! runtime kept below 4 GiB at start ([`low`]).
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -16,6 +19,7 @@ use ravana_sys::vm::{self, Placement};
 use ravana_watch::notices;
 
 use super::books::{self, Touch};
+use super::low;
 use super::refused::{self, Commit};
 use super::views;
 
@@ -114,6 +118,15 @@ pub fn range(flags: u64) -> (usize, usize) {
     (FOUR_GIB, top - 1)
 }
 
+/// What a 32-bit request no run below 4 GiB holds is refused with:
+/// `ERROR_NOT_ENOUGH_MEMORY`, as Windows' own placement would answer.
+fn no_room_below_4_gib() -> ravana_sys::SysError {
+    ravana_sys::SysError {
+        call: "VirtualAlloc2",
+        source: windows::core::Error::from(windows::core::HRESULT::from_win32(8)),
+    }
+}
+
 /// The 32-bit reservation holding `[base, base + len)`, if any.
 pub fn reservation_32(base: usize, len: usize) -> Option<(usize, usize)> {
     let end = base.checked_add(len)?;
@@ -177,10 +190,11 @@ pub unsafe extern "system" fn virtual_alloc(
         known => known,
     };
     let placeholder = kind & PAGE_SIZE_BITS == PAGE_SIZE_BITS && kind & MEM_COMMIT == 0;
-    if placeholder {
-        if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            return std::ptr::with_exposed_provenance_mut(base);
-        }
+    if placeholder && kind & MEM_REPLACE_PLACEHOLDER != 0 {
+        return std::ptr::with_exposed_provenance_mut(base);
+    }
+    let reserves_placeholder = placeholder || kind & MEM_RESERVE_PLACEHOLDER != 0;
+    if reserves_placeholder {
         host_protect = PAGE_NOACCESS;
     }
     let mut host_kind = kind & !PAGE_SIZE_BITS;
@@ -190,7 +204,7 @@ pub unsafe extern "system" fn virtual_alloc(
     let constrained = base == 0;
     let placement = if constrained {
         host_kind |= MEM_RESERVE;
-        if !placeholder {
+        if !reserves_placeholder {
             host_kind |= MEM_WRITE_WATCH;
         }
         let (lowest, highest) = range(flags);
@@ -204,7 +218,22 @@ pub unsafe extern "system" fn virtual_alloc(
         Placement::ANYWHERE
     };
     let given = (!constrained).then_some(base);
-    let address = match vm::allocate(given, size, host_kind, host_protect, placement) {
+    let below_4_gib = constrained && flags & ADDRESS_32 != 0;
+    let placed = if below_4_gib {
+        let at = |start| {
+            vm::allocate(
+                Some(start),
+                size,
+                host_kind,
+                host_protect,
+                Placement::ANYWHERE,
+            )
+        };
+        low::place(size, alignment, at, no_room_below_4_gib)
+    } else {
+        vm::allocate(given, size, host_kind, host_protect, placement)
+    };
+    let address = match placed {
         Ok(address) => address,
         Err(error) => {
             if host_kind & MEM_COMMIT != 0 {
@@ -212,13 +241,17 @@ pub unsafe extern "system" fn virtual_alloc(
             } else {
                 tracing::warn!(target: "xmem", size, kind = format_args!("{kind:#x}"), flags = format_args!("{flags:#x}"), %error, "Windows refused game memory");
             }
+            if below_4_gib {
+                let holders = vm::holders(0, FOUR_GIB - 1);
+                tracing::warn!(target: "xmem", size, holders = ?holders.iter().take(8).collect::<Vec<_>>(), "no room below 4 GiB for a 32-bit request; what holds that range");
+            }
             return std::ptr::null_mut();
         }
     };
     if constrained {
         tracing::debug!(target: "xmem", size, kind = format_args!("{host_kind:#x}"), flags = format_args!("{flags:#x}"), address = format_args!("{address:#x}"), "game memory placed");
     }
-    if !placeholder {
+    if !reserves_placeholder {
         notices::allocated(address, size);
     }
     if protect & WRITE_COMBINED != 0 {

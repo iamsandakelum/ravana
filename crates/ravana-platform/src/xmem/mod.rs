@@ -17,6 +17,7 @@ pub mod books;
 pub mod budget;
 pub mod costs;
 pub mod groups;
+pub mod low;
 pub mod map;
 pub mod pages;
 pub mod refused;
@@ -32,6 +33,9 @@ mod map_tests;
 
 #[cfg(test)]
 mod books_tests;
+
+#[cfg(test)]
+mod low_tests;
 
 /// The console's page: 64 KiB.
 pub const PAGE: usize = 0x1_0000;

@@ -3,6 +3,7 @@
 //! Ravana reads.
 
 pub mod dump;
+pub mod frame_rate;
 pub mod identity;
 pub mod layout;
 pub mod manifest;

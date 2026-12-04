@@ -570,21 +570,23 @@ impl Attempt<'_> {
         if let Some(halves) = &self.halves {
             return halves.every_lane(block);
         }
+        self.lane_regions()
+            .is_some_and(|regions| regions.every_lane(block))
+    }
+
+    /// The regions of the branches each lane takes its own way, made once,
+    /// a branch closing a loop lying in its own region where a mesh
+    /// program's halves meet on their own; none where a block leaves by an
+    /// address in registers.
+    pub(super) fn lane_regions(&self) -> Option<&Regions> {
         let (ir, lanes) = (self.ir, self.lanes);
         let variant = Variant {
             group: false,
             pairs: self.mesh_pairs.is_some(),
         };
-        self.every
-            .get_or_init(|| {
-                Regions::of(ir, lanes, variant).map(|regions| {
-                    (0..ir.blocks.len())
-                        .map(|block| regions.every_lane(block))
-                        .collect()
-                })
-            })
+        self.regions
+            .get_or_init(|| Regions::of(ir, lanes, variant))
             .as_ref()
-            .is_some_and(|every| every.get(block).copied().unwrap_or(false))
     }
 
     /// The thread's lane in its console wave: its console thread modulo 64

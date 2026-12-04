@@ -432,6 +432,8 @@ dependencies = [
  "ravana-shader",
  "ravana-sys",
  "ravana-watch",
+ "windows",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -481,6 +483,14 @@ dependencies = [
 [[package]]
 name = "ravana-graphics"
 version = "1.0.0"
+dependencies = [
+ "ravana-core",
+ "ravana-programs",
+ "ravana-sys",
+ "thiserror",
+ "tracing",
+ "windows",
+]
 
 [[package]]
 name = "ravana-hle"
@@ -512,7 +522,9 @@ dependencies = [
 name = "ravana-loader"
 version = "1.0.0"
 dependencies = [
+ "blake3",
  "ravana-pe",
+ "ravana-title",
  "thiserror",
 ]
 
@@ -528,8 +540,10 @@ dependencies = [
 name = "ravana-platform"
 version = "1.0.0"
 dependencies = [
+ "ravana-audio",
  "ravana-core",
  "ravana-formats",
+ "ravana-graphics",
  "ravana-sys",
  "ravana-watch",
  "tempfile",
@@ -580,6 +594,21 @@ dependencies = [
 [[package]]
 name = "ravana-runtime"
 version = "1.0.0"
+dependencies = [
+ "blake3",
+ "ravana-core",
+ "ravana-graphics",
+ "ravana-input",
+ "ravana-loader",
+ "ravana-platform",
+ "ravana-prompts",
+ "ravana-sys",
+ "ravana-title",
+ "ravana-watch",
+ "tempfile",
+ "tracing",
+ "windows",
+]
 
 [[package]]
 name = "ravana-shader"

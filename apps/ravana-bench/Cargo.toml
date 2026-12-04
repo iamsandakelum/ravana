@@ -16,6 +16,17 @@ ravana-programs.workspace = true
 ravana-shader.workspace = true
 ravana-sys.workspace = true
 ravana-watch.workspace = true
+zlib-rs.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+]
 
 [lints]
 workspace = true
