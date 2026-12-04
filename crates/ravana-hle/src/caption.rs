@@ -77,6 +77,11 @@ pub(crate) fn answers(window: usize) -> bool {
     window != 0 && window == WINDOW.load(Ordering::Acquire)
 }
 
+/// Held by each test that makes a window the game's, one at a time, as the
+/// game's window is one for the whole process.
+#[cfg(test)]
+pub(crate) static GAME: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use windows::Win32::Foundation::HWND;
@@ -85,7 +90,9 @@ mod tests {
     };
     use windows::core::w;
 
-    use super::{TITLE, adopt, answers, rate_text};
+    use std::sync::PoisonError;
+
+    use super::{GAME, TITLE, adopt, answers, rate_text};
 
     /// A hidden window made on this thread, as an address.
     fn window() -> usize {
@@ -118,6 +125,7 @@ mod tests {
     /// for.
     #[test]
     fn titles_the_window_as_it_is_made() {
+        let _game = GAME.lock().unwrap_or_else(PoisonError::into_inner);
         let game = window();
         let other = window();
         adopt(game);
