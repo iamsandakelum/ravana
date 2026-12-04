@@ -15,6 +15,7 @@ pub mod record;
 pub mod round;
 pub mod sampler;
 pub mod signature;
+pub mod standin;
 pub mod table;
 pub mod view;
 pub mod waits;

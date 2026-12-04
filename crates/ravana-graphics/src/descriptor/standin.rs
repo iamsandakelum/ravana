@@ -1,0 +1,376 @@
+//! Stand-ins for textures not filled yet, spec 05 3.20 at its plainest. A
+//! texture's copy is filled by the first submission that stages its upload,
+//! which may come a submission or more after a slot first shows it, as
+//! uploads are staged within a budget and the rest carried; a slot made
+//! meanwhile would show the copy's zeros. So a shader view of a copy whose
+//! first upload has not run shows a texel of mid grey instead, kept unbuilt
+//! so draws make it again, and once the submission carrying the upload has
+//! finished, the next submission makes the slots that showed the stand-in
+//! again, those picked only by index too. Integer and multisampled views
+//! show the copy as before, as grey means nothing to them, and so do a
+//! bake's views, whose uploads go in the bake's own submission. The runtime
+//! turns stand-ins on as it starts unless `RAVANA_SHOW_AFTER=0`; until then,
+//! as in tests, views show their copies at once.
+
+use std::cell::RefCell;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+
+use ravana_core::switches::{Flag, Rule};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+use super::pc::{self, SHADER_READ};
+use crate::host::Host;
+use crate::list::host::HostList;
+use crate::memory::factory::{self, Kind};
+use crate::resource::copies::{self, PcTexture, transition};
+
+/// Whether new textures show after their uploads: `RAVANA_SHOW_AFTER`, on
+/// unless 0.
+static SHOW_AFTER: Flag = Flag::new("RAVANA_SHOW_AFTER", Rule::OnUnlessZero);
+
+/// Whether stand-ins are shown, as the runtime set them.
+static ON: AtomicBool = AtomicBool::new(false);
+
+/// The stand-ins' format: 8-bit RGBA.
+const FORMAT: u32 = 28;
+
+/// A stand-in texel: mid grey, opaque.
+const GREY: [u8; 4] = [128, 128, 128, 255];
+
+/// The slices of the 2D stand-in, enough for a cube.
+const SLICES: u16 = 6;
+
+/// A shader view's dimensions, in the PC's numbering.
+const TEXTURE_1D: u32 = 2;
+/// A 1D array view.
+const TEXTURE_1D_ARRAY: u32 = 3;
+/// A 2D view.
+const TEXTURE_2D: u32 = 4;
+/// A 2D array view.
+const TEXTURE_2D_ARRAY: u32 = 5;
+/// A 3D view.
+const TEXTURE_3D: u32 = 8;
+/// A cube view.
+const TEXTURE_CUBE: u32 = 9;
+/// A cube array view.
+const TEXTURE_CUBE_ARRAY: u32 = 10;
+
+/// The formats whose views read integers, which a grey stand-in cannot
+/// stand for: unsigned and signed formats and the stencil planes.
+const INTEGER: [u32; 23] = [
+    3, 4, 7, 8, 12, 14, 17, 18, 21, 25, 30, 32, 36, 38, 42, 43, 47, 50, 52, 57, 59, 62, 64,
+];
+
+/// The stand-in textures: 1D, 2D of six slices, and 3D, each one texel of
+/// [`GREY`] a slice, in the shader-read states.
+struct Textures {
+    /// The 1D one.
+    one: ID3D12Resource,
+    /// The 2D one, of [`SLICES`] slices.
+    two: ID3D12Resource,
+    /// The 3D one.
+    three: ID3D12Resource,
+}
+
+/// The stand-in textures, made on the process's host the first time one is
+/// asked for; none where the card refused them.
+static TEXTURES: OnceLock<Option<Textures>> = OnceLock::new();
+
+/// The slots that show a stand-in, by title handle, with the copy they
+/// stand in for.
+static WAITING: Mutex<Vec<(usize, Weak<PcTexture>)>> = Mutex::new(Vec::new());
+
+/// Stand-ins shown, and slots made again once their copies were filled.
+static COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+thread_local! {
+    /// The copy the view this thread made last stood in for, if it showed
+    /// a stand-in.
+    static NOTED: RefCell<Option<Weak<PcTexture>>> = const { RefCell::new(None) };
+
+    /// Whether views this thread makes now show their copies whatever
+    /// their uploads: a bake's, whose uploads its own list stages first.
+    static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes a texture of `shape` in the card's memory, in copy-dest.
+fn texture(device: &ID3D12Device, shape: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
+    let properties = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    unsafe {
+        device.CreateCommittedResource(
+            &raw const properties,
+            D3D12_HEAP_FLAG_NONE,
+            std::ptr::from_ref(shape),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &raw mut made,
+        )
+    }
+    .ok()?;
+    made
+}
+
+/// The shape of a stand-in texture of `dimension`, `width` texels wide and
+/// `slices` deep or slices.
+fn shape(dimension: i32, slices: u16) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION(dimension),
+        Alignment: 0,
+        Width: 1,
+        Height: 1,
+        DepthOrArraySize: slices,
+        MipLevels: 1,
+        Format: DXGI_FORMAT(FORMAT.cast_signed()),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    }
+}
+
+/// Fills every subresource of `textures` with [`GREY`] on `host` and moves
+/// them to the shader-read states, waited for.
+fn fill(host: &Host, textures: &[&ID3D12Resource]) -> Option<()> {
+    let device = host.device();
+    let mut places: Vec<(ID3D12Resource, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> = Vec::new();
+    let mut total = 0_u64;
+    for &texture in textures {
+        let shape = unsafe { texture.GetDesc() };
+        let count = if shape.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(shape.DepthOrArraySize)
+        };
+        for index in 0..count {
+            let mut place = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut bytes = 0_u64;
+            unsafe {
+                device.GetCopyableFootprints(
+                    &raw const shape,
+                    index,
+                    1,
+                    total,
+                    Some(&raw mut place),
+                    None,
+                    None,
+                    Some(&raw mut bytes),
+                );
+            }
+            total = (place.Offset + bytes).next_multiple_of(512);
+            places.push((texture.clone(), index, place));
+        }
+    }
+    let staging = factory::make(host, Kind::Upload, total)?;
+    if staging.cpu == 0 {
+        return None;
+    }
+    for (_, _, place) in &places {
+        let at = staging.cpu + usize::try_from(place.Offset).ok()?;
+        let texel = std::ptr::with_exposed_provenance_mut::<[u8; 4]>(at);
+        unsafe { texel.write_unaligned(GREY) };
+    }
+    let mut list = HostList::fresh(host).ok()?;
+    for (texture, index, place) in &places {
+        let target = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: ManuallyDrop::new(Some(texture.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: *index,
+            },
+        };
+        let source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: ManuallyDrop::new(Some(staging.resource.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: *place,
+            },
+        };
+        unsafe {
+            list.list()
+                .CopyTextureRegion(&raw const target, 0, 0, 0, &raw const source, None);
+        }
+        drop(ManuallyDrop::into_inner(target.pResource));
+        drop(ManuallyDrop::into_inner(source.pResource));
+    }
+    for &texture in textures {
+        transition(
+            list.list(),
+            texture,
+            D3D12_RESOURCE_STATE_COPY_DEST.0.cast_unsigned(),
+            SHADER_READ,
+        );
+    }
+    list.close().ok()?;
+    let ran = host.run_now(&[list.command_list()]).ok();
+    list.recycle();
+    drop(staging);
+    ran
+}
+
+/// The stand-in textures, made and filled the first time; none without a
+/// host or where the card refused them, said once.
+fn textures() -> Option<&'static Textures> {
+    TEXTURES
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let device = host.device();
+            let made = Textures {
+                one: texture(device, &shape(D3D12_RESOURCE_DIMENSION_TEXTURE1D.0, 1))?,
+                two: texture(device, &shape(D3D12_RESOURCE_DIMENSION_TEXTURE2D.0, SLICES))?,
+                three: texture(device, &shape(D3D12_RESOURCE_DIMENSION_TEXTURE3D.0, 1))?,
+            };
+            if fill(host, &[&made.one, &made.two, &made.three]).is_none() {
+                tracing::warn!(target: "d3d12", "the stand-ins for textures not filled yet could not be made: slots show their copies at once");
+                return None;
+            }
+            Some(made)
+        })
+        .as_ref()
+}
+
+/// Writes at `at` on `device` a shader view of a stand-in in place of the
+/// title's view `words` (ten words in the PC's layout, its format and
+/// dimension first), of the same dimension over the stand-in's one level,
+/// 2D arrays at most six slices and cube arrays one cube; false, writing
+/// nothing, for a view of integers, a multisampled or buffer view, or
+/// without stand-ins.
+pub fn show(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, words: &[u32; 10]) -> bool {
+    if INTEGER.contains(&words[0]) {
+        return false;
+    }
+    let Some(textures) = textures() else {
+        return false;
+    };
+    let mut view = [0_u32; 10];
+    view[0] = FORMAT;
+    view[1] = words[1];
+    view[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    view[5] = 1;
+    let texture = match words[1] {
+        TEXTURE_1D => &textures.one,
+        TEXTURE_3D => &textures.three,
+        TEXTURE_2D | TEXTURE_CUBE => &textures.two,
+        TEXTURE_1D_ARRAY => {
+            view[7] = 1;
+            &textures.one
+        }
+        TEXTURE_2D_ARRAY => {
+            view[7] = words[7].clamp(1, u32::from(SLICES));
+            &textures.two
+        }
+        TEXTURE_CUBE_ARRAY => {
+            view[7] = 1;
+            &textures.two
+        }
+        _ => return false,
+    };
+    let described: D3D12_SHADER_RESOURCE_VIEW_DESC = unsafe { std::mem::transmute(view) };
+    unsafe { device.CreateShaderResourceView(texture, Some(&raw const described), at) };
+    COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Turns stand-ins on or off for every view made after.
+pub fn set_on(on: bool) {
+    ON.store(on, Ordering::Release);
+}
+
+/// Turns stand-ins on as `RAVANA_SHOW_AFTER` says, as the runtime starts.
+pub fn set_by_switch() {
+    set_on(SHOW_AFTER.on());
+}
+
+/// Whether a shader view of `copy` shows a stand-in: stand-ins are on, its
+/// first upload has not yet run, and this thread is not making a bake's
+/// views.
+pub fn stands_in(copy: &PcTexture) -> bool {
+    ON.load(Ordering::Acquire) && !OFF.get() && !copies::shown_yet(copy)
+}
+
+/// Runs `work` with stand-ins off on this thread: the views it makes show
+/// their copies, as a bake's sources must, their uploads asked of the
+/// bake's own list to go in its submission whatever the staging window
+/// has spent.
+pub fn without<T>(work: impl FnOnce() -> T) -> T {
+    let before = OFF.replace(true);
+    let done = work();
+    OFF.set(before);
+    done
+}
+
+/// Notes that the view this thread made stood in for `copy`.
+pub fn note(copy: &Arc<PcTexture>) {
+    NOTED.with(|noted| *noted.borrow_mut() = Some(Arc::downgrade(copy)));
+}
+
+/// Takes the copy the view this thread made last stood in for, if any.
+pub fn take_noted() -> Option<Weak<PcTexture>> {
+    NOTED.with(|noted| noted.borrow_mut().take())
+}
+
+/// Notes that the slot at title handle `handle` shows a stand-in for
+/// `copy`, once: it is made again once the copy is filled.
+pub fn wait(handle: usize, copy: Weak<PcTexture>) {
+    let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = waiting.iter_mut().find(|(at, _)| *at == handle) {
+        entry.1 = copy;
+    } else {
+        waiting.push((handle, copy));
+    }
+}
+
+/// Makes again for a draw on `host`, before a submission's lists run, the
+/// slots showing a stand-in whose copies are filled now, each in the first
+/// registered heap holding it while it has its card side; a slot whose
+/// copy went is forgotten.
+pub fn swap(host: &Host) {
+    let ready: Vec<usize> = {
+        let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+        if waiting.is_empty() {
+            return;
+        }
+        let mut ready = Vec::new();
+        waiting.retain(|(handle, copy)| match copy.upgrade() {
+            Some(copy) if stands_in(&copy) => true,
+            Some(_) => {
+                ready.push(*handle);
+                false
+            }
+            None => false,
+        });
+        ready
+    };
+    for handle in ready {
+        super::heap::holding(handle, |heap, slot| {
+            if let Some(card) = heap.made_card_side() {
+                pc::rebuild_slot(host, &card, heap, slot, true);
+                COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+}
+
+/// Stand-ins shown and slots made again once filled, so far.
+pub fn counts() -> (u64, u64) {
+    (
+        COUNTS[0].load(Ordering::Relaxed),
+        COUNTS[1].load(Ordering::Relaxed),
+    )
+}

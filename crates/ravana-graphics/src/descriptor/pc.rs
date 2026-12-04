@@ -32,6 +32,7 @@ use super::VIEWS;
 use super::heap::DescriptorHeap;
 use super::record::{self, VIEW_TAG};
 use super::sampler::pc_sampler;
+use super::standin;
 use super::view::TitleView;
 use super::write::view_at;
 use crate::host::Host;
@@ -753,8 +754,10 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
         return;
     }
     levels::take_interim();
+    standin::take_noted();
     let made = make_slot_in(host, pc, heap, slot, slot, for_draw);
     let interim = levels::take_interim();
+    let standing = standin::take_noted();
     let view = unsafe { view_at(handle) };
     if !made
         && !for_draw
@@ -763,6 +766,9 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
         super::waits::note_view(view, handle);
     }
     built.store(if made && !interim { key } else { 0 }, Ordering::Release);
+    if let Some(copy) = standing {
+        standin::wait(handle, copy);
+    }
     drop(gate);
     for stale in crate::draw::heap_pass::slot_made(heap, slot, view.as_ref(), for_draw) {
         null_slot(host, pc, stale);
@@ -1639,6 +1645,18 @@ fn texture_view(
         },
         _ => return unfit(copy.format(), asked, unordered),
     };
+    if !unordered && standin::stands_in(&copy) {
+        let view = words.or_else(|| {
+            title
+                .zip(format)
+                .and_then(|(title, format)| undescribed(&title, format, false))
+        });
+        if view.is_some_and(|view| standin::show(device, at, &view)) {
+            levels::note_interim(true);
+            standin::note(&copy);
+            return Some(shows);
+        }
+    }
     let Some(words) = words else {
         if unordered {
             unsafe { device.CreateUnorderedAccessView(copy.texture(), None, None, at) };
