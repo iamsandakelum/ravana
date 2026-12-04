@@ -738,3 +738,31 @@ fn widens_fetches_only_where_every_stuck_program_is() {
     assert!(made.unwrap_err().outside_branch());
     assert_eq!(rung, Rung::Plain);
 }
+
+/// Spec 12 3.7 with pair meetings: the wave OR in a branch the lanes below
+/// `s0` take, skipped on SCC, in a group of two console waves, widened, so
+/// that each console wave's halves meet on their own: every lane below
+/// `s0` of each console wave stores the OR of its console wave's bits
+/// there.
+#[test]
+fn widens_a_wave_or_in_a_branch_of_two_console_waves() {
+    let native = program(&words(&ored_below(true)), THREADS, 0);
+    let ladder = LadderSwitches {
+        local: WaveLocal::Off,
+        wide: WaveWide::Every,
+        deep_skips: false,
+        ..LadderSwitches::default()
+    };
+    let (made, rung) = laddered(&native, ladder);
+    assert_eq!(rung, Rung::Widened);
+    let made = made.unwrap();
+    for below in [1, 10, 33, 40, 64] {
+        for found in stored_by(&made, THREADS, below) {
+            for (thread, got) in (0..THREADS).zip(found) {
+                let lane = thread % WAVE;
+                let expected = if lane < below { ored(below) } else { 0 };
+                assert_eq!(got, [expected, 0, 0, 0], "thread {thread}, below {below}");
+            }
+        }
+    }
+}

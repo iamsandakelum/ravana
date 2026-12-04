@@ -42,6 +42,40 @@ impl Regions {
     /// `lanes`, counted as `variant` says; none where a block leaves by an
     /// address in registers.
     pub fn of(program: &Program, lanes: &LaneForm, variant: Variant) -> Option<Self> {
+        Self::counting(
+            program,
+            lanes,
+            |block| per_lane(lanes, block, variant.group).is_some(),
+            variant.pairs,
+        )
+    }
+
+    /// The regions of every branch of `program`, whose lane form is
+    /// `lanes`, to two blocks but those `alike` marks as taken alike by
+    /// every thread of the group, a branch that closes a loop lying in its
+    /// own region; none where a block leaves by an address in registers.
+    pub fn of_group(program: &Program, lanes: &LaneForm, alike: &[bool]) -> Option<Self> {
+        Self::counting(
+            program,
+            lanes,
+            |block| {
+                matches!(lanes.exits[block], LaneExit::Branch { taken, not_taken, .. } if taken != not_taken)
+                    && !alike.get(block).copied().unwrap_or(false)
+            },
+            true,
+        )
+    }
+
+    /// The regions of the branches of `program`, whose lane form is
+    /// `lanes`, that `counted` says have one, a branch that closes a loop
+    /// lying in its own region where `pairs`; none where a block leaves by
+    /// an address in registers.
+    fn counting(
+        program: &Program,
+        lanes: &LaneForm,
+        counted: impl Fn(usize) -> bool,
+        pairs: bool,
+    ) -> Option<Self> {
         if lanes
             .exits
             .iter()
@@ -53,7 +87,7 @@ impl Regions {
         let after = post_dominators(&lanes.exits, &order);
         let mut regions = Vec::new();
         for &block in &order {
-            if per_lane(lanes, block, variant.group).is_none() {
+            if !counted(block) {
                 continue;
             }
             let closes = successors(&lanes.exits[block])
@@ -63,7 +97,7 @@ impl Regions {
                 .into_iter()
                 .filter(|&reached| !contains(&after[block], reached))
                 .collect();
-            if variant.pairs && closes {
+            if pairs && closes {
                 region.insert(block);
             }
             regions.push((block, region));
