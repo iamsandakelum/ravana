@@ -381,9 +381,11 @@ fn query_results() {
 }
 
 /// An allocator's second reset form at slot 9 succeeds; heaps set and
-/// clears recorded on a list return as the title expects.
+/// clears recorded on a list return as the title expects, a clear naming
+/// memory that cannot be read left out.
 #[test]
 fn allocator_resets_heaps_and_clears() {
+    ravana_sys::safe::install();
     let made = allocator(0);
     let second: unsafe extern "system" fn(*mut c_void) -> i32 = unsafe { method(made, 0x48) };
     assert_eq!(unsafe { second(made) }, S_OK);
