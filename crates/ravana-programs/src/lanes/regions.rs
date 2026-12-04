@@ -82,6 +82,11 @@ impl Regions {
         self.every.get(block).copied().unwrap_or(false)
     }
 
+    /// Whether `block` ends in a per-lane branch.
+    pub fn branches_at(&self, block: usize) -> bool {
+        self.regions.iter().any(|&(branch, _)| branch == block)
+    }
+
     /// The per-lane branches whose regions hold a block of `needed`, in
     /// block order; none when one of them has no known meaning for the
     /// whole console wave in `lanes`.

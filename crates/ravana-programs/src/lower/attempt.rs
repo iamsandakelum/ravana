@@ -34,6 +34,7 @@ use crate::isa::effects::Register;
 use crate::isa::fields::EXEC;
 use crate::lanes::bdd::Node;
 use crate::lanes::form::LaneForm;
+use crate::lanes::regions::Regions;
 use crate::native::{self, ResourceKind, Stage, StageIo};
 use crate::prepare::Prepared;
 use crate::stage_io::Io;
@@ -180,6 +181,10 @@ pub(super) struct Attempt<'a> {
     /// The numbers of lane masks read as numbers, and the bits of SCCs
     /// that say whether some lane of a mask is set, by value.
     pub(super) ballots: FastMap<Value, dxil::Value>,
+    /// Why each SCC saying some lane of a mask is set that a read SCC join
+    /// takes could not be made before the register joins were filled, by
+    /// value.
+    pub(super) some_lane_refusals: FastMap<Value, &'static str>,
     /// The host wave's ballot's first two words for each lane mask a
     /// vertex or pixel program reads as a number, by its low dword.
     pub(super) host_ballots: FastMap<Value, [dxil::Value; 2]>,
@@ -249,10 +254,9 @@ pub(super) struct Attempt<'a> {
     pub(super) needs: BTreeSet<usize>,
     /// What the order of the program's LDS accesses allows.
     pub(super) order: LdsOrder,
-    /// Whether every lane of the console wave runs each block, made once
-    /// asked for where the program does not run in halves; none where a
-    /// block leaves by an address in registers.
-    pub(super) every: OnceCell<Option<Vec<bool>>>,
+    /// The regions of the branches each lane takes its own way, made once
+    /// asked for; none where a block leaves by an address in registers.
+    pub(super) regions: OnceCell<Option<Regions>>,
     /// What a lane read after a whole-wave section takes of a lane that
     /// holds a reduction over the wave, by the read's site.
     pub(super) section_reads: FastMap<Site, Form>,
@@ -377,7 +381,7 @@ impl<'a> Attempt<'a> {
             own_alike: FastSet::default(),
             needs: laid.needs,
             order: laid.order,
-            every: OnceCell::new(),
+            regions: OnceCell::new(),
             section_reads: FastMap::default(),
             blocks: vec![None; blocks],
             tails: vec![None; blocks],
@@ -395,6 +399,7 @@ impl<'a> Attempt<'a> {
             code_table: None,
             heap_handles: FastMap::default(),
             ballots: FastMap::default(),
+            some_lane_refusals: FastMap::default(),
             host_ballots: FastMap::default(),
             host_mask_reads,
             balloting: FastSet::default(),
@@ -856,10 +861,13 @@ fn reads_console(prepared: &Prepared) -> bool {
     if ir.wave64 {
         return reads_wide_lanes(prepared) || reads_first_lanes(prepared);
     }
-    ir.blocks
-        .iter()
-        .flat_map(|block| &block.ops)
-        .any(|op| (reads_lanes(op) && !served(prepared, op)) || reads_mask_number(op, lanes))
+    !lanes.wide.is_empty()
+        || !lanes.host.is_empty()
+        || ir
+            .blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .any(|op| (reads_lanes(op) && !served(prepared, op)) || reads_mask_number(op, lanes))
 }
 
 /// Whether the program `prepared` readies, in waves of 64 lanes, reads

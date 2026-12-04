@@ -7,7 +7,7 @@ use super::attempt::{Attempt, DataJoin, Failure, Form, refused};
 use super::sized::stale;
 use crate::dxil::container::Kind;
 use crate::dxil::{self, Binary, Block, Predicate};
-use crate::front::ir::{Def, Value};
+use crate::front::ir::{Def, Site, Value};
 use crate::hash::FastSet;
 use crate::lanes::bdd::Node;
 use crate::lanes::form::LaneExit;
@@ -253,7 +253,11 @@ impl Attempt<'_> {
     }
 
     /// Fills the joins: the lane-mask joins with the condition each edge
-    /// brings, then the joins of register values.
+    /// brings, and the SCCs saying some lane of a mask is set that read SCC
+    /// joins take, again until neither makes a lane-mask join or read join
+    /// more; then the joins of register values. Every block is lowered by
+    /// now, so none is the block being lowered, and a value made late goes
+    /// in the block that wrote it.
     ///
     /// # Errors
     ///
@@ -261,16 +265,59 @@ impl Attempt<'_> {
     /// for another attempt when a join read needs a value an edge cannot
     /// bring.
     pub(super) fn fill_joins(&mut self) -> Result<(), Failure> {
+        self.site = Site {
+            block: usize::MAX,
+            op: 0,
+        };
         let mut at = 0;
-        while let Some(&(value, phi)) = self.mask_joins.get(at) {
-            self.fill_mask(value, phi)?;
-            at += 1;
+        loop {
+            while let Some(&(value, phi)) = self.mask_joins.get(at) {
+                self.fill_mask(value, phi)?;
+                at += 1;
+            }
+            let before = (self.read_joins.len(), self.mask_joins.len());
+            self.some_lanes_first();
+            if (self.read_joins.len(), self.mask_joins.len()) == before {
+                break;
+            }
         }
         let read = self.read();
         for join in std::mem::take(&mut self.data_joins) {
             self.fill_data(join, &read)?;
         }
         Ok(())
+    }
+
+    /// Makes the SCCs saying some lane of a mask is set that the read SCC
+    /// joins of a compute program take where every lane comes in by its
+    /// wave's own way ([`Attempt::whole_join`]), each in the block that wrote
+    /// it, so the lane booleans they need are made before any register join
+    /// is filled; why one cannot be made is kept for its edge to report.
+    fn some_lanes_first(&mut self) {
+        if self.kind != Kind::Compute {
+            return;
+        }
+        let ir = self.ir;
+        let read = self.read();
+        for join in self.data_joins.clone() {
+            let phi = &ir.blocks[join.block].phis[join.index];
+            if !join.bit
+                || !read.contains(&phi.value)
+                || !self.whole_join(join.block, &phi.arguments)
+            {
+                continue;
+            }
+            for (edge, _) in self.sources(join.block) {
+                let argument = phi.arguments[edge];
+                let pending = self.lanes.some_lane.contains_key(&argument)
+                    && !matches!(self.known(argument), Some(Form::Bit(_)))
+                    && !self.ballots.contains_key(&argument)
+                    && !self.some_lane_refusals.contains_key(&argument);
+                if pending && let Err(reason) = self.some_lane_of(argument) {
+                    self.some_lane_refusals.insert(argument, reason);
+                }
+            }
+        }
     }
 
     /// Fills the lane-mask join `value`'s phi `phi` with the condition the
@@ -341,7 +388,10 @@ impl Attempt<'_> {
     }
 
     /// Fills the register join `join` with the value each edge brings,
-    /// `read` naming the joins whose values must be had.
+    /// `read` naming the joins whose values must be had. A read SCC join of
+    /// a compute program taking an SCC saying some lane of a mask is set
+    /// where a lane may come in otherwise than its wave
+    /// ([`Attempt::parted_join`]) is missing.
     fn fill_data(&mut self, join: DataJoin, read: &FastSet<Value>) -> Result<(), Failure> {
         let ir = self.ir;
         let phi = &ir.blocks[join.block].phis[join.index];
@@ -356,6 +406,13 @@ impl Attempt<'_> {
             read: read.contains(&phi.value),
             numbers,
         };
+        let compute = self.kind == Kind::Compute;
+        if shape.bit && shape.read && compute && self.parted_join(join.block, &phi.arguments) {
+            return Err(Failure::Retry {
+                join: phi.value,
+                reason: MASK_AS_DATA,
+            });
+        }
         for (edge, from) in self.sources(join.block) {
             let brought =
                 self.brought(phi.arguments[edge], shape)
@@ -377,7 +434,9 @@ impl Attempt<'_> {
     /// What an edge brings into a join shaped `shape` for its argument
     /// `value`: a value of the join's kind as it is; into a join of numbers
     /// a missing argument no program reads as a number as 0; into a join
-    /// not read anything else as 0 or false.
+    /// not read anything else as 0 or false; into a read SCC join of a
+    /// compute program an SCC saying some lane of a mask is set as
+    /// [`Attempt::some_lanes_first`] made it.
     ///
     /// # Errors
     ///
@@ -409,13 +468,67 @@ impl Attempt<'_> {
             return Err(MASK_AS_DATA);
         }
         if shape.bit && compute && self.lanes.some_lane.contains_key(&value) {
-            return Err(MASK_AS_DATA);
+            let refused = self
+                .some_lane_refusals
+                .get(&value)
+                .copied()
+                .unwrap_or(MASK_AS_DATA);
+            return self.ballots.get(&value).copied().ok_or(refused);
         }
         Err(match form {
             Some(Form::Bit(_)) => SCC_WITH_SGPRS,
             Some(Form::Missing(reason)) => reason,
             Some(Form::Number(_)) | None => MISMATCHED,
         })
+    }
+
+    /// Whether the SCC join of block `block`, whose arguments by edge are
+    /// `arguments`, takes an SCC saying some lane of a mask is set where a
+    /// lane may come by an edge its console wave did not take, or carry the
+    /// SCC of another round: unless [`Attempt::whole_join`] holds. If so,
+    /// every block coming into the join goes in the needs list, for the
+    /// driver to take the branches around them by the whole wave.
+    fn parted_join(&mut self, block: usize, arguments: &[Value]) -> bool {
+        let sources = self.sources(block);
+        let some_lane = sources
+            .iter()
+            .any(|&(edge, _)| self.lanes.some_lane.contains_key(&arguments[edge]));
+        if !some_lane || self.whole_join(block, arguments) {
+            return false;
+        }
+        self.needs.extend(sources.iter().map(|&(_, from)| from));
+        true
+    }
+
+    /// Whether every lane of the console wave comes into the SCC join of
+    /// block `block`, whose arguments by edge are `arguments`, by its wave's
+    /// own way: the join, every block coming into it and the block writing
+    /// each of its SCCs saying some lane of a mask is set run by every lane,
+    /// and no block coming in ending in a branch each lane takes its own
+    /// way, as the regions of those branches say; never where a block
+    /// leaves by an address in registers.
+    fn whole_join(&self, block: usize, arguments: &[Value]) -> bool {
+        let Some(regions) = self.lane_regions() else {
+            return false;
+        };
+        regions.every_lane(block)
+            && self.sources(block).into_iter().all(|(edge, from)| {
+                let argument = arguments[edge];
+                regions.every_lane(from)
+                    && !regions.branches_at(from)
+                    && (!self.lanes.some_lane.contains_key(&argument)
+                        || regions.every_lane(self.writer(argument)))
+            })
+    }
+
+    /// The block that wrote `value`: its instruction's, its join's, or the
+    /// entry block for an input.
+    fn writer(&self, value: Value) -> usize {
+        match self.defs.get(value.0 as usize) {
+            Some(&Def::Op { site, .. }) => site.block,
+            Some(&Def::Phi { block, .. }) => block,
+            _ => 0,
+        }
     }
 
     /// Whether `value` is a dword of a lane mask the lane form follows.
