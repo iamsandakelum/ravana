@@ -14,7 +14,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::panel::{
-    self, COLOURED, DONE, FAILED, PLAIN, Palette, Piece, Redraw, SPINNER, WAITING, clip,
+    self, COLOURED, DONE, FAILED, NARROWEST, PLAIN, Palette, Piece, ROW_FIXED, Redraw, SPINNER,
+    WAITING, WIDEST, clip,
 };
 pub use crate::panel::{EMPTY, FILLED, Glyphs, Tone, bytes, duration, grouped};
 
@@ -23,15 +24,6 @@ const FRAME: Duration = Duration::from_millis(80);
 
 /// The span rates are measured over.
 const WINDOW: Duration = Duration::from_secs(3);
-
-/// The narrowest panel drawn.
-const NARROWEST: usize = 64;
-
-/// The widest panel drawn.
-const WIDEST: usize = 104;
-
-/// The columns of a stage row besides its bar.
-const ROW_FIXED: usize = 54;
 
 /// The columns of a stage row's counts.
 const COUNTS: usize = 21;

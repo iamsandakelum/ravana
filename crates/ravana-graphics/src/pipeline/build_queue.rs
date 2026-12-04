@@ -8,7 +8,10 @@
 //! ones; two more workers take screen passes only, so passes the title
 //! runs once are not lost behind a world's worth of pipelines. General
 //! workers run at the lowest priority, screen workers below normal. A
-//! worker that empties the queue saves the pipeline library.
+//! worker that empties the queue saves the pipeline library. Starting the
+//! workers gives the output the count of records waiting, for the hold on
+//! a first start: every start is one until the list of pipelines to build
+//! early is kept.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -283,6 +286,7 @@ fn workers() -> usize {
             }
         }
         tracing::info!(target: "pipelines", general, screens, slow = slow.min(64), started, "pipeline workers started");
+        crate::output::hold::hold_on_first_start(waiting);
         started
     })
 }
@@ -329,6 +333,12 @@ pub fn start(record: &Arc<Record>, priority: u8) {
 /// Records queued and not made now.
 pub fn queued() -> u64 {
     QUEUE.queued()
+}
+
+/// Records queued and not made now, as the hold on a first start counts
+/// them.
+fn waiting() -> usize {
+    usize::try_from(queued()).unwrap_or(usize::MAX)
 }
 
 /// Starts `record` at its creation where it should be, spec 09 3.16: a

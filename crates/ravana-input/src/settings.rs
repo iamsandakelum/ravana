@@ -169,12 +169,11 @@ impl Problem {
         }
     }
 
-    /// The mistake with its line and column in `text`.
+    /// Where the mistake is in `text`: its line and its column, each
+    /// counted from 1; `None` when it is nowhere in particular.
     #[must_use]
-    pub fn describe(&self, text: &str) -> String {
-        let Some(span) = &self.span else {
-            return self.message.clone();
-        };
+    pub fn place(&self, text: &str) -> Option<(usize, usize)> {
+        let span = self.span.as_ref()?;
         let before = text.get(..span.start.min(text.len())).unwrap_or("");
         let line = before.matches('\n').count() + 1;
         let column = before
@@ -182,7 +181,16 @@ impl Problem {
             .next()
             .map_or(0, |last| last.chars().count())
             + 1;
-        format!("line {line}, column {column}: {}", self.message)
+        Some((line, column))
+    }
+
+    /// The mistake with its line and column in `text`.
+    #[must_use]
+    pub fn describe(&self, text: &str) -> String {
+        match self.place(text) {
+            Some((line, column)) => format!("line {line}, column {column}: {}", self.message),
+            None => self.message.clone(),
+        }
     }
 }
 
@@ -207,7 +215,7 @@ pub fn parse(text: &str) -> (Controls, Vec<Problem>) {
         return (controls, problems);
     };
     let Some(table) = section.get_ref().as_table() else {
-        problems.push(Problem::at(section.span(), "`controls` is not a table"));
+        problems.push(Problem::at(section.span(), "controls is not a table"));
         return (controls, problems);
     };
     for (name, value) in table {
@@ -242,7 +250,7 @@ fn read_setting(
         let text = value.get_ref().as_str().ok_or_else(|| {
             Problem::at(
                 value.span(),
-                format!("`{key}` is one of {}", options.join(", ")),
+                format!("{key} is one of {}", options.join(", ")),
             )
         })?;
         if options.contains(&text) {
@@ -250,7 +258,7 @@ fn read_setting(
         } else {
             Err(Problem::at(
                 value.span(),
-                format!("`{key}` is one of {}, not \"{text}\"", options.join(", ")),
+                format!("{key} is one of {}, not \"{text}\"", options.join(", ")),
             ))
         }
     };
@@ -290,7 +298,7 @@ fn read_setting(
         _ => Err(Problem::at(
             span,
             format!(
-                "`{key}` is not a setting of [controls]; the settings are prompts, menu_cursor, \
+                "{key} is not a setting of [controls]; the settings are prompts, menu_cursor, \
                  view_button, layout, aim, hold_time and the tables mouse and {}",
                 layer_names()
             ),
@@ -331,7 +339,7 @@ fn number(
             Problem::at(
                 value.span(),
                 format!(
-                    "`{key}` is a number from {} to {}",
+                    "{key} is a number from {} to {}",
                     range.start(),
                     range.end()
                 ),
@@ -344,13 +352,13 @@ fn switch(key: &str, value: &Spanned<DeValue<'_>>) -> Result<bool, Problem> {
     value
         .get_ref()
         .as_bool()
-        .ok_or_else(|| Problem::at(value.span(), format!("`{key}` is true or false")))
+        .ok_or_else(|| Problem::at(value.span(), format!("{key} is true or false")))
 }
 
 /// Reads `[controls.mouse]` into `mouse`.
 fn read_mouse(value: &Spanned<DeValue<'_>>, mouse: &mut Mouse, problems: &mut Vec<Problem>) {
     let Some(table) = value.get_ref().as_table() else {
-        problems.push(Problem::at(value.span(), "`mouse` is a table"));
+        problems.push(Problem::at(value.span(), "mouse is a table"));
         return;
     };
     for (name, value) in table {
@@ -378,13 +386,13 @@ fn read_mouse(value: &Spanned<DeValue<'_>>, mouse: &mut Mouse, problems: &mut Ve
                 }
                 _ => Err(Problem::at(
                     value.span(),
-                    "`recentre` is one of never, after_idle, always",
+                    "recentre is one of never, after_idle, always",
                 )),
             },
             _ => Err(Problem::at(
                 name.span(),
                 format!(
-                    "`{key}` is not a setting of [controls.mouse]; the settings are \
+                    "{key} is not a setting of [controls.mouse]; the settings are \
                      sensitivity, aiming, vehicles, invert_y, zoom_slows, recentre, \
                      recentre_after and wheel_cursor"
                 ),
@@ -406,7 +414,7 @@ fn read_layer(
     let Some(table) = value.get_ref().as_table() else {
         problems.push(Problem::at(
             value.span(),
-            format!("`{}` is a table of actions and their keys", layer.name()),
+            format!("{} is a table of actions and their keys", layer.name()),
         ));
         return;
     };
@@ -415,7 +423,7 @@ fn read_layer(
             problems.push(Problem::at(
                 keys.span(),
                 format!(
-                    "the keys of `{}` are a list, such as [\"Space\"]; [] unbinds it",
+                    "the keys of {} are a list, such as [\"Space\"]; [] unbinds it",
                     name.get_ref()
                 ),
             ));
@@ -498,7 +506,7 @@ fn distance(a: &str, b: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Aim, Prompts, Recentre, closest, parse};
+    use super::{Aim, Problem, Prompts, Recentre, closest, parse};
     use crate::key::Key;
     use crate::layer::{Layer, ViewButton};
     use crate::layout::Layout;
@@ -530,7 +538,7 @@ mod tests {
     }
 
     /// Mistakes are reported with their line and column, and suggest the
-    /// name meant.
+    /// name meant; a mistake nowhere in particular has no place.
     #[test]
     fn reports_mistakes() {
         let text = "[controls]\nprompts = \"keys\"\nwobble = 1\n[controls.mouse]\nsensitivity = \"high\"\n\
@@ -541,11 +549,20 @@ mod tests {
             .map(|problem| problem.describe(text))
             .collect();
         assert_eq!(described.len(), 5, "{described:#?}");
-        assert!(described[0].starts_with("line 2, column 11: `prompts` is one of"));
-        assert!(described[1].starts_with("line 3, column 1: `wobble` is not a setting"));
-        assert!(described[2].starts_with("line 5, column 15: `sensitivity` is a number"));
+        assert!(described[0].starts_with("line 2, column 11: prompts is one of"));
+        assert!(described[1].starts_with("line 3, column 1: wobble is not a setting"));
+        assert!(described[2].starts_with("line 5, column 15: sensitivity is a number"));
         assert!(described[3].contains("did you mean \"Space\"?"));
         assert!(described[4].contains("\"Space\" is listed twice"));
+        assert_eq!(problems[0].place(text), Some((2, 11)));
+        assert_eq!(problems[4].place(text), Some((7, 32)));
+        assert!(described.iter().all(|text| !text.contains('`')));
+        let nowhere = Problem {
+            message: String::from("Esc always does back in menu"),
+            span: None,
+        };
+        assert_eq!(nowhere.place(text), None);
+        assert_eq!(nowhere.describe(text), "Esc always does back in menu");
     }
 
     /// A file that does not parse is one mistake; one without [controls]

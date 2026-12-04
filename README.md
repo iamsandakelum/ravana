@@ -196,43 +196,51 @@ the PC above:
 <summary><b>Sample <code>ravana doctor</code> report</b></summary>
 
 ```text
-System
-  [ ok ] Windows                    Windows 11 Pro 26H2 (build 26300.10075)
-  [info] Processor                  Intel(R) Core(TM) i9-14900HX: 32 logical processors, 16 on performance cores and 16 on efficiency cores; the title's hot threads are kept on performance cores
-  [ ok ] Required instructions      AVX2, FMA3, BMI2, F16C, MOVBE
-  [info] AMD-only instructions      CLZERO, MONITORX/MWAITX, RDPRU, SSE4a absent; Ravana patches each such instruction once, where it first faults
-  [ ok ] Memory                     31.6 GiB installed, 16.6 GiB available; Ravana's budget is 12.0 GiB for the title and itself
-  [ ok ] Commit                     91.4 GiB limit, 17.8 GiB available
-  [ ok ] Power                      on mains power
-  [ ok ] Sound                      plays through Speakers (Realtek(R) Audio)
-
-Graphics
-  [info] Adapter 0                  NVIDIA GeForce RTX 5070 Laptop GPU (NVIDIA), 7.7 GiB video memory, driver 32.0.16.2140 (release 621.40)
-  [ ok ] Render adapter             NVIDIA GeForce RTX 5070 Laptop GPU
-  [ ok ] Shader model               6.8 (translated shaders need 6.7)
-  [ ok ] Mesh shaders               tier value 10 (the world is drawn with mesh shaders)
-  [ ok ] Resource binding           tier 3 (directly indexed descriptor heaps need 3)
-  [info] Wave size                  32-32 lanes; console programs written for 64 lanes are lowered
-  [ ok ] Heaps over file mappings   the title's graphics memory is opened as GPU heaps in place (ID3D12Device3)
-  [ ok ] Heaps over address ranges  finer-grained in-place heaps (ID3D12Device13)
-  [ ok ] Resizable BAR              usable: the CPU writes video memory directly (GPU upload heaps)
-  [ ok ] Enhanced barriers          supported
-  [info] Video memory budget        7.0 GiB of 7.7 GiB granted to this process (Ravana keeps the title within it)
-
-Displays
-  [info] \\.\DISPLAY1               2560x1600 driven by Intel(R) UHD Graphics
-  [info] Display path               hybrid mode: the panel is driven through another adapter; Ravana's true fullscreen lets Advanced Optimus switch the MUX to NVIDIA GeForce RTX 5070 Laptop GPU
-
-Game dump
-  [info] Game folder                D:\Games\MyDump (the folder ravana.exe is in; read-only: Ravana never writes here)
-  [ ok ] Title                      the supported title (version 1.0.2.1)
-  [ ok ] Executable                 Xbox Series retail (master) 1.0.2.1
-
-Ravana home
-  [ ok ] Home                       C:\Users\you\AppData\Local\Ravana (caches, saves and logs go here)
-  [ ok ] BCPack tables              imported and verified
-
-Everything Ravana checks is in order.
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · doctor                                1.0.2.1 · Xbox Series X │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ windows     Windows 11 Pro 26H2 · build 26300.10075                        │
+│ » processor   Intel(R) Core(TM) i9-14900HX · 16 performance and 16           │
+│               efficiency threads · the game's busy threads stay on           │
+│               performance cores                                              │
+│ √ extensions  AVX2 · FMA3 · BMI2 · F16C · MOVBE                              │
+│ » amd-only    CLZERO · MONITORX/MWAITX · RDPRU · SSE4a absent: Ravana        │
+│               patches each once, where it first faults                       │
+│ √ memory      ━━━━━━━━━━━━────────── 17.3 of 31.6 GiB in use · 14.3 GiB free │
+│ √ commit      ━━━━━━━━━───────────── 28.4 of 67.6 GiB · 39.2 GiB left        │
+│ √ power       on mains power                                                 │
+│ √ sound       Speakers (Realtek(R) Audio)                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ card        NVIDIA GeForce RTX 5070 Laptop GPU · 7.7 GiB · driver 591.44   │
+│ » other card  Intel(R) UHD Graphics · 128.0 MiB · driver 32.0.101.7076       │
+│ √ shaders     model 6.8 · the translated shaders need 6.7                    │
+│ √ mesh        tier 1 · the world is drawn with mesh shaders                  │
+│ √ binding     tier 3 · directly indexed descriptor heaps need it             │
+│ » waves       32 lanes · programs written for 64 lanes are lowered           │
+│ √ heaps       the game's graphics memory opens in place on the card          │
+│               (ID3D12Device3)                                                │
+│ √ ranges      finer heaps in place over address ranges (ID3D12Device13)      │
+│ √ upload      Resizable BAR on: the processor writes the card's memory       │
+│               directly                                                       │
+│ √ barriers    enhanced barriers                                              │
+│ » budget      7.0 of 7.7 GiB granted to one program · Ravana keeps the game  │
+│               within it                                                      │
+│ » scheduling  not set: Windows' default for this driver applies              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ » display 1   2560x1600 @ 240 Hz · NE160QDM-NZC · on the NVIDIA GeForce RTX  │
+│               5070 Laptop GPU                                                │
+│ √ path        the card drives a display itself: frames go straight to it     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ game        D:\Games\MyDump · the folder ravana.exe is in · only read,     │
+│               never written                                                  │
+│ √ manifest    the supported game · version 1.0.2.1                           │
+│ √ build       Xbox Series retail (master) 1.0.2.1                            │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ home        %LOCALAPPDATA%\Ravana · caches, saves and logs go here         │
+│ √ BCPack      tables imported and checked                                    │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 27 checks                               everything Ravana checks is in order │
+╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
 </details>

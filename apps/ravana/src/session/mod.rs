@@ -25,13 +25,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ravana_core::logging;
-use ravana_core::panel::{COLOURED, Glyphs, PLAIN, Redraw};
+use ravana_core::panel::{PLAIN, Redraw, Surface, clean};
 use ravana_core::relay::{self, Level, Record};
 use ravana_core::{Config, Output};
 
 use ending::Ending;
 pub(crate) use ending::describe_exit;
-use model::{Header, Lines, Model, Sample, Step};
+use model::{Header, Lines, Model, Sample, Step, Window};
 use render::View;
 
 use crate::run::Prepared;
@@ -62,6 +62,10 @@ const KEEP: u8 = 1;
 /// The painter erases its frame and stops.
 const ERASE: u8 = 2;
 
+/// How long a run stopped early waits for the graphics card to be named, so
+/// that the frame it leaves names it.
+const NAMING: Duration = Duration::from_secs(2);
+
 /// What a run on a console is asked to do.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Options {
@@ -70,24 +74,21 @@ pub(crate) struct Options {
     /// Prints every one of the game's log lines above the panel, not
     /// only its warnings and errors.
     pub(crate) verbose: bool,
+    /// Ravana has its console to itself, so a run stopped by an error is
+    /// left on screen until a key is pressed.
+    pub(crate) alone: bool,
 }
 
-/// Where the panel is drawn.
+/// What the painter draws on, for the painter started again after the
+/// warm before play.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Surface {
-    /// Whether in colour.
-    colour: bool,
-    /// The glyphs the console's font has.
-    glyphs: Glyphs,
-}
-
-/// The panel's surface on standard error, unless `plain` asks for the
-/// plain lines or standard error does not take panels.
-pub(crate) fn surface(plain: bool) -> Option<Surface> {
-    (!plain && crate::terminal::takes_panels()).then(|| Surface {
-        colour: crate::terminal::colour(),
-        glyphs: crate::terminal::glyphs(),
-    })
+struct Canvas<'a> {
+    /// The console.
+    surface: Surface,
+    /// Whether lines show above the panel.
+    verbose: bool,
+    /// The file each frame is copied to, when asked.
+    copy: Option<&'a File>,
 }
 
 /// What the run's threads share.
@@ -174,6 +175,11 @@ impl Painter {
     fn finish(mut self) {
         self.stop(true);
     }
+
+    /// Whether its thread draws, so that its last frame will show.
+    const fn draws(&self) -> bool {
+        self.thread.is_some()
+    }
 }
 
 impl Drop for Painter {
@@ -212,12 +218,13 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
     let _ = console.write_all(b"\x1b[?25l");
     loop {
         let asked = state.load(Ordering::Acquire);
-        let columns = ravana_sys::console::width().map_or(80, usize::from).max(1);
+        let (columns, rows) = surface.size().map_or((80, 30), |(columns, rows)| {
+            (usize::from(columns).max(1), usize::from(rows))
+        });
         if asked == ERASE {
             let _ = console.write_all(redraw.clear(columns).as_bytes());
             break;
         }
-        let rows = ravana_sys::console::height().map_or(30, usize::from);
         let figures = {
             let game = shared.game.lock().unwrap_or_else(PoisonError::into_inner);
             sample(game.as_ref())
@@ -232,7 +239,7 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
                 now,
                 columns,
                 rows,
-                palette: if surface.colour { &COLOURED } else { &PLAIN },
+                palette: surface.palette(),
                 lines_above: verbose,
             };
             let lines = render::render(&view);
@@ -242,14 +249,15 @@ fn paint(shared: &Shared, surface: Surface, state: &AtomicU8, copy: Option<File>
             });
             (lines, above, plain)
         };
-        let lines: Vec<String> = lines.iter().map(|line| surface.glyphs.draw(line)).collect();
+        let glyphs = surface.glyphs();
+        let lines: Vec<String> = lines.iter().map(|line| glyphs.draw(line)).collect();
         if lines != last || !above.is_empty() {
             let text = redraw.frame(&above, &lines, columns);
             let _ = console.write_all(text.as_bytes());
             if let (Some(file), Some(plain)) = (copy.as_mut(), plain) {
                 let _ = writeln!(file, "@@ {}", ravana_core::panel::clock(now, false));
                 for line in plain {
-                    let _ = writeln!(file, "{}", surface.glyphs.draw(&line));
+                    let _ = writeln!(file, "{}", glyphs.draw(&line));
                 }
             }
             last = lines;
@@ -293,43 +301,7 @@ fn read_relay(shared: &Shared, pipe: PipeReader, done: &std::sync::mpsc::Sender<
 /// The graphics card the game will run on and its driver, in words.
 fn graphics() -> Option<String> {
     let (name, driver) = ravana_d3d::probe::preferred_adapter().ok()?;
-    let name = ravana_core::panel::clean(&name);
-    let driver = driver.map(|driver| {
-        if name.to_ascii_lowercase().starts_with("nvidia") {
-            driver.nvidia_release()
-        } else {
-            driver.to_string()
-        }
-    });
-    Some(match driver {
-        Some(driver) => format!("{name} · driver {driver}"),
-        None => name,
-    })
-}
-
-/// The build in the header: the version of a known build.
-fn build_shown(build: &str) -> String {
-    if build.starts_with("unknown build") {
-        String::from("unknown build")
-    } else {
-        build.rsplit(' ').next().unwrap_or(build).to_owned()
-    }
-}
-
-/// `path` as the header shows it: Ravana's home under the local
-/// application data folder as `%LOCALAPPDATA%`.
-fn shown_path(path: &Path) -> String {
-    let text = ravana_core::panel::clean(&path.display().to_string());
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    match text.get(..local.len()) {
-        Some(head) if !local.is_empty() && head.eq_ignore_ascii_case(&local) => {
-            format!(
-                "%LOCALAPPDATA%{}",
-                text.get(local.len()..).unwrap_or_default()
-            )
-        }
-        _ => text,
-    }
+    Some(crate::words::card(&name, driver))
 }
 
 /// Writes what the run starts with at the top of the log at `log`: the
@@ -380,35 +352,42 @@ fn restore_on_panic() {
 
 /// Prepares and starts the game with the live panel on `surface`, after
 /// building the pipelines not yet built unless asked not to; waits for it,
-/// and leaves the panel as the run's summary.
+/// and leaves the panel as the run's summary. An error stops the run in the
+/// panel, whose last frame is left with the error as its ending.
 ///
 /// # Errors
 ///
-/// Returns an error when the game cannot be prepared or started, or its
-/// log cannot be written.
+/// Returns [`crate::stopped::Shown`] with the error that stopped the run,
+/// which the panel left on the console shows, or the error itself when no
+/// panel could draw: the game could not be prepared or started, or its log
+/// could not be written.
 pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result<ExitCode> {
     restore_on_panic();
-    config.create_dir(&config.logs_dir())?;
-    logging::prune(&config.logs_dir());
     let log = config
         .logs_dir()
         .join(format!("game-{}.log", crate::run::unix_seconds()));
     let header = Header {
-        version: String::from(env!("CARGO_PKG_VERSION")),
         console: config.console.name().to_owned(),
-        log: shown_path(&log),
+        log: crate::words::shown_path(&log),
         ..Header::default()
     };
     let lines = Lines {
-        colour: surface.colour,
+        colour: matches!(surface, Surface::Console { colour: true, .. }),
         every: options.verbose,
     };
+    let mut model = Model::new(header, Some(lines));
+    model.window = if options.alone {
+        Window::Own
+    } else {
+        Window::Shared
+    };
     let shared = Arc::new(Shared {
-        model: Mutex::new(Model::new(header, Some(lines))),
+        model: Mutex::new(model),
         began: Instant::now(),
         game: Mutex::new(None),
         painter: Mutex::new(None),
     });
+    let (named, naming) = std::sync::mpsc::channel();
     {
         let shared = Arc::clone(&shared);
         let _ = std::thread::Builder::new()
@@ -417,23 +396,67 @@ pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result
                 if let Some(graphics) = graphics() {
                     shared.model().header.graphics.get_or_insert(graphics);
                 }
+                let _ = named.send(());
             });
     }
     let copy = std::env::var_os(COPY).and_then(|path| File::create(path).ok());
-    let mut painter = Painter::start(&shared, surface, options.verbose, copy.as_ref());
+    let canvas = Canvas {
+        surface,
+        verbose: options.verbose,
+        copy: copy.as_ref(),
+    };
+    let mut painter = Painter::start(&shared, canvas.surface, canvas.verbose, canvas.copy);
+    match play(config, &shared, &mut painter, canvas, options.warm, &log) {
+        Ok(code) => {
+            painter.finish();
+            eprintln!("Every line of the run is in {}", log.display());
+            Ok(code)
+        }
+        Err(error) if painter.draws() => {
+            let _ = naming.recv_timeout(NAMING);
+            let text = clean(&format!("{error:#}").replace('\n', " "));
+            let now = shared.now();
+            shared.model().end(Ending::Stopped(text), now);
+            painter.finish();
+            Err(crate::stopped::Shown(error).into())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The run on the panel `painter` draws on `canvas`: prepares the game,
+/// builds the pipelines not yet built when `warm`, starts the game with its
+/// log at `log`, waits for it and tells the model how it ended; the exit
+/// code its end gives.
+///
+/// # Errors
+///
+/// Returns an error when the game cannot be prepared or started, or its
+/// log cannot be written.
+fn play(
+    config: &Config,
+    shared: &Arc<Shared>,
+    painter: &mut Painter,
+    canvas: Canvas<'_>,
+    warm: bool,
+    log: &Path,
+) -> Result<ExitCode> {
+    config.create_dir(&config.logs_dir())?;
+    logging::prune(&config.logs_dir());
     let game = crate::run::prepare_game(config)?;
     let (output, made, shown) = crate::run::output(config, game.known);
     {
         let mut model = shared.model();
-        model.header.build = build_shown(&game.build);
+        model.header.build = crate::words::build(&game.build);
         model.header.output = format!("{} output", made.key());
         let now = shared.now();
         model.happened(Step::Prepared(now), now);
+        model.happened(Step::Renewed(game.renewed.clone()), now);
     }
-    if options.warm {
+    if warm {
         painter.stop(false);
         let ahead = crate::warm::before_play(config, &game, true);
-        painter = Painter::start(&shared, surface, options.verbose, copy.as_ref());
+        *painter = Painter::start(shared, canvas.surface, canvas.verbose, canvas.copy);
         let step = match ahead {
             Some(crate::warm::Ahead::Ready { ready, total }) => Step::Warmed(ready, total),
             Some(crate::warm::Ahead::Failed) => Step::WarmFailed,
@@ -453,8 +476,8 @@ pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result
         }
         Err(error) => format!("not known ({error})"),
     };
-    write_session(&log, &game, config, [shown, sound])?;
-    let (mut child, reader) = start_game(config, &game, output, &log)?;
+    write_session(log, &game, config, [shown, sound])?;
+    let (mut child, reader) = start_game(config, &game, output, log)?;
     ravana_sys::console::hold_interrupts();
     *shared.game.lock().unwrap_or_else(PoisonError::into_inner) =
         child.as_handle().try_clone_to_owned().ok();
@@ -462,7 +485,7 @@ pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result
     shared.model().happened(Step::Started, now);
     let (done, finished) = std::sync::mpsc::channel();
     {
-        let shared = Arc::clone(&shared);
+        let shared = Arc::clone(shared);
         let _ = std::thread::Builder::new()
             .name(String::from("ravana relay reader"))
             .spawn(move || read_relay(&shared, reader, &done));
@@ -471,9 +494,7 @@ pub(crate) fn run(config: &Config, surface: Surface, options: Options) -> Result
         .wait()
         .with_context(|| format!("waiting for {}", game.image.display()))?;
     let code = status.code().unwrap_or(-1);
-    close(&shared, &finished, &log, code);
-    painter.finish();
-    eprintln!("Every line of the run is in {}", log.display());
+    close(shared, &finished, log, code);
     Ok(if code == 0 {
         ExitCode::SUCCESS
     } else {
