@@ -563,16 +563,21 @@ impl Attempt<'_> {
     }
 
     /// Whether every lane of the console wave runs `block`, as the regions
-    /// of the branches each lane takes its own way say; not where a block
-    /// leaves by an address in registers.
+    /// of the branches each lane takes its own way say, a branch closing a
+    /// loop lying in its own region where a mesh program's halves meet on
+    /// their own; not where a block leaves by an address in registers.
     pub(super) fn every_lane(&self, block: usize) -> bool {
         if let Some(halves) = &self.halves {
             return halves.every_lane(block);
         }
         let (ir, lanes) = (self.ir, self.lanes);
+        let variant = Variant {
+            group: false,
+            pairs: self.mesh_pairs.is_some(),
+        };
         self.every
             .get_or_init(|| {
-                Regions::of(ir, lanes, Variant::default()).map(|regions| {
+                Regions::of(ir, lanes, variant).map(|regions| {
                     (0..ir.blocks.len())
                         .map(|block| regions.every_lane(block))
                         .collect()

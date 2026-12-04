@@ -589,6 +589,54 @@ fn mesh_waves_reduce_round_a_loop() {
     }
 }
 
+/// The VGPR holding the rounds a thread has left to go round a loop.
+const LEFT: u32 = 13;
+
+/// The words putting in [`VALUE`] each thread's index among all groups and
+/// going round a loop, the lanes of the lower half of each console wave
+/// leaving after one round and those of the upper half after two, that
+/// reduces the value by an unsigned minimum over the console wave each
+/// round; after it each thread stores the last round's minimum.
+fn leaving_loop() -> Vec<u32> {
+    let round = [
+        reduction("v_min_u32", VALUE, u32::MAX, REDUCED),
+        vec![
+            vop2("v_subrev_nc_u32", LEFT, int(1), LEFT),
+            vopc("v_cmp_ne_u32", int(0), LEFT),
+            sop2("s_and_b64", EXEC_LOW, EXEC_LOW, VCC_LOW),
+        ],
+    ]
+    .concat();
+    let back = -i16::try_from(round.len() + 1).unwrap();
+    [
+        vec![
+            vop1("v_mov_b32", VALUE, vgpr(THREAD)),
+            vop2("v_lshrrev_b32", LEFT, int(5), LANE),
+            vop2("v_add_nc_u32", LEFT, int(1), LEFT),
+            sop1("s_mov_b64", SAVED, EXEC_LOW),
+        ],
+        round,
+        vec![
+            sopp("s_cbranch_execnz", back),
+            sop1("s_mov_b64", EXEC_LOW, SAVED),
+            vop1("v_mov_b32", STORED, REDUCED),
+        ],
+        mubuf("buffer_store_dword", STORED, PLACE, DESCRIPTOR, int(0), 0).to_vec(),
+    ]
+    .concat()
+}
+
+/// Spec 11 3.14.11 with pair meetings: a mesh program's minimum over the
+/// console wave in [`leaving_loop`] is refused, "a wave reduction where not
+/// every lane runs", as the lower half would not come to the second
+/// round's meeting.
+#[test]
+fn refuses_mesh_reductions_round_a_loop_a_half_leaves() {
+    let refusal =
+        lowered_stage(&mesh_program(&framed(&leaving_loop())), &mesh_signatures()).unwrap_err();
+    assert_eq!(refusal.reason, "a wave reduction where not every lane runs");
+}
+
 /// Spec 11 3.12.7 for mesh programs: a first-lane read inside a loop every
 /// lane goes round twice, each round adding 1 to each thread's value,
 /// exchanges its halves' first lanes at a meeting of the two each round:
