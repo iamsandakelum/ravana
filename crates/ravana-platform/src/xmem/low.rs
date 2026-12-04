@@ -1,15 +1,17 @@
-//! The low 4 GiB kept for the game's 32-bit requests. The graphics driver
-//! and the libraries it brings take address space below 4 GiB as they
-//! please, and once they had cut the range into runs of a few megabytes
-//! the game's own 32-bit graphics heap, one reservation of 185 MiB, was
-//! refused and the game stopped at its assertion. So before any of them
-//! loads, the runtime keeps the largest free run below 4 GiB, up to
-//! 512 MiB, as plain reservations of 16 MiB at fixed addresses. When
-//! Windows' own placement refuses a 32-bit request, the kept pieces of the
-//! first run long enough are let go and the request is made once more, at
-//! that run's start. The run is found by queries alone, and every call
-//! after names its address: nothing here searches the range or keeps a
-//! placeholder.
+//! The game's 32-bit requests, placed below 4 GiB without a search. The
+//! graphics driver and the libraries it brings take address space below
+//! 4 GiB as they please, and once they had cut the range into runs of a
+//! few megabytes the game's own 32-bit graphics heap, one reservation of
+//! 185 MiB, was refused and the game stopped at its assertion. So before
+//! any of them loads, the runtime keeps the largest free run below 4 GiB,
+//! up to 512 MiB, as plain reservations of 16 MiB at fixed addresses. A
+//! 32-bit request takes the lowest free run below 4 GiB that holds it,
+//! found by queries and asked for at its own address, as Windows would
+//! place it bottom-up; when no free run holds it, the kept pieces of the
+//! first run long enough are let go and the request is made at that run's
+//! start. Every call here names its address: Windows is never asked to
+//! search the range, as a search there that finds no room is what stalled
+//! a process in the kernel beyond ending, and nothing keeps a placeholder.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -26,6 +28,13 @@ const FOUR_GIB: usize = 1 << 32;
 
 /// The first address looked at: the first 64 KiB are never given out.
 const LOWEST: usize = 0x1_0000;
+
+/// Windows' allocation granularity, the least alignment of a start.
+const GRANULE: usize = 0x1_0000;
+
+/// How many times a free run found is asked for before the kept pieces,
+/// as another thread may take a run between the query and the request.
+const TRIES: usize = 2;
 
 /// `MEM_RESERVE`.
 const MEM_RESERVE: u32 = 0x2000;
@@ -69,26 +78,55 @@ pub fn largest_run(regions: &[Region], piece: usize, end: usize) -> Option<(usiz
         .min_by_key(|&(start, whole)| (std::cmp::Reverse(whole), start))
 }
 
-/// The regions below 4 GiB from the first 64 KiB, as queries give them.
-fn regions_below_4_gib() -> Vec<Region> {
-    let mut regions = Vec::new();
+/// Where `bytes` fit in `region` from a start aligned to `alignment` (the
+/// granularity at least), ending by `end`; `None` when the region is held
+/// or too short.
+fn fit_in(region: &Region, bytes: usize, alignment: usize, end: usize) -> Option<usize> {
+    if !region.free {
+        return None;
+    }
+    let start = region
+        .start
+        .checked_next_multiple_of(alignment.max(GRANULE))?;
+    let stop = region.start.saturating_add(region.bytes).min(end);
+    (start.checked_add(bytes.max(1))? <= stop).then_some(start)
+}
+
+/// The lowest start among `regions` (in address order) where `bytes` fit
+/// at `alignment`, ending by `end`.
+pub fn first_fit(regions: &[Region], bytes: usize, alignment: usize, end: usize) -> Option<usize> {
+    regions
+        .iter()
+        .find_map(|region| fit_in(region, bytes, alignment, end))
+}
+
+/// The regions below 4 GiB from the first 64 KiB, one query at a time, in
+/// address order.
+fn regions_below_4_gib() -> impl Iterator<Item = Region> {
     let mut address = LOWEST;
-    while address < FOUR_GIB {
-        let Ok(region) = vm::query(address) else {
-            break;
-        };
+    std::iter::from_fn(move || {
+        if address >= FOUR_GIB {
+            return None;
+        }
+        let region = vm::query(address).ok()?;
         let end = region.base.saturating_add(region.size);
         if end <= address {
-            break;
+            return None;
         }
-        regions.push(Region {
-            start: region.base.max(LOWEST),
-            bytes: end.min(FOUR_GIB) - region.base.max(LOWEST),
-            free: region.state == MEM_FREE,
-        });
+        let start = region.base.max(LOWEST);
         address = end;
-    }
-    regions
+        Some(Region {
+            start,
+            bytes: end.min(FOUR_GIB) - start,
+            free: region.state == MEM_FREE,
+        })
+    })
+}
+
+/// The lowest start below 4 GiB where `bytes` fit at `alignment` now, by
+/// queries, stopping at the first that fits.
+pub fn first_fit_below_4_gib(bytes: usize, alignment: usize) -> Option<usize> {
+    regions_below_4_gib().find_map(|region| fit_in(&region, bytes, alignment, FOUR_GIB))
 }
 
 /// Pieces of address space kept below 4 GiB: plain reservations of one
@@ -107,7 +145,8 @@ impl Kept {
     /// own address; as many as Windows grants in order.
     pub fn keep(most: usize, piece: usize) -> Self {
         let mut starts = Vec::new();
-        if let Some((start, bytes)) = largest_run(&regions_below_4_gib(), piece, FOUR_GIB) {
+        let regions: Vec<Region> = regions_below_4_gib().collect();
+        if let Some((start, bytes)) = largest_run(&regions, piece, FOUR_GIB) {
             for at in (start..start + bytes.min(most) / piece * piece).step_by(piece) {
                 let placed = vm::allocate(
                     Some(at),
@@ -123,6 +162,14 @@ impl Kept {
             }
         }
         Self { piece, starts }
+    }
+
+    /// No pieces at all.
+    const fn none() -> Self {
+        Self {
+            piece: PIECE,
+            starts: Vec::new(),
+        }
     }
 
     /// The pieces' first bytes.
@@ -148,30 +195,35 @@ impl Kept {
         Some(start)
     }
 
-    /// A 32-bit request of `bytes` at `alignment`: `windows`, Windows' own
-    /// placement, first; when it refuses, the pieces of a run that holds
-    /// the request are let go and `at` makes the request once more at the
-    /// run's start.
+    /// A 32-bit request of `bytes` at `alignment`, placed without a search:
+    /// at the start `fit` finds (the lowest free run that holds it), asked
+    /// for with `at`, twice at most; else at the start of the kept pieces
+    /// of a run that holds it, let go for it.
     ///
     /// # Errors
     ///
-    /// Windows' refusal when no kept run holds the request, or the second
-    /// try's.
+    /// `refused()` when no free run and no kept run holds the request, or
+    /// the request's own error at the kept run.
     pub fn place<E>(
         &mut self,
         bytes: usize,
         alignment: usize,
-        windows: impl FnOnce() -> Result<usize, E>,
-        at: impl FnOnce(usize) -> Result<usize, E>,
+        fit: impl Fn() -> Option<usize>,
+        at: impl Fn(usize) -> Result<usize, E>,
+        refused: impl FnOnce() -> E,
     ) -> Result<usize, E> {
-        let refusal = match windows() {
-            Ok(address) => return Ok(address),
-            Err(refusal) => refusal,
-        };
+        for _ in 0..TRIES {
+            let Some(start) = fit() else {
+                break;
+            };
+            if let Ok(address) = at(start) {
+                return Ok(address);
+            }
+        }
         let Some(start) = self.release_for(bytes, alignment) else {
-            return Err(refusal);
+            return Err(refused());
         };
-        tracing::info!(target: "xmem", bytes, at = format_args!("{start:#x}"), left = self.starts.len(), "a 32-bit request Windows refused takes kept address space");
+        tracing::info!(target: "xmem", bytes, at = format_args!("{start:#x}"), left = self.starts.len(), "a 32-bit request no free run held takes kept address space");
         at(start)
     }
 }
@@ -207,8 +259,9 @@ pub fn keep() -> Option<(usize, usize)> {
     span
 }
 
-/// A 32-bit request through the process's kept pieces, as
-/// [`Kept::place`]; without kept pieces, Windows' own placement alone.
+/// A 32-bit request of `bytes` at `alignment`, placed below 4 GiB as
+/// [`Kept::place`] places it, from the free runs queries find and the
+/// process's kept pieces, if any: `at` makes the request at an address.
 ///
 /// # Errors
 ///
@@ -216,12 +269,13 @@ pub fn keep() -> Option<(usize, usize)> {
 pub(crate) fn place<E>(
     bytes: usize,
     alignment: usize,
-    windows: impl FnOnce() -> Result<usize, E>,
-    at: impl FnOnce(usize) -> Result<usize, E>,
+    at: impl Fn(usize) -> Result<usize, E>,
+    refused: impl FnOnce() -> E,
 ) -> Result<usize, E> {
+    let fit = || first_fit_below_4_gib(bytes, alignment);
     let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     match kept.as_mut() {
-        Some(pieces) => pieces.place(bytes, alignment, windows, at),
-        None => windows(),
+        Some(pieces) => pieces.place(bytes, alignment, fit, at, refused),
+        None => Kept::none().place(bytes, alignment, fit, at, refused),
     }
 }

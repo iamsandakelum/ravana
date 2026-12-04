@@ -1,0 +1,127 @@
+//! Spec 08 cases 8.5, 8.6, 8.37, 8.38 and 8.46: the device made, its ids
+//! and layouts, the refused deserializers and the removal reason.
+
+use std::ffi::c_void;
+
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device5, ID3D12Device11};
+use windows::core::{GUID, Interface};
+
+use super::{Bare, ask, method};
+use crate::device::{self, Fields};
+use crate::object::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, Object, S_FALSE, S_OK};
+
+/// A deserializer: a description and an id in, a pipeline out.
+type Deserialize =
+    unsafe extern "system" fn(*mut c_void, *const c_void, *const GUID, *mut *mut c_void) -> i32;
+
+/// Creates the device as `id`, its parameters naming interface version
+/// `version`: the result and what came out.
+fn create(id: &GUID, version: u32) -> (i32, *mut c_void) {
+    let parameters = [version, 0x40, 0x80, 0, 0, 0];
+    let mut out = std::ptr::null_mut();
+    let result = unsafe {
+        device::create(
+            std::ptr::null_mut(),
+            parameters.as_ptr().cast(),
+            id,
+            &raw mut out,
+        )
+    };
+    (result, out)
+}
+
+/// Cases 8.5 and 8.46: made as `ID3D12Device` with version 2.4, or with
+/// another version, the one device of 0x58 bytes comes back, its byte at
+/// 0x18 not zero; an id it does not have is refused, missing parameters
+/// or id are invalid, and no room for the device says so; it has one
+/// node, and an unwritten slot fails.
+#[test]
+fn the_device_is_made() {
+    assert_eq!(size_of::<Object<Fields>>(), 0x58);
+    let (result, made) = create(&ID3D12Device::IID, 0x0002_0004);
+    assert_eq!((result, made), (S_OK, device::address()));
+    let marker = unsafe { made.cast::<u8>().add(0x18) };
+    assert_ne!(unsafe { marker.read() }, 0);
+    assert_eq!(create(&ID3D12Device::IID, 0x0002_0003), (S_OK, made));
+    assert_eq!(create(&GUID::zeroed(), 0x0002_0004).0, E_NOINTERFACE);
+    let parameters = [0x0002_0004_u32];
+    let mut out = std::ptr::null_mut();
+    let no_id = unsafe {
+        device::create(
+            std::ptr::null_mut(),
+            parameters.as_ptr().cast(),
+            std::ptr::null(),
+            &raw mut out,
+        )
+    };
+    let no_parameters = unsafe {
+        device::create(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &ID3D12Device::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!((no_id, no_parameters), (E_INVALIDARG, E_INVALIDARG));
+    let nowhere = unsafe {
+        device::create(
+            std::ptr::null_mut(),
+            parameters.as_ptr().cast(),
+            &ID3D12Device::IID,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(nowhere, S_FALSE);
+    let node_count: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(made, 0x38) };
+    assert_eq!(unsafe { node_count(made) }, 1);
+    let unwritten: Bare = unsafe { method(made, 0xF8) };
+    assert_eq!(unsafe { unwritten() }, E_NOTIMPL);
+}
+
+/// Case 8.6: made as `ID3D12Device11`, the same device comes back with
+/// the newer layouts on; asked for `ID3D12Device5` it answers itself, and
+/// a slot past the known interfaces fails.
+#[test]
+fn the_newest_device_turns_newer_layouts_on() {
+    let (result, made) = create(&ID3D12Device11::IID, 0x0002_0004);
+    assert_eq!((result, made), (S_OK, device::address()));
+    assert!(device::newer_layouts());
+    assert_eq!(ask(made, 0, &ID3D12Device5::IID), (S_OK, made));
+    let unwritten: Bare = unsafe { method(made, 0x4B0) };
+    assert_eq!(unsafe { unwritten() }, E_NOTIMPL);
+}
+
+/// Case 8.37: both deserializers refuse with their out nulled, again and
+/// again.
+#[test]
+fn deserializers_are_refused() {
+    let made = device::address();
+    let description = [0x11_u64, 0x22, 0x33];
+    for offset in [0x1C8, 0x218] {
+        let deserialize: Deserialize = unsafe { method(made, offset) };
+        for _ in 0..3 {
+            let mut out = std::ptr::dangling_mut::<c_void>();
+            let result = unsafe {
+                deserialize(
+                    made,
+                    description.as_ptr().cast(),
+                    &ID3D12Device::IID,
+                    &raw mut out,
+                )
+            };
+            assert_eq!(result, E_NOTIMPL);
+            assert!(out.is_null());
+        }
+    }
+}
+
+/// Case 8.38: with no host device removed, the removal reason is `S_OK`,
+/// and the debugging setting at 0x228 is accepted.
+#[test]
+fn a_healthy_device_was_not_removed() {
+    let made = device::address();
+    let removed: unsafe extern "system" fn(*mut c_void) -> i32 = unsafe { method(made, 0x128) };
+    assert_eq!(unsafe { removed(made) }, S_OK);
+    let setting: unsafe extern "system" fn(*mut c_void) -> i32 = unsafe { method(made, 0x228) };
+    assert_eq!(unsafe { setting(made) }, S_OK);
+}

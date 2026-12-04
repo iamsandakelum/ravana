@@ -1,0 +1,389 @@
+//! The PC's graphics device the title's work runs on, made once, when the
+//! title makes its own device: on the chosen card at feature level `12_0`,
+//! or on the default adapter when that fails. A card without shader model
+//! 6.6 and root signatures over directly indexed heaps cannot run the
+//! translated programs: the run says so plainly and ends with exit code 3,
+//! where it once let every pipeline fail and the title die seconds later
+//! with nothing said. Without a device the run goes on and nothing the
+//! title records runs. Making it also probes the view limit and works out
+//! what the translator is told of the card.
+
+use std::ffi::c_void;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use ravana_core::switches::Text;
+use ravana_programs::emit::switches::{host_float, rdna_float};
+use ravana_programs::lower::options::HostFacts;
+use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D_ROOT_SIGNATURE_VERSION_1_1, D3D_SHADER_MODEL_6_6,
+    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_QUEUE_DESC, D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL,
+    D3D12_MEASUREMENTS_ACTION_KEEP_ALL, D3D12_ROOT_SIGNATURE_DESC1,
+    D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+    D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0, D3D12CreateDevice, D3D12SerializeVersionedRootSignature,
+    ID3D12CommandQueue, ID3D12Device, ID3D12Device6, ID3D12RootSignature,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE,
+    DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory4,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows::core::{IUnknown, Interface};
+
+use crate::adapter::{self, wide};
+use crate::error::{GraphicsError, check};
+use crate::residency::MappedWait;
+use crate::views::{self, ViewLimit};
+use crate::{failure, video};
+
+/// The exit code of a run whose card cannot run the translated programs.
+const UNFIT: u32 = 3;
+
+/// Microsoft's PCI vendor id: a software adapter.
+const MICROSOFT: u32 = 0x1414;
+
+/// AMD's PCI vendor id.
+const AMD: u32 = 0x1002;
+
+/// NVIDIA's PCI vendor id.
+const NVIDIA: u32 = 0x10DE;
+
+/// The waves RDNA cards run: 32 lanes at the least, 64 at the most.
+const RDNA_WAVES: (u32, u32) = (32, 64);
+
+/// How long the launcher's relay is given to take the last lines.
+const RELAY_DEADLINE: Duration = Duration::from_secs(1);
+
+/// The float forms an NVIDIA card takes.
+static HOST_FLOAT: Text = Text::new("RAVANA_HOST_FLOAT");
+
+/// The float forms an RDNA card takes.
+static RDNA_FLOAT: Text = Text::new("RAVANA_RDNA_FLOAT");
+
+/// Whether the driver may compile programs in the background.
+static BACKGROUND: Text = Text::new("RAVANA_D3D12_BACKGROUND");
+
+/// The host device, once a making was tried: `None` when none could be
+/// made.
+static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
+/// The PC's graphics device and what was found of its card.
+#[derive(Debug)]
+pub struct Host {
+    /// The device.
+    device: ID3D12Device,
+    /// The queue the runtime's work runs on.
+    queue: ID3D12CommandQueue,
+    /// The adapter the device is on, found by its locally unique id.
+    adapter: Option<IDXGIAdapter3>,
+    /// Whether the device is not on a card with memory of its own.
+    software: bool,
+    /// The card's vendor.
+    vendor: u32,
+    /// The least and most lanes its waves have.
+    waves: (u32, u32),
+    /// The view limit.
+    views: ViewLimit,
+    /// What waits for the card's mappings.
+    mapped: MappedWait,
+}
+
+impl Host {
+    /// The device.
+    pub fn device(&self) -> &ID3D12Device {
+        &self.device
+    }
+
+    /// The queue the runtime's work runs on.
+    pub fn queue(&self) -> &ID3D12CommandQueue {
+        &self.queue
+    }
+
+    /// The adapter the device is on, when DXGI finds it.
+    pub fn adapter(&self) -> Option<&IDXGIAdapter3> {
+        self.adapter.as_ref()
+    }
+
+    /// Whether the device is not on a card with memory of its own.
+    pub fn software(&self) -> bool {
+        self.software
+    }
+
+    /// The view limit.
+    pub fn views(&self) -> ViewLimit {
+        self.views
+    }
+
+    /// What waits for the card's mappings.
+    pub fn mapped(&self) -> &MappedWait {
+        &self.mapped
+    }
+
+    /// What the translator is told of the card: its widest wave, the float
+    /// forms its vendor's own operations stand for as the switches set
+    /// them, the null slot and the raw twins' base.
+    pub fn facts(&self) -> HostFacts {
+        HostFacts {
+            null_slot: self.views.null_slot(),
+            float_forms: float_forms(self.vendor, self.waves),
+            raw_twins: self.views.twin_base(),
+            widest_wave: self.waves.1,
+        }
+    }
+
+    /// The device's removal code, when it was removed.
+    pub fn removed(&self) -> Option<i32> {
+        unsafe { self.device.GetDeviceRemovedReason() }
+            .err()
+            .map(|error| error.code().0)
+    }
+
+    /// Makes the device on `adapter`, or on the default adapter when there
+    /// is none or it makes no device.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphicsError::Unfit`] for a card that cannot run the translated
+    /// programs, and [`GraphicsError::Call`] when no device or queue can be
+    /// made.
+    pub fn on(adapter: Option<&IDXGIAdapter1>) -> Result<Self, GraphicsError> {
+        failure::note_timeout_policy();
+        let chosen = adapter.and_then(|adapter| match device_on(Some(adapter)) {
+            Ok(device) => Some(device),
+            Err(error) => {
+                tracing::warn!(target: "d3d12", %error, "the chosen card made no device; the default adapter is tried");
+                None
+            }
+        });
+        let device = match chosen {
+            Some(device) => device,
+            None => device_on(None)?,
+        };
+        let adapter = adapter_of(&device);
+        let description = adapter
+            .as_ref()
+            .and_then(|adapter| unsafe { adapter.GetDesc1() }.ok());
+        let software = !description.as_ref().is_some_and(on_a_card);
+        if let Some(description) = description.as_ref().filter(|_| !software) {
+            tracing::info!(target: "d3d12", card = wide(&description.Description), own_mib = description.DedicatedVideoMemory >> 20, "the title's work runs on this card");
+        }
+        fit(&device)?;
+        background(&device);
+        let waves = waves(&device);
+        let vendor = description
+            .as_ref()
+            .map_or(0, |description| description.VendorId);
+        tracing::info!(target: "d3d12", least = waves.0, most = waves.1, vendor = format_args!("{vendor:#06x}"), "the card's wave lanes");
+        let views = views::probe(&device);
+        let direct = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        let queue = check("CreateCommandQueue", unsafe {
+            device.CreateCommandQueue(&raw const direct)
+        })?;
+        if let Some(adapter) = &adapter {
+            let _ = video::video_memory(adapter);
+        }
+        tracing::info!(target: "d3d12", software, "the card's device is ready");
+        Ok(Self {
+            device,
+            queue,
+            adapter,
+            software,
+            vendor,
+            waves,
+            views,
+            mapped: MappedWait::default(),
+        })
+    }
+}
+
+/// A device at feature level `12_0` on `adapter`, or on the default
+/// adapter for `None`.
+///
+/// # Errors
+///
+/// [`GraphicsError::Call`] when none is made.
+fn device_on(adapter: Option<&IDXGIAdapter1>) -> Result<ID3D12Device, GraphicsError> {
+    let mut device: Option<ID3D12Device> = None;
+    let unknown = adapter.map(Interface::cast::<IUnknown>).transpose();
+    let unknown = check("an adapter's base interface", unknown)?;
+    check("D3D12CreateDevice", unsafe {
+        D3D12CreateDevice(unknown.as_ref(), D3D_FEATURE_LEVEL_12_0, &raw mut device)
+    })?;
+    device.ok_or(GraphicsError::Call {
+        call: "D3D12CreateDevice",
+        source: windows::core::Error::empty(),
+    })
+}
+
+/// The adapter `device` is on, found by its locally unique id.
+fn adapter_of(device: &ID3D12Device) -> Option<IDXGIAdapter3> {
+    let factory: IDXGIFactory4 =
+        unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
+    let luid = unsafe { device.GetAdapterLuid() };
+    unsafe { factory.EnumAdapterByLuid(luid) }.ok()
+}
+
+/// Whether the adapter `description` names is a card: neither software
+/// nor remote, not Microsoft's, with memory of its own.
+fn on_a_card(description: &DXGI_ADAPTER_DESC1) -> bool {
+    let flags =
+        u32::try_from(DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0).unwrap_or(0);
+    description.Flags & flags == 0
+        && description.VendorId != MICROSOFT
+        && description.DedicatedVideoMemory > 0
+}
+
+/// The highest shader model `device` takes up to 6.6, `major.minor`, or
+/// `None` when its runtime does not know 6.6.
+fn shader_model(device: &ID3D12Device) -> Option<(i32, i32)> {
+    let mut data = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    let size = u32::try_from(size_of::<D3D12_FEATURE_DATA_SHADER_MODEL>()).ok()?;
+    let pointer = (&raw mut data).cast::<c_void>();
+    unsafe { device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, pointer, size) }.ok()?;
+    let model = data.HighestShaderModel.0;
+    Some((model >> 4, model & 0xF))
+}
+
+/// Whether `device` makes a root signature over directly indexed view and
+/// sampler heaps.
+fn heaps_indexed(device: &ID3D12Device) -> bool {
+    let description = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                ..Default::default()
+            },
+        },
+    };
+    let mut blob: Option<ID3DBlob> = None;
+    if unsafe { D3D12SerializeVersionedRootSignature(&raw const description, &raw mut blob, None) }
+        .is_err()
+    {
+        return false;
+    }
+    let Some(blob) = blob else {
+        return false;
+    };
+    let start = unsafe { blob.GetBufferPointer() }.cast::<u8>();
+    let length = unsafe { blob.GetBufferSize() };
+    let bytes = unsafe { std::slice::from_raw_parts(start, length) };
+    unsafe { device.CreateRootSignature::<ID3D12RootSignature>(0, bytes) }.is_ok()
+}
+
+/// Whether `device` runs the translated programs: shader model 6.6 and
+/// root signatures over directly indexed heaps.
+///
+/// # Errors
+///
+/// [`GraphicsError::Unfit`] naming the highest model and whether the root
+/// signature was made, when either falls short.
+fn fit(device: &ID3D12Device) -> Result<(), GraphicsError> {
+    let model = shader_model(device);
+    let indexed = heaps_indexed(device);
+    if model.is_some_and(|model| model >= (6, 6)) && indexed {
+        return Ok(());
+    }
+    Err(GraphicsError::Unfit {
+        model: model.map_or_else(
+            || String::from("unknown"),
+            |(major, minor)| format!("{major}.{minor}"),
+        ),
+        indexed: if indexed { "was made" } else { "was refused" },
+    })
+}
+
+/// Turns the driver's background compiling off when
+/// `RAVANA_D3D12_BACKGROUND` is 0 and the device takes it.
+fn background(device: &ID3D12Device) {
+    if BACKGROUND.get() != Some("0") {
+        return;
+    }
+    let Ok(device) = device.cast::<ID3D12Device6>() else {
+        return;
+    };
+    let set = unsafe {
+        device.SetBackgroundProcessingMode(
+            D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+            D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+            None,
+            None,
+        )
+    };
+    tracing::info!(target: "d3d12", taken = set.is_ok(), "the driver's background compiling turned off");
+}
+
+/// The least and most lanes `device`'s waves have; zeros when it does not
+/// say.
+fn waves(device: &ID3D12Device) -> (u32, u32) {
+    let mut data = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    let size = u32::try_from(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>()).unwrap_or(0);
+    let pointer = (&raw mut data).cast::<c_void>();
+    match unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, pointer, size) } {
+        Ok(()) => (data.WaveLaneCountMin, data.WaveLaneCountMax),
+        Err(_) => (0, 0),
+    }
+}
+
+/// The float forms a card of `vendor` with `waves` takes: an RDNA card's
+/// as `RAVANA_RDNA_FLOAT` sets them, an NVIDIA card's as
+/// `RAVANA_HOST_FLOAT` sets them, none on others.
+pub fn float_forms(vendor: u32, waves: (u32, u32)) -> u32 {
+    match vendor {
+        AMD if waves == RDNA_WAVES => rdna_float(RDNA_FLOAT.get()),
+        NVIDIA => host_float(HOST_FLOAT.get()),
+        _ => 0,
+    }
+}
+
+/// Ends the run because the card cannot run the translated programs:
+/// `error` and what to do, logged and printed, then exit code 3.
+fn unfit(error: &GraphicsError) -> ! {
+    let text = format!(
+        "Ravana cannot run on this graphics card: {error}. The translated programs need shader model 6.6 and directly indexed heaps, which Windows 11's Direct3D 12 and a current driver give."
+    );
+    tracing::error!(target: "d3d12", "{text}");
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{text}\n").as_bytes());
+    ravana_core::relay::flush(RELAY_DEADLINE);
+    let process = unsafe { GetCurrentProcess() };
+    let _ = unsafe { TerminateProcess(process, UNFIT) };
+    std::process::exit(3)
+}
+
+/// The host device, made the first time on the chosen card; `None` when
+/// none could be made, warned of once. A card that cannot run the
+/// translated programs ends the run.
+pub fn host() -> Option<&'static Host> {
+    HOST.get_or_init(|| {
+        let card = adapter::chosen();
+        match Host::on(card.as_ref().map(|card| &card.adapter)) {
+            Ok(host) => Some(host),
+            Err(error @ GraphicsError::Unfit { .. }) => unfit(&error),
+            Err(error) => {
+                tracing::warn!(target: "d3d12", %error, "no host graphics device: nothing the title records will run");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// The host device when it was made already; never makes it.
+pub fn made() -> Option<&'static Host> {
+    HOST.get().and_then(Option::as_ref)
+}
+
+/// The host device's removal code, when it was made and then removed.
+pub fn removed_reason() -> Option<i32> {
+    made().and_then(Host::removed)
+}
