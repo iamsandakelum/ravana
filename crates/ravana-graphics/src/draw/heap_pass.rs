@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -41,7 +41,7 @@ use crate::list::host::HostList;
 use crate::memory::copy::Copy as TitleCopy;
 use crate::object::Object;
 use crate::resource::copies::{
-    self, DEPTH_STENCIL, PcTexture, RENDER_TARGET, UNORDERED, host_flags,
+    self, Ask, DEPTH_STENCIL, PcTexture, RENDER_TARGET, UNORDERED, host_flags,
 };
 use crate::resource::formats::footprint;
 use crate::resource::objects::{buffer_memory_at, description_at};
@@ -74,6 +74,54 @@ const HOLD_BACK: u64 = 64;
 
 /// The due slots a pass takes at most while a bake runs.
 const MOST_DUE_BAKING: usize = 65_536;
+
+/// Refreshes a slot whose texture has its copy already while the card has
+/// no room: `RAVANA_REUPLOAD_WHEN_FULL`, on unless 0.
+static REUPLOAD_WHEN_FULL: Flag = Flag::new("RAVANA_REUPLOAD_WHEN_FULL", Rule::OnUnlessZero);
+
+/// Holds slots back while the card has no room and goes on with the pass:
+/// `RAVANA_FULL_CARD_PASS`, on unless 0; off, they stay due and the pass
+/// stops sooner.
+static FULL_CARD_PASS: Flag = Flag::new("RAVANA_FULL_CARD_PASS", Rule::OnUnlessZero);
+
+/// The slots a pass refuses for room before it stops: those held back, and
+/// those left due.
+const MOST_REFUSED: (usize, usize) = (1024, 256);
+
+/// The bytes asked for between two looks at the card's room.
+const ROOM_EVERY: u64 = 32 << 20;
+
+/// When the last texture pass ran, in milliseconds since the first.
+static LAST_PASS: AtomicU64 = AtomicU64::new(0);
+
+/// Passes that found no room on the card or in the PC's memory.
+static NO_ROOM: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the card has room for more copies of the title's textures, on
+/// itself or in the PC's memory it reads.
+fn room_for_copies() -> bool {
+    crate::resource::room::has_room() || crate::resource::room::pc_has_room()
+}
+
+/// The frames a slot refused for room is held back, with `since`
+/// milliseconds since the last pass: 4,000 over them, from 16 to 256.
+fn hold_back(since: u64) -> u64 {
+    (4_000 / since.max(1)).clamp(16, 256)
+}
+
+/// Whether a slot whose texture `has_copy` already is refused while the
+/// card has `room` or not, a copy refreshed anyway when
+/// `reupload_when_full`.
+const fn refused(room: bool, has_copy: bool, reupload_when_full: bool) -> bool {
+    !(room || (has_copy && reupload_when_full))
+}
+
+/// The milliseconds since the last texture pass, which is now.
+fn since_last_pass() -> u64 {
+    static FIRST: LazyLock<Instant> = LazyLock::new(Instant::now);
+    let now = u64::try_from(FIRST.elapsed().as_millis()).unwrap_or(u64::MAX);
+    now.saturating_sub(LAST_PASS.swap(now, Ordering::Relaxed))
+}
 
 /// A range of title memory and the copy holding it.
 type Range = (Arc<TitleCopy>, u64, u64);
@@ -465,8 +513,13 @@ pub struct Served {
 /// 4,096, 65,536 for a bake, each made for a draw, its texture's upload
 /// asked of the list and decided at submission, while `budget`'s time and
 /// bytes last; looked at again at 4, 12, 40, 120 and 400 frames, then
-/// done; a slot showing no texture now is done at once. Nothing for no
-/// view heap or no PC heap.
+/// done; a slot showing no texture now is done at once. While neither the
+/// card nor the PC's memory it reads has room for more copies, a slot
+/// whose texture has its copy is still refreshed and the others are held
+/// back, 4,000 frames over the milliseconds since the last pass, from 16 to
+/// 256, the pass stopping after 1,024 of them; slots held back are due at
+/// once when room comes back. The room is looked at again every 32 MiB
+/// asked for. Nothing for no view heap or no PC heap.
 ///
 /// # Safety
 ///
@@ -495,11 +548,18 @@ pub unsafe fn texture_pass(
     } else {
         MOST_DUE
     };
-    let scan = state
-        .backlog
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .scan(frame);
+    let hold = hold_back(since_last_pass());
+    let mut room = room_for_copies();
+    if !room && NO_ROOM.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(target: "d3d12", "no room for more copies of the title's textures: the texture pass holds slots back until there is");
+    }
+    let scan = {
+        let mut backlog = state.backlog.lock().unwrap_or_else(PoisonError::into_inner);
+        if room && state.shadow.any_held() {
+            backlog.room(frame);
+        }
+        backlog.scan(frame)
+    };
     let due = serve(scan, most);
     let deadline = Instant::now() + Duration::from_millis(u64::from(budget.milliseconds));
     let mut served = Served {
@@ -508,10 +568,21 @@ pub unsafe fn texture_pass(
         bytes: 0,
     };
     let mut told = Vec::with_capacity(due.len());
+    let mut refusals = 0;
+    let mut next_look = ROOM_EVERY;
+    let (held_back, most_refused) = if FULL_CARD_PASS.on() {
+        (true, MOST_REFUSED.0)
+    } else {
+        (false, MOST_REFUSED.1)
+    };
     for slot in &due {
-        if served.bytes >= budget.bytes || Instant::now() >= deadline {
+        if served.bytes >= budget.bytes || Instant::now() >= deadline || refusals >= most_refused {
             served.complete = false;
             break;
+        }
+        if served.bytes >= next_look {
+            room = room_for_copies();
+            next_look = served.bytes + ROOM_EVERY;
         }
         let view = title
             .handle(slot.slot)
@@ -524,6 +595,16 @@ pub unsafe fn texture_pass(
             told.push((slot.slot, slot.write, Verdict::Finished));
             continue;
         };
+        if !room {
+            let has_copy = unsafe { copies::copy_of(resource, Ask::Peek) }.is_some();
+            if refused(room, has_copy, REUPLOAD_WHEN_FULL.on()) {
+                refusals += 1;
+                if held_back {
+                    told.push((slot.slot, slot.write, Verdict::NoRoom { due: frame + hold }));
+                }
+                continue;
+            }
+        }
         rebuild_slot(host, &pc, title, slot.slot, true);
         if unsafe { copies::ask_upload(list, resource) } {
             served.bytes += texture_bytes(resource);
