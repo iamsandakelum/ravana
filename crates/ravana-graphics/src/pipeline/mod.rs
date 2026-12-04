@@ -1,9 +1,10 @@
-//! The title's pipelines, as objects for now: each creation form, plain
-//! graphics, compute, compute with the console's extensions and a stream
-//! of parts, hands the title a pipeline object holding its root signature
-//! and the shaders of its stages. Shaders are interned by the BLAKE3 hash
-//! of their containers, so pipelines passing the same bytes share one.
-//! The PC's pipelines are not built yet: the first creation says so once.
+//! The title's pipelines: each creation form, plain graphics, compute,
+//! compute with the console's extensions and a stream of parts, hands the
+//! title a pipeline object holding its root signature, the shaders of its
+//! stages and the record its host pipeline is made from, a stream's
+//! graphics state kept in it. Shaders are interned by the BLAKE3 hash of
+//! their containers, so pipelines passing the same bytes share one, and
+//! one translation.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -16,6 +17,17 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::{GUID, Interface};
 
 use crate::object::{self, Answers, E_INVALIDARG, Kind, Object, Table, unwritten_slots};
+
+pub mod build_queue;
+pub mod host_build;
+pub mod library;
+pub mod record;
+pub mod root;
+pub mod state;
+pub mod translation;
+
+use record::Record;
+use state::GraphicsState;
 
 /// A stage's name by the stream's part type: vertex, pixel, domain, hull,
 /// geometry, compute, then the console's amplification and mesh.
@@ -36,9 +48,6 @@ pub const PART_BYTES: [u64; 25] = [
     16, 24, 24, 24, 24, 24, 24, 40, 336, 8, 48, 56, 24, 8, 8, 40, 8, 16, 8, 24, 8, 64, 32, 24, 24,
 ];
 
-/// Whether the first creation was told that PC pipelines are not built.
-static UNBUILT_SAID: AtomicBool = AtomicBool::new(false);
-
 /// Whether a stream part of a type not known was said.
 static UNKNOWN_PART_SAID: AtomicBool = AtomicBool::new(false);
 
@@ -51,6 +60,8 @@ pub struct Shader {
     pub short: String,
     /// The container.
     pub bytes: Vec<u8>,
+    /// Its translation, once made.
+    pub translation: translation::Slot,
 }
 
 /// The shaders by the BLAKE3 hash of their containers.
@@ -68,6 +79,7 @@ pub fn intern(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             stage,
             short,
             bytes: bytes.to_vec(),
+            translation: translation::Slot::default(),
         })
     });
     Arc::clone(shader)
@@ -86,6 +98,8 @@ pub struct Pipeline {
     stages: Vec<Arc<Shader>>,
     /// Whether a list bound it yet.
     bound: AtomicBool,
+    /// What its host pipeline is made from.
+    record: Arc<Record>,
 }
 
 impl Answers for Pipeline {
@@ -112,6 +126,11 @@ impl Pipeline {
     /// Notes a list's first bind of it: true the first time.
     pub fn first_bind(&self) -> bool {
         !self.bound.swap(true, Ordering::Relaxed)
+    }
+
+    /// What its host pipeline is made from.
+    pub const fn record(&self) -> &Arc<Record> {
+        &self.record
     }
 }
 
@@ -149,8 +168,8 @@ unsafe fn shader(stage: &'static str, code: Bytecode) -> Option<Arc<Shader>> {
     Some(intern(stage, bytes))
 }
 
-/// Hands the title a pipeline of `root` and `stages` as `iid`, telling
-/// once that PC pipelines are not built yet.
+/// Hands the title a pipeline of `root` and `stages` with `state` as
+/// `iid`, its record made and started early where it should be.
 ///
 /// # Safety
 ///
@@ -158,17 +177,18 @@ unsafe fn shader(stage: &'static str, code: Bytecode) -> Option<Arc<Shader>> {
 unsafe fn give(
     root: usize,
     stages: Vec<Arc<Shader>>,
+    state: Option<GraphicsState>,
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
-    if !UNBUILT_SAID.swap(true, Ordering::Relaxed) {
-        tracing::warn!(target: "d3d12", "the PC's pipelines are not built yet: what the title draws and dispatches with its pipelines will not run");
-    }
+    let record = Arc::new(Record::new(stages.clone(), state));
+    build_queue::created(&record);
     let pipeline = Pipeline {
         packet: [0; 4],
         root,
         stages,
         bound: AtomicBool::new(false),
+        record,
     };
     unsafe { object::give::<Pipeline>(Object::boxed(&TABLE, pipeline), iid, out) }
 }
@@ -218,7 +238,7 @@ pub unsafe extern "system" fn create_graphics(
         .zip(STAGES)
         .filter_map(|(&code, (_, stage))| unsafe { shader(stage, code) })
         .collect();
-    unsafe { give(head.root, stages, iid, out) }
+    unsafe { give(head.root, stages, None, iid, out) }
 }
 
 /// `CreateComputePipelineState(description, iid, out)`, device slot 0x58.
@@ -240,7 +260,7 @@ pub unsafe extern "system" fn create_compute(
     let stages = unsafe { shader("compute", head.stage) }
         .into_iter()
         .collect();
-    unsafe { give(head.root, stages, iid, out) }
+    unsafe { give(head.root, stages, None, iid, out) }
 }
 
 /// The compute form with the console's extensions, device slot 0x1f0:
@@ -271,16 +291,18 @@ pub struct StreamHead {
     pub at: *const u8,
 }
 
-/// The root signature and shaders of the stream of `bytes` at `at`: parts
-/// walked while 8 bytes remain, a part of a type not known ending the
-/// walk with what was read, said once.
+/// The root signature, shaders and graphics state of the stream of
+/// `bytes` at `at`: parts walked while 8 bytes remain, a part of a type
+/// not known ending the walk with what was read, said once.
 ///
 /// # Safety
 ///
-/// `at` is `bytes` readable bytes, its parts' containers readable.
-unsafe fn walk(at: *const u8, bytes: usize) -> (usize, Vec<Arc<Shader>>) {
+/// `at` is `bytes` readable bytes, its parts' containers and what they
+/// point to readable.
+unsafe fn walk(at: *const u8, bytes: usize) -> (usize, Vec<Arc<Shader>>, GraphicsState) {
     let mut root = 0;
     let mut stages = Vec::new();
+    let mut state = GraphicsState::default();
     let mut offset = 0_usize;
     while bytes.saturating_sub(offset) >= 8 {
         let part = at.wrapping_add(offset);
@@ -300,10 +322,12 @@ unsafe fn walk(at: *const u8, bytes: usize) -> (usize, Vec<Arc<Shader>>) {
         } else if let Some(&(_, stage)) = STAGES.iter().find(|&&(number, _)| number == kind) {
             let code = unsafe { part.wrapping_add(8).cast::<Bytecode>().read_unaligned() };
             stages.extend(unsafe { shader(stage, code) });
+        } else {
+            unsafe { state.read(kind, part) };
         }
         offset += size;
     }
-    (root, stages)
+    (root, stages, state)
 }
 
 /// `CreatePipelineState(stream description, iid, out)`, device slot
@@ -326,6 +350,6 @@ pub unsafe extern "system" fn create_stream(
     if head.at.is_null() {
         return E_INVALIDARG;
     }
-    let (root, stages) = unsafe { walk(head.at, head.size) };
-    unsafe { give(root, stages, iid, out) }
+    let (root, stages, state) = unsafe { walk(head.at, head.size) };
+    unsafe { give(root, stages, Some(state), iid, out) }
 }
