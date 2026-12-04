@@ -709,6 +709,16 @@ fn f64_of(value: u64) -> f64 {
     value as f64
 }
 
+/// What is told the frame rate and the draws a frame at each heartbeat,
+/// for the window's title.
+static RATE_LISTENER: OnceLock<fn(f64, f64)> = OnceLock::new();
+
+/// Has `listener` told the frame rate and the draws a frame at each
+/// heartbeat. Only the first listener counts.
+pub fn on_rate(listener: fn(f64, f64)) {
+    let _ = RATE_LISTENER.set(listener);
+}
+
 /// Counts a present for the pipeline waits and the heartbeat, which the
 /// heartbeat's own thread logs (`crate::beat`).
 fn heartbeat() {
@@ -750,7 +760,10 @@ pub(crate) fn log_heartbeat(window: crate::beat::Window) {
     );
     log_dropped(presented);
     log_submissions(presented);
-    log_draws(presented);
+    let draws = log_draws(presented);
+    if let Some(listener) = RATE_LISTENER.get() {
+        listener(window.rate, draws);
+    }
     record::log_times(presented);
     tracing::info!(
         target: "d3d12",
@@ -896,8 +909,9 @@ fn log_holds(frames: u32) {
 /// Logs the draws and dispatches recorded over the last `frames` frames:
 /// how many per frame and how long each took to record, those dropped by
 /// reason, contexts written and reused, buffers not in an arena, and
-/// barriers replaced or dropped for forms the PC does not take.
-fn log_draws(frames: u32) {
+/// barriers replaced or dropped for forms the PC does not take. The draws
+/// a frame; 0 when none were recorded.
+fn log_draws(frames: u32) -> f64 {
     let (recorded, dropped, contexts, unresolved, stale) = record::draw_counts();
     let [replaced, refused, undefined, discards] = record::barrier_counts();
     let [copied, uncopied] = record::copy_counts();
@@ -906,8 +920,9 @@ fn log_draws(frames: u32) {
     let times = record::DRAW_TIMES.take();
     let calls = crate::list::CALL_TIMES.take();
     if frames == 0 || recorded + dropped.iter().sum::<u64>() + replaced + refused == 0 {
-        return;
+        return 0.0;
     }
+    let per_frame = u32::try_from(recorded).map_or(f64::MAX, f64::from) / f64::from(frames);
     let reasons: Vec<String> = record::Dropped::ALL
         .iter()
         .zip(dropped)
@@ -916,7 +931,7 @@ fn log_draws(frames: u32) {
         .collect();
     tracing::info!(
         target: "d3d12",
-        per_frame = format_args!("{:.1}", u32::try_from(recorded).map_or(f64::MAX, f64::from) / f64::from(frames)),
+        per_frame = format_args!("{per_frame:.1}"),
         dropped = reasons.join(", "),
         us_p50 = times.p50,
         us_p99 = times.p99,
@@ -946,6 +961,7 @@ fn log_draws(frames: u32) {
         code_kib = crate::own::made() >> 10,
         "draws and dispatches recorded"
     );
+    per_frame
 }
 
 /// Logs the list calls dropped over the last `frames` frames, per frame,

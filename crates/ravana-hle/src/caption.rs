@@ -1,13 +1,32 @@
 //! The title of the game's window. It is given as the window is made and
-//! stays: the game's own titles for its window are answered and kept out.
+//! stays, the game's own titles for its window answered and kept out, until
+//! frames are counted: then the frame rate, the milliseconds a frame takes
+//! and the draws a frame follow it, set by the window's own thread when a
+//! posted message asks, as setting it from another thread waits for the
+//! window's thread to draw its caption.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
-/// The window's title.
-const TITLE: &str = "Americas (Ported by the Ravana Project)";
+/// The window's title: the game's name, then Ravana's.
+const TITLE: &str = "Americas | Ravana";
+
+/// The name of the message asking the window's thread to show the newest
+/// title.
+const MESSAGE_NAME: &str = "RavanaTitle";
 
 /// The game's window, once made, as an address.
 static WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+/// The newest title, for the window's thread to show; empty once shown.
+static NEWEST: Mutex<String> = Mutex::new(String::new());
+
+/// The message asking the window's thread to show the newest title; `None`
+/// if Windows refuses it.
+pub(crate) fn message() -> Option<u32> {
+    static MESSAGE: OnceLock<Option<u32>> = OnceLock::new();
+    *MESSAGE.get_or_init(|| ravana_sys::window::message(MESSAGE_NAME))
+}
 
 /// The title for the game's window as it is made.
 pub(crate) const fn text() -> &'static str {
@@ -20,6 +39,36 @@ pub(crate) fn adopt(window: usize) {
     WINDOW.store(window, Ordering::Release);
     let _ = ravana_sys::window::set_text(window, TITLE);
     tracing::info!(target: "window", title = TITLE, "the game's window is titled");
+}
+
+/// Shows in the game's window title `rate` frames a second, the
+/// milliseconds a frame takes at that rate and `draws` draws a frame, as
+/// `Americas | Ravana (30 fps, 33.3 ms/frame 3408 draws/frame)`; nothing before
+/// the window is made. The window's thread is asked with a posted message,
+/// so the caller never waits for it.
+pub fn show_rate(rate: f64, draws: f64) {
+    let window = WINDOW.load(Ordering::Acquire);
+    if window == 0 {
+        return;
+    }
+    *NEWEST.lock().unwrap_or_else(PoisonError::into_inner) = rate_text(rate, draws);
+    if let Some(message) = message() {
+        let _ = ravana_sys::window::post(window, message);
+    }
+}
+
+/// Shows the newest title on `window`, on the window's own thread.
+pub(crate) fn show_newest(window: usize) {
+    let text = std::mem::take(&mut *NEWEST.lock().unwrap_or_else(PoisonError::into_inner));
+    if !text.is_empty() {
+        let _ = ravana_sys::window::set_text(window, &text);
+    }
+}
+
+/// The title showing `rate` frames a second and `draws` draws a frame.
+fn rate_text(rate: f64, draws: f64) -> String {
+    let ms = if rate > 0.0 { 1000.0 / rate } else { 0.0 };
+    format!("{TITLE} ({rate:.0} fps, {ms:.1} ms/frame {draws:.0} draws/frame)")
 }
 
 /// Whether `window` is the game's window, whose title is Ravana's: the
@@ -36,7 +85,7 @@ mod tests {
     };
     use windows::core::w;
 
-    use super::{TITLE, adopt, answers};
+    use super::{TITLE, adopt, answers, rate_text};
 
     /// A hidden window made on this thread, as an address.
     fn window() -> usize {
@@ -79,5 +128,20 @@ mod tests {
         assert!(!answers(0));
         close(game);
         close(other);
+    }
+
+    /// The title while frames are counted names the game, the rate, the
+    /// milliseconds a frame takes at it and the draws a frame, rounded as
+    /// shown; no frames give no time.
+    #[test]
+    fn titles_the_frame_rate() {
+        assert_eq!(
+            rate_text(30.0, 3408.4),
+            "Americas | Ravana (30 fps, 33.3 ms/frame 3408 draws/frame)"
+        );
+        assert_eq!(
+            rate_text(0.0, 0.0),
+            "Americas | Ravana (0 fps, 0.0 ms/frame 0 draws/frame)"
+        );
     }
 }

@@ -5,9 +5,11 @@
 mod boot;
 mod bytes;
 mod error;
+mod icon;
 pub mod patch;
 mod prepare;
 
 pub use boot::{BOOT_MAGIC, BootRecord};
 pub use error::{LoaderError, LoaderResult};
+pub use icon::ICON_GROUP;
 pub use prepare::{RUNTIME_ENTRY, Runtime, prepare_executable, prepare_library};

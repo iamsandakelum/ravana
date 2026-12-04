@@ -1,13 +1,17 @@
 //! Windows of other threads: messages that wait for the window's thread only
-//! briefly, and window text set in UTF-16 even where the window's procedure
-//! takes ANSI text.
+//! briefly, window text set in UTF-16 even where the window's procedure
+//! takes ANSI text, and the executable's icon given to a window.
 
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, InternalGetWindowText, IsWindow, RegisterWindowMessageW, SMTO_ABORTIFHUNG,
-    SMTO_BLOCK, SendMessageTimeoutW, WM_SETTEXT,
+    DefWindowProcW, ICON_BIG, ICON_SMALL, IMAGE_ICON, InternalGetWindowText, IsWindow,
+    LR_DEFAULTCOLOR, LoadImageW, PostMessageW, RegisterWindowMessageW, SM_CXICON, SM_CXSMICON,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, SendMessageW, USER_DEFAULT_SCREEN_DPI,
+    WM_SETICON, WM_SETTEXT,
 };
 use windows::core::PCWSTR;
 
@@ -52,6 +56,13 @@ pub fn send(window: usize, message: u32, timeout: Duration) -> bool {
     answer.0 != 0
 }
 
+/// Posts `message` without parameters to `window`, an address, for its
+/// thread to take when it next reads its messages, without waiting; whether
+/// it was posted.
+pub fn post(window: usize, message: u32) -> bool {
+    unsafe { PostMessageW(Some(handle(window)), message, WPARAM(0), LPARAM(0)) }.is_ok()
+}
+
 /// Sets the text of `window`, an address, to `text` as the default window
 /// procedure does, in UTF-16 whatever text the window's own procedure
 /// takes; whether it was set. Called on the window's thread.
@@ -60,6 +71,45 @@ pub fn set_text(window: usize, text: &str) -> bool {
     let address = wide.as_ptr().expose_provenance().cast_signed();
     let set = unsafe { DefWindowProcW(handle(window), WM_SETTEXT, WPARAM(0), LPARAM(address)) };
     set.0 != 0
+}
+
+/// Gives `window`, an address, the icon group `group` of the process's
+/// executable: the large picture the taskbar and the task switcher show and
+/// the small one of its title bar, each at the size Windows draws at the
+/// window's scale; whether either was found. Called on the window's thread,
+/// where the message is a plain call.
+pub fn set_icon(window: usize, group: u16) -> bool {
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
+        return false;
+    };
+    let window = handle(window);
+    let dpi = match unsafe { GetDpiForWindow(window) } {
+        0 => USER_DEFAULT_SCREEN_DPI,
+        dpi => dpi,
+    };
+    let name = PCWSTR(std::ptr::without_provenance(usize::from(group)));
+    let mut set = false;
+    for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+        let pixels = unsafe { GetSystemMetricsForDpi(metric, dpi) };
+        let loaded = unsafe {
+            LoadImageW(
+                Some(HINSTANCE(module.0)),
+                name,
+                IMAGE_ICON,
+                pixels,
+                pixels,
+                LR_DEFAULTCOLOR,
+            )
+        };
+        let Ok(icon) = loaded else {
+            continue;
+        };
+        let which = WPARAM(usize::try_from(kind).unwrap_or_default());
+        let picture = LPARAM(icon.0.expose_provenance().cast_signed());
+        let _ = unsafe { SendMessageW(window, WM_SETICON, Some(which), Some(picture)) };
+        set = true;
+    }
+    set
 }
 
 /// The text of `window`, an address, read without a message to its thread.
@@ -81,7 +131,7 @@ mod tests {
     };
     use windows::core::s;
 
-    use super::{exists, message, send, set_text, text};
+    use super::{exists, message, send, set_icon, set_text, text};
 
     /// A hidden window taking ANSI text, made on this thread, as an address.
     fn ansi_window() -> usize {
@@ -122,6 +172,14 @@ mod tests {
         assert_eq!(text(window), "Ωmega ✓ 日本 - 2560x1600 @ 59.94 Hz");
         close(window);
         assert!(!exists(window));
+    }
+
+    /// No icon is given where the executable files none under the group.
+    #[test]
+    fn gives_no_icon_the_executable_lacks() {
+        let window = ansi_window();
+        assert!(!set_icon(window, 0x7FFF));
+        close(window);
     }
 
     /// A message reaches a window of this thread at once, and gives up on a

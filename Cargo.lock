@@ -528,6 +528,7 @@ dependencies = [
  "ravana-pe",
  "ravana-title",
  "thiserror",
+ "windows",
 ]
 
 [[package]]
