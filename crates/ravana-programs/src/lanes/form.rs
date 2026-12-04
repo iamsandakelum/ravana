@@ -627,6 +627,36 @@ impl<'a> Shape<'a> {
         let instruction = program.blocks.get(block)?.ops.get(op)?;
         MaskOp::of(instruction, self.wave64).map(|kind| (block, instruction, kind))
     }
+
+    /// In a wave of 64 lanes, the lanes of the mask `key` when each of its
+    /// dwords was moved in from a constant by an `s_mov_b32` of its own, as
+    /// the console compiler narrows EXEC a dword at a time inside a
+    /// whole-wave section: the null SGPR as 0, an inline integer as its 32
+    /// bits, a literal as it is.
+    fn moved_lanes(&self, key: Key) -> Option<u64> {
+        if !self.wave64 {
+            return None;
+        }
+        let dword = |value: Value| {
+            let Site::Op { block, op, .. } = self.site(value) else {
+                return None;
+            };
+            let program: &'a Program = self.program;
+            let instruction = program.blocks.get(block)?.ops.get(op)?;
+            if instruction.machine.name() != "s_mov_b32" {
+                return None;
+            }
+            match instruction.fields.sources.first().copied().flatten()? {
+                Field::Scalar { code: NULL, .. } => Some(0),
+                Field::Inline(code @ 128..=192) => Some(u32::from(code - 128)),
+                Field::Inline(code @ 193..=208) => Some((192 - i32::from(code)).cast_unsigned()),
+                Field::Literal(literal) => Some(literal),
+                _ => None,
+            }
+        };
+        let (low, high) = (dword(key.0)?, dword(key.1)?);
+        Some((u64::from(high) << 32) | u64::from(low))
+    }
 }
 
 /// The value `op` reads from `register`.
@@ -943,9 +973,10 @@ impl<'a> Pass<'a> {
                 self.operate(block, op, kind)
                     .and_then(|outcome| outcome.mask_of(key))
             });
-            let node = match made {
-                Some(node) => node,
-                None => self.opaque(key),
+            let node = match (made, shape.moved_lanes(key)) {
+                (Some(node), _) => node,
+                (None, Some(lanes)) => self.constant(lanes),
+                (None, None) => self.opaque(key),
             };
             (node, shape.exec_written(key))
         };
