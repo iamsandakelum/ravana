@@ -313,9 +313,24 @@ fn slot_bytes(card: &PcHeap, slot: u32, size: usize) -> Option<Vec<u8>> {
 /// looked at under its gate.
 type Seen = (Vec<u8>, bool, bool);
 
+/// Runs `list`, closed, alone in a submission.
+fn submit(host: &crate::host::Host, list: HostList) {
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+}
+
 /// Two threads making again every slot of `card` that holds `held` or
-/// `grown`, looking at slot 1 after each turn, while a submission uploads
-/// the title texture at `resource`, `grown` its copy; what they saw.
+/// `grown`, looking at slot 1 after each turn; once each has seen the
+/// slots made 40 times over, a submission uploads the title texture at
+/// `resource`, `grown` its copy, and submissions follow until that copy
+/// is filled and its slots settled, then 40 more turns are seen. What the
+/// threads saw.
 fn race(
     host: &crate::host::Host,
     card: &PcHeap,
@@ -336,11 +351,15 @@ fn race(
     };
     let turns = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
-    let until = |count: usize| {
+    let reached = |count: usize| {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while turns.load(Ordering::Acquire) < count && Instant::now() < deadline {
+        while turns.load(Ordering::Acquire) < count {
+            if Instant::now() >= deadline {
+                return false;
+            }
             std::thread::yield_now();
         }
+        true
     };
     std::thread::scope(|scope| {
         let racers: Vec<_> = (0..2)
@@ -356,25 +375,27 @@ fn race(
                 })
             })
             .collect();
-        until(40);
+        let before = reached(40);
         let mut list = HostList::fresh(host).unwrap();
         assert!(unsafe { ask_upload(&mut list, resource) });
         assert!(list.close().is_ok());
-        let uploading = Side {
-            host: list,
-            uploads: Vec::new(),
-        };
-        Run {
-            sides: vec![uploading],
-            order: vec![0],
+        submit(host, list);
+        for _ in 0..8 {
+            if !grown.is_grown() {
+                break;
+            }
+            let mut list = HostList::fresh(host).unwrap();
+            assert!(list.close().is_ok());
+            submit(host, list);
         }
-        .run(host);
-        until(turns.load(Ordering::Acquire) + 40);
+        let after = reached(turns.load(Ordering::Acquire) + 40);
         stop.store(true, Ordering::Release);
-        racers
+        let seen = racers
             .into_iter()
             .flat_map(|racer| racer.join().unwrap())
-            .collect()
+            .collect();
+        assert!(before && after);
+        seen
     })
 }
 
