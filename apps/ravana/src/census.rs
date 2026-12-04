@@ -246,7 +246,7 @@ mod tests {
     use std::path::PathBuf;
 
     use ravana_core::panel::{
-        COLOURED, Glyphs, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
+        self, COLOURED, Glyphs, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
     };
     use ravana_pe::Symbol;
 
@@ -266,12 +266,12 @@ mod tests {
 │ »    54  api-ms-win-crt-math-l1-1-0.dll                               system │
 │ »    13  xmem.dll                                                     system │";
 
-    /// The census's last row and its footer, as the mockup draws them.
+    /// The census's last row and its footer, as the mockup draws them,
+    /// above the frame's bottom.
     const FOOT: &str = "\
 │ »     1  xcrdapi.dll                                                  system │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ 93 DLLs · 962 functions · 17 images               --list adds every function │
-└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘";
+│ 93 DLLs · 962 functions · 17 images               --list adds every function │";
 
     /// The row of msvcp140.dll with `--list`, down to its second function,
     /// as the mockup draws it.
@@ -379,7 +379,8 @@ mod tests {
     /// functions and the images; with --list each row has its importers
     /// and functions under it, the importers' own spelling kept; every line
     /// is the frame's width at every width a frame takes, coloured or not,
-    /// and the lines for scripts keep a row a line.
+    /// nothing is cut, framed or compact, and the lines for scripts keep a
+    /// row a line.
     #[test]
     fn census_sheet() {
         let census = reference();
@@ -391,28 +392,34 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        let bottom = Glyphs::Square.draw(&panel::bottom(80, &PLAIN));
         let short = square(false);
         assert!(short.starts_with(HEAD), "{short}");
-        assert!(short.ends_with(FOOT), "{short}");
+        assert!(short.ends_with(&format!("{FOOT}\n{bottom}")), "{short}");
         assert_eq!(short.lines().count(), 6 + 93 + 3);
         let listed = square(true);
         assert!(listed.contains(LISTED), "{listed}");
-        assert!(listed.ends_with(
-            "│ 93 DLLs · 962 functions · 17 images                                          │\n\
-             └─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘"
-        ));
+        assert!(
+            listed.ends_with(&format!(
+                "│ 93 DLLs · 962 functions · 17 images                                          │\n\
+                 {bottom}"
+            )),
+            "{listed}"
+        );
         for list in [false, true] {
             let sheet = layout(&census, list);
             for width in NARROWEST..=WIDEST {
                 for palette in [&COLOURED, &PLAIN] {
                     for line in sheet.framed(width + 1, palette) {
                         assert_eq!(visible_width(&line), width, "{width}: {line}");
+                        assert!(!line.contains('…'), "{width}: {line}");
                     }
                 }
             }
             for columns in [30, 50, 64] {
                 for line in sheet.compact(columns, &PLAIN) {
                     assert!(visible_width(&line) < columns, "{columns}: {line}");
+                    assert!(!line.contains('…'), "{columns}: {line}");
                 }
             }
             for line in sheet.framed(81, &PLAIN) {

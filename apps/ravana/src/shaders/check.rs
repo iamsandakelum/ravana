@@ -20,7 +20,7 @@ use ravana_programs::dxil::container::Kind;
 use ravana_programs::emit::translate::HostProgram;
 use ravana_sys::console::Stream;
 
-use super::{LISTED, dot, dotted, give_way, noun, plain, problems, quiet, time};
+use super::{LISTED, dot, dotted, give_way, noun, plain, problems, quiet, time, time_up};
 use crate::translation;
 
 /// What the check's title says it is.
@@ -328,7 +328,8 @@ fn time_rows(checked: &Checked) -> Vec<Row> {
 }
 
 /// How many `times` there are, their median, the time nine in ten of them
-/// are under and the slowest; none when there are none.
+/// are under, rounded up so that they are, and the slowest; none when
+/// there are none.
 fn spread(mut times: Vec<Duration>) -> Option<Vec<Piece>> {
     times.sort_unstable();
     let slowest = times.last().copied()?;
@@ -343,7 +344,7 @@ fn spread(mut times: Vec<Duration>) -> Option<Vec<Piece>> {
         quiet(" · median "),
         plain(time(at(50))),
         quiet(" · 9 in 10 under "),
-        plain(time(at(90))),
+        plain(time_up(at(90))),
         quiet(" · slowest "),
         plain(time(slowest)),
     ])
@@ -401,7 +402,8 @@ mod tests {
     use std::time::Duration;
 
     use ravana_core::panel::{
-        COLOURED, Glyphs, Mark, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
+        self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs,
+        visible_width,
     };
     use ravana_programs::dxil::container::Kind;
 
@@ -422,15 +424,15 @@ mod tests {
 │ » all         25,571 · median 50 ms · 9 in 10 under 1.9 s · slowest 33 s     │
 │ » vertex      2,191 · median 24 ms · 9 in 10 under 119 ms · slowest 4.6 s    │";
 
-    /// The validator's refusals and the footer, as the mockup draws them.
+    /// The validator's refusals and the footer, as the mockup draws them,
+    /// above the frame's bottom.
     const TAIL: &str = "\
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ ! invalid     71 programs the validator refused; the commonest reason first  │
 │ !    71  vertex plus primitive output size is greater than 32768             │
 │          MSNC_VS_PedTransformSkinFire_6c7ff3fe_Wrapped                       │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ 25,571 built · 71 failed validation     --show NAME --check builds one again │
-└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘";
+│ 25,571 built · 71 failed validation     --show NAME --check builds one again │";
 
     /// What the validator says of a program whose outputs are too large.
     const TOO_LARGE: &str = "Function: main: error: For shader 'main', vertex plus primitive \
@@ -441,17 +443,17 @@ mod tests {
         std::iter::repeat_n(Duration::from_micros(micros), count)
     }
 
-    /// A check of the game's 25,571 programs on 16 threads in 4:41: the
-    /// vertex programs' times as the mockup gives them, the others making
-    /// the times of all as it gives them, and 71 the validator refused.
+    /// A check of the game's 25,571 programs on 16 threads in 4:41, with
+    /// times giving the mockup's figures, the saved run's 1.89 s and
+    /// 4.57 s among them, and 71 programs the validator refused.
     fn reference() -> (Checked, Run) {
         let vertex = many(1_500, 24_000)
             .chain(many(600, 118_600))
             .chain(many(90, 2_000_000))
-            .chain(many(1, 4_650_000));
+            .chain(many(1, 4_570_000));
         let others: Vec<Duration> = many(10_000, 30_000)
             .chain(many(10_000, 50_200))
-            .chain(many(1_000, 1_950_000))
+            .chain(many(1_000, 1_890_000))
             .chain(many(2_379, 10_000_000))
             .chain(many(1, 33_160_000))
             .collect();
@@ -498,8 +500,9 @@ mod tests {
     /// validator's verdicts, the times in all and by kind as the median,
     /// the time nine in ten are under and the slowest, then the validator's
     /// reasons without its boilerplate; every line is the frame's width at
-    /// every width a frame takes, coloured or not; the card's refusals and
-    /// geometry programs left out are told, and the gauge warns of them.
+    /// every width a frame takes, coloured or not, and nothing is cut,
+    /// framed or compact; the card's refusals and geometry programs left
+    /// out are told, and the gauge warns of them.
     #[test]
     fn check_sheet() {
         let (checked, run) = reference();
@@ -510,20 +513,14 @@ mod tests {
             .map(|line| Glyphs::Square.draw(line))
             .collect();
         let text = square.join("\n");
+        let bottom = Glyphs::Square.draw(&panel::bottom(80, &PLAIN));
         assert!(text.starts_with(HEAD), "{text}");
-        assert!(text.ends_with(TAIL), "{text}");
+        assert!(text.ends_with(&format!("{TAIL}\n{bottom}")), "{text}");
         for name in ["pixel", "mesh", "compute"] {
             assert!(text.contains(&format!("│ » {name:<11} ")), "{text}");
         }
         for line in &square {
             assert!(line.chars().all(square_glyph), "{line}");
-        }
-        for width in NARROWEST..=WIDEST {
-            for palette in [&COLOURED, &PLAIN] {
-                for line in drawn.framed(width + 1, palette) {
-                    assert_eq!(visible_width(&line), width, "{width}: {line}");
-                }
-            }
         }
         let mut refused = checked;
         refused.refused = vec![
@@ -537,9 +534,25 @@ mod tests {
             ),
         ];
         refused.skipped = 3;
-        let drawn = sheet(&refused, &run);
-        assert_eq!(drawn.worst(), Mark::Warning);
-        let lines = drawn.lines();
+        let troubled = sheet(&refused, &run);
+        for view in [&drawn, &troubled] {
+            for width in NARROWEST..=WIDEST {
+                for palette in [&COLOURED, &PLAIN] {
+                    for line in view.framed(width + 1, palette) {
+                        assert_eq!(visible_width(&line), width, "{width}: {line}");
+                        assert!(!line.contains('…'), "{width}: {line}");
+                    }
+                }
+            }
+            for columns in 40..=64 {
+                for line in view.compact(columns, &COLOURED) {
+                    assert!(visible_width(&line) < columns, "{columns}: {line}");
+                    assert!(!line.contains('…'), "{columns}: {line}");
+                }
+            }
+        }
+        assert_eq!(troubled.worst(), Mark::Warning);
+        let lines = troubled.lines();
         assert!(lines.contains(&String::from(
             "! built       25,571 pipelines · 2 refused · 3 geometry programs left out"
         )));
