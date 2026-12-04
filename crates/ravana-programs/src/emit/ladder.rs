@@ -109,6 +109,8 @@ pub enum Rung {
     AnyMask,
     /// Widened for a lane mask read as data.
     MaskWidened,
+    /// Widened for a fetch of inactive lanes.
+    FetchWidened,
     /// Its joins copied along the edges that fix their branches.
     Threaded,
 }
@@ -127,6 +129,7 @@ impl Rung {
             Self::LocalApproximate => "local waves, the idiom not proven",
             Self::AnyMask => "local waves, every mask per host wave",
             Self::MaskWidened => "widened for a lane mask read as data",
+            Self::FetchWidened => "widened for a fetch of inactive lanes",
             Self::Threaded => "joins copied along the edges that fix them",
         }
     }
@@ -437,23 +440,30 @@ impl Ladder<'_> {
     }
 
     /// Where `result`, the result so far on `rung`, is a compute program's
-    /// refusal of a lane mask read as data, the program widened around the
-    /// blocks that needed every lane where that lowers; else `result`.
+    /// refusal of a lane mask read as data, or of a fetch of inactive lanes
+    /// where not every lane runs while every stuck program is widened, the
+    /// program widened around the blocks that needed every lane where that
+    /// lowers; else `result`.
     fn mask_widened(
         &self,
         prepared: &Prepared,
         result: Result<HostProgram, Refusal>,
         rung: Rung,
     ) -> (Result<HostProgram, Refusal>, Rung) {
-        let applies = self.native.stage == Stage::Cs
-            && self.options.ladder.wide != WaveWide::Never
-            && result.as_ref().is_err_and(Refusal::mask_as_data);
-        if !applies {
+        let wide = self.options.ladder.wide;
+        let widened_rung = match &result {
+            Err(refusal) if refusal.mask_as_data() && wide != WaveWide::Never => Rung::MaskWidened,
+            Err(refusal) if refusal.outside_branch() && wide == WaveWide::Every => {
+                Rung::FetchWidened
+            }
+            _ => return (result, rung),
+        };
+        if self.native.stage != Stage::Cs {
             return (result, rung);
         }
         let widened = self.widen(&prepared.program, false, false);
         if widened.outcome.is_ok() {
-            return (widened.outcome, Rung::MaskWidened);
+            return (widened.outcome, widened_rung);
         }
         (result, rung)
     }

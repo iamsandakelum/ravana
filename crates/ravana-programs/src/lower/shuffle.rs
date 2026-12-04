@@ -22,7 +22,7 @@ use crate::isa::fields::{Dpp, Field};
 const PATTERN: &str = "a DPP lane pattern";
 
 /// Why a read of inactive lanes some host lanes cannot give is refused.
-const OUTSIDE_BRANCH: &str = "a permlane fetch from lanes outside the host branch";
+pub(super) const OUTSIDE_BRANCH: &str = "a permlane fetch from lanes outside the host branch";
 
 /// Why a compare reading another lane is refused.
 const SHUFFLED_COMPARE: &str = "a DPP compare";
@@ -256,7 +256,8 @@ impl Attempt<'_> {
     /// # Errors
     ///
     /// Refuses a fetch of inactive lanes where not every lane of the wave
-    /// runs the block, and returns why the guard is missing.
+    /// runs the block, the block then needing every lane, and returns why
+    /// the guard is missing.
     pub(super) fn read_valid(
         &mut self,
         value: dxil::Value,
@@ -264,8 +265,9 @@ impl Attempt<'_> {
         read: Read,
     ) -> Result<(dxil::Value, Option<dxil::Value>), &'static str> {
         let active = if read.fetch_inactive {
-            if !self.every_lane(self.site.block) {
-                return Err(OUTSIDE_BRANCH);
+            let block = self.site.block;
+            if !self.every_lane(block) {
+                return Err(self.need(block, OUTSIDE_BRANCH));
             }
             None
         } else {

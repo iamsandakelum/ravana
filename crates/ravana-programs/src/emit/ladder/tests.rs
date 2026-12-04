@@ -35,6 +35,7 @@ fn names_each_rung_apart() {
         Rung::LocalApproximate,
         Rung::AnyMask,
         Rung::MaskWidened,
+        Rung::FetchWidened,
         Rung::Threaded,
     ];
     let mut names: Vec<&str> = rungs.iter().map(|rung| rung.name()).collect();
