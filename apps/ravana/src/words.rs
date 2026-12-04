@@ -4,8 +4,11 @@
 
 use std::path::Path;
 
-use ravana_core::panel;
+use ravana_core::panel::{self, Piece, Tone};
 use ravana_d3d::probe::DriverVersion;
+
+/// The quiet dot between facts on one line.
+const DOT: &str = " · ";
 
 /// How to show Ravana the game, in one phrase.
 pub(crate) const FIX: &str = "put ravana.exe in the game's folder, the one with \
@@ -50,6 +53,19 @@ pub(crate) fn driver(name: &str, version: DriverVersion) -> String {
     }
 }
 
+/// `text`, facts joined by dots, as a view's value shows it: each fact
+/// plain and each dot quiet.
+pub(crate) fn facts(text: &str) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    for (index, fact) in text.split(DOT).enumerate() {
+        if index > 0 {
+            pieces.push((Tone::Quiet, DOT.to_owned()));
+        }
+        pieces.push((Tone::Plain, fact.to_owned()));
+    }
+    pieces
+}
+
 /// The game's `build` as views show it: the version of a build Ravana
 /// knows, or that it is unknown.
 pub(crate) fn build(build: &str) -> String {
@@ -66,7 +82,29 @@ mod tests {
 
     use ravana_d3d::probe::DriverVersion;
 
-    use super::{build, card, shown_path};
+    use ravana_core::panel::Tone;
+
+    use super::{build, card, facts, shown_path};
+
+    /// Facts joined by dots are plain, the dots between them quiet.
+    #[test]
+    fn tones_facts() {
+        assert_eq!(
+            facts("NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44"),
+            vec![
+                (
+                    Tone::Plain,
+                    String::from("NVIDIA GeForce RTX 5070 Laptop GPU")
+                ),
+                (Tone::Quiet, String::from(" · ")),
+                (Tone::Plain, String::from("driver 591.44")),
+            ]
+        );
+        assert_eq!(
+            facts("defaults"),
+            vec![(Tone::Plain, String::from("defaults"))]
+        );
+    }
 
     /// NVIDIA cards show their driver's release, other makers' the four
     /// parts, and a card without a driver its name alone.

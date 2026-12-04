@@ -1,0 +1,813 @@
+//! The launch screen: what `ravana` shows before the game starts when it
+//! has a console of its own, as a double click gives it. It reads like
+//! Ravana's other views: the card, the display, the game and its saves on
+//! top, the settings in the middle with what the one chosen does, the keys
+//! at the foot. Enter starts the game at once with the settings shown:
+//! those of the last start, or the ones chosen for this PC the first time.
+//! Each change is written to `ravana.toml` as it is made. The saves page
+//! backs the game's saves up and brings backups back.
+//!
+//! In a shell or a script that shares its console, on a console that cannot
+//! show it, or with input from elsewhere, the game starts at once, as
+//! `ravana run` starts it.
+
+mod model;
+mod render;
+mod saves;
+
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, SystemTime};
+
+use anyhow::Result;
+use ravana_core::Config;
+use ravana_core::panel::{Mark, Redraw, Surface, Tone};
+use ravana_core::settings::{self, Change};
+use ravana_loader::Runtime;
+use ravana_sys::clock::Local;
+use ravana_sys::console::Stream;
+use ravana_sys::keys::{Key, Keys};
+use ravana_title::{dump, identity};
+
+use crate::pc::Pc;
+use model::{Here, Row};
+use saves::{Places, Shelf};
+
+/// How long the screen waits for a key before it looks for news.
+const TICK: Duration = Duration::from_millis(100);
+
+/// Backups the saves page offers to bring back, newest first, at most.
+const BACKUPS_SHOWN: usize = 5;
+
+/// What the screen says of a setting this build cannot honour yet when
+/// asked to change it.
+const KEPT: &str = "Not in this build yet: the setting stays as ravana.toml holds it.";
+
+/// The page the screen shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Page {
+    /// The settings.
+    Settings,
+    /// The game's saves and their backups.
+    Saves,
+}
+
+/// Something the saves page does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    /// Back the saves up now.
+    BackUp,
+    /// Bring back the backup at this place in the list.
+    BringBack(usize),
+    /// Open the saves' folder.
+    Open,
+}
+
+/// The game, as the screen finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Game {
+    /// Its folder, as views show it.
+    pub(crate) folder: String,
+    /// Its id in eight upper-case hexadecimal digits, which names its
+    /// folders among the saves.
+    pub(crate) title: String,
+}
+
+/// The game's build, as the screen reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Build {
+    /// Being read.
+    Reading,
+    /// Read: in words, and whether Ravana knows it.
+    Read {
+        /// The build as views show it.
+        words: String,
+        /// Whether Ravana knows it.
+        known: bool,
+    },
+    /// Not read: there is no game, or its executable could not be read.
+    Unread,
+}
+
+impl Build {
+    /// Whether Ravana knows the build: taken as known until it is read.
+    const fn known(&self) -> bool {
+        !matches!(self, Self::Read { known: false, .. })
+    }
+}
+
+/// The screen's state.
+#[derive(Debug)]
+pub(crate) struct Screen {
+    /// The settings as they are now.
+    pub(crate) config: Config,
+    /// This PC.
+    pub(crate) pc: Pc,
+    /// The runtime a start uses.
+    pub(crate) runtime: Runtime,
+    /// The game, once found.
+    pub(crate) game: Option<Game>,
+    /// The game's build.
+    pub(crate) build: Build,
+    /// The game's saves and their backups.
+    pub(crate) shelf: Shelf,
+    /// The page shown.
+    pub(crate) page: Page,
+    /// The setting chosen on the settings page.
+    pub(crate) row: usize,
+    /// The action chosen on the saves page.
+    pub(crate) action: usize,
+    /// The backup waiting for a second Enter to be brought back.
+    pub(crate) armed: Option<usize>,
+    /// The outcome of the last thing done, shown in place of the text
+    /// about the row chosen until the next key.
+    pub(crate) news: Option<(Tone, String)>,
+    /// Today on the PC's clock, for saying when.
+    pub(crate) today: Option<Local>,
+    /// The settings file changes go to; `None` when Ravana may not write
+    /// the one it read, so changes last for this start alone.
+    file: Option<PathBuf>,
+}
+
+impl Screen {
+    /// What the settings are read against.
+    pub(crate) fn here(&self) -> Here<'_> {
+        Here {
+            pc: &self.pc,
+            runtime: self.runtime,
+            known: self.build.known(),
+        }
+    }
+
+    /// What the saves page offers, top to bottom.
+    pub(crate) fn actions(&self) -> Vec<Action> {
+        std::iter::once(Action::BackUp)
+            .chain((0..self.shelf.copies.len().min(BACKUPS_SHOWN)).map(Action::BringBack))
+            .chain(std::iter::once(Action::Open))
+            .collect()
+    }
+
+    /// Writes `changes`, made already to the settings shown, to the file,
+    /// which is then the settings file read once it is on the disk; on
+    /// failure the settings go back to `before` and the news says why.
+    /// Without a file Ravana may write, they last for this start and the
+    /// news says so.
+    fn write(&mut self, changes: &[Change], before: Config) {
+        if changes.is_empty() {
+            return;
+        }
+        let Some(file) = &self.file else {
+            let read = self
+                .config
+                .source
+                .as_deref()
+                .map_or_else(String::new, crate::words::shown_path);
+            self.news = Some((
+                Tone::Warning,
+                format!(
+                    "Kept for this start only: Ravana does not write {read}, the settings file it read."
+                ),
+            ));
+            return;
+        };
+        match settings::save(file, changes, self.config.game_dir.as_deref()) {
+            Ok(()) => {
+                if file.is_file() {
+                    self.config.source.get_or_insert_with(|| file.clone());
+                }
+            }
+            Err(error) => {
+                self.config = before;
+                self.news = Some((Tone::Failed, format!("Not saved: {error}")));
+            }
+        }
+    }
+
+    /// Reads the game's saves and backups again.
+    fn read_shelf(&mut self) {
+        self.shelf = Shelf::read(self.shelf.places.clone());
+    }
+}
+
+/// What a key asks of the screen's loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// Stay on the screen.
+    Stay,
+    /// Start the game.
+    Play,
+    /// Leave without starting it.
+    Quit,
+}
+
+/// Whether `ravana` shows the launch screen: given no command (`bare`), on
+/// a console of its own (`alone`), as a double click starts it, and not
+/// asked for lines (`plain`). Otherwise the game starts at once.
+pub(crate) const fn wanted(bare: bool, plain: bool, alone: bool) -> bool {
+    bare && alone && !plain
+}
+
+/// Shows the launch screen on Ravana's own console and starts the game
+/// when asked, after backing its saves up when they changed; on a console
+/// that cannot show it, starts the game at once.
+///
+/// # Errors
+///
+/// Returns an error when the game cannot be prepared or started.
+pub(crate) fn run(config: &Config) -> Result<ExitCode> {
+    let surface = crate::terminal::surface(Stream::Error, false);
+    let keys = if matches!(surface, Surface::Console { .. }) {
+        Keys::open()
+    } else {
+        None
+    };
+    let Some(keys) = keys else {
+        return start(config);
+    };
+    let (mut screen, build) = open(config);
+    crate::terminal::guard_cursor();
+    let next = show(&mut screen, &keys, &surface, &build);
+    drop(keys);
+    if next == Next::Quit {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Err(error) = screen.shelf.before_start(screen.config.game_dir.as_deref()) {
+        crate::terminal::note(
+            Mark::Warning,
+            &format!("the saves were not backed up before this start: {error:#}"),
+            false,
+        );
+    }
+    start(&screen.config)
+}
+
+/// Starts the game as a start from the screen does, with the settings of
+/// `config`, on Ravana's own console.
+///
+/// # Errors
+///
+/// Returns an error when the game cannot be prepared or started.
+fn start(config: &Config) -> Result<ExitCode> {
+    crate::run::run(
+        config,
+        crate::run::Options {
+            warm: config.warm,
+            verbose: false,
+            plain: false,
+        },
+        true,
+    )
+}
+
+/// The screen for `config`, the game found and its saves read, its first
+/// setting this build honours chosen; and where the game's build comes
+/// once read.
+fn open(config: &Config) -> (Screen, Receiver<Build>) {
+    let runtime = crate::run::runtime();
+    let found = find_game(config);
+    let switch = std::env::var_os("RAVANA_SAVES");
+    let shelf = found.as_ref().map_or_else(Shelf::default, |(game, _)| {
+        Shelf::read(Places::of(
+            runtime,
+            &config.data_dir(),
+            switch.as_deref(),
+            &game.title,
+        ))
+    });
+    let (build, read) = match &found {
+        Some((_, executable)) => (Build::Reading, read_build(executable.clone())),
+        None => (Build::Unread, mpsc::channel().1),
+    };
+    let screen = Screen {
+        config: config.clone(),
+        pc: Pc::look(),
+        runtime,
+        game: found.map(|(game, _)| game),
+        build,
+        shelf,
+        page: Page::Settings,
+        row: first_row(runtime),
+        action: 0,
+        armed: None,
+        news: None,
+        today: ravana_sys::clock::local(SystemTime::now()),
+        file: settings::file_for(config),
+    };
+    (screen, read)
+}
+
+/// The first setting a start on `runtime` honours.
+fn first_row(runtime: Runtime) -> usize {
+    Row::ALL
+        .iter()
+        .position(|row| row.honoured(runtime))
+        .unwrap_or(0)
+}
+
+/// The game `config` names or finds: its folder and id, and its
+/// executable; `None` when no folder holding it is found.
+fn find_game(config: &Config) -> Option<(Game, PathBuf)> {
+    let folder = crate::locate::game_dir(config).ok()?;
+    let manifest = dump::check(folder).ok()?;
+    let id = u32::from_str_radix(manifest.title_id.trim(), 16).ok()?;
+    Some((
+        Game {
+            folder: crate::words::shown_path(folder),
+            title: format!("{id:08X}"),
+        },
+        folder.join(&manifest.executable),
+    ))
+}
+
+/// Reads the build of the game's `executable` by its hash on a thread of
+/// its own; the build comes on the channel returned.
+fn read_build(executable: PathBuf) -> Receiver<Build> {
+    let (send, receive) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name(String::from("ravana build lookup"))
+        .spawn(move || {
+            let build = identity::hash_file(&executable).map_or(Build::Unread, |hash| {
+                match identity::identify(&hash) {
+                    Some(known) => Build::Read {
+                        words: crate::words::build(&format!("{} {}", known.label, known.version)),
+                        known: true,
+                    },
+                    None => Build::Read {
+                        words: String::from("unknown build"),
+                        known: false,
+                    },
+                }
+            });
+            let _ = send.send(build);
+        });
+    receive
+}
+
+/// Draws `screen` on `surface` whenever it changes, and answers the keys
+/// read from `keys`, until one starts the game or leaves; the build comes
+/// on `build` once read. The frame is erased before the answer is given.
+fn show(screen: &mut Screen, keys: &Keys, surface: &Surface, build: &Receiver<Build>) -> Next {
+    let mut redraw = Redraw::default();
+    let mut drawn: Vec<String> = Vec::new();
+    let mut console = std::io::stderr();
+    let _ = console.write_all(b"\x1b[?25l");
+    let next = loop {
+        if screen.build == Build::Reading
+            && let Ok(read) = build.try_recv()
+        {
+            screen.build = read;
+        }
+        screen.today = ravana_sys::clock::local(SystemTime::now());
+        let (columns, rows) = surface.size().map_or((80, 30), |(columns, rows)| {
+            (usize::from(columns).max(1), usize::from(rows))
+        });
+        let glyphs = surface.glyphs();
+        let lines: Vec<String> = render::render(screen, columns, rows, surface.palette())
+            .iter()
+            .map(|line| glyphs.draw(line))
+            .collect();
+        if lines != drawn {
+            let _ = console.write_all(redraw.frame(&[], &lines, columns).as_bytes());
+            drawn = lines;
+        }
+        let Some(key) = keys.next(TICK) else {
+            continue;
+        };
+        if key == Key::Resized {
+            let _ = console.write_all(b"\x1b[H\x1b[2J");
+            redraw = Redraw::default();
+            drawn.clear();
+        }
+        match answer(screen, key) {
+            Next::Stay => {}
+            next => {
+                let _ = console.write_all(redraw.clear(columns).as_bytes());
+                break next;
+            }
+        }
+    };
+    let _ = console.write_all(b"\x1b[?25h");
+    next
+}
+
+/// Does what `key` asks on the page shown.
+fn answer(screen: &mut Screen, key: Key) -> Next {
+    if key != Key::Resized {
+        screen.news = None;
+    }
+    match screen.page {
+        Page::Settings => settings_key(screen, key),
+        Page::Saves => saves_key(screen, key),
+    }
+}
+
+/// Does what `key` asks on the settings page.
+fn settings_key(screen: &mut Screen, key: Key) -> Next {
+    let last = Row::ALL.len() - 1;
+    match key {
+        Key::Enter => return Next::Play,
+        Key::Escape | Key::Char('q' | 'Q') => return Next::Quit,
+        Key::Up => {
+            screen.row = if screen.row == 0 {
+                last
+            } else {
+                screen.row - 1
+            }
+        }
+        Key::Down => {
+            screen.row = if screen.row == last {
+                0
+            } else {
+                screen.row + 1
+            }
+        }
+        Key::Home | Key::PageUp => screen.row = 0,
+        Key::End | Key::PageDown => screen.row = last,
+        Key::Left | Key::Right => change(screen, key == Key::Left),
+        Key::Char('s' | 'S') | Key::Tab | Key::BackTab => {
+            screen.page = Page::Saves;
+            screen.action = 0;
+            screen.armed = None;
+            screen.read_shelf();
+        }
+        Key::Char('r' | 'R') => {
+            let before = screen.config.clone();
+            let changes = model::reset(&mut screen.config, screen.runtime);
+            screen.write(&changes, before);
+            if screen.news.is_none() {
+                screen.news = Some((
+                    Tone::Done,
+                    String::from("The settings this build has are back to what suits this PC."),
+                ));
+            }
+        }
+        _ => {}
+    }
+    Next::Stay
+}
+
+/// Moves the setting chosen one value on, or back when `back`, and writes
+/// it; a setting this build cannot honour yet stays, and the news says
+/// so.
+fn change(screen: &mut Screen, back: bool) {
+    let Some(&row) = Row::ALL.get(screen.row) else {
+        return;
+    };
+    if !row.honoured(screen.runtime) {
+        screen.news = Some((Tone::Warning, String::from(KEPT)));
+        return;
+    }
+    let before = screen.config.clone();
+    let here = Here {
+        pc: &screen.pc,
+        runtime: screen.runtime,
+        known: screen.build.known(),
+    };
+    let changes = model::step(row, &mut screen.config, here, back);
+    screen.write(&changes, before);
+}
+
+/// Does what `key` asks on the saves page.
+fn saves_key(screen: &mut Screen, key: Key) -> Next {
+    let actions = screen.actions();
+    let last = actions.len().saturating_sub(1);
+    match key {
+        Key::Escape | Key::Char('s' | 'S' | 'q' | 'Q') | Key::Tab | Key::BackTab => {
+            screen.page = Page::Settings;
+            screen.armed = None;
+        }
+        Key::Up => {
+            screen.action = if screen.action == 0 {
+                last
+            } else {
+                screen.action - 1
+            };
+            screen.armed = None;
+        }
+        Key::Down => {
+            screen.action = if screen.action >= last {
+                0
+            } else {
+                screen.action + 1
+            };
+            screen.armed = None;
+        }
+        Key::Home | Key::PageUp => {
+            screen.action = 0;
+            screen.armed = None;
+        }
+        Key::End | Key::PageDown => {
+            screen.action = last;
+            screen.armed = None;
+        }
+        Key::Enter => match actions.get(screen.action) {
+            Some(Action::BackUp) => back_up(screen),
+            Some(&Action::BringBack(at)) => {
+                if screen.armed == Some(at) {
+                    bring_back(screen, at);
+                } else {
+                    screen.armed = Some(at);
+                }
+            }
+            Some(Action::Open) => open_folder(screen),
+            None => {}
+        },
+        _ => {}
+    }
+    Next::Stay
+}
+
+/// Backs the saves up now and says where.
+fn back_up(screen: &mut Screen) {
+    if screen.game.is_none() {
+        screen.news = Some((
+            Tone::Warning,
+            String::from("The game was not found, so there are no saves to back up."),
+        ));
+        return;
+    }
+    match screen
+        .shelf
+        .back_up(saves::ASKED, screen.config.game_dir.as_deref())
+    {
+        Ok(Some(folder)) => {
+            screen.read_shelf();
+            screen.news = Some((
+                Tone::Done,
+                format!("Backed up to {}.", crate::words::shown_path(&folder)),
+            ));
+        }
+        Ok(None) => {
+            screen.news = Some((
+                Tone::Plain,
+                String::from("Nothing to back up yet: the game has made no saves."),
+            ));
+        }
+        Err(error) => screen.news = Some((Tone::Failed, format!("Not backed up: {error:#}"))),
+    }
+}
+
+/// Brings the backup at `at` back.
+fn bring_back(screen: &mut Screen, at: usize) {
+    screen.armed = None;
+    let Some(backup) = screen.shelf.copies.get(at).cloned() else {
+        return;
+    };
+    let outcome = screen
+        .shelf
+        .bring_back(&backup, screen.config.game_dir.as_deref());
+    screen.read_shelf();
+    screen.news = Some(match outcome {
+        Ok(()) => {
+            screen.action = 0;
+            (
+                Tone::Done,
+                String::from("Brought back. The saves there before are in a backup of their own."),
+            )
+        }
+        Err(error) => (Tone::Failed, format!("Not brought back: {error:#}")),
+    });
+}
+
+/// Opens the saves' folder in File Explorer.
+fn open_folder(screen: &mut Screen) {
+    let Some(folder) = screen.shelf.places.saves().filter(|folder| folder.is_dir()) else {
+        screen.news = Some((Tone::Warning, String::from("There is no saves folder yet.")));
+        return;
+    };
+    if let Err(error) = std::process::Command::new("explorer.exe")
+        .arg(folder)
+        .spawn()
+    {
+        screen.news = Some((Tone::Failed, format!("Not opened: {error}")));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::Path;
+
+    use ravana_core::display::DisplayMode;
+    use ravana_core::graphics::{DlssMode, Upscaling};
+    use ravana_core::panel::Tone;
+    use ravana_loader::Runtime;
+    use ravana_sys::keys::Key;
+
+    use super::model::tests::{config, laptop};
+    use super::saves::{Places, Shelf};
+    use super::{Build, Game, KEPT, Next, Page, Row, Screen, answer, first_row, wanted};
+    use crate::cli::{Cli, parse_from};
+
+    /// A screen on the laptop this was tested on, its settings at their
+    /// defaults with Ravana's home at `home`, the game found and its build
+    /// read, a start on the old runtime.
+    fn screen_in(home: &Path) -> Screen {
+        Screen {
+            config: config(home.to_path_buf()),
+            pc: laptop(),
+            runtime: Runtime::Old,
+            game: Some(Game {
+                folder: String::from(r"D:\Games\MyDump"),
+                title: String::from("7952987A"),
+            }),
+            build: Build::Read {
+                words: String::from("1.0.2.1"),
+                known: true,
+            },
+            shelf: Shelf {
+                places: Places::of(Runtime::Old, &home.join("data"), None, "7952987A"),
+                ..Shelf::default()
+            },
+            page: Page::Settings,
+            row: first_row(Runtime::Old),
+            action: 0,
+            armed: None,
+            news: None,
+            today: None,
+            file: Some(home.join("ravana.toml")),
+        }
+    }
+
+    /// A screen as [`screen_in`] makes it, its home in the README's place,
+    /// for drawing alone.
+    pub(crate) fn screen() -> Screen {
+        screen_in(Path::new(r"C:\Users\you\AppData\Local\Ravana"))
+    }
+
+    /// The command line `args`, parsed as Ravana parses its own.
+    fn line(args: &[&str]) -> Cli {
+        parse_from(args.iter().map(std::ffi::OsString::from)).unwrap()
+    }
+
+    /// A double click, `ravana` alone on a console of its own, shows the
+    /// screen; in a shell or a script that shares the console, named
+    /// `run`, or asked for lines, the game starts at once.
+    #[test]
+    fn double_click_shows_the_screen() {
+        let shown = |cli: &Cli, alone: bool| wanted(cli.bare, cli.plain, alone);
+        let bare = line(&["ravana"]);
+        assert!(shown(&bare, true));
+        assert!(!shown(&bare, false));
+        let run = line(&["ravana", "run"]);
+        assert!(!run.bare);
+        assert!(!shown(&run, true));
+        assert!(!shown(&line(&["ravana", "--plain"]), true));
+        assert!(shown(
+            &line(&["ravana", "--game-dir", r"D:\Games\MyDump"]),
+            true
+        ));
+        assert!(!shown(&line(&["ravana", "doctor"]), true));
+        assert!(!ravana_sys::launch::own_console());
+    }
+
+    /// Enter plays and Escape quits; the arrows move round the settings
+    /// from the first this build honours; S opens the saves page and
+    /// Escape comes back; news lasts one key.
+    #[test]
+    fn answers_keys() {
+        let home = tempfile::tempdir().unwrap();
+        let mut screen = screen_in(home.path());
+        assert_eq!(Row::ALL[screen.row], Row::Display);
+        assert_eq!(answer(&mut screen, Key::Enter), Next::Play);
+        assert_eq!(answer(&mut screen, Key::Escape), Next::Quit);
+        assert_eq!(answer(&mut screen, Key::Char('q')), Next::Quit);
+        screen.row = 0;
+        answer(&mut screen, Key::Up);
+        assert_eq!(screen.row, Row::ALL.len() - 1);
+        answer(&mut screen, Key::Down);
+        assert_eq!(screen.row, 0);
+        answer(&mut screen, Key::Char('s'));
+        assert_eq!(screen.page, Page::Saves);
+        screen.news = Some((Tone::Done, String::from("x")));
+        assert_eq!(answer(&mut screen, Key::Escape), Next::Stay);
+        assert_eq!(screen.page, Page::Settings);
+        assert_eq!(screen.news, None);
+        assert!(!home.path().join("ravana.toml").exists());
+    }
+
+    /// A change is written as it is made and reads back; a setting this
+    /// build lacks is kept and the news says so; a write Ravana refuses
+    /// puts the setting back and says why; reset keeps what this build
+    /// lacks.
+    #[test]
+    fn writes_each_change() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("ravana.toml");
+        let mut screen = screen_in(home.path());
+        screen.config.graphics.upscaling = Upscaling::Dlss(DlssMode::Quality);
+        std::fs::write(&file, "[graphics]\nupscaling = \"dlss-quality\"\n").unwrap();
+        answer(&mut screen, Key::Right);
+        assert_eq!(screen.news, None);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("[game]\ndisplay = \"windowed\""), "{text}");
+        screen.row = 1;
+        let before = screen.config.clone();
+        answer(&mut screen, Key::Right);
+        assert_eq!(screen.config, before);
+        assert_eq!(screen.news, Some((Tone::Warning, String::from(KEPT))));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        answer(&mut screen, Key::Char('r'));
+        assert_eq!(
+            screen.news.as_ref().map(|(tone, _)| *tone),
+            Some(Tone::Done)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "[graphics]\nupscaling = \"dlss-quality\"\n\n[game]\n"
+        );
+        let game = home.path().join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        screen.config.game_dir = Some(game.clone());
+        screen.file = Some(game.join("ravana.toml"));
+        screen.row = 4;
+        let before = screen.config.clone();
+        answer(&mut screen, Key::Right);
+        assert_eq!(screen.config, before);
+        let (tone, said) = screen.news.clone().unwrap();
+        assert_eq!(tone, Tone::Failed);
+        assert!(said.starts_with("Not saved: "), "{said}");
+        assert!(!game.join("ravana.toml").exists());
+        screen.file = None;
+        screen.config.source = Some(game.join("ravana.toml"));
+        answer(&mut screen, Key::Right);
+        assert_eq!(screen.config.display, DisplayMode::Windowed);
+        let (tone, said) = screen.news.clone().unwrap();
+        assert_eq!(tone, Tone::Warning);
+        assert!(said.starts_with("Kept for this start only"), "{said}");
+    }
+
+    /// A change whose file would not read back as Ravana's settings, as
+    /// when the file was changed by hand while the screen was open, is not
+    /// written: the file stays as it was, the setting goes back and the
+    /// news says why.
+    #[test]
+    fn refuses_a_write_that_would_not_read_back() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("ravana.toml");
+        let mut screen = screen_in(home.path());
+        let hand = "[game]\ncolour = \"red\"\n";
+        std::fs::write(&file, hand).unwrap();
+        let before = screen.config.clone();
+        answer(&mut screen, Key::Right);
+        assert_eq!(screen.config, before);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), hand);
+        let (tone, said) = screen.news.clone().unwrap();
+        assert_eq!(tone, Tone::Failed);
+        assert!(said.starts_with("Not saved: "), "{said}");
+        assert!(said.contains("colour"), "{said}");
+        assert!(!home.path().join("ravana.toml.new").exists());
+    }
+
+    /// The saves page backs the saves up, says when there is nothing to
+    /// back up, and brings a backup back only on a second Enter.
+    #[test]
+    fn saves_page_backs_up_and_brings_back() {
+        let home = tempfile::tempdir().unwrap();
+        let mut screen = screen_in(home.path());
+        screen.page = Page::Saves;
+        answer(&mut screen, Key::Enter);
+        assert_eq!(
+            screen.news.as_ref().map(|(_, said)| said.as_str()),
+            Some("Nothing to back up yet: the game has made no saves.")
+        );
+        let saves = screen
+            .shelf
+            .places
+            .saves()
+            .unwrap()
+            .join("0009000052415641");
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join("x.save"), b"not a container").unwrap();
+        screen.read_shelf();
+        answer(&mut screen, Key::Enter);
+        assert_eq!(
+            screen.news.as_ref().map(|(tone, _)| *tone),
+            Some(Tone::Done)
+        );
+        assert_eq!(screen.shelf.copies.len(), 1);
+        std::fs::write(saves.join("x.save"), b"changed").unwrap();
+        answer(&mut screen, Key::Down);
+        answer(&mut screen, Key::Enter);
+        assert_eq!(screen.armed, Some(0));
+        assert_eq!(std::fs::read(saves.join("x.save")).unwrap(), b"changed");
+        answer(&mut screen, Key::Enter);
+        assert_eq!(screen.armed, None);
+        assert_eq!(
+            std::fs::read(saves.join("x.save")).unwrap(),
+            b"not a container"
+        );
+        assert_eq!(screen.shelf.copies.len(), 2);
+        assert_eq!(screen.action, 0);
+        let mut far = screen_in(home.path());
+        far.game = None;
+        far.shelf = Shelf::default();
+        far.page = Page::Saves;
+        answer(&mut far, Key::Enter);
+        assert_eq!(
+            far.news.as_ref().map(|(tone, _)| *tone),
+            Some(Tone::Warning)
+        );
+    }
+}
