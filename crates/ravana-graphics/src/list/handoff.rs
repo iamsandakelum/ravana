@@ -155,13 +155,14 @@ impl Run {
 /// The lead-in list of the PC list `side`, spec 03 and spec 07 3.8: a
 /// fresh PC list, closed, recording first the uploads that are due, those
 /// `carried` from submissions before and then those of the title textures
-/// `side` reads, each staged while the staging budget allows and the rest
-/// carried to the next submission, each copy moved to copy-dest for it;
-/// then moving each copy `side` names from the state the lists submitted
-/// before it leave it in to the state `side` takes it in. None when
-/// nothing is uploaded or moved, or, said once, when no list could be
-/// made. Each named copy's tracked state is then the state `side` leaves
-/// it in, and the copies whose first upload it records join `firsts`.
+/// `side` reads, each staged while the staging budget allows, or always
+/// when asked to go now, the rest carried to the next submission, each
+/// copy moved to copy-dest for it; then moving each copy `side` names
+/// from the state the lists submitted before it leave it in to the state
+/// `side` takes it in. None when nothing is uploaded or moved, or, said
+/// once, when no list could be made. Each named copy's tracked state is
+/// then the state `side` leaves it in, and the copies whose first upload
+/// it records join `firsts`.
 fn lead_in(
     host: &Host,
     side: &HostList,
@@ -171,7 +172,7 @@ fn lead_in(
     let staging = Instant::now();
     let mut staged: Vec<(&copies::Upload, Staged)> = Vec::new();
     for upload in carried.iter().chain(side.uploads()) {
-        if !copies::may_stage() {
+        if !upload.now && !copies::may_stage() {
             copies::carry(upload);
             continue;
         }
