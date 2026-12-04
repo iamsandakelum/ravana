@@ -31,13 +31,12 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 
 use super::binder::{self, Bind, Call, Heaps, Inputs, Recorder};
 use super::buffers::Copies;
-use super::card::{CardCopies, rest_of};
 use super::clamp::Records;
 use super::dispatch::{counts_threads, groups, mesh_groups};
 use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
-use crate::descriptor::pc::rebuild_slot;
+use crate::descriptor::pc::{readable, rebuild_slot};
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::list::object::{List, ListState};
@@ -180,19 +179,26 @@ unsafe fn title_heap<'a>(heap: usize) -> &'a DescriptorHeap {
     unsafe { Object::<DescriptorHeap>::state(std::ptr::with_exposed_provenance::<c_void>(heap)) }
 }
 
-/// The resource, byte offset and bytes of the PC copy holding title
-/// `address` from it, brought up to date: none when no copy holds it or
-/// it is not on 16 bytes, as raw views must start there.
-fn raw_range(host: &Host, address: u64) -> Option<(ID3D12Resource, u64, u64)> {
-    if !address.is_multiple_of(16) {
-        return None;
+impl CardHeaps<'_> {
+    /// The resource, byte offset and bytes of the PC copy holding title
+    /// `address` from it, all of it asked to be brought up to date at
+    /// submission: none when no copy holds it or it is not on 16 bytes, as
+    /// raw views must start there.
+    fn raw_range(&mut self, address: u64) -> Option<(ID3D12Resource, u64, u64)> {
+        if !address.is_multiple_of(16) {
+            return None;
+        }
+        let (gpu, rest) = self.list.find(self.host, address, 0)?;
+        let buffer = table::find(self.host, address, 1)?.shader_buffer().clone();
+        let offset = gpu.checked_sub(buffer.gpu)?;
+        Some((buffer.resource, offset, rest))
     }
-    let copy = table::find(host, address, 1)?;
-    let rest = rest_of(address)?;
-    copy.refresh(address, rest);
-    let buffer = copy.shader_buffer();
-    let offset = copy.gpu_at(address)?.checked_sub(buffer.gpu)?;
-    Some((buffer.resource.clone(), offset, rest))
+}
+
+impl Copies for CardHeaps<'_> {
+    fn find(&mut self, address: u64, length: u64) -> Option<(u64, u64)> {
+        self.list.find(self.host, address, length)
+    }
 }
 
 impl Heaps for CardHeaps<'_> {
@@ -223,7 +229,7 @@ impl Heaps for CardHeaps<'_> {
         let slot = self.list.take_slots(&pc, 1)?;
         let at = pc.cpu(slot);
         let device = self.host.device();
-        let range = address.and_then(|address| raw_range(self.host, address));
+        let range = address.and_then(|address| self.raw_range(address));
         let range = range.filter(|(resource, _, _)| {
             let writable = (unsafe { resource.GetDesc() }.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0;
             if writes && !writable && !UNWRITABLE_SAID.swap(true, Ordering::Relaxed) {
@@ -285,7 +291,7 @@ impl Heaps for CardHeaps<'_> {
         Some(pc.gpu(slot))
     }
 
-    fn ready(&mut self, handle: u64, dword: u32) {
+    fn ready(&mut self, handle: u64, dword: u32, stores: bool) {
         let Ok(address) = usize::try_from(handle.saturating_add(u64::from(dword) * 4)) else {
             return;
         };
@@ -299,6 +305,7 @@ impl Heaps for CardHeaps<'_> {
             {
                 rebuild_slot(self.host, &pc, heap, slot, true);
             }
+            readable(self.host, self.list, heap, slot, stores);
             return;
         }
     }
@@ -360,19 +367,15 @@ fn bind_call(
     let mut recorder = CardRecorder {
         list: pc.list().clone(),
     };
-    let copies = CardCopies { host };
     let words = DrawWords { threads };
-    let bound = {
-        let mut card = CardHeaps {
-            host,
-            list: pc,
-            title: heaps,
-        };
-        binder::bind(made, &inputs, (&mut card, &copies, &words), &mut recorder)
+    let mut card = CardHeaps {
+        host,
+        list: pc,
+        title: heaps,
     };
-    bound
+    binder::bind(made, &inputs, (&mut card, &words), &mut recorder)
         && (call != Call::Draw
-            || binder::prepare_draw(made.vertex_slots, state, indexed, &copies, &mut recorder))
+            || binder::prepare_draw(made.vertex_slots, state, indexed, &mut card, &mut recorder))
 }
 
 /// Runs `call` on the list at `this`: the bound pipeline's host pipeline
@@ -631,10 +634,9 @@ unsafe fn run_indirect(
         dropped();
         return;
     };
-    let copies = CardCopies { host };
     let bytes = u64::from(stride) * u64::from(most.max(1));
-    let source = copies.find(arguments, bytes).map(|(gpu, _)| gpu);
-    let counted = count.map(|count| copies.find(count, 4).map(|(gpu, _)| gpu));
+    let source = pc.find(host, arguments, bytes).map(|(gpu, _)| gpu);
+    let counted = count.map(|count| pc.find(host, count, 4).map(|(gpu, _)| gpu));
     let made_signature = signature(host.device(), kind, stride);
     let (Some(source), Some(made_signature)) = (source, made_signature) else {
         dropped();

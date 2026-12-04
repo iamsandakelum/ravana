@@ -112,7 +112,7 @@ pub fn prepare_draw(
     vertex_slots: u32,
     state: &DrawState,
     indexed: bool,
-    copies: &dyn Copies,
+    copies: &mut dyn Copies,
     recorder: &mut dyn Recorder,
 ) -> bool {
     let views = buffers::vertex_views(&state.vertex_buffers, vertex_slots, copies);
@@ -129,7 +129,7 @@ pub fn prepare_draw(
 }
 
 /// What a bind asks of descriptor heaps.
-pub trait Heaps {
+pub trait Heaps: Copies {
     /// The PC heaps of the title heaps `title` bound, view heap first.
     fn pc_heaps(&mut self, title: [usize; 2]) -> Vec<ID3D12DescriptorHeap>;
     /// The title heap `title` as user data count in it.
@@ -140,8 +140,9 @@ pub trait Heaps {
     /// free.
     fn one_view(&mut self, address: Option<u64>, writes: bool) -> Option<u64>;
     /// Readies the PC slot of the descriptor at dword `dword` of the table
-    /// starting at title handle `handle`, for a draw to read.
-    fn ready(&mut self, handle: u64, dword: u32);
+    /// starting at title handle `handle` for a draw to read, by a stage
+    /// that `stores` to buffers or not.
+    fn ready(&mut self, handle: u64, dword: u32, stores: bool);
 }
 
 /// What a bind binds from.
@@ -172,7 +173,7 @@ fn bind_view(
     view: &RootView,
     kind: ViewKind,
     inputs: &Inputs<'_>,
-    (heaps, copies, recorder): (&mut dyn Heaps, &dyn Copies, &mut dyn Recorder),
+    (heaps, recorder): (&mut dyn Heaps, &mut dyn Recorder),
 ) -> bool {
     let address = match root(inputs.roots, view.slot) {
         Root::View(address) => Some(*address),
@@ -191,8 +192,8 @@ fn bind_view(
         );
         return true;
     }
-    if let Some(gpu) =
-        address.and_then(|address| buffers::root_view(address, kind == ViewKind::Cbv, None, copies))
+    if let Some(gpu) = address
+        .and_then(|address| buffers::root_view(address, kind == ViewKind::Cbv, None, &mut *heaps))
     {
         recorder.bind(
             inputs.compute,
@@ -206,8 +207,9 @@ fn bind_view(
     true
 }
 
-/// What a bind asks of: descriptor heaps, PC copies and host words.
-pub type Sources<'a> = (&'a mut dyn Heaps, &'a dyn Copies, &'a dyn HostWords);
+/// What a bind asks of: descriptor heaps with the PC copies, and host
+/// words.
+pub type Sources<'a> = (&'a mut dyn Heaps, &'a dyn HostWords);
 
 /// Binds `pipeline` for a draw or dispatch from `inputs`, asking
 /// `sources`, recording through `recorder`; false when the call must be
@@ -218,7 +220,7 @@ pub fn bind(
     sources: Sources<'_>,
     recorder: &mut dyn Recorder,
 ) -> bool {
-    let (heaps, copies, host) = sources;
+    let (heaps, host) = sources;
     let pc = heaps.pc_heaps(inputs.title_heaps);
     if !pc.is_empty() {
         recorder.heaps(&pc);
@@ -231,7 +233,7 @@ pub fn bind(
     pipeline
         .stages
         .iter()
-        .all(|stage| bind_stage(stage, inputs, bound, (&mut *heaps, copies, host), recorder))
+        .all(|stage| bind_stage(stage, inputs, bound, (&mut *heaps, host), recorder))
 }
 
 /// Binds the stage `stage` from `inputs`, the bound heaps being `bound`:
@@ -244,7 +246,7 @@ pub fn bind_stage(
     sources: Sources<'_>,
     recorder: &mut dyn Recorder,
 ) -> bool {
-    let (heaps, copies, host) = sources;
+    let (heaps, host) = sources;
     let plan = TablePlan::of(
         &stage.translation.resources,
         &stage.translation.program.views,
@@ -252,7 +254,7 @@ pub fn bind_stage(
     for slot in &plan.slots {
         if let Root::Table(handle) = root(inputs.roots, u32::from(slot.slot)) {
             for entry in &slot.entries {
-                heaps.ready(*handle, entry.offset);
+                heaps.ready(*handle, entry.offset, stage.translation.stores.any);
             }
         }
     }
@@ -289,7 +291,7 @@ pub fn bind_stage(
             }
             return false;
         }
-        if !bind_view(view, kind, inputs, (&mut *heaps, copies, &mut *recorder)) {
+        if !bind_view(view, kind, inputs, (&mut *heaps, &mut *recorder)) {
             return false;
         }
     }

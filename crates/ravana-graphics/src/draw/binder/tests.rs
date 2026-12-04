@@ -44,7 +44,7 @@ impl Heaps for Slots {
         None
     }
 
-    fn ready(&mut self, _handle: u64, _dword: u32) {}
+    fn ready(&mut self, _handle: u64, _dword: u32, _stores: bool) {}
 
     fn one_view(&mut self, address: Option<u64>, writes: bool) -> Option<u64> {
         self.free = self.free.checked_sub(1)?;
@@ -57,8 +57,14 @@ impl Heaps for Slots {
 /// `0x7000_0000`.
 struct One;
 
+impl Copies for Slots {
+    fn find(&mut self, address: u64, length: u64) -> Option<(u64, u64)> {
+        One.find(address, length)
+    }
+}
+
 impl Copies for One {
-    fn find(&self, address: u64, _length: u64) -> Option<(u64, u64)> {
+    fn find(&mut self, address: u64, _length: u64) -> Option<(u64, u64)> {
         (0x1000..0x9000)
             .contains(&address)
             .then(|| (0x7000_0000 + address - 0x1000, 0x9000 - address))
@@ -201,7 +207,7 @@ fn binds_a_stage() {
         &stage,
         &inputs,
         [None, None],
-        (&mut heaps, &One, &Zero),
+        (&mut heaps, &Zero),
         &mut kept
     ));
     assert_eq!(
@@ -245,7 +251,7 @@ fn binds_a_stage() {
         &reads_memory,
         &inputs,
         [None, None],
-        (&mut heaps, &One, &Zero),
+        (&mut heaps, &Zero),
         &mut kept
     ));
 }
@@ -276,7 +282,7 @@ fn binds_direct_views_and_drops_without_slots() {
         &stage,
         &direct,
         [None, None],
-        (&mut heaps, &One, &Zero),
+        (&mut heaps, &Zero),
         &mut kept
     ));
     assert_eq!(
@@ -299,7 +305,7 @@ fn binds_direct_views_and_drops_without_slots() {
         &stage,
         &tabled,
         [None, None],
-        (&mut heaps, &One, &Zero),
+        (&mut heaps, &Zero),
         &mut kept
     ));
 }
@@ -314,11 +320,11 @@ fn prepares_draws() {
     state.vertex_buffers[2] = [0x4000, 0, 0x100, 32];
     state.index_buffer = [0x6000, 0, 0x40, 42];
     let mut kept = Kept::default();
-    assert!(prepare_draw(0b101, &state, true, &One, &mut kept));
+    assert!(prepare_draw(0b101, &state, true, &mut One, &mut kept));
     assert_eq!(kept.1, [0x7000_1000, 0, 0x7000_3000]);
     assert_eq!(kept.2, Some(0x7000_5000));
     state.index_buffer = [0xA000, 0, 0x40, 42];
     let mut kept = Kept::default();
-    assert!(!prepare_draw(0b101, &state, true, &One, &mut kept));
-    assert!(prepare_draw(0b101, &state, false, &One, &mut kept));
+    assert!(!prepare_draw(0b101, &state, true, &mut One, &mut kept));
+    assert!(prepare_draw(0b101, &state, false, &mut One, &mut kept));
 }

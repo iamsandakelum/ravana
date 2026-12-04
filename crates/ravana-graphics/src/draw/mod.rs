@@ -9,7 +9,6 @@
 
 pub mod binder;
 pub mod buffers;
-pub mod card;
 pub mod clamp;
 pub mod dispatch;
 pub mod indirect;
