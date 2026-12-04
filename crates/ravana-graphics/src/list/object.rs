@@ -219,7 +219,9 @@ pub unsafe extern "system" fn close(this: *mut c_void) -> i32 {
 /// `Reset(allocator, pipeline)` and `ResetX(allocator, pipeline, flags)`:
 /// no allocator is invalid; otherwise the list's upload memory is given
 /// back, its parts and waits dropped and its PC list reset, a failure of
-/// which is fatal to the run.
+/// which is fatal to the run. The reset is counted as a title call only
+/// once done, so a PC list left open at a submission and untouched since
+/// is not reset again.
 ///
 /// # Safety
 ///
@@ -242,10 +244,10 @@ pub unsafe extern "system" fn reset(
     }
     fields.gate.clear();
     if let Some(host) = fields.host.as_mut() {
-        host.title_call();
         if let Err(error) = host.reset() {
             crate::failure::fail(&format!("a list could not be reset: {error}"));
         }
+        host.title_call();
     }
     S_OK
 }

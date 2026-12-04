@@ -287,7 +287,9 @@ fn list_method<F: Copy>(list: *mut c_void, old: usize) -> F {
 /// queue, its part before the wait runs at once and its writes land, the
 /// part behind the wait stays held until the processor writes the value
 /// waited for and a fence's signal lets the queues release what they
-/// hold, and then its write lands.
+/// hold, and then its write lands. Reset, the list records into the PC
+/// list its submission left open, and its next write lands when it is
+/// submitted again.
 #[test]
 fn the_host_device_runs_title_lists_in_parts() {
     let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
@@ -334,12 +336,26 @@ fn the_host_device_runs_title_lists_in_parts() {
         unsafe { super::method(fence, 0x50) };
     unsafe { signal(fence, 1) };
     assert_eq!(read(2), 13);
+    let mut allocator = null;
+    let allocator_id = ID3D12CommandAllocator::IID;
+    let made = unsafe {
+        crate::list::object::create_allocator(null, 0, &raw const allocator_id, &raw mut allocator)
+    };
+    assert_eq!(made, 0);
+    let reset: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32 =
+        list_method(list, crate::list::methods::slot::RESET);
+    assert_eq!(unsafe { reset(list, allocator, null) }, 0);
+    assert_eq!(unsafe { write(list, base, 17, 0, 0) }, 0);
+    assert_eq!(unsafe { close(list) }, 0);
+    unsafe { execute(queue, 1, &raw const list) };
+    assert_eq!(read(0), 17);
     let release = |object: *mut c_void| {
         let call: unsafe extern "system" fn(*mut c_void) -> u32 =
             unsafe { super::method(object, 0x10) };
         unsafe { call(object) }
     };
     assert_eq!(release(list), 0);
+    assert_eq!(release(allocator), 0);
     assert_eq!(release(queue), 0);
     assert_eq!(release(fence), 0);
 }
