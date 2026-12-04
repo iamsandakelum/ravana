@@ -1,6 +1,7 @@
 //! Failures of the card's device. A failure is logged with what failed,
-//! the device's removal reason when it was removed and, once, the newest
-//! things done to the card's objects; then the platform's failure hook
+//! the device's removal reason when it was removed and, once, what the
+//! device's removal records say and the newest things done to the card's
+//! objects; then the platform's failure hook
 //! ends the run with a crash report, or the process aborts without one.
 //! The console has no such state, and carrying on would draw nothing at
 //! seconds a frame. The timeout policy Windows applies to the card is read
@@ -72,14 +73,17 @@ pub fn actions(now: Instant) -> Vec<String> {
 }
 
 /// The card failed doing `what`: logged with the removal reason when the
-/// device was removed, and the first time a removal is told, the action
-/// log; then the failure hook, or an abort without one.
+/// device was removed, and the first time a removal is told, what the
+/// removal records say and the action log; then the failure hook, or an
+/// abort without one.
 pub fn fail(what: &str) -> ! {
     let mut text = what.to_owned();
     if let Some(reason) = crate::host::removed_reason() {
         let _ = write!(text, "; the card's device was removed ({reason:#010x})");
         if !LOSS_TOLD.swap(true, Ordering::AcqRel) {
-            for line in actions(Instant::now()) {
+            let records = crate::host::made()
+                .map_or_else(Vec::new, |host| crate::removal::report(host.device()));
+            for line in records.into_iter().chain(actions(Instant::now())) {
                 text.push_str("\n  ");
                 text.push_str(&line);
             }
@@ -89,6 +93,15 @@ pub fn fail(what: &str) -> ! {
     match ON_FAILURE.get() {
         Some(hook) => hook(&text),
         None => std::process::abort(),
+    }
+}
+
+/// Ends the run as [`fail`] does when the device was removed, failing at
+/// what `what` says the host refused: the first refusal after a loss
+/// names the loss, before a submission finds it.
+pub fn if_lost(what: impl FnOnce() -> String) {
+    if crate::host::removed_reason().is_some() {
+        fail(&what());
     }
 }
 

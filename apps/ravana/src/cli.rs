@@ -14,8 +14,8 @@ use ravana_core::{ConfigOverrides, Console};
     version,
     override_usage = "ravana [OPTIONS] [COMMAND]",
     after_help = "With no command, ravana runs the game, as `ravana run` does; started on a \
-                  console of its own, as a double click starts it, it first shows its settings \
-                  and saves, and Enter starts the game."
+                  console of its own, as a double click starts it, it first shows its settings, \
+                  saves and logs, and Enter starts the game."
 )]
 pub(crate) struct Cli {
     /// Where the game and Ravana's own data are.

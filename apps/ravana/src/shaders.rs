@@ -571,9 +571,9 @@ fn census_sheet(counted: &Counted) -> Sheet {
     let records = *records as u64;
     let threads = *threads as u64;
     let mut footer = vec![plain(format!(
-        "{} on {} threads",
+        "{} on {}",
         duration(taken),
-        grouped(threads)
+        panel::counted(threads, "thread", "threads")
     ))];
     let refused = tally.refused();
     let unknown = tally.unknown.len() as u64;
@@ -926,15 +926,30 @@ const fn stage_words(stage: Stage) -> &'static str {
     }
 }
 
-/// A time as the reports give it: the nearest whole millisecond under a
-/// second, else as people read one: 50 ms, 119 ms, 1.8 s, 33 s, 3:07.
+/// A time as the reports give it, to the nearest of what it shows: the
+/// whole millisecond under a second, the tenth of a second under ten
+/// seconds and the second from there: 50 ms, 119 ms, 1.9 s, 33 s, 3:07.
 fn time(value: Duration) -> String {
-    let millis = (value.as_micros() + 500) / 1000;
-    if millis < 1000 {
-        format!("{millis} ms")
-    } else {
-        duration(value.max(Duration::from_secs(1)))
+    shown_time(value, |amount, step| (amount + step / 2) / step * step)
+}
+
+/// A time as [`time`] gives it, rounded up rather than to the nearest, so
+/// that what is said to be under it is: 1.9 s for 1.81 s.
+fn time_up(value: Duration) -> String {
+    shown_time(value, |amount, step| amount.div_ceil(step) * step)
+}
+
+/// `value` in whole milliseconds under a second, else as people read a
+/// time, each figure rounded to a whole number of its step by `round`.
+fn shown_time(value: Duration, round: fn(u128, u128) -> u128) -> String {
+    let millis = round(value.as_micros(), 1_000) / 1_000;
+    if millis < 1_000 {
+        return format!("{millis} ms");
     }
+    let step = if millis < 10_000 { 100 } else { 1_000 };
+    duration(Duration::from_millis(
+        u64::try_from(round(millis, step)).unwrap_or(u64::MAX),
+    ))
 }
 
 /// `text`, plain.
@@ -1085,13 +1100,13 @@ mod tests {
     use std::time::Duration;
 
     use ravana_core::panel::{
-        COLOURED, Glyphs, Mark, NARROWEST, PLAIN, Palette, WIDEST, square_glyph, stray_glyphs,
-        visible_width,
+        self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, Palette, WIDEST, square_glyph,
+        stray_glyphs, visible_width,
     };
     use ravana_shader::isa::Encoding;
     use ravana_shader::native::Stage;
 
-    use super::{Counted, Tally, time};
+    use super::{Counted, Tally, time, time_up};
 
     /// The census's top, down to the commonest reason a container was
     /// refused, as the mockup draws it: 80 columns wide, without colour,
@@ -1124,12 +1139,12 @@ mod tests {
 │          or mesh program                                                     │
 │          GS_VoxelizeGeneric_225d1bd4_Wrapped                                 │";
 
-    /// The rest of the reasons and the footer, as the mockup draws them.
+    /// The rest of the reasons and the footer, as the mockup draws them,
+    /// above the frame's bottom.
     const FOOT: &str = "\
 │ »    68  more reasons, fewer containers each                                 │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ 2:13 on 32 threads · 318 refused              --show NAME prints one program │
-└─ Released under GPL-3.0 license ────────────────── Made with ♥ in Sri Lanka ─┘";
+│ 2:13 on 32 threads · 318 refused              --show NAME prints one program │";
 
     /// The reference census: the game's 26,503 records in 392.6 MiB, read
     /// in 2:13 on 32 threads, 318 containers refused for 92 reasons.
@@ -1190,6 +1205,20 @@ mod tests {
         }
     }
 
+    /// The reference census with a record that could not be read and an
+    /// opcode no table has.
+    fn troubled() -> Counted {
+        let mut troubled = reference();
+        troubled
+            .tally
+            .fail("record at 0x40", &"the stream ends early");
+        troubled
+            .tally
+            .unknown
+            .insert((Encoding::Vop3, 0x1ab), (7, String::from("CS_Odd_Wrapped")));
+        troubled
+    }
+
     /// The census `counted` drawn for a console `columns` wide in
     /// `palette`.
     fn drawn(counted: &Counted, columns: usize, palette: &Palette) -> Vec<String> {
@@ -1201,8 +1230,9 @@ mod tests {
     /// refused, the programs of each stage and the mix, then the commonest
     /// reasons with an example each and how many more; every line is the
     /// frame's width at every width a frame takes, coloured or not, the
-    /// compact form never reaches the last column, and the glyphs are
-    /// those of the sets.
+    /// compact form never reaches the last column, nothing is cut, even
+    /// with problems in the footer, and the glyphs are those of the sets.
+    /// One thread is one in the header and the footer.
     #[test]
     fn census_sheet() {
         let counted = reference();
@@ -1211,25 +1241,46 @@ mod tests {
             .map(|line| Glyphs::Square.draw(line))
             .collect();
         let text = square.join("\n");
+        let bottom = Glyphs::Square.draw(&panel::bottom(80, &PLAIN));
         assert!(text.starts_with(HEAD), "{text}");
-        assert!(text.ends_with(FOOT), "{text}");
+        assert!(text.ends_with(&format!("{FOOT}\n{bottom}")), "{text}");
         for line in &square {
             assert!(line.chars().all(square_glyph), "{line}");
         }
-        for width in NARROWEST..=WIDEST {
-            for palette in [&COLOURED, &PLAIN] {
-                for line in drawn(&counted, width + 1, palette) {
-                    assert_eq!(visible_width(&line), width, "{width}: {line}");
+        for census in [&counted, &troubled()] {
+            for width in NARROWEST..=WIDEST {
+                for palette in [&COLOURED, &PLAIN] {
+                    for line in drawn(census, width + 1, palette) {
+                        assert_eq!(visible_width(&line), width, "{width}: {line}");
+                        assert!(!line.contains('…'), "{width}: {line}");
+                    }
                 }
+            }
+            let sheet = super::census_sheet(census);
+            for columns in 40..=64 {
+                for line in sheet.compact(columns, &COLOURED) {
+                    assert!(visible_width(&line) < columns, "{columns}: {line}");
+                    assert!(!line.contains('…'), "{columns}: {line}");
+                }
+            }
+            for line in sheet.compact(20, &COLOURED) {
+                assert!(visible_width(&line) < 20, "{line}");
             }
         }
         let sheet = super::census_sheet(&counted);
         assert_eq!(sheet.worst(), Mark::Warning);
-        for columns in [20, 40, 64] {
-            for line in sheet.compact(columns, &COLOURED) {
-                assert!(visible_width(&line) < columns, "{columns}: {line}");
-            }
-        }
+        let alone = super::census_sheet(&Counted {
+            threads: 1,
+            ..reference()
+        })
+        .lines();
+        assert!(alone.contains(&String::from("time      2:13 on 1 thread")));
+        assert!(
+            alone
+                .last()
+                .is_some_and(|line| line.starts_with("2:13 on 1 thread · 318 refused  ")),
+            "{alone:#?}"
+        );
         let lines = sheet.lines();
         assert_eq!(
             lines[0],
@@ -1260,15 +1311,7 @@ mod tests {
     /// their rows, add a block each and are counted in the footer.
     #[test]
     fn problems_add_blocks() {
-        let mut troubled = reference();
-        troubled
-            .tally
-            .fail("record at 0x40", &"the stream ends early");
-        troubled
-            .tally
-            .unknown
-            .insert((Encoding::Vop3, 0x1ab), (7, String::from("CS_Odd_Wrapped")));
-        let lines = super::census_sheet(&troubled).lines();
+        let lines = super::census_sheet(&troubled()).lines();
         assert!(lines.contains(&String::from(
             "! decoded     43,952,121 instructions · 7 of unknown opcodes"
         )));
@@ -1293,14 +1336,23 @@ mod tests {
     }
 
     /// Times read in the nearest whole millisecond under a second and as
-    /// people read them from there.
+    /// people read them from there, rounded to what they show; rounded
+    /// up, a time is never below the one it stands for.
     #[test]
     fn words_times() {
         assert_eq!(time(Duration::from_micros(50_400)), "50 ms");
         assert_eq!(time(Duration::from_micros(118_600)), "119 ms");
         assert_eq!(time(Duration::from_micros(999_600)), "1.0 s");
-        assert_eq!(time(Duration::from_millis(1_890)), "1.8 s");
+        assert_eq!(time(Duration::from_millis(1_890)), "1.9 s");
+        assert_eq!(time(Duration::from_millis(1_840)), "1.8 s");
+        assert_eq!(time(Duration::from_millis(4_570)), "4.6 s");
+        assert_eq!(time(Duration::from_millis(9_960)), "10 s");
         assert_eq!(time(Duration::from_millis(33_160)), "33 s");
+        assert_eq!(time(Duration::from_millis(59_600)), "1:00");
         assert_eq!(time(Duration::from_secs(187)), "3:07");
+        assert_eq!(time_up(Duration::from_micros(118_200)), "119 ms");
+        assert_eq!(time_up(Duration::from_millis(1_810)), "1.9 s");
+        assert_eq!(time_up(Duration::from_millis(1_800)), "1.8 s");
+        assert_eq!(time_up(Duration::from_millis(33_010)), "34 s");
     }
 }

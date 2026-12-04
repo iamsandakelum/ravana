@@ -113,7 +113,8 @@ impl Kind {
 }
 
 /// A buffer of `kind` of `size` bytes on `host`'s device, at least one
-/// byte; none, with a warning, when the device refuses it.
+/// byte; none, with a warning and the device's error, when the device
+/// refuses it, and the run ended when it refused for a lost device.
 pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
     let size = size.max(1);
     let (properties, flags, state) = kind.shape();
@@ -143,10 +144,18 @@ pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
             &raw mut made,
         )
     };
-    let Some(resource) = created.ok().and(made) else {
-        tracing::warn!(target: "d3d12", ?kind, size, "a PC buffer could not be made");
-        return None;
+    let resource = match (created, made) {
+        (Ok(()), Some(resource)) => resource,
+        (created, _) => {
+            crate::failure::if_lost(|| format!("making a PC buffer of {size} bytes"));
+            let error = created.err().map_or(0, |error| error.code().0);
+            tracing::warn!(target: "d3d12", ?kind, size, error = format_args!("{error:#010x}"), "a PC buffer could not be made");
+            return None;
+        }
     };
+    crate::removal::name(&resource, || {
+        format!("Ravana's {kind:?} buffer of {size} bytes")
+    });
     let resident = resource
         .cast::<ID3D12Pageable>()
         .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok());
