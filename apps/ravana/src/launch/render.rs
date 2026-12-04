@@ -1,10 +1,11 @@
 //! The launch screen drawn as Ravana's other views are, with the sheet
 //! kit: the title with the game's build and the console, a header of the
-//! card, the display, the game and its saves, then the settings or the
-//! saves page, what the row chosen does, and the keys, each a section of
-//! the frame. Text wraps rather than being cut and every line is as wide as
-//! the frame; a console too narrow for the frame gets the compact form, and
-//! a low one loses the header, then what the row does, before the rest.
+//! card, the display, the game and its saves, then the settings, the saves
+//! page or the log page, what the row chosen does, and the keys, each a
+//! section of the frame. Text wraps rather than being cut and every line is
+//! as wide as the frame; a console too narrow for the frame gets the
+//! compact form, and a low one loses the header, then what the row does,
+//! before the rest.
 
 use std::time::SystemTime;
 
@@ -12,15 +13,20 @@ use ravana_core::panel::{self, Mark, Palette, Piece, Tone};
 use ravana_core::sheet::{Row, Sheet};
 use ravana_sys::clock::Local;
 
+use super::logs::{Count, Log};
 use super::model::{self, Row as Setting};
 use super::saves::{self, Backup};
-use super::{Action, Build, Page, Screen};
+use super::{Action, Build, Opening, Page, Screen};
 
 /// The columns of a setting's name, the space after it included.
 const NAME: usize = 18;
 
 /// Saves listed on the saves page, at most.
 const SAVES_SHOWN: usize = 4;
+
+/// What the log page says when the logs folder holds no log of the game's
+/// starts.
+const NO_LOGS: &str = "none yet: each start of the game writes one";
 
 /// The months' short names.
 const MONTHS: [&str; 12] = [
@@ -84,12 +90,11 @@ pub(crate) fn render(
 
 /// The screen as a sheet of `parts`, its text `inner` columns wide.
 fn sheet(screen: &Screen, parts: Parts, inner: usize) -> Sheet {
-    let (words, header, blocks, texts) = match screen.page {
+    let (words, header, blocks) = match screen.page {
         Page::Settings => (
             "ready to play",
             settings_header(screen),
             vec![setting_rows(screen, parts)],
-            Setting::ALL.map(Setting::about).to_vec(),
         ),
         Page::Saves => (
             "saves",
@@ -98,11 +103,19 @@ fn sheet(screen: &Screen, parts: Parts, inner: usize) -> Sheet {
                 Parts::All | Parts::Lower => vec![saves_rows(screen), action_rows(screen, parts)],
                 Parts::Bare | Parts::Least => vec![action_rows(screen, parts)],
             },
-            screen
-                .actions()
-                .iter()
-                .map(|action| action_about(*action, false))
-                .collect(),
+        ),
+        Page::Log => (
+            "logs",
+            log_header(screen),
+            match parts {
+                Parts::All | Parts::Lower if screen.logs.listed.is_empty() => vec![
+                    vec![Row::item(Mark::Waiting, NO_LOGS, "")],
+                    opening_rows(screen, parts),
+                ],
+                Parts::All | Parts::Lower | Parts::Bare | Parts::Least => {
+                    vec![opening_rows(screen, parts)]
+                }
+            },
         ),
     };
     let mut sheet = Sheet::new(words).context(&context(screen));
@@ -115,7 +128,7 @@ fn sheet(screen: &Screen, parts: Parts, inner: usize) -> Sheet {
         sheet = sheet.block(rows);
     }
     if matches!(parts, Parts::All | Parts::Lower) {
-        sheet = sheet.block(about_rows(screen, &texts, inner));
+        sheet = sheet.block(about_rows(screen, inner));
     }
     sheet.block(vec![keys(screen)])
 }
@@ -235,19 +248,13 @@ fn setting_rows(screen: &Screen, parts: Parts) -> Vec<Row> {
 }
 
 /// What the row chosen does, or the news when there is any, as many lines
-/// as the longest of `texts` takes `inner` columns wide, so the frame keeps
-/// its height as the choice moves.
-fn about_rows(screen: &Screen, texts: &[&str], inner: usize) -> Vec<Row> {
-    let chosen = match screen.page {
-        Page::Settings => Setting::ALL.get(screen.row).map_or("", |row| row.about()),
-        Page::Saves => screen
-            .actions()
-            .get(screen.action)
-            .map_or("", |action| action_about(*action, screen.armed.is_some())),
-    };
+/// as the longest of what the page's rows do takes `inner` columns wide, so
+/// the frame keeps its height as the choice moves.
+fn about_rows(screen: &Screen, inner: usize) -> Vec<Row> {
+    let (chosen, texts) = abouts(screen);
     let (tone, text) = match &screen.news {
         Some((tone, text)) => (*tone, text.as_str()),
-        None => (Tone::Quiet, chosen),
+        None => (Tone::Quiet, chosen.as_str()),
     };
     let tallest = texts
         .iter()
@@ -259,6 +266,55 @@ fn about_rows(screen: &Screen, texts: &[&str], inner: usize) -> Vec<Row> {
     let taken = panel::wrap(text, inner).len();
     rows.extend((taken..tallest).map(|_| Row::text(Vec::new())));
     rows
+}
+
+/// What the row chosen on the page shown does, and what each of the
+/// page's rows does; on the log page, each log's also as it reads while
+/// it is counted, so the frame keeps its height as the counts come.
+fn abouts(screen: &Screen) -> (String, Vec<String>) {
+    match screen.page {
+        Page::Settings => (
+            Setting::ALL
+                .get(screen.row)
+                .map_or_else(String::new, |row| row.about().to_owned()),
+            Setting::ALL
+                .iter()
+                .map(|row| row.about().to_owned())
+                .collect(),
+        ),
+        Page::Saves => {
+            let actions = screen.actions();
+            (
+                actions
+                    .get(screen.action)
+                    .map_or_else(String::new, |action| {
+                        action_about(*action, screen.armed.is_some()).to_owned()
+                    }),
+                actions
+                    .iter()
+                    .map(|action| action_about(*action, false).to_owned())
+                    .collect(),
+            )
+        }
+        Page::Log => {
+            let openings = screen.openings();
+            let counting = screen
+                .logs
+                .listed
+                .iter()
+                .map(|log| log_about(log, &Count::Counting));
+            (
+                openings
+                    .get(screen.opening)
+                    .map_or_else(String::new, |opening| opening_about(screen, *opening)),
+                openings
+                    .iter()
+                    .map(|opening| opening_about(screen, *opening))
+                    .chain(counting)
+                    .collect(),
+            )
+        }
+    }
 }
 
 /// The keys at the foot: those that do the most first, and how to move
@@ -283,16 +339,108 @@ fn keys(screen: &Screen) -> Row {
                 key("Enter", "play", false),
                 key("Esc", "quit", false),
                 key("S", "saves", false),
+                key("L", "log", false),
                 key("R", "reset", true),
             ]
             .concat(),
-            "arrow keys choose and change",
+            "arrows choose and change",
         ),
         Page::Saves => Row::line(
             [key("Enter", "do", false), key("Esc", "back", true)].concat(),
-            "arrow keys choose",
+            "arrows choose",
+        ),
+        Page::Log => Row::line(
+            [key("Enter", "open", false), key("Esc", "back", true)].concat(),
+            "arrows choose",
         ),
     }
+}
+
+/// A row of a page's list: marked when `chosen`, its `text` bold then,
+/// and `detail` quietly on the right.
+fn choice(chosen: bool, text: String, detail: &str) -> Row {
+    let pieces = if chosen {
+        vec![piece(Tone::Accent, "» "), piece(Tone::Bold, text)]
+    } else {
+        vec![piece(Tone::Plain, "  "), piece(Tone::Plain, text)]
+    };
+    Row::line(pieces, detail)
+}
+
+/// The log page's header: the folder the logs are in.
+fn log_header(screen: &Screen) -> Vec<(&'static str, Vec<Piece>)> {
+    vec![(
+        "logs",
+        vec![piece(
+            Tone::Plain,
+            crate::words::shown_path(&screen.config.logs_dir()),
+        )],
+    )]
+}
+
+/// What the log page offers, or the one chosen alone for
+/// [`Parts::Least`]: each log listed to open, by when it was written, with
+/// its size on the right, and the logs folder.
+fn opening_rows(screen: &Screen, parts: Parts) -> Vec<Row> {
+    screen
+        .openings()
+        .iter()
+        .enumerate()
+        .filter(|&(index, _)| parts != Parts::Least || index == screen.opening)
+        .map(|(index, opening)| {
+            let (text, detail) = match opening {
+                Opening::Log(at) => screen
+                    .logs
+                    .listed
+                    .get(*at)
+                    .map_or_else(Default::default, |log| log_words(log, screen.today)),
+                Opening::Folder => (String::from("open the logs folder"), String::new()),
+            };
+            choice(index == screen.opening, text, &detail)
+        })
+        .collect()
+}
+
+/// A log as the log page lists it: when it was written, or its name when
+/// that is not known, and its size.
+fn log_words(log: &Log, today: Option<Local>) -> (String, String) {
+    let when = log
+        .written
+        .and_then(|written| when_words(written, today))
+        .unwrap_or_else(|| log.name());
+    (format!("open {when}"), panel::bytes(log.size))
+}
+
+/// What `opening` on the log page does: for a log, with its warnings and
+/// errors as far as they are counted.
+fn opening_about(screen: &Screen, opening: Opening) -> String {
+    match opening {
+        Opening::Log(at) => screen
+            .logs
+            .listed
+            .get(at)
+            .map_or_else(String::new, |log| log_about(log, &log.count)),
+        Opening::Folder => String::from("Opens the folder of Ravana's logs in File Explorer."),
+    }
+}
+
+/// What opening `log` does, and its warnings and errors as `count` has
+/// them.
+fn log_about(log: &Log, count: &Count) -> String {
+    let held = match count {
+        Count::Counting => String::from("Its warnings and errors are being counted."),
+        Count::Counted {
+            warnings: 0,
+            errors: 0,
+        } => String::from("It holds no warnings or errors."),
+        Count::Counted { warnings, errors } => format!(
+            "It holds {} and {}.",
+            panel::counted(*warnings, "warning", "warnings"),
+            panel::counted(*errors, "error", "errors")
+        ),
+        Count::Unread(why) => format!("Its warnings and errors were not counted: {why}."),
+    };
+    format!("Opens {} in Notepad. {held}", log.name())
 }
 
 /// The saves page's header: where the saves, the game's storage and the
@@ -359,7 +507,6 @@ fn action_rows(screen: &Screen, parts: Parts) -> Vec<Row> {
         .enumerate()
         .filter(|&(index, _)| parts != Parts::Least || index == screen.action)
         .map(|(index, action)| {
-            let chosen = index == screen.action;
             let (text, detail) = match action {
                 Action::BackUp => (String::from("back up the saves now"), String::new()),
                 Action::BringBack(at) => screen
@@ -371,12 +518,7 @@ fn action_rows(screen: &Screen, parts: Parts) -> Vec<Row> {
                     }),
                 Action::Open => (String::from("open the saves folder"), String::new()),
             };
-            let pieces = if chosen {
-                vec![piece(Tone::Accent, "» "), piece(Tone::Bold, text)]
-            } else {
-                vec![piece(Tone::Plain, "  "), piece(Tone::Plain, text)]
-            };
-            Row::line(pieces, &detail)
+            choice(index == screen.action, text, &detail)
         })
         .collect()
 }
@@ -447,14 +589,17 @@ fn day_words(at: Local, today: Option<Local>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
     use ravana_core::panel::{
         COLOURED, Glyphs, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
     };
     use ravana_sys::clock::Local;
 
-    use super::{day_words, render};
+    use super::{abouts, day_words, log_words, render};
+    use crate::launch::logs::{Count, Log, Logs};
     use crate::launch::tests::screen;
-    use crate::launch::{Build, Page};
+    use crate::launch::{Build, Page, Screen};
 
     /// A moment in December 2026, on `day` at `hour`.
     fn on(day: u16, hour: u16) -> Local {
@@ -483,6 +628,68 @@ mod tests {
         out
     }
 
+    /// `screen` on its log page, today the day the newest of its three
+    /// logs was written: that one counted, the next being counted, and the
+    /// oldest unread for a reason long enough to wrap.
+    fn logged(mut screen: Screen) -> Screen {
+        let at = |seconds: u64| Some(UNIX_EPOCH + Duration::from_secs(seconds));
+        let folder = screen.config.logs_dir();
+        let log = |name: &str, size: u64, seconds: u64, count: Count| Log {
+            path: folder.join(name),
+            size,
+            written: at(seconds),
+            count,
+        };
+        screen.page = Page::Log;
+        screen.today = at(1_796_202_279).and_then(ravana_sys::clock::local);
+        screen.logs = Logs::shown(vec![
+            log(
+                "game-1796202279.log",
+                1_234_567,
+                1_796_202_279,
+                Count::Counted {
+                    warnings: 3,
+                    errors: 1,
+                },
+            ),
+            log(
+                "game-1796115000.log",
+                48_213,
+                1_796_115_000,
+                Count::Counting,
+            ),
+            log(
+                "game-1795000000.log",
+                512,
+                1_795_000_000,
+                Count::Unread(String::from(
+                    "The process cannot access the file because it is being used by another process. (os error 32)",
+                )),
+            ),
+        ]);
+        screen
+    }
+
+    /// Every word of `texts` is on `screen` at every width from 40 columns
+    /// to 110, framed or compact.
+    fn drawn_whole(screen: &Screen, texts: &[String]) {
+        let words: Vec<&str> = texts
+            .iter()
+            .flat_map(|text| text.split(' '))
+            .filter(|word| !word.is_empty())
+            .collect();
+        for columns in 40..=110 {
+            let drawn: String = render(screen, columns, 80, &PLAIN)
+                .iter()
+                .map(|line| visible(line))
+                .collect::<Vec<_>>()
+                .join(" ");
+            for word in &words {
+                assert!(drawn.contains(word), "{columns}: {word}");
+            }
+        }
+    }
+
     /// The settings page of the laptop this was tested on, 80 columns wide
     /// and without colour.
     const DRAWN: &str = "\
@@ -509,7 +716,7 @@ mod tests {
 │ Fullscreen sends frames straight to the display, so a laptop's panel can     │
 │ switch to the graphics card. A window keeps the desktop around the game.     │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ Enter play · Esc quit · S saves · R reset       arrow keys choose and change │
+│ Enter play · Esc quit · S saves · L log · R reset   arrows choose and change │
 ╰──────────────────────────────────────────────────────────────────────────────╯";
 
     /// The settings page is drawn whole: the header, every setting with
@@ -521,13 +728,27 @@ mod tests {
         assert_eq!(lines.join("\n"), DRAWN);
     }
 
-    /// Every line is the frame's width at every width a frame takes, on
-    /// both pages, coloured or not, read or still reading the build; the
-    /// lines keep to the glyphs every console font has once drawn in the
-    /// square set; and the sources draw only glyphs of the rounded set.
+    /// Every line of `screen` is the frame's width at every width a frame
+    /// takes, coloured or not, and keeps to the glyphs every console font
+    /// has once drawn in the square set.
+    fn aligned(screen: &Screen) {
+        for width in NARROWEST..=WIDEST {
+            for palette in [&COLOURED, &PLAIN] {
+                for line in &render(screen, width + 1, 60, palette) {
+                    assert_eq!(visible_width(line), width, "{width}: {line}");
+                    let square = Glyphs::Square.draw(&visible(line));
+                    assert!(square.chars().all(square_glyph), "{square}");
+                }
+            }
+        }
+    }
+
+    /// Every page's lines align, read or still reading the build, the log
+    /// page empty and with each of its logs chosen; and the sources draw
+    /// only glyphs of the rounded set.
     #[test]
     fn lines_align() {
-        for page in [Page::Settings, Page::Saves] {
+        for page in [Page::Settings, Page::Saves, Page::Log] {
             for reading in [false, true] {
                 let mut screen = screen();
                 screen.page = page;
@@ -540,20 +761,17 @@ mod tests {
                         ),
                     ));
                 }
-                for width in NARROWEST..=WIDEST {
-                    for palette in [&COLOURED, &PLAIN] {
-                        let lines = render(&screen, width + 1, 60, palette);
-                        for line in &lines {
-                            assert_eq!(visible_width(line), width, "{width}: {line}");
-                            let square = Glyphs::Square.draw(&visible(line));
-                            assert!(square.chars().all(square_glyph), "{square}");
-                        }
-                    }
-                }
+                aligned(&screen);
             }
+        }
+        let mut logged = logged(screen());
+        for opening in 0..logged.openings().len() {
+            logged.opening = opening;
+            aligned(&logged);
         }
         for source in [
             include_str!("mod.rs"),
+            include_str!("logs.rs"),
             include_str!("model.rs"),
             include_str!("render.rs"),
             include_str!("saves.rs"),
@@ -564,7 +782,8 @@ mod tests {
 
     /// Every word of every setting, its value and what it comes to, and of
     /// what the row chosen does, is on the screen at every width, framed or
-    /// compact: text wraps and is never cut.
+    /// compact, as is every word of each log's row and of what opening the
+    /// one chosen does: text wraps and is never cut.
     #[test]
     fn never_cuts() {
         let mut screen = screen();
@@ -572,33 +791,35 @@ mod tests {
             screen.row = row;
             let setting = super::Setting::ALL[row];
             let shown = super::model::shown(setting, &screen.config, screen.here());
-            let words: Vec<String> = [setting.label(), &shown.value, &shown.note, setting.about()]
-                .iter()
-                .flat_map(|text| text.split(' '))
-                .filter(|word| !word.is_empty())
-                .map(str::to_owned)
-                .collect();
-            for columns in 40..=110 {
-                let drawn: String = render(&screen, columns, 80, &PLAIN)
-                    .iter()
-                    .map(|line| visible(line))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                for word in &words {
-                    assert!(drawn.contains(word.as_str()), "{columns}: {word}");
-                }
+            let texts =
+                [setting.label(), &shown.value, &shown.note, setting.about()].map(str::to_owned);
+            drawn_whole(&screen, &texts);
+        }
+        let mut screen = logged(screen);
+        for opening in 0..screen.openings().len() {
+            screen.opening = opening;
+            let mut texts = vec![abouts(&screen).0];
+            for log in &screen.logs.listed {
+                let (text, size) = log_words(log, screen.today);
+                texts.extend([text, size]);
             }
+            drawn_whole(&screen, &texts);
         }
     }
 
     /// A console too narrow for a frame gets the compact form, unframed and
-    /// clear of its last column; a low one loses the header first, then
-    /// what the row does, and keeps the settings and the keys.
+    /// clear of its last column, on every page; a low one loses the header
+    /// first, then what the row does, and keeps the settings or the logs,
+    /// and the keys.
     #[test]
     fn fits_the_console() {
+        let logged = logged(screen());
         let screen = screen();
         for columns in 30..=64 {
-            for line in render(&screen, columns, 60, &COLOURED) {
+            for line in render(&screen, columns, 60, &COLOURED)
+                .into_iter()
+                .chain(render(&logged, columns, 60, &COLOURED))
+            {
                 assert!(visible_width(&line) < columns, "{columns}: {line}");
                 assert!(!line.contains('│') && !line.contains('╭'), "{line}");
             }
@@ -616,6 +837,75 @@ mod tests {
         let least = render(&screen, 81, 9, &PLAIN);
         assert_eq!(least.len(), 7);
         assert!(least.iter().any(|line| line.contains("< fullscreen >")));
+        let full = render(&logged, 81, 40, &PLAIN);
+        assert!(full.iter().any(|line| line.contains(r"Ravana\logs")));
+        let lower = render(&logged, 81, full.len(), &PLAIN);
+        assert_eq!(lower.len(), full.len() - 2);
+        assert!(!lower.iter().any(|line| line.contains(r"Ravana\logs")));
+        assert!(lower.iter().any(|line| line.contains("in Notepad")));
+        let bare = render(&logged, 81, lower.len(), &PLAIN);
+        assert!(!bare.iter().any(|line| line.contains("in Notepad")));
+        assert!(
+            bare.iter()
+                .any(|line| line.contains("open the logs folder"))
+        );
+        assert!(bare.iter().any(|line| line.contains("Enter open")));
+        let least = render(&logged, 81, bare.len(), &PLAIN);
+        assert_eq!(least.len(), 7);
+        assert!(least.iter().any(|line| line.contains("» open today")));
+        assert!(!least.iter().any(|line| line.contains("logs folder")));
+    }
+
+    /// The log page lists the newest logs by when they were written, with
+    /// their sizes and the logs folder after them; says what the log chosen
+    /// holds of warnings and errors, and what its keys do; and with no log,
+    /// says none is there yet.
+    #[test]
+    fn draws_the_log_page() {
+        let mut empty = screen();
+        empty.page = Page::Log;
+        let mut screen = logged(screen());
+        let text = render(&screen, 81, 40, &PLAIN).join("\n");
+        assert!(text.contains("RAVANA 1.0.0 · logs"), "{text}");
+        assert!(text.contains(r"Ravana\logs"), "{text}");
+        let listed: Vec<(String, String)> = screen
+            .logs
+            .listed
+            .iter()
+            .map(|log| log_words(log, screen.today))
+            .collect();
+        assert!(listed[0].0.starts_with("open today "), "{listed:?}");
+        assert_eq!(
+            listed
+                .iter()
+                .map(|(_, size)| size.as_str())
+                .collect::<Vec<_>>(),
+            ["1.2 MiB", "47.1 KiB", "512 B"]
+        );
+        assert!(text.contains(&format!("» {}", listed[0].0)), "{text}");
+        for (when, size) in &listed {
+            assert!(text.contains(when.as_str()), "{text}");
+            assert!(text.contains(&format!("{size} │")), "{text}");
+        }
+        assert!(text.contains("  open the logs folder"), "{text}");
+        assert!(
+            text.contains("Opens game-1796202279.log in Notepad. It holds 3 warnings and 1 error."),
+            "{text}"
+        );
+        assert!(text.contains("Enter open · Esc back"), "{text}");
+        screen.opening = 1;
+        assert!(abouts(&screen).0.ends_with("are being counted."));
+        screen.opening = 3;
+        assert_eq!(
+            abouts(&screen).0,
+            "Opens the folder of Ravana's logs in File Explorer."
+        );
+        let text = render(&empty, 81, 40, &PLAIN).join("\n");
+        assert!(
+            text.contains("· none yet: each start of the game writes one"),
+            "{text}"
+        );
+        assert!(text.contains("» open the logs folder"), "{text}");
     }
 
     /// The saves page lists the saves, what can be done, and asks for a

@@ -5,18 +5,21 @@
 //! at the foot. Enter starts the game at once with the settings shown:
 //! those of the last start, or the ones chosen for this PC the first time.
 //! Each change is written to `ravana.toml` as it is made. The saves page
-//! backs the game's saves up and brings backups back.
+//! backs the game's saves up and brings backups back; the log page lists
+//! the logs of the game's last starts with their warnings and errors, and
+//! opens them.
 //!
 //! In a shell or a script that shares its console, on a console that cannot
 //! show it, or with input from elsewhere, the game starts at once, as
 //! `ravana run` starts it.
 
+mod logs;
 mod model;
 mod render;
 mod saves;
 
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, SystemTime};
@@ -32,6 +35,7 @@ use ravana_sys::keys::{Key, Keys};
 use ravana_title::{dump, identity};
 
 use crate::pc::Pc;
+use logs::Logs;
 use model::{Here, Row};
 use saves::{Places, Shelf};
 
@@ -45,13 +49,15 @@ const BACKUPS_SHOWN: usize = 5;
 /// asked to change it.
 const KEPT: &str = "Not in this build yet: the setting stays as ravana.toml holds it.";
 
-/// The page the screen shows.
+/// The page the screen shows; Tab goes round them in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Page {
     /// The settings.
     Settings,
     /// The game's saves and their backups.
     Saves,
+    /// The logs of the game's last starts.
+    Log,
 }
 
 /// Something the saves page does.
@@ -63,6 +69,15 @@ pub(crate) enum Action {
     BringBack(usize),
     /// Open the saves' folder.
     Open,
+}
+
+/// Something the log page opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opening {
+    /// The log at this place in the list, in Notepad.
+    Log(usize),
+    /// The logs folder, in File Explorer.
+    Folder,
 }
 
 /// The game, as the screen finds it.
@@ -113,12 +128,16 @@ pub(crate) struct Screen {
     pub(crate) build: Build,
     /// The game's saves and their backups.
     pub(crate) shelf: Shelf,
+    /// The logs of the game's last starts, read when the log page opens.
+    pub(crate) logs: Logs,
     /// The page shown.
     pub(crate) page: Page,
     /// The setting chosen on the settings page.
     pub(crate) row: usize,
     /// The action chosen on the saves page.
     pub(crate) action: usize,
+    /// What is chosen on the log page.
+    pub(crate) opening: usize,
     /// The backup waiting for a second Enter to be brought back.
     pub(crate) armed: Option<usize>,
     /// The outcome of the last thing done, shown in place of the text
@@ -146,6 +165,15 @@ impl Screen {
         std::iter::once(Action::BackUp)
             .chain((0..self.shelf.copies.len().min(BACKUPS_SHOWN)).map(Action::BringBack))
             .chain(std::iter::once(Action::Open))
+            .collect()
+    }
+
+    /// What the log page offers, top to bottom: each log listed, then the
+    /// logs folder.
+    pub(crate) fn openings(&self) -> Vec<Opening> {
+        (0..self.logs.listed.len())
+            .map(Opening::Log)
+            .chain(std::iter::once(Opening::Folder))
             .collect()
     }
 
@@ -189,6 +217,12 @@ impl Screen {
     fn read_shelf(&mut self) {
         self.shelf = Shelf::read(self.shelf.places.clone());
     }
+
+    /// Lists the logs of the game's last starts again, the first chosen.
+    fn read_logs(&mut self) {
+        self.logs = Logs::read(&self.config.logs_dir());
+        self.opening = 0;
+    }
 }
 
 /// What a key asks of the screen's loop.
@@ -210,8 +244,9 @@ pub(crate) const fn wanted(bare: bool, plain: bool, alone: bool) -> bool {
 }
 
 /// Shows the launch screen on Ravana's own console and starts the game
-/// when asked, after backing its saves up when they changed; on a console
-/// that cannot show it, starts the game at once.
+/// when asked, after backing its saves up when they changed and stopping
+/// the log page's count; on a console that cannot show it, starts the game
+/// at once.
 ///
 /// # Errors
 ///
@@ -233,6 +268,7 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
     if next == Next::Quit {
         return Ok(ExitCode::SUCCESS);
     }
+    screen.logs = Logs::default();
     if let Err(error) = screen.shelf.before_start(screen.config.game_dir.as_deref()) {
         crate::terminal::note(
             Mark::Warning,
@@ -244,7 +280,8 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
 }
 
 /// Starts the game as a start from the screen does, with the settings of
-/// `config`, on Ravana's own console.
+/// `config`, on Ravana's own console; pipelines are built before play only
+/// where the runtime in use builds them.
 ///
 /// # Errors
 ///
@@ -253,7 +290,7 @@ fn start(config: &Config) -> Result<ExitCode> {
     crate::run::run(
         config,
         crate::run::Options {
-            warm: config.warm,
+            warm: config.warm && Row::Warm.honoured(crate::run::runtime()),
             verbose: false,
             plain: false,
         },
@@ -287,9 +324,11 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
         game: found.map(|(game, _)| game),
         build,
         shelf,
+        logs: Logs::default(),
         page: Page::Settings,
         row: first_row(runtime),
         action: 0,
+        opening: 0,
         armed: None,
         news: None,
         today: ravana_sys::clock::local(SystemTime::now()),
@@ -347,7 +386,8 @@ fn read_build(executable: PathBuf) -> Receiver<Build> {
 
 /// Draws `screen` on `surface` whenever it changes, and answers the keys
 /// read from `keys`, until one starts the game or leaves; the build comes
-/// on `build` once read. The frame is erased before the answer is given.
+/// on `build` once read, and the logs' counts as they are made. The frame
+/// is erased before the answer is given.
 fn show(screen: &mut Screen, keys: &Keys, surface: &Surface, build: &Receiver<Build>) -> Next {
     let mut redraw = Redraw::default();
     let mut drawn: Vec<String> = Vec::new();
@@ -359,6 +399,7 @@ fn show(screen: &mut Screen, keys: &Keys, surface: &Surface, build: &Receiver<Bu
         {
             screen.build = read;
         }
+        screen.logs.update();
         screen.today = ravana_sys::clock::local(SystemTime::now());
         let (columns, rows) = surface.size().map_or((80, 30), |(columns, rows)| {
             (usize::from(columns).max(1), usize::from(rows))
@@ -400,38 +441,53 @@ fn answer(screen: &mut Screen, key: Key) -> Next {
     match screen.page {
         Page::Settings => settings_key(screen, key),
         Page::Saves => saves_key(screen, key),
+        Page::Log => log_key(screen, key),
+    }
+}
+
+/// Where a choice at `at` in a list whose last place is `last` moves with
+/// `key`: the arrows step round, Home and Page Up go to the first, End and
+/// Page Down to the last; `None` for a key that moves nothing.
+const fn moved(at: usize, last: usize, key: Key) -> Option<usize> {
+    match key {
+        Key::Up if at == 0 => Some(last),
+        Key::Up => Some(at - 1),
+        Key::Down if at >= last => Some(0),
+        Key::Down => Some(at + 1),
+        Key::Home | Key::PageUp => Some(0),
+        Key::End | Key::PageDown => Some(last),
+        _ => None,
+    }
+}
+
+/// Shows `page`, taking back the second Enter a backup waits for; the
+/// saves page and the log page read what they list again and choose their
+/// first row.
+fn turn(screen: &mut Screen, page: Page) {
+    screen.page = page;
+    screen.armed = None;
+    match page {
+        Page::Settings => {}
+        Page::Saves => {
+            screen.action = 0;
+            screen.read_shelf();
+        }
+        Page::Log => screen.read_logs(),
     }
 }
 
 /// Does what `key` asks on the settings page.
 fn settings_key(screen: &mut Screen, key: Key) -> Next {
-    let last = Row::ALL.len() - 1;
+    if let Some(row) = moved(screen.row, Row::ALL.len() - 1, key) {
+        screen.row = row;
+        return Next::Stay;
+    }
     match key {
         Key::Enter => return Next::Play,
         Key::Escape | Key::Char('q' | 'Q') => return Next::Quit,
-        Key::Up => {
-            screen.row = if screen.row == 0 {
-                last
-            } else {
-                screen.row - 1
-            }
-        }
-        Key::Down => {
-            screen.row = if screen.row == last {
-                0
-            } else {
-                screen.row + 1
-            }
-        }
-        Key::Home | Key::PageUp => screen.row = 0,
-        Key::End | Key::PageDown => screen.row = last,
         Key::Left | Key::Right => change(screen, key == Key::Left),
-        Key::Char('s' | 'S') | Key::Tab | Key::BackTab => {
-            screen.page = Page::Saves;
-            screen.action = 0;
-            screen.armed = None;
-            screen.read_shelf();
-        }
+        Key::Char('s' | 'S') | Key::Tab => turn(screen, Page::Saves),
+        Key::Char('l' | 'L') | Key::BackTab => turn(screen, Page::Log),
         Key::Char('r' | 'R') => {
             let before = screen.config.clone();
             let changes = model::reset(&mut screen.config, screen.runtime);
@@ -469,39 +525,20 @@ fn change(screen: &mut Screen, back: bool) {
     screen.write(&changes, before);
 }
 
-/// Does what `key` asks on the saves page.
+/// Does what `key` asks on the saves page; a move takes back the second
+/// Enter a backup waits for.
 fn saves_key(screen: &mut Screen, key: Key) -> Next {
     let actions = screen.actions();
-    let last = actions.len().saturating_sub(1);
+    if let Some(action) = moved(screen.action, actions.len().saturating_sub(1), key) {
+        screen.action = action;
+        screen.armed = None;
+        return Next::Stay;
+    }
     match key {
-        Key::Escape | Key::Char('s' | 'S' | 'q' | 'Q') | Key::Tab | Key::BackTab => {
-            screen.page = Page::Settings;
-            screen.armed = None;
+        Key::Escape | Key::Char('s' | 'S' | 'q' | 'Q') | Key::BackTab => {
+            turn(screen, Page::Settings);
         }
-        Key::Up => {
-            screen.action = if screen.action == 0 {
-                last
-            } else {
-                screen.action - 1
-            };
-            screen.armed = None;
-        }
-        Key::Down => {
-            screen.action = if screen.action >= last {
-                0
-            } else {
-                screen.action + 1
-            };
-            screen.armed = None;
-        }
-        Key::Home | Key::PageUp => {
-            screen.action = 0;
-            screen.armed = None;
-        }
-        Key::End | Key::PageDown => {
-            screen.action = last;
-            screen.armed = None;
-        }
+        Key::Char('l' | 'L') | Key::Tab => turn(screen, Page::Log),
         Key::Enter => match actions.get(screen.action) {
             Some(Action::BackUp) => back_up(screen),
             Some(&Action::BringBack(at)) => {
@@ -577,12 +614,66 @@ fn open_folder(screen: &mut Screen) {
         screen.news = Some((Tone::Warning, String::from("There is no saves folder yet.")));
         return;
     };
-    if let Err(error) = std::process::Command::new("explorer.exe")
-        .arg(folder)
-        .spawn()
-    {
-        screen.news = Some((Tone::Failed, format!("Not opened: {error}")));
+    screen.news = launched("explorer.exe", folder);
+}
+
+/// Does what `key` asks on the log page.
+fn log_key(screen: &mut Screen, key: Key) -> Next {
+    let openings = screen.openings();
+    if let Some(opening) = moved(screen.opening, openings.len().saturating_sub(1), key) {
+        screen.opening = opening;
+        return Next::Stay;
     }
+    match key {
+        Key::Escape | Key::Char('l' | 'L' | 'q' | 'Q') | Key::Tab => turn(screen, Page::Settings),
+        Key::Char('s' | 'S') | Key::BackTab => turn(screen, Page::Saves),
+        Key::Enter => open_chosen(screen, openings.get(screen.opening).copied()),
+        _ => {}
+    }
+    Next::Stay
+}
+
+/// Opens `chosen` on the log page: a log in Notepad, or the logs folder in
+/// File Explorer. A log gone since the list was read is said to be, and
+/// the list is read again.
+fn open_chosen(screen: &mut Screen, chosen: Option<Opening>) {
+    match chosen {
+        Some(Opening::Log(at)) => {
+            let Some(path) = screen.logs.listed.get(at).map(|log| log.path.clone()) else {
+                return;
+            };
+            if path.is_file() {
+                screen.news = launched("notepad.exe", &path);
+            } else {
+                screen.read_logs();
+                screen.news = Some((
+                    Tone::Warning,
+                    String::from("That log is gone; the logs are read again."),
+                ));
+            }
+        }
+        Some(Opening::Folder) => {
+            let folder = screen.config.logs_dir();
+            screen.news = if folder.is_dir() {
+                launched("explorer.exe", &folder)
+            } else {
+                Some((
+                    Tone::Warning,
+                    String::from("There is no logs folder yet: the game's first start makes it."),
+                ))
+            };
+        }
+        None => {}
+    }
+}
+
+/// Starts `program` on `path`, as opening a file or folder does: the news
+/// when it cannot be started.
+fn launched(program: &str, path: &Path) -> Option<(Tone, String)> {
+    if let Err(error) = std::process::Command::new(program).arg(path).spawn() {
+        return Some((Tone::Failed, format!("Not opened: {error}")));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -595,9 +686,13 @@ pub(crate) mod tests {
     use ravana_loader::Runtime;
     use ravana_sys::keys::Key;
 
+    use super::logs::tests::{settle, write_log};
+    use super::logs::{Count, Logs};
     use super::model::tests::{config, laptop};
     use super::saves::{Places, Shelf};
-    use super::{Build, Game, KEPT, Next, Page, Row, Screen, answer, first_row, wanted};
+    use super::{
+        Build, Game, KEPT, Next, Opening, Page, Row, Screen, answer, first_row, moved, wanted,
+    };
     use crate::cli::{Cli, parse_from};
 
     /// A screen on the laptop this was tested on, its settings at their
@@ -620,9 +715,11 @@ pub(crate) mod tests {
                 places: Places::of(Runtime::Old, &home.join("data"), None, "7952987A"),
                 ..Shelf::default()
             },
+            logs: Logs::default(),
             page: Page::Settings,
             row: first_row(Runtime::Old),
             action: 0,
+            opening: 0,
             armed: None,
             news: None,
             today: None,
@@ -684,6 +781,109 @@ pub(crate) mod tests {
         assert_eq!(answer(&mut screen, Key::Escape), Next::Stay);
         assert_eq!(screen.page, Page::Settings);
         assert_eq!(screen.news, None);
+        assert!(!home.path().join("ravana.toml").exists());
+    }
+
+    /// A choice steps round its list with the arrows and goes to its ends
+    /// with Home, End and the page keys; other keys move nothing.
+    #[test]
+    fn choices_move() {
+        assert_eq!(moved(0, 3, Key::Up), Some(3));
+        assert_eq!(moved(2, 3, Key::Up), Some(1));
+        assert_eq!(moved(3, 3, Key::Down), Some(0));
+        assert_eq!(moved(1, 3, Key::Down), Some(2));
+        assert_eq!(moved(2, 3, Key::PageUp), Some(0));
+        assert_eq!(moved(1, 3, Key::End), Some(3));
+        assert_eq!(moved(0, 0, Key::Down), Some(0));
+        assert_eq!(moved(1, 3, Key::Enter), None);
+        assert_eq!(moved(1, 3, Key::Left), None);
+    }
+
+    /// Tab goes round the settings, the saves and the log page, and Shift
+    /// and Tab the other way; L opens the log page from the settings, and
+    /// L, Escape or Tab go back; S and L go between the saves and the log
+    /// page.
+    #[test]
+    fn tab_goes_round_the_pages() {
+        let home = tempfile::tempdir().unwrap();
+        let mut screen = screen_in(home.path());
+        for (key, page) in [
+            (Key::Char('l'), Page::Log),
+            (Key::Char('L'), Page::Settings),
+            (Key::Tab, Page::Saves),
+            (Key::Tab, Page::Log),
+            (Key::Tab, Page::Settings),
+            (Key::BackTab, Page::Log),
+            (Key::BackTab, Page::Saves),
+            (Key::BackTab, Page::Settings),
+            (Key::Char('S'), Page::Saves),
+            (Key::Char('l'), Page::Log),
+            (Key::Char('s'), Page::Saves),
+            (Key::Escape, Page::Settings),
+            (Key::Char('l'), Page::Log),
+            (Key::Escape, Page::Settings),
+        ] {
+            assert_eq!(answer(&mut screen, key), Next::Stay, "{key:?}");
+            assert_eq!(screen.page, page, "{key:?}");
+        }
+        assert!(!home.path().join("ravana.toml").exists());
+        assert!(!home.path().join("logs").exists());
+    }
+
+    /// The log page lists the logs of the game's last starts, newest first
+    /// with the logs folder after them, and their counts come as they are
+    /// made; a folder or a log that is not there is said to be, and the
+    /// logs are read again.
+    #[test]
+    fn log_page_lists_the_logs() {
+        let home = tempfile::tempdir().unwrap();
+        let mut screen = screen_in(home.path());
+        answer(&mut screen, Key::Char('l'));
+        assert_eq!(screen.openings(), [Opening::Folder]);
+        assert!(!home.path().join("logs").exists());
+        answer(&mut screen, Key::Enter);
+        let (tone, said) = screen.news.clone().unwrap();
+        assert_eq!(tone, Tone::Warning);
+        assert!(said.starts_with("There is no logs folder yet"), "{said}");
+        let logs = home.path().join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        write_log(&logs, "game-1.log", "    1.000  WARN   core       one\n", 1);
+        write_log(&logs, "game-2.log", "    1.000  ERROR  core       two\n", 2);
+        answer(&mut screen, Key::Escape);
+        answer(&mut screen, Key::Char('l'));
+        assert_eq!(
+            screen.openings(),
+            [Opening::Log(0), Opening::Log(1), Opening::Folder]
+        );
+        assert!(screen.logs.listed[0].path.ends_with("game-2.log"));
+        settle(&mut screen.logs);
+        assert_eq!(
+            screen.logs.listed[0].count,
+            Count::Counted {
+                warnings: 0,
+                errors: 1
+            }
+        );
+        answer(&mut screen, Key::Up);
+        assert_eq!(screen.opening, 2);
+        answer(&mut screen, Key::Home);
+        assert_eq!(screen.opening, 0);
+        std::fs::remove_file(logs.join("game-2.log")).unwrap();
+        assert!(!logs.join("game-2.log").exists());
+        answer(&mut screen, Key::Enter);
+        let (tone, said) = screen.news.clone().unwrap();
+        assert_eq!(tone, Tone::Warning);
+        assert!(said.starts_with("That log is gone"), "{said}");
+        assert_eq!(screen.openings(), [Opening::Log(0), Opening::Folder]);
+        assert!(screen.logs.listed[0].path.ends_with("game-1.log"));
+        settle(&mut screen.logs);
+        assert_eq!(
+            screen.logs.listed[0].count,
+            Count::Counted {
+                warnings: 1,
+                errors: 0
+            }
+        );
         assert!(!home.path().join("ravana.toml").exists());
     }
 
