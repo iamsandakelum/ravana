@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use ravana_core::Console;
 use ravana_core::logging::{Lines, LogOptions};
 use ravana_core::relay;
+use ravana_core::switches::Text;
 use ravana_platform::files::drives::{self, Access};
 use ravana_platform::process::{manifest, record};
 use ravana_platform::{lifecycle, loader, window};
@@ -50,6 +51,12 @@ const RELAY_DEADLINE: Duration = Duration::from_millis(500);
 
 /// The exit code of a start that failed.
 const FAILED: u32 = 1;
+
+/// The console to imitate, by its key.
+static CONSOLE: Text = Text::new("RAVANA_CONSOLE");
+
+/// The game's build, the hash of its executable, as the launcher found it.
+static BUILD: Text = Text::new("RAVANA_BUILD");
 
 /// Entry of the prepared game executable: runs the title and ends the
 /// process with its exit code.
@@ -112,8 +119,8 @@ fn folders() -> Result<(PathBuf, PathBuf), String> {
 /// The console the launcher asked to imitate; a Series X unless it named
 /// another.
 fn console() -> Console {
-    std::env::var("RAVANA_CONSOLE")
-        .ok()
+    CONSOLE
+        .get()
         .and_then(|key| key.parse::<Console>().ok())
         .unwrap_or_default()
 }
@@ -253,9 +260,8 @@ fn bootstrap() -> Result<u32, String> {
     }
     let report = bind::bind(image, boot.imports, &libraries::mapped(), places.policy)?;
     tracing::info!(target: "imports", ravana = report.ravana, pc = report.host, game = report.game, missing = report.missing, "the executable's imports are bound");
-    let build = std::env::var("RAVANA_BUILD").ok();
-    ravana_input::install(image.base_address(), build.as_deref());
-    ravana_prompts::install(image.base_address(), build.as_deref());
+    ravana_input::install(image.base_address(), BUILD.get());
+    ravana_prompts::install(image.base_address(), BUILD.get());
     output::apply(image, console);
     changes::write_sites(image);
     changes::frame_rate(image);

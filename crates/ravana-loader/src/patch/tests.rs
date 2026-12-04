@@ -1,8 +1,10 @@
 //! Cases 8.3.2, 8.3.3 (the list), 8.3.6, 8.3.7 and 8.3.8 of spec 14: what
 //! the changes to a title image are, from bytes alone.
 
+use ravana_title::frame_rate::SITES;
+
 use super::rate::{
-    self, RATE_SITES, RateSite, Refusal, SiteKind, frame_us, interval, interval_us, replacement,
+    self, RateSite, Refusal, SiteKind, frame_us, interval, interval_us, replacement,
 };
 use super::sites::{self, recognise, site_jump, stub_code};
 
@@ -181,8 +183,8 @@ fn the_titles_arithmetic() {
 
 /// Case 8.3.8: a setting load becomes `mov eax, rate` and a `nop`; the
 /// simulation rate's read `mov eax, rate` and `jmp +13`, carrying 1000 for
-/// 0; every site's hash is 64 hex digits and its length at least its
-/// replacement's.
+/// 0; every site of the title's table is at least as long as its
+/// replacement.
 #[test]
 fn replacements_and_site_records() {
     assert_eq!(
@@ -198,9 +200,7 @@ fn replacements_and_site_records() {
         [0xB8, 0xE8, 0x03, 0, 0, 0xEB, 0x0D]
     );
     assert_eq!(replacement(SiteKind::SimulationRate, 1).len() + 13, 20);
-    for site in RATE_SITES {
-        assert_eq!(site.hash.len(), 64);
-        assert!(site.hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    for site in SITES {
         assert!(site.length >= replacement(site.kind, 1000).len());
     }
 }

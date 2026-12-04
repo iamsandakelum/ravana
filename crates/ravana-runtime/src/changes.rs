@@ -4,11 +4,22 @@
 //! (`RAVANA_FRAME_INTERVAL_MS`), both worked out from bytes alone by the
 //! loader's patch module.
 
-use ravana_loader::patch::rate::{self, RATE_SITES, RateSite};
+use ravana_core::switches::Text;
+use ravana_loader::patch::rate::{self, RateSite};
 use ravana_loader::patch::sites;
 use ravana_sys::patch::{EXECUTE_READ_WRITE, PatchError};
+use ravana_title::frame_rate::SITES;
 
 use crate::image::LoadedImage;
+
+/// The frame interval asked for, in milliseconds.
+static FRAME_INTERVAL_MS: Text = Text::new("RAVANA_FRAME_INTERVAL_MS");
+
+/// The rate the title is given instead of the interval's, or `off`.
+static TITLE_FPS: Text = Text::new("RAVANA_TITLE_FPS");
+
+/// The file of write sites.
+static WRITE_SITES: Text = Text::new("RAVANA_WRITE_SITES");
 
 /// Why a write site was not rewritten.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,25 +84,24 @@ pub(crate) fn change_rate(base: usize, size: usize, sites: &[RateSite], rate: u3
 /// The frame-rate change `RAVANA_FRAME_INTERVAL_MS` asks for, with
 /// `RAVANA_TITLE_FPS`, over the title's executable `image`.
 pub(crate) fn frame_rate(image: LoadedImage) {
-    let Ok(text) = std::env::var("RAVANA_FRAME_INTERVAL_MS") else {
+    let Some(text) = FRAME_INTERVAL_MS.get() else {
         return;
     };
-    let Some(interval) = rate::interval(&text) else {
+    let Some(interval) = rate::interval(text) else {
         tracing::warn!(target: "pace", "RAVANA_FRAME_INTERVAL_MS={text} is not a number of milliseconds between 0 and 1000; the game keeps its own pace");
         return;
     };
-    let title_fps = std::env::var("RAVANA_TITLE_FPS").ok();
-    let Some(rate) = rate::rate(interval, title_fps.as_deref()) else {
+    let Some(rate) = rate::rate(interval, TITLE_FPS.get()) else {
         tracing::info!(target: "pace", "RAVANA_TITLE_FPS leaves the game its own pace");
         return;
     };
-    let changed = change_rate(image.base_address(), image.size(), &RATE_SITES, rate);
+    let changed = change_rate(image.base_address(), image.size(), &SITES, rate);
     tracing::info!(
         target: "pace",
         interval_ms = interval,
         rate,
         changed,
-        of = RATE_SITES.len(),
+        of = SITES.len(),
         frame_us = rate::frame_us(rate),
         interval_us_at_60_hz = rate::interval_us(rate, 60),
         interval_us_at_120_hz = rate::interval_us(rate, 120),
@@ -153,10 +163,10 @@ pub(crate) fn rewrite_sites(base: usize, offsets: &[u64], avx2: bool) -> usize {
 /// The write sites `RAVANA_WRITE_SITES` lists for the title's executable
 /// `image`, rewritten.
 pub(crate) fn write_sites(image: LoadedImage) {
-    let Some(file) = std::env::var_os("RAVANA_WRITE_SITES") else {
+    let Some(file) = WRITE_SITES.get() else {
         return;
     };
-    let Ok(text) = std::fs::read_to_string(&file) else {
+    let Ok(text) = std::fs::read_to_string(file) else {
         return;
     };
     let Some((name, _)) = ravana_sys::process::module_at(image.base_address()) else {

@@ -6,6 +6,7 @@
 
 use std::ffi::c_void;
 
+use ravana_core::switches::Text;
 use ravana_core::{Console, Output};
 use ravana_title::output::{Patch, patches};
 use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
@@ -16,13 +17,13 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::image::LoadedImage;
 
+/// The output size the launcher asks for, by its key.
+static OUTPUT: Text = Text::new("RAVANA_OUTPUT");
+
 /// Gives the game in `image` the output the launcher asked for, on
 /// `console`, and logs what it makes.
 pub(crate) fn apply(image: LoadedImage, console: Console) {
-    let Some(output) = std::env::var("RAVANA_OUTPUT")
-        .ok()
-        .and_then(|value| value.parse::<Output>().ok())
-    else {
+    let Some(output) = OUTPUT.get().and_then(|value| value.parse::<Output>().ok()) else {
         return;
     };
     let Some((width, height)) = output.size() else {

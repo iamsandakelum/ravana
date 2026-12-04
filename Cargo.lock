@@ -514,6 +514,7 @@ version = "1.0.0"
 dependencies = [
  "blake3",
  "ravana-pe",
+ "ravana-title",
  "thiserror",
 ]
 
@@ -529,6 +530,7 @@ dependencies = [
 name = "ravana-platform"
 version = "1.0.0"
 dependencies = [
+ "ravana-audio",
  "ravana-core",
  "ravana-formats",
  "ravana-sys",

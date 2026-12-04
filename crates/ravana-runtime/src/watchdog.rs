@@ -12,6 +12,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
+use ravana_core::switches::{Flag, Rule};
+
 use crate::image::LoadedImage;
 
 /// Where the watchdog writes to address 0.
@@ -25,13 +27,16 @@ const TRAP_BYTES: [u8; 11] = [
 /// The byte whose bit 0 tells the watchdog's thread to quit.
 const QUIT: u32 = 0x71B_6340;
 
+/// Leaves the title's hang watchdog alone when `1`.
+static TITLE_WATCHDOG: Flag = Flag::new("RAVANA_TITLE_WATCHDOG", Rule::OnlyIfOne);
+
 /// How often the quit flag is set again.
 const EVERY: Duration = Duration::from_millis(500);
 
 /// Tells the watchdog of the game in `image` to quit, when the image is the
 /// build it was found in and the launcher has not asked to keep it.
 pub(crate) fn quiet(image: LoadedImage) {
-    if std::env::var_os("RAVANA_TITLE_WATCHDOG").is_some_and(|value| value == "1") {
+    if TITLE_WATCHDOG.on() {
         return;
     }
     let span = image.span();

@@ -10,6 +10,7 @@
 use std::ffi::c_void;
 use std::time::Duration;
 
+use ravana_core::switches::Text;
 use windows::Wdk::System::Threading::{NtQueryInformationThread, THREADINFOCLASS};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_FLAGS, GetThreadContext};
@@ -32,6 +33,9 @@ const MAX_THREADS: usize = 256;
 
 /// `ThreadBasicInformation`.
 const BASIC_INFORMATION: THREADINFOCLASS = THREADINFOCLASS(0);
+
+/// When to report every thread's stack: seconds from the start.
+static STACK_TIMES: Text = Text::new("RAVANA_STACKS");
 
 /// What Windows says of a thread in `ThreadBasicInformation`.
 #[repr(C)]
@@ -69,8 +73,7 @@ pub(crate) fn schedule_of(text: &str) -> Vec<Duration> {
 
 /// Starts the reports' timer when `RAVANA_STACKS` asks for some.
 pub(crate) fn schedule() {
-    let times =
-        std::env::var("RAVANA_STACKS").map_or_else(|_| Vec::new(), |text| schedule_of(&text));
+    let times = STACK_TIMES.get().map_or_else(Vec::new, schedule_of);
     if times.is_empty() {
         return;
     }

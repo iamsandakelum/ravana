@@ -11,6 +11,7 @@ authors.workspace = true
 [dependencies]
 blake3.workspace = true
 ravana-pe.workspace = true
+ravana-title.workspace = true
 thiserror.workspace = true
 
 [lints]

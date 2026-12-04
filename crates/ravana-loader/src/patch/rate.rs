@@ -1,58 +1,17 @@
 //! The frame-rate change (`RAVANA_FRAME_INTERVAL_MS`). Three reads in the
 //! known build's code give the title its own frame time, frame interval,
 //! limiter and shortest simulation step; each becomes the rate asked for,
-//! and the setting itself is left alone. No title bytes are kept here: a
-//! site is a length and the BLAKE3 hash of its stock bytes.
+//! and the setting itself is left alone. The sites are the title's own
+//! table (`ravana_title::frame_rate`): a length and the BLAKE3 hash of the
+//! stock bytes each, no title bytes.
+
+pub use ravana_title::frame_rate::{RateSite, SiteKind};
 
 /// The longest frame interval, in milliseconds.
 const LONGEST_MS: f64 = 1000.0;
 
 /// The fastest rate.
 const FASTEST: u32 = 1000;
-
-/// What a site reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SiteKind {
-    /// A load of the frame-rate setting from the title's settings.
-    SettingLoad,
-    /// The read of the shortest simulation step's rate.
-    SimulationRate,
-}
-
-/// One site of a build.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RateSite {
-    /// Its RVA.
-    pub rva: u32,
-    /// What it reads.
-    pub kind: SiteKind,
-    /// How many bytes its hash covers.
-    pub length: usize,
-    /// The BLAKE3 hash of its stock bytes, in lowercase hex.
-    pub hash: &'static str,
-}
-
-/// The known build's three sites.
-pub const RATE_SITES: [RateSite; 3] = [
-    RateSite {
-        rva: 0x1e0_fc62,
-        kind: SiteKind::SettingLoad,
-        length: 56,
-        hash: "cd1788fdbef9991dd4f69d96f68c438bd9b739b149e532c4839db140f95ad6e7",
-    },
-    RateSite {
-        rva: 0x224_359a,
-        kind: SiteKind::SettingLoad,
-        length: 58,
-        hash: "dbf806417dd47b8d671825844b93516843e04d5c43cc3bc157cd473d9b905e50",
-    },
-    RateSite {
-        rva: 0x224_1fdb,
-        kind: SiteKind::SimulationRate,
-        length: 25,
-        hash: "8f23569c5501b2bf3c68aab953ce563647a47e6d2c872e4273b51a9d7f2365f1",
-    },
-];
 
 /// Why a site is left as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
