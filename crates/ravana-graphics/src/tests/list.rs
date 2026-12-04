@@ -9,13 +9,24 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::{GUID, Interface};
 
 use super::{ask, method};
+use crate::list::barrier::{
+    ALIASING, BEGIN_ONLY, Named, Plan, TRANSITION, TitleBarrier, UNORDERED, plan,
+};
+use crate::list::host::Deferred;
 use crate::list::methods::{in_layout, newer_only, slot};
 use crate::list::object::{
     QueryHeapDescription, create_allocator, create_query_heap, make_list, uploads,
 };
+use crate::list::query::{
+    BINARY_OCCLUSION, OCCLUSION, PIPELINE_STATISTICS, SAMPLES, TIMESTAMP, result, writes,
+};
+use crate::list::record::{
+    LINE_LOOP, QUAD_STRIP, QUADS, RECTANGLE_LIST, TRIANGLE_FAN, TRIANGLE_LIST, host_topology,
+};
 use crate::list::upload::{self, ARENA, BLOCK, free_run};
 use crate::list::wait::{ValueWait, compares};
 use crate::object::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, S_FALSE, S_OK};
+use crate::queue::values::Written;
 
 /// The console's List6 id, the one the title asks for.
 const LIST_6: GUID = GUID::from_u128(0xc382_7890_4024_474c_98cf_645b_51dc_4874);
@@ -234,4 +245,125 @@ fn value_waits_meet_as_asked() {
     assert!(!wait(at, 3, 9, true).met());
     assert!(wait(at, 3, 0x0000_0007_0000_0009, false).met());
     assert!(!wait(at, 5, 9, false).met());
+}
+
+/// Spec 06 3.5's topologies: a rectangle list is drawn as a triangle
+/// list, fans, line loops, quads and quad strips too, said; the PC's own
+/// topologies pass as they are.
+#[test]
+fn topologies_on_the_pc() {
+    assert_eq!(host_topology(RECTANGLE_LIST), (TRIANGLE_LIST, false));
+    for odd in [TRIANGLE_FAN, LINE_LOOP, QUADS, QUAD_STRIP] {
+        assert_eq!(host_topology(odd), (TRIANGLE_LIST, true));
+    }
+    for same in [1, 2, 3, 4, 5, 11, 40] {
+        assert_eq!(host_topology(same), (same, false));
+    }
+}
+
+/// Spec 06 3.13's barriers while no resource has a PC copy: a barrier
+/// naming a buffer, even a transition's first half, or an
+/// unordered-access barrier naming nothing waits for every unordered
+/// access; aliasing between nothing and nothing stays; a texture is
+/// dropped and said; aliasing naming a buffer and unknown kinds give
+/// nothing.
+#[test]
+fn barriers_on_the_pc() {
+    let named = |resource: usize| match resource {
+        0 => Named::Nothing,
+        0x40 => Named::Buffer,
+        _ => Named::Texture,
+    };
+    let barrier = |kind, flags, resource, after| TitleBarrier {
+        kind,
+        flags,
+        resource,
+        after,
+        rest: 0,
+    };
+    let access = Plan {
+        every_access: true,
+        ..Plan::default()
+    };
+    let texture = Plan {
+        texture: true,
+        ..Plan::default()
+    };
+    assert_eq!(plan(&[], named), Plan::default());
+    assert_eq!(plan(&[barrier(TRANSITION, 0, 0x40, 0)], named), access);
+    assert_eq!(
+        plan(&[barrier(TRANSITION, BEGIN_ONLY, 0x40, 0)], named),
+        access
+    );
+    assert_eq!(plan(&[barrier(TRANSITION, 0, 0x80, 0)], named), texture);
+    assert_eq!(
+        plan(&[barrier(TRANSITION, BEGIN_ONLY, 0x80, 0)], named),
+        Plan::default()
+    );
+    assert_eq!(plan(&[barrier(TRANSITION, 2, 0x80, 0)], named), texture);
+    assert_eq!(plan(&[barrier(UNORDERED, 0, 0, 0)], named), access);
+    assert_eq!(plan(&[barrier(UNORDERED, 0, 0x40, 0)], named), access);
+    assert_eq!(plan(&[barrier(UNORDERED, 0, 0x80, 0)], named), texture);
+    let aliasing = Plan {
+        any_aliasing: true,
+        ..Plan::default()
+    };
+    assert_eq!(plan(&[barrier(ALIASING, 0, 0, 0)], named), aliasing);
+    assert_eq!(
+        plan(&[barrier(ALIASING, 0, 0x40, 0)], named),
+        Plan::default()
+    );
+    assert_eq!(plan(&[barrier(ALIASING, 0, 0, 0x80)], named), texture);
+    assert_eq!(plan(&[barrier(5, 0, 0x40, 0)], named), Plan::default());
+    let all = [
+        barrier(ALIASING, 0, 0, 0),
+        barrier(TRANSITION, 0, 0x80, 0),
+        barrier(TRANSITION, 0, 0x40, 0),
+    ];
+    let expected = Plan {
+        every_access: true,
+        any_aliasing: true,
+        texture: true,
+    };
+    assert_eq!(plan(&all, named), expected);
+}
+
+/// Spec 06 3.16's results and case 8.5 with values of its own: each kind
+/// gives its bytes and first value, the rest zeros, from the offset; an
+/// offset near the end of the address space or results past the buffer
+/// give nothing.
+#[test]
+fn query_results() {
+    assert_eq!(result(OCCLUSION), (8, Written::Plain(SAMPLES)));
+    assert_eq!(result(BINARY_OCCLUSION), (8, Written::Plain(1)));
+    assert_eq!(result(TIMESTAMP), (8, Written::GpuClock));
+    assert_eq!(result(PIPELINE_STATISTICS), (88, Written::Plain(0)));
+    assert_eq!(result(6), (16, Written::Plain(0)));
+    let occluded = writes(0x7000, 48, OCCLUSION, 3, 24);
+    let places: Vec<usize> = occluded.iter().map(|write| write.address).collect();
+    assert_eq!(places, [0x7018, 0x7020, 0x7028]);
+    assert!(
+        occluded
+            .iter()
+            .all(|write| write.bytes == 8 && write.written == Written::Plain(SAMPLES))
+    );
+    let statistics = writes(0x7000, 200, PIPELINE_STATISTICS, 2, 0);
+    assert_eq!(statistics.len(), 22);
+    assert!(
+        statistics
+            .iter()
+            .all(|write| write.written == Written::Plain(0))
+    );
+    assert_eq!(statistics[11].address, 0x7058);
+    let other = writes(0x7000, 32, 7, 2, 0);
+    assert_eq!(other.len(), 4);
+    assert_eq!(writes(0x7000, 48, OCCLUSION, 4, 24), [] as [Deferred; 0]);
+    assert_eq!(
+        writes(0x7000, 128, PIPELINE_STATISTICS, 3, u64::MAX - 4),
+        [] as [Deferred; 0]
+    );
+    assert_eq!(
+        writes(u64::MAX - 16, 64, OCCLUSION, 1, 32),
+        [] as [Deferred; 0]
+    );
 }

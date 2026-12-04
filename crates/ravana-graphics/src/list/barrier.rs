@@ -1,0 +1,246 @@
+//! Barriers and pipeline syncs. The title's barriers come in the PC's
+//! 32-byte layout. A barrier naming a buffer, or an unordered-access
+//! barrier naming nothing, comes to a wait for every unordered access, as
+//! the title's buffer barriers order its compute passes; an aliasing
+//! barrier between nothing and nothing stays one. A barrier naming a
+//! texture moves its PC copy, which is not written yet: it is dropped,
+//! said once. Pipeline syncs and enhanced barrier groups wait for every
+//! unordered access; the groups are not read.
+
+use std::ffi::c_void;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER,
+};
+
+use super::host::HostList;
+use super::object::List;
+use crate::object::Object;
+use crate::resource::objects::Resource;
+
+/// A transition.
+pub const TRANSITION: u32 = 0;
+
+/// An aliasing barrier.
+pub const ALIASING: u32 = 1;
+
+/// An unordered-access barrier.
+pub const UNORDERED: u32 = 2;
+
+/// The flag of a transition's first half alone.
+pub const BEGIN_ONLY: u32 = 1;
+
+/// Whether a barrier naming a texture was said.
+static TEXTURE_SAID: AtomicBool = AtomicBool::new(false);
+
+/// A barrier as the title lays it out, the PC's 32 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TitleBarrier {
+    /// Transition 0, aliasing 1, unordered access 2.
+    pub kind: u32,
+    /// 1 for a transition's first half alone, 2 for its second.
+    pub flags: u32,
+    /// The resource; for aliasing, the one before.
+    pub resource: usize,
+    /// For aliasing, the resource after; for a transition, its subresource
+    /// and the state before.
+    pub after: usize,
+    /// For a transition, the state after.
+    pub rest: u64,
+}
+
+/// What a resource a barrier names is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Named {
+    /// No resource.
+    Nothing,
+    /// A buffer.
+    Buffer,
+    /// A texture.
+    Texture,
+}
+
+/// What a call's barriers come to on the PC.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// A wait for every unordered access.
+    pub every_access: bool,
+    /// An aliasing barrier between any resources.
+    pub any_aliasing: bool,
+    /// Whether a barrier named a texture, dropped while its PC copy is
+    /// not written.
+    pub texture: bool,
+}
+
+/// What `barriers` come to, `named` telling what each resource is.
+pub fn plan(barriers: &[TitleBarrier], named: impl Fn(usize) -> Named) -> Plan {
+    let mut plan = Plan::default();
+    for barrier in barriers {
+        match barrier.kind {
+            TRANSITION => match named(barrier.resource) {
+                Named::Buffer => plan.every_access = true,
+                Named::Texture if barrier.flags & BEGIN_ONLY == 0 => plan.texture = true,
+                Named::Texture | Named::Nothing => {}
+            },
+            ALIASING => match (named(barrier.resource), named(barrier.after)) {
+                (Named::Nothing, Named::Nothing) => plan.any_aliasing = true,
+                (Named::Texture, _) | (_, Named::Texture) => plan.texture = true,
+                _ => {}
+            },
+            UNORDERED => match named(barrier.resource) {
+                Named::Nothing | Named::Buffer => plan.every_access = true,
+                Named::Texture => plan.texture = true,
+            },
+            _ => {}
+        }
+    }
+    plan
+}
+
+/// What the title resource at `resource` is.
+///
+/// # Safety
+///
+/// `resource` is 0 or a live resource.
+unsafe fn named(resource: usize) -> Named {
+    if resource == 0 {
+        return Named::Nothing;
+    }
+    let resource =
+        unsafe { Object::<Resource>::state(std::ptr::with_exposed_provenance(resource)) };
+    if resource.is_buffer() {
+        Named::Buffer
+    } else {
+        Named::Texture
+    }
+}
+
+/// A wait for every unordered access.
+fn every_access() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+/// An aliasing barrier between any resources.
+fn any_aliasing() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: ManuallyDrop::new(None),
+                pResourceAfter: ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+/// Records what `plan` comes to on `host` in one call, if anything.
+fn record(host: &HostList, plan: Plan) {
+    let barriers = match (plan.any_aliasing, plan.every_access) {
+        (true, true) => vec![any_aliasing(), every_access()],
+        (true, false) => vec![any_aliasing()],
+        (false, true) => vec![every_access()],
+        (false, false) => return,
+    };
+    unsafe { host.list().ResourceBarrier(&barriers) };
+}
+
+/// A wait for every unordered access on the PC list of the list at
+/// `this`, as a title call; nothing without a PC list.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn wait_for_every_access(this: *mut c_void) {
+    let list = unsafe { Object::<List>::state(this) };
+    let mut fields = list.lock();
+    if let Some(host) = fields.host.as_mut() {
+        host.title_call();
+        record(
+            host,
+            Plan {
+                every_access: true,
+                ..Plan::default()
+            },
+        );
+    }
+}
+
+/// `ResourceBarrier(count, barriers)`: 0, the console's actions; with a
+/// PC list, the barriers as [`plan`] has them, in one call.
+///
+/// # Safety
+///
+/// `this` is a live list; `barriers` is null or `count` barriers, each
+/// naming 0 or live resources.
+pub unsafe extern "system" fn resource_barrier(
+    this: *mut c_void,
+    count: u32,
+    barriers: *const TitleBarrier,
+) -> u32 {
+    if barriers.is_null() {
+        return 0;
+    }
+    let list = unsafe { Object::<List>::state(this) };
+    let mut fields = list.lock();
+    let Some(host) = fields.host.as_mut() else {
+        return 0;
+    };
+    host.title_call();
+    let length = usize::try_from(count).unwrap_or(0);
+    let given = unsafe { std::slice::from_raw_parts(barriers, length) };
+    let plan = plan(given, |resource| unsafe { named(resource) });
+    if plan.texture && !TEXTURE_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", "a barrier names a texture, whose PC copy is not written yet: it is dropped");
+    }
+    record(host, plan);
+    0
+}
+
+/// `SyncTopOfPipeX` and `SyncBottomOfPipeX(flags, control, address,
+/// size)`: 0; with a PC list, a wait for every unordered access, as what
+/// shaders wrote is waited for here.
+///
+/// # Safety
+///
+/// `this` is a live list.
+pub unsafe extern "system" fn sync(
+    this: *mut c_void,
+    _flags: u32,
+    _control: u32,
+    _address: u64,
+    _size: u64,
+) -> u32 {
+    unsafe { wait_for_every_access(this) };
+    0
+}
+
+/// `Barrier(group count, groups)`, the enhanced barriers: with groups and
+/// a PC list, a wait for every unordered access; the groups are not read,
+/// as every PC use of a texture moves its copy to the state it needs.
+///
+/// # Safety
+///
+/// `this` is a live list.
+pub unsafe extern "system" fn barrier_groups(
+    this: *mut c_void,
+    count: u32,
+    _groups: *const c_void,
+) {
+    if count > 0 {
+        unsafe { wait_for_every_access(this) };
+    }
+}

@@ -77,7 +77,7 @@ impl Run {
 fn swap_out(current: &mut Option<HostList>, host: &Host) -> Option<HostList> {
     let held = current.as_mut()?;
     let mut fresh = HostList::fresh(host).ok()?;
-    fresh.leave_open();
+    fresh.leave_open().ok()?;
     let mut taken = std::mem::replace(held, fresh);
     if taken.is_left_open() && taken.close().is_err() {
         return None;

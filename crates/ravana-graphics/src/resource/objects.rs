@@ -236,6 +236,18 @@ impl Resource {
         self.clear
     }
 
+    /// Whether it is a buffer.
+    pub fn is_buffer(&self) -> bool {
+        self.description.dimension == BUFFER
+    }
+
+    /// A buffer's memory: the title address it starts at and its bytes;
+    /// `None` for a texture.
+    pub fn buffer_memory(&self) -> Option<(u64, u64)> {
+        self.is_buffer()
+            .then(|| (self.address(), self.description.width))
+    }
+
     /// The title address its memory starts at.
     fn address(&self) -> u64 {
         match self.backing {

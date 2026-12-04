@@ -4,9 +4,15 @@
 //! 59 on two further, and three methods of its own. Recording methods come
 //! with the host lists they record into; until then they stay unwritten.
 
+use super::barrier::{barrier_groups, resource_barrier, sync};
 use super::object::{
     Allocator, List, QueryHeap, allocate, close, driver_hint, get_type, nothing, reset, wait_32,
     wait_64, write_32, write_64,
+};
+use super::query::resolve;
+use super::record::{
+    set_blend_factor, set_depth_bounds, set_scissors, set_stencil_reference, set_topology,
+    set_viewports,
 };
 use crate::object::{self, Kind, S_OK, SLOTS, Table, unwritten_slots};
 
@@ -26,22 +32,42 @@ pub mod slot {
     pub const CLOSE: usize = 9;
     /// `Reset`.
     pub const RESET: usize = 10;
+    /// `IASetPrimitiveTopology`.
+    pub const TOPOLOGY: usize = 20;
+    /// `RSSetViewports`.
+    pub const VIEWPORTS: usize = 21;
+    /// `RSSetScissorRects`.
+    pub const SCISSORS: usize = 22;
+    /// `OMSetBlendFactor`.
+    pub const BLEND_FACTOR: usize = 23;
+    /// `OMSetStencilRef`.
+    pub const STENCIL_REFERENCE: usize = 24;
+    /// `ResourceBarrier`.
+    pub const RESOURCE_BARRIER: usize = 26;
     /// `BeginQuery`.
     pub const BEGIN_QUERY: usize = 28;
     /// `EndQuery`.
     pub const END_QUERY: usize = 29;
+    /// `ResolveQueryData`.
+    pub const RESOLVE_QUERY_DATA: usize = 30;
     /// `SetComputeRootSignature`.
     pub const SET_COMPUTE_ROOT_SIGNATURE: usize = 33;
     /// `SetGraphicsRootSignature`.
     pub const SET_GRAPHICS_ROOT_SIGNATURE: usize = 34;
     /// `ExecuteIndirect`, the first slot the newer layout moves.
     pub const EXECUTE_INDIRECT: usize = 59;
+    /// `OMSetDepthBoundsX`.
+    pub const DEPTH_BOUNDS: usize = 68;
     /// `SetPixelShaderDepthForceZOrderX`.
     pub const DEPTH_FORCE_Z_ORDER: usize = 73;
     /// `DriverHintX`.
     pub const DRIVER_HINT: usize = 99;
     /// The shading rate.
     pub const SHADING_RATE: usize = 124;
+    /// `SyncTopOfPipeX`.
+    pub const SYNC_TOP: usize = 129;
+    /// `SyncBottomOfPipeX`.
+    pub const SYNC_BOTTOM: usize = 130;
     /// `ResetX`.
     pub const RESET_X: usize = 137;
     /// `Write32BitValueBottomOfPipeX`.
@@ -113,13 +139,23 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[slot::GET_TYPE] = get_type as *const ();
     slots[slot::CLOSE] = close as *const ();
     slots[slot::RESET] = reset as *const ();
+    slots[slot::TOPOLOGY] = set_topology as *const ();
+    slots[slot::VIEWPORTS] = set_viewports as *const ();
+    slots[slot::SCISSORS] = set_scissors as *const ();
+    slots[slot::BLEND_FACTOR] = set_blend_factor as *const ();
+    slots[slot::STENCIL_REFERENCE] = set_stencil_reference as *const ();
+    slots[slot::RESOURCE_BARRIER] = resource_barrier as *const ();
     slots[slot::BEGIN_QUERY] = nothing as *const ();
     slots[slot::END_QUERY] = nothing as *const ();
+    slots[slot::RESOLVE_QUERY_DATA] = resolve as *const ();
     slots[slot::SET_COMPUTE_ROOT_SIGNATURE] = nothing as *const ();
     slots[slot::SET_GRAPHICS_ROOT_SIGNATURE] = nothing as *const ();
+    slots[in_layout(slot::DEPTH_BOUNDS, newer)] = set_depth_bounds as *const ();
     slots[in_layout(slot::DEPTH_FORCE_Z_ORDER, newer)] = nothing as *const ();
     slots[in_layout(slot::DRIVER_HINT, newer)] = driver_hint as *const ();
     slots[in_layout(slot::SHADING_RATE, newer)] = nothing as *const ();
+    slots[in_layout(slot::SYNC_TOP, newer)] = sync as *const ();
+    slots[in_layout(slot::SYNC_BOTTOM, newer)] = sync as *const ();
     slots[in_layout(slot::RESET_X, newer)] = reset as *const ();
     slots[in_layout(slot::WRITE_32, newer)] = write_32 as *const ();
     slots[in_layout(slot::WRITE_64, newer)] = write_64 as *const ();
@@ -127,6 +163,7 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[in_layout(slot::WAIT_64, newer)] = wait_64 as *const ();
     if newer {
         slots[newer_only::STATE_FLUSH_HELPER] = nothing as *const ();
+        slots[newer_only::BARRIER] = barrier_groups as *const ();
         slots[newer_only::ALLOCATE] = allocate as *const ();
     }
     slots

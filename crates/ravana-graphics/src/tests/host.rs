@@ -359,3 +359,161 @@ fn the_host_device_runs_title_lists_in_parts() {
     assert_eq!(release(queue), 0);
     assert_eq!(release(fence), 0);
 }
+
+/// `ResolveQueryData(heap, kind, first, count, buffer, offset)`.
+type Resolve = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void, u64);
+
+/// A buffer resource of `width` bytes over the title memory at `base`.
+fn buffer_at(base: u64, width: u64) -> *mut c_void {
+    let description = crate::resource::formats::ResourceDescription {
+        dimension: 1,
+        width,
+        height: 1,
+        depth_or_array: 1,
+        mips: 1,
+        samples: 1,
+        layout: 1,
+        ..crate::resource::formats::ResourceDescription::default()
+    };
+    let id = ID3D12Resource::IID;
+    let mut buffer = std::ptr::null_mut();
+    let made = unsafe {
+        crate::resource::objects::create_at(
+            std::ptr::null_mut(),
+            base,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &raw const id,
+            &raw mut buffer,
+        )
+    };
+    assert_eq!(made, 0);
+    buffer
+}
+
+/// Sets topology, a viewport, a scissor, the default blend factor, a
+/// stencil reference and depth bounds on the newer-layout list at
+/// `list`, then waits for every unordered access three ways, one
+/// barrier naming the buffer at `buffer`.
+fn set_state_and_wait(list: *mut c_void, buffer: *mut c_void) {
+    let slot = |old| crate::list::methods::in_layout(old, true) * 8;
+    let topology: unsafe extern "system" fn(*mut c_void, u32) =
+        unsafe { super::method(list, slot(crate::list::methods::slot::TOPOLOGY)) };
+    let viewports: unsafe extern "system" fn(*mut c_void, u32, *const [f32; 6]) =
+        unsafe { super::method(list, slot(crate::list::methods::slot::VIEWPORTS)) };
+    let scissors: unsafe extern "system" fn(*mut c_void, u32, *const [i32; 4]) =
+        unsafe { super::method(list, slot(crate::list::methods::slot::SCISSORS)) };
+    let blend: unsafe extern "system" fn(*mut c_void, *const [f32; 4]) =
+        unsafe { super::method(list, slot(crate::list::methods::slot::BLEND_FACTOR)) };
+    let stencil: unsafe extern "system" fn(*mut c_void, u32) =
+        unsafe { super::method(list, slot(crate::list::methods::slot::STENCIL_REFERENCE)) };
+    let bounds: unsafe extern "system" fn(*mut c_void, f32, f32) =
+        unsafe { super::method(list, slot(crate::list::methods::slot::DEPTH_BOUNDS)) };
+    let barrier: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *const crate::list::barrier::TitleBarrier,
+    ) -> u32 = unsafe { super::method(list, slot(crate::list::methods::slot::RESOURCE_BARRIER)) };
+    let sync: unsafe extern "system" fn(*mut c_void, u32, u32, u64, u64) -> u32 =
+        unsafe { super::method(list, slot(crate::list::methods::slot::SYNC_BOTTOM)) };
+    let groups: unsafe extern "system" fn(*mut c_void, u32, *const c_void) =
+        unsafe { super::method(list, crate::list::methods::newer_only::BARRIER * 8) };
+    let viewport = [0.0_f32, 0.0, 640.0, 360.0, 0.0, 1.0];
+    let scissor = [0_i32, 0, 640, 360];
+    let barriers = [
+        crate::list::barrier::TitleBarrier {
+            kind: crate::list::barrier::UNORDERED,
+            ..Default::default()
+        },
+        crate::list::barrier::TitleBarrier {
+            kind: crate::list::barrier::TRANSITION,
+            resource: buffer.addr(),
+            ..Default::default()
+        },
+    ];
+    unsafe { topology(list, crate::list::record::RECTANGLE_LIST) };
+    unsafe { viewports(list, 1, &raw const viewport) };
+    unsafe { scissors(list, 1, &raw const scissor) };
+    unsafe { blend(list, std::ptr::null()) };
+    unsafe { stencil(list, 3) };
+    unsafe { bounds(list, 0.25, 0.75) };
+    assert_eq!(unsafe { barrier(list, 2, barriers.as_ptr()) }, 0);
+    assert_eq!(unsafe { sync(list, 0, 0, 0, 0) }, 0);
+    unsafe { groups(list, 1, std::ptr::null()) };
+}
+
+/// Spec 06 3.5, 3.13 and 3.16 on the card: a list sets its state, waits
+/// for every unordered access, resolves queries into a buffer, is cut at
+/// a wait, its next PC list given the state again, and resolves one more;
+/// it closes with nothing refused. Submitted, the part before the wait
+/// leaves an occlusion query's samples and a timestamp in the buffer; the
+/// binary query behind the wait lands once the value waited for is
+/// written and a fence signalled.
+#[test]
+fn the_host_device_records_state_barriers_and_queries() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    if crate::host::host().is_none() {
+        return;
+    }
+    let mut memory = [0x5A5A_5A5A_5A5A_5A5A_u64; 24];
+    let at = memory.as_mut_ptr();
+    let buffer = buffer_at(at.expose_provenance() as u64, 192);
+    let mut gate = [0_u64; 1];
+    let gate_at = gate.as_mut_ptr();
+    let null = std::ptr::null_mut::<c_void>();
+    let mut queue = null;
+    let queue_id = windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue::IID;
+    let description = crate::queue::Description::default();
+    let made =
+        unsafe { crate::queue::make(description, true, &raw const queue_id, &raw mut queue) };
+    assert_eq!(made, 0);
+    let mut list = null;
+    let list_id = ID3D12GraphicsCommandList::IID;
+    let made =
+        unsafe { crate::list::object::make_list(0, true, &raw const list_id, &raw mut list) };
+    assert_eq!(made, 0);
+    let slot = |old| crate::list::methods::in_layout(old, true) * 8;
+
+    let resolve: Resolve =
+        unsafe { super::method(list, slot(crate::list::methods::slot::RESOLVE_QUERY_DATA)) };
+    let wait: unsafe extern "system" fn(*mut c_void, u64, u32, u64) -> i32 =
+        unsafe { super::method(list, slot(crate::list::methods::slot::WAIT_64)) };
+    let close: unsafe extern "system" fn(*mut c_void) -> i32 =
+        unsafe { super::method(list, slot(crate::list::methods::slot::CLOSE)) };
+    set_state_and_wait(list, buffer);
+    unsafe { resolve(list, null, crate::list::query::OCCLUSION, 9, 2, buffer, 16) };
+    unsafe { resolve(list, null, crate::list::query::TIMESTAMP, 0, 1, buffer, 64) };
+    let gate_address = gate_at.expose_provenance() as u64;
+    assert_eq!(unsafe { wait(list, gate_address, 7, 1) }, 0);
+    let binary = crate::list::query::BINARY_OCCLUSION;
+    unsafe { resolve(list, null, binary, 0, 1, buffer, 128) };
+    assert_eq!(unsafe { close(list) }, 0);
+    let execute: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) =
+        unsafe { super::method(queue, 0x50) };
+    unsafe { execute(queue, 1, &raw const list) };
+    let read = |index: usize| unsafe { at.wrapping_add(index).read_volatile() };
+    let samples = crate::list::query::SAMPLES;
+    assert_eq!((read(2), read(3)), (samples, samples));
+    assert_ne!(read(8), 0x5A5A_5A5A_5A5A_5A5A);
+    assert_eq!(read(16), 0x5A5A_5A5A_5A5A_5A5A);
+    unsafe { gate_at.write_volatile(1) };
+    let mut fence = null;
+    let fence_id = ID3D12Fence::IID;
+    let made = unsafe { crate::fence::create(null, 0, 0, &raw const fence_id, &raw mut fence) };
+    assert_eq!(made, 0);
+    let signal: unsafe extern "system" fn(*mut c_void, u64) -> i32 =
+        unsafe { super::method(fence, 0x50) };
+    unsafe { signal(fence, 1) };
+    assert_eq!(read(16), 1);
+    let release = |object: *mut c_void| {
+        let call: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { super::method(object, 0x10) };
+        unsafe { call(object) }
+    };
+    assert_eq!(release(list), 0);
+    assert_eq!(release(queue), 0);
+    assert_eq!(release(fence), 0);
+    assert_eq!(release(buffer), 0);
+}

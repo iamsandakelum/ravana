@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1_1, D3D_SHADER_MODEL_6_6,
     D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK, D3D12_COMMAND_LIST_TYPE_DIRECT,
-    D3D12_COMMAND_QUEUE_DESC, D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    D3D12_COMMAND_QUEUE_DESC, D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_D3D12_OPTIONS2,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS2,
     D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D12_FENCE_FLAG_NONE,
     D3D12_MEASUREMENTS_ACTION_KEEP_ALL, D3D12_ROOT_SIGNATURE_DESC1,
     D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
@@ -92,6 +93,8 @@ pub struct Host {
     vendor: u32,
     /// The least and most lanes its waves have.
     waves: (u32, u32),
+    /// Whether it tests depth bounds.
+    depth_bounds: bool,
     /// The view limit.
     views: ViewLimit,
     /// What waits for the card's mappings.
@@ -134,6 +137,11 @@ impl Host {
     /// What waits for the card's mappings.
     pub fn mapped(&self) -> &MappedWait {
         &self.mapped
+    }
+
+    /// Whether the card tests depth bounds.
+    pub fn depth_bounds(&self) -> bool {
+        self.depth_bounds
     }
 
     /// What the translator is told of the card: its widest wave, the float
@@ -230,6 +238,7 @@ impl Host {
         fit(&device)?;
         background(&device);
         let waves = waves(&device);
+        let depth_bounds = depth_bounds(&device);
         let vendor = description
             .as_ref()
             .map_or(0, |description| description.VendorId);
@@ -257,6 +266,7 @@ impl Host {
             software,
             vendor,
             waves,
+            depth_bounds,
             views,
             mapped: MappedWait::default(),
             submit_fence,
@@ -396,6 +406,15 @@ fn waves(device: &ID3D12Device) -> (u32, u32) {
         Ok(()) => (data.WaveLaneCountMin, data.WaveLaneCountMax),
         Err(_) => (0, 0),
     }
+}
+
+/// Whether `device` tests depth bounds; not when it does not say.
+fn depth_bounds(device: &ID3D12Device) -> bool {
+    let mut data = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
+    let size = u32::try_from(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS2>()).unwrap_or(0);
+    let pointer = (&raw mut data).cast::<c_void>();
+    unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, pointer, size) }
+        .is_ok_and(|()| data.DepthBoundsTestSupported.as_bool())
 }
 
 /// The float forms a card of `vendor` with `waves` takes: an RDNA card's
