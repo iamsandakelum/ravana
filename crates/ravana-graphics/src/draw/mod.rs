@@ -5,7 +5,8 @@
 //! made afresh, indirect layouts with their command signatures, and the
 //! clamp that bounds indirect arguments on the card, the user data a
 //! stage is given, the binder that sets them, render targets, and the
-//! draws and dispatches run on the card through them.
+//! draws and dispatches run on the card through them, and the scratch
+//! memory of PC lists the processor fills.
 
 pub mod binder;
 pub mod buffers;
@@ -15,6 +16,7 @@ pub mod indirect;
 pub mod plan;
 pub mod primitive;
 pub mod run;
+pub mod scratch;
 pub mod tables;
 pub mod targets;
 pub mod words;

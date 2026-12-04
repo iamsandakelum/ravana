@@ -43,7 +43,6 @@ use crate::list::host::HostList;
 use crate::list::object::{List, ListState};
 use crate::list::record::RECTANGLE_LIST;
 use crate::list::state::DrawState;
-use crate::memory::factory::{self, Kind};
 use crate::memory::table;
 use crate::object::Object;
 use crate::pipeline::Pipeline;
@@ -204,6 +203,17 @@ impl CardHeaps<'_> {
 impl Copies for CardHeaps<'_> {
     fn find(&mut self, address: u64, length: u64) -> Option<(u64, u64)> {
         self.list.find(self.host, address, length)
+    }
+
+    fn locate(&mut self, address: u64) -> Option<(u64, u64)> {
+        let copy = table::find(self.host, address, 1)?;
+        let gpu = copy.gpu_at(address)?;
+        let (start, bytes) = copy.range();
+        Some((gpu, (start + bytes).checked_sub(address)?))
+    }
+
+    fn fill(&mut self, address: u64, length: u64) -> Option<u64> {
+        self.list.fill(self.host, address, length)
     }
 }
 
@@ -448,9 +458,10 @@ unsafe fn run(
 /// `first_vertex`, `instances` times from `first_instance`, by a pipeline
 /// `made` without the stage completing them, spec 06 3.7.1: for each
 /// vertex slot its inputs read per vertex, the rectangles' vertices are
-/// expanded into upload memory the list holds when it is submitted, six
-/// vertices to a rectangle, and bound there; false, said once, when a
-/// slot has no address or stride or its buffer is too short.
+/// expanded into the list's scratch when it is submitted, six vertices to
+/// a rectangle, and bound there; false, said once, when a slot has no
+/// address or stride or its buffer is too short, and false when there is
+/// no scratch.
 fn expand_rectangles(
     pc: &mut HostList,
     state: &DrawState,
@@ -486,7 +497,7 @@ fn expand_rectangles(
             return refuse_rectangles();
         }
         let bytes = u64::from(rectangles) * 6 * stride;
-        let Some(buffer) = factory::make(host, Kind::Upload, bytes.max(1)) else {
+        let Some(piece) = pc.scratch.take(host, bytes) else {
             return false;
         };
         let (Ok(stride_bytes), Ok(count)) = (usize::try_from(stride), usize::try_from(rectangles))
@@ -495,18 +506,17 @@ fn expand_rectangles(
         };
         pc.defer_expand(Expansion {
             from: address + u64::from(first_vertex) * stride,
-            into: buffer.cpu,
+            into: piece.cpu,
             stride: stride_bytes,
             rectangles: count,
             elements,
         });
         let expanded = D3D12_VERTEX_BUFFER_VIEW {
-            BufferLocation: buffer.gpu,
+            BufferLocation: piece.gpu,
             SizeInBytes: u32::try_from(bytes).unwrap_or(u32::MAX),
             StrideInBytes: view[3],
         };
         unsafe { pc.list().IASetVertexBuffers(slot, Some(&[expanded])) };
-        pc.hold(buffer);
     }
     unsafe {
         pc.list()

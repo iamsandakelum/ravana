@@ -61,13 +61,29 @@ impl Copies for Slots {
     fn find(&mut self, address: u64, length: u64) -> Option<(u64, u64)> {
         One.find(address, length)
     }
+
+    fn locate(&mut self, address: u64) -> Option<(u64, u64)> {
+        One.locate(address)
+    }
+
+    fn fill(&mut self, address: u64, length: u64) -> Option<u64> {
+        One.fill(address, length)
+    }
 }
 
 impl Copies for One {
     fn find(&mut self, address: u64, _length: u64) -> Option<(u64, u64)> {
+        self.locate(address)
+    }
+
+    fn locate(&mut self, address: u64) -> Option<(u64, u64)> {
         (0x1000..0x9000)
             .contains(&address)
             .then(|| (0x7000_0000 + address - 0x1000, 0x9000 - address))
+    }
+
+    fn fill(&mut self, _address: u64, _length: u64) -> Option<u64> {
+        Some(0x5000_0000)
     }
 }
 
