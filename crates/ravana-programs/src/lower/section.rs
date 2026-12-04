@@ -14,9 +14,9 @@
 //! prefix sum, as the host wave's operations, and a sum of 16-bit floats
 //! as the console's balanced tree in lane order;
 //! the two host waves of a console wave of 64 exchange theirs, a mesh
-//! program's, which takes only minima and maxima, through two dwords of
-//! the memory its group shares where every thread of the group runs the
-//! section's block once. A lane read after the section of a lane holding
+//! program's, which takes only minima and maxima, at a meeting of the two
+//! on their own where every lane of the console wave runs the section's
+//! block. A lane read after the section of a lane holding
 //! the whole reduction takes it. A compute program's section the run does
 //! not follow, in a block every lane runs, is lowered as it is.
 
@@ -230,9 +230,6 @@ enum Shape {
 struct Made {
     /// Each term's masked value, by its place among the run's terms.
     terms: FastMap<usize, dxil::Value>,
-    /// Whether a mesh program's section has exchanged its halves' values
-    /// through its shared dwords already.
-    exchanged: bool,
 }
 
 /// The low dwords of a 64-bit add whose carry the high dwords' add may
@@ -1327,7 +1324,7 @@ impl Attempt<'_> {
                 if own {
                     reduced
                 } else {
-                    self.halves_combined(at, reduction, reduced, made)?
+                    self.halves_combined(at, reduction, reduced)?
                 }
             }
             Shape::WideSum(low, high) => {
@@ -1387,28 +1384,27 @@ impl Attempt<'_> {
     /// wave's, in the section starting at `at`: as it is unless a console
     /// wave of 64 runs as two host waves that exchange, which then exchange
     /// their halves' and combine them. A mesh program's console wave of 64
-    /// exchanges its halves' through the section's shared dwords, `made`
-    /// saying whether they served before.
+    /// exchanges its halves' at a meeting of the two on their own.
     ///
     /// # Errors
     ///
     /// Refuses where not every lane of the console wave runs the section's
-    /// block, its block needed; a mesh program's where not every thread of
-    /// its group runs the block once.
+    /// block, a compute program's block needed; a mesh program's whose
+    /// halves have no shared dwords to meet in.
     fn halves_combined(
         &mut self,
         at: Site,
         reduction: Reduction,
         mine: dxil::Value,
-        made: &mut Made,
     ) -> Result<dxil::Value, &'static str> {
         if self.mesh.is_some() {
             if !self.ir.wave64 {
                 return Ok(mine);
             }
-            let first = *self.section_exchanges.get(&at).ok_or(WHERE_NOT_EVERY)?;
-            let again = std::mem::replace(&mut made.exchanged, true);
-            let [lower, upper] = self.exchanged_halves(mine, first, again);
+            if !self.every_lane(at.block) {
+                return Err(WHERE_NOT_EVERY);
+            }
+            let [lower, upper] = self.mesh_halves(mine).ok_or(WHERE_NOT_EVERY)?;
             return Ok(self.combined(reduction, lower, upper));
         }
         let exchanging = !self.modes.local && self.halves.as_ref().is_some_and(Halves::exchanging);

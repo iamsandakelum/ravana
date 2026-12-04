@@ -348,28 +348,27 @@ impl Attempt<'_> {
     /// each console wave's halves meet on their own, their meeting.
     pub(super) fn meet(&mut self) {
         if let Some(pairs) = self.halves.as_ref().and_then(|halves| halves.pairs) {
-            self.pair_meeting(pairs);
+            if let Some(numbers) = self.numbers() {
+                self.pair_meeting(pairs, numbers);
+            }
             return;
         }
         let mode = self.meeting_mode();
         self.barrier_in(self.current, mode);
     }
 
-    /// The halves of the thread's console wave meet on their own, lowering
-    /// going on in a block after: the shared memory fenced; where barriers
-    /// wait, the host wave's first lane adds 1 to its console wave's
-    /// counter, and the host wave reads the counter until it reaches the
-    /// next even count past the one it found, both halves counted in, or
-    /// until it has read it 4096 times, fencing before each read and after
-    /// the last.
-    fn pair_meeting(&mut self, pairs: Pairs) {
+    /// The halves of the console wave of `numbers` meet on their own,
+    /// lowering going on in a block after: the shared memory fenced; where
+    /// barriers wait, the host wave's first lane adds 1 to its console
+    /// wave's counter, and the host wave reads the counter until it reaches
+    /// the next even count past the one it found, both halves counted in,
+    /// or until it has read it 4096 times, fencing before each read and
+    /// after the last.
+    fn pair_meeting(&mut self, pairs: Pairs, numbers: Numbers) {
         self.barrier_in(self.current, SHARED_FENCE);
         if !self.switches.group_sync.waits() {
             return;
         }
-        let Some(numbers) = self.numbers() else {
-            return;
-        };
         let counter = self.pair_counter(pairs, numbers);
         let lane = self.lane_index();
         let first = self.wave_value_in(self.current, Operation::WaveReadLaneFirst, &[lane]);
@@ -444,7 +443,7 @@ impl Attempt<'_> {
     /// meeting of the console wave's halves on their own: each half stores
     /// its two at its two dwords of the buffer, they meet once, and both
     /// read the buffer.
-    fn pair_exchange(
+    pub(super) fn pair_exchange(
         &mut self,
         pairs: Pairs,
         numbers: Numbers,
@@ -461,7 +460,7 @@ impl Attempt<'_> {
             let pointer = self.out.module.element(self.current, shared, &[zero, at]);
             self.out.module.store(self.current, pointer, value);
         }
-        self.meet();
+        self.pair_meeting(pairs, numbers);
         [0, 1].map(|word| {
             [0, 2].map(|side| {
                 let index = self.int(word + side);
