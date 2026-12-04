@@ -1,9 +1,12 @@
 //! What a list sets on its PC list as the title records: topology,
 //! viewports, scissors, blend factor, stencil reference and depth bounds
 //! are set on the PC list at once and kept, so a PC list that continues
-//! the title's list after a cut is given them again. Clears of targets
-//! go through views of their textures' copies. Without a PC list nothing
-//! is set or kept.
+//! the title's list after a cut is given them again. A PC list starting
+//! a title list's recording is given a scissor over everything a target
+//! can hold, as the console's lists start with one and the PC's start
+//! with none, which clips every draw away. Clears of targets go through
+//! views of their textures' copies. Without a PC list nothing is set or
+//! kept.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -148,10 +151,12 @@ fn apply_viewports(host: &HostList, viewports: &[D3D12_VIEWPORT]) {
     }
 }
 
-/// Sets `scissors` on `host`, when there are any: as given, or with
-/// `RAVANA_SCISSOR_TEST=full` as many each over the whole target.
+/// Sets `scissors` on `host`: as given, or with `RAVANA_SCISSOR_TEST=full`
+/// as many each over the whole target; none given, one over everything a
+/// target can hold.
 fn apply_scissors(host: &HostList, scissors: &[RECT]) {
     if scissors.is_empty() {
+        unsafe { host.list().RSSetScissorRects(&[WHOLE]) };
         return;
     }
     if SCISSOR_TEST.get() == Some("full") {
@@ -161,6 +166,13 @@ fn apply_scissors(host: &HostList, scissors: &[RECT]) {
     } else {
         unsafe { host.list().RSSetScissorRects(scissors) };
     }
+}
+
+/// Gives `host`, a PC list starting a title list's recording, what the
+/// console's lists start with and the PC's do not: a scissor over
+/// everything a target can hold.
+pub fn start(host: &HostList) {
+    apply_scissors(host, &[]);
 }
 
 /// Sets the blend factor on `host`, the default one given in full: the

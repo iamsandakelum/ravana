@@ -162,7 +162,10 @@ impl List {
     /// of the host device when there is one.
     pub fn new(list_type: u32) -> Self {
         let host = crate::host::made().and_then(|host| match HostList::fresh(host) {
-            Ok(list) => Some(list),
+            Ok(list) => {
+                record::start(&list);
+                Some(list)
+            }
             Err(error) => {
                 tracing::warn!(target: "d3d12", %error, "a title list has no PC list: nothing it records will run");
                 None
@@ -229,8 +232,9 @@ pub unsafe extern "system" fn close(this: *mut c_void) -> i32 {
 
 /// `Reset(allocator, pipeline)` and `ResetX(allocator, pipeline, flags)`:
 /// no allocator is invalid; otherwise the list's upload memory is given
-/// back, its parts, waits and the state it set dropped and its PC list
-/// reset, a failure of which is fatal to the run. The reset is counted as
+/// back, its parts, waits and the state it set dropped, `pipeline` bound
+/// as it starts, and its PC list reset, a failure of which is fatal to
+/// the run, and given the scissor PC lists start without. The reset is counted as
 /// a title call only
 /// once done, so a PC list left open at a submission and untouched since
 /// is not reset again.
@@ -241,7 +245,7 @@ pub unsafe extern "system" fn close(this: *mut c_void) -> i32 {
 pub unsafe extern "system" fn reset(
     this: *mut c_void,
     allocator: *mut c_void,
-    _pipeline: *mut c_void,
+    pipeline: *mut c_void,
 ) -> i32 {
     if allocator.is_null() {
         return E_INVALIDARG;
@@ -258,10 +262,12 @@ pub unsafe extern "system" fn reset(
     fields.recorded = Recorded::default();
     fields.heaps = [0; 2];
     fields.state = DrawState::default();
+    unsafe { super::state::start_with(&mut fields.state, pipeline) };
     if let Some(host) = fields.host.as_mut() {
         if let Err(error) = host.reset() {
             crate::failure::fail(&format!("a list could not be reset: {error}"));
         }
+        record::start(host);
         host.title_call();
     }
     S_OK
@@ -387,25 +393,46 @@ pub(crate) unsafe fn uploads(this: *mut c_void) -> usize {
         .len()
 }
 
-/// `CreateCommandList(nodes, type, allocator, pipeline, iid, out)`,
-/// device slot 12: no allocator is invalid.
+/// The list just handed out through `out` by `made`, when it succeeded,
+/// started with `pipeline` bound.
 ///
 /// # Safety
 ///
-/// `iid` is null or an id; `out` is null or room for a pointer.
+/// `out` is null or holds the list just made when `made` succeeded;
+/// `pipeline` is null or a live pipeline.
+unsafe fn started(made: i32, out: *mut *mut c_void, pipeline: *mut c_void) -> i32 {
+    if made == S_OK && !out.is_null() && !pipeline.is_null() {
+        let list = unsafe { out.read() };
+        if !list.is_null() {
+            let list = unsafe { state::<List>(list) };
+            unsafe { super::state::start_with(&mut list.lock().state, pipeline) };
+        }
+    }
+    made
+}
+
+/// `CreateCommandList(nodes, type, allocator, pipeline, iid, out)`,
+/// device slot 12: no allocator is invalid; the list starts with
+/// `pipeline` bound.
+///
+/// # Safety
+///
+/// `iid` is null or an id; `out` is null or room for a pointer;
+/// `pipeline` is null or a live pipeline.
 pub unsafe extern "system" fn create_list(
     _device: *mut c_void,
     _nodes: u32,
     list_type: u32,
     allocator: *mut c_void,
-    _pipeline: *mut c_void,
+    pipeline: *mut c_void,
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
-    unsafe { give_list(list_type, iid, out) }
+    let made = unsafe { give_list(list_type, iid, out) };
+    unsafe { started(made, out, pipeline) }
 }
 
 /// The console's list description: type, flags, node mask, barrier batch
@@ -424,17 +451,19 @@ pub struct ListDescription {
 }
 
 /// `CreateCommandListX(description, allocator, pipeline, iid, out)`,
-/// device slot 73: no description or allocator is invalid.
+/// device slot 73: no description or allocator is invalid; the list
+/// starts with `pipeline` bound.
 ///
 /// # Safety
 ///
 /// `description` is null or the console's list description; `iid` is null
-/// or an id; `out` is null or room for a pointer.
+/// or an id; `out` is null or room for a pointer; `pipeline` is null or a
+/// live pipeline.
 pub unsafe extern "system" fn create_list_x(
     _device: *mut c_void,
     description: *const ListDescription,
     allocator: *mut c_void,
-    _pipeline: *mut c_void,
+    pipeline: *mut c_void,
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> i32 {
@@ -442,7 +471,8 @@ pub unsafe extern "system" fn create_list_x(
         return E_INVALIDARG;
     }
     let description = unsafe { description.read_unaligned() };
-    unsafe { give_list(description.list_type, iid, out) }
+    let made = unsafe { give_list(description.list_type, iid, out) };
+    unsafe { started(made, out, pipeline) }
 }
 
 /// Waits logged so far, with whether they were met.

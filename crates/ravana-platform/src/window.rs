@@ -31,10 +31,37 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetPropW, GetWindowLongPtrW,
     GetWindowRect, HMENU, HWND_TOP, RemovePropW, SC_CLOSE, SC_KEYMENU, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOOWNERZORDER, SetPropW, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_ERASEBKGND, WM_NCDESTROY, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WNDPROC,
-    WS_POPUP, WS_VISIBLE,
+    WINDOW_STYLE, WM_ERASEBKGND, WM_NCDESTROY, WM_SETTEXT, WM_SYSCHAR, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WNDPROC, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCSTR, PCWSTR, w};
+
+/// The caption Ravana last asked for, set by the window's own thread when
+/// the message asking it to arrives.
+static CAPTION: Mutex<Option<String>> = Mutex::new(None);
+
+/// Whether the title's own window titles kept out were said.
+static KEPT_OUT_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The name of the message asking the window's thread to set Ravana's
+/// caption.
+const CAPTION_MESSAGE: &str = "RavanaCaption";
+
+/// The message asking the window's thread to set Ravana's caption; none
+/// when Windows refuses it.
+fn caption_message() -> Option<u32> {
+    static MESSAGE: OnceLock<Option<u32>> = OnceLock::new();
+    *MESSAGE.get_or_init(|| ravana_sys::window::message(CAPTION_MESSAGE))
+}
+
+/// Asks the thread of `window`, an address, to give it the caption `text`,
+/// without waiting for it: posted, and set there through the default
+/// window procedure, past the title's own, which never sees it. Whether
+/// it was asked.
+pub fn set_caption(window: usize, text: &str) -> bool {
+    *CAPTION.lock().unwrap_or_else(PoisonError::into_inner) = Some(text.to_owned());
+    caption_message().is_some_and(|message| ravana_sys::window::post(window, message))
+}
 
 /// The title's main window, once made, as an address.
 static WINDOW: AtomicUsize = AtomicUsize::new(0);
@@ -506,6 +533,23 @@ unsafe fn ravana_first(
         && let Some(answer) = listener(window.0.addr(), message, wparam.0, lparam.0)
     {
         return Some(answer);
+    }
+    let title = window.0.addr() == WINDOW.load(Ordering::Acquire);
+    if title && Some(message) == caption_message() {
+        let caption = CAPTION
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(caption) = caption {
+            let _ = ravana_sys::window::set_text(window.0.addr(), &caption);
+        }
+        return Some(0);
+    }
+    if title && message == WM_SETTEXT {
+        if !KEPT_OUT_SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(target: "window", "the title's own window titles are kept out: Ravana's caption stays");
+        }
+        return Some(1);
     }
     let command = wparam.0 & COMMAND;
     match message {
