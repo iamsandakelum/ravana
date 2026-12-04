@@ -997,8 +997,7 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use ravana_core::panel::{
-        self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, WIDEST, frame_width, square_glyph,
-        stray_glyphs, visible_width,
+        self, COLOURED, Glyphs, Mark, PLAIN, frame_width, square_glyph, stray_glyphs, visible_width,
     };
     use ravana_core::sheet::Sheet;
     use ravana_shader::native::{
@@ -1010,6 +1009,7 @@ pub(crate) mod tests {
         HINT, Parts, WORDS, arrivals, built_row, created, listing, pack_words, parts, refused_row,
         root_row, signature_rows, translated_row,
     };
+    use crate::guard::widths;
     use crate::shaders::plain;
 
     /// The header of the mockup's pixel program, and where its attribute
@@ -1202,9 +1202,9 @@ pub(crate) mod tests {
     /// program's stage and waves, what it reads and writes and its sizes
     /// in the header, where its attribute and root parameters arrive, its
     /// listing with offsets, dwords and text, what the pack holds, the
-    /// translation and the build; every line the frame's width at every
-    /// width a frame takes, coloured or not, in glyphs of the sets, and no
-    /// name the code gives its kinds in sight.
+    /// translation and the build; every line the frame's width at each
+    /// width [`widths`] gives, coloured or not, in glyphs of the sets, and
+    /// no name the code gives its kinds in sight.
     #[test]
     fn show_words() {
         let sheet = example();
@@ -1224,7 +1224,7 @@ pub(crate) mod tests {
         for line in &square {
             assert!(line.chars().all(square_glyph), "{line}");
         }
-        for width in NARROWEST..=WIDEST {
+        for width in widths() {
             for palette in [&COLOURED, &PLAIN] {
                 for line in sheet.framed(width + 1, palette) {
                     assert_eq!(visible_width(&line), width, "{width}: {line}");
@@ -1252,8 +1252,9 @@ pub(crate) mod tests {
 
     /// A root parameter and an instruction of three dwords too long for
     /// their line wrap under the text of status rows, framed without the
-    /// credits at every width a frame takes and compact from 40 columns, so
-    /// that no line but a row's first starts at the row's start.
+    /// credits at every width from the narrowest frame to 104 columns and
+    /// compact from 40 columns, so that no line but a row's first starts at
+    /// the row's start.
     #[test]
     fn long_rows_hang() {
         let mut rows = vec![root_row(&RootParameter {
@@ -1271,7 +1272,7 @@ pub(crate) mod tests {
         );
         let count = rows.len();
         let sheet = Sheet::new(WORDS).block(rows).credits(false);
-        for columns in 40..=WIDEST + 1 {
+        for columns in 40..=105 {
             let lines: Vec<String> = if frame_width(columns).is_some() {
                 sheet
                     .framed(columns, &PLAIN)

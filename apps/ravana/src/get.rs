@@ -924,8 +924,8 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use ravana_core::panel::{
-        self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, Piece, Tone, WIDEST, square_glyph,
-        stray_glyphs, visible_width,
+        self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, Piece, Tone, square_glyph, stray_glyphs,
+        visible_width,
     };
     use ravana_core::progress::Ending;
     use ravana_core::sheet::{Row, Sheet};
@@ -936,6 +936,7 @@ pub(crate) mod tests {
         fidelityfx_source, finished, footer, header, imported, missing, refusal, refused, sha256,
         stalled, stopped, streamline_source, waiting,
     };
+    use crate::guard::WIDEST;
 
     /// The frame `ravana get dlss` leaves, as the mockup draws it: 80 columns
     /// wide, without colour, in the square set.

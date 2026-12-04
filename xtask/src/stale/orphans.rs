@@ -39,7 +39,7 @@ pub(super) fn check(root: &Path, members: &[Member]) -> Vec<String> {
 
 /// The crate roots in `folder`: `src/lib.rs`, `src/main.rs`, `build.rs`, and
 /// every file directly in `src/bin`, `examples`, `tests` and `benches`.
-fn roots(folder: &Path) -> Vec<PathBuf> {
+pub(crate) fn roots(folder: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = ["src/lib.rs", "src/main.rs", "build.rs"]
         .iter()
         .map(|file| folder.join(file))
@@ -66,7 +66,6 @@ fn children(file: &Path, is_root: bool) -> Vec<PathBuf> {
     };
     let lines: Vec<&str> = source.lines().collect();
     let lexemes = lex(&source);
-    let base = folder_of(file, is_root);
     let mut found = Vec::new();
     for window in lexemes.windows(3) {
         let [first, second, third] = window else {
@@ -77,19 +76,32 @@ fn children(file: &Path, is_root: bool) -> Vec<PathBuf> {
         else {
             continue;
         };
-        if let Some(path) = path_attribute(&lines, first.line) {
-            found.push(file.parent().unwrap_or(file).join(path));
-            continue;
-        }
-        let flat = base.join(format!("{name}.rs"));
-        let nested = base.join(name).join("mod.rs");
-        found.push(if nested.is_file() && !flat.is_file() {
-            nested
-        } else {
-            flat
-        });
+        found.push(module_file(file, is_root, name, &lines, first.line));
     }
     found
+}
+
+/// The file of module `name`, declared by `mod name;` on line `line`
+/// (1-based) of `file`, whose `lines` are given; `is_root` when `file` is
+/// a crate root.
+pub(crate) fn module_file(
+    file: &Path,
+    is_root: bool,
+    name: &str,
+    lines: &[&str],
+    line: usize,
+) -> PathBuf {
+    if let Some(path) = path_attribute(lines, line) {
+        return file.parent().unwrap_or(file).join(path);
+    }
+    let base = folder_of(file, is_root);
+    let flat = base.join(format!("{name}.rs"));
+    let nested = base.join(name).join("mod.rs");
+    if nested.is_file() && !flat.is_file() {
+        nested
+    } else {
+        flat
+    }
 }
 
 /// The folder `file`'s child modules live in: its own folder for a crate
