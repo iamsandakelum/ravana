@@ -76,23 +76,23 @@ pub(crate) fn render(view: &View<'_>) -> Vec<String> {
     let room = view.rows - 1;
     let palette = view.palette;
     let mut ending = panel::bottom(width, palette);
-    let mut feed_rows = FEED;
+    let mut feed_rows = feed(view, inner, FEED);
     let mut header_rows = 3;
-    let mut status_rows = STATUS;
-    let tall = |ending: &[String], header: usize, status: usize, feed: usize| {
-        FRAME_ROWS + ending.len() + header + status + feed > room
+    let mut status_rows = status(view, inner, STATUS);
+    let tall = |ending: &[String], header: usize, status: &[String], feed: &[String]| {
+        FRAME_ROWS + ending.len() + header + status.len() + feed.len() > room
     };
-    if tall(&ending, header_rows, status_rows, feed_rows) {
+    if tall(&ending, header_rows, &status_rows, &feed_rows) {
         ending = vec![panel::base(width, palette)];
     }
-    if tall(&ending, header_rows, status_rows, feed_rows) {
-        feed_rows = FEED_SHORT;
+    if tall(&ending, header_rows, &status_rows, &feed_rows) {
+        feed_rows = feed(view, inner, FEED_SHORT);
     }
-    if tall(&ending, header_rows, status_rows, feed_rows) {
+    if tall(&ending, header_rows, &status_rows, &feed_rows) {
         header_rows = 1;
     }
-    if tall(&ending, header_rows, status_rows, feed_rows) {
-        status_rows = STATUS_SHORT;
+    if tall(&ending, header_rows, &status_rows, &feed_rows) {
+        status_rows = status(view, inner, STATUS_SHORT);
     }
     let mut lines = vec![panel::top(width, palette)];
     lines.push(panel::edge(&title(view, inner), palette));
@@ -101,11 +101,11 @@ pub(crate) fn render(view: &View<'_>) -> Vec<String> {
         lines.push(panel::edge(&row, palette));
     }
     lines.push(panel::rule(width, palette));
-    for row in status(view, inner, status_rows) {
+    for row in status_rows {
         lines.push(panel::edge(&row, palette));
     }
     lines.push(panel::rule(width, palette));
-    for row in feed(view, inner, feed_rows) {
+    for row in feed_rows {
         lines.push(panel::edge(&row, palette));
     }
     lines.push(panel::rule(width, palette));

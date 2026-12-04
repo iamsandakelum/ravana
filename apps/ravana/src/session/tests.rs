@@ -556,7 +556,9 @@ const STOPPED: &str = "\
 /// stopped, the ending alone in the status block and whole at every width,
 /// the feed not padded, the log row saying there is none, the key that
 /// closes the window on a console of Ravana's own and no hint on another,
-/// every line exactly as wide as the frame; it draws at any size.
+/// every line exactly as wide as the frame; the whole frame on any console
+/// it fits, its credits alone left out on one a row lower; it draws at any
+/// size.
 #[test]
 fn stops_before_the_game_starts() {
     let mut model = Model::new(
@@ -574,7 +576,17 @@ fn stops_before_the_game_starts() {
     );
     model.end(Ending::Stopped(error.clone()), at(0.0));
     assert_eq!(model.phase, Phase::Stopped);
-    assert_eq!(draw(&model, at(0.0), 81, 40, &PLAIN).join("\n"), STOPPED);
+    for rows in [19, 25, 40] {
+        assert_eq!(
+            draw(&model, at(0.0), 81, rows, &PLAIN).join("\n"),
+            STOPPED,
+            "{rows} rows"
+        );
+    }
+    let whole: Vec<&str> = STOPPED.lines().collect();
+    let low = draw(&model, at(0.0), 81, LOWEST, &PLAIN);
+    assert_eq!(low[..15], whole[..15]);
+    assert_eq!(low[15..], [base(80, &PLAIN)]);
     for width in NARROWEST..=WIDEST {
         for palette in [&COLOURED, &PLAIN] {
             for line in draw(&model, at(0.0), width + 1, 40, palette) {
