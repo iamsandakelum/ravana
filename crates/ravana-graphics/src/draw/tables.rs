@@ -2,8 +2,12 @@
 //! vector held inline that spills to the heap, so a bind's handful of
 //! (slot, offset) pairs takes no allocation; the hash of a table's
 //! records, two multiplications a record, as the standard hasher took 3 %
-//! of the recording threads; and the readers a table was made ready for
-//! at a list's epoch, at most 16.
+//! of the recording threads; the readers a table was made ready for at a
+//! list's epoch, at most 16; and the tables a list made afresh, found
+//! again by their records, so draws that read the same table share its
+//! scratch slots.
+
+use std::collections::HashMap;
 
 /// Up to `N` items held inline, more on the heap.
 #[derive(Debug, Clone)]
@@ -112,6 +116,47 @@ impl<T: Copy + Default, const N: usize> Inline<T, N> {
 
 /// The bytes of a view descriptor's record.
 pub const RECORD_BYTES: usize = 32;
+
+/// What tells a table a list made afresh from another: where its first
+/// descriptor is, how many it takes, the hash of their records, and the
+/// times the list had written title memory, as a title copy between two
+/// draws may change the constants it fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FreshKey {
+    /// The title handle of its first descriptor.
+    pub handle: u64,
+    /// How many descriptors it takes.
+    pub count: u32,
+    /// The hash of their records.
+    pub hash: u64,
+    /// The list's writes of title memory before it.
+    pub written: u64,
+}
+
+/// The tables a list made afresh, each with the first of the scratch
+/// slots it took, held until the list is reset.
+#[derive(Debug, Default)]
+pub struct FreshTables {
+    /// The first slot of each, by key.
+    made: HashMap<FreshKey, u32>,
+}
+
+impl FreshTables {
+    /// The first slot of the table made as `key` says, when there is one.
+    pub fn get(&self, key: &FreshKey) -> Option<u32> {
+        self.made.get(key).copied()
+    }
+
+    /// Notes the table made as `key` says at slot `first`.
+    pub fn insert(&mut self, key: FreshKey, first: u32) {
+        self.made.insert(key, first);
+    }
+
+    /// Forgets them all, as the list's slots are given back.
+    pub fn reset(&mut self) {
+        self.made.clear();
+    }
+}
 
 /// The bytes of a record a table's hash reads.
 const HASHED_BYTES: usize = 12;

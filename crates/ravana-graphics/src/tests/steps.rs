@@ -21,6 +21,7 @@ fn shape(list: &HostList) -> Vec<(u64, u64, u64)> {
             Step::Refresh { from, to, .. } => (0, from, to),
             Step::Copy { to, from, length } => (to, from, length),
             Step::Expand(ref expansion) => (u64::MAX, expansion.from, 0),
+            Step::Fill { from, length, .. } => (u64::MAX - 1, from, length),
         })
         .collect()
 }
