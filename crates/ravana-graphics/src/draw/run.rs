@@ -30,10 +30,12 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 
+use super::bake::{self, Ahead};
 use super::binder::{self, Bind, Call, DESCRIPTOR_BYTES, Fresh, Heaps, Inputs, Recorder};
 use super::buffers::Copies;
 use super::clamp::Records;
 use super::dispatch::{counts_threads, groups, mesh_groups};
+use super::heap_pass;
 use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
 use super::plan::DESCRIPTOR_DWORDS;
 use super::primitive::{Element, Expansion};
@@ -89,6 +91,10 @@ static UNWRITABLE_SAID: AtomicBool = AtomicBool::new(false);
 
 /// The largest constant view a slot makes: what a shader can index.
 const MOST_CONSTANT: u32 = 65_536;
+
+/// The descriptors a table made afresh holds at most for all of them to
+/// count as read through it.
+const TABLED_WHOLE: u32 = 64;
 
 /// Calls recorded on the card and calls dropped so far.
 pub fn counts() -> (u64, u64) {
@@ -382,6 +388,7 @@ impl Heaps for CardHeaps<'_> {
                 rebuild_slot(self.host, &pc, heap, slot, true);
             }
             readable(self.host, self.list, heap, slot, stores);
+            heap_pass::table_slot(heap, slot, true);
             return;
         }
     }
@@ -412,12 +419,16 @@ impl Heaps for CardHeaps<'_> {
             self.list.tables.insert(key, first);
             first
         };
-        for number in (0..table.count).filter(|&number| table.reads(number)) {
+        for number in 0..table.count {
             let slot = first_title + number;
-            let constant = heap
-                .handle(slot)
-                .is_some_and(|handle| unsafe { constant_view(handle) }.is_some());
-            if !constant {
+            if table.count <= TABLED_WHOLE || table.plan.entry(number).is_some() {
+                heap_pass::table_slot(heap, slot, true);
+            }
+            let constant = || {
+                heap.handle(slot)
+                    .is_some_and(|handle| unsafe { constant_view(handle) }.is_some())
+            };
+            if table.reads(number) && !constant() {
                 readable(self.host, self.list, heap, slot, table.stores);
             }
         }
@@ -498,6 +509,18 @@ fn bind_call(
         compute,
         direct: root::direct(),
     };
+    if !compute {
+        let mut ahead = Ahead {
+            host,
+            list: &mut *pc,
+            pipeline: made,
+            state,
+            view_heap: heaps[0],
+        };
+        if !bake::ahead(&mut ahead) {
+            return false;
+        }
+    }
     let mut recorder = CardRecorder {
         list: pc.list().clone(),
     };

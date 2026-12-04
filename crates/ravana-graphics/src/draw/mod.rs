@@ -6,18 +6,24 @@
 //! clamp that bounds indirect arguments on the card, the user data a
 //! stage is given, the binder that sets them, render targets, the draws
 //! and dispatches run on the card through them, the texture passes ahead
-//! of draws, and the scratch memory of PC lists the processor fills.
+//! of draws, the scratch memory of PC lists the processor fills, and the
+//! pick backlog of slots shaders may pick by index with its table stamps,
+//! footprints and heap texture pass.
 
+pub mod backlog;
 pub mod bake;
 pub mod binder;
 pub mod buffers;
 pub mod clamp;
 pub mod dispatch;
+pub mod footprints;
+pub mod heap_pass;
 pub mod indirect;
 pub mod plan;
 pub mod primitive;
 pub mod run;
 pub mod scratch;
+pub mod stamps;
 pub mod tables;
 pub mod targets;
 pub mod words;
