@@ -576,9 +576,11 @@ impl Copy {
     }
 
     /// Brings `[address, address + length)` of the copy up to date with
-    /// title memory: the bytes taken. The write log is asked what was
-    /// written and only stale pages are taken; memory it cannot answer for
-    /// is marked not watched, for good, and taken whole.
+    /// title memory: the bytes taken. Nothing is asked or taken where the
+    /// write log already knows nothing new was written there; otherwise
+    /// the log is asked what was written and only stale pages are taken;
+    /// memory it cannot answer for is marked not watched, for good, and
+    /// taken whole.
     pub fn refresh(&self, address: u64, length: u64) -> u64 {
         let from = address.max(self.start);
         let to = address.saturating_add(length).min(self.start + self.length);
@@ -586,6 +588,9 @@ impl Copy {
             return 0;
         }
         if !self.unwatched.load(Ordering::Relaxed) {
+            if self.nothing_new(from, to) {
+                return 0;
+            }
             let mut written = Vec::new();
             let asked = ravana_watch::ask::query(
                 usize::try_from(from).unwrap_or(0),
@@ -611,5 +616,32 @@ impl Copy {
         }
         self.take(from, to);
         to - from
+    }
+
+    /// Whether the write log knows nothing was written in `[from, to)` of
+    /// the copy since it took those pages, spec 01 3.10: the range quiet or
+    /// inside a standing query's coverage, every page taken, and none found
+    /// written after its taking or after a whole-range note holding the
+    /// range.
+    fn nothing_new(&self, from: u64, to: u64) -> bool {
+        let first = from / PAGE;
+        let last = to.div_ceil(PAGE);
+        let notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        let (Ok(offset), Ok(count)) = (
+            usize::try_from(first - self.start / PAGE),
+            usize::try_from(last - first),
+        ) else {
+            return false;
+        };
+        let Some(pages) = notes.taken.get(offset..offset + count) else {
+            return false;
+        };
+        let whole = [notes.last, notes.longest]
+            .iter()
+            .filter(|note| note.holds(from, to))
+            .map(|note| note.stamp)
+            .max()
+            .unwrap_or(0);
+        ravana_watch::reading().nothing_new(first, last, pages, whole)
     }
 }
