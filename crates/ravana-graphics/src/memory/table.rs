@@ -155,14 +155,15 @@ pub fn find(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
 }
 
 /// A copy of `length` bytes from `start` in `buffer`, a window when
-/// `window`, given a card side when the card has room; with card copies
-/// on, it waits for the card in the first-show meter until its side is
-/// first sent to.
+/// `window`, given a card side when the card has room; one given a card
+/// side waits for the card in the first-show meter until that side is
+/// first sent to, as one without a side is shown from its PC buffer.
 fn made(host: &Host, start: u64, length: u64, buffer: factory::Buffer, window: bool) -> Arc<Copy> {
     let card = super::card::grant(host, buffer.size, window);
+    let sided = card.is_some();
     let copy =
         Arc::new_cyclic(|myself| Copy::new(start, length, (buffer, card), window, myself.clone()));
-    if super::card::on() {
+    if sided {
         super::meter::requested(copy.serial());
     }
     copy

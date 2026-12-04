@@ -23,7 +23,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ravana_core::switches::{Flag, Rule};
@@ -67,6 +67,10 @@ const LOOKS: [u64; 5] = [4, 12, 40, 120, 400];
 
 /// The due slots a pass takes at most.
 const MOST_DUE: usize = 4096;
+
+/// The frames a slot made null to free room waits before the pass may
+/// make it again.
+const HOLD_BACK: u64 = 64;
 
 /// The due slots a pass takes at most while a bake runs.
 const MOST_DUE_BAKING: usize = 65_536;
@@ -120,6 +124,13 @@ impl HeapState {
     /// The backlog and its shadow.
     fn queue(&self) -> (&Mutex<Backlog>, &Shadow) {
         (&self.backlog, &self.shadow)
+    }
+
+    /// Its footprints, locked.
+    pub fn footprints(&self) -> MutexGuard<'_, Footprints> {
+        self.footprints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -377,6 +388,22 @@ pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) {
         if to > from {
             list.refresh(&copy, from, to - from);
         }
+    }
+}
+
+/// Slot `slot` of the title view heap `heap` was made null to free room
+/// on the card, its copy let go: queued again as the title wrote it, due
+/// 64 frames on, so the pass makes it again from the title's record once
+/// it is due and the card has room. A table's read of it makes it at
+/// once, as any slot showing nothing.
+pub fn nulled(heap: &DescriptorHeap, slot: u32) {
+    if let Some(state) = state_of(heap) {
+        let frame = crate::frames_begun();
+        state
+            .backlog
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write(slot, frame, frame + HOLD_BACK, false);
     }
 }
 

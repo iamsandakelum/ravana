@@ -1044,6 +1044,70 @@ pub(crate) fn keep_all(archive: &Path, cache: &Path, stage: &progress::Stage) ->
     Ok(ahead)
 }
 
+/// The mark among the new runtime's kept translations saying every
+/// container of the archive is kept, with their count.
+const ALL_KEPT_FRESH: &str = "all-kept.txt";
+
+/// Translates with the new runtime's translator, for this PC's card, every
+/// container of the archive at `archive` not kept under `cache` yet, on
+/// every core, counting them on `stage`. Once every one is kept, a mark
+/// among the kept translations says so with their count, and later calls
+/// only read it and show that count kept; a new translator keeps its
+/// translations afresh, and the mark goes with the old ones. With no card
+/// to translate for nothing is translated, so the translations kept for
+/// the card stay where they are.
+///
+/// # Errors
+///
+/// Returns an error when the archive cannot be read or the mark written.
+pub(crate) fn keep_all_fresh(archive: &Path, cache: &Path, stage: &progress::Stage) -> Result<()> {
+    let Ok(gpu) = ravana_d3d::Gpu::new() else {
+        stage.short("no graphics card to translate for");
+        return Ok(());
+    };
+    let translator = Translator::open(cache, Some(&gpu));
+    let mark = cache
+        .join(ravana_programs::cache::FOLDER)
+        .join(ALL_KEPT_FRESH);
+    if mark.is_file() {
+        let count = std::fs::read_to_string(&mark)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0);
+        stage.kept(count);
+        return Ok(());
+    }
+    let data = std::fs::read(archive).with_context(|| format!("reading {}", archive.display()))?;
+    let records: Vec<Record<'_>> = archive::records(&data).collect();
+    stage.begin(records.len() as u64);
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK)
+                    .spawn_scoped(scope, || {
+                        while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            if let Ok(container) = record.unpack() {
+                                let _ = translator.translate(&container);
+                            }
+                            stage.advance(1);
+                        }
+                    })
+                    .ok()
+            })
+            .collect();
+        for worker in workers {
+            let _ = worker.join();
+        }
+    });
+    stage.finish();
+    std::fs::write(&mark, format!("{}\n", records.len()))
+        .with_context(|| format!("writing {}", mark.display()))?;
+    Ok(())
+}
+
 /// Translates and keeps the programs of the records `next` hands out until
 /// none are left, as [`keep_all`] does; what it did.
 fn keep_some(
@@ -1095,7 +1159,7 @@ fn keep_container(bytes: &[u8], cache: &Path, ahead: &mut Ahead) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
@@ -1103,6 +1167,7 @@ mod tests {
         self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, Palette, WIDEST, square_glyph,
         stray_glyphs, visible_width,
     };
+    use ravana_core::sheet::Sheet;
     use ravana_shader::isa::Encoding;
     use ravana_shader::native::Stage;
 
@@ -1354,5 +1419,15 @@ mod tests {
         assert_eq!(time_up(Duration::from_millis(1_810)), "1.9 s");
         assert_eq!(time_up(Duration::from_millis(1_800)), "1.8 s");
         assert_eq!(time_up(Duration::from_millis(33_010)), "34 s");
+    }
+
+    /// The census of the reference archive, then the sheets of the
+    /// pipeline check and of the shader code, for the guard over every
+    /// view.
+    pub(crate) fn samples() -> Vec<Sheet> {
+        let mut sheets = vec![super::census_sheet(&reference())];
+        sheets.extend(super::check::tests::samples());
+        sheets.extend(super::show::tests::samples());
+        sheets
     }
 }

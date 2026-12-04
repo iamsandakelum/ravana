@@ -44,7 +44,8 @@ use super::tables::{FreshKey, RECORD_BYTES, records_hash};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
 use crate::descriptor::pc::{
-    PcHeap, constant_view, make_slot_at, readable, rebuild_slot, stride_word, view_address,
+    PcHeap, constant_view, heaps_for, make_slot_at, readable, rebuild_slot, stride_word,
+    view_address,
 };
 use crate::descriptor::view::TitleView;
 use crate::host::Host;
@@ -66,6 +67,9 @@ static THREAD_DIMENSIONS: Flag = Flag::new("RAVANA_THREAD_DIMENSIONS", Rule::OnU
 
 /// Calls recorded on the card.
 static RAN: AtomicU64 = AtomicU64::new(0);
+
+/// Indirect executions recorded on the card.
+static INDIRECT: AtomicU64 = AtomicU64::new(0);
 
 /// Calls dropped.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -103,6 +107,11 @@ const TABLED_WHOLE: u32 = 64;
 /// Calls recorded on the card and calls dropped so far.
 pub fn counts() -> (u64, u64) {
     (RAN.load(Ordering::Relaxed), DROPPED.load(Ordering::Relaxed))
+}
+
+/// Indirect executions recorded on the card so far.
+pub fn indirect_executions() -> u64 {
+    INDIRECT.load(Ordering::Relaxed)
 }
 
 /// What a bind records, on a PC list.
@@ -289,18 +298,7 @@ impl Copies for CardHeaps<'_> {
 
 impl Heaps for CardHeaps<'_> {
     fn pc_heaps(&mut self, title: [usize; 2]) -> Vec<ID3D12DescriptorHeap> {
-        let stand_ins = stand_ins::heaps(self.host);
-        title
-            .into_iter()
-            .zip(0..)
-            .filter_map(|(heap, kind): (usize, usize)| {
-                let pc = (heap != 0)
-                    .then(|| unsafe { heap_of(heap) })
-                    .flatten()
-                    .map(|pc| pc.heap().clone());
-                pc.or_else(|| stand_ins.as_ref().map(|heaps| heaps[kind].clone()))
-            })
-            .collect()
+        heaps_for(self.host, self.list, title).map_or_default(Vec::from)
     }
 
     fn bound(&self, title: usize) -> Option<BoundHeap> {
@@ -967,6 +965,7 @@ unsafe fn run_indirect(
     }
     pc.indirect.keep(Arc::clone(&made));
     RAN.fetch_add(1, Ordering::Relaxed);
+    INDIRECT.fetch_add(1, Ordering::Relaxed);
 }
 
 /// `ExecuteIndirect(signature, most, arguments, offset, count, count

@@ -104,16 +104,45 @@ mod tests {
     /// The prefix of the build's own values.
     const BUILT: &str = "RAVANA_PROGRAMS_";
 
-    /// Every quoted switch name in the files under `folder`.
+    /// The part of `text` before a test module it ends with, as the build
+    /// reads it.
+    fn outside_tests(text: &str) -> &str {
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let mut offset = 0;
+        for (at, line) in lines.iter().enumerate() {
+            let opens = lines.get(at + 1).is_some_and(|next| {
+                let item = next.trim();
+                item.ends_with('{')
+                    && (item.starts_with("mod ")
+                        || item.starts_with("pub mod ")
+                        || item.starts_with("pub(crate) mod "))
+            });
+            if line.trim() == "#[cfg(test)]" && opens {
+                return &text[..offset];
+            }
+            offset += line.len();
+        }
+        text
+    }
+
+    /// Every switch name the translator's own code quotes in the files under
+    /// `folder`: tests files and the test modules files end with left out.
     fn quoted(folder: &Path, found: &mut BTreeSet<String>) {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
+            let tests = path.file_name().is_some_and(|name| name == "tests");
             if path.is_dir() {
-                quoted(&path, found);
+                if !tests {
+                    quoted(&path, found);
+                }
                 continue;
             }
-            let text = std::fs::read_to_string(&path).unwrap();
-            let mut rest = text.as_str();
+            if path.file_name().is_some_and(|name| name == "tests.rs") {
+                continue;
+            }
+            let whole = std::fs::read_to_string(&path).unwrap();
+            let text = outside_tests(&whole);
+            let mut rest = text;
             while let Some(at) = rest.find(&format!("\"{SWITCH}")) {
                 let after = &rest[at + 1..];
                 let length = after
@@ -185,6 +214,31 @@ mod tests {
             ("f16 nearest", nearest),
         ] {
             assert_ne!(fingerprint_with(&changed, unset), plain, "{label}");
+        }
+    }
+
+    /// A variable the translator does not read, as the launcher sets for the
+    /// game and tests read, leaves the fingerprint as it is, so the game and
+    /// `ravana shaders` keep one set of translations.
+    #[test]
+    fn unread_variables_leave_the_fingerprint() {
+        let options = Options::default();
+        let plain = fingerprint_with(&options, |_| None);
+        for name in [
+            "RAVANA_GAME_DIR",
+            "RAVANA_HOME",
+            "RAVANA_LOG_FILE",
+            "RAVANA_BUILD",
+            "RAVANA_CONSOLE",
+            "RAVANA_OUTPUT",
+            "RAVANA_WINDOWED",
+            "RAVANA_AMBIENT",
+        ] {
+            assert!(!switch_names().any(|keyed| keyed == name), "{name}");
+            let set = fingerprint_with(&options, |asked| {
+                (asked == name).then(|| String::from("E:/Games"))
+            });
+            assert_eq!(set, plain, "{name}");
         }
     }
 

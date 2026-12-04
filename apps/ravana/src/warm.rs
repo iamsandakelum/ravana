@@ -9,7 +9,11 @@
 //! builds a run of the records of the game's pipeline pack, one after
 //! another, and tells of each on its output. A process that crashes or
 //! stops answering costs only the record it was at, which is set aside
-//! until the translator, the driver, the card or the game changes.
+//! until the translator, the driver, the card or the game changes. For the
+//! new runtime the records are those of the book of created pipelines it
+//! keeps in its pipelines folder, in the book's order, and those its draws
+//! asked for in earlier runs come first; its translations are made first
+//! the same way, and its processes build from the book.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -140,6 +144,40 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// The game's shader archive, which holds the pipeline pack.
 const ARCHIVE: &str = "shaders.rpf";
+
+/// The new runtime's pipelines folder under the cache, which holds its
+/// book of created pipelines, its play history and its pipeline library.
+const BOOK_FOLDER: &str = "host-pipelines";
+
+/// The book's file of pipelines, each a record of its length and then its
+/// entry.
+const BOOK_PIPELINES: &str = "known-pipelines.bin";
+
+/// The book's file of shaders.
+const BOOK_SHADERS: &str = "known-shaders.bin";
+
+/// The new runtime's early list: the keys of the pipelines its draws asked
+/// for in earlier runs, a line each.
+const BOOK_EARLY: &str = "early-pipelines.txt";
+
+/// Where a warm's records come from.
+#[derive(Debug, Clone)]
+enum Source {
+    /// The pipeline pack of the game's shader archive and the pipelines the
+    /// game's runs derived from it, for the runtime the game plays on by
+    /// default.
+    Pack {
+        /// Where the pack is kept unpacked.
+        pack: PathBuf,
+        /// Where the game's runs keep the pipelines they derived.
+        derived: PathBuf,
+    },
+    /// The book of created pipelines the new runtime keeps.
+    Book {
+        /// Its pipelines folder.
+        folder: PathBuf,
+    },
+}
 
 /// What a warm is asked to do.
 #[derive(Debug, Clone, Copy, Default)]
@@ -419,19 +457,13 @@ fn nothing_sheet(outcome: &Outcome, face: &Face) -> Sheet {
 ///
 /// Returns an error when the game cannot be prepared, its pack cannot be
 /// read, or its image cannot build pipelines; one the panel showed as
-/// [`Shown`]; and when the new runtime is chosen, which has no warm of
-/// its own yet.
+/// [`Shown`].
 pub(crate) fn command(
     config: &Config,
     options: Options,
     plain: bool,
     alone: bool,
 ) -> Result<ExitCode> {
-    if crate::run::runtime() == Runtime::Fresh {
-        bail!(
-            "the new runtime has no warm of its own yet: it builds its pipelines as the game asks for them; without RAVANA_RUNTIME=fresh, ravana warm builds them for the runtime the game plays on"
-        );
-    }
     let game = crate::run::prepare_game(config)?;
     if let Some((mark, text)) = game.renewed.row() {
         crate::terminal::note(mark, &text, plain);
@@ -490,17 +522,12 @@ enum Shows<'a> {
 /// Before `ravana run` starts the game on its live panel: builds the
 /// pipelines not yet built for it, drawing nothing itself; what its stages
 /// do goes to `watch` as a [`Watch`], for the panel to show. What the warm
-/// did; the game starts whatever it did. The new runtime has no warm of its
-/// own yet, so before it plays nothing is warmed: its image, started to
-/// warm, would play the game instead.
+/// did; the game starts whatever it did.
 pub(crate) fn before_play<'a>(
     config: &Config,
     game: &Prepared,
     watch: impl FnOnce(Watch) + 'a,
 ) -> Ahead {
-    if crate::run::runtime() == Runtime::Fresh {
-        return Ahead::Failed(String::from("the new runtime has no warm of its own yet"));
-    }
     let early = Options {
         early: true,
         ..Options::default()
@@ -514,10 +541,9 @@ pub(crate) fn before_play<'a>(
 /// Before `ravana run` without its panel starts the game: builds the
 /// pipelines not yet built for it, on a console only, told in lines on
 /// standard error that end with the rows of what it did. What the warm
-/// did, when it ran; the game starts whatever it did. Nothing is warmed
-/// before the new runtime, which has no warm of its own yet.
+/// did, when it ran; the game starts whatever it did.
 pub(crate) fn before_play_in_lines(config: &Config, game: &Prepared) -> Option<Ahead> {
-    if !std::io::stderr().is_terminal() || crate::run::runtime() == Runtime::Fresh {
+    if !std::io::stderr().is_terminal() {
         return None;
     }
     let early = Options {
@@ -565,10 +591,8 @@ struct Shared<'a> {
     game: &'a Prepared,
     /// Ravana's configuration.
     config: &'a Config,
-    /// The unpacked pack.
-    pack: &'a Path,
-    /// The pipelines the game derived in earlier play.
-    derived: &'a Path,
+    /// Where the records come from.
+    source: &'a Source,
     /// Runs of records not yet given to a process, in the order to build
     /// them.
     queue: Mutex<VecDeque<Vec<usize>>>,
@@ -771,21 +795,35 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// cannot build pipelines; one a panel on a console showed as [`Shown`].
 fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) -> Result<Warmed> {
     let archive = game.game_dir.join(ARCHIVE);
-    let pack = pack_path(config, &archive)?;
-    let derived = derived_path(config, &pack);
-    let played =
-        std::fs::read(&derived).map_or(0, |bytes| ravana_shader::pack::derived::count(&bytes));
     let card = Card::preferred();
     let face = Face::of(config, game, &card);
-    let fingerprint = fingerprint(game, &pack, &card);
-    let folder = config.cache_dir().join("pipelines");
+    let (source, fingerprint, folder) = if crate::run::runtime() == Runtime::Fresh {
+        let folder = config.cache_dir().join(BOOK_FOLDER);
+        let gpu = ravana_d3d::Gpu::new().ok();
+        let translator = crate::translation::fingerprint_on(gpu.as_ref());
+        let fingerprint = fingerprint(game, &translator, "book", &card);
+        (
+            Source::Book {
+                folder: folder.clone(),
+            },
+            fingerprint,
+            folder,
+        )
+    } else {
+        let pack = pack_path(config, &archive)?;
+        let derived = derived_path(config, &pack);
+        let name = pack
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let fingerprint = fingerprint(game, &ravana_shader::fingerprint(), &name, &card);
+        let folder = config.cache_dir().join("pipelines");
+        (Source::Pack { pack, derived }, fingerprint, folder)
+    };
     config.create_dir(&folder)?;
     let (marks, (done, bad)) = marks_of(&folder, &fingerprint, options.again);
-    let known = read_header(&pack)
-        .ok()
-        .and_then(|header| ravana_shader::pack::record_counts(&header).ok());
-    if let Some((graphics, compute)) = known {
-        let total = graphics + compute + played;
+    let (known, played) = counts(&source);
+    if let Some(records) = known {
+        let total = records + played;
         if (0..total).all(|record| done.contains(&record) || bad.contains(&record)) {
             let outcome = Outcome {
                 total: total as u64,
@@ -821,8 +859,7 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
         config,
         game,
         archive,
-        pack,
-        derived,
+        source,
         played,
         fingerprint,
         folder,
@@ -853,10 +890,10 @@ fn warm(config: &Config, game: &Prepared, options: Options, shows: Shows<'_>) ->
     }
 }
 
-/// A warm under way: the game and Ravana's configuration, the archive, its
-/// pack unpacked and the pipelines play derived from it, what the marks of
-/// built records hold for and where they are kept, the records built or set
-/// aside before, and what was asked.
+/// A warm under way: the game and Ravana's configuration, the archive,
+/// where its records come from, what the marks of built records hold for
+/// and where they are kept, the records built or set aside before, and what
+/// was asked.
 struct Work<'a> {
     /// Ravana's configuration.
     config: &'a Config,
@@ -864,11 +901,9 @@ struct Work<'a> {
     game: &'a Prepared,
     /// The game's shader archive.
     archive: PathBuf,
-    /// Where its pack is kept unpacked.
-    pack: PathBuf,
-    /// Where the game's runs keep the pipelines they derived.
-    derived: PathBuf,
-    /// How many those are.
+    /// Where the records come from.
+    source: Source,
+    /// How many pipelines the game's runs derived, which follow the pack's.
     played: usize,
     /// What the records are built for, which their marks start with.
     fingerprint: String,
@@ -880,7 +915,8 @@ struct Work<'a> {
     done: HashSet<usize>,
     /// The records set aside before.
     bad: HashSet<usize>,
-    /// Whether the pack is unpacked already.
+    /// Whether the records were counted already: the pack unpacked, or the
+    /// book there.
     known: bool,
     /// Processes building at once.
     jobs: usize,
@@ -889,21 +925,39 @@ struct Work<'a> {
 }
 
 impl Work<'_> {
-    /// Translates the shaders, unpacks the pack and builds the records on
-    /// `progress`, keeping its `lines` up to date while the workers build;
-    /// what it did.
+    /// Translates the shaders, unpacks the pack or reads the book, and
+    /// builds the records on `progress`, keeping its `lines` up to date
+    /// while the workers build; what it did.
     ///
     /// # Errors
     ///
-    /// Returns an error when the archive or the pack cannot be read or
-    /// written, or the image cannot build pipelines.
+    /// Returns an error when the archive, the pack or the book cannot be
+    /// read or written, or the image cannot build pipelines.
     fn build(&self, progress: &Progress, lines: &[Arc<Line>; 2]) -> Result<Outcome> {
-        crate::shaders::keep_all(&self.archive, &self.config.cache_dir(), &progress.stage(0))?;
-        ready_pack(&self.archive, &self.pack, self.known, &progress.stage(1))?;
-        let header = read_header(&self.pack)?;
-        let (graphics, compute) = ravana_shader::pack::record_counts(&header)
-            .with_context(|| format!("reading {}", self.pack.display()))?;
-        let total = graphics + compute + self.played;
+        let records = match &self.source {
+            Source::Pack { pack, .. } => {
+                crate::shaders::keep_all(
+                    &self.archive,
+                    &self.config.cache_dir(),
+                    &progress.stage(0),
+                )?;
+                ready_pack(&self.archive, pack, self.known, &progress.stage(1))?;
+                let header = read_header(pack)?;
+                let (graphics, compute) = ravana_shader::pack::record_counts(&header)
+                    .with_context(|| format!("reading {}", pack.display()))?;
+                graphics + compute
+            }
+            Source::Book { folder } => {
+                crate::shaders::keep_all_fresh(
+                    &self.archive,
+                    &self.config.cache_dir(),
+                    &progress.stage(0),
+                )?;
+                progress.stage(1).kept(book_bytes(folder));
+                book_records(&folder.join(BOOK_PIPELINES)).unwrap_or(0)
+            }
+        };
+        let total = records + self.played;
         let pending: Vec<usize> = (0..total)
             .filter(|record| !self.done.contains(record) && !self.bad.contains(record))
             .collect();
@@ -925,8 +979,7 @@ impl Work<'_> {
         let shared = Shared {
             game: self.game,
             config: self.config,
-            pack: &self.pack,
-            derived: &self.derived,
+            source: &self.source,
             queue: Mutex::new(VecDeque::new()),
             slots: Mutex::new(vec![Slot::Idle; self.jobs]),
             running: AtomicUsize::new(0),
@@ -951,11 +1004,11 @@ impl Work<'_> {
             most: self.options.most.unwrap_or(usize::MAX),
             until: self.options.limit.map(|limit| Instant::now() + limit),
         };
-        let keys = greet(&shared, graphics + compute)?;
+        let keys = greet(&shared, records)?;
         let shown = line_up(
             &shared,
             pending,
-            (&keys, graphics + compute),
+            (&keys, records),
             (before, total),
             self.options,
         );
@@ -988,7 +1041,10 @@ fn line_up(
     (before, total): (u64, usize),
     options: Options,
 ) -> u64 {
-    let earlier = Order::read(shared.config, shared.derived);
+    let earlier = match shared.source {
+        Source::Pack { derived, .. } => Order::read(shared.config, derived),
+        Source::Book { folder } => Order::read_book(folder),
+    };
     let _ = shared.keys.set(earlier.every_key(keys));
     let (mut order, waited, asked) = earlier.sorted(pending, keys, pack);
     let asked = if options.early { waited } else { asked };
@@ -1140,6 +1196,57 @@ fn unpack(archive: &Path, pack: &Path, stage: &Stage) -> Result<()> {
     Ok(())
 }
 
+/// The records `source` holds when they can be counted without building
+/// anything: the pack's once it is unpacked, or the book's, none for a
+/// book not there yet; and how many pipelines the game's runs derived from
+/// the pack.
+fn counts(source: &Source) -> (Option<usize>, usize) {
+    match source {
+        Source::Pack { pack, derived } => {
+            let played = std::fs::read(derived)
+                .map_or(0, |bytes| ravana_shader::pack::derived::count(&bytes));
+            let known = read_header(pack)
+                .ok()
+                .and_then(|header| ravana_shader::pack::record_counts(&header).ok())
+                .map(|(graphics, compute)| graphics + compute);
+            (known, played)
+        }
+        Source::Book { folder } => (
+            Some(book_records(&folder.join(BOOK_PIPELINES)).unwrap_or(0)),
+            0,
+        ),
+    }
+}
+
+/// How many whole records the book's pipelines file at `path` holds,
+/// counted by the lengths each starts with, up to a torn last one; none
+/// when it cannot be read.
+fn book_records(path: &Path) -> Option<usize> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut at = 0_usize;
+    let mut records = 0;
+    while let Some(head) = bytes.get(at..at + 4) {
+        let length = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let end = usize::try_from(length)
+            .ok()
+            .and_then(|length| (at + 4).checked_add(length))?;
+        if end > bytes.len() {
+            break;
+        }
+        records += 1;
+        at = end;
+    }
+    Some(records)
+}
+
+/// The bytes the book in `folder` holds, its pipelines and its shaders.
+fn book_bytes(folder: &Path) -> u64 {
+    [BOOK_PIPELINES, BOOK_SHADERS]
+        .iter()
+        .map(|name| std::fs::metadata(folder.join(name)).map_or(0, |meta| meta.len()))
+        .sum()
+}
+
 /// The first bytes of the pack at `pack`, enough for its counts.
 ///
 /// # Errors
@@ -1153,24 +1260,21 @@ fn read_header(pack: &Path) -> Result<Vec<u8>> {
     Ok(header)
 }
 
-/// What the marks of records built on `card` for `game`'s pack at `pack`
-/// hold for: the translator, the card and its driver, the program the
-/// driver keeps them for, and the pack, as 16 hex digits.
-fn fingerprint(game: &Prepared, pack: &Path, card: &Card) -> String {
+/// What the marks of records built on `card` for `game` hold for: the
+/// `translator`'s fingerprint, the card and its driver, the program the
+/// driver keeps them for, and where the records come from, `source`: the
+/// pack's file name, or the book; as 16 hex digits.
+fn fingerprint(game: &Prepared, translator: &str, source: &str, card: &Card) -> String {
     let driver = card
         .driver
         .map_or_else(String::new, |driver| driver.to_string());
     let program = game.image.to_string_lossy().to_lowercase();
-    let pack = pack
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let translator = ravana_shader::fingerprint();
     let parts = [
-        translator.as_str(),
+        translator,
         card.name.as_str(),
         driver.as_str(),
         program.as_str(),
-        pack.as_str(),
+        source,
     ];
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for byte in parts.iter().flat_map(|part| part.bytes().chain([0])) {
@@ -1302,21 +1406,28 @@ impl Order {
             .iter()
             .map(|derivation| hex(&derivation.key))
             .collect();
-        let mut slow: HashMap<String, (u32, u32)> = HashMap::new();
-        for line in lines(SLOW_FILE).lines() {
-            let mut words = line.split_whitespace();
-            if let (Some(key), Some(Ok(ms))) = (words.next(), words.next().map(str::parse::<u32>)) {
-                let mib = words.next().and_then(|mib| mib.parse().ok()).unwrap_or(0);
-                let (longest, most) = slow.entry(key.to_owned()).or_default();
-                *longest = (*longest).max(ms);
-                *most = (*most).max(mib);
-            }
-        }
         Self {
             waited,
             used,
             derived,
-            slow,
+            slow: slow_of(&lines(SLOW_FILE)),
+        }
+    }
+
+    /// What the new runtime's pipelines folder `folder` says of earlier
+    /// play: the keys its draws asked for, which count as waited for, and
+    /// how long its runs and earlier warms took to build the slow ones.
+    fn read_book(folder: &Path) -> Self {
+        let lines = |file: &str| std::fs::read_to_string(folder.join(file)).unwrap_or_default();
+        Self {
+            waited: lines(BOOK_EARLY)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            slow: slow_of(&lines(SLOW_FILE)),
+            ..Self::default()
         }
     }
 
@@ -1395,6 +1506,22 @@ impl Order {
     }
 }
 
+/// The slow builds a slow list's `text` names: the longest each key took,
+/// in milliseconds, and the most memory, in MiB, 0 when no warm saw it.
+fn slow_of(text: &str) -> HashMap<String, (u32, u32)> {
+    let mut slow: HashMap<String, (u32, u32)> = HashMap::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        if let (Some(key), Some(Ok(ms))) = (words.next(), words.next().map(str::parse::<u32>)) {
+            let mib = words.next().and_then(|mib| mib.parse().ok()).unwrap_or(0);
+            let (longest, most) = slow.entry(key.to_owned()).or_default();
+            *longest = (*longest).max(ms);
+            *most = (*most).max(mib);
+        }
+    }
+    slow
+}
+
 /// `bytes` in lowercase hex.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut text, byte| {
@@ -1403,8 +1530,9 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// A process of the image building `records`, or telling the pack's keys
-/// when there are none.
+/// A process of the image building `records`, or telling the keys of the
+/// pack's or the book's records when there are none, told where Ravana's
+/// home, its settings file and the game are.
 ///
 /// # Errors
 ///
@@ -1419,11 +1547,19 @@ fn start(shared: &Shared<'_>, records: &[usize]) -> Result<Child> {
             .collect::<Vec<_>>()
             .join(",")
     };
-    let child = Command::new(&shared.game.image)
+    let mut command = Command::new(&shared.game.image);
+    if let Source::Pack { pack, derived } = shared.source {
+        command
+            .env("RAVANA_WARM_PACK", pack)
+            .env("RAVANA_WARM_DERIVED", derived);
+    }
+    match &shared.config.source {
+        Some(source) => command.env("RAVANA_CONFIG", source),
+        None => command.env_remove("RAVANA_CONFIG"),
+    };
+    let child = command
         .current_dir(&shared.game.game_dir)
         .env("RAVANA_WARM", request)
-        .env("RAVANA_WARM_PACK", shared.pack)
-        .env("RAVANA_WARM_DERIVED", shared.derived)
         .env("RAVANA_HOME", &shared.config.home)
         .env("RAVANA_GAME_DIR", &shared.game.game_dir)
         .env("RAVANA_CONSOLE", shared.config.console.key())
@@ -1439,10 +1575,13 @@ fn start(shared: &Shared<'_>, records: &[usize]) -> Result<Child> {
     Ok(child)
 }
 
-/// Has a first process tell how many records the pack holds and each one's
-/// key before the others start, so an image that cannot build pipelines
-/// stops the warm at once; `total` is the pack's records. The keys, by
-/// record.
+/// Has a first process tell how many records the pack or the book holds
+/// and each one's key before the others start, so an image that cannot
+/// build pipelines stops the warm at once; `total` is the records counted
+/// here. The keys, by record. A book may have grown since it was counted
+/// here, or end sooner for an entry its runtime cannot read, so its count
+/// is not held against it: records past what the process knows are
+/// refused as they come.
 ///
 /// # Errors
 ///
@@ -1476,8 +1615,11 @@ fn greet(shared: &Shared<'_>, total: usize) -> Result<Vec<Option<String>>> {
         let _ = child.kill();
         None
     };
+    let book = matches!(shared.source, Source::Book { .. });
     match counted {
-        Some(count) if count == total && status.is_some_and(|status| status.success()) => {
+        Some(count)
+            if (count == total || book) && status.is_some_and(|status| status.success()) =>
+        {
             let mut keys = vec![None; total];
             for line in told.unwrap_or_default().lines() {
                 let mut words = line.split(' ');
@@ -1800,15 +1942,17 @@ fn tally_rows(tally: &Tally, commit: Option<u64>, now: Instant) -> [Vec<Piece>; 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{HashMap, HashSet};
     use std::time::Instant;
 
     use ravana_core::panel::{COLOURED, NARROWEST, PLAIN, Piece, WIDEST, visible_width};
-    use ravana_core::sheet::Row;
+    use ravana_core::sheet::{Row, Sheet};
 
     use super::{
-        CHUNK, Face, Order, Outcome, Slot, Tally, crashed, fits, nothing_sheet, runs, tally_rows,
+        BOOK_EARLY, BOOK_PIPELINES, BOOK_SHADERS, CHUNK, Face, Order, Outcome, SLOW_FILE, Slot,
+        Source, Tally, book_bytes, book_records, counts, crashed, fits, nothing_sheet, runs,
+        slow_of, tally_rows,
     };
 
     /// Records fall into runs in their order, none longer than a process
@@ -1879,6 +2023,81 @@ mod tests {
             HashMap::from([(1, 9000 << 20), (3, 0)])
         );
         assert_eq!(order.every_key(&keys).len(), 5);
+    }
+
+    /// The book's records are counted by the lengths they start with, a
+    /// torn last one left out and an empty book counting none; a book not
+    /// there counts none and none were derived; its bytes are both files'.
+    #[test]
+    fn counts_the_book() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(BOOK_PIPELINES);
+        assert_eq!(book_records(&path), None);
+        let book = Source::Book {
+            folder: folder.path().to_path_buf(),
+        };
+        assert_eq!(counts(&book), (Some(0), 0));
+        let mut bytes = Vec::new();
+        for length in [3_u32, 0, 5] {
+            bytes.extend(length.to_le_bytes());
+            bytes.extend(vec![7_u8; length as usize]);
+        }
+        let whole = bytes.len();
+        bytes.extend(9_u32.to_le_bytes());
+        bytes.extend([1, 2]);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(book_records(&path), Some(3));
+        assert_eq!(counts(&book), (Some(3), 0));
+        std::fs::write(&path, &bytes[..whole + 2]).unwrap();
+        assert_eq!(book_records(&path), Some(3));
+        std::fs::write(&path, []).unwrap();
+        assert_eq!(book_records(&path), Some(0));
+        std::fs::write(&path, [1, 0, 0, 0, 4]).unwrap();
+        std::fs::write(folder.path().join(BOOK_SHADERS), [0; 40]).unwrap();
+        assert_eq!(book_bytes(folder.path()), 45);
+    }
+
+    /// The new runtime's early list orders a warm of its book as draws
+    /// waited for, blank lines left out; its slow list, written by its runs
+    /// without memory and by warms with it, keeps the longest and the most
+    /// of each key.
+    #[test]
+    fn the_book_is_ordered_by_its_history() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(
+            folder.path().join(BOOK_EARLY),
+            "k1
+
+ k3 
+",
+        )
+        .unwrap();
+        std::fs::write(
+            folder.path().join(SLOW_FILE),
+            "k3 1200
+k3 1100 640
+k4 2500
+k5 x
+",
+        )
+        .unwrap();
+        let order = Order::read_book(folder.path());
+        assert_eq!(
+            order.waited,
+            HashSet::from([String::from("k1"), String::from("k3")])
+        );
+        assert_eq!(
+            order.slow,
+            HashMap::from([
+                (String::from("k3"), (1200, 640)),
+                (String::from("k4"), (2500, 0))
+            ])
+        );
+        assert_eq!(slow_of(""), HashMap::new());
+        let keys: Vec<Option<String>> = (0..5).map(|key| Some(format!("k{key}"))).collect();
+        let (records, waited, asked) = order.sorted(vec![0, 1, 2, 3, 4], &keys, 5);
+        assert_eq!(records, vec![3, 1, 4, 0, 2]);
+        assert_eq!((waited, asked), (2, 2));
     }
 
     /// A process starts only while it leaves the PC at least 4 GiB of free
@@ -2000,10 +2219,8 @@ mod tests {
         );
     }
 
-    /// A warm with nothing to build prints the sheet of its mockup, 80
-    /// columns wide and without colour.
-    #[test]
-    fn nothing_to_build() {
+    /// The sheet of a warm with nothing to build on the reference PC.
+    fn nothing() -> Sheet {
         let face = Face {
             context: String::from("1.0.2.1 · Xbox Series X"),
             card: String::from("NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44"),
@@ -2013,13 +2230,23 @@ mod tests {
             before: 2_526,
             ..Outcome::default()
         };
-        assert_eq!(
-            nothing_sheet(&outcome, &face).framed(81, &PLAIN).join("\n"),
-            NOTHING
-        );
+        nothing_sheet(&outcome, &face)
+    }
+
+    /// The sheet of a warm with nothing to build, for the guard over every
+    /// view.
+    pub(crate) fn samples() -> Vec<Sheet> {
+        vec![nothing()]
+    }
+
+    /// A warm with nothing to build prints the sheet of its mockup, 80
+    /// columns wide and without colour.
+    #[test]
+    fn nothing_to_build() {
+        assert_eq!(nothing().framed(81, &PLAIN).join("\n"), NOTHING);
         for width in NARROWEST..=WIDEST {
             for palette in [&COLOURED, &PLAIN] {
-                for line in nothing_sheet(&outcome, &face).framed(width + 1, palette) {
+                for line in nothing().framed(width + 1, palette) {
                     assert_eq!(visible_width(&line), width, "{width}: {line}");
                 }
             }

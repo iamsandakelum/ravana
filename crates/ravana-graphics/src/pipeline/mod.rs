@@ -18,13 +18,16 @@ use windows::core::{GUID, Interface};
 
 use crate::object::{self, Answers, E_INVALIDARG, Kind, Object, Table, unwritten_slots};
 
+pub mod book;
 pub mod build_queue;
+pub mod history;
 pub mod host_build;
 pub mod library;
 pub mod record;
 pub mod root;
 pub mod state;
 pub mod translation;
+pub mod warm;
 
 use record::Record;
 use state::GraphicsState;
@@ -182,6 +185,7 @@ unsafe fn give(
     out: *mut *mut c_void,
 ) -> i32 {
     let record = Arc::new(Record::new(stages.clone(), state));
+    book::note(&record);
     build_queue::created(&record);
     let pipeline = Pipeline {
         packet: [0; 4],

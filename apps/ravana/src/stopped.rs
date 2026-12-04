@@ -123,13 +123,14 @@ fn mistake(place: Option<(usize, usize)>, message: &str) -> Row {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
     use ravana_core::panel::{
         COLOURED, Glyphs, Mark, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
     };
+    use ravana_core::sheet::Sheet;
 
     use super::{KEY, Shown, argument, sheet};
     use crate::cli::Mistyped;
@@ -255,5 +256,30 @@ mod tests {
             let square = Glyphs::Square.draw(&line);
             assert!(square.chars().all(square_glyph), "{square}");
         }
+    }
+
+    /// The census stopped for want of a game, a mistyped line and mistakes
+    /// in the controls, for the guard over every view.
+    pub(crate) fn samples() -> Vec<Sheet> {
+        let mistyped = Mistyped {
+            command: String::from("doctor"),
+            text: String::from("--bogus is not an option of doctor"),
+            help: String::from("ravana doctor --help"),
+        };
+        let mistakes = anyhow::Error::new(Mistakes {
+            file: PathBuf::from(r"D:\Games\MyDump\ravana.toml"),
+            rows: vec![
+                (
+                    Some((12, 9)),
+                    String::from("Space does two things in on_foot: jump and sprint"),
+                ),
+                (None, String::from("Esc always does back in menu")),
+            ],
+        });
+        vec![
+            sheet("census", &no_game(), Duration::ZERO, true),
+            argument(&mistyped, Duration::ZERO, false),
+            sheet("run", &mistakes, Duration::ZERO, false),
+        ]
     }
 }

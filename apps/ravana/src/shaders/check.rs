@@ -398,13 +398,14 @@ fn ratio(part: u64, whole: u64) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use ravana_core::panel::{
         self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs,
         visible_width,
     };
+    use ravana_core::sheet::Sheet;
     use ravana_programs::dxil::container::Kind;
 
     use super::{Checked, Run, sheet, validator_reason};
@@ -607,5 +608,11 @@ mod tests {
             validator_reason("rejected (0x80004005)"),
             "rejected (0x80004005)"
         );
+    }
+
+    /// The check of the reference programs, for the guard over every view.
+    pub(crate) fn samples() -> Vec<Sheet> {
+        let (checked, run) = reference();
+        vec![sheet(&checked, &run)]
     }
 }

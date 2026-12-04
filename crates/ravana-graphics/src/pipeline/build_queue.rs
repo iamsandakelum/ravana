@@ -8,16 +8,24 @@
 //! ones; two more workers take screen passes only, so passes the title
 //! runs once are not lost behind a world's worth of pipelines. General
 //! workers run at the lowest priority, screen workers below normal. A
-//! worker that empties the queue saves the pipeline library. Starting the
-//! workers gives the output the count of records waiting, for the hold on
-//! a first start: every start is one until the list of pipelines to build
-//! early is kept. A draw that waited 30 seconds for its pipeline makes it
-//! itself, so a worker that stopped or hangs, or a record the queue lost,
-//! does not hold the title's recording for ever; a worker that takes a
-//! record made meanwhile does not make it again.
+//! worker that empties the queue saves the pipeline library and the play
+//! history. Starting the workers on a cold start, when the history's early
+//! list is empty, gives the output the count of records waiting, for the
+//! hold on a first start. A record an earlier run asked for is started at
+//! its creation, and one whose making took a second or more is slow, as
+//! the history says, which learns both from this run. A draw waits for its
+//! pipeline within the frame's wait budget, spec 09 3.8: a few
+//! milliseconds a frame for ordinary pipelines and ten seconds for passes
+//! over the screen, each wait reserving what is
+//! left of the frame's so other threads of the frame do not wait as well;
+//! a draw whose pipeline is still being made when the budget runs out is
+//! dropped for that frame and counted. A record first asked for 30 seconds
+//! ago with no result yet is made by the draw asking, so a worker that
+//! stopped or hangs, or a record the queue lost, does not leave it out for
+//! ever; a worker that takes a record made meanwhile does not make it again.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -42,11 +50,22 @@ static SLOW: Flag = Flag::new("RAVANA_PIPELINE_SLOW", Rule::OnUnlessZero);
 /// ordinary, with no screen workers.
 static SCREEN_WAIT_MS: Number = Number::new("RAVANA_SCREEN_WAIT_MS");
 
+/// Each frame's wait for ordinary pipelines in milliseconds; 0 never
+/// waits.
+static PIPELINE_WAIT_MS: Number = Number::new("RAVANA_PIPELINE_WAIT_MS");
+
+/// Each wait reserves all that is left of the frame's budget unless `0`.
+static PIPELINE_WAIT_SHARED: Flag = Flag::new("RAVANA_PIPELINE_WAIT_SHARED", Rule::OnUnlessZero);
+
 /// Every pipeline started early at its creation at `1`.
 static EARLY_ALL: Flag = Flag::new("RAVANA_EARLY_ALL", Rule::OnlyIfOne);
 
 /// The screen wait by default.
 const SCREEN_WAIT_DEFAULT: i64 = 10_000;
+
+/// The ordinary wait by default: a few milliseconds a frame, so a frame
+/// is never held long by pipelines being made.
+const PIPELINE_WAIT_DEFAULT: i64 = 4;
 
 /// The memory at or under which a PC has little of it.
 const LIMITED_RAM: u64 = 32 << 30;
@@ -60,8 +79,36 @@ const TOLD_PEAK: u64 = 10;
 /// Host pipelines made by the workers.
 static MADE: AtomicU64 = AtomicU64::new(0);
 
-/// How long a draw waits for its host pipeline before making it itself.
+/// How long after a record was first asked for a draw makes it itself.
 const ASK_PATIENCE: Duration = Duration::from_secs(30);
+
+/// What a frame spent of a wait budget.
+#[derive(Debug, Clone, Copy)]
+struct Spent {
+    /// The frame.
+    frame: u64,
+    /// The time reserved or waited in it.
+    time: Duration,
+}
+
+/// What the frame spent of the ordinary budget and of the screen one.
+static SPENT: [Mutex<Spent>; 2] = [
+    Mutex::new(Spent {
+        frame: 0,
+        time: Duration::ZERO,
+    }),
+    Mutex::new(Spent {
+        frame: 0,
+        time: Duration::ZERO,
+    }),
+];
+
+/// Calls dropped because their pipeline was still being made when the
+/// frame's budget ran out.
+static BEING_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a call dropped for its pipeline being made was said.
+static BEING_MADE_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Host pipelines draws made themselves after waiting in vain.
 static RECOVERED: AtomicU64 = AtomicU64::new(0);
@@ -298,7 +345,9 @@ fn workers() -> usize {
             }
         }
         tracing::info!(target: "pipelines", general, screens, slow = slow.min(64), started, "pipeline workers started");
-        crate::output::hold::hold_on_first_start(waiting);
+        if super::history::cold_start() {
+            crate::output::hold::hold_on_first_start(waiting);
+        }
         started
     })
 }
@@ -308,10 +357,13 @@ fn workers() -> usize {
 fn work(screens_only: bool, slow_limit: usize) {
     loop {
         let record = QUEUE.next(screens_only, slow_limit);
-        let result = record
-            .result()
-            .cloned()
-            .unwrap_or_else(|| host_build::make(&record));
+        let result = record.result().cloned().unwrap_or_else(|| {
+            let started = Instant::now();
+            let made = host_build::make(&record);
+            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            super::history::note_made(&record.key_hex(), ms);
+            made
+        });
         made(&record, result);
     }
 }
@@ -327,6 +379,7 @@ fn made(record: &Record, result: super::record::Made) {
             tracing::info!(target: "pipelines", made = MADE.load(Ordering::Relaxed), ?library, "the pipeline queue drained");
         }
         host_build::save(false);
+        super::history::save();
     }
 }
 
@@ -343,7 +396,8 @@ pub fn start(record: &Arc<Record>, priority: u8) {
         }
         return;
     }
-    QUEUE.start(record, priority, false);
+    let slow = SLOW.on() && super::history::slow(&record.key_hex());
+    QUEUE.start(record, priority, slow);
 }
 
 /// Records queued and not made now.
@@ -359,11 +413,12 @@ fn waiting() -> usize {
 
 /// Starts `record` at its creation where it should be, spec 09 3.16: a
 /// record making the first scene's inputs as asked for, so it goes to the
-/// screen list; any other as early with `RAVANA_EARLY_ALL=1`.
+/// screen list; one an earlier run asked for, or any with
+/// `RAVANA_EARLY_ALL=1`, as early.
 pub fn created(record: &Arc<Record>) {
     if record.scene_input() {
         start(record, REQUESTED);
-    } else if EARLY_ALL.on() {
+    } else if EARLY_ALL.on() || super::history::wanted_early(&record.key_hex()) {
         start(record, EARLY);
     }
 }
@@ -381,25 +436,114 @@ pub fn request(record: &Arc<Record>) {
 /// as every pipeline is until frames have wait budgets, and made on this
 /// thread after 30 seconds without it; none when it is refused.
 pub fn ask(record: &Arc<Record>) -> Option<Arc<HostPipeline>> {
-    ask_within(record, ASK_PATIENCE)
+    ask_patiently(record, ASK_PATIENCE)
 }
 
-/// [`ask`], the pipeline made on this thread once `patience` passed
-/// without it, the first result published standing; said for the first
-/// few.
-fn ask_within(record: &Arc<Record>, patience: Duration) -> Option<Arc<HostPipeline>> {
+/// [`ask`], the pipeline made on this thread when `patience` has passed
+/// since the record was first asked for without a result, the first
+/// result published standing; said for the first few.
+fn ask_patiently(record: &Arc<Record>, patience: Duration) -> Option<Arc<HostPipeline>> {
+    if record.note_asked() {
+        super::history::note_used(&record.key_hex());
+    }
     request(record);
-    let made = if let Some(made) = record.wait(Some(patience)) {
-        made
-    } else {
-        let count = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
-        if count <= RECOVERED_TOLD {
-            tracing::warn!(target: "pipelines", pipeline = %record.key_hex(), seconds = patience.as_secs(), count, "a pipeline the workers did not make in time is made by the draw asking for it");
-        }
-        record.publish(host_build::make(record));
-        record.result()?
-    };
+    let asked = record.first_asked();
+    let made = record
+        .result()
+        .or_else(|| within_budget(record))
+        .or_else(|| {
+            (asked.elapsed() >= patience)
+                .then(|| recover(record, patience))
+                .flatten()
+        })?;
     made.as_ref().ok().map(Arc::clone)
+}
+
+/// The milliseconds of the wait budget of screen passes when `screen`,
+/// else of ordinary pipelines, a frame.
+fn budget(screen: bool) -> Duration {
+    let milliseconds = if screen {
+        SCREEN_WAIT_MS.or(SCREEN_WAIT_DEFAULT)
+    } else {
+        PIPELINE_WAIT_MS.or(PIPELINE_WAIT_DEFAULT)
+    };
+    Duration::from_millis(u64::try_from(milliseconds).unwrap_or(0))
+}
+
+/// Reserves for a wait in `frame` what is left of `budget` in `cell`, spec
+/// 09 3.8: a new frame starts the budget again; shared, all that is left
+/// is reserved at once, so other threads of the frame find none while one
+/// waits.
+fn reserve(cell: &Mutex<Spent>, budget: Duration, frame: u64, shared: bool) -> Duration {
+    let mut spent = cell.lock().unwrap_or_else(PoisonError::into_inner);
+    if spent.frame != frame {
+        *spent = Spent {
+            frame,
+            time: Duration::ZERO,
+        };
+    }
+    let left = budget.saturating_sub(spent.time);
+    if shared {
+        spent.time += left;
+    }
+    left
+}
+
+/// Settles in `cell` a wait in `frame` that reserved `left` and waited
+/// `waited`: shared, the part not waited is given back; else what was
+/// waited is added. Nothing once the frame has changed.
+fn settle(cell: &Mutex<Spent>, frame: u64, (left, waited): (Duration, Duration), shared: bool) {
+    let mut spent = cell.lock().unwrap_or_else(PoisonError::into_inner);
+    if spent.frame != frame {
+        return;
+    }
+    if shared {
+        spent.time = spent.time.saturating_sub(left.saturating_sub(waited));
+    } else {
+        spent.time += waited;
+    }
+}
+
+/// The result of `record` as waited for within the frame's budget, spec
+/// 09 3.8, a screen pass on the screen budget while screen passes have
+/// one; none when the budget ran out first, the call then dropped for the
+/// frame, counted and said once.
+fn within_budget(record: &Record) -> Option<&super::record::Made> {
+    let screen = record.screen() && screen_waits();
+    let cell = &SPENT[usize::from(screen)];
+    let shared = PIPELINE_WAIT_SHARED.on();
+    let frame = crate::frames_begun();
+    let left = reserve(cell, budget(screen), frame, shared);
+    let started = Instant::now();
+    let made = if left.is_zero() {
+        record.result()
+    } else {
+        record.wait(Some(left))
+    };
+    settle(cell, frame, (left, started.elapsed().min(left)), shared);
+    if made.is_none() {
+        BEING_MADE.fetch_add(1, Ordering::Relaxed);
+        if !BEING_MADE_SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(target: "pipelines", "calls whose pipelines are still being made are dropped until they are made");
+        }
+    }
+    made
+}
+
+/// Makes `record` on this thread, publishing what came of it, as `patience`
+/// passed since it was first asked for; said for the first few.
+fn recover(record: &Record, patience: Duration) -> Option<&super::record::Made> {
+    let count = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= RECOVERED_TOLD {
+        tracing::warn!(target: "pipelines", pipeline = %record.key_hex(), seconds = patience.as_secs(), count, "a pipeline the workers did not make in time is made by the draw asking for it");
+    }
+    record.publish(host_build::make(record));
+    record.result()
+}
+
+/// Calls dropped so far because their pipeline was still being made.
+pub fn dropped_being_made() -> u64 {
+    BEING_MADE.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -410,7 +554,10 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12PipelineState};
     use windows::core::Interface;
 
-    use super::{Queue, general_workers, slow_limit};
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    use super::{Queue, Spent, general_workers, reserve, settle, slow_limit};
     use crate::list::object::{List, make_list};
     use crate::list::state::{draw, set_pipeline};
     use crate::object::{Object, S_OK, release};
@@ -514,15 +661,48 @@ mod tests {
         assert!(same(queue.pop(false, 4).as_ref(), &world));
     }
 
-    /// A record no worker will take is made by the draw asking for it once
-    /// its patience runs out, and what came of it stands.
+    /// A record no worker will take is dropped while its pipeline is
+    /// being made, waiting no more than the frame's budget; once its
+    /// patience since it was first asked for runs out, the draw asking makes
+    /// it, and what came of it stands.
     #[test]
     fn asks_recover() {
         let record = Arc::new(Record::new(Vec::new(), None));
         record.set_priority(MAKING);
-        assert!(super::ask_within(&record, Duration::from_millis(20)).is_none());
+        let dropped = super::dropped_being_made();
+        let started = Instant::now();
+        assert!(super::ask_patiently(&record, Duration::from_millis(200)).is_none());
+        assert!(started.elapsed() < Duration::from_millis(150));
+        assert!(record.result().is_none());
+        assert!(super::dropped_being_made() > dropped);
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(super::ask_patiently(&record, Duration::from_millis(200)).is_none());
         assert!(record.result().is_some_and(Result::is_err));
         assert_eq!(record.priority(), MAKING);
+    }
+
+    /// Spec 09 3.8: shared, a wait reserves what is left of the frame's
+    /// budget, so a second finds none, and gives back what it did not wait;
+    /// a new frame starts again; not shared, only what was waited counts.
+    #[test]
+    fn budgets_frames() {
+        let cell = Mutex::new(Spent {
+            frame: 0,
+            time: Duration::ZERO,
+        });
+        let budget = Duration::from_millis(10);
+        let left = reserve(&cell, budget, 7, true);
+        assert_eq!(left, budget);
+        assert_eq!(reserve(&cell, budget, 7, true), Duration::ZERO);
+        settle(&cell, 7, (left, Duration::from_millis(3)), true);
+        assert_eq!(reserve(&cell, budget, 7, true), Duration::from_millis(7));
+        assert_eq!(reserve(&cell, budget, 8, true), budget);
+        let left = reserve(&cell, budget, 9, false);
+        assert_eq!(left, budget);
+        settle(&cell, 9, (left, Duration::from_millis(4)), false);
+        assert_eq!(reserve(&cell, budget, 9, false), Duration::from_millis(6));
+        settle(&cell, 8, (left, Duration::from_millis(4)), false);
+        assert_eq!(reserve(&cell, budget, 9, false), Duration::from_millis(6));
     }
 
     /// Spec 09 cases 5 and 7: a first request queues the record and a

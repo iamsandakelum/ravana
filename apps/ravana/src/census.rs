@@ -241,13 +241,14 @@ fn file_name(path: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
 
     use ravana_core::panel::{
         self, COLOURED, Glyphs, NARROWEST, PLAIN, WIDEST, square_glyph, stray_glyphs, visible_width,
     };
+    use ravana_core::sheet::Sheet;
     use ravana_pe::Symbol;
 
     use super::{Census, Imported, layout};
@@ -441,5 +442,12 @@ mod tests {
             Some("93 DLLs · 962 functions · 17 images  --list adds every function")
         );
         assert_eq!(stray_glyphs(include_str!("census.rs")), Vec::<char>::new());
+    }
+
+    /// The reference game's census, short and with --list, for the guard
+    /// over every view.
+    pub(crate) fn samples() -> Vec<Sheet> {
+        let census = reference();
+        vec![layout(&census, false), layout(&census, true)]
     }
 }

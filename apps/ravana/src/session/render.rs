@@ -1,8 +1,8 @@
 //! The run's panel drawn from its model: a header, the status rows, the
 //! feed and a footer in a frame as wide as the console allows and no
 //! taller than it, or a few plain lines on a console too small for it or
-//! while every line of the game's log shows above it; and the lines above
-//! it, drawn by the kit to the console's width.
+//! under the log view's lines; and those lines, drawn by the kit to the
+//! console's width.
 
 use std::time::Duration;
 
@@ -61,11 +61,11 @@ pub(crate) struct View<'a> {
 
 /// The panel's lines: the framed panel; the compact view on a console too
 /// narrow for a frame or lower than [`LOWEST`] rows; or, while the game
-/// runs with every line of its log above the panel, its title, frames and
-/// footer alone, so that the log has the console's height. Before the game
-/// starts, and once the run ended, the whole panel shows.
+/// runs in the log view, its title, frames and footer alone, so that the
+/// log has the console's height. Before the game starts, and once the run
+/// ended, the whole panel shows.
 pub(crate) fn render(view: &View<'_>) -> Vec<String> {
-    if view.model.log_lines().is_some_and(|lines| lines.every) {
+    if view.model.log_lines().is_some_and(|lines| lines.log) {
         return log_view(view);
     }
     let Some(width) = panel::frame_width(view.columns).filter(|_| view.rows >= LOWEST) else {
@@ -690,62 +690,115 @@ fn feed(view: &View<'_>, inner: usize, rows: usize) -> Vec<String> {
     lines
 }
 
-/// The footer, `inner` columns wide: its left and its hint on the right.
-fn footer(view: &View<'_>, inner: usize) -> String {
-    let (left, hint) = footer_parts(view);
-    panel::spread(&left, &[piece(Tone::Quiet, hint)], inner, view.palette)
+/// The footer, `width` columns wide: its left and its hint on the right,
+/// the hint left out whole when the two do not fit, as the kit does. A
+/// left wider than the footer leaves out its counts whole, the lines only
+/// in the log first, then the warnings and then the errors, so that the
+/// view and its key show whole.
+fn footer(view: &View<'_>, width: usize) -> String {
+    let Footer {
+        time,
+        mut counts,
+        key,
+        hint,
+    } = footer_parts(view);
+    let fixed = panel::pieces_width(&key) + time.1.chars().count();
+    let wide = |counts: &[(u8, Piece)]| {
+        fixed
+            + counts
+                .iter()
+                .map(|(_, (_, text))| text.chars().count())
+                .sum::<usize>()
+    };
+    while wide(&counts) > width
+        && let Some(least) = counts
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (rank, _))| *rank)
+            .map(|(index, _)| index)
+    {
+        counts.remove(least);
+    }
+    let mut left = vec![time];
+    left.extend(counts.into_iter().map(|(_, piece)| piece));
+    left.extend(key);
+    panel::spread(&left, &[piece(Tone::Quiet, hint)], width, view.palette)
 }
 
-/// The footer's left and its hint. The left holds the time elapsed or
-/// played, the warnings, the errors and the events only in the log, then,
-/// while the game runs and L switches the view above the panel, the view
-/// and what L shows. The hint says how to close the game, how to stop the
-/// warm before play, where every line is, or, for a run stopped on a
+/// The footer's parts, its left in order.
+#[derive(Debug)]
+struct Footer {
+    /// The time elapsed or played.
+    time: Piece,
+    /// The counts after it, each ranked by how long it stays when room is
+    /// short: the warnings, the errors and the lines only in the log.
+    counts: Vec<(u8, Piece)>,
+    /// While the game runs and L switches the view: L shows the log, or in
+    /// the log view, the log · L shows the panel.
+    key: Vec<Piece>,
+    /// The hint on the right.
+    hint: &'static str,
+}
+
+/// The footer's parts. The hint says how to close the game, how to stop
+/// the warm before play, where every line is, or, for a run stopped on a
 /// console of Ravana's own, that a key closes the window.
-fn footer_parts(view: &View<'_>) -> (Vec<Piece>, &'static str) {
+fn footer_parts(view: &View<'_>) -> Footer {
     let model = view.model;
-    let mut left = match (&model.ending, model.started) {
-        (Some((_, ended)), Some(started)) => vec![piece(
+    let time = match (&model.ending, model.started) {
+        (Some((_, ended)), Some(started)) => piece(
             Tone::Plain,
             format!(
                 "{} played",
                 panel::clock(ended.saturating_sub(started), false)
             ),
-        )],
-        _ => vec![piece(
+        ),
+        _ => piece(
             Tone::Plain,
             format!("{} elapsed", panel::clock(view.now, false)),
-        )],
+        ),
     };
     let counted =
         |count: u64, one: &str, many: &str| format!(" · {}", panel::counted(count, one, many));
+    let mut counts = Vec::new();
     if model.warnings > 0 {
-        left.push(piece(
-            Tone::Warning,
-            counted(model.warnings, "warning", "warnings"),
+        counts.push((
+            2,
+            piece(
+                Tone::Warning,
+                counted(model.warnings, "warning", "warnings"),
+            ),
         ));
     }
     if model.errors > 0 {
-        left.push(piece(
-            Tone::Failed,
-            counted(model.errors, "error", "errors"),
+        counts.push((
+            3,
+            piece(Tone::Failed, counted(model.errors, "error", "errors")),
         ));
     }
     let unshown = model.dropped + model.above_dropped;
     if unshown > 0 {
-        left.push(piece(
-            Tone::Quiet,
-            counted(unshown, "line only in the log", "lines only in the log"),
+        counts.push((
+            1,
+            piece(
+                Tone::Quiet,
+                counted(unshown, "line only in the log", "lines only in the log"),
+            ),
         ));
     }
-    if let Some(lines) = model.log_lines().filter(|lines| lines.key) {
-        let words = if lines.every {
-            " · every line · L shows warnings only"
-        } else {
-            " · warnings and errors · L shows every line"
-        };
-        left.push(piece(Tone::Quiet, words));
-    }
+    let key = match model.log_lines().filter(|lines| lines.key) {
+        Some(lines) if lines.log => vec![
+            piece(Tone::Quiet, " · the log · "),
+            piece(Tone::Bold, "L"),
+            piece(Tone::Quiet, " shows the panel"),
+        ],
+        Some(_) => vec![
+            piece(Tone::Quiet, " · "),
+            piece(Tone::Bold, "L"),
+            piece(Tone::Quiet, " shows the log"),
+        ],
+        None => Vec::new(),
+    };
     let running = model.started.is_some() && model.phase < Phase::Closing;
     let hint = match &model.ending {
         Some((Ending::Stopped(_), _)) if model.window == Window::Own => crate::stopped::KEY,
@@ -754,19 +807,23 @@ fn footer_parts(view: &View<'_>) -> (Vec<Piece>, &'static str) {
         None if model.warming_now() => "Ctrl+C here stops; the next start goes on",
         _ => "",
     };
-    (left, hint)
+    Footer {
+        time,
+        counts,
+        key,
+        hint,
+    }
 }
 
-/// The panel while every line of the game's log shows above it: its title,
-/// its frames and its footer on three plain lines, no line reaching the
-/// console's last column, so that the log has the console's height.
+/// The panel in the log view: its title, its frames and its footer on
+/// three plain lines, no line reaching the console's last column, so that
+/// the log has the console's height.
 fn log_view(view: &View<'_>) -> Vec<String> {
     let width = view.columns.saturating_sub(1).max(1);
-    let (left, hint) = footer_parts(view);
     let mut lines = vec![
         compact_title(view, width),
         compact_frames(view.model, width, view.palette),
-        panel::spread(&left, &[piece(Tone::Quiet, hint)], width, view.palette),
+        footer(view, width),
     ];
     lines.truncate(view.rows.saturating_sub(1).max(1));
     lines
@@ -829,6 +886,43 @@ pub(crate) fn above(entry: &Above, columns: usize, palette: &Palette) -> Vec<Str
         Above::Raw(text) => logging::raw_rows(text, columns, palette),
         Above::Again(count) => logging::again(*count, columns, palette),
     }
+}
+
+/// The lines `entries` take above the panel on a console `columns` wide;
+/// given `room`, those of the newest entries alone that fit in that many
+/// rows, each entry whole, and no count of a line left out at their top.
+pub(crate) fn above_lines(
+    entries: &[Above],
+    columns: usize,
+    room: Option<usize>,
+    palette: &Palette,
+) -> Vec<String> {
+    let Some(room) = room else {
+        return entries
+            .iter()
+            .flat_map(|entry| above(entry, columns, palette))
+            .collect();
+    };
+    let mut kept: Vec<(&Above, Vec<String>)> = Vec::new();
+    let mut used = 0;
+    for entry in entries.iter().rev() {
+        let lines = above(entry, columns, palette);
+        used += lines.len();
+        if used > room {
+            break;
+        }
+        kept.push((entry, lines));
+    }
+    if kept
+        .last()
+        .is_some_and(|(entry, _)| matches!(entry, Above::Again(_)))
+    {
+        kept.pop();
+    }
+    kept.into_iter()
+        .rev()
+        .flat_map(|(_, lines)| lines)
+        .collect()
 }
 
 /// The compact view: a few plain lines for a console too small for the

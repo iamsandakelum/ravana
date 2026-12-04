@@ -22,7 +22,7 @@ use crate::object::S_OK;
 use crate::resource::copies::{
     Ask, DENY_SHADER, DEPTH_STENCIL, Footprint, PcTexture, RENDER_TARGET, UNORDERED, Upload,
     ask_upload, clear_of, copy_of, detile_into, host_flags, host_format, initial_state, staged,
-    subresource,
+    subresource, twin_format,
 };
 use crate::resource::formats::{self, ResourceDescription};
 use crate::resource::objects::create_at;
@@ -49,6 +49,33 @@ fn host_formats() {
     assert_eq!(host_format(28, 0, takes), 27);
     assert_eq!(host_format(71, 0, takes), 70);
     assert_eq!(host_format(10, RENDER_TARGET, takes), 10);
+}
+
+/// The twins depth textures take, with descriptions of our own: the
+/// family's typeless format for 32- and 16-bit depth asking unordered
+/// access too; none with stencil, the console's 16-bit depth among those
+/// as it is held in the 24-bit one, without both flags, or multisampled.
+#[test]
+fn depth_twin_formats() {
+    let depth = |format: u32, flags: u32, samples: u32| ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 64,
+        depth_or_array: 1,
+        mips: 1,
+        format,
+        samples,
+        flags,
+        ..ResourceDescription::default()
+    };
+    let both = DEPTH_STENCIL | UNORDERED;
+    assert_eq!(twin_format(&depth(40, both, 1)), Some(39));
+    assert_eq!(twin_format(&depth(55, both, 1)), Some(53));
+    assert_eq!(twin_format(&depth(45, both, 1)), None);
+    assert_eq!(twin_format(&depth(20, both, 1)), None);
+    assert_eq!(twin_format(&depth(118, both, 1)), None);
+    assert_eq!(twin_format(&depth(40, DEPTH_STENCIL, 1)), None);
+    assert_eq!(twin_format(&depth(40, both, 4)), None);
 }
 
 /// The flags and states a copy starts with: the console's own flags go,
@@ -207,7 +234,7 @@ fn title_bytes_detile_into_staging() {
         },
     ];
     let mut staging = vec![0_u8; 4096 + 256 * 8];
-    detile_into(&texture, 1, &title, &footprints, &mut staging).unwrap();
+    detile_into(&texture, 1, &title, &footprints, &mut staging, 0).unwrap();
     for row in 0..16 {
         assert_eq!(
             staging[row * 256..row * 256 + 256],
@@ -251,10 +278,10 @@ fn staging_ends_at_the_last_rows_bytes() {
         depth: 1,
     };
     let mut staging = [0_u8; 4];
-    detile_into(&texture, 1, &title, &[footprint], &mut staging).unwrap();
+    detile_into(&texture, 1, &title, &[footprint], &mut staging, 0).unwrap();
     assert_eq!(staging, [9, 8, 7, 6]);
     let mut short = [0_u8; 3];
-    assert!(detile_into(&texture, 1, &title, &[footprint], &mut short).is_err());
+    assert!(detile_into(&texture, 1, &title, &[footprint], &mut short, 0).is_err());
 }
 
 /// On the card, a texture whose rows are narrower than the host's
@@ -454,6 +481,87 @@ fn uploads_bring_title_bytes_to_the_card() {
     assert!(!unsafe { ask_upload(&mut list, resource) });
     assert!(list.uploads().is_empty());
     drop((copy, list));
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
+    assert_eq!(unsafe { release(out) }, 0);
+    drop(title);
+}
+
+/// On the card, spec 07 3.4 step 9 and 3.14 step 7: a copy made while this
+/// thread asks for the PC's memory lies there, in a custom heap of the
+/// PC's pool, takes its upload and reads back as the rows its title memory
+/// was tiled from; let go on the way back to the card, it is made on the
+/// card at its next use.
+#[test]
+fn copies_in_pc_memory_go_back_to_the_card() {
+    use crate::resource::copies::{back_to_card, in_pc_mode};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
+    };
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let description = ResourceDescription {
+        dimension: 3,
+        width: 64,
+        height: 16,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        layout: 0x105,
+        ..ResourceDescription::default()
+    };
+    let texture = formats::layout(&description).unwrap();
+    let layer = &texture.planes[0];
+    let start = usize::try_from(layer.offset).unwrap();
+    let mut title = vec![0_u8; usize::try_from(texture.size).unwrap() + (64 << 10)];
+    let base = title
+        .as_ptr()
+        .expose_provenance()
+        .next_multiple_of(64 << 10);
+    let skip = base - title.as_ptr().expose_provenance();
+    let rows = pattern(64, 16, 7);
+    layer
+        .layout
+        .tile(&mut title[skip + start..], 0, 0, &rows, 256, 256 * 16)
+        .unwrap();
+    let mut out = std::ptr::null_mut();
+    let made = unsafe {
+        create_at(
+            std::ptr::null_mut(),
+            base as u64,
+            &raw const description,
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    let resource = out.expose_provenance();
+    let (copy, _) = in_pc_mode(|| unsafe { copy_of(resource, Ask::Make) }).unwrap();
+    assert!(copy.in_pc());
+    let mut properties = D3D12_HEAP_PROPERTIES::default();
+    unsafe {
+        copy.texture()
+            .GetHeapProperties(Some(&raw mut properties), None)
+    }
+    .unwrap();
+    assert_eq!(
+        (properties.Type, properties.MemoryPoolPreference),
+        (D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0)
+    );
+    drop(copy);
+    assert_eq!(upload_round(host, resource).0, rows);
+    assert!(back_to_card(u64::MAX, u64::MAX, u64::MAX).0 >= 1);
+    assert!(unsafe { copy_of(resource, Ask::Peek) }.is_none());
+    let (again, _) = unsafe { copy_of(resource, Ask::Make) }.unwrap();
+    assert!(!again.in_pc());
+    drop(again);
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
     assert_eq!(unsafe { release(out) }, 0);
     drop(title);
