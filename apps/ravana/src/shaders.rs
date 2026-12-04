@@ -1,5 +1,5 @@
 //! `ravana shaders`: reads every shader program the game ships, decodes
-//! its machine code and translates each container with the fresh
+//! its machine code and translates each container with the runtime's
 //! translator, keeping the translations in the cache, under a live panel;
 //! then prints the census as a sheet. With `--check` (`--build`) it builds
 //! a pipeline of every translated program on this PC's card, see
@@ -23,12 +23,11 @@ use ravana_core::Config;
 use ravana_core::panel::{self, Mark, Piece, Surface, Tone};
 use ravana_core::progress::{self, Ending, Progress, Spec, Unit, bytes, duration, grouped};
 use ravana_core::sheet::{Row, Sheet};
+use ravana_programs::archive::{self, Record};
+use ravana_programs::container::{Container, Tag};
 use ravana_programs::emit::translate::HostProgram;
-use ravana_shader::archive::{self, Record};
-use ravana_shader::container::{Container, Tag};
-use ravana_shader::isa::{self, Encoding};
-use ravana_shader::kept;
-use ravana_shader::native::{self, Program, Stage};
+use ravana_programs::isa::{self, Encoding};
+use ravana_programs::native::{self, Program, Stage};
 use ravana_sys::console::Stream;
 
 pub(crate) use self::show::show;
@@ -980,75 +979,11 @@ fn dotted(text: &str) -> Vec<Piece> {
     pieces
 }
 
-/// The file among the kept programs saying every program of the archive
-/// is kept, and how many records hold them.
+/// The mark among the kept translations saying every container of the
+/// archive is kept, with their count.
 const ALL_KEPT: &str = "all-kept.txt";
 
-/// What translating the archive's programs ahead of play did.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Ahead {
-    /// Programs translated now.
-    pub(crate) made: u64,
-    /// Programs kept before.
-    pub(crate) kept: u64,
-    /// Programs the translator does not take, now or before.
-    pub(crate) refused: u64,
-}
-
-/// Translates every program of the archive at `archive` that is not kept
-/// under `cache` yet, on every core, and keeps it where the runtime reads
-/// it, counting its containers on `stage`. Once every program is kept, a
-/// mark says so with the count of containers, and later calls only read
-/// it and show that count kept.
-///
-/// # Errors
-///
-/// Returns an error when the archive cannot be read or the mark written.
-pub(crate) fn keep_all(archive: &Path, cache: &Path, stage: &progress::Stage) -> Result<Ahead> {
-    let mark = cache.join(kept::SHADERS).join(ALL_KEPT);
-    if mark.is_file() {
-        let count = std::fs::read_to_string(&mark)
-            .ok()
-            .and_then(|text| text.trim().parse().ok())
-            .unwrap_or(0);
-        stage.kept(count);
-        return Ok(Ahead::default());
-    }
-    let data = std::fs::read(archive).with_context(|| format!("reading {}", archive.display()))?;
-    let records: Vec<Record<'_>> = archive::records(&data).collect();
-    stage.begin(records.len() as u64);
-    let next = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
-    let ahead = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .filter_map(|_| {
-                std::thread::Builder::new()
-                    .stack_size(WORKER_STACK)
-                    .spawn_scoped(scope, || keep_some(&records, &next, cache, stage))
-                    .ok()
-            })
-            .collect();
-        workers
-            .into_iter()
-            .filter_map(|worker| worker.join().ok())
-            .fold(Ahead::default(), |all, one| Ahead {
-                made: all.made + one.made,
-                kept: all.kept + one.kept,
-                refused: all.refused + one.refused,
-            })
-    });
-    stage.finish();
-    std::fs::create_dir_all(cache.join(kept::SHADERS))
-        .and_then(|()| std::fs::write(&mark, format!("{}\n", records.len())))
-        .with_context(|| format!("writing {}", mark.display()))?;
-    Ok(ahead)
-}
-
-/// The mark among the new runtime's kept translations saying every
-/// container of the archive is kept, with their count.
-const ALL_KEPT_FRESH: &str = "all-kept.txt";
-
-/// Translates with the new runtime's translator, for this PC's card, every
+/// Translates with the runtime's translator, for this PC's card, every
 /// container of the archive at `archive` not kept under `cache` yet, on
 /// every core, counting them on `stage`. Once every one is kept, a mark
 /// among the kept translations says so with their count, and later calls
@@ -1060,15 +995,13 @@ const ALL_KEPT_FRESH: &str = "all-kept.txt";
 /// # Errors
 ///
 /// Returns an error when the archive cannot be read or the mark written.
-pub(crate) fn keep_all_fresh(archive: &Path, cache: &Path, stage: &progress::Stage) -> Result<()> {
+pub(crate) fn keep_all(archive: &Path, cache: &Path, stage: &progress::Stage) -> Result<()> {
     let Ok(gpu) = ravana_d3d::Gpu::new() else {
         stage.short("no graphics card to translate for");
         return Ok(());
     };
     let translator = Translator::open(cache, Some(&gpu));
-    let mark = cache
-        .join(ravana_programs::cache::FOLDER)
-        .join(ALL_KEPT_FRESH);
+    let mark = cache.join(ravana_programs::cache::FOLDER).join(ALL_KEPT);
     if mark.is_file() {
         let count = std::fs::read_to_string(&mark)
             .ok()
@@ -1108,56 +1041,6 @@ pub(crate) fn keep_all_fresh(archive: &Path, cache: &Path, stage: &progress::Sta
     Ok(())
 }
 
-/// Translates and keeps the programs of the records `next` hands out until
-/// none are left, as [`keep_all`] does; what it did.
-fn keep_some(
-    records: &[Record<'_>],
-    next: &AtomicUsize,
-    cache: &Path,
-    stage: &progress::Stage,
-) -> Ahead {
-    let mut ahead = Ahead::default();
-    while let Some(record) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
-        if let Ok(container) = record.unpack() {
-            keep_container(&container, cache, &mut ahead);
-        }
-        stage.advance(1);
-    }
-    ahead
-}
-
-/// Translates and keeps each program of `bytes`, a container, not kept
-/// under `cache` yet, counting what it did in `ahead`.
-fn keep_container(bytes: &[u8], cache: &Path, ahead: &mut Ahead) {
-    let digest = kept::digest_of(bytes);
-    let Ok(container) = Container::parse(bytes) else {
-        return;
-    };
-    let Ok(signatures) = kept::signatures_of(&container) else {
-        return;
-    };
-    let programs = [Tag::DXIL, Tag::STAT, Tag::ACCC]
-        .into_iter()
-        .find_map(|tag| container.part(tag))
-        .map(native::programs)
-        .transpose()
-        .unwrap_or_default()
-        .unwrap_or_default();
-    for program in &programs {
-        if kept::file(cache, &digest, program.stage).is_file() {
-            ahead.kept += 1;
-            continue;
-        }
-        let result = kept::make(program, &signatures).map(|(made, _)| made);
-        if result.is_err() {
-            ahead.refused += 1;
-        } else {
-            ahead.made += 1;
-        }
-        let _ = kept::store(cache, &digest, program.stage, &result);
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::BTreeMap;
@@ -1168,8 +1051,8 @@ pub(crate) mod tests {
         visible_width,
     };
     use ravana_core::sheet::Sheet;
-    use ravana_shader::isa::Encoding;
-    use ravana_shader::native::Stage;
+    use ravana_programs::isa::Encoding;
+    use ravana_programs::native::Stage;
 
     use super::{Counted, Tally, time, time_up};
     use crate::guard::WIDEST;

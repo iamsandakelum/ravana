@@ -28,7 +28,6 @@ use anyhow::Result;
 use ravana_core::Config;
 use ravana_core::panel::{Mark, Redraw, Surface, Tone};
 use ravana_core::settings::{self, Change};
-use ravana_loader::Runtime;
 use ravana_sys::clock::Local;
 use ravana_sys::console::Stream;
 use ravana_sys::keys::{Key, Keys};
@@ -120,8 +119,6 @@ pub(crate) struct Screen {
     pub(crate) config: Config,
     /// This PC.
     pub(crate) pc: Pc,
-    /// The runtime a start uses.
-    pub(crate) runtime: Runtime,
     /// The game, once found.
     pub(crate) game: Option<Game>,
     /// The game's build.
@@ -155,7 +152,6 @@ impl Screen {
     pub(crate) fn here(&self) -> Here<'_> {
         Here {
             pc: &self.pc,
-            runtime: self.runtime,
             known: self.build.known(),
         }
     }
@@ -281,8 +277,8 @@ pub(crate) fn run(config: &Config) -> Result<ExitCode> {
 }
 
 /// Starts the game as a start from the screen does, with the settings of
-/// `config`, on Ravana's own console; pipelines are built before play only
-/// where the runtime in use builds them.
+/// `config`, on Ravana's own console, pipelines built before play unless
+/// they are turned off.
 ///
 /// # Errors
 ///
@@ -291,7 +287,7 @@ fn start(config: &Config) -> Result<ExitCode> {
     crate::run::run(
         config,
         crate::run::Options {
-            warm: config.warm && Row::Warm.honoured(crate::run::runtime()),
+            warm: config.warm,
             verbose: false,
             plain: false,
         },
@@ -303,12 +299,10 @@ fn start(config: &Config) -> Result<ExitCode> {
 /// setting this build honours chosen; and where the game's build comes
 /// once read.
 fn open(config: &Config) -> (Screen, Receiver<Build>) {
-    let runtime = crate::run::runtime();
     let found = find_game(config);
     let switch = std::env::var_os("RAVANA_SAVES");
     let shelf = found.as_ref().map_or_else(Shelf::default, |(game, _)| {
         Shelf::read(Places::of(
-            runtime,
             &config.data_dir(),
             switch.as_deref(),
             &game.title,
@@ -321,13 +315,12 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
     let screen = Screen {
         config: config.clone(),
         pc: Pc::look(),
-        runtime,
         game: found.map(|(game, _)| game),
         build,
         shelf,
         logs: Logs::default(),
         page: Page::Settings,
-        row: first_row(runtime),
+        row: first_row(),
         action: 0,
         opening: 0,
         armed: None,
@@ -338,12 +331,9 @@ fn open(config: &Config) -> (Screen, Receiver<Build>) {
     (screen, read)
 }
 
-/// The first setting a start on `runtime` honours.
-fn first_row(runtime: Runtime) -> usize {
-    Row::ALL
-        .iter()
-        .position(|row| row.honoured(runtime))
-        .unwrap_or(0)
+/// The first setting a start honours.
+fn first_row() -> usize {
+    Row::ALL.iter().position(|row| row.honoured()).unwrap_or(0)
 }
 
 /// The game `config` names or finds: its folder and id, and its
@@ -491,7 +481,7 @@ fn settings_key(screen: &mut Screen, key: Key) -> Next {
         Key::Char('l' | 'L') | Key::BackTab => turn(screen, Page::Log),
         Key::Char('r' | 'R') => {
             let before = screen.config.clone();
-            let changes = model::reset(&mut screen.config, screen.runtime);
+            let changes = model::reset(&mut screen.config);
             screen.write(&changes, before);
             if screen.news.is_none() {
                 screen.news = Some((
@@ -512,14 +502,13 @@ fn change(screen: &mut Screen, back: bool) {
     let Some(&row) = Row::ALL.get(screen.row) else {
         return;
     };
-    if !row.honoured(screen.runtime) {
+    if !row.honoured() {
         screen.news = Some((Tone::Warning, String::from(KEPT)));
         return;
     }
     let before = screen.config.clone();
     let here = Here {
         pc: &screen.pc,
-        runtime: screen.runtime,
         known: screen.build.known(),
     };
     let changes = model::step(row, &mut screen.config, here, back);
@@ -684,7 +673,6 @@ pub(crate) mod tests {
     use ravana_core::display::DisplayMode;
     use ravana_core::graphics::{DlssMode, Upscaling};
     use ravana_core::panel::Tone;
-    use ravana_loader::Runtime;
     use ravana_sys::keys::Key;
 
     use super::logs::tests::{settle, write_log};
@@ -698,12 +686,11 @@ pub(crate) mod tests {
 
     /// A screen on the laptop this was tested on, its settings at their
     /// defaults with Ravana's home at `home`, the game found and its build
-    /// read, a start on the old runtime.
+    /// read.
     fn screen_in(home: &Path) -> Screen {
         Screen {
             config: config(home.to_path_buf()),
             pc: laptop(),
-            runtime: Runtime::Old,
             game: Some(Game {
                 folder: String::from(r"D:\Games\MyDump"),
                 title: String::from("7952987A"),
@@ -713,12 +700,12 @@ pub(crate) mod tests {
                 known: true,
             },
             shelf: Shelf {
-                places: Places::of(Runtime::Old, &home.join("data"), None, "7952987A"),
+                places: Places::of(&home.join("data"), None, "7952987A"),
                 ..Shelf::default()
             },
             logs: Logs::default(),
             page: Page::Settings,
-            row: first_row(Runtime::Old),
+            row: first_row(),
             action: 0,
             opening: 0,
             armed: None,
@@ -767,7 +754,7 @@ pub(crate) mod tests {
     fn answers_keys() {
         let home = tempfile::tempdir().unwrap();
         let mut screen = screen_in(home.path());
-        assert_eq!(Row::ALL[screen.row], Row::Display);
+        assert_eq!(Row::ALL[screen.row], Row::FrameRate);
         assert_eq!(answer(&mut screen, Key::Enter), Next::Play);
         assert_eq!(answer(&mut screen, Key::Escape), Next::Quit);
         assert_eq!(answer(&mut screen, Key::Char('q')), Next::Quit);
@@ -902,7 +889,7 @@ pub(crate) mod tests {
         answer(&mut screen, Key::Right);
         assert_eq!(screen.news, None);
         let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.contains("[game]\ndisplay = \"windowed\""), "{text}");
+        assert!(text.contains("[game]\nframe_rate = 40"), "{text}");
         screen.row = 1;
         let before = screen.config.clone();
         answer(&mut screen, Key::Right);

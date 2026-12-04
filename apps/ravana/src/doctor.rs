@@ -23,8 +23,9 @@ use sha2::{Digest, Sha256};
 use crate::report::Report;
 use crate::words;
 
-/// The lowest shader model the translated shaders need, as `(major, minor)`.
-const MIN_SHADER_MODEL: (u8, u8) = (6, 7);
+/// The lowest shader model the translated shaders need, as `(major, minor)`:
+/// the model the translator writes.
+const MIN_SHADER_MODEL: (u32, u32) = ravana_programs::dxil::container::MODEL;
 
 /// The first Windows 11 build.
 const WINDOWS_11_FIRST_BUILD: u32 = 22_000;
@@ -579,21 +580,10 @@ fn graphics_rows(cards: &Result<Vec<Adapter>, String>, scheduling: Option<u32>) 
     );
     if let Some((card, capabilities)) = chosen {
         rows.extend(shader_rows(capabilities));
-        rows.extend(memory_design_rows(capabilities));
         rows.extend(budget_row(card));
     }
     rows.push(scheduling_row(scheduling));
     rows
-}
-
-/// A row marked well with `yes` when `ok`, else marked `otherwise` with
-/// `no`.
-fn flag(ok: bool, otherwise: Mark, name: &str, yes: &str, no: &str) -> Row {
-    if ok {
-        Row::status(Mark::Done, name, vec![plain(yes)])
-    } else {
-        Row::status(otherwise, name, vec![plain(no)])
-    }
 }
 
 /// What the card's device supports against what the translated shaders
@@ -601,14 +591,17 @@ fn flag(ok: bool, otherwise: Mark, name: &str, yes: &str, no: &str) -> Row {
 /// of a wave.
 fn shader_rows(capabilities: &Capabilities) -> [Row; 4] {
     let (major, minor) = capabilities.shader_model;
-    let shaders = if capabilities.shader_model >= MIN_SHADER_MODEL {
+    let (least_major, least_minor) = MIN_SHADER_MODEL;
+    let shaders = if (u32::from(major), u32::from(minor)) >= MIN_SHADER_MODEL {
         Row::status(
             Mark::Done,
             "shaders",
             vec![
                 plain(format!("model {major}.{minor}")),
                 dot(),
-                plain("the translated shaders need 6.7"),
+                plain(format!(
+                    "the translated shaders need {least_major}.{least_minor}"
+                )),
             ],
         )
     } else {
@@ -616,7 +609,7 @@ fn shader_rows(capabilities: &Capabilities) -> [Row; 4] {
             Mark::Failed,
             "shaders",
             vec![plain(format!(
-                "model {major}.{minor}: the translated shaders need 6.7"
+                "model {major}.{minor}: the translated shaders need {least_major}.{least_minor}"
             ))],
         )
     };
@@ -674,43 +667,6 @@ fn shader_rows(capabilities: &Capabilities) -> [Row; 4] {
         ],
     );
     [shaders, mesh, binding, waves]
-}
-
-/// What the card's device supports against what Ravana's memory design
-/// rests on: heaps in place over the game's memory and over address
-/// ranges, uploads straight to the card, and enhanced barriers.
-fn memory_design_rows(capabilities: &Capabilities) -> [Row; 4] {
-    [
-        flag(
-            capabilities.existing_heap_from_file_mapping,
-            Mark::Failed,
-            "heaps",
-            "the game's graphics memory opens in place on the card (ID3D12Device3)",
-            "the game's graphics memory cannot open in place on the card: it needs \
-             ID3D12Device3",
-        ),
-        flag(
-            capabilities.existing_heap_from_address_range,
-            Mark::Warning,
-            "ranges",
-            "finer heaps in place over address ranges (ID3D12Device13)",
-            "no finer heaps in place over address ranges (ID3D12Device13)",
-        ),
-        flag(
-            capabilities.gpu_upload_heap,
-            Mark::Warning,
-            "upload",
-            "Resizable BAR on: the processor writes the card's memory directly",
-            "Resizable BAR off: turned on in the firmware, it speeds uploads to the card",
-        ),
-        flag(
-            capabilities.enhanced_barriers,
-            Mark::Warning,
-            "barriers",
-            "enhanced barriers",
-            "no enhanced barriers: a newer driver may bring them",
-        ),
-    ]
 }
 
 /// The budget row: the card memory Windows grants one program of what the
@@ -1208,7 +1164,7 @@ pub(crate) mod tests {
                         .is_some_and(|mark| "√»!×".contains(mark))
             })
             .count();
-        assert_eq!(marked, 27);
+        assert_eq!(marked, 23);
         let mut lost = fixture();
         lost.game = Game::Missing;
         lost.tables = Tables::Missing;
@@ -1245,7 +1201,7 @@ pub(crate) mod tests {
         let sheet = report(&lost).sheet(&context(&lost));
         assert_eq!(
             sheet.lines().last().map(String::as_str),
-            Some("25 checks · 4 warnings · 1 failure  the failures keep Ravana from running")
+            Some("21 checks · 4 warnings · 1 failure  the failures keep Ravana from running")
         );
         assert!(
             sheet

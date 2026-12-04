@@ -1461,9 +1461,9 @@ mod tests {
         waits: "waiting",
     };
 
-    /// The pack stage of a warm.
-    const PACK: Spec = Spec {
-        name: "pack",
+    /// The book stage of a warm.
+    const BOOK: Spec = Spec {
+        name: "book",
         unit: Unit::Bytes,
         did: "read",
         waits: "after the shaders",
@@ -1474,7 +1474,7 @@ mod tests {
         name: "pipelines",
         unit: Unit::Items,
         did: "built",
-        waits: "after the pack",
+        waits: "after the book",
     };
 
     /// The rates of the sample's stages: the pipelines' measured.
@@ -1522,8 +1522,8 @@ mod tests {
     }
 
     /// The warm the README shows, part done, with the figures of a first
-    /// warm on the RTX 5070 Laptop GPU: every shader translated, the pack
-    /// read and the pipelines play waited for being built.
+    /// warm on the RTX 5070 Laptop GPU: every shader translated, the book of
+    /// pipelines read and the pipelines play asked for being built.
     fn warm_sample(now: Instant) -> Shared {
         let began = now.checked_sub(Duration::from_secs(258)).unwrap_or(now);
         let shaders = Stage::new(SHADERS, None);
@@ -1531,15 +1531,15 @@ mod tests {
         shaders.reach(26_503);
         shaders.finish();
         timed(&shaders, began, Duration::ZERO, Duration::from_secs(65));
-        let pack = Stage::new(PACK, None);
-        pack.begin(411_670_118);
-        pack.reach(411_670_118);
-        pack.finish();
+        let book = Stage::new(BOOK, None);
+        book.begin(48_318_382);
+        book.reach(48_318_382);
+        book.finish();
         timed(
-            &pack,
+            &book,
             began,
             Duration::from_secs(65),
-            Duration::from_millis(1_400),
+            Duration::from_millis(400),
         );
         let pipelines = Stage::new(PIPELINES, None);
         pipelines.begin(2_526);
@@ -1566,7 +1566,7 @@ mod tests {
                     plain("driver 591.44"),
                 ],
             )],
-            stages: vec![Arc::new(shaders), Arc::new(pack), Arc::new(pipelines)],
+            stages: vec![Arc::new(shaders), Arc::new(book), Arc::new(pipelines)],
             lines: vec![counts, workers],
             warnings: AtomicU64::new(0),
             errors: AtomicU64::new(0),
@@ -1745,7 +1745,7 @@ mod tests {
         let stage = Stage::new(PIPELINES, None);
         assert_eq!(
             text(&stage, None),
-            (Mark::Waiting, String::from("after the pack"))
+            (Mark::Waiting, String::from("after the book"))
         );
         stage.begin(2_526);
         stage.reach(1_186);

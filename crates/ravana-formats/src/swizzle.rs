@@ -66,7 +66,7 @@ impl Swizzle {
     /// 4 KiB blocks, display order.
     pub const SW_4KB_D: Self = Self(6);
     /// 64 KiB blocks, standard order.
-    pub const SW_64KB_S: Self = Self(9);
+    pub(crate) const SW_64KB_S: Self = Self(9);
     /// 64 KiB blocks, display order.
     pub const SW_64KB_D: Self = Self(10);
     /// 64 KiB blocks, standard order, XOR by slice.
@@ -88,7 +88,7 @@ impl Swizzle {
 
     /// log2 of the block size in bytes, 0 for linear; `None` for a number
     /// the hardware has no mode for.
-    pub const fn block_log2(self) -> Option<u32> {
+    pub(crate) const fn block_log2(self) -> Option<u32> {
         match self.0 {
             0 => Some(0),
             1 | 2 => Some(8),

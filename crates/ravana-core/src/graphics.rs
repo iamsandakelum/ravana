@@ -388,25 +388,14 @@ fn dark_share<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Option<f32>
 
 impl Graphics {
     /// The environment variables the game's process takes for these
-    /// settings, with their values.
+    /// settings, with their values: the card's memory when it is limited,
+    /// the one setting the runtime reads so far.
     pub fn environment(&self) -> Vec<(&'static str, String)> {
-        let mut variables = Vec::new();
-        if let Some(mebibytes) = self.vram_limit.mebibytes() {
-            variables.push(("RAVANA_VRAM_BUDGET_MB", mebibytes.to_string()));
-        }
-        variables.push((
-            "RAVANA_TEXTURE_DETAIL",
-            self.texture_detail.key().to_owned(),
-        ));
-        if let Some(share) = self.dark_areas {
-            let value = if share <= 0.0 {
-                String::from("off")
-            } else {
-                share.to_string()
-            };
-            variables.push(("RAVANA_AMBIENT", value));
-        }
-        variables
+        self.vram_limit
+            .mebibytes()
+            .map(|mebibytes| ("RAVANA_VRAM_BUDGET_MB", mebibytes.to_string()))
+            .into_iter()
+            .collect()
     }
 }
 
@@ -488,8 +477,8 @@ mod tests {
         assert_eq!(Graphics::default().upscaling, Upscaling::Auto);
     }
 
-    /// The game's process is told each setting given, and the light
-    /// estimate turned off at zero.
+    /// The game's process is told the card's memory when it is limited,
+    /// and nothing of the settings the runtime does not read.
     #[test]
     fn tells_the_game() {
         let graphics = Graphics {
@@ -501,16 +490,8 @@ mod tests {
         };
         assert_eq!(
             graphics.environment(),
-            vec![
-                ("RAVANA_VRAM_BUDGET_MB", String::from("6144")),
-                ("RAVANA_TEXTURE_DETAIL", String::from("all")),
-                ("RAVANA_AMBIENT", String::from("off")),
-            ]
+            vec![("RAVANA_VRAM_BUDGET_MB", String::from("6144"))]
         );
-        let defaults = Graphics::default().environment();
-        assert_eq!(
-            defaults,
-            vec![("RAVANA_TEXTURE_DETAIL", String::from("auto"))]
-        );
+        assert_eq!(Graphics::default().environment(), Vec::new());
     }
 }

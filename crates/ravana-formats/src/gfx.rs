@@ -390,7 +390,8 @@ impl<'a> Movie<'a> {
     /// # Errors
     ///
     /// Returns why when a placement is too short for its fields.
-    pub fn timeline(&self) -> Result<Vec<Placement>, GfxError> {
+    #[cfg(test)]
+    pub(crate) fn timeline(&self) -> Result<Vec<Placement>, GfxError> {
         placements(self.bytes, &self.tags)
     }
 

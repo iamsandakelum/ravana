@@ -301,7 +301,7 @@ fn root_parameter(
 /// start at the table's start and run to the heap's end, their views
 /// written while the table is bound.
 #[must_use]
-pub fn heap_views(first: u32, count: u32) -> Vec<D3D12_DESCRIPTOR_RANGE1> {
+pub(crate) fn heap_views(first: u32, count: u32) -> Vec<D3D12_DESCRIPTOR_RANGE1> {
     (first..first.saturating_add(count))
         .map(|space| D3D12_DESCRIPTOR_RANGE1 {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,

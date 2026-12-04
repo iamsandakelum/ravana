@@ -92,33 +92,6 @@ pub fn run_above_normal() -> SysResult<()> {
         .map_err(|source| SysError::new("SetPriorityClass", source))
 }
 
-/// Keeps Windows from slowing the process down while its window is not the
-/// one in front: no efficiency mode, with its lower clocks and slow cores,
-/// and no coarser timers.
-///
-/// # Errors
-///
-/// Returns an error when Windows refuses the setting.
-pub fn keep_full_speed() -> SysResult<()> {
-    let state = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-        StateMask: 0,
-    };
-    let size = u32::try_from(size_of::<PROCESS_POWER_THROTTLING_STATE>()).unwrap_or(0);
-    let process = unsafe { GetCurrentProcess() };
-    unsafe {
-        SetProcessInformation(
-            process,
-            ProcessPowerThrottling,
-            (&raw const state).cast(),
-            size,
-        )
-    }
-    .map_err(|source| SysError::new("SetProcessInformation", source))
-}
-
 /// Keeps Windows from coarsening the process's timers while its window is
 /// hidden, and, unless `efficiency` allows it, from running the process in
 /// efficiency mode.

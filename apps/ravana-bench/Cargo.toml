@@ -13,7 +13,6 @@ anyhow.workspace = true
 blake3.workspace = true
 ravana-d3d.workspace = true
 ravana-programs.workspace = true
-ravana-shader.workspace = true
 ravana-sys.workspace = true
 ravana-watch.workspace = true
 zlib-rs.workspace = true

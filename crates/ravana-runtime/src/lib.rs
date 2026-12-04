@@ -1,6 +1,6 @@
-//! The fresh runtime library. The prepared game executable imports
-//! [`rv_bootstrap`] and enters through it, as the launcher picks with
-//! `RAVANA_RUNTIME=fresh`. The runtime first keeps address space below
+//! The runtime library. The prepared game executable imports
+//! [`rv_bootstrap`] and enters through it. The runtime first keeps address
+//! space below
 //! 4 GiB for the title's 32-bit requests, before the graphics driver and
 //! its libraries can take it; then it finds the title's record and drives,
 //! puts its fault handlers and hooks in place, maps and binds the title's

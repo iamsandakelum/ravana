@@ -1,9 +1,9 @@
-//! The fresh translator as `ravana shaders` uses it, a diagnostic only: the
-//! host's facts read from this PC's card, the translator's switches from
-//! the environment, translations kept in the cache under their
-//! fingerprint, and a pipeline built of each translated program alone,
-//! with the root signature its binding asks for. The game's runs keep the
-//! earlier translator.
+//! The runtime's translator as `ravana shaders` and `ravana warm` use it:
+//! the host's facts read from this PC's card as the runtime reads them, the
+//! translator's switches from the environment, translations kept in the
+//! cache the runtime reads under one fingerprint, and a pipeline built of
+//! each translated program alone, with the root signature its binding asks
+//! for.
 
 use std::path::Path;
 use std::time::Duration;
@@ -41,7 +41,7 @@ const TWIN_BASE: u32 = 1 << 21;
 /// The waves an RDNA card runs: 32 lanes at the least, 64 at the most.
 const RDNA_WAVES: (u32, u32) = (32, 64);
 
-/// The fresh translator as the command runs it.
+/// The translator as the commands run it.
 #[derive(Debug)]
 pub(crate) struct Translator {
     /// What each translation is told.

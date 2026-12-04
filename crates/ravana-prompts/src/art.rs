@@ -22,7 +22,7 @@ pub const WHITE: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
 pub const BLACK: [u8; 4] = [0x00, 0x00, 0x00, 0xFF];
 
 /// The game's grey for a direction not asked for.
-pub const GREY: [u8; 4] = [0x67, 0x67, 0x67, 0xFF];
+pub(crate) const GREY: [u8; 4] = [0x67, 0x67, 0x67, 0xFF];
 
 /// The middle of the cell.
 pub const MIDDLE: At = [32.0, 32.0];

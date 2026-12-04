@@ -1,7 +1,7 @@
 //! The window's caption (spec 04 3.11.7): the title's name and Ravana's,
 //! `Americas | Ravana`, as the window is given, then once frames are
 //! counted the frame rate, the milliseconds a frame takes and the draws a
-//! frame after them, as the old runtime shows them; the name is fixed, not
+//! frame after them; the name is fixed, not
 //! read from the window, whose own text is the title's. The newest caption
 //! waits in one slot; a thread started once looks every 100 ms and sets
 //! it, so a present never waits on the window's thread.

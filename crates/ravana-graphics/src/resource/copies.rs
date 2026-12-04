@@ -1501,9 +1501,13 @@ fn stage_budget() -> (u64, u64) {
     )
 }
 
-/// Whether another upload may be staged now, as [`Spent::allows`] says
-/// for this frame and the staging budget.
+/// Whether another upload may be staged now: always while the title
+/// presents no frames, as there is then no frame to keep smooth; else as
+/// [`Spent::allows`] says for this frame and the staging budget.
 pub fn may_stage() -> bool {
+    if !crate::queue::presenting() {
+        return true;
+    }
     let frame = crate::queue::presents();
     let now = super::room::now_ms();
     SPENT

@@ -420,7 +420,6 @@ dependencies = [
  "ravana-loader",
  "ravana-pe",
  "ravana-programs",
- "ravana-shader",
  "ravana-sys",
  "ravana-title",
  "sha2",
@@ -447,7 +446,6 @@ dependencies = [
  "blake3",
  "ravana-d3d",
  "ravana-programs",
- "ravana-shader",
  "ravana-sys",
  "ravana-watch",
  "windows",
@@ -483,22 +481,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ravana-gpu"
-version = "1.0.0"
-dependencies = [
- "blake3",
- "ravana-core",
- "ravana-d3d",
- "ravana-formats",
- "ravana-hle",
- "ravana-shader",
- "ravana-sys",
- "tracing",
- "windows",
- "zlib-rs",
-]
-
-[[package]]
 name = "ravana-graphics"
 version = "1.0.0"
 dependencies = [
@@ -511,21 +493,6 @@ dependencies = [
  "ravana-sys",
  "ravana-watch",
  "thiserror",
- "tracing",
- "windows",
- "zlib-rs",
-]
-
-[[package]]
-name = "ravana-hle"
-version = "1.0.0"
-dependencies = [
- "ravana-core",
- "ravana-formats",
- "ravana-sys",
- "ravana-title",
- "sha2",
- "tempfile",
  "tracing",
  "windows",
  "zlib-rs",
@@ -601,23 +568,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ravana-rt"
-version = "1.0.0"
-dependencies = [
- "ravana-audio",
- "ravana-core",
- "ravana-gpu",
- "ravana-hle",
- "ravana-input",
- "ravana-loader",
- "ravana-prompts",
- "ravana-sys",
- "ravana-title",
- "tracing",
- "windows",
-]
-
-[[package]]
 name = "ravana-runtime"
 version = "1.0.0"
 dependencies = [
@@ -635,17 +585,6 @@ dependencies = [
  "tempfile",
  "tracing",
  "windows",
-]
-
-[[package]]
-name = "ravana-shader"
-version = "1.0.0"
-dependencies = [
- "blake3",
- "memchr",
- "ravana-d3d",
- "thiserror",
- "zlib-rs",
 ]
 
 [[package]]

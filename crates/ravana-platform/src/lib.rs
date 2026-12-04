@@ -7,8 +7,6 @@
 //! network guard, the GUID calls, the media source resolver's guard, the
 //! graphics entry points, the registry's console model, and the audio
 //! modules main's audio crate serves.
-//!
-//! Part of the fresh runtime, which is being written.
 
 pub mod audio;
 pub mod com;

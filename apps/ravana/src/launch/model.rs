@@ -1,7 +1,7 @@
 //! What the launch screen shows and changes: the settings in the order the
 //! screen lists them, the presets that set several at once, what each value
 //! reads as on this PC, what each setting does, which settings the runtime
-//! a start uses honours, and the lines of `ravana.toml` a change writes. A
+//! honours, and the lines of `ravana.toml` a change writes. A
 //! value at its default takes its key out of the file, so the file only
 //! ever holds what was chosen. A setting this build cannot honour yet is
 //! shown as the file holds it, and is never changed or cleared here.
@@ -13,7 +13,6 @@ use ravana_core::graphics::{
 };
 use ravana_core::settings::{Change, quoted};
 use ravana_core::{Config, Console, Output};
-use ravana_loader::Runtime;
 
 use crate::pc::Pc;
 
@@ -127,17 +126,24 @@ impl Row {
         }
     }
 
-    /// Whether a start on `runtime` honours the setting: no runtime has
-    /// DLSS yet, so neither its settings nor the presets built on them
-    /// count; only the fresh runtime takes the frame rate, only the other
-    /// one textures and the dark areas' light, and both build pipelines
-    /// before play, the fresh one from its book of those the game made.
-    pub(crate) const fn honoured(self, runtime: Runtime) -> bool {
+    /// Whether a start honours the setting: the runtime has no DLSS yet,
+    /// so neither its settings nor the presets built on them count, and it
+    /// takes neither the textures' setting nor the dark areas' light yet;
+    /// it builds pipelines before play from its book of those the game
+    /// made.
+    pub(crate) const fn honoured(self) -> bool {
         match self {
-            Self::Preset | Self::Upscaling | Self::FrameGeneration => false,
-            Self::FrameRate => matches!(runtime, Runtime::Fresh),
-            Self::Textures | Self::DarkAreas => matches!(runtime, Runtime::Old),
-            Self::Display | Self::Output | Self::CardMemory | Self::Console | Self::Warm => true,
+            Self::Preset
+            | Self::Upscaling
+            | Self::FrameGeneration
+            | Self::Textures
+            | Self::DarkAreas => false,
+            Self::FrameRate
+            | Self::Display
+            | Self::Output
+            | Self::CardMemory
+            | Self::Console
+            | Self::Warm => true,
         }
     }
 }
@@ -218,8 +224,6 @@ impl Preset {
 pub(crate) struct Here<'a> {
     /// This PC.
     pub(crate) pc: &'a Pc,
-    /// The runtime a start uses.
-    pub(crate) runtime: Runtime,
     /// Whether Ravana knows the game's build; taken as known until it is
     /// read.
     pub(crate) known: bool,
@@ -266,7 +270,7 @@ fn frames_words(frames: FrameGeneration) -> String {
 /// honour yet reads so in place of its note.
 pub(crate) fn shown(row: Row, config: &Config, here: Here<'_>) -> Shown {
     let mut shown = value(row, config, here);
-    if !row.honoured(here.runtime) {
+    if !row.honoured() {
         NOT_YET.clone_into(&mut shown.note);
     }
     shown
@@ -407,7 +411,7 @@ fn stepped<T: Copy + PartialEq>(choices: &[T], now: T, back: bool) -> Option<T> 
 /// says; the changes to write, empty when the value stayed, as it does for
 /// a setting this build cannot honour yet.
 pub(crate) fn step(row: Row, config: &mut Config, here: Here<'_>, back: bool) -> Vec<Change> {
-    if !row.honoured(here.runtime) {
+    if !row.honoured() {
         return Vec::new();
     }
     let graphics = &mut config.graphics;
@@ -461,13 +465,10 @@ pub(crate) fn step(row: Row, config: &mut Config, here: Here<'_>, back: bool) ->
     }
 }
 
-/// Every setting of `config` a start on `runtime` honours put back to its
-/// default, the others kept as they are: the changes to write.
-pub(crate) fn reset(config: &mut Config, runtime: Runtime) -> Vec<Change> {
-    let rows: Vec<Row> = Row::ALL
-        .into_iter()
-        .filter(|row| row.honoured(runtime))
-        .collect();
+/// Every setting of `config` a start honours put back to its default, the
+/// others kept as they are: the changes to write.
+pub(crate) fn reset(config: &mut Config) -> Vec<Change> {
+    let rows: Vec<Row> = Row::ALL.into_iter().filter(|row| row.honoured()).collect();
     for &row in &rows {
         match row {
             Row::Preset | Row::Upscaling | Row::FrameGeneration => {}
@@ -487,8 +488,8 @@ pub(crate) fn reset(config: &mut Config, runtime: Runtime) -> Vec<Change> {
 }
 
 /// The change that stores `row`'s value in `config`: its key taken out at
-/// the default, set otherwise. Neither a preset nor a setting no runtime
-/// takes yet stores anything here.
+/// the default, set otherwise. Neither a preset nor a setting the runtime
+/// does not take yet stores anything here.
 fn writes(row: Row, config: &Config) -> Vec<Change> {
     let graphics = &config.graphics;
     let change = match row {
@@ -544,9 +545,8 @@ pub(crate) mod tests {
     };
     use ravana_core::settings::Change;
     use ravana_core::{Config, ConfigOverrides, Console, Output};
-    use ravana_loader::Runtime;
 
-    use super::{Here, NOT_YET, Preset, Row, reset, shown, step};
+    use super::{Here, NOT_YET, Preset, Row, reset, shown, step, value};
     use crate::pc::Pc;
 
     /// No change to write.
@@ -580,13 +580,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// `pc` with a start on `runtime`, the build known.
-    fn here(pc: &Pc, runtime: Runtime) -> Here<'_> {
-        Here {
-            pc,
-            runtime,
-            known: true,
-        }
+    /// `pc` with the build known.
+    fn here(pc: &Pc) -> Here<'_> {
+        Here { pc, known: true }
     }
 
     /// The presets read back from the three settings they set; any other
@@ -605,15 +601,12 @@ pub(crate) mod tests {
         assert_eq!(Preset::of(&config), Some(Preset::Performance));
         config.graphics.frame_generation = FrameGeneration::Double;
         assert_eq!(Preset::of(&config), None);
-        let read = shown(Row::Preset, &config, here(&pc, Runtime::Old));
+        let read = shown(Row::Preset, &config, here(&pc));
         assert_eq!(
             (read.value.as_str(), read.note.as_str()),
             ("custom", NOT_YET)
         );
-        assert_eq!(
-            step(Row::Preset, &mut config, here(&pc, Runtime::Old), false),
-            NONE
-        );
+        assert_eq!(step(Row::Preset, &mut config, here(&pc), false), NONE);
     }
 
     /// Settings at auto read as what they come to on this PC: the output
@@ -623,8 +616,8 @@ pub(crate) mod tests {
     fn auto_reads_for_this_pc() {
         let pc = laptop();
         let config = config(PathBuf::from("home"));
-        let old = here(&pc, Runtime::Old);
-        let note = |row| shown(row, &config, old).note;
+        let old = here(&pc);
+        let note = |row| value(row, &config, old).note;
         assert_eq!(note(Row::Output), "2560x1440 for this display");
         assert_eq!(note(Row::Textures), "on demand on this 8 GB card");
         assert_eq!(note(Row::CardMemory), "8 GB on this card");
@@ -635,9 +628,9 @@ pub(crate) mod tests {
             display: None,
             ..laptop()
         };
-        let desktop = here(&big, Runtime::Old);
+        let desktop = here(&big);
         assert_eq!(
-            shown(Row::Textures, &config, desktop).note,
+            value(Row::Textures, &config, desktop).note,
             "all detail on this 16 GB card"
         );
         assert_eq!(
@@ -658,9 +651,9 @@ pub(crate) mod tests {
         assert_eq!(shown(Row::Output, &small, old).value, "1920x1080");
     }
 
-    /// What no runtime takes yet reads so and never changes; the frame
-    /// rate is honoured only on the fresh runtime, textures and dark areas
-    /// only on the other, pipelines built before play on both, and a
+    /// What the runtime does not take yet reads so and never changes:
+    /// DLSS, frame generation, textures and the dark areas' light; the
+    /// frame rate and pipelines built before play are honoured, and a
     /// borderless window, which this build's fullscreen already is, is shown
     /// as stored but not offered.
     #[test]
@@ -670,47 +663,47 @@ pub(crate) mod tests {
         config.graphics.upscaling = Upscaling::Dlss(DlssMode::Quality);
         config.graphics.frame_generation = FrameGeneration::Quadruple;
         config.display = DisplayMode::Borderless;
-        let old = here(&pc, Runtime::Old);
-        let fresh = here(&pc, Runtime::Fresh);
-        let upscaling = shown(Row::Upscaling, &config, old);
+        let at = here(&pc);
+        let upscaling = shown(Row::Upscaling, &config, at);
         assert_eq!(
             (upscaling.value.as_str(), upscaling.note.as_str()),
             ("DLSS Quality", NOT_YET)
         );
-        let frames = shown(Row::FrameGeneration, &config, fresh);
+        let frames = shown(Row::FrameGeneration, &config, at);
         assert_eq!(frames.value, "4 frames shown for each drawn");
         assert_eq!(frames.note, NOT_YET);
-        assert_eq!(shown(Row::FrameRate, &config, old).note, NOT_YET);
-        assert_eq!(shown(Row::FrameRate, &config, fresh).note, "as the console");
-        assert_eq!(shown(Row::Textures, &config, fresh).note, NOT_YET);
-        assert_eq!(shown(Row::DarkAreas, &config, fresh).note, NOT_YET);
-        assert_eq!(shown(Row::Display, &config, old).note, NOT_YET);
-        assert!(Row::Warm.honoured(Runtime::Old));
-        assert!(Row::Warm.honoured(Runtime::Fresh));
-        assert_eq!(shown(Row::Warm, &config, old).note, "");
-        let warm = shown(Row::Warm, &config, fresh);
+        assert_eq!(shown(Row::FrameRate, &config, at).note, "as the console");
+        assert_eq!(shown(Row::Textures, &config, at).note, NOT_YET);
+        assert_eq!(shown(Row::DarkAreas, &config, at).note, NOT_YET);
+        assert_eq!(shown(Row::Display, &config, at).note, NOT_YET);
+        assert!(Row::Warm.honoured());
+        let warm = shown(Row::Warm, &config, at);
         assert_eq!(
             (warm.value.as_str(), warm.note.as_str()),
             ("built before play", "")
         );
         let before = config.clone();
-        for row in [Row::Upscaling, Row::FrameGeneration, Row::FrameRate] {
-            assert_eq!(step(row, &mut config, old, false), NONE, "{row:?}");
+        for row in [
+            Row::Upscaling,
+            Row::FrameGeneration,
+            Row::Textures,
+            Row::DarkAreas,
+        ] {
+            assert_eq!(step(row, &mut config, at, false), NONE, "{row:?}");
         }
-        assert_eq!(step(Row::Textures, &mut config, fresh, false), NONE);
         assert_eq!(config, before);
-        let changes = step(Row::Warm, &mut config, fresh, false);
+        let changes = step(Row::Warm, &mut config, at, false);
         assert_eq!(changes[0].value.as_deref(), Some("false"));
-        step(Row::Warm, &mut config, fresh, true);
+        step(Row::Warm, &mut config, at, true);
         assert_eq!(config, before);
-        let changes = step(Row::Display, &mut config, old, false);
+        let changes = step(Row::Display, &mut config, at, false);
         assert_eq!(config.display, DisplayMode::Fullscreen);
         assert_eq!(changes[0].value, None);
-        step(Row::Display, &mut config, old, false);
+        step(Row::Display, &mut config, at, false);
         assert_eq!(config.display, DisplayMode::Windowed);
-        assert_eq!(step(Row::Display, &mut config, old, false), NONE);
+        assert_eq!(step(Row::Display, &mut config, at, false), NONE);
         assert_eq!(
-            step(Row::FrameRate, &mut config, fresh, false)[0]
+            step(Row::FrameRate, &mut config, at, false)[0]
                 .value
                 .as_deref(),
             Some("40")
@@ -722,15 +715,16 @@ pub(crate) mod tests {
     #[test]
     fn writes_only_what_was_chosen() {
         let pc = laptop();
-        let old = here(&pc, Runtime::Old);
+        let old = here(&pc);
         let mut config = config(PathBuf::from("home"));
         let changes = step(Row::Warm, &mut config, old, false);
         assert_eq!(changes[0].value.as_deref(), Some("false"));
         assert_eq!((changes[0].table, changes[0].key), ("play", "warm"));
-        let changes = step(Row::DarkAreas, &mut config, old, false);
-        assert_eq!(changes[0].value.as_deref(), Some("0.9"));
-        step(Row::DarkAreas, &mut config, old, true);
-        assert_eq!(config.graphics.dark_areas, None);
+        let changes = step(Row::FrameRate, &mut config, old, false);
+        assert_eq!(changes[0].value.as_deref(), Some("40"));
+        let changes = step(Row::FrameRate, &mut config, old, true);
+        assert_eq!(changes[0].value, None);
+        assert_eq!(config.frame_rate, FrameRate::Thirty);
         let changes = step(Row::CardMemory, &mut config, old, false);
         assert_eq!(changes[0].value.as_deref(), Some("6"));
         step(Row::CardMemory, &mut config, old, false);
@@ -740,13 +734,10 @@ pub(crate) mod tests {
         let changes = step(Row::Output, &mut config, old, false);
         assert_eq!(changes[0].value.as_deref(), Some("\"2160p\""));
         assert_eq!(step(Row::Console, &mut config, old, true), NONE);
-        let changes = step(Row::Textures, &mut config, old, false);
-        assert_eq!(changes[0].value.as_deref(), Some("\"all\""));
     }
 
-    /// Reset puts back what this build honours and keeps the rest as the
-    /// file holds it, pipelines built before play put back on both
-    /// runtimes.
+    /// Reset puts back what this build honours, pipelines built before
+    /// play among them, and keeps the rest as the file holds it.
     #[test]
     fn reset_keeps_what_this_build_lacks() {
         let mut config = config(PathBuf::from("home"));
@@ -755,25 +746,18 @@ pub(crate) mod tests {
         config.frame_rate = FrameRate::Sixty;
         config.console = Console::SeriesS;
         config.warm = false;
-        let cleared = reset(&mut config, Runtime::Old);
+        let cleared = reset(&mut config);
         assert!(cleared.iter().all(|change| change.value.is_none()));
-        assert_eq!(cleared.len(), 7);
+        assert_eq!(cleared.len(), 6);
         assert_eq!(
             config.graphics.upscaling,
             Upscaling::Dlss(DlssMode::Quality)
         );
-        assert_eq!(config.frame_rate, FrameRate::Sixty);
-        assert_eq!(config.graphics.texture_detail, TextureDetail::Auto);
+        assert_eq!(config.frame_rate, FrameRate::Thirty);
+        assert_eq!(config.graphics.texture_detail, TextureDetail::All);
         assert_eq!(config.console, Console::SeriesX);
         assert!(config.warm);
-        config.warm = false;
-        config.graphics.texture_detail = TextureDetail::All;
-        let fresh = reset(&mut config, Runtime::Fresh);
-        assert_eq!(config.frame_rate, FrameRate::Thirty);
-        assert!(config.warm);
-        assert_eq!(config.graphics.texture_detail, TextureDetail::All);
-        assert_eq!(fresh.len(), 6);
-        assert!(fresh.iter().any(|change| change.key == "warm"));
+        assert!(cleared.iter().any(|change| change.key == "warm"));
     }
 
     /// Every change the screen makes, written to `ravana.toml` and read
@@ -787,18 +771,15 @@ pub(crate) mod tests {
         let mut config = config(folder.path().to_path_buf());
         config.graphics.upscaling = Upscaling::Dlss(DlssMode::Quality);
         let steps = [
-            (Row::Display, Runtime::Old, false),
-            (Row::Output, Runtime::Old, false),
-            (Row::Textures, Runtime::Old, false),
-            (Row::CardMemory, Runtime::Old, false),
-            (Row::DarkAreas, Runtime::Old, true),
-            (Row::DarkAreas, Runtime::Old, true),
-            (Row::FrameRate, Runtime::Fresh, false),
-            (Row::FrameRate, Runtime::Fresh, false),
-            (Row::Warm, Runtime::Old, false),
+            (Row::Display, false),
+            (Row::Output, false),
+            (Row::CardMemory, false),
+            (Row::FrameRate, false),
+            (Row::FrameRate, false),
+            (Row::Warm, false),
         ];
-        for (row, runtime, back) in steps {
-            let changes = step(row, &mut config, here(&pc, runtime), back);
+        for (row, back) in steps {
+            let changes = step(row, &mut config, here(&pc), back);
             assert!(!changes.is_empty(), "{row:?}");
             ravana_core::settings::save(&file, &changes, None).unwrap();
         }
@@ -812,7 +793,6 @@ pub(crate) mod tests {
         assert_eq!(read.frame_rate, FrameRate::Sixty);
         assert!(!read.warm);
         assert_eq!(read.graphics, config.graphics);
-        assert_eq!(read.graphics.dark_areas, Some(0.6));
         if std::env::var_os("RAVANA_OUTPUT").is_none() {
             assert_eq!(read.output, Output::P2160);
         }
@@ -821,11 +801,11 @@ pub(crate) mod tests {
                 .unwrap()
                 .starts_with("# mine\n")
         );
-        let cleared = reset(&mut config, Runtime::Old);
+        let cleared = reset(&mut config);
         ravana_core::settings::save(&file, &cleared, None).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("upscaling = \"dlss-quality\""), "{text}");
-        assert!(text.contains("frame_rate = 60"), "{text}");
+        assert!(!text.contains("frame_rate"), "{text}");
         assert!(!text.contains("vram_limit"), "{text}");
     }
 }
