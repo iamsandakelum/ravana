@@ -61,10 +61,12 @@ impl Run {
         self.order.is_empty()
     }
 
-    /// Runs the lists in order on `host`'s queue and waits for them: each
-    /// first does what it asked of title memory, the title's own writes into
-    /// its placed descriptor heaps are followed, the copies' changes are
-    /// sent, each list runs behind its lead-in, and what shaders wrote is
+    /// Runs the lists in order on `host`'s queue and waits for them: the
+    /// write log is asked once about everything they bring up to date,
+    /// spec 01 3.22's submission query, which stands while they do; each
+    /// first does what it asked of title memory, the title's own writes
+    /// into its placed descriptor heaps are followed, the copies' changes
+    /// are sent, each list runs behind its lead-in, and what shaders wrote is
     /// brought back after them; then each does the writes it deferred,
     /// gives its upload memory back and goes to the pool, and the slots of
     /// copies grown copies replaced are made again once those are filled.
@@ -86,11 +88,17 @@ impl Run {
         let started = Instant::now();
         crate::resource::room::sweep(host);
         let refreshing = Instant::now();
+        let mut ranges = Vec::new();
+        for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
+            side.host.refresh_ranges(&mut ranges);
+        }
+        ravana_watch::ask::more(&ranges);
         let mut brought = 0;
         for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
             let (refreshed, copied) = side.host.prepare();
             brought += refreshed + copied;
         }
+        ravana_watch::ask::end_standing();
         costs::add(Cost::Copies, refreshing.elapsed(), brought);
         crate::descriptor::round::round(host);
         crate::descriptor::waits::release();
