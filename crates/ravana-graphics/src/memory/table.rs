@@ -4,8 +4,9 @@
 //! holding it, looking back at no more than 64 entries, and that object's
 //! copy is made when first asked for. Memory outside buffer objects is
 //! copied in windows: from the ask's start rounded down to a 4 MiB line
-//! to its end rounded up to one; windows live until let go. Every change
-//! of the buffer table moves a change counter.
+//! to its end rounded up to one; a window stood idle long enough, held by
+//! the table alone, goes at the sweep, and its memory is copied again at
+//! its next use. Every change of the buffer table moves a change counter.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -169,9 +170,16 @@ fn made(host: &Host, start: u64, length: u64, buffer: factory::Buffer, window: b
     copy
 }
 
-/// The window holding `[address, end)`, made when there is none.
+/// The window holding `[address, end)`, made when there is none; its use
+/// noted either way.
 fn window(host: &Host, address: u64, end: u64) -> Option<Arc<Copy>> {
-    let key = window_of(address, end);
+    let copy = window_copy(host, window_of(address, end))?;
+    copy.touch(crate::resource::room::now_ms(), crate::queue::presents());
+    Some(copy)
+}
+
+/// The window `key` names, made when there is none.
+fn window_copy(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
     if let Some(copy) = WINDOWS
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -190,6 +198,57 @@ fn window(host: &Host, address: u64, end: u64) -> Option<Arc<Copy>> {
     let copy = made(host, key.0, key.1, buffer, true);
     windows.insert(key, Arc::clone(&copy));
     Some(copy)
+}
+
+/// The frames a window must also have stood idle before it goes.
+const IDLE_FRAMES: u64 = 4;
+
+/// How long windows stand idle before they go with `available` bytes of
+/// the PC's memory free, spec 01 3.18 by spec 03's term: five minutes
+/// with 12 GiB or more, ten seconds under that, five under 4 GiB, two
+/// under 2 GiB.
+pub const fn idle_ms(available: u64) -> u64 {
+    if available >= 12 << 30 {
+        300_000
+    } else if available >= 4 << 30 {
+        10_000
+    } else if available >= 2 << 30 {
+        5_000
+    } else {
+        2_000
+    }
+}
+
+/// Lets go of the windows idle `idle` milliseconds and four frames at time
+/// `now` and frame `frame`, spec 01 3.18: those only the table holds, so no
+/// list not yet reset, no slot, pass or submission reads or writes them.
+/// The windows let go and their bytes; a game that presents no frames has
+/// none idle.
+pub fn sweep_windows(now: u64, frame: u64, idle: u64) -> (u64, u64) {
+    let before = now.saturating_sub(idle);
+    let gone: Vec<Arc<Copy>> = {
+        let mut windows = WINDOWS.write().unwrap_or_else(PoisonError::into_inner);
+        let mut gone = Vec::new();
+        windows.retain(|_, copy| {
+            let idle = Arc::strong_count(copy) == 1 && copy.idle(before, frame, IDLE_FRAMES);
+            if idle {
+                gone.push(Arc::clone(copy));
+            }
+            !idle
+        });
+        gone
+    };
+    let bytes = gone.iter().map(|copy| copy.range().1).sum();
+    (u64::try_from(gone.len()).unwrap_or(u64::MAX), bytes)
+}
+
+/// Whether a window holds title address `address`.
+pub fn has_window(address: u64) -> bool {
+    let key = window_of(address, address.saturating_add(1));
+    WINDOWS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&key)
 }
 
 /// How many buffer objects and windows the tables hold.
