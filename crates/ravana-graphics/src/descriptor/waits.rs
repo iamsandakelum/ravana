@@ -44,6 +44,10 @@ static MADE_LATE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Whether [`MADE_LATE`] may hold any.
 static ANY_LATE: AtomicBool = AtomicBool::new(false);
 
+/// Held through a release, so one returns only once every texture made
+/// late before it has its waiting slots made again, whoever took them.
+static RELEASING: Mutex<()> = Mutex::new(());
+
 /// Small textures only shaders write whose copies were made at once.
 static MADE_NOW: AtomicU64 = AtomicU64::new(0);
 
@@ -142,8 +146,11 @@ pub fn made(texture: usize) {
 /// Makes again on the card for a draw, before a submission's lists run,
 /// the slots waiting for the textures whose copies were made since the
 /// last release: each in the first registered heap holding it, when that
-/// heap has its card side and the slot still names the texture.
+/// heap has its card side and the slot still names the texture. One
+/// release runs at a time, so another thread's that took the textures
+/// first has made their slots when this one returns.
 pub fn release() {
+    let _releasing = RELEASING.lock().unwrap_or_else(PoisonError::into_inner);
     if !ANY_LATE.swap(false, Ordering::AcqRel) {
         return;
     }
@@ -169,6 +176,19 @@ pub fn release() {
             });
         }
     }
+}
+
+/// Forgets what waits for `texture`, as its object goes: an object made
+/// later at its address starts with nothing waiting and nothing made late.
+pub fn forget(texture: usize) {
+    WAITING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&texture);
+    MADE_LATE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|&late| late != texture);
 }
 
 /// The slots waiting for `texture`.

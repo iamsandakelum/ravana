@@ -270,6 +270,7 @@ impl Drop for Resource {
     fn drop(&mut self) {
         let object = Object::<Self>::address_of(self);
         crate::descriptor::table::released(object);
+        crate::descriptor::waits::forget(object);
         if let Some((address, _)) = self.buffer_memory() {
             crate::memory::table::unregister(address, object);
         }

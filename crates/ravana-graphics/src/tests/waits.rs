@@ -25,6 +25,7 @@ fn slots_wait_for_their_textures() {
     if crate::host::host().is_none() {
         return;
     }
+    waits::release();
     let (made, views) = heap(0, 128, 1, (0, 0));
     assert_eq!(made, S_OK);
     let title = unsafe { Object::<DescriptorHeap>::state(views) };
