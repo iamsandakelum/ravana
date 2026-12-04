@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::ballot::{host_wave_read, reads_mask_number, uniform_test};
 use super::cross::{crosses_halves, reads_console_lanes, reads_lanes};
-use super::exchange::{reserve_exchanges, reserve_sections};
-use super::halves::{HALF, Halves, WIDE, Weighed, decide};
+use super::exchange::{reserve_exchanges, reserve_mesh_pairs};
+use super::halves::{HALF, Halves, Numbers, Pairs, WIDE, Weighed, decide};
 use super::joined::IndexJoin;
 use super::options::{HostFacts, LowerModes, LowerSwitches};
 use super::order::{LdsOrder, lds_order, orders};
@@ -210,10 +210,13 @@ pub(super) struct Attempt<'a> {
     /// The first shared dword of each lane read a mesh or compute program in
     /// waves of 64 lanes exchanges, one a console wave, by site.
     pub(super) exchanges: FastMap<Site, u32>,
-    /// The first shared dword of each whole-wave section a mesh program in
-    /// waves of 64 lanes exchanges its halves' values through, two a
-    /// console wave, by the site of its start.
-    pub(super) section_exchanges: FastMap<Site, u32>,
+    /// Where the halves of each console wave of a mesh program in waves of
+    /// 64 lanes meet on their own to exchange its sections' values; none
+    /// where they do not.
+    pub(super) mesh_pairs: Option<Pairs>,
+    /// A mesh thread's place in its console wave, once its halves' meeting
+    /// counters are zeroed.
+    pub(super) mesh_numbers: Option<Numbers>,
     /// The mode each input element is interpolated in, once one is.
     pub(super) input_modes: Vec<Option<Mode>>,
     /// Whether the console holds each output element in 16 bits.
@@ -353,7 +356,8 @@ impl<'a> Attempt<'a> {
             mesh,
             stale: FastSet::default(),
             exchanges: laid.exchanges,
-            section_exchanges: laid.sections,
+            mesh_pairs: laid.mesh_pairs,
+            mesh_numbers: None,
             input_halves,
             output_halves,
             primitive_halves,
@@ -760,9 +764,9 @@ struct Laid {
     /// The first shared dword of each lane read exchanged by flat ids, by
     /// site.
     exchanges: FastMap<Site, u32>,
-    /// The first shared dword of each whole-wave section a mesh program's
-    /// halves exchange through, by the site of its start.
-    sections: FastMap<Site, u32>,
+    /// Where a mesh program's halves meet on their own to exchange its
+    /// sections' values.
+    mesh_pairs: Option<Pairs>,
     /// What the order of its LDS accesses allows.
     order: LdsOrder,
     /// The lanes of the console wave its lanes are lowered for.
@@ -776,8 +780,8 @@ struct Laid {
 impl Laid {
     /// How the attempt `input` describes lays out its program's lanes and
     /// shared memory in `out`: the title's LDS first, then the dwords of
-    /// lane reads exchanged by flat ids, then those of a mesh program's
-    /// whole-wave sections, then those of the halves; `held` says a lane
+    /// lane reads exchanged by flat ids, then those a mesh program's halves
+    /// meet in, then those of the halves; `held` says a lane
     /// needs its own bit of a mask held as a number, `group` is the
     /// program's thread group, `defs` what defines each value. A compute
     /// program whose only reads of other lanes are first-lane reads keeps
@@ -805,7 +809,7 @@ impl Laid {
         let unlabelled = group.filter(|_| !console_lanes || lone);
         let mut exchanges = reserve_exchanges(out, (ir, lanes, defs), unlabelled);
         let meshed = group.filter(|_| native.stage == Stage::Ms);
-        let sections = reserve_sections(out, (ir, lanes), meshed);
+        let mesh_pairs = reserve_mesh_pairs(out, ir, meshed);
         let threads = group.map_or(1, |threads| {
             threads.iter().map(|&count| count.max(1)).product::<u32>()
         });
@@ -830,7 +834,7 @@ impl Laid {
             Ok((wave, halves)) => Ok(Self {
                 console_lanes: console_lanes && !fallen,
                 exchanges,
-                sections,
+                mesh_pairs,
                 order,
                 wave,
                 halves,

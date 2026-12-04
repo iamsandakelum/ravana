@@ -159,6 +159,9 @@ impl Attempt<'_> {
             return Some(self.exchanged_read(op, first));
         }
         if name == "v_readfirstlane_b32" && self.native.stage == Stage::Ms {
+            if let Some(read) = self.mesh_first_lane(op) {
+                return Some(read);
+            }
             self.out.inexact.insert(MESH_FIRST_LANE);
             return Some(self.host_first_lane(op));
         }

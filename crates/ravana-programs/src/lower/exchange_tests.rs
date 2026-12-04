@@ -9,9 +9,9 @@
 //! there is refused. A compute program's lane read gives the named lane's
 //! value and its lane count the lane's place in its console wave. A mesh
 //! program's minimum or maximum over each console wave, as its compiler
-//! expands one, gives every thread its console wave's on the card; a sum
-//! there is refused, and so is a reduction in a block not every thread
-//! runs.
+//! expands one, gives every thread its console wave's on the card, also
+//! round a loop every lane runs; a sum there is refused, and so is a
+//! reduction in a block not every lane runs.
 
 use ravana_d3d::{Gpu, GraphicsProgram, RootParameter as Root, RootView};
 
@@ -28,8 +28,8 @@ use crate::dxil::tests::signed;
 use crate::emit::binding::ROOT_SPACE;
 use crate::emit::console_signature::ConsoleSignatures;
 use crate::encode::{
-    LITERAL, code, exp, int, mubuf, sop1, sop2, sopc, sopp, vgpr, vop1, vop2, vop3, vop3_three,
-    vopc,
+    LITERAL, code, exp, int, mubuf, sop1, sop2, sopc, sopk, sopp, vgpr, vop1, vop2, vop3,
+    vop3_three, vopc,
 };
 use crate::native::{self, Binding, Mesh, ResourceKind, RootKind, Stage, StageIo};
 
@@ -546,4 +546,83 @@ fn refuses_mesh_reductions_where_not_every_thread_runs() {
     let words = framed(&branching(&reducing("v_min_u32", false, u32::MAX)));
     let refusal = lowered_stage(&mesh_program(&words), &mesh_signatures()).unwrap_err();
     assert_eq!(refusal.reason, "a wave reduction where not every lane runs");
+}
+
+/// The SGPR a loop counts its rounds down in.
+const ROUNDS: u32 = 36;
+
+/// Spec 11 3.14.5 for mesh programs: a minimum over the console wave
+/// inside a loop every lane goes round twice, each round adding 1 to each
+/// thread's value, exchanges its halves' at a meeting of the two each
+/// round: every thread stores its console wave's minimum after the second.
+#[test]
+fn mesh_waves_reduce_round_a_loop() {
+    let round = [
+        reduction("v_min_u32", VALUE, u32::MAX, REDUCED),
+        vec![
+            vop2("v_add_nc_u32", VALUE, int(1), VALUE),
+            sop2("s_sub_u32", ROUNDS, ROUNDS, int(1)),
+            sopc("s_cmp_lg_u32", ROUNDS, int(0)),
+        ],
+    ]
+    .concat();
+    let back = -i16::try_from(round.len() + 1).unwrap();
+    let body = [
+        vec![
+            vop2("v_sub_nc_u32", VALUE, LITERAL, THREAD),
+            TOP,
+            sopk("s_movk_i32", ROUNDS, 2),
+        ],
+        round,
+        vec![
+            sopp("s_cbranch_scc1", back),
+            vop1("v_mov_b32", STORED, REDUCED),
+        ],
+        mubuf("buffer_store_dword", STORED, PLACE, DESCRIPTOR, int(0), 0).to_vec(),
+    ]
+    .concat();
+    for dwords in ran_on(&framed(&body), gpus_of_wave(32)) {
+        for (thread, &got) in (0..).zip(&dwords) {
+            let last = first_of(thread) + 63;
+            assert_eq!(got, TOP - last + 1, "thread {thread}");
+        }
+    }
+}
+
+/// Spec 11 3.12.7 for mesh programs: a first-lane read inside a loop every
+/// lane goes round twice, each round adding 1 to each thread's value,
+/// exchanges its halves' first lanes at a meeting of the two each round:
+/// every thread stores its console wave's first lane's value after the
+/// second, and the program names no inexact form.
+#[test]
+fn mesh_waves_read_their_first_lane_round_a_loop() {
+    let round = [
+        vop1("v_readfirstlane_b32", READ, vgpr(VALUE)),
+        vop2("v_add_nc_u32", VALUE, int(1), VALUE),
+        sop2("s_sub_u32", ROUNDS, ROUNDS, int(1)),
+        sopc("s_cmp_lg_u32", ROUNDS, int(0)),
+    ];
+    let back = -i16::try_from(round.len() + 1).unwrap();
+    let body = [
+        vec![
+            vop2("v_mul_u32_u24", VALUE, int(3), THREAD),
+            vop2("v_add_nc_u32", VALUE, int(1), VALUE),
+            sopk("s_movk_i32", ROUNDS, 2),
+        ],
+        round.to_vec(),
+        vec![
+            sopp("s_cbranch_scc1", back),
+            vop1("v_mov_b32", STORED, READ),
+        ],
+        mubuf("buffer_store_dword", STORED, PLACE, DESCRIPTOR, int(0), 0).to_vec(),
+    ]
+    .concat();
+    let words = framed(&body);
+    let output = validated_stage(&mesh_program(&words), &mesh_signatures());
+    assert_eq!(output.finished.inexact, [] as [&str; 0]);
+    for dwords in ran_on(&words, gpus_of_wave(32)) {
+        for (thread, &got) in (0..).zip(&dwords) {
+            assert_eq!(got, 3 * first_of(thread) + 2, "thread {thread}");
+        }
+    }
 }
