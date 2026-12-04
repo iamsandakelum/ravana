@@ -33,6 +33,8 @@ pub(crate) enum Meaning {
     VrrOn,
     /// Frames wait for an uneven number of refreshes.
     VrrOff,
+    /// The display's variable refresh is off in the card's own settings.
+    VrrNotInUse,
     /// The game set its frame interval.
     FrameInterval,
     /// The game's first frame.
@@ -71,7 +73,7 @@ pub(crate) enum Match {
 /// The events of note: target, the message or the text it starts or ends
 /// with past its filled-in part, how it matches, and what it means; the
 /// first that matches counts.
-pub(crate) const KEYS: [(&str, &str, Match, Meaning); 23] = [
+pub(crate) const KEYS: [(&str, &str, Match, Meaning); 24] = [
     (
         "imports",
         "the executable's imports are bound",
@@ -124,6 +126,12 @@ pub(crate) const KEYS: [(&str, &str, Match, Meaning); 23] = [
     ),
     ("d3d12", "vrr: on (range ", Match::Start, Meaning::VrrOn),
     ("d3d12", "vrr: off; ", Match::Start, Meaning::VrrOff),
+    (
+        "d3d12",
+        "vrr: not in use; ",
+        Match::Start,
+        Meaning::VrrNotInUse,
+    ),
     (
         "pace",
         "the title set its frame interval",
@@ -230,6 +238,7 @@ pub(crate) const fn row(meaning: Meaning) -> Option<(Mark, &'static str)> {
         | Meaning::VrrNotNeeded
         | Meaning::VrrOn
         | Meaning::VrrOff
+        | Meaning::VrrNotInUse
         | Meaning::Route
         | Meaning::FrameInterval
         | Meaning::Hidden
@@ -383,6 +392,14 @@ mod tests {
     /// under `host`.
     #[test]
     fn matches_the_spec_15_lines() {
+        assert_eq!(
+            meaning(&event(
+                "d3d12",
+                Level::WARN,
+                "vrr: not in use; built-in panel has variable refresh but it is off: turn on G-SYNC"
+            )),
+            Some(Meaning::VrrNotInUse)
+        );
         assert_eq!(
             meaning(&event(
                 "d3d12",

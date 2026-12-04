@@ -934,7 +934,7 @@ impl Model {
             Meaning::UpscalingRefused | Meaning::Upscaling | Meaning::FramesOff => {
                 self.ways(meaning, event, at);
             }
-            Meaning::VrrNotNeeded | Meaning::VrrOn | Meaning::VrrOff => {
+            Meaning::VrrNotNeeded | Meaning::VrrOn | Meaning::VrrOff | Meaning::VrrNotInUse => {
                 self.refresh(meaning, event, at);
             }
             Meaning::Route => self.route(event, at),
@@ -1011,7 +1011,9 @@ impl Model {
     /// with how many from the line's fields, the variable refresh pacing
     /// them, or frames juddering, with what to do about it: a multiple of
     /// the frame rate, or variable refresh turned on, or DisplayPort where
-    /// the display's variable refresh over HDMI needs an AMD card.
+    /// the display's variable refresh over HDMI needs an AMD card; or the
+    /// display's variable refresh off in the card's own settings, with
+    /// what to turn on.
     fn refresh(&mut self, meaning: Meaning, event: &Event, at: Duration) {
         let (mark, text) = match meaning {
             Meaning::VrrNotNeeded => (
@@ -1038,6 +1040,13 @@ impl Model {
                         "frames judder: use a multiple of {rate} Hz or turn on variable refresh"
                     ),
                     None => String::from("frames judder: turn on variable refresh"),
+                },
+            ),
+            Meaning::VrrNotInUse => (
+                Mark::Warning,
+                match event.field("advice") {
+                    Some(advice) => format!("variable refresh off: {advice}"),
+                    None => String::from("variable refresh is off in the card's settings"),
                 },
             ),
             _ => return,

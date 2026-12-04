@@ -532,6 +532,9 @@ impl Presenter {
         let mut choice = self.choice.unwrap_or(Choice::Uneven);
         if choice.tears() && self.tearing == Tearing::Allowed {
             if unsafe { self.chain.Present(0, DXGI_PRESENT_ALLOW_TEARING) }.is_ok() {
+                if let Some(choice) = self.refresh.presented(&self.chain) {
+                    self.choice = Some(choice);
+                }
                 return;
             }
             vrr::refused();

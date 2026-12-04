@@ -824,6 +824,16 @@ fn variable_refresh_reads_as_rows() {
             "vrr: off; only AMD's cards take this display's variable refresh over HDMI",
             [("times", "0"), ("rate", "30"), ("hdmi", "true")],
         ),
+        (
+            50,
+            Level::WARN,
+            "vrr: not in use; built-in panel has variable refresh but it is off: turn on G-SYNC for this display",
+            [
+                ("advice", "turn on G-SYNC in the NVIDIA Control Panel"),
+                ("median_ms", "4.17"),
+                ("hdmi", "false"),
+            ],
+        ),
     ] {
         model.event(&event(ms, level, "d3d12", message, &fields), at(0.5));
     }
@@ -831,12 +841,16 @@ fn variable_refresh_reads_as_rows() {
         .feed
         .rows()
         .rev()
-        .take(4)
+        .take(5)
         .map(|row| (row.mark, row.text.as_str()))
         .collect();
     assert_eq!(
         rows,
         [
+            (
+                Mark::Warning,
+                "variable refresh off: turn on G-SYNC in the NVIDIA Control Panel"
+            ),
             (
                 Mark::Warning,
                 "variable refresh over HDMI needs an AMD card: use DisplayPort"
@@ -852,7 +866,7 @@ fn variable_refresh_reads_as_rows() {
             ),
         ]
     );
-    assert_eq!(model.warnings, 2);
+    assert_eq!(model.warnings, 3);
 }
 
 /// Warnings the catalogue does not know are counted on one row per area,

@@ -1,14 +1,39 @@
-//! How frames go to a display, spec 15 3.8.4 and 3.8.5: each waiting for
+//! How frames go to a display, spec 15 3.8.3 to 3.8.6: each waiting for
 //! the refresh where the display's refresh rate is a whole number of times
 //! the rate frames are shown at, or each going out at once for the display
 //! to wait for it where a variable refresh can run, shown again as often
-//! as the display's range needs, as the variable refresh setting allows.
+//! as the display's range needs, as the variable refresh setting allows;
+//! whether the refresh then follows the frames, from the intervals the
+//! display refreshed at; and what to turn on where it does not.
 
 use crate::display::Vrr;
 
 /// How near a whole number of refreshes a frame's share must be to count
 /// as one: a twentieth of a refresh.
 const NEAR_WHOLE: f64 = 0.05;
+
+/// How near a frame's interval, or a part of it, the refreshes must come
+/// for the refresh to follow the frames: within a twentieth.
+const FOLLOWS: f64 = 0.05;
+
+/// How near the fixed refresh's interval the refreshes must come for the
+/// display to keep it: within a fiftieth.
+const KEEPS: f64 = 0.02;
+
+/// The fewest intervals the measure judges by.
+const FEWEST_INTERVALS: usize = 30;
+
+/// The most times a frame may be shown that the measure allows for.
+const MOST_SHOWN: u32 = 3;
+
+/// NVIDIA's PCI vendor id.
+const NVIDIA: u32 = 0x10DE;
+
+/// AMD's PCI vendor id.
+const AMD: u32 = 0x1002;
+
+/// Intel's PCI vendor id.
+const INTEL: u32 = 0x8086;
 
 /// What a display and the PC allow its frames.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,9 +113,90 @@ pub fn choose(setting: Vrr, rate: Option<f64>, screen: Screen) -> Choice {
     }
 }
 
+/// What the measure found of a variable refresh, spec 15 3.8.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Measured {
+    /// The refresh follows the frames.
+    InUse,
+    /// The display keeps its fixed refresh.
+    NotInUse,
+    /// Nothing to judge by: too few intervals, or neither.
+    Unknown,
+}
+
+/// `values`' median; none for none.
+pub fn median(values: &[f64]) -> Option<f64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    sorted.get(sorted.len() / 2).copied()
+}
+
+/// Whether `value` is within `share` of `target`.
+fn near(value: f64, target: f64, share: f64) -> bool {
+    (value - target).abs() <= target * share
+}
+
+/// Spec 15 3.8.3's measure, from the `intervals` a display refreshed at
+/// while frames went out at once `frame` seconds apart, its fixed refresh
+/// `fixed` seconds apart: in use where their median is within a twentieth
+/// of the frame's interval, or of a half or third of it where frames are
+/// shown again, and more than a twentieth from the fixed interval; not
+/// in use within a fiftieth of the fixed interval; unknown with fewer
+/// than 30 intervals or neither, which is taken as not in use.
+pub fn measured(intervals: &[f64], frame: f64, fixed: f64) -> Measured {
+    if intervals.len() < FEWEST_INTERVALS {
+        return Measured::Unknown;
+    }
+    let Some(middle) = median(intervals) else {
+        return Measured::Unknown;
+    };
+    let follows = (1..=MOST_SHOWN).any(|times| near(middle, frame / f64::from(times), FOLLOWS));
+    if follows && !near(middle, fixed, FOLLOWS) {
+        Measured::InUse
+    } else if near(middle, fixed, KEEPS) {
+        Measured::NotInUse
+    } else {
+        Measured::Unknown
+    }
+}
+
+/// What to turn on where a display's variable refresh is off in the
+/// card's own settings, spec 15 3.8.6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Advice {
+    /// In full, for the log.
+    pub full: &'static str,
+    /// Short, for the run's panel.
+    pub short: &'static str,
+}
+
+/// The advice for a card of PCI vendor `vendor`: G-SYNC in NVIDIA's
+/// Control Panel, FreeSync in AMD Software, Adaptive Sync in Intel's
+/// settings, the card's settings for any other maker.
+pub const fn advice(vendor: u32) -> Advice {
+    match vendor {
+        NVIDIA => Advice {
+            full: "turn on G-SYNC for this display in the NVIDIA Control Panel, under Display, Set up G-SYNC",
+            short: "turn on G-SYNC in the NVIDIA Control Panel",
+        },
+        AMD => Advice {
+            full: "turn on FreeSync for this display in AMD Software",
+            short: "turn on FreeSync in AMD Software",
+        },
+        INTEL => Advice {
+            full: "turn on Adaptive Sync for this display in Intel's graphics settings",
+            short: "turn on Adaptive Sync in Intel's settings",
+        },
+        _ => Advice {
+            full: "turn on variable refresh for this display in the graphics card's settings",
+            short: "turn it on in the graphics card's settings",
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Choice, Screen, choose, repeats};
+    use super::{Choice, Measured, Screen, advice, choose, measured, repeats};
     use crate::display::Vrr;
 
     /// A display refreshing `refresh` times a second with `range`, its
@@ -173,6 +279,39 @@ mod tests {
         );
         assert_eq!(Choice::Variable(1).sync_interval(), 0);
         assert!(Choice::Variable(2).tears() && !Choice::Whole(8).tears());
+    }
+
+    /// Case 72 of spec 15's verdicts: refreshes 16.67 ms apart with frames
+    /// 33.3 ms apart on a display whose fixed refresh is 10 ms follow the
+    /// frames, each shown twice; 10 ms apart keep the fixed refresh; too
+    /// few, or neither, judge nothing.
+    #[test]
+    fn the_measure_judges() {
+        let (frame, fixed) = (0.0333, 0.010);
+        assert_eq!(measured(&[0.016_67; 90], frame, fixed), Measured::InUse);
+        assert_eq!(measured(&[0.0333; 90], frame, fixed), Measured::InUse);
+        assert_eq!(measured(&[0.010; 90], frame, fixed), Measured::NotInUse);
+        assert_eq!(measured(&[0.010_1; 90], frame, fixed), Measured::NotInUse);
+        assert_eq!(measured(&[], frame, fixed), Measured::Unknown);
+        assert_eq!(measured(&[0.016_67; 20], frame, fixed), Measured::Unknown);
+        assert_eq!(measured(&[0.013; 90], frame, fixed), Measured::Unknown);
+        let mut mixed = vec![0.0333; 50];
+        mixed.extend([0.010; 40]);
+        assert_eq!(measured(&mixed, frame, fixed), Measured::InUse);
+    }
+
+    /// Case 74 of spec 15: NVIDIA's cards are told of G-SYNC, AMD's of
+    /// FreeSync, Intel's of Adaptive Sync, and the short words fit the
+    /// panel.
+    #[test]
+    fn advice_by_maker() {
+        assert!(advice(0x10DE).full.contains("G-SYNC"));
+        assert!(advice(0x1002).full.contains("FreeSync"));
+        assert!(advice(0x8086).full.contains("Adaptive Sync"));
+        assert!(advice(0x1234).full.contains("graphics card's settings"));
+        for vendor in [0x10DE, 0x1002, 0x8086, 0] {
+            assert!(advice(vendor).short.len() <= 43, "{}", advice(vendor).short);
+        }
     }
 
     /// A display refreshing 59.94 times a second still takes a frame at 30
