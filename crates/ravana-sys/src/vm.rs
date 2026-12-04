@@ -13,6 +13,7 @@ use windows::Win32::System::Memory::{
     UnmapViewOfFile2, VIRTUAL_ALLOCATION_TYPE, VIRTUAL_FREE_TYPE, VirtualAlloc2, VirtualFree,
     VirtualProtect, VirtualQuery,
 };
+use windows::Win32::System::ProcessStatus::GetMappedFileNameW;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 use crate::{SysError, SysResult};
@@ -569,6 +570,49 @@ pub fn largest_free(lowest: usize, highest: usize) -> (usize, usize) {
     (largest, runs)
 }
 
+/// What holds the addresses in `[lowest, highest]` that are not free, the
+/// most first: each file or module mapped there by its file name, the rest
+/// as private reserved or private committed memory, with the bytes each
+/// holds, for reports of refused requests.
+pub fn holders(lowest: usize, highest: usize) -> Vec<(String, usize)> {
+    let mut held: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut at = lowest;
+    while at < highest {
+        let Ok(region) = query(at) else {
+            break;
+        };
+        let end = region.base.saturating_add(region.size).min(highest);
+        if end <= at {
+            break;
+        }
+        if region.state != MEM_FREE_STATE {
+            let name = mapped_name(at).unwrap_or_else(|| {
+                if region.state == MEM_COMMIT_STATE {
+                    String::from("private committed")
+                } else {
+                    String::from("private reserved")
+                }
+            });
+            *held.entry(name).or_default() += end - at;
+        }
+        at = end;
+    }
+    let mut held: Vec<(String, usize)> = held.into_iter().collect();
+    held.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    held
+}
+
+/// The file name, without its folders, of what is mapped at `address` in
+/// this process; none where no file backs it.
+pub fn mapped_name(address: usize) -> Option<String> {
+    let mut buffer = [0_u16; 520];
+    let process = unsafe { GetCurrentProcess() };
+    let length = unsafe { GetMappedFileNameW(process, address as *const c_void, &mut buffer) };
+    let length = usize::try_from(length).ok().filter(|&length| length > 0)?;
+    let path = String::from_utf16_lossy(buffer.get(..length)?);
+    Some(path.rsplit('\\').next().unwrap_or(&path).to_owned())
+}
+
 /// Windows' address requirements for a placement. Windows refuses a lowest
 /// address that is not a multiple of the alignment, so it is rounded up.
 pub(crate) fn requirements(placement: Placement) -> MEM_ADDRESS_REQUIREMENTS {
@@ -609,7 +653,7 @@ pub fn protection(flags: u32) -> PAGE_PROTECTION_FLAGS {
 #[cfg(test)]
 mod tests {
     use super::{
-        Placement, WRITE_WATCH, allocate, coalesce_placeholders, ensure_boundary, free,
+        Placement, WRITE_WATCH, allocate, coalesce_placeholders, ensure_boundary, free, holders,
         is_placeholder, largest_free, map_view, protect, query, readable, reserve_placeholder,
         split_placeholder, unmap_view, writable, written_pages,
     };
@@ -776,5 +820,19 @@ mod tests {
         assert_eq!(seen, 0xA5A5_5A5A);
         unsafe { unmap_view(base) }.unwrap();
         unsafe { unmap_view(base + PAGE) }.unwrap();
+    }
+
+    /// A reservation is told among the holders of its own range as private
+    /// reserved bytes, all of them, and once freed the range has none.
+    #[test]
+    fn names_the_holders_of_a_range() {
+        let size = 1 << 20;
+        let address = reserve_placeholder(size, Placement::ANYWHERE).unwrap();
+        assert_eq!(
+            holders(address, address + size),
+            vec![(String::from("private reserved"), size)]
+        );
+        unsafe { free(address, 0, 0x8000) }.unwrap();
+        assert_eq!(holders(address, address + size), Vec::new());
     }
 }

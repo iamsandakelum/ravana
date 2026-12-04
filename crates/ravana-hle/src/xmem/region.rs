@@ -89,6 +89,9 @@ pub(crate) const HOST_VIEWS: Placement = Placement {
 /// The highest address of the low 4 GiB.
 const BELOW_4G: usize = 0xFFFF_FFFF;
 
+/// How many holders of a range below 4 GiB a refused request names.
+const HOLDERS_SHOWN: usize = 8;
+
 /// The lowest address Windows hands out.
 const LOWEST_ADDRESS: usize = 0x1_0000;
 
@@ -244,6 +247,11 @@ pub(crate) fn allocate(base: usize, size: usize, kind: u32, flags: u64, protect:
         }
         Err(error) => {
             let (largest, runs) = vm::largest_free(placement.lowest, placement.highest);
+            let held = if placement.highest <= BELOW_4G {
+                low_holders(placement.lowest, placement.highest)
+            } else {
+                String::new()
+            };
             tracing::warn!(
                 target: "xmem",
                 base = format_args!("{base:#x}"),
@@ -253,11 +261,23 @@ pub(crate) fn allocate(base: usize, size: usize, kind: u32, flags: u64, protect:
                 %error,
                 largest_free_mib = largest >> 20,
                 free_runs = runs,
+                held_by = %held,
                 "the host refused a memory request"
             );
             0
         }
     }
+}
+
+/// The largest holders of `[lowest, highest]`, a range below 4 GiB a
+/// 32-bit request was refused in, as `name MiB` pairs, most first.
+fn low_holders(lowest: usize, highest: usize) -> String {
+    vm::holders(lowest, highest)
+        .iter()
+        .take(HOLDERS_SHOWN)
+        .map(|(name, bytes)| format!("{name} {} MiB", bytes >> 20))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The bytes committed in `[start, end)`.
