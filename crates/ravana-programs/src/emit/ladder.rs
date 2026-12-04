@@ -17,9 +17,10 @@ use super::console_signature::ConsoleSignatures;
 use super::switches::{LoopsWave, WaveLocal, WaveWide};
 use super::translate::{HostProgram, NO_WAVE32, Options, emit};
 use crate::front::FrontError;
-use crate::front::forms::{without_early_outs, without_skips};
+use crate::front::forms::{threaded, without_early_outs, without_skips};
 use crate::front::ir::{Exit, Program};
 use crate::lanes::regions::{Regions, Variant, loop_branches};
+use crate::lanes::threading::constant_edges;
 use crate::lower::Refusal;
 use crate::lower::local::check_local_idiom;
 use crate::lower::options::LowerModes;
@@ -108,6 +109,8 @@ pub enum Rung {
     AnyMask,
     /// Widened for a lane mask read as data.
     MaskWidened,
+    /// Its joins copied along the edges that fix their branches.
+    Threaded,
 }
 
 impl Rung {
@@ -124,6 +127,7 @@ impl Rung {
             Self::LocalApproximate => "local waves, the idiom not proven",
             Self::AnyMask => "local waves, every mask per host wave",
             Self::MaskWidened => "widened for a lane mask read as data",
+            Self::Threaded => "joins copied along the edges that fix them",
         }
     }
 }
@@ -271,7 +275,6 @@ impl Ladder<'_> {
         } else {
             Rung::Plain
         };
-        let widest = self.options.host.widest_wave;
         let mut found = None;
         if first.stuck() && self.native.stage == Stage::Cs && self.halves() {
             found = self.climb(prepared, &first);
@@ -280,15 +283,58 @@ impl Ladder<'_> {
             Some((emitted, rung)) => (emitted.outcome, rung),
             None => self.mask_widened(prepared, first.outcome, rung),
         };
+        match self.wave_sized(result) {
+            Err(refusal) => self.threaded(prepared, refusal, rung),
+            made => (made, rung),
+        }
+    }
+
+    /// `result`, refused where it needs waves of 64 on a host whose waves
+    /// have 32.
+    fn wave_sized(&self, result: Result<HostProgram, Refusal>) -> Result<HostProgram, Refusal> {
         match result {
-            Ok(program) if program.finished.wave_size == Some(WIDE) && widest == NARROW => (
+            Ok(program)
+                if program.finished.wave_size == Some(WIDE)
+                    && self.options.host.widest_wave == NARROW =>
+            {
                 Err(Refusal {
                     offset: 0,
                     reason: NO_WAVE32,
+                })
+            }
+            other => other,
+        }
+    }
+
+    /// Where the program, refused with `refusal` on `rung`, has joins whose
+    /// per-lane branch an edge in fixes, the program with each copied along
+    /// its edge, emitted once and refused where it still needs waves of 64;
+    /// else the refusal.
+    fn threaded(
+        &self,
+        prepared: &Prepared,
+        refusal: Refusal,
+        rung: Rung,
+    ) -> (Result<HostProgram, Refusal>, Rung) {
+        let edges: Vec<(usize, usize, usize)> = constant_edges(&prepared.program, &prepared.lanes)
+            .into_iter()
+            .map(|edge| (edge.from, edge.join, edge.to))
+            .collect();
+        let Some(form) = threaded(&prepared.program, &edges) else {
+            return (Err(refusal), rung);
+        };
+        match prepare_form(self.native, form, &BTreeSet::new(), &BTreeSet::new()) {
+            Ok(readied) => {
+                let emitted = self.emit(&readied, LowerModes::default());
+                (self.wave_sized(emitted.outcome), Rung::Threaded)
+            }
+            Err(error) => (
+                Err(Refusal {
+                    offset: 0,
+                    reason: front_reason(&error),
                 }),
                 rung,
             ),
-            other => (other, rung),
         }
     }
 

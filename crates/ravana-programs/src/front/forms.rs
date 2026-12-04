@@ -803,6 +803,39 @@ fn rebuild(program: &Program, dropped: &[usize]) -> Result<Program, FrontError> 
     Ok(form)
 }
 
+/// The program with each join of `edges`, given as (the block an edge
+/// leaves, the join, the block the join's branch then goes to), copied for
+/// that edge: the copy runs the join's instructions but its branch and
+/// jumps on, and the edge enters the copy instead. Rebuilt as the other
+/// forms are; none when there is no edge or the flow cannot be made
+/// reducible again.
+pub fn threaded(program: &Program, edges: &[(usize, usize, usize)]) -> Option<Program> {
+    if edges.is_empty() {
+        return None;
+    }
+    let mut form = program.clone();
+    for &(from, join, to) in edges {
+        let mut copy = form.blocks.get(join)?.clone();
+        if matches!(copy.exit, Exit::Branch { .. }) {
+            copy.ops.pop();
+        }
+        copy.exit = Exit::Jump(to);
+        let made = form.blocks.len();
+        form.blocks.push(copy);
+        let leaving = form.blocks.get_mut(from)?;
+        leaving.exit = leaving
+            .exit
+            .retargeted(|target| if target == join { made } else { target });
+    }
+    prune(&mut form);
+    for block in &mut form.blocks {
+        block.phis.clear();
+    }
+    super::loops::split(&mut form).ok()?;
+    super::ssa::rename(&mut form);
+    Some(form)
+}
+
 /// Drops the blocks the entry no longer reaches, keeping the others in
 /// order, and relinks.
 fn prune(program: &mut Program) {
