@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    ID3D12Resource,
+    ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
@@ -16,10 +16,13 @@ use windows::core::Interface;
 use super::method;
 use crate::descriptor::record::{DEPTH_TAG, TARGET_TAG};
 use crate::descriptor::write::{depth, render_target, target_record};
+use crate::list::barrier::{BEGIN_ONLY, TRANSITION, TitleBarrier, resource_barrier};
 use crate::list::handoff::{Run, Side};
 use crate::list::host::HostList;
+use crate::list::object::{List, make_list};
+use crate::list::record::{clear_depth, clear_target};
 use crate::memory::factory::{Kind, make};
-use crate::object::S_OK;
+use crate::object::{Object, S_OK};
 use crate::resource::copies::{Ask, DEPTH_STENCIL, RENDER_TARGET, copy_of};
 use crate::resource::formats::{ResourceDescription, typeless};
 use crate::resource::objects::create_at;
@@ -228,6 +231,145 @@ fn target_views_on_copies() {
     assert_eq!(&landed[256 * 31 + 252..], &[51, 153, 255, 0]);
     drop((first, second, written, blank, made));
     for object in [colour, depths, buffer] {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { method(object, 0x10) };
+        assert_eq!(unsafe { release(object) }, 0);
+    }
+}
+
+/// Runs on `host` one PC list reading back the first level of `copy`, a
+/// 64 by 32 texture: the bytes read.
+fn read_back(
+    host: &crate::host::Host,
+    copy: &std::sync::Arc<crate::resource::copies::PcTexture>,
+) -> Vec<u8> {
+    let back = make(host, Kind::ReadBack, 256 * 32).unwrap();
+    let mut list = HostList::fresh(host).unwrap();
+    list.want(copy, 0x800);
+    copy_out(&list, copy.texture(), &back.resource);
+    assert!(list.close().is_ok());
+    let run = Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    };
+    run.run(host);
+    let read = std::ptr::with_exposed_provenance::<u8>(back.cpu);
+    unsafe { std::slice::from_raw_parts(read, 256 * 32) }.to_vec()
+}
+
+/// On the card, spec 06 3.14: a title list's clear of a render target
+/// through its record clears the target's copy, which the list leaves in
+/// the render-target state, and its clear of a depth target leaves the
+/// depth copy in depth write; a clear naming a slot with no record is
+/// left out.
+#[test]
+fn title_clears_reach_the_copies() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let colour = resource(0x7720_0030_0000, 28, RENDER_TARGET, 3);
+    let depths = resource(0x7720_0040_0000, 45, DEPTH_STENCIL, 3);
+    let mut slots = [0_u64; 3 * 5];
+    let base = slots.as_mut_ptr().expose_provenance();
+    let at = |index: usize| base + index * 40;
+    let null = std::ptr::null_mut();
+    unsafe { render_target(null, colour, std::ptr::null(), at(0)) };
+    unsafe { depth(null, depths, std::ptr::null(), at(1)) };
+    let mut out = std::ptr::null_mut();
+    let id = ID3D12GraphicsCommandList::IID;
+    assert_eq!(
+        unsafe { make_list(0, true, &raw const id, &raw mut out) },
+        S_OK
+    );
+    let list = out;
+    let shade = [0.2_f32, 0.6, 1.0, 0.0];
+    let none = std::ptr::null();
+    unsafe { clear_target(list, at(0), &raw const shade, 0, none) };
+    unsafe { clear_depth(list, at(1), 3, 0.5, 7, 0, none) };
+    unsafe { clear_target(list, at(2), &raw const shade, 0, none) };
+    let close: unsafe extern "system" fn(*mut c_void) -> i32 = unsafe { method(list, 0x48) };
+    assert_eq!(unsafe { close(list) }, S_OK);
+    let state = unsafe { Object::<List>::state(list) };
+    crate::list::handoff::whole(&[state], host).run(host);
+    let (copy, _) = unsafe { copy_of(colour.expose_provenance(), Ask::Peek) }.unwrap();
+    let (depth_copy, _) = unsafe { copy_of(depths.expose_provenance(), Ask::Peek) }.unwrap();
+    assert_eq!((copy.state(), depth_copy.state()), (0x4, DEPTH_WRITE));
+    let landed = read_back(host, &copy);
+    assert_eq!(&landed[..8], &[51, 153, 255, 0, 51, 153, 255, 0]);
+    drop((copy, depth_copy));
+    for object in [list, colour, depths] {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { method(object, 0x10) };
+        assert_eq!(unsafe { release(object) }, 0);
+    }
+}
+
+/// A transition of `resource` to `after` as the title lays it out, whole
+/// or, for `begin_only`, its first half alone.
+fn transition_to(resource: *mut c_void, after: u32, begin_only: bool) -> TitleBarrier {
+    TitleBarrier {
+        kind: TRANSITION,
+        flags: if begin_only { BEGIN_ONLY } else { 0 },
+        resource: resource.expose_provenance(),
+        after: 0xFFFF_FFFF,
+        rest: u64::from(after),
+    }
+}
+
+/// On the card, spec 06 3.13: a title list's transitions move the copies
+/// of the textures they name to the states they end in as each copy can
+/// take them: a render target to the render-target state, a texture that
+/// is no unordered-access target to the common state for unordered
+/// access, and a transition's first half alone leaves its copy as it was.
+#[test]
+fn title_barriers_move_copies() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let target = resource(0x7720_0050_0000, 28, RENDER_TARGET, 3);
+    let plain = resource(0x7720_0060_0000, 28, 0, 3);
+    let kept = resource(0x7720_0070_0000, 28, 0, 3);
+    let copies: Vec<_> = [target, plain, kept]
+        .iter()
+        .map(|&made| {
+            unsafe { copy_of(made.expose_provenance(), Ask::Make) }
+                .unwrap()
+                .0
+        })
+        .collect();
+    let before: Vec<u32> = copies.iter().map(|copy| copy.state()).collect();
+    let mut out = std::ptr::null_mut();
+    let id = ID3D12GraphicsCommandList::IID;
+    assert_eq!(
+        unsafe { make_list(0, true, &raw const id, &raw mut out) },
+        S_OK
+    );
+    let list = out;
+    let barriers = [
+        transition_to(target, 0x4, false),
+        transition_to(plain, 0x8, false),
+        transition_to(kept, 0x4, true),
+    ];
+    assert_eq!(unsafe { resource_barrier(list, 3, barriers.as_ptr()) }, 0);
+    let close: unsafe extern "system" fn(*mut c_void) -> i32 = unsafe { method(list, 0x48) };
+    assert_eq!(unsafe { close(list) }, S_OK);
+    let state = unsafe { Object::<List>::state(list) };
+    crate::list::handoff::whole(&[state], host).run(host);
+    let after: Vec<u32> = copies.iter().map(|copy| copy.state()).collect();
+    assert_eq!(after, [0x4, 0, before[2]]);
+    drop(copies);
+    for object in [list, target, plain, kept] {
         let release: unsafe extern "system" fn(*mut c_void) -> u32 =
             unsafe { method(object, 0x10) };
         assert_eq!(unsafe { release(object) }, 0);
