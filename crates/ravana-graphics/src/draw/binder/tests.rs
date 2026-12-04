@@ -13,13 +13,14 @@ use ravana_programs::emit::program::Finished;
 use ravana_programs::emit::translate::HostProgram;
 use ravana_programs::picked::Stores;
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12DescriptorHeap, ID3D12PipelineState, ID3D12RootSignature,
+    D3D12_INDEX_BUFFER_VIEW, D3D12_VERTEX_BUFFER_VIEW, ID3D12DescriptorHeap, ID3D12PipelineState,
+    ID3D12RootSignature,
 };
 
-use super::{Bind, Heaps, Inputs, Recorder, bind_stage};
+use super::{Bind, Heaps, Inputs, Recorder, bind_stage, prepare_draw};
 use crate::draw::buffers::Copies;
 use crate::draw::words::{BoundHeap, HostWords};
-use crate::list::state::Root;
+use crate::list::state::{DrawState, Root};
 use crate::pipeline::host_build::StageBinding;
 use crate::pipeline::intern;
 use crate::pipeline::root::{RootView, StageRoots, ViewKind};
@@ -83,9 +84,9 @@ impl HostWords for Zero {
     }
 }
 
-/// A PC list that keeps the root arguments set.
+/// A PC list that keeps the root arguments and buffers set.
 #[derive(Default)]
-struct Kept(Vec<(bool, Bind)>);
+struct Kept(Vec<(bool, Bind)>, Vec<u64>, Option<u64>);
 
 impl Recorder for Kept {
     fn heaps(&mut self, _heaps: &[ID3D12DescriptorHeap]) {}
@@ -96,6 +97,14 @@ impl Recorder for Kept {
 
     fn bind(&mut self, compute: bool, bind: Bind) {
         self.0.push((compute, bind));
+    }
+
+    fn vertex_buffers(&mut self, views: &[D3D12_VERTEX_BUFFER_VIEW]) {
+        self.1 = views.iter().map(|view| view.BufferLocation).collect();
+    }
+
+    fn index_buffer(&mut self, view: &D3D12_INDEX_BUFFER_VIEW) {
+        self.2 = Some(view.BufferLocation);
     }
 }
 
@@ -281,4 +290,23 @@ fn binds_direct_views_and_drops_without_slots() {
         (&mut heaps, &One, &Zero),
         &mut kept
     ));
+}
+
+/// Spec 06 3.7 steps 4 and 5: vertex buffers in the slots read, up to the
+/// highest, an empty view between; an indexed draw binds its index buffer
+/// or is dropped when no copy holds it.
+#[test]
+fn prepares_draws() {
+    let mut state = DrawState::default();
+    state.vertex_buffers[0] = [0x2000, 0, 0x100, 16];
+    state.vertex_buffers[2] = [0x4000, 0, 0x100, 32];
+    state.index_buffer = [0x6000, 0, 0x40, 42];
+    let mut kept = Kept::default();
+    assert!(prepare_draw(0b101, &state, true, &One, &mut kept));
+    assert_eq!(kept.1, [0x7000_1000, 0, 0x7000_3000]);
+    assert_eq!(kept.2, Some(0x7000_5000));
+    state.index_buffer = [0xA000, 0, 0x40, 42];
+    let mut kept = Kept::default();
+    assert!(!prepare_draw(0b101, &state, true, &One, &mut kept));
+    assert!(prepare_draw(0b101, &state, false, &One, &mut kept));
 }

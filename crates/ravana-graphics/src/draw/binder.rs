@@ -11,12 +11,13 @@ use ravana_programs::emit::binding::{
     DIRECTORY_SLOT, FAULTS_SLOT, STRIDES_SLOT, TABLE_STRIDES_SLOT,
 };
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12DescriptorHeap, ID3D12PipelineState, ID3D12RootSignature,
+    D3D12_INDEX_BUFFER_VIEW, D3D12_VERTEX_BUFFER_VIEW, ID3D12DescriptorHeap, ID3D12PipelineState,
+    ID3D12RootSignature,
 };
 
 use super::buffers::{self, Copies};
 use super::words::{self, Bound, BoundHeap, HostWords};
-use crate::list::state::Root;
+use crate::list::state::{DrawState, Root};
 use crate::pipeline::host_build::{HostPipeline, StageBinding};
 use crate::pipeline::root::{RootView, ViewKind};
 
@@ -66,6 +67,57 @@ pub trait Recorder {
     fn pipeline(&mut self, pipeline: &ID3D12PipelineState);
     /// Sets a root argument of compute when `compute`, else graphics.
     fn bind(&mut self, compute: bool, bind: Bind);
+    /// Sets the vertex buffers from slot 0.
+    fn vertex_buffers(&mut self, views: &[D3D12_VERTEX_BUFFER_VIEW]);
+    /// Sets the index buffer.
+    fn index_buffer(&mut self, view: &D3D12_INDEX_BUFFER_VIEW);
+}
+
+/// What a draw or dispatch call is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Call {
+    /// A draw of vertices, indexed or not.
+    Draw,
+    /// A mesh dispatch.
+    Mesh,
+    /// A compute dispatch.
+    Dispatch,
+}
+
+/// Whether `pipeline` runs `call`: a compute pipeline a dispatch, a mesh
+/// pipeline a mesh dispatch, a vertex pipeline a draw (spec 06 3.7 step 1
+/// and 3.8 step 4).
+pub const fn fits(pipeline: &HostPipeline, call: Call) -> bool {
+    match call {
+        Call::Dispatch => pipeline.compute,
+        Call::Mesh => pipeline.mesh,
+        Call::Draw => !pipeline.compute && !pipeline.mesh,
+    }
+}
+
+/// Binds what a draw reads by address besides its root arguments, spec
+/// 06 3.7 steps 4 and 5: the vertex buffers in the slots of
+/// `vertex_slots` a pipeline's inputs read, a bit each, and for an
+/// `indexed` draw the index buffer, from `state` through `copies`; false,
+/// dropping the draw, when no copy holds the index buffer.
+pub fn prepare_draw(
+    vertex_slots: u32,
+    state: &DrawState,
+    indexed: bool,
+    copies: &dyn Copies,
+    recorder: &mut dyn Recorder,
+) -> bool {
+    let views = buffers::vertex_views(&state.vertex_buffers, vertex_slots, copies);
+    if !views.is_empty() {
+        recorder.vertex_buffers(&views);
+    }
+    if indexed {
+        let Some(view) = buffers::index_view(&state.index_buffer, copies) else {
+            return false;
+        };
+        recorder.index_buffer(&view);
+    }
+    true
 }
 
 /// What a bind asks of descriptor heaps.
