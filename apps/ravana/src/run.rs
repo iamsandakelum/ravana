@@ -218,8 +218,9 @@ pub(crate) fn run(config: &Config, options: Options, alone: bool) -> Result<Exit
 /// The game's command: the prepared image `game` in its folder, told where
 /// Ravana's home and the game are, its build, the settings file read, the
 /// console to imitate, the `output` to make unless it makes its own, the
-/// `[graphics]` settings, a window when one is asked for and the frame
-/// rate when it is not the game's own, each where Ravana's own environment
+/// `[graphics]` settings, a window when one is asked for, the frame rate
+/// when it is not the game's own and the book of created pipelines the new
+/// runtime keeps for `ravana warm`, each where Ravana's own environment
 /// does not set it, the log `log` to write, and whether its lines on the
 /// console are in `colour`.
 pub(crate) fn game_command(
@@ -255,7 +256,8 @@ pub(crate) fn game_command(
         .environment()
         .into_iter()
         .chain(window.map(|value| ("RAVANA_WINDOWED", value)))
-        .chain(rate.map(|value| ("RAVANA_FRAME_INTERVAL_MS", value)));
+        .chain(rate.map(|value| ("RAVANA_FRAME_INTERVAL_MS", value)))
+        .chain([("RAVANA_PIPELINE_BOOK", String::from("1"))]);
     for (variable, value) in asked {
         if std::env::var_os(variable).is_none() {
             command.env(variable, value);
