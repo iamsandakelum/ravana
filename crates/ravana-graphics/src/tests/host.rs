@@ -800,8 +800,8 @@ fn the_host_device_writes_back_what_shaders_wrote() {
     };
     assert_eq!(copy.refresh(start, length as u64), length as u64);
     let offset = 3_u64 << 20;
-    crate::memory::back::declare(&copy, start + offset, 128 << 10);
-    let plan = crate::memory::back::before(host);
+    let declared = crate::memory::back::declared(&copy, start + offset, 128 << 10);
+    let plan = crate::memory::back::before(host, declared.into_iter().collect());
     assert!(copy.hash_buffer_made().is_some());
     let Some(upload) = make(host, Kind::Upload, 16) else {
         panic!("no upload buffer");
@@ -841,8 +841,8 @@ fn the_host_device_writes_back_copies_without_card_sides() {
     let start = title.as_ptr().expose_provenance() as u64;
     let copy = one_sided(host, start, length as u64);
     assert_eq!(copy.refresh(start, length as u64), length as u64);
-    crate::memory::back::declare(&copy, start + 70_000, 4_000);
-    let plan = crate::memory::back::before(host);
+    let declared = crate::memory::back::declared(&copy, start + 70_000, 4_000);
+    let plan = crate::memory::back::before(host, declared.into_iter().collect());
     let shader = std::ptr::with_exposed_provenance_mut::<u8>(copy.buffer().cpu + 71_000);
     unsafe { shader.write_bytes(0xD5, 8) };
     title[72_000] = 0x99;
@@ -853,6 +853,48 @@ fn the_host_device_writes_back_copies_without_card_sides() {
         (0x22, 0x22, 0x99)
     );
     assert_eq!(copy.pending(), [] as [(u64, u64); 0]);
+}
+
+/// Spec 01 3.11 step 3 on the card: a list's declarations go with it. List
+/// A declares a range of a copy without a card side twice, kept once, and
+/// is held back while list B's submission runs, which takes nothing of
+/// A's, so A's range stays pending; A's own submission then snapshots it,
+/// and a "shader" write to the copy reaches title memory after it.
+#[test]
+fn declarations_go_with_their_lists() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 64_usize << 10;
+    let title = vec![0x33_u8; length];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let copy = one_sided(host, start, length as u64);
+    assert_eq!(copy.refresh(start, length as u64), length as u64);
+    let (Ok(mut first), Ok(second)) = (
+        crate::list::host::HostList::fresh(host),
+        crate::list::host::HostList::fresh(host),
+    ) else {
+        panic!("no PC lists");
+    };
+    first.declare_written(&copy, start + 4096, 256);
+    first.declare_written(&copy, start + 4096, 256);
+    assert_eq!(first.declared().len(), 1);
+    let plan = crate::memory::back::before(host, second.declared().to_vec());
+    crate::memory::back::after(host, &plan);
+    assert_eq!(copy.pending(), [(4096, 4352)]);
+    let plan = crate::memory::back::before(host, first.declared().to_vec());
+    let shader = std::ptr::with_exposed_provenance_mut::<u8>(copy.buffer().cpu + 4200);
+    unsafe { shader.write_bytes(0xAB, 4) };
+    crate::memory::back::after(host, &plan);
+    let landed: Vec<u8> = (4198..4206)
+        .map(|index| unsafe { title.as_ptr().wrapping_add(index).read_volatile() })
+        .collect();
+    assert_eq!(landed, [0x33, 0x33, 0xAB, 0xAB, 0xAB, 0xAB, 0x33, 0x33]);
+    assert_eq!(copy.pending(), [] as [(u64, u64); 0]);
+    first.recycle();
+    second.recycle();
 }
 
 /// A copy of the `length` bytes of title memory at `start` with no card

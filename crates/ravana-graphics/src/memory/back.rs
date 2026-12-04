@@ -32,9 +32,9 @@ const RESULTS: u64 = 1 << 20;
 /// The step the fetch buffer grows by.
 const FETCH_STEP: u64 = 16 << 20;
 
-/// The ranges declared written for the next submission: copy, from, to,
-/// as offsets of the copy.
-static DECLARED: Mutex<Vec<(Arc<Copy>, u64, u64)>> = Mutex::new(Vec::new());
+/// A range of a copy that shaders of a list write: the copy, and the
+/// range as offsets of it.
+pub type Declared = (Arc<Copy>, u64, u64);
 
 /// The buffers the compare and the fetch use.
 #[derive(Debug, Default)]
@@ -48,15 +48,12 @@ struct Area {
 /// The process's area.
 static AREA: LazyLock<Mutex<Area>> = LazyLock::new(|| Mutex::new(Area::default()));
 
-/// Declares `[address, address + length)` of `copy` written by shaders of
-/// the next submission; nothing for a range outside it.
-pub fn declare(copy: &Arc<Copy>, address: u64, length: u64) {
-    if let Some((from, to)) = copy.declare(address, length) {
-        DECLARED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((Arc::clone(copy), from, to));
-    }
+/// `[address, address + length)` of `copy` declared written by shaders,
+/// kept pending in the copy until the submission that runs them is done
+/// with it; none for a range outside the copy.
+pub fn declared(copy: &Arc<Copy>, address: u64, length: u64) -> Option<Declared> {
+    copy.declare(address, length)
+        .map(|(from, to)| (Arc::clone(copy), from, to))
 }
 
 /// What a submission's lists must have compared after them: the declared
@@ -106,11 +103,11 @@ fn pass(copy: &Copy, mode: u32, (first, count): (u64, u64), result: u64) -> Pass
     }
 }
 
-/// Before a submission's lists: the touched copies' changes sent, their
+/// Before a submission's lists, with the ranges `declared` written by
+/// those lists and no others: the touched copies' changes sent, their
 /// pieces hashed anew, and the copies first declared written given
 /// hashes and hashed whole; the plan of what to compare after the lists.
-pub fn before(host: &Host) -> Plan {
-    let declared = std::mem::take(&mut *DECLARED.lock().unwrap_or_else(PoisonError::into_inner));
+pub fn before(host: &Host, declared: Vec<Declared>) -> Plan {
     let mut whole = Vec::new();
     for (copy, _, _) in declared.iter().filter(|(copy, _, _)| copy.card().is_some()) {
         if let Some((_, true)) = copy.hash_buffer(host)

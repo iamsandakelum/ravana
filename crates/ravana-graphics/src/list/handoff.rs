@@ -105,7 +105,12 @@ impl Run {
         costs::add(Cost::Copies, refreshing.elapsed(), brought);
         drop(calm);
         let round = crate::descriptor::aside::ask(host);
-        let plan = crate::memory::back::before(host);
+        let declared = self
+            .sides
+            .iter()
+            .flat_map(|side| side.host.declared().iter().cloned())
+            .collect();
+        let plan = crate::memory::back::before(host, declared);
         for side in &self.sides {
             side.host.submitting();
         }
