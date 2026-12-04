@@ -15,8 +15,8 @@
 //! and the peaks of the game's working set, of the system's commit and of
 //! the card memory the game held, the card's own and the PC's (none in
 //! samples from before the sampler read it); the last row is the median of
-//! the runs. The old runtime's heartbeat, which
-//! gives the frame rate and times as fields, is read too.
+//! the runs. A heartbeat that gives the frame rate and times as fields is
+//! read too.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -147,12 +147,18 @@ pub(crate) fn meter(line: &Line<'_>) -> Option<Meter> {
             frames: field(line, "frames")?,
             fps: field(line, "fps"),
             median: field(line, "frame_ms_p50")?,
-            p95: None,
+            p95: field(line, "frame_ms_p95"),
             p99: field(line, "frame_ms_p99")?,
             longest: field(line, "frame_ms_max")?,
-            over_50: None,
-            over_100: None,
+            over_50: field(line, "over_50_ms"),
+            over_100: field(line, "over_100_ms"),
         }));
+    }
+    if text == "frame costs" {
+        return Some(Meter::Rate([
+            field(line, "card_ms")?,
+            field(line, "copy_back_ms").unwrap_or(0.0),
+        ]));
     }
     if let Some(rest) = text.strip_prefix("the card's clock per frame:") {
         return Some(Meter::Idle(after(rest, "nothing of ours queued ")?));
@@ -538,6 +544,33 @@ mod tests {
             (second.frames, second.p95, second.over_50, second.over_100),
             (12.0, Some(90.0), Some(4.0), Some(1.0))
         );
+        let rate = line("   10.000  INFO   host       25.0 fps, 40.0 ms/frame (6.0 preparing: copies 0.5 ms 1.0 MB, textures 1.0 ms 2.0 MB; 30.0 on the GPU; 0.5 copying back 0.1 MB), 900 draws/frame").unwrap();
+        assert_eq!(meter(&rate), Some(Meter::Rate([30.0, 0.5])));
+    }
+
+    /// The runtime's meter lines read as the spec build's do: the
+    /// frames presented with their rate, median, 95th and 99th
+    /// percentiles, longest and frames over 50 and 100 ms, and what a
+    /// frame cost on the card and copying back.
+    #[test]
+    fn reads_the_runtime_meter() {
+        let times = line("    7.250  INFO   frame_times frames presented  frames=18  fps=17.5  frame_ms_p50=55.5  frame_ms_p95=71.0  frame_ms_p99=88.5  frame_ms_max=88.5  over_50_ms=11  over_100_ms=0").unwrap();
+        let Some(Meter::Times(second)) = meter(&times) else {
+            panic!("the runtime's frames read");
+        };
+        assert_eq!(
+            (
+                second.frames,
+                second.fps,
+                second.p95,
+                second.over_50,
+                second.over_100
+            ),
+            (18.0, Some(17.5), Some(71.0), Some(11.0), Some(0.0))
+        );
+        assert!((second.median - 55.5).abs() < 1e-9 && (second.p99 - 88.5).abs() < 1e-9);
+        let costs = line("    7.251  INFO   host       frame costs  ms_per_frame=57.1  preparing_ms=4.5  copies_ms=0.2  copies_mb=0.8  textures_ms=1.5  textures_mb=2.5  card_ms=37.5  copy_back_ms=0.7  copy_back_mb=0.3  draws=2100  dropped=0  dropped_being_made=0  indirect=12").unwrap();
+        assert_eq!(meter(&costs), Some(Meter::Rate([37.5, 0.7])));
     }
 
     /// The window counts from the presses' start; each second's rate is

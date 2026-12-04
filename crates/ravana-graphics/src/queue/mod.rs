@@ -283,13 +283,16 @@ unsafe extern "system" fn timestamp_frequency(_this: *mut c_void, out: *mut u64)
 /// # Safety
 ///
 /// `out` is null or room for a description; `this` is a live queue.
-unsafe extern "system" fn description(
-    out: *mut Description,
-    this: *mut c_void,
-) -> *mut Description {
+unsafe extern "system" fn description(first: *mut c_void, second: *mut c_void) -> *mut c_void {
+    let (out, this) = object::room_and_object(
+        first,
+        second,
+        &[&OLD, &NEWER],
+        "ID3D12CommandQueue::GetDesc",
+    );
     if !out.is_null() {
         let queue = unsafe { Object::<Queue>::state(this) };
-        unsafe { out.write_unaligned(queue.description) };
+        unsafe { out.cast::<Description>().write_unaligned(queue.description) };
     }
     out
 }
@@ -484,12 +487,36 @@ pub fn presents() -> u64 {
     PRESENTS.load(Ordering::Relaxed)
 }
 
+/// When the title last presented, in the room's milliseconds.
+static LAST_PRESENT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The longest gap between presents, in milliseconds, at which the title
+/// still counts as presenting frames.
+const PRESENTING_GAP_MS: u64 = 100;
+
+/// Whether the title presents frames now: two presents or more so far
+/// and the last one within the last 100 ms.
+pub fn presenting() -> bool {
+    presenting_at(
+        presents(),
+        LAST_PRESENT_MS.load(Ordering::Relaxed),
+        crate::resource::room::now_ms(),
+    )
+}
+
+/// Whether a title that presented `presents` times, the last at `last`
+/// milliseconds, presents frames at `now`: two presents or more, the last
+/// within the last 100 ms.
+pub const fn presenting_at(presents: u64, last: u64, now: u64) -> bool {
+    presents >= 2 && now.saturating_sub(last) <= PRESENTING_GAP_MS
+}
+
 /// `PresentX(planes, plane parameters, parameters)`, with the line off:
 /// what the queues hold is released, forced past waits nothing meets
 /// unless `RAVANA_WAIT_FORCE=0`, as waits are not kept across frames; the
-/// present is counted, told at frames that are powers of two, and given
-/// with its planes to the output once one is set. While no output shows
-/// the picture, that is said once.
+/// present is counted and its time noted, told at frames that are powers
+/// of two, and given with its planes to the output once one is set. While
+/// no output shows the picture, that is said once.
 ///
 /// # Safety
 ///
@@ -501,6 +528,7 @@ unsafe extern "system" fn present_x(
     parameters: *const c_void,
 ) -> i32 {
     fallback::release(WAIT_FORCE.on());
+    LAST_PRESENT_MS.store(crate::resource::room::now_ms(), Ordering::Relaxed);
     let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         tracing::info!(target: "d3d12", frame, "the title presents");

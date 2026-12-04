@@ -1,22 +1,34 @@
 //! The run's panel drawn from models of each phase: every line its width,
 //! no taller than the console, only glyphs the console's font has, and the
-//! README's sample exactly as drawn.
+//! README's sample exactly as drawn; the warm before play inside it, the
+//! panel alone in its view and the game's lines folded in the log view L
+//! switches to, and the ending a run without the panel prints in its
+//! words.
 
 use std::time::Duration;
 
 use ravana_core::panel::{
-    COLOURED, Glyphs, PLAIN, Palette, square_glyph, stray_glyphs, visible_width,
+    COLOURED, Glyphs, LOWEST, NARROWEST, PLAIN, Palette, Surface, base, bottom, square_glyph,
+    stray_glyphs, visible_width,
 };
+use ravana_core::progress::{Glance, Unit};
 use ravana_core::relay::{Event, Level, Record, Tick};
 use ravana_core::vitals::bucket;
 
 use super::catalogue::{self, KEYS, Meaning};
 use super::ending::Ending;
-use super::model::{Header, Lines, Mark, Model, Phase, Sample, Step};
-use super::render::{LOWEST, NARROWEST, View, render};
+use super::model::{Above, Header, Lines, Mark, Model, Phase, Sample, Step, Taken, Window};
+use super::render::{View, above, above_lines, render};
+use super::{Drawn, Options, WIPE};
+use crate::guard::WIDEST;
+use crate::words::FIX;
 
 /// Bytes in a gibibyte.
 const GIB: f64 = 1_073_741_824.0;
+
+/// The rows of a console the whole panel just fits at its own height, its
+/// feed of eight rows, as the README draws it.
+const ROWS: usize = 29;
 
 /// `gib` gibibytes in bytes.
 #[expect(
@@ -50,7 +62,6 @@ fn event(ms: u64, level: Level, target: &str, message: &str, fields: &[(&str, &s
 /// The header of the samples.
 fn header() -> Header {
     Header {
-        version: String::from(env!("CARGO_PKG_VERSION")),
         build: String::from("1.0.2.1"),
         console: String::from("Xbox Series X"),
         graphics: Some(String::from(
@@ -145,62 +156,52 @@ fn play(model: &mut Model, started: f64, play: &Play) {
 
 /// What the game logs of note from its start to its start screen, as
 /// relayed.
-fn start_events() -> [Event; 8] {
+fn start_events() -> [Event; 6] {
     [
         event(
             39,
             Level::INFO,
-            "ravana_rt",
-            "imports bound; running TLS callbacks",
+            "imports",
+            "the executable's imports are bound",
             &[
                 ("ravana", "112"),
-                ("libraries", "72"),
-                ("host", "403"),
-                ("stubbed", "0"),
+                ("pc", "403"),
+                ("game", "72"),
+                ("missing", "0"),
             ],
         ),
         event(
             2_630,
             Level::INFO,
             "d3d12",
-            "the PC's graphics device is ready",
-            &[("ms", "2630")],
+            "the card's device is ready",
+            &[("software", "false")],
         ),
         event(
             2_707,
             Level::INFO,
-            "d3d12",
+            "host",
             "presented through: direct scanout",
             &[
-                ("display", "NE160QDM-NZC"),
+                ("display", "ASUS ROG Strix G16 display"),
                 ("width", "2560"),
                 ("height", "1600"),
                 ("refresh_hz", "240"),
             ],
         ),
         event(
-            2_712,
-            Level::INFO,
-            "window",
-            "the game's window is titled",
-            &[
-                ("mode", "2560x1600 @ 240 Hz"),
-                ("display", "ASUS ROG Strix G16 display"),
-            ],
-        ),
-        event(
             2_986,
             Level::INFO,
-            "d3d12",
-            "the game set its frame interval",
+            "pace",
+            "the title set its frame interval",
             &[("interval_ms", "33.333"), ("period", "3")],
         ),
         event(
             5_100,
             Level::INFO,
-            "d3d12",
-            "the game presented its first frame",
-            &[("planes", "1")],
+            "host",
+            "the swap chain is made",
+            &[("width", "2560"), ("height", "1440")],
         ),
         event(
             6_800,
@@ -209,19 +210,26 @@ fn start_events() -> [Event; 8] {
             "the game signed in its user, offline",
             &[("options", "1")],
         ),
-        event(
-            6_900,
-            Level::INFO,
-            "saves",
-            "game saves opened",
-            &[("root", "S:")],
-        ),
     ]
 }
 
+/// The views of a run on a console whose keys Ravana reads: the panel
+/// alone, L switching to the log view.
+const PANEL_VIEW: Lines = Lines {
+    log: false,
+    key: true,
+};
+
+/// The views of a run started with `--verbose` on a console whose keys
+/// Ravana reads: the log view, L switching to the panel alone.
+const LOG_VIEW: Lines = Lines {
+    log: true,
+    key: true,
+};
+
 /// A model at the start screen, 24 seconds in: the README's sample.
 fn readme_sample() -> Model {
-    let mut model = Model::new(header(), None);
+    let mut model = Model::new(header(), Some(PANEL_VIEW));
     model.happened(Step::Prepared(at(0.3)), at(0.3));
     model.happened(Step::Warmed(84_600, 84_663), at(0.3));
     model.happened(
@@ -261,7 +269,7 @@ fn loading() -> Model {
         Record::Event(event(
             14_000,
             Level::INFO,
-            "storage",
+            "dstorage",
             "BCPack tables loaded",
             &[],
         )),
@@ -288,13 +296,8 @@ fn closed() -> Model {
     let mut model = loading();
     let started = 0.4;
     for (ms, target, message) in [
-        (
-            39_000,
-            "system",
-            "the game is suspended so it can save before it ends",
-        ),
-        (39_500, "saves", "the game saved"),
-        (40_100, "system", "the game ended"),
+        (39_000, "system", "window closed: suspending the title"),
+        (40_100, "system", "title suspended; ending the title"),
     ] {
         model.apply(
             Record::Event(event(ms, Level::INFO, target, message, &[])),
@@ -374,19 +377,54 @@ fn draw(
         columns,
         rows,
         palette,
-        lines_above: false,
     })
 }
 
+/// `text` without its escape codes.
+fn visible(text: &str) -> String {
+    let mut out = String::new();
+    let mut escaped = false;
+    for glyph in text.chars() {
+        match (escaped, glyph) {
+            (false, '\x1b') => escaped = true,
+            (true, glyph) if glyph.is_ascii_alphabetic() => escaped = false,
+            (true, _) => {}
+            (false, glyph) => out.push(glyph),
+        }
+    }
+    out
+}
+
+/// The lines the text the painter writes shows on the console.
+fn shown(text: &str) -> Vec<String> {
+    visible(text).lines().map(str::to_owned).collect()
+}
+
+/// The text the painter writes for the frame `model` gives at `now` on a
+/// console 81 columns by 40 rows without colour, over the frames `drawn`.
+fn paint(model: &mut Model, drawn: &mut Drawn, now: Duration) -> Option<String> {
+    let taken = model.take_above(super::LINES_A_FRAME, now);
+    let lines = draw(model, now, 81, 40, &PLAIN);
+    drawn.frame(
+        &taken,
+        &lines,
+        (81, 40),
+        &Surface::Lines {
+            glyphs: Glyphs::Rounded,
+        },
+    )
+}
+
 /// Every line of the panel is exactly as wide as the panel, coloured or
-/// not, at any width it is drawn at.
+/// not, at any width it is drawn at, and the panel takes every row of a
+/// console 40 rows high but its last.
 #[test]
 fn lines_align() {
     for (name, model, now) in states() {
-        for width in 64..=104 {
+        for width in NARROWEST..=WIDEST {
             for palette in [&COLOURED, &PLAIN] {
                 let lines = draw(&model, now, width + 1, 40, palette);
-                assert_eq!(lines.len(), 26, "{name} at {width}");
+                assert_eq!(lines.len(), 39, "{name} at {width}");
                 for line in &lines {
                     assert_eq!(visible_width(line), width, "{name} at {width}: {line}");
                 }
@@ -395,23 +433,47 @@ fn lines_align() {
     }
 }
 
-/// The panel is never taller than the console leaves room for, shrinking
-/// its feed, then its header, then its status rows; below that the compact
-/// view takes its place.
+/// The panel takes every row of the console but its last, at every height
+/// from [`LOWEST`] up: a console too low for the whole panel sees it leave
+/// out its credits first, keeping the plain bottom edge, then shrink its
+/// feed, its header and its status rows, the feed taking whatever rows the
+/// rest leaves; a taller one sees the feed grow by empty rows under its
+/// own, the rest as it was. Below that the compact view takes its place.
 #[test]
 fn fits_height() {
     let model = readme_sample();
     let now = at(24.0);
-    let heights: Vec<usize> = (LOWEST..=30)
-        .map(|rows| draw(&model, now, 81, rows, &PLAIN).len())
-        .collect();
-    for (rows, height) in (LOWEST..=30).zip(&heights) {
-        assert!(*height < rows, "{height} rows on a console {rows} high");
+    assert_eq!(model.feed.rows().len(), 7);
+    let whole = draw(&model, now, 81, ROWS, &PLAIN);
+    assert_eq!(whole.len(), ROWS - 1);
+    assert_eq!(whole[25..], bottom(80, &PLAIN));
+    let has = |lines: &[String], text: &str| lines.iter().any(|line| line.contains(text));
+    for rows in LOWEST..=80 {
+        let lines = draw(&model, now, 81, rows, &PLAIN);
+        assert_eq!(lines.len(), rows - 1, "{rows}: {lines:#?}");
+        assert_eq!(lines.last(), whole.last(), "{rows}");
+        assert_eq!(has(&lines, "Made with"), rows >= ROWS, "{rows}");
+        assert_eq!(has(&lines, "│ graphics  "), rows >= 22, "{rows}");
+        assert!(has(&lines, "│ log  "), "{rows}");
+        assert_eq!(has(&lines, "│ √ streaming "), rows >= 20, "{rows}");
+        assert!(has(&lines, "elapsed · L shows the log"), "{rows}");
+        if rows < ROWS {
+            continue;
+        }
+        let spare = rows - ROWS;
+        assert_eq!(lines[..23], whole[..23], "{rows}");
+        let empty = format!("│{}│", " ".repeat(78));
+        assert!(
+            lines[23..23 + spare].iter().all(|line| *line == empty),
+            "{rows}: {lines:#?}"
+        );
+        assert_eq!(lines[23 + spare..], whole[23..], "{rows}");
     }
-    assert_eq!(draw(&model, now, 81, 27, &PLAIN).len(), 26);
-    assert_eq!(draw(&model, now, 81, 26, &PLAIN).len(), 21);
-    assert_eq!(draw(&model, now, 81, 21, &PLAIN).len(), 19);
-    assert_eq!(draw(&model, now, 81, 19, &PLAIN).len(), 17);
+    let uncredited = draw(&model, now, 81, ROWS - 1, &PLAIN);
+    assert_eq!(uncredited[..23], whole[..23]);
+    assert_eq!(uncredited[23], format!("│{}│", " ".repeat(78)));
+    assert_eq!(uncredited[24..26], whole[23..25]);
+    assert_eq!(uncredited[26..], [base(80, &PLAIN)]);
     let compact = draw(&model, now, 81, LOWEST - 1, &PLAIN);
     assert!(compact.len() <= 4);
     let narrow = draw(&model, now, NARROWEST, 40, &PLAIN);
@@ -474,7 +536,7 @@ fn feed_rows_fit() {
             _ => (*key).to_owned(),
         };
         let level = match meaning {
-            Meaning::DeviceLost | Meaning::NoFrames | Meaning::BootstrapFailed => Level::ERROR,
+            Meaning::BootstrapFailed => Level::ERROR,
             _ => Level::INFO,
         };
         let ms = u64::try_from(index).unwrap() * 100;
@@ -484,7 +546,7 @@ fn feed_rows_fit() {
                 level,
                 target,
                 &message,
-                &[("stubbed", "12"), ("ms", "2630")],
+                &[("missing", "12"), ("ms", "2630")],
             ),
             at(1.0),
         );
@@ -501,15 +563,146 @@ fn feed_rows_fit() {
 }
 
 /// The README shows the panel exactly as it is drawn at the start screen,
-/// 80 columns wide and without colour.
+/// 80 columns wide on a console just tall enough for it, without colour.
 #[test]
 fn readme_shows_the_panel() {
-    let block = draw(&readme_sample(), at(24.0), 81, 40, &PLAIN).join("\n");
+    let block = draw(&readme_sample(), at(24.0), 81, ROWS, &PLAIN).join("\n");
     let readme = include_str!("../../../../README.md").replace("\r\n", "\n");
     assert!(
         readme.contains(&block),
         "README.md should show the run's panel as drawn:\n{block}"
     );
+}
+
+/// The frame a run stopped before the game started leaves on a console of
+/// Ravana's own, 80 columns wide and without colour, at its own height on
+/// any console taller.
+const STOPPED: &str = "\
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · stopped                                         Xbox Series X │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
+│ display   known once the game opens its window                               │
+│ log       none: the game did not start                                       │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ × stopped     no game found: C:\\Users\\you\\Downloads, the folder ravana.exe   │
+│               is in, has no MicrosoftGame.Config · put ravana.exe in the     │
+│               game's folder, the one with MicrosoftGame.Config, or name the  │
+│               folder with --game-dir or in ravana.toml                       │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ × 00:00  stopped before the game started                                     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 0:00 elapsed                                 any key here closes this window │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+╰──────────────────────────────────────────────────────────────────────────────╯";
+
+/// On a console 160 columns wide and 50 rows high the panel is as wide
+/// and as tall as the console allows: every line 159 columns, 49 of them;
+/// each bar and the frames' trace at their widest, 46 cells, the text after
+/// them at column 61 with the room past it; the feed's own rows followed by
+/// empty ones down to the footer, its hint on the frame's right edge, and
+/// the credits on the console's last rows.
+#[test]
+fn fills_a_wide_tall_console() {
+    let model = readme_sample();
+    let lines = draw(&model, at(24.0), 160, 50, &PLAIN);
+    assert_eq!(lines.len(), 49);
+    for line in &lines {
+        assert_eq!(visible_width(line), 159, "{line}");
+    }
+    let starts = |at: usize, text: &str| assert!(lines[at].starts_with(text), "{}", lines[at]);
+    let ends = |at: usize, text: &str| assert!(lines[at].ends_with(text), "{}", lines[at]);
+    let text = |at: usize| -> String { lines[at].chars().skip(2 + 60).collect() };
+    assert!(text(7).starts_with(" 30.0 fps · 1% low "), "{}", lines[7]);
+    assert!(
+        text(8).starts_with(" game 13.2 of 31.6 GiB"),
+        "{}",
+        lines[8]
+    );
+    ends(16, " 84,600 of 84,663 │");
+    starts(21, "│ √ 00:07  signed in, offline ");
+    let empty = format!("│{}│", " ".repeat(157));
+    assert!(
+        lines[22..44].iter().all(|line| *line == empty),
+        "{lines:#?}"
+    );
+    starts(45, "│ 0:24 elapsed · L shows the log ");
+    ends(45, " Ctrl+C here closes the game and saves │");
+    ends(47, " Made with ♥ in Sri Lanka │");
+    assert_eq!(lines[48], base(159, &PLAIN));
+}
+
+/// A run stopped before the game started keeps its last frame: the phase
+/// stopped, the ending alone in the status block and whole at every width,
+/// the feed not padded, the log row saying there is none, the key that
+/// closes the window on a console of Ravana's own and no hint on another,
+/// every line exactly as wide as the frame; the whole frame on any console
+/// it fits, its credits alone left out on one a row lower; it draws at any
+/// size.
+#[test]
+fn stops_before_the_game_starts() {
+    let mut model = Model::new(
+        Header {
+            build: String::new(),
+            output: String::new(),
+            ..header()
+        },
+        None,
+    );
+    model.window = Window::Own;
+    let error = format!(
+        "no game found: C:\\Users\\you\\Downloads, the folder ravana.exe is in, has no \
+         MicrosoftGame.Config · {FIX}"
+    );
+    model.end(Ending::Stopped(error.clone()), at(0.0));
+    assert_eq!(model.phase, Phase::Stopped);
+    for rows in [19, 25, 40] {
+        assert_eq!(
+            draw(&model, at(0.0), 81, rows, &PLAIN).join("\n"),
+            STOPPED,
+            "{rows} rows"
+        );
+    }
+    let whole: Vec<&str> = STOPPED.lines().collect();
+    let low = draw(&model, at(0.0), 81, LOWEST, &PLAIN);
+    assert_eq!(low[..15], whole[..15]);
+    assert_eq!(low[15..], [base(80, &PLAIN)]);
+    for width in NARROWEST..=WIDEST {
+        for palette in [&COLOURED, &PLAIN] {
+            for line in draw(&model, at(0.0), width + 1, 40, palette) {
+                assert_eq!(visible_width(&line), width, "{width}: {line}");
+            }
+        }
+        let shown = draw(&model, at(0.0), width + 1, 40, &PLAIN).join(" ");
+        for word in error.split(' ') {
+            assert!(shown.contains(word), "{width}: {word}");
+        }
+    }
+    for columns in 1..=120 {
+        for rows in [1, 10, LOWEST - 1, 40] {
+            for line in draw(&model, at(0.0), columns, rows, &COLOURED) {
+                assert!(
+                    visible_width(&line) < columns.max(2),
+                    "{columns}x{rows}: {line}"
+                );
+            }
+        }
+    }
+    model.window = Window::Shared;
+    let lines = draw(&model, at(0.0), 81, 40, &PLAIN);
+    assert_eq!(
+        lines[lines.len() - 4],
+        format!("│ {:<76} │", "0:00 elapsed")
+    );
+    let compact: Vec<String> = draw(&model, at(0.0), 60, 40, &PLAIN)
+        .iter()
+        .map(|line| line.trim_end().to_owned())
+        .collect();
+    assert_eq!(compact.len(), 3, "{compact:#?}");
+    assert_eq!(compact[0], "RAVANA 1.0.0 · stopped · 0:00");
+    assert!(compact[1].starts_with("× no game found: "), "{compact:#?}");
+    assert_eq!(compact[2], "log none: the game did not start");
 }
 
 /// The phase only moves forward.
@@ -518,25 +711,19 @@ fn phases_move_forward() {
     let mut model = readme_sample();
     assert_eq!(model.phase, Phase::StartScreen);
     model.event(
-        &event(
-            30_000,
-            Level::INFO,
-            "d3d12",
-            "the game presented its first frame",
-            &[],
-        ),
+        &event(30_000, Level::INFO, "host", "the swap chain is made", &[]),
         at(31.0),
     );
     assert_eq!(model.phase, Phase::StartScreen);
     model.event(
-        &event(31_000, Level::INFO, "storage", "BCPack tables loaded", &[]),
+        &event(31_000, Level::INFO, "dstorage", "BCPack tables loaded", &[]),
         at(32.0),
     );
     assert_eq!(model.phase, Phase::Story);
     model.end(Ending::Closed, at(40.0));
     assert_eq!(model.phase, Phase::Closed);
     model.event(
-        &event(41_000, Level::INFO, "storage", "BCPack tables loaded", &[]),
+        &event(41_000, Level::INFO, "dstorage", "BCPack tables loaded", &[]),
         at(42.0),
     );
     assert_eq!(model.phase, Phase::Closed);
@@ -581,13 +768,22 @@ fn counts_on_one_row() {
     assert_eq!(model.reports.len(), 1);
     for second in 0..3 {
         model.event(
-            &event(1_000 * second, Level::INFO, "saves", "the game saved", &[]),
+            &event(
+                1_000 * second,
+                Level::INFO,
+                "host",
+                "the window is minimised: nothing is shown until it is restored",
+                &[],
+            ),
             at(2.0),
         );
     }
-    let saved = model.feed.rows().next_back().unwrap();
-    assert_eq!(saved.text, "the game saved");
-    assert_eq!(saved.detail, "3 times");
+    let hidden = model.feed.rows().next_back().unwrap();
+    assert_eq!(
+        hidden.text,
+        "the game's window can't be seen: no frames are shown"
+    );
+    assert_eq!(hidden.detail, "3 times");
 }
 
 /// A card over its budget is told once, and again only after it was back
@@ -666,9 +862,9 @@ fn tells_a_quiet_game() {
 fn hidden_window_is_no_stall() {
     let mut model = readme_sample();
     let started = 0.4;
-    let hidden = "the window can't be seen: frames keep the game's pace without the display";
+    let hidden = "the window is minimised: nothing is shown until it is restored";
     model.apply(
-        Record::Event(event(23_500, Level::INFO, "d3d12", hidden, &[])),
+        Record::Event(event(23_500, Level::INFO, "host", hidden, &[])),
         at(started + 23.5),
     );
     let frames = model.frames.total();
@@ -697,8 +893,8 @@ fn hidden_window_is_no_stall() {
         Record::Event(event(
             53_500,
             Level::INFO,
-            "d3d12",
-            "the window is visible again",
+            "host",
+            "the window is restored; frames are shown again",
             &[],
         )),
         now,
@@ -732,7 +928,7 @@ fn sums_up() {
     let (mark, name, text) = closed.ending_text().unwrap();
     assert_eq!((mark, name), (Mark::Done, "closed"));
     assert!(
-        text.starts_with("the game saved and closed normally after "),
+        text.starts_with("the game closed normally after "),
         "{text}"
     );
     let crashed = crashed();
@@ -740,36 +936,601 @@ fn sums_up() {
     assert_eq!((mark, name), (Mark::Failed, "crashed"));
     assert_eq!(
         text,
-        "the game read memory that was not there, in its own code after the graphics device \
-         was lost · the log has the details"
+        "the game read memory that was not there, in its own code after graphics errors · the \
+         log has the details"
     );
     assert_eq!(crashed.phase, Phase::Crashed);
     assert_eq!(catalogue::area("cpu"), "processor");
 }
 
-/// Above the panel, warnings and errors show as they come, and every line
-/// does with `--verbose`.
+/// In the panel view no line is kept for above the panel, not even a
+/// warning or an error, and no frame prints one, while the footer counts
+/// them and the feed's rows rise; without the key it is the same.
 #[test]
-fn shows_warnings_and_errors_above_the_panel() {
-    let problems_only = Lines {
-        colour: false,
-        every: false,
-    };
-    let mut problems = Model::new(header(), Some(problems_only));
-    let mut every = Model::new(
-        header(),
-        Some(Lines {
-            every: true,
-            ..problems_only
-        }),
+fn keeps_nothing_above_the_panel() {
+    for lines in [
+        PANEL_VIEW,
+        Lines {
+            key: false,
+            ..PANEL_VIEW
+        },
+    ] {
+        let mut model = readme_sample();
+        model.lines = Some(lines);
+        let mut drawn = Drawn::default();
+        let first = paint(&mut model, &mut drawn, at(24.0)).unwrap();
+        assert_eq!(shown(&first), draw(&model, at(24.0), 81, 40, &PLAIN));
+        for (ms, level) in [
+            (24_000, Level::INFO),
+            (24_010, Level::WARN),
+            (24_020, Level::ERROR),
+        ] {
+            model.event(&event(ms, level, "storage", "a line", &[]), at(24.0));
+        }
+        assert_eq!((model.warnings, model.errors), (1, 1));
+        let rows: Vec<&str> = model.feed.rows().map(|row| row.text.as_str()).collect();
+        assert!(
+            rows.contains(&"storage warnings") && rows.contains(&"storage errors"),
+            "{rows:#?}"
+        );
+        let text = paint(&mut model, &mut drawn, at(26.0)).unwrap();
+        let panel = draw(&model, at(26.0), 81, 40, &PLAIN);
+        assert_eq!(shown(&text), panel);
+        assert!(!text.contains("a line") && !text.contains(WIPE));
+        let footer = if lines.key {
+            "│ 0:26 elapsed · 1 warning · 1 error · L shows the log "
+        } else {
+            "│ 0:26 elapsed · 1 warning · 1 error "
+        };
+        let last = &panel[panel.len() - 4];
+        assert!(last.starts_with(footer), "{last}");
+        assert_eq!(model.take_above(100, at(27.0)), Taken::default());
+    }
+}
+
+/// The run's panel while the warm before play builds the pipelines not yet
+/// built, as its mockup has it: no panel of its own, the pipelines row and
+/// a busy row of the feed following its watch, the footer saying Ctrl+C
+/// stops it; 80 columns wide at its own height and without colour, the
+/// lines that end it left to [`bottom`].
+const WARMING: &str = "\
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ RAVANA 1.0.0 · preparing                             1.0.2.1 · Xbox Series X │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ graphics  NVIDIA GeForce RTX 5070 Laptop GPU · driver 591.44                 │
+│ display   known once the game opens its window · 1440p output                │
+│ log       %LOCALAPPDATA%\\Ravana\\logs\\game-1796057086.log                     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ · frames      ······················ waiting for the first frame             │
+│ · memory      ────────────────────── read once the game starts               │
+│ · card        ────────────────────── known once the graphics device is ready │
+│ √ commit      ━━━━━━━━━━━━━───────── 39.8 of 67.6 GiB · 27.8 GiB left        │
+│ ● pipelines   ━━━━━━━━━━╸─────────── 1,186 built · 1,340 waiting · 6/s       │
+│ · streaming   nothing read yet                                               │
+│ · output      frames known once shown                                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ 00:00  the game's program is prepared                                      │
+│ ● 00:01  building pipelines ahead of play                     1,186 of 2,526 │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 4:18 elapsed                       Ctrl+C here stops; the next start goes on │";
+
+/// A stage of the warm before play as its watch sees it.
+fn glance(name: &'static str, mark: Mark, done: u64, total: u64, rate: Option<f64>) -> Glance {
+    Glance {
+        name,
+        unit: if name == "book" {
+            Unit::Bytes
+        } else {
+            Unit::Items
+        },
+        mark,
+        done,
+        total,
+        rate,
+    }
+}
+
+/// The warm before play draws in the run's panel: while the shaders are
+/// translated a busy row of the feed says so and the pipelines come next;
+/// while the pipelines are built their row counts them and the same feed
+/// row says so, as the mockup has it, and nothing mentions L before the
+/// game starts. Warmed turns that row done where it stands, and a look
+/// after it changes nothing; a warm that failed keeps its reason.
+#[test]
+fn warm_feeds_the_panel() {
+    let mut model = Model::new(header(), Some(PANEL_VIEW));
+    model.happened(Step::Prepared(at(0.3)), at(0.3));
+    model.sample(
+        Sample {
+            total_ram: gib(31.6),
+            free_ram: gib(14.3),
+            commit_limit: gib(67.6),
+            commit_free: gib(27.8),
+            ..Sample::default()
+        },
+        at(0.5),
     );
-    for model in [&mut problems, &mut every] {
-        for (ms, level) in [(10, Level::INFO), (20, Level::WARN), (30, Level::ERROR)] {
-            model.event(&event(ms, level, "storage", "a line", &[]), at(1.0));
+    let translating = [
+        glance("shaders", Mark::Busy, 12_000, 26_503, Some(400.0)),
+        glance("book", Mark::Waiting, 0, 0, None),
+        glance("pipelines", Mark::Waiting, 0, 0, None),
+    ];
+    model.warming(&translating, at(1.0));
+    let early = draw(&model, at(30.0), 81, 40, &PLAIN);
+    let has = |lines: &[String], start: &str, end: &str| {
+        lines
+            .iter()
+            .any(|line| line.starts_with(start) && line.trim_end_matches([' ', '│']).ends_with(end))
+    };
+    assert!(
+        has(
+            &early,
+            "│ ● 00:01  translating shaders ahead of play ",
+            " 12,000 of 26,503"
+        ),
+        "{early:#?}"
+    );
+    assert!(
+        has(&early, "│ · pipelines   ─", "─ built ahead of play next"),
+        "{early:#?}"
+    );
+    let building = [
+        glance("shaders", Mark::Done, 26_503, 26_503, None),
+        glance("book", Mark::Done, 411_670_118, 411_670_118, None),
+        glance("pipelines", Mark::Busy, 1_186, 2_526, Some(5.8)),
+    ];
+    model.warming(&building, at(1.5));
+    assert_eq!(
+        draw(&model, at(258.0), 81, ROWS, &PLAIN).join("\n"),
+        format!("{WARMING}\n{}", bottom(80, &PLAIN).join("\n"))
+    );
+    model.happened(Step::Warmed(2_526, 2_526), at(259.0));
+    model.warming(&building, at(259.5));
+    let row = model.feed.rows().next_back().unwrap();
+    assert_eq!(
+        (row.mark, row.at, row.text.as_str(), row.detail.as_str()),
+        (
+            Mark::Done,
+            at(1.0),
+            "pipelines built ahead of play",
+            "2,526 of 2,526"
+        )
+    );
+    let done = draw(&model, at(260.0), 81, ROWS, &PLAIN);
+    assert!(
+        has(
+            &done,
+            "│ √ pipelines   ━━━━━━━━━━━━━━━━━━━━━━ 2,526 built",
+            "2,526 built · none waiting"
+        ),
+        "{done:#?}"
+    );
+    assert!(done[24].starts_with("│ 4:20 elapsed  "), "{done:#?}");
+    let mut failed = Model::new(header(), None);
+    failed.warming(&translating, at(1.0));
+    failed.happened(
+        Step::WarmFailed(String::from(
+            "the game's image did not answer as a pipeline builder",
+        )),
+        at(2.0),
+    );
+    let row = failed.feed.rows().next_back().unwrap();
+    assert_eq!(
+        (row.mark, row.text.as_str()),
+        (
+            Mark::Warning,
+            "pipelines were not built ahead: the game's image did not answer as a pipeline \
+             builder · they are built as the game asks"
+        )
+    );
+}
+
+/// In the log view a run of the same warning is drawn once, then a quiet
+/// row under it says how many more times it came, once a second passes
+/// without it or another line comes; a line with another field is not the
+/// same line, and the rows are set in under the message.
+#[test]
+fn repeats_fold() {
+    let mut model = Model::new(header(), Some(LOG_VIEW));
+    let warning = |ms: u64, size: &str| {
+        event(
+            ms,
+            Level::WARN,
+            "d3d12",
+            "no block of texture memory",
+            &[("size", size)],
+        )
+    };
+    for index in 0..12 {
+        model.event(&warning(1_000 + index, "4096"), at(1.0));
+    }
+    let first = model.take_above(100, at(1.5)).lines;
+    assert_eq!(first.len(), 1, "{first:#?}");
+    assert!(
+        matches!(&first[0], Above::Logged(line) if line.message == "no block of texture memory")
+    );
+    assert_eq!(model.take_above(100, at(2.1)).lines, [Above::Again(11)]);
+    assert_eq!(
+        above(&Above::Again(11), 81, &PLAIN),
+        [format!("{}the same line 11 more times", " ".repeat(30))]
+    );
+    for (ms, size) in [(3_000, "4096"), (3_010, "8192"), (3_020, "8192")] {
+        model.event(&warning(ms, size), at(3.0));
+    }
+    model.event(
+        &event(3_030, Level::ERROR, "storage", "a read failed", &[]),
+        at(3.0),
+    );
+    let next = model.take_above(100, at(3.0)).lines;
+    assert_eq!(next.len(), 4, "{next:#?}");
+    assert!(matches!(&next[0], Above::Logged(line) if line.fields[0].1 == "4096"));
+    assert!(matches!(&next[1], Above::Logged(line) if line.fields[0].1 == "8192"));
+    assert_eq!(next[2], Above::Again(1));
+    assert!(matches!(&next[3], Above::Logged(line) if line.level == Level::ERROR));
+}
+
+/// L switches between the views only while the game runs and Ravana reads
+/// the console's keys: the panel view, the default, shows the whole panel
+/// alone, and the log view the game's lines over the panel cut to its
+/// title, frames and footer. Before the game starts and once the run ended
+/// L changes nothing and the whole panel shows without a word of it, and
+/// without the key nothing mentions L.
+#[test]
+fn the_key_switches_the_view() {
+    let mut model = readme_sample();
+    let wide = draw(&model, at(24.0), 105, ROWS, &PLAIN);
+    assert_eq!(wide.len(), 28);
+    assert!(
+        wide[24].starts_with("│ 0:24 elapsed · L shows the log ")
+            && wide[24].ends_with(" Ctrl+C here closes the game and saves │"),
+        "{}",
+        wide[24]
+    );
+    model.event(
+        &event(24_010, Level::WARN, "storage", "a slow read", &[]),
+        at(24.0),
+    );
+    model.switch();
+    assert_eq!(model.lines, Some(LOG_VIEW));
+    let compact = draw(&model, at(24.0), 81, 40, &PLAIN);
+    assert_eq!(compact.len(), 3, "{compact:#?}");
+    assert_eq!(compact[0].trim_end(), "RAVANA 1.0.0 · start screen · 0:24");
+    assert!(compact[1].starts_with("frames 30.0 fps"), "{compact:#?}");
+    assert!(
+        compact[2].starts_with("0:24 elapsed · 1 warning · the log · L shows the panel"),
+        "{compact:#?}"
+    );
+    model.switch();
+    assert_eq!(model.lines, Some(PANEL_VIEW));
+    let whole = draw(&model, at(24.0), 81, ROWS, &PLAIN);
+    assert_eq!(whole.len(), 28, "{whole:#?}");
+    assert!(
+        whole[24].starts_with("│ 0:24 elapsed · 1 warning · L shows the log "),
+        "{}",
+        whole[24]
+    );
+    let unkeyed = Lines {
+        key: false,
+        ..LOG_VIEW
+    };
+    model.lines = Some(unkeyed);
+    model.switch();
+    assert_eq!(model.lines, Some(unkeyed));
+    let lines = draw(&model, at(24.0), 81, 40, &PLAIN);
+    assert_eq!(lines.len(), 3, "{lines:#?}");
+    assert!(lines.iter().all(|line| !line.contains("L shows")));
+    let mut waiting = Model::new(header(), Some(PANEL_VIEW));
+    waiting.switch();
+    assert_eq!(waiting.lines, Some(PANEL_VIEW));
+    assert_eq!(waiting.take_above(10, at(1.0)), Taken::default());
+    let mut ended = closed();
+    ended.switch();
+    assert_eq!(ended.lines, Some(PANEL_VIEW));
+    ended.lines = Some(LOG_VIEW);
+    let summary = draw(&ended, at(41.0), 81, ROWS, &PLAIN);
+    assert_eq!(summary.len(), 28);
+    assert!(summary.iter().all(|line| !line.contains("L shows")));
+}
+
+/// Each of the game's lines as the tests name it: its message, its text as
+/// it came, or how many more times the line before it came.
+fn named(entry: &Above) -> String {
+    match entry {
+        Above::Logged(line) => line.message.clone(),
+        Above::Raw(text) => text.clone(),
+        Above::Again(count) => format!("{count} more"),
+    }
+}
+
+/// Logs a line of every level after the README's sample, line 0 to line 3,
+/// debug first.
+fn four_levels(model: &mut Model) {
+    let levels = [Level::DEBUG, Level::INFO, Level::WARN, Level::ERROR];
+    for (index, level) in (0_u64..).zip(levels) {
+        model.event(
+            &event(
+                24_000 + index,
+                level,
+                "storage",
+                &format!("line {index}"),
+                &[],
+            ),
+            at(24.0),
+        );
+    }
+}
+
+/// L switches to the log view, which starts from the game's newest lines,
+/// every level of them kept while the panel showed alone, oldest first,
+/// then takes each new line as it comes. Its first frame clears the
+/// console's visible screen and draws from its top the newest lines alone
+/// that fit over the panel cut to its compact form, each whole, with no
+/// count of a line left out at their top.
+#[test]
+fn the_log_view_starts_from_the_recent_lines() {
+    let mut model = readme_sample();
+    four_levels(&mut model);
+    assert_eq!(model.take_above(100, at(24.0)), Taken::default());
+    model.switch();
+    let taken = model.take_above(100, at(24.5));
+    assert!(taken.fresh);
+    let mut recent: Vec<String> = start_events()
+        .iter()
+        .map(|event| event.message.clone())
+        .collect();
+    recent.extend((0..4).map(|index| format!("line {index}")));
+    assert_eq!(taken.lines.iter().map(named).collect::<Vec<_>>(), recent);
+    model.event(
+        &event(25_000, Level::INFO, "storage", "line 4", &[]),
+        at(25.0),
+    );
+    let next = model.take_above(100, at(25.0));
+    assert!(!next.fresh);
+    assert_eq!(next.lines.iter().map(named).collect::<Vec<_>>(), ["line 4"]);
+    model.switch();
+    model.switch();
+    let newest = model.take_above(2, at(25.5));
+    assert!(newest.fresh);
+    assert_eq!(
+        newest.lines.iter().map(named).collect::<Vec<_>>(),
+        ["line 3", "line 4"]
+    );
+    let mut painted = readme_sample();
+    four_levels(&mut painted);
+    let mut drawn = Drawn::default();
+    assert!(paint(&mut painted, &mut drawn, at(24.0)).is_some());
+    painted.switch();
+    let text = paint(&mut painted, &mut drawn, at(24.5)).unwrap();
+    assert!(text.starts_with(WIPE), "{text:?}");
+    let lines = shown(&text);
+    let (log, panel) = lines.split_at(lines.len() - 3);
+    assert_eq!(panel, draw(&painted, at(24.5), 81, 40, &PLAIN));
+    assert_eq!(log, above_lines(&taken.lines, 81, None, &PLAIN));
+    let fit = above_lines(&taken.lines, 81, Some(4), &PLAIN);
+    assert_eq!(fit.len(), 4, "{fit:#?}");
+    for (row, index) in fit.iter().zip(0..) {
+        assert!(row.ends_with(&format!("line {index}")), "{row}");
+    }
+    let raw = |text: &str| Above::Raw(String::from(text));
+    let folded = [raw("first"), Above::Again(3), raw("second")];
+    assert_eq!(
+        above_lines(&folded, 81, Some(2), &PLAIN),
+        above(&raw("second"), 81, &PLAIN)
+    );
+    assert_eq!(above_lines(&folded, 81, Some(3), &PLAIN).len(), 3);
+}
+
+/// L again leaves the log view: its first frame clears the console's
+/// visible screen and draws the whole panel alone from its top, no line of
+/// the log above it, and the frames after it print none of the game's
+/// lines, a warning only counted.
+#[test]
+fn switching_back_draws_the_panel_alone() {
+    let mut model = readme_sample();
+    let mut drawn = Drawn::default();
+    assert!(paint(&mut model, &mut drawn, at(24.0)).is_some());
+    model.switch();
+    assert!(
+        paint(&mut model, &mut drawn, at(24.2))
+            .unwrap()
+            .starts_with(WIPE)
+    );
+    model.event(
+        &event(24_300, Level::WARN, "storage", "a slow read", &[]),
+        at(24.3),
+    );
+    let more = paint(&mut model, &mut drawn, at(24.4)).unwrap();
+    assert!(!more.contains(WIPE));
+    let more = shown(&more);
+    assert_eq!(more.len(), 4, "{more:#?}");
+    assert!(more[0].ends_with("a slow read"), "{more:#?}");
+    model.switch();
+    let back = paint(&mut model, &mut drawn, at(24.6)).unwrap();
+    assert!(back.starts_with(WIPE), "{back:?}");
+    let panel = draw(&model, at(24.6), 81, 40, &PLAIN);
+    assert_eq!(panel.len(), 39, "{panel:#?}");
+    assert_eq!(shown(&back), panel);
+    assert!(
+        panel[35].starts_with("│ 0:24 elapsed · 1 warning · L shows the log "),
+        "{}",
+        panel[35]
+    );
+    model.event(
+        &event(24_700, Level::WARN, "storage", "a slower read", &[]),
+        at(24.7),
+    );
+    let after = paint(&mut model, &mut drawn, at(24.8)).unwrap();
+    assert!(!after.contains(WIPE) && !after.contains("a slower read"));
+    assert_eq!(shown(&after), draw(&model, at(24.8), 81, 40, &PLAIN));
+}
+
+/// The footer's left names the view and its key, whole at every width the
+/// panel takes and in both palettes: L shows the log under the whole
+/// panel, the log · L shows the panel in the log view's compact form. The
+/// hint stays on the right where it fits after them; a short room leaves
+/// out the hint first, then the counts, the lines only in the log first
+/// and the errors last. Nothing is cut, and the footer fills its room.
+#[test]
+fn the_footer_names_the_view_at_every_width() {
+    let hint = "Ctrl+C here closes the game and saves";
+    let mut calm = readme_sample();
+    let mut crowded = readme_sample();
+    crowded.warnings = 12_345;
+    crowded.errors = 1_234;
+    crowded.dropped = 123_456;
+    for log in [false, true] {
+        for model in [&mut calm, &mut crowded] {
+            model.lines = Some(Lines { log, ..PANEL_VIEW });
+        }
+        let (words, hinted, warned, dropped) = if log {
+            ("the log · L shows the panel", 80, 75, 107)
+        } else {
+            ("L shows the log", 72, 67, 99)
+        };
+        for width in NARROWEST..=WIDEST {
+            for palette in [&COLOURED, &PLAIN] {
+                let footer = |model: &Model| {
+                    let lines = draw(model, at(24.0), width + 1, 40, palette);
+                    let line = if log {
+                        &lines[2]
+                    } else {
+                        &lines[lines.len() - 4]
+                    };
+                    assert_eq!(visible_width(line), width, "{width}: {line}");
+                    visible(line)
+                };
+                let few = footer(&calm);
+                assert!(
+                    few.contains(&format!("0:24 elapsed · {words}")),
+                    "{width}: {few}"
+                );
+                assert_eq!(few.contains(hint), width >= hinted, "{width}: {few}");
+                let many = footer(&crowded);
+                assert!(
+                    many.contains(words) && many.contains(" · 1,234 errors · "),
+                    "{width}: {many}"
+                );
+                assert!(!many.contains('…'), "{width}: {many}");
+                assert_eq!(
+                    many.contains("12,345 warnings"),
+                    width >= warned,
+                    "{width}: {many}"
+                );
+                assert_eq!(
+                    many.contains("123,456 lines only in the log"),
+                    width >= dropped,
+                    "{width}: {many}"
+                );
+            }
         }
     }
-    let shown = problems.take_raw(10);
-    assert_eq!(shown.len(), 2);
-    assert!(shown.iter().all(|line| !line.contains("INFO")));
-    assert_eq!(every.take_raw(10).len(), 3);
+}
+
+/// `--verbose` starts in the log view, and without it the panel view
+/// shows. Before the game starts there is no log yet, so the whole panel
+/// shows and nothing mentions L; once it started every line comes above
+/// the panel cut to its title, frames and footer, at any size, and L
+/// switches to the panel alone.
+#[test]
+fn verbose_starts_in_the_log_view() {
+    let verbose = Options {
+        warm: true,
+        verbose: true,
+        alone: false,
+    };
+    assert_eq!(verbose.lines(true), LOG_VIEW);
+    let quiet = Options {
+        verbose: false,
+        ..verbose
+    };
+    assert_eq!(quiet.lines(true), PANEL_VIEW);
+    let mut model = Model::new(header(), Some(verbose.lines(true)));
+    model.happened(Step::Prepared(at(0.3)), at(0.3));
+    let before = draw(&model, at(0.5), 81, ROWS, &PLAIN);
+    assert_eq!(before.len(), 28, "{before:#?}");
+    assert!(before.iter().all(|line| !line.contains("L shows")));
+    model.happened(Step::Started, at(0.6));
+    model.event(&event(10, Level::INFO, "storage", "a line", &[]), at(0.7));
+    let taken = model.take_above(10, at(0.7));
+    assert!(!taken.fresh);
+    assert_eq!(
+        taken.lines.iter().map(named).collect::<Vec<_>>(),
+        ["a line"]
+    );
+    let lines = draw(&model, at(1.0), 81, 40, &PLAIN);
+    assert_eq!(lines.len(), 3, "{lines:#?}");
+    assert!(
+        lines[2].starts_with("0:01 elapsed · the log · L shows the panel"),
+        "{lines:#?}"
+    );
+    for columns in 1..=120 {
+        for rows in [1, 2, 3, 40] {
+            for line in draw(&model, at(1.0), columns, rows, &COLOURED) {
+                assert!(
+                    visible_width(&line) < columns.max(2),
+                    "{columns}x{rows}: {line}"
+                );
+            }
+        }
+    }
+    model.switch();
+    assert!(model.take_above(10, at(1.1)).fresh);
+    let panel = draw(&model, at(1.1), 81, ROWS, &PLAIN);
+    assert_eq!(panel.len(), 28, "{panel:#?}");
+    assert!(
+        panel[24].starts_with("│ 0:01 elapsed · L shows the log "),
+        "{}",
+        panel[24]
+    );
+}
+
+/// A run without the panel ends in the panel's own words, with the status
+/// in hex after them: a crash the log reports reads as the panel's ending
+/// row; a game that closed by itself has no status after its words.
+#[test]
+fn plain_ending_matches_the_panel() {
+    let log = std::env::temp_dir().join(format!("ravana-ending-{}.log", std::process::id()));
+    std::fs::write(
+        &log,
+        "   41.207  ERROR  crash      access violation at game+0x1a2b3c\n  while reading 0x0\n",
+    )
+    .unwrap();
+    let (mark, name, text) =
+        super::plain_ending(&log, 0xC000_0005_u32.cast_signed(), Duration::from_secs(41));
+    let _ = std::fs::remove_file(&log);
+    let mut model = Model::new(header(), None);
+    model.happened(Step::Started, at(0.0));
+    model.end(
+        Ending::Crashed {
+            meaning: String::from("the game read memory that was not there"),
+            whereabouts: Some(String::from("in its own code")),
+        },
+        at(41.0),
+    );
+    let (panel_mark, panel_name, panel_text) = model.ending_text().unwrap();
+    assert_eq!((mark, name), (panel_mark, panel_name));
+    assert_eq!(text, format!("{panel_text} (0xC0000005)"));
+    assert_eq!(
+        text,
+        "the game read memory that was not there, in its own code · the log has the details \
+         (0xC0000005)"
+    );
+    let empty = std::env::temp_dir().join(format!("ravana-closed-{}.log", std::process::id()));
+    std::fs::write(&empty, "").unwrap();
+    let ending = super::plain_ending(&empty, 0, Duration::from_secs(40));
+    let _ = std::fs::remove_file(&empty);
+    assert_eq!(
+        ending,
+        (
+            Mark::Done,
+            "closed",
+            String::from("the game closed normally after 0:40")
+        )
+    );
 }

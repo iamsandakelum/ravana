@@ -5,16 +5,18 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use ravana_core::logging;
+use ravana_core::logging::Logged;
 use ravana_core::panel::{self, Tone};
+use ravana_core::progress::{self, Glance};
 use ravana_core::relay::{Event, Level, Record, Tick};
 
 use super::catalogue::{self, Meaning};
 use super::ending::{Ending, Report};
 use super::frames::{Frames, real};
 
-/// Rows the feed keeps.
-const FEED_ROWS: usize = 64;
+/// Rows the feed keeps, more than the feed of a tall console's panel
+/// shows.
+const FEED_ROWS: usize = 256;
 
 /// How long a row that comes again stays where it is before it moves to
 /// the bottom.
@@ -23,8 +25,20 @@ const MOVE_AFTER: Duration = Duration::from_secs(10);
 /// Crash reports kept.
 const REPORTS: usize = 8;
 
-/// Lines kept for the view above the panel between frames, at most.
+/// Lines waiting to be drawn in the log view between frames, at most.
 const RAW_LINES: usize = 1000;
+
+/// The game's last lines kept in every view for the log view to start
+/// from, at most.
+const RECENT: usize = 1000;
+
+/// How long a line folded with the one before may stay away before the row
+/// saying how many more times it came is drawn.
+const FOLD_AFTER: Duration = Duration::from_secs(1);
+
+/// The feed row of the warm before play, which says what it does and then
+/// how it ended.
+const WARM: &str = "warm";
 
 /// How long without a new frame, or without word from the game, before the
 /// panel says so.
@@ -93,48 +107,8 @@ impl Phase {
     }
 }
 
-/// The mark at the start of a row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mark {
-    /// Not begun, or nothing known.
-    Waiting,
-    /// Done, or well.
-    Done,
-    /// Under way.
-    Busy,
-    /// A plain piece of news.
-    Info,
-    /// A warning.
-    Warning,
-    /// A failure.
-    Failed,
-}
-
-impl Mark {
-    /// The mark's glyph.
-    pub(crate) const fn glyph(self) -> char {
-        match self {
-            Self::Waiting => panel::WAITING,
-            Self::Done => panel::DONE,
-            Self::Busy => panel::RUNNING,
-            Self::Info => panel::INFO,
-            Self::Warning => panel::WARNING,
-            Self::Failed => panel::FAILED,
-        }
-    }
-
-    /// The mark's tone.
-    pub(crate) const fn tone(self) -> Tone {
-        match self {
-            Self::Waiting => Tone::Quiet,
-            Self::Done => Tone::Done,
-            Self::Busy => Tone::Accent,
-            Self::Info => Tone::Plain,
-            Self::Warning => Tone::Warning,
-            Self::Failed => Tone::Failed,
-        }
-    }
-}
+/// The mark at the start of a row, shared by every view.
+pub(crate) use ravana_core::panel::Mark;
 
 /// How a gauge reads against its limit; its row's mark and its bar's tone
 /// both come from it.
@@ -170,8 +144,6 @@ impl Strain {
 /// What the panel's header names.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Header {
-    /// Ravana's version.
-    pub(crate) version: String,
     /// The game's build, in words.
     pub(crate) build: String,
     /// The console imitated.
@@ -274,6 +246,36 @@ impl Feed {
             self.rows.push_back(row);
         } else {
             self.rows.insert(index, row);
+        }
+    }
+
+    /// Sets the row known by `key` to `mark`, `text` and `detail` where it
+    /// stands, keeping its time; the first time, adds it at `at`.
+    fn set(
+        &mut self,
+        key: &str,
+        mark: Mark,
+        at: Duration,
+        text: impl Into<String>,
+        detail: String,
+    ) {
+        let text = text.into();
+        let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|row| row.key.as_deref() == Some(key))
+        else {
+            self.push(mark, at, text, detail);
+            if let Some(row) = self.rows.back_mut() {
+                row.key = Some(key.to_owned());
+            }
+            return;
+        };
+        if row.mark != mark || row.text != text || row.detail != detail {
+            row.mark = mark;
+            row.text = text;
+            row.detail = detail;
+            self.changes += 1;
         }
     }
 
@@ -425,6 +427,18 @@ pub(crate) enum Sound {
     Missing,
 }
 
+/// The console window a panel is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Window {
+    /// One shared with a shell, a script or another program.
+    #[default]
+    Shared,
+    /// One of Ravana's own, as a double click gives it, which closes when
+    /// Ravana ends: a run stopped by an error is left on it until a key is
+    /// pressed.
+    Own,
+}
+
 /// What the run's panel shows.
 #[derive(Debug, Default)]
 pub(crate) struct Model {
@@ -483,24 +497,164 @@ pub(crate) struct Model {
     pub(crate) not_started: bool,
     /// How the run ended, and when.
     pub(crate) ending: Option<(Ending, Duration)>,
-    /// The game's lines shown above the panel; none kept when `None`.
+    /// How the game's lines show while it runs; none kept when `None`.
     pub(crate) lines: Option<Lines>,
-    /// Lines waiting to be shown above the panel.
-    pub(crate) raw: VecDeque<String>,
-    /// Lines the view above the panel could not keep up with, only in the
-    /// log.
-    pub(crate) raw_dropped: u64,
+    /// The game's lines kept for the log view.
+    kept: Kept,
+    /// Lines the log view could not keep up with, only in the log.
+    pub(crate) above_dropped: u64,
+    /// The run of one line coming again and again, drawn once.
+    run: Option<Run>,
+    /// The warm before play and the pipelines it builds, which the
+    /// pipelines row shows until the game starts.
+    pub(crate) warm: Warm,
+    /// The console window the panel is drawn in.
+    pub(crate) window: Window,
     /// Things already told.
     told: Told,
 }
 
-/// The game's log lines shown above the panel.
+/// How the game's log lines show while it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Lines {
-    /// Whether in colour.
-    pub(crate) colour: bool,
-    /// Whether every line shows, not only warnings and errors.
-    pub(crate) every: bool,
+    /// Whether the log view shows, every one of the game's lines over the
+    /// panel cut to its compact form, not the panel view, the whole panel
+    /// alone.
+    pub(crate) log: bool,
+    /// Whether L in the console switches between the two views.
+    pub(crate) key: bool,
+}
+
+/// The game's lines a frame takes for the log view.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Taken {
+    /// Whether the view switched since the frame before: the console is
+    /// cleared and the view drawn from its top, the log view starting from
+    /// the last lines kept in every view.
+    pub(crate) fresh: bool,
+    /// The lines to draw above the panel, oldest first.
+    pub(crate) lines: Vec<Above>,
+}
+
+/// The game's lines kept for the log view: the last of them in every
+/// view, and while it shows, those waiting to be drawn.
+#[derive(Debug, Default)]
+struct Kept {
+    /// The last lines, oldest first, for the log view to start from.
+    recent: VecDeque<Above>,
+    /// Lines waiting to be drawn in the log view.
+    waiting: VecDeque<Above>,
+    /// Whether the view switched since a frame last took the lines.
+    switched: bool,
+}
+
+impl Kept {
+    /// Keeps `entry` among the last lines, and for the log view to draw
+    /// next while it shows, `log`; whether the oldest line waiting was
+    /// left out for it, the view not keeping up.
+    fn keep(&mut self, entry: Above, log: bool) -> bool {
+        let mut left_out = false;
+        if log {
+            if self.waiting.len() == RAW_LINES {
+                self.waiting.pop_front();
+                left_out = true;
+            }
+            self.waiting.push_back(entry.clone());
+        }
+        if self.recent.len() == RECENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(entry);
+        left_out
+    }
+
+    /// The lines a frame takes, at most `most`, while the log view shows
+    /// when `log`: those waiting, oldest first. The first frame after the
+    /// view switched is fresh and takes the newest of the last lines in
+    /// the log view, none in the panel view.
+    fn take(&mut self, most: usize, log: bool) -> Taken {
+        if std::mem::take(&mut self.switched) {
+            self.waiting.clear();
+            let lines = if log {
+                let skip = self.recent.len().saturating_sub(most);
+                self.recent.iter().skip(skip).cloned().collect()
+            } else {
+                Vec::new()
+            };
+            return Taken { fresh: true, lines };
+        }
+        let count = self.waiting.len().min(most);
+        Taken {
+            fresh: false,
+            lines: self.waiting.drain(..count).collect(),
+        }
+    }
+}
+
+/// One of the game's lines as the log view draws it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Above {
+    /// A line of the game's log.
+    Logged(Logged),
+    /// A line the relay passed as it came.
+    Raw(String),
+    /// The line before came this many more times.
+    Again(u64),
+}
+
+/// One line coming again and again: drawn once, then counted until another
+/// line comes or it stays away a while.
+#[derive(Debug, Clone)]
+struct Run {
+    /// The line.
+    line: Logged,
+    /// How many more times it came.
+    more: u64,
+    /// When it last came.
+    last: Duration,
+}
+
+/// The warm before play as the run's panel knows it, with the pipelines it
+/// builds, which the pipelines row shows until the game starts.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) enum Warm {
+    /// Nothing known of it yet.
+    #[default]
+    Unknown,
+    /// Under way, its pipelines next: the shaders and the book come first.
+    Next,
+    /// Under way, its pipelines being built: so many of so many, at a rate
+    /// once measured.
+    Building {
+        /// Those built.
+        done: u64,
+        /// Those to build in all.
+        total: u64,
+        /// How many a second.
+        rate: Option<f64>,
+    },
+    /// Over, so many ready of so many.
+    Ready {
+        /// Those ready.
+        ready: u64,
+        /// Those the warm took in.
+        total: u64,
+    },
+    /// Over with no pipelines to show: it failed, earlier play named none,
+    /// or it was not asked for.
+    Over,
+}
+
+impl Warm {
+    /// Whether it is under way.
+    pub(crate) const fn under_way(self) -> bool {
+        matches!(self, Self::Next | Self::Building { .. })
+    }
+
+    /// Whether it is over.
+    const fn over(self) -> bool {
+        matches!(self, Self::Ready { .. } | Self::Over)
+    }
 }
 
 /// A step the launcher takes.
@@ -510,8 +664,8 @@ pub(crate) enum Step {
     Prepared(Duration),
     /// Pipelines were built ahead: so many of so many are ready.
     Warmed(u64, u64),
-    /// Pipelines could not be built ahead.
-    WarmFailed,
+    /// Pipelines could not be built ahead, for this reason.
+    WarmFailed(String),
     /// Pipelines are left to be built while the game plays.
     NoWarm,
     /// Windows plays sound through this device, or through none.
@@ -521,8 +675,8 @@ pub(crate) enum Step {
 }
 
 impl Model {
-    /// A model with `header`, keeping the game's lines for the view above
-    /// the panel that `lines` describes.
+    /// A model with `header`, keeping the game's lines for the views that
+    /// `lines` describes.
     pub(crate) fn new(header: Header, lines: Option<Lines>) -> Self {
         Self {
             header,
@@ -556,24 +710,49 @@ impl Model {
                 self.feed
                     .push(Mark::Done, now, "the game's program is prepared", detail);
             }
-            Step::Warmed(ready, total) => self.feed.push(
-                Mark::Done,
-                now,
-                "pipelines built ahead of play",
-                format!("{} of {}", panel::grouped(ready), panel::grouped(total)),
-            ),
-            Step::WarmFailed => self.feed.push(
-                Mark::Warning,
-                now,
-                "pipelines were not built ahead: they are built as the game asks",
-                String::new(),
-            ),
-            Step::NoWarm => self.feed.push(
-                Mark::Info,
-                now,
-                "pipelines are built while the game plays",
-                String::new(),
-            ),
+            Step::Warmed(ready, total) => {
+                if total == 0 {
+                    self.warm = Warm::Over;
+                    self.feed.set(
+                        WARM,
+                        Mark::Info,
+                        now,
+                        "pipelines are built as the game asks: earlier play names none yet",
+                        String::new(),
+                    );
+                } else {
+                    self.warm = Warm::Ready { ready, total };
+                    self.feed.set(
+                        WARM,
+                        Mark::Done,
+                        now,
+                        "pipelines built ahead of play",
+                        progress::part(progress::Unit::Items, ready, total),
+                    );
+                }
+            }
+            Step::WarmFailed(reason) => {
+                self.warm = Warm::Over;
+                self.feed.set(
+                    WARM,
+                    Mark::Warning,
+                    now,
+                    format!(
+                        "pipelines were not built ahead: {} · they are built as the game asks",
+                        panel::clean(&reason.replace(['\r', '\n', '\t'], " "))
+                    ),
+                    String::new(),
+                );
+            }
+            Step::NoWarm => {
+                self.warm = Warm::Over;
+                self.feed.push(
+                    Mark::Info,
+                    now,
+                    "pipelines are built while the game plays",
+                    String::new(),
+                );
+            }
             Step::Sound(Some(device)) => {
                 self.sound = Some(Sound::Device(panel::clean(&device)));
             }
@@ -616,27 +795,60 @@ impl Model {
         }
     }
 
-    /// Keeps `line` for the view above the panel, when there is one, or
-    /// when the relay never greeted, as then nothing else is known.
+    /// Keeps `line`, as the relay passed it, when the game's lines are
+    /// kept.
     fn keep_raw(&mut self, line: String) {
-        if self.lines.is_none() && self.greeted {
+        if self.lines.is_none() {
             return;
         }
-        if self.raw.len() == RAW_LINES {
-            self.raw.pop_front();
-            self.raw_dropped += 1;
-        }
-        self.raw.push_back(line);
+        self.fold();
+        self.keep(Above::Raw(line));
     }
 
-    /// Takes an event logged by the game, kept for the view above the
-    /// panel when it shows every line or the event is a warning or an
-    /// error; whether the feed changed.
-    pub(crate) fn event(&mut self, event: &Event, now: Duration) -> bool {
-        if let Some(lines) = self.lines
-            && (lines.every || event.level <= Level::WARN)
+    /// Keeps `line` of the game's log at `now`, unless it says what the
+    /// line before it said: then it is only counted.
+    fn log(&mut self, line: Logged, now: Duration) {
+        if let Some(run) = self.run.as_mut().filter(|run| run.line.same(&line)) {
+            run.more += 1;
+            run.last = now;
+            return;
+        }
+        self.fold();
+        self.keep(Above::Logged(line.clone()));
+        self.run = Some(Run {
+            line,
+            more: 0,
+            last: now,
+        });
+    }
+
+    /// Ends the run of one line, keeping the row of how many more times it
+    /// came when it came again.
+    fn fold(&mut self) {
+        if let Some(run) = self.run.take()
+            && run.more > 0
         {
-            self.keep_raw(logging::line(
+            self.keep(Above::Again(run.more));
+        }
+    }
+
+    /// Keeps `entry` among the game's last lines, and while the log view
+    /// shows, for it to draw next, counting the oldest waiting left out
+    /// when it cannot keep up.
+    fn keep(&mut self, entry: Above) {
+        if self
+            .kept
+            .keep(entry, self.lines.is_some_and(|lines| lines.log))
+        {
+            self.above_dropped += 1;
+        }
+    }
+
+    /// Takes an event logged by the game, kept among its lines whatever its
+    /// level when they are kept; whether the feed changed.
+    pub(crate) fn event(&mut self, event: &Event, now: Duration) -> bool {
+        if self.lines.is_some() {
+            let line = Logged::new(
                 Duration::from_millis(event.ms),
                 event.level,
                 &event.target,
@@ -645,8 +857,8 @@ impl Model {
                     .fields
                     .iter()
                     .map(|(name, value)| (name.as_str(), value.as_str())),
-                lines.colour,
-            ));
+            );
+            self.log(line, now);
         }
         self.latest = Some(self.latest.unwrap_or(0).max(event.ms));
         if event.target == "crash" {
@@ -699,7 +911,7 @@ impl Model {
             Meaning::Bound => self.bound(event, at),
             Meaning::BootstrapFailed => self.not_started = true,
             Meaning::Adapter => {
-                if let Some(adapter) = event.field("adapter") {
+                if let Some(adapter) = event.field("card") {
                     let adapter = panel::clean(adapter);
                     let known = self
                         .header
@@ -712,16 +924,12 @@ impl Model {
                 }
             }
             Meaning::DeviceReady => {
-                let ms = event
+                let taken = event
                     .field("ms")
                     .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(0);
-                self.feed.push(
-                    Mark::Done,
-                    at,
-                    "graphics device ready",
-                    panel::duration(Duration::from_millis(ms)),
-                );
+                    .map_or_else(String::new, |ms| panel::duration(Duration::from_millis(ms)));
+                self.feed
+                    .push(Mark::Done, at, "graphics device ready", taken);
             }
             Meaning::Route => self.route(event, at),
             Meaning::FrameInterval => {
@@ -745,31 +953,16 @@ impl Model {
                 );
             }
             Meaning::Visible => self.frames.hide(false, at),
-            Meaning::Saved => {
-                if self.phase == Phase::Closing {
-                    self.saved.get_or_insert(true);
-                }
-                self.feed
-                    .count("saved", Mark::Done, at, "the game saved", times);
-            }
             Meaning::BcpackLoaded | Meaning::BcpackMissing => self.reach(Phase::Story),
-            Meaning::Titled => {
-                let mode = event.field("mode").map(panel::clean);
-                let display = event.field("display").map(panel::clean);
-                if let (Some(mode), Some(display)) = (mode, display) {
-                    self.header.display = Some(format!("{mode} · {display}"));
-                    self.header.titled = true;
-                }
-            }
             Meaning::Suspending => self.reach(Phase::Closing),
-            Meaning::Ended => self.ended = true,
-            Meaning::SaveCutShort => self.saved = Some(false),
+            Meaning::SuspendLate | Meaning::Ended => self.ended = true,
             _ => {}
         }
     }
 
     /// Takes the game's imports bound, from `event` at `at`: every call it
-    /// makes answered, or how many are not.
+    /// makes answered, by Ravana, the PC or the game's own libraries, or
+    /// how many are not.
     fn bound(&mut self, event: &Event, at: Duration) {
         let number = |name: &str| {
             event
@@ -777,19 +970,19 @@ impl Model {
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(0)
         };
-        let stubbed = number("stubbed");
-        if stubbed > 0 {
+        let missing = number("missing");
+        if missing > 0 {
             self.feed.push(
                 Mark::Warning,
                 at,
                 format!(
                     "{} calls the game makes have no answer yet",
-                    panel::grouped(stubbed)
+                    panel::grouped(missing)
                 ),
                 String::new(),
             );
         } else {
-            let answered = number("ravana") + number("libraries") + number("host");
+            let answered = number("ravana") + number("pc") + number("game");
             self.feed.push(
                 Mark::Done,
                 at,
@@ -1026,9 +1219,19 @@ impl Model {
         self.phase = match &ending {
             Ending::Closed | Ending::Interrupted => Phase::Closed,
             Ending::Crashed { .. } => Phase::Crashed,
-            Ending::RuntimeFailed | Ending::NotStarted | Ending::Exited(_) => Phase::Stopped,
+            Ending::RuntimeFailed | Ending::NotStarted | Ending::Exited(_) | Ending::Stopped(_) => {
+                Phase::Stopped
+            }
         };
         match &ending {
+            Ending::Stopped(_) => {
+                let text = if self.started.is_some() {
+                    "Ravana stopped while the game ran"
+                } else {
+                    "stopped before the game started"
+                };
+                self.feed.push(Mark::Failed, now, text, String::new());
+            }
             Ending::Closed if !self.ended => {
                 self.feed
                     .push(Mark::Done, now, "the game closed", String::new());
@@ -1135,13 +1338,97 @@ impl Model {
                 "stopped",
                 format!("the game exited with code {code}{after} · the log has the details"),
             ),
+            Ending::Stopped(text) => (Mark::Failed, "stopped", text.clone()),
         })
     }
 
-    /// Takes the lines waiting for the verbose view, at most `most`.
-    pub(crate) fn take_raw(&mut self, most: usize) -> Vec<String> {
-        let count = self.raw.len().min(most);
-        self.raw.drain(..count).collect()
+    /// Whether the run ended before the game started, so the panel has no
+    /// figures of it and no log to show.
+    pub(crate) const fn stopped_early(&self) -> bool {
+        self.started.is_none() && self.ending.is_some()
+    }
+
+    /// Takes the game's lines a frame draws above the panel at `now`, at
+    /// most `most`: in the log view those that came since the frame before,
+    /// in the panel view none. The first frame after the view switched is
+    /// fresh, and the log view then starts from the newest of the lines
+    /// kept in every view instead. A line that came again and has stayed
+    /// away a second, or any once the run ended, first gets its row of how
+    /// many more times.
+    pub(crate) fn take_above(&mut self, most: usize, now: Duration) -> Taken {
+        let over = self.ending.is_some()
+            || self
+                .run
+                .as_ref()
+                .is_some_and(|run| now.saturating_sub(run.last) >= FOLD_AFTER);
+        if over {
+            self.fold();
+        }
+        self.kept
+            .take(most, self.lines.is_some_and(|lines| lines.log))
+    }
+
+    /// How the game's lines show while the game runs, when they are kept:
+    /// before the game starts there is no log to show, and once the run
+    /// ended the whole panel stays as its summary.
+    pub(crate) fn log_lines(&self) -> Option<Lines> {
+        self.lines
+            .filter(|_| self.started.is_some() && self.ending.is_none())
+    }
+
+    /// Switches between the panel view and the log view while the game
+    /// runs, when L switches them; the next frame is fresh.
+    pub(crate) fn switch(&mut self) {
+        if self.log_lines().is_some_and(|lines| lines.key)
+            && let Some(lines) = &mut self.lines
+        {
+            lines.log = !lines.log;
+            self.kept.switched = true;
+        }
+    }
+
+    /// Takes what the stages of the warm before play do at `now`,
+    /// `glances`: the pipelines row follows its pipelines until the game
+    /// starts, and a busy row of the feed says what it does and how far it
+    /// got; a look after the warm ended changes nothing.
+    pub(crate) fn warming(&mut self, glances: &[Glance], now: Duration) {
+        if self.warm.over() {
+            return;
+        }
+        if let Some(pipelines) = glances
+            .iter()
+            .find(|glance| glance.name == crate::warm::PIPELINES)
+        {
+            match pipelines.mark {
+                Mark::Waiting => self.warm = Warm::Next,
+                Mark::Busy => {
+                    self.warm = Warm::Building {
+                        done: pipelines.done,
+                        total: pipelines.total,
+                        rate: pipelines.rate,
+                    };
+                }
+                _ => {}
+            }
+        }
+        if let Some(busy) = glances.iter().find(|glance| glance.mark == Mark::Busy) {
+            let text = match busy.name {
+                crate::warm::SHADERS => "translating shaders ahead of play",
+                crate::warm::BOOK => "reading the book of pipelines",
+                _ => "building pipelines ahead of play",
+            };
+            let detail = if busy.total == 0 {
+                String::new()
+            } else {
+                progress::part(busy.unit, busy.done, busy.total)
+            };
+            self.feed.set(WARM, Mark::Busy, now, text, detail);
+        }
+    }
+
+    /// Whether the warm before play is under way.
+    pub(crate) const fn warming_now(&self) -> bool {
+        self.warm.under_way()
     }
 }
 

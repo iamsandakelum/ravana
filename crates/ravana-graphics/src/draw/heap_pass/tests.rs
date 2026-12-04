@@ -1,0 +1,147 @@
+//! Spec 05 3.13 step 2, 3.16 and 3.17.1 through a title view heap: slots
+//! made showing textures queued, others taken out, tables' reads taking
+//! them out and the title's writes soon after waiting 8 frames; sampler
+//! heaps keep nothing; and spec 06 3.20's slots held back without room.
+
+use std::ffi::c_void;
+
+use windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap;
+use windows::core::Interface;
+
+use super::{forget_heap, hold_back, nulled, refused, slot_made, state_of, table_slot};
+use crate::descriptor::heap::{DescriptorHeap, create};
+use crate::descriptor::view::TitleView;
+use crate::object::{Object, S_OK, release};
+
+/// A title heap of `kind` with `count` slots, shader visible.
+fn title_heap(kind: u32, count: u32) -> *mut c_void {
+    ravana_sys::probe::install();
+    let description = [u64::from(kind) | u64::from(count) << 32, 1, 0, 0];
+    let mut out = std::ptr::null_mut();
+    let id = ID3D12DescriptorHeap::IID;
+    let made = unsafe {
+        create(
+            std::ptr::null_mut(),
+            description.as_ptr().cast(),
+            &raw const id,
+            &raw mut out,
+        )
+    };
+    assert_eq!(made, S_OK);
+    out
+}
+
+/// A shader-resource view of a placed 2D texture of 64 by 32 texels at
+/// `address`, one level of eight-bit RGBA.
+fn placed(address: u64) -> TitleView {
+    let mut resource = [0; 14];
+    resource[0] = 3;
+    resource[4] = 64;
+    resource[6] = 32;
+    resource[7] = 1 | 1 << 16;
+    resource[8] = 28;
+    resource[9] = 1;
+    let mut view = [0; 16];
+    view[10] = u32::try_from(address & 0xFFFF_FFFF).unwrap();
+    view[11] = u32::try_from(address >> 32).unwrap();
+    TitleView::Placed {
+        unordered: false,
+        resource,
+        view,
+    }
+}
+
+/// Whether `slot` of `heap` is queued in its backlog.
+fn queued(heap: &DescriptorHeap, slot: u32) -> bool {
+    state_of(heap).unwrap().backlog.lock().unwrap().queued(slot)
+}
+
+/// A placed texture written over the start of another with another size
+/// makes the older view stale, out of the backlog and handed back; a view
+/// a draw made there is left out and makes nothing stale.
+#[test]
+fn stales_older_textures() {
+    let views = title_heap(0, 16);
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let older = placed(0x4_0000_0000);
+    assert_eq!(slot_made(heap, 6, Some(&older), false).len(), 0);
+    assert!(queued(heap, 6));
+    let mut wider = placed(0x4_0000_0000);
+    if let TitleView::Placed { resource, .. } = &mut wider {
+        resource[4] = 1024;
+        resource[6] = 1024;
+    }
+    assert_eq!(slot_made(heap, 7, Some(&wider), true), Vec::<u32>::new());
+    assert_eq!(slot_made(heap, 7, Some(&wider), false), [6]);
+    assert!(!queued(heap, 6));
+    assert!(queued(heap, 7));
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+}
+
+/// A slot made null for room is queued again, not due before 64 frames
+/// have passed and due after them.
+#[test]
+fn queues_nulled_slots() {
+    let views = title_heap(0, 16);
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let frame = crate::frames_begun();
+    nulled(heap, 9);
+    assert!(queued(heap, 9));
+    let state = state_of(heap).unwrap();
+    let early = state.backlog.lock().unwrap().scan(frame + 1);
+    assert!(early.fresh.iter().all(|due| due.slot != 9));
+    let late = state.backlog.lock().unwrap().scan(frame + 72);
+    assert!(late.fresh.iter().any(|due| due.slot == 9));
+    drop(state);
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+}
+
+/// A slot the title makes showing a placed texture is queued and one
+/// showing nothing is not; a table's read takes it out; the title's
+/// write queues it again and a write of nothing takes it out; a sampler
+/// heap keeps no backlog; a heap let go starts again empty.
+#[test]
+fn queues_texture_slots() {
+    let views = title_heap(0, 16);
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let texture = placed(0x3_0000_0000);
+    assert_eq!(slot_made(heap, 3, Some(&texture), false).len(), 0);
+    slot_made(heap, 4, None, false);
+    assert!(queued(heap, 3));
+    assert!(!queued(heap, 4));
+    table_slot(heap, 3, true);
+    assert!(!queued(heap, 3));
+    slot_made(heap, 3, Some(&texture), false);
+    assert!(queued(heap, 3));
+    slot_made(heap, 3, None, false);
+    assert!(!queued(heap, 3));
+    let samplers = title_heap(1, 16);
+    let sampler_heap = unsafe { Object::<DescriptorHeap>::state(samplers) };
+    assert!(state_of(sampler_heap).is_none());
+    slot_made(heap, 5, Some(&texture), false);
+    assert!(queued(heap, 5));
+    forget_heap(heap);
+    assert!(!queued(heap, 5));
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+    assert_eq!(unsafe { release::<DescriptorHeap>(samplers) }, 0);
+}
+
+/// Spec 06 3.20 with no room: slots are held back 4,000 frames over the
+/// milliseconds since the last pass, from 16 to 256; with room nothing is
+/// refused, and without it only a slot whose texture has its copy is
+/// refreshed, while copies are refreshed when full.
+#[test]
+fn holds_slots_back_without_room() {
+    assert_eq!(hold_back(0), 256);
+    assert_eq!(hold_back(16), 250);
+    assert_eq!(hold_back(100), 40);
+    assert_eq!(hold_back(1_000), 16);
+    assert!(!refused(true, false, true));
+    assert!(!refused(true, true, false));
+    assert!(!refused(false, true, true));
+    assert!(refused(false, true, false));
+    assert!(refused(false, false, true));
+}

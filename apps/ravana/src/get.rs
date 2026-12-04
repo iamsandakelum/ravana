@@ -1,20 +1,33 @@
 //! `ravana get`: fetches optional third-party runtime files from their
-//! makers into Ravana's data folder; each download adds one option. Every
-//! file is checked before it is kept: against a known SHA-256 where one is
-//! pinned, and always against its maker's code signature. The BCPack
-//! decoder tables, which streamed textures need, are imported from a file
-//! the user has, and checked by SHA-256.
+//! makers into Ravana's data folder, each download adding one option, on a
+//! live panel in the run's look: where the files come from and go, how
+//! they are checked, the download's bar and a row for each file; the
+//! panel's last frame stays as the result. Every file is checked before it
+//! is kept: against a known SHA-256 where one is pinned, and always against
+//! its maker's code signature. The BCPack decoder tables, which streamed
+//! textures need, are imported from a file the user has, checked by
+//! SHA-256 and told on a sheet.
 
 use std::fmt::Write as _;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ravana_core::Config;
-use ravana_formats::bcpack::{TABLES_FILE, TABLES_SHA256};
+use ravana_core::panel::{self, Mark, Piece, Surface, Tone};
+use ravana_core::progress::{self, Ending, Progress, Spec, Stage, Unit};
+use ravana_core::sheet::{Row, Sheet};
+use ravana_formats::bcpack::{TABLES_BYTES, TABLES_FILE, TABLES_SHA256};
+use ravana_sys::console::Stream;
+use ravana_sys::net::Response;
 use sha2::{Digest, Sha256};
 
 use crate::cli::Download;
+use crate::stopped::{KEY, Shown};
+use crate::terminal;
+use crate::words::shown_path;
 use crate::zip;
 
 /// The Streamline release with DLSS Super Resolution and Frame Generation.
@@ -58,58 +71,127 @@ const AGILITY_PACKAGE: &str = "9880AA91602DD51DD6CF7911A2BCA7A2323513B15338573CD
 /// SHA-256 of `D3D12Core.dll` from that package.
 const AGILITY_CORE: &str = "8A23D826B25B4329522FF451CB52B7F2B34D7F2913CFEB878371CE8BD765FE2D";
 
+/// What the BCPack tables are, on the right of their sheet's title.
+const TABLES: &str = "BCPack decoder tables";
+
+/// How the BCPack tables are checked.
+const TABLES_CHECK: &str = "its known SHA-256 hash";
+
 /// Bytes read from an archive's end to find its directory.
 const TAIL: u64 = 2 << 20;
 
-/// Fetches `what` into Ravana's data folder, or imports it from `file`.
+/// The download's stage: bytes, with nothing said after a count.
+const DOWNLOAD: Spec = Spec {
+    name: "download",
+    unit: Unit::Bytes,
+    did: "",
+    waits: "waiting",
+};
+
+/// What the panel's hint says while the files download.
+const KEPT_ONCE: &str = "a file is kept once its checks pass";
+
+/// A maker: what its code signature's name holds, and its name in rows.
+#[derive(Debug, Clone, Copy)]
+struct Maker {
+    /// What the signature's name holds.
+    signer: &'static str,
+    /// Its name in rows.
+    name: &'static str,
+}
+
+/// NVIDIA.
+const NVIDIA: Maker = Maker {
+    signer: "NVIDIA",
+    name: "NVIDIA",
+};
+
+/// AMD.
+const AMD: Maker = Maker {
+    signer: "Advanced Micro Devices",
+    name: "AMD",
+};
+
+/// Microsoft.
+const MICROSOFT: Maker = Maker {
+    signer: "Microsoft",
+    name: "Microsoft",
+};
+
+/// A download as its panel words it, and where its files go.
+#[derive(Debug, Clone)]
+struct Source {
+    /// The title's words.
+    words: &'static str,
+    /// What it is, on the right of the title.
+    context: String,
+    /// Where it comes from.
+    from: Vec<Piece>,
+    /// How its files are checked.
+    checks: &'static str,
+    /// Which PCs need it, when only some do.
+    needed: Option<&'static str>,
+    /// The folder of its own its files go into, under the extras.
+    folder: String,
+    /// The files it brings, a row each.
+    files: Vec<String>,
+    /// The maker whose signature every file carries.
+    maker: Maker,
+    /// What the last frame's hint says of the maker's licence, once it is
+    /// saved.
+    licence: &'static str,
+}
+
+/// How a file was checked, as its row says.
+#[derive(Debug, Clone, Copy)]
+enum Check {
+    /// By its maker's signature.
+    Signed(Maker),
+    /// By a SHA-256 Ravana knows.
+    Hashed,
+}
+
+/// The work of fetching a download's files on its panel into a folder.
+type Fetch = fn(&mut Panel, &Path) -> Result<()>;
+
+/// Fetches `what` into Ravana's data folder on a live panel, or imports
+/// it from `file` and prints its sheet; `plain` asks for lines. A failure
+/// a panel or sheet shows says that a key closes the window when Ravana
+/// has its console to itself, `alone`.
 ///
 /// # Errors
 ///
 /// Returns an error when a download or the import fails or a file fails
-/// its checks.
-pub(crate) fn run(config: &Config, what: Download, file: Option<&Path>) -> Result<()> {
+/// its checks; one a panel or sheet has shown as [`Shown`].
+pub(crate) fn run(
+    config: &Config,
+    what: Download,
+    file: Option<&Path>,
+    plain: bool,
+    alone: bool,
+) -> Result<()> {
     ensure!(
         file.is_none() || what == Download::Bcpack,
         "only bcpack is imported from a file"
     );
-    match what {
-        Download::Dlss => dlss(config),
-        Download::Fsr => fsr(config),
-        Download::D3d12 => agility(config),
-        Download::Bcpack => bcpack(config, file),
-    }
+    let (source, fetch): (Source, Fetch) = match what {
+        Download::Bcpack => return bcpack(config, file, plain, alone),
+        Download::Dlss => (streamline_source(), streamline),
+        Download::Fsr => (fidelityfx_source(), fidelityfx),
+        Download::D3d12 => (agility_source(), agility),
+    };
+    let target = folder(config, &source.folder)?;
+    let surface = terminal::live(plain);
+    let mut panel = Panel::start(&source, &target, surface, alone);
+    let outcome = fetch(&mut panel, &target);
+    let lines = panel.end(outcome)?;
+    terminal::result(&lines, &surface, plain)?;
+    Ok(())
 }
 
-/// Imports Microsoft's BCPack decoder tables from `file` into the data
-/// folder, when it is the file Ravana's decoder is written against.
-///
-/// # Errors
-///
-/// Returns an error when no file is named, it cannot be read or kept, or
-/// it is not the file Ravana knows.
-fn bcpack(config: &Config, file: Option<&Path>) -> Result<()> {
-    let file = file.context("name the table file: ravana get bcpack FILE")?;
-    let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
-    let hash = sha256(&bytes);
-    ensure!(
-        hash == TABLES_SHA256,
-        "{} is not the BCPack table file Ravana knows ({} bytes, SHA-256 {hash}); not imported",
-        file.display(),
-        bytes.len()
-    );
-    let folder = config.data_dir();
-    config.create_dir(&folder)?;
-    let target = folder.join(TABLES_FILE);
-    let partial = target.with_extension("part");
-    std::fs::write(&partial, &bytes).with_context(|| format!("writing {}", partial.display()))?;
-    std::fs::rename(&partial, &target).with_context(|| format!("keeping {}", target.display()))?;
-    println!("BCPack decoder tables, from {}:", file.display());
-    println!(
-        "  {TABLES_FILE:<44} {:>6} KB  SHA-256 checked",
-        bytes.len() / 1024
-    );
-    println!("  in {}", folder.display());
-    Ok(())
+/// The folder downloads go into, each in a folder of its own.
+pub(crate) fn extras(config: &Config) -> PathBuf {
+    config.data_dir().join("redist")
 }
 
 /// The folder a download goes into, made if needed.
@@ -118,28 +200,380 @@ fn bcpack(config: &Config, file: Option<&Path>) -> Result<()> {
 ///
 /// Returns an error when the folder cannot be made.
 fn folder(config: &Config, name: &str) -> Result<PathBuf> {
-    let folder = config.data_dir().join("redist").join(name);
+    let folder = extras(config).join(name);
     config.create_dir(&folder)?;
     Ok(folder)
 }
 
-/// NVIDIA DLSS Super Resolution and Frame Generation through Streamline,
-/// taken file by file out of NVIDIA's release archive.
+/// `text`, plain.
+fn plain(text: impl Into<String>) -> Piece {
+    (Tone::Plain, text.into())
+}
+
+/// The quiet dot between facts on one line.
+fn dot() -> Piece {
+    (Tone::Quiet, String::from(" · "))
+}
+
+/// The header's rows of `source` going into `into`: where it comes from,
+/// where it goes, how it is checked and which PCs need it.
+fn header(source: &Source, into: &str) -> Vec<(&'static str, Vec<Piece>)> {
+    let mut rows = vec![
+        ("from", source.from.clone()),
+        ("into", vec![plain(into)]),
+        ("checks", vec![plain(source.checks)]),
+    ];
+    if let Some(needed) = source.needed {
+        rows.push(("needed", vec![plain(needed)]));
+    }
+    rows
+}
+
+/// The row of a file `size` bytes large that passed `check`.
+fn checked(name: &str, size: u64, check: Check) -> Row {
+    let check = match check {
+        Check::Signed(maker) => format!("signed by {}", maker.name),
+        Check::Hashed => String::from("known SHA-256"),
+    };
+    Row::item(
+        Mark::Done,
+        name,
+        &format!("{} · {check}", panel::bytes(size)),
+    )
+}
+
+/// The row of a file `size` bytes large refused for `why`.
+fn refused(name: &str, size: u64, why: &str) -> Row {
+    Row::item(
+        Mark::Failed,
+        name,
+        &format!("{} · {why}", panel::bytes(size)),
+    )
+}
+
+/// The row of a file `server` would not give, answering `status`.
+fn answered(name: &str, server: &str, status: u32) -> Row {
+    Row::item(Mark::Failed, name, &format!("{server} answered {status}"))
+}
+
+/// The row of a file the release does not have.
+fn missing(name: &str) -> Row {
+    Row::item(Mark::Info, name, "not in this release")
+}
+
+/// The row of a file not yet fetched.
+fn waiting(name: &str) -> Row {
+    Row::item(Mark::Waiting, name, "waiting")
+}
+
+/// The row of a file being fetched: `done` bytes of `size`, when known.
+fn busy(name: &str, done: u64, size: Option<u64>) -> Row {
+    let detail = size.map_or_else(
+        || format!("{} so far", panel::bytes(done)),
+        |size| progress::part(Unit::Bytes, done.min(size), size),
+    );
+    Row::item(Mark::Busy, name, &detail)
+}
+
+/// `row` as a download stopped by an error leaves it: the file being
+/// fetched failed, with how far it got; any other row as it was.
+fn stalled(row: Row) -> Row {
+    match row {
+        Row::Item {
+            mark: Mark::Busy,
+            text,
+            detail,
+        } => Row::item(Mark::Failed, &text, &detail),
+        row => row,
+    }
+}
+
+/// The left of the footer of a download that ended well: the files kept,
+/// then those the release does not have, or else the time it took.
+fn footer(kept: u64, skipped: u64, took: Duration) -> Vec<Piece> {
+    let last = if skipped > 0 {
+        format!("{} not in this release", panel::grouped(skipped))
+    } else {
+        panel::duration(took)
+    };
+    vec![
+        plain(panel::counted(kept, "file kept", "files kept")),
+        dot(),
+        plain(last),
+    ]
+}
+
+/// The ending of a download that went well: the files' `rows`, the
+/// footer of the `kept` and `skipped` files or the time it `took`, and
+/// `hint`.
+fn finished(rows: Vec<Row>, kept: u64, skipped: u64, took: Duration, hint: &str) -> Ending {
+    Ending::new(rows)
+        .footer(footer(kept, skipped, took))
+        .hint(hint)
+}
+
+/// The ending of a download `error` stopped: the files' `rows`, the one
+/// being fetched failed, then the stopped row with the error; the footer
+/// keeps the time and the count of errors, its hint that a key closes the
+/// window when `alone`.
+fn stopped(rows: Vec<Row>, error: &anyhow::Error, alone: bool) -> Ending {
+    Ending::new(rows.into_iter().map(stalled).collect())
+        .block(vec![crate::stopped::row(&format!("{error:#}"))])
+        .hint(if alone { KEY } else { "" })
+}
+
+/// A file refused by its checks: its row, and why, as an error.
+#[derive(Debug)]
+struct Refused {
+    /// Its row.
+    row: Row,
+    /// Why.
+    error: anyhow::Error,
+}
+
+/// A download on its live panel: the progress, its download stage, each
+/// file's row as it stands, the bytes fetched, the files kept and those
+/// the release does not have, and whether the maker's licence was saved.
+#[derive(Debug)]
+struct Panel {
+    /// The progress.
+    progress: Progress,
+    /// The download's stage.
+    stage: Arc<Stage>,
+    /// Each file's row.
+    rows: Vec<Row>,
+    /// The bytes fetched.
+    fetched: u64,
+    /// The files kept.
+    kept: u64,
+    /// The files the release does not have.
+    skipped: u64,
+    /// The maker every file is signed by.
+    maker: Maker,
+    /// What the hint says of the maker's licence once it is saved.
+    licence: &'static str,
+    /// Whether the maker's licence was saved.
+    saved: bool,
+    /// When the download began.
+    began: Instant,
+    /// Where the panel is drawn; a console shows the error that stops it.
+    surface: Surface,
+    /// Whether Ravana has its console to itself, which a key closes.
+    alone: bool,
+}
+
+impl Panel {
+    /// Starts the panel of `source` going into `into`, with a waiting row
+    /// for each of its files, on `surface`; a failure's hint says that a
+    /// key closes the window when `alone`.
+    fn start(source: &Source, into: &Path, surface: Surface, alone: bool) -> Self {
+        let progress = Progress::start(
+            source.words,
+            &source.context,
+            header(source, &shown_path(into)),
+            &[DOWNLOAD],
+            source.files.len(),
+            surface,
+        );
+        progress.hint(KEPT_ONCE);
+        let stage = progress.stage(0);
+        stage.tell_tenths();
+        stage.begin(0);
+        stage.open();
+        let rows: Vec<Row> = source.files.iter().map(|name| waiting(name)).collect();
+        for (index, row) in rows.iter().enumerate() {
+            progress.line(index).put(row.clone());
+        }
+        Self {
+            progress,
+            stage,
+            rows,
+            fetched: 0,
+            kept: 0,
+            skipped: 0,
+            maker: source.maker,
+            licence: source.licence,
+            saved: false,
+            began: Instant::now(),
+            surface,
+            alone,
+        }
+    }
+
+    /// Shows `row` for the file at `index`.
+    fn show(&mut self, index: usize, row: Row) {
+        self.progress.line(index).put(row.clone());
+        self.rows[index] = row;
+    }
+
+    /// Fetches `url`, the bytes `range` (first and last) only when given,
+    /// counting the bytes on the download's bar and, for `file`, on the row
+    /// of the file at its index, named, as a part of its size when known;
+    /// the row keeps how far it got when the request fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request fails.
+    fn fetch(
+        &mut self,
+        url: &str,
+        range: Option<(u64, u64)>,
+        file: Option<(usize, &str, Option<u64>)>,
+    ) -> Result<Response> {
+        let stage = Arc::clone(&self.stage);
+        let line = file.map(|(index, name, size)| {
+            let line = self.progress.line(index);
+            line.put(busy(name, 0, size));
+            line
+        });
+        let mut done = 0_u64;
+        let response = ravana_sys::net::get_with(url, range, &mut |count| {
+            stage.advance(count);
+            done += count;
+            if let (Some(line), Some((_, name, size))) = (&line, file) {
+                line.put(busy(name, done, size));
+            }
+        });
+        self.fetched += done;
+        if let Some((index, name, size)) = file {
+            self.rows[index] = busy(name, done, size);
+        }
+        response.map_err(Into::into)
+    }
+
+    /// Says that `more` bytes are still to fetch beyond those fetched, so
+    /// the download's bar fills towards the whole; said once, when the
+    /// whole is known.
+    fn plan(&self, more: u64) {
+        self.stage.grow(self.fetched + more);
+        self.stage.close();
+    }
+
+    /// Keeps `bytes` at `path` as the file at `index` once they pass their
+    /// checks, `pinned` the SHA-256 they must have when given.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file fails a check or cannot be kept.
+    fn keep(
+        &mut self,
+        index: usize,
+        path: &Path,
+        bytes: &[u8],
+        pinned: Option<&str>,
+    ) -> Result<()> {
+        match keep(path, bytes, pinned, self.maker) {
+            Ok(row) => {
+                self.show(index, row);
+                self.kept += 1;
+                Ok(())
+            }
+            Err(Refused { row, error }) => {
+                self.show(index, row);
+                Err(error)
+            }
+        }
+    }
+
+    /// Shows that the release does not have the file at `index`, `name`.
+    fn skip(&mut self, index: usize, name: &str) {
+        self.show(index, missing(name));
+        self.skipped += 1;
+    }
+
+    /// Writes the maker's licence, `bytes`, to `path`, for the last
+    /// frame's hint to say so.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the licence cannot be written.
+    fn save(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
+        self.saved = true;
+        Ok(())
+    }
+
+    /// Ends the panel as `outcome` says: the files' rows stay under the
+    /// download's bar, with the files kept and the time taken, and the
+    /// licence's hint when it was saved, or with the error that stopped
+    /// it. The rows and the footer as lines, for standard output.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that stopped the download, as [`Shown`] when the
+    /// panel showed it on a console.
+    fn end(self, outcome: Result<()>) -> Result<Vec<String>> {
+        let Self {
+            progress,
+            stage,
+            rows,
+            kept,
+            skipped,
+            licence,
+            saved,
+            began,
+            surface,
+            alone,
+            ..
+        } = self;
+        match outcome {
+            Ok(()) => {
+                stage.close();
+                stage.finish();
+                let hint = if saved { licence } else { "" };
+                Ok(progress.end(finished(rows, kept, skipped, began.elapsed(), hint)))
+            }
+            Err(error) => {
+                stage.fail();
+                progress.error(1);
+                let _ = progress.end(stopped(rows, &error, alone));
+                Err(if matches!(surface, Surface::Console { .. }) {
+                    anyhow::Error::new(Shown(error))
+                } else {
+                    error
+                })
+            }
+        }
+    }
+}
+
+/// DLSS through Streamline, as its panel words it.
+fn streamline_source() -> Source {
+    Source {
+        words: "get dlss",
+        context: String::from("NVIDIA DLSS through Streamline"),
+        from: vec![
+            plain("NVIDIA's GitHub"),
+            dot(),
+            plain(format!("Streamline {STREAMLINE_TAG}")),
+        ],
+        checks: "NVIDIA's signature on every file",
+        needed: None,
+        folder: format!("nvidia-streamline-{STREAMLINE_TAG}"),
+        files: Vec::from(STREAMLINE_FILES.map(String::from)),
+        maker: NVIDIA,
+        licence: "NVIDIA's licences are saved beside them",
+    }
+}
+
+/// Takes Streamline's DLSS files out of NVIDIA's release archive into
+/// `target`, with its licence, counting them on `panel`.
 ///
 /// # Errors
 ///
-/// Returns an error when the archive cannot be read or a file is not
-/// signed by NVIDIA.
-fn dlss(config: &Config) -> Result<()> {
-    let target = folder(config, &format!("nvidia-streamline-{STREAMLINE_TAG}"))?;
+/// Returns an error when the archive cannot be read or a file fails its
+/// checks.
+fn streamline(panel: &mut Panel, target: &Path) -> Result<()> {
     let url = format!(
         "https://github.com/NVIDIA-RTX/Streamline/releases/download/{STREAMLINE_TAG}/streamline-sdk-{STREAMLINE_TAG}.zip"
     );
-    println!("NVIDIA DLSS through Streamline {STREAMLINE_TAG}, from NVIDIA's GitHub:");
-    let total = ravana_sys::net::get(&url, Some((0, 0)))?.total;
+    let total = panel.fetch(&url, Some((0, 0)), None)?.total;
     ensure!(total > 0, "the release archive has no length");
     let tail_start = total.saturating_sub(TAIL);
-    let tail = fetch(&url, tail_start, total - 1)?;
+    let tail = part(
+        panel.fetch(&url, Some((tail_start, total - 1)), None)?,
+        tail_start,
+    )?;
     let (offset, size) = zip::directory_span(&tail)?;
     let directory = if offset >= tail_start {
         let start = usize::try_from(offset - tail_start)?;
@@ -147,94 +581,160 @@ fn dlss(config: &Config) -> Result<()> {
             .context("the archive directory is cut short")?
             .to_vec()
     } else {
-        fetch(&url, offset, offset + size - 1)?
+        part(
+            panel.fetch(&url, Some((offset, offset + size - 1)), None)?,
+            offset,
+        )?
     };
     let entries = zip::entries(&directory)?;
-    for wanted in STREAMLINE_FILES {
-        let entry = entries
-            .iter()
-            .find(|entry| entry.name.ends_with(&format!("bin/x64/{wanted}")))
-            .with_context(|| format!("the archive holds no {wanted}"))?;
-        let last = (entry.header + zip::span_of(entry)).min(total) - 1;
-        let bytes = zip::unpack(entry, &fetch(&url, entry.header, last)?)?;
-        keep(&target.join(wanted), &bytes, None, "NVIDIA")?;
+    let mut wanted = Vec::with_capacity(STREAMLINE_FILES.len());
+    for name in STREAMLINE_FILES {
+        wanted.push(
+            entries
+                .iter()
+                .find(|entry| entry.name.ends_with(&format!("bin/x64/{name}")))
+                .with_context(|| format!("the archive holds no {name}"))?,
+        );
     }
-    if let Some(license) = entries.iter().find(|entry| {
+    let licence = entries.iter().find(|entry| {
         entry.name.to_ascii_lowercase().ends_with("license.txt") && !entry.name.contains("bin/")
-    }) {
-        let last = (license.header + zip::span_of(license)).min(total) - 1;
-        let bytes = zip::unpack(license, &fetch(&url, license.header, last)?)?;
-        std::fs::write(target.join("nvidia-streamline-license.txt"), bytes)?;
+    });
+    let last = |entry: &zip::Entry| (entry.header + zip::span_of(entry)).min(total) - 1;
+    panel.plan(
+        wanted
+            .iter()
+            .copied()
+            .chain(licence)
+            .map(|entry| last(entry) + 1 - entry.header)
+            .sum(),
+    );
+    for (index, (entry, name)) in wanted.iter().zip(STREAMLINE_FILES).enumerate() {
+        let end = last(entry);
+        let file = Some((index, name, Some(end + 1 - entry.header)));
+        let piece = part(
+            panel.fetch(&url, Some((entry.header, end)), file)?,
+            entry.header,
+        )?;
+        let bytes = zip::unpack(entry, &piece)?;
+        panel.keep(index, &target.join(name), &bytes, None)?;
     }
-    println!("  in {}", target.display());
-    println!("  NVIDIA's licences are saved beside the files; read them before use.");
+    if let Some(licence) = licence {
+        let piece = part(
+            panel.fetch(&url, Some((licence.header, last(licence))), None)?,
+            licence.header,
+        )?;
+        panel.save(
+            &target.join("nvidia-streamline-license.txt"),
+            &zip::unpack(licence, &piece)?,
+        )?;
+    }
     Ok(())
 }
 
-/// AMD FSR 3.1 upscaling and frame generation from AMD's FidelityFX SDK.
+/// FSR from the FidelityFX SDK, as its panel words it.
+fn fidelityfx_source() -> Source {
+    Source {
+        words: "get fsr",
+        context: String::from("AMD FSR 3.1"),
+        from: vec![
+            plain("AMD's GitHub"),
+            dot(),
+            plain(format!("FidelityFX SDK {FIDELITYFX_TAG}")),
+        ],
+        checks: "known SHA-256 hashes and AMD's signature",
+        needed: None,
+        folder: format!("amd-fidelityfx-{FIDELITYFX_TAG}"),
+        files: Vec::from(FIDELITYFX_FILES.map(|(name, _)| String::from(name))),
+        maker: AMD,
+        licence: "AMD's licence is saved beside them",
+    }
+}
+
+/// Fetches the FidelityFX files into `target`, with AMD's licence,
+/// counting them on `panel`; a file AMD vouches for by signature alone may
+/// be missing from the release.
 ///
 /// # Errors
 ///
 /// Returns an error when a file fails to download or its checks.
-fn fsr(config: &Config) -> Result<()> {
-    let target = folder(config, &format!("amd-fidelityfx-{FIDELITYFX_TAG}"))?;
+fn fidelityfx(panel: &mut Panel, target: &Path) -> Result<()> {
     let base = format!(
         "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/{FIDELITYFX_TAG}/Kits/FidelityFX"
     );
-    println!("AMD FSR 3.1 (FidelityFX SDK {FIDELITYFX_TAG}), from AMD's GitHub:");
-    for (name, pinned) in FIDELITYFX_FILES {
-        let response = ravana_sys::net::get(&format!("{base}/signedbin/{name}"), None)?;
+    for (index, (name, pinned)) in FIDELITYFX_FILES.into_iter().enumerate() {
+        let file = Some((index, name, None));
+        let response = panel.fetch(&format!("{base}/signedbin/{name}"), None, file)?;
         if response.status != 200 {
             if pinned.is_none() {
-                println!("  {name}: not in this release, skipped");
+                panel.skip(index, name);
                 continue;
             }
+            panel.show(index, answered(name, "the server", response.status));
             bail!("{name}: the server answered {}", response.status);
         }
-        keep(
-            &target.join(name),
-            &response.body,
-            pinned,
-            "Advanced Micro Devices",
-        )?;
+        panel.keep(index, &target.join(name), &response.body, pinned)?;
     }
-    let license = ravana_sys::net::get(&format!("{base}/docs/license.md"), None)?;
-    if license.status == 200 {
-        std::fs::write(target.join("amd-fidelityfx-license.md"), license.body)?;
+    let licence = panel.fetch(&format!("{base}/docs/license.md"), None, None)?;
+    if licence.status == 200 {
+        panel.save(&target.join("amd-fidelityfx-license.md"), &licence.body)?;
     }
-    println!("  in {}", target.display());
-    println!("  AMD's licence is saved beside the files; read it before use.");
     Ok(())
 }
 
+/// The name of the Agility runtime's package on nuget.org.
+fn agility_package() -> String {
+    format!("microsoft.direct3d.d3d12.{AGILITY_VERSION}.nupkg")
+}
+
+/// The Direct3D 12 Agility runtime, as its panel words it.
+fn agility_source() -> Source {
+    Source {
+        words: "get d3d12",
+        context: format!("Direct3D 12 Agility {AGILITY_VERSION}"),
+        from: vec![
+            plain("nuget.org"),
+            dot(),
+            plain(format!("Microsoft.Direct3D.D3D12 {AGILITY_VERSION}")),
+        ],
+        checks: "known SHA-256 hashes and Microsoft's signature",
+        needed: Some("only where Windows' own Direct3D 12 is older; Windows 11 has a current one"),
+        folder: format!("d3d12-agility-{AGILITY_VERSION}"),
+        files: vec![agility_package(), String::from("D3D12Core.dll")],
+        maker: MICROSOFT,
+        licence: "Microsoft's licence is saved beside it",
+    }
+}
+
 /// Microsoft's Direct3D 12 Agility runtime, for Windows builds whose own
-/// Direct3D 12 is older than the shader model Ravana's shaders need.
+/// Direct3D 12 is older than the shader model Ravana's shaders need: the
+/// package fetched and checked, and its runtime and licence kept in
+/// `target`, counted on `panel`.
 ///
 /// # Errors
 ///
 /// Returns an error when the package or the runtime fails its checks.
-fn agility(config: &Config) -> Result<()> {
-    let target = folder(config, &format!("d3d12-agility-{AGILITY_VERSION}"))?;
+fn agility(panel: &mut Panel, target: &Path) -> Result<()> {
+    let name = agility_package();
     let url = format!(
-        "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/{AGILITY_VERSION}/microsoft.direct3d.d3d12.{AGILITY_VERSION}.nupkg"
+        "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/{AGILITY_VERSION}/{name}"
     );
-    println!("Microsoft's Direct3D 12 runtime {AGILITY_VERSION}, from nuget.org:");
-    let response = ravana_sys::net::get(&url, None)?;
-    ensure!(
-        response.status == 200,
-        "nuget.org answered {}",
-        response.status
-    );
+    let response = panel.fetch(&url, None, Some((0, name.as_str(), None)))?;
+    if response.status != 200 {
+        panel.show(0, answered(&name, "nuget.org", response.status));
+        bail!("nuget.org answered {}", response.status);
+    }
     let package = response.body;
-    ensure!(
-        sha256(&package) == AGILITY_PACKAGE,
-        "the package is not the one Ravana knows"
-    );
-    let (offset, size) = zip::directory_span(&package[package.len().saturating_sub(65_536)..])
+    let size = u64::try_from(package.len())?;
+    if sha256(&package) != AGILITY_PACKAGE {
+        panel.show(0, refused(&name, size, "not the package Ravana knows"));
+        bail!("the package is not the one Ravana knows");
+    }
+    panel.show(0, checked(&name, size, Check::Hashed));
+    let (offset, span) = zip::directory_span(&package[package.len().saturating_sub(65_536)..])
         .or_else(|_| zip::directory_span(&package))?;
     let start = usize::try_from(offset)?;
     let directory = package
-        .get(start..start + usize::try_from(size)?)
+        .get(start..start + usize::try_from(span)?)
         .context("the package directory is cut short")?;
     let entries = zip::entries(directory)?;
     let take = |name: &str| -> Result<Vec<u8>> {
@@ -246,29 +746,104 @@ fn agility(config: &Config) -> Result<()> {
         zip::unpack(entry, package.get(header..).context("a damaged package")?)
     };
     let core = take("build/native/bin/x64/D3D12Core.dll")?;
-    keep(
-        &target.join("D3D12Core.dll"),
-        &core,
-        Some(AGILITY_CORE),
-        "Microsoft",
-    )?;
-    if let Ok(license) = take("LICENSE.txt") {
-        std::fs::write(target.join("microsoft-d3d12-license.txt"), license)?;
+    panel.keep(1, &target.join("D3D12Core.dll"), &core, Some(AGILITY_CORE))?;
+    if let Ok(licence) = take("LICENSE.txt") {
+        panel.save(&target.join("microsoft-d3d12-license.txt"), &licence)?;
     }
-    println!("  in {}", target.display());
-    println!(
-        "  Only needed where Windows' own Direct3D 12 is older; Windows 11 has a current one."
-    );
     Ok(())
 }
 
-/// Fetches bytes `first..=last` of `url`.
+/// Imports Microsoft's BCPack decoder tables from `file` into the data
+/// folder when it is the file Ravana's decoder is written against, and
+/// prints the sheet that says so on standard output; a file refused is told
+/// on standard error, as a sheet on a console whose hint says that a key
+/// closes the window when `alone`. `plain` asks for lines.
+///
+/// # Errors
+///
+/// Returns an error when no file is named, it cannot be read or kept, or
+/// it is not the file Ravana knows, as [`Shown`] when its sheet told it.
+fn bcpack(config: &Config, file: Option<&Path>, plain: bool, alone: bool) -> Result<()> {
+    let file = file.context("name the table file: ravana get bcpack FILE")?;
+    let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let size = u64::try_from(bytes.len())?;
+    let hash = sha256(&bytes);
+    if hash != TABLES_SHA256 {
+        let error = anyhow!(
+            "{} is not the BCPack table file Ravana knows ({} bytes, SHA-256 {hash}); not \
+             imported",
+            file.display(),
+            panel::grouped(size)
+        );
+        let name = file
+            .file_name()
+            .map_or_else(String::new, |name| panel::clean(&name.to_string_lossy()));
+        let sheet = refusal(&shown_path(file), &name, size, alone);
+        if matches!(
+            terminal::surface(Stream::Error, plain),
+            Surface::Console { .. }
+        ) && terminal::print(&sheet, Stream::Error, plain).is_ok()
+        {
+            return Err(anyhow::Error::new(Shown(error)));
+        }
+        return Err(error);
+    }
+    let folder = config.data_dir();
+    config.create_dir(&folder)?;
+    let target = folder.join(TABLES_FILE);
+    let partial = target.with_extension("part");
+    std::fs::write(&partial, &bytes).with_context(|| format!("writing {}", partial.display()))?;
+    std::fs::rename(&partial, &target).with_context(|| format!("keeping {}", target.display()))?;
+    terminal::print(
+        &imported(&shown_path(file), &shown_path(&folder), size),
+        Stream::Output,
+        plain,
+    )?;
+    Ok(())
+}
+
+/// The sheet of BCPack tables `size` bytes large imported from `from` into
+/// `into`.
+fn imported(from: &str, into: &str, size: u64) -> Sheet {
+    Sheet::new("get bcpack")
+        .context(TABLES)
+        .label("from", vec![plain(from)])
+        .label("into", vec![plain(into)])
+        .label("checks", vec![plain(TABLES_CHECK)])
+        .block(vec![checked(TABLES_FILE, size, Check::Hashed)])
+        .footer(
+            vec![plain("1 file imported")],
+            "the game's streamed textures need it",
+        )
+}
+
+/// The sheet of a file `from`, named `name` and `size` bytes large, that
+/// is not the BCPack tables Ravana knows; its hint gives the tables' size,
+/// or says that a key closes the window when `alone`.
+fn refusal(from: &str, name: &str, size: u64, alone: bool) -> Sheet {
+    let hint = if alone {
+        String::from(KEY)
+    } else {
+        format!(
+            "the tables are a {} file",
+            panel::bytes(u64::try_from(TABLES_BYTES).unwrap_or(u64::MAX))
+        )
+    };
+    Sheet::new("get bcpack")
+        .context(TABLES)
+        .label("from", vec![plain(from)])
+        .label("checks", vec![plain(TABLES_CHECK)])
+        .block(vec![refused(name, size, "not the tables Ravana knows")])
+        .footer(vec![plain("nothing imported")], &hint)
+}
+
+/// The body of `response` to a request for the bytes from `first`, when
+/// the server answered with that part.
 ///
 /// # Errors
 ///
 /// Returns an error when the server does not answer with that part.
-fn fetch(url: &str, first: u64, last: u64) -> Result<Vec<u8>> {
-    let response = ravana_sys::net::get(url, Some((first, last)))?;
+fn part(response: Response, first: u64) -> Result<Vec<u8>> {
     ensure!(
         response.status == 206 || (response.status == 200 && first == 0),
         "the server answered {} to a part request",
@@ -277,48 +852,61 @@ fn fetch(url: &str, first: u64, last: u64) -> Result<Vec<u8>> {
     Ok(response.body)
 }
 
-/// Writes `bytes` to `path` after checking them: against `pinned` when
-/// given, then the written file's signature against `maker`. A file that
-/// fails is not kept.
+/// Checks `bytes` and writes them to `path`: against `pinned` when given,
+/// then the written file's signature against `maker`'s. A file that fails
+/// is not kept. Its row when kept.
 ///
 /// # Errors
 ///
-/// Returns an error when a check fails or the file cannot be written.
-fn keep(path: &Path, bytes: &[u8], pinned: Option<&str>, maker: &str) -> Result<()> {
+/// Returns its row, refused, and why when a check fails or the file
+/// cannot be written.
+fn keep(path: &Path, bytes: &[u8], pinned: Option<&str>, maker: Maker) -> Result<Row, Refused> {
     let name = path
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let refuse = |why: &str, error: anyhow::Error| Refused {
+        row: refused(&name, size, why),
+        error,
+    };
     let hash = sha256(bytes);
-    if let Some(pinned) = pinned {
-        ensure!(
-            hash == pinned,
-            "{name} is not the file Ravana knows (SHA-256 {hash}); not kept"
-        );
+    if pinned.is_some_and(|pinned| hash != pinned) {
+        return Err(refuse(
+            "not the file Ravana knows",
+            anyhow!("{name} is not the file Ravana knows (SHA-256 {hash}); not kept"),
+        ));
     }
     let partial = path.with_extension("part");
-    std::fs::write(&partial, bytes).with_context(|| format!("writing {}", partial.display()))?;
+    if let Err(error) = std::fs::write(&partial, bytes) {
+        return Err(refuse(
+            "not written",
+            anyhow::Error::new(error).context(format!("writing {}", partial.display())),
+        ));
+    }
     let mut wide: Vec<u16> = partial.as_os_str().encode_wide().collect();
     wide.push(0);
     let signer = ravana_sys::trust::signer(&wide);
     if !signer
         .as_deref()
-        .is_some_and(|signer| signer.contains(maker))
+        .is_some_and(|signer| signer.contains(maker.signer))
     {
         let _ = std::fs::remove_file(&partial);
-        bail!(
-            "{name} is not validly signed by {maker} ({}); not kept",
-            signer.unwrap_or_else(|| String::from("no valid signature"))
-        );
+        return Err(refuse(
+            &format!("not signed by {}", maker.name),
+            anyhow!(
+                "{name} is not validly signed by {} ({}); not kept",
+                maker.signer,
+                signer.unwrap_or_else(|| String::from("no valid signature"))
+            ),
+        ));
     }
-    std::fs::rename(&partial, path).with_context(|| format!("keeping {}", path.display()))?;
-    let kib = f64::from(u32::try_from(bytes.len() / 1024).unwrap_or(u32::MAX));
-    let size = if kib < 1024.0 {
-        format!("{kib:.0} KB")
-    } else {
-        format!("{:.1} MB", kib / 1024.0)
-    };
-    println!("  {name:<44} {size:>9}  signed by {maker}");
-    Ok(())
+    if let Err(error) = std::fs::rename(&partial, path) {
+        return Err(refuse(
+            "not written",
+            anyhow::Error::new(error).context(format!("keeping {}", path.display())),
+        ));
+    }
+    Ok(checked(&name, size, Check::Signed(maker)))
 }
 
 /// The upper-case hex SHA-256 of `bytes`.
@@ -332,15 +920,407 @@ fn sha256(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::sha256;
+pub(crate) mod tests {
+    use std::time::Duration;
 
-    /// Hashes print as upper-case hex.
+    use ravana_core::panel::{
+        self, COLOURED, Glyphs, Mark, NARROWEST, PLAIN, Piece, Tone, square_glyph, stray_glyphs,
+        visible_width,
+    };
+    use ravana_core::progress::Ending;
+    use ravana_core::sheet::{Row, Sheet};
+    use ravana_formats::bcpack::TABLES_BYTES;
+
+    use super::{
+        AMD, Check, KEY, MICROSOFT, NVIDIA, Source, agility_source, answered, busy, checked,
+        fidelityfx_source, finished, footer, header, imported, missing, refusal, refused, sha256,
+        stalled, stopped, streamline_source, waiting,
+    };
+    use crate::guard::WIDEST;
+
+    /// The frame `ravana get dlss` leaves, as the mockup draws it: 80 columns
+    /// wide, without colour, in the square set.
+    const DLSS: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
+│ RAVANA 1.0.0 · get dlss                       NVIDIA DLSS through Streamline │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ from      NVIDIA's GitHub · Streamline v2.14.16                              │
+│ into      %LOCALAPPDATA%\Ravana\data\redist\nvidia-streamline-v2.14.16       │
+│ checks    NVIDIA's signature on every file                                   │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ download    ══════════════════════ 67.4 MiB in 1:12                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ sl.interposer.dll                             612.0 KiB · signed by NVIDIA │
+│ √ sl.common.dll                                   5.6 MiB · signed by NVIDIA │
+│ √ sl.dlss.dll                                   740.5 KiB · signed by NVIDIA │
+│ √ sl.dlss_g.dll                                   1.4 MiB · signed by NVIDIA │
+│ √ sl.reflex.dll                                 389.0 KiB · signed by NVIDIA │
+│ √ sl.pcl.dll                                    361.5 KiB · signed by NVIDIA │
+│ √ nvngx_dlss.dll                                 56.2 MiB · signed by NVIDIA │
+│ √ nvngx_dlssg.dll                                 2.2 MiB · signed by NVIDIA │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 8 files kept · 1:12                  NVIDIA's licences are saved beside them │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+└──────────────────────────────────────────────────────────────────────────────┘";
+
+    /// The frame `ravana get fsr` leaves, as the mockup draws it.
+    const FSR: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
+│ RAVANA 1.0.0 · get fsr                                           AMD FSR 3.1 │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ from      AMD's GitHub · FidelityFX SDK v2.4.0                               │
+│ into      %LOCALAPPDATA%\Ravana\data\redist\amd-fidelityfx-v2.4.0            │
+│ checks    known SHA-256 hashes and AMD's signature                           │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ download    ══════════════════════ 6.6 MiB in 4.1 s                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ amd_fidelityfx_loader_dx12.dll                     1.2 MiB · signed by AMD │
+│ √ amd_fidelityfx_framegeneration_dx12.dll            5.4 MiB · signed by AMD │
+│ » amd_fidelityfx_upscaler_dx12.dll                       not in this release │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 2 files kept · 1 not in this release      AMD's licence is saved beside them │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+└──────────────────────────────────────────────────────────────────────────────┘";
+
+    /// The frame `ravana get d3d12` leaves, as the mockup draws it.
+    const D3D12: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
+│ RAVANA 1.0.0 · get d3d12                         Direct3D 12 Agility 1.614.1 │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ from      nuget.org · Microsoft.Direct3D.D3D12 1.614.1                       │
+│ into      %LOCALAPPDATA%\Ravana\data\redist\d3d12-agility-1.614.1            │
+│ checks    known SHA-256 hashes and Microsoft's signature                     │
+│ needed    only where Windows' own Direct3D 12 is older; Windows 11 has a     │
+│           current one                                                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ download    ══════════════════════ 3.0 MiB in 1.2 s                        │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ √ microsoft.direct3d.d3d12.1.614.1.nupkg             3.0 MiB · known SHA-256 │
+│ √ D3D12Core.dll                                4.9 MiB · signed by Microsoft │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ 1 file kept · 1.2 s                   Microsoft's licence is saved beside it │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+└──────────────────────────────────────────────────────────────────────────────┘";
+
+    /// The sheet of a file that is not the BCPack tables, as the mockup
+    /// draws it.
+    const REFUSED: &str = r"┌──────────────────────────────────────────────────────────────────────────────┐
+│ RAVANA 1.0.0 · get bcpack                              BCPack decoder tables │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ from      D:\Files\x.bin                                                     │
+│ checks    its known SHA-256 hash                                             │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ × x.bin                                4.0 KiB · not the tables Ravana knows │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ nothing imported                              the tables are a 76.2 KiB file │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Released under GPL-3.0 license                      Made with ♥ in Sri Lanka │
+└──────────────────────────────────────────────────────────────────────────────┘";
+
+    /// `tenths` tenths of a kibibyte, in bytes.
+    fn kib(tenths: u64) -> u64 {
+        tenths * 1024 / 10
+    }
+
+    /// `tenths` tenths of a mebibyte, in bytes.
+    fn mib(tenths: u64) -> u64 {
+        tenths * (1 << 20) / 10
+    }
+
+    /// The text of `pieces`, without their tones.
+    fn text(pieces: Vec<Piece>) -> String {
+        pieces.into_iter().map(|(_, text)| text).collect()
+    }
+
+    /// The frame a download leaves, put together as its panel's last frame
+    /// is: the title and header of `source` going into `into`, the
+    /// download's row saying `download`, the files' `rows`, and the footer
+    /// `left` with the licence's hint.
+    fn frame(
+        source: &Source,
+        into: &str,
+        download: &str,
+        rows: Vec<Row>,
+        left: Vec<Piece>,
+    ) -> Sheet {
+        let mut sheet = Sheet::new(source.words).context(&source.context);
+        for (label, value) in header(source, into) {
+            sheet = sheet.label(label, value);
+        }
+        sheet
+            .block(vec![Row::gauge(
+                Mark::Done,
+                "download",
+                1.0,
+                vec![(Tone::Plain, download.to_owned())],
+            )])
+            .block(rows)
+            .footer(left, source.licence)
+    }
+
+    /// `sheet` drawn 80 columns wide without colour, in the square set,
+    /// every glyph one every console font has; and every line as wide as
+    /// the frame at every width it takes, coloured or not.
+    fn square(sheet: &Sheet) -> String {
+        for width in NARROWEST..=WIDEST {
+            for palette in [&COLOURED, &PLAIN] {
+                for line in sheet.framed(width + 1, palette) {
+                    assert_eq!(visible_width(&line), width, "{width}: {line}");
+                }
+            }
+        }
+        let lines: Vec<String> = sheet
+            .framed(81, &PLAIN)
+            .iter()
+            .map(|line| Glyphs::Square.draw(line))
+            .collect();
+        for line in &lines {
+            assert!(line.chars().all(square_glyph), "{line}");
+        }
+        lines.join("\n")
+    }
+
+    /// Rows say each file's size and how it was checked, signed by its
+    /// maker or by a SHA-256 Ravana knows; a file the release does not have
+    /// is news, not a failure; a file being fetched says how far it got;
+    /// the footer counts the files kept, then those skipped or the time
+    /// taken.
     #[test]
-    fn hashes() {
+    fn rows_word_files() {
+        assert_eq!(
+            checked("sl.interposer.dll", kib(6_120), Check::Signed(NVIDIA)),
+            Row::item(
+                Mark::Done,
+                "sl.interposer.dll",
+                "612.0 KiB · signed by NVIDIA"
+            )
+        );
+        assert_eq!(
+            checked(
+                "amd_fidelityfx_loader_dx12.dll",
+                mib(12),
+                Check::Signed(AMD)
+            ),
+            Row::item(
+                Mark::Done,
+                "amd_fidelityfx_loader_dx12.dll",
+                "1.2 MiB · signed by AMD"
+            )
+        );
+        assert_eq!(
+            checked("D3D12Core.dll", mib(49), Check::Signed(MICROSOFT)),
+            Row::item(Mark::Done, "D3D12Core.dll", "4.9 MiB · signed by Microsoft")
+        );
+        assert_eq!(
+            checked("package.nupkg", mib(30), Check::Hashed),
+            Row::item(Mark::Done, "package.nupkg", "3.0 MiB · known SHA-256")
+        );
+        assert_eq!(
+            missing("amd_fidelityfx_upscaler_dx12.dll"),
+            Row::item(
+                Mark::Info,
+                "amd_fidelityfx_upscaler_dx12.dll",
+                "not in this release"
+            )
+        );
+        assert_eq!(
+            refused("x.bin", 4_096, "not the tables Ravana knows"),
+            Row::item(
+                Mark::Failed,
+                "x.bin",
+                "4.0 KiB · not the tables Ravana knows"
+            )
+        );
+        assert_eq!(
+            answered("loader.dll", "the server", 404),
+            Row::item(Mark::Failed, "loader.dll", "the server answered 404")
+        );
+        assert_eq!(
+            waiting("nvngx_dlssg.dll"),
+            Row::item(Mark::Waiting, "nvngx_dlssg.dll", "waiting")
+        );
+        assert_eq!(
+            busy("nvngx_dlss.dll", mib(219), Some(mib(562))),
+            Row::item(Mark::Busy, "nvngx_dlss.dll", "21.9 of 56.2 MiB")
+        );
+        assert_eq!(
+            busy("loader.dll", mib(12), None),
+            Row::item(Mark::Busy, "loader.dll", "1.2 MiB so far")
+        );
+        assert_eq!(
+            text(footer(8, 0, Duration::from_secs(72))),
+            "8 files kept · 1:12"
+        );
+        assert_eq!(
+            text(footer(2, 1, Duration::from_millis(4_100))),
+            "2 files kept · 1 not in this release"
+        );
+        assert_eq!(
+            text(footer(1, 0, Duration::from_millis(1_200))),
+            "1 file kept · 1.2 s"
+        );
         assert_eq!(
             sha256(b"abc"),
             "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
         );
+        assert_eq!(stray_glyphs(include_str!("get.rs")), Vec::<char>::new());
+    }
+
+    /// A download that went well ends with its rows and footer and the
+    /// licence's hint; one an error stopped marks the file it was fetching
+    /// failed with how far it got, leaves the others as they were, and adds
+    /// the stopped row with the error, its hint saying that a key closes
+    /// the window when Ravana has its console to itself.
+    #[test]
+    fn failures_mark_rows() {
+        let rows = vec![
+            checked("sl.interposer.dll", kib(6_120), Check::Signed(NVIDIA)),
+            busy("nvngx_dlss.dll", mib(219), Some(mib(562))),
+            waiting("nvngx_dlssg.dll"),
+        ];
+        assert_eq!(
+            finished(
+                rows.clone(),
+                1,
+                0,
+                Duration::from_secs(72),
+                "NVIDIA's licences are saved beside them"
+            ),
+            Ending::new(rows.clone())
+                .footer(footer(1, 0, Duration::from_secs(72)))
+                .hint("NVIDIA's licences are saved beside them")
+        );
+        let error = anyhow::anyhow!("the server answered 503 to a part request");
+        let marked = vec![
+            rows[0].clone(),
+            Row::item(Mark::Failed, "nvngx_dlss.dll", "21.9 of 56.2 MiB"),
+            rows[2].clone(),
+        ];
+        let stopped_row = Row::status(
+            Mark::Failed,
+            "stopped",
+            vec![(
+                Tone::Plain,
+                String::from("the server answered 503 to a part request"),
+            )],
+        );
+        assert_eq!(
+            stopped(rows.clone(), &error, false),
+            Ending::new(marked.clone()).block(vec![stopped_row.clone()])
+        );
+        assert_eq!(
+            stopped(rows, &error, true),
+            Ending::new(marked).block(vec![stopped_row]).hint(KEY)
+        );
+        assert_eq!(stalled(waiting("a.dll")), waiting("a.dll"));
+    }
+
+    /// The README shows the BCPack tables imported exactly as the sheet is
+    /// drawn, for a file of the tables' 77,982 bytes, which reads 76.2 KiB:
+    /// 80 columns wide and without colour; a file that is not the tables is
+    /// refused as the mockup has it, the title failed, and its hint says
+    /// that a key closes the window when Ravana has its console to itself.
+    #[test]
+    fn readme_shows_get_bcpack() {
+        let size = u64::try_from(TABLES_BYTES).unwrap();
+        assert_eq!(size, 77_982);
+        assert_eq!(panel::bytes(size), "76.2 KiB");
+        let sheet = imported(
+            r"D:\Files\bcpack-tables.bin",
+            r"%LOCALAPPDATA%\Ravana\data",
+            size,
+        );
+        let block = sheet.framed(81, &PLAIN).join("\n");
+        let readme = include_str!("../../../README.md").replace("\r\n", "\n");
+        assert!(
+            readme.contains(&block),
+            "README.md should show the import as drawn:\n{block}"
+        );
+        assert_eq!(
+            sheet.lines().last().map(String::as_str),
+            Some("1 file imported  the game's streamed textures need it")
+        );
+        let refused = refusal(r"D:\Files\x.bin", "x.bin", 4_096, false);
+        assert_eq!(refused.worst(), Mark::Failed);
+        assert!(refused.framed(81, &COLOURED)[1].contains("\x1b[31mget bcpack"));
+        assert_eq!(square(&refused), REFUSED);
+        assert_eq!(
+            refusal(r"D:\Files\x.bin", "x.bin", 4_096, true)
+                .lines()
+                .last()
+                .map(String::as_str),
+            Some(format!("nothing imported  {KEY}").as_str())
+        );
+    }
+
+    /// The frames dlss, fsr and d3d12 leave are drawn as their mockups
+    /// have them, every line as wide as the frame at every width; the
+    /// README's dlss sample waits for one real download's sizes.
+    #[test]
+    fn draws_downloads() {
+        let into = |name: &str| format!(r"%LOCALAPPDATA%\Ravana\data\redist\{name}");
+        let nvidia = |name: &str, bytes: u64| checked(name, bytes, Check::Signed(NVIDIA));
+        let streamline = streamline_source();
+        assert_eq!(streamline.files.len(), 8);
+        let dlss = frame(
+            &streamline,
+            &into(&streamline.folder),
+            "67.4 MiB in 1:12",
+            vec![
+                nvidia("sl.interposer.dll", kib(6_120)),
+                nvidia("sl.common.dll", mib(56)),
+                nvidia("sl.dlss.dll", kib(7_405)),
+                nvidia("sl.dlss_g.dll", mib(14)),
+                nvidia("sl.reflex.dll", kib(3_890)),
+                nvidia("sl.pcl.dll", kib(3_615)),
+                nvidia("nvngx_dlss.dll", mib(562)),
+                nvidia("nvngx_dlssg.dll", mib(22)),
+            ],
+            footer(8, 0, Duration::from_secs(72)),
+        );
+        assert_eq!(square(&dlss), DLSS);
+        let amd = |name: &str, bytes: u64| checked(name, bytes, Check::Signed(AMD));
+        let fidelityfx = fidelityfx_source();
+        let fsr = frame(
+            &fidelityfx,
+            &into(&fidelityfx.folder),
+            "6.6 MiB in 4.1 s",
+            vec![
+                amd(&fidelityfx.files[0], mib(12)),
+                amd(&fidelityfx.files[1], mib(54)),
+                missing(&fidelityfx.files[2]),
+            ],
+            footer(2, 1, Duration::from_millis(4_100)),
+        );
+        assert_eq!(square(&fsr), FSR);
+        let agility = agility_source();
+        let d3d12 = frame(
+            &agility,
+            &into(&agility.folder),
+            "3.0 MiB in 1.2 s",
+            vec![
+                checked(&agility.files[0], mib(30), Check::Hashed),
+                checked(&agility.files[1], mib(49), Check::Signed(MICROSOFT)),
+            ],
+            footer(1, 0, Duration::from_millis(1_200)),
+        );
+        assert_eq!(square(&d3d12), D3D12);
+        assert_eq!(
+            d3d12.lines()[0],
+            "RAVANA 1.0.0 · get d3d12 · Direct3D 12 Agility 1.614.1"
+        );
+    }
+
+    /// The BCPack tables imported and a file refused, for the guard over
+    /// every view.
+    pub(crate) fn samples() -> Vec<Sheet> {
+        vec![
+            imported(
+                r"D:\Files\bcpack-tables.bin",
+                r"%LOCALAPPDATA%\Ravana\data",
+                u64::try_from(TABLES_BYTES).unwrap(),
+            ),
+            refusal(r"D:\Files\x.bin", "x.bin", 4_096, true),
+        ]
     }
 }

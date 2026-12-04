@@ -1,0 +1,367 @@
+//! The output's tests: the spec's placement, frame meter and caption
+//! cases, each with values of its own.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use super::caption::{self, caption};
+use super::costs::{self, Cost, Taken};
+use super::fit::{Place, fit, whole};
+use super::formats::{self, Plane, swap_family, swap_format, view_format};
+use super::hold::{Hold, LONGEST};
+use super::meter::{Figures, Meter};
+use super::pacing::{Pacing, pacing};
+use super::plan::{CANNOT_PRESENT, Composer, Given, Overlay, Path, plan};
+
+/// Spec 04 3.11.5: a picture is scaled to the largest size of its shape
+/// the screen holds, rounded, centred with integer halves; a picture with
+/// a side of 0 takes the whole screen; a side never falls below 1; only a
+/// picture of the screen's size at the corner is shown whole.
+#[test]
+fn fits_pictures_into_screens() {
+    let wider = fit((1600, 900), (2560, 1600));
+    assert_eq!(
+        wider,
+        Place {
+            left: 0,
+            top: 80,
+            width: 2560,
+            height: 1440
+        }
+    );
+    assert!(!whole((1600, 900), (2560, 1600), wider));
+    let taller = fit((600, 800), (1000, 500));
+    assert_eq!(
+        taller,
+        Place {
+            left: 312,
+            top: 0,
+            width: 375,
+            height: 500
+        }
+    );
+    let thin = fit((900, 270), (90, 90));
+    assert_eq!((thin.width, thin.height, thin.top), (90, 27, 31));
+    let sliver = fit((5000, 1), (50, 50));
+    assert_eq!((sliver.width, sliver.height), (50, 1));
+    let empty = fit((0, 720), (1280, 720));
+    assert_eq!(
+        empty,
+        Place {
+            left: 0,
+            top: 0,
+            width: 1280,
+            height: 720
+        }
+    );
+    let same = fit((1280, 720), (1280, 720));
+    assert!(whole((1280, 720), (1280, 720), same));
+}
+
+/// Spec 04 3.11.7 and spec 03 3.16: each present after the first keeps
+/// the milliseconds since the one before; a second after it began the
+/// meter gives the count, median, 95th and 99th percentiles at index
+/// round((n - 1) q) of the sorted intervals, the longest, and the frames
+/// over 50 and 100 ms, with the frames a second and the milliseconds a
+/// frame, then starts again.
+#[test]
+fn meters_a_second_of_presents() {
+    let start = Instant::now();
+    let mut meter = Meter::new(start);
+    let gaps = [
+        40_u64, 40, 40, 40, 40, 40, 40, 40, 40, 40, 60, 40, 40, 140, 40, 40, 40, 40, 40, 40, 40, 40,
+    ];
+    let mut at = start;
+    assert!(meter.present(at).is_none());
+    let mut second = None;
+    for gap in gaps {
+        at += Duration::from_millis(gap);
+        if let Some(spoken) = meter.present(at) {
+            second = Some(spoken);
+        }
+    }
+    let second = second.unwrap();
+    let times = second.times;
+    assert_eq!(times.frames, 22);
+    assert!((times.median - 40.0).abs() < 1e-9);
+    assert!((times.p95 - 60.0).abs() < 1e-9);
+    assert!((times.p99 - 140.0).abs() < 1e-9);
+    assert!((times.longest - 140.0).abs() < 1e-9);
+    assert_eq!((times.over_50, times.over_100), (2, 1));
+    assert_eq!(second.presents, 23);
+    assert!((second.fps() - 23.0 / 1.0).abs() < 1e-9);
+    assert!((second.milliseconds() - 1000.0 / 23.0).abs() < 1e-9);
+    at += Duration::from_millis(50);
+    assert!(meter.present(at).is_none());
+}
+
+/// What the test's caption setter was given.
+static SET: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+
+/// Records a caption as set.
+fn record(window: usize, text: &str) -> bool {
+    SET.lock().unwrap().push((window, text.to_owned()));
+    true
+}
+
+/// Spec 04 3.11.7: the caption is the title's
+/// name and Ravana's, then the frame rate without decimals, the
+/// milliseconds a frame with one and the draws a frame, 0 while nothing
+/// gives them; parked captions are set by the caption thread, the newest
+/// replacing one not yet set.
+#[test]
+fn sets_the_caption_from_its_thread() {
+    assert_eq!(
+        caption(30.0, 33.3, 3408.0),
+        "Americas | Ravana (30 fps, 33.3 ms/frame 3408 draws/frame)"
+    );
+    assert_eq!(
+        caption(24.4, 41.0, 1234.4),
+        "Americas | Ravana (24 fps, 41.0 ms/frame 1234 draws/frame)"
+    );
+    assert_eq!(
+        caption(30.0, 33.3, 0.0),
+        "Americas | Ravana (30 fps, 33.3 ms/frame 0 draws/frame)"
+    );
+    let window = 0x5A0;
+    caption::set_setter(record);
+    caption::park(window, 12.0, 83.3, 10.0);
+    caption::park(window, 25.0, 40.0, 20.0);
+    let waited = Instant::now();
+    while SET.lock().unwrap().is_empty() && waited.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let set = SET.lock().unwrap().clone();
+    assert_eq!(set.len(), 1);
+    assert_eq!(set[0].0, window);
+    assert_eq!(
+        set[0].1,
+        "Americas | Ravana (25 fps, 40.0 ms/frame 20 draws/frame)"
+    );
+}
+
+/// A plane of `format`: two-dimensional, one slice, one sample, readable.
+fn plane(format: u32) -> Plane {
+    Plane {
+        dimension: 3,
+        slices: 1,
+        samples: 1,
+        flags: 0,
+        format,
+    }
+}
+
+/// Spec 04 3.11.4: the four back-buffer formats show the families of
+/// bytes, reversed bytes, ten-bit and half-float textures, two planes
+/// always bytes; a plane is drawn through its display type, typeless ones
+/// mapped, and only a single-slice, single-sample texture shaders may read.
+#[test]
+fn picks_the_formats_shown() {
+    assert_eq!(swap_family(29), Some(formats::BYTES));
+    assert_eq!(swap_family(91), Some(formats::BYTES_REVERSED));
+    assert_eq!(swap_family(25), Some(formats::TEN_BITS));
+    assert_eq!(swap_family(12), Some(formats::HALF_FLOATS));
+    assert_eq!(swap_family(2), None);
+    assert_eq!(swap_format(24, true), Some(formats::BYTES));
+    assert_eq!(swap_format(24, false), Some(formats::TEN_BITS));
+    assert_eq!(view_format(&plane(27)), Some(formats::BYTES));
+    assert_eq!(view_format(&plane(90)), Some(formats::BYTES_REVERSED));
+    assert_eq!(view_format(&plane(67)), Some(67));
+    assert_eq!(view_format(&plane(30)), None);
+    assert_eq!(
+        view_format(&Plane {
+            slices: 6,
+            ..plane(28)
+        }),
+        None
+    );
+    assert_eq!(
+        view_format(&Plane {
+            samples: 4,
+            ..plane(28)
+        }),
+        None
+    );
+    assert_eq!(
+        view_format(&Plane {
+            flags: 0x8,
+            ..plane(28)
+        }),
+        None
+    );
+    assert_eq!(
+        view_format(&Plane {
+            dimension: 4,
+            ..plane(28)
+        }),
+        None
+    );
+}
+
+/// PLAN decision 6.1.4: a display refreshing a whole number of times a
+/// frame waits for the refresh each frame; otherwise with a variable range
+/// and frames allowed between refreshes each goes out at once, else waits
+/// for an uneven number of refreshes.
+#[test]
+fn paces_frames_to_the_display() {
+    assert_eq!(pacing(30.0, 240, Some((48, 240)), true), Pacing::Whole(8));
+    assert_eq!(pacing(59.98, 120, None, false), Pacing::Whole(2));
+    assert_eq!(pacing(45.0, 240, Some((48, 240)), true), Pacing::AtOnce);
+    assert_eq!(pacing(45.0, 240, Some((48, 240)), false), Pacing::Uneven);
+    assert_eq!(pacing(45.0, 100, None, true), Pacing::Uneven);
+    assert_eq!(Pacing::AtOnce.sync_interval(), 0);
+    assert!(Pacing::AtOnce.tears());
+    assert_eq!(Pacing::Whole(4).sync_interval(), 1);
+    assert!(!Pacing::Uneven.tears());
+}
+
+/// What a single 1600x900 bytes picture on a 2560x1600 client is given.
+fn given() -> Given {
+    Given {
+        picture: (1600, 900),
+        format: 28,
+        base_view: Some(28),
+        overlay: Overlay::Absent,
+        composer: Composer::Ready,
+        chain: Some((2560, 1600, 28)),
+        client: Some((2560, 1600)),
+    }
+}
+
+/// Spec 04 3.11.3: a picture the screen's size is copied whole; a smaller
+/// one is drawn scaled when the composer is there and can read it, else
+/// copied at its own size; two drawable planes are composed, else the base
+/// alone is shown; a new size or format resizes the swap chain; a format
+/// with no family shows nothing.
+#[test]
+fn plans_each_present() {
+    let scaled = plan(&given()).unwrap();
+    assert_eq!(
+        (scaled.path, scaled.resize, scaled.place.top),
+        (Path::Scaled, false, 80)
+    );
+    let own = plan(&Given {
+        composer: Composer::BeingMade,
+        ..given()
+    })
+    .unwrap();
+    assert_eq!(own.path, Path::AtOwnSize);
+    let unreadable = plan(&Given {
+        base_view: None,
+        ..given()
+    })
+    .unwrap();
+    assert_eq!(unreadable.path, Path::AtOwnSize);
+    let whole = plan(&Given {
+        picture: (2560, 1600),
+        ..given()
+    })
+    .unwrap();
+    assert_eq!(whole.path, Path::Whole);
+    let composed = plan(&Given {
+        overlay: Overlay::Drawable(87),
+        format: 24,
+        ..given()
+    })
+    .unwrap();
+    assert_eq!(
+        (composed.path, composed.format, composed.overlay_dropped),
+        (Path::Composed, 28, false)
+    );
+    let pending = plan(&Given {
+        overlay: Overlay::Drawable(87),
+        composer: Composer::BeingMade,
+        ..given()
+    })
+    .unwrap();
+    assert_eq!(
+        (pending.path, pending.overlay_dropped),
+        (Path::AtOwnSize, true)
+    );
+    let blind = plan(&Given {
+        overlay: Overlay::Undrawable,
+        ..given()
+    })
+    .unwrap();
+    assert_eq!((blind.path, blind.overlay_dropped), (Path::Scaled, true));
+    let resized = plan(&Given {
+        client: Some((1920, 1200)),
+        ..given()
+    })
+    .unwrap();
+    assert!(resized.resize);
+    let minimised = plan(&Given {
+        client: None,
+        chain: None,
+        ..given()
+    })
+    .unwrap();
+    assert_eq!(
+        (minimised.screen, minimised.path, minimised.resize),
+        ((1600, 900), Path::Whole, true)
+    );
+    assert_eq!(
+        plan(&Given {
+            format: 2,
+            ..given()
+        }),
+        Err(CANNOT_PRESENT)
+    );
+}
+
+/// Spec 04 3.11.6: frames are held from the first present with at least
+/// 64 host pipelines waiting, while that many wait and for at most 120 s,
+/// and once frames show again the hold does not come back; with no count,
+/// as on later starts, or fewer waiting, nothing is held.
+#[test]
+fn holds_frames_on_a_first_start() {
+    let start = Instant::now();
+    let mut hold = Hold::default();
+    assert!(!hold.keeps(None, start));
+    assert!(!hold.keeps(Some(63), start));
+    assert!(hold.keeps(Some(1200), start));
+    assert!(hold.keeps(Some(64), start + Duration::from_secs(60)));
+    assert!(!hold.keeps(Some(10), start + Duration::from_secs(61)));
+    assert!(!hold.keeps(Some(1200), start + Duration::from_secs(62)));
+    let mut long = Hold::default();
+    assert!(long.keeps(Some(500), start));
+    assert!(long.keeps(Some(500), start + Duration::from_secs(119)));
+    assert!(!long.keeps(Some(500), start + LONGEST));
+    assert!(!long.keeps(Some(500), start + LONGEST + Duration::from_secs(1)));
+}
+
+/// What submissions cost comes out a frame: microseconds as milliseconds
+/// and bytes as megabytes over the second's frames, nothing over none,
+/// filling the frame line's preparing, copies, textures, card and copying
+/// back; what is counted is taken once.
+#[test]
+fn costs_come_out_a_frame() {
+    let taken = Taken {
+        micros: [6_000, 1_500, 750, 27_000, 3_000],
+        bytes: [0, 3 << 20, 1 << 20, 0, 6 << 20],
+        indirect: 6,
+    };
+    assert_eq!(taken.per_frame(Cost::Copies, 3), (0.5, 1.0));
+    assert_eq!(taken.per_frame(Cost::Card, 0), (0.0, 0.0));
+    let mut figures = Figures {
+        draws: 40.0,
+        ..Figures::default()
+    };
+    taken.fill(&mut figures, 3);
+    assert_eq!(
+        figures,
+        Figures {
+            preparing: 2.0,
+            copies: (0.5, 1.0),
+            textures: (0.25, 1.0 / 3.0),
+            card: 9.0,
+            copying_back: (1.0, 2.0),
+            draws: 40.0,
+            indirect: 2.0,
+            ..Figures::default()
+        }
+    );
+    costs::add(Cost::Textures, Duration::from_micros(250), 4_096);
+    let first = costs::take();
+    assert!(first.micros[2] >= 250 && first.bytes[2] >= 4_096);
+}

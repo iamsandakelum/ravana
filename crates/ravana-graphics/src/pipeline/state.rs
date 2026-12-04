@@ -12,14 +12,16 @@ use std::ffi::CString;
 use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BLEND_DESC, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD, D3D12_BLEND_ZERO,
-    D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_LESS, D3D12_CULL_MODE_BACK,
-    D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_STENCIL_DESC1, D3D12_DEPTH_STENCILOP_DESC,
-    D3D12_DEPTH_WRITE_MASK_ALL, D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT,
+    D3D12_BLEND, D3D12_BLEND_DESC, D3D12_BLEND_ONE, D3D12_BLEND_OP, D3D12_BLEND_OP_ADD,
+    D3D12_BLEND_ZERO, D3D12_COMPARISON_FUNC, D3D12_COMPARISON_FUNC_ALWAYS,
+    D3D12_COMPARISON_FUNC_LESS, D3D12_CONSERVATIVE_RASTERIZATION_MODE, D3D12_CULL_MODE,
+    D3D12_CULL_MODE_BACK, D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_STENCIL_DESC1,
+    D3D12_DEPTH_STENCILOP_DESC, D3D12_DEPTH_WRITE_MASK, D3D12_DEPTH_WRITE_MASK_ALL,
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FILL_MODE,
     D3D12_FILL_MODE_SOLID, D3D12_FORMAT_SUPPORT1_RENDER_TARGET,
-    D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW, D3D12_INPUT_ELEMENT_DESC,
+    D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW, D3D12_INPUT_ELEMENT_DESC, D3D12_LOGIC_OP,
     D3D12_LOGIC_OP_NOOP, D3D12_RASTERIZER_DESC, D3D12_RENDER_TARGET_BLEND_DESC,
-    D3D12_RT_FORMAT_ARRAY, D3D12_STENCIL_OP_KEEP, ID3D12Device,
+    D3D12_RT_FORMAT_ARRAY, D3D12_STENCIL_OP, D3D12_STENCIL_OP_KEEP, ID3D12Device,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::BOOL;
@@ -128,6 +130,87 @@ pub struct GraphicsState {
     pub depth_format: u32,
     /// Samples per pixel and their quality level.
     pub samples: (u32, u32),
+}
+
+/// A Win32 truth from the canonical word `word`.
+const fn truth(word: u32) -> BOOL {
+    BOOL(word.cast_signed())
+}
+
+/// The state read back from the canonical `words`, in the order
+/// [`GraphicsState::canonical`] puts them; none when they run out first.
+fn read_state(words: &mut impl Iterator<Item = u32>) -> Option<GraphicsState> {
+    let mut next = || words.next();
+    let mut state = GraphicsState::default();
+    state.blend.AlphaToCoverageEnable = truth(next()?);
+    state.blend.IndependentBlendEnable = truth(next()?);
+    for target in &mut state.blend.RenderTarget {
+        target.BlendEnable = truth(next()?);
+        target.LogicOpEnable = truth(next()?);
+        target.SrcBlend = D3D12_BLEND(next()?.cast_signed());
+        target.DestBlend = D3D12_BLEND(next()?.cast_signed());
+        target.BlendOp = D3D12_BLEND_OP(next()?.cast_signed());
+        target.SrcBlendAlpha = D3D12_BLEND(next()?.cast_signed());
+        target.DestBlendAlpha = D3D12_BLEND(next()?.cast_signed());
+        target.BlendOpAlpha = D3D12_BLEND_OP(next()?.cast_signed());
+        target.LogicOp = D3D12_LOGIC_OP(next()?.cast_signed());
+        target.RenderTargetWriteMask = u8::try_from(next()?).ok()?;
+    }
+    state.sample_mask = next()?;
+    let raster = &mut state.rasterizer;
+    raster.FillMode = D3D12_FILL_MODE(next()?.cast_signed());
+    raster.CullMode = D3D12_CULL_MODE(next()?.cast_signed());
+    raster.FrontCounterClockwise = truth(next()?);
+    raster.DepthBias = next()?.cast_signed();
+    raster.DepthBiasClamp = f32::from_bits(next()?);
+    raster.SlopeScaledDepthBias = f32::from_bits(next()?);
+    raster.DepthClipEnable = truth(next()?);
+    raster.MultisampleEnable = truth(next()?);
+    raster.AntialiasedLineEnable = truth(next()?);
+    raster.ForcedSampleCount = next()?;
+    raster.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE(next()?.cast_signed());
+    let depth = &mut state.depth;
+    depth.DepthEnable = truth(next()?);
+    depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK(next()?.cast_signed());
+    depth.DepthFunc = D3D12_COMPARISON_FUNC(next()?.cast_signed());
+    depth.StencilEnable = truth(next()?);
+    depth.StencilReadMask = u8::try_from(next()?).ok()?;
+    depth.StencilWriteMask = u8::try_from(next()?).ok()?;
+    depth.DepthBoundsTestEnable = truth(next()?);
+    for face in [&mut depth.FrontFace, &mut depth.BackFace] {
+        face.StencilFailOp = D3D12_STENCIL_OP(next()?.cast_signed());
+        face.StencilDepthFailOp = D3D12_STENCIL_OP(next()?.cast_signed());
+        face.StencilPassOp = D3D12_STENCIL_OP(next()?.cast_signed());
+        face.StencilFunc = D3D12_COMPARISON_FUNC(next()?.cast_signed());
+    }
+    let count = next()?;
+    for _ in 0..count {
+        let length = usize::try_from(next()?).ok()?;
+        let mut name = Vec::new();
+        for _ in 0..length.div_ceil(4) {
+            name.extend(next()?.to_le_bytes());
+        }
+        name.truncate(length);
+        let name = CString::new(name).ok()?;
+        state.inputs.push(InputElement {
+            name,
+            index: next()?,
+            format: next()?,
+            slot: next()?,
+            offset: next()?,
+            class: next()?,
+            step_rate: next()?,
+        });
+    }
+    state.strip_cut = next()?;
+    state.topology = next()?;
+    for target in &mut state.targets {
+        *target = next()?;
+    }
+    state.target_count = next()?;
+    state.depth_format = next()?;
+    state.samples = (next()?, next()?);
+    Some(state)
 }
 
 /// A stencil face that keeps every value and always passes.
@@ -416,6 +499,19 @@ impl GraphicsState {
         put(self.depth_format);
         put(self.samples.0);
         put(self.samples.1);
+    }
+
+    /// The state whose canonical bytes are `bytes`, as
+    /// [`GraphicsState::canonical`] writes them; none for bytes it does
+    /// not write, cut short or with words over.
+    pub fn from_canonical(bytes: &[u8]) -> Option<Self> {
+        let (words, rest) = bytes.as_chunks::<4>();
+        if !rest.is_empty() {
+            return None;
+        }
+        let mut words = words.iter().map(|word| u32::from_le_bytes(*word));
+        let state = read_state(&mut words)?;
+        words.next().is_none().then_some(state)
     }
 
     /// The input layout as D3D12 takes it, naming the elements' own
@@ -736,5 +832,68 @@ mod tests {
         let mut fourth = first.clone();
         fourth.depth.DepthBoundsTestEnable = BOOL(1);
         assert_ne!(bytes(&first), bytes(&fourth));
+    }
+
+    /// Canonical bytes read back into the state that wrote them, names of
+    /// odd lengths and negative and fractional depth bias included; bytes cut
+    /// short, with a word over, not whole words or with a write mask past a
+    /// byte do not read.
+    #[test]
+    fn canonical_bytes_read_back() {
+        let mut state = GraphicsState {
+            target_count: 2,
+            targets: [28, 10, 0, 0, 0, 0, 0, 0],
+            depth_format: 40,
+            samples: (4, 1),
+            strip_cut: 1,
+            topology: 19,
+            sample_mask: 0x0F,
+            inputs: vec![
+                InputElement {
+                    name: c"COLOR".to_owned(),
+                    index: 1,
+                    format: 28,
+                    slot: 2,
+                    offset: u32::MAX,
+                    class: 1,
+                    step_rate: 3,
+                },
+                InputElement {
+                    name: c"TEXCOORD".to_owned(),
+                    index: 0,
+                    format: 16,
+                    slot: 0,
+                    offset: 12,
+                    class: 0,
+                    step_rate: 0,
+                },
+            ],
+            ..GraphicsState::default()
+        };
+        state.blend.IndependentBlendEnable = BOOL(1);
+        state.blend.RenderTarget[1].BlendEnable = BOOL(1);
+        state.blend.RenderTarget[1].RenderTargetWriteMask = 0x7;
+        state.rasterizer.DepthBias = -3;
+        state.rasterizer.SlopeScaledDepthBias = 1.5;
+        state.depth.StencilEnable = BOOL(1);
+        state.depth.StencilReadMask = 0x3C;
+        state.depth.DepthBoundsTestEnable = BOOL(1);
+        let mut bytes = Vec::new();
+        state.canonical(&mut bytes);
+        assert_eq!(GraphicsState::from_canonical(&bytes), Some(state));
+        assert_eq!(
+            GraphicsState::from_canonical(&bytes[..bytes.len() - 4]),
+            None
+        );
+        assert_eq!(
+            GraphicsState::from_canonical(&bytes[..bytes.len() - 1]),
+            None
+        );
+        let mut over = bytes.clone();
+        over.extend([0; 4]);
+        assert_eq!(GraphicsState::from_canonical(&over), None);
+        let mut wide = bytes;
+        wide[11 * 4..12 * 4].copy_from_slice(&0x1FF_u32.to_le_bytes());
+        assert_eq!(GraphicsState::from_canonical(&wide), None);
     }
 }

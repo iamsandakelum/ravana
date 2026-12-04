@@ -27,15 +27,17 @@ pub const REQUESTED: u8 = 2;
 pub const MAKING: u8 = 3;
 
 /// The short hashes of the shaders that make the first scene's inputs:
-/// six producers of the first scene and seven pixel shaders that bake
-/// decorations.
-pub const SCENE_INPUTS: [&str; 13] = [
+/// six producers of the first scene; the map of the heads' blend shapes,
+/// a pass run once whose loss leaves faces without skin, eyes or teeth;
+/// and seven pixel shaders that bake decorations.
+pub const SCENE_INPUTS: [&str; 14] = [
     "970c4fbb3b017c0e",
     "068c90badc86f1fd",
     "e4a7e088c7780ce8",
     "ebe4e53f031f5249",
     "2cc4c197ee29e291",
     "369cbe906ea72764",
+    "61e54e90adccaf6a",
     "c0a7fe77b1862e10",
     "0d1575a396dfe513",
     "b7cfd8dda91ebb6b",
@@ -62,6 +64,8 @@ pub struct Record {
     screen: bool,
     /// Whether a stage makes the first scene's inputs.
     scene_input: bool,
+    /// Why it is left out by choice, spec 09 3.18; none for one to make.
+    left_out: Option<&'static str>,
     /// Where it stands in the build queue.
     queued: AtomicU8,
     /// Whether a worker took it from the list of slow pipelines.
@@ -72,6 +76,8 @@ pub struct Record {
     done: Mutex<()>,
     /// Woken when the result is published.
     ready: Condvar,
+    /// When a draw or dispatch first asked for it.
+    asked: OnceLock<Instant>,
 }
 
 /// The key of `stages` with `state`: each stage's name and short hash in
@@ -100,18 +106,32 @@ impl Record {
             .any(|shader| SCENE_INPUTS.contains(&shader.short.as_str()));
         let mesh = stages.iter().any(|shader| shader.stage == "mesh");
         let screen_pass = state.as_ref().is_some_and(GraphicsState::screen_pass);
+        let left_out = super::left_out::reason(&stages);
         Self {
             key,
             stages,
             state,
             screen: (screen_pass && !mesh) || scene_input,
             scene_input,
+            left_out,
             queued: AtomicU8::new(NOT_QUEUED),
             from_slow: AtomicBool::new(false),
             result: OnceLock::new(),
             done: Mutex::new(()),
             ready: Condvar::new(),
+            asked: OnceLock::new(),
         }
+    }
+
+    /// When a draw or dispatch first asked for it, now at the first ask.
+    pub fn first_asked(&self) -> Instant {
+        *self.asked.get_or_init(Instant::now)
+    }
+
+    /// Notes that a draw or dispatch asks for it: whether this is the
+    /// first ask.
+    pub fn note_asked(&self) -> bool {
+        self.asked.set(Instant::now()).is_ok()
     }
 
     /// Its key.
@@ -146,6 +166,11 @@ impl Record {
     /// Whether a stage makes the first scene's inputs.
     pub const fn scene_input(&self) -> bool {
         self.scene_input
+    }
+
+    /// Why it is left out by choice, spec 09 3.18; none for one to make.
+    pub const fn left_out(&self) -> Option<&'static str> {
+        self.left_out
     }
 
     /// Where it stands in the build queue.
@@ -292,6 +317,6 @@ mod tests {
         let mesh = intern("mesh", &[0xA3; 40]);
         let meshed = Record::new(vec![mesh, Arc::clone(&pixel)], Some(screen));
         assert!(!meshed.screen());
-        assert_eq!(SCENE_INPUTS.len(), 13);
+        assert_eq!(SCENE_INPUTS.len(), 14);
     }
 }

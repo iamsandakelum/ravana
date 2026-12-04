@@ -173,6 +173,10 @@ pub struct Copy {
     /// The card buffer of its pieces' hashes, made at its first declared
     /// write.
     hashes: Mutex<Option<Buffer>>,
+    /// When it was last asked for, in the sweep's milliseconds.
+    used: AtomicU64,
+    /// The frame it was last asked for in.
+    used_frame: AtomicU64,
 }
 
 /// Puts the runs where `merged` differs from `title`, both of title
@@ -216,6 +220,67 @@ pub fn read_title(source: usize, out: &mut [u8]) {
     }
 }
 
+/// Title copies left out or cut short, for the warnings.
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// Copies `length` bytes of title memory from `from` to `to` as the
+/// processor does a title copy at submission, spec 03 3.13: read and
+/// written through the safe path, which makes memory kept only in the
+/// books of views real as any touch does, overlapping ranges as if through
+/// a buffer between. A source that cannot be read whole leaves the copy
+/// out, and a destination that cannot be written whole cuts it short, each
+/// warned the first 16 times; what was written is told to the write log so
+/// later refreshes take it. Whether it was done whole.
+pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
+    let (Ok(to), Ok(from), Ok(bytes)) = (
+        usize::try_from(to),
+        usize::try_from(from),
+        usize::try_from(length),
+    ) else {
+        return false;
+    };
+    let mut held = vec![0_u8; bytes];
+    if !ravana_sys::safe::read(from, &mut held) {
+        left_out(
+            to,
+            from,
+            bytes,
+            "a title copy from memory that cannot be read is left out",
+        );
+        return false;
+    }
+    let written = ravana_sys::safe::write(to, &held);
+    ravana_watch::ask::our_writes(to, bytes);
+    if !written {
+        left_out(
+            to,
+            from,
+            bytes,
+            "a title copy into memory that cannot be written is cut short",
+        );
+    }
+    written
+}
+
+/// Warns, the first 16 times, of a title copy of `bytes` from `from` to
+/// `to` that `what` says went wrong.
+fn left_out(to: usize, from: usize, bytes: usize, what: &str) {
+    let count = LEFT_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count <= 16 {
+        tracing::warn!(target: "d3d12", to = format_args!("{to:#x}"), from = format_args!("{from:#x}"), bytes, count, "{what}");
+    }
+}
+
+impl Drop for Copy {
+    /// Ends its wait in the first-show meter when its card side was never
+    /// sent to, so a copy let go does not wait there for ever.
+    fn drop(&mut self) {
+        if self.card.is_some() && !self.sent.load(Ordering::Relaxed) {
+            super::meter::forget(self.serial);
+        }
+    }
+}
+
 impl Copy {
     /// A copy of `length` bytes from `start` in `buffer`, with `card` as its
     /// card side when the card had room, a window when `window`; `myself`
@@ -246,6 +311,8 @@ impl Copy {
             myself,
             pending: Mutex::new(Vec::new()),
             hashes: Mutex::new(None),
+            used: AtomicU64::new(0),
+            used_frame: AtomicU64::new(0),
         }
     }
 
@@ -419,6 +486,14 @@ impl Copy {
         self.card.as_ref().map_or(&self.buffer, |card| &card.card)
     }
 
+    /// The card address shaders read title `address` at: in the buffer
+    /// shaders bind, as far into it as the address lies past the copy's
+    /// start; none outside the copy.
+    pub fn gpu_at(&self, address: u64) -> Option<u64> {
+        let offset = address.checked_sub(self.start)?;
+        (offset < self.length).then(|| self.shader_buffer().gpu + offset)
+    }
+
     /// The card side, when it has one.
     pub const fn card(&self) -> Option<&CardSide> {
         self.card.as_ref()
@@ -434,6 +509,28 @@ impl Copy {
     /// Notes a send to its card side: true the first time.
     pub fn first_send(&self) -> bool {
         !self.sent.swap(true, Ordering::Relaxed)
+    }
+
+    /// Notes it asked for at `now` milliseconds of the sweep's clock and
+    /// frame `frame`, each stored only when it changed.
+    pub fn touch(&self, now: u64, frame: u64) {
+        if self.used.load(Ordering::Relaxed) != now {
+            self.used.store(now, Ordering::Relaxed);
+        }
+        if self.used_frame.load(Ordering::Relaxed) != frame {
+            self.used_frame.store(frame, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether it was last asked for at or before `before` milliseconds
+    /// and `frames` frames or more before frame `frame`.
+    pub fn idle(&self, before: u64, frame: u64, frames: u64) -> bool {
+        self.used.load(Ordering::Relaxed) <= before
+            && self
+                .used_frame
+                .load(Ordering::Relaxed)
+                .saturating_add(frames)
+                <= frame
     }
 
     /// Its serial number.
@@ -479,9 +576,11 @@ impl Copy {
     }
 
     /// Brings `[address, address + length)` of the copy up to date with
-    /// title memory: the bytes taken. The write log is asked what was
-    /// written and only stale pages are taken; memory it cannot answer for
-    /// is marked not watched, for good, and taken whole.
+    /// title memory: the bytes taken. Nothing is asked or taken where the
+    /// write log already knows nothing new was written there; otherwise
+    /// the log is asked what was written and only stale pages are taken;
+    /// memory it cannot answer for is marked not watched, for good, and
+    /// taken whole.
     pub fn refresh(&self, address: u64, length: u64) -> u64 {
         let from = address.max(self.start);
         let to = address.saturating_add(length).min(self.start + self.length);
@@ -489,6 +588,9 @@ impl Copy {
             return 0;
         }
         if !self.unwatched.load(Ordering::Relaxed) {
+            if self.nothing_new(from, to) {
+                return 0;
+            }
             let mut written = Vec::new();
             let asked = ravana_watch::ask::query(
                 usize::try_from(from).unwrap_or(0),
@@ -514,5 +616,32 @@ impl Copy {
         }
         self.take(from, to);
         to - from
+    }
+
+    /// Whether the write log knows nothing was written in `[from, to)` of
+    /// the copy since it took those pages, spec 01 3.10: the range quiet or
+    /// inside a standing query's coverage, every page taken, and none found
+    /// written after its taking or after a whole-range note holding the
+    /// range.
+    fn nothing_new(&self, from: u64, to: u64) -> bool {
+        let first = from / PAGE;
+        let last = to.div_ceil(PAGE);
+        let notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+        let (Ok(offset), Ok(count)) = (
+            usize::try_from(first - self.start / PAGE),
+            usize::try_from(last - first),
+        ) else {
+            return false;
+        };
+        let Some(pages) = notes.taken.get(offset..offset + count) else {
+            return false;
+        };
+        let whole = [notes.last, notes.longest]
+            .iter()
+            .filter(|note| note.holds(from, to))
+            .map(|note| note.stamp)
+            .max()
+            .unwrap_or(0);
+        ravana_watch::reading().nothing_new(first, last, pages, whole)
     }
 }

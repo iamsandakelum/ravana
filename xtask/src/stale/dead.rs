@@ -14,9 +14,9 @@ use crate::lexer::{Lexeme, Token, lex};
 /// The kinds of item the check follows.
 const KINDS: [&str; 3] = ["fn", "const", "static"];
 
-/// The fresh runtime's crates while they are written: their public items
-/// wait for the crates that will use them, so this check leaves them be
-/// until the fresh runtime takes over and the list is emptied.
+/// The runtime's crates whose public items are still being settled: many
+/// wait for the code that will use them, so this check leaves them be until
+/// the list is emptied.
 pub(crate) const UNDER_CONSTRUCTION: [&str; 5] = [
     "crates/ravana-watch",
     "crates/ravana-programs",
@@ -43,7 +43,7 @@ pub(super) fn check(root: &Path, members: &[Member]) -> Vec<String> {
             };
             let lexemes = lex(&source);
             let building = UNDER_CONSTRUCTION.contains(&member.folder.as_str());
-            if !member.frozen && !building && folder.join("src").join("lib.rs").is_file() {
+            if !building && folder.join("src").join("lib.rs").is_file() {
                 declared.extend(public_items(&source, &lexemes));
             }
             named.extend(lexemes.iter().filter_map(|lexeme| match lexeme.token {

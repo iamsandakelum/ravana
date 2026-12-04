@@ -103,7 +103,7 @@ impl Catalogue {
     /// [`Stack::all`], the picture each icon shows; 0 where the keys have
     /// no picture here, so the icon stays the game's.
     #[must_use]
-    pub fn remap(&self, table: &Table) -> Vec<Row> {
+    pub(crate) fn remap(&self, table: &Table) -> Vec<Row> {
         Stack::all()
             .into_iter()
             .map(|stack| {

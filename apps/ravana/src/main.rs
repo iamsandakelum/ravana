@@ -11,22 +11,34 @@ mod cli;
 mod controls;
 mod doctor;
 mod get;
+#[cfg(test)]
+mod guard;
+mod help;
+mod launch;
 mod locate;
 mod paths;
+mod pc;
 mod report;
 mod run;
 mod session;
 mod shaders;
+mod stopped;
 mod terminal;
 mod translation;
-mod units;
 mod warm;
+mod words;
 mod zip;
 
+use std::ffi::OsString;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use clap::CommandFactory as _;
+use clap::error::ErrorKind;
+use ravana_core::panel::{Mark, Surface};
+use ravana_sys::console::Stream;
 
 use crate::cli::{Cli, Command};
-use crate::report::Status;
 
 /// Asks NVIDIA's Optimus driver to run this process on the discrete GPU.
 /// The driver looks the exported symbol up by this exact name.
@@ -40,68 +52,155 @@ static NvOptimusEnablement: u32 = 1;
 #[allow(non_upper_case_globals, reason = "name required by the driver")]
 static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
+/// Whether a person types at this console: standard input and output are
+/// both the console, as in a shell's window, where a bare `ravana` shows
+/// the launch screen as a double click does.
+fn typed_at() -> bool {
+    use std::io::IsTerminal as _;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 /// Parses the command line, runs the chosen command, `run` when none is
-/// given, and reports a failure. Started on a console of its own, as a
-/// double click starts it, a failure keeps the window open until a key is
-/// pressed, so what went wrong can be read.
+/// given, and tells of a failure: as a sheet on a console that takes one,
+/// as a line otherwise. Given no command on a console a person is at, its
+/// own as a double click starts it or a shell's window, the launch screen
+/// shows first; started on a console of its own, a failure keeps the
+/// window open until a key is pressed, so what went wrong can be read; the
+/// sheet's hint says so.
 fn main() -> ExitCode {
+    let began = Instant::now();
     let alone = ravana_sys::launch::own_console();
-    let code = match cli::parse() {
-        Ok(cli) => run(&cli).unwrap_or_else(|error| {
-            eprintln!("ravana: {error:#}");
-            ExitCode::FAILURE
-        }),
-        Err(error) => {
-            let _ = error.print();
-            ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
-        }
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let (code, hinted) = match cli::parse_from(args.clone()) {
+        Ok(cli) => match run(&cli, alone) {
+            Ok(code) => (code, false),
+            Err(error) => (
+                ExitCode::FAILURE,
+                tell(&cli, &error, began.elapsed(), alone),
+            ),
+        },
+        Err(error) => refused(&error, &args, began.elapsed(), alone),
     };
     if alone && code != ExitCode::SUCCESS {
-        eprint!("\nPress any key to close.");
+        if !hinted {
+            eprint!("\nPress any key to close.");
+        }
         ravana_sys::launch::wait_for_key();
-        eprintln!();
+        if !hinted {
+            eprintln!();
+        }
     }
     code
 }
 
-/// Runs the command `cli` names and returns the process exit code.
+/// Tells of `error`, which stopped the command `cli` names `elapsed` in:
+/// nothing more when a kept panel showed it; a sheet on a console that
+/// takes one, its hint saying a key closes the window when `alone`; else
+/// the line scripts read. Whether a sheet told of it.
+fn tell(cli: &Cli, error: &anyhow::Error, elapsed: Duration, alone: bool) -> bool {
+    if error.downcast_ref::<stopped::Shown>().is_some() {
+        return true;
+    }
+    if matches!(
+        terminal::surface(Stream::Error, cli.plain),
+        Surface::Console { .. }
+    ) {
+        let sheet = stopped::sheet(&cli.command.words(), error, elapsed, alone);
+        if terminal::print(&sheet, Stream::Error, cli.plain).is_ok() {
+            return true;
+        }
+    }
+    eprintln!("ravana: {error:#}");
+    false
+}
+
+/// Tells of `args`, a command line clap refused with `error`, `elapsed` in:
+/// the help asked for as a sheet on standard output, of the command the
+/// line names or of the whole line; the version as clap prints it; on a
+/// console that takes a sheet, one saying what is wrong and whose help
+/// lists what the line may say, or that a key closes the window when
+/// `alone`; else clap's own words, without colour when `--plain` asks for
+/// lines. The exit code clap gives, and whether a sheet told of it.
+fn refused(
+    error: &clap::Error,
+    args: &[OsString],
+    elapsed: Duration,
+    alone: bool,
+) -> (ExitCode, bool) {
+    let code = ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
+    let plain = args.iter().any(|arg| arg == "--plain");
+    match error.kind() {
+        ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+            let sheet = help::sheet(&Cli::command(), cli::named(args).as_deref());
+            let _ = terminal::print(&sheet, Stream::Output, plain);
+            return (code, false);
+        }
+        ErrorKind::DisplayVersion => {
+            let _ = error.print();
+            return (code, false);
+        }
+        _ => {}
+    }
+    if matches!(
+        terminal::surface(Stream::Error, plain),
+        Surface::Console { .. }
+    ) {
+        let sheet = stopped::argument(&cli::mistake(error, args), elapsed, alone);
+        if terminal::print(&sheet, Stream::Error, plain).is_ok() {
+            return (code, true);
+        }
+    }
+    if plain {
+        eprint!("{}", error.render());
+    } else {
+        let _ = error.print();
+    }
+    (code, false)
+}
+
+/// Runs the command `cli` names and returns the process exit code: with no
+/// command on a console of Ravana's own, `alone`, the launch screen, which
+/// starts the game when asked; a run stopped by an error is left on screen
+/// until a key is pressed when Ravana has its console to itself. The
+/// cache's folders take their names first, as [`paths::settle`] gives them.
 ///
 /// # Errors
 ///
-/// Returns an error when the configuration cannot be resolved.
-fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
+/// Returns an error when the configuration cannot be resolved or the
+/// command fails.
+fn run(cli: &Cli, alone: bool) -> anyhow::Result<ExitCode> {
     let config = locate::load(&cli.paths.overrides())?;
+    paths::settle(&config.cache_dir());
     match &cli.command {
         Command::Doctor => {
-            let report = doctor::run(&config);
-            print!("{}", report.render());
-            Ok(if report.worst() == Status::Fail {
+            let sheet = doctor::run(&config);
+            terminal::print(&sheet, Stream::Output, cli.plain)?;
+            Ok(if sheet.worst() == Mark::Failed {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
             })
         }
         Command::Paths => {
-            print!("{}", paths::render(&config));
+            terminal::print(&paths::sheet(&config), Stream::Output, cli.plain)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Run {
-            no_warm,
-            verbose,
-            plain,
-        } => run::run(
+        Command::Run { .. } if launch::wanted(cli.bare, cli.plain, alone || typed_at()) => {
+            launch::run(&config)
+        }
+        Command::Run { no_warm, verbose } => run::run(
             &config,
             run::Options {
-                warm: !no_warm,
+                warm: !no_warm && config.warm,
                 verbose: *verbose,
-                plain: *plain,
+                plain: cli.plain,
             },
+            alone,
         ),
         Command::Controls { defaults } => {
-            print!(
-                "{}",
-                controls::render(&controls::table(&config, *defaults)?)
-            );
+            let table = controls::table(&config, *defaults)?;
+            let sheet = controls::sheet(&table, config.source.as_deref(), *defaults);
+            terminal::print(&sheet, Stream::Output, cli.plain)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Warm {
@@ -116,28 +215,29 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
                 jobs: *jobs,
                 again: *again,
                 most: *most,
-                limit: seconds.map(std::time::Duration::from_secs),
+                limit: seconds.map(Duration::from_secs),
                 all: *all,
-                early: false,
             },
+            cli.plain,
+            alone,
         ),
         Command::Census { list } => {
-            print!("{}", census::render(&config, *list)?);
+            terminal::print(&census::sheet(&config, *list)?, Stream::Output, cli.plain)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Shaders { show: None, check } => {
-            print!("{}", shaders::census(&config, *check)?);
+            shaders::census(&config, *check, cli.plain)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Shaders {
             show: Some(name),
             check,
         } => {
-            print!("{}", shaders::show(&config, name, *check)?);
+            shaders::show(&config, name, *check, cli.plain)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Get { what, file } => {
-            get::run(&config, *what, file.as_deref())?;
+            get::run(&config, *what, file.as_deref(), cli.plain, alone)?;
             Ok(ExitCode::SUCCESS)
         }
     }

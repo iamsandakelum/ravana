@@ -178,7 +178,9 @@ fn query_heaps() {
 
 /// Case 8.8: runs of free blocks are found side by side; upload blocks
 /// lie between 4 GiB and 2^40, aligned to 64 KiB and apart; a block given
-/// back comes again zeroed; more than an arena gets one of its own.
+/// back comes again zeroed; more than an arena gets one of its own, taken
+/// again once given back; every arena lies in a buffer the copies of
+/// title memory know, so the card sees it.
 #[test]
 fn upload_blocks() {
     let taken = 0b10_0101 | !0b11_1111_u64;
@@ -205,9 +207,19 @@ fn upload_blocks() {
         std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(again.start), BLOCK)
     };
     assert!(bytes.iter().all(|&byte| byte == 0));
+    for blocks in [again, second] {
+        let (start, end, _) =
+            crate::memory::table::containing(blocks.start as u64 + 16, 64).unwrap();
+        assert!(start <= blocks.start as u64 && end >= (blocks.start + blocks.bytes) as u64);
+    }
     let large = upload::take(ARENA + BLOCK).unwrap();
     assert_eq!(large.bytes, ARENA + BLOCK);
-    for blocks in [again, second, large] {
+    let held = crate::memory::table::containing(large.start as u64, ARENA as u64 + 1);
+    assert_eq!(held.map(|(start, _, _)| start), Some(large.start as u64));
+    upload::give_back(large);
+    let later = upload::take(ARENA + 100).unwrap();
+    assert_eq!(later.start, large.start);
+    for blocks in [again, second, later] {
         upload::give_back(blocks);
     }
 }
@@ -369,9 +381,11 @@ fn query_results() {
 }
 
 /// An allocator's second reset form at slot 9 succeeds; heaps set and
-/// clears recorded on a list return as the title expects.
+/// clears recorded on a list return as the title expects, a clear naming
+/// memory that cannot be read left out.
 #[test]
 fn allocator_resets_heaps_and_clears() {
+    ravana_sys::safe::install();
     let made = allocator(0);
     let second: unsafe extern "system" fn(*mut c_void) -> i32 = unsafe { method(made, 0x48) };
     assert_eq!(unsafe { second(made) }, S_OK);

@@ -1,8 +1,12 @@
 //! What a list sets on its PC list as the title records: topology,
 //! viewports, scissors, blend factor, stencil reference and depth bounds
 //! are set on the PC list at once and kept, so a PC list that continues
-//! the title's list after a cut is given them again. Without a PC list
-//! nothing is set or kept.
+//! the title's list after a cut is given them again. A PC list starting
+//! a title list's recording is given a scissor over everything a target
+//! can hold, as the console's lists start with one and the PC's start
+//! with none, which clips every draw away. Clears of targets go through
+//! views of their textures' copies. Without a PC list nothing is set or
+//! kept.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -10,11 +14,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use ravana_core::switches::Text;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
-use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_CLEAR_FLAGS, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_VIEWPORT,
+};
 
 use super::host::HostList;
 use super::object::{List, ListState};
+use crate::descriptor::record::{DEPTH_TAG, TARGET_TAG};
+use crate::descriptor::write::target_record;
 use crate::object::Object;
+use crate::resource::targets::{DEPTH_WRITE, target_view};
 
 /// The most viewports or scissors a call sets.
 pub const MOST_RECTANGLES: usize = 16;
@@ -142,10 +151,12 @@ fn apply_viewports(host: &HostList, viewports: &[D3D12_VIEWPORT]) {
     }
 }
 
-/// Sets `scissors` on `host`, when there are any: as given, or with
-/// `RAVANA_SCISSOR_TEST=full` as many each over the whole target.
+/// Sets `scissors` on `host`: as given, or with `RAVANA_SCISSOR_TEST=full`
+/// as many each over the whole target; none given, one over everything a
+/// target can hold.
 fn apply_scissors(host: &HostList, scissors: &[RECT]) {
     if scissors.is_empty() {
+        unsafe { host.list().RSSetScissorRects(&[WHOLE]) };
         return;
     }
     if SCISSOR_TEST.get() == Some("full") {
@@ -155,6 +166,13 @@ fn apply_scissors(host: &HostList, scissors: &[RECT]) {
     } else {
         unsafe { host.list().RSSetScissorRects(scissors) };
     }
+}
+
+/// Gives `host`, a PC list starting a title list's recording, what the
+/// console's lists start with and the PC's do not: a scissor over
+/// everything a target can hold.
+pub fn start(host: &HostList) {
+    apply_scissors(host, &[]);
 }
 
 /// Sets the blend factor on `host`, the default one given in full: the
@@ -296,7 +314,7 @@ pub unsafe extern "system" fn set_depth_bounds(this: *mut c_void, least: f32, mo
     }
 }
 
-/// Whether a clear of a target without a PC copy was said.
+/// Whether a clear naming a handle with no target record was said.
 static CLEAR_SAID: AtomicBool = AtomicBool::new(false);
 
 /// `SetDescriptorHeaps(count, heaps)`, binding only: both heap slots
@@ -329,48 +347,99 @@ pub unsafe extern "system" fn set_heaps(this: *mut c_void, count: u32, heaps: *c
     }
 }
 
-/// A clear of a target the title recorded, as a title call: the target's
-/// PC copy is not written yet, so the clear is dropped, said once.
+/// A clear of a target the title recorded, as a title call, spec 06
+/// 3.14: the record at `handle` with `tag` made into a view of its
+/// texture's copy in its ring, the copy wanted in `state`, or in the
+/// view's own state for none, and `record` given the PC list and the
+/// view. Nothing without a PC list or a copy; a handle with no record of
+/// its kind is said once.
 ///
 /// # Safety
 ///
-/// `this` is a live list.
-unsafe fn clear(this: *mut c_void, what: &str) {
-    unsafe { with_host(this, |_, _| {}) };
-    if !CLEAR_SAID.swap(true, Ordering::Relaxed) {
-        tracing::warn!(target: "d3d12", what, "a clear of a target whose PC copy is not written yet is dropped");
-    }
+/// `this` is a live list; `handle` is 0 or 40 readable bytes.
+unsafe fn clear(
+    this: *mut c_void,
+    handle: usize,
+    tag: u32,
+    state: Option<u32>,
+    record: impl FnOnce(&HostList, D3D12_CPU_DESCRIPTOR_HANDLE),
+) {
+    let list = unsafe { Object::<List>::state(this) };
+    let mut fields = list.lock();
+    let Some(pc) = fields.host.as_mut() else {
+        return;
+    };
+    pc.title_call();
+    let Some(found) = (unsafe { target_record(handle, tag) }) else {
+        if !CLEAR_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", handle = format_args!("{handle:#x}"), "a clear names a handle with no target record: it is left out");
+        }
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(target) = (unsafe { target_view(host, &found) }) else {
+        return;
+    };
+    let Some(copy) = &target.copy else {
+        return;
+    };
+    pc.want(copy, state.unwrap_or(target.state));
+    record(pc, target.at);
 }
 
-/// `ClearRenderTargetView(handle, colour, count, rectangles)`.
+/// `ClearRenderTargetView(handle, colour, count, rectangles)`, spec 06
+/// 3.14: the render target's copy cleared through a view of it in the
+/// ring, in the render-target state; nothing for no colour.
 ///
 /// # Safety
 ///
-/// `this` is a live list.
+/// `this` is a live list; `handle` is 0 or a target slot; `colour` is
+/// null or four floats; `rectangles` is null or `count` rectangles.
 pub unsafe extern "system" fn clear_target(
     this: *mut c_void,
-    _handle: usize,
-    _colour: *const [f32; 4],
-    _count: u32,
-    _rectangles: *const RECT,
+    handle: usize,
+    colour: *const [f32; 4],
+    count: u32,
+    rectangles: *const RECT,
 ) {
-    unsafe { clear(this, "render target") };
+    if colour.is_null() {
+        return;
+    }
+    let colour = unsafe { colour.read_unaligned() };
+    let rectangles = unsafe { given(rectangles, count) };
+    let rectangles = (!rectangles.is_empty()).then_some(rectangles);
+    let record = |pc: &HostList, at| unsafe {
+        pc.list().ClearRenderTargetView(at, &colour, rectangles);
+    };
+    unsafe { clear(this, handle, TARGET_TAG, None, record) };
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count,
-/// rectangles)`.
+/// rectangles)`, spec 06 3.14: the depth texture's copy cleared through a
+/// view of it in the ring, in the depth-write state, the depth for flag 1
+/// and the stencil for flag 2.
 ///
 /// # Safety
 ///
-/// `this` is a live list.
+/// `this` is a live list; `handle` is 0 or a target slot; `rectangles` is
+/// null or `count` rectangles.
 pub unsafe extern "system" fn clear_depth(
     this: *mut c_void,
-    _handle: usize,
-    _flags: u32,
-    _depth: f32,
-    _stencil: u8,
-    _count: u32,
-    _rectangles: *const RECT,
+    handle: usize,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    count: u32,
+    rectangles: *const RECT,
 ) {
-    unsafe { clear(this, "depth") };
+    let rectangles = unsafe { given(rectangles, count) };
+    let rectangles = (!rectangles.is_empty()).then_some(rectangles);
+    let which = D3D12_CLEAR_FLAGS((flags & 3).cast_signed());
+    let record = |pc: &HostList, at| unsafe {
+        pc.list()
+            .ClearDepthStencilView(at, which, depth, stencil, rectangles);
+    };
+    unsafe { clear(this, handle, DEPTH_TAG, Some(DEPTH_WRITE), record) };
 }

@@ -1,0 +1,719 @@
+//! What the heap passes keep for each title view heap, spec 05 3.13 steps
+//! 1 and 2, 3.16 and 3.17, and spec 06 3.20's texture pass at its
+//! plainest. Each slot made, as the title writes it or a draw or pass
+//! makes it, changes the pick backlog: a slot showing a texture is queued
+//! for the pass, any other taken out; tables' reads stamp their slots and
+//! take them out, as their draws bring their textures up to date. The
+//! texture pass takes the due slots in the backlog's order and makes each
+//! for a draw, its texture's copy made and an upload asked of the list,
+//! decided at submission, within its time and bytes; it looks again at
+//! 4, 12, 40, 120 and 400 frames for memory the title fills later, and is
+//! done after the last look. `RAVANA_QUEUE_HOST_TEXTURES=0` queues only
+//! textures the title fills itself. The slots showing buffer views are
+//! kept too, for the heap buffer pass a shader picking buffers by index
+//! asks for once a frame: it looks at a sixteenth of them in turn, and at
+//! those made since, for the copy of title memory each reads, and asks
+//! the list for every range it knows, joined by copy, to be brought up to
+//! date; `RAVANA_HEAP_SPREAD=0` looks at all of them every time. A
+//! placed texture view the title writes notes where its texture lies, and
+//! the views of other textures it makes stale, as the footprints' rule
+//! says, are taken out of the backlog and handed back for the PC heap to
+//! make null. Ahead of its due slots the texture pass takes the memory
+//! notices into the backlog, spec 05 3.19, and a placed texture whose
+//! memory is away keeps what it shows until its wait has passed, spec 05
+//! 3.21. While neither the card nor the PC's memory it reads has room for
+//! more copies, the pass refreshes only textures that have their copies
+//! and holds the other slots back until room comes back, spec 06 3.20.
+
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use ravana_core::switches::{Flag, Rule};
+
+use super::backlog::{Backlog, Due, Print, Shadow, Verdict, serve};
+use super::footprints::{Footprints, Rule as Staleness};
+use super::stamps::{Stamps, Switches};
+use super::{away, notices};
+use crate::descriptor::VIEWS;
+use crate::descriptor::heap::{DescriptorHeap, heap_of};
+use crate::descriptor::pc::{PcHeap, null_slot, rebuild_slot};
+use crate::descriptor::view::TitleView;
+use crate::descriptor::write::view_at;
+use crate::host::Host;
+use crate::list::host::HostList;
+use crate::memory::copy::Copy as TitleCopy;
+use crate::object::Object;
+use crate::resource::copies::{
+    self, Ask, DEPTH_STENCIL, PcTexture, RENDER_TARGET, UNORDERED, host_flags,
+};
+use crate::resource::formats::footprint;
+use crate::resource::objects::{buffer_memory_at, description_at};
+use crate::resource::placed::{description_of, placed_texture};
+
+/// Queues textures the card writes too: `RAVANA_QUEUE_HOST_TEXTURES`, on
+/// unless 0.
+static QUEUE_HOST_TEXTURES: Flag = Flag::new("RAVANA_QUEUE_HOST_TEXTURES", Rule::OnUnlessZero);
+
+/// Whether a bake is running, which takes more due slots.
+static BAKING: AtomicBool = AtomicBool::new(false);
+
+/// Spreads the buffer pass's looks over passes: `RAVANA_HEAP_SPREAD`, on
+/// unless 0.
+static HEAP_SPREAD: Flag = Flag::new("RAVANA_HEAP_SPREAD", Rule::OnUnlessZero);
+
+/// The parts the buffer slots are looked at in, one a pass.
+const SPREAD_PARTS: u32 = 16;
+
+/// The frames after a look the next is due, in turn; the last look ends
+/// the slot's watch.
+const LOOKS: [u64; 5] = [4, 12, 40, 120, 400];
+
+/// The due slots a pass takes at most.
+const MOST_DUE: usize = 4096;
+
+/// The frames a slot made null to free room waits before the pass may
+/// make it again.
+const HOLD_BACK: u64 = 64;
+
+/// The due slots a pass takes at most while a bake runs.
+const MOST_DUE_BAKING: usize = 65_536;
+
+/// The frames a slot whose placed texture's memory is away waits before
+/// the pass looks at it again.
+const AWAY_LOOK: u64 = 4;
+
+/// Refreshes a slot whose texture has its copy already while the card has
+/// no room: `RAVANA_REUPLOAD_WHEN_FULL`, on unless 0.
+static REUPLOAD_WHEN_FULL: Flag = Flag::new("RAVANA_REUPLOAD_WHEN_FULL", Rule::OnUnlessZero);
+
+/// Holds slots back while the card has no room and goes on with the pass:
+/// `RAVANA_FULL_CARD_PASS`, on unless 0; off, they stay due and the pass
+/// stops sooner.
+static FULL_CARD_PASS: Flag = Flag::new("RAVANA_FULL_CARD_PASS", Rule::OnUnlessZero);
+
+/// The slots a pass refuses for room before it stops: those held back, and
+/// those left due.
+const MOST_REFUSED: (usize, usize) = (1024, 256);
+
+/// The bytes asked for between two looks at the card's room.
+const ROOM_EVERY: u64 = 32 << 20;
+
+/// When the last texture pass ran, in milliseconds since the first.
+static LAST_PASS: AtomicU64 = AtomicU64::new(0);
+
+/// Passes that found no room on the card or in the PC's memory.
+static NO_ROOM: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the card has room for more copies of the title's textures, on
+/// itself or in the PC's memory it reads.
+fn room_for_copies() -> bool {
+    crate::resource::room::has_room() || crate::resource::room::pc_has_room()
+}
+
+/// The frames a slot refused for room is held back, with `since`
+/// milliseconds since the last pass: 4,000 over them, from 16 to 256.
+fn hold_back(since: u64) -> u64 {
+    (4_000 / since.max(1)).clamp(16, 256)
+}
+
+/// Whether a slot whose texture `has_copy` already is refused while the
+/// card has `room` or not, a copy refreshed anyway when
+/// `reupload_when_full`.
+const fn refused(room: bool, has_copy: bool, reupload_when_full: bool) -> bool {
+    !(room || (has_copy && reupload_when_full))
+}
+
+/// The milliseconds since the last texture pass, which is now.
+fn since_last_pass() -> u64 {
+    static FIRST: LazyLock<Instant> = LazyLock::new(Instant::now);
+    let now = u64::try_from(FIRST.elapsed().as_millis()).unwrap_or(u64::MAX);
+    now.saturating_sub(LAST_PASS.swap(now, Ordering::Relaxed))
+}
+
+/// A range of title memory and the copy holding it.
+type Range = (Arc<TitleCopy>, u64, u64);
+
+/// The buffer slots of a view heap and what the buffer pass learnt.
+#[derive(Debug, Default)]
+struct BufferSlots {
+    /// The slots showing buffer views.
+    all: BTreeSet<u32>,
+    /// The slots made since the last pass that show buffer views or did.
+    changed: BTreeSet<u32>,
+    /// The copy and range of title memory each slot looked at reads.
+    ranges: HashMap<u32, Range>,
+    /// The passes run.
+    passes: u32,
+    /// The frame of the last pass.
+    frame: Option<u64>,
+}
+
+/// What the passes keep for one title view heap.
+#[derive(Debug)]
+pub struct HeapState {
+    /// Its pick backlog.
+    pub backlog: Mutex<Backlog>,
+    /// What the backlog tells without its lock.
+    pub shadow: Arc<Shadow>,
+    /// Its table stamps.
+    pub stamps: Stamps,
+    /// Its buffer slots.
+    buffers: Mutex<BufferSlots>,
+    /// Where its placed texture views lie.
+    footprints: Mutex<Footprints>,
+}
+
+impl HeapState {
+    /// The state of a heap of `slots` slots, its backlog empty.
+    fn new(slots: u32) -> Self {
+        let shadow = Arc::new(Shadow::new(slots));
+        Self {
+            backlog: Mutex::new(Backlog::new(Arc::clone(&shadow))),
+            shadow,
+            stamps: Stamps::new(slots),
+            buffers: Mutex::new(BufferSlots::default()),
+            footprints: Mutex::new(Footprints::new(Staleness::chosen())),
+        }
+    }
+
+    /// The backlog and its shadow.
+    fn queue(&self) -> (&Mutex<Backlog>, &Shadow) {
+        (&self.backlog, &self.shadow)
+    }
+
+    /// Its footprints, locked.
+    pub fn footprints(&self) -> MutexGuard<'_, Footprints> {
+        self.footprints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The state of each title view heap, by the handle of its first slot.
+static STATES: LazyLock<Mutex<HashMap<usize, Arc<HeapState>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The state of the title view heap `heap`, made at its first asking;
+/// none for a sampler heap.
+pub fn state_of(heap: &DescriptorHeap) -> Option<Arc<HeapState>> {
+    if heap.kind() != VIEWS {
+        return None;
+    }
+    let mut states = STATES.lock().unwrap_or_else(PoisonError::into_inner);
+    let state = states
+        .entry(heap.start())
+        .or_insert_with(|| Arc::new(HeapState::new(heap.count())));
+    Some(Arc::clone(state))
+}
+
+/// Forgets the state of `heap`, as the title lets it go.
+pub fn forget_heap(heap: &DescriptorHeap) {
+    STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&heap.start());
+}
+
+/// What changed in the backlogs: their write numbers summed, which grows
+/// with every slot queued or written again.
+pub fn news() -> u64 {
+    STATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .values()
+        .map(|state| state.shadow.counter())
+        .sum()
+}
+
+/// Marks a bake running or not.
+pub fn set_baking(baking: bool) {
+    BAKING.store(baking, Ordering::Relaxed);
+}
+
+/// Whether `view` shows a texture the pass brings up to date, spec 05
+/// 3.13 step 1: a shader-resource view of a placed texture, or of a
+/// texture object the title fills itself, or of any texture object while
+/// textures the card writes are queued too.
+fn shows_texture(view: Option<&TitleView>) -> bool {
+    match view {
+        Some(TitleView::Placed {
+            unordered: false,
+            resource,
+            ..
+        }) => resource[0] != 1,
+        Some(&TitleView::Resource { resource, .. }) if resource != 0 => {
+            if unsafe { buffer_memory_at(resource) }.is_some() {
+                return false;
+            }
+            let Some(description) = (unsafe { description_at(resource) }) else {
+                return false;
+            };
+            QUEUE_HOST_TEXTURES.on()
+                || host_flags(description.flags) & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) == 0
+        }
+        _ => false,
+    }
+}
+
+/// The title memory the buffer view `view` reads, as the binder readies
+/// it: the whole buffer object, or the placed buffer's address and width;
+/// none for any other view.
+fn buffer_memory(view: &TitleView) -> Option<(u64, u64)> {
+    match view {
+        TitleView::Resource { resource, .. } | TitleView::Unordered { resource, .. } => unsafe {
+            buffer_memory_at(*resource)
+        },
+        TitleView::Placed { resource, view, .. } if resource[0] == 1 => Some((
+            u64::from(view[11]) << 32 | u64::from(view[10]),
+            description_of(resource).width,
+        )),
+        _ => None,
+    }
+}
+
+/// Where the placed texture `view` shows lies at full size, spec 05 3.13
+/// step 3: from its address over the bytes its description takes; none
+/// for any other view or a size not known.
+fn placed_span(view: &TitleView) -> Option<(u64, u64)> {
+    let TitleView::Placed {
+        unordered: false,
+        resource,
+        view,
+    } = view
+    else {
+        return None;
+    };
+    if resource[0] == 1 {
+        return None;
+    }
+    let start = u64::from(view[11]) << 32 | u64::from(view[10]);
+    let (bytes, _) = footprint(&description_of(resource))?;
+    Some((start, start.checked_add(bytes)?))
+}
+
+/// The texture object `view` shows: its resource, or the one standing for
+/// the placed texture it views.
+fn texture_object(view: &TitleView) -> Option<usize> {
+    match view {
+        TitleView::Resource { resource, .. } => Some(*resource),
+        TitleView::Placed { resource, view, .. } => {
+            placed_texture(u64::from(view[11]) << 32 | u64::from(view[10]), resource)
+        }
+        _ => None,
+    }
+}
+
+/// The title address a placed texture view `view` lies at; none for any
+/// other view.
+fn placed_at(view: &TitleView) -> Option<usize> {
+    match view {
+        TitleView::Placed { resource, view, .. } if resource[0] != 1 => {
+            usize::try_from(u64::from(view[11]) << 32 | u64::from(view[10])).ok()
+        }
+        _ => None,
+    }
+}
+
+/// The bytes the texture object at `resource` takes in title memory; 0
+/// when unknown or when it is no object of Ravana's.
+fn texture_bytes(resource: usize) -> u64 {
+    unsafe { description_at(resource) }
+        .and_then(|description| footprint(&description))
+        .map_or(0, |(bytes, _)| bytes)
+}
+
+/// Slot `slot` of the title heap `heap` was made showing `view`, as the
+/// title wrote it or, when `seen`, by a draw or pass, spec 05 3.13 step
+/// 2: for a view heap the pick backlog changes as 3.17.1 says, and steps 3
+/// to 5: a placed texture view not a table's lately notes its span, newer
+/// when the title wrote it, and any other view forgets the slot's. The
+/// slots it made stale, out of the backlog, for the caller to make null
+/// once it let go of the slot.
+pub fn slot_made(
+    heap: &DescriptorHeap,
+    slot: u32,
+    view: Option<&TitleView>,
+    seen: bool,
+) -> Vec<u32> {
+    let Some(state) = state_of(heap) else {
+        return Vec::new();
+    };
+    let frame = crate::frames_begun();
+    let switches = Switches::chosen();
+    state.stamps.change(
+        (slot, shows_texture(view), seen),
+        frame,
+        state.queue(),
+        (None, switches),
+    );
+    let span = view
+        .and_then(placed_span)
+        .filter(|_| !state.stamps.lately(slot, frame, switches));
+    let outdated = {
+        let mut footprints = state
+            .footprints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((start, end)) = span {
+            footprints.note(slot, start, end, !seen)
+        } else {
+            footprints.forget(slot);
+            Vec::new()
+        }
+    };
+    if outdated
+        .iter()
+        .any(|&old| state.shadow.write(old) != Some(0))
+    {
+        let mut backlog = state.backlog.lock().unwrap_or_else(PoisonError::into_inner);
+        for &old in &outdated {
+            backlog.remove(old);
+        }
+    }
+    {
+        let buffer = view.and_then(buffer_memory).is_some();
+        let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        if buffer {
+            buffers.all.insert(slot);
+            buffers.changed.insert(slot);
+        } else if buffers.all.remove(&slot) {
+            buffers.changed.insert(slot);
+        }
+    }
+    outdated
+}
+
+/// The heap buffer pass over the title view heap `heap` on `list`, spec
+/// 06 3.20 and spec 05 3.27 at their plainest, once a frame: the buffer
+/// slots looked at, all of them at the first pass and after it a
+/// sixteenth in turn and those made since, each slot's buffer found in its
+/// copy of title memory; then every range known, joined by copy and cut to
+/// the copy's end, asked of the list to be brought up to date at
+/// submission.
+pub fn buffer_pass(host: &Host, list: &mut HostList, heap: &DescriptorHeap) {
+    let Some(state) = state_of(heap) else {
+        return;
+    };
+    let frame = crate::frames_begun();
+    let look: Vec<u32> = {
+        let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+        if buffers.frame == Some(frame) {
+            return;
+        }
+        buffers.frame = Some(frame);
+        let whole = buffers.passes == 0 || !HEAP_SPREAD.on();
+        let part = buffers.passes % SPREAD_PARTS;
+        buffers.passes = buffers.passes.wrapping_add(1);
+        let mut look: BTreeSet<u32> = std::mem::take(&mut buffers.changed);
+        look.extend(
+            buffers
+                .all
+                .iter()
+                .copied()
+                .filter(|slot| whole || slot % SPREAD_PARTS == part),
+        );
+        look.into_iter().collect()
+    };
+    let found: Vec<(u32, Option<Range>)> = look
+        .into_iter()
+        .map(|slot| {
+            let view = heap
+                .handle(slot)
+                .and_then(|handle| unsafe { view_at(handle) });
+            let range = view
+                .as_ref()
+                .and_then(buffer_memory)
+                .and_then(|(address, bytes)| {
+                    crate::memory::table::find(host, address, bytes)
+                        .map(|copy| (copy, address, bytes))
+                });
+            (slot, range)
+        })
+        .collect();
+    let mut buffers = state.buffers.lock().unwrap_or_else(PoisonError::into_inner);
+    for (slot, range) in found {
+        let kept = range.filter(|_| buffers.all.contains(&slot));
+        if let Some(range) = kept {
+            buffers.ranges.insert(slot, range);
+        } else {
+            buffers.ranges.remove(&slot);
+        }
+    }
+    let mut spans: HashMap<u64, Range> = HashMap::new();
+    for (copy, address, bytes) in buffers.ranges.values() {
+        let (start, length) = copy.range();
+        let end = address.saturating_add(*bytes).min(start + length);
+        let span = spans
+            .entry(copy.serial())
+            .or_insert_with(|| (Arc::clone(copy), *address, end));
+        span.1 = span.1.min(*address);
+        span.2 = span.2.max(end);
+    }
+    drop(buffers);
+    for (copy, from, to) in spans.into_values() {
+        if to > from {
+            list.refresh(&copy, from, to - from);
+        }
+    }
+}
+
+/// Slot `slot` of the title view heap `heap` was made null to free room
+/// on the card, its copy let go: queued again as the title wrote it, due
+/// 64 frames on, so the pass makes it again from the title's record once
+/// it is due and the card has room. A table's read of it makes it at
+/// once, as any slot showing nothing.
+pub fn nulled(heap: &DescriptorHeap, slot: u32) {
+    if let Some(state) = state_of(heap) {
+        let frame = crate::frames_begun();
+        state
+            .backlog
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write(slot, frame, frame + HOLD_BACK, false);
+    }
+}
+
+/// A draw made slot `slot` of the title view heap `heap` through a table,
+/// or read it when `read`, spec 05 3.16.
+pub fn table_slot(heap: &DescriptorHeap, slot: u32, read: bool) {
+    if let Some(state) = state_of(heap) {
+        state.stamps.table(
+            (slot, crate::frames_begun(), read),
+            state.queue(),
+            Switches::chosen(),
+        );
+    }
+}
+
+/// What a texture pass may spend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    /// Its time.
+    pub milliseconds: u32,
+    /// The bytes of the textures it asks uploads of.
+    pub bytes: u64,
+    /// Whether it runs for a bake.
+    pub bake: bool,
+}
+
+/// The slots a pass for a bake made, to be shown once the bake's own list
+/// has run, and the copies kept until then; the pass shows every slot it
+/// makes at once for now, so nothing waits here.
+#[derive(Debug, Default)]
+pub struct Publish {
+    /// The title heap and slot of each.
+    pub slots: Vec<(usize, u32)>,
+    /// The copies kept.
+    pub kept: Vec<Arc<PcTexture>>,
+}
+
+impl Publish {
+    /// Shows the slots made and lets the copies go.
+    pub fn show(&mut self, _host: &Host) {
+        self.slots.clear();
+        self.kept.clear();
+    }
+}
+
+/// What a texture pass did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Served {
+    /// Whether it ran.
+    pub ran: bool,
+    /// Whether it served every due slot.
+    pub complete: bool,
+    /// The bytes of the textures it asked uploads of.
+    pub bytes: u64,
+}
+
+/// The due slots of the heap that keeps `state` in `frame`, at most 4,096,
+/// 65,536 while `baking`: the memory notices taken into its backlog first,
+/// spec 05 3.19, then with `room` the slots held back for room made due,
+/// then its scan in the backlog's order.
+fn due_slots(state: &HeapState, frame: u64, baking: bool, room: bool) -> Vec<Due> {
+    let most = if baking { MOST_DUE_BAKING } else { MOST_DUE };
+    let noticed = notices::take(&state.footprints(), &state.stamps, frame, baking);
+    let scan = {
+        let mut backlog = state.backlog.lock().unwrap_or_else(PoisonError::into_inner);
+        notices::queue(&mut backlog, &noticed, frame);
+        if room && state.shadow.any_held() {
+            backlog.room(frame);
+        }
+        backlog.scan(frame)
+    };
+    serve(scan, most)
+}
+
+/// What becomes of the due `slot` of `pc`, the PC side of the title heap at
+/// `heap`, in `frame` while the memory of the placed texture its `view`
+/// shows is away, spec 05 3.21: looked at again 4 frames on, its print
+/// kept, until its wait has passed, then made null on `host` and done.
+/// None while the memory is there, which ends its wait, or for another
+/// view.
+fn away_verdict(
+    host: &Host,
+    pc: &PcHeap,
+    heap: usize,
+    slot: &Due,
+    view: Option<&TitleView>,
+    frame: u64,
+) -> Option<Verdict> {
+    let address = view.and_then(placed_at)?;
+    if ravana_sys::vm::readable(address, 1) {
+        away::back(heap, slot.slot);
+        return None;
+    }
+    if away::gone(heap, slot.slot, pc.built_key(slot.slot), Instant::now()) {
+        null_slot(host, pc, slot.slot);
+        return Some(Verdict::Finished);
+    }
+    Some(Verdict::Fingerprinted {
+        due: frame + AWAY_LOOK,
+        print: slot.print.unwrap_or_default(),
+    })
+}
+
+/// Whether the title texture at `resource` has its copy already.
+///
+/// # Safety
+///
+/// `resource` is a live object.
+unsafe fn has_copy(resource: usize) -> bool {
+    unsafe { copies::copy_of(resource, Ask::Peek) }.is_some()
+}
+
+/// The verdict on a slot made for a draw in `frame`, whose `print` says how
+/// often it was looked at: looked at again at 4, 12, 40, 120 and 400
+/// frames, then done.
+fn looked(print: Option<Print>, frame: u64) -> Verdict {
+    let looks = print.map_or(0, |print| print.looks);
+    usize::try_from(looks)
+        .ok()
+        .and_then(|looks| LOOKS.get(looks))
+        .map_or(Verdict::Finished, |&wait| Verdict::Fingerprinted {
+            due: frame + wait,
+            print: Print {
+                digest: 1,
+                looks: looks + 1,
+                uploaded: frame,
+                ..Print::default()
+            },
+        })
+}
+
+/// The texture pass over the title view heap at `heap` on `list`, spec 06
+/// 3.20 at its plainest: the due slots in the backlog's order, at most
+/// 4,096, 65,536 for a bake, each made for a draw, its texture's upload
+/// asked of the list and decided at submission, while `budget`'s time and
+/// bytes last; looked at again at 4, 12, 40, 120 and 400 frames, then
+/// done; a slot showing no texture now is done at once. The memory
+/// notices are taken into the backlog first, spec 05 3.19. A slot of a
+/// placed texture whose memory is away is looked at again 4 frames on,
+/// its print kept, until spec 05 3.21's wait has passed, and is then made
+/// null and done, its footprint kept so memory mapped there again makes it
+/// due. While neither the card nor the PC's memory it reads has room for
+/// more copies, a slot whose texture has its copy is still refreshed and
+/// the others are held back, 4,000 frames over the milliseconds since the
+/// last pass, from 16 to 256, the pass stopping after 1,024 of them; slots
+/// held back are due at once when room comes back, and the room is looked
+/// at again every 32 MiB asked for. Nothing for no view heap or no PC heap.
+///
+/// # Safety
+///
+/// `heap` is 0 or a live title descriptor heap.
+pub unsafe fn texture_pass(
+    host: &Host,
+    list: &mut HostList,
+    heap: usize,
+    budget: Budget,
+    _publish: Option<&mut Publish>,
+) -> Served {
+    if heap == 0 {
+        return Served::default();
+    }
+    let Some(pc) = (unsafe { heap_of(heap) }) else {
+        return Served::default();
+    };
+    let object = std::ptr::with_exposed_provenance::<c_void>(heap);
+    let title = unsafe { Object::<DescriptorHeap>::state(object) };
+    let Some(state) = state_of(title) else {
+        return Served::default();
+    };
+    let frame = crate::frames_begun();
+    let baking = budget.bake || BAKING.load(Ordering::Relaxed);
+    let hold = hold_back(since_last_pass());
+    let mut room = room_for_copies();
+    if !room && NO_ROOM.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(target: "d3d12", "no room for more copies of the title's textures: the texture pass holds slots back until there is");
+    }
+    let due = due_slots(&state, frame, baking, room);
+    let deadline = Instant::now() + Duration::from_millis(u64::from(budget.milliseconds));
+    let mut served = Served {
+        ran: true,
+        complete: true,
+        bytes: 0,
+    };
+    let mut told = Vec::with_capacity(due.len());
+    let mut refusals = 0;
+    let mut next_look = ROOM_EVERY;
+    let (held_back, most_refused) = if FULL_CARD_PASS.on() {
+        (true, MOST_REFUSED.0)
+    } else {
+        (false, MOST_REFUSED.1)
+    };
+    for slot in &due {
+        if served.bytes >= budget.bytes || Instant::now() >= deadline || refusals >= most_refused {
+            served.complete = false;
+            break;
+        }
+        if served.bytes >= next_look {
+            room = room_for_copies();
+            next_look = served.bytes + ROOM_EVERY;
+        }
+        let view = title
+            .handle(slot.slot)
+            .and_then(|handle| unsafe { view_at(handle) });
+        let Some(resource) = view
+            .as_ref()
+            .filter(|view| shows_texture(Some(*view)))
+            .and_then(texture_object)
+        else {
+            told.push((slot.slot, slot.write, Verdict::Finished));
+            continue;
+        };
+        if let Some(verdict) = away_verdict(host, &pc, heap, slot, view.as_ref(), frame) {
+            told.push((slot.slot, slot.write, verdict));
+            continue;
+        }
+        if !room
+            && refused(
+                false,
+                unsafe { has_copy(resource) },
+                REUPLOAD_WHEN_FULL.on(),
+            )
+        {
+            refusals += 1;
+            if held_back {
+                told.push((slot.slot, slot.write, Verdict::NoRoom { due: frame + hold }));
+            }
+            continue;
+        }
+        rebuild_slot(host, &pc, title, slot.slot, true);
+        if unsafe { copies::ask_upload(list, resource) } {
+            served.bytes += texture_bytes(resource);
+        }
+        told.push((slot.slot, slot.write, looked(slot.print, frame)));
+    }
+    state
+        .backlog
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .tell_all(&told);
+    served
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,5 +1,7 @@
 //! Configuration: the game directory, Ravana's home with its cache, data and
-//! logs, the console a run imitates and the output the game makes.
+//! logs, the console a run imitates, the output the game makes, how its
+//! window is shown and how often it makes a frame, and whether pipelines are
+//! built before it starts.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -7,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::console::Console;
+use crate::display::{DisplayMode, FrameRate};
 use crate::graphics::Graphics;
 use crate::guard;
 use crate::output::Output;
@@ -70,12 +73,19 @@ pub struct Config {
     pub output: Output,
     /// The `[graphics]` settings.
     pub graphics: Graphics,
+    /// How the game's window is shown.
+    pub display: DisplayMode,
+    /// How often the game makes a frame.
+    pub frame_rate: FrameRate,
+    /// Whether the pipelines not yet built are built before the game
+    /// starts.
+    pub warm: bool,
 }
 
 /// The shape of `ravana.toml`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FileConfig {
+pub(crate) struct FileConfig {
     /// The `[paths]` table.
     #[serde(default)]
     paths: FilePaths,
@@ -85,6 +95,9 @@ struct FileConfig {
     /// The `[graphics]` table.
     #[serde(default)]
     graphics: Graphics,
+    /// The `[play]` table.
+    #[serde(default)]
+    play: FilePlay,
     /// The `[controls]` table, which the input system reads from the same
     /// file; accepted here and left to it.
     #[serde(default, rename = "controls")]
@@ -99,6 +112,19 @@ struct FileGame {
     console: Option<Console>,
     /// The output the game makes its picture at.
     output: Option<Output>,
+    /// How the game's window is shown.
+    display: Option<DisplayMode>,
+    /// How often the game makes a frame.
+    frame_rate: Option<FrameRate>,
+}
+
+/// The `[play]` table of `ravana.toml`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilePlay {
+    /// Whether the pipelines not yet built are built before the game
+    /// starts.
+    warm: Option<bool>,
 }
 
 /// The `[paths]` table of `ravana.toml`.
@@ -127,10 +153,14 @@ impl Config {
             .config_file
             .clone()
             .or_else(|| non_empty(environment("RAVANA_CONFIG")));
+        let home = overrides
+            .home
+            .clone()
+            .or_else(|| non_empty(environment("RAVANA_HOME")));
         let file = match explicit {
             Some(path) if path.is_file() => Some(read_file(&path)?),
             Some(path) => return Err(CoreError::MissingConfig(path)),
-            None => match first_file(&places(&environment), Path::is_file) {
+            None => match first_file(&places(home.as_deref(), &environment), Path::is_file) {
                 Some(path) => Some(read_file(&path)?),
                 None => None,
             },
@@ -151,14 +181,23 @@ impl Config {
         file: Option<(PathBuf, FileConfig)>,
         environment: impl Fn(&str) -> Option<OsString>,
     ) -> CoreResult<Self> {
-        let (source, paths, game, graphics) = file.map_or(
+        let (source, paths, game, graphics, play) = file.map_or(
             (
                 None,
                 FilePaths::default(),
                 FileGame::default(),
                 Graphics::default(),
+                FilePlay::default(),
             ),
-            |(path, parsed)| (Some(path), parsed.paths, parsed.game, parsed.graphics),
+            |(path, parsed)| {
+                (
+                    Some(path),
+                    parsed.paths,
+                    parsed.game,
+                    parsed.graphics,
+                    parsed.play,
+                )
+            },
         );
         let console =
             match overrides.console {
@@ -213,6 +252,9 @@ impl Config {
             console,
             output,
             graphics,
+            display: game.display.unwrap_or_default(),
+            frame_rate: game.frame_rate.unwrap_or_default(),
+            warm: play.warm.unwrap_or(true),
         })
     }
 
@@ -225,13 +267,6 @@ impl Config {
     /// The directory for what must be kept: saves and persistent storage.
     pub fn data_dir(&self) -> PathBuf {
         self.home.join("data")
-    }
-
-    /// The directory for what play has shown of the game's pipelines: those
-    /// draws waited for, drew with and derived. It sits beside the saves,
-    /// not among the caches, as clearing it costs whole runs to learn again.
-    pub fn play_history_dir(&self) -> PathBuf {
-        self.data_dir().join("play-history")
     }
 
     /// The directory for run logs and crash reports.
@@ -252,14 +287,17 @@ impl Config {
 }
 
 /// Where a `ravana.toml` is looked for when none is named, in order: the
-/// working directory, beside the running program, and Ravana's default
-/// home.
-fn places(environment: &impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+/// working directory, beside the running program, and Ravana's home: the
+/// one `named` on the command line or by `RAVANA_HOME`, else the default
+/// one, so that the settings Ravana writes to its home are read again.
+fn places(named: Option<&Path>, environment: &impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let name = "ravana.toml";
     let beside = std::env::current_exe()
         .ok()
         .and_then(|program| program.parent().map(|folder| folder.join(name)));
-    let home = non_empty(environment("LOCALAPPDATA")).map(|base| base.join("Ravana").join(name));
+    let home = named.map(|home| home.join(name)).or_else(|| {
+        non_empty(environment("LOCALAPPDATA")).map(|base| base.join("Ravana").join(name))
+    });
     std::iter::once(PathBuf::from(name))
         .chain(beside)
         .chain(home)
@@ -301,12 +339,14 @@ fn non_empty(value: Option<OsString>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::{
-        Config, ConfigOverrides, FileConfig, FileGame, FilePaths, GameFrom, first_file, places,
+        Config, ConfigOverrides, FileConfig, FileGame, FilePaths, FilePlay, GameFrom, first_file,
+        places,
     };
     use crate::console::Console;
+    use crate::display::{DisplayMode, FrameRate};
     use crate::graphics::Graphics;
     use crate::output::Output;
 
@@ -369,8 +409,11 @@ mod tests {
             game: FileGame {
                 console: Some(Console::SeriesS),
                 output: Some(Output::P1080),
+                display: Some(DisplayMode::Windowed),
+                frame_rate: Some(FrameRate::Sixty),
             },
             graphics: Graphics::default(),
+            play: FilePlay { warm: Some(false) },
             _controls: None,
         };
         let environment = |key: &str| match key {
@@ -390,6 +433,39 @@ mod tests {
         assert_eq!(config.source, Some(PathBuf::from("ravana.toml")));
         assert_eq!(config.console, Console::SeriesS);
         assert_eq!(config.output, Output::P1440);
+        assert_eq!(config.display, DisplayMode::Windowed);
+        assert_eq!(config.frame_rate, FrameRate::Sixty);
+        assert!(!config.warm);
+    }
+
+    /// Without a file the window is fullscreen, the game keeps its own
+    /// pace and pipelines are built before play; the file's `[game]` and
+    /// `[play]` change them, and refuse what they do not know.
+    #[test]
+    fn play_settings() {
+        let config = Config::resolve(&ConfigOverrides::default(), None, local_app_data).unwrap();
+        assert_eq!(config.display, DisplayMode::Fullscreen);
+        assert_eq!(config.frame_rate, FrameRate::Thirty);
+        assert!(config.warm);
+        let text =
+            "[game]\ndisplay = \"borderless\"\nframe_rate = \"unlimited\"\n[play]\nwarm = false\n";
+        let parsed = toml::from_str::<FileConfig>(text).unwrap();
+        let config = Config::resolve(
+            &ConfigOverrides::default(),
+            Some((PathBuf::from("ravana.toml"), parsed)),
+            local_app_data,
+        )
+        .unwrap();
+        assert_eq!(config.display, DisplayMode::Borderless);
+        assert_eq!(config.frame_rate, FrameRate::Unlimited);
+        assert!(!config.warm);
+        for refused in [
+            "[play]\nwarm = \"no\"\n",
+            "[play]\nfast = true\n",
+            "[game]\nframe_rate = 45\n",
+        ] {
+            assert!(toml::from_str::<FileConfig>(refused).is_err(), "{refused}");
+        }
     }
 
     /// The output is the display's own unless set, and a bad environment
@@ -449,10 +525,13 @@ mod tests {
     }
 
     /// The working directory comes first, then the program's folder, then
-    /// Ravana's default home; the one found is made absolute.
+    /// Ravana's home, the one named when one is; the one found is made
+    /// absolute.
     #[test]
     fn looks_in_order() {
-        let found = places(&local_app_data);
+        let named = places(Some(Path::new(r"D:\Ravana")), &local_app_data);
+        assert_eq!(named[2], PathBuf::from(r"D:\Ravana").join("ravana.toml"));
+        let found = places(None, &local_app_data);
         assert_eq!(found.len(), 3);
         assert_eq!(found[0], PathBuf::from("ravana.toml"));
         assert_eq!(

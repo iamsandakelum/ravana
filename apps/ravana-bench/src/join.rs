@@ -1,16 +1,16 @@
 //! `ravana-bench join <game folder> <spec cache folder> <out.csv> <spec log>...`:
-//! the programs the spec build translated set beside this translator's and
-//! the old one's, for gate M1. The spec build's logs name each program of a
-//! pipeline they make by the first eight bytes of its container's BLAKE3, and
-//! its cache keeps the programs under names derived some other way, each file
-//! starting with `VSH1`, the stage and the size; only those twelve bytes are
-//! read. So the comparison is of the same set of programs, not program by
-//! program: the cache's sizes by stage, beside this translator's and the old
-//! one's for the archive's containers the logs name. The report gives, by
-//! stage, the count, median, 90th percentile and largest size of each; the
-//! CSV has a row a named container: its BLAKE3, the digest of its `HASH`
-//! part as the old runtime's logs name programs, its record's name, the
-//! stage and the two sizes, none where one was not made.
+//! the programs the spec build translated set beside this translator's, for
+//! gate M1. The spec build's logs name each program of a pipeline they make
+//! by the first eight bytes of its container's BLAKE3, and its cache keeps
+//! the programs under names derived some other way, each file starting with
+//! `VSH1`, the stage and the size; only those twelve bytes are read. So the
+//! comparison is of the same set of programs, not program by program: the
+//! cache's sizes by stage, beside this translator's for the archive's
+//! containers the logs name. The report gives, by stage, the count, median,
+//! 90th percentile and largest size of each; the CSV has a row a named
+//! container: its BLAKE3, the digest of its `HASH` part as the pipeline
+//! pack names programs, its record's name, the stage and this translator's
+//! size, none where it made none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -25,7 +25,7 @@ use ravana_programs::container::{Container, Tag};
 use ravana_programs::emit::translate::translate;
 use ravana_programs::native::{self, Stage};
 
-use crate::lowering::{card_options, old_size};
+use crate::lowering::card_options;
 
 /// The game's shader archive, in its folder.
 const ARCHIVE: &str = "shaders.rpf";
@@ -105,7 +105,7 @@ pub(crate) fn named(text: &str) -> BTreeSet<String> {
 }
 
 /// The digest the `HASH` part of `container` holds, as hex in its byte
-/// order, the way the old runtime's logs name programs; empty where it has
+/// order, the way the pipeline pack names programs; empty where it has
 /// none.
 pub(crate) fn hash_hex(container: &[u8]) -> String {
     Container::parse(container)
@@ -132,30 +132,28 @@ pub(crate) struct Joined {
     pub(crate) stage: &'static str,
     /// This translator's size, where it translates the container.
     pub(crate) ours: Option<u64>,
-    /// The old translator's, where it translates the container.
-    pub(crate) old: Option<u64>,
 }
 
-/// The stage translated from `data` and this translator's and the old one's
-/// sizes; none for a container without a translated stage.
-fn sizes(data: &[u8]) -> Option<(&'static str, Option<u64>, Option<u64>)> {
+/// The stage translated from `data` and this translator's size; none for a
+/// container without a translated stage.
+fn sizes(data: &[u8]) -> Option<(&'static str, Option<u64>)> {
     let container = Container::parse(data).ok()?;
     let part = [Tag::DXIL, Tag::STAT, Tag::ACCC]
         .into_iter()
         .find_map(|tag| container.part(tag))?;
     let programs = native::programs(part).ok()?;
-    let (index, stage) = programs.iter().enumerate().find_map(|(index, program)| {
+    let stage = programs.iter().find_map(|program| {
         TRANSLATED
             .iter()
             .find(|(stage, _)| *stage == program.stage)
-            .map(|&(_, name)| (index, name))
+            .map(|&(_, name)| name)
     })?;
     let options = card_options();
     let ours = std::panic::catch_unwind(|| translate(data, &options))
         .ok()
         .and_then(Result::ok)
         .map(|program| program.finished.container.len() as u64);
-    Some((stage, ours, old_size(data, index)))
+    Some((stage, ours))
 }
 
 /// The records `next` hands out whose containers `wanted` names, joined.
@@ -183,7 +181,7 @@ fn work(
         {
             continue;
         }
-        let Some((stage, ours, old)) = sizes(&container) else {
+        let Some((stage, ours)) = sizes(&container) else {
             continue;
         };
         let digest = hash_hex(&container);
@@ -202,7 +200,6 @@ fn work(
                     name,
                     stage,
                     ours,
-                    old,
                 },
             );
     }
@@ -253,13 +250,11 @@ pub(crate) fn report(cache: &BTreeMap<&'static str, Vec<u64>>, joined: &[Joined]
             .filter(of)
             .filter_map(|row| row.ours)
             .collect();
-        let old: Vec<u64> = joined.iter().filter(of).filter_map(|row| row.old).collect();
         let _ = writeln!(
             out,
-            "{stage}\n  spec build's cache: {}\n  ours, the programs its logs name: {}\n  old translator, the same: {}",
+            "{stage}\n  spec build's cache: {}\n  ours, the programs its logs name: {}",
             spread(spec),
-            spread(ours),
-            spread(old)
+            spread(ours)
         );
     }
     out
@@ -267,18 +262,17 @@ pub(crate) fn report(cache: &BTreeMap<&'static str, Vec<u64>>, joined: &[Joined]
 
 /// The rows of `joined` as CSV.
 pub(crate) fn csv(joined: &[Joined]) -> String {
-    let mut out = String::from("blake3,digest,name,stage,our_bytes,old_bytes\n");
+    let mut out = String::from("blake3,digest,name,stage,our_bytes\n");
     let shown = |size: Option<u64>| size.map_or_else(String::new, |size| size.to_string());
     for row in joined {
         let _ = writeln!(
             out,
-            "{},{},{},{},{},{}",
+            "{},{},{},{},{}",
             row.blake3,
             row.digest,
             row.name.replace(',', ";"),
             row.stage,
-            shown(row.ours),
-            shown(row.old)
+            shown(row.ours)
         );
     }
     out
@@ -336,16 +330,14 @@ mod tests {
 
     use super::{Joined, csv, hash_hex, named, report};
 
-    /// A named container of `stage` with this translator's and the old
-    /// one's sizes.
-    fn row(stage: &'static str, ours: Option<u64>, old: Option<u64>) -> Joined {
+    /// A named container of `stage` with this translator's size.
+    fn row(stage: &'static str, ours: Option<u64>) -> Joined {
         Joined {
             blake3: String::from("ab"),
             digest: String::from("cd"),
             name: String::from("A_Program, wrapped"),
             stage,
             ours,
-            old,
         }
     }
 
@@ -360,17 +352,14 @@ mod tests {
         assert_eq!(found.len(), 3);
         assert!(found.contains("a59924ecd59ce5dd"));
         let cache = BTreeMap::from([("ps", vec![1024, 3072]), ("cs", vec![2048])]);
-        let rows = [
-            row("ps", Some(2048), Some(4096)),
-            row("cs", None, Some(8192)),
-        ];
+        let rows = [row("ps", Some(2048)), row("cs", None)];
         let text = report(&cache, &rows);
         assert!(text.contains("ps\n  spec build's cache: 2 programs, median 1.0 KiB"));
         assert!(text.contains("ours, the programs its logs name: 1 programs, median 2.0 KiB"));
         assert!(text.contains("all\n  spec build's cache: 3 programs"));
         let table = csv(&rows);
         assert_eq!(table.lines().count(), 3);
-        assert!(table.contains("ab,cd,A_Program; wrapped,cs,,8192"));
+        assert!(table.contains("ab,cd,A_Program; wrapped,cs,\n"));
     }
 
     /// A container's digest is the one its `HASH` part holds after the

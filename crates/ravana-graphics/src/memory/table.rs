@@ -4,8 +4,11 @@
 //! holding it, looking back at no more than 64 entries, and that object's
 //! copy is made when first asked for. Memory outside buffer objects is
 //! copied in windows: from the ask's start rounded down to a 4 MiB line
-//! to its end rounded up to one; windows live until let go. Every change
-//! of the buffer table moves a change counter.
+//! to its end rounded up to one; a window stood idle long enough, held by
+//! the table alone, goes at the sweep, and its memory is copied again at
+//! its next use. A copy is made only when the PC's memory has room for it
+//! as the room's account says; otherwise it waits and is made at a later
+//! ask. Every change of the buffer table moves a change counter.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,6 +53,40 @@ pub fn changes() -> u64 {
     CHANGES.load(Ordering::SeqCst)
 }
 
+/// Copies that waited for room in the PC's memory so far.
+static WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the PC's memory has room for a copy of `size` bytes, the room's
+/// account taking them when it has; a copy that waits is counted and
+/// said, the first time and at powers of two.
+fn room_for(size: u64) -> bool {
+    if crate::resource::room::take_pc(size) {
+        return true;
+    }
+    let waited = WAITED.fetch_add(1, Ordering::Relaxed) + 1;
+    if waited.is_power_of_two() {
+        let [_, pc] = crate::resource::room::accounts();
+        tracing::info!(target: "d3d12", waited, kib = size >> 10, pc_mib = pc.0 >> 20, pc_line_mib = pc.1 >> 20, short = crate::resource::room::short(), "a copy of title memory waits for room in the PC's memory");
+    }
+    false
+}
+
+/// How many copies of buffer objects there are and their bytes, then the
+/// same for windows.
+pub fn totals() -> [(u64, u64); 2] {
+    let buffers = BUFFERS.read().unwrap_or_else(PoisonError::into_inner);
+    let copies = buffers.values().filter_map(|entry| entry.copy.as_ref());
+    let objects = copies.fold((0, 0), |(count, bytes), copy| {
+        (count + 1, bytes + copy.buffer().size)
+    });
+    drop(buffers);
+    let windows = WINDOWS.read().unwrap_or_else(PoisonError::into_inner);
+    let windows = windows.values().fold((0, 0), |(count, bytes), copy| {
+        (count + 1, bytes + copy.buffer().size)
+    });
+    [objects, windows]
+}
+
 /// Registers the buffer object `object` over `[start, start + width)`.
 pub fn register(start: u64, width: u64, object: usize) {
     let mut buffers = BUFFERS.write().unwrap_or_else(PoisonError::into_inner);
@@ -78,7 +115,8 @@ fn holder(buffers: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
         .range(..=(address, usize::MAX))
         .rev()
         .take(LOOK_BACK)
-        .find(|(_, entry)| entry.end >= end)
+        .filter(|(_, entry)| entry.end >= end)
+        .min_by_key(|((start, _), entry)| entry.end - start)
         .map(|(&key, _)| key)
 }
 
@@ -136,7 +174,16 @@ pub fn find(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
     }
     let length = entry.end - key.0;
     let size = length.div_ceil(super::copy::PAGE) * super::copy::PAGE;
+    if !room_for(size) {
+        return None;
+    }
     let buffer = factory::make(host, Kind::Shared, size)?;
+    crate::removal::name(&buffer.resource, || {
+        format!(
+            "copy of the title's buffer object at {:#x}, {length} bytes",
+            key.0
+        )
+    });
     let copy = made(host, key.0, length, buffer, false);
     if size >= 16 << 20 {
         tracing::info!(target: "d3d12", start = format_args!("{:#x}", key.0), length, "a copy of a buffer object");
@@ -148,22 +195,30 @@ pub fn find(host: &Host, address: u64, length: u64) -> Option<Arc<Copy>> {
 }
 
 /// A copy of `length` bytes from `start` in `buffer`, a window when
-/// `window`, given a card side when the card has room; with card copies
-/// on, it waits for the card in the first-show meter until its side is
-/// first sent to.
+/// `window`, given a card side when the card has room; one given a card
+/// side waits for the card in the first-show meter until that side is
+/// first sent to, as one without a side is shown from its PC buffer.
 fn made(host: &Host, start: u64, length: u64, buffer: factory::Buffer, window: bool) -> Arc<Copy> {
     let card = super::card::grant(host, buffer.size, window);
+    let sided = card.is_some();
     let copy =
         Arc::new_cyclic(|myself| Copy::new(start, length, (buffer, card), window, myself.clone()));
-    if super::card::on() {
+    if sided {
         super::meter::requested(copy.serial());
     }
     copy
 }
 
-/// The window holding `[address, end)`, made when there is none.
+/// The window holding `[address, end)`, made when there is none; its use
+/// noted either way.
 fn window(host: &Host, address: u64, end: u64) -> Option<Arc<Copy>> {
-    let key = window_of(address, end);
+    let copy = window_copy(host, window_of(address, end))?;
+    copy.touch(crate::resource::room::now_ms(), crate::queue::presents());
+    Some(copy)
+}
+
+/// The window `key` names, made when there is none.
+fn window_copy(host: &Host, key: (u64, u64)) -> Option<Arc<Copy>> {
     if let Some(copy) = WINDOWS
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -175,10 +230,67 @@ fn window(host: &Host, address: u64, end: u64) -> Option<Arc<Copy>> {
     if let Some(copy) = windows.get(&key) {
         return Some(Arc::clone(copy));
     }
+    if !room_for(key.1) {
+        return None;
+    }
     let buffer = factory::make(host, Kind::Shared, key.1)?;
+    crate::removal::name(&buffer.resource, || {
+        format!("window on title memory at {:#x}, {} bytes", key.0, key.1)
+    });
     let copy = made(host, key.0, key.1, buffer, true);
     windows.insert(key, Arc::clone(&copy));
     Some(copy)
+}
+
+/// The frames a window must also have stood idle before it goes.
+const IDLE_FRAMES: u64 = 4;
+
+/// How long windows stand idle before they go with `available` bytes of
+/// the PC's memory free, spec 01 3.18 by spec 03's term: five minutes
+/// with 12 GiB or more, ten seconds under that, five under 4 GiB, two
+/// under 2 GiB.
+pub const fn idle_ms(available: u64) -> u64 {
+    if available >= 12 << 30 {
+        300_000
+    } else if available >= 4 << 30 {
+        10_000
+    } else if available >= 2 << 30 {
+        5_000
+    } else {
+        2_000
+    }
+}
+
+/// Lets go of the windows idle `idle` milliseconds and four frames at time
+/// `now` and frame `frame`, spec 01 3.18: those only the table holds, so no
+/// list not yet reset, no slot, pass or submission reads or writes them.
+/// The windows let go and their bytes; a game that presents no frames has
+/// none idle.
+pub fn sweep_windows(now: u64, frame: u64, idle: u64) -> (u64, u64) {
+    let before = now.saturating_sub(idle);
+    let gone: Vec<Arc<Copy>> = {
+        let mut windows = WINDOWS.write().unwrap_or_else(PoisonError::into_inner);
+        let mut gone = Vec::new();
+        windows.retain(|_, copy| {
+            let idle = Arc::strong_count(copy) == 1 && copy.idle(before, frame, IDLE_FRAMES);
+            if idle {
+                gone.push(Arc::clone(copy));
+            }
+            !idle
+        });
+        gone
+    };
+    let bytes = gone.iter().map(|copy| copy.range().1).sum();
+    (u64::try_from(gone.len()).unwrap_or(u64::MAX), bytes)
+}
+
+/// Whether a window holds title address `address`.
+pub fn has_window(address: u64) -> bool {
+    let key = window_of(address, address.saturating_add(1));
+    WINDOWS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&key)
 }
 
 /// How many buffer objects and windows the tables hold.

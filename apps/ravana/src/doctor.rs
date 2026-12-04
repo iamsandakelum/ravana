@@ -1,24 +1,31 @@
-//! `ravana doctor`: read-only checks of the PC and the game dump.
+//! `ravana doctor`: read-only checks of the PC and the game dump. Each
+//! check reads what it needs of Windows, the cards or the dump into
+//! [`Facts`] first, and a pure function words it as a row afterwards, so
+//! the real wording can be drawn from a fixture.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use ravana_core::Config;
-use ravana_d3d::D3dResult;
-use ravana_d3d::probe::{self, Adapter, Capabilities, Vendor};
+use ravana_core::panel::{self, Mark, Piece, Tone};
+use ravana_core::sheet::{Row, Sheet};
+use ravana_d3d::probe::{self, Adapter, Capabilities, Output, Vendor};
 use ravana_formats::bcpack::{TABLES_FILE, TABLES_SHA256};
-use ravana_sys::cpu::{self, Extension};
+use ravana_sys::cpu::{self, CoreLayout, Extension};
+use ravana_sys::display::{self, Target};
+use ravana_sys::memory::{self, MemoryStatus};
+use ravana_sys::os::{self, OsVersion};
 use ravana_sys::power::{self, PowerSource};
-use ravana_sys::{memory, os, registry};
-use ravana_title::dump::TITLE_ID;
-use ravana_title::{identity, manifest};
+use ravana_sys::registry;
+use ravana_title::{dump, identity};
 use sha2::{Digest, Sha256};
 
-use crate::report::{Report, Section, Status};
-use crate::units::gib;
+use crate::report::Report;
+use crate::words;
 
-/// The lowest shader model the translated shaders need, as `(major, minor)`.
-const MIN_SHADER_MODEL: (u8, u8) = (6, 7);
+/// The lowest shader model the translated shaders need, as `(major, minor)`:
+/// the model the translator writes.
+const MIN_SHADER_MODEL: (u32, u32) = ravana_programs::dxil::container::MODEL;
 
 /// The first Windows 11 build.
 const WINDOWS_11_FIRST_BUILD: u32 = 22_000;
@@ -26,7 +33,8 @@ const WINDOWS_11_FIRST_BUILD: u32 = 22_000;
 /// The registry key holding the hardware-accelerated GPU scheduling switch.
 const GRAPHICS_DRIVERS_KEY: &str = r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
 
-/// The process memory Ravana budgets for the title and itself together.
+/// The memory Ravana plans for the game and itself together; less commit
+/// left than this is a warning.
 const RAM_BUDGET: u64 = 12 << 30;
 
 /// Installed memory below which a warning is given: what Windows reports
@@ -44,491 +52,193 @@ const MESH_SHADER_TIER_1: i32 = 10;
 /// The resource binding tier that allows directly indexed descriptor heaps.
 const RESOURCE_BINDING_TIER_3: i32 = 3;
 
-/// Runs every check and returns the report.
-pub(crate) fn run(config: &Config) -> Report {
-    let mut report = Report::default();
-    let adapters = probe::adapters();
-    system(report.section("System"));
-    graphics(report.section("Graphics"), &adapters);
-    displays(report.section("Displays"), &adapters);
-    game(report.section("Game dump"), config);
-    home(report.section("Ravana home"), config);
-    report
+/// The device name Windows gives a display, before its number.
+const DISPLAY_PREFIX: &str = r"\\.\DISPLAY";
+
+/// What the checks read of the PC and the dump, for the rows to word.
+#[derive(Debug, Clone)]
+struct Facts {
+    /// The console imitated, in words.
+    console: String,
+    /// The installed Windows.
+    windows: OsVersion,
+    /// The processor's name, when it gives one.
+    processor: Option<String>,
+    /// How the processor's threads divide into core kinds, or why Windows
+    /// could not say.
+    cores: Result<CoreLayout, String>,
+    /// The instruction sets console code needs that the processor lacks.
+    missing: Vec<Extension>,
+    /// The AMD-only instruction sets the processor lacks.
+    absent: Vec<Extension>,
+    /// Memory and commit, or why Windows could not say.
+    memory: Result<MemoryStatus, String>,
+    /// Where the PC's power comes from.
+    power: PowerSource,
+    /// The playback device sound goes to, `None` without one, or why
+    /// Windows could not say.
+    sound: Result<Option<String>, String>,
+    /// The graphics cards in Windows' order of preference, or why they
+    /// could not be listed.
+    cards: Result<Vec<Adapter>, String>,
+    /// The displays the cards drive, by the device names Windows gives
+    /// them, as Windows' display configuration describes them.
+    displays: Vec<(String, Target)>,
+    /// The hardware-accelerated scheduling switch, when it is set.
+    scheduling: Option<u32>,
+    /// The game.
+    game: Game,
+    /// Ravana's home, as views show it.
+    home: String,
+    /// Why Ravana may not write in its home, when it may not.
+    home_refused: Option<String>,
+    /// The BCPack tables.
+    tables: Tables,
 }
 
-/// Windows, the processor, memory and power.
-fn system(section: &mut Section) {
-    let version = os::version();
-    let status = if version.build >= WINDOWS_11_FIRST_BUILD {
-        Status::Pass
-    } else {
-        Status::Warn
-    };
-    section.add(
-        status,
-        "Windows",
-        format!(
-            "{} {} (build {}.{})",
-            version.product, version.display_version, version.build, version.revision
-        ),
-    );
-    processor(section);
-    extensions(section);
-    memory_status(section);
-    power_source(section);
-    sound(section);
+/// What the checks found of the game.
+#[derive(Debug, Clone)]
+enum Game {
+    /// No folder holding it was found or named.
+    Missing,
+    /// A folder that does not hold it.
+    Wrong {
+        /// The folder, as views show it.
+        folder: String,
+        /// Where the folder was found or named, in words.
+        origin: String,
+        /// Why it does not hold the game.
+        why: String,
+    },
+    /// The game.
+    Found {
+        /// Its folder, as views show it.
+        folder: String,
+        /// Where the folder was found or named, in words.
+        origin: String,
+        /// The version its manifest gives.
+        version: String,
+        /// Its executable's build.
+        build: Build,
+    },
 }
 
-/// The processor's name and core layout.
-fn processor(section: &mut Section) {
-    let name = cpu::brand().unwrap_or_else(|| String::from("unknown processor"));
-    match cpu::core_layout() {
-        Ok(layout) if layout.is_hybrid() => section.add(
-            Status::Info,
-            "Processor",
-            format!(
-                "{name}: {} logical processors, {} on performance cores and {} on efficiency \
-                 cores; the title's hot threads are kept on performance cores",
-                layout.logical, layout.performance, layout.efficiency
-            ),
-        ),
-        Ok(layout) => section.add(
-            Status::Info,
-            "Processor",
-            format!("{name}: {} logical processors", layout.logical),
-        ),
-        Err(error) => section.add(
-            Status::Warn,
-            "Processor",
-            format!("{name}: core layout unknown ({error})"),
-        ),
-    }
+/// What the game's executable is.
+#[derive(Debug, Clone)]
+enum Build {
+    /// A build Ravana knows, in words.
+    Known(String),
+    /// A build Ravana does not know, by its BLAKE3 hash.
+    Unknown(String),
+    /// An executable that cannot be read.
+    Unread {
+        /// Its file name.
+        name: String,
+        /// Why it cannot be read.
+        why: String,
+    },
 }
 
-/// The instruction-set extensions console code needs, and the AMD-only ones.
-fn extensions(section: &mut Section) {
-    let names = |list: &[Extension]| {
-        list.iter()
-            .map(|extension| extension.name())
-            .collect::<Vec<_>>()
-    };
-    let missing: Vec<Extension> = Extension::REQUIRED
-        .into_iter()
-        .filter(|extension| !extension.is_supported())
-        .collect();
-    if missing.is_empty() {
-        section.add(
-            Status::Pass,
-            "Required instructions",
-            names(&Extension::REQUIRED).join(", "),
-        );
-    } else {
-        section.add(
-            Status::Fail,
-            "Required instructions",
-            format!("missing {}", names(&missing).join(", ")),
-        );
-    }
-    let absent: Vec<Extension> = Extension::AMD_ONLY
-        .into_iter()
-        .filter(|extension| !extension.is_supported())
-        .collect();
-    let detail = if absent.is_empty() {
-        String::from("all present; nothing to patch")
-    } else {
-        format!(
-            "{} absent; Ravana patches each such instruction once, where it first faults",
-            names(&absent).join(", ")
-        )
-    };
-    section.add(Status::Info, "AMD-only instructions", detail);
+/// What the checks found of the BCPack tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tables {
+    /// Not imported.
+    Missing,
+    /// Imported: the tables Ravana knows.
+    Known,
+    /// Imported, but not the tables Ravana knows.
+    Changed,
 }
 
-/// Installed memory and commit headroom against Ravana's budget.
-fn memory_status(section: &mut Section) {
-    let figures = match memory::status() {
-        Ok(figures) => figures,
-        Err(error) => {
-            section.add(Status::Warn, "Memory", error.to_string());
-            return;
-        }
-    };
-    let status = match figures.total_physical {
-        total if total >= RAM_COMFORTABLE => Status::Pass,
-        total if total >= RAM_MINIMUM => Status::Warn,
-        _ => Status::Fail,
-    };
-    section.add(
-        status,
-        "Memory",
-        format!(
-            "{} installed, {} available; Ravana's budget is {} for the title and itself",
-            gib(figures.total_physical),
-            gib(figures.available_physical),
-            gib(RAM_BUDGET)
-        ),
-    );
-    let status = if figures.commit_available >= RAM_BUDGET {
-        Status::Pass
-    } else {
-        Status::Warn
-    };
-    section.add(
-        status,
-        "Commit",
-        format!(
-            "{} limit, {} available",
-            gib(figures.commit_limit),
-            gib(figures.commit_available)
-        ),
-    );
+/// Runs every check and returns the report's sheet.
+pub(crate) fn run(config: &Config) -> Sheet {
+    let facts = probe(config);
+    report(&facts).sheet(&context(&facts))
 }
 
-/// Mains or battery: a laptop on battery throttles the processor and GPU.
-fn power_source(section: &mut Section) {
-    match power::source() {
-        PowerSource::Mains => section.add(Status::Pass, "Power", "on mains power"),
-        PowerSource::Battery => section.add(
-            Status::Warn,
-            "Power",
-            "on battery: the processor and GPU are throttled; plug in for full performance",
-        ),
-        PowerSource::Unknown => section.add(Status::Info, "Power", "power source unknown"),
-    }
-}
-
-/// The playback device the game's sound goes to: without one the game
-/// waits for ever at its story load.
-fn sound(section: &mut Section) {
-    match ravana_sys::audio::default_playback() {
-        Ok(Some(name)) if !name.is_empty() => {
-            section.add(Status::Pass, "Sound", format!("plays through {name}"));
-        }
-        Ok(Some(_)) => section.add(Status::Pass, "Sound", "a playback device is on"),
-        Ok(None) => section.add(
-            Status::Fail,
-            "Sound",
-            "no playback device: the game stops at its story load without one; turn one on in Windows' Sound settings (a virtual one will do)",
-        ),
-        Err(error) => section.add(
-            Status::Info,
-            "Sound",
-            format!("Windows could not say which device plays: {error}"),
-        ),
-    }
-}
-
-/// The adapters and what the preferred one supports.
-fn graphics(section: &mut Section, adapters: &D3dResult<Vec<Adapter>>) {
-    let adapters = match adapters {
-        Ok(adapters) => adapters,
-        Err(error) => {
-            section.add(Status::Fail, "Adapters", error.to_string());
-            return;
-        }
-    };
-    for adapter in adapters {
-        section.add(
-            Status::Info,
-            format!("Adapter {}", adapter.preference),
-            describe(adapter),
-        );
-    }
-    match preferred(adapters) {
-        Some((adapter, capabilities)) => device(section, adapter, capabilities),
-        None => section.add(
-            Status::Fail,
-            "Direct3D 12 device",
-            "no hardware adapter can create a feature level 12.0 device",
-        ),
-    }
-    scheduling(section);
-}
-
-/// One line describing an adapter.
-fn describe(adapter: &Adapter) -> String {
-    let mut text = format!(
-        "{} ({}), {} video memory",
-        adapter.name,
-        adapter.vendor,
-        gib(adapter.dedicated_video_memory)
-    );
-    if let Some(driver) = adapter.driver {
-        let _ = write!(text, ", driver {driver}");
-        if adapter.vendor == Vendor::Nvidia {
-            let _ = write!(text, " (release {})", driver.nvidia_release());
-        }
-    }
-    if adapter.software {
-        text.push_str(", software");
-    }
-    text
-}
-
-/// The first adapter in high-performance order that created a device.
-fn preferred(adapters: &[Adapter]) -> Option<(&Adapter, &Capabilities)> {
-    adapters.iter().find_map(|adapter| {
-        adapter
-            .capabilities
-            .as_ref()
-            .map(|capabilities| (adapter, capabilities))
-    })
-}
-
-/// The preferred adapter's capabilities against Ravana's needs.
-fn device(section: &mut Section, adapter: &Adapter, capabilities: &Capabilities) {
-    let vendor_status = if adapter.vendor == Vendor::Nvidia {
-        Status::Pass
-    } else {
-        Status::Warn
-    };
-    section.add(vendor_status, "Render adapter", adapter.name.clone());
-    let (major, minor) = capabilities.shader_model;
-    section.add(
-        pass_or(capabilities.shader_model >= MIN_SHADER_MODEL, Status::Fail),
-        "Shader model",
-        format!("{major}.{minor} (translated shaders need 6.7)"),
-    );
-    section.add(
-        pass_or(
-            capabilities.mesh_shader_tier >= MESH_SHADER_TIER_1,
-            Status::Fail,
-        ),
-        "Mesh shaders",
-        format!(
-            "tier value {} (the world is drawn with mesh shaders)",
-            capabilities.mesh_shader_tier
-        ),
-    );
-    section.add(
-        pass_or(
-            capabilities.resource_binding_tier >= RESOURCE_BINDING_TIER_3,
-            Status::Fail,
-        ),
-        "Resource binding",
-        format!(
-            "tier {} (directly indexed descriptor heaps need 3)",
-            capabilities.resource_binding_tier
-        ),
-    );
-    section.add(
-        Status::Info,
-        "Wave size",
-        format!(
-            "{}-{} lanes; console programs written for 64 lanes are lowered",
-            capabilities.wave_lanes_min, capabilities.wave_lanes_max
-        ),
-    );
-    memory_paths(section, adapter, capabilities);
-}
-
-/// The capabilities Ravana's unified-memory design rests on.
-fn memory_paths(section: &mut Section, adapter: &Adapter, capabilities: &Capabilities) {
-    section.add(
-        pass_or(capabilities.existing_heap_from_file_mapping, Status::Fail),
-        "Heaps over file mappings",
-        "the title's graphics memory is opened as GPU heaps in place (ID3D12Device3)",
-    );
-    section.add(
-        pass_or(capabilities.existing_heap_from_address_range, Status::Warn),
-        "Heaps over address ranges",
-        "finer-grained in-place heaps (ID3D12Device13)",
-    );
-    section.add(
-        pass_or(capabilities.gpu_upload_heap, Status::Warn),
-        "Resizable BAR",
-        if capabilities.gpu_upload_heap {
-            "usable: the CPU writes video memory directly (GPU upload heaps)"
-        } else {
-            "not usable by Direct3D: enable Resizable BAR in the firmware for faster uploads"
-        },
-    );
-    section.add(
-        pass_or(capabilities.enhanced_barriers, Status::Warn),
-        "Enhanced barriers",
-        if capabilities.enhanced_barriers {
-            "supported"
-        } else {
-            "not supported"
-        },
-    );
-    if let Some(budget) = adapter.local_budget {
-        section.add(
-            Status::Info,
-            "Video memory budget",
-            format!(
-                "{} of {} granted to this process (Ravana keeps the title within it)",
-                gib(budget),
-                gib(adapter.dedicated_video_memory)
-            ),
-        );
-    }
-}
-
-/// Hardware-accelerated GPU scheduling, which frame generation needs.
-fn scheduling(section: &mut Section) {
-    match registry::read_dword(GRAPHICS_DRIVERS_KEY, "HwSchMode") {
-        Some(2) => section.add(
-            Status::Pass,
-            "GPU scheduling",
-            "hardware-accelerated scheduling on",
-        ),
-        Some(1) => section.add(
-            Status::Warn,
-            "GPU scheduling",
-            "hardware-accelerated scheduling off; optional DLSS frame generation needs it",
-        ),
-        _ => section.add(
-            Status::Info,
-            "GPU scheduling",
-            "not set explicitly; Windows' default for this driver applies",
-        ),
-    }
-}
-
-/// Which adapters drive the displays, and what that means for the MUX.
-fn displays(section: &mut Section, adapters: &D3dResult<Vec<Adapter>>) {
-    let Ok(adapters) = adapters else {
-        return;
-    };
-    for adapter in adapters.iter().filter(|adapter| !adapter.software) {
-        for output in &adapter.outputs {
-            section.add(
-                Status::Info,
-                output.device_name.clone(),
-                format!(
-                    "{}x{} driven by {}",
-                    output.width, output.height, adapter.name
-                ),
-            );
-        }
-    }
-    let Some((discrete, _)) = preferred(adapters) else {
-        return;
-    };
-    if discrete
-        .outputs
+/// Reads what the checks need of the PC, the cards and the dump.
+fn probe(config: &Config) -> Facts {
+    let cards = probe::adapters().map_err(|error| error.to_string());
+    let displays = cards
         .iter()
-        .any(|output| output.attached_to_desktop)
-    {
-        section.add(
-            Status::Pass,
-            "Display path",
-            format!(
-                "{} drives a display directly (MUX on the discrete GPU)",
-                discrete.name
-            ),
-        );
-    } else {
-        section.add(
-            Status::Info,
-            "Display path",
-            format!(
-                "hybrid mode: the panel is driven through another adapter; Ravana's true \
-                 fullscreen lets Advanced Optimus switch the MUX to {}",
-                discrete.name
-            ),
-        );
+        .flatten()
+        .filter(|card| !card.software)
+        .flat_map(|card| &card.outputs)
+        .filter_map(|output| {
+            display::target(&output.device_name, "")
+                .map(|target| (output.device_name.clone(), target))
+        })
+        .collect();
+    Facts {
+        console: config.console.name().to_owned(),
+        windows: os::version(),
+        processor: cpu::brand(),
+        cores: cpu::core_layout().map_err(|error| error.to_string()),
+        missing: Extension::REQUIRED
+            .into_iter()
+            .filter(|set| !set.is_supported())
+            .collect(),
+        absent: Extension::AMD_ONLY
+            .into_iter()
+            .filter(|set| !set.is_supported())
+            .collect(),
+        memory: memory::status().map_err(|error| error.to_string()),
+        power: power::source(),
+        sound: ravana_sys::audio::default_playback().map_err(|error| error.to_string()),
+        cards,
+        displays,
+        scheduling: registry::read_dword(GRAPHICS_DRIVERS_KEY, "HwSchMode"),
+        game: game(config),
+        home: words::shown_path(&config.home),
+        home_refused: ravana_core::guard::ensure_writable(&config.home, config.game_dir.as_deref())
+            .err()
+            .map(|error| error.to_string()),
+        tables: tables(&config.data_dir().join(TABLES_FILE)),
     }
 }
 
-/// The game folder and where it came from, its manifest and the identity of
-/// its executable.
-fn game(section: &mut Section, config: &Config) {
-    let Some(directory) = config.game_dir.as_deref() else {
-        section.add(
-            Status::Warn,
-            "Game folder",
-            "none found: put ravana.exe in the game's folder, or name the folder with \
-             --game-dir, RAVANA_GAME_DIR, or [paths] game_dir in ravana.toml",
-        );
-        return;
+/// Where the game is, whether its folder holds it, and its build.
+fn game(config: &Config) -> Game {
+    let Some(folder) = config.game_dir.as_deref() else {
+        return Game::Missing;
     };
-    let from = crate::locate::origin(config);
-    if !directory.is_dir() {
-        section.add(
-            Status::Fail,
-            "Game folder",
-            format!("{} ({from}) does not exist", directory.display()),
-        );
-        return;
-    }
-    section.add(
-        Status::Info,
-        "Game folder",
-        format!(
-            "{} ({from}; read-only: Ravana never writes here)",
-            directory.display()
-        ),
-    );
-    match manifest::read(directory) {
-        Ok(found) => {
-            let status = pass_or(found.title_id.eq_ignore_ascii_case(TITLE_ID), Status::Fail);
-            section.add(
-                status,
-                "Title",
-                format!(
-                    "{} (title id {}, version {})",
-                    found.display_name, found.title_id, found.version
-                ),
-            );
-            executable(section, &directory.join(&found.executable));
-        }
-        Err(error) => section.add(Status::Fail, "Manifest", error.to_string()),
+    let shown = words::shown_path(folder);
+    let origin = crate::locate::origin(config);
+    match dump::check(folder) {
+        Err(why) => Game::Wrong {
+            folder: shown,
+            origin,
+            why: why.to_string(),
+        },
+        Ok(manifest) => Game::Found {
+            folder: shown,
+            origin,
+            version: manifest.version,
+            build: build(&folder.join(&manifest.executable)),
+        },
     }
 }
 
-/// The executable's build identity, by its BLAKE3 hash.
-fn executable(section: &mut Section, path: &Path) {
-    let name = path
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+/// The build of the executable at `path`, by its BLAKE3 hash.
+fn build(path: &Path) -> Build {
     match identity::hash_file(path) {
         Ok(hash) => match identity::identify(&hash) {
-            Some(build) => section.add(
-                Status::Pass,
-                "Executable",
-                format!("{name}: {} {}", build.label, build.version),
-            ),
-            None => section.add(
-                Status::Warn,
-                "Executable",
-                format!("{name}: unknown build (BLAKE3 {hash}); build-specific patches stay off"),
-            ),
+            Some(known) => Build::Known(format!("{} {}", known.label, known.version)),
+            None => Build::Unknown(hash),
         },
-        Err(error) => section.add(
-            Status::Fail,
-            "Executable",
-            format!("cannot read {name}: {error}"),
-        ),
+        Err(error) => Build::Unread {
+            name: path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+            why: error.to_string(),
+        },
     }
 }
 
-/// Ravana's home and the separately supplied BCPack tables.
-fn home(section: &mut Section, config: &Config) {
-    match ravana_core::guard::ensure_writable(&config.home, config.game_dir.as_deref()) {
-        Ok(()) => section.add(
-            Status::Pass,
-            "Home",
-            format!("{} (caches, saves and logs go here)", config.home.display()),
-        ),
-        Err(error) => section.add(Status::Fail, "Home", error.to_string()),
-    }
-    bcpack_tables(section, &config.data_dir().join(TABLES_FILE));
-}
-
-/// Whether the BCPack decoder tables are imported and unaltered.
-fn bcpack_tables(section: &mut Section, path: &Path) {
+/// Whether the BCPack tables at `path` are imported and unaltered.
+fn tables(path: &Path) -> Tables {
     let Ok(bytes) = std::fs::read(path) else {
-        section.add(
-            Status::Warn,
-            "BCPack tables",
-            format!(
-                "not imported at {}; streamed textures need them: ravana get bcpack FILE",
-                path.display()
-            ),
-        );
-        return;
+        return Tables::Missing;
     };
     let digest = Sha256::digest(&bytes)
         .iter()
@@ -537,17 +247,1011 @@ fn bcpack_tables(section: &mut Section, path: &Path) {
             text
         });
     if digest.eq_ignore_ascii_case(TABLES_SHA256) {
-        section.add(Status::Pass, "BCPack tables", "imported and verified");
+        Tables::Known
     } else {
-        section.add(
-            Status::Fail,
-            "BCPack tables",
-            format!("unexpected contents (SHA-256 {digest})"),
-        );
+        Tables::Changed
     }
 }
 
-/// [`Status::Pass`] when `ok`, else `otherwise`.
-fn pass_or(ok: bool, otherwise: Status) -> Status {
-    if ok { Status::Pass } else { otherwise }
+/// The report `facts` make: the system, the graphics, the displays, the
+/// game and Ravana's home, a block each.
+fn report(facts: &Facts) -> Report {
+    let mut report = Report::default();
+    let mut system = vec![
+        windows(&facts.windows),
+        processor(facts.processor.as_deref(), &facts.cores),
+        extensions(&facts.missing),
+        amd_only(&facts.absent),
+    ];
+    system.extend(memory_rows(&facts.memory));
+    system.push(power_row(facts.power));
+    system.push(sound_row(&facts.sound));
+    report.block(system);
+    report.block(graphics_rows(&facts.cards, facts.scheduling));
+    report.block(display_rows(&facts.cards, &facts.displays));
+    report.block(game_rows(&facts.game));
+    report.block(vec![
+        home_row(&facts.home, facts.home_refused.as_deref()),
+        tables_row(facts.tables),
+    ]);
+    report
+}
+
+/// The title's context: the game's build when it is known, and the
+/// console imitated.
+fn context(facts: &Facts) -> String {
+    match &facts.game {
+        Game::Found {
+            build: Build::Known(build),
+            ..
+        } => format!("{} · {}", words::build(build), facts.console),
+        Game::Found {
+            build: Build::Unknown(_),
+            ..
+        } => format!("unknown build · {}", facts.console),
+        Game::Found { .. } | Game::Missing | Game::Wrong { .. } => facts.console.clone(),
+    }
+}
+
+/// `text`, plain.
+fn plain(text: impl Into<String>) -> Piece {
+    (Tone::Plain, text.into())
+}
+
+/// `text`, quiet.
+fn quiet(text: impl Into<String>) -> Piece {
+    (Tone::Quiet, text.into())
+}
+
+/// The quiet dot between facts on one line.
+fn dot() -> Piece {
+    quiet(" · ")
+}
+
+/// `names`, plain, with the quiet dot between each two.
+fn listed<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    for name in names {
+        if !pieces.is_empty() {
+            pieces.push(dot());
+        }
+        pieces.push(plain(name));
+    }
+    pieces
+}
+
+/// `part` of `whole`, from none of it to all of it.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "byte counts shown on a bar of a few cells"
+)]
+fn fraction(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        (part as f64 / whole as f64).clamp(0.0, 1.0)
+    }
+}
+
+/// The Windows row: its name, version and build, a warning before
+/// Windows 11.
+fn windows(version: &OsVersion) -> Row {
+    let name = panel::clean(format!("{} {}", version.product, version.display_version).trim());
+    let mut text = vec![
+        plain(name),
+        dot(),
+        quiet("build "),
+        plain(format!("{}.{}", version.build, version.revision)),
+    ];
+    if version.build >= WINDOWS_11_FIRST_BUILD {
+        Row::status(Mark::Done, "windows", text)
+    } else {
+        text.push(plain(": Ravana is made for Windows 11"));
+        Row::status(Mark::Warning, "windows", text)
+    }
+}
+
+/// The processor row: its name, and how its threads divide into core
+/// kinds, which decides where the game's busy threads run.
+fn processor(name: Option<&str>, cores: &Result<CoreLayout, String>) -> Row {
+    let name = name.map_or_else(|| String::from("a processor without a name"), panel::clean);
+    let mut text = vec![plain(name), dot()];
+    match cores {
+        Ok(layout) if layout.is_hybrid() => {
+            text.extend([
+                plain(format!(
+                    "{} performance and {} efficiency threads",
+                    layout.performance, layout.efficiency
+                )),
+                dot(),
+                plain("the game's busy threads stay on performance cores"),
+            ]);
+            Row::status(Mark::Info, "processor", text)
+        }
+        Ok(layout) => {
+            let threads = u64::try_from(layout.logical).unwrap_or(u64::MAX);
+            text.push(plain(panel::counted(threads, "thread", "threads")));
+            Row::status(Mark::Info, "processor", text)
+        }
+        Err(why) => {
+            text.push(plain(format!("its cores are not known: {why}")));
+            Row::status(Mark::Warning, "processor", text)
+        }
+    }
+}
+
+/// The row of the instruction sets console code needs: all present, or
+/// the missing ones as a failure.
+fn extensions(missing: &[Extension]) -> Row {
+    if missing.is_empty() {
+        return Row::status(
+            Mark::Done,
+            "extensions",
+            listed(Extension::REQUIRED.iter().map(|set| set.name())),
+        );
+    }
+    let mut text = listed(missing.iter().map(|set| set.name()));
+    text.push(plain(" missing: the game's code cannot run without them"));
+    Row::status(Mark::Failed, "extensions", text)
+}
+
+/// The row of the AMD-only instruction sets: those absent, which Ravana
+/// patches where they fault.
+fn amd_only(absent: &[Extension]) -> Row {
+    let text = if absent.is_empty() {
+        vec![plain("all present: nothing to patch")]
+    } else {
+        let mut text = listed(absent.iter().map(|set| set.name()));
+        text.push(plain(
+            " absent: Ravana patches each once, where it first faults",
+        ));
+        text
+    };
+    Row::status(Mark::Info, "amd-only", text)
+}
+
+/// The memory and commit gauges: memory in use of what is installed, a
+/// warning or failure when too little is installed, and commit in use of
+/// its limit, a warning when little is left.
+fn memory_rows(memory: &Result<MemoryStatus, String>) -> Vec<Row> {
+    let figures = match memory {
+        Ok(figures) => figures,
+        Err(why) => {
+            return vec![Row::status(
+                Mark::Warning,
+                "memory",
+                vec![plain(format!("not known: {why}"))],
+            )];
+        }
+    };
+    let gib = panel::gib;
+    let total = figures.total_physical;
+    let used = total.saturating_sub(figures.available_physical);
+    let mut text = vec![
+        plain(format!("{} of {} GiB", gib(used), gib(total))),
+        quiet(" in use"),
+        dot(),
+        plain(format!("{} GiB free", gib(figures.available_physical))),
+    ];
+    let mark = if total >= RAM_COMFORTABLE {
+        Mark::Done
+    } else if total >= RAM_MINIMUM {
+        text.push(plain(": the game and Windows only just fit in under 32 GB"));
+        Mark::Warning
+    } else {
+        text.push(plain(": the game and Windows need 24 GB or more"));
+        Mark::Failed
+    };
+    let limit = figures.commit_limit;
+    let left = figures.commit_available;
+    let taken = limit.saturating_sub(left);
+    let mut commit = vec![
+        plain(format!("{} of {} GiB", gib(taken), gib(limit))),
+        dot(),
+        plain(format!("{} GiB left", gib(left))),
+    ];
+    let commit_mark = if left >= RAM_BUDGET {
+        Mark::Done
+    } else {
+        commit.push(plain(": the game may stop when it is used up"));
+        Mark::Warning
+    };
+    vec![
+        Row::gauge(mark, "memory", fraction(used, total), text),
+        Row::gauge(commit_mark, "commit", fraction(taken, limit), commit),
+    ]
+}
+
+/// The power row: mains, or a battery that slows the PC down.
+fn power_row(source: PowerSource) -> Row {
+    match source {
+        PowerSource::Mains => Row::status(Mark::Done, "power", vec![plain("on mains power")]),
+        PowerSource::Battery => Row::status(
+            Mark::Warning,
+            "power",
+            vec![plain(
+                "on battery: the processor and the card slow down; on mains power they run at \
+                 full speed",
+            )],
+        ),
+        PowerSource::Unknown => Row::status(
+            Mark::Info,
+            "power",
+            vec![quiet("Windows does not say where its power comes from")],
+        ),
+    }
+}
+
+/// The sound row: the playback device the game's sound goes to; without
+/// one the game waits for ever at its story load.
+fn sound_row(sound: &Result<Option<String>, String>) -> Row {
+    match sound {
+        Ok(Some(name)) if !name.trim().is_empty() => {
+            Row::status(Mark::Done, "sound", vec![plain(panel::clean(name))])
+        }
+        Ok(Some(_)) => Row::status(Mark::Done, "sound", vec![plain("a playback device is on")]),
+        Ok(None) => Row::status(
+            Mark::Failed,
+            "sound",
+            vec![plain(
+                "no sound device: the game stops at its story load; turn one on in Windows' \
+                 Sound settings, a virtual one will do",
+            )],
+        ),
+        Err(why) => Row::status(
+            Mark::Info,
+            "sound",
+            vec![quiet(format!(
+                "Windows could not say which device plays: {why}"
+            ))],
+        ),
+    }
+}
+
+/// The first card in Windows' order of preference that made a device, and
+/// what the device supports.
+fn preferred(cards: &[Adapter]) -> Option<(&Adapter, &Capabilities)> {
+    cards.iter().find_map(|card| {
+        card.capabilities
+            .as_ref()
+            .map(|capabilities| (card, capabilities))
+    })
+}
+
+/// A card in words: its name, its memory and its driver.
+fn card_text(card: &Adapter) -> Vec<Piece> {
+    let name = panel::clean(&card.name);
+    let mut text = vec![
+        plain(name.clone()),
+        dot(),
+        plain(panel::bytes(card.dedicated_video_memory)),
+    ];
+    if let Some(version) = card.driver {
+        text.extend([
+            dot(),
+            quiet("driver "),
+            plain(words::driver(&name, version)),
+        ]);
+    }
+    text
+}
+
+/// The graphics rows: the card the game runs on, the other cards, what
+/// the card's device supports against what Ravana needs, and the
+/// scheduling switch. Software cards are left out.
+fn graphics_rows(cards: &Result<Vec<Adapter>, String>, scheduling: Option<u32>) -> Vec<Row> {
+    let cards = match cards {
+        Ok(cards) => cards,
+        Err(why) => {
+            return vec![
+                Row::status(
+                    Mark::Failed,
+                    "cards",
+                    vec![plain(format!("not listed: {why}"))],
+                ),
+                scheduling_row(scheduling),
+            ];
+        }
+    };
+    let chosen = preferred(cards);
+    let mut rows = vec![match chosen {
+        Some((card, _)) if card.vendor == Vendor::Nvidia => {
+            Row::status(Mark::Done, "card", card_text(card))
+        }
+        Some((card, _)) => {
+            let mut text = card_text(card);
+            text.push(plain(": only NVIDIA cards are tested so far"));
+            Row::status(Mark::Warning, "card", text)
+        }
+        None => Row::status(
+            Mark::Failed,
+            "card",
+            vec![plain(
+                "none makes a Direct3D 12 device at feature level 12.0",
+            )],
+        ),
+    }];
+    let chosen_card = chosen.map(|(card, _)| card.preference);
+    rows.extend(
+        cards
+            .iter()
+            .filter(|card| !card.software && Some(card.preference) != chosen_card)
+            .map(|card| Row::status(Mark::Info, "other card", card_text(card))),
+    );
+    if let Some((card, capabilities)) = chosen {
+        rows.extend(shader_rows(capabilities));
+        rows.extend(budget_row(card));
+    }
+    rows.push(scheduling_row(scheduling));
+    rows
+}
+
+/// What the card's device supports against what the translated shaders
+/// need: the shader model, mesh shaders, the binding tier, and the lanes
+/// of a wave.
+fn shader_rows(capabilities: &Capabilities) -> [Row; 4] {
+    let (major, minor) = capabilities.shader_model;
+    let (least_major, least_minor) = MIN_SHADER_MODEL;
+    let shaders = if (u32::from(major), u32::from(minor)) >= MIN_SHADER_MODEL {
+        Row::status(
+            Mark::Done,
+            "shaders",
+            vec![
+                plain(format!("model {major}.{minor}")),
+                dot(),
+                plain(format!(
+                    "the translated shaders need {least_major}.{least_minor}"
+                )),
+            ],
+        )
+    } else {
+        Row::status(
+            Mark::Failed,
+            "shaders",
+            vec![plain(format!(
+                "model {major}.{minor}: the translated shaders need {least_major}.{least_minor}"
+            ))],
+        )
+    };
+    let tier = capabilities.mesh_shader_tier;
+    let mesh = if tier >= MESH_SHADER_TIER_1 {
+        Row::status(
+            Mark::Done,
+            "mesh",
+            vec![
+                plain(format!("tier {}", tier / MESH_SHADER_TIER_1)),
+                dot(),
+                plain("the world is drawn with mesh shaders"),
+            ],
+        )
+    } else {
+        Row::status(
+            Mark::Failed,
+            "mesh",
+            vec![plain("none: the world is drawn with mesh shaders")],
+        )
+    };
+    let binding = capabilities.resource_binding_tier;
+    let binding = if binding >= RESOURCE_BINDING_TIER_3 {
+        Row::status(
+            Mark::Done,
+            "binding",
+            vec![
+                plain(format!("tier {binding}")),
+                dot(),
+                plain("directly indexed descriptor heaps need it"),
+            ],
+        )
+    } else {
+        Row::status(
+            Mark::Failed,
+            "binding",
+            vec![plain(format!(
+                "tier {binding}: directly indexed descriptor heaps need tier 3"
+            ))],
+        )
+    };
+    let (least, most) = (capabilities.wave_lanes_min, capabilities.wave_lanes_max);
+    let lanes = if least == most {
+        format!("{least} lanes")
+    } else {
+        format!("{least} to {most} lanes")
+    };
+    let waves = Row::status(
+        Mark::Info,
+        "waves",
+        vec![
+            plain(lanes),
+            dot(),
+            plain("programs written for 64 lanes are lowered"),
+        ],
+    );
+    [shaders, mesh, binding, waves]
+}
+
+/// The budget row: the card memory Windows grants one program of what the
+/// card has, when it says.
+fn budget_row(card: &Adapter) -> Option<Row> {
+    let budget = card.local_budget?;
+    Some(Row::status(
+        Mark::Info,
+        "budget",
+        vec![
+            plain(format!(
+                "{} of {} GiB",
+                panel::gib(budget),
+                panel::gib(card.dedicated_video_memory)
+            )),
+            quiet(" granted to one program"),
+            dot(),
+            plain("Ravana keeps the game within it"),
+        ],
+    ))
+}
+
+/// The scheduling row: hardware-accelerated scheduling on or off, which
+/// DLSS frame generation needs, or Windows' default.
+fn scheduling_row(switch: Option<u32>) -> Row {
+    match switch {
+        Some(2) => Row::status(
+            Mark::Done,
+            "scheduling",
+            vec![plain("hardware-accelerated scheduling on")],
+        ),
+        Some(1) => Row::status(
+            Mark::Warning,
+            "scheduling",
+            vec![plain(
+                "hardware-accelerated scheduling off: DLSS frame generation needs it",
+            )],
+        ),
+        _ => Row::status(
+            Mark::Info,
+            "scheduling",
+            vec![plain("not set: Windows' default for this driver applies")],
+        ),
+    }
+}
+
+/// The display rows: each display a card drives, with its mode, its name
+/// and the card, then whether the card the game runs on drives one itself.
+fn display_rows(cards: &Result<Vec<Adapter>, String>, displays: &[(String, Target)]) -> Vec<Row> {
+    let Ok(cards) = cards else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for card in cards.iter().filter(|card| !card.software) {
+        for output in &card.outputs {
+            let target = displays
+                .iter()
+                .find(|(device, _)| device.eq_ignore_ascii_case(&output.device_name))
+                .map(|(_, target)| target);
+            rows.push(display_row(output, target, &card.name));
+        }
+    }
+    if let Some((card, _)) = preferred(cards) {
+        rows.push(path_row(card));
+    }
+    rows
+}
+
+/// The number Windows gives the display `device`, such as 1 for the
+/// first display's device name.
+fn display_number(device: &str) -> Option<&str> {
+    let head = device.get(..DISPLAY_PREFIX.len())?;
+    let number = device.get(DISPLAY_PREFIX.len()..)?;
+    (head.eq_ignore_ascii_case(DISPLAY_PREFIX)
+        && !number.is_empty()
+        && number.bytes().all(|digit| digit.is_ascii_digit()))
+    .then_some(number)
+}
+
+/// A display's row: its number, its size and refresh rate, the name its
+/// EDID gives, and the card that drives it.
+fn display_row(output: &Output, target: Option<&Target>, card: &str) -> Row {
+    let name = display_number(&output.device_name).map_or_else(
+        || String::from("display"),
+        |number| format!("display {number}"),
+    );
+    let mut mode = format!("{}x{}", output.width, output.height);
+    if let Some(hertz) = target.and_then(Target::hertz) {
+        let _ = write!(mode, " @ {hertz:.0} Hz");
+    }
+    let mut text = vec![plain(mode)];
+    if let Some(edid) = target
+        .map(|target| panel::clean(target.name.trim()))
+        .filter(|edid| !edid.is_empty())
+    {
+        text.extend([dot(), plain(edid)]);
+    }
+    text.extend([dot(), quiet("on the "), plain(panel::clean(card))]);
+    Row::status(Mark::Info, &name, text)
+}
+
+/// The path row: whether the card the game runs on drives a display
+/// itself, so that frames go straight to it.
+fn path_row(card: &Adapter) -> Row {
+    if card.outputs.iter().any(|output| output.attached_to_desktop) {
+        Row::status(
+            Mark::Done,
+            "path",
+            vec![plain(
+                "the card drives a display itself: frames go straight to it",
+            )],
+        )
+    } else {
+        Row::status(
+            Mark::Info,
+            "path",
+            vec![plain(format!(
+                "another card drives the displays: in Ravana's full screen, Advanced Optimus \
+                 hands the display to the {}",
+                panel::clean(&card.name)
+            ))],
+        )
+    }
+}
+
+/// The game's rows: its folder, where it was found and that it is only
+/// read, its manifest and its build; a failure when no folder holds it.
+fn game_rows(game: &Game) -> Vec<Row> {
+    match game {
+        Game::Missing => vec![Row::status(
+            Mark::Failed,
+            "game",
+            vec![plain(format!("none found: {}", words::FIX))],
+        )],
+        Game::Wrong {
+            folder,
+            origin,
+            why,
+        } => vec![Row::status(
+            Mark::Failed,
+            "game",
+            vec![
+                plain(folder.as_str()),
+                dot(),
+                plain(origin.as_str()),
+                dot(),
+                plain(why.as_str()),
+            ],
+        )],
+        Game::Found {
+            folder,
+            origin,
+            version,
+            build,
+        } => vec![
+            Row::status(
+                Mark::Done,
+                "game",
+                vec![
+                    plain(folder.as_str()),
+                    dot(),
+                    plain(origin.as_str()),
+                    dot(),
+                    plain("only read, never written"),
+                ],
+            ),
+            Row::status(
+                Mark::Done,
+                "manifest",
+                vec![
+                    plain("the supported game"),
+                    dot(),
+                    quiet("version "),
+                    plain(version.as_str()),
+                ],
+            ),
+            build_row(build),
+        ],
+    }
+}
+
+/// The build row: a build Ravana knows, one it does not, whose patches
+/// stay off, or an executable that cannot be read.
+fn build_row(build: &Build) -> Row {
+    match build {
+        Build::Known(build) => Row::status(Mark::Done, "build", vec![plain(build.as_str())]),
+        Build::Unknown(hash) => Row::status(
+            Mark::Warning,
+            "build",
+            vec![
+                plain("unknown: build-specific patches stay off"),
+                dot(),
+                quiet(format!("BLAKE3 {hash}")),
+            ],
+        ),
+        Build::Unread { name, why } => Row::status(
+            Mark::Failed,
+            "build",
+            vec![plain(format!("{name} cannot be read: {why}"))],
+        ),
+    }
+}
+
+/// The home row: Ravana's home and what goes there, or why Ravana may not
+/// write in it.
+fn home_row(home: &str, refused: Option<&str>) -> Row {
+    match refused {
+        None => Row::status(
+            Mark::Done,
+            "home",
+            vec![plain(home), dot(), plain("caches, saves and logs go here")],
+        ),
+        Some(why) => Row::status(Mark::Failed, "home", vec![plain(home), dot(), plain(why)]),
+    }
+}
+
+/// The BCPack row: the tables imported and checked, missing, or changed.
+fn tables_row(tables: Tables) -> Row {
+    match tables {
+        Tables::Known => Row::status(
+            Mark::Done,
+            "BCPack",
+            vec![plain("tables imported and checked")],
+        ),
+        Tables::Missing => Row::status(
+            Mark::Warning,
+            "BCPack",
+            vec![
+                plain("not imported: streamed textures need the tables"),
+                dot(),
+                plain("ravana get bcpack FILE imports them"),
+            ],
+        ),
+        Tables::Changed => Row::status(
+            Mark::Failed,
+            "BCPack",
+            vec![plain(
+                "not the tables Ravana knows: ravana get bcpack FILE imports them again",
+            )],
+        ),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use ravana_core::panel::{Mark, PLAIN, Tone, stray_glyphs};
+    use ravana_core::sheet::{Row, Sheet};
+    use ravana_d3d::probe::{Adapter, Capabilities, DriverVersion, Output, Vendor};
+    use ravana_sys::cpu::{CoreLayout, Extension};
+    use ravana_sys::display::{Link, Target};
+    use ravana_sys::memory::MemoryStatus;
+    use ravana_sys::os::OsVersion;
+    use ravana_sys::power::PowerSource;
+
+    use super::{Build, Facts, Game, Tables, context, memory_rows, report};
+
+    /// Bytes in a gibibyte.
+    const GIB: f64 = 1_073_741_824.0;
+
+    /// `gib` gibibytes in bytes.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "test figures"
+    )]
+    fn gib(gib: f64) -> u64 {
+        (gib * GIB) as u64
+    }
+
+    /// What the RTX 5070 Laptop GPU's device supports.
+    fn capabilities() -> Capabilities {
+        Capabilities {
+            shader_model: (6, 8),
+            wave_ops: true,
+            wave_lanes_min: 32,
+            wave_lanes_max: 32,
+            mesh_shader_tier: 10,
+            raytracing_tier: 11,
+            resource_binding_tier: 3,
+            tiled_resources_tier: 4,
+            enhanced_barriers: true,
+            gpu_upload_heap: true,
+            existing_heap_from_file_mapping: true,
+            existing_heap_from_address_range: true,
+            uma: false,
+            typed_uav_loads: true,
+            int64_ops: true,
+            native_16_bit: true,
+            barycentrics: true,
+            atomic_int64_typed: true,
+            atomic_int64_heap: true,
+            relaxed_format_casting: true,
+            max_view_heap: 1_000_000,
+            max_sampler_heap: 2_048,
+            aniso_point_mip: true,
+        }
+    }
+
+    /// A card at `preference` named `name`, with `memory` bytes of its own
+    /// and `driver`, a device when `device`, and the displays `outputs`.
+    fn card(
+        preference: u32,
+        name: &str,
+        vendor: Vendor,
+        memory: u64,
+        driver: [u16; 4],
+        device: bool,
+        outputs: Vec<Output>,
+    ) -> Adapter {
+        Adapter {
+            preference,
+            name: String::from(name),
+            vendor,
+            device_id: 0,
+            dedicated_video_memory: memory,
+            shared_system_memory: gib(15.8),
+            software: vendor == Vendor::Microsoft,
+            driver: Some(DriverVersion(driver)),
+            local_budget: device.then(|| gib(7.0)),
+            outputs,
+            capabilities: device.then(capabilities),
+        }
+    }
+
+    /// The README's PC's own display.
+    fn display() -> Output {
+        Output {
+            device_name: String::from(r"\\.\DISPLAY1"),
+            attached_to_desktop: true,
+            width: 2560,
+            height: 1600,
+        }
+    }
+
+    /// The README's PC's cards: the RTX 5070 Laptop GPU driving its own
+    /// display, the processor's own graphics and the software card.
+    fn cards() -> Vec<Adapter> {
+        vec![
+            card(
+                0,
+                "NVIDIA GeForce RTX 5070 Laptop GPU",
+                Vendor::Nvidia,
+                gib(7.7),
+                [32, 0, 15, 9144],
+                true,
+                vec![display()],
+            ),
+            card(
+                1,
+                "Intel(R) UHD Graphics",
+                Vendor::Intel,
+                128 << 20,
+                [32, 0, 101, 7076],
+                true,
+                Vec::new(),
+            ),
+            card(
+                2,
+                "Microsoft Basic Render Driver",
+                Vendor::Microsoft,
+                0,
+                [10, 0, 26_100, 10_068],
+                false,
+                Vec::new(),
+            ),
+        ]
+    }
+
+    /// The README's PC: its cards and display, the game found beside
+    /// ravana.exe and the BCPack tables imported.
+    fn fixture() -> Facts {
+        Facts {
+            console: String::from("Xbox Series X"),
+            windows: OsVersion {
+                product: String::from("Windows 11 Pro"),
+                display_version: String::from("26H2"),
+                build: 26_300,
+                revision: 10_075,
+            },
+            processor: Some(String::from("Intel(R) Core(TM) i9-14900HX")),
+            cores: Ok(CoreLayout {
+                logical: 32,
+                performance: 16,
+                efficiency: 16,
+            }),
+            missing: Vec::new(),
+            absent: Extension::AMD_ONLY.to_vec(),
+            memory: Ok(MemoryStatus {
+                total_physical: gib(31.6),
+                available_physical: gib(14.3),
+                commit_limit: gib(67.6),
+                commit_available: gib(39.2),
+            }),
+            power: PowerSource::Mains,
+            sound: Ok(Some(String::from("Speakers (Realtek(R) Audio)"))),
+            cards: Ok(cards()),
+            displays: vec![(
+                display().device_name,
+                Target {
+                    size: (2560, 1600),
+                    refresh: (240, 1),
+                    link: Link::Internal,
+                    name: String::from("NE160QDM-NZC"),
+                    product: None,
+                    technology: 0x8000_0000,
+                    edid: None,
+                },
+            )],
+            scheduling: None,
+            game: Game::Found {
+                folder: String::from(r"D:\Games\MyDump"),
+                origin: String::from("the folder ravana.exe is in"),
+                version: String::from("1.0.2.1"),
+                build: Build::Known(String::from("Xbox Series retail (master) 1.0.2.1")),
+            },
+            home: String::from(r"%LOCALAPPDATA%\Ravana"),
+            home_refused: None,
+            tables: Tables::Known,
+        }
+    }
+
+    /// The lines of the report `facts` make, for scripts.
+    fn lines(facts: &Facts) -> Vec<String> {
+        report(facts).sheet("").lines()
+    }
+
+    /// The mark and the text of the row named `name` in the report `facts`
+    /// make.
+    fn row(facts: &Facts, name: &str) -> Option<(Mark, String)> {
+        lines(facts)
+            .iter()
+            .find(|line| {
+                line.chars()
+                    .skip(2)
+                    .collect::<String>()
+                    .starts_with(&format!("{name} "))
+            })
+            .map(|line| {
+                let mark = match line.chars().next() {
+                    Some('√') => Mark::Done,
+                    Some('»') => Mark::Info,
+                    Some('!') => Mark::Warning,
+                    Some('×') => Mark::Failed,
+                    _ => Mark::Waiting,
+                };
+                (mark, line.chars().skip(14).collect())
+            })
+    }
+
+    /// The rows word the facts: memory in use of what is installed on a
+    /// bar filled as far, an NVIDIA driver's release, the software card
+    /// left out, no game a failure, and too little memory and commit, a
+    /// battery and missing tables warnings.
+    #[test]
+    fn words_rows() {
+        let facts = fixture();
+        assert_eq!(
+            row(&facts, "memory"),
+            Some((
+                Mark::Done,
+                String::from("17.3 of 31.6 GiB in use · 14.3 GiB free")
+            ))
+        );
+        match memory_rows(&facts.memory).first() {
+            Some(Row::Status {
+                bar: Some((fraction, tone)),
+                ..
+            }) => {
+                assert!((fraction - 17.3 / 31.6).abs() < 0.001, "{fraction}");
+                assert_eq!(*tone, Tone::Done);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            row(&facts, "card"),
+            Some((
+                Mark::Done,
+                String::from("NVIDIA GeForce RTX 5070 Laptop GPU · 7.7 GiB · driver 591.44")
+            ))
+        );
+        let shown = lines(&facts);
+        assert!(!shown.iter().any(|line| line.contains("Basic Render")));
+        assert_eq!(
+            shown
+                .iter()
+                .filter(|line| line.starts_with("» other card"))
+                .count(),
+            1
+        );
+        let marked = shown
+            .iter()
+            .filter(|line| {
+                line.chars().nth(1) == Some(' ')
+                    && line
+                        .chars()
+                        .next()
+                        .is_some_and(|mark| "√»!×".contains(mark))
+            })
+            .count();
+        assert_eq!(marked, 23);
+        let mut lost = fixture();
+        lost.game = Game::Missing;
+        lost.tables = Tables::Missing;
+        lost.power = PowerSource::Battery;
+        lost.memory = Ok(MemoryStatus {
+            total_physical: gib(23.6),
+            available_physical: gib(8.0),
+            commit_limit: gib(30.0),
+            commit_available: gib(3.0),
+        });
+        let (mark, text) = row(&lost, "game").unwrap();
+        assert_eq!(mark, Mark::Failed);
+        assert!(text.starts_with("none found: put ravana.exe in the game's folder"));
+        assert_eq!(row(&lost, "manifest"), None);
+        assert_eq!(
+            row(&lost, "BCPack").map(|(mark, _)| mark),
+            Some(Mark::Warning)
+        );
+        assert_eq!(
+            row(&lost, "power").map(|(mark, _)| mark),
+            Some(Mark::Warning)
+        );
+        assert_eq!(
+            row(&lost, "memory").map(|(mark, _)| mark),
+            Some(Mark::Warning)
+        );
+        assert_eq!(
+            row(&lost, "commit").map(|(mark, _)| mark),
+            Some(Mark::Warning)
+        );
+        assert_eq!(report(&lost).worst(), Mark::Failed);
+        assert_eq!(context(&lost), "Xbox Series X");
+        assert_eq!(context(&facts), "1.0.2.1 · Xbox Series X");
+        let sheet = report(&lost).sheet(&context(&lost));
+        assert_eq!(
+            sheet.lines().last().map(String::as_str),
+            Some("21 checks · 4 warnings · 1 failure  the failures keep Ravana from running")
+        );
+        assert!(
+            sheet
+                .lines()
+                .iter()
+                .all(|line| !line.contains("the title") && !line.contains("7952987A"))
+        );
+    }
+
+    /// The README shows the doctor's sheet of its reference PC exactly as
+    /// it is drawn, 80 columns wide and without colour.
+    #[test]
+    fn readme_shows_the_doctor() {
+        let facts = fixture();
+        let block = report(&facts)
+            .sheet(&context(&facts))
+            .framed(81, &PLAIN)
+            .join("\n");
+        let readme = include_str!("../../../README.md").replace("\r\n", "\n");
+        assert!(
+            readme.contains(&block),
+            "README.md should show the doctor as drawn:\n{block}"
+        );
+    }
+
+    /// The doctor's and the report's sources draw only glyphs of the
+    /// rounded set.
+    #[test]
+    fn draws_only_safe_glyphs() {
+        for source in [include_str!("doctor.rs"), include_str!("report.rs")] {
+            assert_eq!(stray_glyphs(source), Vec::<char>::new());
+        }
+        let facts = fixture();
+        for line in report(&facts).sheet(&context(&facts)).framed(81, &PLAIN) {
+            assert_eq!(stray_glyphs(&line), Vec::<char>::new(), "{line}");
+        }
+    }
+
+    /// The doctor's sheets of the reference PC and of one without the game
+    /// or the tables, for the guard over every view.
+    pub(crate) fn samples() -> Vec<Sheet> {
+        let facts = fixture();
+        let mut lost = fixture();
+        lost.game = Game::Missing;
+        lost.tables = Tables::Missing;
+        vec![
+            report(&facts).sheet(&context(&facts)),
+            report(&lost).sheet(&context(&lost)),
+        ]
+    }
 }

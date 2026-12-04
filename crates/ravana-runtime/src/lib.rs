@@ -1,6 +1,6 @@
-//! The fresh runtime library. The prepared game executable imports
-//! [`rv_bootstrap`] and enters through it, as the launcher picks with
-//! `RAVANA_RUNTIME=fresh`. The runtime first keeps address space below
+//! The runtime library. The prepared game executable imports
+//! [`rv_bootstrap`] and enters through it. The runtime first keeps address
+//! space below
 //! 4 GiB for the title's 32-bit requests, before the graphics driver and
 //! its libraries can take it; then it finds the title's record and drives,
 //! puts its fault handlers and hooks in place, maps and binds the title's
@@ -8,8 +8,11 @@
 //! the changes the run asks for over the executable, attaches the
 //! libraries and runs the executable's TLS callbacks, then calls its entry
 //! point. Threads are told to the title's images as they start, by main's
-//! rule, and as they end; the title's own exit detaches them.
+//! rule, and as they end; the title's own exit detaches them. With
+//! `RAVANA_WARM` set the process runs no title: it builds the pipelines of
+//! the book `ravana warm` asks for and ends, spec 09 3.17.
 
+mod allocator;
 mod bind;
 mod changes;
 mod cpu;
@@ -27,8 +30,15 @@ mod watchdog;
 #[cfg(test)]
 mod tests;
 
+/// Where Ravana's own Rust allocations go, spec 02 3.10: mimalloc unless
+/// `RAVANA_ALLOCATOR=system`, kept apart from the process heap the title
+/// uses.
+#[global_allocator]
+static ALLOCATOR: allocator::Chosen = allocator::Chosen;
+
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ravana_core::Console;
@@ -60,6 +70,9 @@ static CONSOLE: Text = Text::new("RAVANA_CONSOLE");
 /// The game's build, the hash of its executable, as the launcher found it.
 static BUILD: Text = Text::new("RAVANA_BUILD");
 
+/// The pipelines of the book `ravana warm` asks this process to build.
+static WARM: Text = Text::new("RAVANA_WARM");
+
 /// Entry of the prepared game executable: runs the title and ends the
 /// process with its exit code.
 #[unsafe(no_mangle)]
@@ -82,7 +95,7 @@ pub extern "system" fn DllMain(_module: HMODULE, reason: u32, _reserved: *mut c_
 
 /// Starts logging to the file the launcher named, if any, and to the
 /// launcher's live panel through the pipe it handed down, else to the
-/// console.
+/// console, in colour when the launcher asks.
 fn init_logging() {
     let start = Instant::now();
     let file = std::env::var_os("RAVANA_LOG_FILE").map(PathBuf::from);
@@ -99,6 +112,7 @@ fn init_logging() {
         default_filter: "info",
         file: file.as_deref(),
         lines,
+        colour: ravana_core::logging::colour_asked(),
         start,
     });
 }
@@ -182,6 +196,51 @@ fn install_handlers(home: &Path) {
     });
 }
 
+/// Tells the presenter and the input system of the title's window.
+fn window_made(window: usize) {
+    ravana_graphics::output::present::use_window(window);
+    ravana_input::use_window(window);
+}
+
+/// The frame line's figures for a second of `frames` frames, each a frame
+/// since the second before: the title's draws, from its draw calls, and
+/// the calls dropped, with those dropped as their pipeline was still being
+/// made.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "draws and frames in a second are far below 2^52"
+)]
+fn figures(frames: u64) -> ravana_graphics::output::meter::Figures {
+    static LAST: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let per_frame = |total: u64, last: &AtomicU64| {
+        let since = total.saturating_sub(last.swap(total, Ordering::Relaxed));
+        if frames == 0 {
+            0.0
+        } else {
+            since as f64 / frames as f64
+        }
+    };
+    let (draws, _) = ravana_graphics::list::state::called();
+    let (_, dropped) = ravana_graphics::draw::run::counts();
+    let being_made = ravana_graphics::pipeline::build_queue::dropped_being_made();
+    ravana_graphics::output::meter::Figures {
+        draws: per_frame(draws, &LAST[0]),
+        dropped: (
+            per_frame(dropped, &LAST[1]),
+            per_frame(being_made, &LAST[2]),
+        ),
+        ..Default::default()
+    }
+}
+
+/// Tells the logo on the start screen of each press of A the title takes,
+/// which leaves that screen.
+fn left_start_screen(buttons: u32) {
+    if buttons & ravana_input::pad::A != 0 {
+        ravana_graphics::output::start_screen_left();
+    }
+}
+
 /// The folder the prepared executable was started from, where the
 /// launcher prepares the title's libraries too.
 ///
@@ -221,6 +280,10 @@ fn executable(image: LoadedImage, boot: &ravana_loader::BootRecord) -> Result<At
 /// started.
 fn bootstrap() -> Result<u32, String> {
     init_logging();
+    if let Some(spec) = WARM.get() {
+        ravana_graphics::set_console(console());
+        return Ok(ravana_graphics::pipeline::warm::run(spec));
+    }
     ravana_platform::xmem::low::keep();
     if !std::arch::is_x86_feature_detected!("avx2") {
         return Err(String::from(
@@ -245,8 +308,13 @@ fn bootstrap() -> Result<u32, String> {
     mount(&game, &home)?;
     install_handlers(&home);
     lifecycle::watch_console();
-    window::on_window(ravana_input::use_window);
+    window::on_window(window_made);
     window::on_window_message(ravana_input::window_message);
+    ravana_input::on_press(left_start_screen);
+    ravana_graphics::queue::set_output(ravana_graphics::output::present::show_present);
+    ravana_graphics::output::meter::set_figures(figures);
+    ravana_graphics::output::caption::set_setter(window::set_caption);
+    ravana_watch::hooks::listen(ravana_graphics::draw::notices::told);
     let places = Places {
         game: game.clone(),
         images: images_folder()?,

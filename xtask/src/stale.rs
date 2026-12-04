@@ -1,29 +1,18 @@
 //! The stale-code checks of `cargo xtask ci`: source files nothing
 //! compiles, dependencies nothing uses, and public items nothing outside
-//! their crate uses. Findings
-//! listed in `xtask/stale-allow.txt` are tolerated, and a listed finding
-//! that no longer occurs is itself a failure, so the list only shrinks. The
-//! old runtime's crates are frozen until they are deleted and are not
-//! checked.
+//! their crate uses. Findings listed in `xtask/stale-allow.txt` are
+//! tolerated, and a listed finding that no longer occurs is itself a
+//! failure, so the list only shrinks.
 
 mod dead;
 mod deps;
-mod orphans;
+pub(crate) mod orphans;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::TaskResult;
-
-/// The old runtime's crates: frozen, deleted at the switch-over, and not
-/// checked until then.
-pub(crate) const FROZEN: [&str; 4] = [
-    "crates/ravana-rt",
-    "crates/ravana-gpu",
-    "crates/ravana-shader",
-    "crates/ravana-hle",
-];
 
 /// The file of tolerated findings, relative to the workspace root.
 const ALLOW: &str = "xtask/stale-allow.txt";
@@ -33,8 +22,6 @@ const ALLOW: &str = "xtask/stale-allow.txt";
 pub(crate) struct Member {
     /// Its folder relative to the root, with forward slashes.
     pub(crate) folder: String,
-    /// Whether it is one of the [`FROZEN`] crates.
-    pub(crate) frozen: bool,
 }
 
 /// The workspace's members: every folder under `crates/` and `apps/` that
@@ -48,16 +35,12 @@ pub(crate) fn members(root: &Path) -> Vec<Member> {
         for entry in entries.flatten() {
             if entry.path().join("Cargo.toml").is_file() {
                 let folder = format!("{group}/{}", entry.file_name().to_string_lossy());
-                found.push(Member {
-                    frozen: FROZEN.contains(&folder.as_str()),
-                    folder,
-                });
+                found.push(Member { folder });
             }
         }
     }
     found.push(Member {
         folder: String::from("xtask"),
-        frozen: false,
     });
     found.sort_by(|a, b| a.folder.cmp(&b.folder));
     found
@@ -94,18 +77,13 @@ pub(crate) fn relative(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// Every finding of the three checks, and of a frozen crate that is gone.
+/// Every finding of the three checks.
 fn findings(root: &Path) -> BTreeSet<String> {
     let members = members(root);
     let mut found = BTreeSet::new();
     found.extend(orphans::check(root, &members));
     found.extend(deps::check(root, &members));
     found.extend(dead::check(root, &members));
-    for frozen in FROZEN {
-        if !root.join(frozen).is_dir() {
-            found.insert(format!("frozen {frozen} is gone: take it out of FROZEN"));
-        }
-    }
     found
 }
 
@@ -178,13 +156,12 @@ pub(crate) mod tests {
         std::fs::write(path, text).unwrap();
     }
 
-    /// Members are found under crates/ and apps/, with xtask, frozen ones
-    /// marked.
+    /// Members are found under crates/ and apps/, with xtask.
     #[test]
     fn finds_members() {
         let root = folder("members");
         write(&root, "crates/ravana-core/Cargo.toml", "");
-        write(&root, "crates/ravana-gpu/Cargo.toml", "");
+        write(&root, "crates/ravana-graphics/Cargo.toml", "");
         write(&root, "apps/ravana/Cargo.toml", "");
         write(&root, "crates/notes/readme.txt", "");
         let members = super::members(&root);
@@ -197,10 +174,9 @@ pub(crate) mod tests {
             [
                 "apps/ravana",
                 "crates/ravana-core",
-                "crates/ravana-gpu",
+                "crates/ravana-graphics",
                 "xtask"
             ]
         );
-        assert!(members[2].frozen && !members[1].frozen);
     }
 }

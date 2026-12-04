@@ -1,0 +1,498 @@
+//! The indirect argument clamp, spec 06 3.10.2. The game's own compute
+//! passes write most indirect arguments, and a pass dropped or translated
+//! wrongly leaves whatever memory held: a draw of four billion vertices
+//! runs until the driver resets the card. So the active records are
+//! copied and bounded on the card, into a scratch buffer of the PC list,
+//! just before an execution reads them, the title's arguments and counts
+//! untouched. Each list has a budget of 2^27 vertex instances or threads,
+//! zeroed in the list before its first clamp, past which records run
+//! empty. The scratch stays readable as arguments between clamps, so draws
+//! reading records clamped together follow one another with nothing
+//! between, and goes back to common once, at the list's close, when the
+//! budget's words go to memory the processor reads at the next submission.
+
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use ravana_core::switches::Text;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_UAV_BARRIER,
+    D3D12_SHADER_BYTECODE, D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, ID3D12Device,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList2, ID3D12PipelineState, ID3D12Resource,
+    ID3D12RootSignature,
+};
+use windows::core::Interface;
+
+use super::indirect;
+use crate::host::Host;
+use crate::memory::factory::{self, Buffer, Kind};
+use crate::pipeline::host_build::HostPipeline;
+
+/// The clamp's program.
+const SOURCE: &str = include_str!("clamp.hlsl");
+
+/// Dispatches on an AMD card as wide as asked, up to 2^20 groups, unless
+/// `0`.
+static WIDE: Text = Text::new("RAVANA_INDIRECT_WIDE");
+
+/// AMD's PCI vendor id.
+const AMD: u32 = 0x1002;
+
+/// The widest dispatch along X on an AMD card.
+const WIDEST_AMD: u32 = 1 << 20;
+
+/// The widest dispatch along X on other cards.
+const WIDEST: u32 = 65_535;
+
+/// The records a group of the clamp takes.
+const GROUP: u32 = 64;
+
+/// The flag of a clamp whose count bounds its records.
+const COUNTED: u32 = 1;
+
+/// The flag of a clamp ahead of the records' use.
+const AHEAD: u32 = 2;
+
+/// The least scratch.
+const LEAST_SCRATCH: u64 = 64 << 10;
+
+/// The bytes of a budget buffer.
+const BUDGET_BYTES: u64 = 256;
+
+/// The budget's words: spent, the largest mesh groups asked, the mesh
+/// groups asked, the records refused, the largest cost.
+const BUDGET_WORDS: u64 = 5;
+
+/// Whether a clamp that could not be made was said.
+static UNMADE_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The clamp's pipeline and root signature.
+#[derive(Debug)]
+pub struct Clamp {
+    /// The root signature the program declares.
+    root: ID3D12RootSignature,
+    /// The pipeline.
+    pipeline: ID3D12PipelineState,
+}
+
+impl Clamp {
+    /// The clamp made on `device` for a card whose dispatches reach
+    /// `widest` groups along X.
+    ///
+    /// # Errors
+    ///
+    /// Returns the compiler's or the device's refusal.
+    pub fn new(device: &ID3D12Device, widest: u32) -> Result<Self, String> {
+        let source = format!("#define WIDEST {widest}u\n{SOURCE}");
+        let code = ravana_d3d::compile_hlsl(&source, "main", "cs_5_1")
+            .map_err(|error| error.to_string())?;
+        let root: ID3D12RootSignature =
+            unsafe { device.CreateRootSignature(0, &code) }.map_err(|error| error.message())?;
+        let description = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.as_ptr().cast(),
+                BytecodeLength: code.len(),
+            },
+            ..Default::default()
+        };
+        let made = unsafe { device.CreateComputePipelineState(&raw const description) };
+        drop(ManuallyDrop::into_inner(description.pRootSignature));
+        let pipeline = made.map_err(|error| error.message())?;
+        Ok(Self { root, pipeline })
+    }
+}
+
+/// The widest dispatch along X the card behind `host` runs: 2^20 groups
+/// on an AMD card unless `RAVANA_INDIRECT_WIDE=0`, else 65,535.
+pub fn widest(host: &Host) -> u32 {
+    let vendor = host
+        .adapter()
+        .and_then(|adapter| unsafe { adapter.GetDesc1() }.ok())
+        .map_or(0, |description| description.VendorId);
+    if vendor == AMD && WIDE.get() != Some("0") {
+        WIDEST_AMD
+    } else {
+        WIDEST
+    }
+}
+
+/// The run's clamp, made the first time on `host`'s device; none, said
+/// once, when it cannot be.
+pub fn shared(host: &Host) -> Option<&'static Clamp> {
+    static CLAMP: OnceLock<Option<Clamp>> = OnceLock::new();
+    CLAMP
+        .get_or_init(|| {
+            Clamp::new(host.device(), widest(host))
+                .inspect_err(|error| {
+                    if !UNMADE_SAID.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(target: "d3d12", %error, "the indirect argument clamp cannot be made: indirect executions are dropped");
+                    }
+                })
+                .ok()
+        })
+        .as_ref()
+}
+
+/// The records of one clamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Records {
+    /// Their kind, as D3D12 numbers the argument.
+    pub kind: u32,
+    /// The bytes from one record to the next.
+    pub stride: u32,
+    /// The most records.
+    pub most: u32,
+    /// The card address of the buffer holding them.
+    pub source: u64,
+    /// Their byte offset in it.
+    pub offset: u64,
+    /// The card address of the buffer holding their count and its byte
+    /// offset there, when a count bounds them.
+    pub count: Option<(u64, u64)>,
+    /// Whether they are clamped ahead of their use, for a window.
+    pub ahead: bool,
+}
+
+/// A base address and an offset from it the clamp reads at: as given when
+/// `offset + bytes` fits 32 bits, else the base moved to the offset.
+fn based(base: u64, offset: u64, bytes: u64) -> (u64, u32) {
+    match u32::try_from(offset.saturating_add(bytes)) {
+        Ok(_) => (base, u32::try_from(offset).unwrap_or(0)),
+        Err(_) => (base.saturating_add(offset), 0),
+    }
+}
+
+/// Records on `list` the clamp of `records` by `clamp` into the scratch at
+/// card address `scratch`, charging the budget at card address `budget`;
+/// false, recording nothing, when an address is not on a whole dword or
+/// the records' layout is refused.
+pub fn record(
+    list: &ID3D12GraphicsCommandList,
+    clamp: &Clamp,
+    records: &Records,
+    scratch: u64,
+    budget: u64,
+) -> bool {
+    let Some(bytes) = indirect::layout(
+        records.kind,
+        records.stride,
+        records.most,
+        records.offset,
+        records.count.map(|(_, offset)| offset),
+    ) else {
+        return false;
+    };
+    let words = |address: u64| address.is_multiple_of(4);
+    let counted = records.count.is_none_or(|(address, _)| words(address));
+    if !(words(records.source) && words(scratch) && words(budget) && counted) {
+        return false;
+    }
+    let (source, offset) = based(records.source, records.offset, u64::from(bytes));
+    let (count, count_offset) = records
+        .count
+        .map_or((source, 0), |(address, offset)| based(address, offset, 4));
+    let flags = (if records.count.is_some() { COUNTED } else { 0 })
+        | (if records.ahead { AHEAD } else { 0 });
+    let constants = [
+        records.kind,
+        records.stride,
+        records.most,
+        offset,
+        flags,
+        count_offset,
+    ];
+    unsafe {
+        list.SetComputeRootSignature(&clamp.root);
+    }
+    unsafe { list.SetPipelineState(&clamp.pipeline) };
+    unsafe { list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0) };
+    unsafe { list.SetComputeRootShaderResourceView(1, source) };
+    unsafe { list.SetComputeRootShaderResourceView(2, count) };
+    unsafe { list.SetComputeRootUnorderedAccessView(3, scratch) };
+    unsafe { list.SetComputeRootUnorderedAccessView(4, budget) };
+    if records.most > 0 {
+        unsafe { list.Dispatch(records.most.div_ceil(GROUP), 1, 1) };
+    }
+    true
+}
+
+/// A barrier moving `resource` from `before` to `after`.
+fn moved(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// A barrier waiting for every unordered access before it.
+fn all_written() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+/// A PC list's indirect state, spec 06 2.6: the budget its clamps charge
+/// on the card and where its words come back to the processor, the scratch
+/// they write, kept across resets, and whether the scratch is readable as
+/// arguments in this recording.
+#[derive(Debug, Default)]
+pub struct ListIndirect {
+    /// The budget on the card.
+    card: Option<Buffer>,
+    /// Where the budget's words come back.
+    mapped: Option<Buffer>,
+    /// Whether the budget on the card was zeroed in this recording.
+    zeroed: bool,
+    /// The scratch.
+    scratch: Option<Buffer>,
+    /// Scratches a larger one replaced, kept until the list has run.
+    replaced: Vec<Buffer>,
+    /// Whether the scratch is readable as arguments now; else common.
+    readable: bool,
+    /// The host pipelines the list's draws bound, kept until it has run.
+    pipelines: Vec<Arc<HostPipeline>>,
+    /// Whether the list closed since it last kept a pipeline.
+    closed: bool,
+}
+
+impl ListIndirect {
+    /// Clamps `records` on `list`, of `host`'s device, into the list's
+    /// scratch: the card address the execution reads them at; none,
+    /// recording nothing more, when the clamp cannot be made, its memory is
+    /// refused or the records are.
+    pub fn clamp(
+        &mut self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        records: &Records,
+    ) -> Option<u64> {
+        let clamp = shared(host)?;
+        self.clamp_with(host, list, clamp, records)
+    }
+
+    /// As [`ListIndirect::clamp`], with `clamp`.
+    fn clamp_with(
+        &mut self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        clamp: &Clamp,
+        records: &Records,
+    ) -> Option<u64> {
+        let bytes = indirect::layout(
+            records.kind,
+            records.stride,
+            records.most,
+            records.offset,
+            records.count.map(|(_, offset)| offset),
+        )?;
+        let budget = self.budget(host, list)?;
+        let scratch = self.scratch_for(host, list, u64::from(bytes))?;
+        let recorded = record(list, clamp, records, scratch, budget);
+        unsafe {
+            list.ResourceBarrier(&[
+                all_written(),
+                moved(
+                    &self.scratch.as_ref()?.resource,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                ),
+            ]);
+        }
+        self.readable = true;
+        recorded.then_some(scratch)
+    }
+
+    /// The card address of the budget, made at first use and zeroed in
+    /// the list before this recording's first clamp; scratches replaced in
+    /// a recording that has run are let go then.
+    fn budget(&mut self, host: &Host, list: &ID3D12GraphicsCommandList) -> Option<u64> {
+        if self.card.is_none() {
+            self.card = Some(factory::make(host, Kind::Unordered, BUDGET_BYTES)?);
+            self.mapped = Some(factory::make(host, Kind::ReadBack, BUDGET_BYTES)?);
+        }
+        let card = self.card.as_ref()?;
+        if !self.zeroed {
+            self.replaced.clear();
+            let writer: ID3D12GraphicsCommandList2 = list.cast().ok()?;
+            let zeros: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = (0..BUDGET_WORDS)
+                .map(|word| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                    Dest: card.gpu + word * 4,
+                    Value: 0,
+                })
+                .collect();
+            unsafe {
+                list.ResourceBarrier(&[moved(
+                    &card.resource,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+            }
+            let count = u32::try_from(zeros.len()).unwrap_or(0);
+            unsafe { writer.WriteBufferImmediate(count, zeros.as_ptr(), None) };
+            unsafe {
+                list.ResourceBarrier(&[moved(
+                    &card.resource,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+            self.zeroed = true;
+        }
+        Some(card.gpu)
+    }
+
+    /// The card address of a scratch of at least `bytes`, moved to
+    /// unordered access after every unordered access before it: the one
+    /// kept when it is large enough, else a new one of twice its size or
+    /// what is asked, in whole 64 KiB, the old one back to common and kept
+    /// until the list has run.
+    fn scratch_for(
+        &mut self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        bytes: u64,
+    ) -> Option<u64> {
+        let kept = self.scratch.as_ref().map_or(0, |scratch| scratch.size);
+        if kept < bytes.max(1) {
+            let size = (kept * 2)
+                .max(bytes)
+                .max(LEAST_SCRATCH)
+                .next_multiple_of(LEAST_SCRATCH);
+            let made = factory::make(host, Kind::Unordered, size)?;
+            if let Some(old) = self.scratch.replace(made) {
+                if self.readable {
+                    unsafe {
+                        list.ResourceBarrier(&[moved(
+                            &old.resource,
+                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        )]);
+                    }
+                }
+                self.replaced.push(old);
+            }
+            self.readable = false;
+        }
+        let scratch = self.scratch.as_ref()?;
+        let before = if self.readable {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        };
+        unsafe {
+            list.ResourceBarrier(&[
+                all_written(),
+                moved(
+                    &scratch.resource,
+                    before,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ),
+            ]);
+        }
+        Some(scratch.gpu)
+    }
+
+    /// The scratch the last clamp wrote, readable as arguments.
+    pub fn scratch(&self) -> Option<&ID3D12Resource> {
+        self.scratch.as_ref().map(|scratch| &scratch.resource)
+    }
+
+    /// Keeps `pipeline`, which a draw recorded on the list binds, until
+    /// the list has run: those of a recording go when the list records
+    /// again, as it does only once reset after its run.
+    pub fn keep(&mut self, pipeline: Arc<HostPipeline>) {
+        if self.closed {
+            self.pipelines.clear();
+            self.closed = false;
+        }
+        if !self
+            .pipelines
+            .iter()
+            .any(|kept| Arc::ptr_eq(kept, &pipeline))
+        {
+            self.pipelines.push(pipeline);
+        }
+    }
+
+    /// At the list's close: the scratch back to common, and the budget's
+    /// words copied to where the processor reads them, the budget back to
+    /// common; nothing when this recording clamped nothing.
+    pub fn close(&mut self, list: &ID3D12GraphicsCommandList) {
+        if let (true, Some(scratch)) = (self.readable, &self.scratch) {
+            unsafe {
+                list.ResourceBarrier(&[moved(
+                    &scratch.resource,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+        }
+        self.readable = false;
+        if let (true, Some(card), Some(mapped)) = (self.zeroed, &self.card, &self.mapped) {
+            unsafe {
+                list.ResourceBarrier(&[moved(
+                    &card.resource,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
+            unsafe {
+                list.CopyBufferRegion(&mapped.resource, 0, &card.resource, 0, BUDGET_WORDS * 4);
+            }
+            unsafe {
+                list.ResourceBarrier(&[moved(
+                    &card.resource,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+        }
+        self.zeroed = false;
+        self.closed = true;
+    }
+
+    /// At the list's submission: the budget's words its last run left,
+    /// read and zeroed, for the frame line a run late; zeros when it never
+    /// clamped.
+    pub fn submitting(&self) -> [u32; 5] {
+        let mut words = [0; 5];
+        let Some(mapped) = self.mapped.as_ref().filter(|mapped| mapped.cpu != 0) else {
+            return words;
+        };
+        let at = std::ptr::with_exposed_provenance_mut::<u32>(mapped.cpu);
+        for (index, word) in words.iter_mut().enumerate() {
+            let place = at.wrapping_add(index);
+            *word = unsafe { place.read_volatile() };
+            unsafe { place.write_volatile(0) };
+        }
+        words
+    }
+}
+
+#[cfg(test)]
+mod tests;

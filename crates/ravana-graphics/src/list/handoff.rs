@@ -2,20 +2,39 @@
 //! fresh one, left open for the title's next reset, put in its place. A
 //! list cut at its waits gives its parts in order, the waits before each;
 //! submitted lists become runs of PC lists done in order, each part
-//! behind the waits gathered before it. A run done gives its lists' writes
-//! when they have run, its upload memory back, and its PC lists to the
-//! pool.
+//! behind the waits gathered before it. At submission each list does what
+//! it asked of title memory and gets a lead-in list with the uploads that
+//! are due and the moves of the copies it names. A run done gives its
+//! lists' writes when they have run, its upload memory back, and its PC
+//! lists to the pool.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
-use super::host::HostList;
+use super::host::{HostList, Noted};
 use super::object::List;
 use super::upload::{self, Blocks};
 use super::wait::ValueWait;
 use crate::host::Host;
+use crate::output::costs::{self, Cost};
+use crate::resource::copies::{self, PcTexture, Staged, transition};
+
+/// The turn of submissions: one runs at a time, from its lists' steps to
+/// the write-back after them, spec 03 3.7.
+static SUBMITTING: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// Whether this thread is inside a submission already.
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Whether a list named twice whose second naming was dropped was said.
 static DROPPED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether a lead-in list that could not be made was said.
+static LEAD_REFUSED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// A list's PC side taken out for a submission: the PC list and the
 /// upload memory its commands read.
@@ -42,24 +61,82 @@ impl Run {
         self.order.is_empty()
     }
 
-    /// Runs the lists in order on `host`'s queue and waits for them, the
-    /// copies' changes sent before them and what shaders wrote brought
-    /// back after them; then each does the writes it deferred, gives its
-    /// upload memory back and goes to the pool. A signal or event the card
-    /// refuses is logged and the submission goes on, as nothing waits for
-    /// it then.
+    /// Runs the lists in order on `host`'s queue and waits for them: the
+    /// write log is asked once about everything they bring up to date,
+    /// spec 01 3.22's submission query, which stands while they do; each
+    /// first does what it asked of title memory, the title's own writes
+    /// into its placed descriptor heaps are followed, the copies' changes
+    /// are sent, each list runs behind its lead-in, and what shaders wrote is
+    /// brought back after them; then each does the writes it deferred,
+    /// gives its upload memory back and goes to the pool, and the slots of
+    /// copies grown copies replaced are made again once those are filled.
+    /// A signal or event the card refuses is logged and the submission goes
+    /// on, as nothing waits for it then.
     pub fn run(self, host: &Host) {
+        if INSIDE.with(Cell::get) {
+            self.run_in_turn(host);
+            return;
+        }
+        let _turn = SUBMITTING.lock().unwrap_or_else(PoisonError::into_inner);
+        INSIDE.with(|inside| inside.set(true));
+        self.run_in_turn(host);
+        INSIDE.with(|inside| inside.set(false));
+    }
+
+    /// Runs the lists as [`Run::run`] says, the turn of submissions held.
+    fn run_in_turn(self, host: &Host) {
+        let started = Instant::now();
+        crate::resource::room::sweep(host);
+        let refreshing = Instant::now();
+        let mut ranges = Vec::new();
+        for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
+            side.host.refresh_ranges(&mut ranges);
+        }
+        ravana_watch::ask::more(&ranges);
+        let mut brought = 0;
+        for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
+            let (refreshed, copied) = side.host.prepare();
+            brought += refreshed + copied;
+        }
+        ravana_watch::ask::end_standing();
+        costs::add(Cost::Copies, refreshing.elapsed(), brought);
+        crate::descriptor::round::round(host);
+        crate::descriptor::waits::release();
         let plan = crate::memory::back::before(host);
-        let lists: Vec<_> = self
-            .order
-            .iter()
-            .filter_map(|&index| self.sides.get(index))
-            .map(|side| side.host.command_list())
-            .collect();
+        for side in &self.sides {
+            side.host.submitting();
+        }
+        let mut leads = Vec::new();
+        let mut lists = Vec::new();
+        let mut carried = copies::carried();
+        let mut firsts = Vec::new();
+        for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {
+            if let Some(lead) = lead_in(host, &side.host, &carried, &mut firsts) {
+                lists.push(lead.command_list());
+                leads.push(lead);
+            }
+            carried.clear();
+            lists.push(side.host.command_list());
+        }
+        for upload in &carried {
+            copies::carry(upload);
+        }
+        costs::add(Cost::Preparing, started.elapsed(), 0);
+        let running = Instant::now();
         if let Err(error) = host.run_now(&lists) {
             tracing::warn!(target: "d3d12", %error, lists = lists.len(), "a submission was not waited for");
         }
+        costs::add(Cost::Card, running.elapsed(), 0);
+        let finished = host.finished();
+        for copy in firsts {
+            copy.note_uploaded(finished);
+        }
+        for lead in leads {
+            lead.recycle();
+        }
+        let bringing_back = Instant::now();
         crate::memory::back::after(host, &plan);
+        costs::add(Cost::CopyBack, bringing_back.elapsed(), 0);
         for &index in &self.order {
             if let Some(side) = self.sides.get(index) {
                 side.host.finish();
@@ -70,6 +147,75 @@ impl Run {
                 upload::give_back(blocks);
             }
             side.host.recycle();
+        }
+        crate::resource::levels::settle(host);
+    }
+}
+
+/// The lead-in list of the PC list `side`, spec 03 and spec 07 3.8: a
+/// fresh PC list, closed, recording first the uploads that are due, those
+/// `carried` from submissions before and then those of the title textures
+/// `side` reads, each staged while the staging budget allows, or always
+/// when asked to go now, the rest carried to the next submission, each
+/// copy moved to copy-dest for it; then moving each copy `side` names
+/// from the state the lists submitted before it leave it in to the state
+/// `side` takes it in. None when nothing is uploaded or moved, or, said
+/// once, when no list could be made. Each named copy's tracked state is
+/// then the state `side` leaves it in, and the copies whose first upload
+/// it records join `firsts`.
+fn lead_in(
+    host: &Host,
+    side: &HostList,
+    carried: &[copies::Upload],
+    firsts: &mut Vec<Arc<PcTexture>>,
+) -> Option<HostList> {
+    let staging = Instant::now();
+    let mut staged: Vec<(&copies::Upload, Staged)> = Vec::new();
+    for upload in carried.iter().chain(side.uploads()) {
+        if !upload.now && !copies::may_stage() {
+            copies::carry(upload);
+            continue;
+        }
+        let began = Instant::now();
+        if let Some(found) = copies::staged(host, upload) {
+            copies::spend(found.buffer.size, began.elapsed());
+            staged.push((upload, found));
+        }
+    }
+    let bytes = staged.iter().map(|(_, staged)| staged.buffer.size).sum();
+    costs::add(Cost::Textures, staging.elapsed(), bytes);
+    let noted = side.noted();
+    let lead = if staged.is_empty() && noted.iter().all(|noted| noted.copy.state() == noted.start) {
+        None
+    } else {
+        let made = HostList::fresh(host).ok().and_then(|mut lead| {
+            for (upload, staged) in staged {
+                if !upload.copy.filled() {
+                    firsts.push(Arc::clone(&upload.copy));
+                }
+                copies::record_staged(&mut lead, &upload.copy, staged);
+            }
+            moves(&lead, noted);
+            lead.close().ok().map(|()| lead)
+        });
+        if made.is_none() && !LEAD_REFUSED_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(target: "d3d12", "a lead-in list could not be made: copies are left where the lists before left them");
+        }
+        made
+    };
+    for noted in noted {
+        noted.copy.swap_state(noted.end);
+    }
+    lead
+}
+
+/// Records into `lead` the move of each `noted` copy from its tracked
+/// state to the state its list takes it in, where they differ.
+fn moves(lead: &HostList, noted: &[Noted]) {
+    for noted in noted {
+        let real = noted.copy.state();
+        if real != noted.start {
+            transition(lead.list(), noted.copy.texture(), real, noted.start);
         }
     }
 }

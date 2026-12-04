@@ -6,7 +6,7 @@
 //! are not run on the card yet, which the first says once.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::object::{List, ListState};
 use crate::object::Object;
@@ -24,12 +24,6 @@ static DRAWS: AtomicU64 = AtomicU64::new(0);
 
 /// Dispatches called.
 static DISPATCHES: AtomicU64 = AtomicU64::new(0);
-
-/// Whether a draw or dispatch not run was said.
-static NOT_RUN_SAID: AtomicBool = AtomicBool::new(false);
-
-/// Whether targets not bound on the card were said.
-static TARGETS_SAID: AtomicBool = AtomicBool::new(false);
 
 /// A root parameter as bound.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -175,21 +169,57 @@ unsafe fn binding(this: *mut c_void, bind: impl FnOnce(&mut DrawState)) {
 }
 
 /// Counts a draw when `draw`, else a dispatch, as a title call on the
-/// list at `this`; neither runs on the card yet, said once.
+/// list at `this`, and asks for the host pipeline of the pipeline it
+/// binds without waiting for it; neither runs on the card yet, said once.
 ///
 /// # Safety
 ///
 /// `this` is a live list.
 unsafe fn not_run(this: *mut c_void, draw: bool) {
     let list = unsafe { Object::<List>::state(this) };
-    if let Some(host) = list.lock().host.as_mut() {
-        host.title_call();
+    {
+        let mut fields = list.lock();
+        if let Some(host) = fields.host.as_mut() {
+            host.title_call();
+        }
+        let bound = fields.state.pipeline;
+        if bound != 0 {
+            let pipeline =
+                unsafe { Object::<Pipeline>::state(std::ptr::with_exposed_provenance(bound)) };
+            crate::pipeline::build_queue::request(pipeline.record());
+        }
     }
     let counter = if draw { &DRAWS } else { &DISPATCHES };
     counter.fetch_add(1, Ordering::Relaxed);
-    if !NOT_RUN_SAID.swap(true, Ordering::Relaxed) {
-        tracing::warn!(target: "d3d12", "the title's draws and dispatches are not run on the card yet: its pipelines are not built");
+}
+
+/// Tells the first bind in the run of `pipeline`, null or a live
+/// pipeline: each stage's container size and short hash.
+///
+/// # Safety
+///
+/// `pipeline` is null or a live pipeline.
+unsafe fn tell_first_bind(pipeline: *mut c_void) {
+    if pipeline.is_null() {
+        return;
     }
+    let bound = unsafe { Object::<Pipeline>::state(pipeline) };
+    if bound.first_bind() {
+        for shader in bound.stages() {
+            tracing::info!(target: "d3d12", pipeline = format_args!("{:#x}", pipeline.addr()), frame = crate::frames_begun(), stage = shader.stage, bytes = shader.bytes.len(), hash = shader.short.as_str(), "a pipeline's first bind");
+        }
+    }
+}
+
+/// Binds `pipeline`, null for none, in `state` as a list starts with it
+/// when it is made or reset, its first bind in the run told.
+///
+/// # Safety
+///
+/// `pipeline` is null or a live pipeline.
+pub unsafe fn start_with(state: &mut DrawState, pipeline: *mut c_void) {
+    unsafe { tell_first_bind(pipeline) };
+    state.pipeline = pipeline.expose_provenance();
 }
 
 /// `SetPipelineState(pipeline)`: the pipeline bound, its first bind in the
@@ -199,14 +229,7 @@ unsafe fn not_run(this: *mut c_void, draw: bool) {
 ///
 /// `this` is a live list; `pipeline` is null or a live pipeline.
 pub unsafe extern "system" fn set_pipeline(this: *mut c_void, pipeline: *mut c_void) {
-    if !pipeline.is_null() {
-        let bound = unsafe { Object::<Pipeline>::state(pipeline) };
-        if bound.first_bind() {
-            for shader in bound.stages() {
-                tracing::info!(target: "d3d12", pipeline = format_args!("{:#x}", pipeline.addr()), frame = crate::frames_begun(), stage = shader.stage, bytes = shader.bytes.len(), hash = shader.short.as_str(), "a pipeline's first bind");
-            }
-        }
-    }
+    unsafe { tell_first_bind(pipeline) };
     let address = pipeline.expose_provenance();
     unsafe {
         binding(this, |state| {
@@ -411,9 +434,9 @@ pub unsafe extern "system" fn set_vertex_buffers(
 }
 
 /// `OMSetRenderTargets(count, handles, one range, depth)`: the handles
-/// kept for replay, the 128-byte slots of one range when it is one; the
-/// targets are not bound on the card yet, as their PC copies are not
-/// written, said once. A title call.
+/// kept for replay, the 128-byte slots of one range when it is one, and
+/// the targets bound on the PC list over their textures' copies. A title
+/// call.
 ///
 /// # Safety
 ///
@@ -449,9 +472,11 @@ pub unsafe extern "system" fn set_render_targets(
         host.title_call();
         state.targets = targets;
         state.depth = depth;
-    }
-    if !TARGETS_SAID.swap(true, Ordering::Relaxed) {
-        tracing::warn!(target: "d3d12", "render targets are not bound on the card yet: their PC copies are not written");
+        if let Some(device) = crate::host::made() {
+            unsafe {
+                crate::draw::targets::bind_targets(device, host, &state.targets, state.depth);
+            }
+        }
     }
 }
 

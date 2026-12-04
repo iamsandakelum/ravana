@@ -1,10 +1,13 @@
 //! Tracing setup shared by the binaries, filtered by `RAVANA_LOG`.
 //!
-//! Console lines read `  12.345  INFO   bind       message  key=value`, with
-//! coloured level badges and dimmed fields when the console supports colour.
-//! The log file gets the same layout without colour codes. Under the
+//! Console lines read `  12.345  INFO   bind       message  key=value`, in
+//! the panels' tones when the launcher says the console takes colour: the
+//! time, the component and the fields' names quiet, the level in its own
+//! tone. The log file gets the same layout without colour codes. Under the
 //! launcher's live panel, events go to its relay instead of the console:
-//! information and above, whatever `RAVANA_LOG` asks of the file.
+//! information and above, whatever `RAVANA_LOG` asks of the file; the panel
+//! draws them above itself with [`rows`], wrapped to the console under their
+//! message.
 //!
 //! Logs stay small. A place in the code that logs the same line over and
 //! over is held back after a burst of 64 lines to four a second, and the
@@ -18,7 +21,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -35,7 +37,33 @@ use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 
+use crate::panel::{self, COLOURED, PLAIN, Palette, Piece, Tone};
 use crate::{CoreError, CoreResult, relay};
+
+/// The variable the launcher sets for the game: 1 when the console it hands
+/// the game takes colour, so that the game's lines there are coloured.
+pub const COLOUR: &str = "RAVANA_LOG_COLOUR";
+
+/// The columns of a line's time: its seconds, right-aligned, and
+/// milliseconds.
+const TIME: usize = 9;
+
+/// The columns of a line's level word.
+const LEVEL: usize = 5;
+
+/// The columns of a line's component.
+const COMPONENT: usize = 10;
+
+/// The spaces between a line's parts, and before each field.
+const GAP: usize = 2;
+
+/// The fewest columns a line's text is given beside what comes before it;
+/// with less, a line's head has a line of its own and further lines start
+/// at the first column.
+const TEXT_LEAST: usize = 8;
+
+/// A unit a line wraps whole: the spaces before it, and its pieces.
+type Unit = (usize, Vec<Piece>);
 
 /// Where lines go besides the file.
 #[derive(Debug, Clone)]
@@ -57,6 +85,9 @@ pub struct LogOptions<'a> {
     pub file: Option<&'a Path>,
     /// Where lines go besides the file.
     pub lines: Lines,
+    /// Whether lines on the console are coloured, as the launcher decides
+    /// for the console it hands down ([`colour_asked`]).
+    pub colour: bool,
     /// When logging started, for the elapsed-time column.
     pub start: Instant,
 }
@@ -292,8 +323,10 @@ where
 }
 
 /// A log line, without its line break: `elapsed` since logging started,
-/// the badge of `level`, the component of `target`, `message` and
-/// `fields`, coloured when `colour`.
+/// the level of `level`, the component of `target`, `message` and
+/// `fields`; coloured when `colour`, in the panels' tones: the time, the
+/// component and each field's name quiet, the level in its own tone, no
+/// badge and no background.
 pub fn line<'a>(
     elapsed: Duration,
     level: Level,
@@ -302,46 +335,303 @@ pub fn line<'a>(
     fields: impl Iterator<Item = (&'a str, &'a str)>,
     colour: bool,
 ) -> String {
-    let (seconds, millis) = (elapsed.as_secs(), elapsed.subsec_millis());
-    let component = component(target);
-    let (coloured, plain) = badge(level);
-    let mut out = if colour {
-        format!(
-            "\x1b[2m{seconds:>5}.{millis:03}\x1b[0m {coloured} \x1b[36m{component:<10}\x1b[0m {message}"
-        )
-    } else {
-        format!("{seconds:>5}.{millis:03} {plain} {component:<10} {message}")
-    };
+    let palette = if colour { &COLOURED } else { &PLAIN };
+    let word = level_word(level);
+    let mut out = format!(
+        "{}  {}{}  {} {message}",
+        palette.paint(Tone::Quiet, &time(elapsed)),
+        palette.paint(level_tone(level), word),
+        " ".repeat(LEVEL - word.len()),
+        palette.paint(Tone::Quiet, &format!("{:<COMPONENT$}", component(target))),
+    );
     for (name, value) in fields {
-        if colour {
-            let _ = write!(out, "  \x1b[2m{name}=\x1b[0m{value}");
-        } else {
-            let _ = write!(out, "  {name}={value}");
-        }
+        let _ = write!(
+            out,
+            "  {}{value}",
+            palette.paint(Tone::Quiet, &format!("{name}="))
+        );
     }
     out
 }
 
-/// The last path segment of a target, such as `bind` for `ravana_rt::bind`.
+/// The last path segment of a target, such as `bind` for `ravana_runtime::bind`.
 fn component(target: &str) -> &str {
     target.rsplit("::").next().unwrap_or(target)
 }
 
-/// The coloured and plain badges for `level`, each the same width.
-fn badge(level: Level) -> (&'static str, &'static str) {
+/// A line's time, `elapsed` since logging started: seconds right-aligned
+/// in five columns, then milliseconds.
+fn time(elapsed: Duration) -> String {
+    format!("{:>5}.{:03}", elapsed.as_secs(), elapsed.subsec_millis())
+}
+
+/// The word of `level`, five letters at most.
+const fn level_word(level: Level) -> &'static str {
     match level {
-        Level::ERROR => ("\x1b[1;97;41m ERROR \x1b[0m", " ERROR "),
-        Level::WARN => ("\x1b[1;30;43m WARN  \x1b[0m", " WARN  "),
-        Level::INFO => ("\x1b[1;30;46m INFO  \x1b[0m", " INFO  "),
-        Level::DEBUG => ("\x1b[1;97;44m DEBUG \x1b[0m", " DEBUG "),
-        Level::TRACE => ("\x1b[2m TRACE \x1b[0m", " TRACE "),
+        Level::ERROR => "ERROR",
+        Level::WARN => "WARN",
+        Level::INFO => "INFO",
+        Level::DEBUG => "DEBUG",
+        Level::TRACE => "TRACE",
     }
 }
 
-/// Whether the console takes colour codes: standard error is a terminal and
-/// `NO_COLOR` is unset.
-fn console_has_colour() -> bool {
-    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+/// The tone of `level`'s word: errors in the failed tone, warnings in the
+/// warning tone, information in the accent, the rest quiet.
+const fn level_tone(level: Level) -> Tone {
+    match level {
+        Level::ERROR => Tone::Failed,
+        Level::WARN => Tone::Warning,
+        Level::INFO => Tone::Accent,
+        Level::DEBUG | Level::TRACE => Tone::Quiet,
+    }
+}
+
+/// Whether the launcher asked for coloured lines on the console it handed
+/// down, through [`COLOUR`].
+pub fn colour_asked() -> bool {
+    std::env::var_os(COLOUR).is_some_and(|value| value == "1")
+}
+
+/// A line of a log as the view above a live panel draws it: when it was
+/// logged, its level, the part of the program that logged it, its message
+/// and its fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Logged {
+    /// When it was logged, since logging began.
+    pub elapsed: Duration,
+    /// Its level.
+    pub level: Level,
+    /// The part of the program that logged it.
+    pub component: String,
+    /// Its message.
+    pub message: String,
+    /// Its fields, each a name and a value.
+    pub fields: Vec<(String, String)>,
+}
+
+impl Logged {
+    /// The line `target` logged at `level`, `elapsed` in, with `message`
+    /// and `fields`, each put on one line and cleaned to one column a
+    /// character.
+    pub fn new<'a>(
+        elapsed: Duration,
+        level: Level,
+        target: &str,
+        message: &str,
+        fields: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
+        Self {
+            elapsed,
+            level,
+            component: flat(component(target)),
+            message: flat(message),
+            fields: fields
+                .map(|(name, value)| (flat(name), flat(value)))
+                .collect(),
+        }
+    }
+
+    /// Whether `other` says the same, whenever it was logged: the same
+    /// level, component, message and fields.
+    pub fn same(&self, other: &Self) -> bool {
+        self.level == other.level
+            && self.component == other.component
+            && self.message == other.message
+            && self.fields == other.fields
+    }
+}
+
+/// `logged` drawn above a live panel on a console `columns` wide, no line
+/// reaching its last column: the time quietly in nine columns, the level
+/// word in its tone in five, the component quietly in ten, then the message
+/// and the fields, each field's name quiet, two spaces between the parts.
+/// A line wider than the console wraps at spaces, each further line under
+/// the message's first column; a field breaks only when it is wider than
+/// the room, and nothing is cut. On a console too narrow for a frame the
+/// component goes, and further lines start under the level.
+pub fn rows(logged: &Logged, columns: usize, palette: &Palette) -> Vec<String> {
+    let mut head = vec![
+        (Tone::Quiet, time(logged.elapsed)),
+        gap(),
+        (
+            level_tone(logged.level),
+            format!("{:<LEVEL$}", level_word(logged.level)),
+        ),
+        gap(),
+    ];
+    let indent = if panel::frame_width(columns).is_some() {
+        head.push((Tone::Quiet, format!("{:<COMPONENT$}", logged.component)));
+        head.push(gap());
+        panel::pieces_width(&head)
+    } else {
+        TIME + GAP
+    };
+    let mut units = words(&logged.message, Tone::Plain);
+    units.extend(logged.fields.iter().map(|(name, value)| {
+        (
+            GAP,
+            vec![
+                (Tone::Quiet, format!("{name}=")),
+                (Tone::Plain, value.clone()),
+            ],
+        )
+    }));
+    laid(head, indent, units, columns, palette)
+}
+
+/// The quiet row under a line that came `count` more times, set in as the
+/// line's further lines are, for a console `columns` wide.
+pub fn again(count: u64, columns: usize, palette: &Palette) -> Vec<String> {
+    let indent = indent(columns);
+    let text = format!(
+        "the same line {}",
+        panel::counted(count, "more time", "more times")
+    );
+    let head = if indent + TEXT_LEAST <= usable(columns) {
+        vec![(Tone::Plain, " ".repeat(indent))]
+    } else {
+        Vec::new()
+    };
+    laid(head, indent, words(&text, Tone::Quiet), columns, palette)
+}
+
+/// `text`, a line that came as it was, for a console `columns` wide: from
+/// the first column, wrapped at spaces with further lines under a line's
+/// message, nothing cut.
+pub fn raw_rows(text: &str, columns: usize, palette: &Palette) -> Vec<String> {
+    laid(
+        Vec::new(),
+        indent(columns),
+        words(text, Tone::Plain),
+        columns,
+        palette,
+    )
+}
+
+/// The column further lines start at on a console `columns` wide: under a
+/// line's message, or under its level on a console too narrow for a frame.
+fn indent(columns: usize) -> usize {
+    if panel::frame_width(columns).is_some() {
+        TIME + GAP + LEVEL + GAP + COMPONENT + GAP
+    } else {
+        TIME + GAP
+    }
+}
+
+/// The columns a line may take on a console `columns` wide: all but its
+/// last, so that the console never wraps it.
+fn usable(columns: usize) -> usize {
+    columns.saturating_sub(1).max(1)
+}
+
+/// `text` on one line, its line breaks and tabs made spaces, cleaned to
+/// one column a character.
+fn flat(text: &str) -> String {
+    panel::clean(&text.replace(['\r', '\n', '\t'], " "))
+}
+
+/// The spaces between a line's parts.
+fn gap() -> Piece {
+    (Tone::Plain, " ".repeat(GAP))
+}
+
+/// The words of `text` in `tone`, each a unit a space after the one
+/// before.
+fn words(text: &str, tone: Tone) -> Vec<Unit> {
+    text.split(' ')
+        .filter(|word| !word.is_empty())
+        .map(|word| (1, vec![(tone, word.to_owned())]))
+        .collect()
+}
+
+/// `units` laid after `head` in lines for a console `columns` wide, none
+/// reaching its last column: each unit on the line it fits on, the spaces
+/// before it left out at a line's start, further lines `indent` columns
+/// in, and a unit wider than a whole line broken where the line ends. A
+/// head that leaves too little room for text has a line of its own, and
+/// further lines start at the first column when the indent leaves too
+/// little.
+fn laid(
+    head: Vec<Piece>,
+    indent: usize,
+    units: Vec<Unit>,
+    columns: usize,
+    palette: &Palette,
+) -> Vec<String> {
+    let width = usable(columns);
+    let indent = if indent + TEXT_LEAST > width {
+        0
+    } else {
+        indent
+    };
+    let set_in = || -> Vec<Piece> {
+        if indent == 0 {
+            Vec::new()
+        } else {
+            vec![(Tone::Plain, " ".repeat(indent))]
+        }
+    };
+    let mut done: Vec<Vec<Piece>> = Vec::new();
+    let head_width = panel::pieces_width(&head);
+    let (mut line, mut room) = if head_width + TEXT_LEAST <= width || units.is_empty() {
+        (head, width.saturating_sub(head_width))
+    } else {
+        done.push(head);
+        (set_in(), width - indent)
+    };
+    let mut used = 0;
+    for (before, pieces) in units {
+        let size = panel::pieces_width(&pieces);
+        let before = if used == 0 { 0 } else { before };
+        if used + before + size <= room {
+            if before > 0 {
+                line.push((Tone::Plain, " ".repeat(before)));
+            }
+            line.extend(pieces);
+            used += before + size;
+            continue;
+        }
+        if used > 0 {
+            done.push(std::mem::replace(&mut line, set_in()));
+            room = width - indent;
+        }
+        let mut rest = pieces;
+        while panel::pieces_width(&rest) > room {
+            let tail = split_off(&mut rest, room);
+            line.extend(rest);
+            done.push(std::mem::replace(&mut line, set_in()));
+            room = width - indent;
+            rest = tail;
+        }
+        used = panel::pieces_width(&rest);
+        line.extend(rest);
+    }
+    done.push(line);
+    done.iter()
+        .map(|line| panel::fit(line, width, palette).trim_end().to_owned())
+        .collect()
+}
+
+/// Splits `pieces` after `at` columns: they keep the first `at`, each
+/// glyph in its tone, and the rest comes back.
+fn split_off(pieces: &mut Vec<Piece>, at: usize) -> Vec<Piece> {
+    let mut kept = 0;
+    let mut rest = Vec::new();
+    for (tone, text) in std::mem::take(pieces) {
+        let width = text.chars().count();
+        if kept >= at {
+            rest.push((tone, text));
+        } else if kept + width <= at {
+            kept += width;
+            pieces.push((tone, text));
+        } else {
+            pieces.push((tone, text.chars().take(at - kept).collect()));
+            rest.push((tone, text.chars().skip(at - kept).collect()));
+            kept = at;
+        }
+    }
+    rest
 }
 
 /// The filter `RAVANA_LOG` sets, else `default`.
@@ -377,7 +667,7 @@ pub fn init(options: &LogOptions<'_>) -> CoreResult<()> {
         Lines::Console => {
             let console_layer = tracing_subscriber::fmt::layer()
                 .event_format(Layout {
-                    colour: console_has_colour(),
+                    colour: options.colour,
                     start,
                 })
                 .with_writer(std::io::stderr);
@@ -418,39 +708,6 @@ where
     })
 }
 
-/// A boxed banner with `title` and aligned `(label, value)` rows, coloured
-/// when the console takes colour.
-pub fn banner(title: &str, rows: &[(&str, String)]) -> String {
-    let label_width = rows
-        .iter()
-        .map(|(label, _)| label.chars().count())
-        .max()
-        .unwrap_or(0);
-    let lines: Vec<String> = rows
-        .iter()
-        .map(|(label, value)| format!("{label:<label_width$}   {value}"))
-        .collect();
-    let width = lines
-        .iter()
-        .map(|line| line.chars().count())
-        .chain(std::iter::once(title.chars().count()))
-        .max()
-        .unwrap_or(0);
-    let rule = "─".repeat(width + 2);
-    let title_line = format!("{title:<width$}");
-    let title_text = if console_has_colour() {
-        format!("\x1b[1;36m{title_line}\x1b[0m")
-    } else {
-        title_line
-    };
-    let mut out = format!("╭{rule}╮\n│ {title_text} │\n├{rule}┤\n");
-    for line in lines {
-        let _ = writeln!(out, "│ {line:<width$} │");
-    }
-    let _ = writeln!(out, "╰{rule}╯");
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -458,63 +715,195 @@ mod tests {
     use tracing::Level;
 
     use super::{
-        BURST, Capped, FILE_MOST, LEFT_OUT, PER_SECOND, admit, badge, banner, component, line,
-        prune,
+        BURST, Capped, FILE_MOST, LEFT_OUT, LEVEL, Logged, PER_SECOND, admit, again, component,
+        level_tone, level_word, line, prune, raw_rows, rows,
     };
+    use crate::panel::{COLOURED, NARROWEST, PLAIN, Tone, WIDEST, visible_width};
 
-    /// Lines read as the console and the file show them, with or without
-    /// colour.
+    /// `line` without its colour codes.
+    fn visible(line: &str) -> String {
+        let mut out = String::new();
+        let mut escaped = false;
+        for glyph in line.chars() {
+            match (escaped, glyph) {
+                (false, '\x1b') => escaped = true,
+                (true, glyph) if glyph.is_ascii_alphabetic() => escaped = false,
+                (true, _) => {}
+                (false, glyph) => out.push(glyph),
+            }
+        }
+        out
+    }
+
+    /// `text` without its spaces.
+    fn packed(text: &str) -> String {
+        text.chars().filter(|glyph| *glyph != ' ').collect()
+    }
+
+    /// A warning too long for one line: a long message, a field with spaces
+    /// in its value, a path and a field wider than any console's line.
+    fn long_line() -> Logged {
+        let blob = "x".repeat(150);
+        Logged::new(
+            Duration::from_millis(41_207),
+            Level::WARN,
+            "ravana_graphics::d3d12",
+            "the graphics device was lost while the game drew its world, and frames \
+             stopped coming for a while",
+            [
+                ("reason", "0x887a0007"),
+                ("state", "not known at all"),
+                (
+                    "path",
+                    r"C:\Users\you\AppData\Local\Ravana\cache\images\0123456789abcdef-v5\game_scarlett_master.exe",
+                ),
+                ("blob", blob.as_str()),
+            ]
+            .into_iter(),
+        )
+    }
+
+    /// Lines read as the console and the file show them: without colour as
+    /// they always have, so that the log file keeps its layout, and with
+    /// colour in the panels' tones, without badges.
     #[test]
     fn lines_read() {
-        let fields = [("ravana", "107"), ("stubbed", "0")];
+        let fields = [("ravana", "107"), ("missing", "0")];
         assert_eq!(
             line(
                 Duration::from_millis(39),
                 Level::INFO,
-                "ravana_rt",
-                "imports bound",
+                "imports",
+                "the executable's imports are bound",
                 fields.into_iter(),
                 false
             ),
-            "    0.039  INFO   ravana_rt  imports bound  ravana=107  stubbed=0"
+            "    0.039  INFO   imports    the executable's imports are bound  ravana=107  missing=0"
         );
         let coloured = line(
             Duration::from_millis(12_345),
             Level::WARN,
-            "ravana_rt::bind",
+            "ravana_runtime::bind",
             "late",
-            std::iter::empty(),
+            [("why", "x")].into_iter(),
             true,
         );
-        assert!(
-            coloured.contains("\x1b[1;30;43m WARN  \x1b[0m"),
-            "{coloured:?}"
+        assert_eq!(
+            coloured,
+            "\x1b[90m   12.345\x1b[0m  \x1b[33mWARN\x1b[0m   \x1b[90mbind      \x1b[0m late  \
+             \x1b[90mwhy=\x1b[0mx"
         );
-        assert!(coloured.contains("bind"));
-        assert!(coloured.starts_with("\x1b[2m   12.345"));
+        assert_eq!(
+            visible(&coloured),
+            "   12.345  WARN   bind       late  why=x"
+        );
     }
 
     /// Components are the last path segment.
     #[test]
     fn components() {
-        assert_eq!(component("ravana_rt::bind"), "bind");
+        assert_eq!(component("ravana_runtime::bind"), "bind");
         assert_eq!(component("ravana"), "ravana");
     }
 
-    /// Plain badges all have the same width.
+    /// Every level's word fits its column, errors red, warnings yellow,
+    /// information cyan and the rest grey.
     #[test]
-    fn badges_align() {
-        let widths: Vec<usize> = [
+    fn levels_fit() {
+        for level in [
             Level::ERROR,
             Level::WARN,
             Level::INFO,
             Level::DEBUG,
             Level::TRACE,
-        ]
-        .into_iter()
-        .map(|level| badge(level).1.len())
-        .collect();
-        assert!(widths.iter().all(|&width| width == 7));
+        ] {
+            assert!(level_word(level).len() <= LEVEL);
+        }
+        assert_eq!(COLOURED.of(level_tone(Level::ERROR)), "\x1b[31m");
+        assert_eq!(COLOURED.of(level_tone(Level::WARN)), "\x1b[33m");
+        assert_eq!(COLOURED.of(level_tone(Level::INFO)), "\x1b[36m");
+        assert_eq!(level_tone(Level::DEBUG), Tone::Quiet);
+        assert_eq!(level_tone(Level::TRACE), Tone::Quiet);
+    }
+
+    /// A line wider than the console wraps under its message at every
+    /// width a frame takes, coloured or not: no row reaches the console's
+    /// last column, none goes on from its first, a field is kept whole
+    /// unless it is wider than the room, and nothing is cut. On a console
+    /// too narrow for a frame the component goes and further lines start
+    /// under the level.
+    #[test]
+    fn log_lines_wrap_under_the_message() {
+        let logged = long_line();
+        let every = |component: &str| {
+            packed(&format!(
+                "41.207WARN{component}{}reason=0x887a0007state=not known at allpath={}blob={}",
+                logged.message, logged.fields[2].1, logged.fields[3].1
+            ))
+        };
+        for columns in NARROWEST + 1..=WIDEST + 1 {
+            for palette in [&COLOURED, &PLAIN] {
+                let lines = rows(&logged, columns, palette);
+                assert!(lines.len() > 1, "{columns}");
+                for (index, line) in lines.iter().enumerate() {
+                    assert!(visible_width(line) < columns, "{columns}: {line}");
+                    if index > 0 {
+                        assert!(
+                            visible(line).starts_with(&" ".repeat(30)),
+                            "{columns}: {line}"
+                        );
+                    }
+                }
+                let shown: Vec<String> = lines.iter().map(|line| visible(line)).collect();
+                assert!(shown[0].starts_with("   41.207  WARN   d3d12       the graphics"));
+                assert!(shown.iter().any(|line| line.contains("reason=0x887a0007")));
+                assert!(
+                    shown
+                        .iter()
+                        .any(|line| line.contains("state=not known at all"))
+                );
+                assert_eq!(packed(&shown.concat()), every("d3d12"), "{columns}");
+            }
+        }
+        for columns in 30..=NARROWEST {
+            let lines: Vec<String> = rows(&logged, columns, &PLAIN)
+                .iter()
+                .map(|line| visible(line))
+                .collect();
+            assert!(lines[0].starts_with("   41.207  WARN   the"), "{columns}");
+            for line in &lines[1..] {
+                assert!(line.starts_with(&" ".repeat(11)), "{columns}: {line}");
+                assert!(line.chars().count() < columns, "{columns}: {line}");
+            }
+            assert_eq!(packed(&lines.concat()), every(""), "{columns}");
+        }
+        for columns in 1..=WIDEST {
+            for line in rows(&logged, columns, &COLOURED) {
+                assert!(visible_width(&line) < columns.max(2), "{columns}: {line}");
+            }
+        }
+    }
+
+    /// The row under a folded line says how many more times it came, set in
+    /// under the message; a line that came as it was wraps the same way.
+    #[test]
+    fn folds_and_raw_lines_read() {
+        assert_eq!(
+            again(11, 81, &PLAIN),
+            [format!("{}the same line 11 more times", " ".repeat(30))]
+        );
+        assert_eq!(
+            again(1, 60, &PLAIN),
+            [format!("{}the same line 1 more time", " ".repeat(11))]
+        );
+        let text = "thread 'main' panicked at src\\lib.rs:1:1: the runtime could not go on \
+                    because the graphics device was lost while the game drew its world";
+        let lines = raw_rows(text, 81, &PLAIN);
+        assert!(lines[0].starts_with("thread 'main' panicked"));
+        for line in &lines[1..] {
+            assert!(line.starts_with(&" ".repeat(30)), "{line}");
+        }
+        assert_eq!(packed(&lines.concat()), packed(text));
     }
 
     /// A place in the code that logs over and over is held back after its
@@ -592,19 +981,5 @@ mod tests {
         assert!(left.contains(&String::from("frame-1-1.png")));
         assert!(left.contains(&String::from("game-13.log")));
         assert!(!left.contains(&String::from("game-3.log")));
-    }
-
-    /// Every banner line has the same width.
-    #[test]
-    fn banner_is_boxed() {
-        let text = banner(
-            "RAVANA",
-            &[
-                ("game", String::from("1.0.2.1")),
-                ("log", String::from("x")),
-            ],
-        );
-        let widths: Vec<usize> = text.lines().map(|line| line.chars().count()).collect();
-        assert!(widths.windows(2).all(|pair| pair[0] == pair[1]));
     }
 }

@@ -1,5 +1,5 @@
 //! `ravana-bench corpus <game folder>`: every shader container the game
-//! ships, read through the fresh translator's crate. The containers of the
+//! ships, read through the translator's crate. The containers of the
 //! shader archive are unpacked once each, their native programs found and
 //! their machine code decoded on every core, and the totals printed: the
 //! numbers `ravana shaders` gives for the same archive. Each program's
@@ -11,8 +11,8 @@
 //! The program a container is translated from has its console signatures
 //! read as the PC program will declare them, and gets the front end's
 //! verdict, its errors in the order the translation reports them; where
-//! the front end takes it, it is lowered and validated, and its size set
-//! beside the old translator's.
+//! the front end takes it, it is lowered and validated, and its size
+//! counted.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -570,7 +570,7 @@ fn examine(data: &[u8], name: &str, tally: &mut Tally) {
                 let verdict = build(program, lanes, tally);
                 if judged == Some(index) {
                     if verdict.is_ok() {
-                        tally.lowered.lower(data, index, program, name);
+                        tally.lowered.lower(data, program, name);
                     }
                     tally.judge(verdict);
                 }

@@ -5,11 +5,23 @@ use std::process::Command;
 
 use crate::TaskResult;
 
-/// The workspace root: the parent of this crate's manifest directory.
+/// The workspace root: the nearest folder holding `.ravana-root` from the
+/// one xtask runs in, so a build shared between worktrees checks the tree
+/// it was started in rather than the one it was built from; the parent of
+/// this crate's manifest directory when none is found.
 pub(crate) fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    std::env::current_dir()
+        .ok()
+        .and_then(|here| {
+            here.ancestors()
+                .find(|folder| folder.join(".ravana-root").exists())
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        })
 }
 
 /// Runs `git` with `args` in `root` and returns its standard output as text.

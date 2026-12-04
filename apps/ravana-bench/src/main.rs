@@ -1,20 +1,18 @@
 //! Measurements on the local machine: `ravana-bench memory`; `ravana-bench
 //! memory frame`, write tracking over a synthetic frame;
 //! `ravana-bench guards`, the lane form's guard runs; `ravana-bench corpus
-//! <game folder>`, every shader the game ships read through the fresh
-//! translator's crate and lowered, beside the old translator and the
-//! reference's cache in `[reference cache]`; `ravana-bench fuzz <game
-//! folder>`, damaged copies of them; and `ravana-bench probe <folder>`,
-//! every DXIL program there run on the card for what it stores or how long
-//! it takes; `ravana-bench shots`, the pictures of a run judged against a
-//! baseline run's by the rules of plan 3.3; `ravana-bench frames`, the
-//! measure window of a scene's runs as rows of plan 3.4's table;
-//! `ravana-bench heavy`, the programs by their share of the card's time in
-//! a scene's runs; `ravana-bench join`, the spec build's cached programs
-//! beside this translator's and the old one's, for gate M1; `ravana-bench
-//! count`, both sides' DXIL instruction counts for gate M1; and
-//! `ravana-bench sample` and `ravana-bench shot`, a game run's memory, card
-//! memory, focus and window seen from outside its processes.
+//! <game folder>`, every shader the game ships read through the
+//! translator's crate and lowered, beside the reference's cache in
+//! `[reference cache]`; `ravana-bench fuzz <game folder>`, damaged copies
+//! of them; and `ravana-bench probe <folder>`, every DXIL program there run
+//! on the card for what it stores or how long it takes; `ravana-bench
+//! shots`, the pictures of a run judged against a baseline run's by the
+//! rules of plan 3.3; `ravana-bench frames`, the measure window of a
+//! scene's runs as rows of plan 3.4's table; `ravana-bench join`, the spec
+//! build's cached programs beside this translator's, for gate M1;
+//! `ravana-bench count`, both sides' DXIL instruction counts for gate M1;
+//! and `ravana-bench sample` and `ravana-bench shot`, a game run's memory,
+//! card memory, focus and window seen from outside its processes.
 
 #![allow(
     clippy::print_stdout,
@@ -28,7 +26,6 @@ mod count;
 mod frames;
 mod fuzz;
 mod guards;
-mod heavy;
 mod join;
 mod lowering;
 mod memory;
@@ -56,14 +53,13 @@ fn main() -> ExitCode {
         Some("probe") if args.len() == 2 => probe::run(std::path::Path::new(&args[1])),
         Some("shots") => shots::run(&args[1..]),
         Some("frames") => frames::run(&args[1..]),
-        Some("heavy") => heavy::run(&args[1..]),
         Some("join") => join::run(&args[1..]),
         Some("count") => count::run(&args[1..]),
         Some("sample") => outside::sample(&args[1..]),
         Some("shot") => outside::shot(&args[1..]),
         _ => {
             eprintln!(
-                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench corpus <game folder> [reference cache] | ravana-bench fuzz <game folder> | ravana-bench probe <folder> | ravana-bench shots <kind> <baseline folder> <candidate folder> [options] | ravana-bench frames --window <from>-<to> <run folder>... | ravana-bench heavy --window <from>-<to> [--top <count>] <run folder>... | ravana-bench join <game folder> <spec cache folder> <out.csv> <spec log>... | ravana-bench count <game folder> <spec cache folder> <out folder> <spec log>... [--heavy <ranking>] | ravana-bench sample <out.csv> <seconds> <stop file> <ids file> | ravana-bench shot <out.png> <Windows process id>"
+                "usage: ravana-bench memory [frame] | ravana-bench guards | ravana-bench corpus <game folder> [reference cache] | ravana-bench fuzz <game folder> | ravana-bench probe <folder> | ravana-bench shots <kind> <baseline folder> <candidate folder> [options] | ravana-bench frames --window <from>-<to> <run folder>... | ravana-bench join <game folder> <spec cache folder> <out.csv> <spec log>... | ravana-bench count <game folder> <spec cache folder> <out folder> <spec log>... [--heavy <ranking>] | ravana-bench sample <out.csv> <seconds> <stop file> <ids file> | ravana-bench shot <out.png> <Windows process id>"
             );
             return ExitCode::FAILURE;
         }

@@ -31,7 +31,7 @@ use crate::{residency, video};
 
 /// One test at a time at the card: work from several threads at once, each
 /// on a queue of its own, now and then never finishes.
-static CARD: Mutex<()> = Mutex::new(());
+pub(super) static CARD: Mutex<()> = Mutex::new(());
 
 /// The card is chosen by a name it holds, in any case, else by the most
 /// memory of its own, the first of equals; a name nothing holds falls
@@ -834,4 +834,27 @@ fn the_host_device_writes_back_copies_without_card_sides() {
     );
     assert_eq!(copy.pending(), [] as [(u64, u64); 0]);
     crate::memory::table::unregister(start, object);
+}
+
+/// On the card, waits for the card's mappings asked for on four threads
+/// at once all return, and the last run of the kit covers every one of
+/// them, a run serving the waits asked for before it began.
+#[test]
+fn mapping_waits_share_runs() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..8 {
+                    host.mapped().wait(host.device()).unwrap();
+                }
+            });
+        }
+    });
+    let (asked, covered) = host.mapped().counts();
+    assert!(asked >= 32 || !residency::wanted());
+    assert_eq!(covered, asked);
 }

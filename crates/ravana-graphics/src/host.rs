@@ -216,6 +216,8 @@ impl Host {
     /// made.
     pub fn on(adapter: Option<&IDXGIAdapter1>) -> Result<Self, GraphicsError> {
         failure::note_timeout_policy();
+        let kept = crate::removal::turn_on();
+        tracing::info!(target: "d3d12", kept, "the device's removal records");
         let chosen = adapter.and_then(|adapter| match device_on(Some(adapter)) {
             Ok(device) => Some(device),
             Err(error) => {
@@ -236,6 +238,7 @@ impl Host {
             tracing::info!(target: "d3d12", card = wide(&description.Description), own_mib = description.DedicatedVideoMemory >> 20, "the title's work runs on this card");
         }
         fit(&device)?;
+        crate::pipeline::samplers::prime(&device);
         background(&device);
         let waves = waves(&device);
         let depth_bounds = depth_bounds(&device);
@@ -248,9 +251,10 @@ impl Host {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         };
-        let queue = check("CreateCommandQueue", unsafe {
+        let queue: ID3D12CommandQueue = check("CreateCommandQueue", unsafe {
             device.CreateCommandQueue(&raw const direct)
         })?;
+        crate::removal::name(&queue, || String::from("the host queue"));
         let submit_fence = check("CreateFence", unsafe {
             device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
         })?;
@@ -449,7 +453,10 @@ pub fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| {
         let card = adapter::chosen();
         match Host::on(card.as_ref().map(|card| &card.adapter)) {
-            Ok(host) => Some(host),
+            Ok(host) => {
+                ravana_core::vitals::card_from(card_memory);
+                Some(host)
+            }
             Err(error @ GraphicsError::Unfit { .. }) => unfit(&error),
             Err(error) => {
                 tracing::warn!(target: "d3d12", %error, "no host graphics device: nothing the title records will run");
@@ -458,6 +465,14 @@ pub fn host() -> Option<&'static Host> {
         }
     })
     .as_ref()
+}
+
+/// The card's memory in use and its budget, in bytes, for the run's
+/// panel; `None` before the host device is made or when Windows does not
+/// tell them.
+fn card_memory() -> Option<(u64, u64)> {
+    let memory = made()?.adapter().and_then(video::video_memory)?;
+    Some((memory.used, memory.budget))
 }
 
 /// The host device when it was made already; never makes it.

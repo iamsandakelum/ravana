@@ -6,9 +6,14 @@
 //! processor reaches are mapped once, for good. New memory is made not
 //! resident, then resident and mapped before anything names it, where
 //! the residency rule asks. A buffer that cannot be made is warned of
-//! with its size, and there is none.
+//! with its size, and there is none. Upload buffers for copies come from
+//! a pool by size, spec 03 3.6: each of 64 KiB to 16 MiB in powers of two
+//! goes back to the pool once its list is reset, while the pool holds
+//! less than 256 MiB; larger ones are made at their size and never kept.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
@@ -108,8 +113,22 @@ impl Kind {
 }
 
 /// A buffer of `kind` of `size` bytes on `host`'s device, at least one
-/// byte; none, with a warning, when the device refuses it.
+/// byte, resident and its mapping waited for, as anything may name it;
+/// none, with a warning and the device's error, when the device refuses
+/// it, and the run ended when it refused for a lost device.
 pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
+    made(host, kind, size, true)
+}
+
+/// A buffer as [`make`] makes it for lists sent after it alone, never
+/// named in a descriptor heap: resident, its mapping not waited for, as
+/// the lists sent after a mapping wait for it themselves.
+pub fn make_for_lists(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
+    made(host, kind, size, false)
+}
+
+/// A buffer as [`make`] makes it, its mapping waited for when `named`.
+fn made(host: &Host, kind: Kind, size: u64, named: bool) -> Option<Buffer> {
     let size = size.max(1);
     let (properties, flags, state) = kind.shape();
     let description = D3D12_RESOURCE_DESC {
@@ -138,14 +157,22 @@ pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
             &raw mut made,
         )
     };
-    let Some(resource) = created.ok().and(made) else {
-        tracing::warn!(target: "d3d12", ?kind, size, "a PC buffer could not be made");
-        return None;
+    let resource = match (created, made) {
+        (Ok(()), Some(resource)) => resource,
+        (created, _) => {
+            crate::failure::if_lost(|| format!("making a PC buffer of {size} bytes"));
+            let error = created.err().map_or(0, |error| error.code().0);
+            tracing::warn!(target: "d3d12", ?kind, size, error = format_args!("{error:#010x}"), "a PC buffer could not be made");
+            return None;
+        }
     };
+    crate::removal::name(&resource, || {
+        format!("Ravana's {kind:?} buffer of {size} bytes")
+    });
     let resident = resource
         .cast::<ID3D12Pageable>()
         .is_ok_and(|pageable| residency::make_resident(device, &pageable).is_ok());
-    if !resident || host.mapped().wait(device).is_err() {
+    if !resident || (named && host.mapped().wait(device).is_err()) {
         tracing::warn!(target: "d3d12", ?kind, size, "a PC buffer could not be made resident");
         return None;
     }
@@ -166,4 +193,78 @@ pub fn make(host: &Host, kind: Kind, size: u64) -> Option<Buffer> {
         cpu,
         size,
     })
+}
+
+/// The smallest pooled upload buffer: 64 KiB.
+const SMALLEST: u64 = 64 << 10;
+
+/// The largest pooled upload buffer: 16 MiB.
+const LARGEST: u64 = 16 << 20;
+
+/// The most bytes the pool keeps: 256 MiB.
+const POOL_MOST: u64 = 256 << 20;
+
+/// Upload buffers given back, one row per size from 64 KiB up.
+static POOL: Mutex<[Vec<Buffer>; 9]> = Mutex::new([const { Vec::new() }; 9]);
+
+/// The bytes the pool keeps.
+static POOLED: AtomicU64 = AtomicU64::new(0);
+
+/// The size of the pooled upload buffer for `size` bytes: at least 64 KiB,
+/// the next power of two up to 16 MiB; none above, where a buffer is made
+/// at its own size and never kept.
+pub fn bucket(size: u64) -> Option<u64> {
+    let bucket = size.max(SMALLEST).checked_next_power_of_two()?;
+    (bucket <= LARGEST).then_some(bucket)
+}
+
+/// The pool's row of buffers of `bucket` bytes.
+fn row(bucket: u64) -> usize {
+    usize::try_from(
+        bucket
+            .trailing_zeros()
+            .saturating_sub(SMALLEST.trailing_zeros()),
+    )
+    .unwrap_or(0)
+}
+
+/// An upload buffer of at least `size` bytes for a copy, spec 03 3.6: a
+/// pooled one of its bucket when one was given back, else made at the
+/// bucket's size; above 16 MiB made at its own size. Made for the lists
+/// that copy from it, which are sent after it, so its mapping is not
+/// waited for.
+pub fn upload(host: &Host, size: u64) -> Option<Buffer> {
+    let Some(bucket) = bucket(size) else {
+        return make_for_lists(host, Kind::Upload, size);
+    };
+    let kept = POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(row(bucket))
+        .and_then(Vec::pop);
+    if let Some(buffer) = kept {
+        POOLED.fetch_sub(buffer.size, Ordering::Relaxed);
+        return Some(buffer);
+    }
+    make_for_lists(host, Kind::Upload, bucket)
+}
+
+/// Gives the upload buffer `buffer`, its list done with it, back to the
+/// pool when it is of a bucket's size and the pool stays within 256 MiB;
+/// else it goes.
+pub fn give_back(buffer: Buffer) {
+    if bucket(buffer.size) != Some(buffer.size)
+        || POOLED.load(Ordering::Relaxed) + buffer.size > POOL_MOST
+    {
+        return;
+    }
+    POOLED.fetch_add(buffer.size, Ordering::Relaxed);
+    let row = row(buffer.size);
+    if let Some(kept) = POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_mut(row)
+    {
+        kept.push(buffer);
+    }
 }

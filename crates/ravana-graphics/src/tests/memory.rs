@@ -366,3 +366,407 @@ fn changed_runs_join_the_last() {
 fn the_compare_program_compiles() {
     assert!(crate::memory::compare::compiled().is_some());
 }
+
+/// On the card, a copy of a buffer object too small for a card side does
+/// not wait in the first-show meter, as shaders read its PC buffer: the
+/// meter's waiting count stands as it was.
+#[test]
+fn copies_without_card_sides_do_not_wait() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let memory = vec![0_u8; usize::try_from(3 * PAGE_BYTES).unwrap()];
+    let start = u64::try_from(memory.as_ptr().expose_provenance())
+        .unwrap()
+        .next_multiple_of(PAGE_BYTES);
+    let object = 0x5150_0010_usize;
+    register(start, PAGE_BYTES, object);
+    let before = crate::memory::meter::read().waiting;
+    let copy = crate::memory::table::find(host, start, 16).unwrap();
+    assert!(copy.card().is_none());
+    assert_eq!(crate::memory::meter::read().waiting, before);
+    drop(copy);
+    unregister(start, object);
+    drop(memory);
+}
+
+/// Title copies go through the safe path: bytes copied between places in
+/// a buffer of our own land whole, overlapping ranges as if through a
+/// buffer between, and a copy from memory nothing maps is left out with
+/// its destination as it was.
+#[test]
+fn title_copies_go_through_the_safe_path() {
+    use crate::memory::copy::copy_title;
+    ravana_sys::safe::install();
+    let mut bytes: Vec<u8> = (0..=255).collect();
+    let base = u64::try_from(bytes.as_mut_ptr().expose_provenance()).unwrap();
+    assert!(copy_title(base + 128, base, 64));
+    assert_eq!(bytes[128..192], (0..64).collect::<Vec<u8>>()[..]);
+    assert!(copy_title(base + 8, base, 16));
+    assert_eq!(bytes[8..24], (0..16).collect::<Vec<u8>>()[..]);
+    assert!(!copy_title(base + 200, 0x1000, 16));
+    assert_eq!(bytes[200..216], (200..216).collect::<Vec<u8>>()[..]);
+}
+
+/// Spec 01 3.18's idle time for windows by the PC's free memory, with
+/// figures of our own: five minutes with 16 GiB free, ten seconds with 8,
+/// five with 3, two with 1.
+#[test]
+fn window_idle_terms() {
+    use crate::memory::table::idle_ms;
+    assert_eq!(idle_ms(16 << 30), 300_000);
+    assert_eq!(idle_ms(12 << 30), 300_000);
+    assert_eq!(idle_ms(8 << 30), 10_000);
+    assert_eq!(idle_ms(3 << 30), 5_000);
+    assert_eq!(idle_ms(1 << 30), 2_000);
+}
+
+/// On the card, spec 01 3.18: a window stays while something besides the
+/// table holds it, while it was asked for within the idle time, and while
+/// fewer than four frames passed since; held by the table alone and idle
+/// long enough, the sweep lets it go, and the next ask makes it again.
+#[test]
+fn idle_windows_go() {
+    use crate::memory::table::{find, has_window, sweep_windows};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let memory = vec![0_u8; 64 << 10];
+    let address = u64::try_from(memory.as_ptr().expose_provenance()).unwrap() + 16;
+    let held = find(host, address, 64).unwrap();
+    assert!(has_window(address));
+    let now = crate::resource::room::now_ms();
+    let later = now + 1_000_000;
+    sweep_windows(later, 1_000, 1_000);
+    assert!(has_window(address));
+    drop(held);
+    sweep_windows(now, 1_000, 10_000);
+    assert!(has_window(address));
+    sweep_windows(later, 2, 1_000);
+    assert!(has_window(address));
+    let (count, bytes) = sweep_windows(later, 1_000, 1_000);
+    assert!(count >= 1 && bytes >= WINDOW, "{count} {bytes}");
+    assert!(!has_window(address));
+    let again = find(host, address, 64).unwrap();
+    assert!(has_window(address));
+    drop(again);
+    sweep_windows(later, 1_000, 1_000);
+    drop(memory);
+}
+
+/// Spec 01 3.5's limits on exact copies: some bytes, at most 64 MiB, from
+/// a dword.
+#[test]
+fn exact_copy_limits() {
+    use crate::memory::exact::{MOST, fits};
+    assert!(fits(0x1000, 16));
+    assert!(fits(0x1004, MOST));
+    assert!(!fits(0x1000, 0));
+    assert!(!fits(0x1000, MOST + 1));
+    assert!(!fits(0x1002, 16));
+}
+
+/// On the card, spec 01 3.5: a shader-resource view of four 16-byte
+/// texels starting 8 bytes into a buffer object of title memory starts on
+/// no element of the object's copy, so it reads an exact copy of its own
+/// 64 bytes, counted from its first; bringing the object's memory up to
+/// date brings the title's bytes into the exact copy too. An unordered
+/// view of the same bytes writes that same exact copy, counted alike.
+#[test]
+fn views_off_their_elements_read_exact_copies() {
+    use crate::descriptor::pc::buffer_source;
+    use crate::memory::exact::refresh_within;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut memory = vec![0_u8; 256 << 10];
+    let base = u64::try_from(memory.as_ptr().expose_provenance()).unwrap();
+    let object = 0x5150_0020_usize;
+    register(base, 256 << 10, object);
+    let texels: Vec<u8> = (0..64_u8)
+        .map(|at| at.wrapping_mul(3).wrapping_add(1))
+        .collect();
+    memory[8..72].copy_from_slice(&texels);
+    let read: [u32; 10] = [2, 1, 0x1688, 0, 0, 0, 4, 0, 0, 0];
+    let written: [u32; 10] = [2, 1, 0, 0, 4, 0, 0, 0, 0, 0];
+    let (exact, view) = buffer_source(host, base + 8, 64, &read, false).unwrap();
+    assert_eq!(exact.range(), (base + 8, 64));
+    assert_eq!((view.first, view.count), (0, 4));
+    let (writes, view) = buffer_source(host, base + 8, 64, &written, true).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&writes, &exact));
+    assert_eq!((view.first, view.count), (0, 4));
+    drop(writes);
+    assert!(refresh_within(base, base + (256 << 10)) >= 64);
+    let landed = std::ptr::with_exposed_provenance::<u8>(exact.buffer().cpu);
+    let landed = unsafe { std::slice::from_raw_parts(landed, 64) };
+    assert_eq!(landed, &texels[..]);
+    drop(exact);
+    unregister(base, object);
+    drop(memory);
+}
+
+/// On the card, spec 01 3.22: a submission asks the write log once about
+/// what all its lists bring up to date, a query that stands while their
+/// refreshes run and ends with them; the bytes the title wrote into
+/// write-watched memory before each of two submissions reach the copy at
+/// both places two lists read.
+#[test]
+fn submissions_ask_the_log_once() {
+    use crate::list::handoff::{Run, Side};
+    use crate::list::host::HostList;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 256 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x18_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    let object = 0x5150_0030_usize;
+    register(base, u64::try_from(size).unwrap(), object);
+    let far = 128 << 10;
+    for byte in [7_u8, 9] {
+        assert!(ravana_sys::safe::write(memory + 64, &[byte; 64]));
+        assert!(ravana_sys::safe::write(memory + far, &[byte; 64]));
+        let mut near_list = HostList::fresh(host).unwrap();
+        let mut far_list = HostList::fresh(host).unwrap();
+        assert!(near_list.find(host, base + 64, 64).is_some());
+        assert!(
+            far_list
+                .find(host, base + u64::try_from(far).unwrap(), 64)
+                .is_some()
+        );
+        assert!(near_list.close().is_ok() && far_list.close().is_ok());
+        let run = Run {
+            sides: vec![
+                Side {
+                    host: near_list,
+                    uploads: Vec::new(),
+                },
+                Side {
+                    host: far_list,
+                    uploads: Vec::new(),
+                },
+            ],
+            order: vec![0, 1],
+        };
+        run.run(host);
+        assert!(!ravana_watch::standing());
+        let copy = peek(base, 1).unwrap();
+        let cpu = copy.buffer().cpu;
+        let at = |offset: usize| unsafe { *std::ptr::with_exposed_provenance::<u8>(cpu + offset) };
+        assert_eq!(
+            (at(64), at(127), at(far), at(far + 63)),
+            (byte, byte, byte, byte)
+        );
+    }
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, spec 01 3.10: with a query standing over write-watched
+/// title memory, a copy that took its pages and finds nothing written
+/// since takes nothing and asks nothing; new bytes written there are
+/// taken at the next refresh. The memory is written whole first, as the
+/// kernel's write watch counts the first touch of a fresh page, the copy's
+/// own read among them, as a write.
+#[test]
+fn nothing_new_takes_nothing() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let size = 128 << 10;
+    let placement = ravana_sys::vm::Placement {
+        lowest: 0x1A_0000_0000,
+        highest: (1 << 37) - 1,
+        alignment: 64 << 10,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, size, 0x20_3000, 0x04, placement) else {
+        return;
+    };
+    let base = u64::try_from(memory).unwrap();
+    let length = u64::try_from(size).unwrap();
+    let object = 0x5150_0040_usize;
+    register(base, length, object);
+    let copy = crate::memory::table::find(host, base, length).unwrap();
+    let range = [(memory, memory + size)];
+    let refreshed = |copy: &crate::memory::copy::Copy| {
+        ravana_watch::ask::submission(&range);
+        let taken = copy.refresh(base, length);
+        ravana_watch::ask::end_standing();
+        taken
+    };
+    assert!(ravana_sys::safe::write(memory, &vec![1; size]));
+    assert!(ravana_sys::safe::write(memory + 64, &[5; 64]));
+    assert!(refreshed(&copy) >= 64);
+    assert_eq!(refreshed(&copy), 0);
+    assert!(ravana_sys::safe::write(memory + 4096, &[6; 64]));
+    assert!(refreshed(&copy) >= 64);
+    let at = |offset: usize| unsafe {
+        *std::ptr::with_exposed_provenance::<u8>(copy.buffer().cpu + offset)
+    };
+    assert_eq!((at(64), at(4096)), (5, 6));
+    drop(copy);
+    unregister(base, object);
+    let _ = unsafe { ravana_sys::vm::free(memory, 0, 0x8000) };
+}
+
+/// On the card, spec 01 3.5: a placed unordered view of four 16-byte
+/// elements 8 bytes into a buffer object of title memory starts on no
+/// element of the object's copy, so it writes an exact copy of its own 64
+/// bytes. Made readable for storing, the object's memory is asked to be
+/// brought up to date and the exact copy declared written; what the list
+/// writes into the exact copy reaches title memory after the submission,
+/// and the bytes beside it keep the title's own.
+#[test]
+fn unordered_exact_copies_write_back() {
+    use crate::descriptor::heap::DescriptorHeap;
+    use crate::descriptor::pc::{buffer_source, readable};
+    use crate::descriptor::write::placed_unordered;
+    use crate::list::handoff::{Run, Side};
+    use crate::list::host::HostList;
+    use crate::memory::factory::{self, Kind};
+    use crate::object::Object;
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut memory = vec![0x22_u8; 256 << 10];
+    let base = u64::try_from(memory.as_mut_ptr().expose_provenance()).unwrap();
+    let object = 0x5150_0060_usize;
+    register(base, 256 << 10, object);
+    let views = super::levels::view_heap(4);
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let words: [u32; 10] = [2, 1, 0, 0, 4, 0, 0, 0, 0, 0];
+    let mut resource = [0_u32; 14];
+    resource[0] = 1;
+    resource[4] = 64;
+    let mut view = [0_u32; 16];
+    view[..10].copy_from_slice(&words);
+    view[10] = u32::try_from((base + 8) & 0xFFFF_FFFF).unwrap();
+    view[11] = u32::try_from((base + 8) >> 32).unwrap();
+    let null = std::ptr::null_mut();
+    let at = state.handle(0).unwrap();
+    unsafe { placed_unordered(null, &raw const resource, &raw const view, at) };
+    let mut list = HostList::fresh(host).unwrap();
+    readable(host, &mut list, state, 0, true);
+    let (exact, _) = buffer_source(host, base + 8, 64, &words, true).unwrap();
+    assert_eq!(exact.range(), (base + 8, 64));
+    let upload = factory::make(host, Kind::Upload, 256).unwrap();
+    let values: Vec<u8> = (0..64_u8)
+        .map(|at| at.wrapping_mul(5).wrapping_add(7))
+        .collect();
+    let into = std::ptr::with_exposed_provenance_mut::<u8>(upload.cpu);
+    unsafe { into.copy_from_nonoverlapping(values.as_ptr(), 64) };
+    let target = &exact.buffer().resource;
+    unsafe {
+        list.list()
+            .CopyBufferRegion(target, 0, &upload.resource, 0, 64);
+    }
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    assert_eq!(&memory[8..72], &values[..]);
+    assert_eq!((memory[7], memory[72]), (0x22, 0x22));
+    drop((exact, upload));
+    unregister(base, object);
+    super::levels::release(views);
+    drop(memory);
+}
+
+/// Spec 01 3.5's pool sizes with values of our own: with the pool, the
+/// power of two holding a copy from 64 KiB on, at most 64 MiB; without,
+/// the copy's bytes rounded up to 256.
+#[test]
+fn exact_pool_sizes() {
+    use crate::memory::exact::size_for;
+    assert_eq!(size_for(1, true), 64 << 10);
+    assert_eq!(size_for(64 << 10, true), 64 << 10);
+    assert_eq!(size_for((64 << 10) + 1, true), 128 << 10);
+    assert_eq!(size_for(64 << 20, true), 64 << 20);
+    assert_eq!(size_for(100, false), 256);
+    assert_eq!(size_for(257, false), 512);
+}
+
+/// On the card, spec 01 3.5's pool with buffers of our own: buffers of a
+/// power of two rest while the pool stays within its bytes, others go
+/// back; a resting buffer is ready only once two frames have passed and
+/// the card has finished the submission it waits for, oldest first; a
+/// ready one of the size asked comes out with the bytes its last copy left
+/// zeroed, and the rest drain.
+#[test]
+fn exact_pool_rests_then_serves() {
+    use crate::memory::exact::{Pool, zeroed};
+    use crate::memory::factory::{Kind, make};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let small = 64_u64 << 10;
+    let made = |size: u64| make(host, Kind::Shared, size).unwrap();
+    let mut pool = Pool::default();
+    assert!(pool.rest(made(small), 256, (10, 5), 4 * small).is_none());
+    assert!(
+        pool.rest(made(2 * small), 512, (10, 5), 4 * small)
+            .is_none()
+    );
+    assert!(pool.rest(made(small), 0, (11, 6), 4 * small).is_none());
+    assert!(pool.rest(made(small), 0, (11, 6), 4 * small).is_some());
+    assert!(
+        pool.rest(made(small + 256), 0, (11, 6), 8 * small)
+            .is_some()
+    );
+    assert_eq!(pool.counts(), (3, 0, 4 * small));
+    pool.graduate(11, 9);
+    assert_eq!(pool.counts().1, 0);
+    pool.graduate(12, 4);
+    assert_eq!(pool.counts().1, 0);
+    pool.graduate(12, 5);
+    assert_eq!(pool.counts(), (1, 2, 4 * small));
+    let (buffer, dirty) = pool.take(2 * small).unwrap();
+    assert_eq!(dirty, 512);
+    let bytes = std::ptr::with_exposed_provenance_mut::<u8>(buffer.cpu);
+    unsafe { bytes.write_bytes(0xAB, 1024) };
+    let buffer = zeroed(buffer, dirty);
+    let seen = unsafe { std::slice::from_raw_parts(bytes, 1024) };
+    assert!(seen[..512].iter().all(|&byte| byte == 0));
+    assert!(seen[512..].iter().all(|&byte| byte == 0xAB));
+    assert!(pool.take(32 << 10).is_none());
+    pool.graduate(13, 6);
+    assert_eq!(pool.drain().len(), 2);
+    assert_eq!(pool.counts(), (0, 0, 0));
+    drop(buffer);
+}

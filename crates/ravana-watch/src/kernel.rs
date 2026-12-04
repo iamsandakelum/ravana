@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::guards;
 use crate::hooks::{self, Told};
 use crate::quiet::READ_ONLY;
-use crate::settings::{self, PAGE_WRITES_GUARDS, PAGE_WRITES_READS, PAGE_WRITES_SLOTS};
+use crate::settings::{self, PAGE_WRITES_GUARDS, PAGE_WRITES_READS};
 
 /// Writes told by [`memory_written`], acted on or not.
 static WRITES_TOLD: AtomicU64 = AtomicU64::new(0);
@@ -67,7 +67,9 @@ impl Drop for KernelWrite {
 /// runtime's own and this is an address where the game shows them;
 /// without, a read into a plain address finished (announced before it
 /// began). Acted on as `RAVANA_PAGE_WRITES` says: guarded blocks under it
-/// opened, placed textures under it due again.
+/// opened, and the card's side told of the pages written, which makes the
+/// placed textures under them due again or keeps the range for decoration
+/// bakes as the same switch says.
 pub fn memory_written(at: usize, len: usize, pages: bool) {
     WRITES_TOLD.fetch_add(1, Ordering::Relaxed);
     let bits = settings::get().page_writes.load(Ordering::Relaxed);
@@ -86,9 +88,7 @@ pub fn memory_written(at: usize, len: usize, pages: bool) {
             guards::open(&mut book, at, end);
         }
     }
-    if bits & PAGE_WRITES_SLOTS != 0 {
-        hooks::tell(Told::PagesWritten, at, len);
-    }
+    hooks::tell(Told::PagesWritten, at, len);
     hooks::tell(Told::Changed, at, len);
 }
 

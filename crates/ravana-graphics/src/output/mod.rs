@@ -1,0 +1,39 @@
+//! The picture on the display (spec 03 3.16, spec 04 3.11, PLAN step
+//! D10): where a picture goes on the screen, the formats it is shown in,
+//! the displays, how frames are paced to them and the route they take,
+//! what each present does,
+//! the presenter and its swap chain, the first-start hold, the composer
+//! drawing planes, Ravana's
+//! logo on the start screen, the frames kept for checks, the frame meter
+//! with what submissions cost and the window's caption that follows it.
+
+pub mod caption;
+pub mod capture;
+pub mod composer;
+pub mod costs;
+pub mod display;
+pub mod draw;
+pub mod fit;
+pub mod formats;
+pub mod hold;
+mod logo;
+pub mod meter;
+pub mod pacing;
+pub mod plan;
+pub mod present;
+pub mod route;
+
+/// Tells the logo on the start screen that the title took a press of A,
+/// which leaves that screen.
+pub fn start_screen_left() {
+    logo::pressed();
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod draw_tests;
+
+#[cfg(test)]
+mod present_tests;

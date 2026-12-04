@@ -19,7 +19,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,9 @@ static KEEP_MS: Number = Number::new("RAVANA_LIBRARY_KEEP_MS");
 /// The most the library may grow to, in mebibytes.
 static MOST_MIB: Number = Number::new("RAVANA_LIBRARY_MIB");
 
+/// Whether this process leaves the library alone, as a warm child does.
+static OFF: AtomicBool = AtomicBool::new(false);
+
 /// The least time kept by default.
 const KEEP: Duration = Duration::from_millis(100);
 
@@ -49,7 +52,7 @@ const MOST: u64 = 512 << 20;
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 
 /// The folder of the library's files, under the cache.
-pub const FOLDER: &str = "host-pipelines";
+pub const FOLDER: &str = "pipelines";
 
 /// The file naming the translator fingerprint the library was kept for.
 pub const MARK: &str = "translator.txt";
@@ -229,6 +232,7 @@ fn driver(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12P
 /// Empties `folder` of numbered files and unfinished saves when its mark
 /// does not name `fingerprint`, then marks it with `fingerprint`; removes
 /// unfinished saves and every numbered file but the newest either way.
+/// Other files, the book's and the play history's among them, stay.
 fn tidy(folder: &Path, fingerprint: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(folder)?;
     let mark = folder.join(MARK);
@@ -242,7 +246,11 @@ fn tidy(folder: &Path, fingerprint: &str) -> std::io::Result<()> {
             .is_some_and(|extension| extension == PARTIAL);
         let numbered = path
             .extension()
-            .is_some_and(|extension| extension == NUMBERED);
+            .is_some_and(|extension| extension == NUMBERED)
+            && path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.parse::<u64>().is_ok());
         if partial || (renewed && numbered) {
             let _ = std::fs::remove_file(&path);
         }
@@ -445,11 +453,21 @@ impl Library {
     }
 }
 
+/// Leaves the library alone in this process, as a warm child does, which
+/// leaves what it makes to the driver's own cache: none is opened, so
+/// nothing is loaded from it, saved to it or tidied.
+pub fn turn_off() {
+    OFF.store(true, Ordering::Relaxed);
+}
+
 /// The run's library, opened the first time on the host device in the
 /// cache's folder for translations of `fingerprint`; none without a
-/// device, a cache or a library from the driver.
+/// device, a cache or a library from the driver, or once it is turned off.
 pub fn shared(fingerprint: &str) -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
+    if OFF.load(Ordering::Relaxed) {
+        return None;
+    }
     LIBRARY
         .get_or_init(|| {
             let host = crate::host::host()?;
@@ -535,12 +553,21 @@ mod tests {
 
     /// Numbered files come newest first; a folder kept for another
     /// fingerprint loses them, one kept for this one keeps the newest; no
-    /// unfinished save stays.
+    /// unfinished save stays; the book's files and others not numbered stay
+    /// whatever the fingerprint.
     #[test]
     fn tidies_numbered_files() {
         let place = folder("tidy");
         std::fs::create_dir_all(&place).unwrap();
-        for file in ["1.bin", "12.bin", "3.bin", "x.bin", "4.partial"] {
+        for file in [
+            "1.bin",
+            "12.bin",
+            "3.bin",
+            "x.bin",
+            "4.partial",
+            "known-pipelines.bin",
+            "known-shaders.bin",
+        ] {
             std::fs::write(place.join(file), b"").unwrap();
         }
         let numbers: Vec<u64> = numbered(&place)
@@ -558,6 +585,9 @@ mod tests {
         assert!(!place.join("4.partial").exists());
         tidy(&place, "another").unwrap();
         assert_eq!(numbered(&place), Vec::new());
+        for kept in ["x.bin", "known-pipelines.bin", "known-shaders.bin"] {
+            assert!(place.join(kept).exists(), "{kept}");
+        }
         assert_eq!(
             std::fs::read_to_string(place.join(MARK)).unwrap(),
             "another"
