@@ -367,3 +367,22 @@ fn query_results() {
         [] as [Deferred; 0]
     );
 }
+
+/// An allocator's second reset form at slot 9 succeeds; heaps set and
+/// clears recorded on a list return as the title expects.
+#[test]
+fn allocator_resets_heaps_and_clears() {
+    let made = allocator(0);
+    let second: unsafe extern "system" fn(*mut c_void) -> i32 = unsafe { method(made, 0x48) };
+    assert_eq!(unsafe { second(made) }, S_OK);
+    assert_eq!(release(made), 0);
+    let recording = list(0, true);
+    let heaps: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) =
+        unsafe { method(recording, in_layout(slot::SET_DESCRIPTOR_HEAPS, true) * 8) };
+    unsafe { heaps(recording, 0, std::ptr::null()) };
+    let clear: unsafe extern "system" fn(*mut c_void, usize, *const [f32; 4], u32, *const c_void) =
+        unsafe { method(recording, in_layout(slot::CLEAR_TARGET, true) * 8) };
+    let colour = [0.25_f32, 0.5, 0.75, 1.0];
+    unsafe { clear(recording, 0x1000, &raw const colour, 0, std::ptr::null()) };
+    assert_eq!(release(recording), 0);
+}

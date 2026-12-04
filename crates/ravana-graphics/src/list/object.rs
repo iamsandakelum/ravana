@@ -141,6 +141,8 @@ pub struct ListState {
     pub gate: Vec<ValueWait>,
     /// What the list set that a PC list continuing it is given again.
     pub recorded: Recorded,
+    /// The title's view and sampler heaps bound, 0 for none.
+    pub heaps: [usize; 2],
 }
 
 impl Drop for ListState {
@@ -172,6 +174,7 @@ impl List {
                 earlier: Vec::new(),
                 gate: Vec::new(),
                 recorded: Recorded::default(),
+                heaps: [0; 2],
             }),
         }
     }
@@ -249,6 +252,7 @@ pub unsafe extern "system" fn reset(
     }
     fields.gate.clear();
     fields.recorded = Recorded::default();
+    fields.heaps = [0; 2];
     if let Some(host) = fields.host.as_mut() {
         if let Err(error) = host.reset() {
             crate::failure::fail(&format!("a list could not be reset: {error}"));

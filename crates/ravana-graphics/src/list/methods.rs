@@ -10,6 +10,7 @@ use super::object::{
     wait_64, write_32, write_64,
 };
 use super::query::resolve;
+use super::record::{clear_depth, clear_target, set_heaps};
 use super::record::{
     set_blend_factor, set_depth_bounds, set_scissors, set_stencil_reference, set_topology,
     set_viewports,
@@ -50,6 +51,12 @@ pub mod slot {
     pub const END_QUERY: usize = 29;
     /// `ResolveQueryData`.
     pub const RESOLVE_QUERY_DATA: usize = 30;
+    /// `SetDescriptorHeaps`.
+    pub const SET_DESCRIPTOR_HEAPS: usize = 32;
+    /// `ClearDepthStencilView`.
+    pub const CLEAR_DEPTH: usize = 51;
+    /// `ClearRenderTargetView`.
+    pub const CLEAR_TARGET: usize = 52;
     /// `SetComputeRootSignature`.
     pub const SET_COMPUTE_ROOT_SIGNATURE: usize = 33;
     /// `SetGraphicsRootSignature`.
@@ -100,7 +107,8 @@ pub const fn in_layout(old: usize, newer: bool) -> usize {
     }
 }
 
-/// `Reset` of an allocator: nothing is held by it.
+/// `Reset` of an allocator, and the console's second form at slot 9:
+/// nothing is held by it.
 extern "system" fn reset_allocator(_this: *mut std::ffi::c_void) -> i32 {
     S_OK
 }
@@ -114,6 +122,7 @@ pub static ALLOCATOR: Table = Table({
     );
     slots[7] = object::get_device::<Allocator> as *const ();
     slots[8] = reset_allocator as *const ();
+    slots[9] = reset_allocator as *const ();
     slots
 });
 
@@ -148,6 +157,9 @@ const fn list(newer: bool) -> [*const (); SLOTS] {
     slots[slot::BEGIN_QUERY] = nothing as *const ();
     slots[slot::END_QUERY] = nothing as *const ();
     slots[slot::RESOLVE_QUERY_DATA] = resolve as *const ();
+    slots[slot::SET_DESCRIPTOR_HEAPS] = set_heaps as *const ();
+    slots[slot::CLEAR_DEPTH] = clear_depth as *const ();
+    slots[slot::CLEAR_TARGET] = clear_target as *const ();
     slots[slot::SET_COMPUTE_ROOT_SIGNATURE] = nothing as *const ();
     slots[slot::SET_GRAPHICS_ROOT_SIGNATURE] = nothing as *const ();
     slots[in_layout(slot::DEPTH_BOUNDS, newer)] = set_depth_bounds as *const ();

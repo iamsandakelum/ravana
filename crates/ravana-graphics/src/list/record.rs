@@ -5,7 +5,7 @@
 //! nothing is set or kept.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ravana_core::switches::Text;
 use windows::Win32::Foundation::RECT;
@@ -294,4 +294,83 @@ pub unsafe extern "system" fn set_depth_bounds(this: *mut c_void, least: f32, mo
             apply_depth_bounds(host, (least, most));
         });
     }
+}
+
+/// Whether a clear of a target without a PC copy was said.
+static CLEAR_SAID: AtomicBool = AtomicBool::new(false);
+
+/// `SetDescriptorHeaps(count, heaps)`, binding only: both heap slots
+/// cleared, then each heap given put in the view or the sampler slot by
+/// its kind; nothing is recorded. Without a PC list nothing is kept.
+///
+/// # Safety
+///
+/// `this` is a live list; `heaps` is null or `count` pointers, each null
+/// or a live descriptor heap.
+pub unsafe extern "system" fn set_heaps(this: *mut c_void, count: u32, heaps: *const *mut c_void) {
+    let list = unsafe { Object::<List>::state(this) };
+    let mut fields = list.lock();
+    if fields.host.is_none() {
+        return;
+    }
+    fields.heaps = [0; 2];
+    if heaps.is_null() {
+        return;
+    }
+    let given = unsafe { std::slice::from_raw_parts(heaps, usize::try_from(count).unwrap_or(0)) };
+    for &heap in given.iter().filter(|heap| !heap.is_null()) {
+        let kind = unsafe { Object::<crate::descriptor::heap::DescriptorHeap>::state(heap) }.kind();
+        if let Some(slot) = fields
+            .heaps
+            .get_mut(usize::try_from(kind).unwrap_or(usize::MAX))
+        {
+            *slot = heap.expose_provenance();
+        }
+    }
+}
+
+/// A clear of a target the title recorded, as a title call: the target's
+/// PC copy is not written yet, so the clear is dropped, said once.
+///
+/// # Safety
+///
+/// `this` is a live list.
+unsafe fn clear(this: *mut c_void, what: &str) {
+    unsafe { with_host(this, |_, _| {}) };
+    if !CLEAR_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", what, "a clear of a target whose PC copy is not written yet is dropped");
+    }
+}
+
+/// `ClearRenderTargetView(handle, colour, count, rectangles)`.
+///
+/// # Safety
+///
+/// `this` is a live list.
+pub unsafe extern "system" fn clear_target(
+    this: *mut c_void,
+    _handle: usize,
+    _colour: *const [f32; 4],
+    _count: u32,
+    _rectangles: *const RECT,
+) {
+    unsafe { clear(this, "render target") };
+}
+
+/// `ClearDepthStencilView(handle, flags, depth, stencil, count,
+/// rectangles)`.
+///
+/// # Safety
+///
+/// `this` is a live list.
+pub unsafe extern "system" fn clear_depth(
+    this: *mut c_void,
+    _handle: usize,
+    _flags: u32,
+    _depth: f32,
+    _stencil: u8,
+    _count: u32,
+    _rectangles: *const RECT,
+) {
+    unsafe { clear(this, "depth") };
 }

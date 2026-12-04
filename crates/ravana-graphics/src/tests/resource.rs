@@ -17,7 +17,9 @@ use crate::resource::objects::{
     Allocator, Allocators, HeapDescription, create_at, create_committed, create_heap,
     create_placed, set_allocators,
 };
-use crate::resource::sizes::{AllocationInfo, Placed, copyable_footprints, together};
+use crate::resource::sizes::{
+    AllocationInfo, ItemInfo, NEWER_DESCRIPTION, Placed, copyable_footprints, together,
+};
 
 /// The alignment the tests' allocator gives at the least.
 const LEAST: usize = 16;
@@ -385,4 +387,76 @@ fn families() {
         [family(60), family(63), family(65), family(57), family(66)],
         [60, 60, 65, 53, 66]
     );
+}
+
+/// Puts `description` as the newer description at `index` of `newer`.
+fn place(newer: &mut [u8], index: usize, description: &ResourceDescription) {
+    let size = size_of::<ResourceDescription>();
+    let bytes =
+        unsafe { std::slice::from_raw_parts(std::ptr::from_ref(description).cast::<u8>(), size) };
+    let start = index * NEWER_DESCRIPTION;
+    newer[start..start + size].copy_from_slice(bytes);
+}
+
+/// Device slot 0x360 over newer descriptions 64 bytes apart: the answer
+/// is the plain one's, each item's place is where it lies among the
+/// others, and an item with no size makes it and the rest unknown.
+#[test]
+fn allocation_info_of_newer_descriptions() {
+    let descriptions = [buffer(100), texture(28, 256, 256, 1), buffer(70_000)];
+    let mut newer = vec![0_u8; NEWER_DESCRIPTION * descriptions.len()];
+    for (index, description) in descriptions.iter().enumerate() {
+        place(&mut newer, index, description);
+    }
+    let call: unsafe extern "system" fn(
+        *mut AllocationInfo,
+        *mut c_void,
+        u32,
+        u32,
+        *const u8,
+        *mut ItemInfo,
+    ) -> *mut AllocationInfo = unsafe { method(crate::device::address(), 0x360) };
+    let mut total = AllocationInfo::default();
+    let mut items = [ItemInfo::default(); 3];
+    let device = crate::device::address();
+    let returned = unsafe {
+        call(
+            &raw mut total,
+            device,
+            0,
+            3,
+            newer.as_ptr(),
+            items.as_mut_ptr(),
+        )
+    };
+    assert_eq!(returned, &raw mut total);
+    assert_eq!(total, together(&descriptions));
+    assert_eq!(items[0].offset, 0);
+    for pair in items.windows(2) {
+        assert!(pair[1].offset >= pair[0].offset + pair[0].size);
+        assert_eq!(pair[1].offset % pair[1].alignment, 0);
+    }
+    assert_eq!(total.size, items[2].offset + items[2].size);
+    let unknown = texture(999, 8, 8, 1);
+    place(&mut newer, 1, &unknown);
+    unsafe {
+        call(
+            &raw mut total,
+            device,
+            0,
+            3,
+            newer.as_ptr(),
+            items.as_mut_ptr(),
+        )
+    };
+    assert_eq!((total.size, total.alignment), (u64::MAX, 0));
+    assert_eq!(
+        items[1],
+        ItemInfo {
+            offset: u64::MAX,
+            alignment: 0,
+            size: u64::MAX
+        }
+    );
+    assert_eq!(items[2], items[1]);
 }

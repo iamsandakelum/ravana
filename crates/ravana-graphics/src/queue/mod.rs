@@ -158,6 +158,7 @@ const fn table(newer: bool) -> [*const (); SLOTS] {
     slots[slot::EXECUTE] = execute as *const ();
     slots[in_layout(slot::EXECUTE_X, newer)] = execute_x as *const ();
     slots[in_layout(slot::SIGNAL, newer)] = signal as *const ();
+    slots[in_layout(slot::PRESENT, newer)] = present as *const ();
     slots[in_layout(slot::WAIT, newer)] = wait as *const ();
     slots[in_layout(slot::GET_DESC, newer)] = description as *const ();
     slots[in_layout(slot::COPY_PAGE_MAPPINGS, newer)] = pages::copy_page_mappings as *const ();
@@ -463,4 +464,48 @@ unsafe extern "system" fn execute_x(
     _flags: u32,
 ) {
     unsafe { execute(this, count, lists) };
+}
+
+/// Whether presents pass waits nothing meets: `RAVANA_WAIT_FORCE`, on
+/// unless 0.
+static WAIT_FORCE: ravana_core::switches::Flag = ravana_core::switches::Flag::new(
+    "RAVANA_WAIT_FORCE",
+    ravana_core::switches::Rule::OnUnlessZero,
+);
+
+/// The presents so far.
+static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a present with nothing to show it on was said.
+static UNSHOWN_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The presents so far.
+pub fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
+/// `PresentX(planes, plane parameters, parameters)`, with the line off:
+/// what the queues hold is released, forced past waits nothing meets
+/// unless `RAVANA_WAIT_FORCE=0`, as waits are not kept across frames; the
+/// present is counted, and told at frames that are powers of two. The
+/// output that shows the title's picture is not written yet, said once.
+///
+/// # Safety
+///
+/// `this` is a live queue.
+unsafe extern "system" fn present(
+    _this: *mut c_void,
+    _planes: u32,
+    _plane_parameters: *const c_void,
+    _parameters: *const c_void,
+) -> i32 {
+    fallback::release(WAIT_FORCE.on());
+    let frame = PRESENTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if frame.is_power_of_two() {
+        tracing::info!(target: "d3d12", frame, "the title presents");
+    }
+    if !UNSHOWN_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", "the title presents, but the output that shows its picture is not written yet");
+    }
+    S_OK
 }

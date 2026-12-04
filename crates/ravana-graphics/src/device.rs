@@ -119,6 +119,7 @@ pub(crate) static TABLE: Table = Table({
     slots[80] = crate::pacing::wait as *const ();
     slots[81] = crate::pacing::statistics as *const ();
     slots[86] = crate::pipeline::create_stream as *const ();
+    slots[108] = crate::resource::sizes::allocation_info_2 as *const ();
     slots[127] = crate::resource::objects::create_committed_3 as *const ();
     slots[133] = crate::resource::objects::create_at as *const ();
     slots

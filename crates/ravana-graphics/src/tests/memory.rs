@@ -360,3 +360,9 @@ fn changed_runs_join_the_last() {
     }
     assert_eq!(runs, [(100, 260), (300, 310), (90, 95)]);
 }
+
+/// The card's compare program compiles with the system's compiler.
+#[test]
+fn the_compare_program_compiles() {
+    assert!(crate::memory::compare::compiled().is_some());
+}

@@ -13,7 +13,7 @@ use crate::device;
 use crate::object::{E_INVALIDARG, E_NOINTERFACE, S_OK};
 use crate::queue::{
     self, ConsoleDescription, Description, TIMESTAMP_FREQUENCY, has_newer_layout, in_layout,
-    registry, slot,
+    presents, registry, slot,
 };
 
 /// `Release`.
@@ -238,4 +238,19 @@ fn the_registry_of_kinds() {
     assert_eq!(registry::kind(address), Some(3));
     registry::forget(address);
     assert_eq!(registry::kind(address), None);
+}
+
+/// `PresentX` at the newer layout's 0x100 succeeds and counts the
+/// present.
+#[test]
+fn presents_are_counted() {
+    let queue = made(Description::default(), true);
+    let present: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *const c_void) -> i32 =
+        unsafe { method(queue, 0x100) };
+    let before = presents();
+    assert_eq!(
+        unsafe { present(queue, 0, std::ptr::null(), std::ptr::null()) },
+        S_OK
+    );
+    assert!(presents() > before);
 }
