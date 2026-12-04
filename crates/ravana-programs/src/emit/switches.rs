@@ -216,11 +216,13 @@ impl WaveLocal {
 /// Which programs the ladder takes branches of by the whole console wave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WaveWide {
-    /// Unset: the scene kernels, the compiler's wave loops of programs it
-    /// made natively, and programs reading a lane mask as data.
-    Unset,
-    /// Every program in console waves of 64 on a host of 32.
+    /// Every program in console waves of 64 on a host of 32 that is stuck
+    /// otherwise: widening takes the branches as the console does, so it
+    /// is exact, only slower, where a refusal drops the dispatch.
     Every,
+    /// The scene kernels, the compiler's wave loops of programs it made
+    /// natively, and programs reading a lane mask as data.
+    Scenes,
     /// None.
     Never,
     /// Only programs reading a lane mask as data.
@@ -228,12 +230,13 @@ pub enum WaveWide {
 }
 
 impl WaveWide {
-    /// The setting `text` makes: unset, `1` every program, `0` none, and
-    /// anything else only programs reading a lane mask as data.
+    /// The setting `text` makes: unset or `1` every program, `scenes` the
+    /// scene kernels, `0` none, and anything else only programs reading a
+    /// lane mask as data.
     pub fn parse(text: Option<&str>) -> Self {
         match text {
-            None => Self::Unset,
-            Some("1") => Self::Every,
+            None | Some("1") => Self::Every,
+            Some("scenes") => Self::Scenes,
             Some("0") => Self::Never,
             Some(_) => Self::MaskOnly,
         }
@@ -280,7 +283,7 @@ impl Default for LadderSwitches {
     fn default() -> Self {
         Self {
             local: WaveLocal::On,
-            wide: WaveWide::Unset,
+            wide: WaveWide::Every,
             deep_skips: true,
             loops: LoopsWave::Halves,
         }
@@ -481,8 +484,9 @@ mod tests {
         assert_eq!(WaveLocal::parse(Some("0")), WaveLocal::Off);
         assert_eq!(WaveLocal::parse(Some("idiom")), WaveLocal::Idiom);
         assert_eq!(WaveLocal::parse(Some("1")), WaveLocal::On);
-        assert_eq!(WaveWide::parse(None), WaveWide::Unset);
+        assert_eq!(WaveWide::parse(None), WaveWide::Every);
         assert_eq!(WaveWide::parse(Some("1")), WaveWide::Every);
+        assert_eq!(WaveWide::parse(Some("scenes")), WaveWide::Scenes);
         assert_eq!(WaveWide::parse(Some("0")), WaveWide::Never);
         assert_eq!(WaveWide::parse(Some("yes")), WaveWide::MaskOnly);
         assert_eq!(LoopsWave::parse(None), LoopsWave::Halves);
