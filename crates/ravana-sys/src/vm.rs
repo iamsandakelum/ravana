@@ -604,7 +604,7 @@ pub fn holders(lowest: usize, highest: usize) -> Vec<(String, usize)> {
 
 /// The file name, without its folders, of what is mapped at `address` in
 /// this process; none where no file backs it.
-pub fn mapped_name(address: usize) -> Option<String> {
+fn mapped_name(address: usize) -> Option<String> {
     let mut buffer = [0_u16; 520];
     let process = unsafe { GetCurrentProcess() };
     let length = unsafe { GetMappedFileNameW(process, address as *const c_void, &mut buffer) };
