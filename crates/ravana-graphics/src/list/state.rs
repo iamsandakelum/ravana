@@ -193,6 +193,35 @@ unsafe fn not_run(this: *mut c_void, draw: bool) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Tells the first bind in the run of `pipeline`, null or a live
+/// pipeline: each stage's container size and short hash.
+///
+/// # Safety
+///
+/// `pipeline` is null or a live pipeline.
+unsafe fn tell_first_bind(pipeline: *mut c_void) {
+    if pipeline.is_null() {
+        return;
+    }
+    let bound = unsafe { Object::<Pipeline>::state(pipeline) };
+    if bound.first_bind() {
+        for shader in bound.stages() {
+            tracing::info!(target: "d3d12", pipeline = format_args!("{:#x}", pipeline.addr()), frame = crate::frames_begun(), stage = shader.stage, bytes = shader.bytes.len(), hash = shader.short.as_str(), "a pipeline's first bind");
+        }
+    }
+}
+
+/// Binds `pipeline`, null for none, in `state` as a list starts with it
+/// when it is made or reset, its first bind in the run told.
+///
+/// # Safety
+///
+/// `pipeline` is null or a live pipeline.
+pub unsafe fn start_with(state: &mut DrawState, pipeline: *mut c_void) {
+    unsafe { tell_first_bind(pipeline) };
+    state.pipeline = pipeline.expose_provenance();
+}
+
 /// `SetPipelineState(pipeline)`: the pipeline bound, its first bind in the
 /// run telling each stage's container size and short hash.
 ///
@@ -200,14 +229,7 @@ unsafe fn not_run(this: *mut c_void, draw: bool) {
 ///
 /// `this` is a live list; `pipeline` is null or a live pipeline.
 pub unsafe extern "system" fn set_pipeline(this: *mut c_void, pipeline: *mut c_void) {
-    if !pipeline.is_null() {
-        let bound = unsafe { Object::<Pipeline>::state(pipeline) };
-        if bound.first_bind() {
-            for shader in bound.stages() {
-                tracing::info!(target: "d3d12", pipeline = format_args!("{:#x}", pipeline.addr()), frame = crate::frames_begun(), stage = shader.stage, bytes = shader.bytes.len(), hash = shader.short.as_str(), "a pipeline's first bind");
-            }
-        }
-    }
+    unsafe { tell_first_bind(pipeline) };
     let address = pipeline.expose_provenance();
     unsafe {
         binding(this, |state| {
