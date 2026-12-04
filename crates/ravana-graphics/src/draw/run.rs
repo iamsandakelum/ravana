@@ -34,13 +34,16 @@ use super::buffers::Copies;
 use super::clamp::Records;
 use super::dispatch::{counts_threads, groups, mesh_groups};
 use super::indirect::{DISPATCH, DRAW, INDEXED, MESH, signature};
+use super::primitive::{Element, Expansion};
 use super::words::{BoundHeap, HostWords};
 use crate::descriptor::heap::{DescriptorHeap, heap_of};
 use crate::descriptor::pc::{readable, rebuild_slot};
 use crate::host::Host;
 use crate::list::host::HostList;
 use crate::list::object::{List, ListState};
+use crate::list::record::RECTANGLE_LIST;
 use crate::list::state::DrawState;
+use crate::memory::factory::{self, Kind};
 use crate::memory::table;
 use crate::object::Object;
 use crate::pipeline::Pipeline;
@@ -62,6 +65,9 @@ static MISFIT_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Whether an indirect mesh dispatch was said.
 static INDIRECT_MESH_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether rectangles not drawn were said.
+static RECTANGLES_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Whether an indirect signature not run was said.
 static SIGNATURE_SAID: AtomicBool = AtomicBool::new(false);
@@ -391,7 +397,7 @@ unsafe fn run(
     this: *mut c_void,
     call: Call,
     (indexed, threads): (bool, u32),
-    record: impl FnOnce(&HostList, &HostPipeline),
+    record: impl FnOnce(&mut HostList, &DrawState, Option<u32>, &HostPipeline) -> bool,
 ) {
     let Some(host) = crate::host::made() else {
         return;
@@ -402,6 +408,7 @@ unsafe fn run(
         host: pc,
         state,
         heaps,
+        recorded,
         ..
     } = &mut *fields;
     let Some(pc) = pc.as_mut() else {
@@ -430,8 +437,90 @@ unsafe fn run(
         return;
     }
     pc.indirect.keep(Arc::clone(&made));
-    record(pc, &made);
-    RAN.fetch_add(1, Ordering::Relaxed);
+    if record(pc, state, recorded.topology, &made) {
+        RAN.fetch_add(1, Ordering::Relaxed);
+    } else {
+        dropped();
+    }
+}
+
+/// Records on `pc` a draw of the rectangles of `vertices` from
+/// `first_vertex`, `instances` times from `first_instance`, by a pipeline
+/// `made` without the stage completing them, spec 06 3.7.1: for each
+/// vertex slot its inputs read per vertex, the rectangles' vertices are
+/// expanded into upload memory the list holds when it is submitted, six
+/// vertices to a rectangle, and bound there; false, said once, when a
+/// slot has no address or stride or its buffer is too short.
+fn expand_rectangles(
+    pc: &mut HostList,
+    state: &DrawState,
+    made: &HostPipeline,
+    (vertices, instances, first_vertex, first_instance): (u32, u32, u32, u32),
+) -> bool {
+    let rectangles = vertices / 3;
+    let Some(host) = crate::host::made() else {
+        return false;
+    };
+    let mut slots: Vec<(u32, Vec<Element>)> = Vec::new();
+    for input in made.inputs.iter().filter(|input| !input.per_instance) {
+        let element = Element {
+            offset: usize::try_from(input.offset).unwrap_or(usize::MAX),
+            format: input.format,
+        };
+        match slots.iter_mut().find(|(slot, _)| *slot == input.slot) {
+            Some((_, elements)) => elements.push(element),
+            None => slots.push((input.slot, vec![element])),
+        }
+    }
+    for (slot, elements) in slots {
+        let Some(view) = usize::try_from(slot)
+            .ok()
+            .and_then(|slot| state.vertex_buffers.get(slot))
+        else {
+            return refuse_rectangles();
+        };
+        let address = u64::from(view[1]) << 32 | u64::from(view[0]);
+        let stride = u64::from(view[3]);
+        let read = u64::from(first_vertex) + u64::from(rectangles) * 3;
+        if address == 0 || stride == 0 || read.saturating_mul(stride) > u64::from(view[2]) {
+            return refuse_rectangles();
+        }
+        let bytes = u64::from(rectangles) * 6 * stride;
+        let Some(buffer) = factory::make(host, Kind::Upload, bytes.max(1)) else {
+            return false;
+        };
+        let (Ok(stride_bytes), Ok(count)) = (usize::try_from(stride), usize::try_from(rectangles))
+        else {
+            return false;
+        };
+        pc.defer_expand(Expansion {
+            from: address + u64::from(first_vertex) * stride,
+            into: buffer.cpu,
+            stride: stride_bytes,
+            rectangles: count,
+            elements,
+        });
+        let expanded = D3D12_VERTEX_BUFFER_VIEW {
+            BufferLocation: buffer.gpu,
+            SizeInBytes: u32::try_from(bytes).unwrap_or(u32::MAX),
+            StrideInBytes: view[3],
+        };
+        unsafe { pc.list().IASetVertexBuffers(slot, Some(&[expanded])) };
+        pc.hold(buffer);
+    }
+    unsafe {
+        pc.list()
+            .DrawInstanced(rectangles * 6, instances, 0, first_instance);
+    }
+    true
+}
+
+/// Says once that rectangles are not drawn; false.
+fn refuse_rectangles() -> bool {
+    if !RECTANGLES_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", "rectangles whose vertex buffers do not hold them, or drawn indexed without the stage completing them, are dropped");
+    }
+    false
 }
 
 /// `DrawInstanced(vertices, instances, first vertex, first instance)`.
@@ -447,10 +536,18 @@ pub unsafe extern "system" fn draw_instanced(
     first_instance: u32,
 ) {
     unsafe { crate::list::state::draw(this) };
-    let record = |pc: &HostList, _: &HostPipeline| unsafe {
-        pc.list()
-            .DrawInstanced(vertices, instances, first_vertex, first_instance);
-    };
+    let record =
+        |pc: &mut HostList, state: &DrawState, topology: Option<u32>, made: &HostPipeline| {
+            if topology == Some(RECTANGLE_LIST) && !made.rectangles {
+                let drawn = (vertices, instances, first_vertex, first_instance);
+                return expand_rectangles(pc, state, made, drawn);
+            }
+            unsafe {
+                pc.list()
+                    .DrawInstanced(vertices, instances, first_vertex, first_instance);
+            }
+            true
+        };
     unsafe { run(this, Call::Draw, (false, 0), record) };
 }
 
@@ -469,14 +566,20 @@ pub unsafe extern "system" fn draw_indexed(
     first_instance: u32,
 ) {
     unsafe { crate::list::state::draw(this) };
-    let record = |pc: &HostList, _: &HostPipeline| unsafe {
-        pc.list().DrawIndexedInstanced(
-            indices,
-            instances,
-            first_index,
-            base_vertex,
-            first_instance,
-        );
+    let record = |pc: &mut HostList, _: &DrawState, topology: Option<u32>, made: &HostPipeline| {
+        if topology == Some(RECTANGLE_LIST) && !made.rectangles {
+            return refuse_rectangles();
+        }
+        unsafe {
+            pc.list().DrawIndexedInstanced(
+                indices,
+                instances,
+                first_index,
+                base_vertex,
+                first_instance,
+            );
+        }
+        true
     };
     unsafe { run(this, Call::Draw, (true, 0), record) };
 }
@@ -499,7 +602,7 @@ pub unsafe extern "system" fn dispatch(this: *mut c_void, x: u32, y: u32, z: u32
 pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
     unsafe { crate::list::state::dispatch(this) };
     let threads = counts_threads(flags, !THREAD_DIMENSIONS.on());
-    let record = |pc: &HostList, made: &HostPipeline| {
+    let record = |pc: &mut HostList, _: &DrawState, _: Option<u32>, made: &HostPipeline| {
         let [x, y, z] = if threads {
             let group = made
                 .stages
@@ -510,6 +613,7 @@ pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u
             [x, y, z]
         };
         unsafe { pc.list().Dispatch(x, y, z) };
+        true
     };
     let threads = if threads { x } else { 0 };
     unsafe {
@@ -524,10 +628,12 @@ pub unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u
 ///
 /// `this` is a live list.
 unsafe fn mesh(this: *mut c_void, x: u32) {
-    let record = |pc: &HostList, _: &HostPipeline| {
-        if let Some(newest) = pc.newest() {
-            unsafe { newest.DispatchMesh(mesh_groups(x).0, 1, 1) };
-        }
+    let record = |pc: &mut HostList, _: &DrawState, _: Option<u32>, _: &HostPipeline| {
+        let Some(newest) = pc.newest() else {
+            return false;
+        };
+        unsafe { newest.DispatchMesh(mesh_groups(x).0, 1, 1) };
+        true
     };
     unsafe { run(this, Call::Mesh, (false, 0), record) };
 }
