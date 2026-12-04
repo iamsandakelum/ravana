@@ -248,6 +248,16 @@ pub fn copy_title(to: u64, from: u64, length: u64) -> bool {
     written
 }
 
+impl Drop for Copy {
+    /// Ends its wait in the first-show meter when its card side was never
+    /// sent to, so a copy let go does not wait there for ever.
+    fn drop(&mut self) {
+        if self.card.is_some() && !self.sent.load(Ordering::Relaxed) {
+            super::meter::forget(self.serial);
+        }
+    }
+}
+
 impl Copy {
     /// A copy of `length` bytes from `start` in `buffer`, with `card` as its
     /// card side when the card had room, a window when `window`; `myself`
