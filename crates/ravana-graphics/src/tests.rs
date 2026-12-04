@@ -17,6 +17,7 @@ mod pipeline;
 mod queue;
 mod resource;
 mod values;
+mod xg;
 
 use std::ffi::c_void;
 

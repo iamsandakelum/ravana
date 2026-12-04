@@ -30,6 +30,7 @@ pub mod residency;
 pub mod resource;
 pub mod video;
 pub mod views;
+pub mod xg;
 
 #[cfg(test)]
 mod tests;

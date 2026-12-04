@@ -30,6 +30,7 @@ pub mod registry;
 pub mod rpc;
 pub mod runtime;
 pub mod window;
+pub mod xg;
 pub mod xmem;
 
 #[cfg(test)]

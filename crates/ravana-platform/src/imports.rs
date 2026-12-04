@@ -135,7 +135,7 @@ fn definitions() -> [(&'static str, &'static [&'static str], Exports); 16] {
         ("d3d12x", &["d3d12_xs.dll"], crate::d3d12x::exports),
         ("audio", &["acphal.dll"], crate::audio::acphal),
         ("dsp", &["chad.dll"], crate::audio::chad),
-        ("xg", &["xg_xs.dll"], none),
+        ("xg", &["xg_xs.dll"], crate::xg::exports),
         ("apu", &["xapu.dll"], crate::audio::xapu),
         ("media", &["mfplat.dll"], crate::media::exports),
         ("dstorage", &["xcrdapi.dll"], crate::dstorage::exports),

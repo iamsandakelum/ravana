@@ -244,7 +244,7 @@ fn children_find_their_device() {
 /// any slot lands in Ravana's code.
 #[test]
 fn no_slot_is_empty() {
-    let tables: [(&str, &Table); 18] = [
+    let tables: [(&str, &Table); 19] = [
         ("device", &device::TABLE),
         ("DXGI device", &crate::dxgi::DEVICE_TABLE),
         ("adapter", &crate::dxgi::ADAPTER_TABLE),
@@ -266,6 +266,7 @@ fn no_slot_is_empty() {
             &crate::descriptor::signature::COMMAND_TABLE,
         ),
         ("pipeline", &crate::pipeline::TABLE),
+        ("texture computer", &crate::xg::TABLE),
     ];
     for (name, table) in tables {
         assert_eq!(table.0.len(), object::SLOTS, "{name}");

@@ -49,7 +49,7 @@ pub const UNKNOWN: GUID = IUnknown::IID;
 const WORDS: usize = SLOTS.div_ceil(64);
 
 /// How many kinds there are.
-const KINDS: usize = 16;
+const KINDS: usize = 17;
 
 /// The longest name read, in UTF-16 units.
 const LONGEST_NAME: usize = 4096;
@@ -90,6 +90,8 @@ pub enum Kind {
     CommandSignature,
     /// A pipeline state.
     Pipeline,
+    /// A texture layout computer.
+    TextureComputer,
 }
 
 impl Kind {
@@ -112,6 +114,7 @@ impl Kind {
             Self::QueryHeap => "query heap",
             Self::CommandSignature => "command signature",
             Self::Pipeline => "pipeline state",
+            Self::TextureComputer => "texture computer",
         }
     }
 
@@ -134,6 +137,7 @@ impl Kind {
             13 => Self::QueryHeap,
             14 => Self::CommandSignature,
             15 => Self::Pipeline,
+            16 => Self::TextureComputer,
             _ => return None,
         })
     }
