@@ -262,6 +262,7 @@ fn bootstrap() -> Result<u32, String> {
     window::on_window(window_made);
     window::on_window_message(ravana_input::window_message);
     ravana_input::on_press(left_start_screen);
+    ravana_graphics::queue::set_output(ravana_graphics::output::present::show_present);
     let places = Places {
         game: game.clone(),
         images: images_folder()?,

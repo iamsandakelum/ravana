@@ -20,6 +20,7 @@ use windows::core::w;
 use super::draw::Shown;
 use super::present::{self, InterfacePlane, Picture};
 use crate::host::Host;
+use crate::queue::Present;
 
 /// One presenter test at a time on the card.
 static TURN: Mutex<()> = Mutex::new(());
@@ -158,4 +159,18 @@ fn presents_into_the_window() {
     assert_eq!(present::chain(), Some((80, 60, 28)));
     let handle = HWND(std::ptr::with_exposed_provenance_mut(shown));
     unsafe { DestroyWindow(handle) }.unwrap();
+}
+
+/// Spec 04 3.11.1: until the title's resources have PC copies a present
+/// from the hook is shown nothing, with a base or without.
+#[test]
+fn shows_no_present_without_pc_copies() {
+    let given = Present {
+        frame: 1,
+        base: None,
+        overlay: None,
+        parameters: 0,
+    };
+    assert!(!present::show_present(&given));
+    assert!(!present::show_present(&Present { frame: 2, ..given }));
 }

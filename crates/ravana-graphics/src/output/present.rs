@@ -12,7 +12,7 @@
 //! it shows, and the frames asked for are kept. The frame meter counts
 //! each present and the launcher's live panel is told of it.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
@@ -50,6 +50,8 @@ use super::plan::{self, Given, Overlay, Path, Plan, plan};
 use super::route::{Route, Showing};
 use crate::error::{GraphicsError, check};
 use crate::host::Host;
+use crate::queue::Present;
+use crate::resource::objects::description_at;
 
 /// Buffers in the swap chain.
 const BUFFERS: u32 = 2;
@@ -65,6 +67,9 @@ static WINDOW: AtomicUsize = AtomicUsize::new(0);
 
 /// The presenter, once made.
 static PRESENTER: Mutex<Option<Presenter>> = Mutex::new(None);
+
+/// Whether a present shown nothing for want of PC copies was said.
+static NO_COPY_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Takes `window`, the title's window as an address, for the presenter.
 pub fn use_window(window: usize) {
@@ -686,4 +691,28 @@ pub fn show(picture: &Picture) -> bool {
         ..planned
     };
     made.show(host, &fresh, picture)
+}
+
+/// Shows the title's present `present`, as platform's `PresentX` hook gives
+/// it (spec 04 3.11.1): its base's PC copy, with its interface plane's
+/// when it has one, in the states they are in. The title's resources have
+/// no PC copies until D7 gives them, so nothing is shown yet: the first
+/// present says what the title gave, the frame, its base's width, height
+/// and format and whether an interface plane came with it.
+pub fn show_present(present: &Present) -> bool {
+    if !NO_COPY_SAID.swap(true, Ordering::Relaxed) {
+        let base = present
+            .base
+            .and_then(|address| unsafe { description_at(address) });
+        tracing::warn!(
+            target: "host",
+            frame = present.frame,
+            width = base.map(|base| base.width),
+            height = base.map(|base| base.height),
+            format = base.map(|base| base.format),
+            interface = present.overlay.is_some(),
+            "the title's pictures have no PC copies yet; nothing is shown"
+        );
+    }
+    false
 }
