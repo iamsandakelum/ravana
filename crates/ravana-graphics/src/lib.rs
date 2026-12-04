@@ -1,7 +1,6 @@
 //! The console's Direct3D 12 on the PC's: copies of the game's memory,
 //! descriptors, lists and draws, resources, pipelines, submission and the
-//! picture on the display. Part of the fresh runtime, which is being
-//! written: so far the parts every graphics object is made of, the
+//! picture on the display: the parts every graphics object is made of, the
 //! console's device with its feature answers, the DXGI objects the title
 //! reaches from it, and the PC's device under them, with its card's view
 //! limit, memory and failures.

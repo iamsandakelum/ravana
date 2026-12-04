@@ -1,4 +1,4 @@
-//! `ravana-bench fuzz <game folder>`: the fresh translator's front end on
+//! `ravana-bench fuzz <game folder>`: the translator's front end on
 //! damaged shaders. The first 10,000 unique containers of the game's shader
 //! archive are each damaged in ways a seeded generator picks: bytes of the
 //! container changed before it is read, and the code of each of its

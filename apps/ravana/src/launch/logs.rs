@@ -325,7 +325,7 @@ pub(crate) mod tests {
             Some(Severity::Warning)
         );
         assert_eq!(
-            severity(b"12345.678  ERROR  ravana_rt  no device"),
+            severity(b"12345.678  ERROR  host       no device"),
             Some(Severity::Error)
         );
         assert_eq!(severity(b"    0.039  INFO   core       WARN at"), None);
@@ -338,7 +338,7 @@ pub(crate) mod tests {
         let path = folder.path().join("game-1.log");
         std::fs::write(
             &path,
-            "    0.039  INFO   ravana_rt  runtime started\n\
+            "    0.039  INFO   runtime    runtime started\n\
              \x20   1.500  WARN   bind       late  left_out=3\n\
              \x20   2.000  ERROR  d3d12      no device\n\
              \x20 continued ERROR on a line of its own\n\

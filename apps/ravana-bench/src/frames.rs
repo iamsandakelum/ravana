@@ -15,8 +15,8 @@
 //! and the peaks of the game's working set, of the system's commit and of
 //! the card memory the game held, the card's own and the PC's (none in
 //! samples from before the sampler read it); the last row is the median of
-//! the runs. The old runtime's heartbeat, which
-//! gives the frame rate and times as fields, is read too.
+//! the runs. A heartbeat that gives the frame rate and times as fields is
+//! read too.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -548,15 +548,15 @@ mod tests {
         assert_eq!(meter(&rate), Some(Meter::Rate([30.0, 0.5])));
     }
 
-    /// The fresh runtime's meter lines read as the spec build's do: the
+    /// The runtime's meter lines read as the spec build's do: the
     /// frames presented with their rate, median, 95th and 99th
     /// percentiles, longest and frames over 50 and 100 ms, and what a
     /// frame cost on the card and copying back.
     #[test]
-    fn reads_the_fresh_meter() {
+    fn reads_the_runtime_meter() {
         let times = line("    7.250  INFO   frame_times frames presented  frames=18  fps=17.5  frame_ms_p50=55.5  frame_ms_p95=71.0  frame_ms_p99=88.5  frame_ms_max=88.5  over_50_ms=11  over_100_ms=0").unwrap();
         let Some(Meter::Times(second)) = meter(&times) else {
-            panic!("the fresh frames read");
+            panic!("the runtime's frames read");
         };
         assert_eq!(
             (

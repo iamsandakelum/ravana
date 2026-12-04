@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use ravana_core::Config;
 use ravana_core::panel::{self, Mark, Piece, Tone};
 use ravana_core::sheet::{Row, Sheet};
-use ravana_title::dump;
+use ravana_title::dump::{self, TITLE_ID};
 
 use crate::words::FIX;
 
@@ -58,20 +58,23 @@ pub(crate) fn sheet(config: &Config) -> Sheet {
 }
 
 /// What `config` says of Ravana's folders, the game and the settings file:
-/// the saves in `saves` when it names a folder, else in the data folder,
-/// and the game's folder checked on the disk.
+/// the game's saves under `saves` when it names a folder, else under the
+/// data folder, the pipelines the runtime keeps for warms in the cache, and
+/// the game's folder checked on the disk.
 fn facts(config: &Config, saves: Option<OsString>) -> Facts {
     let data = config.data_dir();
     let saves = saves
         .filter(|folder| !folder.is_empty())
-        .map_or_else(|| data.join("saves"), PathBuf::from);
+        .map_or_else(|| data.clone(), PathBuf::from)
+        .join(TITLE_ID)
+        .join("saves");
     Facts {
         folders: vec![
             ("home", config.home.clone()),
             ("cache", config.cache_dir()),
             ("data", data),
             ("saves", saves),
-            ("history", config.play_history_dir()),
+            ("pipelines", config.cache_dir().join("host-pipelines")),
             ("extras", crate::get::extras(config)),
             ("logs", config.logs_dir()),
         ],
@@ -198,8 +201,8 @@ pub(crate) mod tests {
 │ home      C:\\Users\\you\\AppData\\Local\\Ravana                                  │
 │ cache     C:\\Users\\you\\AppData\\Local\\Ravana\\cache                            │
 │ data      C:\\Users\\you\\AppData\\Local\\Ravana\\data                             │
-│ saves     C:\\Users\\you\\AppData\\Local\\Ravana\\data\\saves                       │
-│ history   C:\\Users\\you\\AppData\\Local\\Ravana\\data\\play-history                │
+│ saves     C:\\Users\\you\\AppData\\Local\\Ravana\\data\\7952987A\\saves              │
+│ pipelines C:\\Users\\you\\AppData\\Local\\Ravana\\cache\\host-pipelines             │
 │ extras    C:\\Users\\you\\AppData\\Local\\Ravana\\data\\redist                      │
 │ logs      C:\\Users\\you\\AppData\\Local\\Ravana\\logs                             │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -260,8 +263,8 @@ pub(crate) mod tests {
         let lines = layout(&missing).lines();
         assert_eq!(lines[0], "RAVANA 1.0.0 · paths");
         assert_eq!(lines[2], format!("home      {HOME}"));
-        assert!(lines.contains(&format!(r"saves     {HOME}\data\saves")));
-        assert!(lines.contains(&format!(r"history   {HOME}\data\play-history")));
+        assert!(lines.contains(&format!(r"saves     {HOME}\data\7952987A\saves")));
+        assert!(lines.contains(&format!(r"pipelines {HOME}\cache\host-pipelines")));
         assert!(lines.contains(&format!(r"extras    {HOME}\data\redist")));
         assert_eq!(
             row(&missing, "game"),
@@ -279,7 +282,7 @@ pub(crate) mod tests {
         assert!(
             layout(&saves)
                 .lines()
-                .contains(&String::from(r"saves     D:\Tests\saves"))
+                .contains(&String::from(r"saves     D:\Tests\saves\7952987A\saves"))
         );
         let empty = tempfile::tempdir().unwrap();
         let file = empty.path().join("ravana.toml");

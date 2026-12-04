@@ -169,7 +169,7 @@ impl Gpu {
     /// # Errors
     ///
     /// Returns an error when the device refuses the queue or its parts.
-    pub fn with_device(device: ID3D12Device) -> D3dResult<Self> {
+    pub(crate) fn with_device(device: ID3D12Device) -> D3dResult<Self> {
         let turn = Turn::take();
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,

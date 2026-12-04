@@ -570,7 +570,6 @@ fn play(config: &Config, shared: &Arc<Shared>, warm: bool, log: &Path) -> Result
         model.header.output = format!("{} output", made.key());
         let now = shared.now();
         model.happened(Step::Prepared(now), now);
-        model.happened(Step::Renewed(game.renewed.clone()), now);
     }
     let step = if warm {
         let ahead = crate::warm::before_play(config, &game, |watch| shared.watch(Some(watch)));

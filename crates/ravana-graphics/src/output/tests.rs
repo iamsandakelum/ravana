@@ -104,7 +104,7 @@ fn record(window: usize, text: &str) -> bool {
     true
 }
 
-/// Spec 04 3.11.7 in the old runtime's form: the caption is the title's
+/// Spec 04 3.11.7: the caption is the title's
 /// name and Ravana's, then the frame rate without decimals, the
 /// milliseconds a frame with one and the draws a frame, 0 while nothing
 /// gives them; parked captions are set by the caption thread, the newest

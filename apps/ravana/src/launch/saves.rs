@@ -1,6 +1,6 @@
 //! The game's saves as the launch screen shows them, and their backups.
-//! The runtime a start uses keeps the game's saves, and the settings and
-//! caches the game keeps beside them, in folders of Ravana's data folder; a
+//! The runtime keeps the game's saves, and the settings and caches the
+//! game keeps beside them, in folders of Ravana's data folder; a
 //! backup is a dated copy of those folders in `save-backups` there. One is
 //! made on its own before each start when the saves changed, and bringing
 //! one back first backs up what is there, so nothing is lost. A backup is
@@ -14,18 +14,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
-use ravana_loader::Runtime;
 use ravana_sys::clock::Local;
 
 /// The folder backups go to, in the data folder.
 const BACKUPS: &str = "save-backups";
-
-/// What a save of the old runtime's layout starts with.
-const SAVE_MAGIC: [u8; 8] = *b"RVSAVE\0\x01";
-
-/// The extensions of the earlier versions the old runtime keeps of a save,
-/// newest first.
-const EARLIER: [&str; 3] = ["bak", "bak2", "bak3"];
 
 /// The ending of the name of a backup made on its own before a start.
 pub(crate) const AUTOMATIC: &str = "auto";
@@ -72,28 +64,17 @@ pub(crate) struct Places {
 }
 
 impl Places {
-    /// Where a start on `runtime` keeps the data of the game whose id is
-    /// `title`, as the runtime itself does: under `switch`, the folder
-    /// `RAVANA_SAVES` names, when it names one, else under Ravana's data
-    /// folder `data`. The fresh runtime keeps `<title>\saves` and
-    /// `<title>\storage` there; the other keeps `saves\<title>` and
-    /// `storage\<title>` in the data folder, its saves alone going to
-    /// `<switch>\<title>`. Backups go to `save-backups` beside them.
-    pub(crate) fn of(runtime: Runtime, data: &Path, switch: Option<&OsStr>, title: &str) -> Self {
-        let switch = switch
+    /// Where the runtime keeps the data of the game whose id is `title`, as
+    /// it does itself: `<title>\saves` and `<title>\storage` under
+    /// `switch`, the folder `RAVANA_SAVES` names, when it names one, else
+    /// under Ravana's data folder `data`. Backups go to `save-backups`
+    /// beside them.
+    pub(crate) fn of(data: &Path, switch: Option<&OsStr>, title: &str) -> Self {
+        let root = switch
             .filter(|folder| !folder.is_empty())
-            .map(PathBuf::from);
-        let root = switch.clone().unwrap_or_else(|| data.to_path_buf());
-        let (saves, storage) = match runtime {
-            Runtime::Fresh => (
-                root.join(title).join("saves"),
-                root.join(title).join("storage"),
-            ),
-            Runtime::Old => (
-                switch.unwrap_or_else(|| data.join("saves")).join(title),
-                data.join("storage").join(title),
-            ),
-        };
+            .map_or_else(|| data.to_path_buf(), PathBuf::from);
+        let saves = root.join(title).join("saves");
+        let storage = root.join(title).join("storage");
         Self {
             parts: vec![
                 Part {
@@ -461,9 +442,8 @@ fn backups_in(folder: &Path) -> Vec<Backup> {
     backups
 }
 
-/// The saves below `folder`, in either runtime's layout: a container file
-/// `.save` of the old runtime's, or a folder of the fresh runtime's
-/// holding versions `v1`, `v2` and on, read at its newest.
+/// The saves below `folder`: each a folder holding versions `v1`, `v2` and
+/// on, read at its newest.
 fn saves_in(folder: &Path) -> Vec<Save> {
     let mut saves = Vec::new();
     let mut folders = vec![folder.to_path_buf()];
@@ -471,18 +451,11 @@ fn saves_in(folder: &Path) -> Vec<Save> {
         let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;
         };
-        let mut inside = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                inside.push(path);
-            } else if path
-                .extension()
-                .is_some_and(|extension| extension == "save")
-            {
-                saves.push(read_container(&path));
-            }
-        }
+        let inside: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect();
         let newest = inside
             .iter()
             .filter_map(|path| Some((version(path)?, path)))
@@ -500,13 +473,6 @@ fn version(path: &Path) -> Option<u32> {
     path.file_name()?.to_str()?.strip_prefix('v')?.parse().ok()
 }
 
-/// 64-bit FNV-1a of `bytes`, as the old runtime checks its saves.
-fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
 /// The next `length` bytes of `bytes` from `at`, which moves past them.
 fn take<'a>(bytes: &'a [u8], at: &mut usize, length: usize) -> Option<&'a [u8]> {
     let taken = bytes.get(*at..at.checked_add(length)?)?;
@@ -521,66 +487,9 @@ fn text(bytes: &[u8], at: &mut usize) -> Option<String> {
     Some(String::from_utf8_lossy(take(bytes, at, length)?).into_owned())
 }
 
-/// A container file of the old runtime's, `bytes`: its name, else its
-/// display name, and the size of its blobs; `None` when it is damaged. The
-/// file is the magic, both names, the blob count, each blob's name and
-/// size, the blobs, then a checksum of it all.
-fn container(bytes: &[u8]) -> Option<(String, u64)> {
-    let (body, check) = bytes.split_last_chunk::<8>()?;
-    if fnv(body) != u64::from_le_bytes(*check) {
-        return None;
-    }
-    let mut at = 0;
-    if take(body, &mut at, SAVE_MAGIC.len())? != SAVE_MAGIC {
-        return None;
-    }
-    let name = text(body, &mut at)?;
-    let display = text(body, &mut at)?;
-    let count = u32::from_le_bytes(take(body, &mut at, 4)?.try_into().ok()?);
-    let mut size = 0_u64;
-    for _ in 0..count {
-        text(body, &mut at)?;
-        size = size.saturating_add(u64::from_le_bytes(take(body, &mut at, 8)?.try_into().ok()?));
-    }
-    let shown = if display.trim().is_empty() {
-        name
-    } else {
-        display
-    };
-    Some((shown, size))
-}
-
-/// The save in the old runtime's container file at `path`, or in its
-/// newest earlier version that reads when it is damaged, as the runtime
-/// reads it; its file's name and size when none reads.
-fn read_container(path: &Path) -> Save {
-    let written = std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok();
-    let read = std::iter::once(path.to_path_buf())
-        .chain(
-            EARLIER
-                .iter()
-                .map(|extension| path.with_extension(extension)),
-        )
-        .find_map(|file| container(&std::fs::read(file).ok()?));
-    let (name, size) = read.unwrap_or_else(|| {
-        let stem = path
-            .file_stem()
-            .map_or_default(|stem| stem.to_string_lossy().into_owned());
-        let named = stem.split('~').next().unwrap_or_default().to_owned();
-        (named, std::fs::metadata(path).map_or(0, |meta| meta.len()))
-    });
-    Save {
-        name: ravana_core::panel::clean(&name),
-        size,
-        written,
-    }
-}
-
-/// The save in `container`, a folder of the fresh runtime's, at its version
-/// folder `newest`: its name from its manifest, else from its folder; the
-/// size and newest time of its files.
+/// The save in `container`, a save's folder, at its version folder
+/// `newest`: its name from its manifest, else from its folder; the size and
+/// newest time of its files.
 fn read_version(container: &Path, newest: &Path) -> Save {
     let mut size = 0;
     let mut written: Option<SystemTime> = None;
@@ -628,11 +537,9 @@ mod tests {
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
 
-    use ravana_loader::Runtime;
-
     use super::{
-        ASKED, AUTOMATIC, BEFORE, INCOMING, Places, SAVE_MAGIC, SET_ASIDE, Shelf, UNFINISHED,
-        beside, discard, fnv, manifest_name, put_back, put_in_place, stamp,
+        ASKED, AUTOMATIC, BEFORE, INCOMING, Places, SET_ASIDE, Shelf, UNFINISHED, beside, discard,
+        manifest_name, put_back, put_in_place, stamp,
     };
 
     /// `texts`, each a 32-bit length and UTF-8, one after another.
@@ -645,74 +552,57 @@ mod tests {
         bytes
     }
 
-    /// A container file of the old runtime's named `name`, shown as
-    /// `display`, holding one blob of `blob`.
-    fn container(name: &str, display: &str, blob: &[u8]) -> Vec<u8> {
-        let mut bytes = SAVE_MAGIC.to_vec();
-        bytes.extend(texts(&[name, display]));
-        bytes.extend_from_slice(&1_u32.to_le_bytes());
-        bytes.extend(texts(&["data"]));
-        bytes.extend_from_slice(&u64::try_from(blob.len()).unwrap().to_le_bytes());
-        bytes.extend_from_slice(blob);
-        let check = fnv(&bytes);
-        bytes.extend_from_slice(&check.to_le_bytes());
-        bytes
-    }
-
-    /// The old runtime's places for the game `7952987A` in `data`.
+    /// The places for the game `7952987A` in `data`.
     fn places(data: &Path) -> Places {
-        Places::of(Runtime::Old, data, None, "7952987A")
+        Places::of(data, None, "7952987A")
     }
 
-    /// Writes the old runtime's save `name` with `blob` among the saves of
-    /// `data`.
+    /// Writes the save `name` with `blob` among the saves of `data`, as its
+    /// first version.
     fn save(data: &Path, name: &str, blob: &[u8]) {
         let folder = data
-            .join("saves")
             .join("7952987A")
+            .join("saves")
             .join("0009000052415641")
-            .join("00000000-0000-0000-0000-00007952987a");
+            .join("default")
+            .join(format!("{name}~0123456789abcdef"))
+            .join("v1");
         std::fs::create_dir_all(&folder).unwrap();
-        let file = folder.join(format!("{name}~0123456789abcdef.save"));
-        std::fs::write(file, container(name, name, blob)).unwrap();
+        std::fs::write(folder.join("manifest"), texts(&[name, "", "0"])).unwrap();
+        std::fs::write(folder.join("0"), blob).unwrap();
     }
 
-    /// Each runtime keeps the game's saves and storage where it does,
-    /// under the folder `RAVANA_SAVES` names when it names one.
+    /// The runtime keeps the game's saves and storage in the game's folder
+    /// of the data folder, or of the folder `RAVANA_SAVES` names when it
+    /// names one.
     #[test]
-    fn finds_each_runtimes_places() {
+    fn finds_the_places() {
         let data = Path::new(r"C:\Ravana\data");
-        let old = Places::of(Runtime::Old, data, None, "7952987A");
+        let found = places(data);
         assert_eq!(
-            old.saves(),
-            Some(data.join("saves").join("7952987A").as_path())
+            found.saves(),
+            Some(data.join("7952987A").join("saves").as_path())
         );
-        assert_eq!(old.parts[1].folder, data.join("storage").join("7952987A"));
-        assert_eq!(old.backups, data.join("save-backups"));
+        assert_eq!(found.parts[1].folder, data.join("7952987A").join("storage"));
+        assert_eq!(found.backups, data.join("save-backups"));
         let switch = OsStr::new(r"D:\Tests\saves");
-        let tested = Places::of(Runtime::Old, data, Some(switch), "7952987A");
+        let tested = Places::of(data, Some(switch), "7952987A");
         assert_eq!(
             tested.saves(),
-            Some(PathBuf::from(r"D:\Tests\saves\7952987A").as_path())
+            Some(PathBuf::from(r"D:\Tests\saves\7952987A\saves").as_path())
         );
         assert_eq!(
             tested.backups,
             PathBuf::from(r"D:\Tests\saves\save-backups")
         );
-        let fresh = Places::of(Runtime::Fresh, data, Some(OsStr::new("")), "7952987A");
-        assert_eq!(
-            fresh.saves(),
-            Some(data.join("7952987A").join("saves").as_path())
-        );
-        assert_eq!(fresh.parts[1].folder, data.join("7952987A").join("storage"));
+        assert_eq!(Places::of(data, Some(OsStr::new("")), "7952987A"), found);
         assert_eq!(Places::default().saves(), None);
     }
 
-    /// Saves read in both layouts: a container's display name and the
-    /// size of its blobs, its earlier version when it is damaged; a
-    /// version folder at its newest, named by its manifest.
+    /// A save's folder reads at its newest version, named by its manifest
+    /// and the size of its files but the manifest.
     #[test]
-    fn reads_both_layouts() {
+    fn reads_the_saves() {
         let data = tempfile::tempdir().unwrap();
         save(data.path(), "Story", b"twelve bytes");
         let shelf = Shelf::read(places(data.path()));
@@ -720,22 +610,7 @@ mod tests {
         assert_eq!(shelf.saves[0].name, "Story");
         assert_eq!(shelf.saves[0].size, 12);
         assert!(shelf.saves[0].written.is_some());
-        let file = std::fs::read_dir(shelf.places.saves().unwrap().join("0009000052415641"))
-            .unwrap()
-            .flatten()
-            .next()
-            .unwrap()
-            .path();
-        let file = std::fs::read_dir(file)
-            .unwrap()
-            .flatten()
-            .next()
-            .unwrap()
-            .path();
-        std::fs::copy(&file, file.with_extension("bak")).unwrap();
-        std::fs::write(&file, b"damaged").unwrap();
-        assert_eq!(Shelf::read(places(data.path())).saves[0].name, "Story");
-        let fresh = Places::of(Runtime::Fresh, data.path(), None, "7952987A");
+        let fresh = places(data.path());
         for version in [1, 2] {
             let folder = fresh
                 .saves()
@@ -749,11 +624,13 @@ mod tests {
             std::fs::write(folder.join("0"), vec![0; version]).unwrap();
         }
         let shelf = Shelf::read(fresh);
-        assert_eq!(shelf.saves.len(), 1);
-        assert_eq!(
-            (shelf.saves[0].name.as_str(), shelf.saves[0].size),
-            ("Settings", 2)
-        );
+        assert_eq!(shelf.saves.len(), 2);
+        let settings = shelf
+            .saves
+            .iter()
+            .find(|save| save.name == "Settings")
+            .unwrap();
+        assert_eq!(settings.size, 2);
         assert_eq!(
             manifest_name(&texts(&["Player", "Story", "Data"])).as_deref(),
             Some("Story")
@@ -782,8 +659,8 @@ mod tests {
         save(data.path(), "Settings", b"s");
         let storage = data
             .path()
-            .join("storage")
             .join("7952987A")
+            .join("storage")
             .join("settings");
         std::fs::create_dir_all(&storage).unwrap();
         std::fs::write(storage.join("options"), b"first").unwrap();
@@ -841,14 +718,13 @@ mod tests {
         });
         let story = kept.saves.iter().find(|save| save.name == "Story").unwrap();
         assert_eq!(story.size, 7);
-        for part in ["saves", "storage"] {
-            let names: Vec<String> = std::fs::read_dir(data.path().join(part))
-                .unwrap()
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect();
-            assert_eq!(names, ["7952987A"], "{part}");
-        }
+        let mut names: Vec<String> = std::fs::read_dir(data.path().join("7952987A"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["saves", "storage"]);
         let backups: Vec<String> = std::fs::read_dir(data.path().join("save-backups"))
             .unwrap()
             .flatten()
