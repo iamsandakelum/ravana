@@ -50,6 +50,9 @@ impl Run {
     /// it then.
     pub fn run(self, host: &Host) {
         let plan = crate::memory::back::before(host);
+        for side in &self.sides {
+            side.host.submitting();
+        }
         let lists: Vec<_> = self
             .order
             .iter()
