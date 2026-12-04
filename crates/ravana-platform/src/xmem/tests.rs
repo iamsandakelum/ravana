@@ -167,6 +167,57 @@ fn the_general_allocator_aligns() {
     unsafe { alloc::free(low, 1 << 33) };
 }
 
+/// Spec 02 3.10's split: a default block comes from the process heap and
+/// goes back by its own words whatever alignment the free's attributes
+/// name, the words vouching for a start before the pointer within its
+/// alignment's room; a block whose words were clobbered is kept rather
+/// than given back, and goes back once they are whole again.
+#[test]
+fn default_blocks_go_back_by_their_own_words() {
+    let _serial = serial();
+    ravana_sys::probe::install();
+    for (given, freed) in [(0xC_u64, 0_u64), (0, 0x10), (0x10, 0xC), (4, 4)] {
+        let attributes = (given << 24) | (1 << 29);
+        let block = unsafe { alloc::alloc_default(200, attributes) };
+        assert!(!block.is_null());
+        assert_eq!(block.addr() % alignment(attributes), 0);
+        let room = alignment(attributes) + 16;
+        let start = alloc::vouched(block.addr());
+        assert!(start.is_some_and(|start| start < block.addr() && block.addr() - start <= room));
+        unsafe { block.cast::<u8>().write_bytes(0x5C, 200) };
+        unsafe { alloc::free_default(block, (freed << 24) | (1 << 29)) };
+    }
+    let block = unsafe { alloc::alloc_default(64, 1 << 29) };
+    let below = block.cast::<usize>().wrapping_sub(1);
+    let vouch = unsafe { below.read() };
+    unsafe { below.write(vouch ^ 1) };
+    assert_eq!(alloc::vouched(block.addr()), None);
+    unsafe { alloc::free_default(block, 1 << 29) };
+    unsafe { below.write(vouch) };
+    assert!(alloc::vouched(block.addr()).is_some());
+    unsafe { alloc::free_default(block, 1 << 29) };
+}
+
+/// The 32-bit attribute does not pick the way back: a 32-bit block freed
+/// without it is still released whole, and a heap block freed with it
+/// still goes back to the heap.
+#[test]
+fn the_32_bit_attribute_does_not_pick_the_way_back() {
+    let _serial = serial();
+    ravana_sys::probe::install();
+    let low = unsafe { alloc::alloc_default(4096, 1 << 33) };
+    assert!(!low.is_null());
+    assert_eq!(alloc::vouched(low.addr()), None);
+    unsafe { alloc::free_default(low, 0) };
+    assert_eq!(
+        vm::query(low.addr()).map(|region| region.state).ok(),
+        Some(FREE)
+    );
+    let block = unsafe { alloc::alloc_default(128, 1 << 29) };
+    assert!(alloc::vouched(block.addr()).is_some());
+    unsafe { alloc::free_default(block, 1 << 33) };
+}
+
 /// The little-endian dword at `offset` of `bytes`.
 fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
