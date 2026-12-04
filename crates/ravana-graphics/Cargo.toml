@@ -14,6 +14,7 @@ ravana-formats.workspace = true
 ravana-loader.workspace = true
 ravana-programs.workspace = true
 ravana-sys.workspace = true
+ravana-watch.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

@@ -240,8 +240,8 @@ pub(crate) unsafe fn hook(window: HWND) {
 }
 
 /// Takes the title's main window over on its own thread: Ravana's window
-/// procedure first, the input method off, the system kept awake, then
-/// the listener told.
+/// procedure first, the input method off, Ravana's icon, the system kept
+/// awake, then the listener told.
 ///
 /// # Safety
 ///
@@ -249,8 +249,11 @@ pub(crate) unsafe fn hook(window: HWND) {
 unsafe fn adopt(window: HWND) {
     unsafe { hook(window) };
     let _ = unsafe { ImmAssociateContextEx(window, HIMC::default(), 0) };
-    keep_awake();
     let address = window.0.expose_provenance();
+    if !ravana_sys::window::set_icon(address, ravana_loader::ICON_GROUP) {
+        tracing::debug!(target: "window", "the window kept its own icon: the executable has no icon group");
+    }
+    keep_awake();
     WINDOW.store(address, Ordering::Release);
     if let Some(listener) = LISTENER.get() {
         listener(address);

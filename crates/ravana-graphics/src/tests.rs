@@ -9,6 +9,7 @@ mod fence;
 mod host;
 mod line;
 mod list;
+mod memory;
 mod object;
 mod pacing;
 mod pages;
