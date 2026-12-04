@@ -1,0 +1,176 @@
+//! A present's picture recorded into the back buffer (spec 04 3.11.3
+//! steps 13 and 14) for one plane: copied whole when it is the screen's
+//! size, else copied at its own size into its place on a black screen.
+//! The base is left in the state it came in; the back buffer goes from
+//! the present state to copy destination, and [`finish`] takes it back.
+
+use std::mem::ManuallyDrop;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BOX, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12GraphicsCommandList, ID3D12Resource,
+};
+
+use super::plan::{Path, Plan};
+
+/// Opaque black, the screen around a picture.
+pub const OPAQUE_BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+/// A texture a present shows: its PC resource, the state it is in and is
+/// left in, and its width and height.
+#[derive(Debug, Clone)]
+pub struct Shown {
+    /// The resource.
+    pub resource: ID3D12Resource,
+    /// The state it is in.
+    pub state: D3D12_RESOURCE_STATES,
+    /// Its width and height.
+    pub size: (u32, u32),
+}
+
+/// The back buffer a present draws into, in the present state, and a
+/// render-target view of it.
+#[derive(Debug, Clone, Copy)]
+pub struct Target<'a> {
+    /// The buffer.
+    pub resource: &'a ID3D12Resource,
+    /// Its render-target view.
+    pub view: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
+/// A barrier moving all of `resource` from `before` to `after`; it holds
+/// no reference of its own to the resource.
+pub fn transition(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: unsafe {
+                    std::mem::transmute_copy::<ID3D12Resource, ManuallyDrop<Option<ID3D12Resource>>>(
+                        resource,
+                    )
+                },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// The location of `resource`'s first subresource; it holds no reference
+/// of its own to the resource.
+fn first_subresource(resource: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
+    D3D12_TEXTURE_COPY_LOCATION {
+        pResource: unsafe {
+            std::mem::transmute_copy::<ID3D12Resource, ManuallyDrop<Option<ID3D12Resource>>>(
+                resource,
+            )
+        },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: 0,
+        },
+    }
+}
+
+/// Records into `list` the one-plane copy `plan` says of `base` into
+/// `target`: whole as it is, or at its own size into the place with the
+/// rest black. Other paths need the composer and record nothing here; the
+/// answer says whether something was recorded.
+pub fn record(
+    list: &ID3D12GraphicsCommandList,
+    plan: &Plan,
+    base: &Shown,
+    target: Target<'_>,
+) -> bool {
+    let source_moves = base.state != D3D12_RESOURCE_STATE_COPY_SOURCE;
+    let into_source = transition(&base.resource, base.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    match plan.path {
+        Path::Whole => {
+            let mut barriers = vec![transition(
+                target.resource,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )];
+            if source_moves {
+                barriers.push(into_source);
+            }
+            unsafe { list.ResourceBarrier(&barriers) };
+            unsafe { list.CopyResource(target.resource, &base.resource) };
+        }
+        Path::AtOwnSize => {
+            let mut barriers = vec![transition(
+                target.resource,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )];
+            if source_moves {
+                barriers.push(into_source);
+            }
+            let source = D3D12_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: base.size.0.min(plan.screen.0),
+                bottom: base.size.1.min(plan.screen.1),
+                back: 1,
+            };
+            let into_copy = transition(
+                target.resource,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            let (destination, from) = (
+                first_subresource(target.resource),
+                first_subresource(&base.resource),
+            );
+            unsafe { list.ResourceBarrier(&barriers) };
+            unsafe { list.ClearRenderTargetView(target.view, &OPAQUE_BLACK, None) };
+            unsafe { list.ResourceBarrier(&[into_copy]) };
+            unsafe {
+                list.CopyTextureRegion(
+                    &raw const destination,
+                    plan.place.left,
+                    plan.place.top,
+                    0,
+                    &raw const from,
+                    Some(&raw const source),
+                );
+            };
+        }
+        Path::Composed | Path::Scaled => return false,
+    }
+    if source_moves {
+        unsafe {
+            list.ResourceBarrier(&[transition(
+                &base.resource,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                base.state,
+            )]);
+        }
+    }
+    true
+}
+
+/// Records into `list` the back buffer's move from copy destination back
+/// to the present state, once nothing else draws into it.
+pub fn finish(list: &ID3D12GraphicsCommandList, target: Target<'_>) {
+    unsafe {
+        list.ResourceBarrier(&[transition(
+            target.resource,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_PRESENT,
+        )]);
+    }
+}

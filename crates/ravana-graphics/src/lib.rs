@@ -23,6 +23,7 @@ pub mod host;
 pub mod list;
 pub mod memory;
 pub mod object;
+pub mod output;
 pub mod pacing;
 pub mod pipeline;
 pub mod queue;
