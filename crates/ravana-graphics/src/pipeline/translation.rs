@@ -156,6 +156,7 @@ impl Translator {
     pub fn new(facts: HostFacts, cache_root: Option<&Path>, save: Option<PathBuf>) -> Self {
         let options = options_for(facts);
         let fingerprint = fingerprint(&options);
+        tracing::info!(target: "pipelines", %fingerprint, null_slot = facts.null_slot, float_forms = facts.float_forms, raw_twins = facts.raw_twins, widest_wave = facts.widest_wave, "translations are kept under the fingerprint of this build, card and switches");
         let cache = cache_root.and_then(|root| {
             Cache::open(root, &fingerprint)
                 .inspect_err(|error| {

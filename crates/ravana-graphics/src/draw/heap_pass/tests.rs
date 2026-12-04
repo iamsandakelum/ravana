@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap;
 use windows::core::Interface;
 
-use super::{forget_heap, slot_made, state_of, table_slot};
+use super::{forget_heap, nulled, slot_made, state_of, table_slot};
 use crate::descriptor::heap::{DescriptorHeap, create};
 use crate::descriptor::view::TitleView;
 use crate::object::{Object, S_OK, release};
@@ -75,6 +75,25 @@ fn stales_older_textures() {
     assert_eq!(slot_made(heap, 7, Some(&wider), false), [6]);
     assert!(!queued(heap, 6));
     assert!(queued(heap, 7));
+    forget_heap(heap);
+    assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
+}
+
+/// A slot made null for room is queued again, not due before 64 frames
+/// have passed and due after them.
+#[test]
+fn queues_nulled_slots() {
+    let views = title_heap(0, 16);
+    let heap = unsafe { Object::<DescriptorHeap>::state(views) };
+    let frame = crate::frames_begun();
+    nulled(heap, 9);
+    assert!(queued(heap, 9));
+    let state = state_of(heap).unwrap();
+    let early = state.backlog.lock().unwrap().scan(frame + 1);
+    assert!(early.fresh.iter().all(|due| due.slot != 9));
+    let late = state.backlog.lock().unwrap().scan(frame + 72);
+    assert!(late.fresh.iter().any(|due| due.slot == 9));
+    drop(state);
     forget_heap(heap);
     assert_eq!(unsafe { release::<DescriptorHeap>(views) }, 0);
 }
