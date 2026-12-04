@@ -587,6 +587,34 @@ fn the_host_device_makes_and_refreshes_copies() {
     assert_eq!(held(&window, offset, 64), outside[..64]);
 }
 
+/// PLAN decision 6.1.28 on the card: on a card whose budget is known, a
+/// copy of a buffer object of 64 KiB gets a card side.
+#[test]
+fn small_copies_get_card_sides() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let budget = host
+        .adapter()
+        .and_then(video::video_memory)
+        .map(|memory| memory.budget)
+        .filter(|&budget| budget > 0);
+    if budget.is_none() || host.software() {
+        return;
+    }
+    let title = vec![0x5A_u8; 64 << 10];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_0012_usize;
+    crate::memory::table::register(start, 64 << 10, object);
+    let copy = crate::memory::table::find(host, start, 64);
+    let sided = copy.as_ref().is_some_and(|copy| copy.card().is_some());
+    drop(copy);
+    crate::memory::table::unregister(start, object);
+    assert_eq!(crate::memory::card::limits(budget).least, 64 << 10);
+    assert!(sided);
+}
+
 /// Spec 01 3.16 on the card: a copy of 16 MiB gets a card side, which
 /// shaders then bind; a refresh marks what it took changed, the send
 /// before the next submission carries it across, and the card side read
@@ -811,15 +839,7 @@ fn the_host_device_writes_back_copies_without_card_sides() {
     let length = 256_usize << 10;
     let mut title = vec![0x22_u8; length];
     let start = title.as_ptr().expose_provenance() as u64;
-    let object = 0x5150_0004_usize;
-    crate::memory::table::register(start, length as u64, object);
-    let Some(copy) = crate::memory::table::find(host, start, 64) else {
-        panic!("no copy of a buffer object");
-    };
-    if copy.card().is_some() {
-        crate::memory::table::unregister(start, object);
-        return;
-    }
+    let copy = one_sided(host, start, length as u64);
     assert_eq!(copy.refresh(start, length as u64), length as u64);
     crate::memory::back::declare(&copy, start + 70_000, 4_000);
     let plan = crate::memory::back::before(host);
@@ -833,7 +853,24 @@ fn the_host_device_writes_back_copies_without_card_sides() {
         (0x22, 0x22, 0x99)
     );
     assert_eq!(copy.pending(), [] as [(u64, u64); 0]);
-    crate::memory::table::unregister(start, object);
+}
+
+/// A copy of the `length` bytes of title memory at `start` with no card
+/// side, on `host`, as the table makes one when the card has no room.
+pub(super) fn one_sided(
+    host: &Host,
+    start: u64,
+    length: u64,
+) -> std::sync::Arc<crate::memory::copy::Copy> {
+    let size = length.div_ceil(crate::memory::copy::PAGE) * crate::memory::copy::PAGE;
+    let Some(buffer) =
+        crate::memory::factory::make(host, crate::memory::factory::Kind::Shared, size)
+    else {
+        panic!("no buffer for a copy");
+    };
+    std::sync::Arc::new_cyclic(|myself| {
+        crate::memory::copy::Copy::new(start, length, (buffer, None), false, myself.clone())
+    })
 }
 
 /// On the card, waits for the card's mappings asked for on four threads
