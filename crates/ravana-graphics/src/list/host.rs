@@ -1,8 +1,9 @@
 //! The PC's lists the title's lists record into: a direct allocator with
 //! a graphics list on it, made open, what it asks of title memory at
 //! submission before it runs (refreshes of the copies of title memory its
-//! commands read, title copies done by the processor, and uploads of the
-//! title textures it reads), and what the list must do once it has run,
+//! commands read, title copies done by the processor, fills of its
+//! scratch and rectangles expanded into it, and uploads of the title
+//! textures it reads), and what the list must do once it has run,
 //! its bottom-of-pipe writes. A title list takes a fresh one at every
 //! submission, left open and empty for the title's next reset, which then
 //! has nothing to undo; lists that have run are reset and kept for the
@@ -78,9 +79,20 @@ pub enum Step {
         /// How many bytes.
         length: u64,
     },
-    /// Rectangles of title vertices expanded by the processor into upload
-    /// memory the list holds, spec 06 3.7.1.
+    /// Rectangles of title vertices expanded by the processor into the
+    /// list's scratch, spec 06 3.7.1.
     Expand(crate::draw::primitive::Expansion),
+    /// `length` bytes of title memory at `from` filled by the processor
+    /// into the list's scratch at processor address `into`, spec 03's
+    /// scratch fills.
+    Fill {
+        /// The title address.
+        from: u64,
+        /// Where in the scratch.
+        into: usize,
+        /// How many bytes.
+        length: u64,
+    },
 }
 
 /// A PC list.
@@ -117,6 +129,12 @@ pub struct HostList {
     /// What its indirect executions' clamps keep: budget and scratch
     /// (spec 06 2.6).
     pub indirect: crate::draw::clamp::ListIndirect,
+    /// The upload memory its commands read and the processor fills, held
+    /// until it is reset (spec 03's scratch memory).
+    pub scratch: crate::draw::scratch::Scratch,
+    /// The tables its draws made afresh in scratch slots, until it is
+    /// reset (spec 06 3.6.2).
+    pub tables: crate::draw::tables::FreshTables,
     /// What it asks of title memory at submission, in order.
     steps: Vec<Step>,
     /// Where the refresh of each copy asked since the last title copy lies
@@ -168,6 +186,8 @@ impl HostList {
             states: Vec::new(),
             slots: Vec::new(),
             indirect: crate::draw::clamp::ListIndirect::default(),
+            scratch: crate::draw::scratch::Scratch::default(),
+            tables: crate::draw::tables::FreshTables::default(),
             steps: Vec::new(),
             refreshing: HashMap::new(),
             uploads: Vec::new(),
@@ -279,6 +299,26 @@ impl HostList {
         self.steps.push(Step::Expand(expansion));
     }
 
+    /// The card address of a copy on 256 bytes, in the list's scratch, of
+    /// `length` bytes of title memory at `from`, filled at submission
+    /// after the steps asked before it, spec 03's scratch fills: the same
+    /// bytes are filled once until the list next writes title memory. None
+    /// when no scratch can be had.
+    pub fn fill(&mut self, host: &Host, from: u64, length: u64) -> Option<u64> {
+        if let Some(gpu) = self.scratch.filled(from, length) {
+            return Some(gpu);
+        }
+        let piece = self.scratch.take(host, length)?;
+        self.worked = true;
+        self.steps.push(Step::Fill {
+            from,
+            into: piece.cpu,
+            length,
+        });
+        self.scratch.note_fill(from, length, piece.gpu);
+        Some(piece.gpu)
+    }
+
     /// Asks for `length` bytes of title memory to be copied from `from` to
     /// `to` at submission, before the list runs, spec 03 3.6: done by the
     /// processor where the console's card would copy them, after the
@@ -289,6 +329,7 @@ impl HostList {
             return;
         }
         self.refreshing.clear();
+        self.scratch.forget_fills();
         self.steps.push(Step::Copy { to, from, length });
     }
 
@@ -330,6 +371,9 @@ impl HostList {
                     }
                 }
                 Step::Expand(expansion) => expansion.run(),
+                Step::Fill { from, into, length } => {
+                    crate::draw::scratch::fill(*from, *into, *length);
+                }
             }
         }
         done
@@ -352,6 +396,12 @@ impl HostList {
     /// Whether anything that does work was recorded since it was opened.
     pub fn worked(&self) -> bool {
         self.worked
+    }
+
+    /// Notes that a command doing work was recorded, a draw or a
+    /// dispatch, so a wait recorded after it cuts the list there.
+    pub fn note_work(&mut self) {
+        self.worked = true;
     }
 
     /// Leaves the list open and empty for the title's next reset, or with
@@ -406,6 +456,8 @@ impl HostList {
         self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed);
         self.deferred.clear();
         self.held.clear();
+        self.scratch.reset();
+        self.tables.reset();
         self.states.clear();
         self.steps.clear();
         self.refreshing.clear();
