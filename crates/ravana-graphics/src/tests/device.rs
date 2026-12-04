@@ -9,6 +9,7 @@ use windows::core::{GUID, Interface};
 use super::{Bare, ask, method};
 use crate::device::{self, Fields};
 use crate::object::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, Object, S_FALSE, S_OK};
+use crate::resource::HeapProperties;
 
 /// A deserializer: a description and an id in, a pipeline out.
 type Deserialize =
@@ -124,4 +125,36 @@ fn a_healthy_device_was_not_removed() {
     assert_eq!(unsafe { removed(made) }, S_OK);
     let setting: unsafe extern "system" fn(*mut c_void) -> i32 = unsafe { method(made, 0x228) };
     assert_eq!(unsafe { setting(made) }, S_OK);
+}
+
+/// Spec 07 case 8.5: through device slot 26, a read-back heap on no
+/// nodes is custom, written back, in the one pool, on node 1; the card's
+/// own memory is not mapped for the processor; an unknown kind is left
+/// unknown.
+#[test]
+fn custom_heap_properties() {
+    let made = device::address();
+    let call: unsafe extern "system" fn(
+        *mut c_void,
+        *mut HeapProperties,
+        u32,
+        i32,
+    ) -> *mut HeapProperties = unsafe { method(made, 0xD0) };
+    let mut given = HeapProperties::default();
+    assert_eq!(unsafe { call(made, &raw mut given, 0, 3) }, &raw mut given);
+    let read_back = HeapProperties {
+        kind: 4,
+        cpu_page: 3,
+        pool: 1,
+        creation_nodes: 1,
+        visible_nodes: 1,
+    };
+    assert_eq!(given, read_back);
+    unsafe { call(made, &raw mut given, 2, 1) };
+    assert_eq!(
+        (given.cpu_page, given.pool, given.creation_nodes),
+        (1, 1, 2)
+    );
+    unsafe { call(made, &raw mut given, 1, 9) };
+    assert_eq!((given.kind, given.cpu_page, given.pool), (4, 0, 0));
 }

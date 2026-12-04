@@ -22,6 +22,7 @@ pub mod host;
 pub mod object;
 pub mod queue;
 pub mod residency;
+pub mod resource;
 pub mod video;
 pub mod views;
 
