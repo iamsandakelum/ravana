@@ -527,6 +527,10 @@ unsafe extern "system" fn window_procedure(
     {
         return LRESULT(answer);
     }
+    if caption::message() == Some(message) {
+        caption::show_newest(window.0.expose_provenance());
+        return LRESULT(0);
+    }
     match message {
         WM_SYSCOMMAND if wparam.0 & 0xFFF0 == usize::try_from(SC_KEYMENU).unwrap_or(0) => {
             return LRESULT(0);
@@ -565,7 +569,8 @@ mod tests {
 
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExA, DestroyWindow, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETTEXT,
+        CreateWindowExA, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETTEXT,
     };
     use windows::core::{s, w};
 
@@ -638,6 +643,26 @@ mod tests {
         for window in [game, other] {
             unsafe { DestroyWindow(HWND(window)) }.unwrap();
         }
+    }
+
+    /// The frame rate reaches the title by a message the window's own
+    /// thread takes, not from the thread that counts the frames.
+    #[test]
+    fn shows_the_frame_rate_on_the_windows_thread() {
+        let _game = GAME.lock().unwrap_or_else(PoisonError::into_inner);
+        let game = hidden();
+        unsafe { adopt(HWND(game), false) };
+        caption::show_rate(30.0, 3408.4);
+        assert_eq!(text(game), caption::text());
+        let mut message = MSG::default();
+        while unsafe { PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            let _ = unsafe { DispatchMessageW(&raw const message) };
+        }
+        assert_eq!(
+            text(game),
+            "Americas | Ravana (30 fps, 33.3 ms/frame 3408 draws/frame)"
+        );
+        unsafe { DestroyWindow(HWND(game)) }.unwrap();
     }
 
     /// Ravana's window procedure keeps the title when the game's window is
