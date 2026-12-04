@@ -945,6 +945,61 @@ fn each_byte_is_snapshotted_once() {
     list.recycle();
 }
 
+/// A view's own range on the card: an unordered raw view of 256 bytes at
+/// 1 MiB into a 4 MiB buffer object refreshes and declares those 256
+/// bytes alone; a view with no description takes the whole buffer.
+#[test]
+fn views_take_their_own_range() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let length = 4_u64 << 20;
+    let title = vec![0_u8; 4 << 20];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = 0x5150_0013_usize;
+    crate::memory::table::register(start, length, object);
+    let mut words = [0_u32; 10];
+    words[0] = 39;
+    words[1] = 1;
+    words[2] = (1 << 20) / 4;
+    words[4] = 64;
+    words[8] = 1;
+    let Ok(mut list) = crate::list::host::HostList::fresh(host) else {
+        panic!("no PC list");
+    };
+    crate::descriptor::pc::read_buffer(host, &mut list, (start, length), Some(words), Some(true));
+    let refreshed: Vec<(u64, u64)> = list
+        .steps()
+        .iter()
+        .filter_map(|step| match step {
+            crate::list::host::Step::Refresh { from, to, .. } => Some((from - start, to - start)),
+            _ => None,
+        })
+        .collect();
+    let declared: Vec<(u64, u64)> = list
+        .declared()
+        .iter()
+        .map(|(_, from, to)| (*from, *to))
+        .collect();
+    assert_eq!(refreshed, [(1 << 20, (1 << 20) + 256)]);
+    assert_eq!(declared, [(1 << 20, (1 << 20) + 256)]);
+    list.recycle();
+    let Ok(mut list) = crate::list::host::HostList::fresh(host) else {
+        panic!("no PC list");
+    };
+    crate::descriptor::pc::read_buffer(host, &mut list, (start, length), None, Some(true));
+    let declared: Vec<(u64, u64)> = list
+        .declared()
+        .iter()
+        .map(|(_, from, to)| (*from, *to))
+        .collect();
+    assert_eq!(declared, [(0, length)]);
+    list.recycle();
+    crate::memory::table::unregister(start, object);
+}
+
 /// A copy of the `length` bytes of title memory at `start` with no card
 /// side, on `host`, as the table makes one when the card has no room.
 pub(super) fn one_sided(
