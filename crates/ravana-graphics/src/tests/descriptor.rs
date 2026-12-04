@@ -16,8 +16,8 @@ use super::{ask, method};
 use crate::descriptor::copy::{many, poured};
 use crate::descriptor::heap::{DescriptorHeap, create, follow, follow_range, gpu_table, heap_of};
 use crate::descriptor::pc::{
-    BufferView, Ring, SHADER_READ, UNORDERED_ACCESS, placed_in_copy, readable, rebuild_slot,
-    view_format, view_sizing,
+    BufferView, Ring, SHADER_READ, UNORDERED_ACCESS, constant_view, make_slot_at, placed_in_copy,
+    readable, rebuild_slot, stride_word, view_address, view_format, view_sizing,
 };
 use crate::descriptor::record::{
     self, DEPTH_TAG, Named, TARGET_TAG, VIEW_TAG, size_code, size_of_code,
@@ -1104,6 +1104,16 @@ fn buffer_views_on_the_card() {
         (card.shows(0), card.shows(1), card.shows(2), card.shows(3)),
         (true, true, false, true)
     );
+    assert_eq!(
+        (
+            card.stride(0),
+            card.stride(1),
+            card.stride(2),
+            card.stride(3)
+        ),
+        (16, 4, 0, 1)
+    );
+    assert!(card.strides().is_some());
     drop(card);
     for made in [object, views] {
         assert_eq!(release(made), 0);
@@ -1184,4 +1194,135 @@ fn placed_texture_views_on_the_card() {
     assert!(card.shows(1));
     drop(card);
     assert_eq!(release(views), 0);
+}
+
+/// A shader-resource view of a buffer with `words` as its description.
+fn buffer_of(words: [u32; 10]) -> TitleView {
+    TitleView::Resource {
+        resource: 0,
+        description: Some(words),
+    }
+}
+
+/// Spec 05 3.14.7 and its cases 16 and 27 with values of our own: typed
+/// buffer views give their format's bytes, integer ones marked and signed
+/// ones marked twice; structured views give their stride, raw views 1;
+/// texture views, views without a description and constant views 0; a
+/// placed unordered view of a buffer reads its fields from word 2.
+#[test]
+fn stride_words() {
+    let typed = |format: u32| buffer_of([format, 1, 0x1688, 0, 0, 0, 4, 0, 0, 0]);
+    assert_eq!(stride_word(Some(&typed(12))), 8 | 1 << 31);
+    assert_eq!(stride_word(Some(&typed(59))), 2 | 1 << 31 | 1 << 30);
+    assert_eq!(stride_word(Some(&typed(10))), 8);
+    let structured = buffer_of([0, 1, 0x1688, 0, 0, 0, 4, 24, 0, 0]);
+    assert_eq!(stride_word(Some(&structured)), 24);
+    let raw = buffer_of([39, 1, 0x1688, 0, 0, 0, 4, 0, 1, 0]);
+    assert_eq!(stride_word(Some(&raw)), 1);
+    let texture = buffer_of([28, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(stride_word(Some(&texture)), 0);
+    let whole = TitleView::Resource {
+        resource: 0,
+        description: None,
+    };
+    assert_eq!(stride_word(Some(&whole)), 0);
+    let constant = TitleView::Constant {
+        address: 0x1000,
+        size: 256,
+    };
+    assert_eq!(stride_word(Some(&constant)), 0);
+    assert_eq!(stride_word(None), 0);
+    let mut resource = [0_u32; 14];
+    resource[0] = 1;
+    let mut view = [0_u32; 16];
+    view[..6].copy_from_slice(&[12, 1, 0, 0, 4, 0]);
+    let placed = TitleView::Placed {
+        unordered: true,
+        resource,
+        view,
+    };
+    assert_eq!(stride_word(Some(&placed)), 8 | 1 << 31);
+}
+
+/// Words of a placed raw view of 16 dwords at `address`, and of the
+/// buffer it lies in.
+fn placed_raw(address: u64) -> ([u32; 14], [u32; 16]) {
+    let mut resource = [0_u32; 14];
+    resource[0] = 1;
+    resource[4] = 64;
+    let mut view = [0_u32; 16];
+    view[..10].copy_from_slice(&[39, 1, 0x1688, 0, 0, 0, 16, 0, 1, 0]);
+    view[10] = u32::try_from(address & 0xFFFF_FFFF).unwrap();
+    view[11] = u32::try_from(address >> 32).unwrap();
+    (resource, view)
+}
+
+/// The readers the binder's fresh tables use, with values of our own: a
+/// constant view gives its address and bytes; a typed buffer view gives
+/// its buffer's start and its first element's bytes, a placed buffer
+/// view its address; an empty slot gives neither.
+#[test]
+fn view_addresses() {
+    let (made, views) = heap(0, 8, 0, (0, 0));
+    assert_eq!(made, S_OK);
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let handle = |slot: u32| state.handle(slot).unwrap();
+    let null = std::ptr::null_mut();
+    let start = 0x7760_0000_0000_u64;
+    let object = resource_at(start, 1, 8192, 0);
+    let words = [0x4000_u32, 0x77, 512, 0];
+    unsafe { constant(null, &raw const words, handle(0)) };
+    let typed: [u32; 10] = [41, 1, 0x1688, 0, 6, 0, 4, 0, 0, 0];
+    unsafe { shader_resource(null, object, &raw const typed, handle(1)) };
+    let (resource, view) = placed_raw(start + 256);
+    unsafe { placed_resource(null, &raw const resource, &raw const view, handle(2)) };
+    assert_eq!(
+        unsafe { constant_view(handle(0)) },
+        Some((0x77_0000_4000, 512))
+    );
+    assert_eq!(unsafe { constant_view(handle(1)) }, None);
+    assert_eq!(unsafe { view_address(handle(0)) }, Some(0x77_0000_4000));
+    assert_eq!(unsafe { view_address(handle(1)) }, Some(start + 24));
+    assert_eq!(unsafe { view_address(handle(2)) }, Some(start + 256));
+    assert_eq!(unsafe { view_address(handle(3)) }, None);
+    for made in [object, views] {
+        assert_eq!(release(made), 0);
+    }
+}
+
+/// On the card: the view of a title slot is made into a scratch slot of
+/// the card side with its stride word, as an entry of a fresh table is;
+/// an empty title slot gives the null and a word of 0.
+#[test]
+fn views_made_into_other_slots() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (made, views) = heap(0, 8, 1, (0, 0));
+    assert_eq!(made, S_OK);
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        assert_eq!(release(views), 0);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let state = unsafe { Object::<DescriptorHeap>::state(views) };
+    let title = vec![0_u8; 8192];
+    let start = title.as_ptr().expose_provenance() as u64;
+    let object = resource_at(start, 1, 8192, 0);
+    let typed: [u32; 10] = [41, 1, 0x1688, 0, 0, 0, 64, 0, 0, 0];
+    let handle = state.handle(2).unwrap();
+    unsafe { shader_resource(std::ptr::null_mut(), object, &raw const typed, handle) };
+    let scratch = card.take(1).unwrap();
+    assert!(make_slot_at(host, &card, state, 2, scratch, true));
+    assert_eq!(card.stride(scratch), 4);
+    assert!(!make_slot_at(host, &card, state, 5, scratch, true));
+    assert_eq!(card.stride(scratch), 0);
+    card.give_back(scratch, 1);
+    drop(card);
+    for made in [object, views] {
+        assert_eq!(release(made), 0);
+    }
+    drop(title);
 }
