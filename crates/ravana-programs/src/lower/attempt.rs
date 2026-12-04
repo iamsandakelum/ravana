@@ -779,7 +779,9 @@ impl Laid {
     /// lane reads exchanged by flat ids, then those of a mesh program's
     /// whole-wave sections, then those of the halves; `held` says a lane
     /// needs its own bit of a mask held as a number, `group` is the
-    /// program's thread group, `defs` what defines each value.
+    /// program's thread group, `defs` what defines each value. A compute
+    /// program whose only reads of other lanes are first-lane reads keeps
+    /// its host lanes where its console waves cannot run as two host waves.
     ///
     /// # Errors
     ///
@@ -796,11 +798,12 @@ impl Laid {
         let prepared = input.prepared;
         let (ir, lanes) = (&prepared.program, &prepared.lanes);
         let console_lanes = native.stage == Stage::Cs && (held || reads_console(prepared));
+        let lone = console_lanes && !held && ir.wave64 && !reads_wide_lanes(prepared);
         if native.lds_bytes >= 4 {
             out.reserve_shared(native.lds_bytes / 4);
         }
-        let unlabelled = group.filter(|_| !console_lanes);
-        let exchanges = reserve_exchanges(out, (ir, lanes, defs), unlabelled);
+        let unlabelled = group.filter(|_| !console_lanes || lone);
+        let mut exchanges = reserve_exchanges(out, (ir, lanes, defs), unlabelled);
         let meshed = group.filter(|_| native.stage == Stage::Ms);
         let sections = reserve_sections(out, (ir, lanes), meshed);
         let threads = group.map_or(1, |threads| {
@@ -808,15 +811,24 @@ impl Laid {
         });
         let order = lds_order_kept(ir, lanes, input.modes, input.switches);
         let mut needs = BTreeSet::new();
-        match waves(
+        let mut laid = waves(
             out,
             input,
             (console_lanes, held),
             (threads, &order),
             &mut needs,
-        ) {
+        );
+        let fallen = lone && matches!(laid, Ok((_, None)));
+        if fallen {
+            needs.clear();
+            out.wave_size = None;
+            laid = waves(out, input, (false, held), (threads, &order), &mut needs);
+        } else if console_lanes {
+            exchanges.clear();
+        }
+        match laid {
             Ok((wave, halves)) => Ok(Self {
-                console_lanes,
+                console_lanes: console_lanes && !fallen,
                 exchanges,
                 sections,
                 order,
@@ -832,24 +844,54 @@ impl Laid {
 /// Whether the program `prepared` readies, of compute, reads other lanes
 /// as the console lays them out, so its host lanes must be the console's:
 /// in waves of 64 lanes, by a lane count, read or write, a swizzle, a
-/// permute, a permlane, a DPP read, a mask read as a number or a branch
-/// taken by whole waves; in waves of 32, by any of those, a first-lane
-/// read but a waterfall loop's included.
+/// permute, a permlane, a DPP read, a mask read as a number, a branch
+/// taken by whole waves, or a first-lane read no waterfall loop serves; in
+/// waves of 32, by any of those, a first-lane read included.
 fn reads_console(prepared: &Prepared) -> bool {
     let (ir, lanes) = (&prepared.program, &prepared.lanes);
-    let mut ops = ir.blocks.iter().flat_map(|block| &block.ops);
     if ir.wave64 {
-        return !lanes.wide.is_empty()
-            || !lanes.host.is_empty()
-            || ops.any(|op| reads_console_lanes(op) || reads_mask_number(op, lanes));
+        return reads_wide_lanes(prepared) || reads_first_lanes(prepared);
     }
-    ops.any(|op| {
-        let waterfall = op.writes.iter().any(|(_, written)| {
-            prepared.trace.waterfall.reads.contains(written)
-                || prepared.trace.kept_reads.binary_search(written).is_ok()
-        });
-        (reads_lanes(op) && !waterfall) || reads_mask_number(op, lanes)
+    ir.blocks
+        .iter()
+        .flat_map(|block| &block.ops)
+        .any(|op| (reads_lanes(op) && !served(prepared, op)) || reads_mask_number(op, lanes))
+}
+
+/// Whether the program `prepared` readies, in waves of 64 lanes, reads
+/// other lanes as the console lays them out other than by first-lane
+/// reads: by a lane count, read or write, a swizzle, a permute, a
+/// permlane, a DPP read, a mask read as a number or a branch taken by
+/// whole waves.
+fn reads_wide_lanes(prepared: &Prepared) -> bool {
+    let (ir, lanes) = (&prepared.program, &prepared.lanes);
+    !lanes.wide.is_empty()
+        || !lanes.host.is_empty()
+        || ir
+            .blocks
+            .iter()
+            .flat_map(|block| &block.ops)
+            .any(|op| reads_console_lanes(op) || reads_mask_number(op, lanes))
+}
+
+/// Whether `op` writes a value a waterfall loop's first-lane read makes, or
+/// a first-lane read of descriptor words every lane keeps alike.
+fn served(prepared: &Prepared, op: &Op) -> bool {
+    op.writes.iter().any(|(_, written)| {
+        prepared.trace.waterfall.reads.contains(written)
+            || prepared.trace.kept_reads.binary_search(written).is_ok()
     })
+}
+
+/// Whether the program `prepared` readies reads a value's first lane where
+/// no waterfall loop serves the read.
+fn reads_first_lanes(prepared: &Prepared) -> bool {
+    prepared
+        .program
+        .blocks
+        .iter()
+        .flat_map(|block| &block.ops)
+        .any(|op| op.machine.name() == "v_readfirstlane_b32" && !served(prepared, op))
 }
 
 /// The console wave a program's lanes are lowered for, and how its
@@ -892,6 +934,7 @@ fn waves(
                 || !lanes.wide.is_empty()
                 || !lanes.host.is_empty()
                 || ops.any(|op| crosses_halves(op) || reads_mask_number(op, lanes)),
+            first_lanes: reads_first_lanes(input.prepared),
             shares,
             unordered: &order.unordered,
             pairs: input.modes.pairs,
