@@ -499,9 +499,7 @@ pub(crate) fn before_play<'a>(
     watch: impl FnOnce(Watch) + 'a,
 ) -> Ahead {
     if crate::run::runtime() == Runtime::Fresh {
-        return Ahead::Failed(String::from(
-            "the new runtime has no warm of its own yet",
-        ));
+        return Ahead::Failed(String::from("the new runtime has no warm of its own yet"));
     }
     let early = Options {
         early: true,
