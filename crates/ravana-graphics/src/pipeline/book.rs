@@ -287,7 +287,7 @@ fn note_in(open: &mut Open, key: [u8; 16], stages: &[Arc<Shader>], state: Option
 }
 
 /// The book's folder: the pipeline library's, under the cache.
-fn folder() -> Option<PathBuf> {
+pub fn folder() -> Option<PathBuf> {
     translation::cache_root().map(|root| root.join(library::FOLDER))
 }
 

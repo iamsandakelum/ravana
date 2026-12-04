@@ -27,6 +27,7 @@ pub mod record;
 pub mod root;
 pub mod state;
 pub mod translation;
+pub mod warm;
 
 use record::Record;
 use state::GraphicsState;
