@@ -48,12 +48,21 @@ static NvOptimusEnablement: u32 = 1;
 #[allow(non_upper_case_globals, reason = "name required by the driver")]
 static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
+/// Whether a person types at this console: standard input and output are
+/// both the console, as in a shell's window, where a bare `ravana` shows
+/// the launch screen as a double click does.
+fn typed_at() -> bool {
+    use std::io::IsTerminal as _;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 /// Parses the command line, runs the chosen command, `run` when none is
 /// given, and tells of a failure: as a sheet on a console that takes one,
-/// as a line otherwise. Started on a console of its own, as a double click
-/// starts it, no command shows the launch screen first, and a failure keeps
-/// the window open until a key is pressed, so what went wrong can be read;
-/// the sheet's hint says so.
+/// as a line otherwise. Given no command on a console a person is at, its
+/// own as a double click starts it or a shell's window, the launch screen
+/// shows first; started on a console of its own, a failure keeps the
+/// window open until a key is pressed, so what went wrong can be read; the
+/// sheet's hint says so.
 fn main() -> ExitCode {
     let began = Instant::now();
     let alone = ravana_sys::launch::own_console();
@@ -160,7 +169,9 @@ fn run(cli: &Cli, alone: bool) -> anyhow::Result<ExitCode> {
             terminal::print(&paths::sheet(&config), Stream::Output, cli.plain)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Run { .. } if launch::wanted(cli.bare, cli.plain, alone) => launch::run(&config),
+        Command::Run { .. } if launch::wanted(cli.bare, cli.plain, alone || typed_at()) => {
+            launch::run(&config)
+        }
         Command::Run { no_warm, verbose } => run::run(
             &config,
             run::Options {

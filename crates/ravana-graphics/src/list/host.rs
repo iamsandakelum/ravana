@@ -143,6 +143,11 @@ pub struct HostList {
     /// The title textures it reads whose uploads are decided at
     /// submission, one for each copy.
     uploads: Vec<Upload>,
+    /// The PC descriptor heaps its commands bind, kept while it may run.
+    kept: Vec<Arc<PcHeap>>,
+    /// Pooled upload buffers its commands read, given back at its next
+    /// reset.
+    pooled: Vec<memory::factory::Buffer>,
 }
 
 /// A copy a PC list moves.
@@ -191,6 +196,8 @@ impl HostList {
             steps: Vec::new(),
             refreshing: HashMap::new(),
             uploads: Vec::new(),
+            kept: Vec::new(),
+            pooled: Vec::new(),
         })
     }
 
@@ -215,11 +222,21 @@ impl HostList {
         self.deferred.push(write);
     }
 
-    /// Moves `copy` to `wanted` in this list: its first use notes the
-    /// state the list takes it in, which the lead-in list brings it to at
+    /// Keeps `heap`, which its commands bind, while the list may run, spec
+    /// 05 3.26.2; once for each heap.
+    pub fn keep_heap(&mut self, heap: &Arc<PcHeap>) {
+        if !self.kept.iter().any(|known| Arc::ptr_eq(known, heap)) {
+            self.kept.push(Arc::clone(heap));
+        }
+    }
+
+    /// Moves `copy` to `wanted` in this list, the bits its flags forbid
+    /// dropped as spec 03 3.6 drops them: its first use notes the state
+    /// the list takes it in, which the lead-in list brings it to at
     /// submission, and records nothing; a later one records the move from
     /// the state the list left it in, when that differs.
     pub fn want(&mut self, copy: &Arc<PcTexture>, wanted: u32) {
+        let wanted = copy.legal(wanted);
         if let Some(noted) = self
             .states
             .iter_mut()
@@ -242,6 +259,15 @@ impl HostList {
     /// The copies this list moves.
     pub fn noted(&self) -> &[Noted] {
         &self.states
+    }
+
+    /// The state this list leaves `copy` in so far; none when it does not
+    /// move it.
+    pub fn state_of(&self, copy: &Arc<PcTexture>) -> Option<u32> {
+        self.states
+            .iter()
+            .find(|noted| Arc::ptr_eq(&noted.copy, copy))
+            .map(|noted| noted.end)
     }
 
     /// Takes `count` scratch slots of `heap` in a row for this list's
@@ -386,6 +412,21 @@ impl HostList {
         }
     }
 
+    /// Keeps the pooled upload buffer `buffer`, which a recorded command
+    /// reads, until the list is next reset or let go, when it goes back to
+    /// the pool.
+    pub fn hold_pooled(&mut self, buffer: memory::factory::Buffer) {
+        self.worked = true;
+        self.pooled.push(buffer);
+    }
+
+    /// Gives every pooled upload buffer back.
+    fn give_back_pooled(&mut self) {
+        for buffer in self.pooled.drain(..) {
+            memory::factory::give_back(buffer);
+        }
+    }
+
     /// Keeps `buffer`, which a recorded command reads, until the list is
     /// next reset, when its commands have run.
     pub fn hold(&mut self, buffer: memory::factory::Buffer) {
@@ -452,7 +493,9 @@ impl HostList {
             && self.states.is_empty()
             && self.slots.is_empty()
             && self.steps.is_empty()
-            && self.uploads.is_empty();
+            && self.uploads.is_empty()
+            && self.kept.is_empty()
+            && self.pooled.is_empty();
         self.epoch = EPOCHS.fetch_add(1, Ordering::Relaxed);
         self.deferred.clear();
         self.held.clear();
@@ -462,6 +505,8 @@ impl HostList {
         self.steps.clear();
         self.refreshing.clear();
         self.uploads.clear();
+        self.kept.clear();
+        self.give_back_pooled();
         self.give_back_slots();
         self.worked = false;
         if untouched {
@@ -520,8 +565,10 @@ impl HostList {
 }
 
 impl Drop for HostList {
-    /// Gives back the scratch slots it still holds.
+    /// Gives back the scratch slots and pooled upload buffers it still
+    /// holds.
     fn drop(&mut self) {
         self.give_back_slots();
+        self.give_back_pooled();
     }
 }

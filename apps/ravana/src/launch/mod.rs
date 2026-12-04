@@ -203,10 +203,11 @@ enum Next {
 }
 
 /// Whether `ravana` shows the launch screen: given no command (`bare`), on
-/// a console of its own (`alone`), as a double click starts it, and not
-/// asked for lines (`plain`). Otherwise the game starts at once.
-pub(crate) const fn wanted(bare: bool, plain: bool, alone: bool) -> bool {
-    bare && alone && !plain
+/// a console a person is at (`console`: one of its own, as a double click
+/// starts it, or a shell's window they type in), and not asked for lines
+/// (`plain`). Otherwise, and for `ravana run`, the game starts at once.
+pub(crate) const fn wanted(bare: bool, plain: bool, console: bool) -> bool {
+    bare && console && !plain
 }
 
 /// Shows the launch screen on Ravana's own console and starts the game

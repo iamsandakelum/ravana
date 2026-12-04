@@ -55,9 +55,9 @@ fn view_heap(count: u32) -> *mut c_void {
 /// On the card: a stage reading title memory by address from a root view
 /// into lists' upload memory gets the directory, the fault buffer and its
 /// heap's run; the page the view names is given a place in the upload
-/// arena's copy, read-only, at its offset there, and its range asked to
-/// be brought up to date; once the list has run, the copy holds what the
-/// title wrote there.
+/// arena's copy at its offset there, and its range asked to be brought up
+/// to date; once the list has run, the copy holds what the title wrote
+/// there.
 #[test]
 fn title_memory_by_address() {
     let _turn = super::host::CARD
@@ -99,7 +99,6 @@ fn title_memory_by_address() {
         panic!("no directory entry");
     };
     assert_ne!(value & !READ_ONLY, 0);
-    assert_ne!(value & READ_ONLY, 0);
     let copy = crate::memory::table::peek(start, 1).unwrap();
     let (copy_start, _) = copy.range();
     assert_eq!(u64::from(offset), start - copy_start);
@@ -130,4 +129,60 @@ fn title_memory_by_address() {
     drop((card, copy));
     let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(views, 0x10) };
     assert_eq!(unsafe { release(views) }, 0);
+}
+
+/// On the card, spec 02 3.7.10: a program that stores by address, given a
+/// small title buffer as a written root view, opens it: its page's entry
+/// loses the read-only bit, and the buffer is asked to be brought up to
+/// date at submission so what is stored there can come back.
+#[test]
+fn stores_open_small_buffers() {
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let views = view_heap(16);
+    let release = |object: *mut c_void| {
+        let call: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(object, 0x10) };
+        unsafe { call(object) }
+    };
+    let Some(card) = (unsafe { heap_of(views.expose_provenance()) }) else {
+        assert_eq!(release(views), 0);
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let placement = ravana_sys::vm::Placement {
+        lowest: 1 << 32,
+        highest: (1 << 37) - 1,
+        alignment: BLOCK,
+        top_down: false,
+    };
+    let Ok(memory) = ravana_sys::vm::allocate(None, BLOCK, 0x3000, 0x04, placement) else {
+        return;
+    };
+    let small = memory as u64;
+    let object = 0x5150_0004_usize;
+    crate::memory::table::register(small, BLOCK as u64, object);
+    let mut list = HostList::fresh(host).unwrap();
+    let roots = [small + 64];
+    let builds = ReadyInputs {
+        roots: &roots,
+        written: &roots,
+        constants: &[],
+        views: &[],
+        used: Use::Builds,
+        group: [64, 1, 1],
+    };
+    assert!(ready(host, &mut list, &card, &builds).is_some());
+    let (value, _) = entry_at(small / PAGE).unwrap();
+    assert_eq!(value & READ_ONLY, 0);
+    let asked = list.steps().iter().any(|step| {
+        matches!(*step, Step::Refresh { from, to, .. } if from <= small && to >= small + BLOCK as u64)
+    });
+    assert!(asked);
+    drop(list);
+    crate::memory::table::unregister(small, object);
+    drop(card);
+    assert_eq!(release(views), 0);
 }

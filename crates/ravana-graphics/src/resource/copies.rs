@@ -11,7 +11,7 @@
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use ravana_formats::{Error as LayoutError, Texture};
 use windows::Win32::Graphics::Direct3D12::{
@@ -33,7 +33,7 @@ use super::formats::{ResourceDescription, family, layout, pc_format};
 use super::objects::{Resource, description_at, is_resource};
 use crate::host::Host;
 use crate::list::host::HostList;
-use crate::memory::factory::{self, Buffer, Kind};
+use crate::memory::factory::{self, Buffer};
 use crate::object::Object;
 use crate::residency;
 
@@ -93,6 +93,14 @@ pub struct PcTexture {
     written: AtomicBool,
     /// Uploads recorded into it.
     uploads: AtomicU32,
+    /// Its host resource flags.
+    flags: u32,
+    /// When it was last asked for, in the sweep's milliseconds.
+    used: AtomicU64,
+    /// The frame it was last asked for in.
+    used_frame: AtomicU64,
+    /// The bytes the card gave it.
+    bytes: u64,
 }
 
 impl PcTexture {
@@ -138,6 +146,33 @@ impl PcTexture {
         self.written.load(Ordering::Acquire)
     }
 
+    /// Its host resource flags.
+    pub fn flags(&self) -> u32 {
+        self.flags
+    }
+
+    /// When it was last asked for, in the sweep's milliseconds.
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    /// The bytes the card gave it.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Notes it asked for now, as of `now` milliseconds and frame `frame`.
+    pub fn touch(&self, now: u64, frame: u64) {
+        self.used.store(now, Ordering::Relaxed);
+        self.used_frame.store(frame, Ordering::Relaxed);
+    }
+
+    /// The state it can take for `state`: the PC's texture bits only,
+    /// less what its flags forbid, as [`initial_state`] keeps them.
+    pub fn legal(&self, state: u32) -> u32 {
+        initial_state(state, self.flags)
+    }
+
     /// Uploads recorded into it so far.
     pub fn uploads(&self) -> u32 {
         self.uploads.load(Ordering::Relaxed)
@@ -164,6 +199,58 @@ static SERIALS: AtomicU64 = AtomicU64::new(1);
 /// Copies made.
 static MADE: AtomicU64 = AtomicU64::new(0);
 
+/// Every copy made that may still be alive, with the title texture's
+/// address, for the sweep.
+static LIVE: Mutex<Vec<(usize, Weak<PcTexture>)>> = Mutex::new(Vec::new());
+
+/// The live copies of game-filled textures nothing the card wrote is in,
+/// last asked for at or before `before` milliseconds and frame `frame`,
+/// with their title textures' addresses; the copies that went are
+/// forgotten on the way.
+pub fn idle(before: u64, frame: u64) -> Vec<(usize, Arc<PcTexture>)> {
+    let mut live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    live.retain(|(_, copy)| copy.strong_count() > 0);
+    live.iter()
+        .filter_map(|(resource, copy)| Some((*resource, copy.upgrade()?)))
+        .filter(|(_, copy)| {
+            copy.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) == 0
+                && !copy.is_written()
+                && copy.used() <= before
+                && copy.used_frame.load(Ordering::Relaxed) <= frame
+        })
+        .collect()
+}
+
+/// Lets go of `copy`, the copy of the title texture at `resource`, when
+/// the texture still names it and holds it alone besides the caller: no
+/// list, slot or upload holds it. Whether it went.
+///
+/// # Safety
+///
+/// `resource` is 0, a live object, or memory that is no object of
+/// Ravana's.
+pub unsafe fn let_go(resource: usize, copy: Arc<PcTexture>) -> bool {
+    if !is_resource(resource) {
+        return false;
+    }
+    let object = std::ptr::with_exposed_provenance::<c_void>(resource);
+    let state = unsafe { Object::<Resource>::state(object) };
+    let Some(side) = state.pc_side() else {
+        return false;
+    };
+    let mut slot = side.slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let named = slot
+        .as_ref()
+        .is_some_and(|(held, _)| Arc::ptr_eq(held, &copy));
+    if !named || Arc::strong_count(&copy) != 2 {
+        return false;
+    }
+    let taken = slot.take();
+    drop(slot);
+    drop((taken, copy));
+    true
+}
+
 /// The copy and twin of the title texture at `resource`, made now when
 /// `ask` is [`Ask::Make`] and there is none and the host has not refused
 /// it before; none for a buffer, an address that is no resource of
@@ -186,7 +273,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             return None;
         }
         let host = crate::host::host()?;
-        let Some((texture, format, initial)) = make_texture(
+        let Some((texture, format, initial, bytes)) = make_texture(
             host,
             state.description(),
             state.creation_state(),
@@ -205,15 +292,27 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             digest: AtomicU64::new(0),
             written: AtomicBool::new(false),
             uploads: AtomicU32::new(0),
+            flags: host_flags(state.description().flags),
+            used: AtomicU64::new(0),
+            used_frame: AtomicU64::new(0),
+            bytes,
         };
         let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         if made.is_power_of_two() {
             tracing::info!(target: "d3d12", made, "PC copies of the title's textures made");
         }
-        *slot = Some((Arc::new(copy), None));
+        super::alias::note_writer(resource, state.address(), state.description());
+        let copy = Arc::new(copy);
+        LIVE.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((resource, Arc::downgrade(&copy)));
+        *slot = Some((copy, None));
         crate::descriptor::waits::made(resource);
     }
     side.used.fetch_add(1, Ordering::Relaxed);
+    if let Some((copy, _)) = slot.as_ref() {
+        copy.touch(super::room::now_ms(), crate::queue::presents());
+    }
     slot.clone()
 }
 
@@ -268,11 +367,17 @@ pub fn host_format(format: u32, flags: u32, stands_in: impl Fn(u32) -> bool) -> 
             other => other,
         };
     }
-    if flags & UNORDERED != 0 && matches!(host, 29 | 91 | 93) {
+    if CASTABLE.contains(&family(host)) {
         host = family(host);
     }
     host
 }
+
+/// The typeless families that hold an sRGB format and its linear one:
+/// copies in them are made typeless, so each view names the format of the
+/// pair the title asks for, written and read with or without the sRGB
+/// conversion as it asks.
+const CASTABLE: [u32; 7] = [27, 90, 92, 70, 73, 76, 97];
 
 /// `format` with its stand-in where `flags` render or write and
 /// `stands_in` says the host takes neither: R8G8B8A8 for the two 16-bit
@@ -362,7 +467,7 @@ fn make_texture(
     description: &ResourceDescription,
     state: u32,
     clear: [u32; 5],
-) -> Option<(ID3D12Resource, u32, u32)> {
+) -> Option<(ID3D12Resource, u32, u32, u64)> {
     let refused = refusals(host);
     let stands_in = |format: u32| {
         STAND_IN_FORMATS
@@ -417,7 +522,9 @@ fn make_texture(
         tracing::warn!(target: "d3d12", width = description.width, height = description.height, format, "a host texture could not be made resident");
         return None;
     }
-    Some((texture, format, initial))
+    let bytes =
+        unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(&shape)) }.SizeInBytes;
+    Some((texture, format, initial, bytes))
 }
 
 /// Where one subresource lies in a staging buffer, as the host lays it.
@@ -451,7 +558,9 @@ pub const fn subresource(index: u32, mips: u32, slices: u32) -> (u32, u32, u32) 
 
 /// Fills `staging` with `texture`'s subresources from `title`, the bytes
 /// of its memory as read: each detiled from its plane into the host's
-/// `footprints`, in subresource order, `slices` slices to a level.
+/// `footprints`, in subresource order, `slices` slices to a level. The
+/// host's total for a staging buffer ends at the last row's bytes, not
+/// its pitch, so the last subresource may hold less than whole pitches.
 ///
 /// # Errors
 ///
@@ -473,7 +582,7 @@ pub fn detile_into(
             .ok_or(LayoutError::Invalid)?;
         let from = usize::try_from(layer.offset).map_err(|_| LayoutError::Invalid)?;
         let tiled = title.get(from..).ok_or(LayoutError::TooSmall)?;
-        let end = footprint.offset + footprint.bytes();
+        let end = (footprint.offset + footprint.bytes()).min(staging.len());
         let linear = staging
             .get_mut(footprint.offset..end)
             .ok_or(LayoutError::TooSmall)?;
@@ -597,7 +706,7 @@ pub fn staged(host: &Host, upload: &Upload) -> Option<Staged> {
     let planes = u32::try_from(texture.planes.len()).ok()?;
     let count = planes * texture.mips * slices;
     let (footprints, placed, total) = footprints_of(host, copy.texture(), count)?;
-    let buffer = factory::make(host, Kind::Upload, total)?;
+    let buffer = factory::upload(host, total)?;
     let length = usize::try_from(total).ok()?;
     let bytes = unsafe {
         std::slice::from_raw_parts_mut(std::ptr::with_exposed_provenance_mut(buffer.cpu), length)
@@ -632,7 +741,7 @@ pub fn record_staged(list: &mut HostList, copy: &PcTexture, staged: Staged) {
     copy.taken.store(staged.stamp, Ordering::Release);
     copy.digest.store(staged.digest, Ordering::Release);
     copy.uploads.fetch_add(1, Ordering::Relaxed);
-    list.hold(staged.buffer);
+    list.hold_pooled(staged.buffer);
 }
 
 /// Whether `copy` wants title memory `[from, to)` uploaded, asked of the

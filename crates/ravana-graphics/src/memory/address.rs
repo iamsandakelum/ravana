@@ -7,8 +7,12 @@
 //! read as zeros, and its number goes into the fault buffer, from which
 //! once a frame the page is given a place for the frames after. A page's
 //! place is the copy of the buffer object holding it, or else the window
-//! of title memory around it; its entry is read-only, so stores by
-//! address are dropped for now.
+//! of title memory around it. Stores by address reach a window, where
+//! they stay on the card, and a title buffer only once a program that
+//! stores by address was given it as a written root view, spec 02 3.7.10;
+//! until then a buffer's entries are read-only and its stores dropped. A
+//! buffer of at most 256 KiB opened so comes back to title memory as
+//! shaders' writes do.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,6 +62,9 @@ const BUILD_REACH: u64 = 256 << 10;
 
 /// Pages given places from faults in one frame at most.
 const FAULTS_PER_FRAME: usize = 128;
+
+/// The largest title buffer whose stores by address come back: 256 KiB.
+const BACK: u64 = 256 << 10;
 
 /// How a draw or dispatch uses title memory by address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +124,8 @@ struct State {
     runs: Vec<(Arc<PcHeap>, u32, usize)>,
     /// The frame faults were last taken in.
     frame: u64,
+    /// The serials of the title buffers' copies open to stores by address.
+    open: std::collections::HashSet<u64>,
 }
 
 /// Where the state stands.
@@ -125,7 +134,7 @@ enum Standing {
     /// Not asked for yet.
     Unmade,
     /// Made.
-    Made(State),
+    Made(Box<State>),
     /// Refused when first asked for, and never tried again.
     Refused,
 }
@@ -194,6 +203,7 @@ fn make(host: &Host) -> Option<State> {
         numbers: HashMap::new(),
         runs: Vec::new(),
         frame: u64::MAX,
+        open: std::collections::HashSet::new(),
     })
 }
 
@@ -234,13 +244,14 @@ fn map(state: &mut State, host: &Host, page: u64) -> Option<Arc<Copy>> {
     }
     let copy = super::table::find(host, address, PAGE)?;
     let number = number(state, &copy)?;
+    let value = (number + 1) | guard(state, &copy);
     let (start, length) = copy.range();
     let first = start.div_ceil(PAGE);
     let end = (start + length) / PAGE;
     for whole in first.max(LOWEST_PAGE)..end.min(ENTRIES) {
         if entry(state, whole) == 0 {
             let offset = u32::try_from(whole * PAGE - start).unwrap_or(0);
-            write_entry(state, whole, (number + 1) | READ_ONLY, offset);
+            write_entry(state, whole, value, offset);
         }
     }
     if entry(state, page) == 0
@@ -248,9 +259,67 @@ fn map(state: &mut State, host: &Host, page: u64) -> Option<Arc<Copy>> {
             .checked_sub(start)
             .and_then(|offset| u32::try_from(offset).ok())
     {
-        write_entry(state, page, (number + 1) | READ_ONLY, offset);
+        write_entry(state, page, value, offset);
     }
     Some(copy)
+}
+
+/// The bit `copy`'s entries carry: none for a window or a title buffer's
+/// copy open to stores by address, the read-only bit for any other.
+fn guard(state: &State, copy: &Copy) -> u32 {
+    if copy.is_window() || state.open.contains(&copy.serial()) {
+        0
+    } else {
+        READ_ONLY
+    }
+}
+
+/// Opens the title buffer holding title `address` to stores by address,
+/// spec 02 3.7.5 step 8.2 and 3.7.10: the copy of each page of it given a
+/// place, and a title buffer's copy written into every entry of its whole
+/// pages without the read-only bit; for a buffer of at most 256 KiB each
+/// part in its page's copy, a window's for a buffer smaller than its
+/// page, asked of `list` to be brought up to date at submission and
+/// declared written by shaders, so what is stored comes back. Nothing
+/// outside buffer objects, whose windows take stores already.
+fn open(state: &mut State, host: &Host, list: &mut HostList, address: u64) {
+    let Some((start, end, _)) = super::table::containing(address, 1) else {
+        return;
+    };
+    let back = end - start <= BACK;
+    let until = if back { end } else { address + 1 };
+    let mut page = if back { start } else { address } / PAGE;
+    while page * PAGE < until {
+        let Some(copy) = map(state, host, page) else {
+            return;
+        };
+        if !copy.is_window() && state.open.insert(copy.serial()) {
+            unlock(state, &copy);
+            tracing::debug!(target: "d3d12", start = format_args!("{start:#x}"), bytes = end - start, "a title buffer opened to stores by address");
+        }
+        if back {
+            let from = (page * PAGE).max(start);
+            let to = ((page + 1) * PAGE).min(end);
+            list.refresh(&copy, from, to - from);
+            super::back::declare(&copy, from, to - from);
+        }
+        page += 1;
+    }
+}
+
+/// Writes every entry of `copy`'s whole pages that names it without the
+/// read-only bit.
+fn unlock(state: &State, copy: &Copy) {
+    let Some(&number) = state.numbers.get(&copy.serial()) else {
+        return;
+    };
+    let (from, length) = copy.range();
+    for whole in from.div_ceil(PAGE).max(LOWEST_PAGE)..((from + length) / PAGE).min(ENTRIES) {
+        if entry(state, whole) & !READ_ONLY == number + 1 {
+            let offset = u32::try_from(whole * PAGE - from).unwrap_or(0);
+            write_entry(state, whole, number + 1, offset);
+        }
+    }
 }
 
 /// Gives places to the pages of `[address, address + length)` from the
@@ -399,7 +468,7 @@ pub fn ready(
 ) -> Option<Ready> {
     let mut held = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     if matches!(*held, Standing::Unmade) {
-        *held = make(host).map_or(Standing::Refused, Standing::Made);
+        *held = make(host).map_or(Standing::Refused, |state| Standing::Made(Box::new(state)));
     }
     let Standing::Made(state) = &mut *held else {
         return None;
@@ -407,6 +476,13 @@ pub fn ready(
     take_faults(state, host);
     let builds = inputs.used == Use::Builds;
     let reach = if builds { BUILD_REACH } else { READ_REACH };
+    if inputs.used != Use::Reads {
+        for &address in inputs.written {
+            if address >= LOWEST_PAGE * PAGE {
+                open(state, host, list, address);
+            }
+        }
+    }
     for constants in inputs.constants {
         for address in constant_addresses(constants, builds) {
             prepare(state, host, list, address, PAGE);

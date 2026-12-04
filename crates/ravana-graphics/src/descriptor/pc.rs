@@ -8,13 +8,14 @@
 //! have run.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ravana_core::switches::Number;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_COMPARISON_FUNC_NEVER,
-    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_NONE, D3D12_BUFFER_SRV_FLAG_RAW,
+    D3D12_COMPARISON_FUNC_NEVER, D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE,
     D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
     D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -24,7 +25,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_UNORDERED_ACCESS_VIEW_DESC, ID3D12DescriptorHeap, ID3D12Device,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_TYPELESS,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT,
 };
 
 use super::VIEWS;
@@ -37,8 +38,11 @@ use crate::host::Host;
 use crate::list::host::HostList;
 use crate::memory::factory::{self, Buffer, Kind};
 use crate::resource::copies::{self, Ask};
-use crate::resource::formats::{element, family, pc_format, typeless};
+use crate::resource::formats::{
+    ResourceDescription, element, family, linear, pc_format, read_format, typeless,
+};
 use crate::resource::objects::buffer_memory_at;
+use crate::resource::objects::description_at;
 use crate::resource::placed::placed_texture;
 
 /// The view limit at or above which a card is not capped.
@@ -238,6 +242,21 @@ pub struct PcHeap {
     /// slot in upload memory shaders read; none for samplers or when the
     /// host gave no memory.
     strides: Option<Buffer>,
+    /// What each slot's view keeps alive while the slot names it, spec 05
+    /// 2.8, in shards by slot.
+    held: Box<[Mutex<HashMap<u32, Held>>]>,
+}
+
+/// The shards a heap's held copies are kept in.
+const HELD_SHARDS: u32 = 64;
+
+/// What a PC slot's view keeps alive while the slot names it.
+#[derive(Debug, Clone)]
+pub enum Held {
+    /// A title texture's copy.
+    Texture(Arc<copies::PcTexture>),
+    /// A copy of title memory.
+    Memory(Arc<crate::memory::copy::Copy>),
 }
 
 impl PcHeap {
@@ -336,13 +355,44 @@ impl PcHeap {
         unsafe { std::ptr::with_exposed_provenance::<u32>(at).read_volatile() }
     }
 
+    /// Keeps `held` alive for as long as slot `slot` names it, letting go
+    /// of what the slot held before, spec 05 3.12 step 7.6; nothing kept
+    /// for none.
+    pub fn hold(&self, slot: u32, held: Option<Held>) {
+        let shard = usize::try_from(slot % HELD_SHARDS).unwrap_or(0);
+        let Some(map) = self.held.get(shard) else {
+            return;
+        };
+        let before = {
+            let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
+            match held {
+                Some(held) => map.insert(slot, held),
+                None => map.remove(&slot),
+            }
+        };
+        drop(before);
+    }
+
+    /// Whether slot `slot` keeps something alive.
+    pub fn holds(&self, slot: u32) -> bool {
+        let shard = usize::try_from(slot % HELD_SHARDS).unwrap_or(0);
+        self.held.get(shard).is_some_and(|map| {
+            map.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&slot)
+        })
+    }
+
     /// Gives back `count` scratch slots from heap slot `first`, as a list
-    /// that took them does once it has run; slots before the scratch are
-    /// left alone.
+    /// that took them does once it has run, letting go of what they held;
+    /// slots before the scratch are left alone.
     pub fn give_back(&self, first: u32, count: u32) {
         let Some(within) = first.checked_sub(self.sizing.mirrored) else {
             return;
         };
+        for slot in first..first.saturating_add(count) {
+            self.hold(slot, None);
+        }
         self.ring
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -418,7 +468,42 @@ pub fn make_heap(host: &Host, kind: u32, count: u32) -> Option<PcHeap> {
         } else {
             None
         },
+        held: (0..HELD_SHARDS)
+            .map(|_| Mutex::new(HashMap::new()))
+            .collect(),
     })
+}
+
+/// What the view `view` of a slot names, which the slot keeps alive while
+/// it shows the view: a texture's copy, or the copy of title memory a
+/// constant or buffer view reads, found as the view's maker found it.
+fn held_by(host: &Host, view: &TitleView) -> Option<Held> {
+    let memory = |address: u64, length: u64| {
+        crate::memory::table::find(host, address, length).map(Held::Memory)
+    };
+    match *view {
+        TitleView::Constant { address, size } => memory(address, u64::from(size.max(1))),
+        TitleView::Resource { resource, .. } | TitleView::Unordered { resource, .. } => {
+            match unsafe { buffer_memory_at(resource) } {
+                Some((address, width)) => memory(address, width),
+                None => unsafe { copies::copy_of(resource, Ask::Peek) }
+                    .map(|(copy, _)| Held::Texture(copy)),
+            }
+        }
+        TitleView::Placed { resource, view, .. } => {
+            let address = placed_address(&view);
+            if resource[0] == 1 {
+                memory(
+                    address,
+                    u64::from(resource[5]) << 32 | u64::from(resource[4]),
+                )
+            } else {
+                let object = placed_texture(address, &resource)?;
+                unsafe { copies::copy_of(object, Ask::Peek) }.map(|(copy, _)| Held::Texture(copy))
+            }
+        }
+        TitleView::PcSampler(_) | TitleView::ConsoleSampler(_) => None,
+    }
 }
 
 /// The integer formats of buffer views shaders read with their bits as
@@ -646,13 +731,34 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
         return;
     }
     let made = make_slot_at(host, pc, heap, slot, slot, for_draw);
+    let view = unsafe { view_at(handle) };
     if !made
         && !for_draw
-        && let Some(view) = unsafe { view_at(handle) }
+        && let Some(view) = &view
     {
-        super::waits::note_view(&view, handle);
+        super::waits::note_view(view, handle);
     }
     built.store(if made { key } else { 0 }, Ordering::Release);
+    for stale in crate::draw::heap_pass::slot_made(heap, slot, view.as_ref(), for_draw) {
+        null_slot(host, pc, stale);
+    }
+}
+
+/// Makes slot `slot` of `pc` the null of a texture view, its record and
+/// what it held let go, as a slot the heap pass found stale is made,
+/// spec 05 3.18.
+fn null_slot(host: &Host, pc: &PcHeap, slot: u32) {
+    let device = host.device();
+    let Some(staging) = staging_slot(device, pc.kind) else {
+        return;
+    };
+    null_texture_view(device, staging);
+    unsafe { device.CopyDescriptorsSimple(1, pc.cpu(slot), staging, pc.kind) };
+    if let Some(built) = pc.built.get(usize::try_from(slot).unwrap_or(usize::MAX)) {
+        built.store(0, Ordering::Release);
+    }
+    pc.set_stride(slot, 0);
+    pc.hold(slot, None);
 }
 
 /// Makes the view in title slot `title_slot` of `heap` into PC slot
@@ -691,6 +797,11 @@ pub fn make_slot_at(
     if pc.kind != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
         pc.set_stride(pc_slot, if made { stride_word(view.as_ref()) } else { 0 });
     }
+    let held = view
+        .as_ref()
+        .filter(|_| made)
+        .and_then(|view| held_by(host, view));
+    pc.hold(pc_slot, held);
     made
 }
 
@@ -708,9 +819,10 @@ pub unsafe fn constant_view(handle: usize) -> Option<(u64, u32)> {
 }
 
 /// The title address the view recorded at the title handle `handle`
-/// reads from: a constant view's address, a buffer view's first byte, its
-/// buffer's start and its first element's bytes, and a placed buffer
-/// view's address; none for other views or no record.
+/// reads from, spec 05 3.26.4: a constant view's address, a buffer view's
+/// first byte, its buffer's start and its first element's bytes, a placed
+/// buffer view's address, and an acceleration structure's from its words
+/// 4 and 5; none for other views or no record.
 ///
 /// # Safety
 ///
@@ -720,6 +832,12 @@ pub unsafe fn view_address(handle: usize) -> Option<u64> {
         TitleView::Constant { address, .. } => return Some(address),
         TitleView::Placed { resource, view, .. } if resource[0] == 1 => {
             return Some(placed_address(&view));
+        }
+        TitleView::Resource {
+            description: Some(words),
+            ..
+        } if words[1] == ACCELERATION_STRUCTURE => {
+            return Some(u64::from(words[5]) << 32 | u64::from(words[4]));
         }
         TitleView::Resource {
             resource,
@@ -738,6 +856,88 @@ pub unsafe fn view_address(handle: usize) -> Option<u64> {
     let (address, _) = unsafe { buffer_memory_at(resource) }?;
     let view = BufferView::of(&words, unordered);
     address.checked_add(view.first.checked_mul(view.element())?)
+}
+
+/// The view dimension of an acceleration structure.
+const ACCELERATION_STRUCTURE: u32 = 11;
+
+/// The one-descriptor heaps bound where a title heap is missing or has no
+/// PC heap, spec 03 and spec 05 3.26.2 step 2.
+#[derive(Debug)]
+struct Fallback([ID3D12DescriptorHeap; 2]);
+
+unsafe impl Send for Fallback {}
+
+unsafe impl Sync for Fallback {}
+
+/// The fallback heaps, views then samplers: a shader-visible view heap
+/// holding a null buffer view of 32-bit unsigned words and a sampler heap
+/// holding the point, clamped sampler; made at first use, none when the
+/// host refuses either.
+pub fn fallback_heaps(host: &Host) -> Option<&'static [ID3D12DescriptorHeap; 2]> {
+    static FALLBACK: OnceLock<Option<Fallback>> = OnceLock::new();
+    FALLBACK
+        .get_or_init(|| {
+            let device = host.device();
+            let heap = |kind| {
+                let description = D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                };
+                unsafe {
+                    device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&raw const description)
+                }
+                .ok()
+            };
+            let views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)?;
+            let samplers = heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)?;
+            let null = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: 1,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                    },
+                },
+            };
+            let at = unsafe { views.GetCPUDescriptorHandleForHeapStart() };
+            unsafe { device.CreateShaderResourceView(None, Some(&raw const null), at) };
+            plain_sampler(device, unsafe {
+                samplers.GetCPUDescriptorHandleForHeapStart()
+            });
+            Some(Fallback([views, samplers]))
+        })
+        .as_ref()
+        .map(|fallback| &fallback.0)
+}
+
+/// The PC heaps to bind for the title's view and sampler heaps `title`, 0
+/// for none, spec 05 3.26.2 step 2: each title heap's card side, made now
+/// if it has none, kept by `list` while it may run, and the fallback heap
+/// of its kind where there is no title heap or no card side; none when
+/// the host gives no fallback heaps.
+pub fn heaps_for(
+    host: &Host,
+    list: &mut HostList,
+    title: [usize; 2],
+) -> Option<[ID3D12DescriptorHeap; 2]> {
+    let [views, samplers] = fallback_heaps(host)?;
+    let mut bound = [views.clone(), samplers.clone()];
+    for heap in title.into_iter().filter(|&heap| heap != 0) {
+        let Some(pc) = (unsafe { super::heap::heap_of(heap) }) else {
+            continue;
+        };
+        let index = usize::from(pc.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        bound[index] = pc.heap().clone();
+        list.keep_heap(&pc);
+    }
+    Some(bound)
 }
 
 /// The states shaders read a texture's copy in: pixel and non-pixel
@@ -802,9 +1002,16 @@ fn read_placed(
         }
         return;
     }
-    if let Some(object) = placed_texture(address, resource) {
-        unsafe { read_resource(host, list, object, unordered) };
+    let Some(object) = placed_texture(address, resource) else {
+        return;
+    };
+    if unordered.is_none() && unsafe { crate::resource::alias::fill(host, list, object, address) } {
+        if let Some((copy, _)) = unsafe { copies::copy_of(object, Ask::Make) } {
+            list.want(&copy, SHADER_READ);
+        }
+        return;
     }
+    unsafe { read_resource(host, list, object, unordered) };
 }
 
 /// Makes the resource object at `resource` readable by the commands of
@@ -932,6 +1139,17 @@ fn null_of(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE, view: Option<
     } else {
         null_texture_view(device, at);
     }
+}
+
+/// Says once that a view of a copy in `copy` the PC would not take is
+/// left null, spec 05 3.14.6 rules 1, 2 and 7: an unordered view of a
+/// copy without unordered access, a shader view of one denied to shaders,
+/// a view in another family than the copy's, or a typeless one. False.
+fn unfit(copy: u32, asked: u32, unordered: bool) -> bool {
+    if !UNFIT_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(target: "d3d12", copy, asked, unordered, "a view the PC would not take of a texture's copy is left null");
+    }
+    false
 }
 
 /// Makes the PC descriptor of `view` at `at`: whether it was made.
@@ -1227,7 +1445,7 @@ fn make_constant_view(
     size: u32,
 ) -> bool {
     let bytes = size.clamp(1, MOST_CONSTANT).next_multiple_of(256);
-    let Some(copy) = crate::memory::table::find(host, address, u64::from(bytes)) else {
+    let Some(copy) = crate::memory::table::find(host, address, u64::from(size.max(1))) else {
         return false;
     };
     let Some(gpu) = copy.gpu_at(address) else {
@@ -1263,7 +1481,43 @@ fn texture_view(
     let Some((copy, _)) = (unsafe { copies::copy_of(resource, ask) }) else {
         return false;
     };
-    let Some(mut words) = description else {
+    let allowed = if unordered {
+        copy.flags() & copies::UNORDERED != 0
+    } else {
+        copy.flags() & copies::DENY_SHADER == 0
+    };
+    let title = unsafe { description_at(resource) };
+    let asked = description.map_or(0, |words| words[0]);
+    let asked = if asked == 0 {
+        title.map_or(0, |title| title.format)
+    } else {
+        asked
+    };
+    let format = view_format(copy.format(), asked).map(|format| {
+        if unordered {
+            linear(format)
+        } else {
+            read_format(format)
+        }
+    });
+    let words = match (allowed, format) {
+        (true, Some(format)) if !unreadable(format) => match description {
+            Some(mut words) => {
+                words[0] = format;
+                Some(words)
+            }
+            None if !typeless(copy.format()) => None,
+            None => {
+                let Some(words) = title.and_then(|title| undescribed(&title, format, unordered))
+                else {
+                    return unfit(copy.format(), asked, unordered);
+                };
+                Some(words)
+            }
+        },
+        _ => return unfit(copy.format(), asked, unordered),
+    };
+    let Some(words) = words else {
         if unordered {
             unsafe { device.CreateUnorderedAccessView(copy.texture(), None, None, at) };
         } else {
@@ -1271,10 +1525,6 @@ fn texture_view(
         }
         return true;
     };
-    let Some(format) = view_format(copy.format(), words[0]) else {
-        return false;
-    };
-    words[0] = format;
     if unordered {
         let view: D3D12_UNORDERED_ACCESS_VIEW_DESC = unsafe { std::mem::transmute(words) };
         let described = Some(&raw const view);
@@ -1293,13 +1543,82 @@ fn texture_view(
 /// another family.
 pub fn view_format(copy: u32, asked: u32) -> Option<u32> {
     let asked = pc_format(asked);
-    if asked == 0 || asked == copy {
+    if asked == 0 {
+        return (!typeless(copy)).then_some(copy);
+    }
+    let asked = if family(asked) == family(copy) {
+        asked
+    } else {
+        stood_in(asked)
+    };
+    if asked == copy {
         return Some(copy);
     }
     if family(asked) != family(copy) {
         return None;
     }
-    Some(if family(copy) == copy { asked } else { copy })
+    Some(if typeless(copy) { asked } else { copy })
+}
+
+/// The format a copy stands in with for `format`, spec 05 3.14.6 rule 6:
+/// R8G8B8A8 for the two 16-bit formats, 16-bit float RGBA for R9G9B9E5;
+/// any other format is its own.
+const fn stood_in(format: u32) -> u32 {
+    match format {
+        86 | 115 => 28,
+        67 => 10,
+        other => other,
+    }
+}
+
+/// Whether no view can read `format`: a typeless format, save the four
+/// that read one plane of a depth format.
+const fn unreadable(format: u32) -> bool {
+    typeless(format) && !matches!(format, 21 | 22 | 46 | 47)
+}
+
+/// Whether a view refused for not fitting the PC was said.
+static UNFIT_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The description of an undescribed view of the title texture
+/// `title`, in `format`: its dimension, every level from the first and
+/// every slice of a shader-resource view, level 0 and every slice of an
+/// unordered one; none for a texture of no dimension a view takes.
+fn undescribed(title: &ResourceDescription, format: u32, unordered: bool) -> Option<[u32; 10]> {
+    let slices = u32::from(title.depth_or_array.max(1));
+    let multisampled = title.samples > 1;
+    let dimension = match (title.dimension, slices > 1, multisampled) {
+        (2, false, _) => 2,
+        (2, true, _) => 3,
+        (3, false, false) => 4,
+        (3, true, false) => 5,
+        (3, false, true) if !unordered => 6,
+        (3, true, true) if !unordered => 7,
+        (4, _, false) => 8,
+        _ => return None,
+    };
+    let mut words = [0_u32; 10];
+    words[0] = format;
+    words[1] = dimension;
+    if unordered {
+        match dimension {
+            3 | 5 => words[4] = slices,
+            8 => words[4] = u32::MAX,
+            _ => {}
+        }
+    } else {
+        words[2] = IDENTITY;
+        match dimension {
+            6 => {}
+            7 => words[5] = slices,
+            3 | 5 => {
+                words[5] = u32::MAX;
+                words[7] = slices;
+            }
+            _ => words[5] = u32::MAX,
+        }
+    }
+    Some(words)
 }
 
 /// Makes at `at` the sampler of the PC's description `words`.

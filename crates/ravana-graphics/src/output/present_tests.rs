@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RENDER_TARGET_VIEW_DESC,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RTV_DIMENSION_TEXTURE2D,
     ID3D12DescriptorHeap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -282,7 +283,12 @@ fn start_screen_target(host: &Host, address: u64, size: (u32, u32)) -> usize {
         unsafe { host.device().CreateDescriptorHeap(&raw const views) }.unwrap();
     let view = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
     let device = host.device();
-    unsafe { device.CreateRenderTargetView(copy.texture(), None, view) };
+    let described = D3D12_RENDER_TARGET_VIEW_DESC {
+        Format: DXGI_FORMAT(28),
+        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    unsafe { device.CreateRenderTargetView(copy.texture(), Some(&raw const described), view) };
     let mut list = HostList::fresh(host).unwrap();
     list.want(&copy, 0x4);
     let band = i32::try_from(size.1 * 93 / 100).unwrap();

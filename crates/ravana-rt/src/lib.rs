@@ -184,7 +184,7 @@ fn mount_drives() {
 
 /// Starts logging to the file the launcher named, if any, and to the
 /// launcher's live panel through the pipe it handed down, else to the
-/// console.
+/// console, in colour when the launcher asks.
 fn init_logging() {
     let start = Instant::now();
     let file = std::env::var_os("RAVANA_LOG_FILE").map(std::path::PathBuf::from);
@@ -201,6 +201,7 @@ fn init_logging() {
         default_filter: "info",
         file: file.as_deref(),
         lines,
+        colour: ravana_core::logging::colour_asked(),
         start,
     });
 }

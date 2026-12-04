@@ -211,6 +211,34 @@ pub const fn pc_format(format: u32) -> u32 {
     }
 }
 
+/// The format shaders read a depth format's depth in: R24 with X8 for the
+/// 24-bit depth family, R32 float with X8X24 for the 32-bit with stencil,
+/// R32 float and R16 unsigned for the others; any other format is its own.
+pub const fn read_format(format: u32) -> u32 {
+    match format {
+        44 | 45 => 46,
+        19 | 20 => 21,
+        39 | 40 => 41,
+        53 | 55 => 56,
+        other => other,
+    }
+}
+
+/// The linear format of an sRGB one, as unordered views need; any other
+/// format is its own.
+pub const fn linear(format: u32) -> u32 {
+    match format {
+        29 => 28,
+        91 => 87,
+        93 => 88,
+        72 => 71,
+        75 => 74,
+        78 => 77,
+        99 => 98,
+        other => other,
+    }
+}
+
 /// Whether `format` is typeless: a family's head, or one of the formats
 /// that read one plane of a typeless depth format.
 pub const fn typeless(format: u32) -> bool {

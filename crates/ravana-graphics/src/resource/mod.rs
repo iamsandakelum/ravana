@@ -7,10 +7,12 @@
 
 use std::ffi::c_void;
 
+pub mod alias;
 pub mod copies;
 pub mod formats;
 pub mod objects;
 pub mod placed;
+pub mod room;
 pub mod sizes;
 pub mod targets;
 
