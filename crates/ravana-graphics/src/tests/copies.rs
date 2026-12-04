@@ -649,3 +649,76 @@ fn copies_wait_for_room() {
     }
     drop((filled_memory, target_memory, memory));
 }
+
+/// Spec 07 3.13's staging budget with values of our own: by the card's
+/// line, 96 MiB up to 6 GiB, 192 MiB to 12 GiB and when unknown, 256 MiB
+/// over 12 GiB and 384 MiB from 20 GiB, at most 128 MiB with limited host
+/// RAM. A window lets the first upload through whatever it costs, then
+/// others while both its bytes and its time stay under the budget; a new
+/// frame, or 33 ms on, begins a new window.
+#[test]
+fn staging_budget() {
+    use crate::resource::copies::{Spent, stage_bytes};
+    let gib = 1_u64 << 30;
+    let mib = 1_u64 << 20;
+    assert_eq!(stage_bytes(0, false), 192 * mib);
+    assert_eq!(stage_bytes(6 * gib, false), 96 * mib);
+    assert_eq!(stage_bytes(8 * gib, false), 192 * mib);
+    assert_eq!(stage_bytes(13 * gib, false), 256 * mib);
+    assert_eq!(stage_bytes(20 * gib, false), 384 * mib);
+    assert_eq!(stage_bytes(8 * gib, true), 128 * mib);
+    assert_eq!(stage_bytes(4 * gib, true), 96 * mib);
+    let budget = (100, 1_000);
+    let mut spent = Spent::new();
+    assert!(spent.allows(1, 0, budget));
+    spent.spend(1, 0, (150, 10));
+    assert!(!spent.allows(1, 5, budget));
+    assert!(spent.allows(2, 5, budget));
+    assert!(spent.allows(1, 33, budget));
+    spent.spend(1, 40, (10, 10));
+    assert!(spent.allows(1, 41, budget));
+    spent.spend(1, 41, (10, 2_000));
+    assert!(!spent.allows(1, 42, budget));
+}
+
+/// On the card: an upload carried over from a submission whose staging
+/// budget ran out is staged by the next submission's first lead-in, with
+/// no list of that submission asking for it; its copy, not shown before,
+/// is filled and shown once that submission has run, which it names as
+/// the one that ran its first upload.
+#[test]
+fn carried_uploads_run_next() {
+    use crate::resource::copies::{carried, carry, shown_yet};
+    let _turn = super::host::CARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ravana_sys::probe::install();
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let (memory, texture) = placed_square(0);
+    let mut asking = HostList::fresh(host).unwrap();
+    assert!(unsafe { ask_upload(&mut asking, texture.expose_provenance()) });
+    let upload = asking.uploads()[0].clone();
+    let copy = Arc::clone(&upload.copy);
+    drop(carried());
+    carry(&upload);
+    drop(asking);
+    assert!(!copy.filled() && !shown_yet(&copy) && copy.uploaded_in() == 0);
+    let mut list = HostList::fresh(host).unwrap();
+    assert!(list.close().is_ok());
+    Run {
+        sides: vec![Side {
+            host: list,
+            uploads: Vec::new(),
+        }],
+        order: vec![0],
+    }
+    .run(host);
+    assert!(carried().is_empty());
+    assert!(copy.filled() && copy.uploaded_in() != 0 && shown_yet(&copy));
+    drop((copy, upload));
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(texture, 0x10) };
+    assert_eq!(unsafe { release(texture) }, 0);
+    drop(memory);
+}

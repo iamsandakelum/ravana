@@ -34,7 +34,7 @@ static WAITING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Held by the one thread releasing.
 static RELEASER: Mutex<()> = Mutex::new(());
 
-/// Passes forced so far, for the one warning.
+/// Waits passed by force so far, for the warnings.
 static FORCED: AtomicU32 = AtomicU32::new(0);
 
 /// A reference to a fence, taken while an item holds it and given back
@@ -189,9 +189,8 @@ pub fn release(forced: bool) {
             let mut held = queue.held.lock().unwrap_or_else(PoisonError::into_inner);
             while held.first().is_some_and(|item| item.ready(forced)) {
                 let item = held.remove(0);
-                let waited = matches!(item, Held::Wait { .. } | Held::Memory(_));
-                if forced && waited && FORCED.fetch_add(1, Ordering::Relaxed) == 0 {
-                    tracing::warn!(target: "d3d12", "a queue still stood at a wait at a present and runs on");
+                if forced && !item.ready(false) {
+                    forced_past(&item);
                 }
                 item.finish();
                 moved = true;
@@ -203,5 +202,25 @@ pub fn release(forced: bool) {
         if !moved {
             return;
         }
+    }
+}
+
+/// Says that the wait `item` was passed by force at a present, the first
+/// 16 times and then at powers of two: for a fence, the value it wanted
+/// and the one it had reached, as a signal nobody submitted leaves them.
+fn forced_past(item: &Held) {
+    let forced = FORCED.fetch_add(1, Ordering::Relaxed) + 1;
+    if forced > 16 && !forced.is_power_of_two() {
+        return;
+    }
+    match item {
+        Held::Wait { fence, value } => {
+            let reached = unsafe { fence::value(fence.at()) };
+            tracing::warn!(target: "d3d12", forced, wanted = value, reached, "a queue's wait for a fence value nobody has signalled was passed by force at a present");
+        }
+        Held::Memory(_) => {
+            tracing::warn!(target: "d3d12", forced, "a queue's wait for a value in memory was passed by force at a present");
+        }
+        Held::Run(_) | Held::Signal { .. } => {}
     }
 }

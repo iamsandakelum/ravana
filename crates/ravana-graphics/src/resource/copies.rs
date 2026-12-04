@@ -99,6 +99,9 @@ pub struct PcTexture {
     written: AtomicBool,
     /// Uploads recorded into it.
     uploads: AtomicU32,
+    /// The host submission, by the value the card finished at, that ran its
+    /// first upload; 0 before.
+    uploaded_in: AtomicU64,
     /// Its host resource flags.
     flags: u32,
     /// When it was last asked for, in the sweep's milliseconds.
@@ -233,6 +236,20 @@ impl PcTexture {
     /// Uploads recorded into it so far.
     pub fn uploads(&self) -> u32 {
         self.uploads.load(Ordering::Relaxed)
+    }
+
+    /// The host submission that ran its first upload, by the value the card
+    /// finished at; 0 before it ran.
+    pub fn uploaded_in(&self) -> u64 {
+        self.uploaded_in.load(Ordering::Acquire)
+    }
+
+    /// Notes its first upload run by the submission the card finished at
+    /// `value`; later uploads leave the note as it is.
+    pub fn note_uploaded(&self, value: u64) {
+        let _ =
+            self.uploaded_in
+                .compare_exchange(0, value.max(1), Ordering::AcqRel, Ordering::Acquire);
     }
 
     /// Whether it was made in place of a copy with fewer levels and its
@@ -610,6 +627,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             digest: AtomicU64::new(0),
             written: AtomicBool::new(false),
             uploads: AtomicU32::new(0),
+            uploaded_in: AtomicU64::new(0),
             flags: host_flags(state.description().flags),
             used: AtomicU64::new(0),
             used_frame: AtomicU64::new(0),
@@ -841,6 +859,7 @@ fn twin_of(host: &Host, description: &ResourceDescription) -> Option<Arc<PcTextu
         digest: AtomicU64::new(0),
         written: AtomicBool::new(true),
         uploads: AtomicU32::new(0),
+        uploaded_in: AtomicU64::new(0),
         flags: UNORDERED,
         used: AtomicU64::new(0),
         used_frame: AtomicU64::new(0),
@@ -1374,6 +1393,170 @@ pub fn record_staged(list: &mut HostList, copy: &PcTexture, staged: Staged) {
     copy.digest.store(staged.digest, Ordering::Release);
     copy.uploads.fetch_add(1, Ordering::Relaxed);
     list.hold_pooled(staged.buffer);
+}
+
+/// `RAVANA_UPLOAD_STAGE_MB`: the bytes uploads may stage in a window, in
+/// MiB.
+static STAGE_MB: ravana_core::switches::Number =
+    ravana_core::switches::Number::new("RAVANA_UPLOAD_STAGE_MB");
+
+/// `RAVANA_UPLOAD_STAGE_MS`: the time uploads may take staging in a
+/// window, in milliseconds; 8 unless set.
+static STAGE_MS: ravana_core::switches::Number =
+    ravana_core::switches::Number::new("RAVANA_UPLOAD_STAGE_MS");
+
+/// The longest a staging window lasts, in milliseconds, for a title that
+/// presents no frames.
+const WINDOW_MS: u64 = 33;
+
+/// What staging spent: the frame and the moment its window began, and the
+/// bytes and microseconds spent in it.
+static SPENT: Mutex<Spent> = Mutex::new(Spent::new());
+
+/// What staging spent in a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spent {
+    /// The frame the window is in.
+    frame: u64,
+    /// When it began, in the sweep's milliseconds.
+    began: u64,
+    /// The bytes staged in it.
+    bytes: u64,
+    /// The microseconds staging took in it.
+    micros: u64,
+}
+
+impl Spent {
+    /// Nothing spent.
+    pub const fn new() -> Self {
+        Self {
+            frame: 0,
+            began: 0,
+            bytes: 0,
+            micros: 0,
+        }
+    }
+
+    /// Whether another upload may be staged in frame `frame` at `now`
+    /// milliseconds within `bytes` and `micros` a window: always as a new
+    /// window begins, at a new frame or 33 ms on, and while nothing was
+    /// staged in it; else while both stay under.
+    pub const fn allows(&self, frame: u64, now: u64, (bytes, micros): (u64, u64)) -> bool {
+        self.frame != frame
+            || now >= self.began + WINDOW_MS
+            || self.bytes == 0
+            || (self.bytes < bytes && self.micros < micros)
+    }
+
+    /// Counts `bytes` staged in `micros` in frame `frame` at `now`
+    /// milliseconds, a new window begun when [`Spent::allows`] says one
+    /// begins.
+    pub const fn spend(&mut self, frame: u64, now: u64, (bytes, micros): (u64, u64)) {
+        if self.frame != frame || now >= self.began + WINDOW_MS {
+            *self = Self {
+                frame,
+                began: now,
+                bytes: 0,
+                micros: 0,
+            };
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.micros = self.micros.saturating_add(micros);
+    }
+}
+
+impl Default for Spent {
+    /// Nothing spent.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The bytes uploads may stage in a window, spec 07 3.13's texture budget:
+/// `RAVANA_UPLOAD_STAGE_MB` when set; else by the card's `line`, 96 MiB
+/// up to 6 GiB, 384 MiB from 20 GiB, 256 MiB over 12 GiB, and 192 MiB
+/// otherwise or with none known; at most 128 MiB with limited host RAM.
+pub fn stage_bytes(line: u64, limited: bool) -> u64 {
+    if let Some(mib) = STAGE_MB.get() {
+        return u64::try_from(mib.max(1)).unwrap_or(1) << 20;
+    }
+    let mib: u64 = match line {
+        0 => 192,
+        line if line <= 6 << 30 => 96,
+        line if line >= 20 << 30 => 384,
+        line if line > 12 << 30 => 256,
+        _ => 192,
+    };
+    let mib = if limited { mib.min(128) } else { mib };
+    mib << 20
+}
+
+/// The bytes and microseconds uploads may stage in a window.
+fn stage_budget() -> (u64, u64) {
+    let line = super::room::accounts()[0].1;
+    let millis = STAGE_MS.get().unwrap_or(8).max(1);
+    (
+        stage_bytes(line, super::room::limited_ram()),
+        u64::try_from(millis).unwrap_or(8) * 1_000,
+    )
+}
+
+/// Whether another upload may be staged now, as [`Spent::allows`] says
+/// for this frame and the staging budget.
+pub fn may_stage() -> bool {
+    let frame = crate::queue::presents();
+    let now = super::room::now_ms();
+    SPENT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .allows(frame, now, stage_budget())
+}
+
+/// Counts `bytes` staged in `took`.
+pub fn spend(bytes: u64, took: std::time::Duration) {
+    let frame = crate::queue::presents();
+    let now = super::room::now_ms();
+    let micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+    SPENT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .spend(frame, now, (bytes, micros));
+}
+
+/// Uploads left for a later submission, oldest first.
+static CARRIED: Mutex<Vec<Upload>> = Mutex::new(Vec::new());
+
+/// The most uploads left for later: beyond them an upload waits for its
+/// next asking.
+const MOST_CARRIED: usize = 4_096;
+
+/// Leaves `upload` for a later submission, once for its copy, while fewer
+/// than 4,096 wait.
+pub fn carry(upload: &Upload) {
+    let mut carried = CARRIED.lock().unwrap_or_else(PoisonError::into_inner);
+    if carried.len() < MOST_CARRIED
+        && !carried
+            .iter()
+            .any(|kept| Arc::ptr_eq(&kept.copy, &upload.copy))
+    {
+        carried.push(upload.clone());
+    }
+}
+
+/// The uploads left for a later submission, taken for this one.
+pub fn carried() -> Vec<Upload> {
+    std::mem::take(&mut *CARRIED.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Whether views may show `copy` itself: always one the card renders,
+/// holds depth in or writes, or one it wrote; a game-filled one once the
+/// submission that ran its first upload has finished.
+pub fn shown_yet(copy: &PcTexture) -> bool {
+    if copy.flags & (RENDER_TARGET | DEPTH_STENCIL | UNORDERED) != 0 || copy.is_written() {
+        return true;
+    }
+    let at = copy.uploaded_in();
+    at != 0 && crate::host::made().is_some_and(|host| host.finished() >= at)
 }
 
 /// Whether `copy` wants title memory `[from, to)` uploaded, asked of the

@@ -127,6 +127,24 @@ pub const fn short_after(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// `RAVANA_RESIDENCY_LIMITED`: 1 or 0 forces limited host RAM on or off.
+static LIMITED: ravana_core::switches::Text =
+    ravana_core::switches::Text::new("RAVANA_RESIDENCY_LIMITED");
+
+/// The most physical memory a PC with limited host RAM has: 32 GiB.
+const LIMITED_RAM: u64 = 32 << 30;
+
+/// Whether the PC has limited host RAM, spec 07 3.13: as
+/// `RAVANA_RESIDENCY_LIMITED` forces it, else 32 GiB of physical memory
+/// or less.
+pub fn limited_ram() -> bool {
+    match LIMITED.get() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => ravana_sys::memory::status().is_ok_and(|status| status.total_physical <= LIMITED_RAM),
+    }
+}
+
 /// Takes `bytes` of the card's memory for a copy that may wait: whether
 /// they fit under its line, or no line is known.
 pub fn take_card(bytes: u64) -> bool {
