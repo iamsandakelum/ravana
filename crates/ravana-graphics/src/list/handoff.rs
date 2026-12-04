@@ -54,6 +54,9 @@ impl Run {
     /// it then.
     pub fn run(self, host: &Host) {
         let plan = crate::memory::back::before(host);
+        for side in &self.sides {
+            side.host.submitting();
+        }
         let mut leads = Vec::new();
         let mut lists = Vec::new();
         for side in self.order.iter().filter_map(|&index| self.sides.get(index)) {

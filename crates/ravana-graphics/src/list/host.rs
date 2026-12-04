@@ -81,6 +81,9 @@ pub struct HostList {
     /// Scratch descriptor slots its commands read, as (heap, first slot,
     /// count), given back once it has run.
     slots: Vec<(Arc<PcHeap>, u32, u32)>,
+    /// What its indirect executions' clamps keep: budget and scratch
+    /// (spec 06 2.6).
+    pub indirect: crate::draw::clamp::ListIndirect,
 }
 
 /// A copy a PC list moves.
@@ -123,6 +126,7 @@ impl HostList {
             held: Vec::new(),
             states: Vec::new(),
             slots: Vec::new(),
+            indirect: crate::draw::clamp::ListIndirect::default(),
         })
     }
 
@@ -232,6 +236,7 @@ impl HostList {
     /// [`GraphicsError::Call`] when a command recorded into it was invalid.
     pub fn close(&mut self) -> Result<(), GraphicsError> {
         self.left_open = (0, 0);
+        self.indirect.close(&self.list);
         self.open = false;
         check("Close", unsafe { self.list.Close() })
     }
@@ -279,6 +284,12 @@ impl HostList {
     /// The list's newest interface, when the driver has it.
     pub fn newest(&self) -> Option<&ID3D12GraphicsCommandList6> {
         self.newest.as_ref()
+    }
+
+    /// Takes the indirect budget's words its last run left, as it is
+    /// submitted again.
+    pub fn submitting(&self) -> [u32; 5] {
+        self.indirect.submitting()
     }
 
     /// The list as the queue takes it.

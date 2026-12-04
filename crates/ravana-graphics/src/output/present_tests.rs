@@ -1,0 +1,176 @@
+//! The presenter on the card: a swap chain made in a window at its client
+//! size, resized when the window or the picture's format changes, and a
+//! picture of no format the flip model shows left unshown.
+
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+    WINDOW_EX_STYLE, WS_POPUP,
+};
+use windows::core::w;
+
+use super::draw::Shown;
+use super::present::{self, InterfacePlane, Picture};
+use crate::host::Host;
+use crate::queue::Present;
+
+/// One presenter test at a time on the card.
+static TURN: Mutex<()> = Mutex::new(());
+
+/// A hidden borderless window of `size`, its client area the same size,
+/// as an address.
+fn window(size: (u32, u32)) -> usize {
+    let made = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("Ravana presenter test"),
+            WS_POPUP,
+            0,
+            0,
+            i32::try_from(size.0).unwrap(),
+            i32::try_from(size.1).unwrap(),
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    made.0.expose_provenance()
+}
+
+/// Gives the window at `address` the size `size`.
+fn resize(address: usize, size: (u32, u32)) {
+    let handle = HWND(std::ptr::with_exposed_provenance_mut(address));
+    unsafe {
+        SetWindowPos(
+            handle,
+            None,
+            0,
+            0,
+            i32::try_from(size.0).unwrap(),
+            i32::try_from(size.1).unwrap(),
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    }
+    .unwrap();
+}
+
+/// A picture of `size` in `format` on `host`, readable by shaders.
+fn picture(host: &Host, size: (u32, u32), format: u32) -> Picture {
+    let properties = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let description = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size.0),
+        Height: size.1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT(i32::try_from(format).unwrap()),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    unsafe {
+        host.device().CreateCommittedResource(
+            &raw const properties,
+            D3D12_HEAP_FLAG_NONE,
+            &raw const description,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            None,
+            &raw mut made,
+        )
+    }
+    .unwrap();
+    Picture {
+        shown: Shown {
+            resource: made.unwrap(),
+            state: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            size,
+        },
+        format,
+        view: Some(format),
+        overlay: None,
+        frame: None,
+    }
+}
+
+/// Spec 04 3.11.2 and 3.11.3 on the card: the first present makes the
+/// swap chain at the window's client size in the picture's family, and the
+/// logo's look finds a black picture is not the start screen; a larger
+/// window resizes it, and so does a picture of another family, and one
+/// with an interface plane, shown in bytes; a picture of a format no back
+/// buffer shows is not shown and changes nothing, nor is any picture while
+/// the window has no client area, as when minimised, until it has one.
+#[test]
+fn presents_into_the_window() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let shown = window((64, 48));
+    present::use_window(shown);
+    let bytes = picture(host, (64, 48), 28);
+    assert!(present::show(&bytes));
+    assert_eq!(present::chain(), Some((64, 48, 28)));
+    let looking = Instant::now();
+    while present::logo_found().is_none() && looking.elapsed() < Duration::from_secs(10) {
+        assert!(present::show(&bytes));
+    }
+    assert_eq!(present::logo_found(), Some(false));
+    resize(shown, (80, 60));
+    assert!(present::show(&bytes));
+    assert_eq!(present::chain(), Some((80, 60, 28)));
+    let ten_bits = picture(host, (64, 48), 24);
+    assert!(present::show(&ten_bits));
+    assert_eq!(present::chain(), Some((80, 60, 24)));
+    let interface = picture(host, (64, 48), 87);
+    let two_planes = Picture {
+        overlay: Some(InterfacePlane {
+            shown: interface.shown,
+            view: interface.view,
+        }),
+        ..ten_bits
+    };
+    assert!(present::show(&two_planes));
+    assert_eq!(present::chain(), Some((80, 60, 28)));
+    let floats = picture(host, (64, 48), 2);
+    assert!(!present::show(&floats));
+    assert_eq!(present::chain(), Some((80, 60, 28)));
+    resize(shown, (0, 0));
+    assert!(!present::show(&bytes));
+    assert_eq!(present::chain(), Some((80, 60, 28)));
+    resize(shown, (80, 60));
+    assert!(present::show(&bytes));
+    assert_eq!(present::chain(), Some((80, 60, 28)));
+    let handle = HWND(std::ptr::with_exposed_provenance_mut(shown));
+    unsafe { DestroyWindow(handle) }.unwrap();
+}
+
+/// Spec 04 3.11.1: until the title's resources have PC copies a present
+/// from the hook is shown nothing, with a base or without.
+#[test]
+fn shows_no_present_without_pc_copies() {
+    let given = Present {
+        frame: 1,
+        base: None,
+        overlay: None,
+        parameters: 0,
+    };
+    assert!(!present::show_present(&given));
+    assert!(!present::show_present(&Present { frame: 2, ..given }));
+}

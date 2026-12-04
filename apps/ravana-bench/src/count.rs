@@ -409,7 +409,7 @@ fn placements(
                 None => {
                     let _ = writeln!(
                         *out,
-                        "  {:>3} {digest} {name}: not among the containers the spec logs name",
+                        "  {:>3} {digest} {name}: not translated here, or not named by the spec logs",
                         rank + 1
                     );
                 }
