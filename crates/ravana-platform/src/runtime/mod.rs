@@ -17,6 +17,7 @@ pub mod calls;
 pub mod display;
 pub mod networking;
 pub mod package;
+pub mod saves;
 pub mod speech;
 pub mod storage;
 pub mod store;
@@ -79,6 +80,7 @@ static AREAS: &[&[Interface]] = &[
     user::INTERFACES,
     package::INTERFACES,
     storage::INTERFACES,
+    saves::INTERFACES,
     display::INTERFACES,
     networking::INTERFACES,
     speech::INTERFACES,
@@ -157,7 +159,8 @@ pub unsafe fn put_text(text: &str, size: usize, buffer: *mut u8, used: *mut usiz
     S_OK
 }
 
-/// Writes `value` through the game's `out`; `E_POINTER` when it is null.
+/// Writes `value` through the game's `out`; `E_INVALIDARG` when it is
+/// null.
 ///
 /// # Safety
 ///
@@ -222,7 +225,6 @@ impl<T> Handles<T> {
     }
 
     /// The object behind `handle`, while the game holds it.
-    #[cfg(test)]
     pub(crate) fn get(&self, handle: *const c_void) -> Option<Arc<T>> {
         self.objects
             .lock()

@@ -30,9 +30,26 @@ static PROFILE: u8 = 0;
 /// The identity of text entries.
 static TEXT_ENTRY: u8 = 0;
 
+/// `XGameUiTextEntryInputScope::Password`.
+const PASSWORD: u32 = 31;
+
+/// The most characters a text entry takes.
+const LONGEST: u32 = 1_024;
+
+/// How many characters a text entry of input scope `scope` asked for at
+/// most `longest` takes, as the console applies it: 1,024 for 0 or a
+/// password, else the asked number up to 1,024.
+fn limit(scope: u32, longest: u32) -> usize {
+    let limit = if longest == 0 || scope == PASSWORD {
+        LONGEST
+    } else {
+        longest.min(LONGEST)
+    };
+    usize::try_from(limit).unwrap_or(usize::MAX)
+}
+
 /// `text`, at most `limit` characters, with its NUL.
-fn entered(text: &str, limit: u32) -> Payload {
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+fn entered(text: &str, limit: usize) -> Payload {
     let mut kept: Vec<u8> = text.chars().take(limit).collect::<String>().into_bytes();
     kept.push(0);
     calls::bytes(&kept)
@@ -69,7 +86,7 @@ unsafe extern "system" fn text_entry_async(
     title: *const c_char,
     _description: *const c_char,
     suggestion: *const c_char,
-    _scope: u32,
+    scope: u32,
     longest: u32,
 ) -> i32 {
     let title = unsafe { text(title) }.unwrap_or_default();
@@ -78,7 +95,7 @@ unsafe extern "system" fn text_entry_async(
     calls::finish(
         block,
         identity(&TEXT_ENTRY),
-        Ok(entered(&suggestion, longest)),
+        Ok(entered(&suggestion, limit(scope, longest))),
     )
 }
 
@@ -168,8 +185,25 @@ pub(super) static INTERFACES: &[Interface] = &[(PROVIDER, IID, &OBJECT)];
 #[cfg(test)]
 mod tests {
     use super::super::calls::AsyncBlock;
-    use super::{text_entry_async, text_entry_result, text_entry_size};
+    use super::{entered, limit, text_entry_async, text_entry_result, text_entry_size};
     use crate::com::S_OK;
+
+    /// Case 8.6.10, limits: characters are counted, not bytes, and the
+    /// most a text entry takes is 1,024 for none or a password, else the
+    /// asked number up to 1,024.
+    #[test]
+    fn text_entry_limits() {
+        let cut = entered("étés", 3);
+        let bytes: Vec<u8> = cut
+            .iter()
+            .map(|byte| unsafe { byte.assume_init() })
+            .collect();
+        assert_eq!(bytes, "été\0".as_bytes());
+        assert_eq!(limit(0, 0), 1_024);
+        assert_eq!(limit(0, 5_000), 1_024);
+        assert_eq!(limit(0, 16), 16);
+        assert_eq!(limit(31, 8), 1_024);
+    }
 
     /// The suggestion comes back as typed, cut to the longest allowed.
     #[test]
