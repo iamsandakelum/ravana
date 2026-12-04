@@ -1,28 +1,62 @@
-//! The pieces Ravana's live console panels are drawn with: the frame, rows
-//! of coloured text cut or padded to a width, bars, the glyph sets console
-//! fonts have, number formats, and the escape text that draws a panel over
-//! its last frame.
+//! The pieces Ravana's console views are drawn with: the frame, the rows
+//! every view shares, coloured text cut, padded or wrapped to a width, bars,
+//! the glyph sets console fonts have, number formats, the surface a view is
+//! drawn on, and the escape text that draws a live panel over its last
+//! frame.
 
+use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::time::Duration;
 
+/// The narrowest frame drawn; narrower consoles get the compact form.
+pub const NARROWEST: usize = 64;
+
+/// The widest frame drawn.
+pub const WIDEST: usize = 104;
+
+/// The rows a live panel needs at the least, its frame and the row under
+/// it included; lower consoles get the compact form.
+pub const LOWEST: usize = 18;
+
+/// The columns of a status row besides its graphic.
+pub const ROW_FIXED: usize = 54;
+
+/// The columns of a status row's mark and name.
+pub const NAME: usize = 14;
+
+/// The columns of a header row's label.
+pub const LABEL: usize = 10;
+
+/// Ravana and its version, as every title row begins.
+pub const BRAND: &str = concat!("RAVANA ", env!("CARGO_PKG_VERSION"));
+
+/// The columns of a timed row's field, such as a clock or a count.
+pub(crate) const FIELD: usize = 5;
+
+/// The columns of a status row's name.
+pub(crate) const NAME_TEXT: usize = 11;
+
+/// The quiet dot between facts on one line, which wrapping keeps at the
+/// end of a line.
+const SEPARATOR: char = '·';
+
 /// The mark of something waiting to start.
-pub const WAITING: char = '·';
+pub(crate) const WAITING: char = '·';
 
 /// The mark of something done well.
-pub const DONE: char = '√';
+pub(crate) const DONE: char = '√';
 
 /// The mark of something under way.
-pub const RUNNING: char = '●';
+pub(crate) const RUNNING: char = '●';
 
 /// The mark of a plain piece of news.
-pub const INFO: char = '»';
+pub(crate) const INFO: char = '»';
 
 /// The mark of a warning.
-pub const WARNING: char = '!';
+pub(crate) const WARNING: char = '!';
 
 /// The mark of a failure.
-pub const FAILED: char = '×';
+pub(crate) const FAILED: char = '×';
 
 /// The frames of a spinner: a dot that swells and shrinks.
 pub const SPINNER: [char; 4] = ['·', '•', '●', '•'];
@@ -70,6 +104,31 @@ const BOX_EVERYWHERE: &str = "─│┌┐└┘├┤┬┴┼═║╒╓╔�
 
 /// The block elements every console font has.
 const BLOCKS: &str = "▀▄█▌▐░▒▓";
+
+/// What the ASCII set draws in place of the lines and marks views draw;
+/// the other box drawing, corners and joins, becomes a plus, and any other
+/// glyph beyond ASCII a question mark.
+const ASCII: [(char, &str); 15] = [
+    ('─', "-"),
+    ('│', "|"),
+    ('━', "="),
+    ('═', "="),
+    ('╸', "="),
+    ('·', "-"),
+    ('√', "+"),
+    ('»', ">"),
+    ('×', "x"),
+    ('●', "*"),
+    ('■', "*"),
+    ('•', "*"),
+    ('□', "."),
+    ('…', "..."),
+    ('—', "-"),
+];
+
+/// The box drawing range, whose corners and joins the ASCII set draws as a
+/// plus.
+const BOX_DRAWING: std::ops::RangeInclusive<char> = '\u{2500}'..='\u{257f}';
 
 /// How a piece of a line is coloured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,12 +225,85 @@ impl Palette {
     }
 }
 
-/// The glyphs a panel is drawn with. Panels are drawn in the rounded set,
+/// The mark at the start of a row, telling its state by glyph and by
+/// tone, so that it reads without colour too. Marks order from the least
+/// to the most serious, so the worst of several is their greatest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Mark {
+    /// Not begun, or nothing known.
+    Waiting,
+    /// Done, or well.
+    Done,
+    /// Under way.
+    Busy,
+    /// A plain piece of news.
+    Info,
+    /// A warning.
+    Warning,
+    /// A failure.
+    Failed,
+}
+
+impl Mark {
+    /// The mark's glyph, in the rounded set.
+    pub const fn glyph(self) -> char {
+        match self {
+            Self::Waiting => WAITING,
+            Self::Done => DONE,
+            Self::Busy => RUNNING,
+            Self::Info => INFO,
+            Self::Warning => WARNING,
+            Self::Failed => FAILED,
+        }
+    }
+
+    /// The mark's tone.
+    pub const fn tone(self) -> Tone {
+        match self {
+            Self::Waiting => Tone::Quiet,
+            Self::Done => Tone::Done,
+            Self::Busy => Tone::Accent,
+            Self::Info => Tone::Plain,
+            Self::Warning => Tone::Warning,
+            Self::Failed => Tone::Failed,
+        }
+    }
+
+    /// How serious the mark is: a failure most, then a warning, work under
+    /// way, news, something done, and something waiting least.
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Waiting => 0,
+            Self::Done => 1,
+            Self::Info => 2,
+            Self::Busy => 3,
+            Self::Warning => 4,
+            Self::Failed => 5,
+        }
+    }
+}
+
+impl Ord for Mark {
+    /// Orders marks by how serious they are.
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+impl PartialOrd for Mark {
+    /// Orders marks by how serious they are.
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The glyphs a view is drawn with. Views are drawn in the rounded set,
 /// which Consolas and Cascadia have, the fonts Windows Terminal and the
 /// console host offer first; the square set takes the place of each of its
 /// glyphs that Lucida Console, Courier New or a raster font lacks. A glyph
 /// a font lacks is drawn from another font at another width and pushes the
-/// frame's right edge out.
+/// frame's right edge out. Lines read in another code page than UTF-8 are
+/// written in the ASCII set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Glyphs {
     /// Rounded corners, heavy bars, the half cell and filled circles.
@@ -179,6 +311,8 @@ pub enum Glyphs {
     /// Square corners, double-line bars and squares, which every console
     /// font has.
     Square,
+    /// ASCII alone, which every code page reads alike.
+    Ascii,
 }
 
 impl Glyphs {
@@ -210,6 +344,66 @@ impl Glyphs {
                         .map_or(glyph, |&(_, square)| square)
                 })
                 .collect(),
+            Self::Ascii => {
+                let mut out = String::with_capacity(line.len());
+                for glyph in line.chars() {
+                    match ASCII.iter().find(|&&(wide, _)| wide == glyph) {
+                        Some((_, narrow)) => out.push_str(narrow),
+                        None if glyph.is_ascii() => out.push(glyph),
+                        None if BOX_DRAWING.contains(&glyph) => out.push('+'),
+                        None => out.push('?'),
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Where a view is drawn: a console that takes colour codes and draws box
+/// drawing one column wide, or lines, for a pipe, a file, a script or a
+/// console asked for them.
+#[derive(Debug, Clone, Copy)]
+pub enum Surface {
+    /// A console.
+    Console {
+        /// Whether in colour.
+        colour: bool,
+        /// The glyphs its font has.
+        glyphs: Glyphs,
+        /// Its window's columns and rows, asked whenever they matter;
+        /// `None` when the console does not say.
+        size: fn() -> Option<(u16, u16)>,
+    },
+    /// Lines without colour or frame.
+    Lines {
+        /// The glyphs the lines are written in.
+        glyphs: Glyphs,
+    },
+}
+
+impl Surface {
+    /// The colours a view is drawn in.
+    pub const fn palette(&self) -> &'static Palette {
+        match self {
+            Self::Console { colour: true, .. } => &COLOURED,
+            Self::Console { .. } | Self::Lines { .. } => &PLAIN,
+        }
+    }
+
+    /// The glyphs a view is drawn in.
+    pub const fn glyphs(&self) -> Glyphs {
+        match *self {
+            Self::Console { glyphs, .. } | Self::Lines { glyphs } => glyphs,
+        }
+    }
+
+    /// The console's columns and rows now; `None` for lines, or when the
+    /// console does not say.
+    pub fn size(&self) -> Option<(u16, u16)> {
+        match self {
+            Self::Console { size, .. } => size(),
+            Self::Lines { .. } => None,
         }
     }
 }
@@ -381,6 +575,313 @@ pub fn edge(text: &str, palette: &Palette) -> String {
     )
 }
 
+/// The width of a frame on a console `columns` wide: a column less than
+/// the console, so that the console never wraps at its last column, and
+/// at most [`WIDEST`]; `None` at [`NARROWEST`] columns and fewer, where the
+/// compact form takes its place.
+pub fn frame_width(columns: usize) -> Option<usize> {
+    (columns > NARROWEST).then(|| (columns - 1).min(WIDEST))
+}
+
+/// The title row, `inner` columns wide: Ravana and its version, then
+/// `words`, what the view is or does; `context` quietly on the right, left
+/// out whole when it does not fit.
+pub fn title_row(words: &[Piece], context: &str, inner: usize, palette: &Palette) -> String {
+    let mut left = vec![
+        (Tone::Title, BRAND.to_owned()),
+        (Tone::Quiet, String::from(" · ")),
+    ];
+    left.extend_from_slice(words);
+    spread(&left, &[(Tone::Quiet, context.to_owned())], inner, palette)
+}
+
+/// A header row, `inner` columns wide: `label` quietly in its column, then
+/// `value`, cut or padded.
+pub fn label_row(label: &str, value: &[Piece], inner: usize, palette: &Palette) -> String {
+    let mut pieces = vec![(Tone::Quiet, format!("{label:<LABEL$}"))];
+    pieces.extend_from_slice(value);
+    fit(&pieces, inner, palette)
+}
+
+/// A status row, `inner` columns wide: its mark, its name in bold, a
+/// graphic when it has one, [`ROW_FIXED`] columns narrower than the row by
+/// custom, and its text, cut or padded to the rest.
+pub fn status_row(
+    mark: Mark,
+    name: &str,
+    graphic: Option<&str>,
+    text: &[Piece],
+    inner: usize,
+    palette: &Palette,
+) -> String {
+    let mut out = palette.paint(mark.tone(), &mark.glyph().to_string());
+    out.push(' ');
+    out.push_str(&palette.paint(
+        Tone::Bold,
+        &format!("{:<NAME_TEXT$}", clip(name, NAME_TEXT)),
+    ));
+    out.push(' ');
+    let mut used = NAME;
+    if let Some(graphic) = graphic {
+        used += visible_width(graphic) + 1;
+        out.push_str(graphic);
+        out.push(' ');
+    }
+    out.push_str(&fit(text, inner.saturating_sub(used), palette));
+    out
+}
+
+/// A line under a status row, `inner` columns wide: `text` under the
+/// row's text, cut or padded.
+pub fn continued(text: &[Piece], inner: usize, palette: &Palette) -> String {
+    let indent = NAME.min(inner);
+    format!(
+        "{}{}",
+        " ".repeat(indent),
+        fit(text, inner - indent, palette)
+    )
+}
+
+/// A timed row, `inner` columns wide: its mark, `field` right-aligned in
+/// five columns, quiet when it is a clock and plain when it is a count,
+/// then `text`, cut to fit, and `detail` quietly on the right, left out
+/// whole when it does not fit.
+pub fn timed_row(
+    mark: Mark,
+    field: &str,
+    text: &str,
+    detail: &str,
+    inner: usize,
+    palette: &Palette,
+) -> String {
+    let field = format!("{field:>FIELD$}");
+    let tone = if field.contains(':') {
+        Tone::Quiet
+    } else {
+        Tone::Plain
+    };
+    marked(
+        vec![
+            (mark.tone(), mark.glyph().to_string()),
+            (Tone::Plain, String::from(" ")),
+            (tone, field),
+            (Tone::Plain, String::from("  ")),
+        ],
+        text,
+        detail,
+        inner,
+        palette,
+    )
+}
+
+/// An item row, `inner` columns wide: its mark, `text`, cut to fit, and
+/// `detail` quietly on the right, left out whole when it does not fit.
+pub(crate) fn item_row(
+    mark: Mark,
+    text: &str,
+    detail: &str,
+    inner: usize,
+    palette: &Palette,
+) -> String {
+    marked(
+        vec![
+            (mark.tone(), mark.glyph().to_string()),
+            (Tone::Plain, String::from(" ")),
+        ],
+        text,
+        detail,
+        inner,
+        palette,
+    )
+}
+
+/// `left`, then `text` cut to fit, then `detail` quietly on the right when
+/// it fits with a column to spare before it, `inner` columns in all.
+fn marked(left: Vec<Piece>, text: &str, detail: &str, inner: usize, palette: &Palette) -> String {
+    let area = inner.saturating_sub(pieces_width(&left));
+    let detail_width = detail.chars().count();
+    let room = if detail_width > 0 && detail_width + 2 <= area {
+        area - detail_width - 1
+    } else {
+        area
+    };
+    let mut pieces = left;
+    pieces.push((Tone::Plain, clip(text, room)));
+    let right = if room < area {
+        vec![(Tone::Quiet, detail.to_owned())]
+    } else {
+        Vec::new()
+    };
+    spread(&pieces, &right, inner, palette)
+}
+
+/// A time in a live panel's feed: minutes and seconds, or hours too in
+/// work past its first hour, `long`, so that every row's time lines up.
+pub fn feed_clock(at: Duration, long: bool) -> String {
+    let seconds = at.as_secs();
+    if long {
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    } else {
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+/// `count` and its noun, `one` or `many` as it agrees, the count grouped:
+/// 1 warning, 1,204 warnings.
+pub fn counted(count: u64, one: &str, many: &str) -> String {
+    if count == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{} {many}", grouped(count))
+    }
+}
+
+/// `text` broken into lines `width` columns wide at spaces.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let fits = line.chars().count() + 1 + word.chars().count() <= width;
+        if line.is_empty() || fits {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut line));
+            line.push_str(word);
+        }
+    }
+    lines.push(line);
+    lines
+}
+
+/// A glyph of text and its tone.
+type Glyph = (Tone, char);
+
+/// A word and the spaces before it: what wrapping moves to the next line
+/// whole.
+#[derive(Debug)]
+struct Unit {
+    /// The spaces before it.
+    gap: Vec<Glyph>,
+    /// The word, with a separator after it glued on.
+    word: Vec<Glyph>,
+}
+
+/// `pieces` broken into lines at spaces, the first `first` columns wide
+/// and the rest `rest`, each glyph keeping its tone. A separator `·` stays
+/// at the end of a line with the word before it, so that no line starts
+/// with one; a word longer than its line breaks after its last `\` that
+/// fits, or where the line ends. Spaces at the start of the text are kept
+/// on its first line, and those where it breaks are left out.
+pub(crate) fn wrap_pieces(pieces: &[Piece], first: usize, rest: usize) -> Vec<Vec<Piece>> {
+    let mut done: Vec<Vec<Glyph>> = Vec::new();
+    let mut line: Vec<Glyph> = Vec::new();
+    let mut width = first.max(1);
+    for (index, Unit { gap, mut word }) in units(pieces).into_iter().enumerate() {
+        let keeps_gap = !line.is_empty() || index == 0;
+        let gap_width = if keeps_gap { gap.len() } else { 0 };
+        if line.len() + gap_width + word.len() <= width {
+            if keeps_gap {
+                line.extend(gap);
+            }
+            line.extend(word);
+            continue;
+        }
+        if !line.is_empty() {
+            done.push(std::mem::take(&mut line));
+            width = rest.max(1);
+        }
+        while word.len() > width {
+            let tail = word.split_off(break_after(&word, width));
+            done.push(word);
+            width = rest.max(1);
+            word = tail;
+        }
+        line = word;
+    }
+    done.push(line);
+    done.iter().map(|line| toned(line)).collect()
+}
+
+/// The words of `pieces` with the spaces before each, a separator `·`
+/// glued to the word before it.
+fn units(pieces: &[Piece]) -> Vec<Unit> {
+    let mut units: Vec<Unit> = Vec::new();
+    let mut gap: Vec<Glyph> = Vec::new();
+    let mut word: Vec<Glyph> = Vec::new();
+    for (tone, text) in pieces {
+        for glyph in text.chars() {
+            if glyph == ' ' {
+                if !word.is_empty() {
+                    push_unit(
+                        &mut units,
+                        std::mem::take(&mut gap),
+                        std::mem::take(&mut word),
+                    );
+                }
+                gap.push((*tone, glyph));
+            } else {
+                word.push((*tone, glyph));
+            }
+        }
+    }
+    if !word.is_empty() {
+        push_unit(&mut units, gap, word);
+    }
+    units
+}
+
+/// Adds `word` and the spaces before it, `gap`, to `units`, or glues them
+/// to the word before when `word` is a separator.
+fn push_unit(units: &mut Vec<Unit>, gap: Vec<Glyph>, word: Vec<Glyph>) {
+    let separator = matches!(word.as_slice(), [(_, SEPARATOR)]);
+    match units.last_mut() {
+        Some(last) if separator => {
+            last.word.extend(gap);
+            last.word.extend(word);
+        }
+        _ => units.push(Unit { gap, word }),
+    }
+}
+
+/// Where `word`, longer than `width` columns, breaks: after its last `\`
+/// within them, or at their end; earlier when the rest would start with a
+/// space or a separator glued to the word.
+fn break_after(word: &[Glyph], width: usize) -> usize {
+    let mut cut = word
+        .iter()
+        .take(width)
+        .rposition(|&(_, glyph)| glyph == '\\')
+        .map_or(width, |at| at + 1);
+    while cut > 1
+        && word
+            .get(cut)
+            .is_some_and(|&(_, glyph)| glyph == ' ' || glyph == SEPARATOR)
+    {
+        cut -= 1;
+    }
+    cut
+}
+
+/// `glyphs` as pieces, one for each run of a tone.
+fn toned(glyphs: &[Glyph]) -> Vec<Piece> {
+    let mut pieces: Vec<Piece> = Vec::new();
+    for &(tone, glyph) in glyphs {
+        match pieces.last_mut() {
+            Some((last, text)) if *last == tone => text.push(glyph),
+            _ => pieces.push((tone, glyph.to_string())),
+        }
+    }
+    pieces
+}
+
 /// The half cells of `cells` that `fraction` fills.
 #[expect(
     clippy::cast_possible_truncation,
@@ -546,10 +1047,230 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        COLOURED, Glyphs, PLAIN, Redraw, SQUARE, Tone, bar, bytes, clean, clip, clip_middle, clock,
-        duration, fit, gib, grouped, rounded_glyph, spread, square_glyph, stray_glyphs,
-        visible_width,
+        COLOURED, Glyphs, Mark, NAME, PLAIN, ROW_FIXED, Redraw, SQUARE, Tone, bar, bytes, clean,
+        clip, clip_middle, clock, counted, duration, fit, frame_width, gib, grouped, item_row,
+        rounded_glyph, spread, square_glyph, status_row, stray_glyphs, timed_row, visible_width,
+        wrap_pieces,
     };
+
+    /// `line` without its colour codes.
+    fn visible(line: &str) -> String {
+        let mut out = String::new();
+        let mut escaped = false;
+        for glyph in line.chars() {
+            match (escaped, glyph) {
+                (false, '\x1b') => escaped = true,
+                (true, glyph) if glyph.is_ascii_alphabetic() => escaped = false,
+                (true, _) => {}
+                (false, glyph) => out.push(glyph),
+            }
+        }
+        out
+    }
+
+    /// Status rows keep the grid at every width a frame takes, coloured
+    /// or not: exactly as wide as the frame's inside, the text at column
+    /// 14 without a graphic and 39 columns from the end after one, 37 at
+    /// 80 columns.
+    #[test]
+    fn status_rows_keep_the_grid() {
+        let text = [
+            (Tone::Plain, String::from("17.3 of 31.6 GiB in use")),
+            (Tone::Quiet, String::from(" · ")),
+            (Tone::Plain, String::from("14.3 GiB free")),
+        ];
+        for width in 64..=104 {
+            let inner = width - 4;
+            assert_eq!(frame_width(width + 1), Some(width));
+            for palette in [&COLOURED, &PLAIN] {
+                let bare = status_row(Mark::Done, "memory", None, &text, inner, palette);
+                assert_eq!(visible_width(&bare), inner);
+                let bare = visible(&bare);
+                assert_eq!(
+                    bare.find("17.3").map(|at| bare[..at].chars().count()),
+                    Some(NAME)
+                );
+                let graphic = bar(0.5, inner - ROW_FIXED, Tone::Done, palette);
+                let row = status_row(Mark::Done, "memory", Some(&graphic), &text, inner, palette);
+                assert_eq!(visible_width(&row), inner);
+                let row = visible(&row);
+                let column = row.find("17.3").map(|at| row[..at].chars().count());
+                assert_eq!(column, Some(inner - 39));
+                if width == 80 {
+                    assert_eq!(column, Some(37));
+                }
+            }
+        }
+        assert_eq!(frame_width(64), None);
+        assert_eq!(frame_width(400), Some(104));
+    }
+
+    /// Timed and item rows keep their width, with the detail on the right
+    /// only when it fits.
+    #[test]
+    fn marked_rows_fit() {
+        for palette in [&COLOURED, &PLAIN] {
+            let feed = timed_row(
+                Mark::Done,
+                "00:03",
+                "graphics device ready",
+                "2.6 s",
+                76,
+                palette,
+            );
+            assert_eq!(visible_width(&feed), 76);
+            assert!(visible(&feed).starts_with("√ 00:03  graphics device ready"));
+            assert!(visible(&feed).ends_with(" 2.6 s"));
+            let count = timed_row(
+                Mark::Info,
+                "162",
+                "msvcp140.dll",
+                "beside the game",
+                76,
+                palette,
+            );
+            assert!(visible(&count).starts_with("»   162  msvcp140.dll"));
+            let item = item_row(Mark::Failed, "x.bin", "4.0 KiB", 20, palette);
+            assert_eq!(visible(&item), format!("× x.bin{}4.0 KiB", " ".repeat(6)));
+            let crowded = item_row(Mark::Failed, "x.bin", "a detail far too long", 20, palette);
+            assert_eq!(visible(&crowded), format!("× x.bin{}", " ".repeat(13)));
+        }
+    }
+
+    /// The worst of several marks is the most serious: a failure, then a
+    /// warning, work under way, news, something done and something waiting.
+    #[test]
+    fn marks_rank_by_seriousness() {
+        let ranked = [
+            Mark::Waiting,
+            Mark::Done,
+            Mark::Info,
+            Mark::Busy,
+            Mark::Warning,
+            Mark::Failed,
+        ];
+        for pair in ranked.windows(2) {
+            assert!(pair[0] < pair[1], "{pair:?}");
+        }
+        assert_eq!(
+            [Mark::Done, Mark::Busy, Mark::Info].into_iter().max(),
+            Some(Mark::Busy)
+        );
+        assert_eq!(Mark::Busy.glyph(), '●');
+        assert_eq!(Mark::Warning.tone(), Tone::Warning);
+    }
+
+    /// Counts agree with their nouns, grouped.
+    #[test]
+    fn counts_agree() {
+        assert_eq!(counted(0, "warning", "warnings"), "0 warnings");
+        assert_eq!(counted(1, "warning", "warnings"), "1 warning");
+        assert_eq!(counted(2, "warning", "warnings"), "2 warnings");
+        assert_eq!(counted(1_204, "warning", "warnings"), "1,204 warnings");
+        assert_eq!(
+            counted(1, "line only in the log", "lines only in the log"),
+            "1 line only in the log"
+        );
+    }
+
+    /// Wrapped pieces keep their tones, no line starts with a separator,
+    /// a long path breaks after a backslash and a long word where its line
+    /// ends.
+    #[test]
+    fn wraps_pieces() {
+        let text = [
+            (Tone::Plain, String::from("CLZERO")),
+            (Tone::Quiet, String::from(" · ")),
+            (Tone::Plain, String::from("MONITORX/MWAITX")),
+            (Tone::Quiet, String::from(" · ")),
+            (
+                Tone::Plain,
+                String::from("RDPRU absent: Ravana patches each once"),
+            ),
+        ];
+        for width in 6..=60 {
+            let lines = wrap_pieces(&text, width, width);
+            let joined: String = lines
+                .iter()
+                .flatten()
+                .map(|(_, text)| text.as_str())
+                .collect();
+            assert_eq!(
+                joined.replace(' ', ""),
+                "CLZERO·MONITORX/MWAITX·RDPRUabsent:Ravanapatcheseachonce"
+            );
+            for line in &lines {
+                let shown: String = line.iter().map(|(_, text)| text.as_str()).collect();
+                assert!(!shown.starts_with('·'), "{width}: {shown}");
+                assert!(!shown.starts_with(' '), "{width}: {shown}");
+                assert!(shown.chars().count() <= width, "{width}: {shown}");
+                for (tone, piece) in line {
+                    let expected = if piece.contains('·') {
+                        Tone::Quiet
+                    } else {
+                        Tone::Plain
+                    };
+                    if piece.trim().is_empty() {
+                        continue;
+                    }
+                    assert_eq!(*tone, expected, "{width}: {piece}");
+                }
+            }
+        }
+        let shown: Vec<String> = wrap_pieces(&text, 26, 26)
+            .iter()
+            .map(|line| line.iter().map(|(_, text)| text.as_str()).collect())
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "CLZERO · MONITORX/MWAITX ·",
+                "RDPRU absent: Ravana",
+                "patches each once"
+            ]
+        );
+        let path = [(
+            Tone::Plain,
+            String::from(r"%LOCALAPPDATA%\Ravana\cache\translated\PS_Example_ps.dxil"),
+        )];
+        let lines = wrap_pieces(&path, 40, 40);
+        let shown: Vec<String> = lines
+            .iter()
+            .map(|line| line.iter().map(|(_, text)| text.as_str()).collect())
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                r"%LOCALAPPDATA%\Ravana\cache\translated\",
+                "PS_Example_ps.dxil"
+            ]
+        );
+        let word = [(Tone::Plain, String::from("abcdefghij"))];
+        let shown: Vec<String> = wrap_pieces(&word, 4, 3)
+            .iter()
+            .map(|line| line.iter().map(|(_, text)| text.as_str()).collect())
+            .collect();
+        assert_eq!(shown, ["abcd", "efg", "hij"]);
+        assert_eq!(wrap_pieces(&[], 10, 10), vec![Vec::new()]);
+    }
+
+    /// The ASCII set draws every glyph of the other two sets in ASCII, the
+    /// marks as look-alikes.
+    #[test]
+    fn ascii_set() {
+        let every: String = (0..=0xffff_u32)
+            .filter_map(char::from_u32)
+            .filter(|&glyph| rounded_glyph(glyph) || square_glyph(glyph))
+            .collect();
+        assert!(Glyphs::Ascii.draw(&every).is_ascii());
+        assert_eq!(Glyphs::Ascii.draw("╭─╮ │ ├┤ ╰─╯"), "+-+ | ++ +-+");
+        assert_eq!(Glyphs::Ascii.draw("┌═╸┐ ╨╫┸╂"), "+==+ ++++");
+        assert_eq!(
+            Glyphs::Ascii.draw("· √ ● ■ • » ! × □ … —"),
+            "- + * * * > ! x . ... -"
+        );
+        assert_eq!(Glyphs::Ascii.draw("Écran"), "?cran");
+    }
 
     /// Panels draw only the glyphs of the rounded set, and the square set
     /// puts glyphs every console font has in place of the others.

@@ -5,7 +5,8 @@
 use std::time::Duration;
 
 use ravana_core::panel::{
-    COLOURED, Glyphs, PLAIN, Palette, square_glyph, stray_glyphs, visible_width,
+    COLOURED, Glyphs, LOWEST, NARROWEST, PLAIN, Palette, WIDEST, square_glyph, stray_glyphs,
+    visible_width,
 };
 use ravana_core::relay::{Event, Level, Record, Tick};
 use ravana_core::vitals::bucket;
@@ -13,7 +14,7 @@ use ravana_core::vitals::bucket;
 use super::catalogue::{self, KEYS, Meaning};
 use super::ending::Ending;
 use super::model::{Header, Lines, Mark, Model, Phase, Sample, Step};
-use super::render::{LOWEST, NARROWEST, View, render};
+use super::render::{View, render};
 
 /// Bytes in a gibibyte.
 const GIB: f64 = 1_073_741_824.0;
@@ -50,7 +51,6 @@ fn event(ms: u64, level: Level, target: &str, message: &str, fields: &[(&str, &s
 /// The header of the samples.
 fn header() -> Header {
     Header {
-        version: String::from(env!("CARGO_PKG_VERSION")),
         build: String::from("1.0.2.1"),
         console: String::from("Xbox Series X"),
         graphics: Some(String::from(
@@ -383,7 +383,7 @@ fn draw(
 #[test]
 fn lines_align() {
     for (name, model, now) in states() {
-        for width in 64..=104 {
+        for width in NARROWEST..=WIDEST {
             for palette in [&COLOURED, &PLAIN] {
                 let lines = draw(&model, now, width + 1, 40, palette);
                 assert_eq!(lines.len(), 26, "{name} at {width}");

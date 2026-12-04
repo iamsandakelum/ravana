@@ -175,15 +175,15 @@ impl Outcome {
 }
 
 /// `ravana warm`: builds the pipelines not yet built for the game on this
-/// PC.
+/// PC, with a live panel unless `plain` asks for lines.
 ///
 /// # Errors
 ///
 /// Returns an error when the game cannot be prepared, its pack cannot be
 /// read, or its image cannot build pipelines.
-pub(crate) fn command(config: &Config, options: Options) -> Result<ExitCode> {
+pub(crate) fn command(config: &Config, options: Options, plain: bool) -> Result<ExitCode> {
     let game = crate::run::prepare_game(config)?;
-    let outcome = warm(config, &game, options)?;
+    let outcome = warm(config, &game, options, plain)?;
     println!("{}", outcome.summary());
     Ok(ExitCode::SUCCESS)
 }
@@ -214,7 +214,7 @@ pub(crate) fn before_play(config: &Config, game: &Prepared, quiet: bool) -> Opti
         early: true,
         ..Options::default()
     };
-    match warm(config, game, early) {
+    match warm(config, game, early, false) {
         Ok(outcome) => {
             if outcome.started && !quiet {
                 eprintln!("{}\n", outcome.summary());
@@ -408,13 +408,14 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Builds the pipelines not yet built for `game` on this PC, showing them
-/// on a live panel when there is a console.
+/// on a live panel when there is a console and `plain` does not ask for
+/// lines.
 ///
 /// # Errors
 ///
 /// Returns an error when the pack cannot be read or written, or the image
 /// cannot build pipelines.
-fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
+fn warm(config: &Config, game: &Prepared, options: Options, plain: bool) -> Result<Outcome> {
     let archive = game.game_dir.join(ARCHIVE);
     let pack = pack_path(config, &archive)?;
     let derived = derived_path(config, &pack);
@@ -450,7 +451,7 @@ fn warm(config: &Config, game: &Prepared, options: Options) -> Result<Outcome> {
             ("pipelines", Unit::Items),
         ],
         2,
-        surface(),
+        surface(plain),
     );
     crate::shaders::keep_all(&archive, &config.cache_dir(), &panel.stage(0))?;
     ready_pack(&archive, &pack, known.is_some(), &panel.stage(1))?;
@@ -606,9 +607,10 @@ fn run_workers(shared: &Shared<'_>, lines: &[Arc<Line>; 2], jobs: usize) {
     });
 }
 
-/// The live panel on standard error, when it is a console.
-fn surface() -> Option<Surface> {
-    crate::terminal::surface()
+/// The live panel on standard error, when it is a console and `plain`
+/// does not ask for lines.
+fn surface(plain: bool) -> Option<Surface> {
+    crate::terminal::progress(plain)
 }
 
 /// Where the pack of the archive at `archive` is kept unpacked: in Ravana's

@@ -11,6 +11,7 @@ pub mod output;
 pub mod panel;
 pub mod progress;
 pub mod relay;
+pub mod sheet;
 pub mod stats;
 pub mod switches;
 pub mod vitals;

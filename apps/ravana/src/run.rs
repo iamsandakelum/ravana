@@ -7,8 +7,10 @@ use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use ravana_core::panel::Surface;
 use ravana_core::{Config, Console, Output, logging, relay};
 use ravana_loader::{Runtime, prepare_executable, prepare_library};
+use ravana_sys::console::Stream;
 use ravana_title::{identity, manifest};
 
 /// The game made ready to start: its folder, its prepared image with the
@@ -154,16 +156,19 @@ pub(crate) struct Options {
 /// missing, or the process cannot be started.
 pub(crate) fn run(config: &Config, options: Options) -> Result<ExitCode> {
     let controls = crate::controls::summary(&crate::controls::table(config, false)?);
-    match crate::session::surface(options.plain) {
-        Some(surface) => crate::session::run(
-            config,
-            surface,
-            crate::session::Options {
-                warm: options.warm,
-                verbose: options.verbose,
-            },
-        ),
-        None => plain(config, options.warm, &controls),
+    match crate::terminal::surface(Stream::Error, options.plain) {
+        surface @ Surface::Console { .. } => {
+            crate::terminal::guard_cursor();
+            crate::session::run(
+                config,
+                surface,
+                crate::session::Options {
+                    warm: options.warm,
+                    verbose: options.verbose,
+                },
+            )
+        }
+        Surface::Lines { .. } => plain(config, options.warm, &controls),
     }
 }
 

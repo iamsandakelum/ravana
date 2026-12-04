@@ -19,14 +19,16 @@ mod session;
 mod shaders;
 mod terminal;
 mod translation;
-mod units;
 mod warm;
+mod words;
 mod zip;
 
 use std::process::ExitCode;
 
+use ravana_core::panel::Mark;
+use ravana_sys::console::Stream;
+
 use crate::cli::{Cli, Command};
-use crate::report::Status;
 
 /// Asks NVIDIA's Optimus driver to run this process on the discrete GPU.
 /// The driver looks the exported symbol up by this exact name.
@@ -73,9 +75,9 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
     let config = locate::load(&cli.paths.overrides())?;
     match &cli.command {
         Command::Doctor => {
-            let report = doctor::run(&config);
-            print!("{}", report.render());
-            Ok(if report.worst() == Status::Fail {
+            let sheet = doctor::run(&config);
+            terminal::print(&sheet, Stream::Output, cli.plain)?;
+            Ok(if sheet.worst() == Mark::Failed {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -85,16 +87,12 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
             print!("{}", paths::render(&config));
             Ok(ExitCode::SUCCESS)
         }
-        Command::Run {
-            no_warm,
-            verbose,
-            plain,
-        } => run::run(
+        Command::Run { no_warm, verbose } => run::run(
             &config,
             run::Options {
                 warm: !no_warm,
                 verbose: *verbose,
-                plain: *plain,
+                plain: cli.plain,
             },
         ),
         Command::Controls { defaults } => {
@@ -120,13 +118,14 @@ fn run(cli: &Cli) -> anyhow::Result<ExitCode> {
                 all: *all,
                 early: false,
             },
+            cli.plain,
         ),
         Command::Census { list } => {
             print!("{}", census::render(&config, *list)?);
             Ok(ExitCode::SUCCESS)
         }
         Command::Shaders { show: None, check } => {
-            print!("{}", shaders::census(&config, *check)?);
+            print!("{}", shaders::census(&config, *check, cli.plain)?);
             Ok(ExitCode::SUCCESS)
         }
         Command::Shaders {

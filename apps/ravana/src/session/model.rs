@@ -93,48 +93,8 @@ impl Phase {
     }
 }
 
-/// The mark at the start of a row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mark {
-    /// Not begun, or nothing known.
-    Waiting,
-    /// Done, or well.
-    Done,
-    /// Under way.
-    Busy,
-    /// A plain piece of news.
-    Info,
-    /// A warning.
-    Warning,
-    /// A failure.
-    Failed,
-}
-
-impl Mark {
-    /// The mark's glyph.
-    pub(crate) const fn glyph(self) -> char {
-        match self {
-            Self::Waiting => panel::WAITING,
-            Self::Done => panel::DONE,
-            Self::Busy => panel::RUNNING,
-            Self::Info => panel::INFO,
-            Self::Warning => panel::WARNING,
-            Self::Failed => panel::FAILED,
-        }
-    }
-
-    /// The mark's tone.
-    pub(crate) const fn tone(self) -> Tone {
-        match self {
-            Self::Waiting => Tone::Quiet,
-            Self::Done => Tone::Done,
-            Self::Busy => Tone::Accent,
-            Self::Info => Tone::Plain,
-            Self::Warning => Tone::Warning,
-            Self::Failed => Tone::Failed,
-        }
-    }
-}
+/// The mark at the start of a row, shared by every view.
+pub(crate) use ravana_core::panel::Mark;
 
 /// How a gauge reads against its limit; its row's mark and its bar's tone
 /// both come from it.
@@ -170,8 +130,6 @@ impl Strain {
 /// What the panel's header names.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Header {
-    /// Ravana's version.
-    pub(crate) version: String,
     /// The game's build, in words.
     pub(crate) build: String,
     /// The console imitated.

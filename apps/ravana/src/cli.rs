@@ -19,6 +19,9 @@ pub(crate) struct Cli {
     /// Where the game and Ravana's own data are.
     #[command(flatten)]
     pub(crate) paths: PathArgs,
+    /// Prints lines instead of panels, as when run from a script.
+    #[arg(long, global = true)]
+    pub(crate) plain: bool,
     /// What to do.
     #[command(subcommand)]
     pub(crate) command: Command,
@@ -100,9 +103,6 @@ pub(crate) enum Command {
         /// warnings and errors.
         #[arg(long)]
         verbose: bool,
-        /// Prints the game's log lines instead of the live panel, as when run from a script.
-        #[arg(long)]
-        plain: bool,
     },
     /// Builds the game's pipelines on this PC ahead of play, so the driver has them when the
     /// game asks; a run built before is taken up where it stopped.
@@ -206,5 +206,26 @@ mod tests {
         assert!(matches!(warm.command, Command::Run { no_warm: true, .. }));
         assert!(parse_from(line(&["ravana", "--bogus"])).is_err());
         assert!(parse_from(line(&["ravana", "--no-warm"])).is_err());
+    }
+
+    /// `--plain` is for every command, before the command or after it.
+    #[test]
+    fn plain_is_global() {
+        for args in [
+            &["ravana", "doctor", "--plain"][..],
+            &["ravana", "--plain", "run"],
+            &["ravana", "run", "--plain"],
+            &["ravana", "--plain"],
+        ] {
+            let parsed = parse_from(line(args)).unwrap();
+            assert!(parsed.plain, "{args:?}");
+        }
+        assert!(matches!(
+            parse_from(line(&["ravana", "doctor", "--plain"]))
+                .unwrap()
+                .command,
+            Command::Doctor
+        ));
+        assert!(!parse_from(line(&["ravana", "doctor"])).unwrap().plain);
     }
 }

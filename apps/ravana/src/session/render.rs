@@ -4,31 +4,14 @@
 
 use std::time::Duration;
 
-use ravana_core::panel::{self, Palette, Piece, Tone};
+use ravana_core::panel::{
+    self, BRAND, LOWEST, NAME, Palette, Piece, ROW_FIXED, Tone, continued, status_row,
+};
 
 use super::frames::{Pace, real};
 use super::model::{
     Gauge, Mark, Model, Phase, Row, Sound, Strain, card_strain, commit_strain, memory_strain,
 };
-
-/// The narrowest panel drawn; narrower consoles get the compact view.
-pub(crate) const NARROWEST: usize = 64;
-
-/// The widest panel drawn.
-const WIDEST: usize = 104;
-
-/// The rows the panel needs at the least, its frame and the row under it
-/// included; shorter consoles get the compact view.
-pub(crate) const LOWEST: usize = 18;
-
-/// The columns of a status row besides its graphic.
-const ROW_FIXED: usize = 54;
-
-/// The columns of a status row's mark and name.
-const NAME: usize = 14;
-
-/// The columns of a header row's label.
-const LABEL: usize = 10;
 
 /// Rows of the feed when there is room.
 const FEED: usize = 8;
@@ -70,12 +53,11 @@ pub(crate) struct View<'a> {
 }
 
 /// The panel's lines: the framed panel, or the compact view on a console
-/// narrower than [`NARROWEST`] columns or lower than [`LOWEST`] rows.
+/// too narrow for a frame or lower than [`LOWEST`] rows.
 pub(crate) fn render(view: &View<'_>) -> Vec<String> {
-    if view.columns <= NARROWEST || view.rows < LOWEST {
+    let Some(width) = panel::frame_width(view.columns).filter(|_| view.rows >= LOWEST) else {
         return compact(view);
-    }
-    let width = (view.columns - 1).min(WIDEST);
+    };
     let inner = width - 4;
     let room = view.rows - 1;
     let mut feed_rows = if view.lines_above { FEED_SHORT } else { FEED };
@@ -124,20 +106,17 @@ fn title(view: &View<'_>, inner: usize) -> String {
         Phase::Crashed | Phase::Stopped => Tone::Failed,
         _ => Tone::Plain,
     };
-    let left = [
-        piece(Tone::Title, format!("RAVANA {}", model.header.version)),
-        piece(Tone::Quiet, " · "),
-        piece(phase_tone, model.phase.name()),
-    ];
-    let right = [piece(
-        Tone::Quiet,
-        [model.header.build.as_str(), model.header.console.as_str()]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · "),
-    )];
-    panel::spread(&left, &right, inner, view.palette)
+    let context = [model.header.build.as_str(), model.header.console.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    panel::title_row(
+        &[piece(phase_tone, model.phase.name())],
+        &context,
+        inner,
+        view.palette,
+    )
 }
 
 /// The header's rows: the graphics card, the display and the log.
@@ -147,7 +126,7 @@ fn header(view: &View<'_>, inner: usize) -> [String; 3] {
         Some(text) => piece(Tone::Plain, text.as_str()),
         None => piece(Tone::Quiet, unknown),
     };
-    let log = panel::clip_middle(&model.header.log, inner - LABEL);
+    let log = panel::clip_middle(&model.header.log, inner - panel::LABEL);
     let mut display = vec![value(
         model.header.display.as_ref(),
         "known once the game opens its window",
@@ -167,44 +146,7 @@ fn header(view: &View<'_>, inner: usize) -> [String; 3] {
         ("display", display),
         ("log", vec![piece(Tone::Plain, log)]),
     ]
-    .map(|(label, value)| {
-        let mut pieces = vec![piece(Tone::Quiet, format!("{label:<LABEL$}"))];
-        pieces.extend(value);
-        panel::fit(&pieces, inner, view.palette)
-    })
-}
-
-/// A status row: its mark, its name, a graphic `cells` wide when it has
-/// one, and its text, `inner` columns in all.
-fn status_row(
-    mark: Mark,
-    name: &str,
-    graphic: Option<String>,
-    text: &[Piece],
-    inner: usize,
-    palette: &Palette,
-) -> String {
-    let mut out = palette.paint(mark.tone(), &mark.glyph().to_string());
-    out.push(' ');
-    out.push_str(&palette.paint(Tone::Bold, &format!("{name:<11}")));
-    out.push(' ');
-    let mut used = NAME;
-    if let Some(graphic) = graphic {
-        used += panel::visible_width(&graphic) + 1;
-        out.push_str(&graphic);
-        out.push(' ');
-    }
-    out.push_str(&panel::fit(text, inner.saturating_sub(used), palette));
-    out
-}
-
-/// A continuation of a status row's text, under it.
-fn continued(text: &str, inner: usize, palette: &Palette) -> String {
-    format!(
-        "{}{}",
-        " ".repeat(NAME),
-        panel::fit(&[piece(Tone::Plain, text)], inner - NAME, palette)
-    )
+    .map(|(label, value)| panel::label_row(label, &value, inner, view.palette))
 }
 
 /// The status rows, `rows` of them: the frames, the memory gauges, the
@@ -223,27 +165,18 @@ fn status(view: &View<'_>, inner: usize, rows: usize) -> Vec<String> {
     ];
     match model.ending_text() {
         Some((mark, name, text)) => {
-            let lines = wrap(&text, inner - NAME);
+            let lines = panel::wrap(&text, inner - NAME);
             for (index, line) in lines.iter().enumerate() {
+                let line = [piece(Tone::Plain, line.as_str())];
                 if index == 0 {
-                    ranked.push((
-                        10,
-                        status_row(
-                            mark,
-                            name,
-                            None,
-                            &[piece(Tone::Plain, line.as_str())],
-                            inner,
-                            palette,
-                        ),
-                    ));
+                    ranked.push((10, status_row(mark, name, None, &line, inner, palette)));
                 } else {
                     let rank = match index {
                         1 => 5,
                         2 => 4,
                         _ => 0,
                     };
-                    ranked.push((rank, continued(line, inner, palette)));
+                    ranked.push((rank, continued(&line, inner, palette)));
                 }
             }
         }
@@ -260,26 +193,6 @@ fn status(view: &View<'_>, inner: usize, rows: usize) -> Vec<String> {
         }
     }
     ranked.into_iter().map(|(_, row)| row).collect()
-}
-
-/// `text` broken into lines `width` columns wide at spaces.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    let mut line = String::new();
-    for word in text.split(' ') {
-        let fits = line.chars().count() + 1 + word.chars().count() <= width;
-        if line.is_empty() || fits {
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(word);
-        } else {
-            lines.push(std::mem::take(&mut line));
-            line.push_str(word);
-        }
-    }
-    lines.push(line);
-    lines
 }
 
 /// A trace of `paces`, one cell each.
@@ -313,7 +226,7 @@ fn frames_row(view: &View<'_>, inner: usize, cells: usize) -> String {
             return status_row(
                 Mark::Waiting,
                 "frames",
-                Some(graphic),
+                Some(&graphic),
                 &[piece(Tone::Quiet, "no frame was shown")],
                 inner,
                 palette,
@@ -333,14 +246,14 @@ fn frames_row(view: &View<'_>, inner: usize, cells: usize) -> String {
             ),
             piece(Tone::Plain, format!("1% low {}", one(low))),
         ];
-        return status_row(mark, "frames", Some(graphic), &text, inner, palette);
+        return status_row(mark, "frames", Some(&graphic), &text, inner, palette);
     }
     let graphic = trace(&frames.trace(cells, view.now), palette);
     if let Some(quiet) = model.quiet(view.now) {
         return status_row(
             Mark::Warning,
             "frames",
-            Some(graphic),
+            Some(&graphic),
             &[piece(Tone::Warning, quiet)],
             inner,
             palette,
@@ -350,7 +263,7 @@ fn frames_row(view: &View<'_>, inner: usize, cells: usize) -> String {
         return status_row(
             Mark::Info,
             "frames",
-            Some(graphic),
+            Some(&graphic),
             &[piece(Tone::Quiet, "the window can't be seen: none shown")],
             inner,
             palette,
@@ -366,7 +279,7 @@ fn frames_row(view: &View<'_>, inner: usize, cells: usize) -> String {
         return status_row(
             Mark::Waiting,
             "frames",
-            Some(graphic),
+            Some(&graphic),
             &[piece(Tone::Quiet, waiting)],
             inner,
             palette,
@@ -386,7 +299,7 @@ fn frames_row(view: &View<'_>, inner: usize, cells: usize) -> String {
         piece(Tone::Quiet, " · "),
         piece(Tone::Plain, format!("frame {} ms", one(time))),
     ];
-    status_row(mark, "frames", Some(graphic), &text, inner, palette)
+    status_row(mark, "frames", Some(&graphic), &text, inner, palette)
 }
 
 /// A gauge's row: its bar filled to its use, or its peak once the run
@@ -401,7 +314,7 @@ fn gauge_row(
 ) -> String {
     let ended = view.model.ending.is_some();
     let bar = panel::bar(gauge.fraction(ended), cells, strain.tone(), view.palette);
-    status_row(strain.mark(), name, Some(bar), text, inner, view.palette)
+    status_row(strain.mark(), name, Some(&bar), text, inner, view.palette)
 }
 
 /// A row with nothing known yet: its waiting mark, an empty bar, and
@@ -411,7 +324,7 @@ fn unknown_row(view: &View<'_>, name: &str, why: &str, (inner, cells): (usize, u
     status_row(
         Mark::Waiting,
         name,
-        Some(bar),
+        Some(&bar),
         &[piece(Tone::Quiet, why)],
         inner,
         view.palette,
@@ -543,7 +456,7 @@ fn pipelines_row(model: &Model, inner: usize, cells: usize, palette: &Palette) -
         return status_row(
             Mark::Waiting,
             "pipelines",
-            Some(bar),
+            Some(&bar),
             &[piece(Tone::Quiet, "none asked for yet")],
             inner,
             palette,
@@ -565,7 +478,7 @@ fn pipelines_row(model: &Model, inner: usize, cells: usize, palette: &Palette) -
         piece(Tone::Quiet, " · "),
         piece(Tone::Plain, waiting),
     ];
-    status_row(mark, "pipelines", Some(bar), &text, inner, palette)
+    status_row(mark, "pipelines", Some(&bar), &text, inner, palette)
 }
 
 /// The streaming row: what the game reads from disk and sends to the
@@ -651,57 +564,21 @@ fn feed(view: &View<'_>, inner: usize, rows: usize) -> Vec<String> {
     let long = view.now >= HOUR;
     let mut lines: Vec<String> = shown
         .iter()
-        .map(|row| feed_row(row, long, inner, view.palette))
+        .map(|row| {
+            panel::timed_row(
+                row.mark,
+                &panel::feed_clock(row.at, long),
+                &row.text,
+                &row.detail,
+                inner,
+                view.palette,
+            )
+        })
         .collect();
     while lines.len() < rows {
         lines.push(" ".repeat(inner));
     }
     lines
-}
-
-/// A time in the feed: minutes and seconds, or hours too in a run past
-/// its first hour, `long`.
-fn feed_clock(at: Duration, long: bool) -> String {
-    let seconds = at.as_secs();
-    if long {
-        format!(
-            "{}:{:02}:{:02}",
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60
-        )
-    } else {
-        format!("{:02}:{:02}", seconds / 60, seconds % 60)
-    }
-}
-
-/// A row of the feed: its mark, its time, its text, and its detail on the
-/// right; times with hours when `long`.
-fn feed_row(row: &Row, long: bool, inner: usize, palette: &Palette) -> String {
-    let clock = feed_clock(row.at, long);
-    let clock_width = clock.chars().count();
-    let left = [
-        piece(row.mark.tone(), row.mark.glyph().to_string()),
-        piece(Tone::Plain, " "),
-        piece(Tone::Quiet, clock),
-        piece(Tone::Plain, "  "),
-    ];
-    let area = inner - 4 - clock_width;
-    let detail = row.detail.chars().count();
-    let room = if detail > 0 && detail + 2 <= area {
-        area - detail - 1
-    } else {
-        area
-    };
-    let text = panel::clip(&row.text, room);
-    let mut pieces = left.to_vec();
-    pieces.push(piece(Tone::Plain, text));
-    let right = if room < area {
-        vec![piece(Tone::Quiet, row.detail.as_str())]
-    } else {
-        Vec::new()
-    };
-    panel::spread(&pieces, &right, inner, palette)
 }
 
 /// The footer: the time elapsed or played, warnings, errors and events
@@ -722,13 +599,8 @@ fn footer(view: &View<'_>, inner: usize) -> String {
             format!("{} elapsed", panel::clock(view.now, false)),
         )],
     };
-    let counted = |count: u64, one: &str, many: &str| {
-        if count == 1 {
-            format!(" · 1 {one}")
-        } else {
-            format!(" · {} {many}", panel::grouped(count))
-        }
-    };
+    let counted =
+        |count: u64, one: &str, many: &str| format!(" · {}", panel::counted(count, one, many));
     if model.warnings > 0 {
         left.push(piece(
             Tone::Warning,
@@ -768,7 +640,7 @@ fn compact(view: &View<'_>) -> Vec<String> {
     let frames = &model.frames;
     let mut lines = vec![panel::fit(
         &[
-            piece(Tone::Title, format!("RAVANA {}", model.header.version)),
+            piece(Tone::Title, BRAND),
             piece(
                 Tone::Plain,
                 format!(
