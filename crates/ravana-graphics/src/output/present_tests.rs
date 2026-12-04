@@ -113,7 +113,8 @@ fn picture(host: &Host, size: (u32, u32), format: u32) -> Picture {
 /// logo's look finds a black picture is not the start screen; a larger
 /// window resizes it, and so does a picture of another family, and one
 /// with an interface plane, shown in bytes; a picture of a format no back
-/// buffer shows is not shown and changes nothing.
+/// buffer shows is not shown and changes nothing, nor is any picture while
+/// the window has no client area, as when minimised, until it has one.
 #[test]
 fn presents_into_the_window() {
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -148,6 +149,12 @@ fn presents_into_the_window() {
     assert_eq!(present::chain(), Some((80, 60, 28)));
     let floats = picture(host, (64, 48), 2);
     assert!(!present::show(&floats));
+    assert_eq!(present::chain(), Some((80, 60, 28)));
+    resize(shown, (0, 0));
+    assert!(!present::show(&bytes));
+    assert_eq!(present::chain(), Some((80, 60, 28)));
+    resize(shown, (80, 60));
+    assert!(present::show(&bytes));
     assert_eq!(present::chain(), Some((80, 60, 28)));
     let handle = HWND(std::ptr::with_exposed_provenance_mut(shown));
     unsafe { DestroyWindow(handle) }.unwrap();

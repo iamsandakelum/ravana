@@ -6,7 +6,8 @@
 //! runs and waits for, and shows it paced by decision 6.1.4: waiting for
 //! the refresh where the display refreshes a whole number of times a
 //! frame, going out at once within the display's variable refresh range
-//! otherwise. Ravana's logo is drawn over the start screen's picture while
+//! otherwise, the display looked at now and then. A minimised window is
+//! shown nothing until it is restored. Ravana's logo is drawn over the start screen's picture while
 //! it shows, and the frames asked for are kept. The frame meter counts
 //! each present and the launcher's live panel is told of it.
 
@@ -29,8 +30,8 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
     DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, DXGI_USAGE_SHADER_INPUT, IDXGIFactory2, IDXGIFactory5,
-    IDXGISwapChain3,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, DXGI_USAGE_SHADER_INPUT, IDXGIFactory1, IDXGIFactory2,
+    IDXGIFactory5, IDXGISwapChain3,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::Interface;
@@ -44,6 +45,7 @@ use super::logo::Splash;
 use super::meter::{self, Meter};
 use super::pacing::{Pacing, pacing};
 use super::plan::{self, Given, Overlay, Path, Plan, plan};
+use super::route::{Route, Showing};
 use crate::error::{GraphicsError, check};
 use crate::host::Host;
 
@@ -143,6 +145,10 @@ struct Presenter {
     splash: Option<Splash>,
     /// The title's draws counted at the last present.
     drawn: u64,
+    /// The display frames go to and the route they take.
+    route: Route,
+    /// Whether the window is minimised.
+    unseen: bool,
 }
 
 /// The client size of `window`, an address; none while it has no area.
@@ -268,6 +274,8 @@ impl Presenter {
             composer: None,
             splash: Splash::new(host.device(), usize::try_from(BUFFERS).unwrap_or(0)),
             drawn: crate::list::state::called().0,
+            route: Route::default(),
+            unseen: false,
         };
         presenter.make_views(host)?;
         tracing::info!(target: "host", width = size.0, height = size.1, format, "the swap chain is made");
@@ -330,6 +338,7 @@ impl Presenter {
 
     /// Shows `picture` by `planned` on `host`; whether it was shown.
     fn show(&mut self, host: &Host, planned: &Plan, picture: &Picture) -> bool {
+        self.see(true);
         if planned.resize
             && let Err(error) = self.resize(host, planned.screen, planned.format)
         {
@@ -402,7 +411,7 @@ impl Presenter {
             return false;
         }
         capture::keep(number, copies);
-        self.choose_pacing();
+        self.choose_pacing(host);
         self.present();
         self.count();
         self.note_draws(number);
@@ -486,30 +495,46 @@ impl Presenter {
         unsafe { self.list.ResourceBarrier(&[back_again]) };
     }
 
-    /// Chooses how frames go to the display containing the window, and
-    /// says so when it changes.
-    fn choose_pacing(&mut self) {
-        let screen = unsafe { self.chain.GetContainingOutput() }
-            .ok()
-            .and_then(|output| unsafe { output.GetDesc() }.ok())
-            .and_then(|description| {
-                display::named(
-                    &self.factory.cast().ok()?,
-                    &display::text(&description.DeviceName),
-                )
-            });
-        let Some(screen) = screen else {
+    /// Chooses how frames go to the display containing the window, drawn
+    /// on `host`'s device, and says so when it changes; the display is
+    /// looked at now and then, as [`Route`] says.
+    fn choose_pacing(&mut self, host: &Host) {
+        let factory: &IDXGIFactory1 = &self.factory;
+        let showing = Showing {
+            chain: &self.chain,
+            factory,
+            device: host.device(),
+            window: self.window,
+        };
+        let Some(screen) = self.route.screen(showing) else {
             return;
         };
+        let refresh = screen.refresh;
         let chosen = pacing(
             self.rate,
-            screen.refresh,
+            refresh,
             screen.range,
             self.tearing == Tearing::Allowed,
         );
         if self.pacing != Some(chosen) {
             self.pacing = Some(chosen);
-            tracing::info!(target: "host", ?chosen, refresh = screen.refresh, rate = format_args!("{:.0}", self.rate), "frames are paced to the display");
+            tracing::info!(target: "host", ?chosen, refresh, rate = format_args!("{:.0}", self.rate), "frames are paced to the display");
+        }
+    }
+
+    /// Notes whether the window can be seen, saying each change; the time
+    /// it could not is not counted between frames.
+    fn see(&mut self, visible: bool) {
+        if self.unseen != visible {
+            return;
+        }
+        self.unseen = !visible;
+        self.last = None;
+        self.meter = Meter::new(Instant::now());
+        if visible {
+            tracing::info!(target: "host", "the window is restored; frames are shown again");
+        } else {
+            tracing::info!(target: "host", "the window is minimised: nothing is shown until it is restored");
         }
     }
 
@@ -590,7 +615,7 @@ pub(super) fn logo_found() -> Option<bool> {
 
 /// Shows `picture`, the title's frame; whether it was shown. The first
 /// present makes the presenter; one that cannot be made is tried again at
-/// the next.
+/// the next. A minimised window is shown nothing.
 pub fn show(picture: &Picture) -> bool {
     let Some(host) = crate::host::host() else {
         return false;
@@ -603,6 +628,12 @@ pub fn show(picture: &Picture) -> bool {
         plane.view.map_or(Overlay::Undrawable, Overlay::Drawable)
     });
     let mut presenter = PRESENTER.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(client) = client_size(window) else {
+        if let Some(made) = presenter.as_mut() {
+            made.see(false);
+        }
+        return false;
+    };
     let mut given = Given {
         picture: picture.shown.size,
         format: picture.format,
@@ -612,7 +643,7 @@ pub fn show(picture: &Picture) -> bool {
         chain: presenter
             .as_ref()
             .map(|made| (made.size.0, made.size.1, made.format)),
-        client: client_size(window),
+        client: Some(client),
     };
     let planned = match plan(&given) {
         Ok(planned) => planned,

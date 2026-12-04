@@ -1,6 +1,7 @@
 //! The picture on the display (spec 03 3.16, spec 04 3.11, PLAN step
 //! D10): where a picture goes on the screen, the formats it is shown in,
-//! the displays and how frames are paced to them, what each present does,
+//! the displays, how frames are paced to them and the route they take,
+//! what each present does,
 //! the presenter and its swap chain, the composer drawing planes, Ravana's
 //! logo on the start screen, the frames kept for checks, the frame meter
 //! and the window's caption that follows it.
@@ -17,6 +18,7 @@ pub mod meter;
 pub mod pacing;
 pub mod plan;
 pub mod present;
+pub mod route;
 
 /// Tells the logo on the start screen that the title took a press of A,
 /// which leaves that screen.
