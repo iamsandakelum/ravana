@@ -911,12 +911,7 @@ mod tests {
         let pages = [
             (
                 &screen,
-                [
-                    "graphics  ",
-                    "faster rates",
-                    "pipelines",
-                    "< 30 a second >",
-                ],
+                ["graphics  ", "faster rates", "pipelines", "< 30 a second >"],
                 "Enter play",
             ),
             (
