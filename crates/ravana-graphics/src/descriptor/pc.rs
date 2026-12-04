@@ -646,6 +646,12 @@ pub fn rebuild_slot(host: &Host, pc: &PcHeap, heap: &DescriptorHeap, slot: u32, 
         return;
     }
     let made = make_slot_at(host, pc, heap, slot, slot, for_draw);
+    if !made
+        && !for_draw
+        && let Some(view) = unsafe { view_at(handle) }
+    {
+        super::waits::note_view(&view, handle);
+    }
     built.store(if made { key } else { 0 }, Ordering::Release);
 }
 

@@ -211,6 +211,7 @@ pub unsafe fn copy_of(resource: usize, ask: Ask) -> Option<Copies> {
             tracing::info!(target: "d3d12", made, "PC copies of the title's textures made");
         }
         *slot = Some((Arc::new(copy), None));
+        crate::descriptor::waits::made(resource);
     }
     side.used.fetch_add(1, Ordering::Relaxed);
     slot.clone()
