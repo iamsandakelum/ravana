@@ -9,6 +9,19 @@ publish.workspace = true
 authors.workspace = true
 
 [dependencies]
+ravana-core.workspace = true
+ravana-sys.workspace = true
+tracing.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+]
 
 [lints]
 workspace = true

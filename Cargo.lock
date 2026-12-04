@@ -481,6 +481,12 @@ dependencies = [
 [[package]]
 name = "ravana-graphics"
 version = "1.0.0"
+dependencies = [
+ "ravana-core",
+ "ravana-sys",
+ "tracing",
+ "windows",
+]
 
 [[package]]
 name = "ravana-hle"
