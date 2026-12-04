@@ -1,0 +1,302 @@
+//! Spec 09 cases 15, 16, 18 and 19 on WARP and the card: a mesh pipeline
+//! and a depth-bounds pipeline made twice through one library are loaded
+//! the second time, and from the file a save writes in a library opened
+//! after it; a library file the driver refuses starts an empty library; a
+//! pipeline whose root signature holds static samplers goes around the
+//! library. The programs come from the PC's shader compiler; without one
+//! the tests check nothing.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use ravana_programs::dxil::container::Kind;
+use ravana_programs::emit::program::Finished;
+use ravana_programs::emit::samplers::StaticSampler;
+use ravana_programs::emit::translate::HostProgram;
+use ravana_programs::picked::Stores;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+};
+use windows::core::BOOL;
+
+use super::{Assembly, HostPipeline, Shape, assemble, meshes};
+use crate::host::Host;
+use crate::pipeline::intern;
+use crate::pipeline::library::{Counts, Library, MARK};
+use crate::pipeline::state::GraphicsState;
+use crate::pipeline::translation::Translation;
+
+/// A mesh program drawing one triangle over the whole target.
+const MESH: &str = r#"
+struct Corner { float4 position : SV_Position; };
+[outputtopology("triangle")]
+[numthreads(1, 1, 1)]
+void main(out vertices Corner corners[3], out indices uint3 triangles[1]) {
+    SetMeshOutputCounts(3, 1);
+    corners[0].position = float4(-1, -1, 0.5, 1);
+    corners[1].position = float4(-1, 3, 0.5, 1);
+    corners[2].position = float4(3, -1, 0.5, 1);
+    triangles[0] = uint3(0, 1, 2);
+}
+"#;
+
+/// A vertex program drawing one triangle over the whole target.
+const VERTEX: &str = r"
+float4 main(uint id : SV_VertexID) : SV_Position {
+    float2 corner = float2((id << 1) & 2, id & 2);
+    return float4(corner * float2(2, -2) + float2(-1, 1), 0.5, 1);
+}
+";
+
+/// A pixel program writing white.
+const PIXEL: &str = r"
+float4 main() : SV_Target { return float4(1, 1, 1, 1); }
+";
+
+/// The program `source` compiled for `profile` by the PC's shader
+/// compiler; none without one.
+fn compiled(source: &str, profile: &str) -> Option<Vec<u8>> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let compiler = ravana_d3d::pc_compiler()?;
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let folder =
+        std::env::temp_dir().join(format!("ravana-host-build-{}-{number}", std::process::id()));
+    std::fs::create_dir_all(&folder).ok()?;
+    let input = folder.join("program.hlsl");
+    let output = folder.join("program.dxil");
+    std::fs::write(&input, source).ok()?;
+    let ran = Command::new(compiler)
+        .args(["-T", profile, "-E", "main", "-Fo"])
+        .arg(&output)
+        .arg(&input)
+        .output()
+        .ok()?;
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let program = std::fs::read(&output).ok();
+    let _ = std::fs::remove_dir_all(&folder);
+    program
+}
+
+/// The translation a program of `kind` whose PC container is `container`
+/// would have, with `samplers` static samplers it does not read.
+fn translation(kind: Kind, container: Vec<u8>, samplers: usize) -> Arc<Translation> {
+    let sampler = StaticSampler::decode([0, 0, 0x0110_0000, 0], false);
+    Arc::new(Translation {
+        program: HostProgram {
+            kind,
+            finished: Finished {
+                container,
+                user_dwords: 0,
+                samplers: u32::try_from(samplers).unwrap_or(0),
+                comparisons: 0,
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                wave_size: None,
+                inexact: Vec::new(),
+                ordered: Vec::new(),
+            },
+            user_words: Vec::new(),
+            sampler_words: Vec::new(),
+            static_samplers: vec![sampler; samplers],
+            views: Vec::new(),
+        },
+        stores: Stores::default(),
+        group: [0; 3],
+        resources: Vec::new(),
+    })
+}
+
+/// Hosts on WARP and on the card when there is one.
+fn hosts() -> Vec<Host> {
+    let factory: Option<IDXGIFactory4> =
+        unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok();
+    let warp: Option<IDXGIAdapter1> =
+        factory.and_then(|factory| unsafe { factory.EnumWarpAdapter() }.ok());
+    let card = crate::adapter::chosen().map(|card| card.adapter);
+    [warp, card]
+        .into_iter()
+        .flatten()
+        .filter_map(|adapter| Host::on(Some(&adapter)).ok())
+        .collect()
+}
+
+/// A library of `host` in `folder` keeping every pipeline.
+fn library(host: &Host, folder: &std::path::Path) -> Library {
+    Library::open(host.device(), folder, "tests", Duration::ZERO, u64::MAX).unwrap()
+}
+
+/// A folder of this test's own under the system's temporary folder.
+fn folder(label: &str) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "ravana-pipelines-{label}-{}-{number}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    path
+}
+
+/// The pipeline `assembly` makes on `host` through `library`.
+fn made(assembly: &Assembly<'_>, host: &Host, library: &Library) -> HostPipeline {
+    assemble(assembly, host.device(), host.depth_bounds(), Some(library)).unwrap()
+}
+
+/// What `library` did, its file's bytes left out.
+fn counted(library: &Library) -> (u64, u64, u64) {
+    let Counts {
+        loaded,
+        made,
+        added,
+        bytes: _,
+    } = library.counts();
+    (loaded, made, added)
+}
+
+/// Spec 09 cases 15 and 19: a mesh pipeline made twice comes from the
+/// library the second time, and from the saved file in a library opened
+/// after it, whose folder held a file the driver refused.
+#[test]
+fn mesh_pipelines_come_from_the_library() {
+    let (Some(mesh), Some(pixel)) = (compiled(MESH, "ms_6_6"), compiled(PIXEL, "ps_6_6")) else {
+        return;
+    };
+    let mut state = GraphicsState {
+        target_count: 1,
+        targets: [28, 0, 0, 0, 0, 0, 0, 0],
+        topology: 3,
+        ..GraphicsState::default()
+    };
+    state.depth.DepthEnable = BOOL(0);
+    let assembly = Assembly {
+        shape: Shape::Mesh,
+        stages: vec![
+            (
+                intern("mesh", &[0x51; 32]),
+                translation(Kind::Mesh, mesh, 0),
+            ),
+            (
+                intern("pixel", &[0x52; 32]),
+                translation(Kind::Pixel, pixel, 0),
+            ),
+        ],
+        state: Some(&state),
+    };
+    let hosts = hosts();
+    assert!(!hosts.is_empty());
+    for host in hosts.iter().filter(|host| meshes(host.device())) {
+        let place = folder("mesh");
+        std::fs::create_dir_all(&place).unwrap();
+        std::fs::write(place.join(MARK), "tests").unwrap();
+        std::fs::write(place.join("1.bin"), [7_u8; 64]).unwrap();
+        let first = library(host, &place);
+        let made_first = made(&assembly, host, &first);
+        assert!(made_first.mesh && !made_first.compute);
+        assert_eq!(counted(&first), (0, 1, 1));
+        let _ = made(&assembly, host, &first);
+        assert_eq!(counted(&first), (1, 1, 1));
+        assert!(first.save(true));
+        drop(first);
+        assert!(place.join("2.bin").is_file());
+        let second = library(host, &place);
+        let _ = made(&assembly, host, &second);
+        assert_eq!(counted(&second), (1, 0, 0));
+        drop(second);
+        let _ = std::fs::remove_dir_all(&place);
+    }
+}
+
+/// Spec 09 case 16: a pipeline testing depth bounds made twice comes from
+/// the library the second time.
+#[test]
+fn depth_bounds_pipelines_come_from_the_library() {
+    let (Some(vertex), Some(pixel)) = (compiled(VERTEX, "vs_6_6"), compiled(PIXEL, "ps_6_6"))
+    else {
+        return;
+    };
+    let mut state = GraphicsState {
+        target_count: 1,
+        targets: [61, 0, 0, 0, 0, 0, 0, 0],
+        topology: 3,
+        depth_format: 40,
+        ..GraphicsState::default()
+    };
+    state.depth.DepthEnable = BOOL(0);
+    state.depth.DepthBoundsTestEnable = BOOL(1);
+    let assembly = Assembly {
+        shape: Shape::Vertex,
+        stages: vec![
+            (
+                intern("vertex", &[0x61; 32]),
+                translation(Kind::Vertex, vertex, 0),
+            ),
+            (
+                intern("pixel", &[0x62; 32]),
+                translation(Kind::Pixel, pixel, 0),
+            ),
+        ],
+        state: Some(&state),
+    };
+    let hosts = hosts();
+    assert!(!hosts.is_empty());
+    for host in hosts {
+        let place = folder("bounds");
+        let kept = library(&host, &place);
+        let first = made(&assembly, &host, &kept);
+        assert!(!first.mesh && !first.compute && first.inputs.is_empty());
+        let _ = made(&assembly, &host, &kept);
+        assert_eq!(counted(&kept), (1, 1, 1));
+        drop(kept);
+        let _ = std::fs::remove_dir_all(&place);
+    }
+}
+
+/// Spec 09 case 18: a pipeline whose root signature holds static samplers
+/// is made each time and never kept.
+#[test]
+fn static_samplers_go_around_the_library() {
+    let (Some(vertex), Some(pixel)) = (compiled(VERTEX, "vs_6_6"), compiled(PIXEL, "ps_6_6"))
+    else {
+        return;
+    };
+    let mut state = GraphicsState {
+        target_count: 1,
+        targets: [28, 0, 0, 0, 0, 0, 0, 0],
+        topology: 3,
+        ..GraphicsState::default()
+    };
+    state.depth.DepthEnable = BOOL(0);
+    let assembly = Assembly {
+        shape: Shape::Vertex,
+        stages: vec![
+            (
+                intern("vertex", &[0x71; 32]),
+                translation(Kind::Vertex, vertex, 0),
+            ),
+            (
+                intern("pixel", &[0x72; 32]),
+                translation(Kind::Pixel, pixel, 2),
+            ),
+        ],
+        state: Some(&state),
+    };
+    let hosts = hosts();
+    assert!(!hosts.is_empty());
+    for host in hosts {
+        let place = folder("samplers");
+        let kept = library(&host, &place);
+        let _ = made(&assembly, &host, &kept);
+        let _ = made(&assembly, &host, &kept);
+        assert_eq!(counted(&kept), (0, 2, 0));
+        drop(kept);
+        let _ = std::fs::remove_dir_all(&place);
+    }
+}

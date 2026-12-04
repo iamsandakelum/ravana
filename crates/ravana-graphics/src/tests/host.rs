@@ -277,6 +277,23 @@ fn the_host_device_on_the_card() {
     check_host(&host);
 }
 
+/// On the card, a PC list the title resets again without closing it
+/// between is closed first, so both resets succeed, and a list closed and
+/// reset once more is as before; neither is fatal to the run.
+#[test]
+fn the_host_device_resets_a_list_still_open() {
+    let _turn = CARD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let mut list = crate::list::host::HostList::make(host).unwrap();
+    list.reset().unwrap();
+    list.reset().unwrap();
+    list.close().unwrap();
+    list.reset().unwrap();
+    list.close().unwrap();
+}
+
 /// A title list's method at older slot `old`, in the newer layout.
 fn list_method<F: Copy>(list: *mut c_void, old: usize) -> F {
     unsafe { super::method(list, crate::list::methods::in_layout(old, true) * 8) }

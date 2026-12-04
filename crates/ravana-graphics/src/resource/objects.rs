@@ -319,6 +319,31 @@ pub(crate) static RESOURCE_TABLE: Table = Table({
     slots
 });
 
+/// Whether `address` holds one of Ravana's resource objects: its first
+/// word, read without faulting, is the resources' table. A freed object
+/// whose memory nothing has taken yet still reads as one.
+pub fn is_resource(address: usize) -> bool {
+    let mut first = [0_u8; 8];
+    address != 0
+        && ravana_sys::safe::read(address, &mut first)
+        && usize::try_from(u64::from_le_bytes(first)).ok() == Some(RESOURCE_TABLE.0.as_ptr().addr())
+}
+
+/// The description of the resource object at `address` when it is one of
+/// Ravana's, with its dimension, size, levels and DXGI format; `None`
+/// otherwise.
+///
+/// # Safety
+///
+/// `address` is 0, a live object, or memory that is no object of Ravana's.
+pub unsafe fn description_at(address: usize) -> Option<ResourceDescription> {
+    if !is_resource(address) {
+        return None;
+    }
+    let object = std::ptr::with_exposed_provenance::<c_void>(address);
+    Some(unsafe { Object::<Resource>::state(object) }.description)
+}
+
 /// A heap's `GetDesc`, which returns a structure: the room for it comes
 /// first and the heap second; written to `out`, and `out` given back.
 ///

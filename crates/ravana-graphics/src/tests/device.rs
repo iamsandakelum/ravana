@@ -3,7 +3,9 @@
 
 use std::ffi::c_void;
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device5, ID3D12Device11};
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12Device, ID3D12Device5, ID3D12Device11, ID3D12Fence, ID3D12Resource,
+};
 use windows::core::{GUID, Interface};
 
 use super::{Bare, ask, method};
@@ -14,6 +16,35 @@ use crate::resource::HeapProperties;
 /// A deserializer: a description and an id in, a pipeline out.
 type Deserialize =
     unsafe extern "system" fn(*mut c_void, *const c_void, *const GUID, *mut *mut c_void) -> i32;
+
+/// `CreateCommittedResource(properties, flags, description, state, clear,
+/// iid, out)`.
+type Committed = unsafe extern "system" fn(
+    *mut c_void,
+    *const HeapProperties,
+    u32,
+    *const c_void,
+    u32,
+    *const c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> i32;
+
+/// `CreateFence(initial, flags, iid, out)`.
+type MakeFence =
+    unsafe extern "system" fn(*mut c_void, u64, u32, *const GUID, *mut *mut c_void) -> i32;
+
+/// The resource at an address: (address, description, layout, clear, iid,
+/// out).
+type At = unsafe extern "system" fn(
+    *mut c_void,
+    u64,
+    *const c_void,
+    u32,
+    *const c_void,
+    *const GUID,
+    *mut *mut c_void,
+) -> i32;
 
 /// Creates the device as `id`, its parameters naming interface version
 /// `version`: the result and what came out.
@@ -114,6 +145,79 @@ fn deserializers_are_refused() {
             assert!(out.is_null());
         }
     }
+}
+
+/// Every creator in the device's table is its told stand-in, which
+/// answers as the creator does: a fence made through 0x120 is handed out,
+/// its room written; a committed resource with no heap properties at 0xd8
+/// and a resource at address 0 at 0x428 are invalid, their rooms left as
+/// the title had them.
+#[test]
+fn creators_answer_through_their_stand_ins() {
+    let made = device::address();
+    let stand_ins: [(usize, *const ()); 20] = [
+        (0x40, crate::made::queue as *const ()),
+        (0x48, crate::made::allocator as *const ()),
+        (0x50, crate::made::graphics as *const ()),
+        (0x58, crate::made::compute as *const ()),
+        (0x60, crate::made::list as *const ()),
+        (0x70, crate::made::descriptor_heap as *const ()),
+        (0x80, crate::made::root_signature as *const ()),
+        (0xD8, crate::made::committed as *const ()),
+        (0xE0, crate::made::heap as *const ()),
+        (0xE8, crate::made::placed as *const ()),
+        (0x120, crate::made::fence as *const ()),
+        (0x138, crate::made::query_heap as *const ()),
+        (0x148, crate::made::command_signature as *const ()),
+        (0x180, crate::made::queue_x as *const ()),
+        (0x1F0, crate::made::compute_x as *const ()),
+        (0x248, crate::made::list_x as *const ()),
+        (0x260, crate::made::committed_x as *const ()),
+        (0x2B0, crate::made::stream as *const ()),
+        (0x3F8, crate::made::committed_3 as *const ()),
+        (0x428, crate::made::at as *const ()),
+    ];
+    for (offset, stand_in) in stand_ins {
+        let held: *const () = unsafe { method(made, offset) };
+        assert_eq!(held, stand_in, "slot {offset:#x}");
+    }
+    let fence: MakeFence = unsafe { method(made, 0x120) };
+    let mut out = std::ptr::null_mut();
+    let result = unsafe { fence(made, 7, 0, &ID3D12Fence::IID, &raw mut out) };
+    assert_eq!(result, S_OK);
+    assert!(!out.is_null());
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(out, 0x10) };
+    assert_eq!(unsafe { release(out) }, 0);
+    let left = std::ptr::dangling_mut::<c_void>();
+    let committed: Committed = unsafe { method(made, 0xD8) };
+    let mut room = left;
+    let description = [0_u64; 7];
+    let result = unsafe {
+        committed(
+            made,
+            std::ptr::null(),
+            0,
+            description.as_ptr().cast(),
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut room,
+        )
+    };
+    assert_eq!((result, room), (E_INVALIDARG, left));
+    let at: At = unsafe { method(made, 0x428) };
+    let result = unsafe {
+        at(
+            made,
+            0,
+            description.as_ptr().cast(),
+            0,
+            std::ptr::null(),
+            &ID3D12Resource::IID,
+            &raw mut room,
+        )
+    };
+    assert_eq!((result, room), (E_INVALIDARG, left));
 }
 
 /// Case 8.38: with no host device removed, the removal reason is `S_OK`,
