@@ -5,6 +5,7 @@
 //! time something asks for it, and the slots written follow it.
 
 pub mod copy;
+pub mod fit;
 pub mod heap;
 pub mod pc;
 pub mod record;

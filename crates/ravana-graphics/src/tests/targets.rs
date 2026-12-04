@@ -460,7 +460,8 @@ fn view_heap(count: u32) -> *mut c_void {
 /// made in the title texture's own format, a depth texture's in the
 /// format that reads its depth; a view asking the sRGB format of a
 /// typeless copy takes it; an unordered view of a copy without unordered
-/// access stays null.
+/// access stays null; so does a view from a level past the copy's, while
+/// an array view of more slices than the copy has is cut to its one.
 #[test]
 fn views_fit_their_copies() {
     use crate::descriptor::heap::{DescriptorHeap, heap_of};
@@ -489,14 +490,19 @@ fn views_fit_their_copies() {
     unsafe { unordered(null, colour, null, std::ptr::null(), handle(1)) };
     unsafe { shader_resource(null, depths, std::ptr::null(), handle(2)) };
     unsafe { shader_resource(null, colour, &raw const srgb, handle(3)) };
+    let past: [u32; 10] = [28, 4, 0x1688, 0, 1, 1, 0, 0, 0, 0];
+    let wide: [u32; 10] = [28, 5, 0x1688, 0, 0, 1, 0, 4, 0, 0];
+    unsafe { shader_resource(null, colour, &raw const past, handle(4)) };
+    unsafe { shader_resource(null, colour, &raw const wide, handle(5)) };
     let heap: &DescriptorHeap = state;
-    for slot in 0..4 {
+    for slot in 0..6 {
         rebuild_slot(host, &card, heap, slot, true);
     }
     assert_eq!(
         (card.shows(0), card.shows(1), card.shows(2), card.shows(3)),
         (true, false, true, true)
     );
+    assert_eq!((card.shows(4), card.shows(5)), (false, true));
     let (copy, _) = unsafe { copy_of(colour.expose_provenance(), Ask::Peek) }.unwrap();
     assert!(typeless(copy.format()));
     drop((copy, card));
